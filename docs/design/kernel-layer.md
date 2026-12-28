@@ -746,15 +746,39 @@ a definition made from other surfaces and curves of the model.
   balls (`Stations::RollingBall`); one swept by their great circles is refused by name.
 - **A bound is stated as proved only where the kernel proved it for what is stated.** A round whose
   two sizes the kernel works out a rounding apart crosses with one size, and its bound is then an
-  estimate (`ClaimBasis::Estimated`).
+  estimate (`ClaimBasis::Estimated`). So is the bound of a round another one is made from: the
+  record does not say it was proved. A screw wall is proved again as it is written, with half
+  angles that are half its spans' widths, as the model has them.
 - **A support may itself be a round by its definition**, three deep, as in the record.
 - **The bits cross.** A net's points are written multiplied by their weights, as the record keeps
   them, so the bound beside a definition is still about the net the reader has.
 - **A definition read is a claim until it is proved.** The adapter makes the record's own
   definition from it, and the kernel certifies the face's net against that before the face gets
-  it. A screw wall, which the kernel only labels, is checked on every span of its net. One that
-  fails, or that says too little for solidcore, leaves the face on its net, and the reason comes
-  back with the body (`HandedOver::not_kept`). It is never replaced by a guess.
+  it, whatever "Certify geometry" says. A screw wall, which the kernel only labels, is bounded
+  over the whole of its net by the Bernstein coefficients of the difference, never by samples. A
+  ball patch's net and edges must have the kernel's certificate, because the kernel keeps the net
+  without a word where they do not. A net said to be a line, circle or ellipse is bounded the same
+  way and must run along it one way. A definition that fails, or that says too little for
+  solidcore, leaves the face on its net, and the reason comes back with the body
+  (`HandedOver::not_kept`). It is never replaced by a guess.
+- **The reader's tolerance is its own.** A net is taken for its definition within 0.001 mm (a
+  screw wall within a ten-thousandth of its pitch where that is more, up to 0.01 mm, as solidcore
+  builds one). A bound the model states can only ask for more. That holds again after a placement.
+- **Each round another is made from is proved on its own net.** If it is lost, what is made from it
+  is lost too, and the reason names it. A wall past its profile's range is refused.
+- **A definition is stated for the whole of its net.** Over the net's whole range along the spine,
+  taken through the map, the spine and the law are defined, and each support is defined where the
+  section meets it. A closed curve or a surface direction that is periodic is defined everywhere.
+  Where that fails the definition is lost by name; the net still builds the face. The spine's ends
+  are not the edge's ends; the face's trims say what is used. solidcore goes on past those ends by
+  itself, so the writer makes the last pieces longer (the same polynomials, with no new knot) and
+  has the kernel prove the net against the result before it writes it. It never does that to a
+  freeform support, or through a weight or a radius of 0.
+- **A chamfer whose offsets' rounding is over a thousandth of them is refused.** That is a policy
+  for chamfers in very narrow wedges, not a proof of the offsets' signs. The kernel still checks
+  the sides and distances of those let through.
+- **Coverage begins at the record.** A face the record holds on a net alone crosses as a net. What
+  it was made from earlier cannot be recovered or named.
 - **What only one kernel has crosses as its net, named face by face:** a chamfer whose setbacks
   are held from the edge at each station, a ball that stands off its supports by two sizes, an
   offset of a round (written, but the kernel does not read its own record of one back), and

@@ -2,13 +2,23 @@
 //! chamfer, an offset, a piece of a ball or a screw wall, made from the model's and proved on the
 //! face's net before the face is given it.
 //!
+//! It begins at the record the model holds: a face the model has as a net alone is a net, and what
+//! it was made from before it came there is not looked for.
+//!
 //! The model's word is input here and nothing more. The recipe is made in the space and the unit
 //! it is written in and moved to where the net is ([`Recipes::read`]). The kernel then certifies
 //! the net against it ([`give`]), as it does before every use of such a face. A recipe that does
 //! not say all solidcore needs, says it in a way that contradicts itself, or does not fit its net
 //! costs the face its definition and never its net, and the reason comes back in words. What is
-//! made from a recipe that is lost is lost with it: it never becomes a round on, or an offset of,
-//! the net that is left.
+//! made from a recipe that is lost is lost with it, by name: it never becomes a round on, or an
+//! offset of, the net that is left.
+//!
+//! How near a net is to be to its definition is this reader's own ([`RECEIVED`],
+//! [`wall_tolerance`]). A bound the model states can ask for more than that, never for less, and
+//! that is so again after the two are moved. Each round another is made from is proved on its own
+//! net ([`nested_proved`]). A wall, which the kernel only labels, is bounded over the whole of its
+//! net ([`super::prove::off_wall`]), and a ball's net and edges are asked for the certificate
+//! without which the kernel would quietly keep the net alone.
 //!
 //! A screw wall's half angles are not in the model, which has each as half its span's width. One
 //! that comes out above the kernel's limit by the stations' rounding is set to the limit, and how
@@ -26,7 +36,8 @@ use solidcore_record::brep::blend::{
     SupportRecord,
 };
 use solidcore_record::brep::sweep::{MAX_HALF_ANGLE, RadialLaw, SweepDefinition, SweepMap, SweepMotion};
-use solidcore_record::brep::{Brep, Budget, Curve, Frame, MAX_ITEMS, Surface};
+use solidcore_record::brep::{Brep, Budget, Curve, Face, Frame, MAX_ITEMS, Surface};
+use solidcore_step::topology::MIN_TOLERANCE;
 use solidcraft_kernel_api::DefinitionKind;
 use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::neutral::definition::{
@@ -36,9 +47,11 @@ use solidcraft_kernel_api::neutral::definition::{
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 use solidcraft_kernel_services::brep::form;
 
-use super::define::{EQUAL_AREA, Stated, class_name, kind_name, net_kind_name};
+use super::cover::{Short, exact_round, inner, round};
+use super::define::{EQUAL_AREA, SAME_END, Stated, class_name, kind_name, net_kind_name, run};
+use super::prove::{edges_on_ball, off_ball, off_wall, turned_by};
 use super::read::{frame, rigid};
-use super::{P3, along, cross, dot, sub, unit};
+use super::{P3, along, unit};
 use crate::Result;
 use crate::placement::{Rigid, take_in_rounding};
 
@@ -46,7 +59,12 @@ use crate::placement::{Rigid, take_in_rounding};
 const LEAST_WEIGHT: f64 = 1e-12;
 /// The bound a net is proved within where the giver states none, mm: the design's own tolerance.
 const UNSTATED: f64 = 1e-6;
-/// How much of a chamfer's larger offset the rounding of its offsets may be.
+/// The widest a net may be off its definition and be taken for it, mm, whatever its giver says:
+/// what solidcore takes two of a file's surfaces to be apart by where the file does not say.
+pub(super) const RECEIVED: f64 = 1e-3;
+/// How much of a chamfer's larger offset the rounding of its offsets may be. A policy, not a
+/// proof of the signs: chamfers so ill conditioned are refused, and those let through are still
+/// checked by the kernel, their sides and their distances each on its own.
 const SMALL: f64 = 1e-3;
 /// Most points a foot on an analytic support is carried over by.
 const MAX_FOOT: usize = 4096;
@@ -204,7 +222,16 @@ impl<'m> Recipes<'m> {
                 }
             }),
             SurfaceDefinition::ScrewWall(w) => {
-                self.take(w.stations.len())?;
+                let law = w.radial.as_ref().map_or(0, |l| l.angles.len().saturating_add(l.offsets.len()));
+                self.take(w.stations.len().saturating_add(law))?;
+                if let Some(m) = d.map {
+                    let (knots, degree) = if m.swapped { (&d.net.u_knots, d.net.u_degree) } else { (&d.net.v_knots, d.net.v_degree) };
+                    let used = run(knots, degree, m.offset[1], m.scale[1])?;
+                    let near = SAME_END * (w.range[1] - w.range[0]);
+                    if !(used[0] >= w.range[0] - near && used[1] <= w.range[1] + near) {
+                        return Err(format!("its net runs over {used:?} of its profile, past the {:?} it states", w.range));
+                    }
+                }
                 let profile = self.profile(inner, w)?;
                 Surface::Sweep { definition: Box::new(wall(w, profile, d.map, inner.mm, bound)?) }
             }
@@ -220,7 +247,7 @@ impl<'m> Recipes<'m> {
 
     /// A round another is made from, with its own net.
     fn nested(&self, scope: &Scope<'m>, d: &'m Defined, depth: u32) -> Stated<ProceduralBlendRecord> {
-        let label = self.definition(scope, d, depth + 1)?;
+        let label = self.definition(scope, d, depth + 1).map_err(|why| format!("the round it is made from is lost: {why}"))?;
         let Surface::Blend { definition } = label else { return Err("it is made from a surface that is no round".into()) };
         let BlendDefinition::Procedural(definition) = *definition else {
             return Err("it is made from an exact round or an offset, which solidcore's record holds in no other".into());
@@ -244,11 +271,13 @@ impl<'m> Recipes<'m> {
         if n.u_periodic || n.v_periodic {
             return Err("a net it is made from is periodic".into());
         }
+        // Counted before anything of it is walked or copied.
+        let knots = n.u_knots.len().saturating_add(n.v_knots.len());
+        self.take(knots.saturating_add(n.points.len().saturating_mul(across.max(1))))?;
         if n.points.iter().any(|row| row.len() != across) {
             return Err(bad());
         }
         let points: Vec<P3> = n.points.iter().flatten().copied().collect();
-        self.take(n.u_knots.len() + n.v_knots.len() + points.len())?;
         let weights = match &n.weights {
             None => None,
             Some(w) if w.len() == n.points.len() && w.iter().all(|row| row.len() == across) => Some(w.iter().flatten().copied().collect::<Vec<_>>()),
@@ -279,7 +308,7 @@ impl<'m> Recipes<'m> {
         if n.periodic {
             return Err(format!("the curve {id} is periodic"));
         }
-        self.take(n.knots.len() + n.points.len())?;
+        self.take(n.knots.len().saturating_add(n.points.len()))?;
         let made = NurbsCurveRecord {
             dim: 3,
             points_3d: true,
@@ -418,7 +447,7 @@ impl<'m> Recipes<'m> {
                 if law.stations != Stations::RollingBall {
                     return Err("its sections are its balls' great circles, and solidcore's varying round is the envelope of its balls".into());
                 }
-                self.take(law.knots.len() + law.values.len())?;
+                self.take(law.knots.len().saturating_add(law.values.len()))?;
                 let values = law.values.iter().map(|v| [*v, 0.0, 0.0]).collect();
                 let made = NurbsCurveRecord {
                     dim: 2,
@@ -437,6 +466,11 @@ impl<'m> Recipes<'m> {
             return Err("it is a chamfer without the sizes it was asked by, which solidcore keeps with one".into());
         }
         let ends = [leader.knots.first().copied().unwrap_or(0.0), leader.knots.last().copied().unwrap_or(1.0)];
+        for s in &b.supports {
+            if let Some(model::Pcurve::Nurbs(n) | model::Pcurve::NurbsWeighted(n)) = &s.foot {
+                self.take(n.knots.len().saturating_add(n.points.len()))?;
+            }
+        }
         let feet = b.supports.each_ref().map(|s| s.foot.as_ref().map(|f| splined(f, ends)));
         let on = |s: &'m Support, foot: &Option<model::Pcurve>| -> Stated<(SupportRecord, NurbsCurveRecord)> {
             let foot = foot.as_ref().ok_or_else(no_foot)?;
@@ -572,7 +606,8 @@ pub(super) fn by_its_sizes(offsets: [f64; 2], chamfer: Option<&ChamferRecord>) -
     let sums = [(q - p * cos) / sin, (p - q * cos) / sin];
     let rounding = 64.0 * f64::EPSILON * ((p + q) / sin).abs();
     let largest = sums[0].abs().max(sums[1].abs());
-    if rounding.is_nan() || largest.is_nan() || rounding > SMALL * largest {
+    let finite = [p, q, sums[0], sums[1], rounding].into_iter().chain(offsets).all(f64::is_finite);
+    if !finite || rounding > SMALL * largest {
         return Err(format!("its faces meet at {} rad, too narrow for the sides its offsets are on to be told", c.wedge));
     }
     let mut out = offsets;
@@ -634,6 +669,9 @@ fn on_analytic(kind: SupportKindRecord, surface: &Surface, foot: &model::Pcurve)
         for (r, x) in range.iter_mut().zip(p) {
             *r = [r[0].min(x / w), r[1].max(x / w)];
         }
+    }
+    if !range.iter().flatten().all(|x| x.is_finite()) {
+        return Err("where its section meets a support is not finite".into());
     }
     let form = match surface {
         Surface::Plane { origin, u_axis, v_axis } => {
@@ -804,25 +842,8 @@ pub(super) fn wall(w: &ScrewWall, profile: Curve, map: Option<UvMap>, mm: f64, b
     // The most any half angle comes down by to the kernel's limit; the model lets one stand above
     // it by no more than the stations' rounding.
     let over = halves.iter().fold(0.0_f64, |m, h| m.max(h - MAX_HALF_ANGLE));
-    // A point turns by at most twice that much less or more, at its distance from the axis, and
-    // rises and moves outward with the turn.
-    let far = |p: P3| {
-        let d = sub(p, origin);
-        dot(cross(d, axis), cross(d, axis)).sqrt()
-    };
-    let reach = match &profile {
-        Curve::Spline { points, .. } => points.iter().fold(0.0_f64, |m, p| m.max(far(*p))),
-        Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().fold(0.0_f64, |m, h| m.max(far([h[0] / h[3], h[1] / h[3], h[2] / h[3]]))),
-        _ => return Err("its profile is no spline".into()),
-    };
-    let (moved, steepest) = law.as_ref().map_or((0.0, 0.0), |l| {
-        let most = l.offsets.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-        let steps = l.angles.windows(2).zip(l.offsets.windows(2));
-        (most, steps.fold(0.0_f64, |m, (a, d)| m.max(((d[1] - d[0]) / (a[1] - a[0])).abs())))
-    });
-    let bound = bound + 2.0 * over * (reach + moved + steepest + pitch.abs() / std::f64::consts::TAU);
     let m = map_of(map)?;
-    let made = SweepDefinition {
+    let mut made = SweepDefinition {
         profile,
         motion: SweepMotion::Screw { origin, axis, pitch, law },
         stations: w.stations.clone(),
@@ -831,67 +852,148 @@ pub(super) fn wall(w: &ScrewWall, profile: Curve, map: Option<UvMap>, mm: f64, b
         bound,
         normal_offset: None,
     };
+    let moved = turned_by(&made, over).ok_or_else(|| "how far its half angles move it is not finite".to_owned())?;
+    if moved > 0.0 {
+        made.bound = (made.bound + moved).next_up();
+    }
     made.validate(&mut Budget::input()).map_err(|e| e.0.to_owned())?;
     Ok(made)
 }
 
-/// The point of the wall `d` at `(w, t)`: `p`, its profile's at `w`, moved, turned and raised.
-fn on_wall(d: &SweepDefinition, p: P3, t: f64) -> Option<P3> {
-    let SweepMotion::Screw { origin, axis, pitch, law } = &d.motion;
-    let i = d.stations.partition_point(|s| *s <= t).saturating_sub(1).min(d.half_angles.len().checked_sub(1)?);
-    let (a, b, h) = (*d.stations.get(i)?, *d.stations.get(i + 1)?, *d.half_angles.get(i)?);
-    let turn = 0.5 * (a + b) + 2.0 * ((0.5 * h).det_tan() * (2.0 * (t - a) / (b - a) - 1.0)).det_atan();
-    let out = match law {
-        None => 0.0,
-        Some(l) => {
-            let k = l.angles.partition_point(|x| *x <= turn);
-            match (k.checked_sub(1), l.angles.get(k)) {
-                (Some(j), Some(next)) => {
-                    let (from, to) = (l.offsets.get(j)?, l.offsets.get(k)?);
-                    from + (to - from) * (turn - l.angles.get(j)?) / (next - l.angles.get(j)?)
-                }
-                (None, _) => *l.offsets.first()?,
-                (_, None) => *l.offsets.last()?,
-            }
-        }
-    };
-    let v = sub(law.as_ref().map_or(p, |l| along(p, l.direction, out)), *origin);
-    let (s, c) = (turn.det_sin(), turn.det_cos());
-    let (across, up) = (cross(*axis, v), dot(*axis, v) * (1.0 - c) + pitch * turn / std::f64::consts::TAU);
-    Some([0, 1, 2].map(|i| origin[i] + v[i] * c + across[i] * s + axis[i] * up))
+/// How near a wall's net is to be to it, mm: solidcore builds one within a ten-thousandth of the
+/// pitch, up to 0.01 mm ([`crate::sweep_helix`]).
+pub(super) fn wall_tolerance(d: &SweepDefinition) -> f64 {
+    let SweepMotion::Screw { pitch, .. } = &d.motion;
+    (1e-4 * pitch.abs()).clamp(RECEIVED, 1e-2)
 }
 
-/// Whether `net` is the wall `d` within its bound wherever it is looked at: in each of its spans
-/// across the turns, at their ends, quarters and middle, at five places of the profile. The kernel
-/// keeps a wall's definition as a label, evaluates the net alone, and drops one whose net is off
-/// it; this says so instead, and looks at every turn.
-fn is_wall(d: &SweepDefinition, net: &Surface) -> bool {
-    let (Surface::Spline { u_knots, v_knots, .. } | Surface::RationalSpline { u_knots, v_knots, .. }) = net else { return false };
-    let (Ok(eval), Ok(profile)) = (SurfaceEval::new(net), CurveEval::new(&d.profile)) else { return false };
-    let SweepMap { a, b, swapped } = d.map;
-    let (across, along_turns) = if swapped { (v_knots, u_knots) } else { (u_knots, v_knots) };
-    let (Some(&p0), Some(&p1), Some(&t0), Some(&t1)) = (across.first(), across.last(), d.stations.first(), d.stations.last()) else { return false };
-    let mut turns: Vec<f64> =
-        along_turns.windows(2).filter(|w| w[0] < w[1]).flat_map(|w| [0.0, 0.25, 0.5, 0.75].map(|f| w[0] + f * (w[1] - w[0]))).collect();
-    turns.extend(along_turns.last());
-    let near = 1e-9 * (1.0 + t0.abs().max(t1.abs()));
-    [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().all(|f| {
-        let p = p0 + f * (p1 - p0);
-        let Some(w) = profile.point(a[0] + b[0] * p) else { return false };
-        turns.iter().all(|&q| {
-            let t = a[1] + b[1] * q;
-            let uv = if swapped { [q, p] } else { [p, q] };
-            let (Some(want), Some(got)) = (on_wall(d, [w.x, w.y, w.z], t.clamp(t0, t1)), eval.point(uv)) else { return false };
-            let off = sub(want, [got.x, got.y, got.z]);
-            let size = 1.0 + want.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-            t >= t0 - near && t <= t1 + near && dot(off, off).sqrt() <= d.bound + 1e-12 * size
-        })
+/// Whether the kernel proves the net of the round `b`, which another is made from, against its
+/// own definition, and those of the rounds it is made from in turn. The proof of the outer face
+/// takes them as they are stated. An error is a stop.
+fn nested_proved(b: &ProceduralBlendRecord) -> Result<Stated<()>> {
+    // No deeper than the record holds them ([`BlendDefinition::validate`]).
+    for s in &b.definition.supports {
+        if let SupportRecord::Blend(inner) = s
+            && let Err(why) = nested_proved(inner)?
+        {
+            return Ok(Err(why));
+        }
+    }
+    let label = BlendDefinition::Procedural(Box::new(b.definition.clone()));
+    let done = proved_alone(label, spline(&b.net), "proving a round another is made from")?;
+    Ok(done.map_err(|why| format!("the round it is made from is lost: {why}")))
+}
+
+/// Whether the kernel proves `net` to be the round `d`, within its bound, with no face trimmed on
+/// it. An error is a stop.
+fn proved_alone(d: BlendDefinition, net: Surface, doing: &'static str) -> Result<Stated<()>> {
+    let domain = net_record(&net).and_then(|n| Ok([run(&n.u_knots, n.u_degree, 0.0, 1.0)?, run(&n.v_knots, n.v_degree, 0.0, 1.0)?]));
+    let domain = match domain {
+        Ok(domain) => domain,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut alone = super::loose::nothing(MIN_TOLERANCE).brep;
+    alone.faces.push(Face { surface: Surface::Blend { definition: Box::new(d) }, nurbs: Some(net), domain, loops: Vec::new() });
+    match FaceSurface::of(&alone, 0) {
+        Ok(_) => Ok(Ok(())),
+        Err(e) => match crate::body::ops_failure(doing, e) {
+            stopped @ crate::KernelError::Stopped(_) => Err(stopped),
+            refused => Ok(Err(format!("its net was not proved to be it ({refused})"))),
+        },
+    }
+}
+
+/// Sees that `d` is stated over the whole of `net` ([`super::cover`]). Whether it was changed.
+fn covers(d: &mut BlendDefinition, net: &Surface, short: Short) -> Stated<bool> {
+    match d {
+        BlendDefinition::Procedural(d) => round(d, &net_record(net)?, short),
+        BlendDefinition::ExactRound(d) => exact_round(d, &net_record(net)?, short),
+        BlendDefinition::BlendOffset(o) => inner(&mut o.blend, short),
+        // Its base is the net itself.
+        BlendDefinition::Offset(_) => Ok(false),
+    }
+}
+
+/// The definition `surface`, a face's on `net`, as it is to be written: `None` where it is stated
+/// over the whole of the net as it stands; else with its last pieces longer. Where it is changed,
+/// or runs over the start of a closed spine, the kernel has to prove the net to be what the reader
+/// makes of it, within the bound it states: the new points are rounded, and that solidcore goes on
+/// past an end the way the pieces do is only what they are said to be. An error is a stop.
+pub(super) fn as_written(surface: &Surface, net: &Surface) -> Result<Stated<Option<Surface>>> {
+    let Surface::Blend { definition } = surface else { return Ok(Ok(None)) };
+    let mut long = definition.as_ref().clone();
+    let longer = match covers(&mut long, net, Short::Lengthened) {
+        Ok(longer) => longer,
+        Err(why) => return Ok(Err(why)),
+    };
+    let mut read = long.clone();
+    match covers(&mut read, net, Short::Refused) {
+        Ok(round) if longer || round => {}
+        Ok(_) => return Ok(Ok(None)),
+        Err(why) => return Ok(Err(why)),
+    }
+    let proved = crate::rigor::with_rigor(crate::rigor::Rigor::Certified, || kernel_proves(&read, net))?;
+    Ok(match proved {
+        Ok(()) => Ok(longer.then(|| Surface::Blend { definition: Box::new(long) })),
+        Err(why) if longer => Err(format!("it ends short of its net, and carried on over the whole of it {why}")),
+        Err(why) => Err(format!("it runs over the start of its closed spine, and there {why}")),
     })
+}
+
+/// Whether the kernel proves `net` to be `d`, and so of each round it is made from. An offset of a
+/// round it takes from no record, so there the round alone is proved.
+fn kernel_proves(d: &BlendDefinition, net: &Surface) -> Result<Stated<()>> {
+    let supports: &[SupportRecord] = match d {
+        BlendDefinition::Procedural(d) => &d.supports,
+        BlendDefinition::ExactRound(d) => &d.supports,
+        BlendDefinition::BlendOffset(o) => return nested_proved(&o.blend),
+        BlendDefinition::Offset(_) => &[],
+    };
+    for s in supports {
+        if let SupportRecord::Blend(b) = s
+            && let Err(why) = nested_proved(b)?
+        {
+            return Ok(Err(why));
+        }
+    }
+    proved_alone(d.clone(), net.clone(), "proving a definition written")
+}
+
+/// Holds the bounds stated in `label`, those of the rounds it is made from too, to what this
+/// reader takes ([`RECEIVED`]): the kernel proves a net within the bound it is handed, and one
+/// stated wider would have it prove less.
+fn held_to(label: &mut Surface) {
+    fn round(d: &mut BlendDefinitionRecord) {
+        d.bound = d.bound.min(RECEIVED);
+        for s in &mut d.supports {
+            if let SupportRecord::Blend(b) = s {
+                round(&mut b.definition);
+            }
+        }
+    }
+    if let Surface::Blend { definition } = label {
+        match definition.as_mut() {
+            BlendDefinition::Procedural(d) => round(d),
+            BlendDefinition::Offset(o) => o.bound = o.bound.min(RECEIVED),
+            BlendDefinition::BlendOffset(o) => {
+                o.net_bound = o.net_bound.min(RECEIVED);
+                round(&mut o.blend.definition);
+            }
+            BlendDefinition::ExactRound(d) => {
+                for s in &mut d.supports {
+                    if let SupportRecord::Blend(b) = s {
+                        round(&mut b.definition);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Gives face `face` of `record`, on its net, the definition `label`, once the net is proved to be
 /// it; else leaves the face as it was and says why. An error is a stop, not a refusal.
 pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bool) -> Result<Stated<()>> {
+    held_to(&mut label);
     let sound = match &label {
         Surface::Blend { definition } => definition.validate().map_err(|e| e.to_string()),
         Surface::Sweep { definition } => definition.validate(&mut Budget::input()).map_err(|e| e.0.to_owned()),
@@ -914,7 +1016,8 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
             && let BlendDefinition::Offset(o) = definition.as_mut()
         {
             match solidcore_ops::blend_definition::offset_bound(o, &f.surface) {
-                Ok(bound) => o.bound = bound,
+                Ok(bound) if bound <= RECEIVED => o.bound = bound,
+                Ok(bound) => return Ok(Err(format!("its net is {bound} mm off it, and {RECEIVED} is the most taken"))),
                 Err(e) => match crate::body::ops_failure("proving an offset moved", e) {
                     stopped @ crate::KernelError::Stopped(_) => return Err(stopped),
                     refused => return Ok(Err(format!("its net was not proved to be it ({refused})"))),
@@ -922,22 +1025,55 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
             }
         }
     }
-    let wall = matches!(label, Surface::Sweep { .. });
-    f.nurbs = Some(std::mem::replace(&mut f.surface, label));
-    let proved = if wall {
-        let on = match (&f.surface, &f.nurbs) {
-            (Surface::Sweep { definition }, Some(net)) => is_wall(definition, net),
-            _ => false,
-        };
-        if on { Ok(()) } else { Err("its net is farther from the wall it states than it says".to_owned()) }
-    } else {
-        match FaceSurface::of(record, face) {
-            Ok(_) => Ok(()),
-            Err(e) => match crate::body::ops_failure("proving a definition read", e) {
-                stopped @ crate::KernelError::Stopped(_) => return Err(stopped),
-                refused => Err(format!("its net was not proved to be it ({refused})")),
-            },
+    // What the motion's rounding widened is held to the same again.
+    held_to(&mut label);
+    if let Surface::Sweep { definition } = &mut label {
+        // The kernel holds a wall's definition as a label and evaluates the net alone, so its
+        // proof is this one. The bound kept is the one proved, where that is the wider.
+        let tolerance = wall_tolerance(definition);
+        match off_wall(definition, &f.surface) {
+            Ok(off) if off <= tolerance => definition.bound = definition.bound.min(tolerance).max(off),
+            Ok(off) => return Ok(Err(format!("its net is up to {off} mm off the wall it states, and {tolerance} is the most taken"))),
+            Err(why) => return Ok(Err(why)),
         }
+        f.nurbs = Some(std::mem::replace(&mut f.surface, label));
+        return Ok(Ok(()));
+    }
+    if let Surface::Blend { definition } = &mut label
+        && let Err(why) = covers(definition, &f.surface, Short::Refused)
+    {
+        return Ok(Err(why));
+    }
+    if let Surface::Blend { definition } = &label {
+        let supports: Vec<&SupportRecord> = match definition.as_ref() {
+            BlendDefinition::Procedural(d) => d.supports.iter().collect(),
+            BlendDefinition::ExactRound(d) => d.supports.iter().collect(),
+            // The kernel takes no offset of a round by its definition: refused below.
+            BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_) => Vec::new(),
+        };
+        for s in supports {
+            if let SupportRecord::Blend(b) = s
+                && let Err(why) = nested_proved(b)?
+            {
+                return Ok(Err(why));
+            }
+        }
+    }
+    let ball = if let Surface::BallPatch { center, radius } = &label { Some((*center, *radius)) } else { None };
+    f.nurbs = Some(std::mem::replace(&mut f.surface, label));
+    let on_ball = ball.is_none_or(|(centre, radius)| f.nurbs.as_ref().is_some_and(|net| off_ball(net, centre, radius).is_some()));
+    let proved = match FaceSurface::of(record, face) {
+        // Where the ball is not proved the kernel answers with the net and no error, so what it
+        // asks before it keeps the ball is asked here.
+        Ok(_) if !on_ball => Err("its net is not on the ball it states".to_owned()),
+        Ok(_) if ball.is_some_and(|(centre, radius)| !edges_on_ball(record, face, centre, radius)) => {
+            Err("its edges are not on the ball it states".to_owned())
+        }
+        Ok(_) => Ok(()),
+        Err(e) => match crate::body::ops_failure("proving a definition read", e) {
+            stopped @ crate::KernelError::Stopped(_) => return Err(stopped),
+            refused => Err(format!("its net was not proved to be it ({refused})")),
+        },
     };
     if proved.is_err() {
         undone(record, face);

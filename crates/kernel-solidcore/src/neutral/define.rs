@@ -24,6 +24,8 @@ use solidcraft_kernel_api::neutral::definition::{
 };
 
 use super::cross;
+use super::prove::{off_ball, off_wall, turned_by};
+use super::rebuild::wall_tolerance;
 
 /// Why a definition is not stated, in words that end "...not kept: ".
 pub(super) type Stated<T> = std::result::Result<T, String>;
@@ -37,8 +39,9 @@ const SIZE_ROUNDING: f64 = 8.0 * f64::EPSILON;
 /// How many times the difference of two such sizes the round is taken to move by. An estimate: the
 /// section moves by the difference over the sine of the wedge, and no wedge is measured here.
 const SIZE_REACH: f64 = 1e4;
-/// How far a wall's profile may end outside its curve, of the curve's range, and end at its end.
-const SAME_END: f64 = 1e-9;
+/// How far a net may run past the range of a curve its definition is stated by, of that range, and
+/// end at its end.
+pub(super) const SAME_END: f64 = 1e-9;
 
 /// A definition written, with the entities it is made from.
 #[derive(Default)]
@@ -64,8 +67,8 @@ impl Made {
 /// What `surface`, a record face's held by its definition, is, beside `net`, its NURBS. The
 /// entities it is made from are named after `id`. `unproved`: the kernel built it without proving
 /// its net.
-pub(super) fn defined(id: &str, surface: &Surface, net: &Surface, unproved: bool, made: &mut Made) -> Stated<Defined> {
-    let (net, weighted) = face_net(net)?;
+pub(super) fn defined(id: &str, surface: &Surface, record_net: &Surface, unproved: bool, made: &mut Made) -> Stated<Defined> {
+    let (net, weighted) = face_net(record_net)?;
     let mut basis = if unproved { ClaimBasis::Estimated } else { ClaimBasis::Proved };
     // The definition, its map, the bound and what the bound is to.
     let (definition, map, bound, against) = match surface {
@@ -93,10 +96,15 @@ pub(super) fn defined(id: &str, surface: &Surface, net: &Surface, unproved: bool
         },
         Surface::Sweep { definition } => {
             let (wall, map) = screw(id, definition, &net, made)?;
-            (SurfaceDefinition::ScrewWall(Box::new(wall)), Some(map), definition.bound, Against::Definition)
+            let (bound, proved) = wall_bound(definition, record_net)?;
+            // The record does not say who proved its bound, so it is proved here or not claimed.
+            basis = if proved { ClaimBasis::Proved } else { ClaimBasis::Estimated };
+            (SurfaceDefinition::ScrewWall(Box::new(wall)), Some(map), bound, Against::Definition)
         }
         Surface::BallPatch { center, radius } => {
-            (SurfaceDefinition::BallPatch(BallPatch { centre: *center, radius: *radius }), None, 0.0, Against::Definition)
+            let bound = off_ball(record_net, *center, *radius).ok_or_else(|| "its net is not on the ball it states".to_owned())?;
+            basis = ClaimBasis::Proved;
+            (SurfaceDefinition::BallPatch(BallPatch { centre: *center, radius: *radius }), None, bound, Against::Definition)
         }
         _ => return Err("it has no definition".into()),
     };
@@ -175,12 +183,13 @@ fn uv_map(m: &ParameterMapRecord) -> UvMap {
     UvMap { offset: m.a, scale: m.b, swapped: m.swapped }
 }
 
-/// A round a definition is made from: its own definition and net.
+/// A round a definition is made from: its own definition and net. The proof of the outer face
+/// takes this one as it is stated and says nothing of its net, and the record does not say whether
+/// anything did, so its bound is an estimate.
 fn nested(id: String, b: &ProceduralBlendRecord, made: &mut Made) -> Stated<String> {
     let blend = blend(&id, &b.definition, made)?;
     let (net, weighted) = net_surface(&b.net);
-    let (bound, as_built) = stated_bound(&b.definition);
-    let basis = if as_built { ClaimBasis::Proved } else { ClaimBasis::Estimated };
+    let (bound, _) = stated_bound(&b.definition);
     let defined = Defined {
         net,
         weighted,
@@ -188,7 +197,7 @@ fn nested(id: String, b: &ProceduralBlendRecord, made: &mut Made) -> Stated<Stri
         source: None,
         placement: None,
         map: Some(uv_map(&b.definition.map)),
-        claim: Claim { bound: Some(bound), basis, against: Against::Definition, aim: None },
+        claim: Claim { bound: Some(bound), basis: ClaimBasis::Estimated, against: Against::Definition, aim: None },
     };
     Ok(made.surface(id, model::SurfaceCarrier::Defined(Box::new(defined))))
 }
@@ -387,12 +396,34 @@ fn exact(id: &str, d: &ExactRoundDefinition, made: &mut Made) -> Stated<Blend> {
 }
 
 /// The interval a line of parameters runs through the domain of a net's direction, rising.
-fn run(knots: &[f64], degree: u32, offset: f64, scale: f64) -> Stated<[f64; 2]> {
+pub(super) fn run(knots: &[f64], degree: u32, offset: f64, scale: f64) -> Stated<[f64; 2]> {
     let p = degree as usize;
     let ends = (knots.get(p), knots.len().checked_sub(p + 1).and_then(|i| knots.get(i)));
     let (Some(a), Some(b)) = ends else { return Err("its net has no domain".into()) };
     let (a, b) = (offset + scale * a, offset + scale * b);
     Ok(if a <= b { [a, b] } else { [b, a] })
+}
+
+/// How far a wall's net is from the wall as the model states it, whose half angles are half its
+/// spans' widths, and whether that is proved. The record's own bound is about the half angles the
+/// record has: what the change to the others moves the wall by comes on top. The proof is of the
+/// whole of the net against the wall as stated; where it cannot be had the record's bound is
+/// passed on as an estimate. A net that is proved nowhere near the wall is not stated as one.
+fn wall_bound(d: &SweepDefinition, net: &Surface) -> Stated<(f64, bool)> {
+    let mut stated = d.clone();
+    stated.half_angles = d.stations.windows(2).map(|s| 0.5 * (s[1] - s[0])).collect();
+    // The width's own rounding with it.
+    let by = stated.half_angles.iter().zip(&d.half_angles).fold(0.0_f64, |m, (to, from)| {
+        let by = (to - from).abs();
+        m.max(if by > 0.0 { by + f64::EPSILON * to } else { 0.0 })
+    });
+    let moved = turned_by(d, by).ok_or_else(|| "how far its half angles move it is not finite".to_owned())?;
+    let bound = if moved > 0.0 { (d.bound + moved).next_up() } else { d.bound };
+    match off_wall(&stated, net) {
+        Ok(off) if off > wall_tolerance(d) => Err(format!("its net is up to {off} mm off the wall it states")),
+        Ok(off) => Ok((bound.max(off), true)),
+        Err(_) => Ok((bound, false)),
+    }
 }
 
 /// A profile carried by a screw. The record's first parameter is the profile's and its second the

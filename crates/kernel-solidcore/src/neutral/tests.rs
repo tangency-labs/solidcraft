@@ -194,7 +194,26 @@ fn same_support(what: &str, a: &SupportRecord, b: &SupportRecord) {
             SupportRecord::Nurbs { kind: k0, form: f0, revolution: r0, plane: p0 },
             SupportRecord::Nurbs { kind: k1, form: f1, revolution: r1, plane: p1 },
         ) => {
-            assert_eq!((k0, f0), (k1, f1), "{what}: a support");
+            assert_eq!(k0, k1, "{what}: a support");
+            if f0 != f1 {
+                // Longer along straight lines, and the same surface where it was.
+                assert_eq!([f0.u_degree, f0.v_degree], [1, 1], "{what}: a support");
+                let knots = |n: &NurbsSurfaceRecord| [(n.u_knots[0], n.u_knots[n.u_knots.len() - 1]), (n.v_knots[0], n.v_knots[n.v_knots.len() - 1])];
+                for (was, is) in knots(f0).into_iter().zip(knots(f1)) {
+                    assert!(is.0 <= was.0 && is.1 >= was.1, "{what}: a support over {is:?} that was over {was:?}");
+                }
+                let [a, b] = [f0, f1].map(|n| {
+                    assert!(n.weights.is_none(), "{what}: a support");
+                    let points = n.points.chunks(n.v_count as usize).map(<[_]>::to_vec).collect();
+                    SurfaceEval::new(&Surface::Spline { u_knots: n.u_knots.clone(), v_knots: n.v_knots.clone(), points }).unwrap()
+                });
+                let [(u0, u1), (w0, w1)] = knots(f0);
+                for (i, j) in (0..=8).flat_map(|i| (0..=8).map(move |j| (f64::from(i) / 8.0, f64::from(j) / 8.0))) {
+                    let uv = [u0 + (u1 - u0) * i, w0 + (w1 - w0) * j];
+                    let (p, q) = (a.point(uv).unwrap(), b.point(uv).unwrap());
+                    assert!((p - q).len() <= 1e-12 * (1.0 + p.len()), "{what}: a support at {uv:?}: {p:?} back as {q:?}");
+                }
+            }
             let turned = r0.iter().chain(r1).flat_map(|r| [r.origin, r.x_axis, r.y_axis, [r.radius, r.semi_angle_deg, 0.0]]).flatten();
             let flat = p0.iter().chain(p1).flat_map(|p| [p.origin, p.x_axis, p.y_axis, [p.uv_scale[0], p.uv_scale[1], 0.0]]).flatten();
             for numbers in [turned.collect::<Vec<_>>(), flat.collect()] {
@@ -207,10 +226,36 @@ fn same_support(what: &str, a: &SupportRecord, b: &SupportRecord) {
     }
 }
 
+/// A curve came back to the bit, or longer: over more, with no other knots, and the same curve
+/// where it was.
+fn same_or_longer(what: &str, a: &NurbsCurveRecord, b: &NurbsCurveRecord) {
+    if a == b {
+        return;
+    }
+    let ends = |c: &NurbsCurveRecord| [c.knots[0], c.knots[c.knots.len() - 1]];
+    let ([a0, a1], [b0, b1]) = (ends(a), ends(b));
+    assert!((a.degree, a.knots.len()) == (b.degree, b.knots.len()) && b0 <= a0 && b1 >= a1, "{what}: {:?} back as {:?}", a.knots, b.knots);
+    let inner = |c: &NurbsCurveRecord, [lo, hi]: [f64; 2]| c.knots.iter().copied().filter(|t| lo < *t && *t < hi).collect::<Vec<_>>();
+    assert_eq!(inner(a, [a0, a1]), inner(b, [b0, b1]), "{what}: its knots");
+    let eval = |c: &NurbsCurveRecord| match &c.weights {
+        None => Curve::Spline { knots: c.knots.clone(), points: c.points.clone() },
+        Some(w) => {
+            Curve::RationalSpline { knots: c.knots.clone(), homogeneous: c.points.iter().zip(w).map(|(p, w)| [p[0], p[1], p[2], *w]).collect() }
+        }
+    };
+    let (p, q) = (CurveEval::new(&eval(a)).unwrap(), CurveEval::new(&eval(b)).unwrap());
+    for i in 0..=40 {
+        let t = a0 + (a1 - a0) * f64::from(i) / 40.0;
+        let (p, q) = (p.point(t).unwrap(), q.point(t).unwrap());
+        assert!((p - q).len() <= 1e-12 * (1.0 + p.len()), "{what}: at {t}: {p:?} back as {q:?}");
+    }
+}
+
 /// Two rounds or chamfers by their definitions, before and after.
 fn same_round(what: &str, a: &BlendDefinitionRecord, b: &BlendDefinitionRecord) {
     assert_eq!((a.sides, a.order, a.thumbweight, a.chamfer), (b.sides, b.order, b.thumbweight, b.chamfer), "{what}: its section");
-    assert_eq!((&a.leader, a.map), (&b.leader, b.map), "{what}: its spine");
+    assert_eq!(a.map, b.map, "{what}: its map");
+    same_or_longer(&format!("{what}: its spine"), &a.leader, &b.leader);
     match (&a.radius, &b.radius) {
         // The kernel works out a round's two sizes, one but for rounding; one crosses.
         (RadiusRecord::Constant { offsets: [a0, a1] }, RadiusRecord::Constant { offsets: [b0, b1] }) => {
@@ -218,8 +263,8 @@ fn same_round(what: &str, a: &BlendDefinitionRecord, b: &BlendDefinitionRecord) 
         }
         // The radius is the curve's x; what else a law's points hold says nothing.
         (RadiusRecord::Law(a), RadiusRecord::Law(b)) => {
-            let xs = |c: &NurbsCurveRecord| c.points.iter().map(|p| p[0]).collect::<Vec<_>>();
-            assert_eq!((a.degree, &a.knots, xs(a), &a.weights), (b.degree, &b.knots, xs(b), &b.weights), "{what}: its law");
+            let sizes = |c: &NurbsCurveRecord| NurbsCurveRecord { points: c.points.iter().map(|p| [p[0], 0.0, 0.0]).collect(), ..c.clone() };
+            same_or_longer(&format!("{what}: its law"), &sizes(a), &sizes(b));
         }
         (a, b) => assert_eq!(a, b, "{what}: its size"),
     }
@@ -240,7 +285,11 @@ fn same_face(what: &str, a: &Surface, b: &Surface) {
             (BlendDefinition::Procedural(a), BlendDefinition::Procedural(b)) => same_round(what, a, b),
             (BlendDefinition::ExactRound(a), BlendDefinition::ExactRound(b)) => {
                 assert_eq!((a.class, a.net_kind, a.radius, a.order), (b.class, b.net_kind, b.radius, b.order), "{what}: its class and size");
-                assert_eq!((&a.leader, a.inputs, a.chamfer, a.leader_map), (&b.leader, b.inputs, b.chamfer, b.leader_map), "{what}: its inputs");
+                assert_eq!((a.inputs, a.chamfer, a.leader_map), (b.inputs, b.chamfer, b.leader_map), "{what}: its inputs");
+                assert_eq!(a.leader.is_some(), b.leader.is_some(), "{what}: its spine");
+                for (a, b) in a.leader.iter().zip(&b.leader) {
+                    same_or_longer(&format!("{what}: its spine"), a, b);
+                }
                 for (a, b) in a.supports.iter().zip(&b.supports) {
                     same_support(what, a, b);
                 }
@@ -727,11 +776,27 @@ fn varied() -> Body {
 fn a_round_of_varying_radius_crosses_by_its_law() {
     let body = varied();
     let (given, back) = by_definition("a round from 1 to 2", &body, None, None);
+    whole_as_stated("a round from 1 to 2", &given);
     lie_on("a round from 1 to 2", &back.body, off_balls);
     let SurfaceDefinition::Blend(b) = &stated(&given, held(&body)[0]).definition else { panic!("a round") };
     let Size::Law(law) = &b.size else { panic!("{:?}", b.size) };
     // The envelope of its balls: a round swept by their great circles is another surface.
-    assert_eq!((law.stations, &law.values), (Stations::RollingBall, &vec![1.0, 2.0]));
+    assert_eq!(law.stations, Stations::RollingBall);
+    // The radius is the one asked for at the ends of the block's edge, y = 0 and y = 10, by the
+    // spine's own parameter there. The spine and the law run on past them, as the net does.
+    let spine = &given.model.curves.iter().find(|c| Some(&c.id) == b.spine.as_ref()).unwrap().carrier;
+    let [from, to] = ends_of(&spline_of(&given, b.spine.as_ref().unwrap()).knots);
+    let radius = Curve::Spline { knots: law.knots.clone(), points: law.values.iter().map(|r| [*r, 0.0, 0.0]).collect() };
+    let radius = CurveEval::new(&radius).unwrap();
+    assert!(law.weights.is_none(), "{law:?}");
+    let (first, last) = (curve_at(spine, from).y, curve_at(spine, to).y);
+    for (y, r) in [(0.0, 1.0), (5.0, 1.5), (10.0, 2.0)] {
+        let t = from + (to - from) * (y - first) / (last - first);
+        let e = curve_at(spine, t);
+        assert!((e - v(10.0, y, 4.0)).len() <= 1e-12, "the spine at {t} is {e:?}");
+        let got = radius.point(t).unwrap().x;
+        assert!((got - r).abs() <= LINEAR, "a radius of {got} at y = {y}, and {r} was asked for");
+    }
     let mut other = given.clone();
     for s in &mut other.model.surfaces {
         if let model::SurfaceCarrier::Defined(d) = &mut s.carrier
@@ -766,6 +831,7 @@ fn a_varying_round_has_its_laws_radius_at_the_spines_own_parameter() {
     // at x = 0 to 0.6 at x = 6.
     let body = crate::fillet_variable(&arch(), v(3.0, 7.0, 5.0), v(0.0, 4.0, 5.0), 0.3, 0.6).unwrap();
     let (given, back) = by_definition("a rim from 0.3 to 0.6", &body, None, None);
+    whole_as_stated("a rim from 0.3 to 0.6", &given);
     let stated = stated(&given, held(&body)[0]);
     let SurfaceDefinition::Blend(b) = &stated.definition else { panic!("a round") };
     let Size::Law(law) = &b.size else { panic!("{:?}", b.size) };
@@ -1590,7 +1656,7 @@ fn an_edge_on_a_plain_curve_has_its_interval_and_pcurves_on_that_curves_paramete
                             let (o, x, axis) = (Vec3::from(frame.origin), Vec3::from(frame.x), Vec3::from(frame.axis));
                             o + x * uv[0] + axis.cross(x) * uv[1]
                         }
-                        _ => unreachable!(),
+                        _ => panic!("{what}: a pcurve on no net"),
                     };
                     let off = (on - curve_at(curve, t)).len();
                     assert!(off <= near, "{what}: edge {e} in face {} at {t} is {off} off", face.id);
@@ -2124,4 +2190,603 @@ fn the_seam_gives_and_takes_a_held_body() {
     assert_eq!(back.body.counts(), Some((3, 3)));
     assert_eq!((back.faces.len(), back.edges.len()), (3, 3));
     assert!(back.not_kept.is_empty());
+}
+
+/// `given` with `change` made to the first of its surfaces it says it changed.
+fn with_one(given: &NeutralBody, mut change: impl FnMut(&mut Defined) -> bool) -> NeutralBody {
+    let mut out = given.clone();
+    let changed = out.model.surfaces.iter_mut().any(|s| match &mut s.carrier {
+        model::SurfaceCarrier::Defined(d) => change(d),
+        _ => false,
+    });
+    assert!(changed, "a definition to change");
+    out
+}
+
+fn a_wall(d: &mut Defined) -> Option<&mut model::definition::ScrewWall> {
+    if let SurfaceDefinition::ScrewWall(w) = &mut d.definition { Some(w) } else { None }
+}
+
+#[test]
+fn a_bump_in_a_walls_profile_between_its_quarters_costs_the_wall() {
+    let given = to_neutral(&coil()).unwrap();
+    let mut id = String::new();
+    let mut bad = with_one(&given, |d| a_wall(d).map(|w| id.clone_from(&w.profile)).is_some());
+    let curve = bad.model.curves.iter_mut().find(|c| c.id == id).unwrap();
+    // The side of the square, a straight line, with its points at 0.05, 0.1 and 0.2 of the way
+    // put in and the middle one pushed 0.01 to the side: at every quarter it is what it was.
+    let (model::CurveCarrier::Nurbs(n) | model::CurveCarrier::NurbsWeighted(n)) = &mut curve.carrier else { panic!("a spline") };
+    assert_eq!((n.degree, n.points.len()), (1, 2), "a straight side");
+    let (from, to) = (Vec3::from(n.points[0]), Vec3::from(n.points[1]));
+    let (a, b) = (n.knots[0], n.knots[3]);
+    let aside = (to - from).cross(v(0.0, 1.0, 0.0)).normalized().unwrap() * 0.01;
+    let at = [0.0, 0.05, 0.1, 0.2, 1.0];
+    n.points = at.iter().map(|f| (from + (to - from) * *f) + if *f == 0.1 { aside } else { Vec3::ZERO }).map(|p| [p.x, p.y, p.z]).collect();
+    n.knots = [0.0].iter().chain(&at).chain(&[1.0]).map(|f| a + (b - a) * f).collect();
+    n.weights = n.weights.as_ref().map(|_| vec![1.0; 5]);
+    falls_to_its_net("a bump in the profile", &bad, "off the wall");
+}
+
+#[test]
+fn a_peak_in_a_walls_taper_between_its_quarters_costs_the_wall() {
+    let given = to_neutral(&coil()).unwrap();
+    let bad = with_one(&given, |d| {
+        let Some(w) = a_wall(d) else { return false };
+        // Out by 0.01 and back again between a quarter and half of the second span.
+        let (from, wide) = (w.stations[1], w.stations[2] - w.stations[1]);
+        let angles = [0.3, 0.375, 0.45].map(|f| from + f * wide).to_vec();
+        w.radial = Some(model::definition::RadialLaw { direction: [1.0, 0.0, 0.0], angles, offsets: vec![0.0, 0.01, 0.0] });
+        true
+    });
+    falls_to_its_net("a peak in the taper", &bad, "off the wall");
+}
+
+#[test]
+fn a_wall_is_bounded_over_the_whole_of_its_net() {
+    // A flank of the coil by its dimensions: what the kernel's fit is off it, by a fine look,
+    // is no more than the bound found, which is not much more than that.
+    let body = coil();
+    let f = held(&body)[0];
+    let face = &body.record().faces[f];
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let bound = super::prove::off_wall(definition, net).unwrap();
+    on_net("a coil", &body, f, bound, off_coil);
+    assert!(bound <= 1.05 * definition.bound, "{bound} against the kernel's own {}", definition.bound);
+    // The same net under another pitch is off by the rise's difference at its far end.
+    let mut steeper = (**definition).clone();
+    let solidcore_record::brep::sweep::SweepMotion::Screw { pitch, .. } = &mut steeper.motion;
+    *pitch += 0.01;
+    let end = steeper.stations.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+    let off = super::prove::off_wall(&steeper, net).unwrap();
+    assert!((off - 0.01 * end / (2.0 * PI)).abs() <= 2.0 * bound, "{off}");
+}
+
+#[test]
+fn half_angles_a_rounding_off_half_the_widths_are_counted_in_the_walls_bound() {
+    let body = coil();
+    let face = &body.record().faces[held(&body)[0]];
+    let (Surface::Sweep { definition }, Some(net)) = (&face.surface, &face.nurbs) else { panic!("a wall") };
+    let bound = |d: &solidcore_record::brep::sweep::SweepDefinition| {
+        let label = Surface::Sweep { definition: Box::new(d.clone()) };
+        super::define::defined("d", &label, net, false, &mut super::define::Made::default()).unwrap().claim
+    };
+    // Half the widths, then off by two roundings of the largest station, and still under the kernel's limit.
+    let by = 2.0 * f64::EPSILON * definition.stations.iter().fold(0.0_f64, |m, t| m.max(t.abs()));
+    let mut off = (**definition).clone();
+    off.bound = 5e-3;
+    off.half_angles = off.stations.windows(2).map(|w| (0.5 * (w[1] - w[0])).min(PI / 8.0)).collect();
+    let whole = bound(&off);
+    assert_eq!(whole.basis, ClaimBasis::Proved);
+    assert!(whole.bound.is_some_and(|b| (5e-3..=5e-3 + 1e-13).contains(&b)), "{whole:?}");
+    off.half_angles.iter_mut().for_each(|h| *h -= by);
+    let claim = bound(&off);
+    // At a span's end the point 4 from the axis, the nearest there is, goes by the chord of it.
+    let chord = 2.0 * 4.0 * (0.5 * by).det_sin();
+    let added = claim.bound.unwrap() - whole.bound.unwrap();
+    assert!(added >= chord && added <= 10.0 * chord, "{added} for a chord of {chord}");
+}
+
+#[test]
+fn a_wall_past_the_range_of_its_profile_is_not_taken() {
+    let given = to_neutral(&coil()).unwrap();
+    let bad = with_one(&given, |d| {
+        let Some(w) = a_wall(d) else { return false };
+        w.range[1] -= 0.1 * (w.range[1] - w.range[0]);
+        true
+    });
+    falls_to_its_net("a wall wider than its profile", &bad, "past the");
+}
+
+#[test]
+fn a_ball_that_is_not_its_nets_is_lost_by_name_and_does_not_come_back() {
+    let corner = [v(10.0, 5.0, 4.0), v(5.0, 10.0, 4.0), v(10.0, 10.0, 2.0)];
+    let body = crate::fillet(&block(), &corner, 1.0).unwrap();
+    let given = to_neutral(&body).unwrap();
+    let face = &body.record().faces[held(&body)[0]];
+    let Surface::BallPatch { center, radius } = face.surface else { panic!("a ball") };
+    let SurfaceDefinition::BallPatch(_) = stated(&given, held(&body)[0]).definition else { panic!("a ball") };
+    for (what, center, radius) in [("another centre", [center[0] + 0.1, center[1], center[2]], radius), ("twice the radius", center, 2.0 * radius)] {
+        let bad = with_one(&given, |d| {
+            let SurfaceDefinition::BallPatch(b) = &mut d.definition else { return false };
+            (b.centre, b.radius) = (center, radius);
+            true
+        });
+        let read = falls_to_its_net(what, &bad, "ball it states");
+        assert!(held(&read).is_empty(), "{what}");
+        let again = to_neutral(&read).unwrap();
+        assert!(!again.model.surfaces.iter().any(|s| matches!(s.carrier, model::SurfaceCarrier::Defined(_))), "{what}: written again");
+        // Nor is it written from a record that has it so.
+        let label = Surface::BallPatch { center, radius };
+        let why = super::define::defined("d", &label, face.nurbs.as_ref().unwrap(), false, &mut super::define::Made::default()).unwrap_err();
+        assert!(why.contains("ball"), "{what}: {why}");
+    }
+}
+
+#[test]
+fn a_ball_is_stated_with_the_rounding_of_its_net() {
+    let corner = [v(10.0, 5.0, 4.0), v(5.0, 10.0, 4.0), v(10.0, 10.0, 2.0)];
+    let body = crate::fillet(&block(), &corner, 1.0).unwrap();
+    let given = to_neutral(&body).unwrap();
+    // A bound of some rounding, not of nothing.
+    let claim = stated(&given, held(&body)[0]).claim;
+    assert!(claim.bound.is_some_and(|b| b > 0.0 && b <= 1e-9), "{claim:?}");
+}
+
+/// `t(t − 1/4)(t − 1/2)(t − 3/4)(t − 1)`, 0 at every quarter, by its Bernstein coefficients.
+fn between_quarters() -> [f64; 6] {
+    let powers = [0.0, 3.0 / 32.0, -25.0 / 32.0, 35.0 / 16.0, -2.5, 1.0];
+    let choose = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+    std::array::from_fn(|j| (0..=j).map(|i| choose(j, i) / choose(5, i) * powers[i]).sum())
+}
+
+#[test]
+fn an_edge_whose_net_leaves_its_line_between_the_quarters_stays_on_its_net() {
+    let body = block();
+    let mut given = on_forms(&body);
+    // One edge's net leaves its line by up to 1.05e-5, along one of the two planes it is on.
+    let form = given.model.curves.iter_mut().find_map(|c| if let model::CurveCarrier::Form(f) = &mut c.carrier { Some(f) } else { None });
+    let form = form.expect("an edge on a net");
+    let (from, to) = (Vec3::from(form.net.points[0]), Vec3::from(form.net.points[1]));
+    let along = (to - from).normalized().unwrap();
+    let aside = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().find(|a| a.dot(along).abs() < 0.5).unwrap();
+    let bend = |k: f64| -> Vec<[f64; 3]> {
+        let points = between_quarters().into_iter().enumerate().map(|(i, q)| from + (to - from) * (i as f64 / 5.0) + aside * (k * q));
+        points.map(|p| [p.x, p.y, p.z]).collect()
+    };
+    form.net.degree = 5;
+    form.net.knots = [[3.0; 6], [8.0; 6]].concat();
+    form.net.points = bend(3e-3);
+    let back = from_neutral(&given).unwrap();
+    let lost: Vec<_> = back.not_kept.iter().filter(|n| n.reason != NotKeptReason::FormParameters).collect();
+    let [lost] = lost[..] else { panic!("{:?}", back.not_kept) };
+    assert_eq!(lost.kind, DefinitionKind::Line);
+    assert!(matches!(&lost.reason, NotKeptReason::Other(why) if why.contains("its net is not")), "{lost}");
+
+    let line = Curve::Line { start: [from.x, from.y, from.z], end: [to.x, to.y, to.z] };
+    let off = |points: Vec<[f64; 3]>| super::prove::off_curve(&line, &Curve::Spline { knots: [[0.0; 6], [1.0; 6]].concat(), points });
+    // Its largest is 0.0035 K; the coefficients' is 13 K/320, less than the line is long.
+    for k in [1e-3, 1.0, 50.0] {
+        let off = off(bend(k)).unwrap();
+        assert!(off >= 0.0035 * k && off <= 0.05 * k, "{k}: {off}");
+    }
+    assert!(off(bend(0.0)).unwrap() <= 1e-11);
+    // One that turns back on itself is on the line and does not run along it.
+    let mut back_and_on = bend(0.0);
+    back_and_on.swap(2, 3);
+    assert_eq!(off(back_and_on), None);
+}
+
+#[test]
+fn a_net_is_taken_for_a_circle_over_the_whole_of_it_and_one_way() {
+    let frame = Frame { origin: [1.0, 2.0, 3.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let circle = Curve::Circle { frame: frame.clone(), radius: 2.0 };
+    let (_, _, form) = form::edge(&circle, [0.0, 2.0 * PI], std::iter::empty(), 1e-6).unwrap();
+    let (net, _) = form.expect("a circle's form");
+    let off = |c: &Curve, n: &Curve| super::prove::off_curve(c, n);
+    assert!(off(&circle, &net).unwrap() <= 1e-11);
+    // One a hundredth larger, one raised by as much and one run the other way.
+    let at = |origin: [f64; 3], y: f64, radius| Curve::Circle { frame: Frame { origin, y_axis: [0.0, y, 0.0], ..frame }, radius };
+    let larger = off(&at(frame.origin, 1.0, 2.01), &net).unwrap();
+    assert!((0.01..=0.03).contains(&larger), "{larger}");
+    let raised = off(&at([1.0, 2.0, 3.01], 1.0, 2.0), &net).unwrap();
+    assert!((0.01..=0.0101).contains(&raised), "{raised}");
+    assert_eq!(off(&at(frame.origin, -1.0, 2.0), &net), None);
+}
+
+/// Every definition of `given` with its bound said to be `bound`.
+fn claiming(given: &NeutralBody, bound: f64) -> NeutralBody {
+    let mut out = given.clone();
+    for s in &mut out.model.surfaces {
+        if let model::SurfaceCarrier::Defined(d) = &mut s.carrier {
+            d.claim.bound = Some(bound);
+        }
+    }
+    out
+}
+
+/// `given` with its bodies placed by [`motion`].
+fn placed(given: &NeutralBody) -> NeutralBody {
+    let m = motion();
+    let turn = model::Placement { rows: [0, 1, 2].map(|i| [m[0][i], m[1][i], m[2][i], m[3][i]]) };
+    let mut out = given.clone();
+    out.model.bodies.iter_mut().for_each(|b| b.placement = Some(turn));
+    out
+}
+
+#[test]
+fn a_bound_said_to_be_wide_does_not_widen_what_is_taken() {
+    // A round of 0.5 said to be one of 0.51, its feet 0.01 off, within 0.1.
+    let arched = to_neutral(&crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap()).unwrap();
+    let another = with_one(&claiming(&arched, 0.1), |d| {
+        let SurfaceDefinition::Blend(b) = &mut d.definition else { return false };
+        b.size = Size::Constant(0.51);
+        true
+    });
+    falls_to_its_net("a round of another radius", &another, "not proved");
+    falls_to_its_net("a round of another radius, placed", &placed(&another), "not proved");
+    // As it is where the design it is read into builds without proving.
+    crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || falls_to_its_net("a round of another radius, unproved", &another, "not proved"));
+    // The true one is what it was, however wide its bound is said to be.
+    let back = from_neutral(&claiming(&arched, 0.1)).unwrap();
+    assert!(back.not_kept.is_empty(), "{:?}", back.not_kept);
+}
+
+#[test]
+fn a_bound_said_to_be_wide_does_not_widen_what_is_taken_for_a_wall() {
+    let coil = to_neutral(&coil()).unwrap();
+    let steeper = with_one(&claiming(&coil, 1.0), |d| {
+        let Some(w) = a_wall(d) else { return false };
+        w.pitch += 0.01;
+        true
+    });
+    falls_to_its_net("a wall of another pitch", &steeper, "off the wall");
+    falls_to_its_net("a wall of another pitch, placed", &placed(&steeper), "off the wall");
+}
+
+#[test]
+fn a_bound_said_to_be_wide_does_not_widen_what_is_taken_for_an_offset() {
+    // An offset whose base stands 0.01 off the one its net was made from.
+    let hollow = to_neutral(&crate::shell(&arch(), &[v(3.0, 3.0, 5.0)], 1.0).unwrap()).unwrap();
+    let mut base = String::new();
+    let mut displaced = with_one(&claiming(&hollow, 0.1), |d| {
+        let SurfaceDefinition::Offset(o) = &d.definition else { return false };
+        base.clone_from(&o.base);
+        true
+    });
+    moved_net(&mut displaced, &base, 0.01);
+    falls_to_its_net("an offset of a base elsewhere", &displaced, "its net");
+    falls_to_its_net("an offset of a base elsewhere, placed", &placed(&displaced), "its net");
+}
+
+/// The net of the surface `id` of `given`, moved by `by` each way.
+fn moved_net(given: &mut NeutralBody, id: &str, by: f64) {
+    let (net, weighted) = match &mut given.model.surfaces.iter_mut().find(|s| s.id == id).unwrap().carrier {
+        model::SurfaceCarrier::Nurbs(n) => (n, false),
+        model::SurfaceCarrier::NurbsWeighted(n) => (n, true),
+        model::SurfaceCarrier::Defined(d) => (&mut d.net, d.weighted),
+        other => panic!("{other:?}"),
+    };
+    let weights = net.weights.clone();
+    for (i, row) in net.points.iter_mut().enumerate() {
+        for (j, p) in row.iter_mut().enumerate() {
+            let w = weights.as_ref().filter(|_| weighted).map_or(1.0, |w| w[i][j]);
+            *p = p.map(|x| x + by * w);
+        }
+    }
+}
+
+#[test]
+fn the_offset_of_a_round_by_its_definition_is_not_taken_whatever_its_bound_is_to() {
+    // The kernel takes no offset of a round by its definition, true or not, so one proved to a
+    // displaced net cannot come in as the offset of the exact round: here the face's round is
+    // said to be an offset of itself, the base's own net 0.01 away.
+    let given = to_neutral(&crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap()).unwrap();
+    let mut base = None;
+    let mut bad = with_one(&given, |d| {
+        base = Some(d.clone());
+        d.definition = SurfaceDefinition::Offset(model::definition::Offset { base: "the round".into(), distance: 0.01 });
+        (d.claim.bound, d.claim.against) = (Some(0.1), model::definition::Against::BaseNet);
+        true
+    });
+    bad.model.surfaces.push(model::Surface { id: "the round".into(), carrier: model::SurfaceCarrier::Defined(Box::new(base.unwrap())) });
+    falls_to_its_net("an offset of a round", &bad, "not proved");
+    moved_net(&mut bad, "the round", 0.01);
+    let back = from_neutral(&bad).unwrap();
+    assert_eq!(back.not_kept.iter().map(|n| n.kind).collect::<Vec<_>>(), [DefinitionKind::BlendOffset]);
+    assert!(held(&back.body).is_empty());
+}
+
+/// A round on two others, and the id of the one of them no face is on.
+fn on_a_round() -> (NeutralBody, String) {
+    let rim = crate::fillet(&sloped(), &[v(3.0, 7.0, 3.7)], 0.5).unwrap();
+    let away = box_solid(v(-1.0, -1.0, -1.0), v(2.0, 9.0, 9.0)).unwrap();
+    let part = boolean(&rim, &away, BoolOp::Cut).unwrap().unwrap();
+    let picks = [v(2.0, 20.0 / 3.0, 1.5), about_the_rim(2.0, 0.5, 0.5), v(2.0, 3.0, 4.3)];
+    let given = to_neutral(&crate::fillet(&part, &picks, 0.2).unwrap()).unwrap();
+    // The round the middle one stands on, by its own surface of the model: no face is on it.
+    let on_faces: Vec<&String> = given.model.faces.iter().map(|f| &f.surface).collect();
+    let under = |s: &&model::Surface| matches!(s.carrier, model::SurfaceCarrier::Defined(_)) && !on_faces.contains(&&s.id);
+    let inner = given.model.surfaces.iter().find(under).expect("a round another stands on").id.clone();
+    (given, inner)
+}
+
+#[test]
+fn a_round_another_stands_on_is_stated_as_an_estimate() {
+    let (given, inner) = on_a_round();
+    let model::SurfaceCarrier::Defined(d) = &given.model.surfaces.iter().find(|s| s.id == inner).unwrap().carrier else { panic!("a definition") };
+    assert_eq!(d.claim.basis, ClaimBasis::Estimated, "nothing says its net was proved");
+}
+
+#[test]
+fn a_round_on_a_round_that_is_not_its_nets_is_lost_with_it_by_name() {
+    let (given, inner) = on_a_round();
+    // Its definition stays and its net goes 0.01 away: the outer proof reads the definition alone.
+    let mut elsewhere = given.clone();
+    moved_net(&mut elsewhere, &inner, 0.01);
+    falls_to_its_net("on a round that is not its net", &elsewhere, "the round it is made from is lost");
+    let mut spineless = given.clone();
+    for s in spineless.model.surfaces.iter_mut().filter(|s| s.id == inner) {
+        let model::SurfaceCarrier::Defined(d) = &mut s.carrier else { continue };
+        let SurfaceDefinition::Blend(b) = &mut d.definition else { panic!("a round") };
+        b.spine = None;
+    }
+    falls_to_its_net("on a round without a spine", &spineless, "the round it is made from is lost: it has no spine");
+}
+
+#[test]
+fn a_foot_off_its_support_costs_the_definition() {
+    let given = to_neutral(&crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap()).unwrap();
+    let off = with_one(&given, |d| {
+        let SurfaceDefinition::Blend(b) = &mut d.definition else { return false };
+        let Some(model::Pcurve::Nurbs(foot)) = &mut b.supports[0].foot else { panic!("a foot") };
+        foot.points.iter_mut().for_each(|p| *p = p.map(|x| x + 1e6));
+        true
+    });
+    falls_to_its_net("a foot off its support", &off, "the support is there for");
+}
+
+#[test]
+fn a_chamfers_numbers_without_end_are_not_taken() {
+    let size = |sizes: [f64; 2], wedge: f64| ChamferRecord { size: ChamferSizeRecord::Distances(sizes), wedge, kind: ChamferKindRecord::Offsets };
+    let read = |offsets: [f64; 2], c: ChamferRecord| super::rebuild::by_its_sizes(offsets, Some(&c));
+    for (offsets, c) in [
+        ([1.0, 1.0], size([f64::INFINITY, 1.0], 1.0)),
+        ([1.0, 1.0], size([1e308, 1e308], 1e-3)),
+        ([1.0, 1.0], size([1.0, 1.0], 0.0)),
+        ([f64::INFINITY, 1.0], size([1.0, 1.0], 1.0)),
+        ([f64::NAN, 1.0], size([1.0, 1.0], 1.0)),
+    ] {
+        assert!(read(offsets, c).is_err(), "{offsets:?} {c:?}");
+    }
+}
+
+#[test]
+fn a_definitions_numbers_are_counted_before_they_are_copied() {
+    // Each array is under what a record may hold, and what names them is over it.
+    let many = 2_100_000;
+    let read = |given: &NeutralBody| {
+        let recipes = super::rebuild::Recipes::new(&given.model, 1.0);
+        let mut held = given.model.surfaces.iter().enumerate().filter_map(|(i, s)| match &s.carrier {
+            model::SurfaceCarrier::Defined(d) => Some(recipes.read(i, d).label),
+            _ => None,
+        });
+        held.find_map(|l| l.err())
+    };
+    let wall = with_one(&to_neutral(&coil()).unwrap(), |d| {
+        let Some(w) = a_wall(d) else { return false };
+        let angles = (0..many).map(|i| f64::from(i) * 1e-6).collect();
+        w.radial = Some(model::definition::RadialLaw { direction: [1.0, 0.0, 0.0], angles, offsets: vec![0.0; many as usize] });
+        true
+    });
+    assert!(read(&wall).is_some_and(|why| why.contains("more numbers")), "a taper");
+    let round = with_one(&to_neutral(&crate::fillet(&arch(), &[v(3.0, 7.0, 5.0)], 0.5).unwrap()).unwrap(), |d| {
+        let SurfaceDefinition::Blend(b) = &mut d.definition else { return false };
+        let Some(model::Pcurve::Nurbs(foot)) = &mut b.supports[0].foot else { panic!("a foot") };
+        foot.points = vec![foot.points[0]; many as usize];
+        foot.knots = (0..=many + 1).map(|i| f64::from(i.clamp(1, many) - 1) / f64::from(many - 1)).collect();
+        foot.degree = 1;
+        true
+    });
+    assert!(read(&round).is_some_and(|why| why.contains("more numbers")), "a foot");
+}
+
+/// The round `given` states, and the range of its spine its net runs over by the map.
+fn over_the_net(given: &NeutralBody) -> (&model::definition::Blend, [f64; 2]) {
+    let d = given.model.surfaces.iter().find_map(|s| match &s.carrier {
+        model::SurfaceCarrier::Defined(d) if matches!(d.definition, SurfaceDefinition::Blend(_)) => Some(d),
+        _ => None,
+    });
+    let d = d.expect("a round");
+    let SurfaceDefinition::Blend(b) = &d.definition else { panic!("a round") };
+    let map = d.map.as_ref().expect("a map");
+    let knots = if map.swapped { &d.net.v_knots } else { &d.net.u_knots };
+    let at = [knots[0], knots[knots.len() - 1]].map(|x| map.offset[0] + map.scale[0] * x);
+    (b, [at[0].min(at[1]), at[0].max(at[1])])
+}
+
+fn ends_of(knots: &[f64]) -> [f64; 2] {
+    [knots[0], knots[knots.len() - 1]]
+}
+
+/// A model's curve that is a spline.
+fn spline_of<'a>(given: &'a NeutralBody, id: &str) -> &'a model::NurbsCurve {
+    match &given.model.curves.iter().find(|c| c.id == id).unwrap().carrier {
+        model::CurveCarrier::Nurbs(n) | model::CurveCarrier::NurbsWeighted(n) => n,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A model's surface that is a net.
+fn net_of<'a>(given: &'a NeutralBody, id: &str) -> &'a model::NurbsSurface {
+    match &given.model.surfaces.iter().find(|s| s.id == id).unwrap().carrier {
+        model::SurfaceCarrier::Nurbs(n) | model::SurfaceCarrier::NurbsWeighted(n) => n,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The spine, the law and each support's net of the round `given` states are there for the whole
+/// of its net, by the model's numbers alone.
+fn whole_as_stated(what: &str, given: &NeutralBody) {
+    let (b, at) = over_the_net(given);
+    let reaches = |of: [f64; 2], at: [f64; 2], near: f64| of[0] <= at[0] + near && of[1] >= at[1] - near;
+    let spine = ends_of(&spline_of(given, b.spine.as_ref().unwrap()).knots);
+    assert!(reaches(spine, at, 1e-9 * (spine[1] - spine[0])), "{what}: the spine over {spine:?} for {at:?}");
+    let Size::Law(law) = &b.size else { panic!("{what}: {:?}", b.size) };
+    let of = ends_of(&law.knots);
+    assert!(reaches(of, at, 1e-9 * (of[1] - of[0])), "{what}: the radius over {of:?} for {at:?}");
+    for s in &b.supports {
+        let net = net_of(given, &s.surface);
+        let foot = s.foot.as_ref().unwrap();
+        for i in 0..=200 {
+            let uv = pcurve_at(foot, at[0] + (at[1] - at[0]) * f64::from(i) / 200.0);
+            for (x, knots) in uv.into_iter().zip([&net.u_knots, &net.v_knots]) {
+                let of = ends_of(knots);
+                // These supports' parameters are lengths of 1 mm and more.
+                assert!(reaches(of, [x, x], 1e-8), "{what}: a support over {of:?} met at {x}");
+            }
+        }
+    }
+}
+
+/// The control points of a spline of one piece over `[a, b]` of it alone.
+fn cut_to<const D: usize>(knots: &[f64], degree: u32, points: &[[f64; D]], to: [f64; 2]) -> (Vec<f64>, Vec<[f64; D]>) {
+    let p = degree as usize;
+    assert_eq!(points.len(), p + 1, "one piece");
+    (to.iter().flat_map(|t| vec![*t; p + 1]).collect(), super::prove::piece(knots, p, points, to).unwrap())
+}
+
+#[test]
+fn a_round_stated_short_of_its_net_is_lost_by_name() {
+    let given = to_neutral(&varied()).unwrap();
+    let (b, at) = over_the_net(&given);
+    let (spine, foot) = (b.spine.clone().unwrap(), b.supports.iter().position(|s| s.stated_kind.as_deref() == Some("plane")).unwrap());
+    // A hundredth of the edge off the start: 0.1 mm of 10.
+    let part = [at[0] + 0.01 * (at[1] - at[0]), at[1]];
+
+    let mut short = given.clone();
+    for c in short.model.curves.iter_mut().filter(|c| c.id == spine) {
+        let (model::CurveCarrier::Nurbs(n) | model::CurveCarrier::NurbsWeighted(n)) = &mut c.carrier else { panic!("a spline") };
+        assert!(n.weights.is_none());
+        (n.knots, n.points) = cut_to(&n.knots, n.degree, &n.points, part);
+    }
+    falls_to_its_net("a short spine", &short, "the spine is stated over");
+
+    let short = with_one(&given, |d| {
+        let SurfaceDefinition::Blend(b) = &mut d.definition else { return false };
+        let Size::Law(law) = &mut b.size else { return false };
+        let values: Vec<[f64; 1]> = law.values.iter().map(|x| [*x]).collect();
+        let (knots, values) = cut_to(&law.knots, law.degree, &values, part);
+        (law.knots, law.values) = (knots, values.into_iter().map(|x| x[0]).collect());
+        true
+    });
+    falls_to_its_net("a short law", &short, "its radius is stated over");
+
+    // The plane's net cut to where the edge is, y from 0 to 10, as solidcore's own record has it.
+    let (b, _) = over_the_net(&given);
+    let (id, path) = (b.supports[foot].surface.clone(), b.supports[foot].foot.clone().unwrap());
+    let [start, end] = at.map(|t| pcurve_at(&path, t));
+    let along_v = (end[1] - start[1]).abs() > (end[0] - start[0]).abs();
+    let mut short = given.clone();
+    for s in short.model.surfaces.iter_mut().filter(|s| s.id == id) {
+        let model::SurfaceCarrier::Nurbs(n) = &mut s.carrier else { panic!("a plain net") };
+        let i = usize::from(along_v);
+        let (a, b) = (start[i].min(end[i]), start[i].max(end[i]));
+        let to = [a + 0.01 * (b - a), b + 0.01 * (b - a)];
+        if along_v {
+            let rows: Vec<_> = n.points.iter().map(|row| cut_to(&n.v_knots, n.v_degree, row, to)).collect();
+            n.v_knots = rows[0].0.clone();
+            n.points = rows.into_iter().map(|r| r.1).collect();
+        } else {
+            let columns: Vec<_> =
+                (0..n.points[0].len()).map(|j| cut_to(&n.u_knots, n.u_degree, &n.points.iter().map(|row| row[j]).collect::<Vec<_>>(), to)).collect();
+            n.u_knots = columns[0].0.clone();
+            n.points = (0..n.points.len()).map(|i| columns.iter().map(|c| c.1[i]).collect()).collect();
+        }
+    }
+    falls_to_its_net("a short support", &short, "the support is there for");
+}
+
+/// `body` with the definition of its one round changed.
+fn redefined(body: &Body, change: impl FnOnce(&mut BlendDefinitionRecord)) -> Body {
+    let mut record = body.record().clone();
+    let Surface::Blend { definition } = &mut record.faces[held(body)[0]].surface else { panic!("a round") };
+    let BlendDefinition::Procedural(d) = definition.as_mut() else { panic!("a rolling ball's") };
+    change(d);
+    Body::from_record(record).unwrap()
+}
+
+#[test]
+fn a_round_whose_law_would_reach_nothing_over_its_net_is_not_stated() {
+    // The net of the round from 1 to 2 starts before the edge, where its law starts, for its end
+    // leans. A law, or a law's weight, from 0.004 at 0 to 2 at 1 is 0 at -0.004/1.996.
+    let (whole, plain) = (to_neutral(&varied()).unwrap(), measure_mass(&varied()).unwrap());
+    let (_, at) = over_the_net(&whole);
+    assert!(at[0] < -0.004 / 1.996, "{at:?}");
+    let before = |values: [f64; 2], weights: Option<[f64; 2]>| {
+        redefined(&varied(), |d| {
+            let RadiusRecord::Law(law) = &mut d.radius else { panic!("a law") };
+            assert_eq!(law.points.len(), 2, "{law:?}");
+            let w = weights.unwrap_or([1.0; 2]);
+            law.points = values.iter().zip(w).map(|(r, w)| [r * w, 0.0, 0.0]).collect();
+            law.weights = weights.map(|w| w.to_vec());
+        })
+    };
+    for (what, body, says) in [
+        ("a radius of 0", before([0.004, 2.0], None), "its radius would reach 0"),
+        ("a weight of 0", before([1.0, 2.0], Some([0.004, 2.0])), "its radius would reach a weight of 0"),
+    ] {
+        let given = to_neutral(&body).unwrap();
+        let lost: Vec<&NotKept> = definitions(&given).collect();
+        let [lost] = lost.as_slice() else { panic!("{what}: {lost:?}") };
+        assert_eq!(lost.item, Item::Face(held(&body)[0] as u64), "{what}");
+        assert!(matches!(&lost.reason, NotKeptReason::Other(why) if why.contains(says)), "{what}: {lost}");
+        // The net still builds the face.
+        let back = from_neutral(&given).unwrap();
+        close(what, measure_mass(&back.body).unwrap().volume, plain.volume, 1.0 + plain.area);
+    }
+}
+
+#[test]
+fn a_round_over_the_start_of_a_closed_spine_crosses_as_it_is() {
+    // The rim's round once round the rod, with its spine made to start part of the way round.
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
+    let plain = crate::fillet_g2(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap();
+    let body = redefined(&plain, |d| {
+        let c = d.leader.clone();
+        let (p, points) = (c.degree as usize, c.points.iter().enumerate());
+        let own: Vec<[f64; 4]> = points.map(|(i, p)| [p[0], p[1], p[2], c.weights.as_ref().map_or(1.0, |w| w[i])]).collect();
+        let mut cuts = c.knots.clone();
+        cuts.dedup();
+        let [lo, hi] = ends_of(&cuts);
+        let start = cuts[cuts.len() / 2];
+        assert!(lo < start && start < hi, "{cuts:?}");
+        // Its pieces from `start` on, then those before it a turn later, each on its own knots.
+        let (before, after): (Vec<_>, Vec<_>) = cuts.windows(2).partition(|q| q[0] < start);
+        let turned = after.into_iter().map(|q| (q, 0.0)).chain(before.into_iter().map(|q| (q, hi - lo)));
+        let (mut knots, mut turned_points) = (vec![0.0; p + 1], Vec::new());
+        for (q, later) in turned {
+            let piece = super::prove::piece(&c.knots, p, &own, [q[0], q[1]]).unwrap();
+            turned_points.extend(piece.into_iter().skip(usize::from(!turned_points.is_empty())));
+            knots.extend(vec![q[1] + later - start; p]);
+        }
+        knots.push(knots[knots.len() - 1]);
+        d.leader.knots = knots;
+        d.leader.weights = c.weights.is_some().then(|| turned_points.iter().map(|h| h[3]).collect());
+        d.leader.points = turned_points.iter().map(|h| [h[0], h[1], h[2]]).collect();
+        d.map.a[0] -= start;
+        d.seeds.iter_mut().flat_map(|s| &mut s.knots).for_each(|t| *t -= start);
+    });
+    let (d, _) = procedural(&body);
+    let given = to_neutral(&body).unwrap();
+    assert_eq!(definitions(&given).count(), 0, "{:?}", given.not_kept);
+    let (b, at) = over_the_net(&given);
+    let spine = spline_of(&given, b.spine.as_ref().unwrap());
+    let of = ends_of(&spine.knots);
+    assert!(at[0] < of[0] - 0.1 * (of[1] - of[0]), "it starts before its spine: {at:?} of {of:?}");
+    assert_eq!((&spine.knots, &spine.points), (&d.leader.knots, &d.leader.points), "its spine as it was");
+    let back = from_neutral(&given).unwrap();
+    assert!(back.not_kept.is_empty(), "{:?}", back.not_kept);
+    // The same body as with the spine started where the round does.
+    let (was, is) = (measure_mass(&plain).unwrap(), measure_mass(&back.body).unwrap());
+    close("over the start", is.volume, was.volume, 1.0 + was.area);
 }

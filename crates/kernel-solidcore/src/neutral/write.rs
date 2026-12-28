@@ -23,6 +23,7 @@ use solidcraft_kernel_api::{DefinitionKind, Item, NeutralBody, NotKept, NotKeptR
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use super::define::{Made, defined};
+use super::rebuild::as_written;
 use super::{P3, along, cross, dot, sub, unit};
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -340,7 +341,12 @@ impl Writer<'_> {
             let mut made = Made::default();
             let unproved = self.unproved.contains(&(f as usize));
             let stated = face.nurbs.as_ref().ok_or_else(|| "it has no net".to_owned());
-            return match stated.and_then(|net| defined(&format!("d{f}"), &face.surface, net, unproved, &mut made)) {
+            let whole = match stated {
+                Ok(net) => as_written(&face.surface, net)?.map(|long| (long, net)),
+                Err(why) => Err(why),
+            };
+            let stated = whole.and_then(|(long, net)| defined(&format!("d{f}"), long.as_ref().unwrap_or(&face.surface), net, unproved, &mut made));
+            return match stated {
                 Err(why) => net(kind, NotKeptReason::Other(why), self),
                 Ok(defined) => {
                     if let Some(why) = made.lost {

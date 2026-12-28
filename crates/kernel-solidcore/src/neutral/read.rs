@@ -22,17 +22,18 @@ use solidcore_step::assembly::{
     Assembly, Bound, Kind, Solid, SweptSurface, hyperbola_curve, parabola_curve, periodic_edge, spline_curve, spline_surface,
 };
 use solidcore_step::topology::{MAX_BOUNDS, MAX_FACES, MAX_FIT_TOLERANCE, MAX_LOOP, MIN_TOLERANCE};
-use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason};
 
 use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use super::loose::{Loose, nothing};
-use super::rebuild::{Held, Recipes, give, undone};
+use super::prove::off_curve;
+use super::rebuild::{Held, RECEIVED, Recipes, give, undone};
 use super::{P3, along, cross, dot, unit};
 use crate::body::Body;
 use crate::placement::{Rigid, moved};
+use crate::rigor::{Rigor, with_rigor};
 use crate::{KernelError, Result};
 
 /// Most placements one carrier is under.
@@ -40,7 +41,7 @@ pub(super) const MAX_PLACEMENTS: usize = 16;
 /// How far a pcurve's ends may be from its edge's, of the interval's size, and be the edge's own.
 const SAME_INTERVAL: f64 = 1e-9;
 /// How far a net may be from the line, circle or ellipse it says it is, mm, in a model that states
-/// no wider tolerance: the design's own.
+/// no wider tolerance: the design's own. One that does is taken at its word up to [`RECEIVED`].
 const FORM: f64 = 1e-6;
 
 pub(super) fn refused(what: impl std::fmt::Display) -> KernelError {
@@ -83,7 +84,8 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
         .into_iter()
         .filter_map(|f| of_face(f, DefinitionKind::Extrusion, "solidcore's record has no extrusion, and holds its exact spline".into()))
         .collect();
-    let (body, lost) = defined(&r, record, &from)?;
+    // Proved whatever the calling design builds with: a claim taken as stated is no proof.
+    let (body, lost) = with_rigor(Rigor::Certified, || defined(&r, record, &from))?;
     not_kept.extend(lost.into_iter().filter_map(|(f, kind, why)| of_face(f, kind, why)));
     for (index, edge) in given.model.edges.iter().enumerate() {
         let (Some(id), Some((kind, reason))) = (of_edges.get(&index), r.edge_form(edge)?) else { continue };
@@ -570,13 +572,21 @@ impl<'m> Reader<'m> {
                     return Ok(Some(match self.exact(index, f)? {
                         Ok((Curve::Line { .. }, _)) => (DefinitionKind::Line, NotKeptReason::FormParameters),
                         Ok(_) => (DefinitionKind::Conic, NotKeptReason::FormParameters),
-                        Err(why) => (DefinitionKind::Conic, NotKeptReason::Other(why)),
+                        Err(why) => (self.form_kind(&f.exact), NotKeptReason::Other(why)),
                     }));
                 }
                 _ => break,
             }
         }
         Ok(None)
+    }
+
+    /// What a net said to be the curve `id` was said to be.
+    fn form_kind(&self, id: &str) -> DefinitionKind {
+        match self.curve(id, 1) {
+            Ok(Some(Carried::Curve { curve: Curve::Line { .. }, .. })) => DefinitionKind::Line,
+            _ => DefinitionKind::Conic,
+        }
     }
 
     /// The line, circle or ellipse the model's curve `index`, `f`, says its net is, run the way
@@ -599,8 +609,8 @@ impl<'m> Reader<'m> {
             Curve::Ellipse { frame, radii } => Curve::Ellipse { frame: turned_over(frame), radii: *radii },
             _ => return Ok(Err(format!("{} is no line, circle or ellipse", f.exact))),
         };
-        let near = self.length(self.m.tolerance.unwrap_or(0.0), "its tolerance")?.clamp(FORM, MAX_FIT_TOLERANCE);
-        let curve = [curve, turned].into_iter().find(|c| runs_as(c, &net, near));
+        let near = self.length(self.m.tolerance.unwrap_or(0.0), "its tolerance")?.clamp(FORM, RECEIVED);
+        let curve = [curve, turned].into_iter().find(|c| off_curve(c, &net).is_some_and(|off| off <= near) && counted(c, &net));
         Ok(curve.map(|c| (c, net)).ok_or_else(|| format!("its net is not {}", f.exact)))
     }
 
@@ -877,19 +887,15 @@ fn on_exact(curve: &Curve, net: &Curve, interval: [f64; 2]) -> Option<[f64; 2]> 
     Some([at(interval[0])?, at(interval[1])?])
 }
 
-/// Whether `net` runs along `curve` with its parameter rising, no farther than `near` from it at
-/// the ends, quarters and middle of each of its spans.
-fn runs_as(curve: &Curve, net: &Curve, near: f64) -> bool {
+/// Whether the angles, or places, of `net`, which runs along `curve` ([`off_curve`]), come out
+/// rising and less than half way round over each quarter of a span, so its turns are counted right.
+fn counted(curve: &Curve, net: &Curve) -> bool {
     let (Curve::Spline { knots, .. } | Curve::RationalSpline { knots, .. }) = net else { return false };
-    let (Ok(on), Ok(spline)) = (CurveEval::new(curve), CurveEval::new(net)) else { return false };
     knots.windows(2).filter(|w| w[0] < w[1]).all(|w| {
         [0.0, 0.25, 0.5, 0.75].iter().all(|f| {
             let t = w[0] + f * (w[1] - w[0]);
-            // A quarter of a span goes less than half way round, forward.
             let Some([a, b]) = on_exact(curve, net, [t, t + 0.25 * (w[1] - w[0])]) else { return false };
-            let (Some(p), Some(q)) = (on.point(a), spline.point(t)) else { return false };
-            let d = p - q;
-            a < b && (b - a < PI || matches!(curve, Curve::Line { .. })) && d.dot(d).sqrt() <= near
+            a < b && (b - a < PI || matches!(curve, Curve::Line { .. }))
         })
     })
 }
