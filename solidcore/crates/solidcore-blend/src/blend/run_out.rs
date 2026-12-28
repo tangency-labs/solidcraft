@@ -107,7 +107,8 @@ pub enum RunOutSection {
     /// a strip a tenth of the section's reach deep behind both faces, round the edge. The
     /// strip keeps the section from closing in a knife edge where the arc touches each face,
     /// which the booleans do not settle; it lies in the air beside a convex edge's faces, and
-    /// in the part behind a concave edge's, so it adds nothing to the cut or the fill.
+    /// behind a concave edge's. Openings there need not be material: the caller must keep
+    /// their void using [`RunOut::backing_strip`], after joining the buffered fill.
     Round {
         /// The contact point on the first face.
         t0: [f64; 2],
@@ -298,6 +299,40 @@ pub enum SectionPiece {
 }
 
 impl RunOut {
+    /// The straight concave round's overlap behind its supports, in its section's frame.
+    /// This strip is for the boolean join, not part of the round: any of it that was air
+    /// before the join must be air afterwards. Close it through the edge instead of the arc,
+    /// so restoring that void never cuts the round between its supports or makes a
+    /// standalone section with a knife edge at either contact.
+    #[must_use]
+    pub fn backing_strip(&self) -> Option<(Frame, Region2)> {
+        if !self.concave || self.about.is_some() {
+            return None;
+        }
+        let RunOutSection::Round { t0, t1, behind, .. } = self.section else {
+            return None;
+        };
+        let [b0, b1, b2] = behind;
+        let corners = [t0, [0.0, 0.0], t1, b0, b1, b2].map(|[x, y]| Vec2::new(x, y));
+        Some((
+            Frame {
+                origin: [self.origin.x, self.origin.y, self.origin.z],
+                x_axis: [self.x.x, self.x.y, self.x.z],
+                y_axis: [self.y.x, self.y.y, self.y.z],
+            },
+            Region2 {
+                outer: Loop2 {
+                    segs: corners
+                        .iter()
+                        .zip(corners.iter().cycle().skip(1))
+                        .map(|(&a, &b)| Seg2::Line { a, b })
+                        .collect(),
+                },
+                holes: Vec::new(),
+            },
+        ))
+    }
+
     /// The section's loop in space, in the order the section runs: for a prism's or a turn's
     /// profile, the application reading no coordinates of its own.
     #[must_use]
