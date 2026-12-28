@@ -1898,7 +1898,7 @@ impl crate::intersect::point_class::ClassGeometry<crate::topology::brep_cache::C
 /// (`SmSAGObject::CacheMakeOrValidate`). Good for one B-rep while its faces, edges and vertices
 /// stay as they are; the order of a region's shells may change, and so may the UV trim curves,
 /// which a solve makes where they are missing.
-pub(crate) struct NestingRays {
+pub struct NestingRays {
     query: crate::query::brep::BrepQuery<'static>,
     size: Option<f64>,
     closed: Option<(ShellId, bool)>,
@@ -1906,7 +1906,7 @@ pub(crate) struct NestingRays {
 
 impl NestingRays {
     /// For the shells of `b`. The trees are built for the first ray.
-    pub(crate) fn new(b: &Brep) -> Self {
+    pub fn new(b: &Brep) -> Self {
         Self {
             query: crate::query::brep::BrepQuery::of_brep(b),
             size: None,
@@ -2199,7 +2199,7 @@ pub fn is_inner_shell_of(
 /// # Errors
 ///
 /// Those of [`is_inner_shell_of`].
-pub(crate) fn is_inner_shell_of_kept(
+pub fn is_inner_shell_of_kept(
     k: &mut Kernel,
     b: &mut Brep,
     id: ShellId,
