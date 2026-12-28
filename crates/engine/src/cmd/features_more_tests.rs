@@ -14689,6 +14689,27 @@ fn a_closed_loft_offers_no_connectors() {
     }
 }
 
+/// #34056: a closed surface loft through 3D sketch sections is refused, so its handles are too, in the
+/// same words, with a connector asked for or not. The open loft through them shows its connectors.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_closed_surface_loft_through_3d_sketches_has_no_handles() {
+    let mut s = zig_zag_surface_loft(json!([])).unwrap();
+    let curves = json!(["w1", "w2", "w3", "w4"]);
+    let sections = json!([{"sketch": "A", "curves": curves}, {"sketch": "B", "curves": curves}]);
+    let params = |closed: bool| json!({"sections": sections, "closed": closed, "body_name": "M"});
+    let at = solidcraft_doc::LoftHandleAt { section: 0, curve: "w3".into(), fraction: 0.5 };
+    let open = s.loft_handles_at("surface.loft", &params(false), Some(&at)).unwrap();
+    assert!(!open.connectors.is_empty() && open.proposed.is_some(), "{open:?}");
+    let said = "not supported yet: a closed surface loft through 3D sketch curves or a body's edges";
+    for at in [None, Some(&at)] {
+        let e = s.loft_handles_at("surface.loft", &params(true), at).unwrap_err().to_string();
+        assert!(e.contains(said), "{e}");
+    }
+    let e = s.execute("surface.loft", &params(true)).unwrap_err().to_string();
+    assert!(e.contains(said), "{e}");
+}
+
 /// #34056: a closed loft builds whether or not its sections' vertices line up, at any size. The
 /// issue's ring with its second circle drawn as four arcs, the first vertex `d` mm of arc round
 /// from where the circles start, either way: the same circles, so the same ring (the volume moves

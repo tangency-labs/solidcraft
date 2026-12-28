@@ -1462,7 +1462,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // has no ends, so no end condition.
             if *closed_loft {
                 if !planar {
-                    return Err(DocError::Invalid("not supported yet: a closed surface loft through 3D sketch curves or a body's edges".into()));
+                    return Err(DocError::Invalid(super::loft_shape::CLOSED_NEEDS_PLANAR.into()));
                 }
                 // (a centerline is lofted along below, before the closed skin is asked for)
                 if centerline.is_some() {

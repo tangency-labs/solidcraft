@@ -639,6 +639,10 @@ const CLOSED_TAKES_NO_LEAVE: &str = "a closed loft has no ends, so it takes no e
 /// Why a closed loft shows no connectors and takes no new one, in the words the loft refuses them with.
 const CLOSED_TAKES_NO_CONNECTORS: &str = "not supported yet: loft connectors on a closed loft";
 
+/// What a closed surface loft through anything but planar sketch sections is refused with, the loft and
+/// its handles alike.
+pub(crate) const CLOSED_NEEDS_PLANAR: &str = "not supported yet: a closed surface loft through 3D sketch curves or a body's edges";
+
 /// A new connector through `at`: its point on every section, as the loft's skin pairs that point
 /// (solidcore's [`kernel::loft_paired_points`], through the sections matched with `shape`'s
 /// connectors and the `rails`), or why it cannot be placed.
@@ -854,8 +858,12 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             if centerline.is_some() {
                 return Err(DocError::Invalid("not supported yet: connectors and end arrows on a surface loft along a centerline".into()));
             }
+            // As the loft is refused: it has no shape to edit.
+            if *closed && sections.iter().any(|s| s.body.is_some() || super::surface::section_in_space(st, s)) {
+                return Err(DocError::Invalid(CLOSED_NEEDS_PLANAR.into()));
+            }
             // Open sections all drawn in 3D sketches, as the loft takes connectors on them
-            // (#34055): both ends g0, no rails. Closed ones are refused below, as they take none.
+            // (#34055): both ends g0, no rails. Closed sections are refused below, as they take none.
             if !sections.is_empty()
                 && sections.iter().all(|s| super::surface::section_in_space(st, s) && s.profiles.is_none())
                 && rails.is_empty()
