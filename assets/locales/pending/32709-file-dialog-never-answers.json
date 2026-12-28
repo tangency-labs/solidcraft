@@ -1,0 +1,16 @@
+{
+  "en": {
+    "file_dialog.given_up": "SolidCraft no longer waits for the file dialog. If it is still open, close it: a choice made there now does nothing.",
+    "file_dialog.hint": "No command runs until it is answered. If it is gone, stop waiting.",
+    "file_dialog.name": "File dialog",
+    "file_dialog.stop": "Stop waiting",
+    "file_dialog.waiting": "Waiting for the file dialog"
+  },
+  "de": {
+    "file_dialog.given_up": "SolidCraft wartet nicht mehr auf den Dateidialog. Falls er noch offen ist, schließen Sie ihn: Eine Auswahl dort bewirkt nichts mehr.",
+    "file_dialog.hint": "Bis er beantwortet ist, läuft kein Befehl. Ist er verschwunden, beenden Sie das Warten.",
+    "file_dialog.name": "Dateidialog",
+    "file_dialog.stop": "Nicht mehr warten",
+    "file_dialog.waiting": "Wartet auf den Dateidialog"
+  }
+}
