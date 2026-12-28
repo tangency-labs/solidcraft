@@ -170,7 +170,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{directional_derivs, vec_lin_comb_two_vectors};
 use crate::geom::geom_utility::p2::ContinuityType;
-use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation};
+use crate::geom::global_solver::{Branch, GlobalSolver, SolverOperation, SortedRun};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue};
 use crate::geom::object::ObjectRef;
 use crate::geom::polar_box::PolarBox;
@@ -4796,6 +4796,8 @@ pub struct CsiGlobalSolver<'t, 's, O> {
     /// solutions name (`IdenticalSolutions` reads them through upstream's objects);
     /// `None` reads them from the handles themselves.
     pub operands: Option<SolveOperands<O>>,
+    /// The long solution list of a solve in progress ([`SortedRun`]).
+    pub(super) run: Option<SortedRun<O>>,
 }
 
 impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
@@ -4822,6 +4824,7 @@ impl<'t, 's, O: SolutionObject> CsiGlobalSolver<'t, 's, O> {
             interval,
             uv_domain,
             operands: None,
+            run: None,
         }
     }
 }
