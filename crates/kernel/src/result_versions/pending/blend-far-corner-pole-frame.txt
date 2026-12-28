@@ -1,1 +1,0 @@
-blend: the corner surface between equal rounds takes its frame from a point off its axis, so far from the origin its axis no longer leans by the rounding of its pole (#31451)

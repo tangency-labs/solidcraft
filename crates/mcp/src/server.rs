@@ -66,6 +66,10 @@ impl ResourceSubscriptions {
         Ok(())
     }
 
+    pub(crate) fn contains(&self, uri: &str) -> bool {
+        self.uris.contains(uri)
+    }
+
     pub(crate) fn unsubscribe(&mut self, uri: &str) -> bool {
         self.uris.remove(uri)
     }
@@ -90,10 +94,10 @@ impl ResourceSubscriptions {
 }
 
 /// Whether `uri` reflects the active design and should receive `notifications/resources/updated`
-/// when the design changes. The static command catalog (`solidcraft://commands`) is unaffected by
-/// design edits.
+/// when the design changes. The command catalog, one command's documentation and the bundled skill
+/// documents are unaffected by design edits.
 fn uri_affected_by_design_change(uri: &str) -> bool {
-    uri != "solidcraft://commands"
+    uri != "solidcraft://commands" && !uri.starts_with("solidcraft://command/") && !uri.starts_with("solidcraft://skill/")
 }
 
 /// Whether calling `name` with `args` may mutate the active design or switch tabs, so post-call
@@ -141,15 +145,14 @@ fn document_id_from_tool_result(result: &Value) -> Option<String> {
 }
 
 /// The commands that turn the app to another design tab, or replace the design it shows: a new
-/// design, an opened, imported, recovered or reverted file, a switch, Edit in Place going to the
-/// part's tab and back. (A tab closed on its own keeps its id: a later call that would act on it
-/// is refused.)
+/// design, an opened or imported file, a switch, Edit in Place going to the part's tab and back.
+/// (A tab closed on its own keeps its id: a later call that would act on it is refused. A reverted
+/// or recovered design stays in its tab, so these two name it as any command does: sent to the tab
+/// shown, a revert took the unsaved work of another design.)
 const TAB_TURNING_COMMANDS: &[&str] = &[
     "file.new",
     "doc.open",
     "file.import",
-    "doc.recover",
-    "file.revert_saved",
     "document.activate",
     "view.next_tab",
     "view.previous_tab",
@@ -191,6 +194,22 @@ fn turns_tab(name: &str, args: &Value) -> bool {
                         .any(|(id, params)| TAB_TURNING_COMMANDS.contains(&id) || crate::tools::command_turns_tab(id, Some(&params)))
                 })
         }
+        _ => false,
+    }
+}
+
+/// Whether `name`/`args` may read a design again from its file, which gives it another id
+/// ([`crate::tools::rereads_design`]). What a script runs is not known before.
+fn may_reread(name: &str, args: &Value) -> bool {
+    match name {
+        "run_script" => true,
+        "execute" | "call_command" => {
+            args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str).is_some_and(crate::tools::rereads_design)
+        }
+        "batch" => args
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| steps.iter().filter_map(crate::tools::batch_step_command).any(|(id, _)| crate::tools::rereads_design(id))),
         _ => false,
     }
 }
@@ -684,9 +703,17 @@ impl Agent {
         self.initialized || !self.subscriptions.is_empty() || self.notification_sink.is_some()
     }
 
-    /// Whether `uri` names a resource currently served by this server.
-    fn is_known_resource(&self, uri: &str) -> bool {
-        self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri))
+    /// `Ok` when `resources/read` would serve `uri`: a listed resource, or one made from a
+    /// resource template whose target exists.
+    fn check_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
+        if self.resources().iter().any(|r| r.get("uri").and_then(Value::as_str) == Some(uri)) {
+            return Ok(());
+        }
+        match crate::resources::read_template(self.backend.as_mut(), uri) {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(e)) => Err(ResourceError::Internal(e)),
+            None => Err(ResourceError::NotFound(format!("unknown resource `{uri}`"))),
+        }
     }
 
     /// Capture the baseline design state without emitting notifications if none is recorded yet.
@@ -946,6 +973,14 @@ impl Tools for Agent {
             // shown, as before.
             let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
             self.own_document = if named { document_id_from_tool_result(&result) } else { None };
+        } else if own_args.is_some() {
+            // This client's design was read again from its file, which gave it another id.
+            if let Some(design) = document_id_from_tool_result(&result).filter(|_| may_reread(name, args)) {
+                self.own_document = Some(design);
+            } else if name != "run_script" && may_reread(name, args) && (Self::result_unavailable(&result) || result["isError"] != true) {
+                // An older app does not say which: later calls act on the tab shown, as before.
+                self.own_document = None;
+            }
         }
         say_own_tab_gone(&mut result, own_args.as_ref());
         #[cfg(not(target_arch = "wasm32"))]
@@ -1064,8 +1099,9 @@ impl Tools for Agent {
     }
 
     fn subscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if !self.is_known_resource(uri) {
-            return Err(ResourceError::NotFound(format!("unknown resource `{uri}`")));
+        // An existing subscription stays valid after its target is deleted.
+        if !self.subscriptions.contains(uri) {
+            self.check_resource(uri)?;
         }
         self.subscriptions.subscribe(uri)?;
         if self.backend.in_process() || !self.defer_remote_baseline {
@@ -1075,10 +1111,10 @@ impl Tools for Agent {
     }
 
     fn unsubscribe_resource(&mut self, uri: &str) -> Result<(), ResourceError> {
-        if self.subscriptions.unsubscribe(uri) || self.is_known_resource(uri) {
+        if self.subscriptions.unsubscribe(uri) {
             return Ok(());
         }
-        Err(ResourceError::NotFound(format!("unknown resource `{uri}`")))
+        self.check_resource(uri)
     }
 
     fn on_initialized(&mut self) {

@@ -1142,6 +1142,7 @@ impl Surface {
                         nb,
                         whole_surface,
                         &|| k.is_cancelled(),
+                        &|n| k.work_counters.add_coincidence_direction_tests(n),
                     ) == Some(true)
                     {
                         res.are_coincident = true;
@@ -3119,12 +3120,37 @@ impl Surface {
             )?;
 
             // A curve that lies in a plane over some knot spans and leaves it over
-            // others (#19912): those spans become ranges, and the general solve looks
-            // for crossings over the rest.
+            // others (#19912): those spans become ranges, and the general solve looks for
+            // crossings over the rest.
             let split = if dist_to_surface <= distance_tolerance {
                 None
             } else {
                 self.spans_in_plane(k, handles, curve, interval, distance_tolerance)?
+            };
+
+            // A curve with no span in the plane only touches it at places. It is taken for on
+            // the plane all along, as upstream does, and where it is farthest from it is noted,
+            // so that a boolean that lost a wave there is done again with the touches alone
+            // (`crate::kernel::AddedCrossings::with_touches`).
+            let split = match (split, self.kind()) {
+                (Some((ranges, _)), SurfaceKind::Plane(plane))
+                    if ranges.is_empty() && !k.contact_readings().crossings().takes_touches() =>
+                {
+                    if let Some(nurb) = b_spline_part(curve).and_then(BSplineCurve::gw_nurb) {
+                        let (origin, normal, _) = plane.is_planar();
+                        let dips = super::plane_crossings::dips_between(
+                            k,
+                            curve,
+                            nurb,
+                            interval,
+                            (origin, normal),
+                            distance_tolerance,
+                        )?;
+                        k.contact_readings().crossings().note_withheld(&dips);
+                    }
+                    None
+                }
+                (split, _) => split,
             };
 
             // Otherwise: a range solution per dropped curve
@@ -3283,7 +3309,7 @@ impl Surface {
                     uv_domain
                         .contains_point(plane.project_point_to_uv_domain(p), distance_tolerance)
                 };
-                let (left_out, dips) = super::plane_crossings::crossings_left_out(
+                let left_out = super::plane_crossings::crossings_left_out(
                     k,
                     curve,
                     nurb,
@@ -3303,21 +3329,56 @@ impl Surface {
                                 && crossing.t <= start.max(end) + near
                         })
                     },
+                    readings.crossings().takes_thin(),
                 )?;
-                for crossing in left_out {
-                    if !on_face(curve.evaluate_point(k, crossing.t)?) {
+                let dips_over = |part: &Extent1d| {
+                    super::plane_crossings::dips_between(
+                        k,
+                        curve,
+                        nurb,
+                        part,
+                        (origin, normal),
+                        distance_tolerance,
+                    )
+                };
+                if left_out.withheld {
+                    // a dip past a stretch that lies on the plane is lost with it too
+                    readings.crossings().note_withheld(&dips_over(interval)?);
+                }
+                if readings.crossings().notes_every_dip() {
+                    readings.crossings().note_dips(&dips_over(gap)?);
+                }
+                for crossing in left_out.crossings {
+                    let point = curve.evaluate_point(k, crossing.t)?;
+                    if !on_face(point) {
                         continue;
                     }
                     let reach = 0.25 * crossing.alone;
                     let part = Extent1d::from_min_max(crossing.t - reach, crossing.t + reach);
-                    for sol in solve_over(&part)?.as_slice() {
-                        if sol.solution_type == SolutionType::SingleValue {
-                            found.push(*sol);
-                            added = true;
-                            readings.crossings().note();
-                            readings.crossings().note_dips(&dips);
+                    let again = solve_over(&part)?;
+                    let known = found.len();
+                    found.extend(
+                        again
+                            .as_slice()
+                            .iter()
+                            .filter(|sol| sol.solution_type == SolutionType::SingleValue)
+                            .copied(),
+                    );
+                    if found.len() == known {
+                        // the solve can miss a shallow crossing here too (#41551); it stays left out
+                        // unless thin ones are asked for: another low wave beside it can be lost
+                        // with it added, where the body without is refused
+                        if !readings.crossings().takes_thin() {
+                            readings.crossings().note_withheld(&dips_over(interval)?);
+                            continue;
                         }
+                        // where it is on the curve is known, and with it where it is on the plane
+                        let uv = plane.project_point_to_uv_domain(point);
+                        found.push(crossing_solution(handles, crossing.t, uv)?);
                     }
+                    added = true;
+                    readings.crossings().note();
+                    readings.crossings().note_dips(&dips_over(interval)?);
                 }
             }
         }
@@ -3473,9 +3534,12 @@ impl Surface {
     /// The knot spans of `curve` over `interval` proved to lie within
     /// `distance_tolerance` of this surface, when it is a plane, as range solutions,
     /// and the intervals between them for the general solve (#19912). `None` when the
-    /// surface is not a plane, the curve has no 3D NURB form or a weight that is not
-    /// positive, or no span is proved to lie in the plane: the curve then keeps the
-    /// ranges of its whole drop, as before.
+    /// surface is not a plane, or the curve has no 3D NURB form or a weight that is not
+    /// positive: the curve then keeps the ranges of its whole drop, as before.
+    ///
+    /// With no span in the plane there is no range, and one gap over the whole interval
+    /// (#41551): the caller's drop is farther than the tolerance somewhere, so a range of the
+    /// whole curve claims a wave between two places where the curve only touches the plane.
     ///
     /// A B-spline span lies in the convex hull of its `p + 1` control points (a rational
     /// one, of their points with positive weights), so it lies within the tolerance of
@@ -3542,7 +3606,7 @@ impl Surface {
                 last_was_gap = true;
             }
         }
-        Ok((!ranges.is_empty()).then_some((ranges, gaps)))
+        Ok(Some((ranges, gaps)))
     }
 }
 
@@ -3575,6 +3639,25 @@ fn control_point_distance(
         value,
         bound: (gamma(6) * size / length + gamma(7) * value) * (1.0 + gamma(8)),
     }
+}
+
+/// The solution of a curve that goes through a surface at its parameter `t`, where the surface's
+/// parameters are `uv`.
+fn crossing_solution<O: SolutionObject>(
+    handles: [Option<O>; 2],
+    t: f64,
+    uv: Point2,
+) -> Result<Solution<O>> {
+    let mut sol = Solution::new();
+    sol.solution_type = SolutionType::SingleValue;
+    sol.num_variables = 3;
+    *sol.start.param_mut(0)? = t;
+    *sol.start.param_mut(1)? = uv.x;
+    *sol.start.param_mut(2)? = uv.y;
+    sol.num_objects = 2;
+    sol.objects[0] = handles[0];
+    sol.objects[1] = handles[1];
+    Ok(sol)
 }
 
 /// The range solution of a curve lying on a surface over the drop `uv_curve`
@@ -6286,6 +6369,64 @@ mod tests {
                 on_curve.closer_than(1e-6, on_surface),
                 "{on_curve:?} {on_surface:?}"
             );
+        }
+    }
+
+    /// A list long enough for chunks comes out of a solve whole and in order: the zigzag
+    /// through (i, 1.5, 1) for even i and (i, 1.5, -1) for odd i, its parameter x, crosses the
+    /// patch z = 0 over 201 x 3 halfway along each of its 201 spans, at u = x / 201 and v = 0.5.
+    #[test]
+    fn a_long_zigzag_crosses_a_patch_once_on_each_span() {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+        let k = Kernel::default();
+        let spans = 201_u32;
+        let length = f64::from(spans);
+        let s = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(length, 0.0, 0.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(length, 3.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let points: Vec<Vec3> = (0..=spans)
+            .map(|i| Vec3::new(f64::from(i), 1.5, if i % 2 == 0 { 1.0 } else { -1.0 }))
+            .collect();
+        let knots: Vec<f64> = (0..=spans).map(f64::from).collect();
+        let mut multiplicities = vec![1; knots.len()];
+        multiplicities[0] = 2;
+        multiplicities[spans as usize] = 2;
+        let c = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::PolylineForm,
+                knot_multiplicities: &multiplicities,
+                knots: &knots,
+                knot_type: KnotType::UniformKnots,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let sols = s
+            .global_curve_intersect(
+                &k,
+                [Opaque::Curve, Opaque::Surface],
+                &s.natural_uv_domain_if_built(),
+                &c,
+                &c.natural_interval(),
+                1e-6,
+            )
+            .unwrap();
+        assert_eq!(sols.as_slice().len(), spans as usize);
+        for (i, sol) in (0..spans).zip(sols.as_slice()) {
+            let x = f64::from(i) + 0.5;
+            assert!((sol.start.parameters[0] - x).abs() < 1e-6, "{i}: {sol:?}");
+            assert!((sol.start.parameters[1] - x / length).abs() < 1e-6, "{i}");
+            assert!((sol.start.parameters[2] - 0.5).abs() < 1e-6, "{i}");
         }
     }
 

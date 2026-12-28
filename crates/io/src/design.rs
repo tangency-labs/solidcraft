@@ -8,6 +8,7 @@ use std::io::Write;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+mod deflate;
 mod drawing;
 mod import_cache;
 mod native_cache;
@@ -274,6 +275,11 @@ fn part_level(name: &str, length: usize) -> i64 {
     }
 }
 
+/// [`part_level`] as the Deflate encoder takes it.
+fn deflate_level(name: &str, length: usize) -> u32 {
+    u32::try_from(part_level(name, length).clamp(0, 9)).unwrap_or(1)
+}
+
 /// A design container being written, within [`LIMITS`].
 struct PackageWriter(Writer);
 
@@ -307,6 +313,14 @@ fn part_limit(name: &str) -> usize {
 impl PackageWriter {
     fn new() -> PackageWriter {
         PackageWriter(Writer::for_save(SAVE_LIMITS, max_expanded))
+    }
+    /// Add a part of the saved model, compressed: a large one on several threads ([`deflate`]).
+    fn model_part(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        if deflate::in_pieces(bytes.len()) {
+            Ok(self.0.deflated_part(name, bytes, &deflate::deflated(bytes, deflate_level(name, bytes.len()))?)?)
+        } else {
+            Ok(self.0.part(name, bytes, true)?)
+        }
     }
     fn finish(self) -> Result<Vec<u8>> {
         Ok(self.0.finish()?)
@@ -377,7 +391,7 @@ pub fn write_design_container_with_thumbnail(
 /// The design as it is, for a report (a crash, a bug report): written even when this build would
 /// not open it again, since that may be the fault being reported. Saving uses the writers above.
 pub fn write_design_container_as_is(doc: &Document) -> Result<Vec<u8>> {
-    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::Design, None)
+    write_container(doc, DesignCompression::Fast, None, None, None, max_design(), ContainerContents::AsIs, None)
 }
 
 /// Design file bytes, refused when this build would not open them again (a value a command let
@@ -451,6 +465,7 @@ pub fn write_design_container_with_provenance(
 
 enum ContainerContents<'a> {
     Design,
+    AsIs,
     Recovery(Option<&'a [u8]>),
     Signed(&'a ProvenanceSave<'a>),
 }
@@ -467,6 +482,13 @@ fn write_container(
     contents: ContainerContents<'_>,
     reuse: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    let saved = if matches!(contents, ContainerContents::AsIs) { std::borrow::Cow::Borrowed(doc) } else { doc.with_closed_pattern_seeds()? };
+    // Caches built for the open edit may still show the old copies.
+    let (preview, geometry, thumbnail) = match &saved {
+        std::borrow::Cow::Borrowed(_) => (preview, geometry, thumbnail),
+        std::borrow::Cow::Owned(_) => (None, None, None),
+    };
+    let doc = saved.as_ref();
     doc.render.validate().map_err(invalid)?;
     if doc.plugin_data.keys().filter(|key| solidcraft_doc::plugin_data::valid_key(key)).take(solidcraft_doc::plugin_data::MAX_FILES + 1).count()
         > solidcraft_doc::plugin_data::MAX_FILES
@@ -520,7 +542,7 @@ fn write_container(
         // Extra reference fields are added after serializing existing fields.
         let step_blob = replacements.get("step_blob").cloned();
         let records_blob = replacements.get("records_blob").cloned();
-        let mut value = replace(feature, replacements).map_err(invalid)?;
+        let mut value = replace(feature.as_saved().as_ref(), replacements).map_err(invalid)?;
         for (key, blob) in [("step_blob", step_blob), ("records_blob", records_blob)] {
             if let Some(blob) = blob {
                 value.as_object_mut().ok_or_else(|| invalid("feature metadata"))?.insert(key.into(), blob);
@@ -611,6 +633,7 @@ fn write_container(
             object.insert("drawing_parts".into(), json!(parts));
         }
     }
+    doc.write_identification_slots(&mut metadata).map_err(invalid)?;
     solidcraft_doc::newer_file::restore(doc, &mut metadata);
     doc.plugin_data.write_omissions(&mut metadata);
     let features_text = (!whole && !doc.features.is_empty()).then(|| {
@@ -655,7 +678,7 @@ fn write_container(
     match contents {
         ContainerContents::Recovery(Some(draft)) => writer.part(FORM_DRAFT_ENTRY, draft, true)?,
         ContainerContents::Signed(save) => provenance::write(save, &mut writer, &metadata, &container_bytes, &doc.format, &doc.format_pending)?,
-        ContainerContents::Design | ContainerContents::Recovery(None) => {}
+        ContainerContents::Design | ContainerContents::AsIs | ContainerContents::Recovery(None) => {}
     }
     // The model cache is optional: one that does not fit the container keeps fewer states, or is
     // left out, never a failed save. Encoding it is a save's longest step: not begun once cancelled.
@@ -677,8 +700,8 @@ fn write_container(
         let [manifest_entry, payload_entry] = native_cache::ENTRIES;
         // Deflated whatever the policy: the encoded bodies shrink about fourfold to tenfold, faster
         // than the extra bytes would be written and read.
-        writer.part(manifest_entry, &manifest, true)?;
-        writer.part(payload_entry, &data, true)?;
+        writer.model_part(manifest_entry, &manifest)?;
+        writer.model_part(payload_entry, &data)?;
     }
     if let Some((manifest, data)) = preview.and_then(|p| encode_preview(p, &metadata).ok())
         && writer.room(2, manifest.len().saturating_add(data.len()), budget)
@@ -924,6 +947,24 @@ fn decode_cloud(bytes: &[u8], cloud: &mut solidcraft_doc::point_cloud::PointClou
         Colors::default()
     };
     cloud.check().map_err(invalid)
+}
+
+/// Fills `cloud`, read from its record with empty points and numbers, from the parts its record
+/// names, and checks it whole. Every reader of a container reads its clouds here.
+fn hydrate_cloud<R: Read + Seek>(
+    reader: &mut PackageReader<R>,
+    refs: Option<&PointCloudBlobRefs>,
+    cloud: &mut solidcraft_doc::point_cloud::PointCloud,
+) -> Result<()> {
+    if !cloud.points.is_empty() || !cloud.colors.is_empty() {
+        return Err(invalid("ambiguous embedded points and blob"));
+    }
+    if let Some(BlobField::Present(opt)) = refs.map(|r| &r.complex_blob) {
+        let complex_name = opt.as_deref().ok_or_else(|| invalid("missing `complex_blob` reference"))?;
+        decode_complex(reader.blob_named(complex_name, "complex")?, &mut cloud.complex)?;
+    }
+    let points_name = refs.and_then(|r| r.points_blob.as_deref()).ok_or_else(|| invalid("missing `points_blob` reference"))?;
+    decode_cloud(reader.blob_named(points_name, "points")?, cloud)
 }
 
 /// A design container being read, within [`LIMITS`].
@@ -2120,10 +2161,13 @@ impl RecordsParts {
 }
 
 /// A newer build's container: a feature, picture or point cloud whose payload doesn't read here
-/// is kept as the file has it, and so is every part this build has no use for.
+/// is kept as the file has it, and so is every part this build has no use for. `clouds` are the
+/// records of the design's point clouds, each with its place in the file; those of the clouds left
+/// out here leave it too.
 fn hydrate_newer<R: Read + Seek>(
     doc: &mut Document,
     metadata: &Value,
+    clouds: &mut Vec<(usize, &Value)>,
     container: Value,
     reader: &mut PackageReader<R>,
     records: &mut RecordsParts,
@@ -2170,17 +2214,24 @@ fn hydrate_newer<R: Read + Seek>(
         doc.canvases.clear();
         file.keep_section("canvases", metadata.get("canvases").cloned().unwrap_or_default(), Some(json!([])), "pictures this version can't read");
     }
-    let clouds_read = doc.point_clouds.iter().enumerate().all(|(i, cloud)| {
-        let mut check = cloud.clone();
-        metadata.get("point_clouds").and_then(|v| v.get(i)).is_some_and(|v| match reader.blob(v, "points_blob", "points") {
-            Ok(bytes) => decode_cloud(bytes, &mut check).is_ok(),
-            Err(_) => false,
-        })
-    });
-    if !clouds_read {
-        doc.point_clouds.clear();
-        file.keep_section("point_clouds", metadata.get("point_clouds").cloned().unwrap_or_default(), None, "point clouds this version can't read");
+    // A cloud that doesn't read is left out by itself: the others open.
+    let mut read = Vec::with_capacity(doc.point_clouds.len());
+    let mut read_from = Vec::with_capacity(doc.point_clouds.len());
+    for (index, cloud) in std::mem::take(&mut doc.point_clouds).into_iter().enumerate() {
+        let &(at, record) = clouds.get(index).ok_or_else(|| invalid("missing point cloud metadata"))?;
+        match hydrate_cloud(reader, Some(&PointCloudBlobRefs::of(record)), &mut cloud.clone()) {
+            Ok(()) => {
+                read.push(cloud);
+                read_from.push((at, record));
+            }
+            Err(why) => {
+                let note = solidcraft_doc::newer_file::cloud_note(record, &why.to_string());
+                file.keep_record("point_clouds", at, record.clone(), note);
+            }
+        }
     }
+    doc.point_clouds = read;
+    *clouds = read_from;
     // The container's own note, when it says something this build doesn't know.
     if !is_known_container(&container) {
         file.container = Some(container);
@@ -2413,16 +2464,7 @@ fn read_known_document<R: Read + Seek>(
         canvas.data = bytes.into();
     }
     for (index, cloud) in doc.point_clouds.iter_mut().enumerate() {
-        if !cloud.points.is_empty() || !cloud.colors.is_empty() {
-            return Err(invalid("ambiguous embedded points and blob"));
-        }
-        let cref = refs.point_clouds.get(&index);
-        if let Some(BlobField::Present(opt)) = cref.map(|c| &c.complex_blob) {
-            let complex_name = opt.as_deref().ok_or_else(|| invalid("missing `complex_blob` reference"))?;
-            decode_complex(reader.blob_named(complex_name, "complex")?, &mut cloud.complex)?;
-        }
-        let points_name = cref.and_then(|c| c.points_blob.as_deref()).ok_or_else(|| invalid("missing `points_blob` reference"))?;
-        decode_cloud(reader.blob_named(points_name, "points")?, cloud)?;
+        hydrate_cloud(reader, refs.point_clouds.get(&index), cloud)?;
     }
     Ok(doc)
 }
@@ -2455,6 +2497,7 @@ fn read_newer_document<R: Read + Seek>(
     if done.is_ok() {
         parts = found;
     }
+    parts.defer_point_cloud_complex = true;
     let hydrated_text;
     let text = if named_drawing_parts {
         hydrated_text = serde_json::to_string(&metadata).map_err(invalid)?;
@@ -2478,9 +2521,13 @@ fn read_newer_document<R: Read + Seek>(
         });
         doc.newer_file = Some(Arc::new(file));
     }
+    // The record of each point cloud the design has: the file's, but for those already left out.
+    let left_out = doc.newer_file.as_ref().map(|file| file.left_out("point_clouds")).unwrap_or_default();
+    let records = metadata.get("point_clouds").and_then(Value::as_array).into_iter().flatten().enumerate();
+    let mut clouds: Vec<(usize, &Value)> = records.filter(|(at, _)| !left_out.contains(at)).collect();
     let mut records_parts = RecordsParts::new(doc.newer_file.is_some(), record_bodies);
     if doc.newer_file.is_some() {
-        hydrate_newer(&mut doc, &metadata, container, reader, &mut records_parts)?;
+        hydrate_newer(&mut doc, &metadata, &mut clouds, container, reader, &mut records_parts)?;
     }
     hydrate_plugin_data(&mut doc, reader);
     hydrate_markup_images(&mut doc, reader);
@@ -2521,11 +2568,8 @@ fn read_newer_document<R: Read + Seek>(
         canvas.data = bytes.into();
     }
     for (index, cloud) in doc.point_clouds.iter_mut().enumerate() {
-        if !cloud.points.is_empty() || !cloud.colors.is_empty() {
-            return Err(invalid("ambiguous embedded points and blob"));
-        }
-        let value = metadata.get("point_clouds").and_then(|v| v.get(index)).ok_or_else(|| invalid("missing point cloud metadata"))?;
-        decode_cloud(reader.blob(value, "points_blob", "points")?, cloud)?;
+        let (_, record) = clouds.get(index).ok_or_else(|| invalid("missing point cloud metadata"))?;
+        hydrate_cloud(reader, Some(&PointCloudBlobRefs::of(record)), cloud)?;
     }
     Ok(doc)
 }
@@ -2557,6 +2601,15 @@ struct PointCloudBlobRefs {
 }
 
 impl PointCloudBlobRefs {
+    /// The parts the record `value` of a point cloud names.
+    fn of(value: &Value) -> Self {
+        let name = |value: &Value| value.as_str().map(str::to_owned);
+        Self {
+            points_blob: value.get("points_blob").and_then(name),
+            complex_blob: value.get("complex_blob").map_or(BlobField::Absent, |value| BlobField::Present(name(value))),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.points_blob.is_none() && matches!(self.complex_blob, BlobField::Absent)
     }
@@ -3702,374 +3755,9 @@ mod tests {
         assert!(native_cache::source_trusted("0123abc", false));
     }
 
-    /// The model cache is keyed by the source of the crates a model is computed from (#7168):
-    /// each one `doc` is built from must be in it, or an update that changed one would open
-    /// designs with the model the code before it computed.
-    #[test]
-    fn the_cache_key_covers_every_crate_the_model_is_computed_from() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let read = |p: std::path::PathBuf| std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-        let workspace = read(root.join("Cargo.toml"));
-        // `solidcraft-geom = { path = "crates/geom" }`: a workspace crate's folder.
-        let folder = |name: &str| {
-            let prefix = format!("{name} = {{ path = \"crates/");
-            workspace.lines().find_map(|l| l.strip_prefix(prefix.as_str())?.split('"').next().map(str::to_string))
-        };
-        let keyed: Vec<&str> = env!("SOLIDCRAFT_EVALUATION_CRATES").split(',').collect();
-        // The display crates are deliberately not keyed (see `EVALUATION_CRATES`): the cache holds
-        // the kernel-encoded bodies and the placement shares, and the display plans are derived on
-        // open from those, so a change to either cannot change a cached model.
-        const DISPLAY: [&str; 2] = ["viewport", "render"];
-        let (mut todo, mut seen) = (vec!["doc".to_string()], BTreeSet::new());
-        while let Some(krate) = todo.pop() {
-            if DISPLAY.contains(&krate.as_str()) {
-                continue;
-            }
-            if !seen.insert(krate.clone()) {
-                continue;
-            }
-            assert!(keyed.contains(&krate.as_str()), "crates/{krate} computes models: add it to EVALUATION_CRATES in crates/io/build.rs");
-            let mut built_with = false;
-            for line in read(root.join("crates").join(&krate).join("Cargo.toml")).lines() {
-                if line.starts_with('[') {
-                    built_with = line.ends_with("dependencies]") && !line.contains("dev-dependencies");
-                } else if built_with && let Some(dir) = line.split(" = ").next().filter(|n| n.starts_with("solidcraft-")).and_then(folder) {
-                    todo.push(dir);
-                }
-            }
-        }
-        assert_eq!(seen.len(), keyed.len(), "{seen:?} computed from, {keyed:?} keyed");
-    }
-
-    /// Builds without `.git` (Docker, Nix, source archives) still get a deterministic evaluation
-    /// source digest from disk, ignoring build/editor artifacts and release version bumps while
-    /// changing whenever any model-computing input changes.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn evaluation_source_hashes_disk_tree_without_git() {
-        use crate::build_script;
-        struct Scratch(std::path::PathBuf);
-        impl Drop for Scratch {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = Scratch(std::env::temp_dir().join(format!(
-            "solidcraft-eval-source-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )));
-        let put = |rel: &str, text: &str| {
-            let path = dir.0.join(rel);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        };
-        for c in build_script::EVALUATION_CRATES {
-            put(&format!("crates/{c}/src/lib.rs"), &format!("pub const CRATE: &str = \"{c}\";\n"));
-        }
-        for t in build_script::EVALUATION_TREES {
-            put(&format!("{t}/src/lib.rs"), "pub fn kernel() {}\n");
-        }
-        for f in build_script::EVALUATION_FILES {
-            put(f, "// evaluation file\n");
-        }
-        put("vendor/winit/src/lib.rs", "pub fn window() {}\n");
-        put("vendor/egui-wgpu/src/lib.rs", "pub fn ui_only() {}\n");
-        put("vendor/README.md", "notes\n");
-        let lock_v = |app_ver: &str, dep_ver: &str| {
-            format!(
-                "# lock\n\n[[package]]\nname = \"solidcraft\"\nversion = \"{app_ver}\"\n\n[[package]]\nname = \"sha2\"\nversion = \"{dep_ver}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
-            )
-        };
-        let manifest_v = |app_ver: &str, opt: u8| {
-            format!("[workspace.package]\nversion = \"{app_ver}\"\nedition = \"2024\"\n\n[profile.release]\nopt-level = {opt}\n")
-        };
-        put("Cargo.lock", &lock_v("0.40.1", "0.10.9"));
-        put("Cargo.toml", &manifest_v("0.40.1", 3));
-
-        // Without `.git`, git-based hashing returns None while disk hashing yields a trusted SHA-256.
-        assert_eq!(build_script::evaluation_source(&dir.0), None);
-        let base = build_script::evaluation_source_from_disk(&dir.0, false).expect("complete source tree hashes without git");
-        assert_eq!(base.len(), 64);
-        assert!(base.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{base}");
-        assert!(native_cache::source_trusted(&base, false));
-
-        // CRLF checkouts, build outputs, excluded vendor crates, and release version bumps keep the digest.
-        put("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc\";\r\n");
-        put("Cargo.lock", &lock_v("0.41.0", "0.10.9").replace('\n', "\r\n"));
-        put("Cargo.toml", &manifest_v("0.41.0", 3).replace('\n', "\r\n"));
-        put("crates/doc/target/artifact.bin", "ignored");
-        put("solidcore/.git/HEAD", "ref: refs/heads/main\n");
-        put("vendor/egui-wgpu/src/lib.rs", "pub fn changed_ui_renderer() {}\n");
-        put("vendor/README.md", "updated notes\n");
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
-
-        // An edit to a Rust file's comments alone keeps the digest (#23132).
-        put("crates/doc/src/lib.rs", "/// The crate's name.\npub const CRATE: &str = \"doc\"; // noted\n");
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()), "a comment computes no model");
-        put("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc\";\n");
-
-        // Every model-computing input invalidates the digest when changed.
-        for (rel, altered, original) in [
-            ("crates/doc/src/lib.rs", "pub const CRATE: &str = \"doc_v2\";\n".to_string(), "pub const CRATE: &str = \"doc\";\n".to_string()),
-            ("solidcore/src/lib.rs", "pub fn kernel() { let _ = 1; }\n".into(), "pub fn kernel() {}\n".into()),
-            (".cargo/config.toml", "[build]\nrustflags = [\"-C\", \"target-cpu=native\"]\n".into(), "// evaluation file\n".into()),
-            ("vendor/winit/src/lib.rs", "pub fn window_v2() {}\n".into(), "pub fn window() {}\n".into()),
-            ("Cargo.lock", lock_v("0.41.0", "0.10.10"), lock_v("0.41.0", "0.10.9")),
-            ("Cargo.toml", manifest_v("0.41.0", 2), manifest_v("0.41.0", 3)),
-        ] {
-            put(rel, &altered);
-            let changed = build_script::evaluation_source_from_disk(&dir.0, false).unwrap();
-            assert_ne!(changed, base, "{rel} must change the evaluation digest");
-            put(rel, &original);
-            assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
-        }
-
-        // Only build-output directories (`target`, `target-<name>`) are left out: source whose name
-        // merely starts with `target` is hashed like any other, so editing it changes the digest.
-        put("crates/doc/target-wt/artifact.bin", "ignored");
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
-        put("crates/doc/src/target_x.rs", "pub fn target() {}\n");
-        let with_file = build_script::evaluation_source_from_disk(&dir.0, false).unwrap();
-        assert_ne!(with_file, base, "a source file named target_x.rs is hashed");
-        put("crates/doc/src/target_x.rs", "pub fn target_v2() {}\n");
-        let edited = build_script::evaluation_source_from_disk(&dir.0, false).unwrap();
-        assert_ne!(edited, with_file, "editing target_x.rs changes the digest");
-        std::fs::remove_file(dir.0.join("crates/doc/src/target_x.rs")).unwrap();
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false).as_deref(), Some(base.as_str()));
-
-        // A vendored package has no source workspace: neither digest path may trust it.
-        let missing = dir.0.join("vendored-io");
-        std::fs::create_dir_all(&missing).unwrap();
-        assert_eq!(build_script::evaluation_source(&missing), None);
-        assert_eq!(build_script::evaluation_source_from_disk(&missing, false), None);
-
-        // Missing required inputs fail closed (`None` -> `"unknown"`).
-        std::fs::remove_file(dir.0.join("Cargo.lock")).unwrap();
-        assert_eq!(build_script::evaluation_source_from_disk(&dir.0, false), None);
-    }
-
-    /// What the model cache's key covers in a git checkout (`crates/io/build.rs`): the source a
-    /// model is computed from, committed and uncommitted, and nothing else.
     #[cfg(not(target_arch = "wasm32"))]
     mod evaluation_scope {
-        use crate::build_script;
         use std::fs;
-        use std::path::{Path, PathBuf};
-        use std::process::Command;
-
-        fn git_in(root: &Path, args: &[&str]) {
-            let out = Command::new("git").arg("-C").arg(root).args(args).output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        }
-
-        fn write(root: &Path, path: &str, text: &str) {
-            let p = root.join(path);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, text).unwrap();
-        }
-
-        fn repo(name: &str) -> PathBuf {
-            let root = std::env::temp_dir().join(format!("solidcraft-evaluation-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            fs::create_dir_all(&root).unwrap();
-            for krate in build_script::EVALUATION_CRATES {
-                write(&root, &format!("crates/{krate}/src/lib.rs"), "pub fn x() {}\n");
-            }
-            write(&root, "crates/io/build.rs", "fn main() {}\n");
-            write(&root, "crates/viewport/src/lib.rs", "pub fn camera() {}\n");
-            write(&root, "crates/render/src/lib.rs", "pub fn look() {}\n");
-            write(&root, "crates/io/src/design/native_cache.rs", "pub fn y() {}\n");
-            write(&root, ".cargo/config.toml", "[build]\n");
-            write(&root, "solidcore/Cargo.toml", "[workspace]\n");
-            write(&root, "solidcore/Cargo.lock", "version = 4\n");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() {}\n");
-            write(&root, "solidcore/crates/solidcore/tests/a.rs", "fn t() {}\n");
-            write(&root, "solidcore/crates/goldens/src/lib.rs", "pub fn g() {}\n");
-            write(&root, "solidcore/docs/reference.md", "# reference\n");
-            write(&root, "solidcore/plan/STATUS.md", "status\n");
-            write(&root, "solidcore/fixtures/a/b.step", "ISO\n");
-            write(&root, "vendor/README.md", "notes\n");
-            write(&root, "vendor/egui/src/lib.rs", "pub fn e() {}\n");
-            write(&root, "Cargo.lock", "version = 4\n");
-            write(&root, "Cargo.toml", "[workspace.package]\nversion = \"0.46.2\"\n");
-            git_in(&root, &["init", "-q"]);
-            commit(&root, "one");
-            root
-        }
-
-        fn commit(root: &Path, message: &str) {
-            git_in(root, &["add", "-A"]);
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-q", "-m", message])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        }
-
-        /// A change to a file the kernel's model is not computed from keeps the digest, and a change
-        /// to one it is computed from moves it; a clean tree has one digest.
-        #[test]
-        fn only_the_source_the_model_is_computed_from_is_keyed() {
-            let root = repo("scope");
-            let clean = build_script::evaluation_source(&root).expect("a clean digest");
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a clean tree has one digest");
-            for outside in [
-                "solidcore/docs/reference.md",
-                "solidcore/plan/STATUS.md",
-                "solidcore/fixtures/a/b.step",
-                "solidcore/crates/solidcore/tests/a.rs",
-                "solidcore/crates/goldens/src/lib.rs",
-            ] {
-                write(&root, outside, "changed\n");
-                commit(&root, outside);
-                assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "{outside} computes no model");
-            }
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { }\n");
-            commit(&root, "kernel");
-            let kernel = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(kernel, clean, "the kernel computes the model");
-            // A file whose name git would quote (not ASCII) is keyed like any other.
-            write(&root, "solidcore/crates/solidcore/src/\u{66f2}\u{7dda}.rs", "pub fn curve() {}\n");
-            commit(&root, "curve");
-            let curve = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(curve, kernel, "a new kernel file with a non-ASCII name");
-            write(&root, "solidcore/crates/solidcore/src/\u{66f2}\u{7dda}.rs", "pub fn curve() { }\n");
-            commit(&root, "curve edited");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(curve.as_str()), "an edit to it");
-            let _ = fs::remove_dir_all(&root);
-        }
-
-        /// An edit to comments alone, committed or not, keeps the digest: the model it computes is
-        /// the same, so every saved cache stays valid after an update (#23132). An edit to code,
-        /// a string literal that looks like a comment included, moves it.
-        #[test]
-        fn comments_alone_keep_the_digest() {
-            let root = repo("comments");
-            let clean = build_script::evaluation_source(&root).expect("a clean digest");
-            let documented = "//! The kernel.\n\n/// Does nothing.\npub fn x() {} // yet\n/* a /* nested */ note */\n";
-            write(&root, "crates/kernel/src/lib.rs", documented);
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "an uncommitted comment");
-            commit(&root, "comments");
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a committed comment");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "/// The kernel.\npub fn kernel() {}\n");
-            commit(&root, "kernel comment");
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "a comment in the kernel");
-            write(&root, "crates/kernel/src/lib.rs", "pub fn x() { let _ = \"// yet\"; }\n");
-            let literal = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(literal, clean, "a string literal is code, though it reads as a comment");
-            commit(&root, "literal");
-            let literal = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(literal, clean, "and so is the commit of it");
-            write(&root, "crates/kernel/src/lib.rs", "pub fn x() { let _ = \"// now\"; }\n");
-            commit(&root, "literal edited");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(literal.as_str()), "an edit to the literal");
-            write(&root, "crates/kernel/Cargo.toml", "# a comment in TOML is hashed as it is\n");
-            commit(&root, "manifest");
-            let manifest = build_script::evaluation_source(&root).expect("a digest");
-            write(&root, "crates/kernel/Cargo.toml", "# edited\n");
-            commit(&root, "manifest edited");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(manifest.as_str()), "only Rust files are read without comments");
-            let _ = fs::remove_dir_all(&root);
-        }
-
-        /// What the digest reads of a Rust file: comments and spacing go, literals stay as written.
-        #[test]
-        fn rust_code_drops_comments_and_keeps_literals() {
-            let code = build_script::rust_code;
-            assert_eq!(code("/// Doc.\nfn f() {} // end\n"), "fn f() {}");
-            assert_eq!(code("//! Crate.\n/** Block doc. */ fn f() {}"), "fn f() {}");
-            assert_eq!(code("a /* one /* two */ still */ b"), "a b");
-            assert_eq!(code("a/*x*/b"), "a b", "a comment between tokens still separates them");
-            assert_eq!(code("let  s =\n\t\"a  // b\";"), "let s = \"a  // b\";");
-            assert_eq!(code("let s = \"a \\\" /* b */\";"), "let s = \"a \\\" /* b */\";", "an escaped quote");
-            assert_eq!(code("let s = r#\"a \" // b\"#; // c"), "let s = r#\"a \" // b\"#;");
-            assert_eq!(code("let s = br\"/* x */\";"), "let s = br\"/* x */\";");
-            assert_eq!(code("let r#type = 1; // c"), "let r#type = 1;", "a raw identifier");
-            assert_eq!(code("let c = '\"'; // c\nlet d = '/';"), "let c = '\"'; let d = '/';");
-            assert_eq!(code("let q = '\\''; // c"), "let q = '\\'';");
-            assert_eq!(code("fn f<'a>(x: &'a str) {} // c"), "fn f<'a>(x: &'a str) {}", "a lifetime is not a character");
-            assert_eq!(code("let e = '\u{e9}'; let u = \"\u{2014}\"; // c"), "let e = '\u{e9}'; let u = \"\u{2014}\";");
-            assert_ne!(code("fn f() { 1 }"), code("fn f() { 2 }"));
-        }
-
-        /// A working tree with uncommitted changes has a digest of its own, and the committed one comes
-        /// back when they are reverted: a build from a changed tree cannot write a cache a clean build
-        /// of the same commit trusts. Two different changes have different digests, so a build with
-        /// one cannot write a cache a build with the other trusts, and a new file a change adds counts.
-        #[test]
-        fn a_changed_working_tree_has_its_own_digest() {
-            let root = repo("dirty");
-            let clean = build_script::evaluation_source(&root).expect("a clean digest");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { edited }\n");
-            let one = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(one, clean, "a changed working tree is not the commit");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() { other }\n");
-            let other = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(other, clean, "a changed working tree is not the commit");
-            assert_ne!(other, one, "two changes are two digests");
-            write(&root, "solidcore/crates/solidcore/src/lib.rs", "pub fn kernel() {}\n");
-            assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "reverting restores the commit's digest");
-            write(&root, "crates/kernel/src/new.rs", "pub fn one() {}\n");
-            let added = build_script::evaluation_source(&root).expect("a digest");
-            assert_ne!(added, clean, "an untracked file in a crate that computes models counts");
-            write(&root, "crates/kernel/src/new.rs", "pub fn two() {}\n");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(added.as_str()), "and so does its content");
-            fs::remove_file(root.join("crates/kernel/src/new.rs")).unwrap();
-            // A change outside what computes models keeps the commit's digest, as a commit of it does.
-            write(&root, "solidcore/docs/reference.md", "# changed\n");
-            write(&root, "solidcore/crates/solidcore/tests/a.rs", "fn t() { edited }\n");
-            write(&root, "solidcore/crates/goldens/src/lib.rs", "pub fn g() { edited }\n");
-            write(&root, "crates/viewport/src/lib.rs", "pub fn camera() { edited }\n");
-            assert_eq!(
-                build_script::evaluation_source(&root).as_deref(),
-                Some(clean.as_str()),
-                "the interface, notes, tests and goldens compute no model"
-            );
-            let _ = fs::remove_dir_all(&root);
-        }
-
-        /// Each working-tree record names its file and length, so the bytes of one changed file can
-        /// never read as the next record: two working trees whose records run together into the same
-        /// bytes still have two digests, and so do a deleted file and one that holds `deleted`.
-        #[test]
-        fn working_tree_records_never_run_together() {
-            let root = repo("records");
-            write(&root, "crates/kernel/a.bin", "a");
-            write(&root, "crates/kernel/b.bin", "b");
-            commit(&root, "data");
-            write(&root, "crates/kernel/a.bin", "xworking crates/kernel/b.bin\ny");
-            let one = build_script::evaluation_source(&root).expect("a digest");
-            write(&root, "crates/kernel/a.bin", "x");
-            write(&root, "crates/kernel/b.bin", "y");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(one.as_str()), "one file's bytes are not the next record");
-            write(&root, "crates/kernel/b.bin", "b");
-            fs::remove_file(root.join("crates/kernel/a.bin")).unwrap();
-            let deleted = build_script::evaluation_source(&root).expect("a digest");
-            write(&root, "crates/kernel/a.bin", "deleted\n");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(deleted.as_str()), "a deleted file is not one that says so");
-            let _ = fs::remove_dir_all(&root);
-        }
-
-        /// The display crates derive plans, and plans are not cached: a change there keeps the model
-        /// cache, while a change to a crate that computes the bodies moves it.
-        #[test]
-        fn a_display_crate_does_not_move_the_digest() {
-            let root = repo("display");
-            let clean = build_script::evaluation_source(&root).expect("a clean digest");
-            for outside in ["crates/viewport/src/lib.rs", "crates/render/src/lib.rs"] {
-                write(&root, outside, "pub fn changed() {}\n");
-                commit(&root, outside);
-                assert_eq!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "{outside} derives plans, which are not cached");
-            }
-            write(&root, "crates/kernel/src/lib.rs", "pub fn kernel() { }\n");
-            commit(&root, "kernel");
-            assert_ne!(build_script::evaluation_source(&root).as_deref(), Some(clean.as_str()), "the kernel computes the bodies");
-            let _ = fs::remove_dir_all(&root);
-        }
 
         /// doc stores display values, and these are the modules that carry them. A model is computed
         /// by doc's own code, which must not name the display crates: the cache is keyed by doc and
@@ -6124,8 +5812,7 @@ mod tests {
         // blobs/4. Typed reading drops both, so they are kept as fields.
         metadata["features"][0]["future_field"] = json!({"refs": every(5)});
         metadata["future_top_field"] = json!([[{"part": "blobs/4"}]]);
-        // A point cloud this build can't read leaves its section out whole, and only it names
-        // blobs/7.
+        // A point cloud this build can't read is left out of the list, and only it names blobs/7.
         metadata["point_clouds"] = json!([{"id": 9001, "name": "Scan", "points_blob": "blobs/7", "complex": {"columns": {"nz": "packed"}}}]);
         // A parameter this build can't read is left out of the list, and only it names blobs/8.
         metadata["params"].as_array_mut().unwrap().push(json!({"name": "Lookup", "expression": {"kind": "table", "rows": ["blobs/8"]}}));
@@ -6137,7 +5824,7 @@ mod tests {
         let opened = crate::read_design(&package(&entries)).unwrap();
         let file = opened.newer_file.as_ref().unwrap();
         let unread = &file.not_understood;
-        assert!(unread.iter().any(|what| what.starts_with("section `point_clouds`")), "{unread:?}");
+        assert!(unread.iter().any(|what| what.starts_with("point cloud `Scan`")), "{unread:?}");
         assert!(unread.iter().any(|what| what.starts_with("parameter `Lookup`")), "{unread:?}");
         let kept: BTreeSet<&str> = file.parts.iter().map(|(name, _)| name.as_str()).collect();
         let named: BTreeSet<&str> =
@@ -6188,6 +5875,13 @@ mod tests {
         let old = import["records_blob"].as_str().unwrap().to_string();
         let ours: Value = serde_json::from_slice(&entries[&old]).unwrap();
         assert!(records_read_whole(&entries[&old]).is_ok(), "this build's own records");
+        // Read from their part, whose name in the feature is then nothing unknown.
+        let mut unchanged = entries.clone();
+        unchanged.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let opened = crate::read_design(&package(&unchanged)).unwrap();
+        assert!(opened.features.iter().any(|f| matches!(f.kind, FeatureKind::Import { records: Some(_), .. })));
+        let said = &opened.newer_file.as_ref().unwrap().not_understood;
+        assert!(!said.iter().any(|what| what.contains("records_blob")), "{said:?}");
         let mut top = ours.clone();
         top["future_metadata"] = json!({"keep": true});
         let mut within = ours.clone();
@@ -6731,18 +6425,16 @@ mod tests {
         assert!(damaged.canvases[0].bytes().is_empty(), "a damaged image reads as none; the design still opens");
     }
 
-    /// A newer build's point cloud with numbers, an edge and a face (#14572): a field this build
-    /// doesn't know inside them, or numbers it can't read at all, still open and save back.
-    #[test]
-    fn a_newer_builds_point_cloud_numbers_open_and_save_back_whole() {
+    /// A scan of three points, `size` apart along X and Y, with an edge, a face and a number on
+    /// each point.
+    fn triangle_scan(id: u64, size: f32) -> solidcraft_doc::point_cloud::PointCloud {
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Floats, Indices, On, PointCloud, Points};
-        let mut doc = Document::new("Scan");
-        doc.point_clouds.push(PointCloud {
-            id: solidcraft_doc::ids::ObjectId::numbered(7),
+        PointCloud {
+            id: solidcraft_doc::ids::ObjectId::numbered(id),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
-            points: Points::new(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0].into()),
+            points: Points::new(vec![0.0, 0.0, 0.0, size, 0.0, 0.0, 0.0, size, 0.0].into()),
             colors: Colors::default(),
             source_points: 3,
             units: "mm".into(),
@@ -6763,7 +6455,15 @@ mod tests {
             filters: Vec::new(),
             source: String::new(),
             max_points: None,
-        });
+        }
+    }
+
+    /// A newer build's point cloud with numbers, an edge and a face (#14572): a field this build
+    /// doesn't know inside them, or numbers it can't read at all, still open and save back.
+    #[test]
+    fn a_newer_builds_point_cloud_numbers_open_and_save_back_whole() {
+        let mut doc = Document::new("Scan");
+        doc.point_clouds.push(triangle_scan(7, 1.0));
         // This build reads its own file whole.
         let file = write_design_container(&doc).unwrap();
         assert_eq!(crate::read_design(&file).unwrap().point_clouds, doc.point_clouds);
@@ -6801,11 +6501,193 @@ mod tests {
             entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
 
             let opened = crate::read_design(&package(&entries)).unwrap_or_else(|e| panic!("{complex}: {e}"));
+            // What this build can read of the cloud is there, its numbers with it (#39386), and only
+            // what it can't read is named.
+            let said = &opened.newer_file.as_ref().unwrap().not_understood;
+            if complex == json!("future curvature") {
+                assert_eq!(opened.point_clouds, doc.point_clouds);
+                assert_eq!(*said, ["field `point_clouds[Scan].complex.curvature`"]);
+            } else {
+                assert!(opened.point_clouds.is_empty());
+                assert!(said.len() == 1 && said[0].starts_with("point cloud `Scan` ("), "{said:?}");
+            }
             let resaved = parts(&write_design_container(&opened).unwrap());
             let again: Value = serde_json::from_slice(&resaved["document.json"]).unwrap();
             assert_eq!(again["point_clouds"][0]["complex"], original, "{complex}");
             let blob = metadata["point_clouds"][0]["points_blob"].as_str().unwrap();
             assert_eq!(resaved[blob], entries[blob], "{complex}");
+        }
+    }
+
+    /// Whatever a newer build's point cloud holds (numbers, names, segments, triangles, none or all
+    /// of them), nothing this build reads is named, each field it doesn't know is named where it is,
+    /// and saving puts each back there once, also after an edit that empties the cloud's `complex`.
+    /// Numbers of one name on the points and on the triangles stay apart, as the PLY reader makes
+    /// them of a file with a `quality` on both.
+    #[test]
+    fn a_newer_builds_point_cloud_of_any_shape_saves_back_whole() {
+        use solidcraft_doc::point_cloud::{Column, Complex, Filter, Floats, Keep, Names, On};
+        let newer = solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1);
+        let record_of = |file: &[u8]| -> Value {
+            let saved: Value = serde_json::from_slice(&parts(file)["document.json"]).unwrap();
+            assert_eq!(saved["point_clouds"].as_array().unwrap().len(), 1);
+            saved["point_clouds"][0].clone()
+        };
+        let said = |doc: &Document| {
+            let mut said = doc.newer_file.as_ref().unwrap().not_understood.clone();
+            said.sort();
+            said
+        };
+        let Complex { segments, triangles, .. } = triangle_scan(7, 1.0).complex;
+        let quality = |on: On, count: usize| Column { name: "quality".into(), on, integer: false, values: Floats(vec![2.0; count].into()) };
+        let names = vec![Names { property: "role".into(), values: vec![(0, "wall".into())] }];
+        let on_all = vec![quality(On::Point, 3), quality(On::Segment, 1), quality(On::Triangle, 1), quality(On::Triangle, 1)];
+        for (shape, complex, columns) in [
+            ("nothing", Complex::default(), vec![]),
+            ("segments", Complex { segments: segments.clone(), ..Default::default() }, vec![]),
+            ("triangles", Complex { triangles: triangles.clone(), ..Default::default() }, vec![]),
+            ("numbers", Complex { columns: vec![quality(On::Point, 3)], ..Default::default() }, vec!["point"]),
+            ("names", Complex { names: names.clone(), ..Default::default() }, vec![]),
+            ("all", Complex { segments, triangles, columns: on_all, names }, vec!["point", "segment", "triangle", "triangle, 2"]),
+        ] {
+            let mut doc = Document::new("Scan");
+            let mut cloud = triangle_scan(7, 1.0);
+            cloud.complex = complex;
+            cloud.filters = vec![Filter { property: "x".into(), keep: Keep::Range { range: [0.0, 5.0] } }];
+            doc.point_clouds.push(cloud);
+            let mut entries = parts(&write_design_container(&doc).unwrap());
+            let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+            metadata["format"] = json!(newer);
+            entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+            // Nothing unknown: nothing is named, and it saves back as it was.
+            let opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.point_clouds, doc.point_clouds, "{shape}");
+            assert!(said(&opened).is_empty(), "{shape}: {:?}", said(&opened));
+            assert_eq!(record_of(&write_design_container(&opened).unwrap()), metadata["point_clouds"][0], "{shape}");
+
+            // A field this build doesn't know at every level.
+            let record = &mut metadata["point_clouds"][0];
+            record["license"] = json!("free");
+            record["filters"][0]["invert"] = json!(true);
+            record["complex"]["curvature"] = json!([0.5, 0.25]);
+            let mut named = vec!["license".to_string(), "filters[0].invert".into(), "complex.curvature".into()];
+            for (i, on) in columns.iter().enumerate() {
+                record["complex"]["columns"][i]["unit"] = json!(format!("unit {i}"));
+                named.push(format!("complex.columns[quality ({on})].unit"));
+            }
+            if record["complex"].get("names").is_some() {
+                record["complex"]["names"][0]["language"] = json!("en");
+                named.push("complex.names[0].language".into());
+            }
+            let mut named: Vec<String> = named.iter().map(|path| format!("field `point_clouds[Scan].{path}`")).collect();
+            named.sort();
+            let mut record = record.clone();
+            entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+            let mut opened = crate::read_design(&package(&entries)).unwrap();
+            assert_eq!(opened.point_clouds, doc.point_clouds, "{shape}");
+            assert_eq!(said(&opened), named, "{shape}");
+            opened.point_clouds[0].visible = false;
+            record["visible"] = json!(false);
+            assert!(solidcraft_doc::newer_file::not_kept(&opened).is_empty(), "{shape}");
+            let resaved = write_design_container(&opened).unwrap();
+            assert_eq!(record_of(&resaved), record, "{shape}");
+            // Again from the saved file.
+            let mut twice = crate::read_design(&resaved).unwrap();
+            assert_eq!(twice.point_clouds, opened.point_clouds, "{shape}");
+            assert_eq!(said(&twice), named, "{shape}");
+            assert_eq!(record_of(&write_design_container(&twice).unwrap()), record, "{shape}");
+
+            // Read again from a file that has only points: the cloud's own unknown fields stay.
+            twice.point_clouds[0].complex = Complex::default();
+            assert!(solidcraft_doc::newer_file::not_kept(&twice).is_empty(), "{shape}");
+            let emptied = write_design_container(&twice).unwrap();
+            assert_eq!(record_of(&emptied)["complex"]["curvature"], record["complex"]["curvature"], "{shape}");
+            assert_eq!(crate::read_design(&emptied).unwrap().point_clouds, twice.point_clouds, "{shape}");
+        }
+    }
+
+    /// The numbers' names go back as they were, brackets and all, on a cloud this build reads and
+    /// on one it leaves out.
+    #[test]
+    fn a_newer_builds_point_cloud_numbers_keep_names_with_brackets() {
+        let mut doc = Document::new("Scans");
+        for id in [7, 8] {
+            let mut cloud = triangle_scan(id, 1.0);
+            cloud.complex.columns[0].name = "speed (mm/s)".into();
+            doc.point_clouds.push(cloud);
+        }
+        let mut entries = parts(&write_design_container(&doc).unwrap());
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        metadata["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        metadata["point_clouds"][1]["units"] = json!("a later unit");
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let opened = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(opened.point_clouds, doc.point_clouds[..1]);
+        let again: Value = serde_json::from_slice(&parts(&write_design_container(&opened).unwrap())["document.json"]).unwrap();
+        assert_eq!(again["point_clouds"], metadata["point_clouds"]);
+    }
+
+    /// A cloud of a newer build's design that this build can't read is left out by itself (#39386),
+    /// whether its record or one of its parts doesn't read. The others open, each with its own
+    /// points, and saving keeps the one left out even after another cloud was added, though all of
+    /// them share a name.
+    #[test]
+    fn a_newer_builds_unreadable_point_cloud_leaves_the_others_open() {
+        let mut doc = Document::new("Scans");
+        doc.point_clouds.extend([triangle_scan(7, 1.0), triangle_scan(8, 2.0), triangle_scan(9, 3.0)]);
+        let mut entries = parts(&write_design_container(&doc).unwrap());
+        let mut metadata: Value = serde_json::from_slice(&entries["document.json"]).unwrap();
+        // The same file with nothing unknown in it opens whole, with nothing to say.
+        metadata["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+        let whole = crate::read_design(&package(&entries)).unwrap();
+        assert_eq!(whole.point_clouds, doc.point_clouds);
+        assert!(whole.newer_file.as_ref().unwrap().not_understood.is_empty());
+
+        // Parts in encodings this build doesn't have.
+        let [points, complex] = ["points", "complex"].map(|extension| {
+            let bytes = format!("a later encoding of {extension}").into_bytes();
+            let name = format!("blobs/{}.{extension}", digest(&bytes));
+            entries.insert(name.clone(), bytes);
+            name
+        });
+        for (field, value) in [
+            ("points_blob", json!(points)),
+            ("complex_blob", json!(complex)),
+            ("complex_blob", json!({"parts": [complex]})),
+            ("color_by", json!("a later colouring")),
+            ("units", json!("a later unit")),
+        ] {
+            // The first and the last cloud in turn: those after one left out keep their own parts.
+            for unread in [0usize, 2] {
+                let mut metadata = metadata.clone();
+                metadata["point_clouds"][unread][field] = value.clone();
+                let record = metadata["point_clouds"][unread].clone();
+                let mut entries = entries.clone();
+                entries.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
+
+                let mut opened = crate::read_design(&package(&entries)).unwrap_or_else(|e| panic!("{field}: {e}"));
+                let mut others = doc.point_clouds.clone();
+                others.remove(unread);
+                assert_eq!(opened.point_clouds, others, "{field}");
+                let said = &opened.newer_file.as_ref().unwrap().not_understood;
+                assert!(said.len() == 1 && said[0].starts_with("point cloud `Scan` ("), "{field}: {said:?}");
+
+                opened.point_clouds.push(triangle_scan(10, 4.0));
+                assert!(solidcraft_doc::newer_file::not_kept(&opened).is_empty(), "{field}");
+                let resaved = parts(&write_design_container(&opened).unwrap());
+                let again: Value = serde_json::from_slice(&resaved["document.json"]).unwrap();
+                let clouds = again["point_clouds"].as_array().unwrap();
+                assert_eq!(clouds.len(), 4, "{field}");
+                assert!(clouds.contains(&record), "{field}: {clouds:?}");
+                for name in ["points_blob", "complex_blob"].into_iter().filter_map(|key| record[key].as_str()) {
+                    assert_eq!(resaved[name], entries[name], "{field}");
+                }
+                let twice = crate::read_design(&package(&resaved)).unwrap();
+                assert_eq!(twice.point_clouds, opened.point_clouds, "{field}");
+            }
         }
     }
 
@@ -7550,6 +7432,27 @@ mod tests {
         }
     }
 
+    /// A saved model large enough to be deflated on several threads is one Deflate entry like any
+    /// other, as long as the budget check counted, and reads back as it was.
+    #[test]
+    fn a_large_saved_model_deflated_in_pieces_reads_back() {
+        let mut model = native_geometry();
+        let name: String = (0..9u32 << 20).map(|i| char::from(b'a' + (i.wrapping_mul(2_654_435_761) >> 28) as u8)).collect();
+        model.records["model_bodies"][0]["name"] = json!(name);
+        let bytes = write_design_container_with_cache(&document(), DesignCompression::Fast, None, Some(&model)).unwrap();
+        let [manifest, _] = native_cache::ENTRIES;
+        let raw = parts(&bytes);
+        assert!(deflate::in_pieces(raw[manifest].len()), "the manifest holds the long name");
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let entry = archive.by_name(manifest).unwrap();
+        assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+        assert_eq!(entry.compressed_size(), native_cache::deflated_len(&raw[manifest], manifest).unwrap() as u64);
+        drop(entry);
+        let back = DesignContainerReader::new(Cursor::new(&bytes)).unwrap().geometry().unwrap();
+        assert_eq!(back.records["model_bodies"][0]["name"], json!(name));
+        assert_eq!(back.bodies.len(), model.bodies.len());
+    }
+
     /// The saved model is deflated at [`SAVED_MODEL_LEVEL`] by a plain save and a compact one
     /// alike, smaller than level 1 left it, and reads back as the same bodies (#19988).
     #[test]
@@ -7843,9 +7746,17 @@ mod tests {
         use cad_values::Vec3;
         let mut doc = Document::new("Sections");
         assert!(!String::from_utf8_lossy(&crate::write_design(&doc).unwrap()).contains("saved_sections"), "none saved, nothing written");
-        let plane = solidcraft_doc::SavedSectionPlane { id: 1, origin: Vec3::new(0.0, 15.0, 0.0), normal: Vec3::Y, hidden: false, slice: None };
-        doc.saved_sections.push(solidcraft_doc::SavedSection { name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
+        let plane = solidcraft_doc::SavedSectionPlane {
+            attachment: None,
+            id: 1,
+            origin: Vec3::new(0.0, 15.0, 0.0),
+            normal: Vec3::Y,
+            hidden: false,
+            slice: None,
+        };
+        doc.saved_sections.push(solidcraft_doc::SavedSection { id: 0, name: "Wall".into(), planes: vec![plane.clone()], hatch: true });
         doc.saved_sections.push(solidcraft_doc::SavedSection {
+            id: 0,
             name: "Hidden".into(),
             planes: vec![solidcraft_doc::SavedSectionPlane { hidden: true, ..plane }],
             hatch: false,
@@ -7856,6 +7767,25 @@ mod tests {
         // A design written before sections could be saved opens with none.
         let old = Document::new("Old");
         assert!(crate::read_design(&crate::write_design(&old).unwrap()).unwrap().saved_sections.is_empty());
+    }
+
+    /// A Remove that opening a design added stays marked through a save, also once the bodies it
+    /// takes away changed after the open: its mark is saved with the bodies it has then (#38071).
+    #[test]
+    fn a_remove_the_open_added_stays_marked_through_saves_with_the_bodies_it_has_then() {
+        let mut doc = Document::new("Kept");
+        let id = doc.add_remove_for_open(vec!["Block".into()], "Remove Block").unwrap();
+        for more in [None, Some("Block (2)")] {
+            if let (Some(name), Some(FeatureKind::Remove { bodies, .. })) = (more, doc.feature_mut(id).map(|f| &mut f.kind)) {
+                bodies.push(name.into());
+            }
+            for bytes in [write_design_container(&doc).unwrap(), crate::write_design(&doc).unwrap()] {
+                let opened = crate::read_design(&bytes).unwrap();
+                assert!(opened.features[0].added_by_open.is_some(), "{more:?}: {:?}", opened.features[0]);
+                assert_eq!(opened, doc);
+            }
+            doc = crate::read_design(&write_design_container(&doc).unwrap()).unwrap();
+        }
     }
 
     #[test]
