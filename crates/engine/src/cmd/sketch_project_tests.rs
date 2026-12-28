@@ -10439,9 +10439,9 @@ fn a_driven_dimension_measures_a_piece_that_was_put_back() {
     }
 }
 
-/// A sketch with a piece whose ends met, so that every edit puts it back and solves the 3D curves again,
-/// and with the 3D curve of a motion trace. Its fit points are no freedoms: a 3D line drawn beside
-/// it adds its own 6 only, as it does without the piece.
+/// A sketch with a piece whose ends met and with the 3D curve of a motion trace, whose fit points are
+/// no freedoms: a 3D line drawn beside it adds its own 6 only, as it does without the piece. So it
+/// is after a constraint too, which solves the 3D curves once more when the piece has been put back.
 #[test]
 fn a_motion_trace_counts_no_freedoms_beside_a_piece_that_is_put_back() {
     let mut s = Session::default();
@@ -10454,6 +10454,7 @@ fn a_motion_trace_counts_no_freedoms_beside_a_piece_that_is_put_back() {
     run(&mut s, "sketch.trim", json!({"curve": "s1", "at": at_s(-20.0)}));
     let piece = pieces_of(s.doc.sketch(target).unwrap(), "s1")[0].clone();
     run(&mut s, "sketch.trim", json!({"curve": piece, "at": at_s(20.0)}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 50], [60, 51]], "ids": ["aside"], "connect": false, "infer": false}));
     run(&mut s, "sketch.options", json!({"sketch_3d": true}));
     let r = run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 50], [5, 2, 51], [10, 0, 53]]}));
     let trace = ids(&r["curves"])[0].clone();
@@ -10477,8 +10478,11 @@ fn a_motion_trace_counts_no_freedoms_beside_a_piece_that_is_put_back() {
     assert!(!s.model.state().sketch(target).unwrap().report.met.is_empty(), "{:?}", said(&s));
     run(&mut s, "sketch.edit", json!({"sketch": target}));
     let r = run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 50], [10, 20, 55]]}));
-    let free = r["sketch"]["dof"].as_u64().unwrap() - r["sketch"]["planar_dof"].as_u64().unwrap();
-    assert_eq!(free, 6, "{r}");
+    let free = |r: &Value| r["sketch"]["dof"].as_u64().unwrap() - r["sketch"]["planar_dof"].as_u64().unwrap();
+    assert_eq!(free(&r), 6, "drawn: {r}");
+    assert!(!s.model.state().sketch(target).unwrap().report.met.is_empty(), "{:?}", said(&s));
+    let r = run(&mut s, "sketch.constraint.horizontal", json!({"line": "aside"}));
+    assert_eq!(free(&r), 6, "constrained: {r}");
 }
 
 /// A projected spline broken at its top, (0, 10), with the right piece trimmed at a projected line at

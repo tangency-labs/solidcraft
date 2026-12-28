@@ -820,7 +820,7 @@ impl EditSteps {
                 *wires = sk.solve_wires_with(None, analysis != Analysis::StatusOnly);
             }
         }
-        // From the last count of the freedoms.
+        // After the last solve of the 3D curves, which counts the freedoms anew.
         if let Some(r) = rep.as_mut() {
             doc.discount_traces(id, sk, r);
         }
