@@ -230,6 +230,20 @@ pub fn plane_along_path(origin: Vec3, tangent: Vec3, walls: &[Vec3], direction_a
     }
 }
 
+/// The plane the whole of `curves` lies in, proved on the curves themselves; `None` where they lie
+/// in no one plane or span none (they run along one line).
+///
+/// # Errors
+/// No curves, a curve the record refuses, or a traced intersection curve.
+pub fn plane_of_curves(curves: &[Curve]) -> Result<Option<Plane>> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_of_curves(curves)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_of_curves")),
+    }
+}
+
 /// The point of a face's analytic surface nearest `p`, and its unit normal there.
 ///
 /// # Errors

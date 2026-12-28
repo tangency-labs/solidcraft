@@ -36,6 +36,50 @@ fn the_plane_window_lists_its_family_and_marks_the_method_its_picks_chose() {
     assert_eq!(family[now.expect("its picks chose one")].id, "construct.plane.along_path");
 }
 
+/// #36622: Type changes the Plane window on one circle to Plane Through Curve, whose OK builds the
+/// plane at the circle's centre; Edit Feature opens the same form with the curve in it.
+#[test]
+fn the_plane_window_changes_to_plane_through_curve_and_reopens_as_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let ring = h.app.run("sketch.circle.center", json!({"center":[30,40],"radius":8})).unwrap()["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let ring = Sel::SketchCurve { id: ring, sketch: Some(sketch) };
+    h.app.session.selection = vec![ring.clone()];
+    h.app.start("construct.plane");
+    h.frames(2);
+    let mut d = h.app.dialog.take().unwrap();
+    assert_eq!(d.command(), Some("construct.plane.along_path"), "one curve still chooses Plane Along Path");
+    set_method(&h.app, &mut d, "construct.plane.on_curve");
+    assert_eq!(d.command(), Some("construct.plane.on_curve"));
+    assert_eq!(d.inputs[0].items, vec![ring.clone()], "the curve it was opened on is kept");
+    h.app.dialog = Some(d);
+    h.frames(3);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "OK builds it");
+    let (id, _, made) = solidcraft_engine::view::construction_planes(&h.app.session).pop().unwrap();
+    assert!((made.origin - cad_values::Vec3::new(30.0, 40.0, 0.0)).len() < 1e-6, "{made:?}");
+    assert!((made.normal() - cad_values::Vec3::Z).len() < 1e-9, "it faces as its sketch does: {made:?}");
+    h.app.edit_feature(id);
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.command(), Some("construct.plane.on_curve"));
+    assert_eq!(d.inputs[0].items, vec![ring]);
+    crate::dialogs::cancel(&mut h.app);
+
+    // On a body's round edge it reopens with that edge.
+    h.app.run("solid.cylinder", json!({"radius":5,"height":10})).unwrap();
+    h.app.run("construct.plane.on_curve", json!({"curve":{"edge":[5,0,10]}})).unwrap();
+    let (id, ..) = solidcraft_engine::view::construction_planes(&h.app.session).pop().unwrap();
+    h.app.edit_feature(id);
+    h.settle();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.command(), Some("construct.plane.on_curve"));
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Edge { .. }]), "{:?}", d.inputs[0].items);
+}
+
 #[test]
 fn cancelling_a_rebuilt_plane_dialog_restores_the_original_preselection() {
     let (mut h, hinge) = plane_window_on_one_line();

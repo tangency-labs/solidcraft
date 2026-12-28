@@ -16,9 +16,9 @@ use super::features::{add_feature, check_expr, plane_param, sketch_id};
 use crate::params::{bad, opt_vec3, req_expr, str_, vec3};
 use crate::schema::construct::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    PlaneAlongPathParams, PlaneAxisPointParams, PlaneOnCurveParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams,
+    PlaneThreePointsParams, PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams,
+    PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -46,6 +46,7 @@ const PLANE_THREE_POINTS_CONTRACT: TypedContract<PlaneThreePointsParams> = Typed
 const PLANE_TANGENT_CONTRACT: TypedContract<PlaneTangentParams> = TypedContract::new();
 const PLANE_ALONG_PATH_CONTRACT: TypedContract<PlaneAlongPathParams> = TypedContract::new();
 const PLANE_PERPENDICULAR_CONTRACT: TypedContract<PlanePerpendicularParams> = TypedContract::new();
+const PLANE_ON_CURVE_CONTRACT: TypedContract<PlaneOnCurveParams> = TypedContract::new();
 const PLANE_SQUARE_TO_LINE_CONTRACT: TypedContract<PlaneSquareToLineParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
@@ -172,6 +173,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(
             "line: straight edge, sketch line or axis ref; point: vertex, sketch point, construction point or fixed point; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane passes through the point and is square to the line",
+        ),
+    CommandSpec::new("construct.plane.on_curve", "Plane Through Curve", crate::checked!("construct.plane.on_curve", plane_on_curve)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("plane_on_curve")
+        .contract(&PLANE_ON_CURVE_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(
+            "curve: bent edge or sketch curve ref; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane holds the whole curve and follows it, its origin at the centre of a circle, arc or ellipse; a straight curve, or one that lies in no one plane, is refused",
         ),
 ];
 
@@ -689,6 +698,7 @@ pub(crate) fn picked_plane_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.plane.three_points" => PlaneRef::ThreePoints { a: pick("a")?, b: pick("b")?, c: pick("c")? },
         "construct.plane.perpendicular" => PlaneRef::Perpendicular { plane: pick("plane")?, line: pick("line")? },
         "construct.plane.square_to_line" => PlaneRef::SquareToLine { line: pick("line")?, point: pick("point")? },
+        "construct.plane.on_curve" => PlaneRef::OnCurve { curve: pick("curve")? },
         _ => return Ok(None),
     }))
 }
@@ -703,6 +713,7 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
         PlaneRef::ThreePoints { a, b, c } => ("construct.plane.three_points", vec![("a", &**a), ("b", &**b), ("c", &**c)]),
         PlaneRef::Perpendicular { plane, line } => ("construct.plane.perpendicular", vec![("plane", &**plane), ("line", &**line)]),
         PlaneRef::SquareToLine { line, point } => ("construct.plane.square_to_line", vec![("line", &**line), ("point", &**point)]),
+        PlaneRef::OnCurve { curve } => ("construct.plane.on_curve", vec![("curve", &**curve)]),
         _ => return None,
     })
 }
@@ -789,6 +800,10 @@ fn plane_along(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn plane_perpendicular(s: &mut Session, p: &Value) -> Result<Value> {
     plane_of_picks(s, p, "construct.plane.perpendicular")
+}
+
+fn plane_on_curve(s: &mut Session, p: &Value) -> Result<Value> {
+    plane_of_picks(s, p, "construct.plane.on_curve")
 }
 
 fn plane_square_to_line(s: &mut Session, p: &Value) -> Result<Value> {

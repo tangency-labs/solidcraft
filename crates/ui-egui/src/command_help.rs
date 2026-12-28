@@ -54,6 +54,7 @@ pub const DOCUMENTED: &[&str] = &[
     "construct.plane.axis_point",
     "construct.plane.midplane",
     "construct.plane.offset",
+    "construct.plane.on_curve",
     "construct.plane.perpendicular",
     "construct.plane.square_to_line",
     "construct.plane.tangent",
