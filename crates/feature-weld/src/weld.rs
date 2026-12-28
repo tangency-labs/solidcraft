@@ -47,6 +47,13 @@ pub const CORNERS: &[&str] = &["mitred", "rounded", "wrapped"];
 /// neither, so the weld lies on the inside, told.
 pub const CORNER_SIDES: &[&str] = &["inside", "outside", "middle"];
 
+/// What is put in a butt weld's root before welding ([`WeldSettings::root_insert`]).
+pub const ROOT_INSERTS: &[&str] = &["spacer", "consumable"];
+
+/// How a smooth surfacing layer ends at its edges ([`WeldSettings::smooth_edges`]): square to the face, run out at 45°
+/// or rounded.
+pub const LAYER_EDGES: &[&str] = &["square", "run_out", "rounded"];
+
 /// One corner of a weld's path turned on its own (pg2 W2: clicked in the Weld panel's preview).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CornerAt {
@@ -604,6 +611,10 @@ pub struct WeldSettings {
     /// How far neighbouring bead rows of a surfacing layer lap, mm (0: they only touch; none: half a row), or
     /// blended toes run out over the parts.
     pub overlap: Option<f64>,
+    /// How a smooth surfacing layer ends at its edges, one of [`LAYER_EDGES`] (Q195). None: rounded on a part, square on
+    /// a sketch, as older designs. Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smooth_edges: Option<String>,
     /// The user's own silent bands by deviation key (`weld_tolerance::Deviation::key`), mm or
     /// degrees; empty = the standards' values. Left out of the file when empty, so files without
     /// it read as before.
@@ -770,6 +781,7 @@ impl Default for WeldSettings {
             reference_plane: "sketch".into(),
             density: None,
             overlap: None,
+            smooth_edges: None,
             tolerances: BTreeMap::new(),
             position: None,
             quality: None,
@@ -1137,6 +1149,11 @@ impl WeldSettings {
         self.weld_type == "fillet" && self.different_halves && self.face2.as_ref().is_some_and(|face2| *face2 != self.face)
     }
 
+    /// Whether this is a surfacing layer on a part of the faces picked alone: inside the closed contours of its path (W873).
+    pub fn layer_within(&self) -> bool {
+        self.weld_type == "surfacing" && self.path.is_some() && self.picks.get("area").is_some_and(|area| !area.is_empty())
+    }
+
     /// A floating groove weld's depth, where it has one: its plates' thickness `t`, or the depth
     /// `s` a partial one reaches.
     pub fn float_depth(&self) -> Option<f64> {
@@ -1177,6 +1194,9 @@ impl WeldSettings {
         }
         if self.corner_sides.len() > MAX_PICKS || self.corner_sides.iter().any(|side| !(side.is_empty() || CORNER_SIDES.contains(&side.as_str()))) {
             return Err(format!("unknown side of a corner: give {}", CORNER_SIDES.join(", ")));
+        }
+        if self.smooth_edges.as_deref().is_some_and(|edges| !LAYER_EDGES.contains(&edges)) {
+            return Err(format!("unknown edges of a surfacing layer: give {}", LAYER_EDGES.join(", ")));
         }
         if self.face2.as_deref().is_some_and(|face2| !["flat", "convex", "concave"].contains(&face2)) {
             return Err("unknown weld face".into());
@@ -1274,7 +1294,12 @@ impl WeldSettings {
         {
             return Err("a backing pick is one face of a butt weld with a backing strip root".into());
         }
+        // (a surfacing layer's rows start at no end: theirs is the straight edge they run along, W873)
+        let along = self.weld_type == "surfacing"
+            && self.size.contains_key("w")
+            && matches!(self.picks.get("start").map(Vec::as_slice), Some([p]) if p.point.is_none() && p.edge.is_some() && p.index.is_some());
         if let Some(start) = self.picks.get("start")
+            && !along
             && !matches!(start.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some())
         {
             return Err("a start pick is one face".into());

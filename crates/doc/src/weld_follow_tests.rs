@@ -105,6 +105,34 @@ fn a_weld_on_another_placement_of_a_flat_sheet_is_hidden() {
     assert!(why.as_ref().is_some_and(|w| w.contains(&sheet) && w.contains("unfolded flat by `Unfold1`")), "{why:?}");
 }
 
+/// W873, H18: a surfacing layer inside a contour is hidden with its sheet unfolded flat, never laid on the flat. Not
+/// unfolded, it is only lost here: its sketch is not in this model.
+#[test]
+fn a_layer_inside_a_contour_is_hidden_with_its_sheet_unfolded_w873d() {
+    let state = evaluated(tee(-4.0, 60.0)).state();
+    let plate = part(&state, 1);
+    let at = [-15.0, 0.0, 8.0];
+    let settings = WeldSettings {
+        weld_type: "surfacing".into(),
+        size: [("t".to_owned(), 3.0)].into_iter().collect(),
+        picks: [("area".to_owned(), vec![face(plate, face_at(&plate.body, UP, at), at)])].into_iter().collect(),
+        path: Some(crate::weld::WeldPath { sketch: 7, curves: Vec::new(), contours: vec![vec!["c1".into()]] }),
+        ..WeldSettings::default()
+    };
+    let record: WeldRecord = serde_json::from_value(json!({"id": 1, "number": 1, "settings": settings, "symbol": null})).unwrap();
+    for flat in [true, false] {
+        let mut features = tee(-4.0, 60.0);
+        if flat {
+            features.push(json!({"id": 9, "name": "Unfold1", "type": "sheet_unfold", "body": plate.name}));
+        }
+        let features = serde_json::from_value(Value::Array(features)).unwrap();
+        let mut doc = crate::Document { features, welds: vec![record.clone()], ..crate::Document::default() };
+        let followed = follow_document(&mut doc, &state);
+        let hidden = matches!(&followed[0].status, WeldStatus::Suppressed(why) if why.contains("unfolded flat by `Unfold1`"));
+        assert_eq!((hidden, followed[0].built.is_some()), (flat, false), "{:?}", followed[0].status);
+    }
+}
+
 #[test]
 fn a_fillet_follows_its_named_faces_when_its_parts_change() {
     let before = evaluated(tee(-4.0, 60.0)).state();
@@ -307,12 +335,16 @@ fn a_fillet_goes_on_past_a_cut_through_its_joint() {
     }
 }
 
+
+
+
 /// `features` with feature 3, a Split Face of the face of part `of` at `at` by the origin plane `plane`.
 fn with_split(mut features: Vec<Value>, of: u64, at: [f64; 3], plane: &str) -> std::sync::Arc<ModelState> {
     let body = part(&evaluated(features.clone()).state(), of).name.clone();
     features.push(json!({"id": 3, "name": "Split", "type": "split_face", "faces": [at], "body": body, "plane": {"type": "origin", "name": plane}}));
     evaluated(features).state()
 }
+
 
 /// An edge cut in two with the face beside it is picked on both halves; a spot keeps its place on a sheet that
 /// slides 10 mm with its top split under it, by its own edges (one of them in two pieces), not by the split line.
@@ -339,6 +371,7 @@ fn an_edge_and_a_spot_follow_a_split_face_w535() {
     assert_eq!(place.from_edges, named.picks["point"][0].from_edges);
     assert!((total(&there) - total(&spot)).abs() < 1e-6 * total(&spot), "{} {}", total(&there), total(&spot));
 }
+
 
 #[test]
 fn a_spot_that_no_longer_fits_names_the_size_that_fits() {

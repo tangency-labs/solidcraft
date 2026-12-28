@@ -259,6 +259,96 @@ fn fillet_mode(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 fn penetration(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     let mut selected = usize::from(state.partial_penetration);
     let options = [tr!("ui.weld.penetration.full"), tr!("ui.weld.penetration.partial")];
+    render(sink, [Field::segments("penetration", if state.weld_type == WeldType::Plug { "Depth" } else { "Penetration" }, &mut selected, &options, &[])]);
+    state.partial_penetration = selected == 1;
+}
+
+/// The straight edge the bead rows on a flat face run along: a pick box of its own.
+fn rows_along(sink: &mut FieldsSink<'_>, state: &WeldPanelState, event: &mut crate::weld_panel::WeldPanelEvent) {
+    use solidcraft_ui_intent::form::{GeometryPick, PickList, PickOutcome};
+    if state.floating || !state.rows_on_flat {
+        return;
+    }
+    let (active, filled) = (state.size_target_active, state.rows_along.is_some());
+    let name = |_: usize| state.rows_along.clone().unwrap_or_default();
+    let pick = GeometryPick {
+        label: tr!("ui.weld.rows_along"),
+        prompt: if active { tr!("ui.weld.rows_along.pick") } else { tr!("ui.weld.rows_along.prompt") },
+        help: tr!("ui.weld.rows_along.help"),
+        active,
+        filled,
+        available: true,
+        clearable: filled,
+        expanded: None,
+        chain: None,
+        listed: filled.then_some(PickList { count: 1, label: &name, detail: None, tone: None, missing: 0, lit: None, turn: None, rows: None }),
+        colour: Some(crate::weld_panel::pick_colour(2).to_array()),
+    };
+    let mut outcome = PickOutcome::default();
+    let field = Field::accessory("rows_along", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
+    render(sink, [field.target("dialog:action:rows_along")]);
+    if outcome.clear || outcome.removed.is_some() {
+        *event = crate::weld_panel::WeldPanelEvent::RowsAlongOff;
+    } else if outcome.activate {
+        *event = crate::weld_panel::WeldPanelEvent::SizeUpTo;
+    }
+}
+
+/// The plane or the direction a floating weld's angle is read from: a pick box of its own. The angle it gives goes in the
+/// angle's box; the pick is not kept (Q183).
+fn angle_from(sink: &mut FieldsSink<'_>, state: &WeldPanelState, event: &mut crate::weld_panel::WeldPanelEvent) {
+    use solidcraft_ui_intent::form::{GeometryPick, PickOutcome};
+    if !state.angle_from_offered() {
+        return;
+    }
+    let active = state.size_target_active;
+    let pick = GeometryPick {
+        label: tr!("ui.weld.angle_from"),
+        prompt: if active { tr!("ui.weld.angle_from.pick") } else { tr!("ui.weld.angle_from.prompt") },
+        help: tr!("ui.weld.angle_from.help"),
+        active,
+        filled: false,
+        available: true,
+        clearable: false,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: Some(crate::weld_panel::pick_colour(2).to_array()),
+    };
+    let mut outcome = PickOutcome::default();
+    let field = Field::accessory("angle_from", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
+    render(sink, [field.target("dialog:action:angle_from")]);
+    if outcome.activate {
+        *event = crate::weld_panel::WeldPanelEvent::SizeUpTo;
+    }
+}
+
+/// A partial penetration whose depth changes along the joint (W25): its depth at each of two places or more.
+/// Shown where the preview's builder can lay it, and for a weld that has depths.
+fn depths(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    if !state.depths_shown() || (!state.depth_may_change && state.depths.is_empty()) {
+        return;
+    }
+    let mut changes = !state.depths.is_empty();
+    render(sink, [Field::toggle("depths", tr!("ui.weld.depths"), &mut changes)]);
+    if changes == state.depths.is_empty() {
+        // from one depth to the same at the far end: nothing moves until a box does
+        let typed = Some(state.size.s.clone()).filter(|s| !s.trim().is_empty());
+        let depth = typed.or_else(|| state.basic_size("s").map(|mm| state.shown(mm))).unwrap_or_default();
+        let end = state.shown(state.path_length.unwrap_or(100.0));
+        state.depths = if changes { vec![["0".to_owned(), depth.clone()], [end, depth]] } else { Vec::new() };
+    }
+    if state.depths.is_empty() {
+        return;
+    }
+    let unit = state.unit.0.clone();
+    let depth_label = tr!("ui.weld.depths.depth", unit = &unit);
+    for (i, [at, depth]) in state.depths.iter_mut().enumerate() {
+        let (at_id, depth_id, number) = (format!("depths_at_{i}"), format!("depths_depth_{i}"), (i + 1).to_string());
+        let at_label = tr!("ui.weld.depths.at", number = &number, unit = &unit);
+        render(sink, [Field::text(&at_id, &at_label, at, "0"), Field::text(&depth_id, &depth_label, depth, "")]);
+    }
+    let (mut more, mut fewer, last) = (false, false, state.depths.len() - 1);
     render(
         sink,
         [
@@ -278,11 +368,19 @@ fn penetration(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
 
 /// A surfacing layer is one smooth layer, or rows laid side by side.
 /// Chosen under Builds as.
-fn surfacing_rows(state: &mut WeldPanelState) {
-    if !state.surfacing_rows {
-        // one smooth layer: no row width and no overlap are kept or sent
-        state.size.w.clear();
-        state.overlap.clear();
+fn surfacing_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    if state.surfacing_rows {
+        return;
+    }
+    // one smooth layer: no row width and no overlap are kept or sent
+    state.size.w.clear();
+    state.overlap.clear();
+    let built = state.smooth_edges_built();
+    let mut selected = built;
+    let options = [tr!("ui.weld.smooth_edges.square"), tr!("ui.weld.smooth_edges.run_out"), tr!("ui.weld.smooth_edges.rounded")];
+    render(sink, [Field::segments("smooth_edges", tr!("ui.weld.smooth_edges"), &mut selected, &options, &[])]);
+    if selected != built {
+        state.smooth_edges = Some(selected);
     }
 }
 
@@ -361,8 +459,8 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             _ if state.fills_relief() && state.weld_type != WeldType::Butt => {}
             WeldType::Fillet => fillet_mode(sink, state),
             WeldType::Butt | WeldType::Plug => penetration(sink, state),
-            WeldType::Surfacing => surfacing_rows(state),
-            WeldType::Edge | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack => {}
+            WeldType::Surfacing => surfacing_rows(sink, state),
+            WeldType::Edge | WeldType::Spot | WeldType::Seam | WeldType::Stud | WeldType::Tack | WeldType::Interface => {}
         }
         let figure = figure(state.weld_type);
         // one row for each size the weld takes now, in the order the sketch names them
@@ -480,6 +578,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                     None => "Beads of this width lie side by side, each lapping over the one before.".to_owned(),
                 };
                 render(sink, [Field::hint("rows_hint", &hint)]);
+                rows_along(sink, state, event);
             }
             WeldType::Surfacing => {
                 render(sink, [Field::hint("rows_hint", "One smooth layer over the faces picked.")]);

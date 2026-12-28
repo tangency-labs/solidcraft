@@ -81,6 +81,7 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
         groove: p.groove,
         tack_mode: p.tack_mode,
         rows: p.rows_separate(),
+        smooth_edges: p.smooth_edges_built(),
         mitre: p.mitre_joint && p.weld_type == crate::weld_panel::WeldType::Butt,
         values,
         shown,
@@ -833,7 +834,19 @@ impl Drawing<'_> {
             self.polyline(&surface, OUTLINE, t.icon);
             self.line(pos2(14.0, SURFACE), pos2(150.0, SURFACE), OUTLINE, t.icon);
         } else {
-            let layer = [pos2(14.0, top), pos2(150.0, top), pos2(150.0, SURFACE), pos2(14.0, SURFACE)];
+            // the left edge from the face up; the right one is it mirrored
+            let left: Vec<Pos2> = match self.state.smooth_edges {
+                0 => vec![pos2(14.0, SURFACE), pos2(14.0, top)],
+                1 => vec![pos2(14.0, SURFACE), pos2(14.0 + LAYER, top)],
+                _ => (0..=8)
+                    .map(|i| {
+                        let u = i as f32 / 8.0;
+                        pos2(14.0 + LAYER * u, SURFACE - LAYER * (1.0 - (1.0 - u) * (1.0 - u)).sqrt())
+                    })
+                    .collect(),
+            };
+            crest = left.last().map_or(crest, |p| 164.0 - p.x);
+            let layer: Vec<Pos2> = left.iter().copied().chain(left.iter().rev().map(|p| pos2(164.0 - p.x, p.y))).collect();
             self.fill(&layer, t.accent);
             self.outline(&layer);
         }

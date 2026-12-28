@@ -37,6 +37,8 @@ pub struct FigureState {
     pub tack_mode: usize,
     /// A surfacing layer laid as separate rows (else one smooth layer).
     pub rows: bool,
+    /// How a smooth surfacing layer's edges are built: 0 square, 1 run out at 45°, 2 rounded.
+    pub smooth_edges: usize,
     /// A butt weld on a touching mitre (B18): the corner's section is drawn, not two plates.
     pub mitre: bool,
     /// The sizes typed as plain numbers, by letter.

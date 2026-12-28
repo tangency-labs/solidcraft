@@ -58,7 +58,7 @@ pub struct WeldDialog {
     /// The sketch the last sketch point picked belongs to: the panel offers all its points.
     point_sketch: Option<u64>,
     /// The edited weld's saved `start` picks (where its From/To and intermittent lengths start,
-    /// T345): sent back with the picks, never shown as one.
+    /// T345): sent back with the picks, never shown as one. Of surfacing rows, the edge they run along ([`rows_edge`]).
     start: Option<Value>,
     /// One of the view's From/To or intermittent drag arrows is being dragged this frame: the
     /// preview's beads are lit ghostly yellow while it is (W87).
@@ -1464,7 +1464,9 @@ fn collect_for_type(d: &mut Dialog) {
         let mut faces = crate::selection::ItemSet::default();
         input.items.retain(|sel| !matches!(sel, Sel::Face { .. }) || faces.insert(sel));
     }
-    let floating = input.items.iter().any(|sel| sketched(sel).is_some());
+    // (a contour beside a surfacing layer's face says which part of the face it covers: the layer does not float, W873)
+    let on_a_face = state.panel.weld_type == WeldType::Surfacing && input.items.iter().any(|sel| matches!(sel, Sel::Face { .. }));
+    let floating = !on_a_face && input.items.iter().any(|sel| sketched(sel).is_some());
     let Kind::Weld(state) = &d.kind else { return };
     let on_points = points_sketch(state, &input.items).is_some();
     // Tangent Chain, offered for a sketch's curves and on from the first one picked; for a fillet's
@@ -2045,8 +2047,10 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
     }
     let mut picks = d.inputs.first().map(|i| grouped(state, &row_items(state, &i.items))).unwrap_or_default();
     // an edited weld keeps its saved start; one no longer at the joint's end is chosen afresh
+    // (a face; for surfacing rows the edge they run along, which no other weld takes)
     if let Some(start) = &state.start
         && !picks.is_empty()
+        && rows_edge(state).is_some() == (state.panel.rows_separate() && state.panel.rows_on_flat)
     {
         picks.insert("start".into(), start.clone());
     }
@@ -2336,6 +2340,7 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
     // separate rows
     p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");
     p.surfacing_rows = s.size.contains_key("w");
+    p.smooth_edges = s.smooth_edges.as_deref().and_then(|edges| solidcraft_engine::doc::weld::LAYER_EDGES.iter().position(|e| *e == edges));
     p.face = face_named(&s.face);
     p.blend_toes = s.blend_toes;
     p.groove = solidcraft_engine::doc::weld::ALL_GROOVES.iter().position(|g| *g == s.groove).unwrap_or(p.groove);
@@ -2445,6 +2450,14 @@ fn arm_size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     }
     state.size_from = Some(count);
     state.panel.size_target_active = true;
+    if state.panel.angle_from_offered() {
+        app.set_status(tr!(app, "ui.weld.angle_from.pick").to_string(), false);
+        return;
+    }
+    if state.panel.rows_separate() {
+        app.set_status(tr!(app, "ui.weld.rows_along.pick").to_string(), false);
+        return;
+    }
     app.set_status(tr!(app, "ui.weld.size_up_to.pick").to_string(), false);
 }
 
@@ -2460,6 +2473,10 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     let target =
         d.inputs.first_mut().and_then(|input| if armed.is_some_and(|n| input.items.len() > n.max(1)) { take_last_pick(input) } else { None });
     let Some(target) = target else { return };
+    if matches!(&d.kind, Kind::Weld(state) if state.panel.rows_separate()) {
+        rows_run_along(app, d, &target);
+        return;
+    }
     let key = match &d.kind {
         Kind::Weld(state) if state.panel.legs_unequal() || state.panel.unequal_legs => "z1",
         Kind::Weld(state) if state.panel.size_by_leg => "z",
@@ -2638,6 +2655,11 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
             chips(d, false);
         }
         WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
+        WeldPanelEvent::RowsAlongOff => {
+            if let Kind::Weld(state) = &mut d.kind {
+                (state.start, state.panel.rows_along) = (None, None);
+            }
+        }
         WeldPanelEvent::AllSketchPoints => all_sketch_points(app, d),
         WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
         // W17: the edited weld's 3D symbol back to its default place, one undo step (a weld not
@@ -2729,7 +2751,16 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             state.panel.sketch_points = state.point_sketch.is_some();
         }
     }
-    // Size up to's box armed: only a fillet has it; a pick made since is what the weld reaches
+    // rows run along an edge on a flat face alone: round a round one they are rings
+    if let (Kind::Weld(state), Some(input)) = (&mut d.kind, d.inputs.first()) {
+        let flat = |sel: &Sel| match sel {
+            Sel::Face { body, index, .. } => world.body(body).is_none_or(|part| part.body.planar_face(*index).is_some()),
+            _ => false,
+        };
+        state.panel.rows_on_flat = input.items.iter().any(flat);
+    }
+    // Size up to's box armed: only a fillet has it, surfacing rows their edge's and a floating weld its angle's; a pick made
+    // since is what the weld reaches
     if let Kind::Weld(state) = &mut d.kind
         && state.panel.side_edited().weld_type != WeldType::Fillet
         && !(state.panel.rows_separate() && state.panel.rows_on_flat)
@@ -2744,6 +2775,10 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     };
     if reached {
         size_up_to(app, d);
+    }
+    if let Kind::Weld(state) = &mut d.kind {
+        let named = rows_edge(state).and_then(|pick| Some((pick["body"].as_str()?, pick["index"].as_u64()?)));
+        state.panel.rows_along = named.map(|(body, index)| tr!("ui.weld.pick.edge", body = body, index = &index.to_string()).to_string());
     }
     chips(d, false);
     // a stud picked by its own part (its foot edge or its side) takes its size from that part

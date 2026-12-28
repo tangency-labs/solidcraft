@@ -1849,6 +1849,12 @@ fn weld_params_save_type_sizes_names_optional_values_and_symbols() {
     assert_eq!(s.doc.welds.last().unwrap().settings.density, Some(7850.));
     dialog.panel.span_count = "1.5".into();
     assert!(params(&dialog).is_err());
+    // W89: a surfacing layer's rows save them too, a smooth layer never
+    dialog.panel.span_count = "3".into();
+    dialog.panel.pick_type(crate::weld_panel::WeldType::Surfacing);
+    assert_eq!(params(&dialog).unwrap()["spans"], json!({"count":3,"length_mm":"10","pitch_mm":"40"}));
+    dialog.panel.surfacing_rows = false;
+    assert!(params(&dialog).unwrap()["spans"].is_null());
 }
 
 /// #28084: an edge weld made from the panel with its width left empty saves no `w`, so its cap

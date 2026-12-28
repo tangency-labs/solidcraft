@@ -258,6 +258,10 @@ pub struct WeldPanelState {
     pub pick_hovered: Option<usize>,
     /// Size up to's box was clicked: the next pick in the view is what the weld reaches.
     pub size_target_active: bool,
+    /// Surfacing rows: the edge picked for them to run along, as its chip names it; none: the face's longest edge.
+    pub rows_along: Option<String>,
+    /// A flat face is picked, on which rows can run along an edge: round a round one they are rings.
+    pub rows_on_flat: bool,
     pub size: SizeValues,
     /// The fillet size the panel last set itself (its default, then the picked sheets' thickness, W111) with the
     /// picks it was set for: a size the user typed differs, and stays. The dialog fills it.
@@ -279,6 +283,12 @@ pub struct WeldPanelState {
     pub blend_toes: bool,
     /// A surfacing layer laid as separate rows of width w (else one smooth layer: no w, no overlap).
     pub surfacing_rows: bool,
+    /// How one smooth surfacing layer's edges are chosen, a place in `LAYER_EDGES`; none: as it is built with none.
+    pub smooth_edges: Option<usize>,
+    /// What the boxes of a weld type not shown before open with, in the panel's unit.
+    pub opening: SizeValues,
+    /// The row width a surfacing layer opens with, in the panel's unit (`w` of the others is a seam's).
+    pub opening_row: String,
     pub sheet_picked: bool,
     pub tangent_chain: bool,
     /// Intermittent lengths (6b): how many (empty: as many as fit along the path), each
@@ -546,6 +556,8 @@ impl Default for WeldPanelState {
             pick_roles: Vec::new(),
             pick_hovered: None,
             size_target_active: false,
+            rows_along: None,
+            rows_on_flat: true,
             size: SizeValues::default(),
             auto_size: None,
             size_by_leg: false,
@@ -558,6 +570,9 @@ impl Default for WeldPanelState {
             blend_toes: false,
             // separate rows, as a surfacing job lays them (pg2 group 5, 12 Dec)
             surfacing_rows: true,
+            smooth_edges: None,
+            opening: SizeValues::default(),
+            opening_row: "10.0".into(),
             sheet_picked: false,
             tangent_chain: false,
             span_count: String::new(),
@@ -746,6 +761,7 @@ impl WeldPanelState {
                 *text = round(text);
             }
         }
+        self.opening = self.size.clone();
         // the pitch from the round length and gap, which the panel shows (Gap is the default)
         if let (Some(length), Some(gap)) = (crate::ui_kit::parse_number(&self.span_length), crate::ui_kit::parse_number(&self.span_gap)) {
             self.span_pitch = format!("{}", ((length + gap) * 1e6).round() / 1e6);
@@ -851,6 +867,12 @@ impl WeldPanelState {
     /// from where its ring starts (#24180 W10).
     pub fn extent_built(&self) -> bool {
         !self.no_path && matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam)
+    }
+
+    /// The welds laid in intermittent lengths where asked: those From/To cuts, and a surfacing layer's
+    /// separate rows (W89).
+    pub fn spans_built(&self) -> bool {
+        self.extent_built() || self.rows_separate()
     }
 
     /// The weld previewed fills a box corner's relief as if it were not cut ([`Self::no_path`]): its
@@ -1121,7 +1143,7 @@ impl WeldPanelState {
     /// Why the intermittent lengths typed leave no gap between them, in words; none where they do,
     /// or a box holds no number.
     pub fn spans_problem(&self) -> Option<String> {
-        if !(self.spans && self.extent_built()) || self.span_count.trim() == "1" {
+        if !(self.spans && self.spans_built()) || self.span_count.trim() == "1" {
             return None;
         }
         let length = self.mm(&self.span_length)?;
@@ -1234,6 +1256,12 @@ impl WeldPanelState {
     /// A fillet sized by two legs: chosen in the panel, or a leg has a value (a saved weld's).
     pub fn legs_unequal(&self) -> bool {
         self.weld_type == WeldType::Fillet && (self.unequal_legs || !self.size.z1.trim().is_empty() || !self.size.z2.trim().is_empty())
+    }
+
+    /// How a smooth surfacing layer's edges are built, a place in `LAYER_EDGES`: as chosen, else square on a sketch and
+    /// rounded on a part.
+    pub fn smooth_edges_built(&self) -> usize {
+        self.smooth_edges.unwrap_or(if self.floating { 0 } else { 2 })
     }
 
     /// A surfacing layer laid as separate rows (else one smooth layer).
@@ -1415,8 +1443,8 @@ impl WeldPanelState {
             overlap: std::mem::take(&mut self.overlap),
         });
         // tacks and spots are numbered on their own, not as a row's lengths: no skip carries
-        // over to or from them (pg2-4)
-        if self.instances_built() || matches!(weld_type, WeldType::Tack | WeldType::Spot) {
+        // over to or from them (pg2-4); nor to a layer's rows, whose lengths are not set one by one
+        if self.instances_built() || matches!(weld_type, WeldType::Tack | WeldType::Spot | WeldType::Surfacing) {
             self.sections.clear();
             self.skipping = false;
         }
@@ -1525,8 +1553,10 @@ pub enum WeldPanelEvent {
     PickAgain(usize),
     InspectNotice(usize),
     WeldStretch(usize, usize),
-    /// The fillet's size measured up to the last pick.
+    /// The fillet's size measured up to the last pick; of surfacing rows, the box for the edge they run along.
     SizeUpTo,
+    /// The edge the surfacing rows run along taken out again.
+    RowsAlongOff,
     /// Every lone point of the sketch a point was picked from, as places of their own.
     AllSketchPoints,
     /// A weld of the "Welds made" list (its id) opened in the panel to be edited.

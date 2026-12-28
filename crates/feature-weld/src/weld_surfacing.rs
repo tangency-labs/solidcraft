@@ -82,6 +82,9 @@ pub enum SurfacingRefusal {
     /// A placement call refused its numbers, in the kernel's words.
     #[error(transparent)]
     Placement(#[from] affine::AffineRefused),
+    /// The rows' lengths leave no gap, or are out of range.
+    #[error(transparent)]
+    Lengths(#[from] crate::weld_fillet::FilletRefusal),
 }
 
 type Result<T> = std::result::Result<T, SurfacingRefusal>;
@@ -171,6 +174,8 @@ pub enum SurfacingNotice {
 pub struct Surfacing {
     pub layers: Vec<Body>,
     pub notices: Vec<SurfacingNotice>,
+    /// How the bead rows of each picked face that takes them run.
+    pub rows: Vec<RowRead>,
 }
 
 /// The surfacing weld with `style` on the faces of `part` at `points` (one point on each picked
@@ -185,6 +190,22 @@ pub fn surfacing(
     points: &[[f64; 3]],
     region: Option<SurfacingRegion>,
     style: &SurfacingStyle,
+    settings: &WeldSettings,
+    level: Level,
+) -> Result<Surfacing> {
+    surfacing_in_lengths(part, points, region, style, None, settings, level)
+}
+
+/// [`surfacing`], its bead rows laid in the lengths of `row` where one is given.
+///
+/// # Errors
+/// As [`surfacing`]; [`SurfacingRefusal::Lengths`] for lengths that leave no gap.
+pub fn surfacing_in_lengths(
+    part: &Body,
+    points: &[[f64; 3]],
+    region: Option<SurfacingRegion>,
+    style: &SurfacingStyle,
+    row: Option<&Row>,
     settings: &WeldSettings,
     level: Level,
 ) -> Result<Surfacing> {
@@ -235,11 +256,19 @@ pub fn surfacing(
         }
     };
 
+    // a contour seen square to the flat faces: the rows laid on what it leaves of them end at its walls. Cut to it once
+    // more, their walls would lie in its own (W873)
+    let square = region.is_some_and(|r| {
+        let way: [f64; 3] = r.plane.normal().into();
+        (row.is_none() || lies.len() == 1) && lies.iter().all(|(_, lie)| matches!(lie, Lie::Flat { n, .. } if !runs_on(*n, way)))
+    });
+
     let mut layers = Vec::new();
+    let mut read = Vec::new();
     let mut below: Option<Body> = None;
     for k in 1..=style.layers {
-        let reach = if k == style.layers { outer.clone() } else { thick(t * k as f64)? };
-        let reach = cut(reach)?;
+        let whole = if k == style.layers { outer.clone() } else { thick(t * k as f64)? };
+        let reach = cut(whole.clone())?;
         let top = k == style.layers;
         let reach = match (top, rows) {
             (true, Some(rows)) => {
@@ -279,7 +308,59 @@ pub fn surfacing(
         below = Some(reach);
         layers.push(layer);
     }
-    Ok(Surfacing { layers, notices })
+    Ok(Surfacing { layers, notices, rows: read })
+}
+
+/// Refuses bead rows no bead can be laid in.
+fn check_rows(rows: Rows) -> Result<()> {
+    if !(positive(rows.width) && (0.0..1.0).contains(&rows.overlap)) {
+        return bad("a bead width that is not finite and positive, or an overlap below 0 or as wide as the bead");
+    }
+    Ok(())
+}
+
+/// A floating surfacing weld (T79, W89) over the contour `region` of a sketch on `plane`, its top
+/// laid as bead `rows`: `layers` layers of `thickness` on the sketch's normal side, or `below` it,
+/// innermost first, each a body of its own as on parts. The rows run along the contour's longest
+/// straight side, or the sketch's x axis where it has none (a sketched circle), in the lengths of
+/// `row` where one is given.
+///
+/// # Errors
+/// [`SurfacingRefusal::Invalid`] for a thickness, count, width or overlap out of range,
+/// [`SurfacingRefusal::Lengths`] for lengths that leave no gap; the errors of the kernel calls
+/// otherwise.
+pub fn float_rows(
+    plane: &Plane,
+    region: &Region2,
+    thickness: f64,
+    layers: usize,
+    rows: Rows,
+    below: bool,
+    row: Option<&Row>,
+) -> Result<Surfacing> {
+    if !positive(thickness) || layers == 0 {
+        return bad("a layer thickness that is not finite and positive, or no layer");
+    }
+    check_rows(rows)?;
+    let lift = if below { -1.0 } else { 1.0 };
+    let slab = |k: usize| {
+        let (near, far) = (lift * thickness * k as f64, lift * thickness * (k + 1) as f64);
+        solidcraft_kernel::extrude_planar_regions(plane, std::slice::from_ref(region), near.min(far), near.max(far))
+    };
+    let straight = region.loops().flat_map(|l| &l.segs).filter_map(|seg| match *seg {
+        Seg2::Line { a, b } => Some(<[f64; 3]>::from(plane.dir_to_world(b - a))),
+        _ => None,
+    });
+    let along = rows.along.or_else(|| straight.max_by(|p, q| len(*p).total_cmp(&len(*q)))).unwrap_or(plane.x.into());
+    let up = scale(plane.normal().into(), lift);
+    let top = layers - 1;
+    let mut out = (0..top).map(slab).collect::<std::result::Result<Vec<_>, _>>()?;
+    let foot = add(plane.origin.into(), scale(up, thickness * top as f64));
+    let room = slab(top)?;
+    let [_, a] = affine::orthonormal_axes(up, along)?;
+    let (laid, read) = lengths::straight(rows_on(foot, up, along, [&room; 2], thickness, rows)?, &room, foot, a, row)?;
+    out.push(laid);
+    Ok(Surfacing { layers: out, notices: Vec::new(), rows: vec![read] })
 }
 
 /// The thickest layer under `d` that `sheet` thickens to, found by halving between a built and a
@@ -312,6 +393,32 @@ fn edged(part: &Body, layer: &Body, t: f64, total: f64, edges: LayerEdges) -> st
             away.push(e.mid);
         }
     }
+    shaped(layer, away, t, edges)
+}
+
+/// The smooth floating `layer` with the edges of its top as `edges` asks, `t` wide: it stands `total` high along `up`
+/// on the sketch's plane through `foot`. Also what the user should know, as on parts ([`edged`]).
+///
+/// # Errors
+/// The kernel's, where the layer's edges cannot be read.
+pub fn float_edged(layer: Body, foot: [f64; 3], up: [f64; 3], [total, t]: [f64; 2], edges: LayerEdges) -> Result<(Body, Option<SurfacingNotice>)> {
+    if edges == LayerEdges::Square {
+        return Ok((layer, None));
+    }
+    let found = layer.edges(t / 100.0)?.into_iter().map(|e| e.mid);
+    let away = found.filter(|mid| affine::distance_along(foot, up, (*mid).into()) > 0.99 * total).collect();
+    Ok(match shaped(&layer, away, t, edges) {
+        Ok((b, laid)) => (b, laid.map(|laid| SurfacingNotice::EdgesFitted { asked: t, laid })),
+        Err(why) => (layer, Some(SurfacingNotice::EdgesSquare { why })),
+    })
+}
+
+/// `layer`'s edges with their middles at `away` as [`edged`] shapes them.
+fn shaped(layer: &Body, away: Vec<Vec3>, t: f64, edges: LayerEdges) -> std::result::Result<(Body, Option<f64>), String> {
+    // a line its faces run smoothly across has nothing to round, and refused the others with it (a
+    // shaft's seam, B27-1)
+    let smooth = solidcraft_kernel::smooth_picks(layer, &away).unwrap_or_default();
+    let away: Vec<Vec3> = away.into_iter().enumerate().filter(|(i, _)| smooth.get(*i) != Some(&true)).map(|(_, p)| p).collect();
     if away.is_empty() {
         return Ok((layer.clone(), None));
     }
@@ -551,7 +658,21 @@ fn picked_face(part: &Body, point: [f64; 3]) -> Result<usize> {
     best.map(|(_, f)| f).ok_or(SurfacingRefusal::Invalid("no face of the part near the picked point"))
 }
 
-/// The direction of the longest straight edge round record face `face` of `part`.
+/// The direction of edge `edge` of `part`; `None` where it is not straight.
+pub fn straight_edge(part: &Body, edge: usize) -> Option<[f64; 3]> {
+    match part.edge_exact(edge).map(|r| r.curve) {
+        Some(RecordCurve::Line { start, end }) => Some(sub(end, start)),
+        _ => None,
+    }
+}
+
+/// Whether rows on a flat face of unit normal `n` can run along `d`: not where that edge stands square on the face.
+pub(crate) fn runs_on(n: [f64; 3], d: [f64; 3]) -> bool {
+    affine::directed_unit(d).is_some_and(|d| affine::distance_along([0.0; 3], n, d).abs() < 1.0 - 1e-9)
+}
+
+/// The direction of the longest straight edge round the flat record face `face` of `part`; the face's
+/// own x axis where it has none (a shaft's end).
 fn longest_edge(part: &Body, face: usize) -> Result<[f64; 3]> {
     let rim = part.rim_edges(&[face])?;
     let edges = part.edges(1e-3)?;

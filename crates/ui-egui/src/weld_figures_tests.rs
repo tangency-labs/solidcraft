@@ -204,6 +204,9 @@ fn surfacing_sketch_is_one_layer_or_rows() {
     let layer = WeldPanelState { surfacing_rows: false, ..panel(WeldType::Surfacing) };
     // the thickness and the number of layers
     assert_eq!(from_panel(&layer).shown.into_iter().collect::<Vec<_>>(), ["n", "t"]);
+    // rounded with nothing chosen; square and run out are drawn so (W873)
+    let [square, run_out] = [0, 1].map(|i| check(&WeldPanelState { smooth_edges: Some(i), ..layer.clone() }));
+    assert!(square != run_out && square != check(&layer) && run_out != check(&layer));
     let mut rows = panel(WeldType::Surfacing);
     rows.size.w = "6".into();
     assert_eq!(from_panel(&rows).shown.into_iter().collect::<Vec<_>>(), ["n", "o", "t", "w"]);

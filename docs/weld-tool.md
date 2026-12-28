@@ -67,8 +67,12 @@ Values are length expressions, evaluated once and stored in millimetres.
 Tack `n` is a unitless positive integer stored as a number (maximum 100000).
 Sizes must be within the annotation record's 0.000001–100000 mm bounds.
 
-`picks` groups are `line`, `groove`, `point`, `hole`, `ring`, `area` and
-`backing` (one face: the backing strip under a butt weld with a backing root). Each entry is either `{"point":[x,y,z]}`, or
+`picks` groups are `line`, `groove`, `point`, `hole`, `ring`, `area`,
+`backing` (one face: the backing strip under a butt weld with a backing root) and `start`
+(for surfacing rows, size `w`: the one straight edge of the part they run along; without
+it they follow the longest edge of the face). A surfacing weld with flat faces in `area`
+and closed contours of a sketch in `path` lies only on the part of the faces inside
+them. Each entry is either `{"point":[x,y,z]}`, or
 `{"edge":[x,y,z],"body":"Body1","index":0}` (use `face` for a face).
 Coordinates also accept `{"x":0,"y":0,"z":0}`. A bare
 `{"body":"Body1","index":0}` pair means a face in
@@ -158,7 +162,10 @@ built weld, while `d` and `w` are the width on the face; `reference_plane` is `s
 and closed-path detection; they have no panel controls. Tack is a type.
 
 `density` (kg/m³) and `overlap` (mm) are optional and empty by default. Empty
-density means no mass; overlap follows h until entered. Optional `spans` contains
+density means no mass. `overlap` is how far neighbouring rows of a surfacing layer lap (0: they only
+touch; empty: half a row), or how far blended toes run out over the parts (empty: 2). Optional `smooth_edges` is how
+a smooth surfacing layer ends at its edges: `square`, `run_out` (45°) or `rounded` (empty: rounded on a part, square
+on a sketch). Optional `spans` contains
 `count` (integer 1–10000), `length_mm` and `pitch_mm` (positive finite dimensions,
 accepting length expressions). Pitch is centre to centre. Supported chain fillets
 write spans into the symbol; single spans, staggered spans, butt spans and spans

@@ -292,10 +292,10 @@ pub fn same_float_path(s: &WeldSettings, was: &ModelState, now: &ModelState) -> 
 }
 
 /// Builds the floating weld `s` along its sketch path on `state`
-/// ([`crate::weld_build::build_floating`]).
+/// ([`crate::weld_build::build_floating`]); a surfacing layer on part of a face on that face, found again by its name.
 ///
 /// # Errors
-/// [`WeldBuildRefusal::Picks`] for a weld with no path, [`WeldBuildRefusal::Path`] for a path not
+/// [`WeldBuildRefusal::Picks`] for a weld with no path, [`WeldBuildRefusal::Path`] for a path or such a face not
 /// in the model, and the builder's.
 pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
     let s = &*on_sketches(s, state);
@@ -308,6 +308,17 @@ pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld,
             return Err(WeldBuildRefusal::Picks("a seam weld follows one line of curves that meet: make a weld along each"));
         }
         return crate::weld_build::seam_along(s, &parts, segs);
+    }
+    if s.layer_within() {
+        use crate::weld_follow::WeldStatus;
+        let parts: Vec<&crate::ModelBody> = state.bodies.iter().collect();
+        let now = crate::weld_follow::follow_picks(s, &parts).map_err(|status| match status {
+            WeldStatus::Lost(why) | WeldStatus::Failed(why) | WeldStatus::Suppressed(why) => WeldBuildRefusal::Path(why),
+            WeldStatus::NoLongerFits { why, .. } | WeldStatus::Ambiguous { why, .. } => WeldBuildRefusal::Path(why),
+            WeldStatus::Built => WeldBuildRefusal::Picks("the face of the layer is not found: pick it again"),
+        })?;
+        let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        return crate::weld_build::surfaced_within(&now, &parts, &path.regions);
     }
     crate::weld_build::build_floating(s, path)
 }

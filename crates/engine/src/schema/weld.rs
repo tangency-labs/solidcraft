@@ -210,6 +210,7 @@ mod tests {
                 "side",
                 "size",
                 "size_by_leg",
+                "smooth_edges",
                 "spans",
                 "spot_look",
                 "spots_grouped",
@@ -1278,8 +1279,9 @@ pub struct WeldCreateParams {
     pub root_insert_note: Option<String>,
     /// Add a fillet to the butt weld. Default: false.
     pub add_fillet: Option<bool>,
-    /// Pick groups: line, groove, point, hole, ring, area or backing (the face of a butt weld's
-    /// backing strip, with a backing root). Default: empty.
+    /// Pick groups: line, groove, point, hole, ring, area, backing (the face of a butt weld's
+    /// backing strip, with a backing root) or start (with surfacing rows, size w: the one straight
+    /// edge of the part they run along; without it the longest edge of the face). Default: empty.
     #[serde(default)]
     pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
     /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e (length expressions), n (unitless positive integer).
@@ -1660,7 +1662,8 @@ pub struct WeldCornerAtParams {
 
 /// A floating weld's path: the sketch (its feature id) and its curves' ids, chained end to end
 /// from the first curve's start, or closed contours of it, welded round (a surfacing weld fills
-/// them, holes left out); the second leg stands on the sketch's normal side.
+/// them, holes left out); the second leg stands on the sketch's normal side. A surfacing weld with
+/// flat faces in `picks.area` too lies on those faces, only inside the contours.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WeldPathParams {

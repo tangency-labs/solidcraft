@@ -169,7 +169,11 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
     // several at a time: no weld reads another, and each is saved below in the design's order
     let found = solidcraft_kernel::map_on_threads(&doc.welds, weld_workers(), |record| {
         if record.settings.path.is_some() {
-            return Ok((follow_floating(&record.settings, state), None));
+            // (one with a picked part too, a layer inside a contour or a seam along a guide, is hidden with it: WS1)
+            return match hidden_in_flat(&record.settings, &flat, state) {
+                Some(why) => Err(WeldStatus::Suppressed(why)),
+                None => Ok((follow_floating(&record.settings, state), None)),
+            };
         }
         // (its points at a sketch's points first, where the sketch has them: W89)
         let moved = match on_sketches(&record.settings, state) {

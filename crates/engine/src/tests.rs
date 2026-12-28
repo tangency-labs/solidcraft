@@ -1398,6 +1398,8 @@ mod weld_tests {
             (json!({"weld_type":"fillet","root_gap":2}), "`root_gap`: a root gap belongs to a butt weld"),
             (json!({"weld_type":"edge","blend_toes":true}), "`blend_toes`: toes are blended on fillet and butt welds"),
             (json!({"weld_type":"fillet","overlap":2}), "`overlap`: an overlap is a surfacing layer's"),
+            (json!({"weld_type":"fillet","smooth_edges":"square"}), "`smooth_edges`"),
+            (json!({"weld_type":"surfacing","size":{"t":3,"w":8},"smooth_edges":"square"}), "`smooth_edges`"),
         ]
         .into_iter()
         .enumerate()

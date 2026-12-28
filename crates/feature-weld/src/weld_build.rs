@@ -3701,8 +3701,8 @@ fn build_current(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld
             sharp_told(s, &mut built.notices, |_| true);
             built
         }
-        "surfacing" => surfaced(s, parts, level)?,
-        "stud" => stud(s, parts, level)?,
+        "surfacing" => surfaced(s, parts, &[], level)?,
+        "stud" => studs_apart::apart(stud(s, parts, level)?),
         _ => return Err(WeldBuildRefusal::NotBuiltYet("a weld of an unknown type")),
     };
     if s.extent.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge") {
@@ -3712,7 +3712,8 @@ fn build_current(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld
     if (wants_passes(s) || s.weld_type == "fillet") && !passes_done && !built.notices.contains(&WeldNotice::PassesNotShown) {
         built.notices.push(WeldNotice::PassesNotShown);
     }
-    if s.spans.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge") {
+    // (a surfacing weld's builder tells it itself: its bead rows take them, W89)
+    if s.spans.is_some() && !matches!(s.weld_type.as_str(), "fillet" | "seam" | "edge" | "surfacing") {
         built.notices.push(WeldNotice::SpansNotShown);
     }
     Ok((built, start))
@@ -3912,7 +3913,34 @@ pub fn build_floating(s: &WeldSettings, path: FloatPath) -> Result<BuiltWeld> {
                 }
             }
             for (plane, region) in &regions {
-                bodies.push(float_region(plane, region, thickness, s.flip_up)?);
+                match rows {
+                    Some(rows) => {
+                        let laid = float_rows(plane, region, t, surfacing_layers(s), rows, s.flip_up, lengths.as_ref())?;
+                        bodies.extend(laid.layers);
+                        read.extend(laid.rows);
+                    }
+                    None => bodies.push(float_region(plane, region, thickness, s.flip_up)?),
+                }
+            }
+            // (a smooth layer's edges, where they are chosen; else square as drawn)
+            if rows.is_none()
+                && let Some(edges) = smooth_edges(s)
+            {
+                let mut feet = Vec::new();
+                for path in paths.iter().take(chained) {
+                    let (plane, _) = layer_region(path, layer_up(path, up)?.map(|v| v * lift))?;
+                    feet.push((plane, 1.0));
+                }
+                feet.extend(regions.iter().map(|(plane, _)| (*plane, if s.flip_up { -1.0 } else { 1.0 })));
+                let mut edged = Vec::new();
+                for (body, (plane, way)) in bodies.into_iter().zip(feet) {
+                    let normal: [f64; 3] = plane.normal().into();
+                    let (body, told) =
+                        crate::weld_surfacing::float_edged(body, plane.origin.into(), normal.map(|v| v * way), [thickness, t], edges)?;
+                    edged.push(body);
+                    notices.extend(told.map(WeldNotice::Surfacing));
+                }
+                bodies = edged;
             }
             return Ok(BuiltWeld { bodies, notices });
         }
@@ -17280,6 +17308,79 @@ fn pipe_walls<'a>(line: &[Picked], parts: &[(&str, &'a Body)], inside: bool) -> 
     })
 }
 
+/// Whether the cylinder `f` of `body` is a hollow's wall: its way out of the material looks to its axis.
+fn round_hollow(body: &Body, f: usize) -> bool {
+    let Some(FaceSurface::Cylinder { origin, axis, .. }) = face_surface(body, f) else { return false };
+    let Some(at) = body.edge_faces_and_points().iter().find(|(faces, _)| faces.contains(&(f as u32))).and_then(|(_, on)| on.first().copied()) else {
+        return false;
+    };
+    let out = cad_geom::about_line::off_line(at, origin, axis.vec());
+    body.face_normal_at(f, at).ok().flatten().is_some_and(|way| cad_geom::about_line::lean(way, out) < 0.0)
+}
+
+/// Whether the round side `p` was clicked nearest its end at the next pipe or bar, the two in line
+/// ([`pipe_ends`]) with their outsides level: no corner for a fillet, the butt weld between them.
+/// shortcut: outsides that differ stay a fillet, for a tube on a boss a little wider reads the same;
+/// upgrade when a joint of two pipe sizes is asked for by one click.
+fn beside_next_pipe(p: &Picked, parts: &[(&str, &Body)]) -> bool {
+    let Some(at) = p.at.filter(|_| !p.edge) else { return false };
+    let body = parts[p.part].1;
+    let off = |points: &[Vec3]| points.windows(2).map(|w| to_segment(at, [arr(w[0]), arr(w[1])])).fold(f64::INFINITY, f64::min);
+    // (a straight edge up the side is its seam, no end of it)
+    let ends = body.edge_faces_and_points().into_iter().enumerate();
+    let ends = ends.filter(|(i, (faces, _))| faces.contains(&(p.index as u32)) && !matches!(body.edge_curve_kind(*i), EdgeCurveKind::Line));
+    let nearest = ends.map(|(i, (_, points))| (off(&points), i)).min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, index)) = nearest.filter(|(d, _)| *d <= NEIGHBOUR_REACH) else { return false };
+    let Some(joint) = pipe_ends(&[Picked { index, edge: true, ..*p }], parts) else { return false };
+    let radius = |(body, face): (&Body, usize)| match face_surface(body, face) {
+        Some(FaceSurface::Cylinder { radius, .. }) => Some(radius),
+        _ => None,
+    };
+    let [one, two] = joint.faces.map(radius);
+    one.zip(two).is_some_and(|(one, two)| (one - two).abs() <= TOUCH)
+}
+
+/// A surfacing weld's bead rows, where it has a row width; none: one smooth layer.
+fn surfacing_rows(s: &WeldSettings) -> Option<Rows> {
+    s.size.get("w").map(|&width| Rows { width, overlap: s.overlap.map_or(ROW_OVERLAP, |o| o / width), along: None })
+}
+
+/// [`surfacing_rows`] on the faces `area` of one part, along the straight edge picked for them (the `start` group, W873).
+fn rows_along(s: &WeldSettings, area: &[Picked], parts: &[(&str, &Body)]) -> Result<Option<Rows>> {
+    let Some(rows) = surfacing_rows(s) else { return Ok(None) };
+    let Some(edge) = picked(s, "start", parts)?.into_iter().find(|p| p.edge) else { return Ok(Some(rows)) };
+    if area.iter().any(|p| p.part != edge.part) {
+        return Err(WeldBuildRefusal::Picks("the edge the rows run along is on another part: pick one of the part the layer lies on"));
+    }
+    let part = parts[edge.part].1;
+    let Some(along) = crate::weld_surfacing::straight_edge(part, edge.index) else {
+        return Err(WeldBuildRefusal::Picks("the edge the rows run along is not straight: pick a straight one"));
+    };
+    let mut flat = false;
+    for p in area {
+        if let Some(n) = part.face_plane_normal(p.index)? {
+            if crate::weld_surfacing::runs_on(n.value, along) {
+                return Ok(Some(Rows { along: Some(along), ..rows }));
+            }
+            flat = true;
+        }
+    }
+    Err(WeldBuildRefusal::Picks(if flat {
+        "the edge the rows run along stands square on the face: pick one that lies along it"
+    } else {
+        "the rows go round a round face: they run along no edge"
+    }))
+}
+
+/// How a smooth surfacing layer's edges are asked, where they are.
+fn smooth_edges(s: &WeldSettings) -> Option<LayerEdges> {
+    Some(match s.smooth_edges.as_deref()? {
+        "square" => LayerEdges::Square,
+        "run_out" => LayerEdges::RunOut,
+        _ => LayerEdges::Rounded,
+    })
+}
+
 /// How many layers a surfacing weld is built in (n; one where none is given).
 fn surfacing_layers(s: &WeldSettings) -> usize {
     match s.size.get("n") {
@@ -17844,7 +17945,25 @@ fn edge_on_pick(s: &WeldSettings, parts: &[(&str, &Body)], asked: &EdgeAsked, fl
     Some(built())
 }
 
-fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {
+/// The surfacing layer `s` on a part of the flat faces picked alone (W873): inside the contours `regions` of one sketch,
+/// seen square to it, their holes left out.
+///
+/// # Errors
+/// [`WeldBuildRefusal::Picks`] for no contour, a face that is not flat, or picks that [`build_weld`] refuses;
+/// [`WeldBuildRefusal::Surfacing`] for contours off the faces, and the layer's own refusals.
+pub fn surfaced_within(s: &WeldSettings, parts: &[(&str, &Body)], regions: &[(Plane, Region2)]) -> Result<BuiltWeld> {
+    if regions.is_empty() {
+        return Err(WeldBuildRefusal::Picks("a surfacing layer on part of a face needs a closed contour of a sketch"));
+    }
+    let mut built = surfaced(s, parts, regions, level(s))?;
+    if s.extent.is_some() {
+        built.notices.push(WeldNotice::ExtentNotShown);
+    }
+    Ok(built)
+}
+
+/// The surfacing layer `s` on the faces picked, inside `regions` alone where there are any ([`surfaced_within`]).
+fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], regions: &[(Plane, Region2)], level: Level) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "surfaced");
     // (faces only: an edge's point lies on two faces, and the wrong one could be surfaced)
     let area: Vec<Picked> = picked(s, "area", parts)?.into_iter().filter(|p| !p.edge).collect();
@@ -17852,10 +17971,25 @@ fn surfaced(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<B
         return Err(WeldBuildRefusal::Picks("a surfacing weld needs face picks on one part in `area`"));
     };
     let points = area.iter().map(at).collect::<Result<Vec<_>>>()?;
-    let rows = s.size.get("w").map(|&width| Rows { width, overlap: s.overlap.map_or(ROW_OVERLAP, |o| o / width), along: None });
-    let style = SurfacingStyle { thickness: size(s, "t")?, layers: surfacing_layers(s), edges: LayerEdges::Rounded, rows };
-    let f = surfacing(parts[part].1, &points, None, &style, s, level)?;
-    Ok(BuiltWeld { bodies: f.layers, notices: f.notices.into_iter().map(WeldNotice::Surfacing).collect() })
+    // shortcut: flat faces only; round ones need the contour's prism cut off at the axis, or it meets the far side of a shaft too
+    if !regions.is_empty() {
+        for p in &area {
+            if parts[part].1.face_plane_normal(p.index)?.is_none() {
+                return Err(WeldBuildRefusal::Picks("a contour lays the layer on part of a flat face: this face is not flat, take the contour out"));
+            }
+        }
+    }
+    let (plane, inside) = (regions.first().map(|(plane, _)| *plane), regions.iter().map(|(_, region)| region.clone()).collect::<Vec<_>>());
+    let within = plane.as_ref().map(|plane| crate::weld_surfacing::SurfacingRegion { plane, regions: &inside });
+    let (edges, rows) = (smooth_edges(s).unwrap_or(LayerEdges::Rounded), rows_along(s, &area, parts)?);
+    let style = SurfacingStyle { thickness: size(s, "t")?, layers: surfacing_layers(s), edges, rows };
+    let f = surfacing_in_lengths(parts[part].1, &points, within, &style, surfaced::lengths(s).as_ref(), s, level)?;
+    let mut built = BuiltWeld { bodies: f.layers, notices: f.notices.into_iter().map(WeldNotice::Surfacing).collect() };
+    surfaced::stop_at_parts(&mut built, part, &points, parts);
+    if built.bodies.is_empty() {
+        return Err(WeldBuildRefusal::Picks("another part covers the whole of the picked faces: no layer fits on them"));
+    }
+    Ok(built)
 }
 
 fn stud(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<BuiltWeld> {

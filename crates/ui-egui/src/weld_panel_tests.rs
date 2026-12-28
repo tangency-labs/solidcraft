@@ -1449,6 +1449,17 @@ fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     state.spans = true;
     assert!(has(&shown(&mut state), "ends_hint"));
     state.spans = false;
+    // W89: a surfacing layer's rows take lengths, no From/To and no end shapes; a smooth layer neither
+    let mut layer = WeldPanelState::default();
+    layer.pick_type(WeldType::Surfacing);
+    let rows = shown(&mut layer);
+    assert!(has(&rows, "spans") && !has(&rows, "span_length") && !has(&rows, "extent") && !has(&rows, "ends"), "{rows:?}");
+    (layer.spans, layer.path_length) = (true, Some(150.0));
+    assert!(has(&shown(&mut layer), "span_length") && layer.in_rows(false));
+    // lengths of 10 with gaps of 30 on rows of 150: they start at 0, 40, 80 and 120
+    assert_eq!(layer.span_count_value(), Some(4));
+    layer.surfacing_rows = false;
+    assert!(!has(&shown(&mut layer), "spans") && !layer.in_rows(false));
     // nothing to go round: All around is not offered, unless it is on (W116)
     state.no_way_around = true;
     assert!(!has(&shown(&mut state), "all_around"));
