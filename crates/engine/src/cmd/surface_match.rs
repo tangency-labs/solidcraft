@@ -727,7 +727,7 @@ mod tests {
         let mut s = Session::default();
         sheet_and_line(&mut s);
         run(&mut s, "surface.match", json!({"body": "A", "target": {"sketch": "T", "curves": ["l1"]}}));
-        let mut doc = s.doc.clone();
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
         let solidcraft_doc::FeatureKind::SurfaceMatch { edges, .. } = &mut doc.features.last_mut().unwrap().kind else { panic!("a match") };
         edges.push(Position(solidcraft_kernel::api::record::Vec3::new(20.0, 10.0, 0.0)));
         let mut again = Session::new(doc);
