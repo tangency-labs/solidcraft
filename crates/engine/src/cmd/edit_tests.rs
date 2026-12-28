@@ -8381,30 +8381,106 @@ fn bodies_an_edit_can_t_tell_apart_are_named_in_its_reply() {
     assert!(note.contains("`Foot`, `Foot (2)`"), "{note}");
 }
 
-/// #42755: a body a later Remove takes away is not renamed ahead, and the reply names it: the Remove
-/// doesn't find it under its new name and says so. The other body keeps its material.
+/// Where every body is, its volume and its material, whatever it is called.
+fn placed(s: &Session) -> Vec<([i64; 3], i64, String)> {
+    let state = s.model.state();
+    let mut rows: Vec<_> = state
+        .bodies
+        .iter()
+        .map(|b| {
+            let low = b.body.exact_bounds().unwrap().min;
+            let volume = b.measure().unwrap().volume.round() as i64;
+            ([low.x.round() as i64, low.y.round() as i64, low.z.round() as i64], volume, s.doc.body_material(&b.name))
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// #43075: when an edit gives bodies other names, or two trade theirs, every later step goes on acting on
+/// the body it did, one that uses the body up too. No shape, place or material changes but the names.
 #[test]
-fn a_body_removed_later_is_named_in_the_reply_when_its_name_changes() {
-    for (picks, names, left, want) in [
-        (vec![0, 40], json!({"body_names": ["A", "B"]}), "Foot (2)", vec![("A", 0, "Steel"), ("B", 40, "Default")]),
-        (vec![0], json!({"body_name": "A"}), "Foot", vec![("A", 0, "Default")]),
-    ] {
-        let mut s = feet(&picks, json!({"body_name": "Foot"}));
-        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new", "body_name": "Other"}));
-        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
-        let remove = run(&mut s, "solid.remove", json!({"bodies": [left]}))["feature"].as_u64().unwrap();
-        assert!(s.model.state().body(left).is_none());
-        let reply = edit_feet(&mut s, &picks, names);
-        let note = reply["note"].as_str().unwrap();
-        assert!(note.starts_with(&format!("what was set on `{left}` ")), "{note}");
-        let error = s.model.result(remove).unwrap().error.clone().unwrap();
-        assert!(error.contains(&format!("unknown body `{left}`")), "{error}");
-        let mut want = rows(&want);
-        want.extend(rows(&[("Other", 200, "Default")]));
-        assert_eq!(made_of(&s), want);
-        run(&mut s, "edit.undo", json!({}));
-        assert!(s.model.result(remove).unwrap().error.is_none());
+fn later_steps_follow_the_bodies_an_edit_renames() {
+    let plate =
+        |z: i64| ("solid.box", json!({"corner": [0, 0, z], "length": 100, "width": 20, "height": 10, "operation": "new", "body_name": "Plate"}));
+    let combine = |target: &str, tool: &str, how: &str| ("solid.combine", json!({"target": target, "tools": [tool], "operation": how}));
+    let cut = |x: i64, length: i64, z: i64| {
+        ("solid.box", json!({"corner": [x, -1, z], "length": length, "width": 22, "height": 12, "operation": "cut", "targets": ["Foot (2)"]}))
+    };
+    let remove = ("solid.remove", json!({"bodies": ["Foot (2)"], "name": "Gone"}));
+    let suppress = |on: bool| ("timeline.suppress", json!({"feature": "Gone", "suppressed": on}));
+    let later: [(&str, Vec<(&str, Value)>); 9] = [
+        ("remove", vec![remove.clone()]),
+        ("remove, suppressed", vec![remove, suppress(true)]),
+        ("combine, tool of a cut", vec![plate(-5), combine("Plate", "Foot (2)", "cut")]),
+        ("combine, tool of a join", vec![plate(-10), combine("Plate", "Foot (2)", "join")]),
+        ("combine, target", vec![plate(5), combine("Foot (2)", "Plate", "cut")]),
+        ("move", vec![("solid.move", json!({"bodies": ["Foot (2)"], "translate": [0, 0, 50]}))]),
+        ("mirror", vec![("solid.mirror", json!({"bodies": ["Foot (2)"], "plane": {"origin": [0, -5, 0], "normal": [0, 1, 0]}, "body_name": "M"}))]),
+        ("cut", vec![cut(0, 100, 5)]),
+        ("cut in two", vec![cut(49, 2, -1)]),
+    ];
+    for (step, commands) in later {
+        for (names, first) in [(["Foot (2)", "Foot"], "Foot (2)"), (["A", "B"], "A")] {
+            let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+            run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+            run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+            for (command, params) in &commands {
+                run(&mut s, command, params.clone());
+            }
+            let before = placed(&s);
+            let undo = s.undo.len();
+            let reply = edit_feet(&mut s, &[0, 40], json!({"body_names": names}));
+            let check = |s: &Session, when: &str| {
+                let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+                assert!(errors.is_empty(), "{step} {names:?} {when}: {errors:?}");
+                assert_eq!(placed(s), before, "{step} {names:?} {when}");
+                assert!(made_of(s).contains(&(first.to_string(), 0, "Steel".to_string())), "{step} {names:?} {when}: {:?}", made_of(s));
+            };
+            check(&s, "edited");
+            assert!(reply.get("note").is_none(), "{step} {names:?}: {reply}");
+            assert_eq!(s.undo.len(), undo + 1, "one undo step");
+            let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check(&reopened, "reopened");
+            if step == "remove, suppressed" {
+                run(&mut s, "timeline.suppress", json!({"feature": "Gone", "suppressed": false}));
+                assert_eq!(made_of(&s), rows(&[(first, 0, "Steel")]), "{names:?}: the Remove takes its own body when it is on again");
+                run(&mut s, "edit.undo", json!({}));
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(placed(&s), before, "{step} {names:?} undone");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{step} {names:?} undone");
+        }
     }
+}
+
+/// #43075: the only body a feature makes is followed by the Remove that takes it away, too.
+#[test]
+fn a_remove_follows_the_only_body_of_a_renamed_feature() {
+    let mut s = feet(&[0], json!({"body_name": "Foot"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new", "body_name": "Other"}));
+    let remove = run(&mut s, "solid.remove", json!({"bodies": ["Foot"]}))["feature"].as_u64().unwrap();
+    let reply = edit_feet(&mut s, &[0], json!({"body_name": "A", "distance": 12}));
+    assert!(reply.get("note").is_none(), "{reply}");
+    assert_eq!(s.model.result(remove).unwrap().error, None);
+    assert_eq!(made_of(&s), rows(&[("Other", 200, "Default")]));
+}
+
+/// #43075: a name that a body made later has too is that body's for the steps after it. The edited
+/// feature's bodies are not renamed ahead then, and the reply names them.
+#[test]
+fn a_later_body_of_the_same_name_keeps_the_steps_that_name_it() {
+    let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+    run(&mut s, "solid.remove", json!({"bodies": ["Foot (2)"]}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new", "body_name": "Foot (2)"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+    let moved = run(&mut s, "solid.move", json!({"bodies": ["Foot (2)"], "translate": [0, 0, 50]}))["feature"].as_u64().unwrap();
+    let reply = edit_feet(&mut s, &[0, 40], json!({"body_names": ["A", "B"]}));
+    let note = reply["note"].as_str().unwrap();
+    assert!(note.starts_with("what was set on `Foot (2)` "), "{note}");
+    assert_eq!(s.model.result(moved).unwrap().error, None);
+    assert!(made_of(&s).contains(&("Foot (2)".to_string(), 200, "Brass".to_string())), "{:?}", made_of(&s));
+    assert!(placed(&s).iter().any(|(low, ..)| *low == [200, 0, 50]), "{:?}", placed(&s));
 }
 
 /// #42755: a pattern's renamed copies keep the material set on them.
