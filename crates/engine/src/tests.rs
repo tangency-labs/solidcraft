@@ -3612,6 +3612,7 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
 
+mod extend_cut_the_other_leg_off_saved;
 mod letter_raised_off_the_body_saved;
 
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
