@@ -1,0 +1,124 @@
+//! Cuts beside the bend relief of a flange that folds back over its plate, or whose sides lean
+//! outwards: a box, read off the body it cuts, and an Extrude cut, read straight from its sketch
+//! where it meets the plate alone. All volumes are worked out by hand.
+
+use super::*;
+use cad_geom::det::DetMath;
+use solidcraft_derive::json;
+use std::f64::consts::PI;
+
+fn volume(s: &mut Session) -> f64 {
+    run(s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum()
+}
+
+/// A plate 60 x 40 x 2.
+fn plate() -> Session {
+    let mut s = Session::default();
+    let rule = json!({"name": "Q", "active": true, "thickness": 2, "k_factor": 0.44, "bend_radius": 2, "gap": 0.5});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    s
+}
+
+/// The plate with a flange 15 high on y = 40, bent by `angle` and set back 6 at both ends. Its
+/// reliefs are 2 wide and 1 deep, at x = 4 to 6 and 54 to 56.
+fn folded_back(shape: &str, angle: f64) -> Session {
+    let mut s = plate();
+    let flange = json!({"edges": [[30, 40, 2]], "height": 15, "angle": angle, "start_setback": 6, "end_setback": 6, "bend_relief_shape": shape});
+    run(&mut s, "sheet.flange", flange);
+    s
+}
+
+/// How long the relief of [`folded_back`] is: 1 inside the bend's line, the bend laid flat, and as
+/// far past it as the flange reaches, and its own width.
+fn relief_length(angle: f64) -> f64 {
+    let turn = angle.to_radians();
+    1.0 + 2.88 * turn + (15.0 - 4.0 * (turn / 2.0).det_tan()) + 2.0
+}
+
+/// Cuts `[x0, x1]` by `[y0, y1]` by `[z0, z1]`, as a box or as an Extrude cut.
+fn cut(s: &mut Session, [[x0, x1], [y0, y1], [z0, z1]]: [[f64; 2]; 3], extruded: bool) {
+    if extruded {
+        run(s, "sketch.create", json!({"plane": "XY", "offset": z0, "name": "Cut"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x0, y0], "p1": [x1, y1]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Cut", "distance": z1 - z0, "operation": "cut"}));
+    } else {
+        run(s, "solid.box", json!({"corner": [x0, y0, z0], "length": x1 - x0, "width": y1 - y0, "height": z1 - z0, "operation": "cut"}));
+    }
+}
+
+/// The plate's side off through the middle of the relief, x = 5. A flange this short folds back to
+/// less than the plate's edge, and its relief ends there too, so what is left of the plate past the
+/// relief, 1 wide, is a piece of its own. The relief stays open as beside any flange.
+#[test]
+fn a_cut_through_a_relief_that_ends_short_of_the_plates_edge_leaves_it_open() {
+    for shape in ["rectangular", "obround"] {
+        for angle in [145.0, 150.0] {
+            for extruded in [false, true] {
+                let mut s = folded_back(shape, angle);
+                let whole = volume(&mut s);
+                cut(&mut s, [[-5.0, 5.0], [-5.0, 45.0], [-5.0, 5.0]], extruded);
+                // A quarter of the obround's end, of radius 1, lies in the half of the relief it cuts.
+                let corner = if shape == "obround" { 1.0 - PI / 4.0 } else { 0.0 };
+                let want = 2.0 * (5.0 * 40.0 - (relief_length(angle) - corner));
+                let took = whole - volume(&mut s);
+                assert!((took - want).abs() < 1e-3, "{shape}, {angle} degrees, extruded {extruded}: took {took}, not {want}");
+            }
+        }
+    }
+}
+
+/// The plate with a flange on y = 0 drawn from x = 8 to 52, 15 high and `a` wider at the top towards
+/// x = 0, and `b` towards x = 60. Its bend starts at y = 4, its relief lies at x = 6 to 8 there.
+fn leaning(a: f64, b: f64) -> Session {
+    let mut s = plate();
+    let front = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": front, "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[8, 0], [52, 0], [52.0 + b, 15], [8.0 - a, 15]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"edges": [[30, 0, 2]], "height": 1, "profile": "Profile", "bend_relief_shape": "rectangular"}));
+    s
+}
+
+/// The plate's corner off beside the relief, exactly along the bend's line: with the flange's tip
+/// where it leans out over the corner, and without. The bend leans out over the relief as well.
+#[test]
+fn a_cut_along_the_line_of_a_bend_that_leans_over_its_relief_leaves_the_relief_open() {
+    for (a, b) in [(4.0, 0.0), (4.0, 4.0), (7.0, 7.0)] {
+        for (top, extruded) in [(20.0, false), (20.0, true), (3.0, false), (3.0, true)] {
+            let mut s = leaning(a, b);
+            let whole = volume(&mut s);
+            cut(&mut s, [[-5.0, 6.0], [-5.0, 4.0], [-5.0, top]], extruded);
+            // The flange's side passes x = 6 at a height of 30 / a.
+            let tip = if top > 15.0 { 2.0 * (a - 2.0) * (15.0 - 30.0 / a) / 2.0 } else { 0.0 };
+            let want = 2.0 * 6.0 * 4.0 + tip;
+            let took = whole - volume(&mut s);
+            assert!((took - want).abs() < 1e-3, "leaning {a} and {b}, up to z = {top}, extruded {extruded}: took {took}, not {want}");
+        }
+    }
+}
+
+/// `cut-through-a-folded-flanges-relief-0.76.0.sc` is the plate with a flange bent by 150 degrees
+/// and rectangular reliefs, its side cut off by a box, saved by the 0.76.0 release with the rest of
+/// the relief partly filled (4.590 of metal). It opens as saved and says so; built again, the relief
+/// is open.
+#[test]
+fn a_cut_through_a_folded_flanges_relief_saved_by_0_76_0_opens_as_saved() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/cut-through-a-folded-flanges-relief-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let open = volume(&mut folded_back("rectangular", 150.0)) - 2.0 * (5.0 * 40.0 - relief_length(150.0));
+    let near = |s: &mut Session, want: f64, what: &str| {
+        let got = volume(s);
+        assert!((got - want).abs() < 1e-3, "{what}: {got}, not {want}");
+    };
+    near(&mut s, open + 4.5901, "opened as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    run(&mut s, "timeline.use_rebuilt", json!({}));
+    near(&mut s, open, "rebuilt");
+}

@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/cut-through-a-folded-flanges-relief-0.76.0.sc | SolidCraft contributors | Original synthetic sheet with one flange bent by 150 degrees and a box cut through its bend relief, made from its numbers in the test and saved by the SolidCraft 0.76.0 release CLI; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
