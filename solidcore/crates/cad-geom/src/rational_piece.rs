@@ -220,6 +220,74 @@ pub fn chords(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL], to
     }
 }
 
+/// The most a piece's chords ([`chord_points`]) stray from it, for a piece of size `size`: a
+/// hundredth of a millimetre, but at most a thousandth of the size and at least a ten-thousandth.
+fn chord_tolerance(size: f64) -> f64 {
+    (size * 1e-3).min((size * 1e-4).max(0.01))
+}
+
+/// The chords [`even_chord_points`] gives a piece, as many as a sketch curve drawn in chords has a
+/// knot span, and the fewest [`chord_points`] gives one that turns at all.
+const EVEN_CHORDS: usize = 24;
+
+/// The corners of the chords a rational piece is drafted or offset as, its own ends included, or
+/// `None` for any other segment. No chord strays from the piece by more than a hundredth of a
+/// millimetre (a thousandth of the piece's size under 10 mm, a ten-thousandth of it over 100 mm):
+/// the polyline's own bound ([`chords`]) at ten elevenths of that, and a corner nearer the one
+/// before it than the last eleventh is left out, which moves the polyline by no more. Weights far
+/// apart crowd corners together, and a wall too short to see builds badly.
+///
+/// The size is that of the control points' box, which holds the piece. The bound is not met only
+/// where it asks for more than the 4096 chords a polyline has.
+pub fn chord_points(s: &Seg2) -> Option<Vec<Vec2>> {
+    let Seg2::Rational { .. } = s else {
+        return None;
+    };
+    let (low, high) = crate::sketch::seg_hull(s)?;
+    let bound = chord_tolerance((high - low).len());
+    let (mut tol, near) = (bound * (10.0 / 11.0), bound / 11.0);
+    let mut points = crate::sketch::seg_polyline(s, tol);
+    // A nearly straight piece meets the bound with a chord or two. Each round halves the steps; a
+    // straight one never asks for more, and stays as it is.
+    for _ in 0..16 {
+        if points.len() > EVEN_CHORDS {
+            break;
+        }
+        tol *= 0.25;
+        points = crate::sketch::seg_polyline(s, tol);
+    }
+    apart(points, near)
+}
+
+/// The corners of a rational piece's chords as a sketch curve drawn in chords has them: 24 even
+/// steps of its parameter, however far they stray. What a wall is built from where neither the
+/// curve nor its finer chords ([`chord_points`]) build one. `None` for any other segment.
+pub fn even_chord_points(s: &Seg2) -> Option<Vec<Vec2>> {
+    let Seg2::Rational { n, ref p, ref w } = *s else {
+        return None;
+    };
+    let inner = (1..EVEN_CHORDS).map(|i| point_at(n, p, w, i as f64 / EVEN_CHORDS as f64));
+    let last = p.get(degree(n)).copied();
+    let points = p.first().copied().into_iter().chain(inner).chain(last);
+    apart(points.collect(), 1e-9)
+}
+
+/// `points` without those within `near` of the one kept before them, the first and last kept.
+fn apart(mut points: Vec<Vec2>, near: f64) -> Option<Vec<Vec2>> {
+    let last = points.pop()?;
+    let mut out: Vec<Vec2> = Vec::with_capacity(points.len() + 1);
+    for q in points {
+        if out.last().is_none_or(|p| p.dist(q) > near) {
+            out.push(q);
+        }
+    }
+    while out.len() > 1 && out.last().is_some_and(|p| p.dist(last) <= near) {
+        out.pop();
+    }
+    out.push(last);
+    Some(out)
+}
+
 /// Bounds on the size of the derivatives 1 to 4 of the polynomial Bézier over `p` on `[0, 1]`:
 /// the `j`-th derivative is `n!/(n − j)!` times the Bézier of the `j`-th differences, which lies
 /// in their hull.
@@ -1727,5 +1795,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #34064 (review): a rational piece's chords keep to their bound. The curve through the
+    /// control points (0, 0), (0, 10), (10, 10), (10, 0) is 10√2 across, so the bound is 0.01, and
+    /// every point of it (4001 even in its parameter, each looked for on all chords) lies within
+    /// that of a chord. Its ends are the first and last corner exactly, no two corners are nearer
+    /// than a hundredth of the bound, and a nearly straight piece still has 24 chords, as has the
+    /// even kind. Other segments have none.
+    #[test]
+    fn a_rational_pieces_chords_keep_to_their_bound() {
+        let piece = |q: [[f64; 2]; 4], k: [f64; 4]| {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for (i, (at, weight)) in q.into_iter().zip(k).enumerate() {
+                p[i] = Vec2::new(at[0], at[1]);
+                w[i] = weight;
+            }
+            Seg2::Rational { n: 3, p, w }
+        };
+        let round = [[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0]];
+        let flat = [[0.0, 0.0], [3.0, 1e-3], [7.0, 1e-3], [10.0, 0.0]];
+        for (q, k) in [
+            (round, [1.0, 2.0, 2.0, 1.0]),
+            (round, [1.0, 1.0, 8.0, 1.0]),
+            (round, [1.0, 20.0, 20.0, 1.0]),
+            (round, [1e-3, 1e3, 1e3, 1e-3]),
+            (flat, [1.0, 2.0, 2.0, 1.0]),
+        ] {
+            let s = piece(q, k);
+            let c = chord_points(&s).unwrap();
+            assert!(c.len() > 24, "{k:?}: {}", c.len());
+            assert_eq!((c[0], c[c.len() - 1]), (s.start(), s.end()));
+            assert!(c.windows(2).all(|e| e[0].dist(e[1]) > 1e-4), "{k:?}");
+            let off = |p: Vec2| {
+                c.windows(2)
+                    .map(|e| {
+                        let d = e[1] - e[0];
+                        let t = ((p - e[0]).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+                        p.dist(e[0] + d * t)
+                    })
+                    .fold(f64::INFINITY, f64::min)
+            };
+            let Seg2::Rational { n, p, w } = s else {
+                panic!()
+            };
+            let most = (0..=4000)
+                .map(|i| off(point_at(n, &p, &w, f64::from(i) / 4000.0)))
+                .fold(0.0, f64::max);
+            assert!(most <= 0.01, "{k:?}: {most}");
+            let even = even_chord_points(&s).unwrap();
+            assert_eq!(even.len(), 25);
+            assert!(even[12].dist(point_at(n, &p, &w, 0.5)) < 1e-12);
+        }
+        let line = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::X,
+        };
+        assert!(chord_points(&line).is_none() && even_chord_points(&line).is_none());
     }
 }

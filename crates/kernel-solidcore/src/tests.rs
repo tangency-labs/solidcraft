@@ -8002,3 +8002,49 @@ fn boxes_whose_edges_cross_by_a_hair_combine_in_every_turn() {
         }
     }
 }
+
+/// #34064 (review): the offset of a loop with a weighted spline keeps its distance. The loop is the
+/// line (0, 0) to (10, 0) and the cubic back over (10, 10) and (0, 10), whose ends stand square on
+/// the line, so an offset by d is the area between the line y = -d and the cubic's own offset: by
+/// the trapezium rule over 60 000 steps of the exact offset curve, 106.5775 and 42.1831 for weights
+/// 1, 2, 2, 1 moved 1 out and in (the tightest bend is 4.13), and 101.8283 and 49.2616 for
+/// 1, 1, 8, 1 moved 1 out and 0.5 in (0.65). Every corner of it that is not on that line lies that
+/// far from the cubic. The cubic through the moved control polygon was up to 0.17 and 0.69 off,
+/// and its areas by 2 to 8.
+#[test]
+fn a_weighted_spline_loop_offsets_to_its_distance() {
+    for (weights, d, area) in [
+        ([1.0, 2.0, 2.0, 1.0], 1.0, 106.5775),
+        ([1.0, 2.0, 2.0, 1.0], -1.0, 42.1831),
+        ([1.0, 1.0, 8.0, 1.0], 1.0, 101.8283),
+        ([1.0, 1.0, 8.0, 1.0], -0.5, 49.2616),
+    ] {
+        let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+        let mut w = [0.0; solidcore_record::MAX_BEZIER_CTRL];
+        for (i, (x, y)) in [(10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)].into_iter().enumerate() {
+            p[i] = Vec2::new(x, y);
+            // the weights as they run from (0, 0)
+            w[i] = weights[3 - i];
+        }
+        let curve = Seg2::Rational { n: 3, p, w };
+        let lp = Loop2 { segs: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }, curve] };
+        let moved: Vec<Seg2> = crate::offset_loop(&lp, d).unwrap().into_iter().flatten().collect();
+        let mut got = 0.0;
+        for (i, s) in moved.iter().enumerate() {
+            let next = moved[(i + 1) % moved.len()];
+            assert!(s.end().dist(next.start()) < 1e-9, "{weights:?} {d}: closed at {i}");
+            // the area under each segment, 200 chords to a curve
+            let steps = if matches!(s, Seg2::Line { .. }) { 1 } else { 200 };
+            for k in 0..steps {
+                let (a, b) = (s.point_at(f64::from(k) / f64::from(steps)), s.point_at(f64::from(k + 1) / f64::from(steps)));
+                got += 0.5 * a.cross(b);
+            }
+            let q = s.point_at(0.0);
+            if (q.y + d).abs() > 1e-6 {
+                let from = (0..=4000).map(|k| curve.point_at(f64::from(k) / 4000.0).dist(q)).fold(f64::INFINITY, f64::min);
+                assert!((from - d.abs()).abs() < 0.01, "{weights:?} {d}: {q:?} is {from} from the curve");
+            }
+        }
+        assert!((got - area).abs() < 0.05, "{weights:?} {d}: {got} for {area}");
+    }
+}

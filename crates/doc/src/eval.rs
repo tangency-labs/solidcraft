@@ -16228,10 +16228,19 @@ fn drafted_tool(
 ) -> Result<Traced> {
     let corner = match corner {
         Some(c) => c,
+        // Straight walls move no corner.
+        None if taper == 0.0 => kernel::DraftCorner::default(),
         None => draft_corner_for(ss, r, to - from, taper, notes)?,
     };
     let body = kernel::extrude_tapered_between(start_plane, r, from, to, 0.0, sign, taper, corner)?;
     Ok(roles.tool(body, None))
+}
+
+/// Whether the kernel drafts profile `r` in chords: it has a weighted spline
+/// ([`kernel::extrude_tapered_between`]). An undrafted side beside a drafted one then takes the same
+/// chords, so the two sides meet in one outline.
+fn drafted_in_chords(r: &Region2) -> bool {
+    r.loops().any(|l| l.segs.iter().any(|s| matches!(s, cad_values::Seg2::Rational { .. })))
 }
 
 /// How far short of the distance asked for (mm) a tapered tool may end without a word: past what
@@ -26387,8 +26396,10 @@ fn feature_tools_with_constructor(
                 // `taper2 == -taper` (to 1e-12 rad, so an expression that rounds differently still counts) drafts one plane through
                 // the profile: the second side's walls continue the first side's, so the tool is
                 // one drafted extrusion through the start plane, one wall per curve. (To a curved
-                // face the first side is cut back on its own, below.)
-                if a != 0.0 && b != 0.0 && (taper + taper2).abs() <= 1e-12 && target.is_none() {
+                // face the first side is cut back on its own, below. A weighted spline is drafted from
+                // the profile each way too: its chords would have to be moved to the tool's start,
+                // where a short one can close that is there at the profile.)
+                if a != 0.0 && b != 0.0 && (taper + taper2).abs() <= 1e-12 && target.is_none() && !regions.iter().any(drafted_in_chords) {
                     let ((c0, s0), (c1, s1)) = (at(base + a), at(base + b));
                     for (k, r) in regions.iter().enumerate() {
                         let roles = crate::lineage::ProfileRoles {
@@ -26416,7 +26427,7 @@ fn feature_tools_with_constructor(
                         let name = (other != 0.0).then_some(name);
                         let mut out = Vec::new();
                         for (k, r) in regions.iter().enumerate() {
-                            if taper == 0.0 {
+                            if taper == 0.0 && !drafted_in_chords(r) {
                                 // An undrafted side is a straight prism, its caps low then high.
                                 let ((c0, s0), (c1, s1)) = if reach > 0.0 { (start.clone(), far.clone()) } else { (far.clone(), start.clone()) };
                                 let roles = crate::lineage::ProfileRoles {

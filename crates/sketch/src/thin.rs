@@ -130,7 +130,10 @@ pub fn thin_wall_regions_closed(curves: &[Vec<Seg2>], inside: f64, outside: f64)
                 return Err(bad("a wall curve is not finite"));
             }
             if s.length() > 1e-9 {
-                segs.push((k, *s));
+                match weighted_in_chords(s, inside, outside) {
+                    Some(points) => segs.extend(points.iter().zip(points.iter().skip(1)).map(|(a, b)| (k, Seg2::Line { a: *a, b: *b }))),
+                    None => segs.push((k, *s)),
+                }
             }
             if segs.len() > MAX_THIN_SEGMENTS {
                 return Err(SketchError::TooLarge);
@@ -187,6 +190,14 @@ pub fn thin_wall_regions_closed(curves: &[Vec<Seg2>], inside: f64, outside: f64)
         regions.sort_by_key(|(first, _, _)| *first);
     }
     Ok(regions.into_iter().map(|(_, region, closed)| (region, closed)).collect())
+}
+
+/// The corners of the chords a weighted spline piece `s` takes in a wall that is thicker than its
+/// tightest bend, which has no offset of its own there: its chords still have a wall, as a curve
+/// the sketch draws in chords does. `None` where both offsets exist, and for every other kind.
+fn weighted_in_chords(s: &Seg2, inside: f64, outside: f64) -> Option<Vec<Vec2>> {
+    let points = cad_geom::rational_piece::even_chord_points(s)?;
+    (offset_seg(s, inside).is_err() || offset_seg(s, -outside).is_err()).then_some(points)
 }
 
 /// The wall as the union alone builds it, no chain from its own sides: what the order of

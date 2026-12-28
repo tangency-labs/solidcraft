@@ -422,8 +422,14 @@ fn derivative(s: &Seg2, t: f64) -> Vec2 {
             let (x, y) = (px / pw, py / pw);
             Vec2::new((dpx - x * dpw) / pw, (dpy - y * dpw) / pw)
         }
-        Seg2::Bezier { .. } | Seg2::Rational { .. } => {
+        Seg2::Bezier { .. } => {
             span(s).map_or(Vec2::new(f64::NAN, f64::NAN), |sp| span_derivative(&sp, t))
+        }
+        Seg2::Rational { n, p, w } => {
+            let p = p.map(|q| cad_values::Vec2::new(q.x, q.y));
+            cad_geom::rational_piece::derivatives(n, &p, &w, t, 1)
+                .and_then(|d| d.first().copied())
+                .map_or(Vec2::new(f64::NAN, f64::NAN), |d| Vec2::new(d.x, d.y))
         }
     }
 }
@@ -6081,6 +6087,32 @@ mod tests {
         let arriving = bezier(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (10.0, 10.0)]);
         let t = tangent(&arriving, 1.0);
         assert!(dist(t, p(0.0, 1.0)) < 1e-12, "{t:?}");
+    }
+
+    /// A rational piece whose first two control points coincide has no derivative at its start,
+    /// and leaves towards the first one apart (the review): controls (493, 0) twice, (493, 10),
+    /// (503, 10) with weights 2e-6, 1e6, 1e6, 2e-6, so along +y. Read the other way it arrives
+    /// along -y.
+    #[test]
+    fn a_rational_piece_with_repeated_end_control_points_has_its_limiting_tangent() {
+        let piece = |q: [(f64, f64); 4]| {
+            let mut c = [p(0.0, 0.0); crate::prism::profile::MAX_BEZIER_CTRL];
+            let mut w = [0.0; crate::prism::profile::MAX_BEZIER_CTRL];
+            for (i, (x, y)) in q.into_iter().enumerate() {
+                c[i] = p(x, y);
+                w[i] = [2e-6, 1e6, 1e6, 2e-6][i];
+            }
+            Seg2::Rational { n: 3, p: c, w }
+        };
+        let q = [(493.0, 0.0), (493.0, 0.0), (493.0, 10.0), (503.0, 10.0)];
+        let leaving = piece(q);
+        assert_eq!(derivative(&leaving, 0.0), p(0.0, 0.0));
+        let t = tangent(&leaving, 0.0);
+        assert!(dist(t, p(0.0, 1.0)) < 1e-12, "{t:?}");
+        let arriving = piece([q[3], q[2], q[1], q[0]]);
+        assert_eq!(derivative(&arriving, 1.0), p(0.0, 0.0));
+        let t = tangent(&arriving, 1.0);
+        assert!(dist(t, p(0.0, -1.0)) < 1e-12, "{t:?}");
     }
 
     /// Two cuts of one conic land on the conic at their own parameters: the conic from (0, 0)

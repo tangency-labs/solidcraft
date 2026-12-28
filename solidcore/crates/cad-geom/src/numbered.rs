@@ -9,7 +9,7 @@
 use crate::prelude::*;
 use std::collections::BTreeSet;
 
-use cad_values::{Loop2, Region2, Seg2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 /// The loops of `regions` in profile order: each region's outer loop, then its holes.
 pub fn profile_loops(regions: &[Region2]) -> impl Iterator<Item = &Loop2> {
@@ -51,6 +51,21 @@ pub fn number_loops<'a>(loops: impl IntoIterator<Item = &'a Loop2>) -> Vec<Numbe
             numbered
         })
         .collect()
+}
+
+/// The corners of a rational piece's chords, or `None` for any other segment:
+/// [`crate::rational_piece::chord_points`] or [`crate::rational_piece::even_chord_points`].
+pub type Chords = fn(&Seg2) -> Option<Vec<Vec2>>;
+
+/// `lp` with each rational piece as its `chords` ([`NumberedLoop::in_chords`]).
+#[must_use]
+pub fn in_chords(lp: &Loop2, chords: Chords) -> Loop2 {
+    NumberedLoop {
+        lp: lp.clone(),
+        from: Vec::new(),
+    }
+    .in_chords(chords)
+    .lp
 }
 
 /// `regions` numbered in profile order ([`profile_loops`]), as given (not yet oriented).
@@ -103,6 +118,28 @@ impl NumberedLoop {
             },
             from: self.from.clone(),
         }
+    }
+
+    /// Each rational piece ([`Seg2::Rational`]) as the lines of its `chords`, each over what the
+    /// piece ran over; every other segment as it is.
+    #[must_use]
+    pub fn in_chords(&self, chords: Chords) -> NumberedLoop {
+        let mut out = NumberedLoop {
+            lp: Loop2 { segs: Vec::new() },
+            from: Vec::new(),
+        };
+        for (i, s) in self.lp.segs.iter().enumerate() {
+            let Some(points) = chords(s) else {
+                out.lp.segs.push(*s);
+                out.from.push(self.numbers(i).to_vec());
+                continue;
+            };
+            for (a, b) in points.iter().zip(points.iter().skip(1)) {
+                out.lp.segs.push(Seg2::Line { a: *a, b: *b });
+                out.from.push(self.numbers(i).to_vec());
+            }
+        }
+        out
     }
 
     /// Start at segment `k`.
@@ -467,7 +504,6 @@ pub fn continues_smoothly(s: &Seg2, t: &Seg2) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_values::Vec2;
 
     /// A cubic arriving at (3, 0) along (1, 1), and three that start there: along (2, 2), the same
     /// way; along (1, 0.9), a corner; and along (-1, -1), back the way it came. One starting 0.1
@@ -492,5 +528,36 @@ mod tests {
         assert!(!continues_smoothly(&s, &from(end, v(1.0, 0.9))));
         assert!(!continues_smoothly(&s, &from(end, v(-1.0, -1.0))));
         assert!(!continues_smoothly(&s, &from(v(3.1, 0.0), v(1.0, 1.0))));
+    }
+
+    /// A loop of a line and a rational piece in chords: the line as it was, every chord numbered
+    /// as the piece, one after the other round the same corners.
+    #[test]
+    fn a_loop_in_chords_numbers_each_chord_as_its_piece() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        let corners = [(10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)];
+        for (i, (x, y)) in corners.into_iter().enumerate() {
+            p[i] = Vec2::new(x, y);
+            w[i] = [1.0, 2.0, 2.0, 1.0][i];
+        }
+        let line = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(10.0, 0.0),
+        };
+        let lp = NumberedLoop {
+            lp: Loop2 {
+                segs: vec![line, Seg2::Rational { n: 3, p, w }],
+            },
+            from: vec![vec![4], vec![5]],
+        };
+        let out = lp.in_chords(crate::rational_piece::even_chord_points);
+        let segs = &out.lp.segs;
+        assert_eq!((segs.len(), segs[0]), (25, line));
+        assert_eq!(out.numbers(0), &[4]);
+        assert!((1..25).all(|i| out.numbers(i) == [5]));
+        assert!(segs.iter().all(|s| matches!(s, Seg2::Line { .. })));
+        assert!(segs.windows(2).all(|e| e[0].end() == e[1].start()));
+        assert_eq!(segs[24].end(), Vec2::ZERO);
     }
 }

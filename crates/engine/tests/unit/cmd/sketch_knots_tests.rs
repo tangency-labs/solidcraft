@@ -727,3 +727,89 @@ fn a_plate_of_one_closed_spline_converts_weighted_or_plain() {
     };
     converted(&plain, 390.0);
 }
+
+/// A sketch `Prof` on XY of the cubic (0, 0), (0, 10), (10, 10), (10, 0), moved `dx` along x, with
+/// these weights, closed by a line.
+fn weighted_dome(weights: [f64; 4], dx: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Prof"}));
+    let points = [[dx, 0.0], [dx, 10.0], [dx + 10.0, 10.0], [dx + 10.0, 0.0]];
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": weights}));
+    run(&mut s, "sketch.line", json!({"points": [[dx + 10.0, 0.0], [dx, 0.0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The volume of the one body named `name`.
+fn volume_of(s: &mut Session, name: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({"bodies": [name]}));
+    m["bodies"][0]["volume_mm3"].as_f64().unwrap()
+}
+
+/// #34064 (review): a weighted profile tapers to its true walls. The taper is 1 mm over the 10 mm
+/// height; each volume is the integral of the section's area (the profile's exact offset, closed
+/// by the moved line) over the height, by Simpson's rule. Two sides with opposite tapers are one
+/// leaning wall through the sketch, the same volume either way up. In 24 chords a span, as 0.75.0
+/// draws such a curve from a projection, the volumes are 2.3 to 5.2 lower.
+#[test]
+fn a_weighted_profile_tapers_to_its_volume() {
+    let lean = (0.1f64).det_atan().to_degrees();
+    for (weights, shrunk, grown, straight) in [([1.0, 2.0, 2.0, 1.0], 558.950, 880.953, 708.035), ([1.0, 1.0, 8.0, 1.0], 495.717, 828.142, 649.904)] {
+        let cases = [
+            (json!({"distance": 10, "taper": -lean}), shrunk),
+            (json!({"distance": 10, "taper": lean}), grown),
+            (json!({"distance": 10, "distance2": 10, "taper": -lean, "taper2": lean}), shrunk + grown),
+            (json!({"distance": 10, "distance2": 10, "taper": lean, "taper2": -lean}), shrunk + grown),
+            (json!({"distance": 10, "distance2": 10, "taper": -lean, "taper2": 0}), shrunk + straight),
+        ];
+        for (mut params, want) in cases {
+            let mut s = weighted_dome(weights, 0.0);
+            params["sketch"] = json!("Prof");
+            params["body_name"] = json!("T");
+            run(&mut s, "solid.extrude", params.clone());
+            let got = volume_of(&mut s, "T");
+            assert!((got - want).abs() < 0.7, "{weights:?} {params}: {got} for {want}");
+        }
+    }
+}
+
+/// A taper that closes most of a weighted profile (5 mm in over 10 mm, past its tightest bend of
+/// 4.13 mm) still builds, as it does in 0.75.0's chords (204.55; the exact walls give 205.68).
+#[test]
+fn a_weighted_profile_tapers_past_its_bend() {
+    let mut s = weighted_dome([1.0, 2.0, 2.0, 1.0], 0.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Prof", "distance": 10, "taper": -(0.5f64).det_atan().to_degrees(), "body_name": "T"}));
+    let got = volume_of(&mut s, "T");
+    assert!((got - 205.68).abs() < 1.5, "{got}");
+}
+
+/// A thin wall 5 mm inside a weighted curve whose tightest bend is 4.13 mm has no inner side of its
+/// own, and builds along 24 chords, with the volume 0.75.0 gives for those chords.
+#[test]
+fn a_thin_wall_thicker_than_a_weighted_curves_bend_builds() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Open"}));
+    let points = [[0, 0], [0, 10], [10, 10], [10, 0]];
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Open", "distance": 10, "thin": true, "thickness": 5, "side": "inside", "body_name": "T"}));
+    let got = volume_of(&mut s, "T");
+    assert!((got - 716.0397).abs() < 1e-2, "{got}");
+}
+
+/// A member with a weighted profile coped onto another keeps the weld gap: V runs up from the
+/// middle of H, 100 mm, and ends 2 mm clear of H's curved side. The volume is the sum over V's
+/// section of the length above the profile's exact offset, 6618.86 (6596.5 in 24 chords, where the
+/// gap comes out short of the curve).
+#[test]
+fn a_weighted_profiles_coped_member_keeps_its_gap() {
+    let mut s = weighted_dome([1.0, 2.0, 2.0, 1.0], -5.0);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tee"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [400, 0]], "ids": ["h"]}));
+    run(&mut s, "sketch.line", json!({"points": [[200, 0], [200, 100]], "ids": ["v"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let names = json!({"h": "H", "v": "V"});
+    run(&mut s, "frame.member", json!({"sketch": "Tee", "profile_sketch": "Prof", "corner": "butt", "coped": true, "gap": 2, "names": names}));
+    let got = volume_of(&mut s, "V");
+    assert!((got - 6618.86).abs() < 3.0, "{got}");
+}
