@@ -2293,6 +2293,33 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
     closed_where_it_meets(s, tol, true)
 }
 
+/// The least accuracy (to a few hundredths) from `from` to `most` at which [`closed_within`] closes `s` as far as it does
+/// at `most`; `from` where that is no farther than it does there. A file has to state it for the
+/// reader to take the surface as closed, as a face whose loop lies across the seam needs.
+pub(crate) fn accuracy_closing(s: &BSurface, from: f64, most: f64) -> f64 {
+    let at_most = closed_within(s, most);
+    if at_most.is_none() || closed_within(s, from) == at_most {
+        return from;
+    }
+    // Every bound of the rule but the surface's width, which holds at `most`, is a gap at most
+    // the tolerance: from the least accuracy that closes it on, all do.
+    let (mut open, mut closed) = (from, most);
+    while closed > CLOSING_STEP * open {
+        let middle = (open * closed).sqrt();
+        if closed_within(s, middle) == at_most {
+            closed = middle;
+        } else {
+            open = middle;
+        }
+    }
+    // Room for the rounding of a file in another unit.
+    (CLOSING_STEP * closed).min(most)
+}
+
+/// How close to the least accuracy that closes a surface [`accuracy_closing`] comes, and the room
+/// it leaves over that.
+const CLOSING_STEP: f64 = 1.01;
+
 /// [`closed_within`] for a surface that meets itself within `tol` along one parameter only, and is
 /// not taken as closed there already: `None` for a ring.
 pub(crate) fn closed_one_way(s: &BSurface, tol: f64) -> Option<BSurface> {

@@ -15461,3 +15461,69 @@ fn a_ball_with_its_seam_off_the_sphere_stays_sound_in_our_own_export() {
         }
     }
 }
+
+/// Half a tube (radius 10, height 20, x from 0) whose round wall lies across the seam of a whole
+/// spline tube, without a seam edge; the tube's two ends miss each other by `gap`. The file states
+/// `accuracy`.
+fn half_tube_across_a_seam(gap: f64, accuracy: f64) -> String {
+    let (r, k, h) = (10.0, 5.522847498, 20.0);
+    let round: [[f64; 2]; 13] =
+        [[r, 0.0], [r, k], [k, r], [0.0, r], [-k, r], [-r, k], [-r, 0.0], [-r, -k], [-k, -r], [0.0, -r], [k, -r], [r, -k], [r + gap, 0.0]];
+    let mut w = Entities::default();
+    let rows: Vec<String> =
+        round.iter().map(|[x, y]| format!("(#{},#{})", step_point(&mut w, [*x, *y, 0.0]), step_point(&mut w, [*x, *y, 25.0]))).collect();
+    let wall = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',3,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,3,3,3,4),(2,2),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.)",
+        rows.join(",")
+    ));
+    let corner = |w: &mut Entities, y: f64, z: f64| (w.vertex([0.0, y, z]), [0.0, y, z]);
+    let (a, b) = (corner(&mut w, -r, 0.0), corner(&mut w, r, 0.0));
+    let (at, bt) = (corner(&mut w, -r, h), corner(&mut w, r, h));
+    // From (0, -10) through (10, 0), where the tube's ends meet, to (0, 10).
+    let rim = |w: &mut Entities, from: usize, to: usize, z: f64| {
+        let points: Vec<String> = (round[9..12].iter().chain(&round[..4])).map(|[x, y]| format!("#{}", step_point(w, [*x, *y, z]))).collect();
+        let curve = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,3,4),(0.,1.,2.),.UNSPECIFIED.)", points.join(",")));
+        w.add(format!("EDGE_CURVE('',#{from},#{to},#{curve},.T.)"))
+    };
+    let (foot, top) = (rim(&mut w, a.0, b.0, 0.0), rim(&mut w, at.0, bt.0, h));
+    let mut line = |from, to| step_line_edge(&mut w, from, to);
+    let (aat, bbt, ab, abt) = (line(a, at), line(b, bt), line(a, b), line(at, bt));
+    let mut plane = |z: f64, normal, x| {
+        let axis = w.axis([0.0, 0.0, z], normal, x);
+        w.add(format!("PLANE('',#{axis})"))
+    };
+    let below = plane(0.0, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let above = plane(h, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let flat = plane(0.0, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let faces = [
+        w.face(&[(foot, true), (bbt, true), (top, false), (aat, false)], wall),
+        w.face(&[(ab, true), (foot, false)], below),
+        w.face(&[(top, true), (abt, false)], above),
+        w.face(&[(aat, true), (abt, true), (bbt, false), (ab, false)], flat),
+    ];
+    w.solid(&faces).replace("LENGTH_MEASURE(1.E-3)", &format!("LENGTH_MEASURE({accuracy:?})"))
+}
+
+/// A wall across the seam of a spline surface that nearly closes, its ends farther apart than the
+/// file states: our export states what closes it, so the wall is there when it is opened again.
+/// Stated finer, the wall was left out, "a loop across a closed spline surface's seam without a
+/// seam edge", and the body was open (#42543).
+#[test]
+fn a_wall_across_a_nearly_closed_seam_stays_in_our_own_export() {
+    let whole = step_import(&half_tube_across_a_seam(0.0, 1e-4)).unwrap();
+    let volume = measure(&whole.bodies[0].body).unwrap().volume;
+    assert!(whole.bodies[0].closed && (volume - 3142.47).abs() < 0.01, "{volume}: {:?}", whole.warnings);
+    for gap in [0.001, 0.002, 0.005] {
+        let mut text = step_export(&[&step_import(&half_tube_across_a_seam(gap, 1e-4)).unwrap().bodies[0].body], "Tube").unwrap();
+        for trip in 0..3 {
+            let what = format!("ends {gap} apart, trip {trip}");
+            let imp = step_import(&text).unwrap();
+            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{what}");
+            let got = measure(body).unwrap().volume;
+            assert!((got - volume).abs() < 200.0 * gap, "{what}: {got} for {volume}");
+            text = step_export(&[body], "Tube").unwrap();
+        }
+    }
+}
