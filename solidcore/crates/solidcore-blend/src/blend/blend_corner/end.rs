@@ -330,6 +330,9 @@ pub fn end_at_smooth_vertex(
 /// it crosses onto E first, and the End is on E. Without such an E (a ball's rim that
 /// touches the face beyond at a point, #2175) the End stays at the smooth vertex.
 ///
+/// Nor does C close where that other edge bends away from C beside the blended edge
+/// ([`face_goes_round_vertex`]): C's corner there is a whole turn, not nothing.
+///
 /// # Errors
 /// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the tangency
 /// and convexity tests.
@@ -367,6 +370,7 @@ fn blend_face_closes_at(
         if leave.dot(along) <= cos_tol
             || check_tangential_edgeuse_at_vertex(k, target, eu, vertex, tan_tol_deg)?
             || !same_convexity_edges_round_vertex(k, target, fil_eu, other)?
+            || face_goes_round_vertex(k, target, fil_eu, closing, other, vertex)?
         {
             continue;
         }
@@ -384,6 +388,63 @@ fn blend_face_closes_at(
         }
     }
     Ok(false)
+}
+
+/// Not the fork's: whether the face `c` of the blended edge (of `fil_eu`) goes all the way round
+/// `vertex` between that edge and its edge `other`, which leaves `vertex` along the blended edge
+/// too (the caller's test). The two leave a sliver between them, and `c` is either that sliver,
+/// closing to a point at `vertex`, or all but it: the side of the blended edge `c` lies on, beside
+/// that edge, against the side `other` bends to, tells which. `other` bends off by the difference
+/// of the two edges' curvatures at `vertex`; where it bends away from `c`, the sliver is not
+/// `c`'s (a post that touches the wall under a plate's edge along a line, the air between the two
+/// closing to a point: the plate's top, `c`, lies on both sides of the blended edge continued).
+/// There the rail on `c` reaches the plane through `vertex` square to the edge, and the End is
+/// cut there; the end face's edge comes nearest the rail at `vertex`.
+///
+/// `false` where the two curvatures do not differ by more than rounding, or the side or a
+/// curvature cannot be evaluated: undecided, `c` is taken to close.
+///
+/// # Errors
+/// Those of the topology walks; a cancelled or unported evaluation.
+fn face_goes_round_vertex(
+    k: &Kernel,
+    target: &mut Brep,
+    fil_eu: EdgeuseId,
+    c: FaceId,
+    other: EdgeId,
+    vertex: VertexId,
+) -> Result<bool> {
+    use crate::blend::run_out::leaving_bend;
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+
+    let fil_edge = edge_of(target, fil_eu)?;
+    let on_c = if face_of(target, fil_eu)? == c {
+        fil_eu
+    } else {
+        radial_of(target, fil_eu)?
+    };
+    let ivl = edge::interval(target, fil_edge)?;
+    let t = if edge::start_vertex(target, fil_edge)? == Some(vertex) {
+        ivl.min()
+    } else {
+        ivl.max()
+    };
+    let measured = evaluate_binormal(k, target, on_c, t, true, &BinormalOptions::default())
+        .and_then(|into| {
+            Ok((
+                into.binormal,
+                leaving_bend(k, target, fil_edge, vertex)?,
+                leaving_bend(k, target, other, vertex)?,
+            ))
+        });
+    let (into, own, others) = match measured {
+        Ok((into, Some(own), Some(others))) => (into, own, others),
+        Ok(_) => return Ok(false),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    let rounding = EFF_ZERO * (1.0 + own.length() + others.length());
+    Ok((others - own).dot(into) < -rounding)
 }
 
 /// Classification of a 1-blend End corner by [`end_at_knife_overhang`].
