@@ -133,17 +133,17 @@ pub fn beside_clear(body: &Body, seat: &SeatFrame, radius: f64, within: f64) -> 
 /// the body on the seat's cylinder is bounded only by circles across the axis on that cylinder
 /// (its ends) and by straight lines along the axis (seams). A hole across a shaft, a flat, a
 /// keyway or a set screw's hole in a hub that opens in the face leaves other edges in it. The
-/// faces and edges are read off the body's record; an edge of a cylinder's face held as a curve
+/// faces and edges are asked of the body; an edge of a cylinder's face held as a curve
 /// other than a circle or a line is read from [`BAND_EDGE_POINTS`] points along it.
 ///
 /// # Errors
 ///
-/// [`RoundFaceRefusal::Faces`] where the body's record or the points along an edge could not be
+/// [`RoundFaceRefusal::Faces`] where the body's faces or the points along an edge could not be
 /// read; [`RoundFaceRefusal::NoBand`] where no face of the body lies on the seat's cylinder;
 /// [`RoundFaceRefusal::Number`] and [`RoundFaceRefusal::Seat`] for a radius or a seat the kernel
 /// refuses.
 pub fn whole_band(body: &Body, seat: &SeatFrame, radius: f64) -> std::result::Result<bool, RoundFaceRefusal> {
-    let mut faces = convert::band_faces(body.try_record().map_err(|_| RoundFaceRefusal::Faces)?);
+    let mut faces = convert::band_faces(body).ok_or(RoundFaceRefusal::Faces)?;
     for face in faces.iter_mut().filter(|f| f.cylinder.is_some()) {
         for edge in face.edges.iter_mut().filter(|e| e.circle.is_none() && !e.line) {
             edge.points = edge_points(body, edge.index, BAND_EDGE_POINTS).ok_or(RoundFaceRefusal::Faces)?;

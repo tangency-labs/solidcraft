@@ -862,12 +862,9 @@ impl Joint {
         picks
             .iter()
             .filter_map(|p| {
-                p.part
-                    .try_record()
-                    .ok()?
-                    .vertices
-                    .iter()
-                    .map(|v| affine::distance_along(o, self.d, v.point) - self.start)
+                (0..p.part.topology().vertex_count())
+                    .filter_map(|v| p.part.vertex_point(v))
+                    .map(|v| affine::distance_along(o, self.d, point(v)) - self.start)
                     .fold(None, |r: Option<[f64; 2]>, a| Some(r.map_or([a, a], |[lo, hi]| [lo.min(a), hi.max(a)])))
             })
             .collect()
