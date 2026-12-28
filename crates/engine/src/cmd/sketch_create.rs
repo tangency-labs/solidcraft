@@ -1,6 +1,7 @@
 //! More sketch creation tools: midpoint line, tangent arc, tangent circles, center-point and
 //! arc slots.
 
+use cad_geom::arc_start::ArcStart;
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::{Value, json};
@@ -32,12 +33,13 @@ use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2_list};
 use crate::schema::sketch_create::{
-    ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
+    ArcDirection, ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
     ControlKnotsSplineParams, ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams,
-    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams,
-    SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams,
-    SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult, SplineReverseParams, SplineReverseResult, TextChange,
-    TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams, ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
+    FitPointSplineParams, InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKind, SegmentKindParams, SegmentKindResult,
+    SketchTextParams, SlotCenterPointParams, SplineControlPolygonParams, SplineHandlesParams, SplineHandlesResult, SplineInsertPointParams,
+    SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineResetHandlesParams, SplineResetHandlesResult,
+    SplineReverseParams, SplineReverseResult, TextChange, TextEditsResult, TextExpressions, TextResult, ThreeTangentCircleParams,
+    ToleranceSplineParams, ToleranceSplineResult, TwoTangentCircleParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -48,6 +50,7 @@ mod text_move_tests;
 
 const MIDPOINT_LINE_CONTRACT: TypedContract<MidpointLineParams> = TypedContract::new();
 const ARC_TANGENT_CONTRACT: TypedContract<ArcTangentParams> = TypedContract::new();
+const SEGMENT_KIND_CONTRACT: TypedContract<SegmentKindParams> = TypedContract::new();
 const TWO_TANGENT_CONTRACT: TypedContract<TwoTangentCircleParams> = TypedContract::new();
 const THREE_TANGENT_CONTRACT: TypedContract<ThreeTangentCircleParams> = TypedContract::new();
 const SLOT_CENTER_POINT_CONTRACT: TypedContract<SlotCenterPointParams> = TypedContract::new();
@@ -89,10 +92,19 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ARC_TANGENT_CONTRACT)
         .output(output_schema_for::<DrawResult>)
         .params(concat!(
-        "start: end point of a line or arc (\"l1.end\"), end: [x,y] or an existing point's id (\"l2.start\": the arc ends on that point); curve?: the curve to be tangent to (default: the one ending at start)",
+        "start: end point of a line or arc (\"l1.end\"), end: [x,y] or an existing point's id (\"l2.start\": the arc ends on that point); curve?: the curve to be tangent to (default: the one ending at start), direction?: tangent (default) | left | right: how the arc leaves that curve; left and right start square to a line, a quarter turn to its left or right as it runs into start, held by a perpendicular constraint",
         sketch_target_doc!(),
         created_doc!()
     )),
+    CommandSpec::new("sketch.line.segment_kind", "Switch Line and Arc", crate::checked!("sketch.line.segment_kind", segment_kind))
+        .in_sketch_part()
+        .icon("arc_tangent")
+        .enabled(in_sketch)
+        .noundo()
+        .doc_only()
+        .contract(&SEGMENT_KIND_CONTRACT)
+        .output(output_schema_for::<SegmentKindResult>)
+        .params("kind?: line | arc (default: the other of the two) → kind?, switched? (whether the window's Line tool switched): while the window's Line tool draws a chain with its option for arcs by pointer direction on, it draws that from here on, until switched again or the chain ends; a new chain starts with lines. Never edits the design: to draw such an arc, sketch.arc.tangent with direction"),
     CommandSpec::new("sketch.circle.two_tangent", "2-Tangent Circle", crate::checked!("sketch.circle.two_tangent", circle_tan_tan))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -642,10 +654,12 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
 
 pub(super) enum TextTarget {
     InPlace,
-    /// A new text, with its new path ID when its path is also copied.
+    /// A new text, with its new path ID when its path is also copied, and its new group's frame
+    /// (`(origin, angle)`) when copied as part of a whole group.
     Copy {
         path: Option<String>,
         grouped: bool,
+        frame: Option<(Vec2, f64)>,
     },
 }
 
@@ -675,14 +689,27 @@ pub(super) fn transform_text(
         return Err(bad(cmd, "the selected source is not text"));
     };
     let copy = matches!(target, TextTarget::Copy { .. });
-    if let TextTarget::Copy { path: Some(path), grouped } = target {
-        if grouped && sk.text_path_swaps_ends(&path, rotation) {
-            style.reverse = !style.reverse;
+    let frame = match target {
+        TextTarget::Copy { path: Some(path), grouped, frame } => {
+            if grouped && sk.text_path_swaps_ends(&path, rotation) {
+                style.reverse = !style.reverse;
+            }
+            style.path = Some(path);
+            frame
         }
-        style.path = Some(path);
-    } else if style.path.is_some() {
-        return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
-    }
+        TextTarget::Copy { path: None, frame, .. } => {
+            if style.path.is_some() {
+                return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
+            }
+            frame
+        }
+        TextTarget::InPlace => {
+            if style.path.is_some() {
+                return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
+            }
+            None
+        }
+    };
     let moved = place(at);
     // What the move changes is a number now, not the expression it was; the rest stays.
     if (moved.x - at.x).abs() > 1e-12 {
@@ -704,7 +731,7 @@ pub(super) fn transform_text(
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
     let source = LinkSource::Text { text, at, height, angle, font, color, style, exprs };
-    let geom = sk.text_source_geometry(&source)?;
+    let geom = sk.text_source_geometry_in_frame(&source, frame)?;
     let link = if copy {
         sk.add_link(LinkKind::Text, source, &geom)?
     } else {
@@ -810,7 +837,7 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
             format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
         ));
     }
-    let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
+    let (geom, missing) = sk.text_source_geometry_with_missing_for(&l, &src).map_err(|e| bad(cmd, e.to_string()))?;
     if geom.is_empty() {
         return Err(bad(cmd, "the text makes no outline"));
     }
@@ -1187,10 +1214,15 @@ fn spline(s: &mut Session, p: &Value, cmd: &str, control: bool, degree: u8, nurb
             pts.push(*pts.first().ok_or_else(|| bad(cmd, "missing first point"))?);
         }
         // A spline given its own knots refuses them as bad parameters, naming what does not fit.
-        let knotted = nurbs.is_some();
-        let c = sk
-            .add_curve(CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, None)
-            .map_err(|e| if knotted { bad(cmd, e.to_string()) } else { EngineError::from(e) })?;
+        let points = pts.len();
+        let c = sk.add_curve(CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, None).map_err(|e| {
+            match &nurbs {
+                // Only a refusal of the values themselves is put in the knots' words; a full sketch
+                // or a taken id is not about them.
+                Some(nurbs) if matches!(e, solidcraft_sketch::SketchError::Invalid(_)) => knots_refused(cmd, &e.to_string(), degree, points, nurbs),
+                _ => EngineError::from(e),
+            }
+        })?;
         mark_construction(sk, &[c], p);
         if control && p.get("control_polygon").and_then(Value::as_bool) == Some(true) {
             sk.add_spline_control_polygon(c)?;
@@ -1274,14 +1306,80 @@ fn spline_cv5(s: &mut Session, p: &Value) -> Result<Value> {
     spline(s, p, "sketch.spline.control_point_5", true, 5, None)
 }
 
-/// A list of numbers under `key`, each finite (a JSON number is).
+/// A list of numbers under `key`, each finite (a JSON number is) and within what a design file
+/// holds ([`solidcraft_doc::format::MAX_REAL`] either way): a larger one is taken and the saved
+/// design then does not open again.
 fn number_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<f64>> {
     p.get(key)
         .and_then(Value::as_array)
         .ok_or_else(|| bad(cmd, format!("`{key}` must be a list of numbers")))?
         .iter()
-        .map(|x| x.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a list of numbers"))))
+        .enumerate()
+        .map(|(i, x)| {
+            let x = x.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a list of numbers")))?;
+            if x.abs() > solidcraft_doc::format::MAX_REAL {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`{key}[{i}]` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                        solidcraft_doc::format::MAX_REAL
+                    ),
+                ));
+            }
+            Ok(x)
+        })
         .collect()
+}
+
+/// A refusal of the knots or weights of a spline given its own, in the command's words: the
+/// parameter, what it holds, and what the points and degree need. The check that refuses them is
+/// solidcore's, and its text (an operation's name, then a reason) is not shown as it is; a reason
+/// that is not one of the known ones is shown after the parameters it is about.
+fn knots_refused(cmd: &str, refusal: &str, degree: u8, points: usize, nurbs: &solidcraft_sketch::Nurbs) -> EngineError {
+    let (d, n) = (usize::from(degree), points);
+    let (knots, weights) = (&nurbs.knots, &nurbs.weights);
+    let known = |reason: &str| refusal.contains(reason);
+    let msg = if known("more controls than its degree") {
+        format!(
+            "`points` must hold more than `degree` ({d}) points and at most {} for a spline with its own knots; {n} were given",
+            solidcraft_sketch::MAX_SPLINE_POINTS
+        )
+    } else if known("invalid clamped knot count or order") {
+        let wanted = n.saturating_add(d).saturating_add(1);
+        match knots.windows(2).find_map(|w| match w {
+            [a, b] if b < a => Some((*a, *b)),
+            _ => None,
+        }) {
+            _ if knots.len() != wanted => {
+                format!("`knots` has {} values, but {n} points at degree {d} need {wanted} (points + degree + 1)", knots.len())
+            }
+            Some((a, b)) => format!("`knots` must not decrease, but {b} follows {a}"),
+            None => format!("`knots` ({} values) do not fit {n} points at degree {d}", knots.len()),
+        }
+    } else if known("must clamp a finite nonempty domain") {
+        let k = d + 1;
+        let start: Vec<f64> = knots.iter().copied().take(k).collect();
+        let end: Vec<f64> = knots.iter().rev().copied().take(k).rev().collect();
+        format!(
+            "`knots` must start with {k} equal values and end with {k} equal values, the last larger than the first; it starts {start:?} and ends {end:?}"
+        )
+    } else if known("an interior knot repeats too often") {
+        format!("`knots` has an inner value that repeats more than `degree` ({d}) times, or equals the first or last value")
+    } else if known("one finite positive weight is needed per control") {
+        match weights.iter().position(|w| !(w.is_finite() && *w > 0.0)) {
+            Some(i) if weights.len() == n => {
+                format!("`weights` must all be above zero, but `weights[{i}]` is {}", weights.get(i).copied().unwrap_or(0.0))
+            }
+            _ => format!("`weights` has {} values, but one for each of the {n} points is needed", weights.len()),
+        }
+    } else if known("the control weights differ too much") {
+        let (min, max) = weights.iter().fold((f64::INFINITY, 0.0_f64), |(a, b), w| (a.min(*w), b.max(*w)));
+        format!("`weights` differ too much: the largest ({max}) is more than 1e12 times the smallest ({min})")
+    } else {
+        let reason = refusal.rsplit(": ").next().unwrap_or(refusal);
+        format!("`knots` ({} values) and `weights` ({} values) do not fit {n} points at degree {d}: {reason}", knots.len(), weights.len())
+    };
+    bad(cmd, msg)
 }
 
 /// `sketch.spline.control_knots`: a control spline of the degree, knots and weights it is given.
@@ -1558,12 +1656,34 @@ fn tangent_arc_centre(dir: Vec2, start: Vec2, end: Vec2) -> Option<(Vec2, bool)>
     Some((start + n * (d.len2() / den), den > 0.0))
 }
 
-/// The arc `sketch.arc.tangent` would draw from point `start` on `curve` to `end`, alone in a
-/// sketch of its own for a preview. `None` where the command would refuse.
-pub fn tangent_arc_preview(sk: &Sketch, curve: &str, start: &str, end: Vec2) -> Option<Sketch> {
-    let pi = sk.resolve_point(start)?;
+/// Whether an arc can leave curve `ci` square to it: a line can be held perpendicular to an arc,
+/// two curves can't.
+fn starts_square(sk: &Sketch, ci: usize) -> bool {
+    matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Line { .. }))
+}
+
+/// How an arc from point `start` on `curve` leaves it for a pointer that left that point toward
+/// `to`: straight on or square to it, whichever is nearer. After a curve that isn't a line,
+/// always straight on.
+pub fn arc_start_toward(sk: &Sketch, curve: &str, start: &str, to: Vec2) -> Option<ArcStart> {
+    let (ci, pi) = (sk.curve_index(curve)?, sk.resolve_point(start)?);
+    let along = leaving_dir(sk, ci, pi)?;
+    if !starts_square(sk, ci) {
+        return Some(ArcStart::Tangent);
+    }
+    ArcStart::toward(along, to - sk.point(pi)?)
+}
+
+/// The arc `sketch.arc.tangent` would draw from point `start` on `curve` to `end`, leaving as
+/// `leaves` says, alone in a sketch of its own for a preview. `None` where the command would
+/// refuse.
+pub fn tangent_arc_preview(sk: &Sketch, curve: &str, start: &str, leaves: ArcStart, end: Vec2) -> Option<Sketch> {
+    let (ci, pi) = (sk.curve_index(curve)?, sk.resolve_point(start)?);
     let s0 = sk.point(pi)?;
-    let (center, ccw) = tangent_arc_centre(leaving_dir(sk, sk.curve_index(curve)?, pi)?, s0, end)?;
+    if leaves != ArcStart::Tangent && !starts_square(sk, ci) {
+        return None;
+    }
+    let (center, ccw) = tangent_arc_centre(leaves.direction(leaving_dir(sk, ci, pi)?), s0, end)?;
     if !center.is_finite() {
         return None;
     }
@@ -1598,9 +1718,16 @@ pub fn tangent_arc_starts_at(sk: &Sketch, start: &str) -> bool {
     sk.resolve_point(start).is_some_and(|picked| tangent_start_curve(sk, &tangent_start_candidates(sk, picked)).is_some())
 }
 
+/// The window switches its Line tool; the engine only checks what was asked.
+fn segment_kind(_s: &mut Session, p: &Value) -> Result<Value> {
+    let kind = SegmentKind::read(p.get("kind")).map_err(|why| bad("sketch.line.segment_kind", why))?;
+    reply(SegmentKindResult { kind, switched: None, param_warnings: Vec::new() })
+}
+
 fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.arc.tangent";
     let on_sheet = s.sheet_sketching();
+    let leaves = ArcDirection::read(p.get("direction")).map_err(|why| bad(cmd, why))?.start();
     // An id ends the arc on that point, so a chain can close; coordinates make a new point.
     let end_ref = p.get("end").and_then(Value::as_str);
     let at = if end_ref.is_some() { None } else { Some(req_vec2(cmd, p, "end")?) };
@@ -1635,7 +1762,10 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => tangent_start_curve(sk, &candidates).ok_or_else(|| bad(cmd, "no line or arc ends at `start`"))?,
         };
-        let t = leaving_dir(sk, ci, pi).ok_or_else(|| bad(cmd, "`start` is not an end of that curve"))?;
+        if leaves != ArcStart::Tangent && !starts_square(sk, ci) {
+            return Err(bad(cmd, "only an arc from the end of a line can leave square to it: use the tangent `direction`"));
+        }
+        let t = leaves.direction(leaving_dir(sk, ci, pi).ok_or_else(|| bad(cmd, "`start` is not an end of that curve"))?);
         let s0 = st.pos();
         let (center, ccw) = tangent_arc_centre(t, s0, end).ok_or_else(|| bad(cmd, "the end is straight ahead: draw a line instead"))?;
         let a = if ccw {
@@ -1659,7 +1789,12 @@ fn arc_tangent(s: &mut Session, p: &Value) -> Result<Value> {
             }
             a
         };
-        let k = add_c(sk, ConstraintKind::Tangent { a: ci, b: a })?;
+        let held = match leaves {
+            ArcStart::Tangent => ConstraintKind::Tangent { a: ci, b: a },
+            // Square to the line, the arc's centre is on that line, which is what this holds.
+            ArcStart::Left | ArcStart::Right => ConstraintKind::Perpendicular { a: ci, b: a },
+        };
+        let k = add_c(sk, held)?;
         Ok((ids_of(sk, &[a]), vec![k]))
     })?;
     drawn(out, info)
