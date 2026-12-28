@@ -421,6 +421,9 @@ fn offset_refused(
         OffsetFailure::ShellFeatureOverhangsRound { at } => {
             OffsetRefusal::FeatureOverhangsOpening { at }
         }
+        OffsetFailure::ShellWallThinner { wall, at, corner } => {
+            OffsetRefusal::WallThinner { wall, at, corner }
+        }
         OffsetFailure::ShellVoidsTouch { face, at } => OffsetRefusal::VoidsTouch {
             face: face_index(index(EntityRef::Face(face))),
             at,
@@ -852,6 +855,12 @@ pub enum ShellRules {
     /// [`Self::Usual`] refused, and only one that left such a hair
     /// ([`shells_leaving_a_closing_hair`]).
     ClosingHairs,
+    /// Those of [`Self::Usual`], but a shell beside a wall that is short over a part of its length
+    /// (tangency-labs/solidcraft#38871) is made once: where it is refused or its wall is too thin
+    /// it is refused, without the second try there ([`take_second_shell_left`] says so). For a
+    /// caller that makes the same shell again by [`Self::Usual`], or only asks whether some wall
+    /// builds.
+    UsualOnce,
 }
 
 /// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
@@ -873,6 +882,7 @@ pub fn shell_with_walls(
     }
     let mut thick = Vec::new();
     let mut left = false;
+    let mut second = None;
     let touching = rules == ShellRules::TouchingWalls;
     let done = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
         if touching && !curved_wall_at_four_face_corner(b)? {
@@ -926,10 +936,19 @@ pub fn shell_with_walls(
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
         } else {
+            let spent = SECOND_SHELLS.with(std::cell::Cell::get);
+            // (a shell by the rules for a hair is a further try already: none inside it)
+            let none = matches!(rules, ShellRules::UsualOnce | ShellRules::ClosingHairs);
+            k.second_tries.start(spent, none);
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
                 shell_brep_full_with_walls(k, b, thickness, &open)
             });
             left = hair_left;
+            second = Some((
+                k.second_tries.spent(),
+                rules == ShellRules::UsualOnce && k.second_tries.left_out(),
+            ));
+            k.second_tries.start(None, false);
             made
         };
         if k.narrow_gaps.met() {
@@ -963,8 +982,47 @@ pub fn shell_with_walls(
     if left {
         LEFT_A_CLOSING_HAIR.with(|n| n.set(n.get().wrapping_add(1)));
     }
+    if let Some((spent, left_out)) = second {
+        SECOND_SHELLS.with(|c| c.set(spent));
+        if left_out {
+            SECOND_SHELL_LEFT.with(|c| c.set(true));
+        }
+    }
     done??;
     Ok(thick)
+}
+
+thread_local! {
+    /// Whether a shell by [`ShellRules::UsualOnce`] left its second try out on this thread.
+    static SECOND_SHELL_LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The checks done by the second tries at the shell [`settling_shell`] is making.
+    static SECOND_SHELLS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`crate::session::settling_node_ends`] of a shell, which `attempt` makes: it is made again with
+/// the ends of cut curves drawn otherwise where its answer does not stand. Closing the narrow gaps
+/// in the offset faces' loops is a whole shell more, so it comes after that
+/// ([`crate::session::settling_narrow_gaps`], tangency-labs/solidcraft#37182). The second tries of
+/// all those shells are held to one count of work together, not each to its own. The thread's own
+/// count is back afterwards, also on a panic.
+pub fn settling_shell<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SECOND_SHELLS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SECOND_SHELLS.with(|c| c.replace(Some(0))));
+    crate::session::settling_narrow_gaps(
+        || crate::session::settling_node_ends(&mut attempt, &stands),
+        &stands,
+    )
+}
+
+/// Whether a shell this thread made by [`ShellRules::UsualOnce`] was refused without the second
+/// try [`ShellRules::Usual`] makes there, since this was last called.
+pub fn take_second_shell_left() -> bool {
+    SECOND_SHELL_LEFT.with(|c| c.replace(false))
 }
 
 /// Heals the trims of a shell's result that turn too sharply for the check in a last step shorter
@@ -2637,5 +2695,7 @@ mod run_out;
 mod surface;
 pub use surface::offset_surface;
 
+#[cfg(test)]
+mod second_shell_tests;
 #[cfg(test)]
 mod tests;

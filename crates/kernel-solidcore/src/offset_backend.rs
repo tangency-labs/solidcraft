@@ -413,11 +413,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
         done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
     };
-    // Closing the narrow gaps in the offset faces' loops is a whole shell more, so it comes after
-    // that (#37182).
-    let by = |t: f64, rules: ShellRules| {
-        solidcore_ops::session::settling_narrow_gaps(|| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands), stands)
-    };
+    let by = |t: f64, rules: ShellRules| solidcore_ops::offset::settling_shell(|| once(t, rules), stands);
     // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
     // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
     // that what builds without them keeps its body. A fast run leaves them to the certified run,
@@ -429,9 +425,14 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // thinner walls a refusal tries, or the tries would multiply. After another refusal the hair is
     // not what is wrong, and the try took up to 11 s for nothing. A fast run leaves it to the
     // certified run too.
-    let attempt = |t: f64, further: bool| {
+    //
+    // The second try beside a wall that is short over a part of its length (#38871) is a whole shell
+    // more. A fast run that a certified run follows leaves it to that one, as it leaves the hint, and
+    // the walls tried for the hint are made without it. Where `by` makes the shell in several ways,
+    // their second tries share one count of work, so a refused shell costs one such try, not four.
+    let attempt = |t: f64, usual: ShellRules, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
-        let mut first = by(t, ShellRules::Usual);
+        let mut first = by(t, usual);
         let pole = first.as_ref().err().is_some_and(|refusal| crate::validation::left_a_pole(&refusal.0));
         if further && pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
             if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
@@ -458,9 +459,15 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), walls) = match attempt(thickness, true) {
+    let asked = if crate::rigor::certified_retry_follows() { ShellRules::UsualOnce } else { ShellRules::Usual };
+    solidcore_ops::offset::take_second_shell_left();
+    let ((r, h), walls) = match attempt(thickness, asked, true) {
         Ok(done) => done,
         Err(refusal) => {
+            // (the certified run is to follow whatever the refusal's kind: it may build the shell)
+            if solidcore_ops::offset::take_second_shell_left() {
+                crate::rigor::worded_by_rigor();
+            }
             let (first, failure) = *refusal;
             let code = crate::failure::code_for(&first);
             let failure = failure.map(|f| naming_the_body_s_face(f, order.as_ref()));
@@ -487,13 +494,13 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    gap_refusal(thickness, &f, first, |t| attempt(t, false).is_ok())
+                    gap_refusal(thickness, &f, first, |t| attempt(t, ShellRules::UsualOnce, false).is_ok())
                 }
                 Some(f) if shell_may_be_thinner(&f) => {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    thinner_shell_hint(thickness, &f, first, |t| attempt(t, false).is_ok())
+                    thinner_shell_hint(thickness, &f, first, |t| attempt(t, ShellRules::UsualOnce, false).is_ok())
                 }
                 _ => first,
             };
