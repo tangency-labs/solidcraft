@@ -86,6 +86,10 @@ pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
 /// The pairs [`meets_prepared`] walks before it tries the radial gap.
 const FIRST_CONTACT_PAIRS: usize = 1 << 9;
 
+/// The pairs [`meets_prepared`] walks before it takes the radial gap for the answer where a point
+/// of one body can't be placed in or out of the other.
+const CONTACT_PAIRS_BEFORE_GAP: usize = 1 << 12;
+
 /// The times a witness is moved to the other surface's closest point and back.
 const PROJECTIONS: usize = 6;
 
@@ -1391,28 +1395,7 @@ pub fn meets_prepared(
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
     // A radial gap costs far less to prove than the pairs of a close fit: try it as soon as
     // the first pairs leave the answer open, and walk the rest only where it proves nothing.
-    let first = bracket(
-        k,
-        a,
-        pa,
-        b,
-        &pb,
-        tol,
-        FIRST_CONTACT_PAIRS,
-        Projection::AtTrim,
-        None,
-        &stop,
-    )?;
-    let (lower, upper, witness, done) = if first.3 {
-        first
-    } else if let Some(gap) = usable_radial_gap(radial_clearance(k, a, pa, b, &pb, tol), first.1)? {
-        return Ok(Contact {
-            verdict: Verdict::No,
-            lower: first.0.max(gap),
-            upper: first.1,
-            witness: first.2,
-        });
-    } else {
+    let walk = |a: &mut Brep, b: &mut Brep, limit: usize| {
         bracket(
             k,
             a,
@@ -1420,26 +1403,43 @@ pub fn meets_prepared(
             b,
             &pb,
             tol,
-            MAX_CONTACT_PAIRS,
+            limit,
             Projection::AtTrim,
             None,
             &stop,
-        )?
+        )
     };
+    let mut first = walk(a, b, FIRST_CONTACT_PAIRS)?;
+    if !first.3 {
+        let gap = usable_radial_gap(radial_clearance(k, a, pa, b, &pb, tol), first.1)?;
+        // A walk that ends leaves the pair undecided where a point of one body can't be placed in
+        // or out of the other, and callers choose by that: a Join puts a loose piece with the
+        // first body it may meet (#35653). So the gap answers early only where the walk would
+        // say the same.
+        let early = gap.is_some() && met_by_containment(k, a, pa, b, &pb)? == Verdict::No;
+        if !early {
+            first = walk(a, b, CONTACT_PAIRS_BEFORE_GAP)?;
+        }
+        if let Some(gap) = gap.filter(|&gap| !first.3 && gap <= first.1) {
+            return Ok(Contact {
+                verdict: Verdict::No,
+                lower: first.0.max(gap),
+                upper: first.1,
+                witness: first.2,
+            });
+        }
+        if !first.3 {
+            first = walk(a, b, MAX_CONTACT_PAIRS)?;
+        }
+    }
+    let (lower, upper, witness, done) = first;
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
         Verdict::Undecided
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
-        match (
-            point_in(k, b, &pb, a, Projection::AtTrim)?,
-            point_in(k, a, pa, b, Projection::AtTrim)?,
-        ) {
-            (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
-            (Containment::Outside, Containment::Outside) => Verdict::No,
-            _ => Verdict::Undecided,
-        }
+        met_by_containment(k, a, pa, b, &pb)?
     };
     Ok(Contact {
         verdict,
@@ -1447,6 +1447,27 @@ pub fn meets_prepared(
         upper,
         witness,
     })
+}
+
+/// Whether one of two bodies whose boundaries are apart lies in the other: `Yes` where one does,
+/// `No` where both are outside, `Undecided` where a point can't be placed.
+fn met_by_containment(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+) -> Result<Verdict> {
+    Ok(
+        match (
+            point_in(k, b, pb, a, Projection::AtTrim)?,
+            point_in(k, a, pa, b, Projection::AtTrim)?,
+        ) {
+            (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
+            (Containment::Outside, Containment::Outside) => Verdict::No,
+            _ => Verdict::Undecided,
+        },
+    )
 }
 
 /// [`meets_prepared`] for one pair: `a` prepared about the centre of both bodies' boxes.
