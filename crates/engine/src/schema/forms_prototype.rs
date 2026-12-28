@@ -965,6 +965,9 @@ pub struct Reply {
     /// Logical seam edges created by base cage Insert Loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_seams: Option<Vec<[usize; 2]>>,
+    /// Where the edges turned by Spin Edge went, in the order they were given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spun_edges: Option<Vec<[usize; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_options: Option<FinishOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]

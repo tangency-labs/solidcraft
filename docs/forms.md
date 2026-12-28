@@ -163,7 +163,8 @@ and segments, or **CAD diagnostics** to run a CAD check or the cage check.
    Insert Point needs circular symmetry off; on a circular Form its card has a button for that.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
-   Delete faces, Delete edges, Delete points and Dissolve edge act immediately and can be undone.
+   Delete faces, Delete edges, Delete points, Dissolve edge and Spin edge act immediately and can be
+   undone.
    Delete edges and Delete points take the selected edges and points out of the cage of a Form
    without local refinement or dissolved seams: the faces beside a deleted edge merge, the edges
    between selected points go too, and a point left with two edges is removed. Delete neighbouring
@@ -239,6 +240,30 @@ is required. Extrusion, Match and symmetry require a Form without a derived
 cap. Bridge also requires a Form without retired cap faces. Scripts can use
 `fill_mode: "new_cap"` or `tool: "delete_faces"` with the cap face ID in
 `form.prototype.topology`.
+
+**Spin edge** changes the way the faces run without moving a point. It turns an edge
+between two four-sided faces to the next pair of their six corners, for example to
+let a line of edges follow a ridge, or to move a star point. Select one or more edges
+and click the button:
+
+- Each edge goes one step anticlockwise, as seen from the side the faces look to, and
+  takes its crease along. The two points it leaves have one edge less, the two it
+  reaches have one more.
+- The edges stay selected. A second click turns them further, and the third brings
+  them and the faces back.
+- Two edges of one face turn one after the other, not together.
+- An edge on the open border or beside a face without four sides cannot turn. Nor can
+  an edge whose end lies inside the Form and has only three edges, because each of
+  its points needs three.
+
+With mirror symmetry the mirror image turns the other way in the same step, and an
+edge that is its own mirror image, on the plane or across it, is refused. With circular
+symmetry the turned copies turn the same way. An edge that shares a face with one of its
+copies is refused too; turn symmetry off for those. Points keep their numbers, so frozen
+points stay frozen, though the surface at them changes. Spin edge takes a Form without
+local refinement, dissolved seams, Match or Form Surface. Each click is one Undo step.
+Scripts use `form.prototype.topology` with `tool: "spin_edge"` and `edges`; the reply's
+`spun_edges` tells where the edges went.
 
 **Add face** builds one face between points the Form already has, to close a
 gap or join two sheets. Click 3 points for a triangle or 4 for a quad, in order

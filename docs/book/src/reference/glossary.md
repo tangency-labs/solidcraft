@@ -1595,6 +1595,18 @@ point stays on it while the cursor moves.
 - **Elsewhere:** object snap, inference, quick snap.
 - **For translators:** not a snap fit, which is a plastic part's catch.
 
+### spin edge
+
+A Form edit that turns the edge between two four-sided cage faces to the next pair of their corners.
+The faces run another way afterwards, and no point moves.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "spin_edge"` and `edges`; Edit Form ›
+  Topology tools › Spin edge.
+- **Don't use:** rotate for this: Rotate moves points about an axis.
+- **Elsewhere:** rotate edge, edge spin, turn edge.
+- **For translators:** the edge changes the corners it joins. The part does not rotate, and no point
+  changes place.
+
 ### standard part
 
 A ready-made component, such as a screw, nut, washer, pin or bearing, that SolidCraft builds from

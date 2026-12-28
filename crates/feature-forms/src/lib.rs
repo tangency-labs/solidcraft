@@ -21,6 +21,7 @@ pub mod profile_revolution;
 pub mod projection;
 pub mod pull;
 pub mod smooth;
+pub mod spin;
 pub mod stable_extrusion;
 mod surface_plan;
 mod symmetric_tools;
