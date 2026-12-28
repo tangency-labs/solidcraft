@@ -23640,6 +23640,8 @@ fn a_feature_lost_among_those_made_together_is_evaluated_on_its_own() {
     model.evaluate(&doc);
     assert!(unmade(&model) > 20, "nothing read it, so nothing is known to be wrong");
     let _ = model.results[5].state.bodies[0].body.record();
+    // (the kept results are of the run as it was, which lost nothing)
+    model.cache = Default::default();
     model.evaluate(&doc);
     assert_eq!(unmade(&model), 0, "each on its own");
     assert_same_results(&model, &evaluated_in_turn(&doc), "after a lost step");
@@ -23651,14 +23653,17 @@ fn a_body_made_when_read_is_counted_from_then_on() {
     let doc = drilled_plate(30, |_, kind| kind);
     let mut model = Model::new();
     model.evaluate(&doc);
-    let kept = |m: &Model| m.cache.lock().unwrap().states.bytes + m.cache.lock().unwrap().changes.bytes;
+    let kept = |m: &Model| {
+        let cache = m.cache.lock().unwrap();
+        cache.states.bytes + cache.changes.bytes
+    };
     let before = kept(&model);
     let body = model.results[10].state.bodies[0].body.clone();
     let record = body.record().heap_bytes();
-    model.evaluate(&doc);
+    model.release_left();
     assert!(kept(&model) >= before + record, "{} {before} {record}", kept(&model));
     let counted = kept(&model);
-    model.evaluate(&doc);
+    model.release_left();
     assert_eq!(kept(&model), counted, "once");
 }
 
