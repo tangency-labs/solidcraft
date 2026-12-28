@@ -215,8 +215,8 @@ fn a_side_that_ends_on_its_neighbour_on_a_cylinder_is_cut_all_along_or_refused()
 /// x = 20 sin t and ds = 20 dt that is 40 · (π / 6) + `slope` · 400 (1 − cos(π / 6)).
 ///
 /// The wall ends at z = 10, 6 below the corner: the moved side runs past its end once it is
-/// 6 cos(atan `slope`) away. At 0.2 that is 5.883, and the plane under the side's far end, 6 below it where
-/// the side climbs by 0.2 cos(π / 6), needs 5.909: no length does both, so it is refused.
+/// 6 cos(atan `slope`) away, and at most 6. At 0.3 that is 5.75, and the plane under the side's far end, 7
+/// below it, needs more than 6.7: no length does both, so it is refused.
 #[test]
 fn a_slanted_side_at_an_inside_corner_of_a_cylinder_extends_up_to_a_plane() {
     let up_to = slanted(12.0, 0.0);
@@ -232,7 +232,7 @@ fn a_slanted_side_at_an_inside_corner_of_a_cylinder_extends_up_to_a_plane() {
         assert_gained(&out, &sheet, 40.0 * PI / 6.0 + slope * 400.0 * (1.0 - (PI / 6.0).det_cos()));
         assert!((measure(&out).unwrap().bbox.min.z - 12.0).abs() < 1e-6);
     }
-    let (sheet, pick) = step(0.2);
+    let (sheet, pick) = step(0.3);
     assert_refused(&sheet, pick, ExtendLimit::UpTo(&up_to));
 }
 
