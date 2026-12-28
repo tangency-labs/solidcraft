@@ -238,6 +238,9 @@ pub(super) struct Net {
     stations: std::sync::OnceLock<Vec<((f64, f64), Vec3)>>,
     /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
     kept_round: bool,
+    /// Whether a line's search starts at its own foot where it crosses the net there
+    /// ([`Net::search_from_foot`]).
+    from_foot: bool,
 }
 
 /// The homogeneous lines `H + s (H_u + μ H)` the executive continues the rows by past a u
@@ -346,6 +349,14 @@ impl Net {
             kept_round: true,
             ..net
         }))
+    }
+
+    /// From here on a line's search ([`solve_line_root`]) starts at its foot on this net where
+    /// it crosses the net there, instead of at the grid's point nearest the whole line. For an
+    /// operation the grid's start left refused: which meeting is found differs, so one that
+    /// builds keeps the start it had.
+    pub(super) fn search_from_foot(&mut self) {
+        self.from_foot = true;
     }
 
     /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
@@ -459,6 +470,7 @@ impl Net {
             nurb,
             stations: std::sync::OnceLock::new(),
             kept_round: false,
+            from_foot: false,
         }))
     }
 
@@ -2465,15 +2477,20 @@ fn solve_line_root(
             )
         }))
     };
-    // Start at the line's foot on the net when the line crosses it there. Minimising
-    // distance to the whole line can instead select a remote tangent contact, even
-    // when the crossing beside the vertex is regular. A tangent foot cannot seed
-    // Newton: in that case keep the grid's start near the line. This chooses a start,
-    // not a meeting; the new line still needs its full Krawczyk certificate below.
-    // Offsets keep their base-foot start (their parameters follow the base's, not
-    // the grid's nearest turn on a thread's flank).
+    // An offset's meeting is looked for from the line's foot's own parameters on the net
+    // ([`Net::foot`]): the grid's point nearest the line may lie a turn away on a thread's
+    // flank. Any other net starts at the grid's point nearest the whole line, which can be a
+    // remote tangent contact although the line crosses the net beside the vertex. Where that
+    // left the operation refused ([`Net::search_from_foot`]), start at the foot when the line
+    // crosses the net there; a tangent foot cannot seed Newton, and keeps the grid's start.
+    // This chooses a start, not a meeting: the full Krawczyk certificate is still needed.
     let first = |net: &Net| -> Result<Option<[f64; 3]>> {
-        if let Some([u, v]) = net.foot(mx0, None)? {
+        let foot = if net.offset.is_some() || net.from_foot {
+            net.foot(mx0, None)?
+        } else {
+            None
+        };
+        if let Some([u, v]) = foot {
             let use_foot = net.offset.is_some()
                 || net
                     .jet_near(Ivl::from(u), Ivl::from(v), mx0)?
@@ -2545,10 +2562,10 @@ fn solve_line_root(
 /// parameters; `mid` the same at the piece's middle, as numbers) meeting the net: the
 /// enclosure of `τ` at a meeting proved for every parameter of the piece, by Krawczyk's
 /// test on `G(u, v) − x0 − τ u = 0` (module docs), or `None`. `guess` carries the last root
-/// found from one call to the next (Newton's start; else the transverse foot or the grid
-/// point nearest the line, [`solve_line_root`]). The start only steers Newton to a root for
+/// found from one call to the next (Newton's start; else the grid point nearest the
+/// line, or its foot, [`solve_line_root`]). The start only steers Newton to a root for
 /// Krawczyk's box: a carried start from another piece that leads nowhere is replaced by
-/// the foot/grid start once, and what is proved is decided by the box alone.
+/// that start once, and what is proved is decided by the box alone.
 ///
 /// # Errors
 ///
@@ -4405,7 +4422,8 @@ mod tests {
                     )
                 }
                 .unwrap();
-                let n = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)));
+                let mut n = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)));
+                n.search_from_foot();
                 let (x0, u) = (placed(Vec3::new(1.0, 0.0, 2.1)), placed(Vec3::X));
                 let guess = Cell::new(None);
                 let tau = line_meets(&n, (point(x0), point(u)), (x0, u), &guess)
@@ -4438,7 +4456,8 @@ mod tests {
             vec![0.0, 0.0, 2.0, 2.0],
         )
         .unwrap();
-        let n = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)));
+        let mut n = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)));
+        n.search_from_foot();
         let u = Vec3::X;
         let x0 = Vec3::new(0.0, 0.25, 1.0);
         let tau = line_meets(&n, (point(x0), point(u)), (x0, u), &Cell::new(None))

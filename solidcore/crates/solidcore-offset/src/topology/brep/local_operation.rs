@@ -1967,7 +1967,10 @@ pub(crate) fn local_operation_for_thread(
     // meets the wall across the axis: extended that far, the other faces cut the wall there too.
     // So the wall is read as its torus after any other refusal as well.
     let otherwise: &[Attempt<'_>] = match refused.failure().map(|f| &f.reason) {
-        _ if reach_uncertified(&refused) => &[Attempt::NetsReadAsTori],
+        _ if reach_uncertified(&refused) => {
+            // (#40415) last of all, the corners' lines looked for from their feet on the nets
+            &[Attempt::NetsReadAsTori, Attempt::LinesFromFeet]
+        }
         Some(crate::error::Reason::Offset(OffsetFailure::Unsound { .. })) => {
             &[Attempt::ArcsRunStraight, Attempt::ToriBesideMoved]
         }
@@ -2019,6 +2022,10 @@ enum Attempt<'a> {
     /// ([`lengthens_a_net`]), and its result kept only where the moved edges are where they must be
     /// on their tori ([`moved_edge_points`]).
     NetsReadAsTori,
+    /// As given, a corner's line looked for on a net from its foot there, not from the net's grid
+    /// point nearest the whole line, which can be a remote touch
+    /// ([`OffsetExecutive::search_from_feet`]).
+    LinesFromFeet,
     /// [`Attempt::NetsReadAsTori`], not tried where no torus is beside a moved face.
     ToriBesideMoved,
     /// As given, the walls that are revolved arcs but not proved tori run on straight, not round
@@ -2454,6 +2461,9 @@ fn local_operation_on(
     executive.find_carries_round(k, b)?;
     if read_tori {
         executive.read_tori();
+    }
+    if how.attempt == Attempt::LinesFromFeet {
+        executive.search_from_feet();
     }
     if how.attempt == Attempt::ArcsRunStraight {
         executive.run_arcs_straight();
