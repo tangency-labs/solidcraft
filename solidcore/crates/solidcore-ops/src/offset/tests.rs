@@ -33484,6 +33484,58 @@ fn a_groove_or_a_hole_down_to_the_flat_s_level_does_not_stop_it_moving_in_with_i
     }
 }
 
+/// solidcraft#42585: moved in, the flat and its cut fillet move as one only where the space they
+/// sweep holds no face but walls parallel to the move, below the flat as above it. The notched part
+/// of [`a_flat_face_and_its_cut_fillet_move_as_one_only_where_nothing_is_in_the_way`], with no pad:
+/// moved 2 in, the flat would pass the notch's floor at z = -1; moved 0.75 in over a blind hole
+/// from below whose top is at z = -0.5, it would pass that top. Both are left as they were. Moved
+/// 0.75 in with nothing in the way, the part loses 0.75 times the top outside the boss and the
+/// notch, the faces as they were.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_flat_face_and_its_cut_fillet_move_in_as_one_only_where_nothing_is_in_the_way() {
+    use solidcore::offset::offset_faces::slide_with_fillets;
+    all_fixes();
+    let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let notched = |hole: bool| {
+        let block = make_box([-20.0, -15.0, -20.0], [40.0, 30.0, 20.0]).unwrap();
+        let boss = make_cylinder([0.0, 0.0, -3.0], 4.0, 11.0).unwrap();
+        let whole = join(block, boss, crate::BooleanOp::Union);
+        let foot = edge_at(&whole, [0.0, 4.0, 0.0]);
+        blend(&whole, Blend::Round, &[foot], &[1.0], &[], Corners::Filled).unwrap();
+        let notch = make_box([3.0, -2.0, -1.0], [3.0, 4.0, 30.0]).unwrap();
+        let part = join(whole, notch, crate::BooleanOp::Subtract);
+        if hole {
+            let drill = make_cylinder([-10.0, -8.0, -21.0], 1.0, 20.5).unwrap();
+            return join(part, drill, crate::BooleanOp::Subtract);
+        }
+        part
+    };
+    // the notch's area inside the boss
+    let off = 2.0 * 12.0_f64.sqrt() + 16.0 * det::asin(0.5) - 12.0;
+    let flat = 1_200.0 - 16.0 * PI - (12.0 - off);
+    for (what, hole, d, moves) in [
+        ("past the notch's floor", false, -2.0, false),
+        ("past the top of a hole from below", true, -0.75, false),
+        ("with nothing in the way", false, -0.75, true),
+    ] {
+        let part = notched(hole);
+        let (before, faces) = (volume(&part), part.counts().unwrap()[0]);
+        let o = order(&part);
+        let f = o.faces[through(&part, &o, [-17.0, -12.0, 0.0])];
+        let by = Point3::new(0.0, 0.0, d);
+        let made = session::with_body("SlideWithFillets", &part, |k, b| {
+            slide_with_fillets(k, b, f, by)
+        })
+        .unwrap();
+        assert_eq!(made, moves, "{what}");
+        part.check_solid().unwrap();
+        let (got, want) = (volume(&part), before + if moves { d * flat } else { 0.0 });
+        assert!(rel(got, want) < 1e-9, "{what}: {got} not {want}");
+        assert_eq!(part.counts().unwrap()[0], faces, "{what}");
+    }
+}
+
 /// What a round of radius `f` adds in the corner between a post of radius `r` and the flat it
 /// stands on: the square corner turned round the axis, less the ball's quarter circle.
 #[allow(clippy::disallowed_methods)] // closed-form volume, not ops geometry
