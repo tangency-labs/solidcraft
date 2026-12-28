@@ -8425,25 +8425,56 @@ fn a_body_picked_at_two_placements_is_not_listed_twice() {
     }
 }
 
-/// Two placements turned alike are copied by one Move, which holds the body's name twice: an edit
-/// of another value keeps it, and the frames it captured.
+/// Two placements turned alike are copied by one Move, which holds the body's name twice, also when
+/// they stand in one place, where nothing but their names tells them apart. The Move can be edited:
+/// another value, or the list sent back as picked or as saved. A placement picked twice is refused.
 #[test]
 fn a_move_that_copies_two_placements_of_one_body_can_be_edited() {
+    for apart in [100, 0] {
+        let mut s = Session::default();
+        let made = run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": made["occurrence"], "translate": [apart, 0, 0]}));
+        let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        for picked in &names {
+            let p = json!({"bodies": [names[0].clone(), names[1].clone(), picked.clone()], "translate": [0, 50, 0], "copy": true});
+            refused_for_listing_twice(&mut s, "solid.move", p, picked);
+        }
+        let copied = run(&mut s, "solid.move", json!({"bodies": names.clone(), "translate": [0, 50, 0], "copy": true}));
+        assert_eq!(copied["created_bodies"].as_array().map(Vec::len), Some(2), "{apart}: {copied}");
+        let kind = &s.doc.feature(copied["feature"].as_u64().unwrap()).unwrap().kind;
+        let solidcraft_doc::FeatureKind::Move { bodies, .. } = kind else { panic!("{kind:?}") };
+        assert_eq!(solidcraft_doc::plain::<String, _>(bodies), ["Cube", "Cube"]);
+
+        let copies_at = |s: &Session, y: f64| {
+            let all = s.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds()).filter(|b| about(b.min.y, y)).count();
+            assert_eq!(all, 2, "{apart}: both copies at y {y}, and nothing else");
+        };
+        copies_at(&s, 50.0);
+        run(&mut s, "timeline.edit", json!({"feature": copied["feature"], "set": {"translate": ["0 mm", "70 mm", "0 mm"]}}));
+        copies_at(&s, 70.0);
+        for (list, y) in [(json!(names.clone()), 90.0), (json!(["Cube", "Cube"]), 60.0)] {
+            let params = json!({"bodies": list, "translate": [0, y, 0], "copy": true});
+            run(&mut s, "timeline.redefine", json!({"feature": copied["feature"], "command": "solid.move", "params": params}));
+            copies_at(&s, y);
+        }
+    }
+}
+
+/// A copy of a part with loose bodies beside it checks those bodies too.
+#[test]
+fn a_part_copied_with_a_body_listed_twice_is_refused() {
     let mut s = Session::default();
     let made = run(&mut s, "component.create", json!({"name": "Part"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
     run(&mut s, "component.activate", json!({"component": 0}));
-    run(&mut s, "occurrence.copy", json!({"occurrence": made["occurrence"], "translate": [100, 0, 0]}));
-    let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
-    let copied = run(&mut s, "solid.move", json!({"bodies": names, "translate": [0, 50, 0], "copy": true}));
-    let copies: Vec<String> = copied["created_bodies"].as_array().unwrap().iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
-    assert_eq!(copies.len(), 2, "{copied}");
-    let kind = &s.doc.feature(copied["feature"].as_u64().unwrap()).unwrap().kind;
-    let solidcraft_doc::FeatureKind::Move { bodies, .. } = kind else { panic!("{kind:?}") };
-    assert_eq!(solidcraft_doc::plain::<String, _>(bodies), ["Cube", "Cube"]);
-    run(&mut s, "timeline.edit", json!({"feature": copied["feature"], "set": {"translate": ["0 mm", "70 mm", "0 mm"]}}));
-    let all = s.world_state().unwrap().bodies.iter().map(|b| b.mesh().bounds()).filter(|b| about(b.min.y, 70.0)).count();
-    assert!(all >= 2, "both copies moved on to y 70");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new", "body_name": "Post"}));
+    let copy = |bodies: Value| json!({"occurrences": [[made["occurrence"].clone()]], "bodies": bodies, "translate": [0, 50, 0], "copy": true});
+    refused_for_listing_twice(&mut s, "solid.move", copy(json!(["Post", "Post"])), "Post");
+    let moved = run(&mut s, "solid.move", copy(json!(["Post"])));
+    assert_eq!(moved["created_bodies"].as_array().map(Vec::len), Some(1), "{moved}");
 }
 
 /// `body-listed-twice-0.72.1.sc`, saved by 0.72.1: a 20 mm cube `Body1` with

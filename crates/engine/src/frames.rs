@@ -2603,6 +2603,13 @@ fn map_local_with_input(
             Some(copies) => Some(copies.to_vec()),
             None => match obj.get("bodies").and_then(Value::as_array) {
                 Some(bodies) if !bodies.is_empty() => {
+                    // Looked for here (#41338), while two placements of one body still have their
+                    // two names: they can stand in the same place, so their frames may be equal.
+                    let mut seen = std::collections::BTreeSet::new();
+                    if let Some(twice) = bodies.iter().filter_map(Value::as_str).find(|name| !seen.insert(*name)) {
+                        refuse(format!("body `{twice}` was listed more than once"));
+                        return None;
+                    }
                     let inverse = mat_inverse(&m.f.active)?;
                     Some(
                         bodies
