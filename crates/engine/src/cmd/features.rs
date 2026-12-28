@@ -7827,8 +7827,14 @@ impl Session {
             };
             let Some(n) = pl.normal().normalized() else { return Ok(contact) };
             let level = pl.origin.dot(n);
-            // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
-            let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
+            // Use the box directly only for an axis normal. Even a tiny tilt can
+            // contribute to the plane level far from the origin.
+            let axis = match (n.x, n.y, n.z) {
+                (x, 0.0, 0.0) => Some((0, x)),
+                (0.0, y, 0.0) => Some((1, y)),
+                (0.0, 0.0, z) => Some((2, z)),
+                _ => None,
+            };
             let (low, high) = match axis {
                 Some((i, sign)) => {
                     let bb = b.body.exact_bounds()?;

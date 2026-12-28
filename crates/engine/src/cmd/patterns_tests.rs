@@ -355,6 +355,19 @@ fn mirror_preview_distinguishes_a_touch_from_a_crossing_in_either_pick_order() {
     assert_eq!(contact(&["Whole", "Half"]), Some(MirrorContact::Crossing));
 }
 
+/// The plane touches only the vertical edge through the box's corner. Translating
+/// them together must not turn the small Y component into a millimetre of overlap.
+#[test]
+fn mirror_tilted_plane_touches_the_same_edge_far_from_the_origin() {
+    for y in [0, 1_000_000] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,y,0],"body_name":"Block"}));
+        let plane = json!({"origin":[0,y,0],"normal":[1,0.000001,0]});
+        let contact = s.mirror_contact(&json!({"bodies":["Block"],"plane":plane})).unwrap();
+        assert_eq!(contact, Some(super::MirrorContact::Touching), "box and plane at y = {y}");
+    }
+}
+
 /// #31221: the Mirror dialog's Join or New Body guess reads the plane as the Mirror builds it. In
 /// an inch design with `w` at 0.2 in, a plane at z `1 - w` is at 20.32 mm, through a block 25 mm
 /// tall: the copy meets it. Read in millimetres it was at -4.08 mm, below the block, apart.
