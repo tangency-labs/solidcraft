@@ -13,7 +13,7 @@
     "ui.extrude_taper_tip": "Define la inclinación de las paredes laterales en grados.",
     "ui.extrude_thin_tip": "Crea una pared a lo largo de las curvas seleccionadas o de los bordes del perfil.",
     "ui.extrude_wall_tip": "Define el espesor de la pared, o el espesor interior cuando los dos lados tienen valores distintos.",
-    "ui.line_arc_direction_hint": "Arco: desde una línea, deja el último punto hacia delante para un arco tangente, o hacia un lado para uno perpendicular. Vuelve sobre el punto para elegir otra vez",
+    "ui.line_arc_direction_hint": "Arco: desde una línea, aleja el puntero del último punto hacia delante para un arco tangente, o hacia un lado para uno perpendicular. Vuelve sobre el punto para elegir otra vez",
     "ui.line_arc_square": "Arco perpendicular",
     "ui.line_draw": "Dibujar",
     "ui.line_draw_none": "Nada que alternar: la herramienta Línea necesita «El arco empieza según el puntero» activado, un segmento dibujado y ningún valor escrito",
