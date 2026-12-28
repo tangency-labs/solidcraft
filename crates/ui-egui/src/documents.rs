@@ -3440,10 +3440,8 @@ pub(crate) fn close_clean_tab(
     {
         switch(app, new_idx);
     }
-    let active_idx = own_turn
-        .and_then(|t| crate::agent_chat::turn_target_tab(app, t))
-        .and_then(|tab| app.docs.tab_index(tab))
-        .unwrap_or(app.docs.active);
+    let active_idx =
+        own_turn.and_then(|t| crate::agent_chat::turn_target_tab(app, t)).and_then(|tab| app.docs.tab_index(tab)).unwrap_or(app.docs.active);
     let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
@@ -10279,9 +10277,7 @@ mod tests {
         assert_eq!(a.session.document_id, id_shown, "shown tab stays untouched");
         assert_eq!(closed["document_id"], id_working, "reply follows the turn, not the shown tab: {closed}");
         assert_eq!(closed["active_document_id"], id_working, "reply active_document_id follows the turn: {closed}");
-        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| {
-            command(app, "document.list", &json!({})).unwrap()
-        });
+        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| command(app, "document.list", &json!({})).unwrap());
         assert_eq!(listed["active_document_id"], closed["active_document_id"], "{listed}");
     }
 
@@ -10319,9 +10315,7 @@ mod tests {
         assert_eq!(a.agent_chat.target_tab(), Some(tab_target), "turn moves onto then_activate even when closing another tab");
         assert_eq!(closed["document_id"], id_target, "{closed}");
         assert_eq!(closed["active_document_id"], id_target, "{closed}");
-        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| {
-            command(app, "document.list", &json!({})).unwrap()
-        });
+        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| command(app, "document.list", &json!({})).unwrap());
         assert_eq!(listed["active_document_id"], closed["active_document_id"], "{listed}");
     }
 
