@@ -265,7 +265,14 @@ pub fn loft_to_point(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result<Body> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sections_to_point(_sections: &[(Plane, Loop2)], _joins: &[bool], _apex: Vec3, _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+pub fn loft_sections_to_point(
+    _sections: &[(Plane, Loop2)],
+    _joins: &[bool],
+    _apex: Vec3,
+    _rails: &[Vec<Vec3>],
+    _fit: RailFit,
+    _point_first: bool,
+) -> Result<Body> {
     refused("loft through sections to a point")
 }
 
@@ -1660,6 +1667,22 @@ pub fn extended_to_meet(
     _keep_b: TrimKeep,
     _sides: ShortSides,
 ) -> Result<([Option<Body>; 2], Vec<FurtherSide>)> {
+    refused("mutual trim")
+}
+
+/// The further ends of a surface that would come down on another.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn further_ends(_sheet: &Body, _drawn: &Body, _other: &Body) -> Result<Vec<Body>> {
+    refused("mutual trim")
+}
+
+/// What the cuts kept of two surfaces, extended at the ends short of each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn kept_ends_to_meet(_a: [&Body; 3], _b: [&Body; 3]) -> Result<([Option<(Body, bool)>; 2], Vec<FurtherSide>)> {
     refused("mutual trim")
 }
 
