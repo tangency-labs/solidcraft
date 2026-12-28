@@ -224,8 +224,10 @@ pub enum ExtendLimit<'a, B> {
     UpTo(&'a crate::SplitTool<'a, B>),
     /// To where it first runs into a whole body: its faces as they are where they
     /// stop all of the extension; where the body is smaller than the extension, the surfaces of
-    /// the faces it meets first, extended (as up to one face). An extension that meets no face of
-    /// the body from in front, or runs on past those surfaces too, is refused.
+    /// the faces it meets first, extended (as up to one face). Where it meets no face from in front
+    /// but passes beside a surface body, the surfaces of the faces along that body's border stop
+    /// it, extended. An extension that none of these stops, or that passes beside a solid, is
+    /// refused.
     UpToBody(&'a B),
     /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
     /// parameter box, an analytic surface's the box of the face's own span.
