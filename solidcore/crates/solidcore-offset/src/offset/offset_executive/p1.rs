@@ -10,7 +10,7 @@
 //! | `notify_edge_and_vertices` (private) | `sm_NotifyEdgeAndVertices` |
 //! | [`OffsetExecutive::replace_implicit_offsets`] | `ReplaceImplicitOffsets` |
 //! | `seams_onto_iso_curves`, `seam_iso_curve` (private) | none (a replaced face's seams onto its net's seam) |
-//! | `net_onto_face` (private) | `ReplaceImplicitOffsets`' swap of one face |
+//! | `net_onto_face` (private) | `ReplaceImplicitOffsets`' swap of one face (a mate's slot is read for a grown solid's faces only) |
 //! | [`seamed_implicit_offset_faces`], [`seamed_faces_onto_nets`] | none (a grown solid's faces with a seam edge given the net they are written with) |
 //! | [`seam_passes_on_net`], `seam_edges`, `seam_trim`, `seam_line`, `iso_along` (private) | none (whether the check passes the curve a face's seam edge would be given on its net) |
 //! | [`certified_offset_surface`] | none (the net `ReplaceImplicitOffsets` puts in an offset face's place, certified; WR-718) |
@@ -1855,7 +1855,7 @@ impl OffsetExecutive {
         let mut state = NotifyState::from_kernel_stores(notifications);
         for (f, new_surface, bound) in fix {
             state.with_kernel_env(kernel, |kernel, env| {
-                net_onto_face(kernel, brep, env, f, new_surface, &mut |brep, e| {
+                net_onto_face(kernel, brep, env, f, new_surface, false, &mut |brep, e| {
                     let tolerance = brep.edge(e)?.tolerance;
                     let entry = kept_edges.entry(e).or_insert((tolerance, 0.0));
                     entry.1 = entry.1.max(bound);
@@ -2099,16 +2099,16 @@ impl OffsetExecutive {
             let Some(at) = face_middle(kernel, result, f)? else {
                 continue;
             };
-            let Some(fu) = result.face(f)?.faceuse else {
-                continue;
-            };
+            // Both sides are tested, so the sense of the normal does not matter. Asked for one with
+            // its sense proved, a wall face that is an offset surface had none and the shell was
+            // refused, or not, by whether the face's kept cache placed `at` on it.
             let Some(normal) =
-                crate::query::api_queries::face_normal_at_point(kernel, result, f, at, tol, fu)?
+                crate::query::api_queries::face_normal_line_at_point(kernel, result, f, at, tol)?
             else {
                 continue;
             };
             let mut inside_either = false;
-            for side in [at + normal.value * step, at - normal.value * step] {
+            for side in [at + normal * step, at - normal * step] {
                 // as above: the solve runs with the original's editing disabled
                 original.set_editing_enabled(false);
                 let (cache, keys) = &*match &mut *original_cache {
@@ -5925,7 +5925,7 @@ pub fn seamed_faces_onto_nets(
     for (f, net) in nets {
         kernel.check_cancelled(OP)?;
         state.with_kernel_env(kernel, |kernel, env| {
-            net_onto_face(kernel, brep, env, f, net, &mut |_, _| Ok(()))
+            net_onto_face(kernel, brep, env, f, net, true, &mut |_, _| Ok(()))
         })?;
         replaced.push(f);
     }
@@ -5947,12 +5947,13 @@ pub fn seamed_faces_onto_nets(
 ///
 /// A pair of uses holds its one trim in the slot of the use that runs with the edge
 /// (`SetUVTrimCurve`, [`eu::set_uv_trim_curve`]), so every use of the face that runs against
-/// its edge has its trim in its mate's slot. `ReplaceSurface` empties that slot too. Each trim
-/// is therefore read as its use reads it and put back into the slot it lay in
-/// ([`held_uv_trims`]), never into the use's own. Read from the uses' own slots alone, the
-/// trims of the uses running against their edges were lost on every face swapped here and
-/// dropped onto the net again (on a grown spheroid's seam a fit of 301 points beside the box's
-/// side, where an exact iso line of two points stood).
+/// its edge has its trim in its mate's slot. `ReplaceSurface` empties that slot too. With
+/// `mates`, a grown solid's faces alone ([`seamed_faces_onto_nets`]), each trim is read as its
+/// use reads it and put back into the slot it lay in ([`held_uv_trims`]): read from the uses'
+/// own slots alone, the trims of the uses running against their edges were dropped onto the
+/// net again (on a grown spheroid's seam a fit of 301 points beside the box's side, where an
+/// exact iso line of two points stood). Every other swap keeps the own slots' trims alone: it
+/// raises a kept trim's edge by the net's bound, and saved designs keep their numbers.
 ///
 /// # Errors
 ///
@@ -5964,6 +5965,7 @@ fn net_onto_face(
     env: &mut NotifyEnv<'_>,
     f: FaceId,
     new_surface: Surface,
+    mates: bool,
     kept_on: &mut dyn FnMut(&Brep, EdgeId) -> Result<()>,
 ) -> Result<()> {
     let face_ref = (env.key_of)(EntityRef::Face(f));
@@ -5985,7 +5987,7 @@ fn net_onto_face(
     // onto the net again (upstream) turned exact trims (an iso line of two points) into
     // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
     // (solidcore#3551, T-5010 and T-5017's thinner walls).
-    let kept = held_uv_trims(brep, f)?;
+    let kept = held_uv_trims(brep, f, mates)?;
     // swap the approx surface for the exact offset surface
     crate::topology::brep::p2::replace_surface(
         kernel,
@@ -6643,12 +6645,14 @@ fn without_sliver_ends(
 /// use's own where it runs with its edge, its mate's where it runs against it (`GetUVTrimCurve`,
 /// [`eu::uv_trim_curve`]; `SetUVTrimCurve` stores a pair's one curve at the use that runs with
 /// the edge). Each slot comes once: the walk takes the upward face use's uses, and a use's mate
-/// is in the mate face use.
-fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
+/// is in the mate face use. Without `mates`, only the trims in the uses' own slots.
+fn held_uv_trims(brep: &Brep, f: FaceId, mates: bool) -> Result<Vec<(EdgeuseId, Curve)>> {
     let mut held = Vec::new();
     for u in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
         if let (Some(c), Some(slot)) = eu::uv_trim_curve(brep, u)? {
-            held.push((slot, c.clone()));
+            if mates || slot == u {
+                held.push((slot, c.clone()));
+            }
         }
     }
     Ok(held)
@@ -8156,16 +8160,23 @@ mod tests {
         );
     }
 
-    /// A face given its net keeps the UV trim of a use that runs against its edge, which lies in
-    /// the mate's slot (`SetUVTrimCurve` stores a pair's one curve at the use running with the
-    /// edge): after the swap the mate's slot holds that same curve and the use's own stays
-    /// empty. A box's face is put on the offset by 0.25 of the bilinear patch 0.25 under it,
-    /// its corners at the patch's, and each edge's trim is the box side between its corners as
-    /// a line raised to degree 2, three control points on one `u` or one `v`: a trim dropped
-    /// onto the net again is never that curve. Read from the face's own slots alone, the mate's
-    /// trim was lost and dropped again.
+    /// A face given its net with `mates` keeps the UV trim of a use that runs against its edge,
+    /// which lies in the mate's slot (`SetUVTrimCurve` stores a pair's one curve at the use
+    /// running with the edge): after the swap the mate's slot holds that same curve and the
+    /// use's own stays empty. A box's face is put on the offset by 0.25 of the bilinear patch
+    /// 0.25 under it, its corners at the patch's, and each edge's trim is the box side between
+    /// its corners as a line raised to degree 2, three control points on one `u` or one `v`: a
+    /// trim dropped onto the net again is never that curve. Without `mates` (a shell's, a
+    /// thicken's and a moved face's swap) the trims in the uses' own slots are kept so, and
+    /// the mate's is made again.
     #[test]
     fn a_face_given_its_net_keeps_the_trim_in_a_mates_slot() {
+        for mates in [true, false] {
+            net_given_to_a_box_face(mates);
+        }
+    }
+
+    fn net_given_to_a_box_face(mates: bool) {
         use crate::primitive::api_primitives::create_box;
         use crate::surface::offset_surface::OffsetSurface;
         let mut kernel = Kernel::default();
@@ -8254,18 +8265,19 @@ mod tests {
             .map(|&(_, slot, _)| points(&body, slot).unwrap())
             .collect();
         assert!(before.iter().all(|trim| trim.len() == 3));
-        let (mut records, mut attributes) =
-            (topology::NotifyRecords::new(), AttributeStore::default());
-        OffsetExecutive::replace_implicit_offsets(
-            &mut kernel,
-            &mut body,
-            1.0e-6,
-            &mut NotificationStores {
-                records: &mut records,
-                attributes: &mut attributes,
-                key_of: &loopuse::notify_ref,
-            },
-        )
+        // the net: the offset by 0.25 of the patch 0.25 under the face is the face's own patch
+        let net = BSplineSurface::create_bilinear_surface(p[0], p[1], p[3], p[2]).unwrap();
+        face_env(|env, _| {
+            net_onto_face(
+                &mut kernel,
+                &mut body,
+                env,
+                f,
+                net.into(),
+                mates,
+                &mut |_, _| Ok(()),
+            )
+        })
         .unwrap();
         assert!(matches!(
             body.face(f).unwrap().surface.as_ref().unwrap().kind(),
@@ -8273,10 +8285,11 @@ mod tests {
         ));
         let mut in_mates_slot = 0;
         for (&(u, slot, empty), before) in slots.iter().zip(&before) {
-            assert_eq!(points(&body, slot).as_ref(), Some(before), "use {u:?}");
+            let kept = points(&body, slot).as_ref() == Some(before);
+            assert_eq!(kept, mates || slot == u, "use {u:?}, mates {mates}");
             assert!(
                 body.edgeuse(empty).unwrap().uv_trim_curve.is_none(),
-                "use {u:?}"
+                "use {u:?}, mates {mates}"
             );
             in_mates_slot += usize::from(slot != u);
         }
