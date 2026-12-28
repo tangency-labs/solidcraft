@@ -88,32 +88,8 @@ pub fn apart(a: &Body, b: &Body) -> Result<bool> {
     {
         return Ok(false);
     }
-    let grown = |x: &Body| reach_box(x).map(|bb| bb.inflated(2.0 * x.tolerance()));
+    let grown = |x: &Body| x.exact_bounds().map(|bb| bb.inflated(2.0 * x.tolerance()));
     Ok(!grown(a)?.meets(&grown(b)?))
-}
-
-/// A box no part of B-rep body `x` lies outside, for telling bodies that cannot meet: its exact
-/// box, and where a free-form face of it is creased also the box of its faces' control points. The
-/// exact box may leave a crease's ridge out (scx row PF10912), and two bodies that meet there only
-/// would be told apart.
-fn reach_box(x: &Body) -> Result<solidcraft_geom::Aabb3> {
-    let mut b = x.exact_bounds()?;
-    let body = x.scx()?;
-    let creased = |f: scx_brep::Face<'_>| match f.surface() {
-        scx_surface::Surface::Nurbs(n) => [scx_nurbs_surface::ParamAxis::U, scx_nurbs_surface::ParamAxis::V]
-            .into_iter()
-            .map(|axis| n.knot_vector(axis))
-            .any(|k| k.interior_breakpoints().any(|(_, times)| times >= k.degree())),
-        _ => false,
-    };
-    if body.faces().any(creased)
-        && let Some(all) = body.bounding_box()
-    {
-        let (lo, hi) = (all.min(), all.max());
-        b.add(Vec3::new(lo.x, lo.y, lo.z));
-        b.add(Vec3::new(hi.x, hi.y, hi.z));
-    }
-    Ok(b)
 }
 
 /// A boolean's result with what its operands' faces stood for carried over: regularization
@@ -202,12 +178,12 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
         }
         let cold = bodies.iter().filter(|b| !b.has_cached_bounds()).count();
         let boxes: Vec<solidcraft_geom::Aabb3> = if cold > 1 {
-            crate::par::map_on_threads(bodies, 16, |b| reach_box(b).map(|bb| bb.inflated(2.0 * b.tolerance())))
+            crate::par::map_on_threads(bodies, 16, |b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance())))
                 .into_iter()
                 .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            bodies.iter().map(|b| reach_box(b).map(|bb| bb.inflated(2.0 * b.tolerance()))).collect::<Result<Vec<_>>>()?
+            bodies.iter().map(|b| b.exact_bounds().map(|bb| bb.inflated(2.0 * b.tolerance()))).collect::<Result<Vec<_>>>()?
         };
         if any_two_meet(&boxes) {
             return Ok(None);
