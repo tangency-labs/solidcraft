@@ -2227,6 +2227,45 @@ fn a_round_ending_on_a_pocket_wall_runs_on_across_the_pocket_through_the_command
     }
 }
 
+/// #41236: rounding a boss's foot with a blind cross hole opening on `+X` only must leave the
+/// `-X` side of the round whole and match fillet-first-then-hole (95790.41 mm^3 at 5 mm,
+/// 96106.24 mm^3 at 6 mm, 96933.32 mm^3 at 8 mm).
+#[test]
+fn boss_foot_round_with_blind_cross_hole_leaves_opposite_side_whole() {
+    for radius in [5.0_f64, 6.0, 8.0] {
+        // Reference: fillet first, then cut the blind cross hole.
+        let mut ref_s = Session::default();
+        run(
+            &mut ref_s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 40, "height": 12, "operation": "new", "body_name": "Part"}),
+        );
+        run(
+            &mut ref_s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 12.0], "axis": [0.0, 0.0, 1.0], "radius": 20, "height": 30, "operation": "join"}),
+        );
+        run(&mut ref_s, "solid.fillet", json!({"edges": [[-20.0, 0.0, 12.0]], "radius": radius}));
+        run(&mut ref_s, "solid.cylinder", json!({"base": [0.0, 0.0, 9.0], "axis": [1.0, 0.0, 0.0], "radius": 5.0, "height": 60, "operation": "cut"}));
+        let expected = valid_volume(&mut ref_s, "Part");
+
+        // Actual: cut the blind cross hole first, then fillet the boss's foot.
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0], "radius": 40, "height": 12, "operation": "new", "body_name": "Part"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": [0.0, 0.0, 12.0], "axis": [0.0, 0.0, 1.0], "radius": 20, "height": 30, "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0.0, 0.0, 9.0], "axis": [1.0, 0.0, 0.0], "radius": 5.0, "height": 60, "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[-20.0, 0.0, 12.0]], "radius": radius}));
+        let actual = valid_volume(&mut s, "Part");
+        assert!((actual - expected).abs() < 1e-4, "r={radius}: actual={actual} vs expected={expected}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}));
+        assert_eq!(measured["bodies"][0]["closed"], true, "r={radius}");
+    }
+}
+
 /// Refs #7235: adding a boss must not prevent rounding the untouched cylinder rim.
 #[test]
 fn cylinder_rim_round_with_a_boss_on_its_top() {
@@ -2383,6 +2422,100 @@ fn drilled_rail(holes_first: bool) -> Session {
     s
 }
 
+/// #41234: the upright edge of a square hole ends where two equal foot chamfers meet.
+/// The round adds the square less a quarter-disc, A = r²(1 - pi/4), at its top. Both chamfer
+/// faces run on under it, so its foot is at z = c + min(s1, s2), where s1 and s2 are the
+/// distances into the hole from its walls. The moment of min(s1, s2) over that section is
+/// m = r³(1/3 + sqrt(2)/3 - pi/4), so the added volume is (4 - c)A - m. In either pick order
+/// the round is the one new face, and each chamfer keeps its name.
+#[test]
+fn an_inside_corner_round_ends_on_both_foot_chamfers_in_either_pick_order() {
+    fn chamfer_names(s: &mut Session, chamfer: f64) -> (usize, [String; 2]) {
+        let state = s.model.state();
+        let model_body = state.body("Block").unwrap();
+        let names = solidcraft_doc::naming::face_names(model_body);
+        let name_at = |point| names[model_body.body.face_at_point(point).unwrap().unwrap()].clone();
+        let at = 6.0 + chamfer / 2.0;
+        let chamfers = [name_at(Vec3::new(at, 0.0, chamfer / 2.0)), name_at(Vec3::new(0.0, at, chamfer / 2.0))];
+        (names.len(), chamfers)
+    }
+
+    fn check(s: &mut Session, before: f64, old: &(usize, [String; 2]), chamfer: f64, radius: f64) {
+        let (faces, names) = chamfer_names(s, chamfer);
+        assert_eq!(faces, old.0 + 1, "the round is the one new face");
+        assert_eq!(names, old.1, "the chamfers keep their names");
+        let section = radius * radius * (1.0 - std::f64::consts::FRAC_PI_4);
+        let moment = radius * radius * radius * ((1.0 + std::f64::consts::SQRT_2) / 3.0 - std::f64::consts::FRAC_PI_4);
+        let expected = (4.0 - chamfer) * section - moment;
+        let added = volume(s) - before;
+        assert!((added - expected).abs() < 1e-6, "c {chamfer}, r {radius}: added {added}, expected {expected}");
+        let state = s.model.state();
+        let body = &state.body("Block").unwrap().body;
+        let area_at = |point| {
+            let face = body.face_at_point(point).unwrap().unwrap();
+            body.face_area(face).unwrap().unwrap()
+        };
+        let first = area_at(Vec3::new(6.0 + chamfer / 2.0, 0.0, chamfer / 2.0));
+        let second = area_at(Vec3::new(0.0, 6.0 + chamfer / 2.0, chamfer / 2.0));
+        assert!((first - second).abs() < 1e-6, "both chamfers have equal area: {first}, {second}");
+        // The top end remains the original square-hole section with its corner filled.
+        let top = area_at(Vec3::new(8.0, 8.0, 4.0));
+        assert!((top - (400.0 - 144.0 + section)).abs() < 1e-6, "top {top}");
+    }
+
+    for (chamfer, radius) in [(0.5, 2.0), (1.0, 1.0)] {
+        for reverse in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 4, "body_name": "Block"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-6, -6, -1], "length": 12, "width": 12, "height": 6, "operation": "cut", "targets": ["Block"]}),
+            );
+            let mut edges = [[6, 0, 0], [0, 6, 0]];
+            if reverse {
+                edges.reverse();
+            }
+            run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": chamfer, "tangent_chain": false}));
+            let before = volume(&mut s);
+            let old = chamfer_names(&mut s, chamfer);
+            run(&mut s, "solid.fillet", json!({"edges": [[6, 6, 2]], "radius": radius, "tangent_chain": false}));
+            check(&mut s, before, &old, chamfer, radius);
+            run(&mut s, "edit.undo", json!({}));
+            assert!((volume(&mut s) - before).abs() < 1e-6);
+            run(&mut s, "edit.redo", json!({}));
+            check(&mut s, before, &old, chamfer, radius);
+            let bytes = crate::io::write_design_container(&s.doc).unwrap();
+            let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+            check(&mut reopened, before, &old, chamfer, radius);
+        }
+    }
+}
+
+/// `rounded-chamfered-inside-corner-0.73.0.sc` was saved by the released SolidCraft 0.73.0: the
+/// ring of [`an_inside_corner_round_ends_on_both_foot_chamfers_in_either_pick_order`], chamfered
+/// 0.5 and rounded 2. That release carried one chamfer face on under the round and left a notch
+/// over it. Opened now, the design is shown as saved at first, the rebuild says the ring came out
+/// differently, and Undo shows it with both chamfers run on: the chamfered ring and
+/// `3.5 A - 8 (1/3 + sqrt(2)/3 - pi/4)`, `A = 4 - pi`.
+#[test]
+fn a_round_over_two_foot_chamfers_saved_by_0_73_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rounded-chamfered-inside-corner-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = valid_volume(&mut s, "Ring");
+    assert!((saved - 1_023.579_277_686).abs() < 1e-6, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Ring came out differently"), "{said}");
+    let kept = valid_volume(&mut s, "Ring");
+    assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let round = 14.0 * (1.0 - quarter) - 8.0 * ((1.0 + std::f64::consts::SQRT_2) / 3.0 - quarter);
+    let rebuilt = valid_volume(&mut s, "Ring");
+    assert!((rebuilt - (1_020.958_333_333 + round)).abs() < 1e-6, "rebuilt: {rebuilt}");
+}
+
 /// Cutting a hole and removing a round's swept volume commute: both results are
 /// the rail-and-sleeve solid minus the same union of cutting volumes. In particular,
 /// holes crossing a contact trace do not reduce the requested R4 to the 3 mm land.
@@ -2507,18 +2640,18 @@ fn round_rolls_onto_the_round_beside_it_past_a_flush_boss() {
     }
 }
 
-/// With the foot inside the band the second round really has, from x = 16.584, the result is the
-/// one 0.70.0 gives: the ledge with the foot 0.016 mm inside it, and the smooth round further in.
-/// The ledge is the round on the two flat walls, centred at (16, 14), cut off at the strip's top
-/// y = 11: it fills 4 - (4 pi - (3 sqrt(7) + 16 asin(3/4)) / 2).
+/// With the foot inside the band the second round really has, from x = 16.584, too: 0.016 mm inside it
+/// and further in. Above the L's top the boss carries the wall y = 10 on past the round's end, and
+/// 0.70.0 left the ledge with the foot at 16.6. The round's section doesn't depend on the boss, whose
+/// own part above the top is the same wherever its foot is, so the volume is the one above
+/// ([`smooth_stepped_block_volume`]).
 #[test]
-fn round_with_a_flush_boss_inside_its_band_keeps_its_result() {
-    let ledge = |square: bool| 7.0 * (488.0 + 1.5 * 7.0_f64.sqrt() + 8.0 * 0.75_f64.det_asin() + flush_boss_section(square));
+fn round_with_a_flush_boss_inside_its_band_rolls_onto_the_round_beside_it() {
     for (square, faces) in [(false, 11), (true, 13)] {
-        let mut s = stepped_block_with_flush_boss(16.6, square);
-        assert_stepped_block(&mut s, ledge(square), faces + 1, "foot at 16.6");
-        let mut s = stepped_block_with_flush_boss(16.7, square);
-        assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, "foot at 16.7");
+        for foot in [16.6, 16.7] {
+            let mut s = stepped_block_with_flush_boss(foot, square);
+            assert_stepped_block(&mut s, smooth_stepped_block_volume(square), faces, &format!("square {square}, foot at {foot}"));
+        }
     }
 }
 
@@ -3175,6 +3308,42 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     let variable = volume_with(json!({"edges": edges, "type": "variable", "radius": 2, "radius2": 2, "start": rim}));
     println!("constant {constant}, variable {variable}");
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
+}
+
+/// `rim-rounds-past-a-side-boss-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 mm cylinder with
+/// a side boss whose foot is rounded 4 mm, both of the cylinder's rims rounded 3.9 mm (#36528).
+/// 0.69.0 left scraps of the boss's round beside the rims' rounds, each under 0.002 mm² and lying
+/// within 0.005 mm of the round that now covers it, so the body rebuilt without them keeps its
+/// volume within 0.0001 mm³ for them, and within 0.01 mm³ with the refitted edges. Its faces are
+/// not the saved ones, so it opens as saved, says that the body came out differently and keeps it;
+/// Undo shows the rebuilt one. The rims then take 3 mm: a larger round takes more, so the volume
+/// grows. 3.5 mm and 3.7 mm are still refused
+/// and not covered here.
+#[test]
+fn rim_rounds_past_a_side_boss_saved_by_0_69_0_rebuild_and_take_a_smaller_size() {
+    // Opened as a window opens it: shown as saved, and rebuilt when the recheck is settled.
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("rim-rounds-past-a-side-boss-0.69.0.sc")}));
+    let sound = |s: &mut Session, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let measured = run(s, "inspect.measure", json!({}));
+        assert!(measured["body_count"] == 1 && measured["bodies"][0]["closed"] == true, "{when}: {measured}");
+        measured["total"]["volume_mm3"].as_f64().unwrap()
+    };
+    let saved = sound(&mut opened, "shown as saved");
+    // Said only when the rebuild ran and was taken: one cut short leaves the saved model and
+    // says nothing, and the volumes here are too close to tell the two apart.
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = sound(&mut opened, "kept as saved");
+    assert!((kept - saved).abs() < 1e-6, "{kept}, saved {saved}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = sound(&mut opened, "rebuilt");
+    assert!((rebuilt - saved).abs() < 1e-2, "{rebuilt}, saved {saved}");
+    let rounds = opened.doc.features.last().map(|f| f.id).unwrap();
+    run(&mut opened, "timeline.edit", json!({"feature": rounds, "set": {"radius": "3 mm"}}));
+    let smaller = sound(&mut opened, "3 mm");
+    assert!(smaller > rebuilt, "3 mm: {smaller}, 3.9 mm: {rebuilt}");
 }
 
 /// A disc with two round notches centred on its rim, the notches chamfered 2.045, then a
