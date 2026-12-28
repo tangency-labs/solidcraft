@@ -1064,8 +1064,13 @@ fn a_spline_guide_rail_builds_when_a_section_meets_it_between_fit_points() {
 /// (#35852). The rail is a quarter circle of radius 10 from (0, 0) over to (10 √2, 0), a cubic
 /// whose weights are even or 1e6 apart (the same curve): it crosses x = 6 at
 /// y = √(100 − (6 − 5√2)²) − 5√2 = 2.8714, its samples 0.0024 mm under that, three times what the
-/// loft allows. The loft builds, with its corner there, and holds what the loft along the same
-/// quarter circle drawn as an arc does.
+/// loft allows. The loft builds, with its corner there.
+///
+/// Its volume by hand: the outline (area 2) keeps its corner on the rail while its centroid, 4/3
+/// above the corner at both ends, runs straight from one section to the other. So at x it is
+/// scaled by 1 - (rail(x) - 2.8714 x / 6) / (4/3), and the integral of 2 scale² from 0 to 6 is
+/// 5.8284. The samples of either rail are within 0.01 mm of the circle; a rail 0.01 mm higher
+/// halfway gives 5.7582.
 #[test]
 fn a_weighted_spline_guide_rail_builds_when_a_section_meets_it_between_samples() {
     let half = 50f64.sqrt();
@@ -1090,7 +1095,9 @@ fn a_weighted_spline_guide_rail_builds_when_a_section_meets_it_between_samples()
         assert!(corners.iter().any(|c| (*c - crossing).length() < 1e-6), "no corner at {crossing:?}: {corners:?}");
         measure(&s, "B").volume
     };
-    let arc = loft("sketch.arc.three_point", json!({"start": [0, 0], "through": [half, 10.0 - half], "end": [2.0 * half, 0], "id": "a"}), "a");
+    let by_hand = |what: &str, volume: f64| assert!((volume - 5.8284).abs() < 0.0703, "{what}: {volume}");
+    let along_arc = loft("sketch.arc.three_point", json!({"start": [0, 0], "through": [half, 10.0 - half], "end": [2.0 * half, 0], "id": "a"}), "a");
+    by_hand("arc", along_arc);
     // The conic (0, 0), (5√2, 5√2), (10√2, 0) of weight 1/√2, raised to a cubic.
     let root = std::f64::consts::SQRT_2;
     let (near, inner) = (root * half / (1.0 + root), (1.0 + root) / 3.0);
@@ -1099,8 +1106,7 @@ fn a_weighted_spline_guide_rail_builds_when_a_section_meets_it_between_samples()
         let weights = [1.0, inner * ratio, inner * ratio * ratio, ratio * ratio * ratio];
         let spline = json!({"points": points, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": weights});
         let volume = loft("sketch.spline.control_knots", spline, "s1");
-        // (both rails' samples are within 0.01 mm of the circle)
-        assert!((volume - arc).abs() < 1e-2 * arc, "{ratio}: {volume}, along the arc {arc}");
+        by_hand(&format!("weights {ratio} apart"), volume);
     }
 }
 
