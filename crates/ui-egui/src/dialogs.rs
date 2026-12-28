@@ -16174,6 +16174,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             };
             let chamfer = matches!(f.kind, FeatureKind::Chamfer { .. });
             let mut d = start(if chamfer { "solid.chamfer" } else { "solid.fillet" })?;
+            // What the last dialog applied is not this feature's: its own options are filled in below.
+            for key in remembered_extra_keys(&d.kind) {
+                d.extra.remove(*key);
+            }
             if !radius.is_empty() {
                 d.kind = fillet_kind(&shown_expr(radius, ValueKind::Length), chamfer);
             }

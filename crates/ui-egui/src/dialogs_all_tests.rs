@@ -674,6 +674,34 @@ fn fillet_and_chamfer_dialogs_remember_their_options() {
     assert_eq!(recalled.extra.get("corner"), Some(&json!("chamfer")));
 }
 
+/// Editing a saved fillet or chamfer shows that feature's own options, not the ones last applied.
+#[test]
+fn editing_a_fillet_or_chamfer_does_not_take_remembered_options() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.chamfer", json!({"edges": [[20, 0, 20]], "distance": 2})).unwrap();
+    let mitre = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("solid.fillet", json!({"edges": [[20, 30, 20]], "radius": 2})).unwrap();
+    let plain = h.app.session.doc.features.last().unwrap().id;
+
+    let mut chamfer = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+    chamfer.extra.insert("corner".into(), json!("chamfer"));
+    remember(&mut h.app, &chamfer);
+    let edit = for_feature(&h.app, mitre, None).unwrap();
+    assert_eq!(edit.extra.get("corner"), None, "the saved chamfer is a mitre");
+
+    let mut fillet = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    for (key, value) in [("type", json!("variable")), ("radius2", json!("5 mm")), ("fit", json!("reduce")), ("turn", json!("swept"))] {
+        fillet.extra.insert(key.into(), value);
+    }
+    remember(&mut h.app, &fillet);
+    let edit = for_feature(&h.app, plain, None).unwrap();
+    for key in ["type", "radius2", "fit", "turn"] {
+        assert_eq!(edit.extra.get(key), None, "{key}: the saved fillet is a plain one");
+    }
+}
+
 #[test]
 fn thread_recall_drops_a_remembered_suggestion_but_keeps_an_authored_size() {
     let mut h = Harness::new();
