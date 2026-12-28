@@ -1396,11 +1396,13 @@ pub(crate) struct StudyModelApplier {
     base_model: solidcraft_doc::Model,
     last: (Option<String>, Vec<(String, String)>),
     sample_seen: bool,
+    /// The weld beads and ties of the samples ([`Session::on_own_beads`]).
+    own: Option<Box<Session>>,
 }
 
 impl StudyModelApplier {
     pub(crate) fn new(s: &Session) -> Self {
-        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false }
+        Self { base_doc: s.doc.clone(), base_model: s.model.clone(), last: (None, Vec::new()), sample_seen: false, own: None }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -1426,7 +1428,9 @@ impl StudyModelApplier {
         t.doc = self.base_doc.clone();
         t.model = self.base_model.clone();
         t.clear_pending_moves();
+        t.on_own_beads(&mut self.own);
         apply_study_model_step(t, study, step, cmd)?;
+        t.tie_welds_to_step();
         if !prev_joints.is_empty() {
             let restore_want: Vec<(u64, Vec<f64>)> = prev_joints
                 .into_iter()
@@ -1534,6 +1538,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let run_play = (|| -> Result<(MotionStudy, Value, joints::Solution)> {
         if model_keyed {
             apply_study_model_step(s, &raw, clamped, cmd)?;
+            s.tie_welds_to_step();
         }
         let m = resolve_study(s, &raw, cmd)?;
         let want = values_at(s, &m, clamped, cmd)?;

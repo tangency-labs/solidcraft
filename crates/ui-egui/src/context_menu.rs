@@ -1752,8 +1752,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // carry the same entry (#27137).
         v.push(cmd(app, "inspect.measure", "Measure"));
         v.push(Item::sep());
-        v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty()));
-        v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty()));
+        v.push(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty() || crate::weld_wait::can_take_back(app)));
+        v.push(cmd(app, "edit.redo", "Redo").on(!app.session.redo.is_empty() || crate::weld_wait::can_redo(app)));
         v.push(Item::sep());
         v.push(act("ui.origin", if app.origin_shown() { "Hide Origin" } else { "Show Origin" }, "origin"));
         return v;

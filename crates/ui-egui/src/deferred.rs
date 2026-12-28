@@ -199,6 +199,10 @@ impl ChatJobs {
 pub struct DocJobs {
     deferred: Option<Deferred>,
     queue: Vec<(String, Value, u64)>,
+    /// What waits in `queue` for a weld's bead, or behind that ([`crate::weld_wait`]).
+    pub(crate) weld_wait: Option<f64>,
+    weld_undone: Vec<crate::weld_wait::Undone>,
+    weld_ahead: crate::weld_drag::Ahead,
     start_after_roll: Option<(String, Option<u64>)>,
     delete_check: Option<DeleteCheck>,
     dim_waiting: Vec<crate::dim_view::Waiting>,
@@ -214,6 +218,21 @@ impl DocJobs {
             && self.delete_check.is_none()
             && !self.chat_jobs.is_busy()
             && !self.chat_jobs.has_chat_work()
+    }
+
+    /// Whether a command, or a save, computes or stands in the queue.
+    pub(crate) fn pending(&self) -> bool {
+        self.weld_wait.is_some() || self.deferred.is_some() || !self.queue.is_empty()
+    }
+
+    /// Whether the first of these can go on now, on `session`, their design: its computation is in, or no weld's bead
+    /// it needs is still being built (started here where none is).
+    pub(crate) fn can_go_on(&mut self, session: &solidcraft_engine::Session) -> bool {
+        if let Some(job) = &mut self.deferred {
+            return job.finished();
+        }
+        let needs = |id: &str| !crate::weld_wait::is_save(id) && crate::weld_wait::needs_beads_in(session, &self.weld_ahead, id);
+        self.weld_wait.is_none() || self.queue.first().is_none_or(|(id, ..)| !needs(id))
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -310,7 +329,7 @@ pub(crate) fn reply_within<T>(done: &std::sync::mpsc::Receiver<T>, wait: std::ti
 
 /// Commands a later one of the same kind replaces while they wait: where the marker ends is all
 /// that counts.
-fn replaced_by_a_later_one(id: &str) -> bool {
+pub(crate) fn replaced_by_a_later_one(id: &str) -> bool {
     id == "timeline.roll_to"
 }
 
@@ -321,6 +340,9 @@ impl SolveApp {
         DocJobs {
             deferred: std::mem::replace(&mut self.deferred, incoming.deferred),
             queue: std::mem::replace(&mut self.deferred_queue, incoming.queue),
+            weld_wait: std::mem::replace(&mut self.weld_wait, incoming.weld_wait),
+            weld_undone: std::mem::replace(&mut self.weld_undone, incoming.weld_undone),
+            weld_ahead: std::mem::replace(&mut self.weld_ahead, incoming.weld_ahead),
             start_after_roll: std::mem::replace(&mut self.start_after_roll, incoming.start_after_roll),
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
             dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
@@ -368,6 +390,18 @@ impl SolveApp {
 
     /// [`Self::run_heavy`], as the operation `serial` (the operations panel's row).
     pub(crate) fn run_heavy_as(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
+        if id == "edit.redo"
+            && let Some(again) = crate::weld_wait::redo(self)
+        {
+            return again;
+        }
+        // (a new edit ends what could be redone, also where it is computed beside the window or waits)
+        if !self.runs_now && solidcraft_engine::find_command(id).is_some_and(|spec| spec.undoable) {
+            self.weld_undone.clear();
+        }
+        if crate::weld_wait::behind(self, id, &params, serial) {
+            return Ok(Value::Null);
+        }
         crate::sketch_view::sync(self)?;
         crate::workspace::command_receiver(self, id, &params)?;
         if id == "timeline.play" {
@@ -380,10 +414,8 @@ impl SolveApp {
         // while submitting its own next step, then puts it back to wait for that step.
         crate::timeline::stop_playback(self);
         if self.deferred.is_some() {
-            if replaced_by_a_later_one(id) && self.deferred_queue.last().is_some_and(|(q, _, _)| q == id) {
-                self.deferred_queue.pop();
-            }
-            self.deferred_queue.push((id.to_string(), params, serial));
+            // (before a save that waits: that goes last)
+            crate::weld_wait::enqueue(self, id, params, serial);
             return Ok(Value::Null);
         }
         match self.begin_deferred(id, &params, serial) {
@@ -432,6 +464,7 @@ impl SolveApp {
     pub fn computing_since(&self) -> Option<f64> {
         let started = [
             self.deferred.as_ref().map(|d| d.started),
+            self.weld_wait,
             self.delete_check.as_ref().map(|c| c.started),
             self.pending_feature_edit.as_ref().map(|edit| edit.started),
             self.sketch_refreshes.get(&self.session.uid).map(|job| job.started),
@@ -445,6 +478,7 @@ impl SolveApp {
     /// dialog, with its own Cancel.
     pub fn can_cancel_computing(&self) -> bool {
         self.deferred.is_some()
+            || self.weld_wait.is_some()
             || self.delete_check.is_some()
             || self.start_after_roll.is_some()
             || self.sketch_refreshes.get(&self.session.uid).is_some_and(|job| !job.progress.is_cancelled())
@@ -458,8 +492,15 @@ impl SolveApp {
     pub fn cancel_computing(&mut self) {
         crate::sketch_view::cancel_refresh(self);
         self.deferred = None;
+        let save_waits = crate::weld_wait::save_waits(self);
         self.deferred_queue.clear();
+        self.weld_wait = None;
+        self.weld_undone.clear();
+        self.save_all_waits = false;
         self.delete_check = None;
+        if save_waits {
+            crate::documents::save_dropped(self);
+        }
         if let Some(d) = self.params.as_mut() {
             d.close_after_apply = false;
         }
@@ -513,6 +554,8 @@ impl SolveApp {
             Ok(replies) => Some(replies),
         };
         let Some(check) = self.delete_check.take() else { return };
+        let stands = |app: &SolveApp| (app.session.revision, app.deferred.is_some(), app.deferred_queue.len());
+        let before = stands(self);
         use crate::operations::{Outcome, ended};
         match replies {
             None => {
@@ -525,10 +568,22 @@ impl SolveApp {
                 check.then.finish(self, replies, Some(check.kept));
             }
         }
+        // (nothing deleted: it was refused, or a question about it is open. No save or close goes on without it)
+        if self.delete_check.is_none() && stands(self) == before {
+            crate::weld_wait::failed(self);
+        }
     }
 
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
     pub(crate) fn poll_deferred(&mut self, ctx: &egui::Context) {
+        let undone = crate::weld_wait::take_undone(self);
+        self.at_once(|app| app.run_deferred(ctx));
+        crate::weld_wait::put_undone(self, undone);
+        crate::weld_wait::settle(self);
+        crate::weld_drag::settle(self);
+    }
+
+    fn run_deferred(&mut self, ctx: &egui::Context) {
         crate::sketch_view::poll_refreshes(self, ctx);
         crate::dim_view::forget_dropped(self);
         if let Some(job) = &mut self.deferred {
@@ -543,6 +598,9 @@ impl SolveApp {
                 if job.revision != self.session.revision {
                     // The design changed meanwhile: computed again for the design as it is now.
                     let r = self.run_heavy_as(&id, params, job.serial);
+                    if r.is_err() {
+                        crate::weld_wait::failed(self);
+                    }
                     if !self.heavy_waiting(job.serial) {
                         crate::dim_view::heavy_finished(self, job.serial, &r);
                     }
@@ -556,6 +614,9 @@ impl SolveApp {
                         crate::params_dialog::deferred_change_finished(self, &params, r.as_ref().err().map(String::as_str));
                     }
                     crate::dim_view::heavy_finished(self, job.serial, &r);
+                    if r.is_err() {
+                        crate::weld_wait::failed(self);
+                    }
                     if let Ok(out) = &r
                         && id == "body.remove_history"
                     {
@@ -572,12 +633,22 @@ impl SolveApp {
                 }
             }
         }
-        if self.deferred.is_none() && !self.deferred_queue.is_empty() {
+        if self.deferred.is_none() && !self.deferred_queue.is_empty() && !crate::weld_wait::holds(self, ctx) {
             let (id, params, serial) = self.deferred_queue.remove(0);
             // (one a frame: the next one, or the end of what this one starts, comes with the next frame, moved mouse or not)
             ctx.request_repaint();
+            if crate::weld_wait::saves(self, &id, &params) {
+                return;
+            }
             let param_changes = (id == "parameters.change").then(|| params.clone());
             let r = self.run_heavy_as(&id, params, serial);
+            // (one that waited for a bead no longer fits the design: said even where it was refused before it ran)
+            if let Err(e) = &r {
+                if self.weld_wait.is_some() {
+                    self.set_status(crate::friendly_error(&id, e), true);
+                }
+                crate::weld_wait::failed(self);
+            }
             if let Some(params) = param_changes
                 && self.deferred.is_none()
             {

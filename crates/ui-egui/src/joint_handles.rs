@@ -336,7 +336,7 @@ pub(crate) fn cancel(app: &mut SolveApp) -> bool {
         app.session.drag_preview = None;
         app.viewport.joint_motions = None;
         match d.frames {
-            Frames::Shown(_) => {}
+            Frames::Shown(_) => crate::weld_drag::cancel(app),
             Frames::Applied { step, checkpoint } => {
                 if let Some(checkpoint) = checkpoint {
                     let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint":checkpoint}));
@@ -505,7 +505,12 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(initial) = initial else { return false };
     let start = if axis.angular { polar(proj, p, &axis).map(|q| q.0) } else { along(proj, p, &axis) };
     let Some(start) = start else { return false };
-    let frames = if on_the_design(app) {
+    let can_show = app.session.pending_moves.is_empty() && crate::weld_drag::none(app);
+    let begin = crate::weld_drag::begin(app, "joint.drive", can_show);
+    if begin == crate::weld_drag::Begin::Refused {
+        return true;
+    }
+    let frames = if on_the_design(app) && begin != crate::weld_drag::Begin::Shown {
         let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
         Frames::Applied { step: None, checkpoint }
     } else {
@@ -633,8 +638,8 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                         let value = if joint.kind.is_angle(d.axis.index) { wanted.to_degrees() } else { wanted };
                         let own = if step.is_some() { app.session.undo.pop() } else { None };
                         let before = app.session.doc.clone();
-                        let reply =
-                            app.run("joint.drive", json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}));
+                        let reply = app
+                            .run_now("joint.drive", json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}));
                         let pushed = reply.is_ok() && !Arc::ptr_eq(&before, &app.session.doc);
                         if let Some(own_step) = own {
                             if pushed {
@@ -689,6 +694,7 @@ pub(crate) fn end_drag(app: &mut SolveApp) {
                     let value = if joint.kind.is_angle(d.axis.index) { reached.to_degrees() } else { reached };
                     let reply =
                         app.run("joint.drive", json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true}));
+                    crate::weld_drag::keep(app, &reply, moves(&sh.design, &sh.pose), Some(sh.pose));
                     if let Ok(reply) = reply
                         && let Some(why) = crate::dialogs_assembly::drive_stop(&reply)
                     {

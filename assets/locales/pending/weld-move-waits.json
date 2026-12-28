@@ -1,0 +1,72 @@
+{
+  "en": {
+    "ui.weld.a_weld": "a weld",
+    "ui.weld.after_wait": "{name} is waiting for a weld to finish. Do this once it is done, or cancel it.",
+    "ui.weld.drag_later": "A weld is still being worked out. Drag the part once it is done.",
+    "ui.weld.move_waits": "{name} waits for {weld} to finish ({seconds} s)",
+    "ui.weld.ok_cut_off": "The design you left had an OK that was not done yet. It was cancelled: press OK again there.",
+    "ui.weld.ok_held": "an OK in it is still waiting",
+    "ui.weld.ok_waits": "A move is waiting for a weld to finish. This is applied after it.",
+    "ui.weld.waits_for": "waits for {weld}"
+  },
+  "de": {
+    "ui.weld.a_weld": "eine Schweißnaht",
+    "ui.weld.after_wait": "{name} wartet, bis eine Schweißnaht fertig ist. Danach erneut versuchen oder abbrechen.",
+    "ui.weld.drag_later": "Eine Schweißnaht wird noch berechnet. Das Teil danach ziehen.",
+    "ui.weld.move_waits": "{name} wartet auf {weld} ({seconds} s)",
+    "ui.weld.ok_cut_off": "Im verlassenen Entwurf war ein OK noch nicht ausgeführt. Es wurde abgebrochen: dort erneut OK drücken.",
+    "ui.weld.ok_held": "ein OK darin wartet noch",
+    "ui.weld.ok_waits": "Eine Bewegung wartet auf eine Schweißnaht. Dies wird danach angewendet.",
+    "ui.weld.waits_for": "wartet auf {weld}"
+  },
+  "ar": {
+    "ui.weld.a_weld": "لحام",
+    "ui.weld.after_wait": "{name} بانتظار اكتمال لحام. نفّذ هذا بعد اكتماله، أو ألغِه.",
+    "ui.weld.drag_later": "ما زال أحد اللحامات قيد الحساب. اسحب القطعة بعد اكتماله.",
+    "ui.weld.move_waits": "{name} بانتظار اكتمال {weld} ({seconds} ث)",
+    "ui.weld.ok_cut_off": "في التصميم الذي غادرته «موافق» لم يُنفَّذ بعد، وقد أُلغي. اضغط «موافق» هناك مرة أخرى.",
+    "ui.weld.ok_held": "ما زال «موافق» فيه قيد الانتظار",
+    "ui.weld.ok_waits": "هناك نقل بانتظار اكتمال لحام. يُطبَّق هذا بعده.",
+    "ui.weld.waits_for": "بانتظار {weld}"
+  },
+  "he": {
+    "ui.weld.a_weld": "ריתוך",
+    "ui.weld.after_wait": "{name} ממתין לסיום ריתוך. יש לבצע זאת לאחר שיסתיים, או לבטל אותו.",
+    "ui.weld.drag_later": "ריתוך עדיין מחושב. יש לגרור את החלק לאחר שיסתיים.",
+    "ui.weld.move_waits": "{name} ממתין לסיום {weld} ({seconds} שנ׳)",
+    "ui.weld.ok_cut_off": "בתכן שעזבת היה אישור שטרם בוצע, והוא בוטל. יש ללחוץ שם שוב על אישור.",
+    "ui.weld.ok_held": "אישור בתוכו עדיין ממתין",
+    "ui.weld.ok_waits": "הזזה ממתינה לסיום ריתוך. פעולה זו תחול אחריה.",
+    "ui.weld.waits_for": "ממתין ל-{weld}"
+  },
+  "ja": {
+    "ui.weld.a_weld": "溶接",
+    "ui.weld.after_wait": "{name} は溶接の完了を待っています。完了後に実行するか、キャンセルしてください。",
+    "ui.weld.drag_later": "溶接を計算中です。完了してから部品をドラッグしてください。",
+    "ui.weld.move_waits": "{name} は {weld} の完了を待っています ({seconds} 秒)",
+    "ui.weld.ok_cut_off": "切り替え前のデザインで確定した操作は完了前だったためキャンセルされました。そのデザインでもう一度 OK を押してください。",
+    "ui.weld.ok_held": "確定した操作がまだ待機中",
+    "ui.weld.ok_waits": "移動が溶接の完了を待っています。これはその後に適用されます。",
+    "ui.weld.waits_for": "{weld} を待っています"
+  },
+  "vi": {
+    "ui.weld.a_weld": "một mối hàn",
+    "ui.weld.after_wait": "{name} đang chờ một mối hàn hoàn tất. Hãy làm việc này sau khi xong, hoặc hủy nó.",
+    "ui.weld.drag_later": "Một mối hàn vẫn đang được tính. Hãy kéo chi tiết sau khi xong.",
+    "ui.weld.move_waits": "{name} đang chờ {weld} hoàn tất ({seconds} giây)",
+    "ui.weld.ok_cut_off": "Thiết kế bạn vừa rời có một thao tác OK chưa hoàn tất và đã bị hủy. Hãy nhấn OK lại ở đó.",
+    "ui.weld.ok_held": "một thao tác OK trong đó vẫn đang chờ",
+    "ui.weld.ok_waits": "Một thao tác di chuyển đang chờ mối hàn hoàn tất. Việc này được áp dụng sau đó.",
+    "ui.weld.waits_for": "đang chờ {weld}"
+  },
+  "zh": {
+    "ui.weld.a_weld": "焊缝",
+    "ui.weld.after_wait": "{name} 正在等待焊缝完成。请在完成后再执行此操作，或将其取消。",
+    "ui.weld.drag_later": "焊缝仍在计算中。请在完成后再拖动零件。",
+    "ui.weld.move_waits": "{name} 正在等待 {weld} 完成（{seconds} 秒）",
+    "ui.weld.ok_cut_off": "您离开的设计中有一个“确定”尚未完成，已被取消。请在该设计中再次点击“确定”。",
+    "ui.weld.ok_held": "其中的“确定”仍在等待",
+    "ui.weld.ok_waits": "有移动正在等待焊缝完成。此操作将在其后应用。",
+    "ui.weld.waits_for": "等待 {weld}"
+  }
+}

@@ -444,7 +444,9 @@ pub(crate) fn show_move_error(app: &mut SolveApp, reason: String) {
 fn open_new_window(app: &mut SolveApp, view: Option<&str>) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let name = crate::i18n::tr_name(&documents::tab_name(app, &app.session));
-    let path = app.session.path.clone().filter(|_| !new_window::needs_save_first(app.session.path.as_deref(), app.session.is_dirty()));
+    // (a move that waits for a weld's bead is in no file yet)
+    let unsaved = app.session.is_dirty() || crate::weld_wait::pending(app);
+    let path = app.session.path.clone().filter(|_| !new_window::needs_save_first(app.session.path.as_deref(), unsaved));
     let Some(path) = path else {
         app.set_localized_status(tr!("ui.new_window.save_first", name = &name), false);
         return;

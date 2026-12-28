@@ -304,7 +304,8 @@ fn respond(app: &mut SolveApp, id: &NodeId, button: &str) -> Outcome {
         ("status", "undo") => {
             app.status = None;
             app.status_undo = false;
-            if app.run("edit.undo", serde_json::json!({})).is_ok() {
+            // (the step this message is about, not a command that waits for a weld's bead)
+            if app.run_now("edit.undo", serde_json::json!({})).is_ok() {
                 undo = UndoClass::Document;
             }
         }

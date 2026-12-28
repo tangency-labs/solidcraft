@@ -665,8 +665,8 @@ impl FileAction {
         let behind_report = app.issue_report.draft.is_some();
         let available = match self {
             Self::NewDrawing => app.session.doc.has_something_to_draw(),
-            Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty(),
-            Self::Redo => !app.session.redo.is_empty(),
+            Self::Undo => crate::forms_prototype::can_undo_insert_point(app) || !app.session.undo.is_empty() || crate::weld_wait::can_take_back(app),
+            Self::Redo => !app.session.redo.is_empty() || crate::weld_wait::can_redo(app),
             Self::ClearRecent => !app.home.recent.is_empty(),
             Self::VerifySignature => app.session.path.is_some() && app.verifying.is_none(),
             Self::Revert => app.session.path.is_some(),
@@ -1090,6 +1090,9 @@ pub(crate) fn provenance_params(app: &SolveApp) -> Value {
 }
 
 pub fn save(app: &mut SolveApp) {
+    if crate::weld_wait::save_behind(app, crate::weld_wait::SAVE, Value::Null) {
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1119,6 +1122,9 @@ pub fn save(app: &mut SolveApp) {
 
 /// Save every open tab that is dirty and already has a writable file path.
 pub fn save_all(app: &mut SolveApp) {
+    if crate::weld_wait::save_all_behind(app) {
+        return;
+    }
     crate::save_job::start_all(app);
 }
 
@@ -1180,6 +1186,9 @@ fn save_as_with_extension(app: &mut SolveApp, extension: &str) {
 }
 
 pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
+    if crate::weld_wait::save_behind(app, crate::weld_wait::SAVE_AS, json!([name, extension])) {
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -3585,6 +3594,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // Undo and Redo take back an open dialog's last handle drag first, also with the keyboard
     // in that dialog's value box (#22838).
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
+        return;
+    }
+    // Dialog Apply's and Dialog OK's own keys too: a click in the view leaves the keyboard there (#24180).
+    if !popup_owner && !inline_editor && !chat_owner && crate::dialogs::confirm_by_key(app, ctx) {
         return;
     }
     // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension

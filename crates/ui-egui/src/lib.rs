@@ -564,10 +564,12 @@ mod viewport_details;
 mod viewport_layout;
 mod viewport_status;
 mod viewport_status_fixture;
+mod weld_drag;
 mod weld_figures;
 #[doc(hidden)]
 pub mod weld_panel;
 pub mod weld_symbol_paint;
+mod weld_wait;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
@@ -1173,6 +1175,19 @@ pub struct SolveApp {
     /// A command recomputing the history (the marker moved, undo) computing off the window
     /// thread, and those asked for meanwhile ([`deferred`]).
     pub deferred: Option<deferred::Deferred>,
+    /// Since when (ms) commands of the active design wait for a weld's bead, or behind one that does
+    /// ([`weld_wait`]); they stand in `deferred_queue`.
+    pub(crate) weld_wait: Option<f64>,
+    /// The command being run waits for no bead: a program's, the queue's own, a frame of a drag.
+    pub(crate) runs_now: bool,
+    /// Commands of the active design that Undo took out of the queue, for Redo ([`weld_wait`]).
+    pub(crate) weld_undone: Vec<weld_wait::Undone>,
+    /// The animations being saved beside the window, each with its file ([`dialogs_motion::tick_animations`]).
+    pub(crate) animations: Vec<(String, motion_study_job::Beside<()>)>,
+    /// The parts of the active design shown where a drag brought them, while the move waits ([`weld_drag`]).
+    pub(crate) weld_ahead: weld_drag::Ahead,
+    /// Save All was asked for while a move in some tab waits for a weld's bead: it is done after them.
+    pub(crate) save_all_waits: bool,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
     /// Dimension values whose change computes off the window thread, their boxes waiting for the
@@ -1697,6 +1712,12 @@ impl SolveApp {
             edit_anchor_hint: None,
             op_check: op_auto::OpCheck::default(),
             deferred: None,
+            weld_wait: None,
+            runs_now: false,
+            weld_undone: Vec::new(),
+            animations: Vec::new(),
+            weld_ahead: weld_drag::Ahead::default(),
+            save_all_waits: false,
             deferred_queue: Vec::new(),
             dim_waiting: Vec::new(),
             rebuild_queue: Vec::new(),
@@ -2328,6 +2349,9 @@ impl SolveApp {
         if rest.is_empty() {
             return self.run(first, params.clone()).map(|reply| vec![reply]);
         }
+        if let Some(why) = weld_wait::refusal(self) {
+            return Err(why);
+        }
         // The steps go to one drawing or the model: the view that takes the first takes them all.
         workspace::command_receiver(self, first, params)?;
         let commands: Vec<(String, Value)> = steps.iter().map(|(id, params)| ((*id).to_string(), params.clone())).collect();
@@ -2377,11 +2401,27 @@ impl SolveApp {
         }
     }
 
+    /// [`Self::run`] of a command that waits for no weld's bead ([`weld_wait`]): a program's, a frame of a drag.
+    pub(crate) fn run_now(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        self.at_once(|app| app.run(id, params))
+    }
+
+    /// `run`, none of whose commands waits for a weld's bead ([`weld_wait`]).
+    pub(crate) fn at_once<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = std::mem::replace(&mut self.runs_now, true);
+        let result = run(self);
+        self.runs_now = outer;
+        result
+    }
+
     /// Run a command programmatically (JSON parameters, no dialogs).
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        if let Some(answer) = weld_wait::before(self, id, &params) {
+            return answer;
+        }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -2446,7 +2486,8 @@ impl SolveApp {
         }
         // A tab showing its saved model while this build rebuilds the design: what would act on
         // it waits for the rebuild and runs then, in the order asked, instead of being refused.
-        if self.session.provisional && solidcraft_engine::waits_for_rebuild(id) {
+        let behind = !self.runs_now && file_load::rebuild_pending(self);
+        if (self.session.provisional || behind) && solidcraft_engine::waits_for_rebuild(id) {
             return file_load::wait_for_rebuild(self, id, params);
         }
         if matches!(id, "view.next_tab" | "view.previous_tab")
@@ -6153,8 +6194,10 @@ impl SolveApp {
         // An agent's requests: a step of their own, which a frame stuck in them names (#29140).
         frame_watch::step(self, "background ticks");
         frame_watch::enters(self, "control jobs");
-        self.poll_control_jobs(ctx);
-        self.drain_control(ctx);
+        weld_drag::for_a_program(self, |app| {
+            app.poll_control_jobs(ctx);
+            app.drain_control(ctx);
+        });
         frame_watch::step(self, "control jobs");
         self.follow_view_request(true);
         self.return_from_extrude_view();
@@ -6626,6 +6669,8 @@ impl SolveApp {
         scenario::clear_handles();
         self.poll_feature_edit(ui.ctx());
         self.poll_deferred(ui.ctx());
+        weld_wait::tick_save_all(self, ui.ctx());
+        dialogs_motion::tick_animations(self, ui.ctx());
         self.poll_delete_check(ui.ctx());
         timeline::tick_playback(self, ui.ctx());
         if !self.home.open && view_windows::is_clean(self) {

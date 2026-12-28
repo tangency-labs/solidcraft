@@ -497,18 +497,19 @@ fn labelled_row(host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str, l
 }
 
 /// OK in a window still waiting for its check: it applies once the check is in. Returns whether
-/// OK applies now (`again`: Apply, which keeps the window open).
-pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool {
+/// OK applies now (`again`: Apply, which keeps the window open). `held`: it waits for something else too.
+pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool, held: bool) -> bool {
+    let pending = d.op_auto.pending || held;
     if cancel {
         d.op_auto.ok_waiting = None;
         return false;
     }
-    if ok && d.op_auto.pending {
+    if ok && pending {
         d.op_auto.ok_waiting = Some(*again);
         return false;
     }
     if let Some(waiting) = d.op_auto.ok_waiting
-        && !d.op_auto.pending
+        && !pending
     {
         d.op_auto.ok_waiting = None;
         *again = waiting;

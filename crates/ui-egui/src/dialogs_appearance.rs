@@ -462,7 +462,7 @@ fn look_state(k: &Ap) -> LookState {
 fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
     let Some(p) = selected_params(k, picked) else { return };
     if k.live {
-        let _ = app.run("edit.undo", json!({}));
+        let _ = app.run_now("edit.undo", json!({}));
         k.live = false;
         k.applied = None;
     }
@@ -479,7 +479,7 @@ fn live_apply(app: &mut SolveApp, k: &mut Ap, picked: &[Sel]) {
 /// Cancel: takes back the live preview.
 pub fn cancelled(app: &mut SolveApp, k: &mut Ap) {
     if std::mem::take(&mut k.live) {
-        let _ = app.run("edit.undo", json!({}));
+        let _ = app.run_now("edit.undo", json!({}));
     }
 }
 

@@ -1362,7 +1362,8 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
     if moves.is_empty() {
         return None;
     }
-    Some((|| {
+    // (at once: it reads each answer. OK waited for the weld beads, [`crate::weld_wait::holds_ok`])
+    Some(app.at_once(|app| {
         // What a refused move puts back: the create drops redo steps (and at the undo limit the
         // oldest undo step), and taking the component out again leaves the root active.
         let s = &app.session;
@@ -1403,7 +1404,7 @@ pub(crate) fn run_new_component(app: &mut SolveApp, k: &Asm, inputs: &[SelInput]
         }
         app.session.undo = history;
         Ok(())
-    })())
+    }))
 }
 
 /// The occurrence placing a world body (0: the root design), the instance its name says.

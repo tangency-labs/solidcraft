@@ -6426,7 +6426,8 @@ pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
         crate::toolbar::save_as_named(app, name, extension);
     } else if what == DOWNLOAD {
         crate::toolbar::download_design(app);
-    } else {
+    } else if !crate::weld_wait::refuses(app) {
+        // (where the capture waits for a weld's bead the command would only ask again)
         app.start(&what);
     }
     // A save that finished here (no thread, or nothing to write) answers a tab waiting to close,

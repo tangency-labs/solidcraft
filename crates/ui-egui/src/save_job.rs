@@ -164,6 +164,10 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         app.set_localized_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
         return false;
     }
+    // Nor one that leaves out a move the user made while its file was picked ([`crate::toolbar::save`] waits).
+    if crate::weld_wait::refuses(app) {
+        return false;
+    }
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
     // in 3D (Quick Look on macOS, #19328). An explicit `preview` wins.
     // The window's saves compress the saved model at the design's own level, else as Preferences
@@ -617,6 +621,7 @@ fn save_all_reason_label(app: &SolveApp, reason: &str) -> &'static str {
         "active_form" => tr!(app, "ui.save_all_reason_active_form"),
         "uncaptured_position" => tr!(app, "ui.save_all_reason_uncaptured"),
         "refreshing" => tr!(app, "ui.save_all_reason_refreshing"),
+        "ok_held" => tr!(app, "ui.weld.ok_held"),
         "outside_allowed_paths" => tr!(app, "ui.save_all_reason_outside_scope"),
         _ => tr!(app, "ui.save_all_reason_busy"),
     }
@@ -678,8 +683,15 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let mut seen_paths = Vec::new();
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
+    // (an OK is held in its dialog, which goes on only where its tab is shown: the file would lack it)
+    let slots = app.docs.background_slots();
+    let held: Vec<u64> = slots.filter(|slot| crate::documents::slot_pending(app, slot)).map(|slot| slot.session.uid).collect();
 
     crate::documents::for_each_session_mut(app, |_, _, session| {
+        if held.contains(&session.uid) {
+            skipped.push(SaveAllSkippedEntry { reason: "ok_held" });
+            return;
+        }
         let refreshing =
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
         let host_busy = pending_uids.contains(&session.uid)

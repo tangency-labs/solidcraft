@@ -55,6 +55,8 @@ pub struct Turn {
     document: String,
     /// The bodies that turn, drawn see-through while the turn lasts.
     ghost: Arc<Vec<String>>,
+    /// Its frames are only shown ([`crate::weld_drag`]) since the part had turned so far.
+    held: Option<f64>,
     /// The turn has stopped (Finish, Esc, undo, a document switch) while the button is still
     /// down: the drag stays the turn's until it is let go, so nothing else takes it.
     spent: bool,
@@ -129,11 +131,16 @@ pub fn start(app: &mut SolveApp, proj: &Proj, a: Pos2, about_face: bool) -> bool
         return false;
     };
     let Some(grip) = crate::place_gizmo::ring_angle(proj, a, pivot, axis, 0.0) else { return false };
+    let begin = crate::weld_drag::begin(app, "occurrence.drag", true);
+    if begin == crate::weld_drag::Begin::Refused {
+        return true;
+    }
+    let held = (begin == crate::weld_drag::Begin::Shown).then_some(0.0);
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
     let document = app.session.document_id.clone();
     let ghost = Arc::new(crate::occurrence_drag::moving_bodies(app, &path, &group));
     app.viewport.occurrence_turn =
-        Some(Turn { path, pivot, axis, grip, pointer: grip, swept: 0.0, turned: 0.0, checkpoint, step: None, document, ghost, spent: false });
+        Some(Turn { path, pivot, axis, grip, pointer: grip, swept: 0.0, turned: 0.0, checkpoint, step: None, document, ghost, held, spent: false });
     true
 }
 
@@ -154,23 +161,31 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     let step = (now - t.pointer + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
     let swept = t.swept + step;
     let target = crate::gizmo::sticky_angle(swept);
-    let by = target - t.turned;
+    // (as in [`crate::occurrence_drag::to`]; shown frames turn the part from where the first of them found it)
+    let begins = t.held.is_none() && crate::weld_drag::begin(app, "occurrence.drag", true) == crate::weld_drag::Begin::Shown;
+    let held = t.held.or_else(|| begins.then_some(t.turned));
+    let by = target - held.unwrap_or(t.turned);
     let (pivot, axis) = (t.pivot, t.axis);
     let mut undo = t.step.clone();
     let mut turned = t.turned;
-    if by.abs() > 1e-9 && by.is_finite() {
+    if by.is_finite() && (held.is_some() || by.abs() > 1e-9) {
         let params = json!({
             "path": t.path,
             "rotate": {"origin": [pivot.x, pivot.y, pivot.z], "axis": [axis.x, axis.y, axis.z], "angle": by},
             "continuous": true
         });
-        undo = crate::occurrence_drag::run_frame(app, params, t.step.clone());
+        if held.is_some() {
+            crate::weld_drag::frame(app, params);
+        } else {
+            undo = crate::occurrence_drag::run_frame(app, params, t.step.clone());
+        }
         turned = target;
     }
     if let Some(t) = app.viewport.occurrence_turn.as_mut() {
         t.pointer = now;
         t.swept = swept;
         t.turned = turned;
+        t.held = held;
         t.step = undo;
     }
 }
@@ -197,7 +212,11 @@ pub fn end(app: &mut SolveApp) {
 pub fn stop(app: &mut SolveApp) {
     let Some(t) = app.viewport.occurrence_turn.as_mut() else { return };
     t.spent = true;
-    if let Some(checkpoint) = t.checkpoint.take() {
+    let (held, checkpoint) = (t.held.take(), t.checkpoint.take());
+    if held.is_some() {
+        crate::weld_drag::let_go(app, "occurrence.drag");
+    }
+    if let Some(checkpoint) = checkpoint {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": true}));
     }
 }
@@ -210,6 +229,9 @@ pub fn cancel(app: &mut SolveApp) -> bool {
     }
     t.spent = true;
     let (checkpoint, step) = (t.checkpoint.take(), t.step.is_some());
+    if t.held.take().is_some() {
+        crate::weld_drag::cancel(app);
+    }
     match checkpoint {
         Some(checkpoint) => drop(app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint}))),
         None if step => drop(app.session.execute("edit.undo", &json!({}))),

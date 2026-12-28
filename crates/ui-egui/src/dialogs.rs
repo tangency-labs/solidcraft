@@ -1144,6 +1144,9 @@ impl DialogComputation {
         if app.file_load_holds() || app.file_picker_busy() {
             return Err("a file operation is in progress".into());
         }
+        if let Some(why) = crate::weld_wait::refusal(app) {
+            return Err(why);
+        }
         let cmds = apply_commands(app, d)?;
         let mut session = app.session.scratch();
         // The window's operation check already evaluated this Join (#6901).
@@ -7630,8 +7633,10 @@ pub(crate) fn sync_feature_edit(app: &mut SolveApp) {
     if app.dialog.as_ref().and_then(|d| d.editing).is_some_and(|(id, _)| app.session.doc.feature(id).is_none()) {
         // Undo or deletion already chose the current document and history. Cancel's rollback
         // would try to restore the obsolete editing session; just discard its work instead.
-        app.dialog = None;
-        app.applying = None;
+        let held = app.dialog.take().is_some_and(|d| crate::weld_wait::ok_held(&d));
+        if app.applying.take().is_some() || held {
+            crate::weld_wait::failed(app);
+        }
         if let Some(state) = app.editing_state.take() {
             // Undo can save the editor's temporary rollback in Redo (deletion saves it in
             // Undo). Those exact snapshots belong to the complete design, with its old marker.
@@ -8366,7 +8371,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::preview::decide_mirror_operation(app, &mut d);
     }
     // A window still choosing its operation applies once its check is in (#6901).
-    let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel);
+    // So does OK pressed while a move waits for a weld's bead: after the move.
+    if cancel && crate::weld_wait::ok_held(&d) {
+        crate::weld_wait::failed(app);
+    }
+    let held = crate::weld_wait::holds_ok(app, &d, ok);
+    let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel, held);
     if ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.
@@ -8396,7 +8406,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 cancel = !apply_again;
                 adopted = d.previews();
             }
-            Some(Err(e)) => d.refuse(app, e),
+            Some(Err(e)) => {
+                d.refuse(app, e);
+                crate::weld_wait::ok_refused(app);
+            }
             None => {}
         }
     }
@@ -8452,6 +8465,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // Not computing again: the computation ended, applied or refused (saying why).
         if app.applying.is_none() {
+            if !applied {
+                crate::weld_wait::ok_refused(app);
+            }
             let outcome = match &d.error {
                 Some(why) if !applied => crate::operations::Outcome::Failed(why.clone()),
                 _ => crate::operations::Outcome::Done,
@@ -8508,6 +8524,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Cancel while computing: the result goes (its worker stops at its next feature).
     if cancel && !applied && app.applying.take().is_some() {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
+        crate::weld_wait::failed(app);
     }
     if cancel
         && !applied
@@ -8976,8 +8993,12 @@ pub fn cancel(app: &mut SolveApp) {
     if let Some(pending) = &mut app.pending_feature_edit {
         pending.cancel();
     }
-    if app.applying.take().is_some() {
+    let computing = app.applying.take().is_some();
+    if computing {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
+    }
+    if computing || app.dialog.as_ref().is_some_and(crate::weld_wait::ok_held) {
+        crate::weld_wait::failed(app);
     }
     crate::command_sketch::closed(app, false);
     if let Some(mut d) = app.dialog.take() {

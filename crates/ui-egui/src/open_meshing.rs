@@ -461,7 +461,16 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     // beads that have to be built again (the model changed under them) are built off the window
     // thread and drawn when they are ready; tests build them in place
     app.session.set_standard_bead_colour(app.preferences.weld_bead_colour);
-    let beads = |w: Arc<ModelState>| if cfg!(test) { app.session.with_weld_beads(w) } else { app.session.with_weld_beads_soon(w) };
+    let beads = |w: Arc<ModelState>| {
+        // (parts shown where a drag brought them, their move waiting for the bead being built: none is asked for there)
+        if crate::weld_drag::shown(app) {
+            app.session.with_weld_beads_ahead(w)
+        } else if cfg!(test) {
+            app.session.with_weld_beads(w)
+        } else {
+            app.session.with_weld_beads_soon(w)
+        }
+    };
     let welded = |w: Arc<ModelState>| crate::dialogs_weld::with_preview(app, beads(w));
     let Some(m) = app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&world, &m.world)) else {
         // A tab can switch before tick restores its filter.

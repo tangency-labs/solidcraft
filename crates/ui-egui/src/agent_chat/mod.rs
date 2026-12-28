@@ -4118,7 +4118,8 @@ pub fn undo_changes(app: &mut SolveApp, index: usize) {
     if *undone || !revision.is(&app.session.doc) || !UndoMark::reached(history, &app.session.undo) {
         return;
     }
-    if app.run("edit.undo", json!({})).is_ok()
+    // (this step, not a command that waits for a weld's bead)
+    if app.run_now("edit.undo", json!({})).is_ok()
         && let Some(Item::Changes { undone, .. }) = app.agent_chat.items.get_mut(index)
     {
         *undone = true;

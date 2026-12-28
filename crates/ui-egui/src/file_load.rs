@@ -2506,16 +2506,29 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
     let closed: Vec<u64> = app.rebuild_queue.iter().map(|(tab, _, _)| *tab).filter(|tab| !app.docs.tab_open(*tab)).collect();
     app.rebuild_queue.retain(|(tab, _, _)| !closed.contains(tab));
     let tab = app.docs.current_tab();
-    if app.session.provisional || app.file_load_holds() || !app.rebuild_queue.iter().any(|(t, _, _)| *t == tab) {
+    // (one of them waits for a weld's bead: the ones after it stay here until it is done)
+    // (nor while a save is written, which would refuse them)
+    if app.session.provisional || app.file_load_holds() || app.file_picker_busy() || crate::weld_wait::waiting(app) || !rebuild_pending(app) {
         return;
     }
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
-    for (_, id, params) in mine {
+    let mut mine = mine.into_iter();
+    while !crate::weld_wait::waiting(app)
+        && let Some((_, id, params)) = mine.next()
+    {
         if let Err(e) = app.run(&id, params) {
             app.set_status(crate::friendly_error(&id, &e), true);
+            crate::weld_wait::failed(app);
         }
     }
+    app.rebuild_queue.extend(mine);
+}
+
+/// Whether commands asked for during the active design's rebuild are still to run ([`run_after_rebuild`]).
+pub(crate) fn rebuild_pending(app: &SolveApp) -> bool {
+    let tab = app.docs.current_tab();
+    app.rebuild_queue.iter().any(|(t, _, _)| *t == tab)
 }
 
 /// A design just opened from a link is a clean copy under the link's name: its saved state is
@@ -3089,7 +3102,11 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         }
                         // Edit in place rejected the newly opened design (missing/replaced or broken
                         // configuration row) and closed its tab back to the assembly: keep that error status.
-                        if pending_edit && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path)) {
+                        // (one still pending waits for the part's weld beads, and the part stays open: W966)
+                        if pending_edit
+                            && !app.edit_in_place.pending_matches(&request.path)
+                            && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path))
+                        {
                             app.open_meshing_next = false;
                             let err = app
                                 .edit_in_place

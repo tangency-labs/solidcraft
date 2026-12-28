@@ -360,7 +360,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // let the existing placement diagnostic explain the unavailable world.
     let was_empty = fit_command && !shows_only && history_may_fit && app.session.world_state().is_ok_and(|world| world.bodies.is_empty());
     app.docs.camera_recalled = false;
-    let r = app.run(id, params);
+    // (a program reads the answer: its command waits for no weld's bead in the queue, it builds it)
+    let r = app.run_now(id, params);
     // Update Links in a part edited in place reads the assembly around it too, as its button does.
     if r.is_ok() && is_command(Some(id), "component.update_links") && app.edit_in_place.active.is_some() {
         crate::edit_in_place::refresh(app);
@@ -1439,8 +1440,9 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "assistant.reset" => with(p, |q| wrap(crate::agent_chat::bridge::reset(app, q))),
         "ui.help" => with(p, |q| ui_help(app, ctx, q)),
         "ui.selectOther" => wrap(crate::select_other::control(app, p)),
-        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(crate::context_menu::pick(app, &q.item))),
-        "ui.rename" => with(p, |q: params::Rename| match crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit) {
+        // (both answer that it is done: nothing of it waits for a weld's bead)
+        "ui.menuPick" => with(p, |q: params::MenuPick| wrap(app.at_once(|app| crate::context_menu::pick(app, &q.item)))),
+        "ui.rename" => with(p, |q: params::Rename| match app.at_once(|app| crate::context_menu::finish_rename(app, q.text.as_deref(), q.commit)) {
             Ok(()) => ok(json!({"done": true})),
             Err(e) => err(e),
         }),

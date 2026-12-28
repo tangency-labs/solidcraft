@@ -4,11 +4,11 @@
 //! (`joint.reach` moves those as far as their joints allow). A chain of joints joined to nothing
 //! fixed moves as one, so its joints stay as they are.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::{mat_inverse, mat_mul};
+use solidcraft_doc::{Mat, mat_inverse, mat_mul};
 
 use super::{move_vector, occurrence, occurrence_path, translation, valid_position};
 use crate::params::bad;
@@ -201,10 +201,32 @@ impl Session {
     }
 }
 
-/// `occurrence.drag`: move a placement by `point - at` in world coordinates (and the free chain
-/// of joints it is in), capturing its position.
-pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
+/// What `occurrence.drag` with its parameters does: the placement dragged, the move (world), how it was given, and where
+/// each placement it moves goes (in its parent).
+struct Planned {
+    path: Vec<u64>,
+    world_move: Mat,
+    t: Vec3,
+    turn: Option<DragRotate>,
+    moves: Vec<(u64, Mat)>,
+}
+
+impl Session {
+    /// Where `occurrence.drag` with `params` would put the placements it moves (in their parents), those of `shown` taken
+    /// from there: a frame of a drag whose command waits, which changes nothing.
+    pub fn drag_frame(&self, params: &Value, shown: &BTreeMap<u64, Mat>) -> Result<BTreeMap<u64, Mat>> {
+        planned(self, params, shown).map(|planned| planned.moves.into_iter().collect())
+    }
+}
+
+fn planned(s: &Session, p: &Value, shown: &BTreeMap<u64, Mat>) -> Result<Planned> {
     let cmd = "occurrence.drag";
+    let mut over = BTreeMap::new();
+    if !shown.is_empty() {
+        over.clone_from(&s.pending_moves);
+        over.extend(shown.iter().map(|(o, m)| (*o, *m)));
+    }
+    let placed = |path: &[u64]| if shown.is_empty() { s.occurrence_placement(path) } else { s.occurrence_placement_with(path, &over) };
     let path = if p.get("occurrence").is_some() {
         let id = occurrence(s, p, cmd)?;
         occurrence_path(s, p, id, cmd)?
@@ -238,7 +260,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         super::mirror::placed_by_mirror(s, *id, cmd)?;
     }
     let group = s.drag_group(&path).map_err(|e| bad(cmd, e.to_string()))?;
-    let dragged = s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    let dragged = placed(&path).map_err(|e| bad(cmd, e.to_string()))?;
     let inverse = mat_inverse(&dragged.parent_world).ok_or_else(|| bad(cmd, "parent frame is singular"))?;
     let local_delta = mat_mul(&mat_mul(&inverse, &world_move), &dragged.parent_world);
     // Joints refer to shared occurrence definitions, and the solver places them through their
@@ -248,13 +270,13 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
     let parent = s.doc.occurrences.iter().find(|o| o.id == dragged.occurrence).map_or(0, |o| o.parent);
     let mut first_path = s.doc.first_path(parent);
     first_path.push(dragged.occurrence);
-    let first = s.occurrence_placement(&first_path).map_err(|e| bad(cmd, e.to_string()))?;
+    let first = placed(&first_path).map_err(|e| bad(cmd, e.to_string()))?;
     let first_inverse = mat_inverse(&first.parent_world).ok_or_else(|| bad(cmd, "parent frame is singular"))?;
     let world_delta = mat_mul(&mat_mul(&first.parent_world, &local_delta), &first_inverse);
     // Every new position first, from the placements as they are, then all of them at once.
     let mut moves = Vec::with_capacity(group.len());
     for placement_path in &group {
-        let placement = s.occurrence_placement(placement_path).map_err(|e| bad(cmd, e.to_string()))?;
+        let placement = placed(placement_path).map_err(|e| bad(cmd, e.to_string()))?;
         let inverse = mat_inverse(&placement.parent_world).ok_or_else(|| bad(cmd, "parent frame is singular"))?;
         let delta =
             if placement.occurrence == dragged.occurrence { local_delta } else { mat_mul(&mat_mul(&inverse, &world_delta), &placement.parent_world) };
@@ -264,6 +286,13 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         }
         moves.push((placement.occurrence, next));
     }
+    Ok(Planned { path, world_move, t, turn, moves })
+}
+
+/// `occurrence.drag`: move a placement by `point - at` in world coordinates (and the free chain
+/// of joints it is in), capturing its position.
+pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
+    let Planned { path, world_move, t, turn, moves } = planned(s, p, &BTreeMap::new())?;
     let moved: Vec<u64> = moves.iter().map(|(id, _)| *id).collect();
     if world_move != solidcraft_doc::IDENTITY {
         // In Assemble mode a drag is captured where it is made (#26617): the parts keep their

@@ -142,6 +142,7 @@ pub(crate) fn follow(app: &mut SolveApp) {
 fn began_on(app: &SolveApp) -> Option<(&Arc<Document>, &Arc<ModelState>, &BTreeMap<u64, Mat>)> {
     crate::joint_drag::began_on(app)
         .or_else(|| crate::joint_handles::began_on(app))
+        .or_else(|| crate::weld_drag::began_on(app))
         .or_else(|| crate::dialogs_motion::began_on(app))
         // A step that shows poses is drawn from the placed world: the GPU moves only occurrences.
         .or_else(|| play_preview(app).filter(|p| !p.poses).map(|p| (&p.design, &p.world, &p.pending)))
