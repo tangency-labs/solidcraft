@@ -152,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Delete")
         .contract(&DELETE_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDeleteResult>)
-        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
+        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail); warnings?: [{feature, warning}] (the features whose warning the delete gave, changed or ended: the warning now, null when it ended); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
     CommandSpec::new("timeline.rename", "Rename", crate::checked!("timeline.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MOVE_MANY_CONTRACT)
         .output(output_schema_for::<TimelineMoved>)
         .params(
-        "features?: [id|name], groups?: [folder ids], group?: folder id, position: insertion slot | after: id|name | before: id|name (exactly one; a feature that does not move, found in the timeline as it is when the command runs), active?: bool (true = the moved contents end up before the history marker, false = behind it; other features keep their state); atomically changes folder membership and moves all selected contents as one block; refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
+        "features?: [id|name], groups?: [folder ids], group?: folder id, position: insertion slot | after: id|name | before: id|name (exactly one; a feature that does not move, found in the timeline as it is when the command runs), active?: bool (true = the moved contents end up before the history marker, false = behind it; other features keep their state); atomically changes folder membership and moves all selected contents as one block; refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → warnings?: [{feature, warning}] (the features whose warning the move gave, changed or ended: the warning now, null when it ended)",
     ),
     CommandSpec::new("timeline.rollback", "Move Timeline Marker", crate::checked!("timeline.rollback", rollback))
         .icon("rollback")
@@ -222,13 +222,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("reorder")
         .contract(&REORDER_CONTRACT)
         .output(output_schema_for::<TimelineReordered>)
-        .params("feature: id|name, position: its new index | after: id|name | before: id|name (exactly one; another feature, found in the timeline as it is when the command runs), active?: bool (true = it ends up before the history marker, false = behind it; other features keep their state); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → feature, position: its index now, from: its index before, moved: bool, note?: why nothing moved, or that a position past the end meant the last slot"),
+        .params("feature: id|name, position: its new index | after: id|name | before: id|name (exactly one; another feature, found in the timeline as it is when the command runs), active?: bool (true = it ends up before the history marker, false = behind it; other features keep their state); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → feature, position: its index now, from: its index before, moved: bool, note?: why nothing moved, or that a position past the end meant the last slot, warnings?: [{feature, warning}] (the features whose warning the move gave, changed or ended: the warning now, null when it ended)"),
     CommandSpec::new("timeline.reorder_many", "Reorder Features", crate::checked!("timeline.reorder_many", reorder_many))
         .icon("reorder")
         .contract(&REORDER_MANY_CONTRACT)
         .output(output_schema_for::<TimelineReorderedMany>)
         .params(
-        "features: [id|name], position: insertion slot in the current history | after: id|name | before: id|name (exactly one; a feature not in `features`, found in the timeline as it is when the command runs); selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
+        "features: [id|name], position: insertion slot in the current history | after: id|name | before: id|name (exactly one; a feature not in `features`, found in the timeline as it is when the command runs); selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → warnings?: [{feature, warning}] (the features whose warning the move gave, changed or ended: the warning now, null when it ended)",
     ),
     CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine))
         .icon("edit")
@@ -249,7 +249,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name | features: [id|name] | groups: [timeline folder ids] (every feature and joint in those folders and their nested \
          folders; one undo step), suppressed?: bool (default toggles: features and joints are all \
          suppressed unless all of them already are, then all are unsuppressed) → feature: id (or features: [ids]; groups: [ids] and joints: [ids] when groups are given), suppressed, \
-         failing?: [{feature, error}] lists features that worked before the change and now fail",
+         failing?: [{feature, error}] lists features that worked before the change and now fail, warnings?: [{feature, warning}] (the features whose warning the change gave, changed or ended: the warning now, null when it ended)",
     ),
     CommandSpec::new("timeline.edit", "Edit Feature", crate::checked!("timeline.edit", edit_feature))
         .icon("edit")
@@ -291,7 +291,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
-        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: cut_face, body, plane: id of a plane of the section on show, point} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
+        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: cut_face|cut_edge|cut_vertex, body, plane: id of a plane of the section on show, point} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
     CommandSpec::new("select.filter", "Selection filter", crate::checked!("select.filter", select_filter)).icon("select").noundo().doc_only()
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
@@ -777,6 +777,7 @@ fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             held: held.then_some(true),
             restored: None,
             form_restored: None,
+            document_id: None,
             param_warnings: Vec::new(),
         },
     )
@@ -785,7 +786,7 @@ fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "edit.restore_checkpoint";
     let id = p.get("checkpoint").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`checkpoint` must be an id from edit.checkpoint"))?;
-    let done = |restored: bool, form_restored: bool| {
+    let done = |restored: bool, form_restored: bool, document_id: Option<String>| {
         reply(
             cmd,
             crate::schema::edit::CheckpointResult {
@@ -793,6 +794,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
                 held: None,
                 restored: Some(restored),
                 form_restored: form_restored.then_some(true),
+                document_id,
                 param_warnings: Vec::new(),
             },
         )
@@ -807,7 +809,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`expected_revision` applies to restoring a checkpoint, not `forget`"));
         }
         s.drop_checkpoint(id);
-        return done(false, false);
+        return done(false, false, None);
     }
     if let Some(expected) = expected_revision {
         let current = s.design_revision();
@@ -818,8 +820,9 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     }
+    let shown = s.document_id.clone();
     let form_restored = s.restore_checkpoint_keeping(id, keep)?;
-    done(true, form_restored)
+    done(true, form_restored, (s.document_id != shown).then(|| s.document_id.clone()))
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -980,6 +983,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         joints: (!joints.is_empty()).then_some(joints),
         groups: (!folders.is_empty()).then(|| folders.into_iter().collect()),
         failing: (!failing.is_empty()).then_some(failing),
+        warnings: Vec::new(),
         failing_joints: Some(failing_joints).filter(|f| !f.is_empty()),
         param_warnings: Vec::new(),
     };
@@ -1599,6 +1603,7 @@ fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
             group: target,
             position: slot,
             broken: allow.then(|| broken_features(&broken)),
+            warnings: Vec::new(),
             param_warnings: Vec::new(),
         },
     )
@@ -1890,7 +1895,7 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: want },
         _ => SuppressChanged::Folders { features: ids, joints, groups, suppressed: want },
     };
-    reply(cmd, TimelineSuppressResult { changed, failing: Vec::new(), param_warnings: Vec::new() })
+    reply(cmd, TimelineSuppressResult { changed, failing: Vec::new(), warnings: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// Refuse a number in `set` that a design file cannot hold (more than [`solidcraft_doc::format::MAX_REAL`]
@@ -4069,7 +4074,7 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     let names: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     let origins: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     let add = bool_(p, "add").unwrap_or(false);
-    let mut cuts = Vec::new();
+    let mut cuts: Vec<Arc<crate::cut_face::CutFace>> = Vec::new();
     for it in items {
         let one = selection_item(s, it)?;
         match &one {
@@ -4102,13 +4107,15 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        if matches!(one, Sel::CutFace { .. }) {
+        if one.cut().is_some() {
             let face = s.cut_face(&one).map_err(|e| bad("select.set", format!("no cut face there: {e}")))?;
             // Another point of a cut face that is listed is the same one.
-            if cuts.iter().any(|x| Arc::ptr_eq(x, &face)) || add && s.selection.iter().any(|x| s.same_cut_face(x, &one)) {
-                continue;
+            if matches!(one, Sel::CutFace { .. }) {
+                if cuts.iter().any(|x| x.same(&face)) || add && s.selection.iter().any(|x| s.same_cut_face(x, &one)) {
+                    continue;
+                }
+                cuts.push(face);
             }
-            cuts.push(face);
         }
         if let Sel::Drawing { drawing, object } = &one
             && !s.selectable_in_drawing(*drawing, *object)
@@ -4185,7 +4192,7 @@ fn sel_hash(x: &Sel) -> u64 {
             (cloud, index).hash(&mut h);
             point(p, &mut h);
         }
-        Sel::CutFace { body, plane, point: p } => {
+        Sel::CutFace { body, plane, point: p } | Sel::CutEdge { body, plane, point: p } | Sel::CutVertex { body, plane, point: p } => {
             (body, plane).hash(&mut h);
             point(p, &mut h);
         }
@@ -5008,7 +5015,10 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     if from == to && active.is_none() {
         let why = capped.map_or_else(|| format!("it is already at position {to}"), |c| format!("{c}, where it already is"));
         let note = Some(format!("nothing moved: {why}"));
-        return reply(cmd, TimelineReordered { feature: id, position: to, from, moved: false, note, broken: None, param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            TimelineReordered { feature: id, position: to, from, moved: false, note, broken: None, warnings: Vec::new(), param_warnings: Vec::new() },
+        );
     }
     // Pin evaluated body names (including disambiguated suffixes) before reordering so moving a
     // later same-named component or import earlier does not renumber existing bodies.
@@ -5082,6 +5092,7 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
         moved: now != from,
         note: (!note.is_empty()).then(|| note.join("; ")),
         broken: allow.then(|| broken_features(&broken)),
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
@@ -5170,7 +5181,16 @@ fn reorder_many(s: &mut Session, p: &Value) -> Result<Value> {
         *s.doc_mut() = next;
     }
     let position = slot.min(s.doc.features.len());
-    reply(cmd, TimelineReorderedMany { features: ordered, position, broken: allow.then(|| broken_features(&broken)), param_warnings: Vec::new() })
+    reply(
+        cmd,
+        TimelineReorderedMany {
+            features: ordered,
+            position,
+            broken: allow.then(|| broken_features(&broken)),
+            warnings: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// The reordered design, the moved features in order, and the model the move was checked on
@@ -6238,6 +6258,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("allow_open").or_insert_with(|| json!(true));
     }
+    // Which way sheets are sewn is not in either window: an edit keeps it, with what later
+    // features picked on the sewn body.
+    if let FeatureKind::Stitch { faces_one_way, .. } | FeatureKind::SurfaceMidsurface { faces_one_way, .. } = &old.kind
+        && matches!(cid, "surface.stitch" | "surface.midsurface")
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("faces_one_way").or_insert_with(|| json!(faces_one_way));
+    }
     // Nor `stays_surface`: a redefine keeps a closed result the surface body it was.
     if let FeatureKind::Stitch { stays_surface: true, .. } = &old.kind
         && cid == "surface.stitch"
@@ -6925,7 +6953,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // map a world plane themselves, or capture a face directly in the authoring frame. Surface
         // from Net neither: a `world` net is taken into the component's frame by its constructor,
         // as a new one is (a `component` net is kept as given).
-        // The surface commands and Pipe take their picks in the world, as a new one does, and no
+        // The commands of `picks_stay_world` take their picks in the world, as a new one does, and no
         // table row maps them: their constructors take them into the component's frame.
         let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim" | "surface.from_net") || crate::frames::picks_stay_world(spec.id))
             .then(crate::frames::world_geometry);
@@ -7659,6 +7687,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // Behind the marker the constructor's warning is already in the reply.
     if !rolled_back && spec.id == "solid.extrude" {
         super::features::append_extrude_advice(s, &params, &mut result);
+    }
+    if !rolled_back && spec.id == "solid.thread" {
+        super::features::append_thread_advice(s, &mut result);
     }
     if !rolled_back && spec.id == "solid.pattern.circular" {
         super::features::append_circular_pattern_advice(s, &params, &mut result);

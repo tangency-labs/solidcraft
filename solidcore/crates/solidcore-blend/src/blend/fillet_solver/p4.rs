@@ -479,7 +479,9 @@ impl FilletSolver {
         let mut st = c1_setup(ops, &mut cx)?;
 
         // :1582-1867 build the ordered sTsectPnts on one of the two edge uses
-        for (tried, which_surf) in c1_sides_to_sort_on(ops).into_iter().enumerate() {
+        let edge_closed = st.edge_curve.is_closed(cx.k, &st.ivl, 0.0)?;
+        let sides = c1_sides_to_sort_on(ops, edge_closed);
+        for (tried, which_surf) in sides.into_iter().enumerate() {
             st.tsect_pnts.clear();
             // :1587-1752 trim curve, closed test, split parameter, G1 points, rail ends
             let Some(pass) = c1_collect_points(ops, &mut cx, &mut st, which_surf, tried == 0)?
@@ -835,13 +837,22 @@ fn c1_pos_and_tangent(pv: &[Vec3]) -> Result<[Vec3; 2]> {
 }
 
 /// The two edge uses in the order their trim curves are tried to sort the trace's points on:
-/// upstream's, the first and then the second, but where only the first one's side is rolled onto
-/// an edge ([`FilletSolver::rolled_edges`]) the second one first (not upstream, #41649). The
-/// feet on a rolled side are in the parameters of the edge's pipe, not of the face the trim
-/// curve lies on: dropped to that curve they came in one order or the other as the part was
-/// turned, and at some of a plate's four corners a round that rolled on its rim was refused.
-fn c1_sides_to_sort_on(ops: &dyn FilletSolverOps) -> [usize; 2] {
-    if rolled_onto_edge(ops, 0) && !rolled_onto_edge(ops, 1) {
+/// upstream's, the first and then the second, but the second one first where it is on its own face
+/// and the first one's side is not (not upstream). A side off its own face has its feet in other
+/// parameters than its trim curve's, so dropped to that curve they have no order:
+/// - rolled onto an edge ([`FilletSolver::rolled_edges`]), in those of the edge's pipe (#41649): they
+///   came in one order or the other as the part was turned, and at some of a plate's four corners a
+///   round that rolled on its rim was refused;
+/// - rolled onto another face ([`side_rolled_off`]), in that face's. On a closed edge that keeps
+///   upstream's order, for both its ends are one point.
+///
+/// Where the second one's side is off its face too (a post's foot round on a ledge's rim and on the
+/// round of the post's top, #42616), neither is better and upstream's order stays.
+fn c1_sides_to_sort_on(ops: &dyn FilletSolverOps, edge_closed: bool) -> [usize; 2] {
+    let onto_edge = [0, 1].map(|side| rolled_onto_edge(ops, side));
+    let onto_face = [0, 1].map(|side| side_rolled_off(ops, side));
+    let second_on_its_face = !onto_edge[1] && !onto_face[1];
+    if second_on_its_face && (onto_edge[0] || (onto_face[0] && !edge_closed)) {
         [1, 0]
     } else {
         [0, 1]
@@ -1740,6 +1751,7 @@ fn c2_sort_points(
     use crate::curve::curve::p1::GlobalPointSolveOptions;
     use crate::geom::geom_utility::p1::line_closest_point;
     use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+    use crate::intersect::surface_intersector::p1::SrfIndex;
     use crate::math::{BIG_DOUBLE, EFF_ZERO};
     crate::profile::profile_scope!(cx.k, "blend::solver::sort_points");
 
@@ -1747,13 +1759,20 @@ fn c2_sort_points(
     let srf = c2_srf_index(which_surf)?;
     let approx_tol_3d = ops.solver().approx_tol_3d;
 
+    // Not upstream: where both sides rolled onto other faces, no trim curve is in the parameters
+    // of the feet ([`side_rolled_off`]), and the ball's centre is dropped to the edge itself, as
+    // the recalculation's 3D test does. A closed edge keeps the trim curve: both its ends are one
+    // point of the edge
+    let on_edge = side_rolled_off(ops, which_surf)
+        && side_rolled_off(ops, 1 - which_surf.min(1))
+        && !st.edge_curve.is_closed(cx.k, &st.ivl, 0.0)?;
+
     let d_scale = st.ivl.min().abs() + st.ivl.max().abs() + 1.0;
     // sProjParams
     let mut proj_params: Vec<f64> = Vec::new();
     for &r in &pass.all {
-        let uv = st.store.get(cx.fillets, r)?.uv_pos(srf);
-        // SmPoint3d sUVPnt(sUV): z = 0
-        let uv_pnt = Point3::new(uv.x, uv.y, 0.0);
+        let tsect = st.store.get(cx.fillets, r)?;
+        let uv = tsect.uv_pos(srf);
 
         // skip points set to -SM_BIG_DOUBLE (upstream's comment says the sort marks
         // them so, but the mark goes to m_dCurveParameter: kept as written)
@@ -1761,8 +1780,17 @@ fn c2_sort_points(
             continue;
         }
 
+        let (curve, uv_pnt) = if on_edge {
+            let first = tsect.uv_pos(SrfIndex::First);
+            ops.setup_offset_values(tsect, None)?;
+            (&st.edge_curve, c2_offset_point(cx.k, ops, first)?)
+        } else {
+            // SmPoint3d sUVPnt(sUV): z = 0
+            (&pass.uv_curve, Point3::new(uv.x, uv.y, 0.0))
+        };
+
         // drop the UV point to pUVCurveFilletedEdge: dT = the drop parameter
-        let solutions = pass.uv_curve.global_point_solve::<NoObject>(
+        let solutions = curve.global_point_solve::<NoObject>(
             cx.k,
             &st.ivl,
             SolverOperation::Minimize,
@@ -1781,7 +1809,7 @@ fn c2_sort_points(
         // a drop to the edge's end point may lie beyond it (the edge needs extending):
         // drop to the tangent extension line instead
         if st.ivl.is_value_on_boundary(t, EFF_ZERO).0 {
-            let pv = pass.uv_curve.evaluate(cx.k, t, 1, true, false)?;
+            let pv = curve.evaluate(cx.k, t, 1, true, false)?;
             let p0 = *pv
                 .first()
                 .ok_or_else(|| invalid("short curve evaluation"))?;
@@ -1802,6 +1830,16 @@ fn c2_sort_points(
         }
     }
     Ok(())
+}
+
+/// Not upstream: whether side `which` of the round rolled onto another face than its edge's own
+/// ([`FilletSolver::rolled_faces`]). Its feet are then in the other face's parameters, and the
+/// trim curve of its edge use in the own face's, so the feet have no order along that curve.
+fn side_rolled_off(ops: &dyn FilletSolverOps, which: usize) -> bool {
+    ops.solver()
+        .rolled_faces
+        .get(which)
+        .is_some_and(Option::is_some)
 }
 
 /// `lWhichSurf` as a `UVPos` index.
@@ -2500,6 +2538,16 @@ fn c3_make_intersector<'s>(
         let offset = offset_surface(ops, 0)?.offset_distance();
         fi.base.base.set_extension_distance((5.0 * offset).abs());
     }
+    // Not upstream (tangency-labs/solidcraft#41907): in the attempt that ends the traces at the
+    // edge, on any edge, the trace stops as soon as it is past its last through point by more than
+    // the tolerance within which it takes points for one
+    if (solver.extend_after || solver.extend_before)
+        && crate::blend::fillet_executive::session::traces_end_at_the_edge()
+    {
+        fi.base
+            .base
+            .set_extension_distance(solver.this_approx_tol_3d());
+    }
     Ok(fi)
 }
 
@@ -3078,7 +3126,14 @@ fn c4_trace(
         };
         let mut points = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
         let stat = do_point_intersection(fi, ops, cx, &mut points, args);
+        // Not upstream (tangency-labs/solidcraft#41907): for the attempt that ends the traces at the
+        // edge. On the first pass only: a later one goes on from a point the pass before did not
+        // reach, inside the edge, and always runs back past its start
+        let first_past_the_edge = loop_count == 1 && (args.extend_before || args.extend_after);
         if let Err(e) = stat.as_ref() {
+            if first_past_the_edge {
+                crate::blend::fillet_executive::session::note_trace_past_the_edge();
+            }
             if e.is_unported_or_cancelled() {
                 return stat;
             }
@@ -3093,6 +3148,12 @@ fn c4_trace(
         // Check all points, after the first one, to make sure
         // that they were properly processed by DoPointIntersection().
         let Some(ii) = c4_first_missed_point(&st.store, cx.fillets, &st.tsect_pnts)? else {
+            // (tangency-labs/solidcraft#41804: a trace that came through all of them and then could
+            // not go on, as where the ball's centre comes onto a cylinder's axis, is led astray too:
+            // the pass succeeds, but its curve may be missing or no rail's)
+            if first_past_the_edge && fi.base.base.trace_broke_off {
+                crate::blend::fillet_executive::session::note_trace_past_the_edge();
+            }
             // quit with success when all FoundPoints have been processed
             break;
         };
