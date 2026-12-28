@@ -751,6 +751,22 @@ impl FilletBrep {
         Ok(None)
     }
 
+    /// [`Self::line_on_both_fillets`] between two points that are no fillet vertices.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::line_on_both_fillets`].
+    pub(crate) fn line_between_points(
+        k: &Kernel,
+        points: [Point3; 2],
+        surfaces: [&Surface; 2],
+        tol: f64,
+    ) -> Result<Option<SrfSrfCurves>> {
+        let mut ends = Self::new();
+        let [start, end] = points.map(|p| ends.brep_mut().add_vertex(p));
+        ends.line_on_both_fillets(k, [start?, end?], surfaces, tol)
+    }
+
     /// [`Self::line_on_both_fillets`] drawn on the fillet surface `on`: the curve, its trim there
     /// and its trim proved on `across`.
     fn line_on_one_fillet(
