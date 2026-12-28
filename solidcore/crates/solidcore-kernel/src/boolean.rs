@@ -7,6 +7,7 @@
 pub mod apart;
 pub mod api_brep;
 pub mod edge_history;
+mod gathered;
 pub mod merge;
 pub mod operand_tolerances;
 mod rim_start;
