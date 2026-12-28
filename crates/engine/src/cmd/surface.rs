@@ -8062,6 +8062,38 @@ mod tests {
         }
     }
 
+    /// The floors and walls of #38412 with a fifth sheet `W4` standing on floor A's far edge x = -50,
+    /// 3 short of W1 at the corner (-50, 0). Picked A first, B faces the other way and the seam is sewn
+    /// again; picked B first with A given turned over, the four joined to A are turned over whole. The
+    /// gap is found after either, and after a Stitch in that order alone (as 0.75.0 sews them, floors
+    /// facing opposite ways), told once with the two sheets' own names, behind the sheet left at the
+    /// seam. Free are 21 sides (W4 parts A's edge) less the 4 joints' 8: 13.
+    #[test]
+    fn a_stitch_that_turns_a_floor_names_the_gap_between_two_others() {
+        for (picked, turned) in [(["A", "B", "W1", "W2", "W4"], false), (["B", "A", "W1", "W2", "W4"], true)] {
+            for one_way in [true, false] {
+                let mut s = Session::default();
+                flat_sheets(&mut s, &FLOORS_AND_WALLS);
+                flat_sheets(&mut s, &[("W4", [-50, -50, 0], [0, 1, 0], [0, 0, 1], [47, 20])]);
+                if turned {
+                    run(&mut s, "surface.reverse_normal", json!({"body": "A"}));
+                }
+                let reply = run(&mut s, "surface.stitch", json!({"bodies": picked, "faces_one_way": one_way}));
+                let expected = format!(
+                    "Stitch result `{}` remains open (boundary edges: 13). 1 edge lies along an edge that two other faces already share, near \
+                     (0.000, -25.000, 0.000): an edge joins only two faces, so the faces there are not all joined. The side of `W4` near \
+                     (-50.000, -3.000, 10.000) stops up to 3 mm short of `W1`: the gap between them is left open.",
+                    picked[0]
+                );
+                assert_eq!(reply["warning"], expected, "{picked:?} {one_way}");
+                let up = json!({"body": picked[0], "faces": [[-25, -25, 0], [25, -25, 0]], "distance": 1, "body_name": "Up"});
+                run(&mut s, "surface.offset", up);
+                let bb = bbox(&s, "Up");
+                assert_eq!((bb.max.z - bb.min.z).abs() < 1e-9, one_way, "{picked:?}: {bb:?}");
+            }
+        }
+    }
+
     /// The three sheets of the test above stitched with the block `P` and a bar `Q` picked between
     /// them. Touching the block, the bar changes nothing: 1600 + 740 + 740 mm² of sheets and
     /// 2200 + 1080 of solids, 6360, the sheets' 10 free edges, and the gap named with the sheets it is
