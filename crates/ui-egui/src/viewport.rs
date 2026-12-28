@@ -7002,10 +7002,17 @@ pub(crate) fn line_in_view(vp: &Mat4, o: Vec3, d: Vec3) -> Option<(f64, f64)> {
     (t0.is_finite() && t1.is_finite() && t0 <= t1).then_some((t0, t1))
 }
 
+/// The most dashes [`axis_dashes`] draws on one axis. Only a line running nearly along the view
+/// direction has more in view, and then its dashes shrink on screen from the end nearest the eye
+/// on: once this many don't fit across the view, those past them are each well under a pixel.
+const AXIS_DASHES_MOST: f64 = 4_000.0;
+
 /// The dashes of the line from `a` to `b`, each `dash` long with a gap of 0.6 of that, of only
 /// its part in the view `vp` (none when it misses the view; without a view, the whole line). The
 /// pattern is counted from `a`, so a dash keeps its place on the line while the view moves. A
 /// close view of a long axis so draws as many dashes as fit in the view, not as fit on the line.
+/// Past [`AXIS_DASHES_MOST`] dashes from the end nearest the eye, the rest of the part in view
+/// is one line, as its dashes would look.
 pub(crate) fn axis_dashes(vp: Option<&Mat4>, a: Vec3, b: Vec3, dash: f64) -> Vec<(Vec3, Vec3)> {
     let (t0, t1) = match vp {
         Some(vp) => match line_in_view(vp, a, b - a) {
@@ -7017,7 +7024,21 @@ pub(crate) fn axis_dashes(vp: Option<&Mat4>, a: Vec3, b: Vec3, dash: f64) -> Vec
     if t0 >= t1 {
         return Vec::new();
     }
-    dashes(&[a.lerp(b, t0), a.lerp(b, t1)], &[dash, dash * 0.6], t0 * a.dist(b))
+    let len = a.dist(b);
+    let (s0, s1) = (t0 * len, t1 * len);
+    let pattern = [dash, dash * 0.6];
+    let most = AXIS_DASHES_MOST * (dash * 1.6);
+    if !(dash.is_finite() && dash > 0.0 && s1 - s0 > most) {
+        return dashes(&[a.lerp(b, t0), a.lerp(b, t1)], &pattern, s0);
+    }
+    let at = |s: f64| a.lerp(b, s / len);
+    // The end with the smaller clip-space w is the nearer one in perspective; in a flat view
+    // either end is.
+    let from_start = vp.is_none_or(|vp| vp.apply(at(s0))[3] <= vp.apply(at(s1))[3]);
+    let ((d0, d1), (l0, l1)) = if from_start { ((s0, s0 + most), (s0 + most, s1)) } else { ((s1 - most, s1), (s0, s1 - most)) };
+    let mut out = dashes(&[at(d0), at(d1)], &pattern, d0);
+    out.push((at(l0), at(l1)));
+    out
 }
 
 /// The point of the line through the origin along unit `a` nearest the ray from `o` along unit
@@ -31036,6 +31057,40 @@ mod tests {
         }
         assert!(axis_dashes(Some(&vp), a, Vec3::new(f64::NAN, 0.0, 0.0), 1.0).is_empty());
         assert_eq!(axis_dashes(None, a, b, 1.0).len(), 7, "the whole line without a view: dashes at 0, 1.6, … 9.6");
+    }
+
+    /// Looking along a long axis in perspective from close by puts far more dashes in view than
+    /// [`AXIS_DASHES_MOST`]: the axis still reaches from the near plane to as far as the view
+    /// shows it, dashed from the end nearest the eye and one line past the most dashes, whichever
+    /// way the axis runs.
+    #[test]
+    fn an_axis_seen_along_its_length_is_drawn_all_the_way_with_its_near_part_dashed() {
+        let cam = Camera { fov: 0.6, distance: 10.0, ..Camera::default() };
+        let vp = cam.view_proj(16.0 / 9.0, 20_000.0);
+        let (right, _, back) = cam.basis();
+        let near = cam.eye() + right * 0.01;
+        let far = near - back * 10_000.0;
+        let dash = origin_size(cam.half_height()) * 0.08;
+        for (a, b) in [(far, near), (near, far)] {
+            let (t0, t1) = line_in_view(&vp, a, b - a).unwrap();
+            let (p0, p1) = (a.lerp(b, t0.max(0.0)), a.lerp(b, t1.min(1.0)));
+            assert!(p0.dist(p1) / (1.6 * dash) > 10.0 * AXIS_DASHES_MOST, "the view shows far more dashes than the most");
+            let pieces = axis_dashes(Some(&vp), a, b, dash);
+            // The dashed stretch may start and end part way through a dash.
+            let most = AXIS_DASHES_MOST as usize;
+            assert!((most + 1..=most + 2).contains(&pieces.len()), "the most dashes and one line, not {}", pieces.len());
+            let (line, dashed) = pieces.split_last().unwrap();
+            let from_eye = |p: Vec3| p.dist(cam.eye());
+            let reach = |f: fn(f64, f64) -> f64| pieces.iter().flat_map(|(p, q)| [from_eye(*p), from_eye(*q)]).fold(from_eye(line.0), f);
+            // The near plane may cut it in a gap: the dashes keep their place on the line.
+            let starts = reach(f64::min) - from_eye(p0).min(from_eye(p1));
+            assert!((-1e-6..0.6 * dash + 1e-6).contains(&starts), "it starts at the near plane, not {starts} on");
+            assert!((reach(f64::max) - from_eye(p0).max(from_eye(p1))).abs() < 1e-3, "it reaches as far as the view shows it");
+            let line_starts = from_eye(line.0).min(from_eye(line.1));
+            assert!(dashed.iter().all(|(p, q)| from_eye(*p).max(from_eye(*q)) <= line_starts + 1e-9), "the dashes are the near part");
+            let inner = &dashed[1..dashed.len() - 1];
+            assert!(inner.iter().all(|(p, q)| (p.dist(*q) - dash).abs() < 1e-6), "dashes keep their length");
+        }
     }
 
     /// Draft Analysis on the GPU takes its colours from the tokens: the sample design through the
