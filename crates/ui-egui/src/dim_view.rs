@@ -1303,11 +1303,39 @@ pub(crate) struct ModelDim {
     /// An annotation plane's dimension (RFC 0025): its plane, and where its text's centre is on
     /// it. A drag moves that text.
     pub on_plane: Option<Box<(solidcraft_kernel::api::record::Plane, Vec2)>>,
+    /// Its arrowheads that drag its value: only for the sketch Edit Dimensions shows (#6642).
+    pub grips: Vec<crate::feature_dims::Grip>,
 }
 
 /// Remember the finished sketches' dimensions the model view drew this frame.
 pub(crate) fn set_model_drawn(dims: Vec<ModelDim>) {
     MODEL.with(|m| *m.borrow_mut() = dims);
+}
+
+thread_local! {
+    /// The arrowheads that drag the shown sketch dimensions, per model view (its rectangle on the
+    /// screen) and the frame it drew them in: with tiled views, each tests its own.
+    static GRIPS: RefCell<Vec<(Rect, u64, Vec<crate::feature_dims::Grip>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keep the arrowheads model view `view` drew in `frame`, dropping views not drawn since the frame
+/// before (a view closed since).
+pub(crate) fn set_model_grips(view: Rect, frame: u64, grips: Vec<crate::feature_dims::Grip>) {
+    GRIPS.with(|g| {
+        let mut g = g.borrow_mut();
+        g.retain(|(v, f, _)| *v != view && f.saturating_add(1) >= frame);
+        g.push((view, frame, grips));
+    });
+}
+
+/// The arrowheads model view `view` drew last.
+pub(crate) fn model_grips_in(view: Rect) -> Vec<crate::feature_dims::Grip> {
+    GRIPS.with(|g| g.borrow().iter().find(|(v, _, _)| *v == view).map(|(_, _, x)| x.clone()).unwrap_or_default())
+}
+
+/// The arrowheads of the model view under `pos`, the newest drawing if two overlap.
+pub(crate) fn model_grips_at(pos: Pos2) -> Vec<crate::feature_dims::Grip> {
+    GRIPS.with(|g| g.borrow().iter().filter(|(v, _, _)| v.contains(pos)).max_by_key(|(_, f, _)| *f).map(|(_, _, x)| x.clone()).unwrap_or_default())
 }
 
 /// The finished sketch's shown dimension whose value text is under a screen position.

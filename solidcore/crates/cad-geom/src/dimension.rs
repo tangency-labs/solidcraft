@@ -1,7 +1,9 @@
 //! Where a dimension drawn over the model puts its marks: the line in the model, and its handle
 //! and grips on the screen. Points in the model are `[x, y, z]`; points on the screen `[x, y]`.
 
-use crate::vector::{EFF_ZERO_SQ, dot, non_negative_sqrt, scaled, sub, unit};
+use crate::vector::{
+    EFF_ZERO_SQ, add, cross, dot, non_negative_sqrt, scaled, signed_unit_angle, sub, unit,
+};
 
 /// The unit direction from `inner` out to `outer`, across the plane whose normal is `normal`
 /// (unit): the way a dimension line stands off a profile. `None` when the two are one point
@@ -65,6 +67,153 @@ pub fn nearest_within(
         .map(|(i, _)| i)
 }
 
+/// The 2D dot product of a sketch point or direction with another.
+fn dot2(a: [f64; 2], b: [f64; 2]) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+/// Which way on the sketch plane an arrowhead at `tip` moves to make a linear dimension from `p0`
+/// to `p1` along the unit `dir` longer: towards `p1`'s side when the tip is nearer `p1` along
+/// `dir`, else towards `p0`'s. `None` when the two ends are one place along `dir`.
+#[must_use]
+pub fn linear_growth(p0: [f64; 2], p1: [f64; 2], dir: [f64; 2], tip: [f64; 2]) -> Option<[f64; 2]> {
+    let (s0, s1, st) = (dot2(p0, dir), dot2(p1, dir), dot2(tip, dir));
+    if !(s0.is_finite() && s1.is_finite() && st.is_finite()) || (s1 - s0).abs() < 1e-12 {
+        return None;
+    }
+    // The end the tip stands at, and the way out past it.
+    let far = if (st - s1).abs() <= (st - s0).abs() {
+        s1 - s0
+    } else {
+        s0 - s1
+    };
+    let sign = if far > 0.0 { 1.0 } else { -1.0 };
+    screen_unit([dir[0] * sign, dir[1] * sign])
+}
+
+/// Which way on the sketch plane an arrowhead at `tip` moves to make a radius about `center`
+/// larger: straight out from the centre. `None` at the centre.
+#[must_use]
+pub fn radial_growth(center: [f64; 2], tip: [f64; 2]) -> Option<[f64; 2]> {
+    screen_unit([tip[0] - center[0], tip[1] - center[1]])
+}
+
+/// Whether turning an angle dimension's arrowhead at `tip` counter-clockwise about `vertex` makes
+/// the angle from the unit ray `d0`, counter-clockwise by `sweep`, larger (1) or smaller (-1): the
+/// arrowhead at the end ray grows it, the one at `d0` shrinks it.
+#[must_use]
+pub fn angular_growth(vertex: [f64; 2], d0: [f64; 2], sweep: f64, tip: [f64; 2]) -> f64 {
+    let v = [tip[0] - vertex[0], tip[1] - vertex[1]];
+    let at = crate::det::atan2(d0[0] * v[1] - d0[1] * v[0], dot2(d0, v));
+    let at = if at < 0.0 {
+        at + core::f64::consts::TAU
+    } else {
+        at
+    };
+    // Nearer the end ray (at `sweep`) than the start ray (at 0, or a whole turn).
+    let to_start = at.min(core::f64::consts::TAU - at);
+    if (at - sweep).abs() < to_start {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// The distance on the screen from `p` to the segment from `a` to `b`.
+#[must_use]
+pub fn segment_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let len_sq = dot2(ab, ab);
+    let t = if len_sq > EFF_ZERO_SQ {
+        (dot2([p[0] - a[0], p[1] - a[1]], ab) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    screen_distance(p, [a[0] + ab[0] * t, a[1] + ab[1] * t])
+}
+
+/// The unit direction, square to the unit `axis`, from `center` to where the ray from `origin`
+/// along `dir` meets the plane through `center` square to `axis`: where a pointer stands for a
+/// turn about the axis. `None` when the ray runs along the plane, meets it behind its start, or
+/// meets it at the centre.
+#[must_use]
+pub fn turn_direction(
+    origin: [f64; 3],
+    dir: [f64; 3],
+    center: [f64; 3],
+    axis: [f64; 3],
+) -> Option<[f64; 3]> {
+    let across = dot(dir, axis);
+    if across.abs() < 1e-6 {
+        return None;
+    }
+    let t = dot(sub(center, origin), axis) / across;
+    // Behind where the ray starts it never meets the plane.
+    if !t.is_finite() || t < 0.0 {
+        return None;
+    }
+    let hit = add(origin, scaled(dir, t));
+    let v = sub(hit, center);
+    unit(sub(v, scaled(axis, dot(v, axis))))
+}
+
+/// The signed turn in radians about the unit `axis` from the unit `from` to the unit `to` (both
+/// square to it): positive counter-clockwise seen from the tip of `axis`.
+#[must_use]
+pub fn turn_between(axis: [f64; 3], from: [f64; 3], to: [f64; 3]) -> Option<f64> {
+    signed_unit_angle(axis, from, to)
+}
+
+/// The point where three planes (each a point on it and its normal) meet. `None` when two of
+/// them are parallel or the three share a line.
+#[must_use]
+pub fn three_planes(
+    a: ([f64; 3], [f64; 3]),
+    b: ([f64; 3], [f64; 3]),
+    c: ([f64; 3], [f64; 3]),
+) -> Option<[f64; 3]> {
+    let (bc, ca, ab) = (cross(b.1, c.1), cross(c.1, a.1), cross(a.1, b.1));
+    let det = dot(a.1, bc);
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let p = add(
+        add(scaled(bc, dot(a.0, a.1)), scaled(ca, dot(b.0, b.1))),
+        scaled(ab, dot(c.0, c.1)),
+    );
+    let p = scaled(p, 1.0 / det);
+    p.iter().all(|v| v.is_finite()).then_some(p)
+}
+
+/// Of the flat faces next to a chamfer face (their unit normals `beside`), the two it was cut
+/// between: the two that meet the chamfer face along lines of one direction and are not parallel
+/// to each other (the ends of the chamfer meet it across). Their places in `beside`, and that
+/// direction, the chamfered edge's (unit). `None` when no two do.
+#[must_use]
+pub fn chamfer_sides(chamfer: [f64; 3], beside: &[[f64; 3]]) -> Option<(usize, usize, [f64; 3])> {
+    let runs: Vec<Option<[f64; 3]>> = beside.iter().map(|n| unit(cross(chamfer, *n))).collect();
+    for (i, (ri, ni)) in runs.iter().zip(beside).enumerate() {
+        let Some(ri) = ri else { continue };
+        for (j, (rj, nj)) in runs.iter().zip(beside).enumerate().skip(i + 1) {
+            let Some(rj) = rj else { continue };
+            let along = dot(*ri, *rj).abs() > 1.0 - 1e-9;
+            let apart = unit(cross(*ni, *nj)).is_some();
+            if along && apart {
+                return Some((i, j, *ri));
+            }
+        }
+    }
+    None
+}
+
+/// `v` turned by `angle` radians about the unit `axis` (counter-clockwise seen from its tip).
+#[must_use]
+pub fn turned(v: [f64; 3], axis: [f64; 3], angle: f64) -> [f64; 3] {
+    let (s, c) = crate::det::sin_cos(angle);
+    let along = scaled(axis, dot(axis, v) * (1.0 - c));
+    add(add(scaled(v, c), scaled(cross(axis, v), s)), along)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,5 +250,59 @@ mod tests {
         assert_eq!(screen_unit([3.0, 4.0]), Some([0.6, 0.8]));
         assert_eq!(screen_unit([0.0, 0.0]), None);
         assert!((screen_distance([0.0, 0.0], [3.0, 4.0]) - 5.0).abs() < 1e-12);
+    }
+    #[test]
+    fn a_sketch_arrow_grows_its_dimension_outward() {
+        let (p0, p1, dir) = ([0.0, 0.0], [10.0, 0.0], [1.0, 0.0]);
+        assert_eq!(linear_growth(p0, p1, dir, [10.0, 5.0]), Some([1.0, 0.0]));
+        assert_eq!(linear_growth(p0, p1, dir, [0.0, 5.0]), Some([-1.0, 0.0]));
+        assert_eq!(linear_growth(p0, p0, dir, [0.0, 5.0]), None);
+        assert_eq!(radial_growth([0.0, 0.0], [0.0, 4.0]), Some([0.0, 1.0]));
+        // A right angle from +x: the arrow on +y grows it, the one on +x shrinks it.
+        let quarter = core::f64::consts::FRAC_PI_2;
+        assert!((angular_growth([0.0; 2], [1.0, 0.0], quarter, [0.0, 3.0]) - 1.0).abs() < 1e-12);
+        assert!((angular_growth([0.0; 2], [1.0, 0.0], quarter, [3.0, 0.1]) + 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_distance_to_a_segment_is_to_its_nearest_point() {
+        assert!((segment_distance([5.0, 3.0], [0.0, 0.0], [10.0, 0.0]) - 3.0).abs() < 1e-12);
+        assert!((segment_distance([-4.0, 3.0], [0.0, 0.0], [10.0, 0.0]) - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_pointer_ray_turns_about_an_axis() {
+        let z = [0.0, 0.0, 1.0];
+        let from = turn_direction([5.0, 0.0, 9.0], [0.0, 0.0, -1.0], [0.0; 3], z).unwrap();
+        let to = turn_direction([0.0, 5.0, 9.0], [0.0, 0.0, -1.0], [0.0; 3], z).unwrap();
+        let turn = turn_between(z, from, to).unwrap();
+        assert!((turn - core::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!(turn_direction([5.0, 0.0, 9.0], [1.0, 0.0, 0.0], [0.0; 3], z).is_none());
+        assert!(
+            turn_direction([2.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0; 3], z).is_none(),
+            "the plane is behind the ray"
+        );
+    }
+    #[test]
+    fn a_chamfers_corner_and_sides() {
+        let z = [0.0, 0.0, 1.0];
+        let x = [1.0, 0.0, 0.0];
+        let y = [0.0, 1.0, 0.0];
+        let p = three_planes(
+            ([0.0, 0.0, 5.0], z),
+            ([3.0, 0.0, 0.0], x),
+            ([0.0, 2.0, 0.0], y),
+        )
+        .unwrap();
+        assert_eq!(p, [3.0, 2.0, 5.0]);
+        assert!(three_planes(([0.0; 3], z), ([0.0, 0.0, 1.0], z), ([0.0; 3], x)).is_none());
+        // A 45 degree chamfer between the top (z) and the side (x), with end faces along y.
+        let h = core::f64::consts::FRAC_1_SQRT_2;
+        let chamfer = [h, 0.0, h];
+        let (i, j, run) = chamfer_sides(chamfer, &[y, z, [0.0, -1.0, 0.0], x]).unwrap();
+        assert_eq!((i, j), (1, 3));
+        assert!((run[1].abs() - 1.0).abs() < 1e-12);
+        let t = turned(x, z, core::f64::consts::FRAC_PI_2);
+        assert!((t[0]).abs() < 1e-12 && (t[1] - 1.0).abs() < 1e-12);
     }
 }
