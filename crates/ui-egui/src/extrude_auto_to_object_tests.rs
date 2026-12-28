@@ -266,7 +266,7 @@ fn second_side_to_object_accepts_a_parallel_plane() {
 #[test]
 fn manual_to_object_accepts_a_parallel_plane_when_thin_extrude_is_on() {
     let mut h = scene();
-    h.step(&json!({"widget": "Thin Extrude"})).unwrap();
+    h.step(&json!({"widget": "Thin extrude"})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
     h.step(&json!({"click": {"handle": "dialog:Extent Type:To Object"}})).unwrap();
     assert_eq!(dialog(&h).active_input().unwrap().label, "To Object");
@@ -282,7 +282,7 @@ fn manual_to_object_accepts_a_parallel_plane_when_thin_extrude_is_on() {
 #[test]
 fn thin_extrude_picked_by_curves_takes_a_parallel_plane_as_its_to_object() {
     let mut h = scene();
-    h.step(&json!({"widget": "Thin Extrude"})).unwrap();
+    h.step(&json!({"widget": "Thin extrude"})).unwrap();
     h.frames(2);
     let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
     // The picked profile's curves (a profile alone now walls its outline as `profiles`, #29484).

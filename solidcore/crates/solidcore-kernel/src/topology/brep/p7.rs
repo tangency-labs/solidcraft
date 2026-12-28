@@ -132,7 +132,7 @@ use crate::boolean::merge::p1::{MergeState, VertexCopy};
 use crate::boolean::merge::p2::{make_faceuse_with, MergeContext, MergeOperand, TopologyCopy};
 use crate::boolean::topology_intersector::p1::{Relations, TopologyIntersector};
 use crate::curve::crv_on_surf::CrvOnSurf;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{
     ignore_status, ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER,
@@ -1049,8 +1049,7 @@ fn make_face_transfer_attempt_with_state(
             transfer.install(b, new_face)?;
         }
         transfer.surface_mut(b)?.set_owner(Some(owner));
-        b.geometry_owner_keys
-            .insert(EntityRef::Face(new_face), owner);
+        b.set_geometry_owner_key(EntityRef::Face(new_face), Some(owner));
         b.sync_face_surface_tolerance(new_face)?;
         Ok(())
     })();
@@ -1060,7 +1059,7 @@ fn make_face_transfer_attempt_with_state(
             // result canonical without changing its status or construction order.
             let owner = this_face(face);
             transfer.surface_mut(b)?.set_owner(Some(owner));
-            b.geometry_owner_keys.insert(EntityRef::Face(face), owner);
+            b.set_geometry_owner_key(EntityRef::Face(face), Some(owner));
             b.sync_face_surface_tolerance(face)?;
         }
     }
@@ -1298,6 +1297,7 @@ pub fn make_face_with_curve_owners(
         this_face,
         &[],
         false,
+        &[],
         curve_owners,
         env,
     )
@@ -1325,6 +1325,11 @@ pub fn make_face_with_curve_owners(
 /// instead of having them dropped again later, which at a pole can end them at another
 /// parameter than the given one (every parameter there lifts to the one point).
 ///
+/// (not upstream) At each point in `apart` every pass of a loop has a vertex of its own: a
+/// curve starts at the vertex the one before it ends at, and ends there at a new vertex,
+/// except where it closes the loop or comes back to its own start. A loop that passes such
+/// a point twice therefore keeps two vertices, where the search by distance makes one.
+///
 /// # Errors
 /// As [`make_face_with_curves`].
 #[allow(clippy::too_many_arguments)]
@@ -1340,6 +1345,7 @@ pub fn make_face_with_curve_owners_at_vertices(
     this_face: &dyn Fn(FaceId) -> ObjectRef,
     vertex_slots: &[usize],
     keep_uv_curves: bool,
+    apart: &[Point3],
     curve_owners: &mut Vec<Option<EdgeId>>,
     env: &mut ed::NotifyEnv<'_>,
 ) -> Result<NewFace> {
@@ -1357,6 +1363,7 @@ pub fn make_face_with_curve_owners_at_vertices(
         this_face,
         vertex_slots,
         keep_uv_curves,
+        apart,
         curve_owners,
         &mut ed::NotifyState::from_env(env),
         &mut out,
@@ -1452,6 +1459,7 @@ fn make_face_with_curves_impl(
         this_face,
         &[],
         false,
+        &[],
         curve_owners,
         state,
         &mut out,
@@ -1491,6 +1499,7 @@ pub(crate) fn make_face_with_curves_strict(
         this_face,
         &[],
         false,
+        &[],
         &mut Vec::new(),
         &mut ed::NotifyState::from_env(env),
         &mut out,
@@ -1527,6 +1536,7 @@ pub fn make_face_with_curves_transfer(
         this_face,
         &[],
         false,
+        &[],
         &mut Vec::new(),
         &mut ed::NotifyState::from_env(env),
         out,
@@ -1577,6 +1587,7 @@ fn make_face_with_curves_transfer_impl(
     this_face: &dyn Fn(FaceId) -> ObjectRef,
     vertex_slots: &[usize],
     keep_uv_curves: bool,
+    apart: &[Point3],
     curve_owners: &mut Vec<Option<EdgeId>>,
     state: &mut ed::NotifyState<'_>,
     out: &mut NewFace,
@@ -1731,6 +1742,10 @@ fn make_face_with_curves_transfer_impl(
                     let Some(Some(curve)) = s3d.get_mut(ci) else {
                         return Err(null("missing curve"));
                     };
+                    // (not upstream) a line moved to its targets is left on [0, 1], while its
+                    // UV curve, the edge's trim curve, and the edge it is sewn to stay on the
+                    // interval it was lifted from: it is read over that interval again
+                    let lifted_from = curve.natural_interval();
                     let deformed = curve.deform_to_end_point_targets_on_surface(
                         k,
                         new_start,
@@ -1742,6 +1757,9 @@ fn make_face_with_curves_transfer_impl(
                         InValueType::Unconstrained,
                         Some((surface, None)),
                     )?;
+                    if let CurveKind::Line(line) = curve.kind_mut() {
+                        line.read_over(lifted_from)?;
+                    }
                     if let Some(d) = deformed {
                         if let Some(slot) = s3d.get_mut(ci) {
                             *slot = Some(d);
@@ -1757,6 +1775,7 @@ fn make_face_with_curves_transfer_impl(
         return Err(null("loop counts exceed the curves"));
     }
 
+    let at_apart = |p: Point3| apart.iter().any(|q| q.distance(p) <= 2.0 * zone_tol);
     // make the wire edges and vertices of every loop
     let mut sorted_loops: Vec<usize> = Vec::new();
     let mut edges: Vec<EdgeId> = Vec::new();
@@ -1799,7 +1818,7 @@ fn make_face_with_curves_transfer_impl(
 
             // find or make the start vertex (after a vertex slot, the last edge's end)
             let start_pt = curve.evaluate_point(k, start_param)?;
-            let joined = if jj > 0 && is_vertex_slot(slot - 1) {
+            let joined = if jj > 0 && (is_vertex_slot(slot - 1) || at_apart(start_pt)) {
                 last_end
             } else {
                 None
@@ -1864,6 +1883,13 @@ fn make_face_with_curves_transfer_impl(
             let mut me = if closes_at_vertex {
                 VertexMatch {
                     found: true,
+                    index: 0,
+                    distance: 0.0,
+                }
+            } else if jj + 1 < n && at_apart(end_pt) && start_pt.distance(end_pt) > 2.0 * zone_tol {
+                // (not upstream) another pass of the loop through the point: its own vertex
+                VertexMatch {
+                    found: false,
                     index: 0,
                     distance: 0.0,
                 }
@@ -2676,6 +2702,7 @@ fn copy_faces_carrying_with(
         &face_ref,
         &mut state.env(None),
         Some(&mut copies),
+        false,
     );
     let restored = state.restore_attributes(src, dest);
     let (_, all) = copied?;
@@ -2756,7 +2783,30 @@ pub fn copy_faces_from(
     env: &mut ed::NotifyEnv<'_>,
 ) -> Result<(Vec<FaceId>, bool)> {
     copy_faces_from_with(
-        k, src, faces, dest, use_merge, true, source_key, this_face, env, None,
+        k, src, faces, dest, use_merge, true, source_key, this_face, env, None, false,
+    )
+}
+
+/// [`copy_faces_from`] face by face (no merge), each copy made with
+/// [`make_face_with_curves_strict`]: an edge longer than the tolerance keeps its two
+/// vertices. Not upstream (#32256): the copy of a face matched an edge's ends within twice
+/// the tolerance, so an edge between the two lengths became a loop at one vertex, though
+/// the source kept them apart. For faces whose edges meet within the tolerance itself.
+///
+/// # Errors
+///
+/// As [`copy_faces_from`].
+pub(crate) fn copy_exact_faces_from(
+    k: &mut Kernel,
+    src: &mut Brep,
+    faces: &[FaceId],
+    dest: &mut Brep,
+    source_key: &dyn Fn(EntityRef) -> ObjectRef,
+    this_face: &dyn Fn(FaceId) -> ObjectRef,
+    env: &mut ed::NotifyEnv<'_>,
+) -> Result<(Vec<FaceId>, bool)> {
+    copy_faces_from_with(
+        k, src, faces, dest, false, true, source_key, this_face, env, None, true,
     )
 }
 
@@ -2783,11 +2833,12 @@ pub fn copy_faces_between_stores(
     env: &mut ed::NotifyEnv<'_>,
 ) -> Result<(Vec<FaceId>, bool)> {
     copy_faces_from_with(
-        k, src, faces, dest, use_merge, false, source_key, this_face, env, None,
+        k, src, faces, dest, use_merge, false, source_key, this_face, env, None, false,
     )
 }
 
-/// [`copy_faces_from`], with `MakeFaceuse`'s surface-attribute copy as `surface_attributes`.
+/// [`copy_faces_from`], with `MakeFaceuse`'s surface-attribute copy as `surface_attributes`, and
+/// the copies made face by face with [`make_face_with_curves_strict`] with `exact`.
 #[allow(clippy::too_many_arguments)] // copy_faces_from's arguments and the switch
 fn copy_faces_from_with(
     k: &mut Kernel,
@@ -2800,6 +2851,7 @@ fn copy_faces_from_with(
     this_face: &dyn Fn(FaceId) -> ObjectRef,
     env: &mut ed::NotifyEnv<'_>,
     copies: Option<&mut FaceCopyReport>,
+    exact: bool,
 ) -> Result<(Vec<FaceId>, bool)> {
     // (not upstream) the copies' names (`env.key_of`, `this_face` for faces) against
     // the source's: where they coincide on the source's objects, a copy would take the
@@ -2823,6 +2875,7 @@ fn copy_faces_from_with(
             this_face,
             env,
             copies,
+            exact,
         );
     };
     // a source object's list on a key the copies' naming also gives out would be a
@@ -2876,6 +2929,7 @@ fn copy_faces_from_with(
         this_face,
         env,
         copies,
+        exact,
     );
     for (key, h) in lent {
         env.attributes.remove_attribute(key, h, true)?;
@@ -2899,6 +2953,7 @@ fn copy_faces_named(
     this_face: &dyn Fn(FaceId) -> ObjectRef,
     env: &mut ed::NotifyEnv<'_>,
     copies: Option<&mut FaceCopyReport>,
+    exact: bool,
 ) -> Result<(Vec<FaceId>, bool)> {
     // pDestinationBrep->SetTolerance(GetTolerance()) = (tol, TRUE, TRUE): grow only
     brep_set_tolerance(k, dest, src.tolerance(), true, true)?;
@@ -3000,7 +3055,12 @@ fn copy_faces_named(
         // Not upstream (WR-722): the copy keeps the face's own trims (`pbOptCrvOnSurf`),
         // not projected again later
         let keep = input.uv_curves.is_some().then_some(true);
-        match make_face_with_curves(
+        let make = if exact {
+            make_face_with_curves_strict
+        } else {
+            make_face_with_curves
+        };
+        match make(
             k,
             dest,
             inf,
@@ -3532,6 +3592,7 @@ mod tests {
                 &face_ref,
                 vertex_slots,
                 false,
+                &[],
                 &mut owners,
                 &mut env,
             )
@@ -3546,6 +3607,97 @@ mod tests {
         let (owners, edges, vertices) = build(&[]);
         assert_eq!((edges, vertices), (4, 4));
         assert!(owners.iter().all(Option::is_some), "{owners:?}");
+    }
+
+    /// The unit square again, its first side on the parameters -0.03 to 0.67 and ending 3e-5
+    /// short of the second: the gap is closed by moving both lines, and each edge still runs
+    /// over its UV curve's parameters, so the two agree at every parameter. The first edge's
+    /// line used to be left on 0 to 1, beside a trim curve on -0.03 to 0.67.
+    #[test]
+    fn a_line_moved_to_close_a_gap_keeps_its_parameters() {
+        let mut k = Kernel::default();
+        let mut b = Brep::new();
+        let region = b
+            .add_region_record(Region {
+                in_brep: true,
+                ..Region::default()
+            })
+            .unwrap();
+        b.set_infinite_region(Some(region));
+        let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let mut uv_curves: Vec<Curve> = (0..4)
+            .map(|i| {
+                let (p, q) = (corners[i], corners[(i + 1) % 4]);
+                let short = if i == 0 { 3e-5 } else { 0.0 };
+                Curve::from(
+                    BSplineCurve::create_line_segment(
+                        2,
+                        Vec3::new(p.0, p.1, 0.0),
+                        Vec3::new(q.0 - short, q.1, 0.0),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let own = Extent1d::from_min_max(-0.03, 0.67);
+        assert!(uv_curves[0].reparam_bspline_to(&own).unwrap());
+        let mut owners = Vec::new();
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut env = ed::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        make_face_with_curve_owners_at_vertices(
+            &mut k,
+            &mut b,
+            Some(region),
+            FaceCurvesInput {
+                loops: vec![4],
+                curves_3d: None,
+                uv_curves: Some(uv_curves),
+                orientations: vec![OrientType::Same; 4],
+                loop_points: Vec::new(),
+            },
+            plane(),
+            &dom(),
+            OrientType::Same,
+            None,
+            &face_ref,
+            &[],
+            true,
+            &[],
+            &mut owners,
+            &mut env,
+        )
+        .unwrap();
+        let edges = p1::edges(&b, None).unwrap();
+        assert_eq!(edges.len(), 4);
+        let mut on_own = 0;
+        for e in edges {
+            let interval = b.edge(e).unwrap().interval;
+            if (interval.min() - own.min()).abs() < 1e-12 {
+                assert!((interval.max() - own.max()).abs() < 1e-12, "{interval:?}");
+                on_own += 1;
+            }
+            let edge = b.edge(e).unwrap();
+            let curve = edge.curve.as_ref().unwrap();
+            for eu in ed::edgeuses(&b, e, None, None).unwrap() {
+                let (Some(uv), _) = eu1::uv_trim_curve(&b, eu).unwrap() else {
+                    continue;
+                };
+                for f in [0.0, 0.25, 0.5, 1.0] {
+                    let t = interval.evaluate(f);
+                    let q = uv.evaluate_point(&k, t).unwrap();
+                    let on = plane().evaluate_point(&k, Point2::new(q.x, q.y)).unwrap();
+                    let at = curve.evaluate_point(&k, t).unwrap();
+                    assert!(on.distance(at) < 2e-5, "{e:?} at {t}: {on:?} {at:?}");
+                }
+            }
+        }
+        assert_eq!(on_own, 1);
     }
 
     #[test]

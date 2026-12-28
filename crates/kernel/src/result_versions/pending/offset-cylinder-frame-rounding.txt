@@ -1,1 +1,0 @@
-offset: a cylinder's or cone's side and its flat end moved together stay joined when the rounding of the cylinder's axes is more than 4 units in the last place (a Cylinder 550 mm or more from the origin) (#36774)

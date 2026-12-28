@@ -39,6 +39,9 @@
 //! under a fraction of a speck wide ([`SEAM`]: two passes that just touch). A hole they bound is no
 //! larger, or no wider, than that.
 //!
+//! A slit into `R` thinner than `2 d` passes, so [`left_inside`] takes the candidates of 1 once
+//! more at a smaller `d`, to say where the loops may have closed one.
+//!
 //! Rounding is allowed for: a point carried back by the motion is taken to be off by
 //! [`ROUNDINGS`] roundings of the largest number the motion is given by, and a motion so far from
 //! the origin that this is not small against a speck is not looked at.
@@ -789,6 +792,8 @@ struct Check<'c, 'a> {
     cells: usize,
     /// The discs candidates may lie in that nothing is shown of.
     unshown: Vec<(P2, f64)>,
+    /// Whether only what lies inside the loops is looked for, a candidate outside them let be.
+    inward: bool,
 }
 
 impl Check<'_, '_> {
@@ -837,7 +842,8 @@ impl Check<'_, '_> {
         match self.look(z, off) {
             Shown::Yes | Shown::Never => Some(false),
             Shown::Not => Some(true),
-            Shown::Outside => None,
+            // what the loops leave out is not something they closed
+            Shown::Outside => self.inward.then_some(false),
         }
     }
 
@@ -949,7 +955,13 @@ impl Check<'_, '_> {
 
     /// Whether the candidates nothing is shown of lie in clusters no larger than a speck.
     fn only_specks(&self) -> bool {
+        self.clusters().is_empty()
+    }
+
+    /// A point of each cluster of candidates nothing is shown of that is larger than a speck.
+    fn clusters(&self) -> Vec<P2> {
         let speck = self.limits.speck;
+        let mut large = Vec::new();
         let mut left: Vec<(P2, f64)> = self.unshown.clone();
         while let Some(first) = left.pop() {
             let mut cluster = vec![first];
@@ -968,10 +980,10 @@ impl Check<'_, '_> {
                 .map(|&(p, r)| len2(sub2(p, first.0)) + r)
                 .fold(0.0, f64::max);
             if 2.0 * reach > speck {
-                return false;
+                large.push(first.0);
             }
         }
-        true
+        large
     }
 
     /// Whether each loop has the region covered on its left and never covered on its right
@@ -1330,8 +1342,37 @@ pub(super) fn bounds_swept(
         grid,
         cells: 0,
         unshown: Vec::new(),
+        inward: false,
     };
     shown(&mut check, polygon, grid).is_some() && check.only_specks()
+}
+
+/// Where inside `loops` candidates of what `polygon` sweeps lie further than
+/// [`Limits::near`] from them and are not shown to be inside it: a point of each such cluster
+/// larger than a speck, and whether every candidate was looked at. With none, and all looked at,
+/// `R` holds nothing outside `S` further than that from the loops, but for specks and seams.
+/// `loops` are ones [`bounds_swept`] has passed, at a distance no smaller.
+pub(super) fn left_inside(
+    cover: &mut Cover<'_>,
+    polygon: &[P2],
+    loops: &[Vec<Seg>],
+    grid: &[f64],
+    limits: Limits,
+) -> (Vec<P2>, bool) {
+    let Some(outline) = Outline::of(loops, FLAT * limits.near, JOIN * limits.speck) else {
+        return (Vec::new(), false);
+    };
+    let mut check = Check {
+        outline,
+        cover,
+        limits,
+        grid,
+        cells: 0,
+        unshown: Vec::new(),
+        inward: true,
+    };
+    let all = candidates(&mut check, polygon, grid).is_some();
+    (check.clusters(), all)
 }
 
 fn shown(check: &mut Check<'_, '_>, polygon: &[P2], grid: &[f64]) -> Option<()> {
@@ -1339,6 +1380,12 @@ fn shown(check: &mut Check<'_, '_>, polygon: &[P2], grid: &[f64]) -> Option<()> 
         return None;
     }
     check.sides()?;
+    candidates(check, polygon, grid)
+}
+
+/// Every candidate looked at; `None` where the check gives up, or (not `inward`) one is out of
+/// the region.
+fn candidates(check: &mut Check<'_, '_>, polygon: &[P2], grid: &[f64]) -> Option<()> {
     let n = polygon.len();
     let flat = check.cover.flat;
     for (i, &a) in polygon.iter().enumerate() {
@@ -1457,6 +1504,50 @@ mod tests {
             let outer = ((d + 2.0) * (d + 2.0) + 1.0).sqrt();
             let filled = [circle([0.0; 2], outer)];
             assert_eq!(shown_for(&square, &filled), passes, "{d}");
+        }
+    }
+
+    /// A block `[-1, 1] × [0, 3]` with a slot `2g` wide and `deep` deep in its top, slid 1
+    /// along the slot, sweeps `[-1, 1] × [0, 4]` less a slit `2g` wide from `y = 4 - deep` to 4.
+    /// With `near` 1e-5, `g` 2.5e-6 and `deep` 8e-6 the slit is under `2 near` wide and all of it
+    /// lies within `7/8 near` of the top side, so the plain rectangle is shown. Half as far, the
+    /// slit's walls below `y = 4 - 4.4e-6` lie further than that from the rectangle and are never
+    /// inside: the closed slit is found there.
+    #[test]
+    fn a_slit_the_loops_closed_is_found() {
+        let (g, deep, near, speck) = (2.5e-6, 8e-6, 1e-5, 1e-7);
+        let block = [
+            [-1.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 3.0],
+            [g, 3.0],
+            [g, 3.0 - deep],
+            [-g, 3.0 - deep],
+            [-g, 3.0],
+            [-1.0, 3.0],
+        ];
+        let moves = Moves {
+            steps: vec![Motion::Slide {
+                by: [0.0, 1.0, 0.0],
+            }],
+        }
+        .rigid()
+        .unwrap();
+        let grid: Vec<f64> = (0..=8).map(|k| f64::from(k) / 8.0).collect();
+        let flat = Flat::new(&moves, PLANE);
+        let mut cover = Cover::of(&flat, &block, &grid);
+        let filled = [closed(&[[-1.0, 0.0], [1.0, 0.0], [1.0, 4.0], [-1.0, 4.0]])];
+        let limits = Limits { near, speck };
+        assert!(bounds_swept(&mut cover, &block, &filled, &grid, limits));
+        let tight = Limits {
+            near: 0.5 * near,
+            speck,
+        };
+        let (at, all) = left_inside(&mut cover, &block, &filled, &grid, tight);
+        assert!(all && !at.is_empty());
+        for p in at {
+            assert!(p[0].abs() <= g + speck, "{p:?}");
+            assert!(p[1] >= 4.0 - deep - speck && p[1] <= 4.0, "{p:?}");
         }
     }
 
