@@ -779,7 +779,7 @@ fn sheets_kept_two_sided_leave_the_joint_that_would_turn_them_over_open() {
             let sheets = [&halves, &wall];
             let (b, _) =
                 stitch_two_sided(gather(&order.map(|i| sheets[i])).unwrap(), 1e-6, false).unwrap();
-            let record = b.to_record().unwrap();
+            let (record, _) = b.to_record().unwrap();
             let ends = |e: usize| {
                 record.edges[e]
                     .vertices
