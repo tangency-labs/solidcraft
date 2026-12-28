@@ -1062,6 +1062,13 @@ pub(crate) fn drawn_from(app: &SolveApp) -> (usize, Vec<std::sync::Arc<crate::gp
     app.viewport.last_scene.lock().unwrap().as_ref().map(|s| (s.planned.len(), s.instanced.iter().map(|m| m.tris.clone()).collect())).unwrap()
 }
 
+/// The shared triangles the parts that are being dragged are drawn from, or `None` when no layer
+/// of their own draws them: [`drawn_from`] does not see that layer.
+#[cfg(test)]
+pub(crate) fn dragged_from(app: &SolveApp) -> Option<Vec<std::sync::Arc<crate::gpu::SharedTris>>> {
+    app.viewport.moving_slot.lock().unwrap().as_ref().map(|s| s.instanced.iter().map(|m| m.tris.clone()).collect())
+}
+
 /// How many bodies' boxes this thread worked out from their meshes or outlines (tests).
 #[cfg(test)]
 pub(crate) fn body_box_walks() -> usize {
@@ -3313,13 +3320,21 @@ type LookParts = std::collections::HashMap<
 >;
 
 /// The part of `mesh` made of the triangles whose face is in look `look` (`group`: each face's
-/// look): the same vertices, the other triangles left out.
+/// look), with the vertices they use and no others: a part in many looks then takes about the room
+/// of its mesh in all, not a whole copy of its vertices for every look.
 fn look_part(mesh: &solidcraft_engine::geom::Mesh, group: &[u32], look: u32) -> solidcraft_engine::geom::Mesh {
-    let mut part = solidcraft_engine::geom::Mesh { positions: mesh.positions.clone(), normals: mesh.normals.clone(), ..Default::default() };
+    let mut part = solidcraft_engine::geom::Mesh::default();
+    let mut kept = std::collections::HashMap::new();
     for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
         if group.get(*f as usize) == Some(&look) {
-            part.triangles.push(*t);
-            part.tri_face.push(*f);
+            let corners = t.map(|v| {
+                *kept.entry(v).or_insert_with(|| {
+                    part.positions.extend(mesh.positions.get(v as usize));
+                    part.normals.extend(mesh.normals.get(v as usize));
+                    (part.positions.len() as u32).saturating_sub(1)
+                })
+            });
+            part.push_triangle(corners, *f);
         }
     }
     part
@@ -4004,6 +4019,9 @@ struct Instances {
     meshes: Vec<(std::sync::Arc<solidcraft_engine::geom::Mesh>, crate::gpu::InstancedMesh)>,
     /// Where a mesh's look already is in `meshes`, so placing a body is a lookup, not a scan.
     by_mesh: std::collections::HashMap<(usize, crate::gpu::InstanceLook), usize>,
+    /// Where each mesh stands first in `meshes`, by address: its other looks take its triangles.
+    /// A lookup too: every part placed once is a mesh of its own here, thousands in an assembly.
+    first_of: std::collections::HashMap<usize, usize>,
     /// Each body placed whole and opaque as an instance, and where: its mesh's index in `meshes`
     /// and its row in that mesh's placements ([`GpuScene::instance_rows`], for the hover).
     placed: std::collections::HashMap<String, (u32, u32)>,
@@ -4056,6 +4074,7 @@ impl Instances {
             candidates,
             meshes: Vec::new(),
             by_mesh: std::collections::HashMap::new(),
+            first_of: std::collections::HashMap::new(),
             placed: std::collections::HashMap::new(),
             kept,
             lods: app.viewport.mesh_lods.clone(),
@@ -4197,7 +4216,7 @@ impl Instances {
             Some(at) => at,
             None => {
                 // The same triangles (and levels) for each look of a mesh.
-                let made = self.meshes.iter().find(|(k, _)| std::sync::Arc::ptr_eq(k, &mesh)).map(|(_, i)| (i.tris.clone(), i.levels.clone()));
+                let made = self.first_of.get(&key).and_then(|at| self.meshes.get(*at)).map(|(_, i)| (i.tris.clone(), i.levels.clone()));
                 let warmed = if made.is_none() { taken_part(self.warmed.as_ref(), &mesh) } else { None };
                 let (tris, levels) = match made {
                     Some(made) => made,
@@ -4223,6 +4242,7 @@ impl Instances {
                 self.meshes
                     .push((mesh.clone(), crate::gpu::InstancedMesh { key: key as u64, tris, instances: Vec::new(), look, levels, closed, edges }));
                 self.by_mesh.insert((key, look), self.meshes.len() - 1);
+                self.first_of.entry(key).or_insert(self.meshes.len() - 1);
                 self.meshes.len() - 1
             }
         };
