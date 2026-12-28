@@ -1673,7 +1673,7 @@ fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TextKeys {
-    /// The words, at most 4096 characters, `\n` breaking lines; not blank. Not with
+    /// The words, at most 1000 characters, `\n` breaking lines; not blank. Not with
     /// `text_expression`. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_words", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_words_schema")]
@@ -1703,8 +1703,9 @@ pub struct TextKeys {
     #[schemars(schema_with = "text_angle_schema")]
     pub angle: Option<Value>,
     /// An installed font's family or full name, or a .ttf or .otf file path (`~` and `%VAR%`
-    /// expand); empty: the built-in Liberation Sans. Default: the built-in font. When editing,
-    /// kept when left out.
+    /// expand). Use `=LabelFont` to follow a text parameter naming an installed family.
+    /// Empty selects the built-in Liberation Sans (the default). Omit to keep the current
+    /// choice when editing. Choosing a literal font removes the parameter reference.
     #[serde(default, deserialize_with = "text_font", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub font: Option<String>,
@@ -1922,7 +1923,7 @@ impl JsonSchema for EditTextParams {
     }
 }
 
-/// The expressions behind a text's numbers and words.
+/// The expressions behind a text's numbers, words and font family.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct TextExpressions {
     /// `at`'s x.
@@ -1946,6 +1947,9 @@ pub struct TextExpressions {
     /// The words (`text_expression`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The name of the text parameter supplying the font family, without the leading `=`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
 }
 
 /// One text made or changed.

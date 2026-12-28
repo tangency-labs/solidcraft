@@ -1,0 +1,1 @@
+blend: a round over a chain of edges, larger than the narrow flat faces beside them, rolls past those faces on to the next ones, where it was refused (#41574)
