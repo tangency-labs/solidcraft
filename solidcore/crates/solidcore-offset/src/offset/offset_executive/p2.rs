@@ -5969,6 +5969,45 @@ pub fn offset_brep_simple(
     result
 }
 
+/// Whether [`offset_brep_simple`] by `distance`, its convex edges extended, leaves out a face of
+/// `original` whose surface has no offset there: a bend moved in by its radius or more. The
+/// sheet it makes no longer shows where that face was, so nothing built from it can bring
+/// the face back.
+///
+/// Reads the face use and the tolerance the offset itself reads; builds and changes nothing.
+///
+/// # Errors
+/// Those of the face-use lookup and the surface's collapse test, and a cancellation.
+pub fn offset_leaves_out_a_face(kernel: &Kernel, original: &Brep, distance: f64) -> Result<bool> {
+    let options = OffsetOptions {
+        distance,
+        extend_convex_edges: true,
+        merge_results: true,
+    };
+    let executive = configured_executive(original, options);
+    for id in bp1::faces(original, None)? {
+        kernel.check_cancelled(OP_OFFSET)?;
+        let faceuse = select_offset_faceuse(
+            original,
+            id,
+            options.extend_convex_edges,
+            executive.inset(),
+            OP_OFFSET,
+        )?;
+        let surface = face::surface(original, id)?
+            .ok_or_else(|| failed(OP_OFFSET, OffsetFailure::FaceHasNoSurface { face: id }))?;
+        let signed = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
+            -executive.offset_distance()
+        } else {
+            executive.offset_distance()
+        };
+        if surface.offset_collapses(kernel, signed, executive.approximation_tol_3d() / 10.0)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// (not upstream) [`local_operation`](crate::topology::brep::local_operation::local_operation)
 /// with notification identities of its own, as [`offset_brep_simple`]: for a caller that
 /// keeps no notification stores (`SmBrep::LocalOperation` on a B-rep of the caller's).
