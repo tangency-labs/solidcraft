@@ -30,6 +30,7 @@ pub fn collapsible_header(ui: &mut Ui, icon: &str, title: &str, collapsed: &mut 
     header_impl(ui, (icon, None), title, Some(collapsed), true, on_close);
 }
 
+#[inline]
 fn header_impl(
     ui: &mut Ui,
     icon: (&str, Option<egui::Color32>),
@@ -38,19 +39,21 @@ fn header_impl(
     closeable: bool,
     on_close: impl FnOnce(),
 ) {
-    header_actions(ui, icon, title, collapsed, closeable, on_close, None, true);
+    if header_actions(ui, icon, title, collapsed, closeable, None, true) {
+        on_close();
+    }
 }
 
+#[inline(never)]
 fn header_actions(
     ui: &mut Ui,
     icon: (&str, Option<egui::Color32>),
     title: &str,
     collapsed: Option<&mut bool>,
     closeable: bool,
-    on_close: impl FnOnce(),
     actions: Option<(f32, &mut dyn FnMut(&mut Ui))>,
     rule: bool,
-) {
+) -> bool {
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), header_height()), egui::Sense::hover());
     // Shared card chrome: 12 pt left inset, 19 pt icon, 8 pt gap and 26 pt close target.
@@ -69,13 +72,13 @@ fn header_actions(
         egui::pos2((rect.right() - t.space_8 - t.form_close_size / 2.0).max(rect.left()), rect.center().y),
         vec2(t.form_close_size, t.form_close_size),
     );
-    if closeable {
+    let closed = if closeable {
         let close = icon_button_at(ui, close_rect, "close", "ui.close");
         solidcraft_ui_registry::publish_handle("dialog:close", close.rect.center());
-        if close.clicked() {
-            on_close();
-        }
-    }
+        close.clicked()
+    } else {
+        false
+    };
     // The fold sits just left of the close button (at the bar's right end without one); the
     // accessory starts left of the fold, so a page window can offer both (Preferences search).
     let mut right = if closeable { close_rect.left() } else { rect.right() - t.space_8 };
@@ -120,6 +123,7 @@ fn header_actions(
     if rule {
         t.secondary_hline(ui.painter(), rect.x_range(), rect.bottom(), t.dialog_rule);
     }
+    closed
 }
 
 /// Where a feature panel's OK, Cancel and Apply sit (Preferences › Interface › Dialog buttons,
@@ -319,7 +323,7 @@ pub struct Panel<'a> {
     /// The body keeps its own bar at the top, so content isn't faded out there.
     pub pinned_top: bool,
     pub joined: Option<super::DockEdges>,
-    pub grow_key: Option<egui::Id>,
+    pub grow_key: Option<(egui::Id, f32)>,
 }
 
 pub struct WorkspaceOptions<'a> {
@@ -509,6 +513,21 @@ impl<'a> Panel<'a> {
         finish: &str,
         body: impl FnOnce(&mut Ui),
     ) -> (egui::Response, egui::Response, f32) {
+        let mut body = Some(body);
+        Self::environment_card_dyn(ui, key, cancel, finish, &mut |ui| {
+            if let Some(body) = body.take() {
+                body(ui);
+            }
+        })
+    }
+
+    fn environment_card_dyn(
+        ui: &mut Ui,
+        key: &'static str,
+        cancel: &str,
+        finish: &str,
+        body: &mut dyn FnMut(&mut Ui),
+    ) -> (egui::Response, egui::Response, f32) {
         let at_top = DialogButtons::current(ui.ctx()) == DialogButtons::Top;
         let pair = |ui: &mut Ui| super::wide_secondary_and_primary(ui, cancel, finish);
         let ((cancel_button, finish_button), footer) = if at_top {
@@ -554,6 +573,24 @@ impl<'a> Panel<'a> {
 
     /// Shared strip composition reserves actions at the right and scrolls choices at the left.
     pub fn strip_contents(ui: &mut egui::Ui, right: impl FnOnce(&mut egui::Ui), choices: impl FnOnce(&mut egui::Ui)) {
+        let mut right = Some(right);
+        let mut choices = Some(choices);
+        Self::strip_contents_dyn(
+            ui,
+            &mut |ui| {
+                if let Some(right) = right.take() {
+                    right(ui);
+                }
+            },
+            &mut |ui| {
+                if let Some(choices) = choices.take() {
+                    choices(ui);
+                }
+            },
+        );
+    }
+
+    fn strip_contents_dyn(ui: &mut egui::Ui, right: &mut dyn FnMut(&mut egui::Ui), choices: &mut dyn FnMut(&mut egui::Ui)) {
         ui.spacing_mut().item_spacing.x = Tokens::get().space_8;
         ui.horizontal_centered(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -612,13 +649,12 @@ impl<'a> Panel<'a> {
             width,
             false,
             |ui, options| {
-                header_actions(
+                let _ = header_actions(
                     ui,
                     (options.icon, None),
                     options.title,
                     None,
                     false,
-                    || {},
                     actions.map(|actions| (Tokens::get().control_height * 2.0, actions)),
                     true,
                 );
@@ -832,9 +868,11 @@ impl<'a> Panel<'a> {
     }
 
     /// The feature card's form measures its labels and publishes the width it needs under
-    /// this key, so the card can widen for the current language (#10620).
-    pub fn grow_label(mut self, key: egui::Id) -> Self {
-        self.grow_key = Some(key);
+    /// `key`, so the card can widen for the current language (#10620). `base_width` is the
+    /// card's width before any growth so narrow and wide cards each keep their own label
+    /// column baseline as they widen.
+    pub fn grow_label(mut self, key: egui::Id, base_width: f32) -> Self {
+        self.grow_key = Some((key, dimension(base_width)));
         self
     }
 
@@ -844,12 +882,19 @@ impl<'a> Panel<'a> {
         grow_key.with("actions_width")
     }
 
-    /// Where a card with [`Self::grow_label`] publishes how much wider it must be for its
-    /// dropdowns to show their longest choice in full (negative: how much it could lose), each
-    /// frame they are drawn. The host that wants the card to widen for them takes the value
-    /// (removes it) before it opens the card, and adds it to the growth it gave last (#30979).
-    pub fn choice_shortfall_key(grow_key: egui::Id) -> egui::Id {
-        grow_key.with("choice_shortfall")
+    /// Where a card with [`Self::grow_label`] publishes the card width its dropdowns need to show
+    /// their longest choice in full alongside the form's label column (0 when it has no dropdowns),
+    /// derived from text metrics so the width settles without rounding feedback (#30979).
+    pub fn choice_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_width")
+    }
+
+    pub(super) fn label_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("label_needed")
+    }
+
+    pub(super) fn choice_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_needed")
     }
 
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
@@ -1039,7 +1084,17 @@ impl<'a> Panel<'a> {
         collapsed: Option<&mut bool>,
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, collapsed, (body, None::<fn(&mut Ui)>, None::<(f32, fn(&mut Ui))>))
+        let mut body = Some(body);
+        self.feature_contents_dyn(
+            ui,
+            heading,
+            disabled,
+            valid,
+            collapsed,
+            &mut |ui| body.take().map_or(ComputeStatus { text: None, busy: disabled, applying: disabled }, |f| f(ui)),
+            None,
+            None,
+        )
     }
 
     /// Feature card with an explicit left footer control. Keeps the bottom action row together
@@ -1053,7 +1108,22 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         left: impl FnOnce(&mut Ui),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, disabled, valid, None, (body, Some(left), None::<(f32, fn(&mut Ui))>))
+        let mut body = Some(body);
+        let mut left = Some(left);
+        self.feature_contents_dyn(
+            ui,
+            heading,
+            disabled,
+            valid,
+            None,
+            &mut |ui| body.take().map_or(ComputeStatus { text: None, busy: disabled, applying: disabled }, |f| f(ui)),
+            Some(&mut |ui| {
+                if let Some(left) = left.take() {
+                    left(ui);
+                }
+            }),
+            None,
+        )
     }
 
     /// Standard feature chrome with a fixed-height diagram between the scrolling form and actions.
@@ -1065,19 +1135,36 @@ impl<'a> Panel<'a> {
         body: impl FnOnce(&mut Ui) -> ComputeStatus,
         diagram: (f32, impl FnOnce(&mut Ui)),
     ) -> (bool, super::Action) {
-        self.feature_contents(ui, heading, state.0, state.1, None, (body, None::<fn(&mut Ui)>, Some(diagram)))
+        let mut body = Some(body);
+        let (diagram_height, diagram_fn) = diagram;
+        let mut diagram_fn = Some(diagram_fn);
+        self.feature_contents_dyn(
+            ui,
+            heading,
+            state.0,
+            state.1,
+            None,
+            &mut |ui| body.take().map_or(ComputeStatus { text: None, busy: state.0, applying: state.0 }, |f| f(ui)),
+            None,
+            Some((diagram_height, &mut |ui| {
+                if let Some(diagram_fn) = diagram_fn.take() {
+                    diagram_fn(ui);
+                }
+            })),
+        )
     }
 
-    fn feature_contents(
+    fn feature_contents_dyn(
         &self,
         ui: &mut Ui,
         heading: FeatureOptions<'_>,
         disabled: bool,
         valid: bool,
         mut collapsed: Option<&mut bool>,
-        contents: (impl FnOnce(&mut Ui) -> ComputeStatus, Option<impl FnOnce(&mut Ui)>, Option<(f32, impl FnOnce(&mut Ui))>),
+        body: &mut dyn FnMut(&mut Ui) -> ComputeStatus,
+        left: Option<&mut dyn FnMut(&mut Ui)>,
+        diagram: Option<(f32, &mut dyn FnMut(&mut Ui))>,
     ) -> (bool, super::Action) {
-        let (body, left, diagram) = contents;
         let pinned = diagram.is_some();
         let card = |ui: &mut Ui| {
             let t = Tokens::get();
@@ -1103,7 +1190,7 @@ impl<'a> Panel<'a> {
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
-            if let Some(key) = self.grow_key {
+            if let Some((key, _)) = self.grow_key {
                 // Translated Cancel, Apply and Done wider than the card (#29323): the card width
                 // their one row needs is published beside the label growth, and the host widens
                 // the card to it. A card with its own left control or a pinned Apply keeps its width.
@@ -1210,6 +1297,34 @@ impl<'a> Panel<'a> {
                 })
                 .inner
             };
+            if let Some((key, base_width)) = self.grow_key
+                && !collapsed.as_deref().copied().unwrap_or(false)
+            {
+                let pass = ui.ctx().cumulative_pass_nr();
+                let choice = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(u64, f32)>(Self::choice_needed_key(key)))
+                    .filter(|(seen, _)| *seen == pass)
+                    .map_or(0.0, |(_, width)| width);
+                let needed = if choice > 0.0 {
+                    let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                    let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                    let base_row_width = (base_width - chrome).max(0.0);
+                    let label = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(u64, f32)>(Self::label_needed_key(key)))
+                        .filter(|(seen, _)| *seen == pass)
+                        .map_or_else(|| super::metrics::base_label_width(base_row_width), |(_, width)| width);
+                    let gap = super::metrics::base_label_gap(base_row_width);
+                    let scale = ui.ctx().pixels_per_point();
+                    let pixel = if scale.is_finite() && scale > 0.0 { 1.0 / scale } else { 1.0 };
+                    // One physical pixel absorbs sub-pixel rounding at fractional display scales.
+                    chrome + label + gap + choice + pixel
+                } else {
+                    0.0
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(Self::choice_width_key(key), needed));
+            }
             if let Some((_, paint)) = diagram {
                 paint(ui);
             }
@@ -1252,7 +1367,13 @@ impl<'a> Panel<'a> {
             (close, action)
         };
         match self.grow_key {
-            Some(key) => super::scope_grow(ui, key, card),
+            Some((key, base_width)) => {
+                let t = Tokens::get();
+                let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                let base_row_width = (base_width - chrome).max(0.0);
+                super::scope_grow(ui, key, base_row_width, card)
+            }
             None => super::scope(ui, card),
         }
     }
@@ -1260,6 +1381,10 @@ impl<'a> Panel<'a> {
     /// Palette composition retains its compact padding and whole-card scrolling on short views.
     /// Tokens: space_24 and form_footer_height; header/body/footer own their historical padding.
     pub fn palette(&self, ui: &mut Ui, bottom: f32, top: f32, mut add: impl FnMut(&mut Ui, Part)) {
+        self.palette_dyn(ui, bottom, top, &mut add);
+    }
+
+    fn palette_dyn(&self, ui: &mut Ui, bottom: f32, top: f32, add: &mut dyn FnMut(&mut Ui, Part)) {
         let t = Tokens::get();
         // Dialog buttons at top (#9860): the footer row moves under the header, above the options.
         let at_top = DialogButtons::current(ui.ctx()) == DialogButtons::Top;
@@ -1461,40 +1586,116 @@ impl<'a> Window<'a> {
         self
     }
 
-    /// A standard closable window for platform content and reports. Uses the same header,
-    /// bounded scrolling body and fixed outer chrome as every other system window.
-    /// Returns whether the shared header's close action was clicked.
-    pub fn show_body(self, ctx: &egui::Context, body: impl FnOnce(&mut Ui)) -> bool {
-        self.fields().actions("", "", None).show(ctx, true, body).0
+    #[inline(never)]
+    fn show_dyn(self, ctx: &egui::Context, valid: bool, body: &mut dyn FnMut(&mut Ui)) -> (bool, super::Action) {
+        self.surface_dyn(ctx, false, &mut |ui| self.content_dyn(ui, valid, body, &mut |_| {}))
     }
 
-    /// Show a temporary status window with no header dismissal or dialog shortcuts.
-    pub fn show_passive_body(mut self, ctx: &egui::Context, body: impl FnOnce(&mut Ui)) {
+    #[inline(never)]
+    fn show_with_left_dyn(
+        mut self,
+        ctx: &egui::Context,
+        valid: bool,
+        body: &mut dyn FnMut(&mut Ui),
+        left: &mut dyn FnMut(&mut Ui),
+    ) -> (bool, super::Action) {
+        self.left_slot = true;
+        self.surface_dyn(ctx, false, &mut |ui| self.content_dyn(ui, valid, body, left))
+    }
+
+    #[inline(never)]
+    fn prep_show_body(self) -> Self {
+        self.fields().actions("", "", None)
+    }
+
+    #[inline(never)]
+    fn prep_show_passive_body(mut self) -> Self {
         self.closeable = false;
         // No footer handles either key, so leave both in the shared input queue.
         self.enter_submits = true;
         self.escape_closes = true;
-        self.leave_keys_to_view().actions("", "", None).show(ctx, true, body);
+        self.leave_keys_to_view().actions("", "", None)
+    }
+
+    /// A standard closable window for platform content and reports. Uses the same header,
+    /// bounded scrolling body and fixed outer chrome as every other system window.
+    /// Returns whether the shared header's close action was clicked.
+    #[inline]
+    pub fn show_body(self, ctx: &egui::Context, body: impl FnOnce(&mut Ui)) -> bool {
+        let mut body = Some(body);
+        self.prep_show_body()
+            .show_dyn(ctx, true, &mut |ui| {
+                if let Some(body) = body.take() {
+                    body(ui);
+                }
+            })
+            .0
+    }
+
+    /// Show a temporary status window with no header dismissal or dialog shortcuts.
+    #[inline]
+    pub fn show_passive_body(self, ctx: &egui::Context, body: impl FnOnce(&mut Ui)) {
+        let mut body = Some(body);
+        self.prep_show_passive_body().show_dyn(ctx, true, &mut |ui| {
+            if let Some(body) = body.take() {
+                body(ui);
+            }
+        });
     }
 
     /// Draw shared header, content and optional footer, retaining the caller's IDs.
+    #[inline]
     pub fn show(self, ctx: &egui::Context, valid: bool, body: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
-        self.surface(ctx, false, |ui| self.content(ui, valid, body, |_| {}))
+        let mut body = Some(body);
+        self.show_dyn(ctx, valid, &mut |ui| {
+            if let Some(body) = body.take() {
+                body(ui);
+            }
+        })
     }
 
     /// A pinned left action slot, independent of the right-aligned footer buttons.
-    pub fn show_with_left(
-        mut self,
-        ctx: &egui::Context,
-        valid: bool,
-        body: impl FnOnce(&mut Ui),
-        left: impl FnOnce(&mut Ui),
-    ) -> (bool, super::Action) {
-        self.left_slot = true;
-        self.surface(ctx, false, |ui| self.content(ui, valid, body, left))
+    #[inline]
+    pub fn show_with_left(self, ctx: &egui::Context, valid: bool, body: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
+        let mut body = Some(body);
+        let mut left = Some(left);
+        self.show_with_left_dyn(
+            ctx,
+            valid,
+            &mut |ui| {
+                if let Some(body) = body.take() {
+                    body(ui);
+                }
+            },
+            &mut |ui| {
+                if let Some(left) = left.take() {
+                    left(ui);
+                }
+            },
+        )
     }
 
+    #[inline]
     pub fn content(&self, ui: &mut Ui, valid: bool, body: impl FnOnce(&mut Ui), left: impl FnOnce(&mut Ui)) -> (bool, super::Action) {
+        let mut body = Some(body);
+        let mut left = Some(left);
+        self.content_dyn(
+            ui,
+            valid,
+            &mut |ui| {
+                if let Some(body) = body.take() {
+                    body(ui);
+                }
+            },
+            &mut |ui| {
+                if let Some(left) = left.take() {
+                    left(ui);
+                }
+            },
+        )
+    }
+
+    fn content_dyn(&self, ui: &mut Ui, valid: bool, body: &mut dyn FnMut(&mut Ui), left: &mut dyn FnMut(&mut Ui)) -> (bool, super::Action) {
         super::scope(ui, |ui| {
             let t = Tokens::get();
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1609,7 +1810,9 @@ impl<'a> Window<'a> {
             // stay hidden until the fold expands the window again.
             self.actions("", "", None).show(ctx, true, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                header_actions(ui, (icon, Some(Tokens::get().form_primary)), title, fold, closeable, || header_closed.set(true), None, false);
+                if header_actions(ui, (icon, Some(Tokens::get().form_primary)), title, fold, closeable, None, false) {
+                    header_closed.set(true);
+                }
             })
         } else {
             self.show_with_left(
@@ -1623,16 +1826,17 @@ impl<'a> Window<'a> {
                                 header(ui, state);
                             }
                         };
-                        header_actions(
+                        if header_actions(
                             ui,
                             (icon, Some(Tokens::get().form_primary)),
                             title,
                             fold,
                             closeable,
-                            || header_closed.set(true),
                             Some((Tokens::get().space_24 * 9.0 + Tokens::get().space_14, &mut accessory)),
                             true,
-                        );
+                        ) {
+                            header_closed.set(true);
+                        }
                     }
                     page_list_sized(ui, selected, pages, state, rows, padding, if in_titlebar { None } else { header }, hooks, header.is_some());
                 },
@@ -1654,6 +1858,11 @@ impl<'a> Window<'a> {
 
     /// The same bounded card frame, either movable or an input-blocking modal.
     pub(super) fn surface(&self, ctx: &egui::Context, modal: bool, add: impl FnOnce(&mut Ui) -> (bool, super::Action)) -> (bool, super::Action) {
+        let mut add = Some(add);
+        self.surface_dyn(ctx, modal, &mut |ui| add.take().map_or((false, super::Action::None), |f| f(ui)))
+    }
+
+    fn surface_dyn(&self, ctx: &egui::Context, modal: bool, add: &mut dyn FnMut(&mut Ui) -> (bool, super::Action)) -> (bool, super::Action) {
         let frame = if self.page_chrome {
             // A system window covers what is behind it, like every other window (#9078).
             super::navigation_popup_frame().inner_margin(0).fill(Tokens::get().dialog_body)

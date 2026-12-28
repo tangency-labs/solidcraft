@@ -1,1 +1,0 @@
-exchange: a face read from a file with a slit in it that branches, or that runs along one line in pieces, is kept, and the slit, which has no area, is left out of it (#37222)

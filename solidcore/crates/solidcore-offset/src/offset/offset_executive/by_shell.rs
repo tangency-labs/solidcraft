@@ -14,21 +14,38 @@
 //! [`shell_by_shell`]): the executive's inset of every face at once kept the region between the
 //! outer shell's inset and the cavity's, and the cavity's own walls were not in the result, so
 //! the cavity came back full of material.
+//!
+//! A hollow that touches the outside at a point is a cavity too (solidcraft#38713), also in a
+//! body read from a record, which lists its walls with the outside's
+//! ([`touching_cavities_apart`]).
+//!
+//! Faces moved by a distance where such a hollow touches the outside are moved shell by shell too
+//! (solidcraft#38844, [`offset_faces_by_shell`]): the corner of the hollow and the corner it
+//! touches go two ways, and the move of the whole body keeps the one vertex they share.
 
 use crate::boolean::api_brep::boolean;
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
-use crate::topology::brep::p1::{faces, regions};
-use crate::topology::brep::p3::{brep_copy, delete_face, with_kernel_callbacks, DeleteFaceOptions};
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::outer_shells::outer_shells;
+use crate::topology::brep::p1::{faces, regions, vertices};
+use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::p3::{
+    brep_copy, brep_copy_with_source_map, delete_face, with_kernel_callbacks, DeleteFaceOptions,
+};
+use crate::topology::brep::touching_cavities::touching_cavities_apart;
 use crate::topology::face::p2::face_side_regions;
 use crate::topology::topology_traverser::Marks;
-use crate::topology::{Brep, FaceId, RegionId};
+use crate::topology::vertex;
+use crate::topology::{Brep, FaceId, RegionId, VertexId};
 use crate::Result;
 
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
-use crate::error::EntityRef;
+use crate::error::{EntityRef, SolidError};
+use crate::mass::enclosure::{volume_sign, VolumeSign};
+use crate::offset::offset_faces::OffsetFacesExecutive;
 use crate::offset::thin_features::{shell_brep_with_walls, ThickWall};
-use crate::topology::brep::p3::brep_copy_mapped;
+use crate::offset::wall_room::{face_offset_room_of_proved, WallRoom};
 
 /// The bounded regions of `b` that are empty space.
 fn void_regions(b: &Brep) -> Result<Vec<RegionId>> {
@@ -120,6 +137,16 @@ fn without_faces(
     Ok(c)
 }
 
+/// Puts every region's outer shell first in its list, where the validity check looks for it. A
+/// boolean does so itself, but not for a result that touches itself along an edge.
+fn put_outer_shells_first(b: &mut Brep) -> Result<()> {
+    for (region, outer) in outer_shells(b)? {
+        // The sort is stable: the other shells keep their order.
+        b.region_mut(region)?.shells.sort_by_key(|&s| s != outer);
+    }
+    Ok(())
+}
+
 /// `b` offset by `options.distance` shell by shell ([module](self)); `None` for a body without
 /// cavities, or with cavities this does not take ([`cavities`]), which the executive offsets
 /// whole.
@@ -128,6 +155,8 @@ fn without_faces(
 ///
 /// Those of the copies, the face deletion, the offsets and the difference.
 pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Result<Option<Brep>> {
+    let parted = touching_cavities_apart(k, b)?;
+    let b = parted.as_ref().unwrap_or(b);
     let count = cavities(b)?.len();
     if count == 0 {
         return Ok(None);
@@ -178,6 +207,8 @@ pub fn shell_by_shell(
     if wall <= 0.0 || !options.create_offset_solid {
         return Ok(None);
     }
+    let parted = touching_cavities_apart(k, b)?;
+    let b = parted.as_ref().unwrap_or(b);
     let voids = cavities(b)?;
     if voids.is_empty() {
         return Ok(None);
@@ -189,7 +220,7 @@ pub fn shell_by_shell(
     }
     // the solid inside the outer shell, every cavity wall deleted, and its faces that are open
     let (outer, open_in_outer) = {
-        let (mut c, map) = brep_copy_mapped(k, b)?;
+        let (mut c, map) = brep_copy_with_source_map(k, b)?;
         c.set_editing_enabled(true);
         let copied_voids = void_regions(&c)?;
         let mut gone = Vec::new();
@@ -237,5 +268,185 @@ pub fn shell_by_shell(
     for cavity in emptied {
         made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
     }
+    put_outer_shells_first(&mut made)?;
     Ok(Some((made, walls)))
+}
+
+/// The faces `picked` of the solid `b` moved by `distance` along their outward normals, where a
+/// cavity touches another shell and a picked face ends there: every cavity moved as a solid of
+/// its own, by minus the distance, and taken out of the rest ([module](self)). Every one, since
+/// one beside it may touch it, or grow through the outside. One proved to close leaves nothing. `b` is only read. `None` for a body
+/// that moves whole: one without such a cavity, one a part of which does not move by itself, one
+/// with a cavity not shown to have anything left once moved, and one whose parts then touch along an edge
+/// (a hollow's side moved along the pocket's corner), which their difference joins into an edge
+/// of four faces.
+///
+/// # Errors
+///
+/// A cancellation or spent fuel; no other failure, after which the body still moves whole.
+pub fn offset_faces_by_shell(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    distance: f64,
+) -> Result<Option<Brep>> {
+    match moved_apart(k, b, picked, distance) {
+        Err(e) if e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }) => Err(e),
+        Err(_) => Ok(None),
+        made => made,
+    }
+}
+
+/// [`offset_faces_by_shell`], with every failure.
+fn moved_apart(k: &mut Kernel, b: &Brep, picked: &[FaceId], distance: f64) -> Result<Option<Brep>> {
+    let parted = touching_cavities_apart(k, b)?;
+    let b = parted.as_ref().unwrap_or(b);
+    let apart = cavities(b)?;
+    let mut touches = false;
+    for &v in &apart {
+        touches = touches || touches_where_moved(b, v, picked)?;
+    }
+    if !touches {
+        return Ok(None);
+    }
+    let (mut made, room) =
+        part(k, b, picked, |c, f| Ok(!borders(c, f, &apart)?))?.moved(k, distance)?;
+    if !room {
+        return Ok(None);
+    }
+    for &v in &apart {
+        let hollow = part(k, b, picked, |c, f| borders(c, f, &[v]))?;
+        if hollow.closes(k, distance)? {
+            continue;
+        }
+        let (cavity, room) = hollow.moved(k, -distance)?;
+        if !room {
+            return Ok(None);
+        }
+        made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
+    }
+    Ok(is_manifold_solid(&made)?.then_some(made))
+}
+
+/// Whether a wall of the cavity `v` and a face of another shell share a vertex where a face of
+/// `picked` ends.
+fn touches_where_moved(b: &Brep, v: RegionId, picked: &[FaceId]) -> Result<bool> {
+    let mut seen: Vec<VertexId> = Vec::new();
+    for f in faces(b, None)? {
+        if !borders(b, f, &[v])? {
+            continue;
+        }
+        for corner in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+            if seen.contains(&corner) {
+                continue;
+            }
+            seen.push(corner);
+            let there = vertex::faces(b, corner)?;
+            let mut shared = false;
+            for &g in &there {
+                shared |= !borders(b, g, &[v])?;
+            }
+            if shared && there.iter().any(|g| picked.contains(g)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A solid bounded by some of a body's faces, and those of them that move.
+struct Part {
+    solid: Brep,
+    moving: Vec<FaceId>,
+}
+
+impl Part {
+    /// Whether nothing of the solid is left once its faces move in by `distance`: all of them
+    /// move, all are planes, and the solid lies between two planes along one of them that are no
+    /// more than twice the distance apart. A line across that slab meets the faces on both sides
+    /// of any point of the solid, one of them no farther than the distance, so no point is
+    /// deeper than it.
+    fn closes(&self, k: &Kernel, distance: f64) -> Result<bool> {
+        let b = &self.solid;
+        let all = faces(b, None)?;
+        if distance <= 0.0 || self.moving.len() != all.len() {
+            return Ok(false);
+        }
+        let mut normals = Vec::new();
+        for f in all {
+            match b.face(f)?.surface.as_ref().map(Surface::kind) {
+                Some(SurfaceKind::Plane(p)) => {
+                    let at = p.position();
+                    normals.push((at.origin(), at.z_axis()));
+                }
+                _ => return Ok(false),
+            }
+        }
+        let mut corners = Vec::new();
+        for v in vertices(b, None)? {
+            corners.push(b.vertex(v)?.point);
+        }
+        // (closer than the kernel tells two points apart is nothing left)
+        let most = 2.0 * distance + k.tolerances.zone_tol_3d;
+        Ok(normals.iter().any(|&(origin, normal)| {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &p in &corners {
+                let at = (p - origin).dot(normal);
+                lo = lo.min(at);
+                hi = hi.max(at);
+            }
+            hi - lo <= most
+        }))
+    }
+
+    /// The solid with its faces moved by `distance`, and whether there was room for it: a point
+    /// deeper than an inward move behind every moving face, and a volume proved positive.
+    fn moved(mut self, k: &mut Kernel, distance: f64) -> Result<(Brep, bool)> {
+        if self.moving.is_empty() {
+            return Ok((self.solid, true));
+        }
+        if distance < 0.0 {
+            let room = face_offset_room_of_proved(k, &mut self.solid, &self.moving, -distance)?;
+            if !matches!(room, WallRoom::Room { .. }) {
+                return Ok((self.solid, false));
+            }
+        }
+        OffsetFacesExecutive::new().offset_faces(k, &mut self.solid, &self.moving, distance)?;
+        let solid = matches!(volume_sign(k, &mut self.solid)?, VolumeSign::Positive(_));
+        Ok((self.solid, solid))
+    }
+}
+
+/// The solid that the faces of `b` which `keep` names bound, in a copy, those of `picked` among
+/// them to move.
+fn part(
+    k: &mut Kernel,
+    b: &Brep,
+    picked: &[FaceId],
+    keep: impl Fn(&Brep, FaceId) -> Result<bool>,
+) -> Result<Part> {
+    let mut kept = Vec::new();
+    for f in faces(b, None)? {
+        if keep(b, f)? {
+            kept.push(f);
+        }
+    }
+    let (mut solid, map) = brep_copy_with_source_map(k, b)?;
+    solid.set_editing_enabled(true);
+    let mut gone = Vec::new();
+    let mut moving = Vec::new();
+    for f in faces(&solid, None)? {
+        match map.get_at(Some(EntityRef::Face(f)))? {
+            Some(EntityRef::Face(from)) if kept.contains(&from) => {
+                if picked.contains(&from) {
+                    moving.push(f);
+                }
+            }
+            _ => gone.push(f),
+        }
+    }
+    delete_faces(k, &mut solid, &gone)?;
+    all_material(&mut solid)?;
+    solid.refresh_cached_topology();
+    Ok(Part { solid, moving })
 }
