@@ -2306,6 +2306,13 @@ impl OffsetExecutive {
                 // the sheet's faces as copied into the shell (#978, #1599: every wall goes
                 // onto its plane, WR-564)
                 let mut sheet_faces: Vec<FaceId> = Vec::new();
+                // (solidcraft#42394) the offset alone, where `do_extended_offset` left the spaces it
+                // closes for now: open, so no solid
+                let left = if closes_beside_open_faces(&shell)? {
+                    Some(bp3::brep_copy(kernel, &shell)?)
+                } else {
+                    None
+                };
                 {
                     let source: &Brep = original;
                     let original_key_of = notifications.original_key_of;
@@ -2364,6 +2371,24 @@ impl OffsetExecutive {
                         [tolerance, distance],
                         notifications,
                     )?;
+                }
+                // (solidcraft#42394) with the sheet on, the wall is closed. A wall round a hollow is a
+                // solid here already, so the spaces that were left are looked at either way: one
+                // that is no wall leaves the sheet refused
+                let solid = brep_is_manifold_solid(&shell)?;
+                if left.is_some() || !solid {
+                    let wall = spaces_the_sheet_grows_into(&shell, &sheet_faces, distance)?;
+                    if let (None, Some(open)) = (&wall, left) {
+                        return Ok(open);
+                    }
+                    if let Some(wall) = wall.filter(|_| !solid) {
+                        crate::error::ignored(crate::topology::brep::p5::make_manifold(
+                            kernel,
+                            &mut shell,
+                            Some(&wall),
+                            false,
+                        ))?;
+                    }
                 }
                 // SER_DELETE: an error drops the shell
                 merge_sheet_side_walls(
@@ -3365,7 +3390,16 @@ impl OffsetExecutive {
             // adapters must still propagate Unported even though native ignores
             // ordinary errors. Do not turn that partial path into empty success.
             let left_out = self.dropped_pieces(kernel, &mut result)?;
-            let manifold_ok = if has_winding {
+            // (not upstream, solidcraft#42394) a sheet's offset is open until the sheet is stitched
+            // to it, so what closes here is only a sliver between the caps of a corner: kept alone
+            // it would cost the offset itself. `shell_brep_as` takes the wall once the sheet is there.
+            let sliver_only = self.create_offset_solid()
+                && self.operation() == OffsetOperation::SolidOffset
+                && !brep_is_manifold_solid(original)?
+                && closes_beside_open_faces(&result)?;
+            let manifold_ok = if sliver_only {
+                false
+            } else if has_winding {
                 // On the breakthrough winding path, propagate every `make_manifold` error
                 // (empty material selection as `NoRegionsToKeepGiven`, or any extraction
                 // failure on a nonempty selection) so region labelling runs only after
@@ -7352,6 +7386,163 @@ fn stitch_sheet_to_offset(
         ii += 1;
     }
     Ok(lamina)
+}
+
+/// The regions of a thickened sheet's stitched `shell` that are its wall (solidcraft#42394): those
+/// that lie against the sheet's own faces (`sheet_faces`) on the side it is thickened to, along
+/// their normals for a `distance` above zero. With them, the spaces inside the wall at a corner
+/// ([`corner_spaces_within`]).
+///
+/// `None` where that side of a face is open, or is another face's far side: the pieces don't close
+/// a wall on the sheet then. Also where they close any other space, as a pit's walls that meet over
+/// a hollow do: whether that is wall is not known here.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn spaces_the_sheet_grows_into(
+    shell: &Brep,
+    sheet_faces: &[FaceId],
+    distance: f64,
+) -> Result<Option<Vec<RegionId>>> {
+    let (mut wall, mut beyond) = (BTreeSet::new(), BTreeSet::new());
+    for &f in sheet_faces {
+        let (Some(along), Some(against)) = crate::topology::face::p2::faceuses(shell, f)? else {
+            return Ok(None);
+        };
+        let (into, from) = if distance > 0.0 {
+            (along, against)
+        } else {
+            (against, along)
+        };
+        let (Some(into), Some(from)) = (
+            region_of_faceuse(shell, into)?,
+            region_of_faceuse(shell, from)?,
+        ) else {
+            return Ok(None);
+        };
+        wall.insert(into);
+        beyond.insert(from);
+    }
+    let closed = shell
+        .infinite_region()
+        .is_some_and(|outside| !wall.contains(&outside));
+    if !closed || !wall.is_disjoint(&beyond) {
+        return Ok(None);
+    }
+    let within = corner_spaces_within(shell, sheet_faces, &wall)?;
+    Ok(within.map(|within| wall.into_iter().chain(within).collect()))
+}
+
+/// The regions of a thickened sheet's stitched `shell` that lie inside its `wall` at a corner of
+/// the sheet (solidcraft#42394). Where a face of the sheet ends lower than its neighbour, the ends
+/// of the two faces' walls and their offsets enclose a small space over the shared corner.
+///
+/// Such a space has only the wall around it, and touches the sheet at one point, a corner where
+/// faces of the sheet meet; each of its other vertices is the other end of an edge from that corner.
+/// A gap between two walls stays the thickness away from the sheet, so it is none.
+///
+/// `None` where a closed space is neither `wall` nor such a corner's.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn corner_spaces_within(
+    shell: &Brep,
+    sheet_faces: &[FaceId],
+    wall: &BTreeSet<RegionId>,
+) -> Result<Option<Vec<RegionId>>> {
+    use crate::topology::{edge, face, vertex};
+    // each other region's faces; `None` once one has something else than the wall behind it
+    let mut around: BTreeMap<RegionId, Option<Vec<FaceId>>> = BTreeMap::new();
+    for f in bp1::faces(shell, None)? {
+        let (Some(one), Some(other)) = face::p2::faceuses(shell, f)? else {
+            continue;
+        };
+        let sides = [
+            region_of_faceuse(shell, one)?,
+            region_of_faceuse(shell, other)?,
+        ];
+        for [here, behind] in [sides, [sides[1], sides[0]]] {
+            let Some(here) = here.filter(|r| !wall.contains(r)) else {
+                continue;
+            };
+            let faces = around.entry(here).or_insert_with(|| Some(Vec::new()));
+            if behind.is_some_and(|r| wall.contains(&r)) {
+                if let Some(faces) = faces {
+                    faces.push(f);
+                }
+            } else {
+                *faces = None;
+            }
+        }
+    }
+    let mut within = Vec::new();
+    for (region, faces) in around {
+        if Some(region) == shell.infinite_region() {
+            continue;
+        }
+        let Some(faces) = faces else {
+            return Ok(None);
+        };
+        let mut corners = BTreeSet::new();
+        for f in faces {
+            corners.extend(face::p4::vertices(shell, f, None, false, None)?);
+        }
+        let mut on_sheet = Vec::new();
+        for &v in &corners {
+            let of_sheet = vertex::faces(shell, v)?
+                .into_iter()
+                .filter(|f| sheet_faces.contains(f))
+                .collect::<BTreeSet<_>>();
+            if !of_sheet.is_empty() {
+                on_sheet.push((v, of_sheet.len()));
+            }
+        }
+        let [(corner, 2..)] = on_sheet[..] else {
+            return Ok(None);
+        };
+        let mut reached = BTreeSet::from([corner]);
+        for e in vertex::edges(shell, corner, None)? {
+            let (start, end) = edge::start_end_vertices(shell, e)?;
+            reached.extend(start.into_iter().chain(end));
+        }
+        if !corners.is_subset(&reached) {
+            return Ok(None);
+        }
+        within.push(region);
+    }
+    Ok(Some(within))
+}
+
+/// The region the face use `u` of `b` bounds.
+fn region_of_faceuse(b: &Brep, u: FaceuseId) -> Result<Option<RegionId>> {
+    let shell = b.faceuse(u)?.shell;
+    Ok(shell
+        .map(|s| b.shell(s))
+        .transpose()?
+        .and_then(|s| s.region))
+}
+
+/// Whether `b` closes a space and also has a face with one region on both its sides: that face
+/// bounds no space, so `make_manifold` would drop it.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn closes_beside_open_faces(b: &Brep) -> Result<bool> {
+    if bp1::regions(b, None)?.len() < 2 {
+        return Ok(false);
+    }
+    for f in bp1::faces(b, None)? {
+        let (Some(one), Some(other)) = crate::topology::face::p2::faceuses(b, f)? else {
+            continue;
+        };
+        if region_of_faceuse(b, one)? == region_of_faceuse(b, other)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (solidcraft#41784): takes out the walls of a thickened sheet that lie inside
