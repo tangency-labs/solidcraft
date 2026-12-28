@@ -107,12 +107,12 @@ const NO_CLOSED_WALL: &str = "Thicken can't make a closed wall of this sheet.";
 const THICKENED_ONE_BY_ONE: &str = "Unstitch the surface, thicken its faces one by one";
 
 /// `refused`, the refusal to thicken the stitched sheet `sheet`, in plain words where its walls
-/// don't close or the kernel fails for a reason of its own (no size, input or face to change), with what to do about it where
-/// that helps. The kernel's own way out is kept ([`THICKENED_ONE_BY_ONE`]). On other sheets: taken
-/// apart, the faces thicken.
-/// Each of them is tried, so the advice always works; it is left out where one doesn't thicken
-/// alone either, or where they can't all be tried in [`FACES_TRIED_FOR`] (that refusal isn't saved,
-/// [`Wording`]). The kernel's own words go to the log. Any other refusal is returned as it is.
+/// don't close or the kernel fails for a reason of its own (no size, input or face to change), with
+/// what to do about it where that helps. The kernel's own way out is kept
+/// ([`THICKENED_ONE_BY_ONE`]). On other sheets: taken apart, the faces thicken. Each of them is
+/// tried, with the kernel's check, so the advice always works; it is left out where one doesn't
+/// thicken alone either, or where they can't all be tried in [`FACES_TRIED_FOR`] (that refusal
+/// isn't saved, [`Wording`]). The kernel's own words go to the log. Any other refusal is returned as it is.
 fn walls_open_where_faces_meet(feature: &str, sheet: &Body, thickness: f64, symmetric: bool, refused: kernel::KernelError) -> kernel::KernelError {
     use kernel::OffsetCause::{LoopGap, NotManifold};
     // (read first: the faces tried below may fail in the kernel with codes of their own)
@@ -150,7 +150,8 @@ fn walls_open_where_faces_meet(feature: &str, sheet: &Body, thickness: f64, symm
                 worded_without(Untried::CutShort);
                 return Ok(false);
             }
-            kernel::thicken(face, thickness, symmetric)?;
+            // (checked at once: a check left to the feature's end would come after the advice)
+            kernel::validating(kernel::Validation::EachStep, || kernel::thicken(face, thickness, symmetric)).0?;
         }
         Ok(true)
     });
