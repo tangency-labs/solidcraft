@@ -13,6 +13,7 @@ use super::{
     axial_pieces_to_link_geom, axial_section, cache_get, cache_insert, intersect_face_names, link_of_piece, meet_at_shared_ends, merge_split_circles,
     outline_piece, plane_bits, revolved_section, section_with_faces,
 };
+use solidcraft_geom::Vec2Geom;
 use solidcraft_sketch::{CurveKind, ENDPOINT_JOIN_TOL, Link, SectionReading};
 
 /// The last format in which every section was sampled: 0.68.0's. The exact sections came before
