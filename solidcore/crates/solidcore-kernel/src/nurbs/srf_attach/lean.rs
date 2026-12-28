@@ -29,6 +29,10 @@
 //! direction the strip's net doubled back on itself. So less of it counts there, down to none from a
 //! turn of [`SLIGHT`] on, the least that shortens a row.
 //!
+//! On a coarse grid beside a steep end the leaning strip may still leave the sheet's outline. A flat sheet, whose
+//! outline is known, is then built with square rows too ([`super::targets::SidePlan::stand_square`]) and
+//! the caller takes the better one.
+//!
 //! **All along the side.** With a lean at the end alone and square rows beside it, the rows run together
 //! where the lean runs out. So every row leans as the free row there does. Then the second row is the
 //! edge moved over by about one vector: rows that are parallel do not cross however the edge turns, and

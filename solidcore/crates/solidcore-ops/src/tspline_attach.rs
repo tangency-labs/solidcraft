@@ -193,6 +193,21 @@
 //! links share one order takes the paths above with one order, call for call, so its result is
 //! today's bit for bit.
 //!
+//! **Plain or leaning** ([`attached`]). A sheet is built plain first: every row square to the edge beside a free
+//! end, and the joints and smooth vertices on the side by length. That is what sheets were before their rows
+//! could lean, so a sound sheet keeps its shape, bit for bit. Where the plain sheet cannot be built, or has a
+//! fault that shows (the kernel's `Faults`), it is built with leaning rows and with its joints where the speed is
+//! continuous, as described above, and where that has a fault too, so and with square rows. Such a sheet is
+//! taken where it is clearly better. The faults:
+//! - it is folded: the kernel's check of a body refuses one of its faces, or it turns over (as a fill's is read, below);
+//! - it is flat and misses its outline by more than a thousandth, a dent or a bulge at a free end. The
+//!   outline is known: the edges and the cage's own sides, as at Touch;
+//! - it leaves its plane and has a crease of more than 0.3 degrees inside a chart: beside a joint where the
+//!   speed jumps. Between flat faces such a jump leaves none.
+//!
+//! Neither sheet is the better one everywhere: leaning rows follow a sheet at a slant, but where an edge ends
+//! steeply on a coarse grid they may swing the strip out past the sheet's own side, or fold it.
+//!
 //! **Thin bands** ([`attached_sheet_banded`], [`Band`]). A Tangent or Curvature side may keep its
 //! change of tangent and curvature within a
 //! thin band, a fraction of the first cell from the side (`solidcore_nurbs::tspline::attach`, Thin
@@ -261,7 +276,7 @@ use solidcore::nurbs::srf_attach::spacing::cage_places;
 use solidcore::nurbs::srf_attach::strip::{
     corner_block, exact_side, exact_side_orders, nurbs_from_surface, share_column,
     share_column_scaled, surface_from_nurbs, surface_from_tensor, version_scale, OrderDrop,
-    WEIGHT_BOUND,
+    KNOT_REACH, WEIGHT_BOUND,
 };
 use solidcore::nurbs::srf_attach::targets::{
     curve_knots, jet_across, joints, meet_at_vertices, regrouped, side_plan, side_plan_orders,
@@ -275,7 +290,10 @@ use solidcore::nurbs::srf_tool::p3::join;
 use solidcore::query::continuity::{continuity_over_surfaces, gap_over_surface};
 use solidcore::query::edge_turn::{angle_between_deg, directions_aligned};
 use solidcore::query::rim_turn::rounded_corner;
-use solidcore::query::sheet_bend::{least_radius, turned_over};
+use solidcore::query::sheet_bend::{
+    crease_between, crease_inside, flat, least_radius, refused_by_the_check, turned_over, Faults,
+    FlatOutline,
+};
 use solidcore::SolidError;
 use solidcore::Vec3;
 use solidcore_nurbs::tspline::attach::{
@@ -355,6 +373,21 @@ impl Tied<'_> {
         match self {
             Tied::Edges(t) => t.order,
             Tied::Curves(c) => c.order,
+        }
+    }
+
+    /// The tie at G0, its edges unpinned.
+    fn touching(&self) -> Self {
+        match self {
+            Tied::Edges(t) => Tied::Edges(Tie {
+                order: 0,
+                pins: Vec::new(),
+                ..t.clone()
+            }),
+            Tied::Curves(c) => Tied::Curves(CurveTie {
+                order: 0,
+                ..c.clone()
+            }),
         }
     }
 }
@@ -577,6 +610,9 @@ const BAND_STATIONS: [usize; 2] = [MEASURE_STATIONS, 5];
 const CORNER_BEND_STATIONS: [usize; 2] = [17, 65];
 /// The stations each way over a square of the grid that the sheet's normals are compared at.
 const TURNED_STATIONS: [usize; 2] = [17, 17];
+/// The stations a sheet's faults are read at in each square of the grid ([`Built::faults`]): a sheet whose normal
+/// turns by more than a right angle from one to the next is as bad as folded, whether or not it turns back.
+const FAULT_STATIONS: [usize; 2] = [7, 7];
 
 /// `ts` with `ties`, each a side of chart 0: [`attached_sheet_on`] with every chart 0. Runs within
 /// the current cancel token ([`crate::cancel`]).
@@ -720,7 +756,8 @@ pub(crate) enum Told {
     Nothing,
 }
 
-/// The attachment ([`attached_sheet_banded`], [`attached_sheet_of_start`]).
+/// The attachment ([`attached_sheet_banded`], [`attached_sheet_of_start`]): plain where that builds a sound
+/// sheet, and else with its rows leaning where that sheet is clearly better (module notes, Plain or leaning).
 fn attached(
     ts: &TSpline,
     ties: &[(usize, Tied<'_>)],
@@ -729,8 +766,168 @@ fn attached(
     bands: &[Band],
     told: Told,
 ) -> Result<AttachedSheet> {
+    let build = |way: Way| -> Result<Result<Built>> {
+        let made = attached_with(ts, ties, layouts, orders, bands, told, way);
+        cancelled()?;
+        Ok(made)
+    };
+    let plain = match build(Way::Plain)? {
+        Ok(plain) => plain,
+        // the plain sheet's reason is told where none can be built
+        Err(e) => return build(Way::Leaning)?.map(|b| b.sheet).map_err(|_| e),
+    };
+    let outline = if told == Told::Attach && flat(&plain.faces()?) {
+        let touching: Vec<(usize, Tied<'_>)> = ties
+            .iter()
+            .map(|(chart, tie)| (*chart, tie.touching()))
+            .collect();
+        let made = attached_with(ts, &touching, layouts, &[], &[], Told::Nothing, Way::Plain);
+        cancelled()?;
+        // a sheet that cannot be measured is judged by the rest
+        match made {
+            Ok(b) => FlatOutline::of(&b.faces()?, &b.parts()).map_err(status)?,
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let mut faults = plain.faults(outline.as_ref())?;
+    let mut best = plain;
+    for way in [Way::Leaning, Way::Square] {
+        // (no row of a fill or a replacement leans: the first is both)
+        if faults.none() || (told != Told::Attach && way == Way::Square) {
+            break;
+        }
+        // another sheet that cannot be built decides nothing
+        let Ok(other) = build(way)? else { continue };
+        let its = other.faults(outline.as_ref())?;
+        if its.fewer_than(&faults) {
+            (best, faults) = (other, its);
+        }
+    }
+    Ok(best.sheet)
+}
+
+/// How a sheet's sides are made (module notes, Plain or leaning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Way {
+    /// Every row square to the edge beside a free end, and the joints and smooth vertices by length.
+    Plain,
+    /// The rows lean with the cage beside a free end, and the joints and smooth vertices lie where the speed
+    /// is continuous.
+    Leaning,
+    /// The joints as [`Way::Leaning`], but the rows square, and the smooth vertices by length.
+    Square,
+}
+
+/// A sheet as [`attached_with`] builds it.
+struct Built {
+    sheet: AttachedSheet,
+    /// The net of each of its faces but the star faces, in its chart's parameters.
+    nets: Vec<Net>,
+    /// The chart of each of its faces but the star faces, which come last.
+    charts: Vec<usize>,
+}
+
+impl Built {
+    /// Every face's net.
+    fn faces(&self) -> Result<Vec<Net>> {
+        self.sheet
+            .faces
+            .iter()
+            .map(|f| surface_from_nurbs(&f.surface).map_err(|e| assembling(e, None)))
+            .collect()
+    }
+
+    /// What is wrong with it, its outline `outline` where it is flat.
+    fn faults(&self, outline: Option<&FlatOutline>) -> Result<Faults> {
+        let faces = self.faces()?;
+        let sheet = &self.sheet;
+        let refused = refused_by_the_check(&faces).map_err(status)?;
+        let folded = refused
+            || sheet_turned_over(
+                &sheet.banded,
+                &sheet.faces,
+                (&self.nets, &self.charts),
+                FAULT_STATIONS,
+            )?
+            .is_some();
+        let missed = match outline {
+            Some(o) => o.missed(&faces, &self.parts()).map_err(status)?,
+            None => None,
+        };
+        let crease = if missed.is_some() {
+            0.0
+        } else {
+            self.crease()?
+        };
+        Ok(Faults {
+            folded,
+            refused,
+            missed,
+            crease,
+        })
+    }
+
+    /// The largest angle between the normals on the two sides of a line inside a chart: between two faces, or
+    /// in one where its slope may jump.
+    fn crease(&self) -> Result<f64> {
+        let mut most = 0.0_f64;
+        let made: Vec<_> = self
+            .sheet
+            .faces
+            .iter()
+            .zip(&self.nets)
+            .zip(&self.charts)
+            .collect();
+        for &((f, net), chart) in &made {
+            cancelled()?;
+            most = most.max(crease_inside(net).map_err(status)?);
+            for &((g, other), of) in &made {
+                if of != chart {
+                    continue;
+                }
+                let ([[_, s1], t], [[s0, _], v]) = (f.rect, g.rect);
+                let ([s, [_, t1]], [u, [t0, _]]) = (f.rect, g.rect);
+                for (across_s, at, meets, a, b) in
+                    [(true, s1, s1 == s0, t, v), (false, t1, t1 == t0, s, u)]
+                {
+                    let along = [a[0].max(b[0]), a[1].min(b[1])];
+                    if meets && along[0] < along[1] {
+                        let angle = crease_between([net, other], across_s, at, along);
+                        most = most.max(angle.map_err(status)?);
+                    }
+                }
+            }
+        }
+        Ok(most)
+    }
+
+    /// The part of the sheet each face belongs to, turned one way: its chart, and each star face by itself.
+    fn parts(&self) -> Vec<usize> {
+        let most = self.charts.iter().max().map_or(0, |&c| c.saturating_add(1));
+        (0..self.sheet.faces.len())
+            .map(|k| {
+                let star = most.saturating_add(k);
+                self.charts.get(k).copied().unwrap_or(star)
+            })
+            .collect()
+    }
+}
+
+/// The attachment, its sides made the way `way`.
+fn attached_with(
+    ts: &TSpline,
+    ties: &[(usize, Tied<'_>)],
+    layouts: &[TieLayout],
+    orders: &[EdgeOrders],
+    bands: &[Band],
+    told: Told,
+    way: Way,
+) -> Result<Built> {
     let token = crate::cancel::current();
     let cancel = token.as_ref();
+    let plain = way == Way::Plain;
     cancelled()?;
     if !layouts.is_empty() && layouts.len() != ties.len() {
         return Err(Error::Argument);
@@ -805,11 +1002,11 @@ fn attached(
         let Some(w) = work.get_mut(i) else { continue };
         neighbours(&ruled, tie, w, cancel)?;
         // a fill's and a replacement's sheet is laid out by arc length (module notes, Smooth vertices)
-        if told == Told::Attach && !w.run.closed {
+        if told == Told::Attach && !w.run.closed && way == Way::Leaning {
             place_vertices(w, &ends)?;
         }
-        sampled_fields(tie, w)?;
-        place_joints(w)?;
+        sampled_fields(tie, w, plain)?;
+        place_joints(w, plain)?;
         w.breaks = breakpoints(&w.splits, ends);
     }
 
@@ -819,7 +1016,7 @@ fn attached(
     let mut turned_back = Vec::new();
     for i in 0..work.len() {
         cancelled()?;
-        let made = plan_of(&ruled, &work, i, told, cancel);
+        let made = plan_of(&ruled, &work, i, (told, way), cancel);
         let w = work.get(i).ok_or(Error::Argument)?;
         let (plan, back) = made.map_err(|e| explained_err(w, e))?;
         plans.push(plan);
@@ -855,7 +1052,8 @@ fn attached(
         .map(|t| t.pieces.iter().map(|p| (p.range, piece_order(p))).collect())
         .collect();
     let to_fit = if to_fit.is_empty() { &targets } else { &to_fit };
-    let saved = fit_cage(&ruled, &work, to_fit, true, told)?;
+    let at_joints = told == Told::Attach && !plain;
+    let saved = fit_cage(&ruled, &work, to_fit, true, at_joints)?;
     let (fitted, targets) = if run_bands.is_empty() {
         (saved.clone(), targets)
     } else {
@@ -867,7 +1065,10 @@ fn attached(
             let pieces = regrouped(&t.pieces, &breaks).map_err(|e| failed(w, e))?;
             on_faces.push(SideTargets { pieces, ..t });
         }
-        (fit_cage(&banded, &work, &on_faces, false, told)?, on_faces)
+        (
+            fit_cage(&banded, &work, &on_faces, false, at_joints)?,
+            on_faces,
+        )
     };
 
     // 6. the faces
@@ -930,11 +1131,11 @@ fn attached(
     };
     let on_edges = on_edges_of(&work, &along)?;
     let turned_over = if smooth && matches!(told, Told::Fill | Told::Replace) {
-        sheet_turned_over(&fitted, &faces, &nets, &charts)?
+        sheet_turned_over(&fitted, &faces, (&nets, &charts), TURNED_STATIONS)?
     } else {
         None
     };
-    Ok(AttachedSheet {
+    let sheet = AttachedSheet {
         locked: locked.map_err(|e| cage(&e))?,
         cage: saved,
         banded: fitted,
@@ -943,6 +1144,11 @@ fn attached(
         flips,
         on_edges,
         turned_over,
+    };
+    Ok(Built {
+        sheet,
+        nets,
+        charts,
     })
 }
 
@@ -954,11 +1160,11 @@ fn fit_cage(
     work: &[SideWork],
     targets: &[SideTargets],
     saved: bool,
-    told: Told,
+    at_joints: bool,
 ) -> Result<TSpline> {
     let mut jets = Vec::new();
     for (w, t) in work.iter().zip(targets) {
-        jets.push(jets_of(cage_in, w, &t.pieces, told).map_err(|e| explained_err(w, e))?);
+        jets.push(jets_of(cage_in, w, &t.pieces, at_joints).map_err(|e| explained_err(w, e))?);
     }
     let g0 = |w: &SideWork| saved && w.band.is_some();
     let fit_order = |w: &SideWork, k: usize| if g0(w) { 0 } else { k };
@@ -1120,8 +1326,8 @@ fn tight_corners(
 fn sheet_turned_over(
     sheet: &TSpline,
     faces: &[SheetFace],
-    nets: &[Net],
-    charts: &[usize],
+    (nets, charts): (&[Net], &[usize]),
+    stations: [usize; 2],
 ) -> Result<Option<[f64; 3]>> {
     let within = |lines: &[f64], [lo, hi]: [f64; 2]| -> Vec<f64> {
         let inside = lines.iter().copied().filter(|&x| lo < x && x < hi);
@@ -1147,7 +1353,7 @@ fn sheet_turned_over(
                     continue;
                 };
                 let rect = [[s0, s1], [t0, t1]];
-                if let Some(p) = turned_over(net, rect, TURNED_STATIONS).map_err(status)? {
+                if let Some(p) = turned_over(net, rect, stations).map_err(status)? {
                     return Ok(Some([p.x, p.y, p.z]));
                 }
             }
@@ -2721,7 +2927,7 @@ fn place_vertices(w: &mut SideWork, ends: &[f64]) -> Result<()> {
 
 /// The fields of the edges of `w` whose neighbour allows no exact one ([`exact_field`]), sampled from
 /// the face's exact partials, once the edges meet the side where they will.
-fn sampled_fields(tie: &Tied<'_>, w: &mut SideWork) -> Result<()> {
+fn sampled_fields(tie: &Tied<'_>, w: &mut SideWork, plain: bool) -> Result<()> {
     let Tied::Edges(tie) = tie else {
         return Ok(());
     };
@@ -2732,18 +2938,18 @@ fn sampled_fields(tie: &Tied<'_>, w: &mut SideWork) -> Result<()> {
         };
         cancelled()?;
         let face = tie.target.faces.get(n.face).ok_or(Error::Argument)?;
-        let marks = sample_marks(ew, [u0, u1], &lines)?;
+        let marks = sample_marks(ew, [u0, u1], &lines, plain)?;
         ew.field = Some(sampled_field(face, ew, n, ew.order, &marks)?);
     }
     Ok(())
 }
 
 /// Each edge's joints as they meet the side ([`EdgeWork::joints`]), its field read, at any order.
-fn place_joints(w: &mut SideWork) -> Result<()> {
+fn place_joints(w: &mut SideWork, plain: bool) -> Result<()> {
     let lines: Vec<f64> = w.lines.iter().map(|l| l.at).collect();
     for (ew, ends) in w.edges.iter_mut().zip(w.splits.windows(2)) {
         if let (Some(f), &[u0, u1]) = (&ew.field, ends) {
-            ew.joints = joints_on_side(ew, f, [u0, u1], &lines)?;
+            ew.joints = joints_on_side(ew, f, [u0, u1], &lines, plain)?;
         }
     }
     Ok(())
@@ -2758,6 +2964,7 @@ fn joints_on_side(
     f: &CrossField,
     ends: [f64; 2],
     lines: &[f64],
+    plain: bool,
 ) -> Result<Vec<[f64; 2]>> {
     let [f0, f1] = ew.field_range;
     let jumps = joints(f, ew.order);
@@ -2774,13 +2981,31 @@ fn joints_on_side(
         at.reverse();
         [f1, f0]
     };
-    let places = chain::joint_places(&f.e, &at, along, ends, lines).map_err(status)?;
+    let places = if plain {
+        by_length(&at, along, ends, lines)
+    } else {
+        chain::joint_places(&f.e, &at, along, ends, lines).map_err(status)?
+    };
     Ok(at
         .into_iter()
         .zip(places)
         .filter(|&(s, (_, turns))| turns || jumps.contains(&s))
         .map(|(s, (u, _))| [s, u])
         .collect())
+}
+
+/// Where the joints `at` of an edge meet a plain sheet's side, as the kernel's `chain::joint_places` gives it: by
+/// the affine map of the field's range `along` onto the edge's side range `ends`, and from there on the line of
+/// the grid each is one place with. A place moved onto its line is a joint, since the edge's speed changes there.
+fn by_length(at: &[f64], along: [f64; 2], ends: [f64; 2], lines: &[f64]) -> Vec<(f64, bool)> {
+    let mut places = vec![ends[0]];
+    places.extend(at.iter().map(|&s| params::relabel(s, along, ends)));
+    places.push(ends[1]);
+    let settled = chain::settled(&places, lines);
+    let inner = places.into_iter().zip(settled).skip(1).take(at.len());
+    inner
+        .map(|(from, to)| (to, !params::rounding(from, to, ends)))
+        .collect()
 }
 
 /// An edge's pcurve as an iso line of its face's NURBS form.
@@ -3182,7 +3407,7 @@ fn sampled_field(
 /// The places on an edge's curve, its ends first and last, that a knot of a field sampled along it
 /// is one with where it lies beside one (module notes, Places that are one): the curve's own knots,
 /// and where the lines `lines` of the side's grid cross the edge, whose vertices are at `ends`.
-fn sample_marks(ew: &EdgeWork, ends: [f64; 2], lines: &[f64]) -> Result<Vec<f64>> {
+fn sample_marks(ew: &EdgeWork, ends: [f64; 2], lines: &[f64], plain: bool) -> Result<Vec<f64>> {
     let [a, b] = range_of_curve(&ew.curve);
     let bare = CrossField {
         kind: FieldKind::None,
@@ -3193,7 +3418,7 @@ fn sample_marks(ew: &EdgeWork, ends: [f64; 2], lines: &[f64]) -> Result<Vec<f64>
         analytic: false,
     };
     // the edge as it will meet the side
-    let joints = joints_on_side(ew, &bare, ends, lines)?;
+    let joints = joints_on_side(ew, &bare, ends, lines, plain)?;
     let mut own = vec![a];
     own.extend(curve_knots(&ew.curve));
     own.push(b);
@@ -3307,7 +3532,7 @@ fn plan_of(
     ts: &TSpline,
     work: &[SideWork],
     i: usize,
-    told: Told,
+    (told, way): (Told, Way),
     cancel: Option<&CancelToken>,
 ) -> Result<(SidePlan, [usize; 2])> {
     let w = work.get(i).ok_or(Error::Argument)?;
@@ -3426,7 +3651,12 @@ fn plan_of(
     // notes, Thin bands); the cage's own refusal is kept past the kernel's call
     let mut refusal: Option<Error> = None;
     let mut row = |u: f64, order: usize| {
-        ts.free_direction_on(w.run.chart, w.side, free_order(w.band, order.max(1)), u)
+        let order = if way == Way::Plain {
+            order_at(u)
+        } else {
+            free_order(w.band, order.max(1))
+        };
+        ts.free_direction_on(w.run.chart, w.side, order, u)
             .map(Vec3::from)
             .map_err(|e| {
                 refusal = Some(cage(&e));
@@ -3435,6 +3665,11 @@ fn plan_of(
     };
     if told != Told::Attach {
         plan.keep_lengths();
+    }
+    match way {
+        Way::Plain => plan.stay_plain(),
+        Way::Square => plan.stand_square(),
+        Way::Leaning => {}
     }
     let followed = plan.follow(&lines, &mut row);
     if let Some(e) = refusal {
@@ -3497,7 +3732,7 @@ fn jets_of(
     ts: &TSpline,
     w: &SideWork,
     targets: &[PieceTargets],
-    told: Told,
+    at_joints: bool,
 ) -> Result<Vec<[[f64; 3]; 3]>> {
     let mut out = Vec::new();
     let stations = ts
@@ -3505,7 +3740,7 @@ fn jets_of(
         .map_err(|e| cage(&e))?;
     let [lo, hi] = w.run.range();
     // a fill's and a replacement's cage is laid out by arc length (module notes, Smooth vertices)
-    let places = if told == Told::Attach {
+    let places = if at_joints {
         places_of(ts, w, targets, stations)?
     } else {
         stations
@@ -3530,7 +3765,7 @@ fn jets_of(
         let (piece, at) = best.ok_or(Error::Degenerate)?;
         // a piece's range and its rows' may differ by rounding
         let [a, b] = piece.rows.first().map_or(piece.range, range_of_curve);
-        let at = at.max(a).min(b);
+        let at = if at_joints { at.max(a).min(b) } else { at };
         out.push(jet_across(&piece.rows, at, w.side.is_high()).map_err(status)?);
     }
     Ok(out)
@@ -4577,6 +4812,11 @@ mod params {
         } else {
             (u - a) / (b - a)
         }
+    }
+
+    /// Whether `x` and `y` of a side's interval `[u0, u1]` differ by no more than its maps' rounding.
+    pub(super) fn rounding(x: f64, y: f64, [u0, u1]: [f64; 2]) -> bool {
+        (x - y).abs() <= super::KNOT_REACH * (u0.abs() + u1.abs())
     }
 
     /// `x` of the interval `from` mapped affinely onto `to`: the interval's ends exactly, and an

@@ -2000,7 +2000,7 @@ fn between(a: f64, b: f64) -> f64 {
 /// vertices): knots at the lines, each inner coefficient the values' broken line at its Greville
 /// abscissa, the second and the last but one the end's value carried along its slope. With no line
 /// inside it is the cubic Hermite function.
-fn length_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
+fn length_through(known: &[PullAt], ends: [f64; 2], of: fn(&PullAt) -> f64) -> Result<Curve> {
     let (Some(a), Some(b)) = (known.first(), known.last()) else {
         return Err(invalid("a pull with no values"));
     };
@@ -2015,24 +2015,24 @@ fn length_through(known: &[PullAt], ends: [f64; 2]) -> Result<Curve> {
             if let [p, q] = w {
                 if x <= q.u {
                     let t = (x - p.u) / (q.u - p.u);
-                    return (1.0 - t) * p.length() + t * q.length();
+                    return (1.0 - t) * of(p) + t * of(q);
                 }
             }
         }
-        b.length()
+        of(b)
     };
     let count = inner + 4;
     let pts = (0..count)
         .map(|i| {
             let at = knots.iter().skip(i + 1).take(3).sum::<f64>() / 3.0;
             let value = if i == 0 {
-                a.length()
+                of(a)
             } else if i == 1 {
-                a.length() + ends[0] * (at - lo)
+                of(a) + ends[0] * (at - lo)
             } else if i + 1 == count {
-                b.length()
+                of(b)
             } else if i + 2 == count {
-                b.length() - ends[1] * (hi - at)
+                of(b) - ends[1] * (hi - at)
             } else {
                 line(at)
             };
@@ -2266,7 +2266,7 @@ impl Reach {
         corner: &Rows,
         near: &mut EndValues,
     ) -> Result<()> {
-        if plan.pulls.is_empty() {
+        if plan.pulls.is_empty() || plan.stand == Stand::Plain {
             return Ok(());
         }
         let missing = || invalid("a stretch without its rows");
@@ -2654,6 +2654,17 @@ fn carried(
     Ok(x)
 }
 
+/// How the rows of a side stand beside a free end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stand {
+    /// They lean with the cage ([`super::lean`]).
+    Leaning,
+    /// Square to the edge ([`SidePlan::stand_square`]).
+    Square,
+    /// Square to the edge, on a plain side ([`SidePlan::stay_plain`]).
+    Plain,
+}
+
 /// One side worked up to its vertex values ([`side_plan`]): its pieces cut into stretches where
 /// their targets would jump, each stretch's rows on the side's parameter (scaled so the weights
 /// agree where they meet) and its end values at every vertex that is not a corner. The corners'
@@ -2703,6 +2714,8 @@ pub struct SidePlan {
     pub(super) wrap: Option<f64>,
     /// Whether rows are shortened where the edge turns towards the sheet ([`SidePlan::keep_lengths`]).
     shortens: bool,
+    /// How its rows stand beside a free end.
+    stand: Stand,
     /// The first knot span across the strip, in the parameter `T_1` is a derivative by
     /// ([`SidePlan::set_depth`]).
     pub(super) depth: f64,
@@ -2816,7 +2829,8 @@ impl SidePlan {
         }
         // the side's free ends square to the edge; their lean is added to the rows' below
         for &(first, end) in &reaches {
-            if self.wrap.is_some() {
+            let cut = ((first + 1)..end).any(|k| self.cuts.get(k).copied().unwrap_or(false));
+            if self.wrap.is_some() || (self.stand != Stand::Leaning && !cut) {
                 continue;
             }
             let [corner_start, corner_end] = self.corners;
@@ -2879,7 +2893,11 @@ impl SidePlan {
             known.push(places);
         }
         // what the rows lean, for each step square to the edge
-        let shares = self.shares(&reaches)?;
+        let shares = if self.stand == Stand::Leaning {
+            self.shares(&reaches)?
+        } else {
+            vec![lean::Share::default(); reaches.len()]
+        };
         let longest = self.free.iter().map(|d| d.length()).fold(0.0, f64::max);
         let lean = |i: usize, u: f64, f: &Frame| -> Result<f64> {
             match shares.get(i).map_or([0.0; 2], |s| [s.at(u), s.own_at(u)]) {
@@ -2887,7 +2905,9 @@ impl SidePlan {
                 parts => Ok(lean_of(f, leaning(u)?, longest, parts)),
             }
         };
-        self.lean_lengths(&reaches, &mut known, &shares, &leaning, &lean)?;
+        if self.stand != Stand::Plain {
+            self.lean_lengths(&reaches, &mut known, &shares, &leaning, &lean)?;
+        }
         // the slope of the pull where two reaches meet smoothly, one for both
         let mut slopes = vec![[0.0; 2]; reaches.len()];
         for i in 0..reaches.len() {
@@ -2926,40 +2946,45 @@ impl SidePlan {
                 x[0] = slope;
             }
         }
-        let lengths = known
-            .iter()
-            .zip(&slopes)
-            .map(|(places, ends)| length_through(places, *ends))
-            .collect::<Result<Vec<_>>>()?;
-        // the pull is the rows' length by `cos ψ`, and so is its slope
-        let turns = self.lean_slopes(&reaches, &known, &mut slopes, &shares, &lean)?;
-        let rooms =
-            self.keep_within(&reaches, &lengths, &mut known, (&mut slopes, &turns), &lean)?;
-        let mut pulls = Vec::new();
-        for (i, ((((&(first, end), places), ends), length), room)) in reaches
-            .iter()
-            .zip(&known)
-            .zip(&slopes)
-            .zip(&lengths)
-            .zip(&rooms)
-            .enumerate()
-        {
-            let lean = |u: f64, f: &Frame| lean(i, u, f);
-            let c = self.alpha_over(first..end, places, *ends, (length, room), &lean)?;
-            let (lo, hi) = c.param_bounds();
-            if let Some(e) = self.starts.get_mut(first) {
-                e.alpha_slope = pull_at(&c, lo)?[1];
+        let pulls = if self.stand == Stand::Plain {
+            self.plain_pulls(&reaches, &known, &slopes)?
+        } else {
+            let lengths = known
+                .iter()
+                .zip(&slopes)
+                .map(|(places, ends)| length_through(places, *ends, PullAt::length))
+                .collect::<Result<Vec<_>>>()?;
+            // the pull is the rows' length by `cos ψ`, and so is its slope
+            let turns = self.lean_slopes(&reaches, &known, &mut slopes, &shares, &lean)?;
+            let rooms =
+                self.keep_within(&reaches, &lengths, &mut known, (&mut slopes, &turns), &lean)?;
+            let mut pulls = Vec::new();
+            for (i, ((((&(first, end), places), ends), length), room)) in reaches
+                .iter()
+                .zip(&known)
+                .zip(&slopes)
+                .zip(&lengths)
+                .zip(&rooms)
+                .enumerate()
+            {
+                let lean = |u: f64, f: &Frame| lean(i, u, f);
+                let c = self.alpha_over(first..end, places, *ends, (length, room), &lean)?;
+                let (lo, hi) = c.param_bounds();
+                if let Some(e) = self.starts.get_mut(first) {
+                    e.alpha_slope = pull_at(&c, lo)?[1];
+                }
+                if let Some(e) = self.ends.get_mut(end - 1) {
+                    e.alpha_slope = -pull_at(&c, hi)?[1];
+                }
+                pulls.push((first, end, c));
             }
-            if let Some(e) = self.ends.get_mut(end - 1) {
-                e.alpha_slope = -pull_at(&c, hi)?[1];
-            }
-            pulls.push((first, end, c));
-        }
-        // a knot put beside one of `α`'s goes on it
-        self.places
-            .extend(pulls.iter().flat_map(|(_, _, c)| c.knots()));
-        self.places.sort_by(f64::total_cmp);
-        self.places.dedup();
+            // a knot put beside one of `α`'s goes on it
+            self.places
+                .extend(pulls.iter().flat_map(|(_, _, c)| c.knots()));
+            self.places.sort_by(f64::total_cmp);
+            self.places.dedup();
+            pulls
+        };
         // the cuts inside a reach take its value and slope, as vertices; those of one field to the
         // side's order are then passed by their run (`run_values`)
         for (first, end, c) in &pulls {
@@ -2978,6 +3003,10 @@ impl SidePlan {
             }
         }
         self.pulls = pulls;
+        if self.stand == Stand::Plain {
+            return run_values(self);
+        }
+        self.place_fade_ends()?;
         run_values(self)?;
         for (i, share) in shares.iter().enumerate() {
             if !share.none() {
@@ -2987,11 +3016,81 @@ impl SidePlan {
         self.lean_values()
     }
 
+    /// The pull of each reach on a plain side ([`SidePlan::stay_plain`]): `α` itself runs straight from
+    /// line to line, and `slopes`, the slope of the pull at the reaches' ends, are its by the length across.
+    fn plain_pulls(
+        &mut self,
+        reaches: &[(usize, usize)],
+        known: &[Vec<PullAt>],
+        slopes: &[[f64; 2]],
+    ) -> Result<Vec<(usize, usize, Curve)>> {
+        let mut pulls = Vec::new();
+        for ((&(first, end), places), ends) in reaches.iter().zip(known).zip(slopes) {
+            let (Some(a), Some(b)) = (places.first(), places.last()) else {
+                return Err(invalid("a pull with no values"));
+            };
+            let ends = [ends[0] / a.across, ends[1] / b.across];
+            if let Some(e) = self.starts.get_mut(first) {
+                e.alpha_slope = ends[0];
+            }
+            if let Some(e) = end.checked_sub(1).and_then(|k| self.ends.get_mut(k)) {
+                e.alpha_slope = -ends[1];
+            }
+            pulls.push((first, end, length_through(places, ends, |p| p.alpha)?));
+        }
+        Ok(pulls)
+    }
+
+    /// Puts the far ends of the fades among the side's places, so a knot a lean puts beside one goes on it. A
+    /// fade may end beside none of them: one from a joint at `4.5 + ε` ends at `5.5 + ε`, and with a lean's
+    /// knot at 5.5 a row held both, two knots where its products take one.
+    fn place_fade_ends(&mut self) -> Result<()> {
+        let missing = || invalid("a stretch without its rows");
+        // a run's fades are its end vertices' ([`run_fades`]), not its stretches'
+        let runs = runs(self);
+        let alone = (0..self.rows.len())
+            .filter(|i| !runs.iter().any(|(a, b)| a <= i && i < b))
+            .map(|i| (i, i + 1));
+        let spans: Vec<_> = alone.chain(runs.iter().copied()).collect();
+        for (first, end) in spans {
+            let last = end.checked_sub(1).ok_or_else(missing)?;
+            let lo = self.rows.get(first).ok_or_else(missing)?.bounds().0;
+            let hi = self.rows.get(last).ok_or_else(missing)?.bounds().1;
+            let f0 = self.fades.get(first).ok_or_else(missing)?[0];
+            let f1 = self.fades.get(last).ok_or_else(missing)?[1];
+            let ends = fade_ends(lo, hi, [f0, f1], &self.places);
+            let inside = ends.into_iter().filter(|u| lo < *u && *u < hi);
+            self.places.extend(inside);
+        }
+        self.places.sort_by(f64::total_cmp);
+        self.places.dedup();
+        Ok(())
+    }
+
     /// Leaves the rows as long as the free row has them where the edge turns towards the sheet, for a
     /// sheet laid out before its attachment (module notes, A turn towards the sheet). Called before
     /// [`SidePlan::follow`].
     pub fn keep_lengths(&mut self) {
         self.shortens = false;
+    }
+
+    /// Leaves the rows square to the edge beside a free end, but at the end itself where the side has a cut.
+    /// Called before [`SidePlan::follow`].
+    pub fn stand_square(&mut self) {
+        self.stand = Stand::Square;
+    }
+
+    /// Leaves the side plain: its rows square ([`SidePlan::stand_square`]), `α` straight from line to line,
+    /// nothing shortened, and the slopes at its joints as they come ([`super::slopes`] is not asked). Called
+    /// before [`SidePlan::follow`].
+    pub fn stay_plain(&mut self) {
+        self.stand = Stand::Plain;
+    }
+
+    /// Whether a row of the plan leans along the edge.
+    #[must_use]
+    pub fn leans(&self) -> bool {
+        self.leans.iter().any(Option::is_some)
     }
 
     /// How far a pull of 1 takes a row of stretch `i` from the edge: the sheet follows `T_1` alone over
@@ -3685,6 +3784,7 @@ fn plan_with(
         through,
         wrap: None,
         shortens: true,
+        stand: Stand::Leaning,
         depth: 1.0,
     };
     run_values(&mut plan)?;
@@ -4105,7 +4205,7 @@ fn rows_of(
             }
         })
         .collect();
-    let passed = if turned {
+    let passed = if turned && plan.stand != Stand::Plain {
         one_slope(
             &mut stretches,
             &between,
