@@ -208,6 +208,29 @@ pub(crate) fn length_with_unit(e: &str, units: &str, scale: f64, values: &BTreeM
     (written.len() <= 4096).then_some(written)
 }
 
+/// A clearance hole copied into another design whose bolt is a text parameter or words expression
+/// of its own design (#36051) keeps the size it has there, written out: a parameter of that name
+/// in the other design is none of its. One that followed the bolt keeps the diameter it has now,
+/// without its allowance, as a hole that stops following does.
+pub(crate) fn freeze_bolt(source: &solidcraft_doc::Document, feature: &mut solidcraft_doc::Feature) {
+    let follows = solidcraft_doc::hole_bolt_follows(feature);
+    let nominal = source.hole_nominal(feature).ok();
+    let FeatureKind::Hole { clearance: Some(bolt), diameter, thread: None, .. } = &mut feature.kind else { return };
+    if solidcraft_doc::hole_clearance::is_written_size(&bolt.size) {
+        return;
+    }
+    let Some(size) =
+        source.hole_bolt_size(&bolt.size, &source.param_values().0).ok().and_then(|now| solidcraft_doc::hole_clearance::clearance_size_name(&now))
+    else {
+        return;
+    };
+    bolt.size = size;
+    bolt.table_diameter = None;
+    if let Some(nominal) = nominal.filter(|_| follows) {
+        *diameter = nominal;
+    }
+}
+
 /// The configuration cell `cell`, a length typed in a design in `units`, written with that unit in
 /// it, for [`Document::preserve_configuration_units`]; `values` are its row's parameter values.
 /// None where the text stays: it reads the same in every unit, or has no place for the unit.
@@ -250,6 +273,14 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
     for e in kind.placement_lengths_mut() {
         if let Some(new) = rewritten(e) {
             *e = new.into();
+            changed = true;
+        }
+    }
+    // A clearance hole's record of the texts its length fields were given (#36051), rewritten as
+    // they are.
+    for e in kind.hole_record_texts_mut() {
+        if let Some(new) = rewritten(e) {
+            *e = new;
             changed = true;
         }
     }
@@ -415,6 +446,7 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for original in &copy.features {
         let mut feature = original.clone();
         let transform = transforms.get(&original.id).ok_or_else(|| bad(CMD, "missing copied sketch transform"))?;
+        freeze_bolt(&copy.doc, &mut feature);
         if copy.doc.units != s.doc.units {
             keep_foreign_units(&mut feature.kind, &copy.doc.units, &source_values);
         }
