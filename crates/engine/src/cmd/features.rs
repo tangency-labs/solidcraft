@@ -8803,6 +8803,42 @@ pub(super) fn drop_looks(doc: &mut solidcraft_doc::Document, names: &[String]) {
     }
 }
 
+/// The parts of the mesh conversion `id` that an edit gives other names than they had as `before`
+/// stay where they were moved to: a design of an earlier version keeps that by the body's name. All
+/// are read before any is written, as two names can be exchanged. A name another body has is left
+/// alone: the part gets another one once it is built.
+pub(super) fn carry_places_to_renamed_parts(s: &mut Session, id: u64, before: &[String]) {
+    if s.doc.body_offsets.is_empty() {
+        return;
+    }
+    let Some(f) = s.doc.feature(id) else { return };
+    let FeatureKind::MeshConvert { body, .. } = &f.kind else { return };
+    let first = |i: usize, name: &String| f.body_names.iter().position(|other| other == name) == Some(i);
+    let elsewhere = |name: &String| {
+        s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name)
+            || (*name != body.0 && s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name)))
+    };
+    let renamed: Vec<(String, String)> = before
+        .iter()
+        .zip(&f.body_names)
+        .enumerate()
+        .filter(|(i, (old, new))| old != new && !old.is_empty() && !new.is_empty() && first(*i, new))
+        .filter(|(_, (old, new))| !elsewhere(old) && !elsewhere(new))
+        .map(|(_, (old, new))| (old.clone(), new.clone()))
+        .collect();
+    if renamed.is_empty() {
+        return;
+    }
+    let offsets = &mut s.doc_mut().body_offsets;
+    let places: Vec<_> = renamed.iter().map(|(old, _)| offsets.remove(old)).collect();
+    for ((_, new), place) in renamed.into_iter().zip(places) {
+        match place {
+            Some(place) => offsets.insert(new, place),
+            None => offsets.remove(&new),
+        };
+    }
+}
+
 /// Names that an edit gave to other parts than before (two exchanged, or each moved on by one) take
 /// the looks along: each part keeps its material, appearance and identification colour, whatever its
 /// name is now. All are read before any is written. A column of the active configuration goes by the

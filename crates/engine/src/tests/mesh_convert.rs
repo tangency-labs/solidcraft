@@ -2056,6 +2056,25 @@ fn a_body_named_as_a_moved_part_while_suppressed_stays_where_it_is() {
     assert_eq!(format!("{:?}", place(&s, "Mesh (2)")), format!("{before:?}"));
 }
 
+/// #38132 review: two parts that exchange names in the History stay where they are, one of them
+/// moved away in a design of an earlier version.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn parts_that_exchange_names_stay_where_they_are() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","replace_source":false}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B"]}}));
+    let away = solidcraft_doc::rigid(Vec3::new(0.0, 30.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("B".into(), away);
+    s.refresh();
+    let place = |s: &Session, name: &str| format!("{:?}", s.world_state().unwrap().body(name).unwrap().mesh().bounds());
+    let before = [place(&s, "A"), place(&s, "B")];
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["B","A"]}}));
+    assert_no_errors(&s);
+    assert_eq!([place(&s, "B"), place(&s, "A")], before);
+}
+
 /// #38132 review: a suppressed conversion beside its kept mesh is given a name for its second part
 /// that the first one's default takes. Built again, the part gets another name, and its material
 /// with it; nothing stays under the name it asked for.

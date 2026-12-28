@@ -3780,6 +3780,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let note = note.or_else(|| moved_onto_its_rails(s, id, on_its_rails));
         return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
+    if converts && set.get("body_names").is_some() {
+        // Before it is built: where a part stands is read by its name.
+        super::features::carry_places_to_renamed_parts(s, id, if converted_before.is_empty() { &f.body_names } else { &converted_before });
+    }
     s.refresh();
     // The edits of its run before it are evaluated with it: one of them failing fails the run.
     if let Some(e) = s.take_deferred_edit_error() {
