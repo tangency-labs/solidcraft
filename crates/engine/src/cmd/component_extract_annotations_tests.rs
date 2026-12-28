@@ -103,6 +103,12 @@ fn read(s: &mut Session) -> Vec<(String, u64, String)> {
     planes.chain(list["items"].as_array().unwrap().iter().map(|v| row(v, "kind"))).collect()
 }
 
+/// What `annotation.check` says about the design.
+fn findings(s: &mut Session) -> Vec<String> {
+    let checked = run(s, "annotation.check", json!({}));
+    checked["findings"].as_array().unwrap().iter().map(|f| f["why"].as_str().unwrap().to_string()).collect()
+}
+
 fn ok(rows: &[(&str, u64)]) -> Vec<(String, u64, String)> {
     rows.iter().map(|(name, component)| (name.to_string(), *component, "ok".to_string())).collect()
 }
@@ -121,6 +127,7 @@ fn an_extracted_file_has_the_components_own_annotations_notes_and_selections() {
     let dir = crate::tests::Folder::new("extract-annotations");
     let (mut s, unit, pin) = assembly();
     let file = dir.path("unit.sc");
+    let mut before = findings(&mut s);
     let out = run(&mut s, "component.extract", json!({"component": unit, "path": file}));
     let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(notices, ["datum C on Side stays in this design: what it is on is not in unit"]);
@@ -133,7 +140,10 @@ fn an_extracted_file_has_the_components_own_annotations_notes_and_selections() {
         ok(&[("Side", 0), ("Top", 0), ("Pin side", pin), ("dimension", 0), ("datum", 0), ("datum", 0), ("frame", 0), ("frame", 0), ("datum", pin)]);
     want.sort();
     assert_eq!(rows, want);
-    assert_eq!(run(&mut part, "annotation.check", json!({}))["findings"], json!([]));
+    // The frame on the unit's plane for the pin's face is found as it was in the assembly, and nothing else.
+    before.retain(|why| !why.contains("`Base`"));
+    assert_eq!(before, [format!("body `PinBody` belongs to component {pin}, and its plane to component {unit}")]);
+    assert_eq!(findings(&mut part), [format!("body `PinBody` belongs to component {pin}, and its plane to component 0")]);
     let list = run(&mut part, "annotation.list", json!({}));
     for item in list["items"].as_array().unwrap().iter().filter(|item| !item["record"]["controls"]["face"].is_null()) {
         let on_pin = item["references"][0]["body"] == "PinBody";
