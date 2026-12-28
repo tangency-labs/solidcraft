@@ -408,6 +408,7 @@ mod tests {
     /// alone) and the knob is fixed to it.
     const JOINTED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/jointed.FCStd");
     const TIED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/tied.FCStd");
+    const NESTED_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/nested.FCStd");
     const BLOCK_FCSTD: &[u8] = include_bytes!("fixtures/block.FCStd");
 
     fn joints(bytes: &[u8], name: &str) -> AssemblyJoints {
@@ -507,6 +508,25 @@ mod tests {
         let mut off_axis = link(by_name("Loose")).1.map(f64::abs);
         off_axis.sort_by(f64::total_cmp);
         assert!(off_axis.iter().zip([0.0, 15.0, 25.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{off_axis:?}");
+    }
+
+    /// `make_nested_fcstd.py`'s file: the assembly "Sub" inside the top assembly has a hinge
+    /// between its flag and its post, and the top assembly fixes its base to that post.
+    #[test]
+    fn a_joint_left_out_on_a_part_inside_another_holds_every_part_down_to_it() {
+        let read = joints(NESTED_FCSTD, "nested.FCStd");
+        let [hinge] = read.joints.as_slice() else { panic!("one joint: {read:?}") };
+        assert_eq!(hinge.name, "Hinge");
+        assert_eq!([hinge.sides[0].part.name.as_str(), hinge.sides[1].part.name.as_str()], ["Flag", "Post"]);
+        assert_eq!(read.warnings, ["joint Weld was not imported: fixed joints are not imported yet"]);
+
+        // The fixed joint ties the base, the assembly the post is in, and the post itself.
+        let mut held: Vec<&str> = read.held.iter().map(|p| p.name.as_str()).collect();
+        held.sort_unstable();
+        assert_eq!(held, ["Base", "Post", "Sub"]);
+        assert!(!read.held_unknown);
+        let post = read.held.iter().find(|p| p.name == "Post").unwrap();
+        assert!(post.placement[3].iter().zip([40.0, 20.0, 10.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{:?}", post.placement);
     }
 
     #[test]

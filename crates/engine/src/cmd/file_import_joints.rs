@@ -406,6 +406,39 @@ mod tests {
         assert!(find(&parts, &of_file("Frame", turned)).is_err());
     }
 
+    /// A joint on a part that places other parts is left out, and both its parts stay held: here
+    /// the knob, which the import keeps in the rigid group, hinged on the file's assembly, which
+    /// places every part of it.
+    #[test]
+    fn a_joint_on_a_part_that_places_other_parts_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-import-joints-container-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jointed.FCStd");
+        std::fs::write(&path, include_bytes!("../../../io/src/native_cad/fixtures/jointed.FCStd")).unwrap();
+        let mut s = Session::default();
+        let r = s.execute("file.insert_step", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+        let (component, top) = (r["component"].as_u64().unwrap(), r["occurrence"].as_u64());
+        let knob = s.doc.occurrences.iter().find(|o| s.doc.components.iter().any(|c| c.id == o.component && c.name == "Knob")).unwrap().id;
+        assert!(s.doc.rigid_group_holding(knob).is_some());
+
+        // Both frames on the centre of the base's top face, where the knob stands.
+        let side = |part: JointPart| solidcraft_io::JointSide { part, frame: at(50.0, 30.0, 10.0) };
+        let probe = FileJoint {
+            name: "Probe".into(),
+            kind: FileJointKind::Revolute,
+            sides: [side(of_file("Knob", at(45.0, 25.0, 10.0))), side(of_file("Assembly", IDENTITY))],
+            turn: None,
+            slide: None,
+            suppressed: false,
+        };
+        let file = AssemblyJoints { joints: vec![probe], ..AssemblyJoints::default() };
+        let mut warnings = Vec::new();
+        assert_eq!(add(&mut s, component, top, &file, &mut warnings), Ok(Vec::new()), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("Probe") && w.contains("its part Assembly places other parts")), "{warnings:?}");
+        assert!(s.doc.rigid_group_holding(knob).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A turn the file has outside a limit by whole turns is the same turn inside it; one that
     /// no whole turn puts inside stays as it is.
     #[test]

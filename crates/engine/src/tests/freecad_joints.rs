@@ -7,6 +7,9 @@
 //! `tied.FCStd` (`make_tied_fcstd.py`) has joints that cannot all come in: a bracket fixed to the
 //! grounded base with an arm hinged on it, a carriage outside its slider's limits, a part off
 //! its hinge's axis and a joint that is switched off. No part of it may come loose or move.
+//!
+//! `nested.FCStd` (`make_nested_fcstd.py`) holds an assembly in its assembly: a flag hinged on a
+//! post in the inner one, and the post fixed to the grounded base by a joint of the outer one.
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -17,6 +20,7 @@ use crate::*;
 
 const JOINTED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/jointed.FCStd");
 const TIED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/tied.FCStd");
+const NESTED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/nested.FCStd");
 
 /// `jointed.FCStd` in a fresh temp directory.
 fn file(tag: &str) -> (std::path::PathBuf, String) {
@@ -235,6 +239,36 @@ fn a_part_tied_by_a_joint_left_out_stays_held() {
     // A quarter turn of the hinge turns the arm alone about the bracket's centre (50, 30).
     run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
     assert_eq!(boxes(&s), tied_boxes([45.0, 0.0, 30.0, 55.0, 60.0, 40.0]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A part inside an assembly inside the assembly stays held when the outer assembly ties it by a
+/// joint that does not come in: the inner assembly's hinge frees the flag, not the post that the
+/// outer assembly fixes to the base.
+#[test]
+fn a_part_inside_an_inner_assembly_stays_held_by_a_joint_left_out() {
+    let (dir, path) = written("nested", "nested.FCStd", NESTED_FCSTD);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["joints_added"].as_array().map(Vec::len), Some(1), "{r}");
+    let hinge = joint(&s, "Hinge");
+    assert_eq!((part(&s, hinge.a.occurrence), part(&s, hinge.b.occurrence)), ("Flag".to_string(), "Post".to_string()));
+    assert!(close(hinge.values[0], 0.0), "{:?}", hinge.values);
+
+    let top = r["occurrence"].as_u64().unwrap();
+    for o in s.doc.occurrences.iter().filter(|o| o.id != top) {
+        assert_eq!(s.doc.rigid_group_holding(o.id).is_none(), part(&s, o.id) == "Flag", "{}", o.name);
+    }
+    // The base, the post on it and the flag on the post, as FreeCAD has them.
+    let boxes_with = |flag: [f64; 6]| {
+        let mut want = vec![um([0.0, 0.0, 0.0, 100.0, 60.0, 10.0]), um([40.0, 20.0, 10.0, 60.0, 40.0, 30.0]), um(flag)];
+        want.sort();
+        want
+    };
+    assert_eq!(boxes(&s), boxes_with([20.0, 25.0, 30.0, 80.0, 35.0, 40.0]));
+    // A quarter turn of the hinge turns the flag alone about the post's centre (50, 30).
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert_eq!(boxes(&s), boxes_with([45.0, 0.0, 30.0, 55.0, 60.0, 40.0]));
     let _ = std::fs::remove_dir_all(dir);
 }
 
