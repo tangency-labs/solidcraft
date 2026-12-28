@@ -382,3 +382,93 @@ fn a_bracket_cut_through_its_corner_edge_moves_its_foot() {
         }
     }
 }
+
+/// The volume under z = 60 over the polygon `plan` and above a floor that folds along the line
+/// through `corner` square to `across`: it rises by `slopes[0]` a unit up to the line and by
+/// `slopes[1]` after it. Each side of the line is a prism with a slanted end: its area times its
+/// height over its middle.
+fn over_a_folded_floor(
+    plan: &[[f64; 2]],
+    corner: [f64; 2],
+    across: [f64; 2],
+    slopes: [f64; 2],
+) -> f64 {
+    let past = |p: [f64; 2]| (p[0] - corner[0]) * across[0] + (p[1] - corner[1]) * across[1];
+    let mut sum = 0.0;
+    for (side, slope) in [(-1.0, slopes[0]), (1.0, slopes[1])] {
+        let mut kept: Vec<[f64; 2]> = Vec::new();
+        for (&p, &q) in plan.iter().zip(plan.iter().cycle().skip(1)) {
+            let (a, b) = (side * past(p), side * past(q));
+            if a >= 0.0 {
+                kept.push(p);
+            }
+            if a * b < 0.0 {
+                let t = a / (a - b);
+                kept.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+            }
+        }
+        let Some((&o, rest)) = kept.split_first() else {
+            continue;
+        };
+        for (&p, &q) in rest.iter().zip(rest.iter().skip(1)) {
+            let area = ((p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])) / 2.0;
+            let middle = (past(o) + past(p) + past(q)) / 3.0;
+            sum += area * (60.0 - slope * middle);
+        }
+    }
+    sum
+}
+
+/// A block with an inside corner at (20, 0) whose floor folds along a line through that corner, 0.3
+/// or 1 degree off the wall beside it. The line goes on past the corner, so each half of the fold
+/// runs in the plane of the floor beyond, and the end of a half was looked for where three planes
+/// meet that share the line: anywhere on it, up to 0.04 off the corner. Moved out 1.5, the wall was
+/// refused for the gap (tangency-labs/solidcraft#42524).
+#[test]
+fn a_wall_beside_a_fold_that_runs_almost_along_it_moves_out() {
+    let plan = |d: f64| {
+        // the wall from (20, 0) to (30, -25) moved out by d meets y = 0 and x = 30 there
+        let slide = d * 725.0_f64.sqrt();
+        [
+            [0.0, 0.0],
+            [20.0 - slide / 25.0, 0.0],
+            [30.0, -25.0 - slide / 10.0],
+            [30.0, 45.0],
+            [0.0, 45.0],
+        ]
+    };
+    let turn = 10.0_f64.atan2(25.0);
+    for (off, slopes) in [(0.3_f64, [-0.2, 0.5]), (1.0, [0.1, 0.4])] {
+        let angle = turn + off.to_radians();
+        let across = [angle.cos(), angle.sin()];
+        let side = Plane {
+            origin: Vec3::new(20.0, 0.0, 0.0),
+            x: Vec3::new(across[0], across[1], 0.0),
+            y: Vec3::Z,
+        };
+        let floor = [
+            [-90.0, -90.0 * slopes[0]],
+            [0.0, 0.0],
+            [90.0, -90.0 * slopes[1]],
+            [90.0, 60.0],
+            [-90.0, 60.0],
+        ];
+        // z = slope * distance before the line, and -slope * distance after it
+        let height = [slopes[0], -slopes[1]];
+        let corner = [20.0, 0.0];
+        let b = combine(
+            prism(&Plane::XY, &plan(0.0), -480.0, 480.0),
+            prism(&side, &floor, -450.0, 450.0),
+            BooleanOp::Intersect,
+        );
+        is_right(&b, over_a_folded_floor(&plan(0.0), corner, across, height));
+        for d in [0.5, 1.5, 3.0] {
+            let b = b.copy().unwrap();
+            let order = b.to_record().unwrap().1;
+            let wall = b.face_at(&order, [25.0, -12.5, 30.0], 1e-3).unwrap();
+            offset_faces(&b, &order, &[wall.expect("a wall")], d)
+                .unwrap_or_else(|e| panic!("{off} degrees, out by {d}: {e:?}"));
+            is_right(&b, over_a_folded_floor(&plan(d), corner, across, height));
+        }
+    }
+}

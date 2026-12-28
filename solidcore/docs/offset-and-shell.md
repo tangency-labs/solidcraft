@@ -716,6 +716,20 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   regions kept, a pocket of the cavity was lost, and the offset is refused. The margin is ten
   times the largest tolerance at stake (the offsets' approximation tolerance, and the body's and
   the offset's tolerances). A lost pocket that no point reaches still passes.
+  Any inward shell can lose its hollow so, not only one with such a rebuild: a wall that the merge
+  does not close is dropped, and another closed region hides the loss. A row of bosses whose
+  hollows the wall parts leaves the top's inset open, and the inset of a pocket cut up from below
+  passes the top's and closes a ring with it (solidcraft#40635). So every inward shell is also
+  asked beside each of its walls (`cavity::hollow_lost_beside_a_wall`), by points on which no wall
+  has a hold however far it runs on past its edges: each lies the wall and a margin or more behind
+  every wall's whole plane, cylinder, cone, sphere or torus, or in front of it. That leaves out
+  the mitres, the wall beside a leaning opening and the middle between two parted bosses, all
+  farther than the wall from the trimmed faces and still rightly solid, so these points need no
+  second look near a sharp corner. A body with a wall on any other surface is not asked this. Two
+  losses still pass: one around which every wall has some hollow left elsewhere (each wall's points
+  are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
+  run on holds every point in it
+  (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
@@ -1063,6 +1077,17 @@ move is refused and the part stays as it was. Two cases still leave the round wh
 that is no round hole, and a hole that leaves a strip of the moved side beside the round, which is
 then a face of its own.
 
+**A round that rests on an edge** (tangency-labs/solidcraft#42589). At a wall's foot, on a ledge
+narrower than the ball, the round is tangent to the wall alone and ends on the ledge's edge
+(`generic-blend.md`), so it is no blend that follows, and the move left it as it was, or cut or
+carried it on. Where the ball sits hangs on the wall, on the ledge and on the face past the edge.
+`offset_faces/edge_rests.rs` finds such a face from its definition (a support that has shrunk to a
+curve) or, a straight round being stored as its cylinder, from its shape: a concave cylinder or
+torus that is tangent to a wall and ends along its length on a sharp edge, and lies on no floor. An
+arc somebody drew there looks the same, so `rounds_left_on_edges` only names the faces, and the
+application, which knows that a fillet made one, refuses the move before it starts. A turn about the
+edge itself leaves the ball where it is. Test: `offset_side_beside_foot_round.rs`.
+
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane not square to the pull turns about its
 line on the neutral plane until its angle with the pull is its own lean plus the draft angle (a
 side parallel to the pull ends at the draft angle); a cone or cylinder about the
@@ -1335,6 +1360,22 @@ the far side's cavity ending under material whose own inset left none there, a w
 than the one asked for. From the wall at which N1's and N2's insets no longer meet at all
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
+
+**A hole across the rim whose wall reaches the side's** (`offset_executive/lost_bores.rs`). A
+hole of radius r, its axis along the opening's plane P and a depth d below it, parts the plane
+face there into the opening and a closed piece, the cap. Once the hole's offset (radius r + w)
+reaches the inset of the body's side, the cap's inset has shrunk to a point or to nothing, and
+the offset is refused, or closes with only a piece of the hole's wall. For a hole of radius 4 at
+y = 12 in a bar of radius 20 that is from a wall of 2, where 12 + 4 + w = 20 - w. So where a hole
+parts P, the cavity is first made apart from the caller. If it is nowhere nearer than w to the
+body's outside (`wall_kept`), the ordinary offset runs. Otherwise two pieces are cut from it: the
+step, all that lies past the hole's axis on the cap's side and nearer to P than w, and the
+cylinder of radius r + w along the hole. No point of either belongs to the cavity: the way
+straight up from the step, and towards the axis from the cylinder, leaves the body within w
+through a wall that is not open. The result stands only where `wall_kept` then holds; if not, the
+ordinary offset runs as before. A hole that leans against P, or ends in the body, is left to the
+ordinary offset (`shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole`,
+`solidcore-ops/src/offset/tests.rs`).
 
 **An opening the wall covers** (`offset_executive/covered_opening.rs`). An open face O on a
 plane P runs between a concave edge, with a face that stands on it, and a convex edge, with a

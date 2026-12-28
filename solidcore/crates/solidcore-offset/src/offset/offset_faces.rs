@@ -201,6 +201,7 @@ use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
 mod cut_rounds;
+mod edge_rests;
 mod holes;
 pub mod lumps;
 mod pockets;
@@ -210,7 +211,9 @@ mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 pub(crate) use cut_rounds::holes_cut_a_round_beside;
+pub use edge_rests::{may_rest_on_edges, rounds_left_on_edges};
 pub use slide::slide_out_with_fillets;
+pub use through_holes::close_openings;
 
 const OP: &str = "offset::offset_faces";
 
