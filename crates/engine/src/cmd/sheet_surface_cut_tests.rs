@@ -1132,7 +1132,7 @@ impl Flanged {
 }
 
 /// A slot across the middle splits the bend line, but the zone still spans both ends.
-/// A cut across its full length leaves no zone to report between the two panels.
+/// A cut across its full length leaves a null entry and no bend line.
 #[test]
 fn bend_zone_has_one_box_for_both_stretches_and_none_when_removed() {
     let f = Flanged::new();
@@ -1149,7 +1149,39 @@ fn bend_zone_has_one_box_for_both_stretches_and_none_when_removed() {
 
     let removed = report([-5.0, f.length + 5.0]);
     assert_eq!(removed["bends"], json!([]), "{removed}");
-    assert_eq!(removed["bend_zones"], json!([]), "{removed}");
+    assert_eq!(removed["bend_zones"], json!([null]), "{removed}");
+}
+
+/// The two 90° bends start 5 mm (R + T) in from opposite edges of the 60 mm plate.
+/// The cut spans the first zone (y = 5 − 1.8π to 5), clear of the second at y = 55.
+#[test]
+fn bend_zone_keeps_its_index_when_the_first_bend_is_cut_away() {
+    let mut s = flanged_default_plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 60, 2.5]], "height": 20}));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "solid.box", json!({"corner": [-5, -5, -1], "length": 110, "width": 15, "height": 5, "operation": "cut"}));
+
+    let f = flat(&mut s);
+    assert_eq!(f["bends"].as_array().unwrap().len(), 1, "{f}");
+    assert_eq!(f["bends"][0]["bend"], 2, "{f}");
+    let [first, second]: [Option<[f64; 4]>; 2] = serde_json::from_value(f["bend_zones"].clone()).unwrap();
+    assert_eq!(first, None, "{f}");
+    let allowance = PI / 2.0 * (2.5 + 0.44 * 2.5);
+    for (got, want) in second.unwrap().into_iter().zip([0.0, 100.0, 55.0, 55.0 + allowance]) {
+        assert!((got - want).abs() < 1e-7, "{got} vs {want}: {f}");
+    }
+
+    let summary = run(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    assert_eq!(summary["bend_zones"], f["bend_zones"]);
+    let schema = crate::schema::output_schema_for::<crate::schema::sheet::FlatPatternResult>();
+    for reply in [&f, &summary] {
+        assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), reply), "{reply}");
+    }
+    crate::drawing_view::flat_from(&f, Default::default(), 0.0, "drawing.view.flat").unwrap();
+    let table = run(&mut s, "sheet.export_bend_table", json!({"format": "json"}));
+    assert_eq!(table["bends"], 1);
+    let exported: Value = serde_json::from_str(table["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exported["bend_zones"], f["bend_zones"]);
 }
 
 /// Exercise the reader directly, without building thousands of folded hole walls.

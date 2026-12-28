@@ -683,10 +683,9 @@ pub(crate) fn join_pieces(pieces: &[(Piece, Region2)], work: &mut FlatWork) -> R
 }
 
 impl SurfaceSheet {
-    /// On the shown flat, one box per zone with material left, in bend order. A slot can split the
-    /// center line into several stretches, all within the same zone. A cut that takes
-    /// the entire zone leaves no box.
-    pub fn bend_zone_bounds(&self) -> Vec<Aabb2> {
+    /// On the shown flat, one entry per bend in bend order. A slot can split the center line
+    /// into several stretches within one box. A cut that takes the entire zone leaves `None`.
+    pub fn bend_zone_bounds(&self) -> Vec<Option<Aabb2>> {
         // Use the same grid and exact queries as the flat. Reading its boundaries
         // keeps even the holes carried past the booleans in `join_pieces` out of
         // the boolean's size cap.
@@ -694,9 +693,7 @@ impl SurfaceSheet {
         let mut boxes = Vec::with_capacity(self.bends.len());
         for bend in &self.bends {
             let bounds = clip.bounds(&on_grid(&bend.zone), &self.regions);
-            if !bounds.is_empty() {
-                boxes.push(bounds);
-            }
+            boxes.push((!bounds.is_empty()).then_some(bounds));
         }
         boxes
     }
