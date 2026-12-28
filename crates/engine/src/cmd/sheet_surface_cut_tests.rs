@@ -4244,3 +4244,39 @@ fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
+
+/// #42424: an L, shortened by a cut across its bend, a flange on the cut edge and a flange on the
+/// end of that one. Laid flat the second reaches over what the cut took, and was clipped or lost.
+#[test]
+fn a_flange_on_a_flange_on_a_cut_edge_is_whole() {
+    for cut in [5.0, 25.0, 30.0] {
+        let mut s = session();
+        rule(&mut s, "R", 1.0, 0.3, 1.0, 0.5);
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 30], [0, 0], [100, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "contour", "sketch": "S", "curves": ["l1", "l2"], "distance": "100 mm", "orientation": "side1", "name": "Base"}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "C", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, -5], [105, -5], [105, cut], [-5, cut]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "C", "operation": "cut", "through_all": true, "through_all2": true, "name": "Cut"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[50, cut, -1]], "angle": "90 deg", "height": "20 mm", "position": "inside", "start_setback": "20 mm", "end_setback": "20 mm", "name": "F1"}),
+        );
+        let volume = |s: &Session| solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).map_or(f64::NAN, |m| m.volume);
+        let before = volume(&s);
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[50, cut, -20]], "angle": "90 deg", "height": "12 mm", "position": "inside", "name": "F2"}),
+        );
+        let added = volume(&s) - before;
+        assert!((added - 611.02).abs() < 0.05, "cut to {cut}: F2 adds {added}");
+    }
+}
