@@ -16,7 +16,8 @@
 //! One offset that is within [`FAR_FROM_THE_SIZE`] on every edge is never given up for a
 //! refusal: it stands where the held chain is further off, or does not build. So it does on a chain
 //! that turns a little from one edge into the next, however far off it is: held chamfers seldom
-//! close up over a kink.
+//! close up over a kink. And so on one that runs on into a round whose net is not near enough to the
+//! round for a held chamfer to be built on it: none is, at any size.
 //!
 //! Not upstream (solidcore's). No recursion.
 
@@ -200,9 +201,10 @@ pub(super) enum Hold {
 pub(super) struct May {
     /// Whether the members are all the chain has: no edge of it has another size.
     pub(super) one_chamfer: bool,
-    /// Whether each edge runs on into the next with no kink. Where one does not, one pair of offsets
-    /// may always stand in.
-    pub(super) smooth: bool,
+    /// Whether a chain that one pair of offsets makes another size is held or refused: each edge runs
+    /// on into the next with no kink, between faces a held chamfer is built on. Where that is not
+    /// so, one pair of offsets may always stand in.
+    pub(super) held_or_refused: bool,
     /// When it is held though one pair may stand in.
     pub(super) hold: Hold,
 }
@@ -215,8 +217,9 @@ pub(super) struct May {
 /// held; else only where that brings its worst distance nearer to the one asked. Held it keeps
 /// within [`HELD_NEAR_THE_SIZE`] on the others, or, where the one pair may stand in and is further
 /// off, within [`FAR_FROM_THE_SIZE`]. Where it cannot be, it is built with the one pair as before:
-/// but where that also leaves an edge of a smooth chain more than [`FAR_FROM_THE_SIZE`] off, the
-/// longest edge's size is not given up for it, and it is refused.
+/// but where that also leaves an edge more than [`FAR_FROM_THE_SIZE`] off, on a chain that may be
+/// refused ([`May::held_or_refused`]), the longest edge's size is not given up for it, and it is
+/// refused.
 pub(super) fn plan(members: &[Member], asked: [f64; 2], one: [f64; 2], tol: f64, may: May) -> Plan {
     let steady = || members.iter().filter(|m| m.steady);
     let nothing_to_say = Plan::OneOffset { narrow: None };
@@ -246,7 +249,7 @@ pub(super) fn plan(members: &[Member], asked: [f64; 2], one: [f64; 2], tol: f64,
     // An edge measured at its own wedge has the size a chain of such edges alone may have: what a
     // face that bends then takes it off is no fault of the chain's.
     let another_size = worst(longest).min(by_wedge(longest)) > NEAR_THE_SIZE;
-    let needed = another_size && with_one > FAR_FROM_THE_SIZE && may.smooth;
+    let needed = another_size && with_one > FAR_FROM_THE_SIZE && may.held_or_refused;
     let chosen = |held: f64| match may.hold {
         Hold::Nearer => another_size || held < with_one,
         Hold::AnotherSize => another_size,
@@ -319,7 +322,7 @@ mod tests {
 
     const FREE: May = May {
         one_chamfer: true,
-        smooth: true,
+        held_or_refused: true,
         hold: Hold::Nearer,
     };
     const AGAIN: May = May {
@@ -365,7 +368,7 @@ mod tests {
     #[test]
     fn a_chain_with_a_kink_is_never_refused_for_its_size() {
         let kinked = |may| May {
-            smooth: false,
+            held_or_refused: false,
             ..may
         };
         let d = [0.384; 2];

@@ -4971,3 +4971,155 @@ fn chamfers_that_meet_past_narrow_end_faces_leave_the_body_unchanged() {
     assert!(made.is_err(), "{made:?}");
     assert_eq!(body.to_record().unwrap().0, before);
 }
+
+/// The cylinder `b` of radius 60 and height 30 about z, the rim of its top rounded `ends` at (60, 0)
+/// and `middle` across from there, less `tool`.
+fn notched_variable_round(b: Body, [ends, middle]: [f64; 2], tool: Body) -> Body {
+    use solidcore_ops::BooleanOp;
+    let (big, high) = (60.0, 30.0);
+    let rim = edge_at(&b, [0.0, big, high]);
+    let (knots, radii) = ([0.0, 0.0, 0.5, 1.0, 1.0], [ends, middle, ends]);
+    blend::fillet_variable_from(&b, rim, [big, 0.0, high], 1, &knots, &radii).unwrap();
+    solidcore_ops::boolean::boolean(b, tool, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// SolidCraft #38782: a chamfer of 0.5 on the edge of a notch that runs on over a variable round
+/// and down the cylinder, as in the part of `variable-round-notched-0.73.0.sc`. No held chamfer is
+/// built on that round, whose net is further from it than the chamfer's tolerance, so refusing one
+/// offset for the chain refused every size.
+///
+/// With a flat wall at `x` the offset is that of the top's edge, a right angle: 0.5 off the wall and
+/// off the cylinder. Its section at the upright edge has its centre `C` at `x - 0.5`, `R - 0.5` from
+/// the axis, one foot level with `C` on the wall and the other on the cylinder in line with `C`,
+/// and takes the triangle of the edge and the feet and the sliver of the cylinder over its chord:
+/// 1.26 times the size asked at `x` = -6.6, and 0.81 at 6.6, which is told of as narrow, the setback
+/// `0.5 cot(w / 2)` where the faces meet at `w = 90 degrees + asin(x / R)`.
+///
+/// In a round notch of radius 15 whose axis lies on the rim the upright is the sharper edge, at
+/// `w = acos(15 / 2R)`, and has its size; the top's keeps `0.5 tan(w / 2)`, which is told of.
+#[test]
+fn a_chamfer_over_a_round_no_held_one_is_built_on_keeps_one_offset() {
+    all_fixes();
+    let (big, high, d) = (60.0_f64, 30.0, 0.5);
+    let chamfered = |b: &Body, at: [f64; 3], what: &str| {
+        let chain = solidcore_ops::tangent_chain(b, None, &[edge_at(b, at)], &[], 0.17).unwrap();
+        let _ = blend::take_narrow_rim_chamfer();
+        let sizes = vec![d; chain.members.len()];
+        let filled = Corners::Filled;
+        blend(b, Blend::Chamfer, &chain.members, &sizes, &[], filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        blend::take_narrow_rim_chamfer()
+    };
+    for x in [-6.6_f64, 6.6] {
+        let what = format!("wall at {x}");
+        let tool = make_box([x, 49.8, 9.0], [13.2, 60.0, 60.0]).unwrap();
+        let drum = solidcore_ops::make_cylinder([0.0; 3], big, high).unwrap();
+        let b = notched_variable_round(drum, [1.405, 1.605], tool);
+        let out = (big * big - x * x).sqrt();
+        let within = |b: &Body| {
+            let slab = make_box([x - 6.0, 55.0, 12.0], [6.5, 20.0, 2.0]).unwrap();
+            let intersect = solidcore_ops::BooleanOp::Intersect;
+            let part = solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, intersect);
+            part.unwrap().unwrap().volume(1e-12).unwrap()
+        };
+        let before = within(&b);
+        let narrow = chamfered(&b, [x, 54.0, high], &what);
+        let level = ((big - d).powi(2) - (x - d).powi(2)).sqrt();
+        let foot = [(x - d) * big / (big - d), level * big / (big - d)];
+        let chord = det::hypot(foot[0] - x, foot[1] - out);
+        let arc = 2.0 * det::asin(chord / (2.0 * big));
+        let triangle = (out - level) * (x - foot[0]) / 2.0;
+        let want = 2.0 * (triangle + big * big * (arc - det::sin(arc)) / 2.0);
+        let taken = before - within(&b);
+        assert!((taken - want).abs() < 1e-5, "{what}: {taken}, not {want}");
+        let wedge = std::f64::consts::FRAC_PI_2 + det::asin(x / big);
+        let left = d * det::cos(wedge / 2.0) / det::sin(wedge / 2.0);
+        match narrow {
+            None => assert!(x < 0.0, "{what}: narrow and not told of"),
+            Some([width, asked]) => assert!(
+                x > 0.0 && asked == d && (width - left).abs() < 1e-6,
+                "{what}: {width} of {asked}, not {left}"
+            ),
+        }
+    }
+    let tool = solidcore_ops::make_cylinder([0.0, big, 9.0], 15.0, 60.0).unwrap();
+    let drum = solidcore_ops::make_cylinder([0.0; 3], big, high).unwrap();
+    let b = notched_variable_round(drum, [1.405, 1.605], tool);
+    let half = det::acos(15.0 / (2.0 * big)) / 2.0;
+    let left = d * det::sin(half) / det::cos(half);
+    let [width, asked] = chamfered(&b, [0.0, big - 15.0, high], "round notch").unwrap();
+    assert!(
+        asked == d && (width - left).abs() < 1e-6,
+        "round notch: {width} of {asked}, not {left}"
+    );
+}
+
+/// SolidCraft #38782: a round notch of radius 15 whose axis lies on the rim of a variable round. Its
+/// two upright edges end at different heights, so beside the higher one's top lies the lower one's,
+/// where the notch's wall meets the cylinder again. The largest chamfer that fits was read there as
+/// 0, and every size refused, where one offset had left 0.88 of it along the top.
+///
+/// Held, the band along the top's edge is a triangle of 0.5 by 0.5 turned about the notch's axis: at
+/// the radius `15 + s` it is `0.5 - s` high, and within 2 of the middle `2 (15 + s) asin(2 / (15 + s))`
+/// long. The upright edges are mirror images, and take the same.
+#[test]
+fn a_round_notch_in_a_variable_round_with_ends_at_two_heights_is_chamfered() {
+    all_fixes();
+    let (big, high, wall) = (60.0_f64, 30.0, 15.0);
+    let tool = solidcore_ops::make_cylinder([0.0, big, 9.0], wall, 60.0).unwrap();
+    // extruded from a circle that starts away from the round's, as a sketch's is: a round is stored
+    // near enough to its shape there for a held chamfer to be built on it
+    let circle = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: big,
+        start: 0.6131,
+        end: 0.6131 + 2.0 * std::f64::consts::PI,
+    };
+    let up = [0.0, 0.0, 1.0];
+    let drum = extrude(&[circle], up, high, 0.0, DraftCorner::Curvature, true).unwrap();
+    let whole = notched_variable_round(drum, [3.0, 3.1], tool);
+    let within = |b: &Body, at: [f64; 3], size: [f64; 3]| {
+        let slab = make_box(at, size).unwrap();
+        let intersect = solidcore_ops::BooleanOp::Intersect;
+        let part = solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, intersect);
+        part.unwrap().unwrap().volume(1e-12).unwrap()
+    };
+    for d in [0.2, 0.5] {
+        let b = whole.copy().unwrap();
+        let top = edge_at(&b, [0.0, big - wall, high]);
+        let chain = solidcore_ops::tangent_chain(&b, None, &[top], &[], 0.17).unwrap();
+        let sizes = vec![d; chain.members.len()];
+        blend(
+            &b,
+            Blend::Chamfer,
+            &chain.members,
+            &sizes,
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        let taken = |at, size| within(&whole, at, size) - within(&b, at, size);
+        let across = |s: f64| (d - s) * 2.0 * (wall + s) * det::asin(2.0 / (wall + s));
+        // Simpson's rule: what is integrated is a parabola to 1e-6 of itself
+        let want = d / 6.0 * (across(0.0) + 4.0 * across(d / 2.0) + across(d));
+        let along_top = taken([-2.0, 42.0, 29.0], [4.0, 4.0, 2.0]);
+        assert!(
+            (along_top - want).abs() < 1e-5,
+            "{d}: {along_top}, not {want}"
+        );
+        let left = taken([-20.0, 53.0, 12.0], [10.0, 10.0, 2.0]);
+        let right = taken([10.0, 53.0, 12.0], [10.0, 10.0, 2.0]);
+        let flat = d * d * det::sin(det::acos(wall / (2.0 * big)));
+        assert!((left - right).abs() < 1e-6, "{d}: {left} and {right}");
+        assert!(
+            (left / flat - 1.0).abs() < 0.05,
+            "{d}: {left} against {flat}"
+        );
+    }
+}

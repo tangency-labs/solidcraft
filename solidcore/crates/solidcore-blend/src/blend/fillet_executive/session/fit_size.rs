@@ -648,6 +648,20 @@ impl BallSearch {
         max: f64,
         ratio: Option<[f64; 2]>,
     ) -> Result<Option<(f64, f64, Point3)>> {
+        let touching = self.ball_and_foot(k, solver, lk, q, max, ratio)?;
+        Ok(touching.map(|(rho, chord, centre, _)| (rho, chord, centre)))
+    }
+
+    /// [`Self::ball_touching`], with where the ball touches the other face.
+    fn ball_and_foot(
+        &self,
+        k: &Kernel,
+        solver: &mut SolverObject,
+        lk: usize,
+        q: Point3,
+        max: f64,
+        ratio: Option<[f64; 2]>,
+    ) -> Result<Option<(f64, f64, Point3, Point3)>> {
         if lk > 1 {
             return Err(SolidError::blend(
                 OP,
@@ -725,7 +739,7 @@ impl BallSearch {
                 let Some(foot) = spine.foot(centre) else {
                     break;
                 };
-                return Ok(Some((rho, q.distance(foot), centre)));
+                return Ok(Some((rho, q.distance(foot), centre, foot)));
             }
             return Ok(None);
         }
@@ -798,7 +812,7 @@ impl BallSearch {
             // the fork's pdChord: h at rho again for its foot
             let _ = h(solver, rho)?;
             let chord = q.distance(foot_at);
-            return Ok(Some((rho, chord, q + n * (rho * ratio_k))));
+            return Ok(Some((rho, chord, q + n * (rho * ratio_k), foot_at)));
         }
         Ok(None)
     }
@@ -814,7 +828,23 @@ impl BallSearch {
         max: f64,
         ratio: Option<[f64; 2]>,
     ) -> Result<Option<(f64, f64, f64)>> {
-        let Some((rho, chord, centre)) = self.ball_touching(k, solver, lk, q, max, ratio)? else {
+        let through = self.ball_square_to_edge(k, target, solver, lk, q, max, ratio)?;
+        Ok(through.map(|ball| (ball.rho, ball.chord, ball.t)))
+    }
+
+    /// [`Self::ball_through_at`], with the ball's centre and where it touches the other face.
+    fn ball_square_to_edge(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        solver: &mut SolverObject,
+        lk: usize,
+        q: Point3,
+        max: f64,
+        ratio: Option<[f64; 2]>,
+    ) -> Result<Option<BallAtEdge>> {
+        let Some((rho, chord, centre, foot)) = self.ball_and_foot(k, solver, lk, q, max, ratio)?
+        else {
             return Ok(None);
         };
         let on_edge = |curve: &crate::curve::curve::Curve, ivl: Extent1d, closed: bool| {
@@ -832,7 +862,13 @@ impl BallSearch {
                 && (closed
                     || (dropped.parameter > ivl.min() + ends
                         && dropped.parameter < ivl.max() - ends));
-            Ok(found.then_some((rho, chord, dropped.parameter)))
+            Ok(found.then_some(BallAtEdge {
+                rho,
+                chord,
+                t: dropped.parameter,
+                centre,
+                foot,
+            }))
         };
         if let Some((curve, ivl, closed)) = &self.edge {
             return on_edge(curve, *ivl, *closed);
@@ -862,6 +898,62 @@ impl BallSearch {
             .ball_through_at(k, target, solver, lk, q, max, ratio)?
             .map(|(rho, chord, _)| (rho, chord)))
     }
+
+    /// [`Self::ball_through`] for a ball of two equal offsets that lies in the corner of the
+    /// filleted edge ([`in_the_edges_corner`]); `None` for one in another corner of the two faces.
+    fn ball_in_its_corner(
+        &self,
+        k: &Kernel,
+        target: &Brep,
+        solver: &mut SolverObject,
+        lk: usize,
+        q: Point3,
+        max: f64,
+    ) -> Result<Option<(f64, f64)>> {
+        let through = self.ball_square_to_edge(k, target, solver, lk, q, max, None)?;
+        let Some(ball) = through else {
+            return Ok(None);
+        };
+        let sizes = (ball.rho, ball.chord);
+        let Some((curve, _, _)) = &self.edge else {
+            return Ok(Some(sizes));
+        };
+        let on_edge = curve.evaluate_point(k, ball.t)?;
+        Ok(in_the_edges_corner([q, ball.foot], ball.centre, on_edge).then_some(sizes))
+    }
+}
+
+/// A ball through a point of one face that touches the other ([`BallSearch::ball_through_at`]).
+struct BallAtEdge {
+    rho: f64,
+    /// The distance between its two contacts.
+    chord: f64,
+    /// The filleted edge's parameter where its centre lies square to it.
+    t: f64,
+    centre: Point3,
+    /// Where it touches the other face.
+    foot: Point3,
+}
+
+/// Whether a ball about `centre` that touches two faces at `feet` lies in the corner they make at
+/// `on_edge`, the point of their edge nearest to it, and not in another they make further on: a
+/// round notch's wall comes back onto the cylinder it is cut into, and there a ball as small as one
+/// likes touches both.
+///
+/// The faces' tangents at the feet meet at a point `A`, as far from each foot. The line from `A`
+/// through a corner of two circles meets both circles in that corner and in the other, at distances
+/// whose product is the square of that length; so of two corners one is nearer to `A` than the feet
+/// are, and it is the ball's own. Between flat faces `A` is on the edge.
+fn in_the_edges_corner(feet: [Point3; 2], centre: Point3, on_edge: Point3) -> bool {
+    let [a, b] = feet.map(|foot| foot - centre);
+    let along = a + b;
+    let to_foot = a.dot(along);
+    if !(to_foot > 0.0) {
+        return false; // opposite feet: the tangents do not meet
+    }
+    let meet = centre + along * (a.dot(a) / to_foot);
+    let [first, _] = feet;
+    meet.distance(on_edge) <= meet.distance(first)
 }
 
 /// `sm_BallThrough(rSolver, lK, crQ, dMax, ..., pdRatio, pdChord)`: the radius `rho` of the
@@ -1708,14 +1800,18 @@ pub fn largest_size_on_its_faces(
                         Some(true) | None => rho,
                     });
                 }
+                if let Some(own) = station {
+                    // (T-7073) the factor of its own setback it holds there, in its own corner: at
+                    // another the two faces make (#38782) it would be 0
+                    let through = search.ball_in_its_corner(k, &*target, solver, rail, q, max)?;
+                    return Ok(through
+                        .and_then(|(rho, chord)| held_setback(rho, chord))
+                        .map_or(BIG_DOUBLE, |d| d / own));
+                }
                 Ok(
                     match search.ball_through(k, &*target, solver, rail, q, max, Some(ratio))? {
-                        Some((rho, chord)) => match station {
-                            // (T-7073) the factor of its own setback it holds there
-                            Some(own) => held_setback(rho, chord).map_or(BIG_DOUBLE, |d| d / own),
-                            None if kind == FitKind::Chord => chord,
-                            None => rho,
-                        },
+                        Some((_, chord)) if kind == FitKind::Chord => chord,
+                        Some((rho, _)) => rho,
                         None => BIG_DOUBLE,
                     },
                 )
@@ -3587,6 +3683,44 @@ mod tests {
         assert!((at(-TIP, 0.0) - TIP * TIP / (4.0 * R)).abs() <= 1e-12 * TIP * TIP);
         assert!((at(-R, -R) - R).abs() <= 1e-12 * R);
         assert!((at(-TIP, -R) - 184.033_068_783_068_8).abs() < 1e-9);
+    }
+
+    /// The two corners of a plate's side `y = 0` and a round notch of radius 5 about (0, `up`) in it,
+    /// the plate below, are at (-3, 0) and (3, 0) for `up` 4 or -4. A ball of radius `r` in the plate
+    /// touches the side from below and the notch from outside: its centre is `(-x, -r)` or `(x, -r)`
+    /// with `x^2 + (up + r)^2 = (5 + r)^2`, and it lies in the corner on its own side, however small
+    /// or large.
+    #[test]
+    fn a_ball_lies_in_the_corner_it_is_beside() {
+        use super::in_the_edges_corner;
+        use crate::math::{det, Point3};
+        let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        for up in [4.0, -4.0] {
+            for r in [1e-9_f64, 1e-3, 0.5, 3.0, 40.0] {
+                let x = ((5.0 + r) * (5.0 + r) - (up + r) * (up + r)).sqrt();
+                for side in [-1.0, 1.0] {
+                    let centre = at(side * x, -r);
+                    let on_notch = 5.0 / (5.0 + r);
+                    let feet = [
+                        at(side * x, 0.0),
+                        at(side * x * on_notch, up - (up + r) * on_notch),
+                    ];
+                    for feet in [feet, [feet[1], feet[0]]] {
+                        let own = in_the_edges_corner(feet, centre, at(side * 3.0, 0.0));
+                        let other = in_the_edges_corner(feet, centre, at(side * -3.0, 0.0));
+                        assert!(own && !other, "{up} {r} {side}: {own} {other}");
+                    }
+                }
+            }
+        }
+        // a lens of two arcs of radius 5 about (0, 4) and (0, -4), the same two corners: a ball about
+        // a point of the x axis lies in the one on its side of the middle
+        for x in [0.01, 1.0, 2.5, 2.999] {
+            let far = 5.0 / det::hypot(x, 4.0);
+            let feet = [at(x * far, 4.0 * far - 4.0), at(x * far, 4.0 - 4.0 * far)];
+            assert!(in_the_edges_corner(feet, at(x, 0.0), at(3.0, 0.0)), "{x}");
+            assert!(!in_the_edges_corner(feet, at(x, 0.0), at(-3.0, 0.0)), "{x}");
+        }
     }
 
     /// A face index past the solver's two is the caller's input, refused before it is read:

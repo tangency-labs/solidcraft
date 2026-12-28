@@ -1040,9 +1040,7 @@ fn wedge_samples(
 /// ([`wedge_samples`] and [`widest_wedge_bound`]), and differ by more from those at the planar
 /// edge's. `flags` are which edges lie between planes and which are knife edges. An edge whose
 /// widest wedge cannot be bounded is left out: it takes the chain's offset, as before.
-/// With each, whether the planar edges' offsets would make it another size: of two distances, one
-/// more than [`FAR_FROM_THE_SIZE`] off. Never for an angle, which one offset may stand in for, or a
-/// chord, which has no station solve.
+/// With each, what the planar edges' offsets would make of it ([`Beside`]).
 ///
 /// # Errors
 ///
@@ -1055,12 +1053,12 @@ fn steady_beside_planes<C: PartialEq>(
     chains: &[C],
     flags: [&[bool]; 2],
     wedges: &[f64],
-) -> Result<Vec<(usize, bool)>> {
+) -> Result<Vec<Beside>> {
     let [planes, knife] = flags;
+    let is = |list: &[bool], i: usize| list.get(i).copied().unwrap_or(false);
     let tol = 0.5 * b.tolerance();
-    let mut out = Vec::new();
+    let mut out: Vec<Beside> = Vec::new();
     for (index, (&id, &own)) in edges.iter().zip(wedges).enumerate() {
-        let is = |list: &[bool], i: usize| list.get(i).copied().unwrap_or(false);
         if is(planes, index) || is(knife, index) {
             continue;
         }
@@ -1070,6 +1068,7 @@ fn steady_beside_planes<C: PartialEq>(
         };
         let mut other_offset = false;
         let mut other_size = false;
+        let mut narrow: Option<[f64; 2]> = None;
         for (other, &w) in wedges.iter().enumerate() {
             if !is(planes, other)
                 || chains.get(other) != chains.get(index)
@@ -1082,15 +1081,62 @@ fn steady_beside_planes<C: PartialEq>(
             };
             other_offset = true;
             other_size |= makes_another_size(size, there, own);
+            if let (ChamferSize::Distances(asked), Ok(made)) =
+                (size, ChamferDefinition::of_offsets(there, own))
+            {
+                for (width, asked) in made.setbacks().into_iter().zip(asked) {
+                    if narrow.is_none_or(|[w, a]| width * a < w * asked) {
+                        narrow = Some([width, asked]);
+                    }
+                }
+            }
         }
         if !other_offset {
             continue;
         }
         if one_offset_holds(k, b, id, size, own)? {
-            out.push((index, other_size));
+            out.push(Beside {
+                index,
+                other_size,
+                narrow,
+            });
+        }
+    }
+    // a chain that runs on into a face no held chamfer is built on is built with one offset or not
+    // at all, at any size
+    let own: Vec<usize> = out.iter().map(|beside| beside.index).collect();
+    for beside in out.iter_mut().filter(|beside| beside.other_size) {
+        let size = value(OP_ALONG, sizes, beside.index)?;
+        for (other, &id) in edges.iter().enumerate() {
+            if is(planes, other)
+                || is(knife, other)
+                || own.contains(&other)
+                || chains.get(other) != chains.get(beside.index)
+                || value(OP_ALONG, sizes, other)? != size
+            {
+                continue;
+            }
+            if !can_be_held(b, id)? {
+                beside.other_size = false;
+            }
         }
     }
     Ok(out)
+}
+
+/// An edge that holds its size with one offset of its own, on a chain with an edge between planes
+/// that asks for another ([`steady_beside_planes`]).
+struct Beside {
+    /// Its place among the blend's edges.
+    index: usize,
+    /// Whether the planar edges' offsets would make it another size and may not stand in: of two
+    /// distances, one more than [`FAR_FROM_THE_SIZE`] off, on a chain that can be held
+    /// ([`can_be_held`]). Never for an angle, which one offset may stand in for, or a chord, which
+    /// has no station solve.
+    other_size: bool,
+    /// The least of its two distances, as a part of the one asked, that those offsets leave, and
+    /// the one asked there.
+    narrow: Option<[f64; 2]>,
 }
 
 /// The offsets a chamfer of `size` takes at the wedge `w`, if it has any there.
@@ -2531,7 +2577,8 @@ impl FilletSession<'_> {
         // station by station, as between two edges between planes that differ. Two distances are
         // held or refused where one offset for the chain would make them another size, more than
         // `FAR_FROM_THE_SIZE` off: at a slanted end that took the straight edge up to several times
-        // too deep, or not at all (#37207).
+        // too deep, or not at all (#37207). Not where the chain runs on into a face no held chamfer
+        // is built on (`can_be_held`): one offset is then all there is, and a narrow one is told of.
         // Where it stays near the size, for an angle that cannot be held (#37076), and for a chord,
         // which has no station solve, the chain may still be built so, as before.
         let mut own_offsets = Vec::new();
@@ -2546,9 +2593,17 @@ impl FilletSession<'_> {
                 [&between_planes, &knife],
                 &wedges,
             )?;
-            for (index, other_size) in steady {
+            for Beside {
+                index,
+                other_size,
+                narrow,
+            } in steady
+            {
                 if !other_size {
                     if one_offset {
+                        if let Some([width, asked]) = narrow.filter(|[w, a]| *w < NARROW_RIM * a) {
+                            super::note_narrow_rim_chamfer(width, asked);
+                        }
                         continue;
                     }
                     super::note_open_chain_stationwise();
@@ -2751,14 +2806,16 @@ impl FilletSession<'_> {
                     } else {
                         Hold::Nearer
                     };
+                    let mut held_or_refused = smooth;
                     for &other in &on_chain {
                         if !can_be_held(target, value(OP_ALONG, edges, other)?)? {
                             hold = Hold::Never;
+                            held_or_refused = false;
                         }
                     }
                     let may = May {
                         one_chamfer: uniform,
-                        smooth,
+                        held_or_refused,
                         hold,
                     };
                     let made = if uniform && !one_side {
