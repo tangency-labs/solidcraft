@@ -20187,12 +20187,14 @@ fn picked_edge_names(
         // The body's names are worked out once for all its picks.
         let idx: Vec<usize> = on.iter().enumerate().filter(|(_, t)| **t == ti).map(|(i, _)| i).collect();
         let at: Vec<Vec3> = idx.iter().filter_map(|i| pts.get(*i).copied()).collect();
-        let names = match kernel::blend_edges(&b.body, &at) {
-            Ok(edges) => {
-                let all = crate::naming::edge_name_index(b);
-                edges.iter().map(|&edge| name(b, &all, edge).unwrap_or_default()).collect()
+        let all = crate::naming::edge_name_index(b);
+        let names: Vec<String> = match kernel::blend_edges(&b.body, &at) {
+            Ok(edges) => edges.iter().map(|&edge| name(b, &all, edge).unwrap_or_default()).collect(),
+            // One pick off the body refuses them all: name each by its nearest edge, in the same way.
+            Err(_) => {
+                let lines = b.edge_lines();
+                at.iter().map(|p| lines.nearest(*p).and_then(|edge| name(b, &all, edge)).unwrap_or_default()).collect()
             }
-            Err(_) => crate::naming::edge_names_at(b, &at),
         };
         for (i, n) in idx.into_iter().zip(names) {
             if let Some(slot) = out.get_mut(i) {

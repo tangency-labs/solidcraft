@@ -167,6 +167,11 @@ fn boss_top_blend_follows_side_merge(command: &str, right: bool, starts_flush: b
     let boss = id(&s, "Boss");
     let x = if right { initial + 20 } else { initial };
     let current = solidcraft_doc::edge_names_for(&s.model.state(), &None, &[Vec3::new(f64::from(x), 15.0, 20.0)]);
+    // A pick far off the body refuses the group; the good pick keeps the name it gets alone.
+    let pick = Vec3::new(f64::from(x), 15.0, 20.0);
+    let alone = solidcraft_doc::blend_edge_names_for(&s.model.state(), &None, &[pick]);
+    let grouped = solidcraft_doc::blend_edge_names_for(&s.model.state(), &None, &[pick, Vec3::new(f64::from(x), 15.0, 1.0e6)]);
+    assert_eq!(grouped.first(), alone.first());
     let wall = if starts_flush { id(&s, "Block") } else { boss };
     let mut current_sides = [format!("F{boss}:+z"), format!("F{wall}:{}x", if right { "+" } else { "-" })];
     current_sides.sort();
