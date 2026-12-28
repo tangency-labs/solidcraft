@@ -274,6 +274,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             bodies,
             body_features,
             thickness,
+            varying,
+            places_on: _,
+            distances_saved_with: _,
             symmetric,
             form_half_walls,
             form_planar_walls,
@@ -282,12 +285,31 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             target_features,
         } => {
             let t = val(vals, thickness, Kind::Length)?;
+            // A thickness that varies across the sheet (#34045): `t` at `from`, the next one at `to`.
+            let varying = match varying {
+                Some(places) => {
+                    let ([from, to], next) = places.two(crate::VARYING_THICKNESS_PLACES).map_err(|e| DocError::Invalid(format!("Thicken: {e}")))?;
+                    Some((from, to, val(vals, next, Kind::Length)?))
+                }
+                None => None,
+            };
             if form_half_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len() || !*symmetric)
                 || form_planar_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len())
             {
                 return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
             }
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            // The places are kept on one sheet: from there they go where it is shown from the
+            // feature's component, which is where the slab is made below. Other sheets may be left
+            // when a feature that makes some is suppressed, but the places are nowhere without theirs.
+            let placed = match crate::sheet_of_places(&f.kind) {
+                Some(sheet) => Some(source_shown(doc, st, f, sheet).map_err(|why| match why {
+                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(crate::sheet_of_places_gone(sheet)),
+                    why => why,
+                })?),
+                None => None,
+            };
+            let varying = varying.map(|(from, to, next)| (where_shown(placed.as_ref(), from), where_shown(placed.as_ref(), to), next));
             let resolved_targets = if *operation == Operation::NewBody {
                 crate::plain(targets)
             } else {
@@ -331,7 +353,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let source = b.traced();
                 let planar = saved_for(form_planar_walls, n, index);
                 let halves = saved_for(form_half_walls, n, index);
-                let traced = if planar {
+                let traced = if let Some((from, to, next)) = varying {
+                    if form.is_some() {
+                        return Err(DocError::Invalid("not supported yet: a thickness that varies across a Form surface; give one thickness".into()));
+                    }
+                    Traced::step(kernel::thicken_tapered(&source.body, from, t, to, next, *symmetric)?, &[&source])
+                } else if planar {
                     if halves || form.is_none() {
                         return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
                     }
@@ -3232,17 +3259,42 @@ fn several_trim(
 /// cut parted. Instead each point is carried through all the cuts alone, keeping only its own
 /// region each time, and the pieces the points end on are sewn into one body. A point on a
 /// piece another point already ended on adds nothing.
+///
+/// Whether the surface meets a tool is asked of all of it, not of the piece the cuts before left:
+/// a piece the next tool passes by stays as it is (#41914). So with `extend` a surface that stops
+/// short of a tool, or a tool that stops short of it, is extended before the first cut, and the
+/// extension is cut with the rest. One that can't be extended whole is extended from the piece
+/// left, and that extension is then cut again by the tools before.
 fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool, short: &mut bool) -> Result<Traced> {
-    let mut cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
-        for (tool, tool_picks) in tools {
-            let (kept, _, [left, right]) = kernel::mutual_trim_noted(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+    let mut shown = shown.clone();
+    let mut tools: Vec<(Traced, &[Vec3])> = tools.iter().map(|(tool, tool_picks)| ((*tool).clone(), *tool_picks)).collect();
+    if extend {
+        for (tool, tool_picks) in &mut tools {
+            let ([own, other], [left, right]) = kernel::extended_to_meet(&shown.body, &tool.body, keep_of(picks), keep_of(tool_picks))?;
+            *short |= left || right;
+            if let Some(own) = own {
+                shown = Traced::step(own, &[&shown]);
+            }
+            if let Some(other) = other {
+                *tool = Traced::step(other, &[&*tool]);
+            }
+        }
+    }
+    let mut cut_through = |keep: kernel::TrimKeep<'_>| -> Result<Traced> {
+        let mut cut = shown.clone();
+        for (k, (tool, tool_picks)) in tools.iter().enumerate() {
+            let (kept, extended, [left, right]) = kernel::mutual_trim_part(&cut.body, &shown.body, &tool.body, keep, keep_of(tool_picks), extend)?;
             *short |= left || right;
             cut = Traced::step(kept, &[&cut]);
+            for (before, before_picks) in tools.iter().take(if extended && extend { k } else { 0 }) {
+                let (kept, _, _) = kernel::mutual_trim_part(&cut.body, &shown.body, &before.body, keep, keep_of(before_picks), false)?;
+                cut = Traced::step(kept, &[&cut]);
+            }
         }
         Ok(cut)
     };
     if picks.len() <= 1 {
-        return cut_through(shown.clone(), keep_of(picks));
+        return cut_through(keep_of(picks));
     }
     // Within a few millionths of the surface's size, a point lies on a piece already kept.
     let tolerance = 4e-6 * shown.body.size().max(1e-9);
@@ -3250,7 +3302,7 @@ fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], exte
     for p in picks {
         let on_a_cell = cells.iter().any(|c| (0..c.body.face_count()).any(|f| matches!(c.body.point_lies_on_face(f, *p, tolerance), Ok(Some(_)))));
         if !on_a_cell {
-            cells.push(cut_through(shown.clone(), kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
+            cells.push(cut_through(kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
         }
     }
     match cells.len() {
