@@ -6225,10 +6225,12 @@ fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
         let error = refused(&mut opened, "doc.open", json!({"path": crafted}));
         assert!(error.contains(why), "{named}: {error}");
         assert!(opened.path.is_none() && opened.doc.drawings.is_empty(), "{named}: nothing opens");
+        assert_eq!(crate::cmd::drawing_file::design_of(&crafted), None, "{named}: no open tab is looked for");
     }
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": file}));
     assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
+    assert_eq!(crate::cmd::drawing_file::design_of(&file).as_deref(), Some(part.as_str()), "and its open tab is looked for");
 }
 
 /// A drawing shows no second unit unless told (#22084). `drawing.set` sets one, `null` takes it away,

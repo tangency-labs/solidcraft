@@ -1542,11 +1542,7 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         // Expand offset box to account for sampling.
         off_box.expand_absolute(2.0 * tol);
 
-        if off_box.are_disjoint(&bbox1, 0.0) {
-            return Ok(false);
-        }
-
-        Ok(true) // possible answers in this branch
+        Ok(!off_box.are_disjoint(&bbox1, 0.0)) // possible answers in this branch
     }
 
     /// `SmGlobalSolver::AreReadyForLocalSolve`: true when every node of
