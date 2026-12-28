@@ -272,6 +272,7 @@ pub(super) fn fills(s: &WeldSettings, feet: [(&str, &Body); 2], radius: f64) -> 
         groove: "flare_bevel".into(),
         symbol_standard: s.symbol_standard.clone(),
         quality: s.quality.clone(),
+        inches: s.inches,
         ..WeldSettings::default()
     };
     let options = FillOptions { face: Contour::Flat, second_face: None, depth: None, run_out: None };

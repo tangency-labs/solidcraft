@@ -1945,7 +1945,7 @@ fn root_pieces(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curve
     // across a gap: the found corner of each two faces picked
     if let [a, b] = named(&[&line])[..]
         && line.iter().all(|p| !p.edge)
-        && let Ok(joints) = find_joints([parts[a].1, parts[b].1], DEFAULT_REACH_MM)
+        && let Ok(joints) = find_joints([parts[a].1, parts[b].1], super::joint_reach(s, [parts[a].1, parts[b].1]))
     {
         let mut seen: Vec<[[f64; 3]; 2]> = Vec::new();
         for joint in line.chunks(2).filter_map(|group| nearest(&joints, Some(JointKind::InsideCorner), group, a)) {

@@ -882,6 +882,8 @@ pub(super) fn create_parsed(
         }
         // the welds beside it that a fillet runs on over (B42-1), for the build alone
         settings.over = s.seams_beside(&settings, replace, &state);
+        settings.inches = crate::weld_beads::in_inches(&s.doc);
+        settings.halves = s.halves_kept(&settings, replace, &state);
         // the bead the weld tool previewed for exactly this weld on this model is placed as it
         // is: building it again here would hold the window for as long as the preview took
         // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)
@@ -940,6 +942,7 @@ pub(super) fn create_parsed(
         // (and with the sketch point it is, W89)
         solidcraft_doc::weld_follow::tie_sketch_points(&mut settings, &state);
         settings.over.clear();
+        settings.inches = false;
         settings.halves.clear();
     }
     // what its limits measured is saved with it, and its own symbol says that length (W32)
@@ -1188,6 +1191,9 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
     rest.welds.retain(|w| saved.iter().any(|(id, _)| *id == w.id));
     for w in &mut rest.welds {
         w.settings.over = s.seams_beside(&w.settings, None, &state);
+        let last = s.last_measured(w);
+        w.settings.keep_measured(last);
+        w.settings.inches = crate::weld_beads::in_inches(&s.doc);
     }
     let mut followed = follow_document(&mut rest, &state).into_iter();
     let mut all = Vec::with_capacity(doc.welds.len());

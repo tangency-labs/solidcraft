@@ -67,7 +67,11 @@ fn shown(notices: &[WeldNotice]) -> Vec<&WeldNotice> {
 
 /// [`shown`], and the depths of flares.
 fn and_flare_depths(notices: &[WeldNotice]) -> Vec<&WeldNotice> {
-    notices.iter().filter(|n| !matches!(n, WeldNotice::PathLength { .. })).filter(|n| **n != WeldNotice::MoreSideBySide).collect()
+    notices
+        .iter()
+        .filter(|n| !matches!(n, WeldNotice::PathLength { .. } | WeldNotice::Inspected(_) | WeldNotice::InspectedIn { .. }))
+        .filter(|n| **n != WeldNotice::MoreSideBySide)
+        .collect()
 }
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
@@ -10477,6 +10481,50 @@ fn two_separate_sheets_at_an_open_corner_weld_on_both_sides_w443() {
     }
 }
 
+/// W30: two sheets 2 thick at an open corner, each 0.6 short of the other, legs 1 in an AWS document. On their ends, corner to
+/// corner, D1.3 Figure 5.2A takes t/4 = 0.5: the legs grow to 1.6, 1.6 x 1.6 / 2 x 36 = 46.08 mm3, told. In the
+/// inside corner t/2 = 1 (Figure 5.2C): as asked, 18 mm3, nothing told.
+#[test]
+fn an_aws_corner_of_sheets_takes_a_quarter_of_their_thickness_w30() {
+    use crate::weld_fillet_apart::FilletNotice;
+    let (front, side) = (block([2.6, 0.0, 4.0], [116.6, 2.0, 40.0]), block([0.0, 2.6, 4.0], [2.0, 86.6, 40.0]));
+    for (what, on_front, on_side, volume, grown) in
+        [("ends", [2.6, 1.0, 22.0], [1.0, 2.6, 22.0], 46.08, true), ("insides", [59.0, 2.0, 22.0], [2.0, 44.0, 22.0], 18.0, false)]
+    {
+        let line = vec![face_pick_at(&front, "S", on_front), face_pick_at(&side, "W", on_side)];
+        let s = saved("fillet", &[("z", 1.0)], vec![("line", line)], |s| (s.face, s.symbol_standard) = ("flat".into(), "aws_a2_4_2020".into()));
+        let got = build_weld(&s, &[("S", &front), ("W", &side)]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        about(what, &got, volume, 1e-3);
+        let told = |n: &WeldNotice| matches!(n, WeldNotice::FilletApart(FilletNotice::Gap { band, standard, .. }) if (band - 0.5).abs() < 1e-6 && standard.contains("5.2A"));
+        assert_eq!(got.notices.iter().any(told), grown, "{what}: {:?}", got.notices);
+        assert_eq!(got.notices.iter().any(|n| matches!(n, WeldNotice::FilletApart(_))), grown, "{what}: {:?}", got.notices);
+    }
+}
+
+/// W30: the same corner from the other side and from both. The ends' legs grow to 1.6 whichever side they are, 46.08 mm3, told; the
+/// insides' stay 1, 18 mm3. Both: 46.08 + 18 less what they share, a square of 0.6 with a corner of 0.2 x 0.2 / 2 off, 0.34 x 36:
+/// 51.84 mm3.
+#[test]
+fn other_and_both_sides_of_an_aws_sheet_corner_take_its_gap_too_w30() {
+    let (front, side) = (block([2.6, 0.0, 4.0], [116.6, 2.0, 40.0]), block([0.0, 2.6, 4.0], [2.0, 86.6, 40.0]));
+    let (ends, insides) = ([[2.6, 1.0, 22.0], [1.0, 2.6, 22.0]], [[59.0, 2.0, 22.0], [2.0, 44.0, 22.0]]);
+    for (what, [on_front, on_side], both, volume, grown) in [
+        ("behind the ends", ends, false, 18.0, false),
+        ("behind the insides", insides, false, 46.08, true),
+        ("both, by the ends", ends, true, 51.84, true),
+        ("both, by the insides", insides, true, 51.84, true),
+    ] {
+        let line = vec![face_pick_at(&front, "S", on_front), face_pick_at(&side, "W", on_side)];
+        let s = saved("fillet", &[("z", 1.0)], vec![("line", line)], |s| {
+            (s.face, s.symbol_standard) = ("flat".into(), "aws_a2_4_2020".into());
+            (s.both_sides, s.side) = (both, if both { "arrow" } else { "other" }.into());
+        });
+        let got = build_weld(&s, &[("S", &front), ("W", &side)]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        about(what, &got, volume, 1e-3);
+        assert_eq!(got.notices.iter().any(|n| matches!(n, WeldNotice::FilletApart(_))), grown, "{what}: {:?}", got.notices);
+    }
+}
+
 /// W536: the 10 mm plates of [`an_open_corner_has_an_inside_and_an_outside_w443`], the upright 1.5 off the plate:
 /// both sides are both corners, by the faces and by the upright's one inner edge. (It was the arrow side, the other
 /// told as not built.)
@@ -14275,7 +14323,7 @@ fn tilted_web(degrees: f64, edge: bool, edit: impl FnOnce(&mut WeldSettings)) ->
 /// W572: a4 (legs 4 root 2) under a web 10 or 2.5 thick, 0.02 mm to each side of what its standard lets pass and of
 /// its last limit (a gap up to 0.01 past a limit is at it, B14-14). ISO 5817:2023 Table 1 row 3.2 over 3 mm: B 0.5 + 0.1 a = 0.9, C 0.5 + 0.2 a = 1.3, D 1 + 0.3 a = 2.2; up to
 /// 3 mm: 0.2, 0.3 and 0.5 + 0.1 a = 0.6, 0.7, 0.9. ISO 10042:2018 row 3.2: 0.9, 0.5 + 0.15 a = 1.1, 1 + 0.2 a = 1.8. AWS D1.1:2025
-/// 7.21.1: 1.6 and 5. Up to the first the legs are as asked and nothing is told; up to the last limit they grow by the
+/// 7.21.1: 2 and 5. Up to the first the legs are as asked and nothing is told; up to the last limit they grow by the
 /// gap, told; past it the weld is refused naming the gap. 120 long: z² / 2 x 120.
 #[test]
 fn a_gap_just_inside_and_past_each_standard_s_limits_is_told_as_it_says_w572() {
@@ -14290,7 +14338,7 @@ fn a_gap_just_inside_and_past_each_standard_s_limits_is_told_as_it_says_w572() {
         (iso, Some("ISO 5817-C"), 2.5, 0.7, 0.9),
         (iso, Some("ISO 10042-B"), 10.0, 0.9, 1.8),
         (iso, Some("ISO 10042-C"), 10.0, 1.1, 1.8),
-        (aws, None, 10.0, 1.6, 5.0),
+        (aws, None, 10.0, 2.0, 5.0),
     ];
     let mut bad = Vec::new();
     for (standard, quality, thick, passes, most) in rows {
@@ -14320,6 +14368,143 @@ fn a_gap_just_inside_and_past_each_standard_s_limits_is_told_as_it_says_w572() {
                 bad.push(format!("{what}: built, {volume:.3} mm3 for legs of {legs:.3}, {:?}", shown(&got.notices)));
             }
         }
+    }
+    none_w572(&bad);
+}
+
+/// W31: AWS D1.1:2025 7.21.1 lets parts 75 mm or thicker stand up to 8 mm apart under a fillet where the root is backed. a4 (legs
+/// 4 root 2) under a web 80 thick, on a plate 100 thick, grows by the whole gap, and the user is told of the backing; past 8 mm, and
+/// past 5 mm under a web 70 thick, it is refused with the gap and the limit. 120 long: z² / 2 x 120.
+#[test]
+fn an_aws_fillet_between_heavy_parts_takes_up_to_8_mm_on_backing_w31() {
+    let plate = block([0.0, 0.0, -100.0], [200.0, 400.0, 0.0]);
+    let mut bad = Vec::new();
+    for (thick, gap, most) in [(80.0, 6.0, 8.0), (80.0, 7.9, 8.0), (80.0, 8.1, 8.0), (70.0, 4.9, 5.0), (70.0, 6.0, 5.0)] {
+        let web = block([40.0, 155.0, gap], [160.0, 155.0 + thick, 250.0 + gap]);
+        let line = [face_pick_at(&web, "web", [100.0, 155.0, 30.0]), face_pick_at(&plate, "plate", [100.0, 120.0, 0.0])];
+        let s = fillet_w572(&[("a", 4.0)], &line, |s| s.symbol_standard = "aws_a2_4_2020".into());
+        let what = format!("web {thick}, {gap:.1} mm apart");
+        match build_weld(&s, &[("web", &web), ("plate", &plate)]) {
+            Ok(got) => {
+                let (volume, want) = (volume_of(&got.bodies), 60.0 * (4.0 * 2.0_f64.sqrt() + gap).det_powi(2));
+                let backing = got.notices.iter().filter_map(WeldNotice::text).any(|text| text.contains("only on suitable backing"));
+                if gap > most || (volume - want).abs() > 1e-3 * want || backing != (most == 8.0) {
+                    bad.push(format!("{what}: built, {volume:.3} mm3 for {want:.3}, {:?}", shown(&got.notices)));
+                }
+                // (its symbol along the 120 of the web's foot, not at the click 30 up its face)
+                let tie = crate::weld_symbol_place::weld_tie(&s, &[("web", &web), ("plate", &plate)]).unwrap();
+                let on_foot = |run: [[f64; 3]; 2]| {
+                    (super::run_length(run) - 120.0).abs() < 1e-3 && run.iter().all(|p| (p[1] - 155.0).abs() < 1e-3 && p[2] <= gap + 1e-3)
+                };
+                if !tie.is_some_and(|tie| on_foot(tie.run)) {
+                    bad.push(format!("{what}: its symbol is off the joint: {tie:?}"));
+                }
+            }
+            Err(e) => {
+                let said = e.to_string();
+                if gap < most || !said.contains(&format!("{gap:.1}")) || !said.contains(&format!("{most:.1}")) {
+                    bad.push(format!("{what}: refused: {said}"));
+                }
+            }
+        }
+    }
+    none_w572(&bad);
+}
+
+/// W30: the same web, picked by its foot edge alone, is welded as picked by a face of each part: up to 8 mm off the plate from
+/// 75 mm on, 5 mm under a web 70 thick, refused past it with the gap and that limit. a4 grown by the gap: z² / 2 x 120, so
+/// 60 (4 root 2 + 6)² = 8153 at 6 mm. Its symbol lies along the edge.
+#[test]
+fn an_aws_fillet_picked_by_its_edge_takes_8_mm_between_heavy_parts_w30() {
+    let plate = block([0.0, 0.0, -100.0], [200.0, 400.0, 0.0]);
+    let mut bad = Vec::new();
+    for (thick, gap, most) in [(80.0, 6.0, 8.0), (80.0, 7.9, 8.0), (80.0, 8.1, 8.0), (70.0, 4.9, 5.0), (70.0, 6.0, 5.0)] {
+        let web = block([40.0, 155.0, gap], [160.0, 155.0 + thick, 250.0 + gap]);
+        let line = [edge_at_w572("web", &web, [100.0, 155.0, gap])];
+        let s = fillet_w572(&[("a", 4.0)], &line, |s| s.symbol_standard = "aws_a2_4_2020".into());
+        let what = format!("web {thick}, {gap:.1} mm apart");
+        match build_weld(&s, &[("web", &web), ("plate", &plate)]) {
+            Ok(got) => {
+                let (volume, want) = (volume_of(&got.bodies), 60.0 * (4.0 * 2.0_f64.sqrt() + gap).det_powi(2));
+                if gap > most || (volume - want).abs() > 1e-3 * want {
+                    bad.push(format!("{what}: built, {volume:.3} mm3 for {want:.3}, {:?}", shown(&got.notices)));
+                }
+                let tie = crate::weld_symbol_place::weld_tie(&s, &[("web", &web), ("plate", &plate)]).unwrap();
+                if !tie.is_some_and(|tie| (super::run_length(tie.run) - 120.0).abs() < 1e-3 && tie.run.iter().all(|p| (p[1] - 155.0).abs() < 1e-3)) {
+                    bad.push(format!("{what}: its symbol is off the edge: {tie:?}"));
+                }
+            }
+            Err(e) => {
+                let said = e.to_string();
+                if gap < most || !said.contains(&format!("{gap:.1}")) || !said.contains(&format!("{most:.1}")) {
+                    bad.push(format!("{what}: refused: {said}"));
+                }
+            }
+        }
+    }
+    none_w572(&bad);
+}
+
+/// W30: heavy parts 6 mm apart in an AWS document, several joints picked at once: both foot edges of a web 80 thick, an edge of
+/// each of two such webs, a web's two sides and the plate clicked far from the joint, and a web that stands on the plate beside
+/// one that is 6 mm off it. Each builds the beads its joints have alone, 120 long: 60 (4 root 2 + 6)² = 8153.3 across the gap,
+/// 60 x 32 = 1920 where they touch. 8.1 mm off, two edges are refused with 8 mm.
+#[test]
+fn an_aws_fillet_takes_several_joints_8_mm_apart_between_heavy_parts_w936b() {
+    let plate = block([0.0, 0.0, -100.0], [200.0, 600.0, 0.0]);
+    let web = |y: f64, gap: f64| block([40.0, y, gap], [160.0, y + 80.0, 250.0 + gap]);
+    let (one, two, on, far) = (web(155.0, 6.0), web(400.0, 6.0), web(400.0, 0.0), web(155.0, 8.1));
+    let across = 60.0 * (4.0 * 2.0_f64.sqrt() + 6.0).det_powi(2);
+    let front = edge_at_w572("one", &one, [100.0, 155.0, 6.0]);
+    let cases: Vec<(&str, Vec<WeldPick>, Vec<(&str, &Body)>, f64)> = vec![
+        (
+            "two edges of one web",
+            vec![front.clone(), edge_at_w572("one", &one, [100.0, 235.0, 6.0])],
+            vec![("one", &one), ("plate", &plate)],
+            2.0 * across,
+        ),
+        (
+            "an edge of each of two webs",
+            vec![front.clone(), edge_at_w572("two", &two, [100.0, 400.0, 6.0])],
+            vec![("one", &one), ("two", &two), ("plate", &plate)],
+            2.0 * across,
+        ),
+        (
+            "two sides and the plate",
+            vec![
+                face_pick_at(&one, "one", [100.0, 155.0, 150.0]),
+                face_pick_at(&one, "one", [100.0, 235.0, 150.0]),
+                face_pick_at(&plate, "plate", [100.0, 40.0, 0.0]),
+            ],
+            vec![("one", &one), ("plate", &plate)],
+            2.0 * across,
+        ),
+        (
+            "one on the plate, one off it",
+            vec![front, edge_at_w572("on", &on, [100.0, 400.0, 0.0])],
+            vec![("one", &one), ("on", &on), ("plate", &plate)],
+            across + 1920.0,
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (what, line, parts, want) in &cases {
+        let s = fillet_w572(&[("a", 4.0)], line, |s| s.symbol_standard = "aws_a2_4_2020".into());
+        match build_weld(&s, parts) {
+            Ok(got) => {
+                let volume = volume_of(&got.bodies);
+                if (volume - want).abs() > 1e-3 * want || got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })) {
+                    bad.push(format!("{what}: {volume:.3} mm3 for {want:.3}, {:?}", shown(&got.notices)));
+                }
+            }
+            Err(e) => bad.push(format!("{what}: refused: {e}")),
+        }
+    }
+    let line = [155.0, 235.0].map(|y| edge_at_w572("far", &far, [100.0, y, 8.1]));
+    let s = fillet_w572(&[("a", 4.0)], &line, |s| s.symbol_standard = "aws_a2_4_2020".into());
+    match build_weld(&s, &[("far", &far), ("plate", &plate)]) {
+        Ok(got) => bad.push(format!("8.1 mm apart: built, {:?}", shown(&got.notices))),
+        Err(e) if !e.to_string().contains("8.1") || !e.to_string().contains("8.0") => bad.push(format!("8.1 mm apart: refused: {e}")),
+        Err(_) => {}
     }
     none_w572(&bad);
 }
@@ -16303,6 +16488,55 @@ fn a_bevelled_pipe_on_a_flange_or_a_plate_fills_the_groove_round_it() {
     assert!(refused.contains("hole, cut-out or notch"), "{refused}");
 }
 
+/// H125, AWS D1.1:2025 10.10.2, Table 10.7: the pipe 88 x 6 bevelled 45 degrees over a root face of 1, 2 mm off a box section
+/// 120 x 120 x 8, stands at 90 degrees all round: detail B, open 2 to 6, its weld 44 - 38 = 6 along the box as the 6 of its wall
+/// asks. Built at a gap of 1 it is under 2. On a plate, or by TIG, the table is not for it.
+#[test]
+fn a_groove_round_a_pipe_on_a_box_section_is_held_against_its_detail_h125() {
+    let pipe = pipe_to(-60.0, &[(0.0, 38.0), (0.0, 39.0), (-5.0, 44.0)], 38.0, 44.0);
+    let plate = block([2.0, -60.0, -200.0], [122.0, 60.0, 200.0]);
+    let tube = solidcraft_kernel::boolean(&plate, &block([10.0, -52.0, -201.0], [114.0, 52.0, 201.0]), BoolOp::Cut).unwrap().unwrap();
+    let told = |base: &Body, process: &str, gap: Option<f64>| {
+        let groove = vec![near_face("pipe", &pipe, [-2.5, 41.5, 0.0]), near_face("base", base, [2.0, 55.0, 0.0])];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+            (s.face, s.groove, s.root_gap) = ("flat".into(), "bevel".into(), gap);
+            (s.symbol_standard, s.process) = ("aws_a2_4_2020".into(), Some(process.into()));
+        });
+        inspected(&build_weld(&s, &[("pipe", &pipe), ("base", base)]).unwrap_or_else(|e| panic!("{process}, {gap:?}: {e}")).notices)
+    };
+    assert!(told(&tube, "111", None).is_empty());
+    assert_eq!(told(&tube, "111", Some(1.0)), [[(Looked::RootGap, 1.0)]]);
+    assert!(told(&plate, "111", Some(1.0)).is_empty() && told(&tube, "141", Some(1.0)).is_empty());
+}
+
+/// H125: a tube 33.7 x 3 coped square onto one of 60.3. Out of the one at y the way is (x, y) / 16.85, out of the other (y, z) / 30.15,
+/// so the outsides meet at an angle whose cosine is -y^2 / (16.85 x 30.15): 90 degrees at the crown, 123.98 at the side.
+/// The end has no groove, and that is told whether or not the weld is built.
+#[test]
+fn the_angle_round_a_tube_on_a_tube_is_read_place_by_place_h125() {
+    let ([branch, run], foot) = tube_on_tube(33.7, 3.0, 90.0, 1.0);
+    let groove = foot.into_iter().chain([near_face("run", &run, [60.0, 0.0, 30.15])]).collect();
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| {
+        (s.face, s.all_around) = ("flat".into(), true);
+        (s.symbol_standard, s.process) = ("aws_a2_4_2020".into(), Some("111".into()));
+    });
+    let parts = [("branch", &branch), ("run", &run)];
+    let places = super::tube_foot::places(&s, &parts);
+    assert!(places.len() >= 8, "{}", places.len());
+    for place in &places {
+        let want = -place.at[1] * place.at[1] / (16.85 * 30.15);
+        let got = place.foot.dihedral.det_cos();
+        assert!((got - want).abs() < 5e-3 && (place.wall - 3.0).abs() < 1e-3, "{got} != {want}: {place:?}");
+    }
+    let widest = places.iter().map(|place| place.foot.dihedral.to_degrees()).fold(0.0, f64::max);
+    assert!((118.0..124.3).contains(&widest), "{widest}");
+    let said = match build_weld(&s, &parts) {
+        Ok(built) => built.notices.iter().filter_map(WeldNotice::text).collect::<Vec<_>>().join(" "),
+        Err(why) => why.to_string(),
+    };
+    assert!(said.contains("10.10.2, Table 10.7") && said.contains("groove angle 0.0\u{b0} (") && said.contains("detail B"), "{said}");
+}
+
 /// B22-5: a pipe 88 x 6 and an elbow bent 114 round, both bevelled 45° to a root face 1 high, 2 mm
 /// apart. The elbow's toe strays from a circle: its bevel, r = 37 + x, meets the skin at u = x - 2 with
 /// u² + (75 - u)² = 70² inside the bend, r 44.193, and u² + (153 + u)² = 158² outside it, r 43.923. The weld has
@@ -16329,6 +16563,11 @@ fn a_butt_weld_between_a_pipe_and_an_elbow_a_gap_apart_fills_the_v_round_it() {
         let at = if groove == "v" { [[-2.5, 41.5, 0.0], [4.5, 41.5, 0.0]] } else { [[0.0, 41.0, 0.0], [2.0, 41.0, 0.0]] };
         let (mine, its) = (near_face("pipe", pipe, at[0]), near_face("elbow", elbow, at[1]));
         let outsides = vec![near_face("pipe", pipe, [-30.0, 44.0, 0.0]), near_face("elbow", elbow, skin)];
+        // (W30: the toe midway between x, r = 7.193, 44.193 and 6.923, 43.923, 0.191 from each, is told)
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![mine.clone()])], |s| (s.face, s.groove) = ("flat".into(), groove.into()));
+        let got = build_weld(&s, &[("pipe", pipe), ("elbow", elbow)]).unwrap_or_else(|e| panic!("{groove}: {e}"));
+        let off = |n: &WeldNotice| n.to_string().contains("up to 0.19 mm off that edge");
+        assert_eq!(got.notices.iter().any(off), groove == "v", "{groove}: {:?}", got.notices);
         for picks in [vec![mine.clone()], vec![its.clone()], vec![its, mine], outsides] {
             let volume = butt_volume(groove, picks, &[("pipe", pipe), ("elbow", elbow)], &[("h", 1.0)], false);
             assert!((volume - want).abs() <= 5e-3 * want, "{groove}: {volume} != {want}");
@@ -17543,6 +17782,66 @@ fn butt_plates_offset_misaligned_keep_both_seam_marks() {
             let v = volume(&got);
             assert!((v - flush).abs() <= 1e-2 * flush, "offset {dy}: {v} against {flush} flush");
         }
+    }
+}
+
+/// W30: butt plates 16 thick, 2.2 off each other, are told by the weld's own standard and level: ISO 5817
+/// B 1.6 (0.1 t), C 2.4 (0.15 t), D 4; ISO 13919-1 C 2 (0.15 t, at most 2); AWS D1.1 1.6 (0.1 t); the
+/// user's own 3 or 1 mm. The builder told all of them past ISO 5817's level B.
+#[test]
+fn butt_plates_off_each_other_are_told_by_the_weld_s_own_level_w30() {
+    let [left, right] = [block([-40.0, -16.0, 0.0], [0.0, 0.0, 120.0]), block([0.0, -13.8, 0.0], [40.0, 2.2, 120.0])];
+    let w = [0.0, -8.0, 60.0];
+    let told = |standard: &str, quality: Option<&str>, own: Option<f64>| -> Option<String> {
+        let s = saved(
+            "butt",
+            &[("h", 1.0)],
+            vec![("groove", vec![face("left", face_at(&left, [1.0, 0.0, 0.0], w), w), face("right", face_at(&right, [-1.0, 0.0, 0.0], w), w)])],
+            |s| {
+                (s.face, s.symbol_standard, s.quality) = ("flat".into(), standard.into(), quality.map(Into::into));
+                s.tolerances = own.map(|v| ("misalignment".to_owned(), v)).into_iter().collect();
+            },
+        );
+        let got = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{standard} {quality:?}: {e}"));
+        got.notices.iter().map(ToString::to_string).find(|t| t.contains("no. 507"))
+    };
+    let (iso, aws) = ("iso2553_2019_a", "aws_a2_4_2020");
+    for (standard, quality, own, limit) in [
+        (iso, None, None, None),
+        (iso, Some("ISO 5817-B"), None, Some("level B, 1.60 mm")),
+        (iso, Some("ISO 5817-D"), None, None),
+        (iso, Some("ISO 13919-1-C"), None, Some("ISO 13919-1:2019 Table 1 row 3.1 (507), level C, 2.00 mm")),
+        (aws, None, None, Some("AWS D1.1:2025 7.21.3")),
+        (iso, Some("ISO 5817-B"), Some(3.0), None),
+        (iso, None, Some(1.0), Some("the 1.00 mm set for this weld")),
+    ] {
+        let got = told(standard, quality, own);
+        let ok = match limit {
+            Some(limit) => got.as_ref().is_some_and(|t| t.contains("offset by 2.20 mm") && t.contains(limit)),
+            None => got.is_none(),
+        };
+        assert!(ok, "{standard} {quality:?} {own:?}: {got:?}");
+    }
+}
+
+/// W30: two box sections end to end, walls 5 thick, one 1.2 above the other, welded on the top wall. Round hollow sections
+/// ISO 5817 (no. 5072) allows 0.5 t, at most 3 at level C: 2.5, nothing told, where a plate's 0.15 t is 0.75. AWS D1.1
+/// 10.23.1 allows 0.2 t = 1: told.
+#[test]
+fn box_sections_off_each_other_are_told_by_the_row_for_tubes_w30() {
+    let lift = solidcraft_kernel::affine::translation([0.0, 0.0, 1.2]).unwrap();
+    let a = box_section([0.0, 80.0], 5.0, 0.0, false);
+    let b = solidcraft_kernel::transform_matrix(&box_section([82.0, 162.0], 5.0, 0.0, false), lift).unwrap();
+    for (standard, want) in [("iso2553_2019_a", None), ("aws_a2_4_2020", Some("AWS D1.1:2025 10.23.1"))] {
+        let groove = vec![face_pick_at(&a, "a", [40.0, 30.0, 60.0]), face_pick_at(&b, "b", [122.0, 30.0, 61.2])];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| (s.face, s.symbol_standard) = ("flat".into(), standard.into()));
+        let got = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{standard}: {e}"));
+        let told = got.notices.iter().map(ToString::to_string).find(|t| t.contains("no. 507"));
+        let right = match want {
+            Some(row) => told.as_ref().is_some_and(|t| t.contains("offset by 1.20 mm") && t.contains(row) && t.contains("for walls 5.00 mm thick")),
+            None => told.is_none(),
+        };
+        assert!(right, "{standard}: {told:?}");
     }
 }
 
@@ -20004,8 +20303,8 @@ fn between_z(built: &[Body], lo: f64, hi: f64) -> usize {
 }
 
 /// B25-7: a 1.5 mm sheet, z 0 to 1.5, with a 14 mm hem folded under its edge, clicked on top. Closed
-/// (its leaf 0.1 under it): a spot and a one-click seam join the two layers of the one part and tell
-/// the 0.1, a part 3.4 under the hem or not. Held open 1.5 by a sheet pushed into it: the spot goes
+/// (its leaf 0.2 under it, past the 0.1 counted as touching): a spot and a one-click seam join the two
+/// layers of the one part and tell the 0.2, a part 3.3 under the hem or not. Held open 1.5 by a sheet pushed into it: the spot goes
 /// through all three layers. The marks lie on the two outer faces, three rings each, 0.03 high: for
 /// the spot two discs of 5.25 by 0.03 in all, 1.2989 mm3.
 #[test]
@@ -20028,11 +20327,11 @@ fn a_spot_through_a_hem_takes_every_layer() {
     };
     let held = block([0.0, -20.0, -1.5], [100.0, 56.0, 0.0]);
     let bracket = block([0.0, 0.0, -6.0], [100.0, 60.0, -5.0]);
-    let (closed, open) = (hem(0.1), hem(1.5));
+    let (closed, open) = (hem(0.2), hem(1.5));
     let cases = [
-        ("spot", ("d", 5.0), "point", vec![("hs", &closed)], -1.6, 1),
-        ("spot", ("d", 5.0), "point", vec![("hs", &closed), ("bracket", &bracket)], -1.6, 1),
-        ("seam", ("w", 5.0), "line", vec![("hs", &closed)], -1.6, 1),
+        ("spot", ("d", 5.0), "point", vec![("hs", &closed)], -1.7, 1),
+        ("spot", ("d", 5.0), "point", vec![("hs", &closed), ("bracket", &bracket)], -1.7, 1),
+        ("seam", ("w", 5.0), "line", vec![("hs", &closed)], -1.7, 1),
         ("spot", ("d", 5.0), "point", vec![("hs", &open), ("in", &held)], -3.0, 0),
     ];
     for (kind, size, group, parts, foot, gaps) in cases {
@@ -20043,7 +20342,7 @@ fn a_spot_through_a_hem_takes_every_layer() {
         assert_eq!((between_z(&got.bodies, 1.5, 1.53), between_z(&got.bodies, foot - 0.03, foot)), (3, 3), "{kind} to {foot}");
         let told = told(&got.notices);
         assert_eq!(told.len(), gaps, "{kind} to {foot}: {told:?}");
-        assert!(told.iter().all(|(part, gap)| part == "hs" && (gap - 0.1).abs() < 1e-9), "{told:?}");
+        assert!(told.iter().all(|(part, gap)| part == "hs" && (gap - 0.2).abs() < 1e-9), "{told:?}");
         if kind == "spot" {
             let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
             assert!((volume - 1.2989).abs() < 1e-3, "{volume}");
@@ -20452,7 +20751,7 @@ fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
     }
 }
 
-/// B25-6: two rolled sheets, R 48.5 to 50 and the upper 1.5 thick, 0.05 apart or pressed 0.1 into each
+/// B25-6: two rolled sheets, R 48.5 to 50 and the upper 1.5 thick, 0.15 apart or pressed 0.2 into each
 /// other, clicked on the upper one alone. A spot, a projection weld, a seam and a seam in three lengths
 /// join both and tell it once. The spot is three marks on each outer face, two discs of 5.25 by 0.03
 /// in all, 1.2989 mm3 (a hundredth more or less for the curve); it was a disc on the upper sheet alone.
@@ -20470,7 +20769,7 @@ fn resistance_welds_on_rolled_sheets_apart_build_and_tell_the_gap() {
     };
     let out = [0.5f64.det_cos(), 0.5f64.det_sin(), 0.0];
     let lower = shell(48.5, 50.0);
-    for gap in [0.05, -0.1] {
+    for gap in [0.15, -0.2] {
         let r = 51.5 + gap;
         let upper = shell(50.0 + gap, r);
         let on = |z: f64| [r * out[0], r * out[1], z];
@@ -20506,6 +20805,68 @@ fn resistance_welds_on_rolled_sheets_apart_build_and_tell_the_gap() {
             }
         }
     }
+}
+
+/// W574: spots through two to four sheets, clicked on the top one. By hand: the marks are a disc 1.05 d wide and 0.006 d
+/// high on each outer face, 0.0103908 d³ together, 1.298852 at d 5, however many sheets, gaps or laps lie between. A
+/// thin pin is 0.55 d wide through them all; a pin d wide with ends dished 0.3 of their sheet is 58.9049 less two caps of
+/// 2.95938 through three sheets of 1; the dent's dishes are 4.756351; the small ball, 0.6 d, sinks in both sheets, 14.13717.
+/// A spot 2.6 from the edge has its outer ring held to 2.6, one 2.5 from it has none (discs of 5.2 and 5.0); both are told,
+/// under 1.25 d = 6.25 (W47). A fusion
+/// spot is a cap w wide, 0.08 w high, and a zone through the upper sheets and half the last (picked: of all, else of two):
+/// straight 0.7 w wide for TIG, for laser from w to 0.35 w.
+#[test]
+fn spots_through_two_to_four_sheets_are_as_worked_out_w574() {
+    // (the sheets from below and the gaps between; process, look, d; from the edge; the lowest picked too; bodies, mm3; told)
+    type Case<'a> = (&'a str, &'a [f64], &'a [f64], Option<&'a str>, &'a str, f64, f64, bool, usize, f64, &'a [&'a str]);
+    let cases: [Case<'_>; 14] = [
+        ("four sheets", &[1.0; 4], &[], None, "marks", 5.0, 30.0, false, 6, 1.298_852, &[]),
+        ("four sheets, a thin pin", &[1.0; 4], &[], None, "marks_pin", 5.0, 30.0, false, 7, 25.057_147, &[]),
+        ("three sheets, a pin", &[1.0; 3], &[], None, "pin", 5.0, 30.0, false, 7, 54.284_954, &[]),
+        ("two sheets, a dent", &[2.0, 1.5], &[], None, "dent", 5.0, 30.0, false, 6, 4.756_351, &[]),
+        ("two sheets, a ball", &[2.0, 1.5], &[], None, "marks_ball", 5.0, 30.0, false, 7, 15.436_019, &[]),
+        ("sheets of 0.5", &[0.5, 0.5], &[], None, "marks", 3.0, 30.0, false, 6, 0.280_552, &[]),
+        ("unlike sheets", &[0.8, 3.0, 1.2], &[], None, "marks", 6.0, 30.0, false, 6, 2.244_417, &[]),
+        (
+            "three sheets, 0.2 and 0.15 apart",
+            &[1.0; 3],
+            &[0.2, 0.15],
+            None,
+            "marks",
+            5.0,
+            30.0,
+            true,
+            6,
+            1.298_852,
+            &["s1: stands 0.15 mm off", "s0: stands 0.20 mm off"],
+        ),
+        ("pressed 0.2 into each other", &[1.5; 2], &[-0.2], None, "marks", 5.0, 30.0, true, 6, 1.298_852, &["s0: is pressed 0.20 mm into"]),
+        ("2.6 from the edge", &[1.0; 2], &[], None, "marks", 5.0, 2.6, false, 6, 1.274_230, &["2.60 mm from the nearest edge of its sheets"]),
+        ("2.5 from the edge", &[1.0; 2], &[], None, "marks", 5.0, 2.5, false, 4, 1.178_097, &["2.50 mm from the nearest edge of its sheets"]),
+        ("laser", &[2.0, 1.5], &[], Some("52"), "marks", 4.0, 30.0, false, 2, 17.447_761, &[]),
+        ("TIG, four sheets picked", &[1.0; 4], &[], Some("141"), "marks", 4.0, 30.0, true, 2, 23.579_102, &[]),
+        ("TIG, three sheets, one click", &[1.0; 3], &[], Some("141"), "marks", 4.0, 30.0, false, 2, 11.264_059, &["\"s0\" under them is not welded"]),
+    ];
+    let mut off = Vec::new();
+    for (what, sheets, gaps, process, look, d, x, picked, count, volume, told) in cases {
+        let mut z = 0.0;
+        let mut laid = Vec::new();
+        for (i, t) in sheets.iter().enumerate() {
+            z += if i > 0 { gaps.get(i - 1).copied().unwrap_or(0.0) } else { 0.0 };
+            laid.push(block([0.0, 0.0, z], [60.0, 40.0, z + t]));
+            z += t;
+        }
+        let parts: Vec<(&str, &Body)> = ["s0", "s1", "s2", "s3"].into_iter().zip(&laid).collect();
+        let (name, top) = parts[parts.len() - 1];
+        let (p, under) = ([x, 20.0, z], [x, 20.0, 0.0]);
+        let mut picks = vec![("point", vec![face(name, face_at(top, UP, p), p)])];
+        if picked {
+            picks.push(("area", vec![face("s0", face_at(&laid[0], UP, under), under)]));
+        }
+        let s = saved("spot", &[("d", d)], picks, |s| (s.process, s.spot_look) = (process.map(Into::into), look.into()));
+        off.extend(built_off(what, &s, &parts, (count, volume, 2e-6), told));
+    }
+    none_off(&off);
 }
 
 /// W574: a spot, a seam and a TIG spot clicked once on the outside of three rolled sheets, radius 48.5 to 53, join them
@@ -20580,6 +20941,165 @@ fn seams_on_two_to_four_sheets_are_as_worked_out_w574() {
         off.extend(built_off(what, &s, &parts, (count, volume, 2e-6), told));
     }
     none_off(&off);
+}
+
+/// W30: a resistance spot, a projection weld and a resistance seam on sheets 0.05 apart are told
+/// nothing (the resistance rows' 0.1 counts as touching), told where the user asks for 0; on sheets 1.2
+/// apart, wider than the thinner is thick (1), they are built and told it: no standard gives a limit. But the spot: it
+/// builds 0.2 apart and is refused at 0.25 and there, a shop rule (27 Dec 2026).
+#[test]
+fn a_resistance_weld_takes_its_gap_tolerance_w30() {
+    let (lower, near, far) = (sheet(0.0, 1.5), sheet(1.55, 1.0), sheet(2.7, 1.0));
+    let build = |upper: &Body, z: f64, process: Option<&str>, kind: &str, own: Option<f64>| {
+        let points = if kind == "spot" { vec![[0.0, 0.0, z]] } else { vec![[-10.0, 0.0, z], [10.0, 0.0, z]] };
+        let (key, size) = if kind == "spot" { ("point", "d") } else { ("line", "w") };
+        let picks = points.iter().map(|&p| face("up", face_at(upper, UP, p), p)).collect();
+        let s = saved(kind, &[(size, 4.0)], vec![(key, picks)], |s| {
+            s.process = process.map(Into::into);
+            s.tolerances = own.map(|v| ("gap".to_owned(), v)).into_iter().collect();
+        });
+        build_weld(&s, &[("lo", &lower), ("up", upper)])
+    };
+    for (kind, process) in [("spot", None), ("spot", Some("23")), ("seam", None)] {
+        for (own, told) in [(None, 0), (Some(0.0), 1)] {
+            let got = build(&near, 2.55, process, kind, own).unwrap_or_else(|e| panic!("{kind} {process:?}: {e}"));
+            let fit = got.notices.iter().filter(|n| matches!(n, WeldNotice::FitUp { .. })).count();
+            assert_eq!(fit, told, "{kind} {process:?} {own:?}: {:?}", got.notices);
+        }
+        if kind == "spot" && process.is_none() {
+            assert!(build(&sheet(1.7, 1.0), 2.7, process, kind, None).is_ok_and(|b| !b.bodies.is_empty()), "0.2 apart");
+            for (upper, z, apart) in [(&sheet(1.75, 1.0), 2.75, 0.25), (&far, 3.7, 1.2)] {
+                let refused = build(upper, z, process, kind, None).map(|b| b.bodies.len());
+                let Err(WeldBuildRefusal::TooFarApart { gap, max, .. }) = refused else { panic!("{apart} apart: {refused:?}") };
+                assert!((gap - apart).abs() < 1e-6 && (max - 0.2).abs() < 1e-9, "{gap} past {max}");
+            }
+            continue;
+        }
+        let got = build(&far, 3.7, process, kind, None).unwrap_or_else(|e| panic!("{kind} {process:?}, 1.2 apart: {e}"));
+        let gaps: Vec<f64> = got
+            .notices
+            .iter()
+            .filter_map(|n| if let WeldNotice::FitUp { notice: SpotNotice::Gap { gap, .. }, .. } = n { Some(*gap) } else { None })
+            .collect();
+        assert!(!got.bodies.is_empty() && matches!(gaps[..], [gap] if (gap - 1.2).abs() < 1e-6), "{kind} {process:?}: {gaps:?}");
+    }
+}
+
+/// The gap a laser spot melts across follows its own depth: 0.2 of the lower sheet's 1.5 goes 0.3 on under the upper
+/// sheet, so 0.4 apart is refused (at the 0.5 of its own accord 0.75 is the limit, and it is built).
+#[test]
+fn a_fusion_weld_s_widest_gap_follows_its_own_depth_f030g() {
+    let (lower, upper) = (sheet(0.0, 1.5), sheet(1.9, 1.0));
+    let p = [0.0, 0.0, 2.9];
+    let build = |depth: Option<f64>| {
+        let point = vec![face("up", face_at(&upper, UP, p), p)];
+        let s = saved("spot", &[("d", 3.0)], vec![("point", point)], |s| (s.process, s.fusion_depth) = (Some("52".into()), depth));
+        build_weld(&s, &[("lo", &lower), ("up", &upper)]).map(|b| b.bodies.len())
+    };
+    assert!(build(None).is_ok_and(|n| n > 0), "at the depth of its own accord");
+    let e = build(Some(0.2)).unwrap_err();
+    let WeldBuildRefusal::TooFarApart { gap, max, .. } = e else { panic!("{e}") };
+    assert!((gap - 0.4).abs() < 1e-6 && (max - 0.3).abs() < 1e-6, "{gap} past {max}");
+}
+
+/// W30: a laser spot and a laser seam on sheets apart or pressed into each other build and tell it. The
+/// lower sheet is z 0 to 1.5, the upper 1 thick; the weld goes half the lower one's thickness into it,
+/// whatever the gap: down to 0.75. Pressed 0.2 in, half of the 1.3 left under the upper sheet: 0.65. 0.05
+/// apart is within 0.1 t = 0.1, told nothing; 0.9 is past the 0.75 it goes on under the upper sheet:
+/// refused. A gap of 0.5 the user takes as touching is told no more.
+#[test]
+fn a_fusion_weld_across_a_gap_builds_and_tells_it_w30() {
+    let lower = sheet(0.0, 1.5);
+    for (kind, key, size, points) in [("spot", "point", "d", vec![[0.0, 0.0]]), ("seam", "line", "w", vec![[-10.0, 0.0], [10.0, 0.0]])] {
+        let build = |gap: f64, own: Option<f64>| {
+            let upper = sheet(1.5 + gap, 1.0);
+            let picks = points.iter().map(|p| [p[0], p[1], 2.5 + gap]).map(|p| face("up", face_at(&upper, UP, p), p)).collect();
+            let s = saved(kind, &[(size, 3.0)], vec![(key, picks)], |s| {
+                s.process = Some("52".into());
+                s.tolerances = own.map(|v| ("gap".to_owned(), v)).into_iter().collect();
+            });
+            build_weld(&s, &[("lo", &lower), ("up", &upper)])
+        };
+        for (gap, own, foot, told) in [(0.3, None, 0.75, true), (0.05, None, 0.75, false), (0.3, Some(0.5), 0.75, false), (-0.2, None, 0.65, true)] {
+            let what = format!("{kind}, {gap} apart, own {own:?}");
+            let got = build(gap, own).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let lowest = got.bodies.iter().map(|b| b.exact_bounds().unwrap().min.z).fold(f64::INFINITY, f64::min);
+            assert!((lowest - foot).abs() < 1e-3, "{what}: down to {lowest}");
+            let fit: Vec<f64> = got
+                .notices
+                .iter()
+                .filter_map(|n| match n {
+                    WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lo" => Some(*gap),
+                    WeldNotice::FitUp { part, notice: SpotNotice::Overlap { overlap, .. }, .. } if part == "lo" => Some(-overlap),
+                    WeldNotice::FitUp { .. } => panic!("{what}: {n:?}"),
+                    _ => None,
+                })
+                .collect();
+            assert!(fit.len() == usize::from(told) && fit.iter().all(|g| (g - gap).abs() < 1e-6), "{what}: {fit:?}");
+        }
+        let e = build(0.9, None).map(|b| b.bodies.len()).unwrap_err();
+        let WeldBuildRefusal::TooFarApart { gap, max, .. } = e else { panic!("{kind}: {e}") };
+        assert!((gap - 0.9).abs() < 1e-6 && (max - 0.75).abs() < 1e-6, "{kind}: {gap} past {max}");
+    }
+}
+
+/// W30: a plug over a plate tilted under it is filled to the hole's own rim, pi x 36 x 8 = 904.78 mm3; it
+/// was refused. The plate falls away from x = -30, so at the hole's middle it lies 30 tan(tilt) under it:
+/// told at any gap. Its tilt is told past ISO 13920's class B, 0.75 degrees: at 1, not at 0.5.
+#[test]
+fn a_plug_over_a_tilted_plate_is_filled_and_told_w30() {
+    let hole = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), UP.into(), 6.0, 10.0).unwrap();
+    let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), &hole, BoolOp::Cut).unwrap().unwrap();
+    for (degrees, tilted) in [(0.5_f64, false), (1.0, true)] {
+        let turn = solidcraft_kernel::affine::rotation([-30.0, 0.0, 0.0], [0.0, 1.0, 0.0], degrees.to_radians()).unwrap();
+        let below = solidcraft_kernel::transform_matrix(&block([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0]), turn).unwrap();
+        let wall = top.face_hits_by_ray([0.0, 0.0, 4.0], [1.0, 0.0, 0.0]).unwrap()[0];
+        let s = saved("plug", &[], vec![("hole", vec![face("top", wall.face, wall.point)])], |s| s.face = "flat".into());
+        let got = build_weld(&s, &[("top", &top), ("below", &below)]).unwrap_or_else(|e| panic!("{degrees}: {e}"));
+        let volume: f64 = got.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+        assert!((volume - std::f64::consts::PI * 36.0 * 8.0).abs() < 1e-2, "{degrees}: {volume}");
+        let lies = 30.0 * degrees.to_radians().det_tan();
+        assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::PlugGap { gap } if (gap - lies).abs() < 1e-6)), "{degrees}: {:?}", got.notices);
+        assert_eq!(got.notices.iter().any(|n| matches!(n, WeldNotice::Curved(t) if t.contains("is tilted 1.00"))), tilted, "{:?}", got.notices);
+    }
+}
+
+/// N7: the hole of [`a_plug_over_a_tilted_plate_is_filled_and_told_w30`] over two plates that meet under its middle, the left one
+/// level and the right one falling away by 1 degree from there: filled whole, 6 tan 1 = 0.105 at the far rim told, never half filled.
+#[test]
+fn a_tilted_plate_beside_a_level_one_under_a_hole_is_filled_and_told_n7() {
+    let hole = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), UP.into(), 6.0, 10.0).unwrap();
+    let top = solidcraft_kernel::boolean(&block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]), &hole, BoolOp::Cut).unwrap().unwrap();
+    let left = block([-40.0, -40.0, -8.0], [0.0, 40.0, 0.0]);
+    let turn = solidcraft_kernel::affine::rotation([0.0; 3], [0.0, 1.0, 0.0], 1f64.to_radians()).unwrap();
+    let right = solidcraft_kernel::transform_matrix(&block([0.0, -40.0, -8.0], [40.0, 40.0, 0.0]), turn).unwrap();
+    let wall = top.face_hits_by_ray([0.0, 0.0, 4.0], [1.0, 0.0, 0.0]).unwrap()[0];
+    let s = saved("plug", &[], vec![("hole", vec![face("top", wall.face, wall.point)])], |s| s.face = "flat".into());
+    let got = build_weld(&s, &[("top", &top), ("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{e}"));
+    assert!((volume_of(&got.bodies) - std::f64::consts::PI * 36.0 * 8.0).abs() < 1e-2, "{:?}", got.notices);
+    let told = |n: &WeldNotice| matches!(n, WeldNotice::PlugGap { gap } if (0.09..0.106).contains(gap));
+    assert!(got.notices.iter().any(told), "{:?}", got.notices);
+}
+
+/// W30: a stake weld reads the user's own tolerances: a web 0.05 under a 1 mm skin, its middle 0.05 off
+/// the line, is within the rows' 0.1 of both, and told of both where the user asks for 0.02.
+#[test]
+fn a_stake_weld_reads_the_user_s_tolerances_w30() {
+    let (skin, web) = (sheet(0.0, 1.0), block([-0.55, -15.0, -10.0], [0.65, 15.0, -0.05]));
+    for (own, told) in [(None, 0), (Some(0.02), 2)] {
+        let line = [[0.0, -10.0, 1.0], [0.0, 10.0, 1.0]].map(|p| face("skin", face_at(&skin, UP, p), p)).to_vec();
+        let s = saved("seam", &[("w", 2.4)], vec![("line", line)], |s| {
+            s.process = Some("52".into());
+            s.tolerances = own.iter().flat_map(|&v| [("gap".to_owned(), v), ("misalignment".to_owned(), v)]).collect();
+        });
+        let got = build_weld(&s, &[("skin", &skin), ("web", &web)]).unwrap_or_else(|e| panic!("{own:?}: {e}"));
+        let fit = got
+            .notices
+            .iter()
+            .filter(|n| matches!(n, WeldNotice::Stake(crate::weld_stake::StakeNotice::Gap { .. } | crate::weld_stake::StakeNotice::Moved { .. })))
+            .count();
+        assert_eq!(fit, told, "{own:?}: {:?}", got.notices);
+    }
 }
 
 /// W24 wiring review: a spot and a projection weld from one click on the upper sheet's top, no sheet
@@ -21105,6 +21625,8 @@ fn a_seam_round_a_tube_is_measured_along_it_and_closes_w968() {
     told(&ring, 30.0 * TAU);
     assert_eq!(ring.bodies.len(), 2);
     zone_is(&ring, 1128.15, "all the way round");
+    // (its symbol: an arc's zone is 0.7 x 3 = 2.1 wide all the way, so where the tubes meet too: w959)
+    assert!(ring.notices.iter().any(|n| matches!(n, WeldNotice::FayingSize { size } if (size - 2.1).abs() < 1e-9)), "{:?}", ring.notices);
     assert!([0.5, 2.0, 5.0].iter().all(|&t| within(&ring.bodies[0], t, 30.23) && !within(&ring.bodies[0], t, 30.25)), "the ring's cap");
     zone_is(&seam(Some("141"), click(), &|s| s.extent = Some([0.0, 7.5 * TAU])), 292.41, "a quarter of the ring");
     zone_is(&seam(Some("141"), vec![face("in", bore, on(0.5, 26.0))], &|_| {}), 1088.56, "in the bore");
@@ -21227,7 +21749,6 @@ fn a_fusion_seam_turns_from_along_a_tube_to_round_it_w968() {
 /// - 0.4 rad round: 72.576 and the spot's 10.379 in its ends: 82.955;
 /// - 10 along the wall: 62.906 (0.094 of 63 lost where the wall falls away) and 10.380: 73.286; the same clicked downwards.
 ///
-///
 /// A roll seam's marks all round, 3.15 x 0.018 at 30 and at 26.8 out: 20.235; its nugget, a lens of 4.3358 mm2 on the faying face,
 /// 28.4 out: 773.69, 0.4 rad 49.255 and 8.116 in its ends, 10 along 43.358 and those.
 #[test]
@@ -21279,6 +21800,124 @@ fn seams_run_round_cones_and_along_them_h102() {
     assert!((through.bodies[1].volume_at(1e-9).unwrap() - 1498.92).abs() < 0.1, "{:?}", through.bodies[1].volume_at(1e-9));
     let through = seam(Some("141"), &cases[1].1, &|s| s.fusion_depth = Some(1.0)).unwrap_or_else(|e| panic!("an arc melted through: {e}"));
     assert_eq!(through.bodies.len(), 3);
+}
+
+/// The cones of `seams_run_round_cones_and_along_them_h102`, arc seams of 3 (worked out by adding up small blocks):
+/// - 0.4 rad round and 10 up from there, three clicks: 82.955 + 73.286 less the 11.086 both have at the corner = 145.155, one body a kind;
+/// - half cones, one click: from side to side less 3 mm at each, seen at the innermost wall (26.91 out: 0.11149 rad), 2.91860 rad,
+///   87.558 long: 181.44 a rad and 10.379 in the ends = 539.93;
+/// - an inner cone 1 degree less steep and 0.05 off: 0.0762 off at the seam's rim, so 3.0762 deep: 2.1 x 3.0762 x 2 pi x (30 - 0.8 x
+///   1.5381) = 1167.73; melted through with a root;
+/// - askew (H120), 0.5 rad round and 20 up, 26.938 long: 177.44, up and down alike; its lens 122.8.
+///
+/// A roll seam's marks that turn are a body for each of the three zones on each of the two faces.
+/// - with a hole through the wall elsewhere (H120), between two clicks 0.4 rad apart: straight as seen from the first, 11.971 long
+///   (developed 50 out, 2 x 50 sin 0.12): 72.40 + 10.379 = 82.78, its marks and its nugget as well.
+/// - between two clicks up the unequal ones: the 0.05 between them at the start is melted through, 3.05 deep, and how far they overlap at its
+///   end is told: 73.286 x 3.05 / 3 = 74.50; askew, straight as seen, 26.70 long: (165.6 + 10.38) x 3.05 / 3 = 178.9.
+///
+/// What is refused says so of cones: two faces, one click beside a hole, no cone below.
+#[test]
+fn seams_on_cones_turn_and_take_halves_and_unequal_slopes_h111() {
+    use cad_geom::taper::Taper;
+    let half = 0.6_f64.det_atan2(0.8);
+    let wall = Taper { apex: [0.0; 3].into(), axis: UP.into(), half };
+    let cone = |wall: &Taper, off: [f64; 2], turn: f64| {
+        let across = crate::weld_rolled::outline(&wall.band([1.0, 0.0, 0.0].into(), [20.0, 100.0], off));
+        solidcraft_kernel::profiles::revolve_curves(&across, [0.0; 3], UP, turn, true, None).unwrap()
+    };
+    let on = |turn: f64, along: f64| [0.6 * along * turn.det_cos(), 0.6 * along * turn.det_sin(), 0.8 * along];
+    let seam = |[outer, inner]: [&Body; 2], process: Option<&str>, clicks: &[[f64; 3]], set: &dyn Fn(&mut WeldSettings)| {
+        let line = clicks.iter().map(|&p| face("out", outer.nearest_face(p.into()).unwrap().1, p)).collect();
+        let s = saved("seam", &[("w", 3.0)], vec![("line", line)], |s| {
+            s.process = process.map(Into::into);
+            set(s);
+        });
+        build_weld(&s, &[("out", outer), ("in", inner)])
+    };
+    let plain = |_: &mut WeldSettings| {};
+    let through = |s: &mut WeldSettings| s.fusion_depth = Some(1.0);
+    let ball = |s: &mut WeldSettings| s.spot_look = "ball".into();
+    let whole = [cone(&wall, [-2.0, 0.0], std::f64::consts::TAU), cone(&wall, [-4.0, -2.0], std::f64::consts::TAU)];
+    let halves = [cone(&wall, [-2.0, 0.0], std::f64::consts::PI), cone(&wall, [-4.0, -2.0], std::f64::consts::PI)];
+    // (its wall 2.05 under the outer one's outside, 50 up that)
+    let steeper = half + 1.0_f64.to_radians();
+    let apex = 41.23 - 28.36 / steeper.det_tan();
+    let other = Taper { apex: [0.0, 0.0, apex].into(), half: steeper, ..wall };
+    let unequal = [cone(&wall, [-2.0, 0.0], std::f64::consts::TAU), cone(&other, [-2.0, 0.0], std::f64::consts::TAU)];
+    let pair = |two: &str| match two {
+        "whole" => whole.each_ref(),
+        "half" => halves.each_ref(),
+        _ => unequal.each_ref(),
+    };
+    let turning = vec![on(0.5, 50.0), on(0.9, 50.0), on(0.9, 60.0)];
+    let cases = [
+        ("round and up", "whole", turning.clone(), 145.155, 22.0),
+        ("half cones, one click", "half", vec![on(1.2, 50.0)], 539.93, 87.558),
+        ("unequal slopes", "unequal", vec![on(0.5, 50.0)], 1167.73, 188.496),
+        ("askew", "whole", vec![on(0.5, 50.0), on(1.0, 70.0)], 177.44, 26.938),
+        ("askew, down", "whole", vec![on(1.0, 70.0), on(0.5, 50.0)], 177.44, 26.938),
+    ];
+    for (what, two, clicks, zone, length) in &cases {
+        let got = seam(pair(two), Some("141"), clicks, &plain).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(got.bodies.len(), 2, "{what}");
+        let volume = got.bodies[1].volume_at(1e-9).unwrap();
+        assert!((volume - zone).abs() < 0.3, "{what}: {volume}");
+        assert!(path_length(&got.notices).is_some_and(|l| (l - length).abs() < 2e-2), "{what}: {:?}", got.notices);
+        let melted = seam(pair(two), Some("141"), clicks, &through).unwrap_or_else(|e| panic!("{what}, melted through: {e}"));
+        assert_eq!(melted.bodies.len(), 3, "{what}");
+        let nugget = seam(pair(two), None, clicks, &ball).unwrap_or_else(|e| panic!("{what}, nugget: {e}"));
+        assert_eq!(nugget.bodies.len(), 1, "{what}");
+    }
+    // a From/To over the corner: one body a kind, less than the whole
+    let part = seam(pair("whole"), Some("141"), &turning, &|s| s.extent = Some([6.0, 10.0])).unwrap_or_else(|e| panic!("From/To: {e}"));
+    assert_eq!(part.bodies.len(), 2);
+    assert!(part.bodies[1].volume_at(1e-9).unwrap() < 100.0);
+    // (H120) askew: 10 of it from 6 on, one body a kind though its path is short lines; its marks and its lens; and one that turns
+    let askew = [on(0.5, 50.0), on(1.0, 70.0)];
+    let part = seam(pair("whole"), Some("141"), &askew, &|s| s.extent = Some([6.0, 10.0])).unwrap_or_else(|e| panic!("askew, From/To: {e}"));
+    assert_eq!(part.bodies.len(), 2);
+    let volume = part.bodies[1].volume_at(1e-9).unwrap();
+    assert!((volume - 72.39).abs() < 0.5, "10 askew: {volume}");
+    assert_eq!(seam(pair("whole"), None, &askew, &plain).unwrap_or_else(|e| panic!("askew, marks: {e}")).bodies.len(), 10);
+    let lens = seam(pair("whole"), None, &askew, &ball).unwrap();
+    assert!((volume_of(&lens.bodies) - 122.8).abs() < 1.0, "{}", volume_of(&lens.bodies));
+    let on_askew = [on(0.5, 50.0), on(0.9, 50.0), on(1.4, 70.0)];
+    assert_eq!(seam(pair("whole"), Some("141"), &on_askew, &plain).unwrap_or_else(|e| panic!("round, then askew: {e}")).bodies.len(), 2);
+    let marks = seam(pair("whole"), None, &turning, &plain).unwrap_or_else(|e| panic!("marks that turn: {e}"));
+    assert_eq!(marks.bodies.len(), 6);
+
+    let bored = solidcraft_kernel::cylinder([30.0, 0.0, 30.0].into(), UP.into(), 4.0, 20.0).unwrap();
+    let bored = solidcraft_kernel::boolean(&whole[0], &bored, BoolOp::Cut).unwrap().unwrap();
+    let clear = [on(1.5, 50.0), on(1.9, 50.0)];
+    let beside = |process: Option<&str>, set: &dyn Fn(&mut WeldSettings)| {
+        seam([&bored, &whole[1]], process, &clear, set).unwrap_or_else(|e| panic!("beside a hole, {process:?}: {e}"))
+    };
+    let got = beside(Some("141"), &plain);
+    assert_eq!(got.bodies.len(), 2);
+    let volume = got.bodies[1].volume_at(1e-9).unwrap();
+    assert!((volume - 82.78).abs() < 0.3, "beside a hole: {volume}");
+    assert_eq!(beside(Some("141"), &through).bodies.len(), 3);
+    assert!(!beside(None, &plain).bodies.is_empty() && beside(None, &ball).bodies.len() == 1);
+    let low = solidcraft_kernel::boolean(&whole[1], &block([-80.0, -80.0, 45.0], [80.0, 80.0, 90.0]), BoolOp::Cut).unwrap().unwrap();
+    let refused = [
+        ("two faces", seam(pair("whole"), Some("141"), &[on(0.5, 50.0), [59.2, 0.0, 80.6]], &plain), "all on the same cone face"),
+        ("a hole", seam([&bored, &whole[1]], Some("141"), &clear[..1], &plain), "cuts this cone's wall"),
+        ("no cone below", seam([&whole[0], &low], Some("141"), &[on(0.5, 90.0), on(0.9, 90.0)], &plain), "second cone lapped against it"),
+    ];
+    let up = [on(0.5, 50.0), on(0.5, 60.0)];
+    for (what, clicks, zone, near) in [("unequal, up", &up, 74.50, 0.3), ("unequal, askew", &askew, 178.9, 1.0)] {
+        let got = seam(pair("unequal"), Some("141"), clicks, &plain).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(got.bodies.len(), 2, "{what}");
+        let volume = got.bodies[1].volume_at(1e-9).unwrap();
+        assert!((volume - zone).abs() < near, "{what}: {volume}");
+        let overlaps = |n: &WeldNotice| matches!(n, WeldNotice::FitUp { notice: SpotNotice::Overlap { .. }, .. });
+        assert!(got.notices.iter().any(overlaps), "{what}: {:?}", got.notices);
+    }
+    for (what, got, words) in refused {
+        let why = got.map(|b| b.notices).unwrap_err().to_string();
+        assert!(why.contains(words), "{what}: {why}");
+    }
 }
 
 /// Two shells of a ball, 100 and 98 out and 2 thick each, an arc seam of 3 between two clicks 0.2 rad apart: across it the zone is 2.1
@@ -27369,6 +28008,192 @@ fn a_stud_weld_builds_from_its_record() {
     same_moved(&build(false), &build(true), "stud");
 }
 
+/// W574: every weld of these types built on parts turned 37 degrees about (1, 2, 3) and moved 5 m, 3.4 m and 0.9 m off is
+/// the one built at the origin, moved: as many bodies of the same volumes in the same places, and the same told.
+#[test]
+fn point_welds_and_layers_far_from_the_origin_are_the_ones_at_it_moved_w574() {
+    /// A pick: the part, whether an edge of it, and where; no part, a fixed point.
+    type At = (&'static str, bool, [f64; 3]);
+    struct Case {
+        what: &'static str,
+        parts: Vec<(&'static str, Body)>,
+        kind: &'static str,
+        size: &'static [(&'static str, f64)],
+        picks: &'static [(&'static str, &'static [At])],
+        edit: fn(&mut WeldSettings),
+        to: f64,
+    }
+    const AXIS: [f64; 3] = [1.0, 2.0, 3.0];
+    const SHIFT: [f64; 3] = [5000.0, -3400.0, 900.0];
+    let turn = 37f64.to_radians();
+    let round = solidcraft_kernel::affine::rotation([0.0; 3], AXIS, turn).unwrap();
+    let there = |p: [f64; 3]| {
+        let q = solidcraft_kernel::affine::apply_point(&round, p);
+        [q[0] + SHIFT[0], q[1] + SHIFT[1], q[2] + SHIFT[2]]
+    };
+    let far = |b: &Body| solidcraft_kernel::transform(b, SHIFT.into(), [0.0; 3].into(), AXIS.into(), turn).unwrap();
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let up = |x: f64, y: f64, z: f64, r: f64, h: f64| solidcraft_kernel::cylinder([x, y, z].into(), UP.into(), r, h).unwrap();
+    let tee = |gap: f64| vec![("base", block([0.0, -30.0, -8.0], [150.0, 30.0, 0.0])), ("web", block([0.0, 0.0, gap], [150.0, 8.0, 40.0]))];
+    let lap = |n: usize| -> Vec<(&'static str, Body)> {
+        let sheet = |k: usize| block([0.0, 0.0, k as f64], [100.0, 40.0, k as f64 + 1.0]);
+        ["s0", "s1", "s2"].into_iter().take(n).enumerate().map(|(k, name)| (name, sheet(k))).collect()
+    };
+    let tube = cut(&up(0.0, 0.0, 0.0, 20.0, 40.0), &up(0.0, 0.0, -1.0, 16.0, 42.0));
+    let (base, mut sheets) = sheets_on_base(&[40.0], &[10.0, 13.0]);
+    let (top, mid) = (sheets.pop().unwrap(), sheets.pop().unwrap());
+    let cap = cut(&block([0.0, 0.0, 0.0], [60.0, 60.0, 5.0]), &up(30.0, 30.0, -1.0, 6.0, 7.0));
+    let count = |s: &mut WeldSettings| s.tack_mode = "count".into();
+    let cases = [
+        Case {
+            what: "tacks across a gap",
+            parts: tee(1.5),
+            kind: "tack",
+            size: &[("l", 10.0), ("n", 4.0)],
+            picks: &[("line", &[("web", false, [75.0, 0.0, 20.0]), ("base", false, [75.0, -20.0, 0.0])])],
+            edit: count,
+            to: 1e-5,
+        },
+        Case {
+            what: "tacks at points",
+            parts: tee(0.0),
+            kind: "tack",
+            size: &[("l", 12.0)],
+            picks: &[
+                ("line", &[("web", false, [75.0, 0.0, 20.0]), ("base", false, [75.0, -20.0, 0.0])]),
+                ("point", &[("", false, [30.0, 0.0, 0.0]), ("", false, [100.0, 0.0, 0.0])]),
+            ],
+            edit: |s| s.tack_mode = "points".into(),
+            to: 1e-5,
+        },
+        Case {
+            what: "tacks round a tube",
+            parts: vec![("plate", block([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0])), ("tube", tube)],
+            kind: "tack",
+            size: &[("l", 8.0), ("n", 5.0)],
+            picks: &[("line", &[("tube", false, [12.0, 16.0, 20.0]), ("plate", false, [30.0, 30.0, 0.0])])],
+            edit: count,
+            to: 1e-4,
+        },
+        Case {
+            what: "a spot with a pin",
+            parts: lap(3),
+            kind: "spot",
+            size: &[("d", 5.0)],
+            picks: &[("point", &[("s2", false, [30.0, 20.0, 3.0]), ("s2", false, [60.0, 20.0, 3.0])])],
+            edit: |s| s.spot_look = "marks_pin".into(),
+            to: 1e-5,
+        },
+        Case {
+            what: "a laser spot",
+            parts: lap(2),
+            kind: "spot",
+            size: &[("d", 4.0)],
+            picks: &[("point", &[("s1", false, [30.0, 20.0, 2.0])])],
+            edit: |s| s.process = Some("52".into()),
+            to: 1e-5,
+        },
+        Case {
+            what: "a seam in lengths",
+            parts: lap(2),
+            kind: "seam",
+            size: &[("w", 5.0)],
+            picks: &[("line", &[("s1", false, [20.0, 20.0, 2.0]), ("s1", false, [82.0, 20.0, 2.0])])],
+            edit: |s| s.spans = Some(WeldSpans { count: 3, length_mm: 10.0, pitch_mm: 25.0 }),
+            to: 1e-5,
+        },
+        Case {
+            what: "a plug through two sheets",
+            parts: vec![("base", base), ("mid", mid), ("top", top)],
+            kind: "plug",
+            size: &[("h", 1.0)],
+            picks: &[("hole", &[("top", true, [46.0, 30.0, 16.0])])],
+            edit: |s| s.face = "convex".into(),
+            to: 1e-5,
+        },
+        Case {
+            what: "a vent welded shut",
+            parts: vec![("cap", cap)],
+            kind: "plug",
+            size: &[],
+            picks: &[("hole", &[("cap", false, [30.0, 45.0, 5.0])])],
+            edit: |s| s.face = "flat".into(),
+            to: 1e-5,
+        },
+        Case {
+            what: "three studs",
+            parts: vec![("plate", block([0.0, 0.0, 0.0], [120.0, 40.0, 10.0]))],
+            kind: "stud",
+            size: &[("d", 12.0)],
+            picks: &[("point", &[("plate", false, [20.0, 20.0, 10.0]), ("plate", false, [60.0, 20.0, 10.0]), ("plate", false, [100.0, 20.0, 10.0])])],
+            edit: |_| {},
+            to: 1e-5,
+        },
+        Case {
+            what: "rows on a plate",
+            parts: vec![("plate", block([0.0, 0.0, 0.0], [60.0, 30.0, 10.0]))],
+            kind: "surfacing",
+            size: &[("t", 2.0), ("w", 10.0)],
+            picks: &[("area", &[("plate", false, [20.0, 11.0, 10.0])])],
+            edit: |_| {},
+            to: 1e-5,
+        },
+        Case {
+            what: "rings round a shaft",
+            parts: vec![("shaft", up(0.0, 0.0, 0.0, 15.0, 30.0))],
+            kind: "surfacing",
+            size: &[("t", 2.0), ("w", 10.0)],
+            picks: &[("area", &[("shaft", false, [9.0, 12.0, 11.0])])],
+            edit: |_| {},
+            to: 1e-4,
+        },
+    ];
+    let mut off = Vec::new();
+    for Case { what, parts, kind, size, picks, edit, to } in cases {
+        let build = |parts: &[(&'static str, Body)], place: &dyn Fn([f64; 3]) -> [f64; 3]| {
+            let pick = |&(name, edge, p): &At| {
+                let p = place(p);
+                let Some((_, body)) = parts.iter().find(|(n, _)| *n == name) else {
+                    return WeldPick { point: Some(p), face: None, body: None, index: None, ..face("", 0, p) };
+                };
+                if edge {
+                    edge_pick(name, body.nearest_edge(p.into(), 1e-2).unwrap().unwrap().0, p)
+                } else {
+                    face(name, body.nearest_face(p.into()).unwrap().1, p)
+                }
+            };
+            let picks = picks.iter().map(|&(group, at)| (group, at.iter().map(pick).collect())).collect();
+            let named: Vec<(&str, &Body)> = parts.iter().map(|(name, body)| (*name, body)).collect();
+            build_weld(&saved(kind, size, picks, edit), &named)
+        };
+        let moved: Vec<(&'static str, Body)> = parts.iter().map(|(name, body)| (*name, far(body))).collect();
+        let (near, far_off) = match (build(&parts, &|p| p), build(&moved, &there)) {
+            (Ok(near), Ok(far_off)) => (near, far_off),
+            (near, far_off) => {
+                let [near, far_off] = [near, far_off].map(|got| got.err().map(|e| e.to_string()));
+                off.push(format!("{what}: refused at the origin {near:?}, far off {far_off:?}"));
+                continue;
+            }
+        };
+        let words = |got: &super::BuiltWeld| got.notices.iter().map(ToString::to_string).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+        if words(&near) != words(&far_off) {
+            off.push(format!("{what}: told {:?} at the origin, {:?} far off", words(&near), words(&far_off)));
+        }
+        if near.bodies.is_empty() || near.bodies.len() != far_off.bodies.len() {
+            off.push(format!("{what}: {} bodies at the origin, {} far off", near.bodies.len(), far_off.bodies.len()));
+        }
+        for (k, (here, away)) in near.bodies.iter().zip(&far_off.bodies).enumerate() {
+            let (v, w) = (here.volume_at(1e-9).unwrap(), away.volume_at(1e-9).unwrap());
+            let (a, b) = (far(here).exact_bounds().unwrap(), away.exact_bounds().unwrap());
+            let apart = [a.min.x - b.min.x, a.min.y - b.min.y, a.min.z - b.min.z, a.max.x - b.max.x, a.max.y - b.max.y, a.max.z - b.max.z];
+            if (v - w).abs() > to * v || apart.iter().any(|d| d.abs() > 2e-3) {
+                off.push(format!("{what}, body {}: {v} mm3 and {w}, their boxes off by {apart:?}", k + 1));
+            }
+        }
+    }
+    none_off(&off);
+}
+
 #[test]
 fn a_weld_that_cannot_build_from_its_record_says_why() {
     let [lower, upper] = sheets(false);
@@ -27429,6 +28254,37 @@ fn a_spot_or_seam_past_an_edge_names_the_part_and_the_size_that_fits() {
     let seam = saved("seam", &[("w", 5.0)], vec![("line", vec![on([20.0, 2.0, 3.0]), on([60.0, 2.0, 3.0])])], |_| {});
     let why = said(&seam);
     assert!(why.ends_with("passes the edge of Up: at most 4 mm fits there") && why.contains("a seam 5 mm wide"), "{why}");
+}
+
+/// W574: a flange of 8 mm under a wider sheet: a spot and a seam 10 wide in its middle are refused with its name and the
+/// 8 mm that fit, and at 8 mm they build, to the flange's edges, with no outer ring: two discs of 8 by 0.048, 4.825486,
+/// and two bands of 8 along 40 with round ends, 35.545486. A spot 2 from the flange's edge the same with 4. The spots are told
+/// that the flange is narrower than 2.5 d, 20 and 10 (W47).
+#[test]
+fn the_size_said_to_fit_a_narrow_flange_builds_w574() {
+    let (lower, upper) = (block([0.0, 0.0, 0.0], [100.0, 8.0, 1.5]), block([0.0, -20.0, 1.5], [100.0, 40.0, 3.0]));
+    let parts = [("Lo", &lower), ("Up", &upper)];
+    let clicks = |at: &[[f64; 2]]| at.iter().map(|&[x, y]| [x, y, 3.0]).map(|p| face("Up", face_at(&upper, UP, p), p)).collect::<Vec<_>>();
+    let mut off = Vec::new();
+    for (kind, key, group, at, wide, fits, volume, told) in [
+        ("spot", "d", "point", &[[50.0, 4.0]][..], 10.0, 8.0, 4.825_486, &["8.00 mm wide at spot 1: on steel at least 20.00 mm"][..]),
+        ("seam", "w", "line", &[[30.0, 4.0], [70.0, 4.0]][..], 10.0, 8.0, 35.545_486, &[][..]),
+        ("spot", "d", "point", &[[50.0, 6.0]][..], 5.0, 4.0, 0.603_186, &["8.00 mm wide at spot 1: on steel at least 10.00 mm"][..]),
+    ] {
+        let weld = |size: f64| saved(kind, &[(key, size)], vec![(group, clicks(at))], |_| {});
+        let what = format!("a {kind} of {wide} at {at:?}");
+        match build_weld(&weld(wide), &parts) {
+            Ok(got) => off.push(format!("{what}: {} bodies laid past the flange", got.bodies.len())),
+            Err(e) => {
+                let why = e.to_string();
+                if !why.contains(&format!("the edge of Lo: at most {fits} mm fits there")) {
+                    off.push(format!("{what}: {why}"));
+                }
+            }
+        }
+        off.extend(built_off(&format!("a {kind} of {fits} at {at:?}"), &weld(fits), &parts, (4, volume, 2e-6), told));
+    }
+    none_off(&off);
 }
 
 /// Three spots of 5 on two lapped sheets 80 x 60, the second 2 in from the edge, where 2 x 2 = 4 fits: that one
@@ -31587,6 +32443,18 @@ fn an_added_fillet_lies_on_a_bevel_that_steps_n3fillet() {
     assert!(near2(reach_along(&got.bodies, 0), [0.0, 120.0]), "{:?}", reach_along(&got.bodies, 0));
 }
 
+/// N3: a root gap of 3.5 asked between plates 2 to 5 apart, 3 of drift, past the 2 mm told: 3.5 x 8 x 120 = 3360 mm3, each
+/// side 0.75 off its plate or in it at the ends. It was refused.
+#[test]
+fn a_root_gap_asked_is_kept_along_a_wall_that_drifts_n3gap() {
+    let (left, right, mut s) = drifting_butt(8.0, 5.0);
+    s.root_gap = Some(3.5);
+    let got = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{e}"));
+    about("3.5 asked", &got, 3360.0, 1e-4);
+    let told: Vec<String> = got.notices.iter().map(ToString::to_string).collect();
+    assert!(told.iter().any(|n| n.contains("up to 0.75 mm off each plate")), "{told:?}");
+}
+
 /// W25: an X 12 thick, 60° with a root face 2 high (y -5 to -7), gap 2, the left plate's edge going back 1 from z 60
 /// of 120 on. From one side alone the weld is that side's half on both stretches, the root face the arrow side's:
 /// 5 × 5 tan 30° × 120 = 1732.05 mm³ in the bevels and (2 + 3) × 7 × 60 = 2100 between them, y -7 to 0; from the
@@ -31750,6 +32618,20 @@ fn a_bead_on_walls_that_drift_is_laid_in_passes_that_follow_them_w025walls() {
             let area: f64 = cut.iter().map(|r| r.area()).sum();
             assert!((area - whole / 120.0 * 2.25 / 2.5).abs() < 1e-4 * area, "{t}: {area}");
         }
+    }
+}
+
+/// W30: a root gap asked where the plates' own opens is laid straight: 2.5 x 8 x 120 = 2400 mm3 between plates 2 to 3 apart, 0.5
+/// off the right one at each end. A gap of 4 asked there moves each side 0.75 more. Told; not from 2 to 2.1, 0.05 off.
+#[test]
+fn a_bead_laid_straight_on_a_wall_that_drifts_is_told_w30() {
+    for (far, gap, off) in [(3.0, 2.5, Some("up to 0.50 mm off")), (3.0, 4.0, Some("up to 1.25 mm off")), (2.1, 2.05, None)] {
+        let (left, right, mut s) = drifting_butt(8.0, far);
+        s.root_gap = Some(gap);
+        let got = build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("{far}: {e}"));
+        about(&format!("to {far}, {gap} asked"), &got, gap * 8.0 * 120.0, 1e-4);
+        let told = got.notices.iter().map(ToString::to_string).find(|n| n.contains("laid straight"));
+        assert!(told.as_ref().map_or(off.is_none(), |told| off.is_some_and(|off| told.contains(off))), "{far}, {gap} asked: {:?}", got.notices);
     }
 }
 
@@ -32702,8 +33584,8 @@ fn a_square_gap_in_plates_past_the_standard_s_15_mm_is_laid_and_told_w729() {
 }
 
 /// The widest gaps of [`crate::weld_joints::max_gap`]: by groove, side, backing strip and the
-/// thinner plate's thickness, the larger of ISO 9692-1:2004 Tables 1 and 2 and AWS D1.1:2000
-/// Figure 3.4; a fillet's from its standard at level D (ISO 5817 row 3.2: 1 + 0.3 a for a = 3; W515: with legs 5 and
+/// thinner plate's thickness, the larger of ISO 9692-1:2004 Tables 1 and 2 and AWS D1.1:2025
+/// Figure 5.1; a fillet's from its standard at level D (ISO 5817 row 3.2: 1 + 0.3 a for a = 3; W515: with legs 5 and
 /// 6 by the shorter one, ISO 2553:2019 3.16, a = 5 / root 2: 2.0607).
 #[test]
 fn each_weld_s_widest_gap_comes_from_its_standard() {
@@ -32724,11 +33606,19 @@ fn each_weld_s_widest_gap_comes_from_its_standard() {
     assert_eq!([15.0, 15.5, 60.0].map(|t| gap(&groove("square"), Some(t))), [Some(1.0); 3]);
     assert_eq!(gap(&|s| (s.groove, s.both_sides) = ("square".into(), true), Some(6.0)), Some(5.0));
     assert_eq!(gap(&groove("k"), None), Some(5.0));
-    // double-U and double-J (W12): AWS D1.1:2000 Figure 3.4 B-U7, B-U9, R up to 1/8 in, +1/16 as fitted
+    // double-U and double-J (W12): AWS D1.1:2025 Figure 5.1 B-U7, B-U9, R up to 1/8 in, +1/16 as fitted
     assert_eq!(gap(&groove("uu"), None), Some(5.0));
     assert_eq!(gap(&groove("jj"), None), Some(5.0));
     assert_eq!(gap(&|s| (s.groove, s.both_sides) = ("u".into(), true), None), Some(5.0));
     assert_eq!(gap(&|s| s.penetration = "partial".into(), None), Some(5.0));
+    // W31, D1.1:2025 7.21.2 and 7.21.1: 8 mm for parts from 75 mm on backing (a fillet models none: its notice asks for it)
+    // (a thickness measured a rounding under 75 is 75)
+    for (t, most) in [(75.0, 8.0), (75.0 - 1e-9, 8.0), (74.0, 5.0)] {
+        let partial = |s: &mut WeldSettings| (s.groove, s.root, s.penetration) = ("y".into(), "backing_permanent".into(), "partial".into());
+        assert_eq!(gap(&partial, Some(t)), Some(most));
+        assert_eq!(gap(&|s| (s.weld_type, s.symbol_standard) = ("fillet".into(), "aws_a2_4_2020".into()), Some(t)), Some(most));
+    }
+    assert_eq!(gap(&|s| (s.groove, s.penetration) = ("y".into(), "partial".into()), Some(75.0)), Some(5.0));
     assert_eq!(gap(&|s| s.weld_type = "fillet".into(), None), Some(1.0 + 0.3 * 3.0));
     assert_eq!(gap(&|s| (s.weld_type, s.symbol_standard) = ("fillet".into(), "aws_a2_4_2020".into()), None), Some(5.0));
     for z in [[5.0, 6.0], [6.0, 5.0]] {
@@ -36225,6 +37115,38 @@ fn a_slot_under_two_plugs_is_filled_once_w510() {
         } else {
             assert!(rest.is_empty(), "{rest:?}");
         }
+    }
+}
+
+/// W510: a plug weld's hole is at least the thickness and 8 mm wide (AWS D1.1:2025, 4.5.5.1), 18 in a plate of 10:
+/// one of r 3 over a hole of r 10 is no way through to it. Each is filled alone where it is clicked, the other
+/// named; the base clicked through both fills the wide one, also one past the widest (r 12: 24 against 22.5).
+/// By hand, 10 deep: r 3 is 282.743 mm3, r 10 3141.593, r 12 4523.893.
+#[test]
+fn a_plug_does_not_run_through_a_hole_too_small_to_weld_in_w510() {
+    let plate = |z: f64, r: f64| {
+        let hole = solidcraft_kernel::cylinder([40.0, 30.0, z - 1.0].into(), UP.into(), r, 12.0).unwrap();
+        solidcraft_kernel::boolean(&block([0.0, 0.0, z], [80.0, 60.0, z + 10.0]), &hole, BoolOp::Cut).unwrap().unwrap()
+    };
+    let [pilot, wide] = [3.0, 10.0].map(|r: f64| std::f64::consts::PI * r * r * 10.0);
+    let (base, mid, top) = (block([0.0, 0.0, 0.0], [80.0, 60.0, 10.0]), plate(10.0, 10.0), plate(20.0, 3.0));
+    let wall = |name: &str, b: &Body, z: f64| pick_by_ray(name, b, [40.0, 30.0, z + 5.0], [1.0, 0.0, 0.0]);
+    let (on_mid, on_top) = (wall("mid", &mid, 10.0), wall("top", &top, 20.0));
+    let through = face("base", face_at(&base, UP, [40.0, 30.0, 10.0]), [40.0, 30.0, 10.0]);
+    for parts in [[("base", &base), ("mid", &mid), ("top", &top)], [("top", &top), ("mid", &mid), ("base", &base)]] {
+        let rest = plug_built("the small hole", &parts, vec![on_top.clone()], (1, pilot), &[10.0], 30.0);
+        one_notice("the small hole", &rest, &["\"mid\" under this plug is wider", "6.00 mm wide", "18.00 mm", "4.5.5.1", "left open"]);
+        for (what, pick) in [("the wide hole", on_mid.clone()), ("the base", through.clone())] {
+            let rest = plug_built(what, &parts, vec![pick], (1, wide), &[], 20.0);
+            one_notice(what, &rest, &["\"top\" over this plug", "6.00 mm wide", "18.00 mm", "4.5.5.1", "left open"]);
+        }
+        let rest = plug_built("both", &parts, vec![on_top.clone(), on_mid.clone()], (2, pilot + wide), &[10.0], 30.0);
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+    let mid = plate(10.0, 12.0);
+    for parts in [[("base", &base), ("mid", &mid), ("top", &top)], [("top", &top), ("mid", &mid), ("base", &base)]] {
+        let rest = plug_built("r 12, the base", &parts, vec![through.clone()], (1, std::f64::consts::PI * 1440.0), &[], 20.0);
+        one_notice("r 12, the base", &rest, &["\"top\" over this plug", "6.00 mm wide", "18.00 mm", "left open"]);
     }
 }
 
@@ -40847,7 +41769,8 @@ fn two_rails_picked_by_their_sides_find_the_post_between_them_w506() {
 /// its side, or its side and the post: the bead runs all round it. At the bar's sides the gap is
 /// 10 - sqrt(100 - 36) = 2, so the a2 legs of 2 root 2 grow to 4.83, told: 14.83 out along the bar, 10.83
 /// up and down it, and round the post a chord of 4.83 on from the bar's side, to 9.05. The bead of the same
-/// bar coped to the post, given those legs, is as large. (An AWS document, 5 mm allowed; ISO: the next test.)
+/// bar coped to the post, given those legs, is as large. (An AWS document, 5 mm allowed, whose own 2 mm that gap is
+/// not past: the weld takes 1 mm with no larger leg. ISO: the next test.)
 #[test]
 fn a_round_bar_sawn_square_is_welded_round_on_a_round_post() {
     let post = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 10.0, 100.0).unwrap();
@@ -40860,6 +41783,7 @@ fn a_round_bar_sawn_square_is_welded_round_on_a_round_post() {
     let weld = |body: &Body, a: f64, line: Vec<WeldPick>, edit: &dyn Fn(&mut WeldSettings)| {
         let s = saved("fillet", &[("a", a)], vec![("line", line)], |s| {
             (s.face, s.symbol_standard) = ("flat".into(), "aws_a2_4_2020".into());
+            s.tolerances.insert("gap".into(), 1.0);
             edit(s);
         });
         build_weld(&s, &[("post", &post), ("bar", body)])
@@ -46431,6 +47355,16 @@ fn cut_along_y(outline: &[[f64; 2]], y: f64, deep: f64) -> Body {
     let corner = |k: usize| [outline[k % outline.len()][0], y, outline[k % outline.len()][1]];
     let sides: Vec<Curve> = (0..outline.len()).map(|k| Curve::Line { start: corner(k), end: corner(k + 1) }).collect();
     profiles::extrude_curves(&sides, [0.0, 1.0, 0.0], deep, true).unwrap()
+}
+
+/// W57: a plate 100 x 200 x 10 with one edge bevelled is 10 thick. An angle 100 x 80 x 10 is no flat
+/// plate: 10 through its longer leg, but it stands 80 high there, so no thickness is given for it.
+#[test]
+fn a_flat_plate_alone_has_a_thickness_w57() {
+    let plate = cut_along_y(&[[0.0, 0.0], [100.0, 0.0], [92.0, 10.0], [0.0, 10.0]], 0.0, 200.0);
+    assert_eq!(super::flat_plate::flat_thickness(&plate), Some(10.0));
+    let angle = cut_along_y(&[[0.0, 0.0], [100.0, 0.0], [100.0, 10.0], [10.0, 10.0], [10.0, 80.0], [0.0, 80.0]], 0.0, 200.0);
+    assert_eq!(super::flat_plate::flat_thickness(&angle), None);
 }
 
 /// An upright web on a sloping plate, z6: Other side lies behind the web and Both on either side of it,

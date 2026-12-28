@@ -7,7 +7,7 @@ use solidcraft_kernel::{Body, FaceSurface, face_surface};
 use super::{BuiltWeld, ReliefFace, WeldNotice, arr, dot, level, relief_face, whole_depth};
 use crate::weld::WeldSettings;
 use crate::weld_edge::FLUSH_MARK;
-use crate::weld_tolerance::{Family, sagging};
+use crate::weld_tolerance::sagging;
 
 type P3 = [f64; 3];
 
@@ -154,7 +154,7 @@ pub(super) fn fitted_to(s: &WeldSettings, sheet: f64, closes: f64) -> (Option<Re
                 return (None, notices);
             }
             let level = level(s);
-            let (limit, source) = sagging(Family::of_weld(&s.symbol_standard, s.quality.as_deref()), level, sheet);
+            let (limit, source) = sagging(s.family(), level, sheet);
             // (the dip is the shape asked for: told only past what the level allows, not for the rounding of
             // the radii the sheet's thickness is read from)
             if depth > limit.unwrap_or(0.0) + 1e-6 {

@@ -610,6 +610,7 @@ impl RoundSeam {
             let depth = fusion_depth(s);
             let weld = FusionWeld { start: site.start, path: site.path.clone(), normal: site.normal, thicknesses, width: w, shape, depth };
             let made = fusion_seam_round(&sheets, &site, &weld, (self.axis, angle))?;
+            let left = left.into_iter().chain(super::faying_size(&weld));
             built.bodies.extend(made.pieces.into_iter().map(|piece| piece.body));
             for notice in made.notices.into_iter().map(WeldNotice::Seam).chain(left) {
                 if !built.notices.contains(&notice) {

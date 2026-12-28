@@ -148,7 +148,8 @@ pub struct FusionWeld {
     /// That face's normal, from the first sheet (the one the weld is made from) into the second
     /// (need not be unit).
     pub normal: [f64; 3],
-    /// The sheets' thicknesses, the first one first.
+    /// The sheets' thicknesses, the first one first. A gap between two of them is one of these: it is
+    /// melted through as a sheet is.
     pub thicknesses: Vec<f64>,
     /// The weld's width at the top face.
     pub width: f64,

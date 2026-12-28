@@ -53,6 +53,8 @@ pub struct StakeTolerances {
     /// A gap between the web and the top sheet, as a share of the sheet's thickness: proposed
     /// 10 %, the fit-up rule TWI gives for laser lap welds (guidance, not a standard).
     pub gap_share: f64,
+    /// The user's own gap in place of that share.
+    pub gap: Option<f64>,
     /// The web reaching up into the top sheet: proposed 0.1 mm.
     pub overlap: f64,
     /// The top sheet uneven, or the web not running whole along the path: proposed 0.1 mm.
@@ -61,10 +63,10 @@ pub struct StakeTolerances {
 
 impl StakeTolerances {
     /// The defaults a new stake weld starts with.
-    pub const DEFAULT: Self = Self { offset: 0.1, gap_share: 0.1, overlap: 0.1, drift: 0.1 };
+    pub const DEFAULT: Self = Self { offset: 0.1, gap_share: 0.1, gap: None, overlap: 0.1, drift: 0.1 };
 
     fn valid(&self) -> bool {
-        positive(self.offset) && positive(self.gap_share) && positive(self.overlap) && positive(self.drift)
+        positive(self.offset) && positive(self.gap_share) && self.gap.is_none_or(positive) && positive(self.overlap) && positive(self.drift)
     }
 }
 
@@ -366,7 +368,7 @@ pub fn stake_site(
             Some(h) if h.distance >= t - tol => return Err(StakeRefusal::WebApart { gap: h.distance, reach: t }),
             Some(h) => {
                 apart = h.distance;
-                if h.distance > tolerances.gap_share * t {
+                if h.distance > tolerances.gap.unwrap_or(tolerances.gap_share * t) {
                     notices.push(StakeNotice::Gap { gap: h.distance });
                 }
             }

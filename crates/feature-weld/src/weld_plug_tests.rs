@@ -331,7 +331,7 @@ fn a_hole_with_no_part_under_it_is_filled_shut() {
     let hole = wall(&top, IN, X);
     let shut = |others: &[&Body], from: [f64; 3], style: PlugStyle| {
         let body = shut_weld(&top, others, hole, Some(from), &style).unwrap();
-        Plug { body, gap: None }
+        Plug { body, gap: None, tilt: 0.0 }
     };
     close(volume(&shut(&[], IN, PlugStyle::default())), ROUND * T);
     let h = 1.5;
@@ -360,7 +360,7 @@ fn a_hole_in_a_round_tube_is_filled_shut_but_not_round_a_bar_nor_is_its_bore_w56
     for (z, mouth) in [(24.0, 24.0), (20.0, 19.08)] {
         let from = Some([30.0, 0.0, z]);
         let body = shut_weld(&tube, &[], hole, from, &PlugStyle::default()).unwrap();
-        close(volume(&Plug { body, gap: None }), 456.756_157);
+        close(volume(&Plug { body, gap: None, tilt: 0.0 }), 456.756_157);
         let (at, way) = shut_mouth(&tube, hole, from).unwrap();
         assert!((at[2] - mouth).abs() < 0.2 && (way[2] > 0.999) == (z > 22.0), "clicked at z {z}: {at:?} {way:?}");
     }

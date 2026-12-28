@@ -782,6 +782,10 @@ pub struct WeldSettings {
     /// their parts (B42-1). Given by the app for each build, read from the design as it is; never saved.
     #[serde(skip)]
     pub over: Vec<WeldSettings>,
+    /// The design is in inches or feet: a standard that gives its values in both units is read in inches (W30, W70).
+    /// Given by the app for each build, as `over`; never saved.
+    #[serde(skip)]
+    pub inches: bool,
     /// Its parts that a later Split Body cut in halves the weld goes on over: the names of each one's bodies now, the
     /// picked one first (W643). Given for each build, read from the design as it is; never saved.
     #[serde(skip)]
@@ -877,6 +881,7 @@ impl Default for WeldSettings {
             limits: None,
             other_extent: None,
             over: Vec::new(),
+            inches: false,
             halves: Vec::new(),
             cut_off: None,
         }
@@ -1721,12 +1726,20 @@ impl WeldSettings {
         Ok(())
     }
 
+    /// The family this weld's limits come from ([`Family::of_weld`]), in its design's unit.
+    pub fn family(&self) -> Family {
+        match Family::of_weld(&self.symbol_standard, self.quality.as_deref()) {
+            Family::Aws if self.inches => Family::AwsInch,
+            family => family,
+        }
+    }
+
     /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
-    /// (ISO 10042's rows when its quality names it), with the user's own silent band where set
+    /// (ISO 10042's or ISO 13919-1's rows when its quality names it), with the user's own silent band where set
     /// (Q135, Q190).
     pub fn tolerance(&self, joint: Joint, deviation: Deviation, sizes: Sizes, level: Level) -> Option<Band> {
-        tolerance(Family::of_weld(&self.symbol_standard, self.quality.as_deref()), joint, deviation, sizes, level)
-            .map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
+        let sizes = Sizes { beam: self.quality.as_deref().is_some_and(|q| q.starts_with("ISO 13919-1-")), ..sizes };
+        tolerance(self.family(), joint, deviation, sizes, level).map(|b| b.with_override(self.tolerances.get(deviation.key()).copied()))
     }
 
     /// The joint whose row the tilt of this butt weld's plates goes by: a beam weld's quality standard has one of its own.
@@ -1749,7 +1762,7 @@ impl WeldSettings {
         let standard = Self { tolerances: BTreeMap::new(), ..self.clone() };
         // (a small joint and a large one: the same band at both does not go by the parts)
         let at = |t: f64, l: f64| {
-            let sizes = Sizes { t, a: Some(t), reach: Some(t), l: Some(l), tube: false, b: Some(t) };
+            let sizes = Sizes { t, a: Some(t), reach: Some(t), l: Some(l), tube: false, beam: false, corner: false, b: Some(t) };
             standard.tolerance(joint, deviation, sizes, crate::weld_build::level(self))
         };
         let (small, large) = (at(1.0, 100.0)?, at(100.0, 2000.0)?);

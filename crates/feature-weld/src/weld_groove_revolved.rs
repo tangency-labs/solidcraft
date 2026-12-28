@@ -412,7 +412,7 @@ fn fill_round(
         let bent = bent_outer.iter().find(|(bent, _)| *bent == part).copied();
         let round = chain.toe().first().and_then(|&e| circle(pick.part, e));
         let strayed = match (bent, round) {
-            (Some(_), None) => strayed_toe(pick.part, chain.toe(), origin, [axis, radial, normal]),
+            (Some(_), None) => strayed_toe(pick.part, chain.toe(), origin, [axis, radial, normal]).map(|(toe, _)| toe),
             _ => None,
         };
         if let (Some((part, face)), None, None) = (bent, round, strayed) {
@@ -855,8 +855,8 @@ fn ring_of(body: &Body, face: usize) -> Result<Vec<usize>> {
 /// Where a toe `edges` that is no circle about the axis lies in the section (along the axis through
 /// `origin` along `x`, and its distance from it): the middle between its nearest and its farthest
 /// point from the axis, where they are within [`DRIFT`] of each other, the most a groove's face
-/// may drift and still be built with one section. `None` past it.
-fn strayed_toe(body: &Body, edges: &[usize], origin: [f64; 3], [x, y, z]: [[f64; 3]; 3]) -> Option<Vec2> {
+/// may drift and still be built with one section; and how far from it the two are. `None` past it.
+fn strayed_toe(body: &Body, edges: &[usize], origin: [f64; 3], [x, y, z]: [[f64; 3]; 3]) -> Option<(Vec2, f64)> {
     let all = body.edge_faces_and_points();
     let points = edges.iter().filter_map(|&e| all.get(e)).flat_map(|(_, points)| points);
     let at = points.map(|p| {
@@ -867,7 +867,40 @@ fn strayed_toe(body: &Body, edges: &[usize], origin: [f64; 3], [x, y, z]: [[f64;
         let (low, high) = ends.unwrap_or((p, p));
         Some((if p.y < low.y { p } else { low }, if p.y > high.y { p } else { high }))
     })?;
-    near(low, high, DRIFT).then(|| (low + high) / 2.0)
+    let o = [0.0; 3];
+    let across = affine::parallelogram_point([high.x, high.y, 0.0], [low.x, low.y, 0.0], o, -1.0, 0.0);
+    let off = affine::distance_along(o, across, across).sqrt() / 2.0;
+    near(low, high, DRIFT).then(|| ((low + high) / 2.0, off))
+}
+
+/// What is told of `weld`, one section all round between the two `picks`, beside a part whose edge is no circle about its axis
+/// ([`strayed_toe`]): how far it lies off that edge. None within the accuracy of a built bead.
+///
+/// # Errors
+/// As [`revolved_groove_weld`]'s of the picks.
+pub(crate) fn strays(weld: &RevolvedFill, picks: [&GroovePick<'_>; 2]) -> Result<Vec<WeldNote>> {
+    let (picks, parts, through) = stem_first(picks)?;
+    let o = [0.0; 3];
+    let [origin, x, y] = [weld.section.origin, weld.section.x, weld.section.y].map(|v| [v.x, v.y, v.z]);
+    let axis = affine::parallelogram_point(o, x, y, weld.turn.x, weld.turn.y);
+    let radial = affine::parallelogram_point(o, x, y, -weld.turn.y, weld.turn.x);
+    let [normal, _] = affine::frame_axes(radial, axis)?;
+    let axes = [axis, radial, normal];
+    let mut told = Vec::new();
+    for (pick, part) in picks.into_iter().zip(parts).take(if through { 1 } else { 2 }) {
+        let chain = chain(&GroovePick { faces: &whole_rings(pick)?, ..*pick }, part)?;
+        if chain.toe().first().is_none_or(|&e| ring(pick.part, e, origin, axes, weld.zone * ALLOWANCE).is_some()) {
+            continue;
+        }
+        let off = strayed_toe(pick.part, chain.toe(), origin, axes).map(|(_, off)| off);
+        if let Some(off) = off.filter(|off| *off > crate::weld_tolerance::ACCURACY) {
+            let text = format!(
+                "the {part:?} part's edge is no circle round the joint, and the weld has one section all round: up to {off:.2} mm off that edge"
+            );
+            told.push(WeldNote { text, warning: false });
+        }
+    }
+    Ok(told)
 }
 
 /// A point of the first toe edge of `pick` (its middle: on the toe's circle).

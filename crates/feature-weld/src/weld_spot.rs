@@ -53,10 +53,10 @@
 //! back as a [`SpotNotice`] with its size, and [`spot_weld_fitted`] puts the marks on the faces as
 //! they are (a gap within the tolerance included, so no mark is buried).
 //!
-//! Provisional: ISO 14373:2024 (clauses 7 and 8.2, as far as its preview shows) asks for good
-//! contact between the sheets and no excessive parallelism error, but names no number, and no other
-//! standard value was found. Until one is, the silent band is the zone tolerance and no gap is too
-//! large to build.
+//! ISO 14373:2024 (clauses 7 and 8.2, as far as its preview shows) asks for good contact between the
+//! sheets and no excessive parallelism error, but names no number, and no other standard value was
+//! found: no gap is too large to build. Which of these notices the user is told is the weld tolerance's
+//! ([`crate::weld_tolerance`], its resistance rows): the weld's build applies it.
 //!
 //! # Curved sheets
 //!

@@ -374,13 +374,16 @@ fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<
     };
     // the usual reach first, then as far as the weld bridges (a V on a strip: 22 mm), as the weld
     // tool looks: searched that far at once, a thin plate's far edges read as joints too
-    let wide = crate::weld_joints::max_gap(settings, None).map_or(DEFAULT_REACH_MM, |g| g.mm.max(DEFAULT_REACH_MM));
-    let mut joint = crate::weld_build::between_faces(settings, parts, [pa, pb], DEFAULT_REACH_MM)?;
-    if joint.is_empty() && wide > DEFAULT_REACH_MM {
-        joint = crate::weld_build::between_faces(settings, parts, [pa, pb], wide)?;
-    }
+    let joint = crate::weld_build::between_faces(settings, parts, [pa, pb], DEFAULT_REACH_MM)?;
     if !joint.is_empty() {
         return Ok(tie_over(settings, parts, &joint, None));
+    }
+    let wide = crate::weld_build::joint_reach(settings, [pa, pb]);
+    if wide > DEFAULT_REACH_MM {
+        let joint = crate::weld_build::between_faces(settings, parts, [pa, pb], wide)?;
+        if !joint.is_empty() {
+            return Ok(tie_over(settings, parts, &joint, None));
+        }
     }
     // parts farther apart than the weld bridges, as its builder reads them
     if crate::weld_build::within_gap(settings, [pa, pb], "a weld").is_err() {

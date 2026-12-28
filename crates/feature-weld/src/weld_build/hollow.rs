@@ -17,7 +17,7 @@ use super::{
     wants_passes, within_gap,
 };
 use crate::weld::WeldSettings;
-use crate::weld_groove::{GroovePick, GrooveRefusal, MARK_HEIGHT, ends, groove_weld_on_wall};
+use crate::weld_groove::{GroovePick, GrooveRefusal, HighLow, MARK_HEIGHT, ends, groove_weld_on_wall};
 use crate::weld_groove_bent::{BentPick, BentRefusal, STANDS_SHUT, ToeSection, curves_on_plate, hollow_groove_weld, hollow_section, opened_on_plate};
 use crate::weld_passes::{PassRefusal, Section};
 
@@ -285,10 +285,14 @@ impl Joint {
             let gap = opened_on_plate(bent, &mut read, s.root_gap);
             let picks = [&GroovePick { part: a, faces: &fa, outer: *oa }, &GroovePick { part: b, faces: &fb, outer: *ob }];
             return match groove_weld_on_wall(picks, options, read.edge(), read.run(), &read.walls, gap) {
-                Ok(g) => in_passes(s, g, None),
+                Ok(mut g) => {
+                    g.offset = g.offset.map(HighLow::round);
+                    in_passes(s, g, None)
+                }
                 Err(GrooveRefusal::NoGroove(ng)) => {
                     let mark = ng.mark(&ng.arrow, ng.arrow.mark_width(), MARK_HEIGHT)?;
-                    Ok(BuiltWeld { bodies: vec![mark], notices: ng.notes.into_iter().map(WeldNotice::Groove).chain(untold()).collect() })
+                    let told = super::high_low::told(s, ng.offset.map(HighLow::round));
+                    Ok(BuiltWeld { bodies: vec![mark], notices: ng.notes.into_iter().map(WeldNotice::Groove).chain(told).chain(untold()).collect() })
                 }
                 Err(e) => Err(e.into()),
             };

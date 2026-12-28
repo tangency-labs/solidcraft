@@ -46,7 +46,7 @@ use crate::weld::WeldSettings;
 use crate::weld_fillet::{
     ENDS_SHORTENED, FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, FootJoint, OutsideCorner, OutsideCorners, foot_told, holes_told,
 };
-use crate::weld_tolerance::{Family, Level};
+use crate::weld_tolerance::Level;
 
 type P3 = [f64; 3];
 
@@ -1944,7 +1944,7 @@ fn asked<'p>(s: &WeldSettings, parts: &[(&str, &'p Body)], foot: &Foot, size: Fi
         way: None,
         ends: [End::Square; 2],
         corner: OutsideCorners::from(OutsideCorner::Wrap),
-        family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
+        family: s.family(),
         level,
         concavity: s.tolerances.get(crate::weld_tolerance::Deviation::Concavity.key()).copied(),
         convexity: s.tolerances.get(crate::weld_tolerance::Deviation::Convexity.key()).copied(),

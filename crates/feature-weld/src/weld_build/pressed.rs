@@ -110,7 +110,7 @@ fn spot_stack_at(s: &WeldSettings, place: SpotPlace, named_sheets: &[usize], pic
     let alone = under.as_ref().map_or(true, |sheets| sheets.len() < 2) && !folded_under(parts[top].1, face, at);
     let found = on_stack(&under, alone, picked_below, parts, |sheets| {
         let (site, notices) = crossed_site(sheets, face, at)?;
-        if picked_below || !apart_past_second(&notices, |i| place_of(&site, i)) {
+        if picked_below || !apart_past_second(s, &notices, |i| place_of(&site, i)) {
             return Ok(site);
         }
         match sheets {

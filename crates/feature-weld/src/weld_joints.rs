@@ -68,7 +68,7 @@ pub struct GapLimit {
 
 /// The widest gap (root opening) the welding standards allow for the weld `settings` describe,
 /// between parts the thinner of which is `thickness` mm thick where known: the larger of ISO 9692
-/// (-1:2004, -2:2023 FDIS) and AWS D1.1:2000, whatever the process (AlexanderMech, 14 Dec 2026). A
+/// (-1:2004, -2:2023 FDIS) and AWS D1.1:2025, whatever the process (AlexanderMech, 14 Dec 2026). A
 /// fillet's or a tack's comes from its own standard at level D ([`crate::weld_tolerance`]), as
 /// its builder refuses past it. `None` for a weld with no gap between parts: spot and seam (their
 /// own fit-up notices), stud, surfacing.
@@ -76,37 +76,47 @@ pub struct GapLimit {
 // thickness ranges are not checked, so a 2 mm V plate takes the V row
 pub fn max_gap(settings: &WeldSettings, thickness: Option<f64>) -> Option<GapLimit> {
     use crate::weld::{BACKING_ROOTS, FLARE_GROOVES};
-    use crate::weld_tolerance::{Band, Deviation, Joint, Level, Sizes};
+    use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes};
     let limit = |mm: f64, source: &'static str| Some(GapLimit { mm, source });
+    // (AWS's own inch value in an AWS document of an inch design, W31)
+    let family = settings.family();
+    let fit_up = family.aws_size(3.0, DEFAULT_REACH_MM);
     match settings.weld_type.as_str() {
         // ISO 5817 / ISO 10042 row 3.2 at level D for the weld's throat, or AWS D1.1's 5 mm. ISO
-        // 9692-1:2004 Tables 3 and 4 recommend 2 mm at most
+        // 9692-1:2004 Tables 3 and 4 recommend 2 mm at most. (AWS's 8 mm only where both parts are known to be heavy)
         "fillet" => {
             let a = crate::weld_build::fillet_throat(settings);
             let sizes = Sizes { t: thickness.unwrap_or(f64::INFINITY), a, ..Sizes::default() };
             match settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::D) {
                 Some(Band { refused_past: Some(mm), source, .. }) if a.is_some() => limit(mm, source),
-                _ => limit(DEFAULT_REACH_MM, "AWS D1.1:2000 5.22.1, fillet weld assembly"),
+                _ => limit(fit_up, "AWS D1.1:2025 7.21.1, fillet weld assembly"),
             }
         }
         // a tack has no throat to read ISO 5817 row 3.2 at: AWS's
-        "tack" => limit(DEFAULT_REACH_MM, "AWS D1.1:2000 5.22.1, fillet weld assembly"),
+        "tack" => limit(fit_up, "AWS D1.1:2025 7.21.1, fillet weld assembly"),
         // ISO 9692-1:2004 Table 1 ref. 1.1 (raised edges) gives no gap: AlexanderMech's 8 mm
         "edge" => limit(8.0, "no standard gives an edge weld's gap"),
-        "plug" => limit(2.0, "AWS D1.1:2000 5.22.1.1, faying surfaces of plug and slot welds"),
+        "plug" => limit(family.aws_size(1.0, 2.0), "AWS D1.1:2025 7.21.1.1, faying surfaces of plug and slot welds"),
         // R = 0 as detailed, +3 as fit-up (SMAW, GMAW, FCAW; SAW +2)
-        "butt" if settings.groove == "flare_bevel" => limit(3.0, "AWS D1.1:2000 Figure 3.3, BTC-P10, root opening as fit-up"),
-        // no flare-V joint in D1.1:2000: the flare bevel's, AlexanderMech, 14 Dec 2026
+        "butt" if settings.groove == "flare_bevel" => limit(family.aws_size(2.0, 3.0), "AWS D1.1:2025 Figure 5.2, BTC-P10, root opening as fit-up"),
         "butt" if FLARE_GROOVES.contains(&settings.groove.as_str()) => {
-            limit(3.0, "AWS D1.1:2000 Figure 3.3, BTC-P10 (flare bevel; no flare-V joint given), root opening as fit-up")
+            limit(family.aws_size(2.0, 3.0), "AWS D1.1:2025 Figure 5.2, B-P11, root opening as fit-up")
         }
         "butt" => {
-            let groove = butt_gap(settings.groove.as_str(), settings.both_sides, BACKING_ROOTS.contains(&settings.root.as_str()), thickness);
+            let backing = BACKING_ROOTS.contains(&settings.root.as_str());
+            let groove = butt_gap(settings.groove.as_str(), settings.both_sides, backing, thickness, family);
             // a partial penetration groove: AWS's root opening where it is wider
-            if settings.penetration == "partial" && groove.mm < 5.0 {
-                return limit(5.0, "AWS D1.1:2000 5.22.2, partial joint penetration groove weld assembly");
-            }
-            Some(groove)
+            let partial = if backing && thickness.is_some_and(|t| t >= family.aws_size(48.0, 75.0) - crate::weld_tolerance::READ) {
+                let source = if family == Family::AwsInch {
+                    "AWS D1.1:2025 7.21.2, partial joint penetration groove, parts 3 in or thicker on backing"
+                } else {
+                    "AWS D1.1:2025 7.21.2, partial joint penetration groove, parts 75 mm or thicker on backing"
+                };
+                GapLimit { mm: family.aws_size(5.0, 8.0), source }
+            } else {
+                GapLimit { mm: fit_up, source: "AWS D1.1:2025 7.21.2, partial joint penetration groove weld assembly" }
+            };
+            Some(if settings.penetration == "partial" && groove.mm < partial.mm { partial } else { groove })
         }
         _ => None,
     }
@@ -118,35 +128,58 @@ pub(crate) const SQUARE_UP_TO_MM: f64 = 15.0;
 /// The widest root gap for a full penetration groove `groove` (an X or a K is welded from both
 /// sides), on a backing strip or spacer (`backing`), between plates the thinner of which is
 /// `thickness`: the larger of ISO 9692-1:2004 Tables 1 and 2 (ISO/FDIS 9692-2:2023 Table 1 where
-/// wider) and AWS D1.1:2000 Figure 3.4, read as its largest root opening R plus its as-fit-up
-/// tolerance (3.13.1). AWS prequalifies no open root welded from one side only, so there ISO's.
-fn butt_gap(groove: &str, both_sides: bool, backing: bool, thickness: Option<f64>) -> GapLimit {
+/// wider) and AWS D1.1:2025 Figure 5.1, read as its largest root opening R plus its as-fit-up
+/// tolerance (5.4.1.8). AWS prequalifies no open root welded from one side only, so there ISO's.
+/// `family`: whose limits the weld follows, AWS's rows in inches for [`Family::AwsInch`] (pages 86 to 96; in mm, 97 to 107).
+///
+/// [`Family::AwsInch`]: crate::weld_tolerance::Family::AwsInch
+fn butt_gap(groove: &str, both_sides: bool, backing: bool, thickness: Option<f64>, family: crate::weld_tolerance::Family) -> GapLimit {
     let g = |mm: f64, source: &'static str| GapLimit { mm, source };
-    let upto = |t: f64| thickness.is_none_or(|th| th <= t);
+    let upto = |t: f64| thickness.is_none_or(|th| th <= t + crate::weld_tolerance::READ);
+    // a row of AWS's: its gap in mm or in sixteenths of an inch, and how it is made up
+    macro_rules! aws {
+        ($row:literal, $mm:literal ($metric:literal), $sixteenths:literal ($inches:literal)) => {
+            g(
+                family.aws_size($sixteenths, $mm),
+                if family == crate::weld_tolerance::Family::AwsInch {
+                    concat!("AWS D1.1:2025 Figure 5.1, ", $row, " (", $inches, ")")
+                } else {
+                    concat!("AWS D1.1:2025 Figure 5.1, ", $row, " (", $metric, ")")
+                },
+            )
+        };
+    }
     if backing {
         match groove {
-            "v" => return g(22.0, "AWS D1.1:2000 Figure 3.4, B-U2-S (R = 16, as fit-up +6)"),
-            "x" => return g(22.0, "AWS D1.1:2000 Figure 3.4, B-U3a-S on a spacer (R = 16, as fit-up +6)"),
-            "bevel" | "hy" => return g(16.0, "AWS D1.1:2000 Figure 3.4, B-U4a(-S) (R = 10, as fit-up +6)"),
-            "k" => return g(16.0, "AWS D1.1:2000 Figure 3.4, TC-U5a on a spacer (R = 10, as fit-up +6)"),
-            "square" if upto(10.0) => return g(thickness.map_or(16.0, |t| t + 6.0), "AWS D1.1:2000 Figure 3.4, B-L1a(-GF) (R = t, as fit-up +6)"),
+            "v" => return aws!("B-U2-S", 22.0("R = 16, as fit-up +6"), 14.0("R = 5/8 in, as fit-up +1/4 in")),
+            "x" => return aws!("B-U3a-S on a spacer", 22.0("R = 16, as fit-up +6"), 14.0("R = 5/8 in, as fit-up +1/4 in")),
+            "bevel" | "hy" => return aws!("B-U4a(-S)", 16.0("R = 10, as fit-up +6"), 10.0("R = 3/8 in, as fit-up +1/4 in")),
+            "k" => return aws!("TC-U5a on a spacer", 16.0("R = 10, as fit-up +6"), 10.0("R = 3/8 in, as fit-up +1/4 in")),
+            "square" if upto(family.aws_size(6.0, 10.0)) => {
+                let row = aws!("B-L1a(-GF)", 16.0("R = t, as fit-up +6"), 10.0("R = t, as fit-up +1/4 in"));
+                return g(thickness.map_or(row.mm, |t| t + family.aws_size(4.0, 6.0)), row.source);
+            }
             _ => {}
         }
     }
     if both_sides || matches!(groove, "x" | "k" | "uu" | "jj") {
         return match groove {
-            "square" if upto(10.0) => g(5.0, "AWS D1.1:2000 Figure 3.4, B-L1b-GF (R = 0 to 3, as fit-up +2)"),
-            "square" if upto(16.0) => g(2.0, "AWS D1.1:2000 Figure 3.4, B-L1a-S (R = 0, as fit-up +2)"),
-            "square" => g(0.0, "ISO 9692-1:2004, Table 2, ref. 2.1; AWS D1.1:2000 Figure 3.4 (none over 16 mm thick)"),
-            "v" | "y" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U2(-GF) (R = 0 to 3, as fit-up +2)"),
-            "u" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U6 (R = 0 to 3, as fit-up +2)"),
-            "j" => g(6.0, "AWS D1.1:2000 Figure 3.4, B-U8-S (R = 0, as fit-up +6)"),
-            "x" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U3b (R = 0 to 3, as fit-up +2)"),
-            "k" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U5a (R = 0 to 3, as fit-up +2)"),
-            "uu" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U7 (R = 0 to 3, as fit-up +2)"),
-            "jj" => g(5.0, "AWS D1.1:2000 Figure 3.4, B-U9 (R = 0 to 3, as fit-up +2)"),
+            "square" if upto(family.aws_size(6.0, 10.0)) => {
+                aws!("B-L1b-GF", 5.0("R = 0 to 3, as fit-up +2"), 3.0("R = 0 to 1/8 in, as fit-up +1/16 in"))
+            }
+            "square" if upto(family.aws_size(10.0, 16.0)) => aws!("B-L1a-S", 2.0("R = 0, as fit-up +2"), 1.0("R = 0, as fit-up +1/16 in")),
+            "square" => g(0.0, "ISO 9692-1:2004, Table 2, ref. 2.1; AWS D1.1:2025 Figure 5.1 (none over 16 mm thick)"),
+            "v" | "y" => aws!("B-U2(-GF)", 5.0("R = 0 to 3, as fit-up +2"), 3.0("R = 0 to 1/8 in, as fit-up +1/16 in")),
+            "u" => aws!("B-U6", 5.0("R = 0 to 3, as fit-up +2"), 3.0("R = 0 to 1/8 in, as fit-up +1/16 in")),
+            // shortcut: a T or corner joint's; between level plates a J ends at 5 mm (B-U8; the 2000 edition gave B-U8-S
+            // +6 as well). Give the joint's kind here if 5 to 6 mm is to be refused there
+            "j" => aws!("TC-U8a-S", 6.0("R = 0, as fit-up +6"), 4.0("R = 0, as fit-up +1/4 in")),
+            "x" => aws!("B-U3b", 5.0("R = 0 to 3, as fit-up +2"), 3.0("R = 0 to 1/8 in, as fit-up +1/16 in")),
+            "k" => aws!("B-U5a", 5.0("R = 0 to 3, as fit-up +2"), 3.0("R = 0 to 1/8 in, as fit-up +1/16 in")),
+            "uu" => aws!("B-U7", 5.0("R = 0 to 3, as fit-up +2"), 3.0("R = 0 to 1/8 in, as fit-up +1/16 in")),
+            "jj" => aws!("B-U9", 5.0("R = 0 to 3, as fit-up +2"), 3.0("R = 0 to 1/8 in, as fit-up +1/16 in")),
             // bevel, half-Y
-            _ => g(6.0, "AWS D1.1:2000 Figure 3.4, B-U4b-S (R = 0, as fit-up +6)"),
+            _ => aws!("B-U4b-S", 6.0("R = 0, as fit-up +6"), 4.0("R = 0, as fit-up +1/4 in")),
         };
     }
     match groove {

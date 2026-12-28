@@ -42,7 +42,7 @@ use solidcraft_kernel::bead::{self, BeadFace, BeadStop, Between, JointRead, Meet
 pub use solidcraft_kernel::bead::{CornerRead, End, OutsideCorner, OutsideCorners};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
-use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
+use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level, READ};
 
 mod behind;
 pub(crate) mod openings;
@@ -2420,28 +2420,28 @@ pub(crate) fn short_throat_told_once(notices: &mut Vec<FilletNotice>) {
     });
 }
 
-/// AWS D1.1:2025 Table 7.7's minimum fillet weld size (leg, mm) for base metal `t` thick, in its
-/// metric column: 3 to 6 mm, 5 to 12, 6 to 20, 8 over 20 (each band holds its upper end). The
+/// AWS D1.1:2025 Table 7.7's minimum fillet weld size (leg, mm) for base metal `t` thick, in the column of
+/// `family`: 1/8 in [3 mm] to 1/4 in [6 mm], 3/16 [5] to 1/2 [12], 1/4 [6] to 3/4 [20], 5/16 [8] over it (each band holds its upper end). The
 /// table's 5 mm for cyclic loading up to 6 mm is not read: the document does not say how a part is
 /// loaded.
-fn aws_min_leg(t: f64) -> f64 {
-    if t <= 6.0 {
-        3.0
-    } else if t <= 12.0 {
-        5.0
-    } else if t <= 20.0 {
-        6.0
+fn aws_min_leg(family: Family, t: f64) -> f64 {
+    let to = |sixteenths: f64, mm: f64| t <= family.aws_size(sixteenths, mm) + READ;
+    if to(4.0, 6.0) {
+        family.aws_size(2.0, 3.0)
+    } else if to(8.0, 12.0) {
+        family.aws_size(3.0, 5.0)
+    } else if to(12.0, 20.0) {
+        family.aws_size(4.0, 6.0)
     } else {
-        8.0
+        family.aws_size(5.0, 8.0)
     }
 }
 
 /// AWS D1.1:2025 4.5.2.9's largest leg of a fillet weld along the edge of base metal `t` thick
-/// (mm): the plate's thickness under 1/4 in (6 mm); 1/16 in less from 6 mm, taken as 1.6 mm, the
-/// inch value, as the fillet gap's row in [`crate::weld_tolerance`] takes it (not D1.1's metric 2
-/// mm). A weld the drawing builds out to full throat is not told apart.
-pub(crate) fn aws_edge_leg(t: f64) -> f64 {
-    if t < 6.0 { t } else { t - 1.6 }
+/// (mm): the plate's thickness under 1/4 in (6 mm); 1/16 in [2 mm] less from there on,
+/// in the unit of `family`, as [`crate::weld_tolerance`] takes D1.1's. A weld the drawing builds out to full throat is not told apart.
+pub(crate) fn aws_edge_leg(family: Family, t: f64) -> f64 {
+    if t < family.aws_size(4.0, 6.0) - READ { t } else { t - family.aws_size(1.0, 2.0) }
 }
 
 /// What is told of joint `joint`, whose legs are a throat's where its faces are `angle` apart (radians), at the place
@@ -2503,16 +2503,16 @@ fn size_notices(weld: &FilletWeld, size: Size, face: BeadFace, sides: &[JointSid
             }
             // The 3 mm least throat is EN 1993-1-8's, a steel rule: aluminium welds get no throat notice.
             Family::IsoAluminium => {}
-            Family::Aws => {
+            Family::Aws | Family::AwsInch => {
                 let [Some(a), Some(b)] = plates() else { continue };
                 let thicker = a.thickness.max(b.thickness);
-                let minimum = aws_min_leg(thicker).min(a.thickness.min(b.thickness));
+                let minimum = aws_min_leg(weld.family, thicker).min(a.thickness.min(b.thickness));
                 let leg = legs[0].min(legs[1]);
                 if leg < minimum - zone {
                     notices.push(FilletNotice::LegUnderMinimum { joint: s.joint, leg, minimum, thickness: thicker, source: AWS_MIN_SIZE });
                 }
                 for (under, leg) in [a, b].into_iter().zip(legs) {
-                    let limit = aws_edge_leg(under.thickness);
+                    let limit = aws_edge_leg(weld.family, under.thickness);
                     if under.edge && leg > limit + zone {
                         notices.push(FilletNotice::LegPastEdge { joint: s.joint, leg, limit, thickness: under.thickness, source: AWS_EDGE });
                     }
@@ -3168,46 +3168,13 @@ fn face_width(size: Size, angle: f64) -> f64 {
     }
 }
 
-/// The largest convex height a fillet weld's face of width `width` may have, and its source
-/// (PROVISIONAL until the Weld tolerance and gaps table has these rows, Q190):
-/// - ISO documents: ISO 5817 Table 1, excess convexity of a fillet weld (reference 503 of ISO
-///   6520-1): level B `1 + 0.1 b`, at most 3 mm; C `1 + 0.15 b`, at most 4 mm; D `1 + 0.25 b`, at
-///   most 5 mm;
-/// - ISO documents whose weld names ISO 10042 (aluminium): ISO 10042:2018 Table 1 row 1.12 (503):
-///   B `1.5 + 0.1 b`, at most 3 mm; C `1.5 + 0.15 b`, at most 4 mm; D `1.5 + 0.3 b`, at most 5 mm;
-/// - AWS documents: AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (2000: 5.24.3), by face width W:
-///   W up to and at 5/16 in (8 mm) 1/16 in (1.6 mm); W past 5/16 in and under 1 in (25 mm) 1/8 in
-///   (3.2 mm); W of 1 in and more 3/16 in (4.8 mm). So a face exactly 25 mm wide is in the widest
-///   band.
+/// The largest convex height a fillet weld's face of width `width` may have, and its source: the
+/// weld tolerance table's convexity of a fillet.
 fn convexity_limit(family: Family, level: Level, width: f64) -> (f64, &'static str) {
-    match family {
-        Family::Iso => {
-            let (k, max, source) = match level {
-                Level::B => (0.1, 3.0, "ISO 5817 level B (excess convexity, 503)"),
-                Level::C => (0.15, 4.0, "ISO 5817 level C (excess convexity, 503)"),
-                Level::D => (0.25, 5.0, "ISO 5817 level D (excess convexity, 503)"),
-            };
-            ((1.0 + k * width).min(max), source)
-        }
-        Family::IsoAluminium => {
-            let (k, max, source) = match level {
-                Level::B => (0.1, 3.0, "ISO 10042 level B (excess convexity, 503)"),
-                Level::C => (0.15, 4.0, "ISO 10042 level C (excess convexity, 503)"),
-                Level::D => (0.3, 5.0, "ISO 10042 level D (excess convexity, 503)"),
-            };
-            ((1.5 + k * width).min(max), source)
-        }
-        Family::Aws => {
-            let limit = if width <= 8.0 {
-                1.6
-            } else if width < 25.0 {
-                3.2
-            } else {
-                4.8
-            };
-            (limit, "AWS D1.1:2025 7.23.1, Table 7.9 Schedule C (fillet weld convexity)")
-        }
-    }
+    use crate::weld_tolerance::{Deviation, Joint, Sizes, tolerance};
+    let sizes = Sizes { b: Some(width), ..Sizes::default() };
+    // (every family has the row for a face of any width)
+    tolerance(family, Joint::Fillet, Deviation::Convexity, sizes, level).map_or((f64::INFINITY, ""), |band| (band.silent, band.source))
 }
 
 #[cfg(test)]
@@ -4752,13 +4719,13 @@ mod tests {
         }
     }
 
-    /// AWS D1.1's convexity bands by face width W: 1/16 in up to and at 5/16 in (8 mm), 1/8 in
-    /// past it and under 1 in (25 mm), 3/16 in from 1 in on. A face exactly 25 mm wide is in the
+    /// AWS D1.1's convexity bands by face width W, in its metric values: 2 mm up to and at 8 mm, 3 mm
+    /// past it and under 25 mm, 5 mm from 25 mm on. A face exactly 25 mm wide is in the
     /// widest band (W >= 1 in), one just under it in the middle band.
     #[test]
     fn the_aws_convexity_bands_change_just_past_8_mm_and_at_25_mm() {
         let aws = |w: f64| convexity_limit(Family::Aws, Level::C, w).0;
-        for (w, want) in [(8.0, 1.6), (8.001, 3.2), (24.999, 3.2), (25.0, 4.8), (40.0, 4.8)] {
+        for (w, want) in [(8.0, 2.0), (8.001, 3.0), (24.999, 3.0), (25.0, 5.0), (40.0, 5.0)] {
             let got = aws(w);
             assert!((got - want).abs() < 1e-12, "W {w}: {got}, want {want}");
         }
@@ -4769,9 +4736,9 @@ mod tests {
     }
 
     /// W23 (#29353): a convex half is held to the limit of the face the kernel builds. Sized by a
-    /// 3.9 mm throat at 90 degrees, a concave second half's dip grows the legs to about 5.86, so
-    /// the face is about 8.28 wide, past AWS's 8 mm band: 1.7 is within its 3.2 mm limit. With a
-    /// flat second half the face is 7.8 wide (the symmetric width, unchanged): limit 1.6, told.
+    /// 3.9 mm throat at 90 degrees, a concave second half's dip of 0.8 grows the legs to about 6.17, so
+    /// the face is about 8.73 wide, past AWS's 8 mm band: 2.05 is within its 3 mm limit. With a
+    /// flat second half the face is 7.8 wide (the symmetric width, unchanged): limit 2, told.
     #[test]
     fn a_convex_half_is_held_to_the_width_a_concave_half_builds() {
         let part = tee();
@@ -4784,11 +4751,11 @@ mod tests {
             angle_notices(&w, Size::Throat(3.9), face, &[joint], &mut notices);
             notices
         };
-        assert!(told(BeadFace::Halves([1.7, -0.5])).is_empty(), "the face built is past 8 mm");
+        assert!(told(BeadFace::Halves([2.05, -0.8])).is_empty(), "the face built is past 8 mm");
         assert!(
-            matches!(told(BeadFace::Halves([1.7, 0.0])).as_slice(), [FilletNotice::ConvexityPastStandard { half: Some(1), limit, .. }] if (limit - 1.6).abs() < 1e-12),
+            matches!(told(BeadFace::Halves([2.05, 0.0])).as_slice(), [FilletNotice::ConvexityPastStandard { half: Some(1), limit, .. }] if (limit - 2.0).abs() < 1e-12),
             "{:?}",
-            told(BeadFace::Halves([1.7, 0.0]))
+            told(BeadFace::Halves([2.05, 0.0]))
         );
         // one arc keeps the width it always had, bit for bit
         assert_eq!(built_width(Size::Throat(3.9), BeadFace::Arc(-0.5), joint.angle).to_bits(), face_width(Size::Throat(3.9), joint.angle).to_bits());
@@ -4862,12 +4829,18 @@ mod tests {
             }
         }
         for (t, want) in [(6.0, 3.0), (6.001, 5.0), (12.0, 5.0), (20.0, 6.0), (20.001, 8.0)] {
-            assert!((aws_min_leg(t) - want).abs() < 1e-12, "{t}: {}", aws_min_leg(t));
+            let got = aws_min_leg(Family::Aws, t);
+            assert!((got - want).abs() < 1e-12, "{t}: {got}");
+        }
+        // the inch column, in inches: a plate of 1/4 takes 1/8, where 6.35 mm is past the metric 6
+        for (t, want) in [(0.25, 0.125), (0.251, 0.1875), (0.5, 0.1875), (0.75, 0.25), (1.0, 0.3125)] {
+            let got = aws_min_leg(Family::AwsInch, t * 25.4) / 25.4;
+            assert!((got - want).abs() < 1e-12, "{t} in: {got}");
         }
     }
 
     /// AWS documents, D1.1:2025 4.5.2.9: a lap joint, a top plate 10 thick lying on a bottom plate
-    /// as two parts, welded along the top plate's end. Legs 9 run up its end past 10 - 1.6 = 8.4:
+    /// as two parts, welded along the top plate's end. Legs 9 run up its end past 10 - 2 = 8:
     /// told, naming the top plate's thickness; legs 8 are silent. The bottom plate's face is no
     /// edge. Under 6 mm the plate's own thickness is the limit.
     #[test]
@@ -4883,15 +4856,20 @@ mod tests {
             if told {
                 assert!(
                     matches!(got.as_slice(), [FilletNotice::LegPastEdge { joint: 1, leg, limit, thickness, source }]
-                        if (leg - legs).abs() < 1e-12 && (limit - 8.4).abs() < 1e-6 && (thickness - 10.0).abs() < 1e-6 && *source == AWS_EDGE),
+                        if (leg - legs).abs() < 1e-12 && (limit - 8.0).abs() < 1e-6 && (thickness - 10.0).abs() < 1e-6 && *source == AWS_EDGE),
                     "legs {legs}: {got:?}"
                 );
             } else {
                 assert!(got.is_empty(), "legs {legs}: {got:?}");
             }
         }
-        for (t, want) in [(5.0, 5.0), (5.999, 5.999), (6.0, 4.4), (10.0, 8.4)] {
-            assert!((aws_edge_leg(t) - want).abs() < 1e-9, "{t}: {}", aws_edge_leg(t));
+        for (t, want) in [(5.0, 5.0), (5.999, 5.999), (6.0, 4.0), (10.0, 8.0)] {
+            let got = aws_edge_leg(Family::Aws, t);
+            assert!((got - want).abs() < 1e-9, "{t}: {got}");
+        }
+        for (t, want) in [(0.24, 0.24), (0.25, 0.1875), (0.5, 0.4375)] {
+            let got = aws_edge_leg(Family::AwsInch, t * 25.4) / 25.4;
+            assert!((got - want).abs() < 1e-9, "{t} in: {got}");
         }
     }
 

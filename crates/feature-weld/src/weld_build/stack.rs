@@ -22,6 +22,8 @@ pub(super) struct Stack {
     /// One body; one more under each gap in the stack, which is not filled.
     pub(super) bodies: Vec<Body>,
     pub(super) gaps: Vec<f64>,
+    /// The most a part on its way is tilted under it, in degrees.
+    pub(super) tilt: f64,
     /// The parts whose holes it fills.
     through: Vec<usize>,
     /// The part it stands on, or the parts where its hole lies over several (W130).
@@ -582,6 +584,7 @@ fn shut_sheets(parts: &[(&str, &Body)], site: PlugSite, style: &PlugStyle) -> Re
     let mut stack = Stack {
         bodies: Vec::new(),
         gaps: Vec::new(),
+        tilt: 0.0,
         through: Vec::new(),
         on: Vec::new(),
         left: Vec::new(),
@@ -642,7 +645,7 @@ fn fill_down(parts: &[(&str, &Body)], site: PlugSite, style: &PlugStyle, spill: 
     let p = plug_on_floor(parts[top].1, parts[below].1, &beside(parts, &[top], below), wall, style)?;
     let told = spill.unread.then(|| laid_over_one(parts[below].0)).into_iter().collect();
     let gaps = p.gap.into_iter().collect();
-    Ok(Stack { bodies: vec![p.body], gaps, through: vec![top], on: vec![below], left: Vec::new(), wide: Vec::new(), told, shut: false })
+    Ok(Stack { bodies: vec![p.body], gaps, tilt: p.tilt, through: vec![top], on: vec![below], left: Vec::new(), wide: Vec::new(), told, shut: false })
 }
 
 /// Told where only the part `name` of those under a hole has its weld.
@@ -735,6 +738,7 @@ fn plug_through(parts: &[(&str, &Body)], (top, below, wall): PlugSite, style: &P
     let mut stack = Stack {
         bodies: Vec::new(),
         gaps: Vec::new(),
+        tilt: 0.0,
         through: vec![top],
         on: vec![below],
         left: Vec::new(),
@@ -761,6 +765,7 @@ fn plug_through(parts: &[(&str, &Body)], (top, below, wall): PlugSite, style: &P
                     let p = got?;
                     stack.bodies.push(p.body);
                     stack.gaps.extend(p.gap);
+                    stack.tilt = stack.tilt.max(p.tilt);
                     stack.on = vec![under];
                     return Ok(Some(stack));
                 }
@@ -787,6 +792,7 @@ fn plug_through(parts: &[(&str, &Body)], (top, below, wall): PlugSite, style: &P
         if let Some(p) = over_gap {
             stack.bodies.push(p.body);
             stack.gaps.extend(wider.as_ref().map(|w| w.gap).or(p.gap));
+            stack.tilt = stack.tilt.max(p.tilt);
             style = PlugStyle { face: PlugFace::Flush, ..style };
             plate = parts[next].1.clone();
             joined = vec![next];

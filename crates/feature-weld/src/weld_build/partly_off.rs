@@ -322,7 +322,7 @@ fn roots(foot: &Foot, parts: &[(&str, &Body)], reached: &Body, walls: &[usize], 
 
 /// Whether the legs of `s` grow by the gap under them, as across every gap past the standard's silent band.
 /// Not where the bead `stops` at an ISO document's limit: it keeps the size asked there (AlexanderMech, 22 Dec
-/// 2026). AWS D1.1:2000 5.22.1 asks the larger leg for every opening past 1.6 mm.
+/// 2026). AWS D1.1:2000 5.22.1 asks the larger leg for every opening past 1/16 in [2 mm].
 pub(crate) fn grows(s: &WeldSettings, stops: bool) -> bool {
     !stops || Family::of(&s.symbol_standard) == Family::Aws
 }

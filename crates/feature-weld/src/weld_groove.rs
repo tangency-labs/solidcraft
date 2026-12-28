@@ -49,8 +49,8 @@
 //! A groove face drawn a little off straight (a draft, a sloppy model) is read as drifting across
 //! the joint ([`face_read`]): the weld lies on it from end to end ([`tapered`]), with a notice past
 //! [`DRIFT`] (T203, Q135, Q215, Q223); any number of flat groove faces may, and an outer face, on a plate
-//! that tapers in thickness (Q269), and a bevel whose angle changes along the joint. Butt plates not level are filled from toe to toe, a notice saying where the offset is
-//! past ISO 5817's level B ([`misalignment`]); square ends touching with a step between them are
+//! that tapers in thickness (Q269), and a bevel whose angle changes along the joint. Butt plates not level are filled from toe to toe, their offset read for the weld's build
+//! to tell ([`HighLow`]); square ends touching with a step between them are
 //! no groove, their mark following the step (T202, Q214).
 //!
 //! A groove on a backing strip ([`groove_weld_on_backing`], T50) is filled through to the strip's
@@ -612,8 +612,7 @@ pub struct GrooveWeld {
     back: Option<[f64; 2]>,
     /// The two ends of the joint's line the body runs between.
     run: [[f64; 3]; 2],
-    /// Its notes that are not the fill's: plates offset past ISO 5817 level B (T202), a groove face
-    /// drifting past [`DRIFT`] (T203).
+    /// Its notes that are not the fill's: a groove face drifting past [`DRIFT`] (T203).
     own: Vec<WeldNote>,
     /// Butt plates' root, for [`GrooveWeld::back_run`]; `None` at a T or a corner joint.
     root: Option<Root>,
@@ -1205,13 +1204,30 @@ fn fillet_along(picks: [&GroovePick<'_>; 2], options: &FillOptions, fillet: TFil
         None => extrude_planar_regions(&joint.frame, std::slice::from_ref(&fill.region), piece.along[0], piece.along[1])?,
     };
     let run = piece.along.map(|at| piece.at(Vec2::new(0.0, 0.0), at));
-    let own = told.into_iter().collect();
+    let drifts = joint.drift.and_then(|(part, _, drift)| if lofted { Some(follows(part, drift, "")) } else { laid_straight(part, drift, 0.0) });
+    let own = told.into_iter().chain(drifts).collect();
     let mut drifting = Vec::new();
     if joint.drift.is_some_and(|(_, _, drift)| strays(drift, zone)) {
         drifting.push((joint.start + (over.from + over.to) / 2.0, fill.region.clone()));
     }
     let along = (!lofted).then_some(piece.along);
-    Ok(GrooveWeld { body, frame: joint.frame, fill, zone, along, drifting, flat: false, near: None, back: None, run, own, root: None })
+    let prepared = if lofted { None } else { prepared(picks, walls, [true, false], &piece) };
+    Ok(GrooveWeld {
+        prepared,
+        body,
+        frame: joint.frame,
+        fill,
+        zone,
+        along,
+        drifting,
+        flat: false,
+        near: None,
+        back: None,
+        run,
+        own,
+        root: None,
+        offset: None,
+    })
 }
 
 /// Whether the stretch `s` of `joint` is the one both parts' groove faces span, each of its ends inside the joint being
@@ -2178,11 +2194,13 @@ fn build(
     let lap = if butt && !joint.through && gap_asked.is_none() { lap(&walls[0], &walls[1], zone) } else { None };
     // the root gap asked: the left wall (lower x) and the right one each moved half the difference
     // across, so the bead is built at that gap; the plates stay where they are
+    let mut shifted = 0.0;
     let at_gap = match (gap_asked.or(lap.map(|_| 0.0)), walls[0].last(), walls[1].last()) {
         (None, ..) => None,
         (Some(g), Some(l), Some(r)) if butt && !joint.through => {
             let [l, r] = tapered::at_root(walls).unwrap_or([ends(l).1, ends(r).1]);
             let half = (g - (r - l).x) / 2.0;
+            shifted = half.abs();
             let run = Piece { frame: &frame, d: joint.d, along: [joint.start + over.from, joint.start + over.to], zone };
             // (one side of a groove cut from both faces ends at its root: the rest is the other side's)
             let [left, right] = if joint.level { walls.clone() } else { with_root_faces(picks, walls, &run)? };
@@ -2259,14 +2277,12 @@ fn build(
         let clear = flat && clear_under(picks[0], &under, &piece)? && clear_under(picks[1], &Seam { at: right_root, ..under }, &piece)?;
         let other = clear.then_some(under);
         let mut notes = Vec::new();
-        if let Some(s) = stepped {
-            notes.extend(right_thickness.and_then(|t| misalignment(s.abs(), [thickness, t], tol)));
-        }
+        let offset = stepped.zip(right_thickness).and_then(|(s, t)| HighLow::of(s.abs(), [thickness, t], tol));
         // (silent up to the accuracy of a built bead, as a fillet's overlap: W129)
         if let Some(lap) = lap.filter(|&d| d > crate::weld_tolerance::ACCURACY + tol) {
             notes.push(WeldNote { text: format!("the plates run {lap:.2} mm into each other: welded as if their ends touched"), warning: false });
         }
-        return Err(GrooveRefusal::NoGroove(Box::new(NoGroove { frame, along, arrow, other, round: seam_radius(picks, tol)?, notes })));
+        return Err(GrooveRefusal::NoGroove(Box::new(NoGroove { frame, along, arrow, other, round: seam_radius(picks, tol)?, notes, offset })));
     }
     if let Some(gap) = gap
         && gap > zone
@@ -2314,10 +2330,13 @@ fn build(
         let corner = toes::groove_corner(left_wall, right_wall)?;
         own.extend(toes::run_out(&mut fill, picks, &corner, None, options.face, asked, &piece)?);
     }
-    if butt && let (Some(lf), Some(ll), Some(rf), Some(rl)) = (left_wall.first(), left_wall.last(), right_wall.first(), right_wall.last()) {
-        let ([lt, lr], [rt, rr]) = ([ends(lf).0, ends(ll).1], [ends(rf).0, ends(rl).1]);
-        own.extend(misalignment((rt.y - lt.y).abs(), [lt.y - lr.y, rt.y - rr.y], tol));
-    }
+    let offset = match (left_wall.first(), left_wall.last(), right_wall.first(), right_wall.last()) {
+        (Some(lf), Some(ll), Some(rf), Some(rl)) if butt => {
+            let ([lt, lr], [rt, rr]) = ([ends(lf).0, ends(ll).1], [ends(rf).0, ends(rl).1]);
+            HighLow::of((rt - lt).y.abs(), [(lt - lr).y, (rt - rr).y], tol)
+        }
+        _ => None,
+    };
     // a groove face that moves across the joint: the weld lies on it from end to end (Q215, Q223)
     let drifts = joint.drift.filter(|(_, _, drift)| *drift > zone);
     let (mut followed, mut drifting, mut flat) = (None, Vec::new(), false);
@@ -2349,6 +2368,13 @@ fn build(
                         shut_at_root(&mut moved, tol);
                         moved
                     };
+                    // how far a toe lies from its plate's own
+                    let off = |at: f64| {
+                        let (was, now) = (read.walls_at(at), walls_at(at));
+                        let toes = was.iter().zip(&now).filter_map(|(w, n)| span(ends(w.first()?).0, ends(n.first()?).0));
+                        toes.fold(0.0, f64::max)
+                    };
+                    shifted = along.into_iter().map(off).fold(0.0, f64::max);
                     tapered::body(joint, along, &walls_at, depth_normal, options, zone, blend)
                 }
                 Ok(None) => Err(GrooveRefusal::GrooveFaceNotStraight { part, face }),
@@ -2360,20 +2386,20 @@ fn build(
                 if drift > DRIFT {
                     let [from, to] = whole.gaps.map(|gap| format!("{gap:.2}"));
                     let gaps = if from == to { String::new() } else { format!(" (root gap {from} to {to} mm)") };
-                    own.push(WeldNote {
-                        text: format!(
-                            "face {face} of the {part:?} part drifts {drift:.2} mm across the joint{gaps}, past the {DRIFT} mm of \
-                             AWS D1.1:2025 Figure 7.3: the weld follows it from end to end"
-                        ),
-                        warning: false,
-                    });
+                    own.push(follows(part, drift, &gaps));
+                    if let Some(asked) = gap_asked.filter(|_| !joint.through) {
+                        let text = format!(
+                            "the root gap of {asked:.2} mm asked is kept from end to end: up to {shifted:.2} mm off each plate, or into it, at the joint's ends"
+                        );
+                        own.push(WeldNote { text, warning: false });
+                    }
                 }
                 followed = Some(whole.body);
                 (drifting, flat) = (whole.sections, whole.flat);
             }
             Err(refused) if drift > DRIFT || deepens => return Err(refused),
             // (a gap that closes at one end, say: one section, read in the middle)
-            Err(_) => {}
+            Err(_) => own.extend(laid_straight(part, drift, shifted)),
         }
     }
     let lofted = followed.is_some();
@@ -2857,34 +2883,32 @@ fn underside_at_root(pick: &GroovePick<'_>, toe: Vec2, into: f64, x: f64, piece:
     Ok(Some((thickness, toe.y - depth.unwrap_or(thickness))))
 }
 
-/// The ISO 5817:2023 level B limit on linear misalignment between plates (Table 1, item 3.1, no.
-/// 5071), for `t` the smaller thickness: `0.1 t + 0.2` mm for plates 0.5 to 3 mm thick, else
-/// `0.1 t`, at most 3 mm. AWS D1.1 (butt joint alignment: 10 % of the thinner part, at most 1/8 in)
-/// gives the same over 3 mm. shortcut: level B, provisional until the weld tolerance settings
-/// (Q190) let the user pick another level.
-fn misalignment_limit(t: f64) -> f64 {
-    if t <= 3.0 { 0.1 * t + 0.2 } else { (0.1 * t).min(3.0) }
+/// Butt plates of one thickness standing off each other on the arrow side: linear misalignment (ISO
+/// 6520-1 no. 507; T202). How much of it is told is the weld tolerance's
+/// ([`crate::weld_tolerance`], a butt's misalignment), which the weld's build applies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HighLow {
+    /// How far apart the outer faces are (mm).
+    pub by: f64,
+    /// The plates' thickness (mm).
+    pub thickness: f64,
+    /// Whether they are walls of a tube or a hollow section, welded round it (ISO 6520-1 no. 5072).
+    pub tube: bool,
 }
 
-/// The notice for butt plates `offset` apart on the arrow side, `thickness` thick (left, right),
-/// where the offset is past [`misalignment_limit`] (T202). Only plates of one thickness (within
-/// `tol`): ISO 5817 measures from the centrelines "unless otherwise specified", and a model of
-/// plates of different thickness specifies where they sit. shortcut: a wall picked short of its
-/// plate's far side reads a thinner plate; read the plate's far face if that comes up.
-fn misalignment(offset: f64, thickness: [f64; 2], tol: f64) -> Option<WeldNote> {
-    let [l, r] = thickness;
-    if (l - r).abs() > tol {
-        return None;
+impl HighLow {
+    /// Plates `by` apart, `thickness` thick (left, right); none level within `tol`. Only plates of one
+    /// thickness: ISO 5817 measures from the centrelines "unless otherwise specified", and a model of
+    /// plates of different thickness specifies where they sit. shortcut: a wall picked short of its
+    /// plate's far side reads a thinner plate; read the plate's far face if that comes up.
+    fn of(by: f64, [l, r]: [f64; 2], tol: f64) -> Option<Self> {
+        ((l - r).abs() <= tol && by > tol).then(|| Self { by, thickness: l.min(r), tube: false })
     }
-    let t = l.min(r);
-    let limit = misalignment_limit(t);
-    (offset > limit + tol).then(|| WeldNote {
-        text: format!(
-            "the plates are offset by {offset:.2} mm on the arrow side: linear misalignment (ISO 6520-1 no. 507) past ISO 5817 \
-             level B, {limit:.2} mm for plates {t:.2} mm thick"
-        ),
-        warning: false,
-    })
+
+    /// The same between walls of hollow sections end to end.
+    pub(crate) fn round(self) -> Self {
+        Self { tube: true, ..self }
+    }
 }
 
 /// How far above the root's level `pick`'s part has a flat underside beside `root`, `side` along the
@@ -2933,8 +2957,10 @@ pub struct NoGroove {
     /// The radius of the sides at the arrow side's seam where they are round (a rolled shell's), negative
     /// for two bores: the mark lies on them.
     pub round: Option<f64>,
-    /// What the weld tool tells the user: plates offset past ISO 5817 level B ([`misalignment`]).
+    /// What the weld tool tells the user.
     pub notes: Vec<WeldNote>,
+    /// The plates standing off each other (T202).
+    pub offset: Option<HighLow>,
 }
 
 /// Where the seam runs on one welded side of a joint with no groove: along the joint through
@@ -3369,10 +3395,33 @@ fn fill_text(why: &FillFailure, fit: Option<f64>) -> String {
 pub(crate) const ALLOWANCE: f64 = 8.0;
 
 /// How far a groove face may drift across the joint from one end of it to the other (a draft, a
-/// sloppy model) with no notice (T203, Q135): 1.6 mm, AWS D1.1:2025 Figure 7.3's fit-up tolerance on a
-/// groove's root opening (±1/16 in). The weld follows it either way (Q223); the run on its back is
+/// sloppy model) with no notice (T203, Q135): 2 mm, the weld tolerance table's drift of a butt, AWS D1.1:2025 Figure 7.3's fit-up tolerance on a
+/// groove's root opening (±1/16 in [2 mm]). The weld follows it either way (Q223); the run on its back is
 /// laid straight up to here, its passes only as far as [`strays`] says: past that they follow the walls (his ruling, 24 Dec 2026). shortcut: per-type values come with the weld tolerance settings (Q190).
-pub const DRIFT: f64 = 1.6;
+pub const DRIFT: f64 = crate::weld_tolerance::AWS_ROOT_OPENING;
+
+/// The note of a weld that follows a face past [`DRIFT`] from end to end; `gaps`: the root gaps there, in words.
+fn follows(part: JointPart, drift: f64, gaps: &str) -> WeldNote {
+    let text = format!(
+        "{part}: one of its faces at the groove drifts {drift:.2} mm across the joint{gaps}, past the {DRIFT:.2} mm of \
+         AWS D1.1:2025 Figure 7.3: the weld follows it from end to end"
+    );
+    WeldNote { text, warning: false }
+}
+
+/// The note of a weld that does not follow the face it drifts along (a root gap asked, a fillet over the groove, a gap that
+/// closes): one section all along, read in the middle, stands off that face at the joint's ends, or in the part. `shifted`:
+/// how far a root gap asked moves it off there too. None within the accuracy of a built bead.
+fn laid_straight(part: JointPart, drift: f64, shifted: f64) -> Option<WeldNote> {
+    let off = drift / 2.0 + shifted;
+    (off > crate::weld_tolerance::ACCURACY).then(|| WeldNote {
+        text: format!(
+            "{part}: one of its faces at the groove drifts {drift:.2} mm across the joint and the weld is laid straight, as read in the middle: \
+             up to {off:.2} mm off that face at the joint's ends"
+        ),
+        warning: false,
+    })
+}
 
 /// Whether walls that drift by `drift` stray from a straight pass by more than a bead is built to: 0.1 mm
 /// ([`crate::weld_tolerance::ACCURACY`]; Q190, ruling of 24 Dec 2026). Passes are laid straight up to there.
