@@ -2252,6 +2252,38 @@ impl FilletSolver {
             angle_span = 360.0;
         }
 
+        // Not upstream: whether a rail end where the round was split partway stands beside the
+        // edge itself, by its turn about the axis from the edge's start. Behind the plane through
+        // an end of an arc of more than a quarter turn lies some of the arc too, so the tests
+        // below took a rail end there for one past that end, and the piece was turned on past its
+        // own end. Only the round's first piece starts at the edge's start and only its last ends
+        // at the edge's end: there a rail end past a long arc's end may stand beside its other
+        // end, and the plane decides
+        // (a solver that lists no pieces has this one alone)
+        let is_first = s.fillet_geoms.first().is_none_or(|&g| g == fillet_geom_id);
+        let is_last = s.fillet_geoms.last().is_none_or(|&g| g == fillet_geom_id);
+        let edge_start = curve_pv(k, &curve, ivl.min())?;
+        let edge_end = curve_pv(k, &curve, ivl.max())?.0;
+        let beside_edge = |p: Point3| {
+            let from = off_axis(edge_start.0);
+            let across = unit_axis.cross(from);
+            let onward = if across.dot(edge_start.1) < 0.0 {
+                -across
+            } else {
+                across
+            };
+            let turn = |p: Point3| {
+                let v = off_axis(p);
+                let a = det::atan2(v.dot(onward), v.dot(from));
+                if a < 0.0 {
+                    a + 2.0 * PI
+                } else {
+                    a
+                }
+            };
+            off_axis(p).length() > center_tol && turn(p) < turn(edge_end)
+        };
+
         // Determine if we need to extend the span even when 'm_bExtendBefore' is FALSE
         if !closed_edge && !s.extend_after {
             // for both filletSector->edgeuses
@@ -2293,7 +2325,7 @@ impl FilletSolver {
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.min())?;
                         let tangent = tangent.unitize()?;
-                        if vector.dot(tangent) < -center_tol {
+                        if vector.dot(tangent) < -center_tol && (is_first || !beside_edge(pt)) {
                             s.extend_after = true;
                         }
                     }
@@ -2328,7 +2360,7 @@ impl FilletSolver {
                         let vector = pt - vertex::point(b, v)?;
                         let (_, tangent) = curve_pv(k, &curve, ivl.max())?;
                         let tangent = tangent.unitize()?;
-                        if vector.dot(tangent) > center_tol {
+                        if vector.dot(tangent) > center_tol && (is_last || !beside_edge(pt)) {
                             s.extend_after = true;
                         }
                     }
@@ -3116,6 +3148,17 @@ impl FilletSolver {
             *selected = surface1;
         }
         let loaded = loaded?;
+        // Not upstream (tangency-labs/solidcraft#41907): the guess on the side edge, dropped onto
+        // the other surface, can lie nearer to another edge's ball than to this one's
+        if let (Some(start), Some(loaded)) = (ops.solver().other_rail_start, loaded.as_ref()) {
+            for (slot, value) in guess_t
+                .iter_mut()
+                .skip(loaded.surface2_index)
+                .zip([start.x, start.y])
+            {
+                *slot = value;
+            }
+        }
 
         let side_tol = edge::tolerance(
             b,
@@ -4041,6 +4084,14 @@ const fn rolls_over_tangent_edge(io: &RolloverSideEdge) -> bool {
 /// onto its face, not one it rolls over: no side edge is found, as for the rail run the other
 /// way (upstream reports that edge as a rollover, so the same round builds or fails by the
 /// direction of its edge).
+///
+/// Not upstream (tangency-labs/solidcraft#41861): a rail that leaves its face over one smooth edge
+/// and comes back over another is at no corner where the two follow each other in the outline of
+/// the face beyond: the ball rolls on over that one face past the vertex between them, which cuts
+/// only their curve (or over a closed edge past its own vertex). The rail comes back over the
+/// second edge as over the first. Upstream takes the vertex for a corner of the rollover, which
+/// gives the crossing no point to be sought from, and can find another one of the same edge, on
+/// the far side of a tank.
 pub fn find_rollover_side_edge<O: ClassObject>(
     k: &Kernel,
     pseudo: &FilletBrep,
@@ -4209,6 +4260,23 @@ pub fn find_rollover_side_edge<O: ClassObject>(
                     {
                         rollover_corner = true;
                     }
+                    let corner = eu::cw_edgeuse(b, eu_r)?;
+                    if rollover_corner && rolls_over_tangent_edge(io) {
+                        // not upstream (#41861): no corner where the ball goes on over one face
+                        // (see above)
+                        let (tangent, opposite) = super::p1::test_manifold_tangent_rollover_at(
+                            k,
+                            b,
+                            e1,
+                            start_param,
+                            tangency_tol_rad,
+                        )?;
+                        let next = match corner {
+                            Some(next) => eu::edge(b, next)?,
+                            None => None,
+                        };
+                        rollover_corner = !tangent || opposite || next != Some(e2);
+                    }
                     if rollover_corner {
                         let eu_r_edge =
                             eu::edge(b, eu_r)?.ok_or_else(|| invalid("edge use without edge"))?;
@@ -4217,7 +4285,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
                         io.is_tangential_side_edge = tangent;
                         io.opposite_normals = opposite;
                         io.rollover_corner_v = eu_vertex(b, eu_r)?;
-                        io.rollover_corner_eu = eu::cw_edgeuse(b, eu_r)?;
+                        io.rollover_corner_eu = corner;
                         io.side_edge = if io.is_tangential_side_edge {
                             let corner_eu = io
                                 .rollover_corner_eu
