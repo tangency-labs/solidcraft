@@ -91,8 +91,97 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut settings, symbol, replace) = parse(s, p)?;
     // a butt weld with no groove named takes the one its plates are cut to, as the Weld panel
     // reads it (BF03: square plates 6 apart were held to a V's 4 mm gap)
-    if p.get("groove").is_none_or(Value::is_null)
-        && settings.weld_type == "butt"
+    if p.get("groove").is_none_or(Value::is_null) {
+        groove_of_plates(s, &mut settings);
+    }
+    // (first, so that a whole symbol given with no circle keeps it off by hand)
+    if p.get("all_around").is_none_or(Value::is_null) {
+        closed_all_around(s, &mut settings);
+    }
+    let whole = p.get("symbol").is_some_and(|given| !given.is_null() && given.get("by_hand").is_none());
+    if let (true, Some(given), Ok(own)) = (whole && !flare, &symbol, settings.symbol()) {
+        // a whole symbol: what it says other than the weld's own is set by hand, the rest follows
+        settings.symbol_by_hand = Some(SymbolByHand::between(&own, given)).filter(|set| !set.is_empty());
+    }
+    symbol = settings.symbol().ok().or(symbol);
+    if let Some(why) = settings.by_hand_refused() {
+        return Err(bad("weld.create", why));
+    }
+    let fuse = fuse_of(p);
+    if !fuse.is_empty() {
+        may_fuse(s, &settings, replace, &fuse).map_err(|why| bad("weld.create", why))?;
+    }
+    let bare = no_number(&settings);
+    let mut made = create_at_steps(s, settings, symbol, replace, &fuse)?;
+    let told = made["id"].as_u64().and_then(|id| s.weld_symbol_told(id)).map(|what| symbol_only(&what));
+    let unknown = made["id"].as_u64().and_then(|id| s.weld_standard_unknown(id)).map(|name| standard_unknown(&name));
+    let told: Vec<String> = told.into_iter().chain(unknown).collect();
+    let standard = made["id"].as_u64().map_or_else(Vec::new, |id| s.weld_standard_told(id));
+    let told: Vec<String> = told.into_iter().chain(standard.iter().map(|what| of_standard(what))).collect();
+    let told = told.into_iter().chain(bare.then(|| WIDTH_NOT_ON_SYMBOL.to_owned()));
+    for note in (flare && was_fillet).then(|| FLARE_NOT_FILLET.to_owned()).into_iter().chain(told) {
+        match made.get_mut("notes").and_then(Value::as_array_mut) {
+            Some(notes) => notes.push(note.into()),
+            None => made["notes"] = Value::Array(vec![note.into()]),
+        }
+    }
+    if !fuse.is_empty() {
+        s.doc_mut().welds.retain(|w| !fuse.contains(&w.id));
+        s.visibility.hidden_weld_symbols.retain(|h| !fuse.contains(h));
+        let beads: Vec<String> = fuse.iter().map(|id| Session::weld_bead_key(*id)).collect();
+        s.visibility.hidden_folders.retain(|k| !beads.contains(k));
+    }
+    Ok(made)
+}
+
+/// What the user is told of a symbol that says something else than its weld
+/// ([`Session::weld_symbol_told`]).
+fn symbol_only(what: &str) -> String {
+    format!("On the symbol only: {what}.")
+}
+
+/// What the user is told of an edge weld given by its width alone ([`no_number`]).
+const WIDTH_NOT_ON_SYMBOL: &str =
+    "The symbol has no number: an edge weld's is the thickness of its weld metal, size s (ISO 2553:2019 5.10, AWS A2.4:2012 13.2), not its width w.";
+
+/// Whether `settings` have an edge weld, on either side, whose width is given and not its thickness `s`, the one number
+/// its symbol has. Not where the symbol is set by hand.
+fn no_number(settings: &WeldSettings) -> bool {
+    let wide = |kind: &str, size: &std::collections::BTreeMap<String, f64>| kind == "edge" && size.contains_key("w") && !size.contains_key("s");
+    let other = settings.other_side.as_ref().filter(|_| settings.both_sides);
+    settings.symbol_by_hand.is_none() && (wide(&settings.weld_type, &settings.size) || other.is_some_and(|o| wide(&o.weld_type, &o.size)))
+}
+
+/// What the user is told where a symbol's standard has no sign for something of its weld
+/// ([`Session::weld_standard_told`]).
+fn of_standard(what: &str) -> String {
+    format!("Symbol standard: {what}.")
+}
+
+/// What the user is told of a weld whose symbol standard this version does not know
+/// ([`Session::weld_standard_unknown`]).
+fn standard_unknown(name: &str) -> String {
+    format!(
+        "Symbol standard: this version does not know \"{name}\". The weld is built without its symbol and held to ISO limits; saving keeps the name."
+    )
+}
+
+/// What the user is told of a fillet made as a flare weld ([`rods_as_flare`]).
+const FLARE_NOT_FILLET: &str = "two round bars side by side: made as a butt weld with a flare-V groove, not a fillet; the bars give its size, so a fillet's legs, throat, end shapes and blended toes do not apply";
+
+/// A weld picked on two round bars side by side as the flare-V it is made as
+/// ([`solidcraft_doc::weld_build::rods_as_flare`]); whether it was changed.
+fn rods_as_flare(s: &Session, settings: &mut WeldSettings) -> bool {
+    let Ok(state) = s.world_state() else { return false };
+    let parts: Vec<(&str, _)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let Some(flare) = solidcraft_doc::weld_build::rods_as_flare(settings, &parts) else { return false };
+    *settings = flare;
+    true
+}
+
+/// A butt weld's groove as its picked plates are cut; one they do not tell stays as it is.
+fn groove_of_plates(s: &Session, settings: &mut WeldSettings) {
+    if settings.weld_type == "butt"
         && settings.picks.values().any(|group| !group.is_empty())
         && let Ok(state) = s.world_state()
         && let Some(groove) = crate::weld_beads::weld_groove_shape(&settings, &state)
@@ -103,9 +192,14 @@ fn create_one(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The weld settings `weld.create` with `p` saves (sizes evaluated, checked), without building
-/// its bead: the Weld panel's preview builds them as it is filled in.
+/// its bead: the Weld panel's preview builds them as it is filled in. Without the joints an edited
+/// weld keeps though their part is gone ([`lost_aside`]).
 pub(crate) fn settings_of(s: &Session, p: &Value) -> Result<WeldSettings> {
-    parse(s, p).map(|(settings, ..)| settings)
+    let (mut settings, _, replace) = parse(s, p)?;
+    rods_as_flare(s, &mut settings);
+    let saved: Vec<u64> = replace.into_iter().chain(fuse_of(p)).collect();
+    lost_aside(s, &mut settings, &saved);
+    Ok(settings)
 }
 
 /// `p` as weld.create's settings, its symbol and the weld it replaces.
@@ -118,6 +212,7 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     let mut p = p.clone();
     if let Some(raw) = p.as_object_mut() {
         raw.remove("replace");
+        raw.remove("fuse");
     }
     // an edited weld keeps a symbol standard this version does not know, named again or left out: the rest is
     // read without it
@@ -418,6 +513,18 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
     Ok(())
 }
 
+/// The joints of the welds `saved` that `settings`, their edit, leaves as they are though their part is
+/// gone, taken out of `settings` ([`solidcraft_doc::weld_follow::set_lost_aside`]).
+fn lost_aside(s: &Session, settings: &mut WeldSettings, saved: &[u64]) -> Vec<(String, WeldPick)> {
+    if saved.is_empty() {
+        return Vec::new();
+    }
+    let Ok(state) = s.world_state() else { return Vec::new() };
+    let parts: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
+    let welds = s.doc.welds.iter().filter(|w| saved.contains(&w.id));
+    welds.flat_map(|w| solidcraft_doc::weld_follow::set_lost_aside(settings, &w.settings, &parts)).collect()
+}
+
 /// Why a weld with nothing picked and no path is refused (weld.create and the Weld panel).
 pub(crate) const NO_PLACE: &str = "pick the joint first: a weld needs the faces or edges it joins, or a sketch path";
 
@@ -428,6 +535,9 @@ pub(crate) fn has_place(settings: &WeldSettings) -> bool {
 
 fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Symbol>, replace: Option<u64>) -> Result<Value> {
     const CMD: &str = "weld.create";
+    let own_symbol = settings.limits.is_some() && symbol == settings.symbol().ok();
+    let saved: Vec<u64> = replace.into_iter().chain(fuse.iter().copied()).collect();
+    let lost = lost_aside(s, &mut settings, &saved);
     // Validate saved references against exact topology, never the display mesh.
     if settings.picks.values().flatten().any(|pick| pick.body.is_some()) {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
@@ -527,6 +637,20 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         settings.over.clear();
         settings.halves.clear();
     }
+    // what its limits measured is saved with it, and its own symbol says that length (W32)
+    solidcraft_doc::weld_build::keep_laid(&mut settings, placed.as_ref().map_or(&[][..], |(.., notices)| &notices[..]));
+    if own_symbol {
+        symbol = settings.symbol().ok();
+    }
+    // the joints set aside stay saved, and the weld tells of them, as when it is followed (WW1)
+    if let (Some((.., notices)), Some((_, first))) = (&mut placed, lost.first()) {
+        let why = format!("part `{}` is gone", first.body.as_deref().unwrap_or_default());
+        let told = solidcraft_doc::weld_build::WeldNotice::JointsLost { count: lost.len(), why };
+        *notices = notices.iter().cloned().chain([told]).collect();
+    }
+    for (group, pick) in lost {
+        settings.picks.entry(group).or_default().push(pick);
+    }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;
         let weld = &mut s.doc_mut().welds[at];
@@ -568,43 +692,34 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
     } else if let Some(beads) = early {
         s.keep_early_weld(id, beads);
     }
-    serde_json::to_value(WeldCreated { id, number: format!("W{number}"), all: Vec::new(), notes, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+    serde_json::to_value(WeldCreated { id, number: format!("W{number}"), all: Vec::new(), notes, param_warnings: Vec::new() })
+        .map_err(|e| bad(CMD, e.to_string()))
+}
+/// The welds weld.create's `p` takes in ([`may_fuse`]); [`parse`] refuses what is no list of ids.
+fn fuse_of(p: &Value) -> Vec<u64> {
+    p.get("fuse").and_then(|ids| serde_json::from_value(ids.clone()).ok()).unwrap_or_default()
+}
+/// Whether the weld `settings`, which replaces `replace`, may take the welds `fuse` in (W125): other
+/// welds of its type, each with every pick of its own among its picks, so that no joint is lost.
+fn may_fuse(s: &Session, settings: &WeldSettings, replace: Option<u64>, fuse: &[u64]) -> std::result::Result<(), String> {
+    if replace.is_none_or(|old| fuse.contains(&old)) {
+        return Err("`fuse` names the other welds that the weld in `replace` takes in".into());
+    }
+    for id in fuse {
+        let weld = s.doc.welds.iter().find(|w| w.id == *id).ok_or_else(|| format!("`fuse`: there is no weld {id}"))?;
+        if weld.settings.weld_type != settings.weld_type || weld.settings.path.is_some() || !has_picks_of(settings, weld) {
+            return Err(format!("`fuse`: {} goes into a weld of its type that has all its picks", weld.name()));
+        }
+    }
+    Ok(())
 }
 
-/// The weld that already lies where `settings` would on `state` ([`solidcraft_doc::weld::place_taken`]). In a corner between
-/// bends that is told by the skin of the sheet each lies level with, not by the faces picked, and how they lie there.
-fn place_taken<'a>(s: &'a Session, settings: &WeldSettings, state: &solidcraft_doc::ModelState) -> Option<(&'a WeldRecord, Option<CornerMeet>)> {
-    let picked = solidcraft_doc::weld::places_taken(&s.doc.welds, settings);
-    let bodies: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
-    let parts: Vec<(&str, _)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    let meet = |weld: &WeldRecord| {
-        // (only a weld in such a corner has a side saved)
-        if settings.corner_sides.is_empty() || weld.settings.corner_sides.is_empty() {
-            return None;
-        }
-        let there = solidcraft_doc::weld_follow::follow_picks(&weld.settings, &bodies).ok()?;
-        solidcraft_doc::weld_build::corners_meet(settings, &there, &parts)
-    };
-    // (one face clicked at two feet of a fillet's joint: a weld each, W512)
-    let other_foot = |weld: &WeldRecord| {
-        let whole = |s: &WeldSettings| s.all_around || s.extent.is_some() || s.limits.is_some() || s.spans.is_some();
-        if settings.weld_type != "fillet" || whole(settings) || whole(&weld.settings) {
-            return false;
-        }
-        let Ok(there) = solidcraft_doc::weld_follow::follow_picks(&weld.settings, &bodies) else { return false };
-        settings.picks.get("line").into_iter().flatten().any(|p| {
-            let (Some(body), Some(index), Some(at)) = (&p.body, p.index, p.face) else { return false };
-            let on = |q: &&WeldPick| q.face.is_some() && (&q.body, q.index) == (&p.body, p.index);
-            let alone = [settings, &there].iter().all(|s| s.picks.values().flatten().all(|q| on(&q)));
-            let theirs: Vec<[f64; 3]> = there.picks.get("line").into_iter().flatten().filter(on).filter_map(|q| q.face).collect();
-            !theirs.is_empty() && theirs.iter().all(|&q| !solidcraft_doc::weld_build::one_foot_clicked(&parts, body, index, [q, at], alone))
-        })
-    };
-    s.doc.welds.iter().find_map(|weld| match meet(weld) {
-        Some(CornerMeet::Apart) => None,
-        None => (picked.iter().any(|w| w.id == weld.id) && !other_foot(weld)).then_some((weld, None)),
-        how => Some((weld, how)),
-    })
+/// Whether every pick of the saved weld `weld` is among those of `settings`.
+pub(crate) fn has_picks_of(settings: &WeldSettings, weld: &WeldRecord) -> bool {
+    let named = |p: &WeldPick| (p.body.clone(), p.index, p.edge.is_some(), p.point.map(|at| at.map(f64::to_bits)));
+    let picked: Vec<_> = settings.picks.values().flatten().map(named).collect();
+    let mut own = weld.settings.picks.iter().filter(|(group, _)| group.as_str() != "start").flat_map(|(_, picks)| picks);
+    own.all(|p| picked.contains(&named(p)))
 }
 
 /// [`create_parsed`], where a plate steps back at an end of the joint a weld for each part of it

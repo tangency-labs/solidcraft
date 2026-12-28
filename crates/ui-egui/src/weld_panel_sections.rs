@@ -335,12 +335,13 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             render(sink, [Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target(&target)]);
             hovered = hovered.or(outcome.hovered.and_then(|index| mine.get(index).copied()));
             if outcome.clear {
-                for &i in mine.iter().rev() {
-                    selected.remove(i);
+                // (a row taken out is left empty, so the others keep their places: `chips` drops its pick)
+                for &i in &mine {
+                    selected[i].clear();
                 }
                 *event = WeldPanelEvent::PicksChanged;
             } else if let Some(&i) = outcome.removed.and_then(|index| mine.get(index)) {
-                selected.remove(i);
+                selected[i].clear();
                 *event = WeldPanelEvent::PicksChanged;
             } else if let Some(on) = outcome.chain {
                 *event = WeldPanelEvent::SketchChain(on);

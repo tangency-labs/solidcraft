@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.weld.fuse": "Fuse",
+    "ui.weld.fuse_offer": "Touches {weld}, same settings"
+  },
+  "ar": {
+    "ui.weld.fuse": "دمج",
+    "ui.weld.fuse_offer": "يلامس {weld} بالإعدادات نفسها"
+  },
+  "de": {
+    "ui.weld.fuse": "Verbinden",
+    "ui.weld.fuse_offer": "Berührt {weld}, gleiche Einstellungen"
+  },
+  "he": {
+    "ui.weld.fuse": "איחוד",
+    "ui.weld.fuse_offer": "נוגע ב-{weld}, אותן הגדרות"
+  },
+  "ja": {
+    "ui.weld.fuse": "結合",
+    "ui.weld.fuse_offer": "{weld} に接触（設定は同じ）"
+  },
+  "ko": {
+    "ui.weld.fuse": "합치기",
+    "ui.weld.fuse_offer": "{weld}에 닿음, 설정 동일"
+  },
+  "vi": {
+    "ui.weld.fuse": "Gộp",
+    "ui.weld.fuse_offer": "Chạm {weld}, cùng thiết lập"
+  },
+  "zh": {
+    "ui.weld.fuse": "合并",
+    "ui.weld.fuse_offer": "与 {weld} 相接，设置相同"
+  }
+}

@@ -102,12 +102,6 @@ fn share(one: &Path, two: &Path, beads: [&[Body]; 2]) -> bool {
     // a bead is found up to ALONG past its end, so two that only meet share up to twice that, and
     // read in steps up to twice that again: a longer stretch is laid twice
     const MEET: f64 = 4.0 * ALONG;
-    // the places where either run turns or a bead can end: between two of them nothing changes
-    let mut at: Vec<f64> = one.points.iter().map(|p| p.0).collect();
-    let ends = beads.into_iter().flatten().flat_map(Body::edge_faces_and_points).flat_map(|(_, points)| points).map(arr);
-    let near = |p: [f64; 3]| Some(one.place(p)).filter(|(off, _)| *off <= ALONG * ALONG).map(|(_, s)| s);
-    at.extend(two.points.iter().map(|p| p.1).chain(ends).filter_map(near));
-    at.sort_by(f64::total_cmp);
     let both = |s: f64| {
         let p = one.at(s);
         let (off, t) = two.place(p);
@@ -115,12 +109,22 @@ fn share(one: &Path, two: &Path, beads: [&[Body]; 2]) -> bool {
             && one.way(s, true).zip(two.way(t, true)).is_some_and(|(u, v)| dot(u, v).abs() > RUNS_ON)
             && beads.iter().all(|b| off_bead(b, p) <= ALONG)
     };
-    let mut run = 0.0;
+    longest(one, &two.points, beads, both) > MEET
+}
+
+/// How long the longest stretch of `one` is on which `held` is true (mm), `turns` the points where another
+/// run turns.
+fn longest(one: &Path, turns: &[(f64, [f64; 3])], beads: [&[Body]; 2], held: impl Fn(f64) -> bool) -> f64 {
+    // the places where either run turns or a bead can end: between two of them nothing changes
+    let mut at: Vec<f64> = one.points.iter().map(|p| p.0).collect();
+    let ends = beads.into_iter().flatten().flat_map(Body::edge_faces_and_points).flat_map(|(_, points)| points).map(arr);
+    let near = |p: [f64; 3]| Some(one.place(p)).filter(|(off, _)| *off <= ALONG * ALONG).map(|(_, s)| s);
+    at.extend(turns.iter().map(|p| p.1).chain(ends).filter_map(near));
+    at.sort_by(f64::total_cmp);
+    let (mut run, mut most) = (0.0_f64, 0.0_f64);
     for [from, to] in at.windows(2).map(|w| [w[0], w[1]]).filter(|[from, to]| to - from > 1e-6) {
-        run = if both(f64::midpoint(from, to)) { run + to - from } else { 0.0 };
-        if run > MEET {
-            return true;
-        }
+        run = if held(f64::midpoint(from, to)) { run + to - from } else { 0.0 };
+        most = most.max(run);
     }
-    false
+    most
 }

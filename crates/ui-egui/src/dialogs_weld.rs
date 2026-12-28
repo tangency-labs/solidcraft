@@ -83,6 +83,20 @@ pub struct WeldDialog {
     beam_proposed: bool,
     /// The picks name joints of different types (#24180 W7): the welds one OK makes.
     mixed: Mixed,
+    /// The saved weld that the previewed one is alike and runs on into (W125): the panel offers to
+    /// fuse them.
+    fuse: Option<solidcraft_engine::weld_beads::FuseOffer>,
+    /// The request that offer was worked out for.
+    offered: Value,
+    /// Whether the picks lie on a touching mitre's seam, and the picks and type that was read for.
+    mitre_seen: Option<(String, bool)>,
+    /// Whether they lie on a hollow section's end, and the picks that was read for.
+    hollow_seen: Option<(String, bool)>,
+    /// The welds the edited one takes in at Done, each with its picks as chips: one of whose picks is
+    /// taken out again stays a weld of its own.
+    fused: Vec<(u64, Vec<String>)>,
+    /// The parts the previewed bead was found to lie on besides the picked ones (W40).
+    found: Option<members::Found>,
 }
 
 /// A view selection that names joints of different types (#24180 W7, his choice A): the welds it
@@ -146,6 +160,10 @@ struct Jobs {
     later: Option<(solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>)>,
     /// The user was told that Done waits for the preview building.
     told_waiting: bool,
+    /// The saved weld the previewed one can be fused with, looked for ([`offer_fuse`]).
+    fuse: Option<Slot<Option<solidcraft_engine::weld_beads::FuseOffer>>>,
+    /// The parts the previewed bead lies on, looked for ([`members::look`]).
+    found: Option<Slot<members::Found>>,
     /// The sizes of the welds each row not shown makes, by its place, and the rows they are read for ([`count_rows`]); none once told.
     count: Option<(String, Option<Slot<Counts>>)>,
 }
@@ -2673,6 +2691,11 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
     }
     if let Some(id) = state.editing {
         p["replace"] = json!(id);
+        let here: Vec<String> = items.iter().filter_map(chip).collect();
+        let fuse: Vec<u64> = state.fused.iter().filter(|(_, picks)| picks.iter().all(|c| here.contains(c))).map(|f| f.0).collect();
+        if !fuse.is_empty() {
+            p["fuse"] = json!(fuse);
+        }
         // what the panel has no box for is left unsaid: weld.create keeps it as saved
         if let Some(said) = p.as_object_mut() {
             // (nor has it one for the fillet on top until its joint is read)
@@ -2700,13 +2723,14 @@ fn chip(sel: &Sel) -> Option<String> {
 }
 
 /// Show the dialog's picks as the panel's chips, in pick order, in the list the weld type shows;
-/// `removed`: a chip was removed in the panel, so its pick is dropped.
+/// `removed`: a chip was removed in the panel (its row is empty), so its pick is dropped.
 fn chips(d: &mut Dialog, removed: bool) {
     let Kind::Weld(state) = &mut d.kind else { return };
     let Some(input) = d.inputs.first_mut() else { return };
     if removed {
-        let kept = state.panel.pick_list().clone();
-        input.items.retain(|sel| chip(sel).is_some_and(|c| kept.contains(&c)));
+        // (by row, not by label: two spots on one face read alike)
+        let mut kept = state.panel.pick_list().iter().map(|row| !row.is_empty());
+        input.items.retain(|sel| chip(sel).is_some() && kept.next() == Some(true));
     }
     let groups = groups(state, &input.items);
     // where the spots are, for the panel's symbol of a row of them (d ○ n (e)): read from the picks as the
@@ -3114,6 +3138,111 @@ fn edit_made(app: &SolveApp, d: &mut Dialog, id: u64) {
     *d = opened;
 }
 
+/// Look for a saved weld that the one previewed for the request `p` is alike and runs on into (W125),
+/// once its beads are `ready`: off the window thread, the offer gone with the next change. True
+/// while it is looked for.
+fn offer_fuse(app: &SolveApp, state: &mut WeldDialog, p: Value, ready: bool) -> bool {
+    if !ready {
+        (state.fuse, state.jobs.fuse, state.offered) = (None, None, Value::Null);
+        return false;
+    }
+    if state.offered != p {
+        (state.fuse, state.jobs.fuse) = (None, None);
+        if let (Some(last), Ok(mut settings)) = (state.jobs.last.clone(), app.session.weld_settings(&p)) {
+            settings.over.clone_from(&last.0.over);
+            let editing = state.editing;
+            let besides: Vec<u64> = editing.into_iter().chain(state.fused.iter().map(|f| f.0)).collect();
+            let among = app.session.weld_fuse_candidates(&settings, editing, &besides);
+            let look = move || solidcraft_engine::weld_beads::weld_to_fuse(&settings, &last.2, editing, &among, &last.1);
+            state.jobs.fuse = Some(off_thread(look));
+        }
+        state.offered = p;
+    }
+    // (read before the result: a thread that has ended leaves its slot to this panel alone)
+    let ended = state.jobs.fuse.as_ref().is_some_and(|slot| Arc::strong_count(slot) == 1);
+    let found = state.jobs.fuse.as_ref().and_then(take);
+    if ended || found.is_some() {
+        (state.fuse, state.jobs.fuse) = (found.flatten(), None);
+    }
+    state.jobs.fuse.is_some()
+}
+
+/// What Fuse makes of two From/Tos on one joint: the weld that stays, and from where to where it then runs.
+fn one_from_to_told(state: &WeldDialog) -> Option<String> {
+    let offer = state.fuse.as_ref()?;
+    let [from, length] = offer.extent?;
+    let shown = |mm: f64| format!("{} {}", state.panel.shown(mm), state.panel.unit.0);
+    let weld = if offer.stays { &offer.name } else { &state.panel.number };
+    let (from, to) = (shown(from), shown(from + length));
+    Some(tr!("ui.weld.fuse_from_to", weld = weld, from = &from, to = &to).to_string())
+}
+
+/// What is lost of the weld that goes, the panel's or the saved one it is offered to be fused with ([`offer_fuse`]): the
+/// name it was given, where its symbol was put, and its symbol or that one's look where the weld that stays has another.
+/// (All else is alike, or there is no offer.)
+fn not_kept(app: &SolveApp, state: &WeldDialog) -> Option<String> {
+    let offer = state.fuse.as_ref()?;
+    let welds = &app.session.doc.welds;
+    let theirs = welds.iter().find(|w| w.id == offer.id)?;
+    // (a new weld has no name and no place yet)
+    let own = welds.iter().find(|w| Some(w.id) == state.editing);
+    let number = &state.panel.number;
+    let (stays, goes) = if offer.stays { (&offer.name, number) } else { (number, &offer.name) };
+    let (kept, gone) = if offer.stays { (Some(theirs), own) } else { (own, Some(theirs)) };
+    let without_symbol = |w: Option<&solidcraft_engine::doc::weld::WeldRecord>| w.is_some_and(|w| w.symbol_deleted);
+    let look = theirs.settings.symbol_look.clone().unwrap_or_default();
+    let what: Vec<&str> = [
+        (gone.is_some_and(|w| w.label.is_some()), "its name"),
+        (gone.is_some_and(|w| w.symbol_place.is_some()), "where its symbol was put"),
+        (without_symbol(kept) && !without_symbol(gone), "its symbol"),
+        (!without_symbol(kept) && crate::weld_panel::symbol::look(&state.panel).is_ok_and(|own| own != look), "how its symbol looks"),
+    ]
+    .into_iter()
+    .filter_map(|(lost, what)| lost.then_some(what))
+    .collect();
+    (!what.is_empty()).then(|| format!("Fused, the weld stays {stays}. Not kept of {goes}: {}.", what.join(" and ")))
+}
+
+/// The offer taken (W125): a weld not made yet goes into the saved one, which is opened to be edited
+/// with the picks of both, and so does an edited one made after it; one made before it takes the picks of
+/// the other. Two From/Tos on one joint become one over both. The weld that goes is gone once Done saves
+/// the one that stays: until then nothing of the design changes.
+fn fuse_touching(app: &SolveApp, d: &mut Dialog) {
+    fn items(d: &Dialog) -> Vec<Sel> {
+        d.inputs.first().map(|input| input.items.clone()).unwrap_or_default()
+    }
+    let (now, mine) = (request(d).ok(), items(d));
+    let Kind::Weld(state) = &mut d.kind else { return };
+    // (an offer worked out before the panel's last change is not taken)
+    let Some(offer) = state.fuse.take().filter(|_| now.as_ref() == Some(&state.offered)) else { return };
+    let Some(mut other) = opened_on(app, offer.id) else { return };
+    let named = |picks: &[Sel]| -> Vec<String> { picks.iter().filter_map(chip).collect() };
+    let added = if offer.stays {
+        if let Kind::Weld(opened) = &mut other.kind {
+            opened.made = state.made.clone();
+            // (an edited weld goes along, with those it takes in itself)
+            opened.fused = state.fused.clone();
+            opened.fused.extend(state.editing.map(|id| (id, named(&mine))));
+        }
+        *d = other;
+        mine
+    } else {
+        let theirs = items(&other);
+        state.fused.push((offer.id, named(&theirs)));
+        theirs
+    };
+    if let (Some([from, length]), Kind::Weld(state)) = (offer.extent, &mut d.kind) {
+        let p = &mut state.panel;
+        (p.extent_start, p.extent_length) = (p.shown(from), p.shown(length));
+    }
+    if let Some(input) = d.inputs.first_mut() {
+        // (two welds on one joint may name it by the same picks)
+        let here = named(&input.items);
+        input.items.extend(added.into_iter().filter(|sel| chip(sel).is_none_or(|c| !here.contains(&c))));
+    }
+    chips(d, false);
+}
+
 /// The welds made with this panel, for its list: each one's name and type, and whether it is the
 /// one edited now. A weld deleted since (an undo) leaves the list.
 fn list_made(app: &SolveApp, state: &mut WeldDialog) {
@@ -3129,6 +3258,56 @@ fn list_made(app: &SolveApp, state: &mut WeldDialog) {
             (w.id, format!("{} {kind}", w.name()), state.editing == Some(w.id))
         })
         .collect();
+}
+
+/// Reads how many welds each fillet row not shown makes beside a plate that steps back, for [`lines`]: off the window thread, no bead
+/// built, once for the rows as they stand. The row shown has it from its preview. True while it is read.
+fn count_rows(app: &SolveApp, d: &mut Dialog) -> bool {
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    if state.mixed.rows.is_empty() || state.jobs.split.is_some() {
+        state.jobs.count = None;
+        return false;
+    }
+    let at = state.mixed.at;
+    let picks: Vec<&Vec<usize>> = state.mixed.rows.iter().map(|row| &row.0).collect();
+    let key = format!("{} {at} {} {picks:?}", app.session.revision, state.mixed.from);
+    if state.jobs.count.as_ref().is_none_or(|(of, _)| *of != key) {
+        let shown = state.panel.clone();
+        let others = state.mixed.rows.iter().enumerate().filter(|(k, row)| *k != at && row.1.weld_type == WeldType::Fillet);
+        let others: Vec<(usize, WeldPanelState)> = others.map(|(k, row)| (k, row.1.clone())).collect();
+        let mut welds = Vec::new();
+        for (k, panel) in others {
+            if let Kind::Weld(state) = &mut d.kind {
+                (state.mixed.at, state.panel) = (k, panel);
+            }
+            welds.extend(request(d).and_then(|p| app.session.weld_settings(&p)).ok().map(|weld| (k, weld)));
+        }
+        let Kind::Weld(state) = &mut d.kind else { return false };
+        (state.mixed.at, state.panel) = (at, shown);
+        // (one refused as the design is now has no count, not that of the design before)
+        let refused = |k: usize| k != at && !welds.iter().any(|(on, _)| *on == k);
+        state.mixed.rows.iter_mut().enumerate().filter(|(k, _)| refused(*k)).for_each(|(_, row)| row.1.steps.clear());
+        let count = app.session.world_state().ok().map(|world| {
+            off_thread(move || welds.iter().map(|(k, weld)| (*k, solidcraft_engine::weld_beads::weld_step_sizes(weld, &world))).collect())
+        });
+        state.jobs.count = Some((key, count));
+    }
+    let Kind::Weld(state) = &mut d.kind else { return false };
+    let Some((_, slot)) = &mut state.jobs.count else { return false };
+    // (read before the result: a thread that has ended leaves its slot to this panel alone)
+    let ended = slot.as_ref().is_some_and(|slot| Arc::strong_count(slot) == 1);
+    let read = slot.as_ref().and_then(take);
+    if ended || read.is_some() {
+        *slot = None;
+    }
+    let running = slot.is_some();
+    let (unit, scale) = (state.panel.unit.0.clone(), state.panel.unit.1);
+    for (k, sizes) in read.into_iter().flatten() {
+        if let Some(row) = state.mixed.rows.get_mut(k) {
+            row.1.steps = sizes.iter().map(|size| whole_mm(&solidcraft_engine::weld_beads::in_unit(size, &unit, scale))).collect();
+        }
+    }
+    running
 }
 
 /// The lines of the "Will create" list: the row of [`Mixed`] each is of, one line for each weld it makes, with that weld's
@@ -3323,6 +3502,15 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     };
     let measured = request(d).and_then(|mut weld| {
         if let Some(raw) = weld.as_object_mut() {
+            // (the welds it takes in are weld.create's to read alone)
+            raw.remove("fuse");
+            // (a joint gone with its part has nothing to measure)
+            let world = app.session.world_state().unwrap_or_default();
+            for group in raw.get_mut("picks").and_then(Value::as_object_mut).into_iter().flat_map(|groups| groups.values_mut()) {
+                if let Some(picks) = group.as_array_mut() {
+                    picks.retain(|pick| pick["body"].as_str().is_none_or(|body| world.body(body).is_some()));
+                }
+            }
             for key in ["replace", "symbol"] {
                 raw.remove(key);
             }
@@ -3679,9 +3867,19 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     collect_for_type(d);
     // A bead is drawn like a body but is none: a pick on a bead is dropped.
     let world = app.session.world_state().unwrap_or_default();
+    // An edited weld's own pick, or one of a weld it takes in, stays though its part is gone: only
+    // the user takes it out.
+    let edited: Vec<u64> = match &d.kind {
+        Kind::Weld(state) => state.editing.into_iter().chain(state.fused.iter().map(|f| f.0)).collect(),
+        _ => Vec::new(),
+    };
+    let saved = |body: &String| {
+        let mut welds = app.session.doc.welds.iter().filter(|w| edited.contains(&w.id));
+        welds.any(|w| w.settings.picks.values().flatten().any(|pick| pick.body.as_ref() == Some(body)))
+    };
     if let Some(input) = d.inputs.first_mut() {
         input.items.retain(|sel| match sel {
-            Sel::Face { body, .. } | Sel::Edge { body, .. } => world.body(body).is_some(),
+            Sel::Face { body, .. } | Sel::Edge { body, .. } => world.body(body).is_some() || saved(body),
             _ => true,
         });
         // a sketch point picked is a fixed point where its sketch puts it now
@@ -3840,8 +4038,26 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             let line = tr!("ui.weld.size.held", spot = &spot, off = &off, fits = &fits, proposed = &proposed);
             host.show([crate::tool_form::Field::hint("weld_spot_held", &line)]);
         }
+        if let Some(why) = state.side_lost {
+            let text = format!("Side is back on the arrow side: {why}");
+            host.show([crate::tool_form::Field::warning("weld_side_lost", &text)]);
+        }
+        let mut fuse = false;
+        if let Some(offer) = &state.fuse {
+            let line = tr!("ui.weld.fuse_offer", weld = &offer.name);
+            host.show([crate::tool_form::Field::labeled_action("weld_fuse", &line, tr!("ui.weld.fuse"), true, &mut fuse)]);
+            if let Some(lost) = not_kept(app, state) {
+                host.show([crate::tool_form::Field::hint("weld_fuse_lost", &lost)]);
+            }
+        }
+        if let Some(told) = one_from_to_told(state) {
+            host.show([crate::tool_form::Field::hint("weld_fuse_from_to", &told)]);
+        }
         let requested = crate::weld_panel::show_body(host, &mut state.panel);
         event(app, d, requested);
+        if fuse {
+            fuse_touching(app, d);
+        }
     }
     // the pick whose row is under the pointer is lit in the view, as other tools' lists light theirs
     let hovered = match (&d.kind, d.inputs.first()) {
@@ -4032,6 +4248,9 @@ fn builder_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
 }
 
 pub(crate) fn applied_again(app: &SolveApp, state: &mut WeldDialog) {
+    // the next bead is a weld of its own: it replaces none and takes none in
+    (state.editing, state.start, state.fuse, state.offered) = (None, None, None, Value::Null);
+    state.fused.clear();
     state.panel.picks = Picks::default();
     state.panel.notices.clear();
     // (set on the symbol of the weld just made)

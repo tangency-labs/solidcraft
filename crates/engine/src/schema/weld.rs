@@ -1492,6 +1492,9 @@ pub struct WeldCreateParams {
     /// is left out here of treatment, tolerances, nugget_depth, fusion_depth, fusion_shape, seam_pitch, merge_crossing, penetration_shown,
     /// add_fillet and root_gap (null resets one).
     pub replace: Option<u64>,
+    /// With replace: the other welds it takes in (Fuse), removed in the same undo step. Every pick of
+    /// theirs must be among picks, and a From/To (extent) must cover all they weld.
+    pub fuse: Option<Vec<u64>>,
     /// Symbol convention: iso2553_2019_a (default), iso2553_2019_b or aws_a2_4_2020.
     /// Also jis_z_3021_2016: JIS Z 3021:2016; what it has no sign for is told in the notes.
     /// And gb_t_324_2008: GB/T 324-2008, in the proportions of GB/T 12212-2012; told likewise.

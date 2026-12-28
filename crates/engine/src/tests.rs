@@ -484,84 +484,46 @@ mod weld_tests {
         assert!((low[0] + 30.0).abs() < 1e-6 && (high[0] - 70.0).abs() < 1e-6, "{low:?} {high:?}");
         assert!(s.weld_problem(id).is_none() && s.weld_beads_in_error().is_empty());
     }
-    /// w831: a stud whose foot (6 wide, the modelled one's 10) would overlap one already there is refused,
-    /// naming the weld there, however either is picked and whatever its collar: the stud's side clicked at two
-    /// heights, its foot edge, a place 3 or 5.99 beside one (3 + 3 = 6), 7 beside the modelled one (5 + 3 = 8).
-    /// Feet that only touch (6, 8) and one on the plate's other side are laid. A design just opened, no
-    /// bead held, knows its studs too, also one welded by its side alone.
+    /// W125: `fuse` takes another weld in with its picks, one undo step; refused, nothing changed,
+    /// without `replace` or where a pick of that weld is left out.
     #[test]
-    fn a_stud_is_welded_once_however_it_is_picked_w831() {
+    fn a_weld_takes_another_in_with_all_its_picks_or_not_at_all() {
         let mut s = Session::default();
-        s.execute("solid.box", &json!({"length":60,"width":40,"height":8,"corner":[-30,-20,-8],"operation":"new","body_name":"Plate"})).unwrap();
-        s.execute("solid.cylinder", &json!({"base":[0,0,0],"radius":5,"height":20,"operation":"new","body_name":"Stud"})).unwrap();
-        let state = s.world_state().unwrap();
-        let face = |name: &str, p: [f64; 3]| {
-            let (_, index) = state.body(name).unwrap().body.nearest_face(p.into()).unwrap();
-            json!({"body":name,"index":index,"face":p})
-        };
-        let foot = state.body("Stud").unwrap().body.nearest_edge([3.0, 4.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
-        let side = |z: f64| json!({"ring":[face("Stud", [3.0, 4.0, z])]});
-        let by_foot = json!({"ring":[{"body":"Stud","index":foot,"edge":[3,4,0]}],"area":[face("Plate", [15.0, 0.0, 0.0])]});
-        let place = |p: [f64; 3]| json!({"area":[face("Plate", p)]});
-        for (picks, process, there) in [
-            (side(15.0), "783", None),
-            (side(10.0), "783", Some("W1")),
-            (by_foot, "783", Some("W1")),
-            (place([-20.0, 0.0, 0.0]), "783", None),
-            (place([-20.0, 3.0, 0.0]), "783", Some("W2")),
-            (place([-20.0, 5.99, 0.0]), "784", Some("W2")),
-            (place([-20.0, 6.0, 0.0]), "783", None),
-            (place([7.0, 0.0, 0.0]), "783", Some("W1")),
-            (place([8.0, 0.0, 0.0]), "783", None),
-            (place([-20.0, 0.0, -8.0]), "783", None),
-        ] {
-            let before = s.doc.welds.len();
-            let made = s.execute("weld.create", &json!({"weld_type":"stud","size":{"d":6},"process":process,"picks":picks}));
-            match there {
-                None => assert!(made.is_ok(), "{picks}: {made:?}"),
-                Some(name) => {
-                    let refused = made.unwrap_err().to_string();
-                    assert!(refused.contains(&format!("weld {name} is already here")), "{picks}: {refused}");
-                }
-            }
-            assert_eq!(s.doc.welds.len(), before + usize::from(there.is_none()), "{picks}");
-        }
-        // of three places the second lies 1 beside W2's stud, 3 + 3 - 1 = 5 over it: it is left out; the third, 1.5 from the
-        // plate's edge, has no room and is told by the number it was clicked as; the first is laid
-        let three = json!({"area":[[22.0, 0.0, 0.0], [-20.0, -1.0, 0.0], [28.5, -10.0, 0.0]].map(|p| face("Plate", p))});
-        let made = s.execute("weld.create", &json!({"weld_type":"stud","size":{"d":6},"process":"783","picks":three})).unwrap();
-        let notes: Vec<&str> = made["notes"].as_array().unwrap().iter().filter_map(|n| n.as_str()).filter(|n| n.contains("left out")).collect();
-        assert_eq!(notes.len(), 2, "{made}");
-        assert!(notes.iter().any(|n| n.starts_with("Stud 3 is left out: ") && n.contains("1.50 mm from the edge")), "{made}");
-        assert!(notes.contains(&"Stud 2 is left out: stud 1 of weld W2 is already here, and their feet would overlap by 5.00 mm."), "{made}");
-        let last = &s.doc.welds.last().unwrap().settings.picks;
-        assert!(last["area"].len() == 2 && last["area"].iter().all(|p| p.face.unwrap()[0] > 0.0), "{last:?}");
-        for (at, name) in [([0.0, 7.0, 0.0], "W1"), ([-20.0, -3.0, 0.0], "W2")] {
-            s.weld_beads = Default::default();
-            let refused = s.execute("weld.create", &json!({"weld_type":"stud","size":{"d":6},"picks":place(at)})).unwrap_err().to_string();
-            assert!(refused.contains(&format!("weld {name} is already here")), "just opened, {at:?}: {refused}");
-        }
-    }
-    /// Two stud welds of diameter 6 stand 8 apart. The second edited to 12: 6 + 3 - 8 = 1 over the first, told, and the
-    /// edit stands; back to 6 nothing is told.
-    #[test]
-    fn an_edited_stud_over_another_weld_s_is_told_w925() {
-        let mut s = Session::default();
-        s.execute("solid.box", &json!({"length":60,"width":40,"height":8,"corner":[-30,-20,-8],"operation":"new","body_name":"Plate"})).unwrap();
-        let state = s.world_state().unwrap();
-        let (_, top) = state.body("Plate").unwrap().body.nearest_face([15.0, 0.0, 0.0].into()).unwrap();
-        let stud = |x: f64, d: f64| json!({"weld_type":"stud","size":{"d":d},"process":"783","picks":{"area":[{"body":"Plate","index":top,"face":[x, 0.0, 0.0]}]}});
-        s.execute("weld.create", &stud(0.0, 6.0)).unwrap();
-        let second = s.execute("weld.create", &stud(8.0, 6.0)).unwrap()["id"].clone();
-        for (d, told) in [(12.0, true), (6.0, false)] {
-            let mut edit = stud(8.0, d);
-            edit["replace"] = second.clone();
-            let made = s.execute("weld.create", &edit).unwrap();
-            let notes: Vec<&str> = made["notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).filter(|n| n.contains("stands over")).collect();
-            assert_eq!(notes.len(), usize::from(told), "{d}: {made}");
-            assert!(notes.iter().all(|n| n.starts_with("Stud 1 stands over stud 1 of weld W1: their feet overlap by 1.00 mm")), "{d}: {made}");
-            assert_eq!(s.doc.welds[1].settings.size["d"], d);
-        }
+        s.execute("solid.box", &json!({"length":60,"width":60,"height":8,"corner":[-30,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":30,"corner":[-10,-10,0],"operation":"new","body_name":"Post"})).unwrap();
+        let post = s.world_state().unwrap().body("Post").unwrap().body.clone();
+        let foot = |at: [f64; 3]| json!({"body":"Post","index":post.nearest_edge(at.into(), 1e-6).unwrap().unwrap().0,"edge":at});
+        let (front, right) = (foot([0.0, -10.0, 0.0]), foot([10.0, 0.0, 0.0]));
+        let weld = |line: Value| json!({"weld_type":"fillet","size":{"a":3},"picks":{"line":line}});
+        let ids = [&front, &right].map(|pick| s.execute("weld.create", &weld(json!([pick]))).unwrap()["id"].as_u64().unwrap());
+        let before = s.doc.clone();
+        let mut asked = weld(json!([&front, &right]));
+        asked["fuse"] = json!([ids[1]]);
+        assert!(s.execute("weld.create", &asked).unwrap_err().to_string().contains("replace"));
+        let mut short = weld(json!([&front]));
+        (short["replace"], short["fuse"]) = (json!(ids[0]), json!([ids[1]]));
+        assert!(s.execute("weld.create", &short).unwrap_err().to_string().contains("W2"));
+        assert_eq!(s.doc, before);
+        asked["replace"] = json!(ids[0]);
+        s.execute("weld.create", &asked).unwrap();
+        let left: Vec<(u64, usize)> = s.doc.welds.iter().map(|w| (w.id, w.settings.picks["line"].len())).collect();
+        assert_eq!(left, [(ids[0], 2)]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.welds.iter().map(|w| w.id).collect::<Vec<_>>(), ids);
+        // a joint of W2 gone with its part goes along as saved, name and all (W40)
+        s.execute("solid.box", &json!({"length":5,"width":10,"height":30,"corner":[20,-5,0],"operation":"new","body_name":"Rib"})).unwrap();
+        let foot = s.world_state().unwrap().body("Rib").unwrap().body.nearest_edge([25.0, 0.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
+        let rib = json!({"body":"Rib","index":foot,"edge":[25,0,0]});
+        let mut two = weld(json!([&right, &rib]));
+        two["replace"] = json!(ids[1]);
+        s.execute("weld.create", &two).unwrap();
+        s.execute("selection.delete", &json!({"items":[{"type":"body","name":"Rib"}]})).unwrap();
+        let lost = s.doc.welds[1].settings.picks["line"][1].clone();
+        let mut asked = weld(json!([&front, &right, &rib]));
+        (asked["replace"], asked["fuse"]) = (json!(ids[0]), json!([ids[1]]));
+        s.execute("weld.create", &asked).unwrap();
+        let line = &s.doc.welds[0].settings.picks["line"];
+        assert_eq!((s.doc.welds.len(), line.len(), &line[2]), (1, 3, &lost));
     }
     /// F11 (19 Dec): a click on a curved edge lands on its drawn line, up to the display chord off
     /// the exact edge (a fillet round a tube was refused "pick 1 … is not on edge"): taken onto

@@ -28806,6 +28806,126 @@ fn unequal_legs_stay_on_the_plate_clicked_first_under_a_leaning_bar_w469() {
     }
 }
 
+/// #24180 W125: the fillets on two bottom edges of a cover (20 x 10) on a plate run on into each
+/// other where the edges meet: the front one (0, 0) to (20, 0) and the right one (20, 0) to (20, 10)
+/// at (20, 0); the back one (0, 10) to (20, 10) ends 10 mm from the front one's ends. An
+/// intermittent row is its weld's own.
+#[test]
+fn fillets_run_on_into_each_other_where_their_edges_meet() {
+    let plate = block([-20.0, -20.0, -2.0], [40.0, 30.0, 0.0]);
+    let cover = block([0.0, 0.0, 0.0], [20.0, 10.0, 8.0]);
+    let parts = [("cover", &cover), ("plate", &plate)];
+    let on = |p: [f64; 3]| {
+        let pick = edge_pick("cover", solidcraft_kernel::bead::edge_near(&cover, p).unwrap().unwrap(), p);
+        let s = saved("fillet", &[("a", 1.4)], vec![("line", vec![pick])], |s| s.face = "flat".into());
+        let bead = build_weld(&s, &parts).unwrap();
+        (s, bead)
+    };
+    let (front, right, back) = (on([10.0, 0.0, 0.0]), on([20.0, 5.0, 0.0]), on([10.0, 10.0, 0.0]));
+    let run_on = |a: &(WeldSettings, super::BuiltWeld), b: &(WeldSettings, super::BuiltWeld)| super::run_on((&a.0, &a.1), (&b.0, &b.1), &parts);
+    assert!(run_on(&front, &right) && run_on(&right, &front) && run_on(&right, &back));
+    assert!(!run_on(&front, &back));
+    let mut row = front;
+    row.0.spans = Some(WeldSpans { count: 2, length_mm: 5.0, pitch_mm: 10.0 });
+    assert!(!run_on(&row, &right));
+}
+
+/// #24180 W125: butt welds on two walls of a box section's end that meet (60 x 60 x 4, 2 apart) are one weld with the
+/// picks of both: 2 x 60 x 4 x 2 less the corner they share, 4 x 4 x 2 = 928 in one bead. The walls opposite each other
+/// do not touch.
+#[test]
+fn butt_welds_on_walls_that_meet_run_on_into_each_other_w596b() {
+    let (a, b) = (box_section([0.0, 80.0], 4.0, 0.0, false), box_section([82.0, 162.0], 4.0, 0.0, false));
+    let parts = [("a", &a), ("b", &b)];
+    let on = |walls: &[[f64; 2]]| {
+        let picks = walls.iter().flat_map(|&[y, z]| [face_pick_at(&a, "a", [40.0, y, z]), face_pick_at(&b, "b", [122.0, y, z])]).collect();
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", picks)], |s| s.face = "flat".into());
+        let bead = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{walls:?}: {e}"));
+        (s, bead)
+    };
+    let (up, front, down) = ([30.0, 60.0], [0.0, 30.0], [30.0, 0.0]);
+    let (top, side, under) = (on(&[up]), on(&[front]), on(&[down]));
+    let run_on = |a: &(WeldSettings, super::BuiltWeld), b: &(WeldSettings, super::BuiltWeld)| super::run_on((&a.0, &a.1), (&b.0, &b.1), &parts);
+    assert!(run_on(&top, &side) && run_on(&side, &top) && run_on(&side, &under));
+    assert!(!run_on(&top, &under), "opposite walls");
+    let one = on(&[up, front]).1;
+    assert_eq!(one.bodies.len(), 1);
+    about("both walls in one weld", &one, 928.0, 1e-4);
+    let mut part = top;
+    part.0.extent = Some([0.0, 30.0]);
+    assert!(!run_on(&part, &side), "a From/To is measured along its own joint");
+}
+
+/// W125 (AlexanderMech, 24 Dec 2026): two From/To welds on one straight joint, 100 long, that touch end to end can be one
+/// From/To over both: 10 to 40 and 40 to 70 are 60 from 10, on a fillet, a butt and an edge weld, and build as one bead.
+/// A fillet 0 to 50 and 50 to 100 is 0 to 100, throat 2, 2 x 2 x 100 = 400 mm3; so is one that overlaps, or runs past the
+/// end. Not with a gap, nor a row of lengths, nor beside a weld with no From/To.
+#[test]
+fn two_from_tos_end_to_end_on_a_joint_are_one_from_to_w596c() {
+    type Laid = (WeldSettings, super::BuiltWeld);
+    let laid = |s: &WeldSettings, parts: &[(&str, &Body)], extent: Option<[f64; 2]>| -> Laid {
+        let s = WeldSettings { extent, ..s.clone() };
+        let bead = build_weld(&s, parts).unwrap_or_else(|e| panic!("{} {extent:?}: {e}", s.weld_type));
+        (s, bead)
+    };
+    let one = |a: &Laid, b: &Laid, parts: &[(&str, &Body)]| super::one_from_to((&a.0, &a.1), (&b.0, &b.1), parts);
+
+    let (web, plate) = (block([0.0, 0.0, 0.0], [100.0, 10.0, 30.0]), block([-20.0, -20.0, -8.0], [120.0, 30.0, 0.0]));
+    let foot = [50.0, 0.0, 0.0];
+    let line = vec![edge_pick("web", solidcraft_kernel::bead::edge_near(&web, foot).unwrap().unwrap(), foot)];
+    let fillet = saved("fillet", &[("a", 2.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let on_web = [("web", &web), ("plate", &plate)];
+    let (left, right) = (block([-40.0, -8.0, 0.0], [-0.5, 0.0, 100.0]), block([0.5, -8.0, 0.0], [40.0, 0.0, 100.0]));
+    let butt = i_gap_butt(&left, &right);
+    let on_plates = [("left", &left), ("right", &right)];
+    let sheets: [Body; 2] = stacked(2.0);
+    let seam = [2.0, 50.0, 40.0];
+    let line = vec![edge_pick("a", solidcraft_kernel::bead::edge_near(&sheets[0], seam).unwrap().unwrap(), seam)];
+    let edge = saved("edge", &[], vec![("line", line)], |s| s.face = "flat".into());
+    let on_sheets = [("a", &sheets[0]), ("b", &sheets[1])];
+    for (s, parts, axis) in [(&fillet, &on_web[..], 0), (&butt, &on_plates[..], 2), (&edge, &on_sheets[..], 1)] {
+        let what = &s.weld_type;
+        let (a, b) = (laid(s, parts, Some([10.0, 30.0])), laid(s, parts, Some([40.0, 30.0])));
+        let (got, back) = (one(&a, &b, parts), one(&b, &a, parts));
+        assert!(got.is_some_and(|got| near2(got, [10.0, 60.0])) && back.is_some_and(|got| near2(got, [10.0, 60.0])), "{what}: {got:?} {back:?}");
+        let whole = laid(s, parts, got).1;
+        let [lo, hi] = reach_along(&whole.bodies, axis);
+        // (from whichever end the weld chose to start at)
+        let there = (lo - 10.0).abs() < 1e-4 || (hi - 90.0).abs() < 1e-4;
+        assert!(whole.bodies.len() == 1 && there && (hi - lo - 60.0).abs() < 1e-4, "{what}: {lo} to {hi}");
+    }
+
+    let parts = &on_web[..];
+    let from_to = |from: f64, long: f64| laid(&fillet, parts, Some([from, long]));
+    let half = from_to(0.0, 50.0);
+    for (from, long) in [(50.0, 50.0), (40.0, 60.0), (50.0, 80.0)] {
+        let got = one(&half, &from_to(from, long), parts);
+        assert!(got.is_some_and(|got| near2(got, [0.0, 100.0])), "{from} + {long}: {got:?}");
+    }
+    about("0 to 100", &laid(&fillet, parts, Some([0.0, 100.0])).1, 400.0, 1e-6);
+    assert_eq!(one(&half, &from_to(51.0, 49.0), parts), None, "a gap of 1");
+    assert_eq!(one(&half, &laid(&fillet, parts, None), parts), None, "one with no From/To");
+    let rows = |mut weld: Laid| {
+        weld.0.spans = Some(WeldSpans { count: 2, length_mm: 5.0, pitch_mm: 10.0 });
+        weld
+    };
+    assert_eq!(one(&rows(half), &rows(from_to(50.0, 50.0)), parts), None, "rows of lengths");
+
+    // measured from the joint's other end, 30 from 30 there is 40 to 70 here: the one kept counts from its own
+    let started = |x: f64, extent: [f64; 2]| {
+        let p = [x, 5.0, 15.0];
+        let mut s = fillet.clone();
+        s.picks.insert("start".into(), vec![face("web", face_at(&web, [if x > 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0], p), p)]);
+        laid(&s, parts, Some(extent))
+    };
+    let (mut a, mut b) = (started(0.0, [10.0, 30.0]), started(100.0, [30.0, 30.0]));
+    let (got, back) = (one(&a, &b, parts), one(&b, &a, parts));
+    assert!(got.is_some_and(|got| near2(got, [10.0, 60.0])) && back.is_some_and(|got| near2(got, [30.0, 60.0])), "{got:?} {back:?}");
+    // two different ends would change places
+    (a.0.last_end, b.0.last_end) = (Some("tapered".into()), Some("tapered".into()));
+    assert_eq!(one(&a, &b, parts), None, "different ends, started from both ends");
+}
+
 /// #24180 W10: an intermittent fillet all around a web's foot (8 x 20) is laid along the foot's
 /// whole 56 mm outline, over its corners: 2 lengths of 10 at a pitch of 30, each a triangle of
 /// area 8 (legs 4), told to the panel at 0 to 10 and 30 to 40 along the path.

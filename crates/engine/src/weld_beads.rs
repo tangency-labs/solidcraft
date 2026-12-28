@@ -126,6 +126,92 @@ fn same_weld(saved: &WeldSettings, asked: &WeldSettings) -> bool {
     sources && plain(saved).zip(plain(asked)).is_some_and(|(a, b)| alike(&a, &b))
 }
 
+/// Whether `a` and `b` are alike in every setting but their picks (W125), the look and the tail's
+/// texts included. (The groove counts on butt welds alone: another type keeps the one last read in the panel.)
+fn same_but_place(a: &WeldSettings, b: &WeldSettings) -> bool {
+    if a.finishing != b.finishing || a.three_sides != b.three_sides {
+        return false;
+    }
+    let bare = |s: &WeldSettings| WeldSettings { picks: BTreeMap::new(), groove: String::new(), ..s.clone() };
+    let told = |s: &WeldSettings| {
+        (
+            s.bead_colour,
+            s.plain_texture,
+            s.back_run_after,
+            s.field_weld,
+            s.density,
+            s.tail_text.clone(),
+            s.wps.clone(),
+            s.filler.clone(),
+            s.ndt.clone(),
+            s.symbol_by_hand.clone(),
+        )
+    };
+    let grooves = a.weld_type != "butt" || a.groove == b.groove;
+    // (the sides of its corners go with the picks)
+    let bare = |s: &WeldSettings| WeldSettings { corner_sides: Vec::new(), ..bare(s) };
+    let same_joint = (&a.joint_standard, &a.weld_code) == (&b.joint_standard, &b.weld_code);
+    same_joint && a.weld_type == b.weld_type && grooves && told(a) == told(b) && a.treatment == b.treatment && same_weld(&bare(a), &bare(b))
+}
+
+/// A saved weld another may be fused with (W125): its id, its name, its settings and its beads.
+pub type FuseCandidate = (u64, String, WeldSettings, BuiltWeld);
+
+/// A saved weld that the one in the Weld panel can be one with (W125).
+#[derive(Clone, Debug)]
+pub struct FuseOffer {
+    /// Its id.
+    pub id: u64,
+    /// Its name.
+    pub name: String,
+    /// It is the one that stays, with its number: the panel's weld goes into it. Else the panel's takes it in.
+    pub stays: bool,
+    /// Two From/Tos on one joint: the start and the length (mm) of the one the weld that stays then has.
+    pub extent: Option<[f64; 2]>,
+}
+
+/// The first weld of `among` that the weld `settings`, previewed as `shown` on `world`, is alike and
+/// runs on into ([`solidcraft_doc::weld_build::run_on`]): the Weld panel offers to fuse them. Two From/Tos
+/// on one joint need not be alike in that ([`solidcraft_doc::weld_build::one_from_to`]). The weld made first
+/// stays (AlexanderMech, 24 Dec 2026). `editing`: the saved weld that `settings` is an edit of. For a thread of
+/// its own, like the preview.
+pub fn weld_to_fuse(
+    settings: &WeldSettings,
+    shown: &WeldPreview,
+    editing: Option<u64>,
+    among: &[FuseCandidate],
+    world: &ModelState,
+) -> Option<FuseOffer> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let built = BuiltWeld { bodies: shown.beads.clone(), notices: shown.notices.to_vec() };
+    let models: Vec<&ModelBody> = world.bodies.iter().collect();
+    let offer = |(id, name, theirs, beads): &FuseCandidate| {
+        let from_to = theirs.extent.is_some() && settings.extent.is_some();
+        let asked = WeldSettings { extent: if from_to { theirs.extent } else { settings.extent }, ..settings.clone() };
+        if !same_but_place(theirs, &asked) {
+            return None;
+        }
+        // (two in one corner, from both skins of its sheet: one weld there has one side)
+        if !theirs.corner_sides.is_empty() && solidcraft_doc::weld_build::corners_meet(theirs, settings, &parts).is_some() {
+            return None;
+        }
+        // (a joint of theirs gone with its part has no bead: it goes along as saved, W40)
+        let mut left = theirs.clone();
+        solidcraft_doc::weld_follow::set_lost_aside(&mut left, theirs, &models);
+        let stays = editing.is_none_or(|own| *id < own);
+        let offer = |extent: Option<[f64; 2]>| FuseOffer { id: *id, name: name.clone(), stays, extent };
+        if from_to {
+            // (built with what the preview was: a saved weld does not hold the seams it runs on over)
+            left.over.clone_from(&settings.over);
+            let (saved, own) = ((&left, beads), (settings, &built));
+            let (first, second) = if stays { (saved, own) } else { (own, saved) };
+            return solidcraft_doc::weld_build::one_from_to(first, second, &parts).map(|extent| offer(Some(extent)));
+        }
+        solidcraft_doc::weld_build::run_on((&left, beads), (settings, &built), &parts).then(|| offer(None))
+    };
+    among.iter().find_map(offer)
+}
+
 /// The beads of the welds, kept while the model and the welds stay as they were.
 #[derive(Default)]
 pub struct WeldBeads {
@@ -1792,7 +1878,14 @@ impl Session {
     /// ([`Session::world_with_left_out`]), the one it finds by contact there being left out (W932). Only of a weld
     /// whose picks name one part: one that names both finds none by contact. It may have been laid with that part left
     /// out already, which no weld saves: told, not refused.
-    pub(crate) fn weld_on_another(&self, id: u64, settings: &WeldSettings, laid: &[Body], now: &Arc<ModelState>, whole: &ModelState) -> Option<String> {
+    pub(crate) fn weld_on_another(
+        &self,
+        id: u64,
+        settings: &WeldSettings,
+        laid: &[Body],
+        now: &Arc<ModelState>,
+        whole: &ModelState,
+    ) -> Option<String> {
         let laid = if laid.is_empty() { self.held_weld(id, now)?.bodies } else { laid.to_vec() };
         let here = touched(settings, now, &Ok(named("", settings, laid)));
         let told = if here.is_empty() { None } else { on_another(&self.doc, settings, &here, now, whole) };
@@ -1991,6 +2084,32 @@ impl Session {
             paint(&mut built.beads, &built.settings, held.standard);
             held.shown = None;
         }
+    }
+
+    /// The saved welds that the weld `settings`, an edit of `editing` if any, may be fused with, but for
+    /// those of `besides`: the ones whose own beads this session holds. Which of them it is alike and runs
+    /// on into is [`weld_to_fuse`]'s to tell, off the window thread.
+    pub fn weld_fuse_candidates(&self, settings: &WeldSettings, editing: Option<u64>, besides: &[u64]) -> Vec<FuseCandidate> {
+        let converted = self.converted_welds();
+        // (an edited weld whose joint was picked anew goes into no weld made before it: weld.create takes a
+        // weld in with the picks it was saved with)
+        let own = self.doc.welds.iter().find(|w| Some(w.id) == editing);
+        let moved = own.filter(|w| !crate::cmd::weld::has_picks_of(settings, w)).map(|w| w.id);
+        let Ok(held) = self.weld_beads.lock() else { return Vec::new() };
+        let mut out = Vec::new();
+        for w in self.doc.welds.iter().filter(|w| w.settings.weld_type == settings.weld_type && !w.suppressed) {
+            if moved.is_some_and(|own| w.id < own) || besides.contains(&w.id) || converted.contains(&w.id) || held.early.contains(&w.id) {
+                continue;
+            }
+            let built = held.built.get(&w.id).filter(|b| b.failed.is_none() && shape_of(&b.settings) == shape_of(&w.settings));
+            if let Some((built, Ok(beads))) = built.map(|b| (b, &b.beads))
+                && !beads.is_empty()
+            {
+                let bodies = beads.iter().map(|b| b.body.clone()).collect();
+                out.push((w.id, w.name(), w.settings.clone(), BuiltWeld { bodies, notices: built.notices.to_vec() }));
+            }
+        }
+        out
     }
 
     /// Say that the weld `settings` on `world` is being worked out off the window thread, with

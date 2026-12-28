@@ -484,13 +484,7 @@ fn follow_picks_dropping(
     for (kind, picks) in &mut now.picks {
         // picks whose points are the weld's places: a spot's, a stud's, a seam path's corners
         let places = kind == "point" || (seam && kind == "line");
-        // (a fillet's faces pair up, two to a joint: only its edges are joints of their own)
-        let own = match (kind_of.as_str(), kind.as_str()) {
-            ("fillet", "line") => picks.iter().all(|p| p.edge.is_some()),
-            ("spot", "point") | ("plug", "hole") | ("stud", "ring") => true,
-            _ => false,
-        };
-        let alone = drop && picks.len() > 1 && own;
+        let alone = drop && picks.len() > 1 && own_joints(&kind_of, kind, picks);
         let mut kept = Vec::with_capacity(picks.len());
         let mut first = None;
         let asked = std::mem::take(picks);
@@ -650,6 +644,29 @@ fn own_joints(weld_type: &str, kind: &str, picks: &[WeldPick]) -> bool {
         _ => false,
     }
 }
+
+/// Takes out of `asked`, an edit of the weld `saved`, the picks it still has as saved whose part is
+/// not among `parts`, where the weld builds without them ([`follow_weld`] leaves the same joints
+/// out). Gives them as saved, each with its group, for the edited weld to keep: they come back
+/// with their part (W40).
+pub fn set_lost_aside(asked: &mut WeldSettings, saved: &WeldSettings, parts: &[&ModelBody]) -> Vec<(String, WeldPick)> {
+    let gone = |pick: &WeldPick| pick.body.as_deref().is_some_and(|part| !parts.iter().any(|b| b.name == part));
+    let mut aside = Vec::new();
+    for (kind, picks) in &mut asked.picks {
+        let Some(had) = saved.picks.get(kind) else { continue };
+        if !own_joints(&asked.weld_type, kind, picks) || picks.iter().all(gone) {
+            continue;
+        }
+        picks.retain(|pick| {
+            let same = |h: &&WeldPick| (&h.body, h.index, h.edge, h.face) == (&pick.body, pick.index, pick.edge, pick.face);
+            let lost = had.iter().filter(|_| gone(pick)).find(same);
+            aside.extend(lost.map(|h| (kind.clone(), h.clone())));
+            lost.is_none()
+        });
+    }
+    aside
+}
+
 /// The picks of `settings` without a name (a weld just placed, which weld.create saves named so a
 /// later move or edit of its parts finds them, SY20; a start its intermittent lengths chose
 /// afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved before

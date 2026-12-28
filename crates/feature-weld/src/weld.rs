@@ -1876,11 +1876,12 @@ pub fn places_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Vec
     let mine = sides(settings);
     // along the joint: the whole of it, or a From/To from the same start, saved as [start, length];
     // two footprints overlap where the clearance between them, c = d − (a + b), is below zero (d
-    // between their middles, start + length / 2, a and b their half lengths)
+    // between their middles, start + length / 2, a and b their half lengths). By a millionth of a mm, as
+    // finely as lengths are written: where two only meet, c comes out a rounding to either side of zero
     let overlap = |w: &WeldSettings| match (w.extent, settings.extent) {
         (Some(p), Some(q)) => {
             let (d, a, b) = (((p[0] + p[1] / 2.0) - (q[0] + q[1] / 2.0)).abs(), p[1].abs() / 2.0, q[1].abs() / 2.0);
-            w.picks.get("start") == settings.picks.get("start") && d - (a + b) < 0.0
+            w.picks.get("start") == settings.picks.get("start") && d - (a + b) < -1e-6
         }
         _ => true,
     };
