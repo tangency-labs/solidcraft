@@ -1985,8 +1985,7 @@ impl IntersectorBrep<H> for Two {
         }
         let cc3d: Vec<Option<H>> = self.register_curves(
             out.cc_curves_3d
-                .map(|v| v.into_iter().map(Some).collect())
-                .unwrap_or_default(),
+                .map_or_default(|v| v.into_iter().map(Some).collect()),
         )?;
         let uv1 = self.register_curves(out.cc_this_uv_curves.unwrap_or_default())?;
         let uv2 = self.register_curves(out.cc_other_uv_curves.unwrap_or_default())?;

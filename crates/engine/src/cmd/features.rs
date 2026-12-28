@@ -970,6 +970,8 @@ pub(super) fn stable_profiles(s: &Session, kind: &mut FeatureKind, exact: bool) 
     for (sketch, sel) in kind.profile_sels_mut() {
         let Some(ss) = st.sketch(sketch) else { continue };
         stable_one(s, sketch, ss, sel, exact)?;
+        // Once the whole pick is known: an outline that is picked too is not beside it (#41528).
+        solidcraft_doc::keep_outlines_beside(ss, sel);
     }
     Ok(())
 }
@@ -1058,13 +1060,13 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                 }
             }
             let count = normalized.len();
-            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), holes: Vec::new() };
+            let mut selection = ProfileSel::Curves { loops: normalized, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
             let found = solidcraft_doc::profile_selection_indices(ss, &selection)?;
             // The side of each curve the named profiles lie on, so the pick still names them
             // when a change makes a twin bounded by the same curves (#23291). Offset roles are
             // renamed by their offset, so loops with them keep their curves alone.
             if found.len() == count
-                && let ProfileSel::Curves { loops, sides, holes } = &mut selection
+                && let ProfileSel::Curves { loops, sides, holes, .. } = &mut selection
             {
                 *sides = solidcraft_doc::picked_sides(ss, &found, loops, &dynamic_loops);
                 *holes = solidcraft_doc::picked_holes(ss, &found);
@@ -1121,7 +1123,7 @@ fn stable_one(s: &Session, sketch: u64, ss: &solidcraft_doc::SolvedSketch, sel: 
                         .ok_or_else(|| EngineError::Other(format!("offset association `{id}` changed during profile capture")))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() }
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() }
         }
         captured => captured,
     };
@@ -1351,7 +1353,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             for x in a {
                 loops.push(curve_entry_ids(cmd, x)?);
             }
-            Ok(ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() })
+            Ok(ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() })
         }
         _ => Err(bad(cmd, "`profiles` must be \"all\" or a list")),
     }
@@ -1804,6 +1806,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let profile_frame = cross_component_profile_frame(s, &kind);
     // A Frame Member made now names its tube faces by what each was built from (#23812).
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
+    // ... and makes one wall of each smooth run of free-form section segments (#33294).
+    let section_whole_sides = section_face_order;
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
@@ -1813,6 +1817,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
+        f.section_whole_sides = section_whole_sides;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
@@ -2871,11 +2876,14 @@ fn resolve_mixed_picks(s: &Session, sketch: u64, picks: Vec<MixedPick>, cmd: &st
                 }
                 let found = solidcraft_doc::profile_selection_indices(
                     ss,
-                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), holes: Vec::new() },
+                    &ProfileSel::Curves { loops: vec![ids.clone()], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() },
                 )
                 .map_err(|e| bad(cmd, e.to_string()))?;
                 match found.as_slice() {
-                    [one] => (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), holes: solidcraft_doc::picked_holes(ss, &[*one]) }),
+                    [one] => {
+                        let holes = solidcraft_doc::picked_holes(ss, &[*one]);
+                        (*one, ProfileSel::Curves { loops: vec![ids], sides: Vec::new(), holes, beside: Vec::new() })
+                    }
                     _ => return Err(bad(cmd, format!("the curves {} do not bound one profile of {}", ids.join(", "), ss.name))),
                 }
             }
@@ -5373,7 +5381,7 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().new_object_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
     }
     Ok((target, tools, done))
 }
@@ -11253,7 +11261,8 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         target_bodies,
         single_face_selection,
     };
-    let v = add_feature(s, p, kind)?;
+    let mut v = add_feature(s, p, kind)?;
+    append_thread_advice(s, &mut v);
     let st = s.model.state();
     let feature = v.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no id".into()))?;
     let name = v.get("name").and_then(Value::as_str).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no name".into()))?;
@@ -11268,6 +11277,38 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+/// A thread's `length` past the end of its shaft's face is cut to the face, which the reply says for
+/// a new thread and a redefined one (#9088), as a tapped hole's `thread_depth` does. It is advice for
+/// the call, not a warning the feature keeps, and a hole's thread gets none: a length longer than a
+/// wall the drill goes right through is nothing wrong (#34136).
+pub(super) fn append_thread_advice(s: &Session, reply: &mut Value) {
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    let FeatureKind::Thread { length: Some(length), offset, .. } = &feature.kind else { return };
+    let vals = s.doc.evaluation_values();
+    let read = |e: &Expr| solidcraft_doc::Document::eval_as_features(&vals, e, Kind::Length).ok();
+    let Some(length) = read(length) else { return };
+    let offset = offset.as_ref().and_then(read).unwrap_or(0.0);
+    // The state right after the thread: a later cut can leave a shorter piece of it.
+    let Some(st) = s.model.result(feature.id).map(|result| &result.state) else { return };
+    let cosmetic = st.threads.iter().filter(|t| t.feature == feature.id);
+    let threads: Vec<_> = cosmetic.chain(st.modelled_threads.get(&feature.id).into_iter().flatten()).filter(|t| !t.internal).collect();
+    // A length within a thousandth of a pitch of the face's is the face's, as the thread takes it.
+    let short: Vec<f64> = threads.iter().filter(|t| length > t.end - t.start + t.pitch * 1e-3).map(|t| t.end - t.start).collect();
+    let Some(shortest) = short.iter().copied().reduce(f64::min) else { return };
+    let show = |v: f64| (v * 1e6).round() / 1e6;
+    let (length, face) = (show(length), show(shortest));
+    let past = if offset > 0.0 { " left past its offset" } else { "" };
+    let note = if threads.len() > 1 {
+        let (some, all) = (short.len(), threads.len());
+        format!(
+            "thread length {length} mm is longer than {some} of its {all} faces, the shortest {face} mm{past}; threaded along the whole face there"
+        )
+    } else {
+        format!("thread length {length} mm is longer than the {face} mm face{past}; threaded along the whole face")
+    };
+    append_reply_warning(reply, &note);
 }
 
 fn pipe(s: &mut Session, p: &Value) -> Result<Value> {

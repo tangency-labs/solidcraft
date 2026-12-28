@@ -1,0 +1,1 @@
+blend: a fillet or chamfer on a surface body whose trim leaks past another rail's kept face is refused instead of silently deleting unrelated sheets (#40113)
