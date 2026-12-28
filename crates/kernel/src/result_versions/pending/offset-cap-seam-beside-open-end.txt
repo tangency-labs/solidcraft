@@ -1,0 +1,1 @@
+offset: a cut's tool grown with its edges chamfered or rounded joins the pieces of an end face's rim that a seam splits beside an open edge, as the blend does (#42151)

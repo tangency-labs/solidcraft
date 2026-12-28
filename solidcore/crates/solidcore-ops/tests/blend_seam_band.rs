@@ -2260,3 +2260,105 @@ fn two_sizes_on_the_pieces_of_an_arc_a_seam_splits_are_not_made_one() {
         assert!(rel(volume(&b), want) < 1e-9, "seam at {seam}");
     }
 }
+
+/// A cylinder cut by a leaning flat, with a chamfer on the right intersection edge.
+/// The cutter's base cap alone meets the stock: its radial distance there is below 71,
+/// below its radius 717.255. Its far cap is outside the stock too. Thus the remaining
+/// body is exactly `x^2 + y^2 <= 400`, `0 <= z <= H`, `y >= k z - b`, where
+/// `H = 63.451`, `k = 0.196685`, `b = 0.98125`, `s = sqrt(1 + k^2)`, `T = k H - b`.
+/// Its volume is `[F(T) - F(-b)] / k = 26904.50929845`, with
+/// `F(t) = 400(t acos(t/20) - sqrt(400-t^2)) + (400-t^2)^(3/2)/3`.
+///
+/// Derive the chamfer independently of the kernel. At the cylinder foot write
+/// `v = sin(theta)`, `r = d sqrt((s-v)/(s+v))` for equal held setbacks `d`.
+/// The chord parameter `u` runs from the cylinder to the plane. At height `z`,
+/// `t = k z - b = 20v - d sqrt(s^2-v^2) + u r k^2/s`, and the section is
+/// `X = (20-u r) sqrt(1-v^2)`, `Y = (20-u r)v - u r/s`.
+/// At `u = 0`, the near root is
+/// `v = [20t + d sqrt((400+d^2)s^2-t^2)]/(400+d^2)`.
+/// For the interior root, `r' = -r s/(s^2-v^2)`,
+/// `D = 20 + d v/sqrt(s^2-v^2) + u r' k^2/s`, `v_u = -r k^2/(s D)`.
+/// Hence `Y_u = -r(v+1/s) + [20-u r-u r'(v+1/s)] v_u`.
+/// With `G(y) = [y sqrt(400-y^2) + 400 asin(y/20)]/2`, the removed area is
+/// `G(20v(t,0)) - G(t) + integral(X Y_u, u=0..1)`.
+/// Integrating from `-b` to `T`, divided by `k`, removes `333.54806554`,
+/// `811.84123381`, `2675.33480494` for `d = 3.5, 5.7132, 12` respectively.
+/// These are numerical evaluations of the hand integral, not kernel measurements;
+/// the assertions compare at 0.02 cubic millimetres, not the printed final digits.
+/// The root is unique: `0.122 < v < 0.882`, `D > 18.2` for these sections.
+/// Both ends are clipped at the caps; no far root or imaginary section is used.
+///
+/// The 0.6131-radian seam leaves a short cap arc, followed by another arc on the same
+/// cylinder across a face split. The split runs between the caps, not to the picked
+/// edge. Without joining it, all three sizes are refused on the unturned right edge.
+/// Reflect and turn that same picked edge, preserving the split, rather than picking
+/// the already-working opposite edge. The seam-away cases and the opposite edge keep
+/// their existing volumes, including the already-working 3.5-mm neighbor.
+#[test]
+fn a_chamfer_beside_a_leaning_flat_crosses_the_caps_seam_split() {
+    use solidcore_ops::affine::reflection;
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+    let s = (1.0_f64 + 0.196_685_f64.powi(2)).sqrt();
+    let cylinder = |base, axis, radius, height, seam| {
+        extrude(
+            &[Curve::Arc {
+                center: base,
+                axis,
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: seam,
+                end: seam + std::f64::consts::TAU,
+            }],
+            axis,
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let mut failures = Vec::new();
+    for seam in [0.6131, -std::f64::consts::FRAC_PI_2] {
+        for (size, want) in [
+            (5.7132, 26_092.668_064_63),
+            (3.5, 26_570.961_232_91),
+            (12.0, 24_229.174_493_51),
+        ] {
+            // The final case picks the opposite edge before turning: it already builds.
+            for pose in 0..4 {
+                let stock = cylinder([0.0; 3], [0.0, 0.0, 1.0], 20.0, 63.451, seam);
+                let tool = cylinder(
+                    [0.0, -0.98125, 0.0],
+                    [0.0, -1.0 / s, 0.196_685 / s],
+                    717.255,
+                    717.255,
+                    0.6131,
+                );
+                let b = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+                let x = if pose == 3 {
+                    -19.666_655_424
+                } else {
+                    19.666_655_424
+                };
+                let e = edge_near(&b, [x, 3.636_298_176, 23.47687]);
+                if pose == 2 {
+                    b.transform(&reflection([0.0; 3], [1.0, 0.0, 0.0]).unwrap())
+                        .unwrap();
+                }
+                if pose != 0 {
+                    b.transform(&rotation([0.0; 3], [0.6, 0.48, 0.64], 0.7).unwrap())
+                        .unwrap();
+                }
+                match blended_edge(&b, Blend::Chamfer, size, e) {
+                    Ok((after, _)) if (after - want).abs() <= 0.02 => {}
+                    result => failures.push(format!(
+                        "seam={seam} size={size} pose={pose}: {result:?}, expected {want}"
+                    )),
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
