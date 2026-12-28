@@ -14,6 +14,7 @@
 //!   Deny) shows as its button would show it, and stays shown once answered.
 //! - **Feature cards** ([`card_at_bottom`]): a card that would take more than half of the view's
 //!   width goes along the view's bottom instead, at most half of its height, its body scrolling.
+//!   In a window too low for a card to show its fields, it takes [`CARD_ROOM`] ([`raised_top`]).
 //! - **View navigator** ([`navigator_shown`]): it takes at most a third of the view's shorter
 //!   side, or it is not shown.
 //!
@@ -134,6 +135,26 @@ pub(crate) fn card_at_bottom(window_width: f32, view_width: f32, card_width: f32
     window_width < FULL_LAYOUT.x && card_width > view_width / 2.0
 }
 
+/// The height a feature card may always take in a low window: its header (about 45 points), its
+/// footer (about 54), a section's heading and one field's row.
+pub(crate) const CARD_ROOM: f32 = 180.0;
+
+/// The top of a feature card along the bottom of `view`, a `gap` from its edges: as tall as
+/// `full_height` (`None` before it was measured: as tall as it may be), but not above the view's
+/// middle.
+pub(crate) fn card_top(view: Rect, gap: f32, full_height: Option<f32>) -> f32 {
+    (view.bottom() - gap - full_height.unwrap_or(f32::INFINITY)).max(view.center().y)
+}
+
+/// Where a feature card starts instead of at `top` when that would leave it less than
+/// [`CARD_ROOM`] above the bottom of `view`, the view under the ribbon, and it needs more
+/// (`full_height`, as in [`card_top`]): high enough for that room. In a view lower than that it
+/// starts a `gap` under `roof`, the app bar's bottom, and covers the ribbon's tabs until it closes.
+pub(crate) fn raised_top(top: f32, view: Rect, roof: f32, gap: f32, full_height: Option<f32>) -> f32 {
+    let room = view.bottom() - gap - full_height.map_or(CARD_ROOM, |full| full.min(CARD_ROOM));
+    top.max(view.top()).min(if room < view.top() { roof.min(view.top()) + gap } else { room })
+}
+
 /// Whether the view navigator, `size` points square, shows in a view of `view` size in a window
 /// of `window` size: always in a window at least [`FULL_LAYOUT`]; below it while it takes at
 /// most a third of the view's shorter side.
@@ -228,7 +249,8 @@ fn button_grid<T>(count: usize, pitch: f32, inset: f32, mut fits: impl FnMut(Vec
 /// view too short for the column, in as few columns as fit its height. A click shows the panel
 /// again where it was docked, a second click hides it again. Where the panels shown again leave
 /// no room for the buttons, they go over those panels' corner, so a panel shown again can always
-/// be hidden again. The buttons are one of the shell's covered rects, so a click on them never
+/// be hidden again. Where they would lie over a feature card they would cover its fields, so they
+/// wait until it closes. The buttons are one of the shell's covered rects, so a click on them never
 /// picks or navigates.
 pub(crate) fn show_buttons(app: &mut SolveApp, ctx: &egui::Context) {
     app.shell.small_window.buttons = None;
@@ -250,6 +272,8 @@ pub(crate) fn show_buttons(app: &mut SolveApp, ctx: &egui::Context) {
         let over = button_grid(count, pitch, t.space_4, |size| Some(Rect::from_min_size(corner, size)).filter(|r| content.contains_rect(*r)));
         over.map(|(rows, rect)| (rows, rect, egui::Order::Foreground))
     });
+    let card = app.viewport.dialog_rect;
+    let placed = placed.filter(|(_, rect, _)| card.is_none_or(|card| !card.intersects(*rect)));
     let Some((rows, rect, order)) = placed else { return };
     let panels = app.shell.small_window.hidden.clone();
     let container = Container::new(ctx, Surface::Navigation);

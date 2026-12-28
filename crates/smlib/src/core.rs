@@ -51,10 +51,10 @@ mod trim_tests;
 
 #[cfg(test)]
 pub(crate) use convert::from_arrays;
-pub(crate) use convert::{from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
+pub(crate) use convert::{MAX_VALUE, from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
-    face_flat_corners, is_manifold_solid, mass_properties, solid_count,
+    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, clearly_encloses_volume, curve_face_gap_bound,
+    curve_face_side_gap_bound, edge_face_distance, face_flat_corners, has_trim_pole_at_middle, is_manifold_solid, mass_properties, solid_count,
 };
 
 /// A solidcore body: solidcore-ops' own, with its own lock (solidcore's operations take
@@ -177,14 +177,16 @@ pub(crate) fn write_kernel_profiles(w: &mut impl std::io::Write) -> std::io::Res
 
 /// What a call must not find from the calls before it: the same operation on the same bodies
 /// answers the same on any kernel, however much that kernel did first. (The stations it
-/// remembers; marks, identities and what is only kept to reuse memory change no answer, and a
-/// kernel holds no position in a random sequence: each sampling call draws from the start of the
-/// seed's. The certificates it finished, kept by the exact content of their inputs
+/// remembers, and that a boolean is under way: one that failed part way leaves the context saying
+/// so, and solves on a surface go by it. Marks, identities and what is only kept to reuse memory
+/// change no answer, and a kernel holds no position in a random sequence: each sampling call draws
+/// from the start of the seed's. The certificates it finished, kept by the exact content of their inputs
 /// (`certificates`, the curve analyses), are the answers running them again gives, so they
 /// stay. Tolerances and fixes are the same on every kernel.)
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = Default::default();
     k.upstream_ub_passed.clear();
+    k.context.set_doing_boolean(false);
 }
 
 /// A kernel kept out of use until dropped ([`crate::hold_a_kernel`]).
@@ -450,6 +452,23 @@ mod tests {
         assert!(make_box([0.0; 3], [1.0, -1.0, 1.0]).is_err());
         let b = make_box([0.0; 3], [1.0; 3]).unwrap();
         assert!(volume(&b, f64::INFINITY).is_err());
+    }
+
+    /// A boolean that fails part way leaves its kernel's context saying that one is under way. The
+    /// next call on that kernel starts without it.
+    #[test]
+    fn a_boolean_that_failed_is_not_under_way_in_the_next_call() {
+        for _ in 0..20 {
+            let failed: Result<()> = run("fails", |k| {
+                k.context.set_doing_boolean(true);
+                let stopped = CancelToken::new();
+                stopped.cancel();
+                k.cancel = Some(stopped);
+                k.check_cancelled("failed part way")
+            });
+            assert!(failed.is_err());
+            assert!(run("next", |k| Ok(!k.context.doing_boolean())).unwrap());
+        }
     }
 
     #[test]

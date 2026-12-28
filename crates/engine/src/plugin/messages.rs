@@ -35,6 +35,10 @@ pub const MESSAGES: &[(&str, &str)] = &[
         "plugin_error.memory_stopped",
         "This plugin needed more than the {allowed} MiB of memory allowed.{request} Raise Preferences › Plugins › Max plugin memory (MiB), or approve its request when you install it.",
     ),
+    (
+        "plugin_error.memory_most_stopped",
+        "This plugin needed more than {allowed} MiB of memory, the most any plugin can have, so no setting or request can raise it. Try a smaller file or another plugin, or tell the plugin's author.",
+    ),
     ("plugin_error.design_too_large", "the design it made is larger than {allowed} MiB, the most a plugin can hand over."),
     ("plugin_error.failed", "{plugin}: {reason}"),
     ("plugin_error.failed_export", "{plugin} could not export {file}: {reason}"),
@@ -216,6 +220,11 @@ impl PluginFailure {
             HostError::Exhausted { limit, allowed } if self.fixed_budget && limit == "fuel" => {
                 say("plugin_error.fuel_fixed_budget", &[("allowed", &grouped(*allowed))])
             }
+            // An importer runs with the most memory there is, whatever it asks for (#24819), so its
+            // request says nothing about why it stopped (#39250).
+            HostError::Exhausted { limit, allowed } if limit == "memory_mib" && *allowed >= craft_plugin::MAX_MEMORY_MIB as u64 => {
+                say("plugin_error.memory_most_stopped", &[("allowed", &grouped(*allowed))])
+            }
             HostError::Exhausted { limit, allowed } => {
                 let key = match limit.as_str() {
                     "fuel" => Some("plugin_error.fuel_stopped"),
@@ -286,7 +295,7 @@ pub(super) fn format_limits(session: &super::Session, folder: &str) -> Option<se
     super::with_installed(session, folder, || {
         let path = std::path::Path::new(folder).join("plugin.json");
         let bytes = solidcraft_io::vfs::read(&path.to_string_lossy(), craft_plugin::MAX_MANIFEST_BYTES).ok()?;
-        serde_json::from_slice::<serde_json::Value>(&bytes).ok()?.pointer("/runtime/limits").cloned()
+        serde_json::from_slice::<serde_json::Value>(craft_plugin::without_byte_order_mark(&bytes)).ok()?.pointer("/runtime/limits").cloned()
     })
 }
 
@@ -344,7 +353,7 @@ fn named_for(
             failure.requested_limits = requested_limits.clone();
             crate::EngineError::PluginFailed(failure)
         }
-        e @ (crate::EngineError::Other(_) | crate::EngineError::Feature(_)) => {
+        e @ (crate::EngineError::Other(_) | crate::EngineError::Feature(_) | crate::EngineError::RefusedFaces(_)) => {
             let text = e.to_string();
             let text = text.strip_prefix("plugin: ").unwrap_or(&text);
             match file {

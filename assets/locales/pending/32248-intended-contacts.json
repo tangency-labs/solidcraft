@@ -25,9 +25,9 @@
     "dialog.intended_reason": "سبب القصد",
     "dialog.intended_reason_hint": "ملحوم بلوحته",
     "dialog.intended_session": "مُعلَن كمقصود لهذه الجلسة فقط (inspect.interference exclude_pairs)؛ غير محفوظ في التصميم",
-    "dialog.intended_session_too": "مُعلَن كمقصود لهذه الجلسة أيضًا (inspect.interference exclude_pairs): بعد إلغاء التحديد يبقى مقصودًا حتى تنتهي الجلسة",
+    "dialog.intended_session_too": "مُعلَن كمقصود لهذه الجلسة أيضًا (inspect.interference exclude_pairs): بعد «إلغاء التحديد» يبقى مقصودًا حتى تنتهي الجلسة",
     "dialog.intended_unmark": "إلغاء التحديد",
-    "dialog.intended_unmark_scope": "يزيل إلغاء التحديد التلامس المحفوظ {contact}، مع كل زوج من الأجسام تحت تواجده"
+    "dialog.intended_unmark_scope": "يزيل «إلغاء التحديد» التلامس المحفوظ {contact}، مع كل زوج من الأجسام تحت نسخته"
   },
   "de": {
     "cmd.assembly_intended_contact_add": "Kontakt als beabsichtigt markieren",

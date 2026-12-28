@@ -41,6 +41,13 @@ pub const MAX_PROFILE_SIZE: f64 = 10_000.0;
 pub fn within_profile_size(v: f64) -> bool {
     v.is_finite() && v.abs() <= MAX_PROFILE_SIZE
 }
+
+/// Is `v` an offset from a member's anchor the engine takes: from an anchor on one side of the largest
+/// profile to a point past its other side.
+pub fn within_offset(v: f64) -> bool {
+    v.is_finite() && v.abs() <= 2.0 * MAX_PROFILE_SIZE
+}
+
 /// The smallest profile dimension (mm): walls and sides thinner than this are refused, and so
 /// are radii smaller than this but not 0.
 pub const MIN_PROFILE_DIMENSION: f64 = 0.01;
@@ -361,8 +368,8 @@ impl crate::walk::Walk for ProfileSpec {
 
 pub use crate::eval::frame_member::{
     LaterPieces, SectionView, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing, is_member_line,
-    is_member_wire, is_straight_curve, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns,
-    members_cross, members_of_bodies, overlap_parent, section_view,
+    is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names, member_of_body, member_parts, member_segments,
+    member_turns, members_cross, members_of_bodies, overlap_parent, section_view,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};
@@ -479,6 +486,17 @@ impl TrimEnd {
 pub const MAX_TRIM_TARGETS: usize = 256;
 /// The largest weld gap (mm).
 pub const MAX_TRIM_GAP: f64 = 1000.0;
+
+/// Whether a Frame Trim to `to` with the weld gap `gap` (mm) offsets a target (#33587): only a gap
+/// above 0, and only for a body or a face's surface, which the member is coped to and which the gap
+/// moves towards it (`kernel::offset_tool`, `kernel::offset_surface`). A member, plane, point or
+/// line is met by a plane moved back by the gap, and a gap of 0 moves nothing. The evaluation
+/// copes with an offset, and a saved trim needs the offset family
+/// (`model_cache::required_family`), by this one test, so the two cannot drift apart.
+#[must_use]
+pub fn trim_offsets(to: &[TrimTarget], gap: f64) -> bool {
+    gap > 0.0 && to.iter().any(|t| matches!(t, TrimTarget::Body { .. } | TrimTarget::Surface { .. }))
+}
 
 /// A member as the model holds it after the features so far: its body, and where its ends are, so
 /// a trim rebuilds it from its feature's line and profile with its ends moved.
@@ -945,10 +963,21 @@ const GL5: [(f64, f64); 5] = [
 ];
 
 /// The boundary integrals of one loop, as it runs (counter-clockwise positive): area, ∫x dA,
-/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem.
+/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem. A conic is its chord and the segment
+/// between them, whose moments are exact at any weight ([`cad_geom::conic_segment::moments`]):
+/// even steps of its parameter miss most of the arc of a conic of large weight.
 fn loop_moments(l: &Loop2) -> [f64; 6] {
     let mut m = [0.0; 6];
     for seg in &l.segs {
+        let seg = match *seg {
+            Seg2::Conic { a, apex, b, w } => {
+                for (acc, v) in m.iter_mut().zip(cad_geom::conic_segment::moments(a, apex, b, w)) {
+                    *acc += v;
+                }
+                Seg2::Line { a, b }
+            }
+            other => other,
+        };
         let pieces = match seg {
             Seg2::Line { .. } => 1,
             _ => 16,
@@ -1004,11 +1033,20 @@ fn extreme_points(l: &Loop2) -> Vec<Vec2> {
     out
 }
 
+/// The moments of the region loop `l` encloses, whichever way it runs: its boundary integrals taken
+/// counter-clockwise ([`cad_geom::profile::Loop2Geom::ccw`]), and turned over where their own area says that was
+/// clockwise after all. `ccw` goes by the loop's area with even steps of each curve's parameter, which
+/// can have the wrong sign for a thin loop along a conic of large weight; the area here is exact.
+fn enclosed_moments(l: &Loop2) -> [f64; 6] {
+    let m = loop_moments(&l.ccw());
+    if m[0] < 0.0 { m.map(|v| -v) } else { m }
+}
+
 /// The section properties of `region` (outer loop and holes, whichever way each runs).
 pub fn section(region: &Region2) -> Section {
-    let mut m = loop_moments(&region.outer.ccw());
+    let mut m = enclosed_moments(&region.outer);
     for hole in &region.holes {
-        for (acc, v) in m.iter_mut().zip(loop_moments(&hole.ccw())) {
+        for (acc, v) in m.iter_mut().zip(enclosed_moments(hole)) {
             *acc -= v;
         }
     }
@@ -1141,6 +1179,10 @@ pub struct MemberGroup {
     /// ([`Profile::origin`]). Some: takes precedence over `anchor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locate: Option<[f64; 2]>,
+    /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn.
+    /// `locate` goes before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f64; 2]>,
     /// How far the profile turns about each line (see [`member_axes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(angle = "Rotation")]
@@ -1160,10 +1202,11 @@ pub struct MemberGroup {
 pub fn member_groups(kind: &crate::FeatureKind) -> Vec<MemberGroup> {
     match kind {
         crate::FeatureKind::FrameMember { groups, .. } if !groups.is_empty() => groups.clone(),
-        crate::FeatureKind::FrameMember { lines, anchor, locate, angle, mirror, body_name, .. } => vec![MemberGroup {
+        crate::FeatureKind::FrameMember { lines, anchor, locate, offset, angle, mirror, body_name, .. } => vec![MemberGroup {
             lines: lines.clone(),
             anchor: *anchor,
             locate: *locate,
+            offset: *offset,
             angle: angle.clone(),
             mirror: *mirror,
             body_name: body_name.clone(),
@@ -1191,6 +1234,7 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
         lines,
         anchor,
         locate,
+        offset,
         angle,
         mirror,
         body_name,
@@ -1225,7 +1269,7 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
     if !joined && (*flip || *fit_ends || *coped || gap.is_some()) {
         return Err(invalid("frame member groups take flip, fit_ends, coped and gap only with a corner type or corner overrides"));
     }
-    if !lines.is_empty() || !anchor.is_origin() || locate.is_some() || angle.is_some() || *mirror || body_name.is_some() {
+    if !lines.is_empty() || !anchor.is_origin() || locate.is_some() || offset.is_some() || angle.is_some() || *mirror || body_name.is_some() {
         return Err(invalid("frame member groups keep lines and placement inside each group, not beside groups"));
     }
     let total = groups.iter().fold(0usize, |n, g| n.saturating_add(g.lines.len()));
@@ -1269,11 +1313,12 @@ pub(crate) fn group_features(f: &crate::Feature) -> crate::Result<Option<Vec<cra
             .iter()
             .map(|group| {
                 let mut flat = f.clone();
-                if let crate::FeatureKind::FrameMember { groups, lines, anchor, locate, angle, mirror, body_name, .. } = &mut flat.kind {
+                if let crate::FeatureKind::FrameMember { groups, lines, anchor, locate, offset, angle, mirror, body_name, .. } = &mut flat.kind {
                     groups.clear();
                     lines.clone_from(&group.lines);
                     *anchor = group.anchor;
                     *locate = group.locate;
+                    *offset = group.offset;
                     angle.clone_from(&group.angle);
                     *mirror = group.mirror;
                     body_name.clone_from(&group.body_name);

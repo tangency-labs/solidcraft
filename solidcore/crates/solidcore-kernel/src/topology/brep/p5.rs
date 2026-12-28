@@ -106,7 +106,7 @@ use crate::topology::VertexuseId;
 use crate::topology::{
     vertex, Brep, EdgeId, FaceId, FaceuseId, LoopId, RegionId, ShellId, VertexId,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A pending topology allocation with attributes borrowed from a database reader.
 /// On failure/drop, detaches each attribute with native `bDoNotDelete = TRUE`
@@ -1173,7 +1173,19 @@ fn prepare_vertex_join(
         if let Some(analytic) =
             surviving_copy.create_analytic_curve(k, &surviving_copy.natural_interval())?
         {
-            surviving_copy = analytic;
+            // Not upstream (#36787): two arcs of an ellipse whose radii differ by a few 1e-12
+            // (the rim of a wall that leans by a hair) read as a circle there, but are not
+            // one to rounding, and a B-rep's record refuses a circle its own form is off.
+            // Such a curve stays the exact form it was joined as.
+            let is_its_form = match analytic.kind() {
+                crate::curve::curve::CurveKind::Ellipse(e) => {
+                    crate::curve::from_parameters::ellipse_form_is_exact(e)?
+                }
+                _ => true,
+            };
+            if is_its_form {
+                surviving_copy = analytic;
+            }
         }
         // Not upstream (#30988): between curves, where a piece is not straight, a joined curve
         // that is would have dropped it (the B-spline join's line test, made at the gap, takes
@@ -2210,7 +2222,8 @@ fn glue_with_notification_identity(
         use_.vertex_face_gap.reset();
     }
     remove_owned_vertex(b, deleted);
-    destroy_topology_record(b, crate::error::EntityRef::Vertex(deleted))?;
+    // `deleted` was just removed from `b.vertex_list` above, so avoid a redundant O(V) rescan.
+    b.remove_vertex_record_unlisted(deleted)?;
     if let Some(first) = first.filter(|&first| first != last) {
         if let Some(vu) = shell_vertexuse(b, last)? {
             let vertex = b
@@ -2868,6 +2881,7 @@ fn make_manifold_in(
         if regions.is_empty() {
             return Err(named(TopologyFailure::NoFiniteRegion));
         }
+        let mut marks = crate::topology::topology_traverser::Marks::default();
         for face in brep_faces(b)? {
             let (first, last) = face_shells(b, face)?;
             let r1 = b
@@ -2883,7 +2897,7 @@ fn make_manifold_in(
             if r1 != r2 && (keep1 != keep2 || (keep_interior_faces && keep1)) {
                 continue;
             }
-            delete_face(k, b, Some(&mut *env), face, false, true, None)?;
+            delete_face_with_marks(k, b, Some(&mut *env), &mut marks, face, false, true, None)?;
         }
         for edge in brep_edges(b)? {
             if crate::topology::edge::is_wire(b, edge)? {
@@ -3019,6 +3033,32 @@ fn delete_face(
     nest: bool,
     keep_region: Option<RegionId>,
 ) -> Result<()> {
+    let mut marks = crate::topology::topology_traverser::Marks::default();
+    delete_face_with_marks(
+        k,
+        b,
+        notifications,
+        &mut marks,
+        face,
+        delete_edges_vertices,
+        nest,
+        keep_region,
+    )
+}
+
+/// [`delete_face`] reusing a caller-owned [`crate::topology::topology_traverser::Marks`]
+/// across a batch of face deletions so mark tables are not reallocated per face.
+#[allow(clippy::too_many_arguments)]
+fn delete_face_with_marks(
+    k: &mut Kernel,
+    b: &mut Brep,
+    notifications: Option<&mut EditNotifyEnv<'_>>,
+    marks: &mut crate::topology::topology_traverser::Marks,
+    face: FaceId,
+    delete_edges_vertices: bool,
+    nest: bool,
+    keep_region: Option<RegionId>,
+) -> Result<()> {
     use crate::topology::brep::p3 as brep_p3;
     let options = brep_p3::DeleteFaceOptions {
         delete_edges_vertices,
@@ -3026,8 +3066,7 @@ fn delete_face(
         region_to_keep: keep_region,
     };
     with_p3_notifications(k, b, notifications, |k, b, env| {
-        let mut marks = crate::topology::topology_traverser::Marks::default();
-        brep_p3::delete_face(k, b, env, &mut marks, face, options).map(drop)
+        brep_p3::delete_face(k, b, env, marks, face, options).map(drop)
     })
 }
 fn set_region_is_void(b: &mut Brep, region: RegionId, is_void: bool) -> Result<()> {
@@ -3409,6 +3448,7 @@ fn remove_faces_in(
     let result = (|| {
         let mut all_edges = Vec::new();
         let mut all_vertices = Vec::new();
+        let mut marks = crate::topology::topology_traverser::Marks::default();
         for &face in faces {
             b.face(face)?;
             for edge in face_edges(b, face)? {
@@ -3421,7 +3461,7 @@ fn remove_faces_in(
                     all_vertices.push(vertex);
                 }
             }
-            delete_face(k, b, Some(&mut *env), face, false, true, None)?;
+            delete_face_with_marks(k, b, Some(&mut *env), &mut marks, face, false, true, None)?;
         }
         for edge in all_edges {
             if crate::topology::edge::is_wire(b, edge)? {
@@ -3519,7 +3559,7 @@ pub fn stitch_and_orient_with_identity(
     options: &StitchAndOrientOptions,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, None, true)
+    stitch_and_orient_searching(k, b, options, identity, None, true, false)
 }
 
 /// [`stitch_and_orient_with_identity`] of the faces of one solid, in a B-rep that held
@@ -3543,7 +3583,7 @@ pub(crate) fn stitch_and_orient_one_solid(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
     outside: FaceuseId,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, Some(outside), true)
+    stitch_and_orient_searching(k, b, options, identity, Some(outside), true, false)
 }
 
 /// Not upstream (#18166): the edge tolerances of a B-rep before [`stitch_and_orient`]'s
@@ -3652,7 +3692,22 @@ pub fn stitch_and_orient_open(
     options: &StitchAndOrientOptions,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, None, false)
+    stitch_and_orient_searching(k, b, options, identity, None, false, false)
+}
+
+/// [`stitch_and_orient`] of a closed solid whose faces' shared edges coincide by construction:
+/// first a pass that matches vertices and edges within the B-rep's tolerance itself and
+/// squeezes out no edge ([`super::p4::stitch_faces_exact_sweep_with`]). Where it leaves an open
+/// edge, the passes of [`stitch_and_orient`] follow. Those start at twice the tolerance and
+/// squeeze out shorter edges, so they glued the opposite sides of a drafted extrusion's far
+/// cap two tolerances wide (#32256). Not upstream.
+///
+/// # Errors
+///
+/// Those of [`stitch_and_orient`].
+pub(crate) fn stitch_and_orient_exact_first(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    let options = StitchAndOrientOptions::default();
+    stitch_and_orient_searching(k, b, &options, None, None, true, true)
 }
 
 /// Stitches a linear sweep whose walls and caps are built from identical profile curves: matches
@@ -3663,14 +3718,39 @@ pub(crate) fn stitch_and_orient_exact_sweep(
     b: &mut Brep,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
+    stitch_and_orient_exact_sweep_with(k, b, identity, None, false, true)
+}
+
+/// Stitches a sweep whose walls and caps are built from identical profile curves strictly within
+/// `stitch_tolerance` (defaulting to `b.tolerance()`), without widening to `tol_a + tol_b` or
+/// squeezing small profile edges.
+///
+/// # Errors
+///
+/// Those of [`stitch_and_orient`].
+pub fn stitch_and_orient_exact_sweep_with(
+    k: &mut Kernel,
+    b: &mut Brep,
+    identity: Option<crate::query::brep::BrepIdentity<'_>>,
+    stitch_tolerance: Option<f64>,
+    split_edges_with_vertices: bool,
+    remove_laminar_slivers: bool,
+) -> Result<()> {
     k.check_cancelled(OP)?;
     let raises = StitchRaises::before(b);
-    let tol = if b.tolerance() > 0.0 {
-        b.tolerance().min(100.0 * ZONE_TOL_3D)
-    } else {
-        initial_stitch_tolerance(b.tolerance(), -0.1)
+    let tol = match stitch_tolerance {
+        Some(t) if t.is_finite() && t > 0.0 => t,
+        _ if b.tolerance() > 0.0 => b.tolerance().min(100.0 * ZONE_TOL_3D),
+        _ => initial_stitch_tolerance(b.tolerance(), -0.1),
     };
-    let outcome = super::p4::stitch_faces_exact_sweep(k, b, tol, identity)?;
+    let outcome = super::p4::stitch_faces_exact_sweep_with(
+        k,
+        b,
+        tol,
+        identity,
+        split_edges_with_vertices,
+        remove_laminar_slivers,
+    )?;
     let lamina = outcome.lamina_edges as usize;
     let covered = raises.covered(k, b)?;
     let joined = raises.joined(b);
@@ -3682,7 +3762,8 @@ pub(crate) fn stitch_and_orient_exact_sweep(
 }
 
 /// The stitch passes and the orientation; with `second_pass`, a second pass at the larger
-/// tolerance when the first leaves more than one lamina edge.
+/// tolerance when the first leaves more than one lamina edge; with `exact_first`, the pass of
+/// [`stitch_and_orient_exact_first`] before them, and them only where it leaves a lamina edge.
 fn stitch_and_orient_searching(
     k: &mut Kernel,
     b: &mut Brep,
@@ -3690,20 +3771,28 @@ fn stitch_and_orient_searching(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
     outside: Option<FaceuseId>,
     second_pass: bool,
+    exact_first: bool,
 ) -> Result<()> {
     k.check_cancelled(OP)?;
     let raises = StitchRaises::before(b);
     let mut lamina = 0;
     let mut tolerance = initial_stitch_tolerance(b.tolerance(), options.stitch_tolerance);
-    stitch_faces(
-        k,
-        b,
-        tolerance,
-        options.allow_spine_edges,
-        &mut lamina,
-        identity,
-        outside,
-    )?;
+    let closed = exact_first && {
+        let tol = b.tolerance();
+        super::p4::stitch_faces_exact_sweep_with(k, b, tol, identity, false, true)?.lamina_edges
+            == 0
+    };
+    if !closed {
+        stitch_faces(
+            k,
+            b,
+            tolerance,
+            options.allow_spine_edges,
+            &mut lamina,
+            identity,
+            outside,
+        )?;
+    }
     if second_pass && lamina > 1 {
         tolerance = if options.stitch_tolerance <= 0.0 {
             tolerance * 20.0
@@ -3999,6 +4088,16 @@ pub struct SqueezedFace {
     pub deleted_edges: Vec<EdgeId>,
 }
 
+/// Removes from both lists every edge that is in both: an edge the stitch made and then
+/// deleted again was only temporary. Each list keeps its order. Looks edges up in sets, so
+/// the cost is `O((n + d) log(n + d))`, not `O(n d)` (#35731).
+fn drop_shared_edges(new_edges: &mut Vec<EdgeId>, deleted_edges: &mut Vec<EdgeId>) {
+    let made: BTreeSet<EdgeId> = new_edges.iter().copied().collect();
+    let deleted: BTreeSet<EdgeId> = deleted_edges.iter().copied().collect();
+    new_edges.retain(|edge| !deleted.contains(edge));
+    deleted_edges.retain(|edge| !made.contains(edge));
+}
+
 /// Deletes a degenerate face and stitches its former boundary topology.
 pub fn squeeze_face(
     k: &mut Kernel,
@@ -4099,7 +4198,8 @@ pub(crate) fn squeeze_face_in(
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
-        edges.retain(|edge| !edge.is_some_and(|e| deleted_edges.contains(&e)));
+        let gone: BTreeSet<EdgeId> = deleted_edges.iter().copied().collect();
+        edges.retain(|edge| !edge.is_some_and(|e| gone.contains(&e)));
         output.deleted_edges.extend_from_slice(&deleted_edges);
         vertices.clone_from(&surviving);
 
@@ -4123,13 +4223,7 @@ pub(crate) fn squeeze_face_in(
             Vec::new()
         };
 
-        let temporary: Vec<_> = new_edges
-            .iter()
-            .copied()
-            .filter(|edge| deleted_edges.contains(edge))
-            .collect();
-        new_edges.retain(|edge| !temporary.contains(edge));
-        deleted_edges.retain(|edge| !temporary.contains(edge));
+        drop_shared_edges(&mut new_edges, &mut deleted_edges);
         output.deleted_vertices.extend(deleted_vertices);
         output.deleted_edges.extend(deleted_edges);
         output.new_edges.extend(new_edges);
@@ -4816,6 +4910,20 @@ fn set_face_tolerance(
 mod tests {
     use super::*;
     use crate::topology::Vertex;
+
+    #[test]
+    fn edges_both_made_and_deleted_leave_both_lists_in_order() {
+        let e = EdgeId::from_index;
+        let mut made = vec![e(7), e(3), e(9), e(3), e(1)];
+        let mut deleted = vec![e(9), e(4), e(3), e(8), e(9)];
+        drop_shared_edges(&mut made, &mut deleted);
+        assert_eq!(made, vec![e(7), e(1)]);
+        assert_eq!(deleted, vec![e(4), e(8)]);
+        let (mut none, mut some) = (Vec::new(), vec![e(2), e(5)]);
+        drop_shared_edges(&mut none, &mut some);
+        assert!(none.is_empty());
+        assert_eq!(some, vec![e(2), e(5)]);
+    }
 
     #[test]
     fn a_failed_imprinted_squeeze_check_keeps_the_edge_and_a_cancel_stops() {

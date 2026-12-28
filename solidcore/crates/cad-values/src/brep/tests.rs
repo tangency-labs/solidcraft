@@ -91,7 +91,7 @@ fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>) ->
                 loop_.push(OrientedEdge {
                     edge,
                     forward,
-                    pcurve: segment(0., 1.),
+                    pcurve: segment(0., 1.).into(),
                 });
             }
             uses.push(OrientedFace {
@@ -943,7 +943,7 @@ fn degenerate_cone_and_torus_labels_are_valid_only_with_their_form() {
     for label in labels {
         let mut b = sheet();
         b.faces[0].surface = label.clone();
-        b.faces[0].nurbs = Some(form.clone());
+        b.faces[0].nurbs = Some(form.clone().into());
         b.validate()
             .unwrap_or_else(|e| panic!("{label:?} with its form: {e:?}"));
         let mut bare = b.clone();
@@ -1037,7 +1037,7 @@ fn a_blend_face_is_its_definition_on_its_net() {
     };
     let mut b = sheet();
     b.faces[0].surface = blend_label(3);
-    b.faces[0].nurbs = Some(form);
+    b.faces[0].nurbs = Some(form.into());
     b.validate().unwrap_or_else(|e| panic!("{e}"));
     let text = serde_json::to_string(&b).unwrap();
     assert!(text.contains(r#""kind":"blend""#), "{text}");
@@ -1203,7 +1203,7 @@ fn a_sweep_face_is_its_definition_on_its_net() {
     b.faces[0].surface = Surface::Sweep {
         definition: Box::new(a_sweep()),
     };
-    b.faces[0].nurbs = Some(form);
+    b.faces[0].nurbs = Some(form.into());
     b.validate().unwrap_or_else(|e| panic!("{e}"));
     let text = serde_json::to_string(&b).unwrap();
     assert!(text.contains(r#""kind":"sweep""#), "{text}");
@@ -1315,14 +1315,17 @@ fn offset_sheet(offset: blend::OffsetDefinitionRecord) -> Brep {
     b.faces[0].surface = Surface::Blend {
         definition: Box::new(blend::BlendDefinition::Offset(Box::new(offset))),
     };
-    b.faces[0].nurbs = Some(Surface::Spline {
-        u_knots: vec![-10., -10., 10., 10.],
-        v_knots: vec![-10., -10., 10., 10.],
-        points: vec![
-            vec![[-10., -10., 0.], [-10., 10., 0.]],
-            vec![[10., -10., 0.], [10., 10., 0.]],
-        ],
-    });
+    b.faces[0].nurbs = Some(
+        (Surface::Spline {
+            u_knots: vec![-10., -10., 10., 10.],
+            v_knots: vec![-10., -10., 10., 10.],
+            points: vec![
+                vec![[-10., -10., 0.], [-10., 10., 0.]],
+                vec![[10., -10., 0.], [10., 10., 0.]],
+            ],
+        })
+        .into(),
+    );
     b
 }
 
@@ -1352,14 +1355,17 @@ fn blend_offset_sheet(offset: blend::BlendOffsetRecord) -> Brep {
     b.faces[0].surface = Surface::Blend {
         definition: Box::new(blend::BlendDefinition::BlendOffset(Box::new(offset))),
     };
-    b.faces[0].nurbs = Some(Surface::Spline {
-        u_knots: vec![-10., -10., 10., 10.],
-        v_knots: vec![-10., -10., 10., 10.],
-        points: vec![
-            vec![[-10., -10., 0.], [-10., 10., 0.]],
-            vec![[10., -10., 0.], [10., 10., 0.]],
-        ],
-    });
+    b.faces[0].nurbs = Some(
+        (Surface::Spline {
+            u_knots: vec![-10., -10., 10., 10.],
+            v_knots: vec![-10., -10., 10., 10.],
+            points: vec![
+                vec![[-10., -10., 0.], [-10., 10., 0.]],
+                vec![[10., -10., 0.], [10., 10., 0.]],
+            ],
+        })
+        .into(),
+    );
     b
 }
 
@@ -1626,4 +1632,75 @@ fn heap_bytes_charges_a_blend_face_at_least_its_points_and_knots() {
         charged >= size_of::<blend::BlendDefinition>() + points_and_knots,
         "charged {charged}, the points and knots hold {points_and_knots}"
     );
+}
+
+#[test]
+fn region_contacts_merges_signed_zero_vertices_and_edge_intervals() {
+    let pos = tetra();
+    let mut neg = tetra();
+    let mut flipped_vertex = false;
+    for v in &mut neg.vertices {
+        for c in &mut v.point {
+            if *c == 0.0 {
+                *c = -0.0;
+                flipped_vertex = true;
+            }
+        }
+    }
+    let mut flipped_interval = false;
+    for e in &mut neg.edges {
+        for t in &mut e.interval {
+            if *t == 0.0 {
+                *t = -0.0;
+                flipped_interval = true;
+            }
+        }
+    }
+    assert!(flipped_vertex && flipped_interval);
+    let same_sign = part::compound(&[&pos, &pos]).unwrap();
+    let mixed_sign = part::compound(&[&pos, &neg]).unwrap();
+    let expected = same_sign.brep.region_contacts().unwrap();
+    let actual = mixed_sign.brep.region_contacts().unwrap();
+    assert_eq!(
+        expected,
+        vec![part::RegionContact {
+            regions: [0, 1],
+            contact: part::Contact::Edge,
+        }]
+    );
+    assert_eq!(actual, expected);
+
+    let inv_faces: [&[usize]; 4] = [&[0, 1, 2], &[0, 3, 1], &[1, 3, 2], &[0, 2, 3]];
+    let opp_pos_pts = TETRA.map(|p| p.map(|x| if x == 0.0 { 0.0 } else { -x }));
+    let opp_neg_pts = TETRA.map(|p| p.map(|x| -x));
+    assert!(opp_neg_pts[0].iter().all(|c| c.is_sign_negative()));
+    let opp_regions = || {
+        vec![
+            infinite(vec![0]),
+            Region {
+                shells: vec![0],
+                void: false,
+            },
+        ]
+    };
+    let opp_pos = faceted(&opp_pos_pts, &[&inv_faces], opp_regions());
+    let opp_neg = faceted(&opp_neg_pts, &[&inv_faces], opp_regions());
+    let vertex_expected = part::compound(&[&pos, &opp_pos])
+        .unwrap()
+        .brep
+        .region_contacts()
+        .unwrap();
+    let vertex_actual = part::compound(&[&pos, &opp_neg])
+        .unwrap()
+        .brep
+        .region_contacts()
+        .unwrap();
+    assert_eq!(
+        vertex_expected,
+        vec![part::RegionContact {
+            regions: [0, 1],
+            contact: part::Contact::Vertex,
+        }]
+    );
+    assert_eq!(vertex_actual, vertex_expected);
 }
