@@ -90,7 +90,11 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         report.issues.iter().filter(|i| i.kind == IssueKind::ImportedAsSurfaces).filter_map(|i| Some((i.item?, i.detail.clone()))).collect();
     // Pass 1: build every distinct original body (`copy_of.is_none()`) in parallel.
     let native = records.native;
-    let build_part = |r: &RecordBody| if native { native_part_of(r) } else { part_of(r) };
+    // What a record's item cap rises with: the length of the whole record set (every body, the
+    // warnings and the tree) as SolidCraft writes it again. Measured here, never a size a file
+    // states. It is not the length of the text read, which can be shorter.
+    let bytes = u64::try_from(records_digest(records)?.bytes).unwrap_or(u64::MAX);
+    let build_part = |r: &RecordBody| if native { native_part_of(r, bytes) } else { part_of(r, bytes) };
     let original_jobs: Vec<(usize, &RecordBody)> = records.bodies.iter().enumerate().filter(|(_, r)| r.copy_of.is_none()).collect();
     let built_originals: Vec<std::result::Result<Part, String>> = if original_jobs.len() > 1 && workers > 1 {
         let made = crate::par::map_on_threads(&original_jobs, workers.min(original_jobs.len()), |(_, r)| {
@@ -283,6 +287,7 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         bodies,
         warnings,
         report,
+        representations: Vec::new(),
         schema: String::new(),
         system: records.system.clone(),
         preprocessor: String::new(),
@@ -420,6 +425,8 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
                 detail,
             });
         }
+        // As [`records_import`] reads it back from the note.
+        let refused = issues.iter().rfind(|i| i.kind == IssueKind::ImportedAsSurfaces && i.item == Some(item)).map(|i| i.detail.clone());
         record_bodies.push(RecordBody {
             name: entry.name.clone(),
             path: path.clone(),
@@ -446,7 +453,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
             instance: None,
             closed: !sheet,
             file_faces: face_count,
-            refused: None,
+            refused,
             hidden: false,
             layer: None,
             material: None,
@@ -473,6 +480,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         bodies: imported_bodies,
         warnings: imp_warnings,
         report,
+        representations: Vec::new(),
         schema: String::new(),
         system: String::new(),
         preprocessor: String::new(),
@@ -521,6 +529,24 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     let noted = Arc::new(noted);
     super::remember((digest.hash, digest.bytes, None), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, noted))
+}
+
+/// `records` with the tolerance of each edge raised to a proved bound of the gap its record
+/// really has between the edge and a face it bounds, where that is more than its tolerance and at
+/// most `most` mm, and the edge's vertices raised with it
+/// ([`solidcore_ops::curve_gap::state_pcurve_gaps`]). For a body an earlier version built and saved
+/// with such a gap (#39228): the reader ([`checked_record_brep`]) takes a gap the record states,
+/// and refuses one it does not. `None` where nothing is to be raised, and where something else is
+/// wrong with the records, a gap has no proved bound or a larger one, or a vertex would reach its
+/// limit.
+#[must_use]
+pub fn records_stating_their_gaps(records: &ImportRecords, most: f64) -> Option<SharedRecords> {
+    let mut stated = records.clone();
+    let mut raised = 0usize;
+    for brep in stated.bodies.iter_mut().filter_map(|b| b.brep.as_mut()) {
+        raised = raised.saturating_add(solidcore_ops::curve_gap::state_pcurve_gaps(brep, most).ok()??);
+    }
+    (raised > 0).then(|| SharedRecords::new(stated))
 }
 
 /// Zero-allocation streaming sink that computes the `DefaultHasher` key, exact byte length and
@@ -667,42 +693,58 @@ fn unit(x: f32) -> f32 {
 }
 
 /// Validate a record body from a file before turning it into a [`Part`]: structural checks and
-/// geometric agreement run identically whether or not `native` is set.
-fn checked_record_brep(r: &RecordBody) -> std::result::Result<&Brep, String> {
+/// geometric agreement run identically whether or not `native` is set. `bytes` is the length of
+/// the whole record set `r` is one of, as SolidCraft writes it again: it raises the item cap as a
+/// STEP file's length does ([`solidcore_ops::record_check::validate_file`]), so a large body
+/// SolidCraft wrote can read back, up to that cap's ceiling.
+fn checked_record_brep(r: &RecordBody, bytes: u64) -> std::result::Result<&Brep, String> {
     let brep = r.brep.as_ref().ok_or("no record")?;
     if r.face_origin.len() != brep.faces.len() {
         return Err(format!("{} face origins for {} faces", r.face_origin.len(), brep.faces.len()));
     }
-    solidcore_ops::record_check::validate(brep).map_err(|e| format!("the record is invalid: {e}"))?;
+    solidcore_ops::record_check::validate_file(brep, bytes).map_err(|e| format!("the record is invalid: {e}"))?;
     solidcore_ops::record_check::agreement(brep).map_err(|e| format!("the record's geometry disagrees: {e}"))?;
     Ok(brep)
 }
 
 /// A native SolidCraft record restored directly without an SMLib round-trip, keeping exact face
 /// numbering. Records from a file are still hostile input and pass structural and geometric checks.
-fn native_part_of(r: &RecordBody) -> std::result::Result<Part, String> {
+fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, String> {
     if let (None, Some(mesh)) = (&r.brep, &r.mesh) {
         return mesh_part(mesh);
     }
-    let brep = checked_record_brep(r)?;
+    let brep = checked_record_brep(r, bytes)?;
     // The stored list only. Inferring blend faces from this thread's rigor would be cached under
     // the records' digest and later served to a thread with the other rigor.
     let unchecked: Vec<usize> = r.unchecked_faces.iter().copied().filter(|f| *f < brep.faces.len()).collect();
-    let body = crate::Body::from_record(brep.clone()).map_err(|e| e.to_string())?.with_unchecked_faces(unchecked);
-    let sheet = r.sheet || brep.regions.len() <= 1 || body.is_surface();
+    let (brep, note) = crate::native::within_tolerance_limit(brep.clone());
+    let sheet = r.sheet || brep.regions.len() <= 1;
+    let body = crate::Body::from_record(brep).map_err(|e| e.to_string())?.with_unchecked_faces(unchecked);
+    let body = match note {
+        Some(note) => body.with_import_note(note),
+        None => body,
+    };
+    let sheet = sheet || body.is_surface();
     Ok(Part { body, closed: !sheet, file_faces: r.face_origin.len(), face_origin: r.face_origin.clone(), refused: None, split_edges: 0 })
 }
 
 /// The body SMLib makes of one record, checked first: a record from a file is hostile input.
-fn part_of(r: &RecordBody) -> std::result::Result<Part, String> {
+fn part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, String> {
     if let (None, Some(mesh)) = (&r.brep, &r.mesh) {
         return mesh_part(mesh);
     }
-    let brep = checked_record_brep(r)?;
+    let brep = checked_record_brep(r, bytes)?;
     // A sheet is what its record is, whatever the file says: no bounded region but the
     // infinite one's.
     let sheet = r.sheet || brep.regions.len() <= 1;
-    record_part(brep, &r.face_origin, sheet).map_err(|f| f.msg)
+    let (brep, note) = crate::native::within_tolerance_limit(brep.clone());
+    let mut part = record_part(&brep, &r.face_origin, sheet).map_err(|f| f.msg)?;
+    if let Some(note) = note {
+        part.body = part.body.with_import_note(note);
+    }
+    // A record with a closed region can have open shells beside it: the body is then a surface.
+    let closed = part.closed && !part.body.is_surface();
+    Ok(Part { closed, ..part })
 }
 
 /// The mesh body of a body kept as triangles, checked first: no more vertices and triangles than

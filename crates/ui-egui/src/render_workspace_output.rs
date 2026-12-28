@@ -313,7 +313,8 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(reason) = quality_reason(app, 0) {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:quick:quality:unavailable"));
         }
-        quick_resolution(app, ui);
+        let title = tr!(app, "render.quick_resolution").to_string();
+        ui_kit::section(ui, "render_quick_resolution_section", &title, true, |ui| quick_resolution(app, ui));
     });
 }
 
@@ -1232,7 +1233,6 @@ fn quick_resolution(app: &mut SolveApp, ui: &mut egui::Ui) {
     let label = selected.map_or("render.size_custom", |(_, label, _)| *label);
     let dimensions = |(w, h)| format!("{w} × {h}");
     let caption = format!("{} · {}", app.tr_by_id(label), dimensions(current));
-    ui_kit::section_heading(ui, tr!(app, "render.quick_resolution"));
     let dropdown = ui_kit::dropdown_menu(ui, "render_quick_resolution", &caption, |ui| {
         let limits = cpu::size_selection_limits(app);
         for (key, label, size) in SIZE_PRESETS {

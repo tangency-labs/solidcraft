@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] =
         .contract(&CONTRACT)
         .output(output_schema_for::<FromModelResult>)
         .params(
-            "view: a saved view's id; sketch?: a sketch's id or name (only its dimensions); feature?: a feature's id or name (only its \
+            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); sketch?: a sketch's id or name (only its dimensions); feature?: a feature's id or name (only its \
              own dimensions and its sketch's); body?: a body's name (only dimensions of features that made a face of it); the filters \
              narrow together → {added: [{dimension, from}], skipped: [{from, reason, why, shown_as?}]}, in timeline order, then the \
              sketch's own order: the model's own dimensions brought into the view as dimensions of the drawing, each placed where \
@@ -115,7 +115,7 @@ impl Measure {
 fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
     let request: FromModelParams = crate::schema::read(FROM_MODEL, p)?;
     let record = s.drawing(FROM_MODEL)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, FROM_MODEL)?;
     let on = record.view(view).ok_or_else(|| bad(FROM_MODEL, format!("the drawing has no view {}", ids::encode(view))))?;
     if let Some(why) = crate::drawing_view::no_model_edges(on) {
         return Err(bad(FROM_MODEL, why));
@@ -184,6 +184,7 @@ fn place_one(s: &mut Session, staged: &mut Drawing, view: u64, measure: Measure)
         override_text: None,
         text_height: None,
         length_format: None,
+        alternate_unit: None,
         first_end: None,
         second_end: None,
         tolerance: None,
@@ -541,7 +542,7 @@ fn walls(s: &Session, edge: &ModelEdge) -> Vec<ModelFace> {
     let Some(body) = state.bodies.iter().find(|b| b.name == edge.body && b.feature == edge.origin_feature && !b.body.is_mesh()) else {
         return Vec::new();
     };
-    let Some(index) = naming::edge_names(body).iter().position(|name| *name == edge.name) else { return Vec::new() };
+    let Some(index) = naming::edge_named(body, &edge.name) else { return Vec::new() };
     let names = naming::face_names(body);
     let faces: Vec<u32> = body.body.topology().edge_uses(index).into_iter().flatten().map(|u| u.face).collect();
     let mut out: Vec<ModelFace> = Vec::new();
@@ -647,7 +648,13 @@ enum Round {
 fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, round: Round) -> std::result::Result<Measure, (SkipReason, String)> {
     use solidcraft_kernel::EdgeCurveKind;
     use solidcraft_kernel::api::record::brep::Surface;
-    let expected = s.doc.length_input(f.id, label).ok_or((SkipReason::NotFound, format!("its {label} doesn't evaluate")))?;
+    // A hole's as it is drilled: with its allowance, a bolt given as a text parameter at the size
+    // it comes to (#36051).
+    let expected = match round {
+        Round::Hole => s.doc.hole_drilled(f.id).map(|h| h.diameter),
+        Round::Fillet | Round::Cylinder => s.doc.length_input(f.id, label),
+    }
+    .ok_or((SkipReason::NotFound, format!("its {label} doesn't evaluate")))?;
     let diameter = round == Round::Hole;
     let radius = if diameter { expected / 2.0 } else { expected };
     let near = |r: f64| (r - radius).abs() <= AGREES * radius.abs().max(1.0);

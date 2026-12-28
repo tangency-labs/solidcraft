@@ -611,6 +611,10 @@ pub struct DeleteResult {
     /// what remained of each is normal geometry now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broken_links: Vec<BrokenLink>,
+    /// The ids of the sketch patterns the delete released: the copies left are ordinary geometry
+    /// now, and no longer follow the pattern's quantity or spacing. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released_patterns: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -918,7 +922,8 @@ fn drag_required(schema: &mut Schema) {
 /// Drag a sketch point or curve from where it was grabbed to a position: points and the
 /// material point grabbed on a line move toward it within the design constraints, and when exact
 /// placement is impossible, bounded feasible steps minimize the cursor distance. Splines slide
-/// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`. Long
+/// by `to` minus `from`; a circle or arc grabbed on its edge takes the radius to `to`, or moves by `to` minus `from`
+/// when the constraints hold its radius. Long
 /// moves keep the solution branch, and arcs cannot sweep through their starts. With
 /// `live: true` (one frame of a drag; such calls are not checked against this schema yet), later
 /// features stay stale until `sketch.drag_end`, and `dof` stays from before the drag.
