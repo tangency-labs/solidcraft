@@ -4014,6 +4014,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
     chips(d, false);
     if let (Kind::Weld(state), Some(input)) = (&mut d.kind, d.inputs.first()) {
         list_rows(app, state, &input.items);
+        members::show(state, &input.items, &world);
     }
     if let Kind::Weld(state) = &mut d.kind {
         if state.editing.is_none() {

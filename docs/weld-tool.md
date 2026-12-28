@@ -19,6 +19,9 @@ the Welds folder, `weld.status` marks it `last_good_shape: true`, and the folder
 shows the bead in the theme's error colour, the app's one error red in both themes.
 The keeping lasts only for the session: nothing new is saved. A weld is built again
 only when its settings or the parts its picks name change.
+For a weld that builds, `weld.status` lists the parts it joins as `members`: those
+picked, then with `found: true` those its bead lies on. The panel's "Joins" line
+names the same parts.
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 

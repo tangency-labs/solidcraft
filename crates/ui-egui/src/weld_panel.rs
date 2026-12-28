@@ -260,6 +260,12 @@ pub struct WeldPanelState {
     pub pick_roles: Vec<usize>,
     /// The pick whose row is under the pointer, lit in the view.
     pub pick_hovered: Option<usize>,
+    /// The rows of the pick list whose part is gone, in the error colour (W40).
+    pub picks_lost: Vec<usize>,
+    /// The parts the weld joins, each with whether it was found and not picked (W40), and whether the
+    /// found ones are known yet.
+    pub joins: Vec<(String, bool)>,
+    pub joins_read: bool,
     /// Size up to's box was clicked: the next pick in the view is what the weld reaches.
     pub size_target_active: bool,
     /// Surfacing rows: the edge picked for them to run along, as its chip names it; none: the face's longest edge.
@@ -615,6 +621,9 @@ impl Default for WeldPanelState {
             picks: Picks::default(),
             pick_roles: Vec::new(),
             pick_hovered: None,
+            picks_lost: Vec::new(),
+            joins: Vec::new(),
+            joins_read: false,
             size_target_active: false,
             rows_along: None,
             rows_on_flat: true,

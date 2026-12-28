@@ -476,7 +476,10 @@ mod tests {
             assert!(conforms(&schema, &schema, &reply), "{reply}");
             reply
         };
-        let reply = status(&mut s);
+        let mut reply = status(&mut s);
+        // W40: both its parts were picked
+        let members = reply["welds"][0].as_object_mut().and_then(|weld| weld.remove("members"));
+        assert_eq!(members, Some(json!([{"part":"Web","found":false},{"part":"Base","found":false}])), "{reply}");
         assert_eq!(reply["welds"], json!([{"id":id,"number":"W1","status":"built"}]), "{reply}");
         let web_feature = s.doc.features[1].id;
         s.execute("timeline.suppress", &json!({"feature":web_feature,"suppressed":true})).unwrap();
@@ -519,9 +522,12 @@ mod tests {
         };
         let joined = spot(&mut s, "Top", 0.0);
         assert_eq!(joined["status"], "built", "{joined}");
+        // W40: picked on the top sheet alone, it found the one under it
+        assert_eq!(joined["members"], json!([{"part":"Top","found":false},{"part":"Bottom","found":true}]), "{joined}");
         let alone = spot(&mut s, "Lone", 80.0);
         assert_eq!(alone["status"], "failed", "{alone}");
         assert!(alone["why"].as_str().is_some_and(|why| why.contains("joins nothing")), "{alone}");
+        assert!(alone.get("members").is_none(), "{alone}");
     }
     /// W15: a projection weld's long and ring projections, the sizes left out those of ISO 8167:2021 for d (Table 3:
     /// 4 wide, 8 to 12.8 long; Table 2: 4 out, 2 in), none where it lists none; and in the symbol's tail, a long one
@@ -2444,6 +2450,9 @@ pub struct WeldStatusEntry {
     /// Why, in the builder's words: for every status but built.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Built: the parts the weld joins, the picked ones first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<WeldMember>,
     /// Built: what the weld's builder had to say about it, in the builder's words (a gap bridged,
     /// a leg cut short), empty when it had nothing to say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2485,6 +2494,14 @@ pub struct WeldStatusEntry {
     /// kept from when it last built in this session; left out when it shows none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub last_good_shape: bool,
+}
+/// A part a weld joins.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldMember {
+    /// The part, by body name.
+    pub part: String,
+    /// Not picked: the weld's bead lies on it.
+    pub found: bool,
 }
 /// A note on a built weld: its code, the numbers its words take, and its words, by name.
 #[derive(Debug, Serialize, JsonSchema)]

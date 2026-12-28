@@ -904,6 +904,7 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                 number: format!("W{number}"),
                 status: WeldStatusKind::Built,
                 why: None,
+                members: Vec::new(),
                 notices: Vec::new(),
                 size: None,
                 fits_mm: None,
@@ -914,6 +915,13 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
             };
             entry.last_good_shape = !matches!(w.status, WeldStatus::Built) && s.weld_shows_last_good(w.id);
             let some_joined = w.built.as_ref().is_some_and(|b| s.weld_spots_alone(w.id, b) > 0);
+            if !suppressed
+                && !converted.contains(&w.id)
+                && let (WeldStatus::Built, Some(built), Some(weld)) = (&w.status, &w.built, doc.welds.iter().find(|of| of.id == w.id))
+            {
+                let joined = s.weld_members(weld, &built.bodies, &state);
+                entry.members = joined.into_iter().map(|(part, found)| crate::schema::weld::WeldMember { part, found }).collect();
+            }
             match w.status {
                 WeldStatus::Built => {
                     let notices = w.built.map(|b| b.notices).unwrap_or_default();
@@ -922,6 +930,7 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                     let alone = notices.iter().find(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::SpotJoinsNothing { .. }));
                     if let Some(alone) = alone.filter(|_| !some_joined) {
                         (entry.status, entry.why) = (WeldStatusKind::Failed, alone.text());
+                        entry.members.clear();
                     }
                     entry.notices = solidcraft_doc::weld_build::in_words(&notices);
                     entry.notices.extend(spots_aside.remove(&w.id));

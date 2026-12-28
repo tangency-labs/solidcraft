@@ -5,6 +5,7 @@ use crate::tool_form::{Content, Control, Field, Numeric, Report};
 use crate::ui_kit::{self as kit, BackingTooltipExt as _, Button, Container};
 use crate::weld_figures::SizeFigure;
 use egui::{Sense, vec2};
+use solidcraft_ui_intent::form::PickTone;
 use solidcraft_ui_intent::form::weld::{SizeRow, SizeSection};
 
 #[path = "weld_panel/chrome.rs"]
@@ -295,12 +296,16 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         let plate = tr!("ui.weld.pick.plate");
         let in_role: Vec<usize> = state.pick_roles.clone();
         let sketch_chain = state.sketch_chain;
+        let lost = state.picks_lost.clone();
         let selected = picks(state);
         let mut hovered = None;
         for (role, name) in roles.iter().enumerate() {
             // the picks of this box, as their places in the whole list
             let mine: Vec<usize> = (0..selected.len()).filter(|&i| in_role.get(i).copied().unwrap_or(0).min(roles.len() - 1) == role).collect();
             let item_label = |index: usize| mine.get(index).and_then(|&i| selected.get(i)).cloned().unwrap_or_default();
+            let is_lost = |index: usize| mine.get(index).is_some_and(|row| lost.contains(row));
+            let detail = |index: usize| is_lost(index).then(|| tr!("ui.weld.pick.part_gone").to_owned());
+            let tone = |index: usize| if is_lost(index) { PickTone::Error } else { PickTone::Normal };
             let count = mine.len();
             let pick = solidcraft_ui_intent::form::GeometryPick {
                 label: solidcraft_ui_text::tr_label(name),
@@ -316,8 +321,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 listed: (count > 0).then_some(solidcraft_ui_intent::form::PickList {
                     count,
                     label: &item_label,
-                    detail: None,
-                    tone: None,
+                    detail: Some(&detail),
+                    tone: Some(&tone),
                     missing: 0,
                     lit: None,
                     turn: None,
@@ -353,6 +358,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
         }
         state.pick_hovered = hovered;
+        joins(sink, state);
         // a point of a sketch picked for welds at points: all its points at once (pg2 task 8)
         let at_points = matches!(state.weld_type, WeldType::Spot | WeldType::Stud) || state.where_kind() == WhereKind::Point;
         if state.sketch_points && at_points {

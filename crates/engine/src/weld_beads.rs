@@ -671,6 +671,30 @@ fn touched(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<Model
     out
 }
 
+/// The parts of `world` the weld of `settings` joins, each with whether it was found, not picked (W40): the
+/// picked ones first, then the ones its beads touch (`touches`, [`touched`]). The point a From/To starts
+/// at picks no part.
+fn members(settings: &WeldSettings, touches: &BTreeSet<String>, world: &ModelState) -> Vec<(String, bool)> {
+    let on = |start: bool| {
+        let groups = settings.picks.iter().filter(move |(group, _)| (group.as_str() == "start") == start);
+        groups.flat_map(|(_, picks)| picks).filter_map(|pick| pick.body.as_ref())
+    };
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for (part, found) in on(false).map(|part| (part, false)).chain(on(true).chain(touches).map(|part| (part, true))) {
+        if world.body(part).is_some() && !out.iter().any(|(name, _)| name == part) {
+            out.push((part.clone(), found));
+        }
+    }
+    out
+}
+
+/// The parts of `world` the `beads` of a weld of `settings` lie on that it is not picked on: the Weld
+/// panel tells them as found (W40). For a thread of its own, like the preview.
+pub fn weld_found_parts(settings: &WeldSettings, beads: &[Body], world: &ModelState) -> Vec<String> {
+    let touches = touched(settings, world, &Ok(named("", settings, beads.to_vec())));
+    members(settings, &touches, world).into_iter().filter(|(_, found)| *found).map(|(part, _)| part).collect()
+}
+
 /// How many later worlds a weld's beads remember as untouched ([`Built::seen`]).
 const SEEN_WORLDS: usize = 4;
 
