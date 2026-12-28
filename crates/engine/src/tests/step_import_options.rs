@@ -980,7 +980,7 @@ fn with_part_mesh(text: &str, part: usize, [x, y, z]: [f64; 3], [u, v, w]: [f64;
     format!("{}{mesh}{}", &text[..end], &text[end..])
 }
 
-fn with_cube_mesh(text: &str, named: bool) -> String {
+pub(super) fn with_cube_mesh(text: &str, named: bool) -> String {
     with_box_mesh(text, [0.0; 3], [10.0; 3], named)
 }
 
