@@ -7688,6 +7688,7 @@ impl OffsetGeometryCreation {
                     tol: tol_3d,
                     ends,
                 };
+                let mut runs_along = false;
                 for sol in sols2.as_slice() {
                     // Not upstream (WR-495): a curve that lies on the surface all the way
                     // (the exact circle on a neighbour's offset plane, its one coincident
@@ -7717,6 +7718,7 @@ impl OffsetGeometryCreation {
                             &ext_domain,
                             tol_3d,
                         )? {
+                            runs_along = true;
                             continue;
                         }
                     }
@@ -7797,7 +7799,12 @@ impl OffsetGeometryCreation {
                 stretches.extend(grazes.iter().map(|&graze| stretch([graze, graze])));
                 if let Some(&(lo, hi)) = face_solutions.last() {
                     if lo == hi {
-                        uncut.push((ext_surface, ext_domain, collapsed_span));
+                        // Not upstream (solidcraft#42524): a plane the curve lies in meets the
+                        // edge's two faces in that whole line, so `grazing_end` has no one point
+                        // to find there
+                        if !runs_along {
+                            uncut.push((ext_surface, ext_domain, collapsed_span));
+                        }
                     } else {
                         crossing_surfaces.push((lo..hi, (ext_surface, ext_domain)));
                     }
