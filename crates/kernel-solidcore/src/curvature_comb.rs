@@ -777,4 +777,41 @@ mod tests {
             assert!(d < 1e-6, "angle {angle}: expected ~0, got {d}");
         }
     }
+
+    /// A curve's farthest point along a direction counts only where the curve turns back there
+    /// (#28319): half an ellipse from (30, 0) over (0, 20) to (-30, 0) turns back at
+    /// (0, 20), and at both its ends along x; along -y and at a slant below it is only cut off.
+    /// Along its axis every point is as far.
+    #[test]
+    fn a_curves_farthest_turn_is_where_it_turns_back_and_never_where_it_is_cut_off() {
+        #[derive(Debug)]
+        struct Half;
+        impl solidcraft_kernel_api::HeldCurve for Half {
+            fn interval(&self) -> [f64; 2] {
+                [0.0, std::f64::consts::PI]
+            }
+            fn point(&self, t: f64) -> Option<[f64; 3]> {
+                Some([30.0 * cad_geom::det::cos(t), 20.0 * cad_geom::det::sin(t), 0.0])
+            }
+            fn tangent(&self, t: f64) -> Option<[f64; 3]> {
+                let way = Vec3::new(-30.0 * cad_geom::det::sin(t), 20.0 * cad_geom::det::cos(t), 0.0).unit()?;
+                Some([way.x, way.y, way.z])
+            }
+            fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+                let frame = b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+                Some(solidcraft_kernel_api::EdgeExact {
+                    curve: b::Curve::Ellipse { frame, radii: [30.0, 20.0] },
+                    form: None,
+                    interval: self.interval(),
+                })
+            }
+        }
+        let curve = crate::EdgeCurve::from_held(Box::new(Half));
+        let turn = |x: f64, y: f64, z: f64| curve.farthest_turn(Vec3::new(x, y, z));
+        for (way, at) in [([0.0, 3.0], [0.0, 20.0]), ([1.0, 0.0], [30.0, 0.0]), ([-1.0, 0.0], [-30.0, 0.0])] {
+            let found = turn(way[0], way[1], 0.0).unwrap();
+            assert!(found.dist(Vec3::new(at[0], at[1], 0.0)) < 1e-12, "{way:?}: {found:?}");
+        }
+        assert_eq!([turn(0.0, -1.0, 0.0), turn(1.0, -1.0, 0.0), turn(0.0, 0.0, 1.0), turn(0.0, 0.0, 0.0)], [None; 4]);
+    }
 }

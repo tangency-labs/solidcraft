@@ -2713,16 +2713,74 @@ fn a_cones_overall_height_reads_from_its_apex_to_its_base() {
     reads(&add(&mut s, view, json!({"overall": {"body": "Dome", "direction": "vertical"}})), 10.0, "10.00");
 }
 
-/// A rod turned 30° about Y has no flat face square to the front view's height, and its rims are
-/// rounds no overall supports, so its height is refused, saying why. A corner of a rim may be the
-/// extreme on one side, but not on both (#28319).
+/// A round pipe mitred at its ends has no corner at its long points, only the ellipses its rims are
+/// there, so its length reads between the points where those turn back (#28319). A frame of 40 mm
+/// pipe on a 600 x 400 rectangle: 600 + 2 x 20 = 640 and 400 + 2 x 20 = 440 from the top, and 40
+/// high seen along a member. An L's member, square at its free end, is 600 + 20 = 620. With a pipe
+/// of 60 mm the same dimension reads 660, and turned by 90° the 640 long member is 640 high.
 #[test]
-fn a_refused_overall_size_says_no_flat_face_bounds_it() {
+fn a_mitred_round_pipes_overall_length_reads_between_its_long_points() {
+    let pipes = |points: serde_json::Value, turned: bool| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "40", "unit": "mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Frame"}));
+        run(&mut s, "sketch.line", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        let tube = json!({"kind": "round_tube", "diameter": "D", "wall": 3});
+        run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": tube, "corner": "mitre", "body_name": "Pipe"}));
+        if turned {
+            run(&mut s, "solid.move", json!({"bodies": ["Pipe"], "translate": [0, 0, 0], "axis": [0, 0, 1], "angle": 90}));
+        }
+        s
+    };
+    let overall = |body: &str, direction: &str| json!({"overall": {"body": body, "direction": direction}});
+    let rectangle = || json!([[0, 0], [600, 0], [600, 400], [0, 400], [0, 0]]);
+    let (mut s, view) = drawn_from(pipes(rectangle(), false), NamedView::Top);
+    for (body, direction, size) in [("Pipe", "horizontal", 640.0), ("Pipe (2)", "vertical", 440.0), ("Pipe (3)", "horizontal", 640.0)] {
+        let length = add(&mut s, view, overall(body, direction));
+        reads(&length, size, &format!("{size:.2}"));
+        assert_eq!(length["foreshortened"], json!(false), "{length}");
+    }
+    let length = add(&mut s, view, overall("Pipe", "horizontal"));
+    assert_eq!(length["record"]["kind"]["linear"]["a"]["extreme"], json!("low"), "{length}");
+    // Seen upside down, the view's horizontal runs the other way: the ends stay where they are.
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"view": {"direction": [0, 0, -1], "up": [0, -1, 0]}}}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": length["dimension"]})), 640.0, "640.00");
+    in_the_model(&mut s, "parameters.change", json!({"name": "D", "expression": "60"}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": length["dimension"]})), 660.0, "660.00");
+    let (mut s, view) = drawn_from(pipes(rectangle(), false), NamedView::Front);
+    reads(&add(&mut s, view, overall("Pipe", "horizontal")), 640.0, "640.00");
+    reads(&add(&mut s, view, overall("Pipe (2)", "vertical")), 40.0, "40.00");
+    let (mut s, view) = drawn_from(pipes(json!([[0, 0], [600, 0], [600, 400]]), false), NamedView::Top);
+    reads(&add(&mut s, view, overall("Pipe", "horizontal")), 620.0, "620.00");
+    reads(&add(&mut s, view, overall("Pipe (2)", "vertical")), 420.0, "420.00");
+    let (mut s, view) = drawn_from(pipes(rectangle(), true), NamedView::Top);
+    reads(&add(&mut s, view, overall("Pipe", "vertical")), 640.0, "640.00");
+}
+
+/// A rod turned 30° about Y has no flat face square to the front view's height, and no corner at its
+/// highest point: its rims' outermost points bound it, 40 cos 30° + 2 x 10 sin 30° = 44.64 apart
+/// (#28319).
+#[test]
+fn a_turned_rods_overall_height_reads_between_its_rims() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Rod"}));
     run(&mut s, "solid.move", json!({"bodies": ["Rod"], "translate": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
     let (mut s, view) = drawn_from_the_front(s);
-    let refusal = refused(&mut s, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Rod", "direction": "vertical"}}}));
+    let height = add(&mut s, view, json!({"overall": {"body": "Rod", "direction": "vertical"}}));
+    reads(&height, 40.0 * 30f64.to_radians().cos() + 10.0, "44.64");
+}
+
+/// A ball stretched to an egg and turned 30° about Y has no flat face, no round and no edge that
+/// reaches its height, so its height is refused, saying why (#28319).
+#[test]
+fn a_refused_overall_size_says_no_flat_face_bounds_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "body_name": "Egg"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["Egg"], "factors": [1, 1, 2]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Egg"], "translate": [0, 0, 0], "axis": [0, 1, 0], "angle": 30}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let refusal = refused(&mut s, json!({"view": ids::encode(view), "kind": {"overall": {"body": "Egg", "direction": "vertical"}}}));
     assert!(refusal.contains("no flat face square to the view's height"), "{refusal}");
 }
 

@@ -1,5 +1,6 @@
 //! Exact evaluation of a portable curve in its record parameters.
 
+use cad_geom::vec_geom::Vec3Geom;
 use solidcore::eval::{CurveEval, EvalError};
 use solidcore_convert::record_vec3;
 use solidcore_record::{brep::Curve, Vec3};
@@ -98,6 +99,46 @@ impl ExactCurve {
             range,
             solidcore_convert::vec3(direction),
         )
+    }
+
+    /// The point of the curve over `[a, b]` that lies farthest along `direction`, where the curve
+    /// turns back along it: a round pipe's mitred end reaches farthest at such a point of its
+    /// ellipse. `None` for a straight curve, where the curve is only cut off at its farthest point
+    /// (it would run on past it), where it runs square to the direction all along (every point is
+    /// as far), and where its turns are not known ([`ExactCurve::turns_along`]).
+    #[must_use]
+    pub fn farthest_turn(&self, [a, b]: [f64; 2], direction: Vec3) -> Option<Vec3> {
+        /// How far off square to the direction, as a cosine, the curve may run at an end that is
+        /// its turn: such an end is within 5e-9 of the curve's radius as far along as the turn.
+        const TURNS: f64 = 1e-4;
+        if self.is_linear() {
+            return None;
+        }
+        let way = *direction.unit()?;
+        let square = |t: f64, below: bool| {
+            self.jet_from(t, below)
+                .is_some_and(|j| j.tangent.dot(way).abs() <= TURNS)
+        };
+        // Each place it can be farthest at, with whether it turns back there: at an end, only
+        // where it runs square to the direction.
+        let mut places = vec![(a, square(a, false)), (b, square(b, true))];
+        let turns = self.turns_along([a, b], way)?;
+        places.extend(turns.into_iter().map(|t| (t, true)));
+        let points = places
+            .into_iter()
+            .map(|(t, turns)| {
+                let p = self.point(t).filter(|p| p.is_finite())?;
+                Some((p, p.dot(way), turns))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let (nearest, ..) = *points.iter().min_by(|p, q| p.1.total_cmp(&q.1))?;
+        // A closed curve's two ends are one point: it counts if the curve is square at either.
+        let (point, _, turns) = points
+            .into_iter()
+            .max_by(|p, q| p.1.total_cmp(&q.1).then(p.2.cmp(&q.2)))?;
+        // A curve level all along is no farther at one point than at another, but for rounding.
+        let rounding = (point * 1e-9).len().max(1e-9);
+        (turns && (point - nearest).dot(way) > rounding).then_some(point)
     }
 
     /// The point, unit tangent and curvature vector at `t` ([`CurveEval::jet`]).
