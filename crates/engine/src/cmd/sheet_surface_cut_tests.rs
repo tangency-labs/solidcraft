@@ -4204,3 +4204,19 @@ fn a_design_saved_with_a_bend_its_cut_took_opens_as_saved() {
     run(&mut old, "edit.undo", json!({}));
     assert!((exact_volume(&old) - 24600.0).abs() < 1e-3, "rebuilt: {}", exact_volume(&old));
 }
+
+/// #42830: a thin extrude along an open line, joined to or cut from a sheet made from surfaces, was
+/// refused with "has no closed profiles", as if `thin` had not been given: the sheet's join and cut
+/// readers took the sketch's closed profiles. It is built, as on a solid.
+#[test]
+fn a_thin_extrude_along_an_open_line_joins_and_cuts_a_sheet() {
+    for operation in ["join", "cut"] {
+        let mut s = plate();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall line"}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 30], [70, 30]], "closed": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let p = json!({"sketch": "Wall line", "operation": operation, "thin": true, "thickness": "2 mm", "side": "center", "distance": 10});
+        let e = s.execute("solid.extrude", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.contains("no closed profiles"), "{operation}: {e}");
+    }
+}
