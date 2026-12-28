@@ -2274,18 +2274,37 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     Ok(out)
 }
 
-/// What a target face has to part of `long`, `body` with its faces `grown` continued: the corners
-/// each gained ([`added_corners`]) from the points `inside` those faces (one for each face of `body`).
-/// The faces that didn't grow are not named: one apart from those the target cuts would leave the
-/// question without an answer.
-fn extension_apart(body: &Body, long: &Body, grown: &GrownPast, inside: &[Vec3]) -> Result<FarPoints> {
+/// What a target face has to part of `long`, `body` with its faces `grown` continued, from the points
+/// `near` on the pieces that stay: the corners each face gained ([`added_corners`]), and the ends of
+/// the moved sides that end on the side beside them (`sides`, [`sides_ending_on`]), which are no such
+/// corners. A target that parts only the other extensions is continued to those sides. The faces
+/// that didn't grow are not named: one apart from those the target cuts would leave the question
+/// without an answer.
+fn extension_apart(body: &Body, long: &Body, grown: &GrownPast, near: &[Vec3], sides: &BTreeSet<usize>) -> Result<FarPoints> {
     let off = near_the_surface(body);
-    let near: Vec<Vec3> = grown.keys().filter_map(|f| inside.get(*f).copied()).collect();
+    let r = long.record();
     let mut far = Vec::new();
     for (f, was) in face_origins(long)?.into_iter().enumerate().filter(|(_, was)| grown.contains_key(was)) {
-        far.extend(added_corners(body, long.record(), f, was, off)?);
+        far.extend(added_corners(body, r, f, was, off)?);
     }
-    Ok(far_points(&near, &far))
+    for side in sides {
+        for v in record_edge(r, *side)?.vertices {
+            let v = r.vertices.get(v as usize).ok_or_else(|| failed("cut back", format!("no vertex {v}")))?;
+            far.push(Vec3::new(v.point[0], v.point[1], v.point[2]));
+        }
+    }
+    Ok(far_points(near, &far))
+}
+
+/// Points of face `was` of `body` on the piece of it a target keeps: the middle of each edge it grew
+/// past that `ended` ([`ended_on`]) names, or with none the point `points` has inside it.
+fn staying(body: &Body, was: usize, grown: &GrownPast, ended: &BTreeMap<usize, BTreeSet<usize>>, points: &[Vec3]) -> Result<Vec<Vec3>> {
+    let past = grown.get(&was).into_iter().flatten().filter(|e| ended.contains_key(e));
+    let held = past.map(|e| edge_middle(body.record(), *e)).collect::<Result<Vec<_>>>()?;
+    if !held.is_empty() {
+        return Ok(held);
+    }
+    points.get(was).map(|p| vec![*p]).ok_or_else(|| failed("cut back", format!("face {was} has no point inside")))
 }
 
 /// `long` (`body` with its faces `grown` continued past their edges, [`continued`]) cut where the
@@ -2312,8 +2331,11 @@ fn cut_back(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool) -> Re
     // a plane or a curve runs on past the sheet, so it needs none before the split.
     let mut points = None;
     let mut apart = FarPoints::default();
+    let ended = ended_on(body, long, grown)?;
     if matches!(tool, SplitTool::Face { .. }) {
-        apart = extension_apart(body, long, grown, points.insert(crate::surface_untrim::face_points(body)?))?;
+        let inside: &[Vec3] = points.insert(crate::surface_untrim::face_points(body)?);
+        let near = grown.keys().map(|f| staying(body, *f, grown, &ended, inside)).collect::<Result<Vec<_>>>()?.concat();
+        apart = extension_apart(body, long, grown, &near, &ended.values().flatten().copied().collect())?;
     }
     let (split, map, made) = crate::splitface::split_apart_if_crossed(long, &faces, tool, &apart)?.ok_or_else(missed)?;
     let uncut: BTreeSet<usize> = faces.iter().zip(&made).filter(|(_, m)| **m == 0).map(|(f, _)| *f).collect();
@@ -2338,15 +2360,9 @@ fn cut_back(body: &Body, long: &Body, grown: &GrownPast, tool: &SplitTool) -> Re
         None if cut.is_empty() => Vec::new(),
         None => crate::surface_untrim::face_points(body)?,
     };
-    let ended = ended_on(body, long, grown)?;
     for &f in &cut {
         let was = origin.get(f).copied().ok_or_else(|| failed("cut back", format!("face {f} comes from no face")))?;
-        let past = grown.get(&was).into_iter().flatten().filter(|e| ended.contains_key(e));
-        let mut held = past.map(|e| edge_middle(body.record(), *e)).collect::<Result<Vec<_>>>()?;
-        if held.is_empty() {
-            held.push(points.get(was).copied().ok_or_else(|| failed("cut back", format!("face {was} has no point inside")))?);
-        }
-        for p in held {
+        for p in staying(body, was, grown, &ended, &points)? {
             let piece = split
                 .faces_within(p, reach)?
                 .into_iter()
@@ -2716,7 +2732,9 @@ fn past_the_body(
     // What is left of the moved sides that end on the side beside them, as each face cuts.
     let mut sides = sides_ending_on(body, long, grown)?;
     let mut cut = crate::boolean_record::operand(long, 0, &counts);
-    let apart = extension_apart(body, long, grown, inside)?;
+    // (the pieces kept are those the points inside the faces lie in)
+    let near: Vec<Vec3> = grown.keys().filter_map(|f| inside.get(*f).copied()).collect();
+    let apart = extension_apart(body, long, grown, &near, &sides)?;
     for (face, _) in met {
         let tool = SplitTool::Face { body: target, face: *face };
         cut = match crate::surface_trim::trim_keep_apart_if_crossed(&cut, &tool, TrimKeep::Regions(inside), Some(&apart)) {
