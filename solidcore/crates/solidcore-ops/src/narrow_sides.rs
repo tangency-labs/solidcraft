@@ -5,6 +5,7 @@
 
 use solidcore::heal::narrow_sides as kernel;
 use solidcore::math::Point3;
+use solidcore::topology::EdgeId;
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::Body;
@@ -47,7 +48,7 @@ pub fn widened(
         return Ok(None);
     }
     let found = read_body("narrow_sides::widened", body, |k, b| {
-        let named = |e: solidcore::topology::EdgeId| refused.contains(&e.index());
+        let named = |e: EdgeId| refused.contains(&e.index());
         kernel::narrow_sides(k, b, &named, most).map(Some)
     })?;
     let Some(found) = found.filter(|sides| !sides.is_empty()) else {
@@ -56,16 +57,7 @@ pub fn widened(
     let mut out = record.clone();
     let mut sides = Vec::new();
     for side in found {
-        for &(id, tolerance) in &side.edges {
-            for (e, _) in (out.edges.iter_mut().zip(&order.edges)).filter(|(_, i)| **i == id) {
-                e.tolerance = e.tolerance.max(kernel::stated(tolerance));
-                for v in e.vertices {
-                    if let Some(v) = out.vertices.get_mut(v as usize) {
-                        v.tolerance = v.tolerance.max(e.tolerance);
-                    }
-                }
-            }
-        }
+        raise(&mut out, order, &side.edges);
         let Some(face) = order.faces.iter().position(|f| *f == side.face) else {
             return Ok(None);
         };
@@ -81,6 +73,21 @@ pub fn widened(
     Ok(Some((out, sides)))
 }
 
+/// Gives each of `edges` at least that tolerance in `record`, whose order is `order`, and its vertices
+/// at least the edge's.
+pub(crate) fn raise(record: &mut Record, order: &Order, edges: &[(EdgeId, f64)]) {
+    for &(id, tolerance) in edges {
+        for (e, _) in (record.edges.iter_mut().zip(&order.edges)).filter(|(_, i)| **i == id) {
+            e.tolerance = e.tolerance.max(kernel::stated(tolerance));
+            for v in e.vertices {
+                if let Some(v) = record.vertices.get_mut(v as usize) {
+                    v.tolerance = v.tolerance.max(e.tolerance);
+                }
+            }
+        }
+    }
+}
+
 /// Whether what the edges and vertices at each of `sides` hold in the healed `body` is proved clear of
 /// everything they do not bound (`solidcore::heal::narrow_sides::stay_clear`), on a copy of it.
 ///
@@ -88,8 +95,13 @@ pub fn widened(
 /// The kernel's (a cancel, no fuel).
 pub fn stay_clear(body: &Body, sides: &[NarrowSide]) -> Result<bool> {
     let places: Vec<_> = sides.iter().map(|s| (s.corners, s.tolerance)).collect();
+    clear_at(body, &places)
+}
+
+/// [`stay_clear`] at these places: where the corners were, and the tolerance the kernel holds there.
+pub(crate) fn clear_at(body: &Body, places: &[([Point3; 4], f64)]) -> Result<bool> {
     measure_body("narrow_sides::stay_clear", body, |k, b| {
-        kernel::stay_clear(k, b, &places).map(Some)
+        kernel::stay_clear(k, b, places).map(Some)
     })
     .map(|clear| clear == Some(true))
 }

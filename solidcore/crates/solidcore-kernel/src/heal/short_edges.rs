@@ -1,0 +1,139 @@
+//! Not upstream: the short edges of an imported B-rep that [`super::tolerance_defects`] would make a
+//! vertex, but for an edge beside them that holds too little ([`short_edges`]). The check refuses an
+//! edge shorter than its tolerance (`SmEdge` test #7): past that size it has no meaning of its own
+//! (`docs/validity-and-tolerances.md` §8). Squeezing it moves the end of every edge beside it, by
+//! half its length or so, and the heal grows no tolerance: where such an edge already lies off a face
+//! by its own gap, the two together can pass what it holds, and the short edge stays.
+//!
+//! Both are the file's own, so a tolerance may grow to cover them (§8), with a proved bound: this
+//! module works out what each edge at the short edge's ends needs. It writes nothing, and what the
+//! wider tubes and balls reach is asked of the healed B-rep ([`super::narrow_sides::stay_clear`]).
+
+use crate::error::Result;
+use crate::kernel::Kernel;
+use crate::math::Point3;
+use crate::topology::brep::p1;
+use crate::topology::face::p4 as face4;
+use crate::topology::{edge, vertex, Brep, EdgeId, VertexId};
+
+use super::narrow_sides::{chord, edge_gap, two_ends, GAP_SHARE, MOST_TO_THE_BODY};
+use super::tolerance_defects::{short_edge_bound, within};
+
+const OP: &str = "heal::short_edges";
+
+/// The fewest edges of a face that keeps its shape without one of them.
+const FEWEST_EDGES: usize = 4;
+
+/// A short edge that can become a vertex once the edges beside it hold what they need.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShortEdge {
+    /// The edge.
+    pub edge: EdgeId,
+    /// Where its two ends are.
+    pub points: [Point3; 2],
+    /// A bound of how long it is, mm: twice how far it reaches from its middle.
+    pub length: f64,
+    /// A bound of how far an edge at its ends lies off a face it bounds, mm.
+    pub gap: f64,
+    /// Each edge at its ends with the tolerance it needs, mm.
+    pub edges: Vec<(EdgeId, f64)>,
+    /// The largest of those.
+    pub tolerance: f64,
+}
+
+/// The edges of `b` among those `refused` tells, which the check refuses for being shorter than their
+/// tolerance, that some edge beside them keeps from becoming a vertex; in the order of `b`'s edges.
+///
+/// Each edge at the short one's ends needs twice the sum of its own proved gap and how far its end
+/// moves ([`GAP_SHARE`]). A short edge is left out where every edge beside it holds that already (then
+/// something else is in the way), where a gap is not proved, where a tolerance would pass `most` or
+/// [`MOST_TO_THE_BODY`], where it would reach another vertex or the whole of an edge beside it, and
+/// where a face on it has fewer than four edges and would lose its shape.
+///
+/// # Errors
+///
+/// [`crate::error::SolidError::Cancelled`]; those of the topology read and of the gap bound.
+pub fn short_edges(
+    k: &Kernel,
+    b: &Brep,
+    refused: &dyn Fn(EdgeId) -> bool,
+    most: f64,
+) -> Result<Vec<ShortEdge>> {
+    let most = most.min(MOST_TO_THE_BODY * b.tolerance());
+    let vertices = p1::vertices(b, None)?;
+    let mut out = Vec::new();
+    for e in p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        if refused(e) {
+            out.extend(short_at(k, b, e, most, &vertices)?);
+        }
+    }
+    Ok(out)
+}
+
+/// What the edges beside `short` need ([`short_edges`]).
+fn short_at(
+    k: &Kernel,
+    b: &Brep,
+    short: EdgeId,
+    most: f64,
+    vertices: &[VertexId],
+) -> Result<Option<ShortEdge>> {
+    let Some(ends) = two_ends(b, short)? else {
+        return Ok(None);
+    };
+    let Ok(reach) = short_edge_bound(b, short, None)? else {
+        return Ok(None);
+    };
+    if !within(reach, edge::tolerance(b, short)?) {
+        return Ok(None);
+    }
+    for f in edge::faces(b, short, None)? {
+        if face4::edges(b, f, None, false, None)?.len() < FEWEST_EDGES {
+            return Ok(None);
+        }
+    }
+    let mut edges: Vec<(EdgeId, f64)> = Vec::new();
+    let (mut gap, mut lacking) = (0.0f64, false);
+    for v in ends {
+        for e in vertex::edges(b, v, None)? {
+            if e == short || edges.iter().any(|x| x.0 == e) {
+                continue;
+            }
+            let Some(g) = edge_gap(k, b, e)? else {
+                return Ok(None);
+            };
+            let needs = (g + reach) / GAP_SHARE;
+            gap = gap.max(g);
+            lacking |= needs > edge::tolerance(b, e)?;
+            edges.push((e, needs));
+        }
+    }
+    let tolerance = edges.iter().fold(0.0, |t: f64, x| t.max(x.1));
+    if !lacking || !within(tolerance, most) {
+        return Ok(None);
+    }
+    for &(e, _) in &edges {
+        let long = chord(b, e)? > 4.0 * tolerance;
+        if !long {
+            return Ok(None);
+        }
+    }
+    let [v, w] = ends;
+    let points = [vertex::point(b, v)?, vertex::point(b, w)?];
+    for &x in vertices.iter().filter(|x| !ends.contains(x)) {
+        let at = vertex::point(b, x)?;
+        let own = 2.0 * (tolerance + vertex::tolerance(b, x)?.max(tolerance));
+        if !points.iter().all(|p| p.distance(at) > own) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(ShortEdge {
+        edge: short,
+        points,
+        length: 2.0 * reach,
+        gap,
+        edges,
+        tolerance,
+    }))
+}
