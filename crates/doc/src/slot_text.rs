@@ -281,6 +281,19 @@ mod tests {
         }
     }
 
+    /// The sentence reads back after a Trim's warning that writes a name's one backtick as it is.
+    #[test]
+    fn a_side_reads_back_after_a_name_with_its_backtick_as_it_is() {
+        let before = "Surface Trim: a side of `Bent`X` heads toward the other surface but can't be extended to it: it is left as it was; ";
+        for (body, base) in [("Bent`X", "Wall"), ("Wall", "Bent`X"), ("Bent", "Wall")] {
+            let past = Past { count: 1, body, base, at: Vec3::new(45.0, 0.0, 0.0) };
+            let text = format!("{before}{}; after", runs_past(&[past]).unwrap());
+            let found = left_open_parts(&text).unwrap_or_else(|| panic!("{text}"));
+            let said = LeftOpenText::Past { count: 1, body: body.into(), base: base.into(), at: "(45.000, 0.000, 0.000)" };
+            assert_eq!((found.before, found.said, found.after), (before, said, "; after"));
+        }
+    }
+
     /// A width keeps three significant digits however small it is.
     #[test]
     fn a_small_width_never_reads_zero() {
