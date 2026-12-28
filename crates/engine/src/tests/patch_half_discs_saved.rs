@@ -347,7 +347,7 @@ fn a_saved_patch_upgraded_feature_by_feature_is_the_one_upgraded_whole() {
 }
 
 /// `text`, a design's, with 18 sketches of 5,000 lines after its own features.
-fn with_large_sketches(text: &str) -> String {
+pub(super) fn with_large_sketches(text: &str) -> String {
     const LINES: usize = 5_000;
     let mut points = vec![r#"{"id":"origin","pos":[0.0,0.0],"fixed":true}"#.to_string()];
     let mut curves = Vec::new();
@@ -376,7 +376,7 @@ fn picks(design: &str) -> Vec<String> {
     design.split(":face:0~").skip(1).map(|p| p.chars().take_while(char::is_ascii_digit).collect()).collect()
 }
 
-fn fixture_text(name: &str) -> String {
+pub(super) fn fixture_text(name: &str) -> String {
     saved_text(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name))
 }
 

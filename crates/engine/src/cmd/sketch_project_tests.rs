@@ -1909,6 +1909,186 @@ fn a_reference_whose_body_is_gone_fails_its_sketch_naming_the_lost_projection() 
     assert!(!error.contains(&name), "{error}");
 }
 
+/// A disc of radius 50 and height 20 with an oval pocket 10 deep that is wider than the disc: the
+/// disc's top is two pieces with the same neighbours, told apart by a number, and its rim two arcs.
+/// `Rim` projects the arc on the +Y side, picked at (14, 48, 20): 14² + 48² = 50². `notched` cuts a
+/// notch 10 wide through the rim at each end of the X axis.
+fn disc_with_a_pocket_over_its_rim(notched: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 50}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Disc"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [60, 0], "minor_radius": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": -10, "operation": "cut", "name": "Pocket"}));
+    for x in [40, -60].into_iter().filter(|_| notched) {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, 5], "length": 20, "width": 10, "height": 30, "operation": "cut"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [14, 48, 20], "body": "Disc"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The one link of the sketch `Rim`, as the design saves it.
+fn rim_link(s: &Session) -> solidcraft_sketch::Link {
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let [link] = s.doc.sketch(id).unwrap().links.as_slice() else { panic!("one link") };
+    link.clone()
+}
+
+/// The one curve of the sketch `Rim`, as the design builds it.
+fn rim_curve(s: &Session) -> solidcraft_sketch::LinkGeom {
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let result = s.model.result(id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let state = s.model.state();
+    let sketch = &state.sketch(id).unwrap().sketch;
+    let [curve] = sketch.link_curves(&sketch.links[0].id)[..] else { panic!("one curve") };
+    sketch.curve_link_geom(curve).unwrap()
+}
+
+/// Checks that the curve of `Rim` is the arc of the circle of radius 50 from (x, y) to (-x, y).
+fn rim_is_the_arc_to(s: &Session, x: f64, y: f64) {
+    let curve = rim_curve(s);
+    let solidcraft_sketch::LinkGeom::Arc { c, a, b } = curve else { panic!("an arc, not {curve:?}") };
+    let near = |p: cad_values::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-7 && (p.y - y).abs() < 1e-7;
+    assert!(near(c, 0.0, 0.0) && near(a, x, y) && near(b, -x, y), "{c:?} {a:?} {b:?}, not ({x}, {y})");
+}
+
+/// Edits the sketch `Rim` without touching its projection, which saves the link as it was last read.
+fn edit_rim(s: &mut Session) {
+    run(s, "sketch.edit", json!({"sketch": "Rim"}));
+    run(s, "sketch.point", json!({"point": [1, 1]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #41339: the point a projected edge is saved with was the nearest point of the edge's display
+/// polyline: 0.056 mm inside this rim. It is on the circle, when the edge is projected and when the
+/// sketch is saved again after its body changed.
+#[test]
+fn a_projected_rim_is_saved_with_a_point_on_its_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 2, "body_name": "Disc", "name": "Disc"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [30, 40, 2], "body": "Disc"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_circle = |s: &Session, want: cad_values::Vec3| {
+        let solidcraft_sketch::LinkSource::Edge { at, .. } = rim_link(s).source else { panic!("an edge") };
+        assert!(at.dist(want) < 1e-9, "{at:?}, not {want:?}");
+    };
+    // 30² + 40² = 50²: the picked point is on the rim, and stays where it is.
+    on_circle(&s, cad_values::Vec3::new(30.0, 40.0, 2.0));
+    // The nearest point of a circle of radius 60 about the same axis is straight out: (36, 48).
+    run(&mut s, "timeline.edit", json!({"feature": "Disc", "set": {"radius": "60"}}));
+    edit_rim(&mut s);
+    on_circle(&s, cad_values::Vec3::new(36.0, 48.0, 2.0));
+}
+
+/// #41339: once the pocket is gone, the disc's side and its whole top meet along two arcs, one each
+/// side of the notches, and the saved point tells which one was projected. It has to be on that arc
+/// within the body's tolerance; a point on the display polyline is not, and the sketch failed with
+/// "projected edge of Disc is lost".
+#[test]
+fn a_projected_arc_is_found_again_when_the_pocket_that_split_its_face_goes() {
+    let mut s = disc_with_a_pocket_over_its_rim(true);
+    edit_rim(&mut s);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    // The notches end the arc at Y = 5: X = ±√(50² − 5²).
+    rim_is_the_arc_to(&s, 2475f64.sqrt(), 5.0);
+}
+
+/// `projected-arc-over-pocket-0.73.0.sc` was saved by SolidCraft 0.73.0: the notched disc of
+/// [`disc_with_a_pocket_over_its_rim`] with its arc projected, saved with a point 0.03 mm inside
+/// the rim, and a pipe of 4 mm along the whole bottom rim, included in a sketch 5 mm below it.
+/// It opens as saved, and once `Rim` is saved again its arc is found without the pocket too.
+#[test]
+fn a_projected_arc_saved_by_0_73_0_opens_as_saved_and_is_found_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-arc-over-pocket-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    // The pipe is a torus of radii 50 and 2.
+    let pipe = |s: &mut Session| {
+        let measured = run(s, "inspect.measure", json!({}));
+        let volume = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Pipe").unwrap()["volume_mm3"].as_f64().unwrap();
+        let torus = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 50.0 * 4.0;
+        assert!((volume - torus).abs() < 1e-6 * torus, "{volume} mm³, not {torus}");
+    };
+    pipe(&mut s);
+    // x² + y² = 50² meets the oval x²/60² + y²/30² = 1 at x² = 6400/3 and y² = 1100/3.
+    let (x, y) = ((6400f64 / 3.0).sqrt(), (1100f64 / 3.0).sqrt());
+    rim_is_the_arc_to(&s, x, y);
+    edit_rim(&mut s);
+    rim_is_the_arc_to(&s, x, y);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    rim_is_the_arc_to(&s, 2475f64.sqrt(), 5.0);
+    pipe(&mut s);
+}
+
+/// An S-shaped edge whose ends and middle lie in the sketch plane, its end tangents alike, is still
+/// a 3D curve when it is included: z = 30 t (1 − t) (1 − 2t), which is 5 √3 / 3 = 2.88675 at most.
+#[test]
+fn an_included_s_shaped_edge_keeps_its_height_over_the_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}));
+    run(&mut s, "sketch.line", json!({"infer": false, "points": [[30, 0], [30, -30], [0, -30], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Wave"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"edge": [0, 15, 0], "body": "Wave"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    edit_rim(&mut s);
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let state = s.model.state();
+    let [wire] = state.sketch(id).unwrap().sketch.wires.as_slice() else { panic!("one 3D curve") };
+    let top = wire.pts.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+    let height = 5.0 * 3f64.sqrt() / 3.0;
+    // The chords stand off the curve by the display tolerance at most: a thousandth of the size.
+    let sag = state.body("Wave").unwrap().display_tol();
+    assert!((height - sag..=height + 1e-9).contains(&top), "{top}, not {height}, sag {sag}");
+}
+
+/// The rim is one whole circle once the pocket is gone, and its projection becomes that circle. An
+/// older design can hold an arc under a numbered name although its rim was whole all along, and
+/// keeps it (`numbered_arc_projections_keep_the_pieces_that_an_offset_uses`); this arc was a piece,
+/// which its link says: from the start, and in an older design, whose link did not say it or had no
+/// name yet, from when its sketch is saved again.
+#[test]
+fn a_projected_arc_becomes_the_whole_rim_when_the_pocket_over_it_goes() {
+    for (left_out, edited) in [(&[][..], false), (&[][..], true), (&["numbered_piece"][..], true), (&["numbered_piece", "edge_name"][..], true)] {
+        let made = disc_with_a_pocket_over_its_rim(false);
+        assert!(rim_link(&made).numbered_piece);
+        let mut saved: Value = serde_json::from_str(&made.doc.to_json()).unwrap();
+        let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+        let link = rim.pointer_mut("/sketch/links/0").and_then(Value::as_object_mut).unwrap();
+        link.retain(|key, _| !left_out.contains(&key.as_str()));
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        assert_eq!(rim_link(&s).numbered_piece, left_out.is_empty());
+        if edited {
+            edit_rim(&mut s);
+        }
+        let link = rim_link(&s);
+        assert!(link.numbered_piece && link.edge_name.is_some_and(|name| name.contains("top#")), "{left_out:?}");
+        let whole = |s: &Session| {
+            let curve = rim_curve(s);
+            let solidcraft_sketch::LinkGeom::Circle(c, r) = curve else { panic!("the whole rim, {left_out:?} {edited}: {curve:?}") };
+            assert!(c.len() < 1e-7 && (r - 50.0).abs() < 1e-7, "{c:?} {r}");
+        };
+        let (x, y) = ((6400f64 / 3.0).sqrt(), (1100f64 / 3.0).sqrt());
+        rim_is_the_arc_to(&s, x, y);
+        run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+        whole(&s);
+        run(&mut s, "edit.undo", json!({}));
+        rim_is_the_arc_to(&s, x, y);
+        run(&mut s, "edit.redo", json!({}));
+        whole(&s);
+    }
+}
+
 /// #25835: a design saved when a join took a sweep's two collinear walls into the face beside
 /// them named the projected edge past them by that face. A sweep saved before `whole_curves`
 /// sweeps a wall per profile segment, and its join leaves the outer one, a strip, a face of its
@@ -1962,6 +2142,83 @@ fn a_projection_saved_past_an_old_sweep_s_coplanar_strip_is_found_again() {
     s.refresh();
     assert_eq!(error_of(&s, "Front"), None);
     assert!(heights(&s).iter().all(|z| (z - 12.6).abs() < 1e-9), "{:?}", heights(&s));
+}
+
+#[test]
+fn drawing_on_another_sketch_endpoint_or_midpoint_projects_and_stays_linked() {
+    let mut s = Session::default();
+    let ref_sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Reference"}))["sketch"].as_u64().unwrap();
+    let ref_line = ids(&run(&mut s, "sketch.line", json!({"points": [[5, 0], [45, 0]], "infer": false}))["curves"])[0].clone();
+    let ref_info = inspect(&mut s);
+    let ref_start = ref_info["curves"].as_array().unwrap().iter().find(|c| c["id"] == ref_line).unwrap()["start"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let working_sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Working"}))["sketch"].as_u64().unwrap();
+    let start_snap = format!("sketch:{ref_sketch}:p:{ref_start}");
+    let mid_snap = format!("sketch:{ref_sketch}:mid:{ref_line}");
+    let drawn = run(&mut s, "sketch.line", json!({"points": [start_snap, [5, 20]], "infer": false}));
+    let drawn_id = ids(&drawn["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let drawn_start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == drawn_id).unwrap()["start"].clone();
+    let p_start = si["points"].as_array().unwrap().iter().find(|p| p["id"] == drawn_start).unwrap();
+    assert!(p_start["link"].is_string(), "endpoint snap creates a linked projected point: {p_start}");
+    assert_eq!(p_start["fixed"], true);
+
+    let mid_line = run(&mut s, "sketch.line", json!({"points": [mid_snap, [25, 20]], "infer": false}));
+    let mid_line_id = ids(&mid_line["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let mid_start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == mid_line_id).unwrap()["start"].clone();
+    let mid_idx = si["points"].as_array().unwrap().iter().position(|p| p["id"] == mid_start).unwrap();
+    assert!(
+        si["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "midpoint" && c["p"] == mid_idx),
+        "midpoint snap constrains the new line start to the projected line's midpoint: {si}"
+    );
+    let links_before = si["links"].as_array().unwrap().len();
+    // Reusing the same snaps reuses the existing projection links instead of failing or duplicating.
+    run(&mut s, "sketch.line", json!({"points": [start_snap, mid_snap], "infer": false}));
+    let si_after = inspect(&mut s);
+    assert_eq!(si_after["links"].as_array().unwrap().len(), links_before);
+    // Moving the source line updates both the snapped endpoint and midpoint in Working.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch": ref_sketch}));
+    let ref_end = inspect(&mut s)["curves"].as_array().unwrap().iter().find(|c| c["id"] == ref_line).unwrap()["end"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.move_point", json!({"point": ref_start, "to": [15, 0]}));
+    run(&mut s, "sketch.move_point", json!({"point": ref_end, "to": [55, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let sk = &st.sketch(working_sketch).unwrap().sketch;
+    let p_start = sk.points.iter().find(|p| Some(p.id.as_str()) == drawn_start.as_str()).unwrap();
+    let p_mid = sk.points.iter().find(|p| Some(p.id.as_str()) == mid_start.as_str()).unwrap();
+    assert!((p_start.pos.x - 15.0).abs() < 1e-6, "endpoint follows source: {p_start:?}");
+    assert!((p_mid.pos.x - 35.0).abs() < 1e-6, "midpoint follows source: {p_mid:?}");
+
+    // A Center Rectangle placed on the middle of a 100 mm line in another sketch must keep a
+    // single profile: the newly projected midpoint line is marked construction so it does not
+    // split the rectangle.
+    let mut s2 = Session::default();
+    let base = run(&mut s2, "sketch.create", json!({"plane": "XY", "name": "Base"}))["sketch"].as_u64().unwrap();
+    let span = ids(&run(&mut s2, "sketch.line", json!({"points": [[-50, 0], [50, 0]], "infer": false}))["curves"])[0].clone();
+    run(&mut s2, "sketch.finish", json!({}));
+    run(&mut s2, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s2, "sketch.rectangle.center", json!({"center": format!("sketch:{base}:mid:{span}"), "corner": [10, 6]}));
+    let ri = inspect(&mut s2);
+    assert_eq!(ri["profiles"].as_array().unwrap().len(), 1, "center rectangle on midpoint keeps 1 profile: {ri}");
+    let link_id = ri["links"].as_array().unwrap()[0]["id"].as_str().unwrap();
+    let proj_curve = ri["curves"].as_array().unwrap().iter().find(|c| c["link"] == link_id).unwrap();
+    assert_eq!(proj_curve["construction"], true, "midpoint helper projection is construction: {proj_curve}");
+
+    // A line the user already projected as normal stays normal when snapped to its midpoint.
+    let mut s3 = Session::default();
+    let src = run(&mut s3, "sketch.create", json!({"plane": "XY", "name": "Src"}))["sketch"].as_u64().unwrap();
+    let src_line = ids(&run(&mut s3, "sketch.line", json!({"points": [[-50, 0], [50, 0]], "infer": false}))["curves"])[0].clone();
+    run(&mut s3, "sketch.finish", json!({}));
+    run(&mut s3, "sketch.create", json!({"plane": "XY", "name": "Dst"}));
+    run(&mut s3, "sketch.project", json!({"refs": [{"sketch": src, "curve": src_line}]}));
+    run(&mut s3, "sketch.line", json!({"points": [format!("sketch:{src}:mid:{src_line}"), [0, 15]], "infer": false}));
+    let di = inspect(&mut s3);
+    let link_id = di["links"].as_array().unwrap()[0]["id"].as_str().unwrap();
+    let proj_curve = di["curves"].as_array().unwrap().iter().find(|c| c["link"] == link_id).unwrap();
+    assert_eq!(proj_curve["construction"], false, "existing normal projection stays normal: {proj_curve}");
 }
 
 #[test]
@@ -3058,6 +3315,45 @@ fn intersection_curve_of_a_picked_flat_face_or_fillet_is_that_face_alone() {
     }
 }
 
+/// `intersection-curve-bore-near-edge-0.72.0.sc`: a ring, bore radius 100, with an Intersection
+/// Curve of the bore, picked at (60, 80, 10), and the line y = 60. SolidCraft 0.72.0 saved it after
+/// the ring went from 20 to 10.1 thick, with the curve on the ring's top (#40364). The pick is still
+/// on the bore, 60² + 80² = 100², so the curve is the bore's two upright lines at x = ±80, from
+/// z = 0 to the ring's thickness: as the design opens, and at 20 again.
+#[test]
+fn an_intersection_curve_saved_by_0_72_0_on_the_wrong_side_of_an_edge_opens_on_the_picked_bore() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/intersection-curve-bore-near-edge-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let on_the_bore = |s: &Session, thickness: f64| {
+        let st = s.model.state();
+        let sk = &st.sketch(s.doc.find_feature("Crossing").unwrap().id).unwrap().sketch;
+        assert!(sk.links.iter().all(|l| !l.lost), "no link lost");
+        assert_eq!(sk.wires.len(), 2, "two lines at {thickness}");
+        let mut sides = Vec::new();
+        for w in &sk.wires {
+            // One straight piece, read from its exact curve as features after the sketch read it.
+            let [piece] = w.exact.as_slice() else { panic!("one piece at {thickness}: {}", w.exact.len()) };
+            let curve = solidcraft_kernel::record_curve(&piece.curve).unwrap();
+            let [t0, t1] = piece.interval;
+            let at: Vec<_> = (0..=8).map(|k| curve.point(t0 + (t1 - t0) * f64::from(k) / 8.).unwrap()).collect();
+            let x = if at[0].x > 0. { 80. } else { -80. };
+            assert!(at.iter().all(|p| (p.x - x).abs() < 1e-6 && (p.y - 60.).abs() < 1e-6), "off the bore at {thickness}: {at:?}");
+            let up = at[0].z < at[8].z;
+            assert!(at.windows(2).all(|p| (p[0].z < p[1].z) == up), "one way along at {thickness}: {at:?}");
+            let (lo, hi) = (at[0].z.min(at[8].z), at[0].z.max(at[8].z));
+            assert!(lo.abs() < 1e-6 && (hi - thickness).abs() < 1e-6, "the bore's whole height at {thickness}: {lo}..{hi}");
+            sides.push(x);
+        }
+        sides.sort_by(f64::total_cmp);
+        assert_eq!(sides, [-80., 80.], "one line on each side");
+    };
+    on_the_bore(&s, 10.1);
+    run(&mut s, "parameters.change", json!({"name": "thickness", "expression": "20 mm"}));
+    on_the_bore(&s, 20.);
+}
+
 #[test]
 fn intersection_curve_of_two_sketch_curves_is_one_curve_at_any_scale() {
     // The pieces are joined within the kernel's own tolerance, so a tiny part still gives one
@@ -3103,6 +3399,50 @@ fn intersection_curve_of_a_solids_spline_wall_and_a_sketch_curve() {
     let pts: Vec<_> = st.sketch(on).unwrap().sketch.wires.iter().flat_map(|w| w.pts.iter().copied()).collect();
     let (lo, hi) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| (l.min(p.x), h.max(p.x)));
     assert!(lo < 0.5 && hi > 51.5, "curve against the solid's spline wall: x {lo}..{hi}");
+}
+
+/// #37151: a web trimmed so that it ends on a base sheet meets it along its foot, from (-40, 0, 0) to
+/// (40, 0, 0), whichever is picked first; the web first was refused ("projects to nothing"). When the
+/// web's sketch is edited to end at x = 30 the link is solved again: the same curve, by its id, now
+/// ends there.
+#[test]
+fn intersection_curve_of_a_web_that_ends_on_a_base_in_either_order() {
+    use cad_values::Vec3;
+
+    for (a, b) in [("Web", "Base"), ("Base", "Web")] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "B"}));
+        let foot = ids(&run(&mut s, "sketch.line", json!({"points": [[-50, 0], [50, 0]]}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "B", "curves": [foot], "distance": 100, "body_name": "Base", "direction": "symmetric"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        let line = ids(&run(&mut s, "sketch.line", json!({"points": [[-40, 0], [40, 0]]}))["curves"])[0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": [line], "distance": 60, "body_name": "Web", "direction": "symmetric"}));
+        run(&mut s, "surface.trim", json!({"body": "Web", "tool": {"body": "Base"}, "keep": [0, 0, 25]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        let id = s.active_sketch.unwrap();
+        let made = ids(&run(&mut s, "sketch.intersection_curve", json!({"a": {"body": a}, "b": {"body": b}}))["wires"]);
+        assert_eq!(made.len(), 1, "{a} then {b}: {made:?}");
+        run(&mut s, "sketch.finish", json!({}));
+
+        let check = |s: &Session, x_to: f64| {
+            let st = s.model.state();
+            let sk = &st.sketch(id).unwrap().sketch;
+            assert!(sk.links.iter().all(|l| !l.lost), "{a} then {b}: the link is kept");
+            assert_eq!(sk.wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>(), made, "{a} then {b}: the curve's id");
+            let pts = &sk.wires[0].pts;
+            let (p, q) = (pts[0], pts[pts.len() - 1]);
+            let (from, to) = (Vec3::new(-40.0, 0.0, 0.0), Vec3::new(x_to, 0.0, 0.0));
+            let off = p.dist(from).max(q.dist(to)).min(p.dist(to).max(q.dist(from)));
+            assert!(off < 1e-5, "{a} then {b}: {p:?} to {q:?}");
+        };
+        check(&s, 40.0);
+        run(&mut s, "sketch.edit", json!({"sketch": "W"}));
+        run(&mut s, "sketch.move_point", json!({"point": format!("{line}.end"), "to": [30, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        check(&s, 30.0);
+    }
 }
 
 #[test]
@@ -4129,6 +4469,52 @@ fn project_to_surface_past_the_edge_goes_over_the_seam_and_leaves_the_far_side_o
     }
 }
 
+/// Without `past_edge`, circles that cross the outline of a cylinder of radius 20 and height 50 seen
+/// along y and stay on its wall: each lands as one curve on the near side, up to the outline,
+/// z = 25 ± √(r² − (20 − |x|)²) on x = ±20, whether the wall's surface closes on itself on the way
+/// ((16.357, 11.508), the Cylinder command's) or elsewhere (an extruded circle's). The piece past the
+/// seam was lost whole, most of it being behind (#36676).
+#[test]
+fn project_to_surface_takes_a_circle_over_the_seam_to_the_outline() {
+    for command in [true, false] {
+        for side in [20.0, -20.0] {
+            for (x, r) in [(16.0, 7.0), (-16.0, 7.0), (10.0, 14.0), (17.5, 3.0), (-19.0, 12.0), (4.0, 18.0)] {
+                let mut s = Session::default();
+                if command {
+                    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
+                } else {
+                    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "solid.extrude", json!({"distance": 50}));
+                }
+                let plane = |y: f64| json!({"origin": [0, y, 25], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+                let src = run(&mut s, "sketch.create", json!({"plane": plane(2.0 * side)}))["sketch"].as_u64().unwrap();
+                run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": r, "id": "c"}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "sketch.create", json!({"plane": plane(3.0 * side)}));
+                let made = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "c"}], "face": [0, side, 25]}));
+                let what = format!("cylinder command {command}, side {side}, x {x}, r {r}: {made}");
+                let st = s.model.state();
+                let wires = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires;
+                let ends: Vec<_> = wires.iter().map(|w| (*w.pts.first().unwrap(), *w.pts.last().unwrap())).collect();
+                assert_eq!(wires.len(), 1, "{what}: {ends:?}");
+                // Within 1e-4 of the true curve, so the outline is found to sqrt(2 R 1e-4).
+                for p in &wires[0].pts {
+                    assert!((p.x.det_hypot(p.y) - 20.0).abs() < 1e-3 && p.y * side.signum() > -0.07, "{what}: {p:?}");
+                    assert!(((p.x - x).det_hypot(p.z - 25.0) - r).abs() < 1e-3, "{what}: {p:?} is not on the circle");
+                }
+                let (outline, rise) = (20f64.copysign(x), (r * r - (20.0 - x.abs()) * (20.0 - x.abs())).sqrt());
+                let mut got = [ends[0].0, ends[0].1];
+                got.sort_by(|a, b| a.z.total_cmp(&b.z));
+                for (g, z) in got.iter().zip([25.0 - rise, 25.0 + rise]) {
+                    assert!((g.x - outline).abs() < 1e-3 && (g.z - z).abs() < 0.05, "{what}: {got:?} against {z}");
+                }
+            }
+        }
+    }
+}
+
 /// A drum (radius 20, z 0..50) and, when `hook`, a bar standing out of its wall at z 30..35 that
 /// hangs down in front of it to z = 5, 4 thick and 6 wide. A line at z = 10, y = 40, wider than
 /// the drum, is projected onto its wall (past its edge when `past_edge`), and a pipe of 2 mm
@@ -4219,6 +4605,30 @@ fn a_ring_projected_onto_a_drum_saved_by_0_69_0_stays_a_ring() {
     ring(&mut reopened, "saved by this build");
 }
 
+/// `projected-circle-over-seam-0.69.0.sc` was saved by SolidCraft 0.69.0: the circle of radius 7
+/// about x = 16, z = 25 on the Cylinder command's wall, whose part past the seam 0.69.0 left out
+/// ([`project_to_surface_takes_a_circle_over_the_seam_to_the_outline`]), so it ends at the seam,
+/// x = 16.357. Opened, and projected again after its cylinder is made taller, it still does.
+#[test]
+fn a_circle_projected_over_the_seam_saved_by_0_69_0_stays_as_saved() {
+    let ends_at_the_seam = |s: &Session, what: &str| {
+        let st = s.model.state();
+        let wires = &st.sketches.iter().find(|k| k.name == "Sketch2").unwrap().sketch.wires;
+        assert_eq!(wires.len(), 1, "{what}");
+        let far = wires[0].pts.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+        assert!((far - 16.357).abs() < 2e-3, "{what}: it runs to x = {far}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-circle-over-seam-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    ends_at_the_seam(&s, "opened");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "nothing came out differently: {said:?}");
+    ends_at_the_seam(&s, "rebuilt");
+    run(&mut s, "timeline.edit", json!({"feature": "Cylinder1", "set": {"height": "60"}}));
+    ends_at_the_seam(&s, "projected again");
+}
+
 /// `projected-circle-pipe-0.70.0.sc` was saved by SolidCraft 0.70.0: the circle of radius 7 about
 /// x = 16, z = 25 projected along y onto the Cylinder command's wall (radius 20, height 50), and a
 /// pipe of 2 mm along it. 0.70.0 kept the near side as far as the wall's seam, x = 16.357, so the
@@ -4244,6 +4654,31 @@ fn a_circle_projected_by_0_70_0_stays_as_saved() {
     as_saved(&mut s, "rebuilt");
     run(&mut s, "timeline.edit", json!({"feature": "Cylinder1", "set": {"height": "60"}}));
     as_saved(&mut s, "projected again");
+}
+
+/// The line across a drum ([`line_projected_onto_a_drum`]) as 0.70.0 saved it: marked
+/// `fitted_turns` it keeps the near half 0.70.0 made of it, not the ring `whole` gives, and the
+/// mark is saved. A projection made now saves neither.
+#[test]
+fn a_projection_marked_as_0_70_0_made_it_keeps_the_near_half() {
+    let mut s = Session::default();
+    line_projected_onto_a_drum(&mut s, false, false);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let mut marked = 0;
+    for f in saved["features"].as_array_mut().unwrap() {
+        for l in f.pointer_mut("/sketch/links").and_then(Value::as_array_mut).into_iter().flatten() {
+            if l["source"]["type"] == "on_surface" {
+                assert!(l["source"].get("whole").is_none() && l["source"].get("fitted_turns").is_none(), "{l}");
+                l["source"]["fitted_turns"] = json!(true);
+                marked += 1;
+            }
+        }
+    }
+    assert_eq!(marked, 1);
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let got = rib(&mut s);
+    assert!((got / (RING / 2.0) - 1.0).abs() < 1e-3, "the near half: {got} against {}", RING / 2.0);
+    assert!(s.doc.to_json().contains("fitted_turns"));
 }
 
 /// The ends of the one straight line sketch `name` holds, in 3D or on a sketch on XY or XZ
@@ -6116,6 +6551,7 @@ fn a_saved_offset_of_a_shelled_major_arc_reopens_with_its_sources() {
                     closed: true,
                     free_ends: false,
                     topology: None,
+                    left_out: Vec::new(),
                 });
                 outputs
             };
@@ -9513,6 +9949,7 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         distance: 1.0,
         tolerance: None,
         flip: false,
+        side: None,
     };
     let (found, _, r) = solidcraft_doc::project::face_offset(&st, &src).unwrap_or_else(|e| panic!("{e}"));
     let mut far = 0.0f64;
@@ -9637,4 +10074,28 @@ fn lids_on_a_slotted_rings_projected_outline_build_in_a_0_18_2_design() {
 fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
     let ring = slotted_circle(30.0) - slotted_circle(20.0) - 4.0 * std::f64::consts::PI;
     assert_volumes(lid_and_plug("slotted-ring-hole-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
+}
+
+/// #36301: `chain-offset-turned-0.72.0.sc` holds a 40 x 30 x 10 plate whose top outline is projected
+/// into a sketch without edge names, its lines held the other way round, and offset 25 mm outwards;
+/// `Rim`, 3 mm thick, is made from that. 0.72.0 saved it after the plate's hole was suppressed, when the
+/// offset came out inside the plate, 10 x 20, with no error. It opens as saved and says that `Rim` came
+/// out differently, and Undo shows it 90 x 80; so it does where only the sketch's result number tells
+/// that an older build saved it.
+#[test]
+fn a_chain_offset_saved_on_the_wrong_side_by_0_72_0_is_said_and_undo_shows_it_as_drawn() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chain-offset-turned-0.72.0.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged_but(&path, dir.path(), Some("sketch"))] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let plate = 40.0 * 30.0 * 10.0;
+        let (saved, drawn) = (plate + 10.0 * 20.0 * 3.0, plate + 90.0 * 80.0 * 3.0);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Rim") && said.contains("came out differently"), "{}: {said:?}", file.display());
+        assert!((volume(&mut s) - saved).abs() < 1e-3, "kept as saved: {} for {saved}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - drawn).abs() < 1e-3, "{} for {drawn}", volume(&mut s));
+    }
 }
