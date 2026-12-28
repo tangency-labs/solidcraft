@@ -2264,7 +2264,8 @@ fn inspect_reads_several_features_at_one_revision() {
     assert_eq!(items[0], listed(&mut s, sketch, 0));
     assert_eq!(
         run(&mut s, "timeline.inspect", json!({"feature": sketch})),
-        json!({"definition": {"plane": {"name": "XY", "type": "origin"}}, "error": null, "id": sketch, "inputs": [], "name": "Sketch1",
+        json!({"definition": {"plane": {"name": "XY", "type": "origin"}}, "design_units": "mm", "error": null, "id": sketch, "inputs": [],
+            "name": "Sketch1",
             "omitted": [{"field": "sketch", "what": "the sketch geometry (sketch.inspect; edit it with the sketch commands)"}],
             "rolled_back": true, "suppressed": false, "type": "sketch", "type_name": "Sketch", "warning": null})
     );
