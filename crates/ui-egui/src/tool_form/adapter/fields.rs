@@ -303,7 +303,7 @@ impl Panel {
             | E::Accessory(A::Notice { message: s, .. } | A::InactiveGroup(s))
             | E::Content(C::Note(s) | C::Error(s) | C::ReadOnly(s) | C::Caption(s)) => NodeKind::Text { role: TextRole::Note, text: text(s) },
             E::Content(C::Heading(s)) | E::Accessory(A::GroupHeading(s)) => NodeKind::Text { role: TextRole::Heading, text: text(s) },
-            E::Content(C::Divider) => NodeKind::Separator,
+            E::Content(C::Divider) | E::Accessory(A::WeldReferenceLine { .. }) => NodeKind::Separator,
             E::Value(label, s)
             | E::Accessory(
                 A::BelowNote { label, text: s }
@@ -319,11 +319,13 @@ impl Panel {
                 | A::FilteredChoice { label, .. }
                 | A::CheckRow { label, .. }
                 | A::ColorWheel { label, .. }
+                | A::ColorWheelToggle { label, .. }
                 | A::Paint { label, .. }
                 | A::Disclosure { label, .. }
                 | A::ModelPreview { fallback: label, .. }
                 | A::Palette { hint: label, .. },
             )
+            | E::Numeric(N::Resettable(label, ..))
             | E::Content(C::Disclosure { label, .. } | C::Link { label, .. } | C::ReportSection { label, .. })
             | E::Control(
                 K::Keyframes { label, .. }
@@ -333,7 +335,7 @@ impl Panel {
                 | K::Emphasis { label, .. }
                 | K::Toggles { label, .. },
             ) => deferred(label),
-            E::Accessory(A::Readouts { .. } | A::List { .. } | A::Swatches { .. })
+            E::Accessory(A::Readouts { .. } | A::List { .. } | A::Swatches { .. } | A::ColourGrid { .. })
             | E::Content(C::Report(_))
             | E::Control(K::Playback { .. } | K::Plot { .. } | K::Results { .. }) => deferred(field.id),
         };
