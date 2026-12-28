@@ -14923,7 +14923,9 @@ impl Clear {
 /// refused again. A seam beside the chamfer's end that does not run up to it
 /// ([`watching_seams_past_the_end`]) is joined last, once all of these are refused, and then with
 /// the traces ended so too: a chamfer that builds with it left does not wait for that
-/// (solidcraft#42546). The traces ended at the edge's end are left out too for a size only tried to
+/// (solidcraft#42546). It is asked of a size only tried to see what fits as well: it runs only
+/// where such a seam was met, and 32 refusals that name a size take 5.0 s with it, as without.
+/// The traces ended at the edge's end are left out too for a size only tried to
 /// see what fits
 /// ([`with_estimated_sizes`]): two runs more for each size would make a refusal wait for its answer,
 /// and a size named is still one that builds. And they are left out where this is not `first_asked`:
