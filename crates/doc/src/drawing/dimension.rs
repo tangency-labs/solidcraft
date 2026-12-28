@@ -3781,16 +3781,7 @@ impl<'a> Lookup<'a> {
     fn finds_one(&mut self, reference: Reference<'_>) -> bool {
         match reference {
             Reference::Edge(edge) => self.edges(edge).is_ok_and(|found| found.whole),
-            // An outermost point is found along its dimension's direction: here, its one circle.
-            Reference::Point(point) if point.extreme.is_some() => {
-                let edge = point.edges.first().map(|name| ModelEdge {
-                    body: point.body.clone(),
-                    origin_feature: point.origin_feature,
-                    name: name.clone(),
-                    path: point.path.clone(),
-                });
-                edge.and_then(|edge| self.edges(&edge).ok()).is_some_and(|found| self.exact_circle(&found).is_some())
-            }
+            Reference::Point(point) if let Some(side) = point.extreme => self.finds_extreme(point, side),
             Reference::Point(point) => self.corner(point).is_ok(),
             Reference::Face(face) => {
                 let body = self.body(&face.body, face.origin_feature, &face.path).ok().and_then(|(i, _)| self.state.bodies.get(i));
@@ -4443,43 +4434,48 @@ impl<'a> Lookup<'a> {
     /// [`Lookup::extreme`] of a curved edge that is no circle, such as the ellipse of a round pipe's
     /// mitred end (#28319): where its exact curve, edge `index` of the body `found` is on, turns back
     /// along the direction, on the side it was picked on. Unmeasurable where the curve is straight or
-    /// ends before it turns, since its end is a corner and not an outermost point.
+    /// ends before it turns there, since its end is a corner and not an outermost point: the turn on
+    /// its other side never stands in for it.
     fn turn_of(&self, found: &Edges, index: usize, name: &str, point: &BodyPoint, side: Extreme, along: Vec3) -> std::result::Result<Vec3, Status> {
         let b = self.state.bodies.get(found.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
         let back = mat_inverse(&found.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
-        let curve = b.body.edge_curve(index);
-        let farthest = |way: Vec3| {
-            let way = apply_vector(&back, if side == Extreme::High { way } else { -way });
-            curve.as_ref().and_then(|c| c.farthest_turn(way))
-        };
+        let inward = |way: Vec3| apply_vector(&back, if side == Extreme::High { way } else { -way });
         let none = || {
             Status::Unmeasurable(format!(
                 "edge `{name}` isn't a circle or an arc, and has no outermost point along the direction measured, where it turns back"
             ))
         };
-        let ahead = farthest(along);
-        // The side is the one it was picked on, however its view is turned since (#36404): of the
-        // two points it turns back at now, the one nearer the point it was picked at.
-        let turned = point
-            .extreme_along
-            .map(Vec3::from)
-            .filter(|picked| solidcraft_kernel::direction_cosine((*picked).into(), along.into()).is_none_or(|c| c < SAME_WAY));
-        let at = match turned {
-            None => ahead.ok_or_else(none)?,
-            Some(picked) => {
-                let picked = farthest(picked).ok_or_else(none)?;
-                let behind = farthest(-along);
-                let off = |p: Option<Vec3>| p.map_or(f64::INFINITY, |p| p.dist(picked));
-                let (near, far) = (off(ahead), off(behind));
-                if (near - far).abs() <= surface_tolerance(b) {
+        let curve = b.body.edge_curve(index).ok_or_else(none)?;
+        let mut way = inward(along);
+        // The side is the one it was picked on, however its view is turned since (#36404).
+        if let Some(picked) = point.extreme_along.map(Vec3::from) {
+            match curve.turn_side(way, inward(picked)).ok_or_else(none)? {
+                std::cmp::Ordering::Greater => {}
+                std::cmp::Ordering::Less => way = -way,
+                std::cmp::Ordering::Equal => {
                     return Err(Status::Unmeasurable(format!(
                         "edge `{name}`'s outermost point was picked along a direction square to the one measured now: neither side of it is that point"
                     )));
                 }
-                if near < far { ahead } else { behind }.ok_or_else(none)?
             }
-        };
-        Ok(apply_point(&found.frame, at))
+        }
+        curve.farthest_turn(way).map(|at| apply_point(&found.frame, at)).ok_or_else(none)
+    }
+
+    /// Whether the outermost point `point` names is still one of its edge: its one circle's, or, of
+    /// another curved edge in one piece, a point it still turns back at along the direction it was
+    /// picked along (#28319).
+    fn finds_extreme(&mut self, point: &BodyPoint, side: Extreme) -> bool {
+        let Some(name) = point.edges.first() else { return false };
+        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
+        let Ok(found) = self.edges(&edge) else { return false };
+        if self.exact_circle(&found).is_some() {
+            return true;
+        }
+        match (found.pieces.as_slice(), found.whole, point.extreme_along) {
+            (&[(index, _)], true, Some(picked)) => self.turn_of(&found, index, name, point, side, picked.into()).is_ok(),
+            _ => false,
+        }
     }
 
     /// The cylinder `face` lies on (or the pieces it was cut into, all on one cylinder), with every

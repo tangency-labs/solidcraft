@@ -2758,6 +2758,58 @@ fn a_mitred_round_pipes_overall_length_reads_between_its_long_points() {
     reads(&add(&mut s, view, overall("Pipe", "vertical")), 640.0, "640.00");
 }
 
+/// The outermost point of an ellipse keeps the side it was picked on, and where the edge was cut
+/// away on that side the dimension says so instead of reading to the other end (#28319). The upper
+/// half of an ellipse with radii 10 and 5 about the origin, seen from the top with upwards at
+/// (1, 1)/sqrt(2), reaches sqrt((10² + 5²) / 2) = 7.906 up, and the post's corner is
+/// 40/sqrt(2) = 28.284 below the origin: 36.190. With upwards at (0.2, 1), over its length 1.0198,
+/// it reads (sqrt(2² + 5²) + 40) / 1.0198 = 44.504. Upwards at (1, -0.1) that side is cut away,
+/// and the ellipse turns back only at its other end. While the other end of the dimension is lost,
+/// this one still finds its point, so it isn't repaired.
+#[test]
+fn an_ellipses_outermost_point_is_never_swapped_for_its_other_end() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 10, "body_name": "Half"}));
+    let below = json!({"length": 40, "width": 20, "height": 30, "corner": [-20, -20, -10], "operation": "cut", "targets": ["Half"]});
+    run(&mut s, "solid.box", below);
+    let post = json!({"length": 5, "width": 5, "height": 10, "corner": [0, -40, 0], "operation": "new", "body_name": "Post"});
+    run(&mut s, "solid.box", post);
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let up = |s: &mut Session, way: [f64; 2]| {
+        let set = json!({"view": {"direction": [0, 0, -1], "up": [way[0], way[1], 0]}});
+        run(s, "drawing.view.edit", json!({"view": ids::encode(view), "set": set}));
+    };
+    up(&mut s, [1.0, 1.0]);
+    let side = json!({"extreme": {"point": [0, 5, 10]}, "side": "high"});
+    let height = add(&mut s, view, json!({"linear": {"a": side, "b": [0, -40, 10], "direction": "vertical"}}));
+    let read = |s: &mut Session| run(s, INSPECT, json!({"dimension": height["dimension"]}));
+    reads(&height, (125.0f64 / 2.0).sqrt() + 40.0 / 2f64.sqrt(), "36.19");
+    for way in [[-1.0, -1.0], [1.0, 1.0]] {
+        up(&mut s, way);
+        reads(&read(&mut s), (125.0f64 / 2.0).sqrt() + 40.0 / 2f64.sqrt(), "36.19");
+    }
+    for way in [[0.2, 1.0], [-0.2, -1.0]] {
+        up(&mut s, way);
+        reads(&read(&mut s), (29f64.sqrt() + 40.0) / 1.04f64.sqrt(), "44.50");
+    }
+    for way in [[1.0, -0.1], [-1.0, 0.1]] {
+        up(&mut s, way);
+        let cut = read(&mut s);
+        assert_eq!(cut["status"], json!("unmeasurable"), "{cut}");
+        assert!(cut["why"].as_str().is_some_and(|why| why.contains("no outermost point along the direction measured")), "{cut}");
+    }
+    up(&mut s, [1.0, 1.0]);
+    let post = height["record"]["kind"]["linear"]["b"]["origin_feature"].clone();
+    in_the_model(&mut s, "timeline.delete", json!({"feature": post}));
+    assert_eq!(read(&mut s)["status"], json!("lost"));
+    let pick = json!({"corner": {"centre": {"point": [0, 5, 10]}}});
+    let refusal = s.execute(REPAIR, &json!({"dimension": height["dimension"], "slot": "a", "pick": pick})).unwrap_err().to_string();
+    assert!(refusal.contains("this reference still finds what it names"), "{refusal}");
+}
+
 /// A rod turned 30° about Y has no flat face square to the front view's height, and no corner at its
 /// highest point: its rims' outermost points bound it, 40 cos 30° + 2 x 10 sin 30° = 44.64 apart
 /// (#28319).

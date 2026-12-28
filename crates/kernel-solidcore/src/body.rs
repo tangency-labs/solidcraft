@@ -7005,14 +7005,16 @@ impl EdgeCurve {
         }
     }
 
-    /// The curve to read exactly over its interval, its ends in ascending order: the record's, or
-    /// one read from what the holding kernel gives. `None` when it gives none.
+    /// The curve to read exactly and the interval the edge takes on it, its ends in ascending
+    /// order: the record's, or both read from the exact form the holding kernel gives, whose
+    /// parameter need not be the one of [`EdgeCurve::interval`]. `None` when it gives none.
     fn exact_curve(&self) -> Option<(std::borrow::Cow<'_, solidcore_ops::eval_curve::ExactCurve>, [f64; 2])> {
-        let [a, b] = self.interval();
-        let curve = match &self.0 {
-            EdgeCurveForm::Record { curve, .. } => std::borrow::Cow::Borrowed(curve),
+        let (curve, [a, b]) = match &self.0 {
+            EdgeCurveForm::Record { curve, interval, .. } => (std::borrow::Cow::Borrowed(curve), *interval),
             EdgeCurveForm::Held(_) => {
-                std::borrow::Cow::Owned(solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(self.exact()?).parameters()).ok()?)
+                let exact = self.exact()?;
+                let interval = exact.interval;
+                (std::borrow::Cow::Owned(solidcore_ops::eval_curve::ExactCurve::read(edge_of_exact(exact).parameters()).ok()?), interval)
             }
         };
         Some((curve, [a.min(b), a.max(b)]))
@@ -7038,6 +7040,15 @@ impl EdgeCurve {
     pub fn farthest_turn(&self, way: Vec3) -> Option<Vec3> {
         let (curve, range) = self.exact_curve()?;
         curve.farthest_turn(range, way)
+    }
+
+    /// Which of the curve's two turns, the one farthest along `way` (`Greater`) or against it
+    /// (`Less`), is the one that was farthest along `picked`; `Equal` when it is as near to both. A
+    /// flat curve's are told apart also where the edge no longer reaches them. `None`
+    /// when that is not known ([`solidcore_ops::eval_curve::ExactCurve::turn_side`]).
+    pub fn turn_side(&self, way: Vec3, picked: Vec3) -> Option<std::cmp::Ordering> {
+        let (curve, range) = self.exact_curve()?;
+        curve.turn_side(range, way, picked)
     }
 
     /// What kind of curve it is ([`EdgeCurveKind`]): the record's label for the edge's curve, or
