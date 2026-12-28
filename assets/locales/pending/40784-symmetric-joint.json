@@ -1,0 +1,34 @@
+{
+  "en": {
+    "cmd.joint_symmetric": "Symmetric Joint",
+    "joint.kind.symmetric": "A face and the matching face on another part stay equally far on opposite sides of a reference plane you pick — a planar face, a construction plane or an origin plane. Each part slides in the plane and turns about its normal."
+  },
+  "ar": {
+    "cmd.joint_symmetric": "مفصل متماثل",
+    "joint.kind.symmetric": "تبقى وجه والوجه المقابل له على جزء آخر على نفس البعد في الجهتين المتعاكستين من مستوى مرجعي تختاره — وجه مستوٍ أو مستوى إنشائي أو مستوى أصل. ينزلق كل جزء على المستوى ويدور حول عموده."
+  },
+  "de": {
+    "cmd.joint_symmetric": "Symmetrisches Gelenk",
+    "joint.kind.symmetric": "Eine Fläche und die passende Fläche eines anderen Bauteils bleiben gleich weit auf gegenüberliegenden Seiten einer gewählten Referenzebene — einer planaren Fläche, einer Konstruktionsebene oder einer Ursprungsebene. Jedes Bauteil gleitet in der Ebene und dreht sich um ihre Normale."
+  },
+  "he": {
+    "cmd.joint_symmetric": "מפרק סימטרי",
+    "joint.kind.symmetric": "פנים והפנים התואמים של חלק אחר נשארים במרחק שווה בשני הצדדים המנוגדים של מישור ייחוס שבוחרים — פנים שטוחים, מישור בנייה או מישור מקור. כל חלק נח על המישור ומסתובב סביב הנורמל."
+  },
+  "ja": {
+    "cmd.joint_symmetric": "対称ジョイント",
+    "joint.kind.symmetric": "ある部品の面と、別の部品の対応する面が、選んだ基準平面（平らな面、構築平面、原点平面）の反対側で同じ距離に保たれます。各部品は平面上をスライドし、平面の法線まわりに回転します。"
+  },
+  "ko": {
+    "cmd.joint_symmetric": "대칭 조인트",
+    "joint.kind.symmetric": "한 부품의 면과 다른 부품의 해당 면이 선택한 기준 평면(평면 면, 구성 평면 또는 원점 평면)의 반대쪽에서 같은 거리에 유지됩니다. 각 부품은 평면 위를 미끄러지고 법선 방향으로 회전합니다."
+  },
+  "vi": {
+    "cmd.joint_symmetric": "Khớp đối xứng",
+    "joint.kind.symmetric": "Một mặt và mặt tương ứng trên phần tử khác luôn cách đều hai phía đối diện của mặt phẳng tham chiếu đã chọn — một mặt phẳng, mặt phẳng dựng hoặc mặt phẳng gốc. Mỗi phần tử trượt trên mặt phẳng và quay quanh pháp tuyến của nó."
+  },
+  "zh": {
+    "cmd.joint_symmetric": "对称关节",
+    "joint.kind.symmetric": "一个零件的面与另一个零件上相对应的面，保持在你所选参考平面（平面、构造平面或原点平面）的两侧且距离相等。每个零件在平面上滑动，并绕平面法线旋转。"
+  }
+}

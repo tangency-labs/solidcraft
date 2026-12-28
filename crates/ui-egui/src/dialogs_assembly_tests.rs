@@ -7805,3 +7805,76 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }
+
+/// Symmetric Joint: the Type box's "symmetric" adds a third primary row (the symmetry
+/// reference plane) after Component 1 and Component 2, OK refuses while any of the three is
+/// missing, and with all three picked OK dispatches `joint.symmetric` (not `joint.create`).
+#[test]
+fn symmetric_joint_adds_a_plane_row_and_dispatches_joint_symmetric() {
+    let mut h = crate::scenario::Harness::new();
+    let mut s = solidcraft_engine_app::session();
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, p| s.execute(id, &p).unwrap());
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute("component.create", &json!({"name": "Panel", "grounded": true})).unwrap();
+    s.execute("solid.box", &json!({"length": 130, "width": 110, "height": 4, "corner": [-10, -10, -4]})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    *h.app = SolveApp::new(s, Services::default());
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+    h.step(&json!({"start": "joint.create"})).unwrap();
+    h.frames(3);
+    let symmetric = TYPES.iter().position(|t| *t == "symmetric").unwrap();
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Assembly(Asm::Joint(f))) => f.kind = symmetric,
+        other => panic!("expected Joint dialog, got {other:?}"),
+    }
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.len(), 5, "two components, the symmetry plane and the two alignments");
+    assert_eq!(d.inputs[0].label, "Component 1");
+    assert_eq!(d.inputs[1].label, "Component 2");
+    assert_eq!(d.inputs[2].label, "ui.joint_symmetry_plane", "the third primary row is the symmetry plane");
+    assert_eq!(d.inputs[3].label, "dialog.alignment_1_optional", "the alignment rows follow the plane row");
+    assert!(d.awaits_required_pick(), "all three picks are still missing");
+    assert!(apply_commands(&h.app, d).is_err(), "OK refuses while a pick is missing");
+
+    // The two face picks land in rows 0 and 1 as before; the plane pick lands in row 2, on the
+    // panel between the boxes (a joint's two sides must be different components).
+    for world in [[10.0, 10.0, 10.0], [40.0, 10.0, 10.0]] {
+        h.step(&json!({"click": {"world": world}})).unwrap();
+        h.frames(6);
+    }
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(!d.inputs[0].items.is_empty(), "Component 1 was picked");
+    assert!(!d.inputs[1].items.is_empty(), "Component 2 was picked");
+    assert!(d.inputs[2].items.is_empty(), "the plane row is still empty");
+    assert!(d.awaits_required_pick(), "the plane row still missing keeps OK refusing");
+    assert!(apply_commands(&h.app, d).is_err(), "OK refuses while the plane is missing");
+    h.step(&json!({"click": {"world": [25.0, 60.0, 0.0]}})).unwrap();
+    h.frames(6);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(!d.inputs[2].items.is_empty(), "the plane row took a planar face pick");
+    assert!(!d.awaits_required_pick(), "all three picks are in");
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].0, "joint.symmetric", "symmetric dispatches joint.symmetric, not joint.create");
+    for key in ["a", "b", "plane"] {
+        assert!(commands[0].1.get(key).is_some(), "joint.symmetric takes {key}");
+    }
+    assert!(commands[0].1.get("offset").is_none(), "joint.symmetric takes no offsets");
+    h.app.session.scratch().execute(&commands[0].0, &commands[0].1).unwrap();
+
+    // Switching back to another type drops the plane row, like the limits drafts.
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Assembly(Asm::Joint(f))) => f.kind = 1,
+        other => panic!("expected Joint dialog, got {other:?}"),
+    }
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.len(), 4, "the plane row is gone again");
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands[0].0, "joint.create", "another type dispatches joint.create as before");
+}

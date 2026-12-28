@@ -1337,6 +1337,71 @@ pub struct SolveResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Parameters of `joint.symmetric`: two faces held symmetric about a reference plane.
+/// `a`, `b` and `plane` are optional in the type and required in the schema, as `joint.create`'s
+/// sides are: left out, the handler refuses them with its own message.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = symmetric_required)]
+pub struct CreateSymmetricParams {
+    /// The first face: a point on, or the name of, a planar face of the first component, as
+    /// `joint.create` takes a side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointOriginArg")]
+    pub a: Option<JointOriginArg>,
+    /// The second face: a point on, or the name of, a planar face of the second component, as `a`.
+    /// The two faces must be on different components, as any joint's sides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointOriginArg")]
+    pub b: Option<JointOriginArg>,
+    /// The symmetry reference: a planar face, a construction plane or an origin plane, as `a`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointOriginArg")]
+    pub plane: Option<JointOriginArg>,
+    /// The pair's name; the halves are named "<name> (1/2)" and "<name> (2/2)".
+    /// Default: "Symmetric Joint<n>", the first number no half name has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Capture the move the pair makes where it is made, as `joint.create`'s `capture`: the
+    /// parts keep their timeline start and a Capture Position marker records the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<bool>,
+    /// The faces' tilt from parallel to the reference plane, in degrees or an expression each
+    /// half follows. Default: 0 (the faces stay parallel, facing opposite ways).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "JointValue")]
+    pub angle: Option<JointValue>,
+}
+
+fn symmetric_required(schema: &mut Schema) {
+    require(schema, "a");
+    require(schema, "b");
+    require(schema, "plane");
+}
+
+/// `joint.symmetric`'s reply: the two half-joints and the motion link between them.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SymmetricJointsResult {
+    #[serde(flatten)]
+    pub solved: SolveReport,
+    /// The half-joint holding the first face, by id.
+    pub a: u64,
+    /// The half-joint holding the second face, by id.
+    pub b: u64,
+    /// The motion link coupling the halves' `distance` values (a's drives b's, the same distance
+    /// on the other side of the plane), as `joint.list` numbers it.
+    pub link: usize,
+    /// What joining the two halves warns about, as `joint.create` reports it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// The Capture Position marker that recorded the move the pair made, which both halves hold
+    /// from. Left out when nothing moved or `capture` was false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<u64>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `joint.create` and `joint.as_built` return: the solve after the joint is added.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct JointAddedResult {

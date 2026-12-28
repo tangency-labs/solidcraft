@@ -44,7 +44,7 @@ pub(crate) use trace::stop_text;
 pub use trace::{TraceForm, picked_point};
 
 /// Joint types in the order the Type box lists them (command names).
-pub const TYPES: [&str; 13] = [
+pub const TYPES: [&str; 14] = [
     "rigid",
     "revolute",
     "slider",
@@ -58,8 +58,9 @@ pub const TYPES: [&str; 13] = [
     "point_on_plane",
     "point_on_line",
     "line_on_plane",
+    "symmetric",
 ];
-const TYPE_LABELS: [&str; 13] = [
+const TYPE_LABELS: [&str; 14] = [
     "Rigid",
     "Revolute",
     "Slider",
@@ -73,6 +74,7 @@ const TYPE_LABELS: [&str; 13] = [
     "Point on plane",
     "Point on line",
     "Line on plane",
+    "Symmetric",
 ];
 /// A joint type's label, as the Type box lists it ("Pin-slot", "Point on plane").
 pub(crate) fn kind_label(kind: JointKind) -> &'static str {
@@ -97,16 +99,19 @@ fn kind_body(name: &str) -> &'static str {
         "point_on_plane" => tr!("joint.kind.point_on_plane"),
         "point_on_line" => tr!("joint.kind.point_on_line"),
         "line_on_plane" => tr!("joint.kind.line_on_plane"),
+        "symmetric" => tr!("joint.kind.symmetric"),
         _ => "",
     }
 }
 
-/// The joint menu and viewport use the same normalized pictograms.
-fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
-    let choices = TYPES
+/// The joint menu and viewport use the same normalized pictograms. `visible` lists the TYPES
+/// indices offered: the As-built dialog leaves `symmetric` out (it builds one joint, not the
+/// pair `joint.symmetric` creates).
+fn kind_icons(host: &mut impl ToolBody, selected: &mut usize, visible: &[usize]) {
+    let choices = visible
         .iter()
-        .zip(TYPE_LABELS)
-        .filter_map(|(name, label)| {
+        .filter_map(|&i| {
+            let (name, label) = (TYPES.get(i)?, TYPE_LABELS.get(i)?);
             let symbol = crate::joint_symbols::symbol(JointKind::parse(name)?);
             let label = solidcraft_ui_text::tr_label(label);
             Some(solidcraft_ui_intent::form::SymbolOption {
@@ -144,6 +149,7 @@ const MOVES: &[&str] = &[
     "joint.rack_pinion",
     "joint.screw",
     "joint.cam",
+    "joint.symmetric",
     "assembly.constraint.create",
     "assembly.constraint.edit",
     "occurrence.align",
@@ -516,16 +522,32 @@ impl JointForm {
         if self.between_faces[row] { 3 } else { 1 }
     }
 
-    pub(crate) fn alignment_base(&self) -> usize {
+    /// The primary pick rows without the Symmetry plane row: the plane row stands between them
+    /// and the alignment rows.
+    fn sides_len(&self) -> usize {
         self.side_len(0) + self.side_len(1)
     }
 
-    /// Whether a required primary pick (Component 1 / Component 2, or both faces in Between Two
-    /// Faces mode) is still missing. While a required side is missing, no value field (such as
-    /// Angle) takes keyboard focus (#35034).
+    /// Symmetric Joint's third primary row (the symmetry reference) shows only while creating:
+    /// an edited symmetric joint keeps the ordinary two-row edit dialog (its plane is side A's
+    /// own reference, which the edit path leaves untouched).
+    fn has_plane_row(&self) -> bool {
+        !self.as_built && self.editing.is_none() && self.joint_kind() == JointKind::Symmetric
+    }
+
+    pub(crate) fn alignment_base(&self) -> usize {
+        self.sides_len() + usize::from(self.has_plane_row())
+    }
+
+    /// Whether a required primary pick (Component 1 / Component 2, the Symmetry plane, or both
+    /// faces in Between Two Faces mode) is still missing. While a required side is missing, no
+    /// value field (such as Angle) takes keyboard focus (#35034).
     pub(crate) fn awaits_required_pick(&self, inputs: &[SelInput]) -> bool {
         if self.as_built {
             return false;
+        }
+        if self.has_plane_row() && sel_items(inputs, self.sides_len()).is_empty() {
+            return true;
         }
         (0..2).any(|row| {
             let start = self.side_start(row);
@@ -889,7 +911,9 @@ fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs:
         Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).is_some(),
         _ => false,
     };
-    let old_base = (if was[0] { 3 } else { 1 }) + (if was[1] { 3 } else { 1 });
+    let old_sides = (if was[0] { 3 } else { 1 }) + (if was[1] { 3 } else { 1 });
+    let old_base = old_sides + usize::from(f.has_plane_row());
+    let plane = inputs.get(old_sides).filter(|_| f.has_plane_row()).cloned();
     let align: Vec<SelInput> = if inputs.len() >= old_base {
         inputs[old_base..].to_vec()
     } else {
@@ -931,6 +955,10 @@ fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs:
                 rebuilt.push(single);
             }
         }
+    }
+    if f.has_plane_row() {
+        // The plane row stands between the sides and the alignments; Between Two Faces keeps it.
+        rebuilt.push(plane.unwrap_or_else(|| SelInput::new("ui.joint_symmetry_plane", SNAPS, false)));
     }
     rebuilt.extend(align);
     *inputs = rebuilt;
@@ -2249,13 +2277,50 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
-            host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
-            kind_icons(host, &mut selected);
-            f.select_kind(selected, &app.session.doc);
+            // The As-built dialog builds one joint, so Symmetric (which needs the third pick and
+            // creates the pair) is not a choice there.
+            let visible: Vec<usize> = (0..TYPES.len()).filter(|&i| !f.as_built || TYPES[i] != "symmetric").collect();
+            let mut shown = visible.iter().position(|&i| i == f.kind).unwrap_or(0);
+            let labels: Vec<&'static str> = visible.iter().map(|&i| TYPE_LABELS[i]).collect();
+            host.show([Field::choice("jt_type", "Type", &mut shown, &labels)]);
+            kind_icons(host, &mut shown, &visible);
+            if let Some(&kind) = visible.get(shown) {
+                f.select_kind(kind, &app.session.doc);
+            }
+            if f.editing.is_none() {
+                // Symmetric Joint picks a symmetry reference plane as a third primary row; any
+                // other type drops it (its pick belongs to the type, like the limits drafts).
+                let base = f.sides_len();
+                let want_plane = f.has_plane_row();
+                let have_plane = inputs.len() == base + 3;
+                if want_plane && !have_plane {
+                    inputs.insert(base, SelInput::new("ui.joint_symmetry_plane", SNAPS, false));
+                    if *active >= base {
+                        *active += 1;
+                    }
+                } else if !want_plane && have_plane {
+                    inputs.remove(base);
+                    if *active > base {
+                        *active -= 1;
+                    } else if *active == base {
+                        *active = 0;
+                    }
+                }
+            }
             let hint = f.unnamed(&app.session.doc);
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
-            if !f.as_built {
+            if !f.as_built && f.has_plane_row() {
+                // Symmetric Joint: joint.symmetric takes the two faces, the plane, the name,
+                // Capture Position and the faces' tilt (Angle). The alignment, Position offset,
+                // Flip and Between-Two-Faces controls of the ordinary dialog are not forwarded,
+                // so they stay hidden rather than accepting values the command discards.
+                enter |= host.show([Field::expr("angle", "Angle", &mut f.angle, "")]);
+                host.show([Field::section("joint_options", "Options", true, vec![
+                    Field::toggle("capture_position", "joint.capture_position", &mut f.capture_position),
+                    Field::toggle("hover", "dialog.preview_alignment_on_hover", &mut f.preview_alignment_on_hover),
+                ])]);
+            } else if !f.as_built {
                 let base = f.alignment_base();
                 let selected = f
                     .alignment_order
@@ -2309,7 +2374,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 }
             }
             let kind = f.joint_kind();
-            if kind != JointKind::Rigid {
+            if kind != JointKind::Rigid && !f.has_plane_row() {
                 let mut toggle_animation = false;
                 let label = if f.animate { tr!("ui.joint_stop") } else { tr!("ui.joint_play") };
                 host.show([Field::action("animate", label, true, &mut toggle_animation)
@@ -4300,6 +4365,22 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             let placed = |x: &SnapPt| (x.param.get("occurrence").cloned(), x.param.get("path").cloned());
             if a.param.get("occurrence").is_some() && placed(&a) == placed(&b) {
                 return Err("the two origins are on the same component".into());
+            }
+            if kind == "symmetric" {
+                // Symmetric Joint: the two face origins and the symmetry reference plane. It takes
+                // no offsets, angle, secondary alignments or limits: those belong to joint.create.
+                let plane = snap(f.sides_len(), "the symmetry plane")?;
+                let mut p = json!({"a": a.param, "b": b.param, "plane": plane.param});
+                if !custom_name.is_empty() {
+                    p["name"] = json!(custom_name);
+                }
+                if f.capture_position {
+                    p["capture"] = json!(true);
+                }
+                if !f.angle.trim().is_empty() {
+                    p["angle"] = json!(f.angle.trim());
+                }
+                return Ok(cmd("joint.symmetric", p));
             }
             let (x, y) = (eval(&f.offset[0], ValueKind::Length)?, eval(&f.offset[1], ValueKind::Length)?);
             if (x.abs() > 1e-12 || y.abs() > 1e-12) && alignment.iter().any(Option::is_some) {

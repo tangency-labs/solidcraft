@@ -1155,6 +1155,7 @@ fn motion_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
                     | "joint.rack_pinion"
                     | "joint.screw"
                     | "joint.cam"
+                    | "joint.symmetric"
                     | "assembly.constraint.create"
                     | "assembly.constraint.edit"
             )
