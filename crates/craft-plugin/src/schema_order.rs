@@ -36,7 +36,7 @@ impl<'de> Deserialize<'de> for InputSchema {
 const ORDER_MARKER: &str = "x-solidcraft-internal-property-order";
 
 /// Keys whose values are literal data, never schemas.
-const LITERAL_KEYS: [&str; 5] = ["const", "default", "enum", "examples", "x-solidcraft-defaults"];
+const LITERAL_KEYS: [&str; 6] = ["const", "default", "enum", "examples", "x-solidcraft-defaults", "x-solidcraft-presets"];
 
 /// A whole manifest read as an ordinary JSON value, except that every object holding a
 /// `properties` map also holds the names of that map in the order the manifest declares them.

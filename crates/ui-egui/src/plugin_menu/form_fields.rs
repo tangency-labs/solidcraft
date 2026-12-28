@@ -1,8 +1,10 @@
 //! Present a plugin's schema values with the same controls used by built-in commands.
-use super::{Field, Input, Kind, Listed, stored_input};
+use super::{Field, Input, Kind, Listed, stored_input, within};
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, desktop_fields};
-use crate::tool_form::{Accessory, Field as Row, Numeric, register_choice_image};
+use crate::tool_form::{Accessory, Field as Row, Numeric, QuickPick, register_choice_image};
+use craft_plugin::layout::{Presets, format_preset_number};
+use serde_json::Value;
 
 /// Register decoded package artwork on the desktop before presenting its semantic resource IDs.
 fn images(ui: &egui::Ui, plugin: &Listed, field: &Field) -> Vec<Option<String>> {
@@ -70,11 +72,12 @@ pub(super) fn describe_field(
         {
             *input = parsed;
         }
+        changed |= preset_row(host, &id, &label, field, input);
         return (false, changed, None);
     }
     let mut browse = false;
     let mut highlighted = None;
-    let edited = match (&field.kind, input) {
+    let edited = match (&field.kind, &mut *input) {
         (Kind::Number { min, max, step, unit, .. }, Input::Number(value)) => {
             let before = *value;
             let speed = step.unwrap_or_else(|| match (min, max) {
@@ -255,5 +258,100 @@ pub(super) fn describe_field(
         }
         _ => false,
     };
-    (browse, edited, highlighted)
+    let preset_picked = preset_row(host, &id, &label, field, input);
+    (browse, edited || preset_picked, highlighted)
+}
+
+/// Quick-pick preset chips under a `number` or `integer` field, aligned with its input box.
+fn preset_row(host: &mut impl ToolBody, id: &str, label: &str, field: &Field, input: &mut Input) -> bool {
+    let Some(presets) = &field.layout.presets else { return false };
+    match (&field.kind, presets) {
+        (Kind::Number { .. }, Presets::Number(values)) => {
+            let current = match input {
+                Input::Number(v) => Some(*v),
+                Input::Typed(text) => super::typed_number(field, text),
+                _ => None,
+            };
+            // Allow for unit conversion and arithmetic, but highlight only the nearest
+            // qualifying preset. An exact match always has the smallest distance.
+            let selected = current.and_then(|current| {
+                values
+                    .iter()
+                    .copied()
+                    .filter(|&v| (current - v).abs() <= 1e-9 * v.abs().max(1.0))
+                    .min_by(|a, b| (current - a).abs().total_cmp(&(current - b).abs()))
+            });
+            let mut labels: Vec<String> = values.iter().map(|&v| format_preset_number(v)).collect();
+            let targets: Vec<String> = labels.iter().map(|l| format!("plugin_dialog:preset:{}:{l}", field.key)).collect();
+            // A length preset is in millimetres. In other design units a bare number in a
+            // default-less field would be read in those units instead.
+            if field.length_scale.is_some_and(|scale| scale != 1.0) {
+                for text in &mut labels {
+                    text.push_str(" mm");
+                }
+            }
+            let items: Vec<QuickPick<'_>> = values
+                .iter()
+                .zip(labels.iter())
+                .zip(targets.iter())
+                .map(|((&v, text), target)| QuickPick {
+                    label: text,
+                    target,
+                    selected: selected == Some(v),
+                    enabled: field.enabled && within(&field.kind, &Value::from(v)),
+                })
+                .collect();
+            let mut chosen = None;
+            host.show([Row::accessory(&format!("{id}_presets"), Accessory::QuickPicks { label, items, chosen: &mut chosen }).enabled(field.enabled)]);
+            if let Some(index) = chosen
+                && let Some(&v) = values.get(index)
+                && let Some(formatted) = labels.get(index)
+            {
+                match input {
+                    Input::Number(current) => *current = v,
+                    Input::Typed(text) => *text = formatted.clone(),
+                    Input::Raw(_) => *input = Input::Number(v),
+                    _ => return false,
+                }
+                return true;
+            }
+            false
+        }
+        (Kind::Integer { .. }, Presets::Integer(values)) => {
+            let current = match input {
+                Input::Integer(v) => Some(*v),
+                Input::Typed(text) => text.trim().parse::<i64>().ok(),
+                _ => None,
+            };
+            let labels: Vec<String> = values.iter().map(i64::to_string).collect();
+            let targets: Vec<String> = labels.iter().map(|l| format!("plugin_dialog:preset:{}:{l}", field.key)).collect();
+            let items: Vec<QuickPick<'_>> = values
+                .iter()
+                .zip(labels.iter())
+                .zip(targets.iter())
+                .map(|((&v, text), target)| QuickPick {
+                    label: text,
+                    target,
+                    selected: current == Some(v),
+                    enabled: field.enabled && within(&field.kind, &Value::from(v)),
+                })
+                .collect();
+            let mut chosen = None;
+            host.show([Row::accessory(&format!("{id}_presets"), Accessory::QuickPicks { label, items, chosen: &mut chosen }).enabled(field.enabled)]);
+            if let Some(index) = chosen
+                && let Some(&v) = values.get(index)
+                && let Some(formatted) = labels.get(index)
+            {
+                match input {
+                    Input::Integer(current) => *current = v,
+                    Input::Typed(text) => *text = formatted.clone(),
+                    Input::Raw(_) => *input = Input::Integer(v),
+                    _ => return false,
+                }
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
 }
