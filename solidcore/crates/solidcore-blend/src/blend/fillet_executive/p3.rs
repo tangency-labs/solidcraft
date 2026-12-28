@@ -5327,6 +5327,18 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if worst.check == BallCheck::Regular {
             return Ok(());
         }
+        // (not the fork's, SolidCraft #40882) The ball is refused at its own radius, so a
+        // radius at or past that one bounds nothing: the judge's section may lie anywhere.
+        // A size dropped here leaves the fit unknown: 0 would note that none builds.
+        let fit_unknown = worst.ball && !worst.law && worst.works >= worst.radius;
+        if worst.ball && !worst.law {
+            if fit_unknown {
+                worst.works = 0.0;
+            }
+            if worst.fits >= worst.radius {
+                worst.fits = BIG_DOUBLE;
+            }
+        }
         let g = |x: f64| c_general(x, 0, 7);
         let works = if worst.works > 0.0 {
             format!(": a radius below {} fits", g(worst.works))
@@ -5407,7 +5419,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // or where f_tt first reaches 0 (open: less the fit margin); none where no radius is
         // regular there
         if let Some((solver, const_radius)) = worst_solver {
-            if worst.ball && !worst.law {
+            if worst.ball && !worst.law && !fit_unknown {
                 if let Some(fit) = access.creation_solver_fit(solver)? {
                     // where h(r) reaches 0 the face's offset collapses: closed, unless the
                     // ball's zone at that radius is open at an end of the edge (#2401), which

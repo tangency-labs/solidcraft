@@ -293,7 +293,8 @@ fn still_at(nurb: &NurbCurve, at: f64, end: bool) -> usize {
 /// round a tight bend at a sixty-fourth of its pace elsewhere.
 ///
 /// Not told: where the curve stands still (its curvature has no bound beside such a point, or none
-/// that these show), and where it is so far out that its bends are lost in the rounding. A
+/// that these show; beside one known to stand still, where its rounding may turn it by more than
+/// `tol` over `radius`), and where it is so far out that its bends are lost in the rounding. A
 /// rational curve of degree 12 or more has only the bounds on the factors apart ([`MAX_DEGREE`]),
 /// which don't tell a radius within about a part in 10^4 of a long bend's.
 ///
@@ -731,9 +732,11 @@ mod tests {
             ),
             (0, 0)
         );
-        // the straight line that stands still halfway turns nowhere
+        // the straight line that stands still halfway turns nowhere, on a radius of 1: beside that
+        // point the rounding of the extraction, about 1e-13 in `N`, may turn it by some 1e-8, which
+        // on a radius of 100 comes to the tolerance and is not told
         for axis in [Vec3::Z, -Vec3::Z] {
-            let got = turns(&Kernel::default(), &twofold, WHOLE, axis, 100.0, 1e-6);
+            let got = turns(&Kernel::default(), &twofold, WHOLE, axis, 1.0, 1e-6);
             assert_eq!(got.expect("read"), Turns::Never);
         }
     }
