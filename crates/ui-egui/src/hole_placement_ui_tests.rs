@@ -17,7 +17,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, SPoint};
 
 use crate::dialogs::Kind;
-use crate::scenario::{Harness, rect_of};
+use crate::scenario::Harness;
 use crate::viewport::Hit;
 
 fn personal_preset_harness() -> Harness {
@@ -620,8 +620,10 @@ fn the_hole_options_turn_the_snap_to_points_off_the_face_on_and_it_stays_on() {
     let click = near(&mut h, centre);
     h.step(&json!({"start": "solid.hole"})).unwrap();
     h.frames(2);
-    let at = h.widget(label).expect("the Hole dialog's Options have it");
-    h.step(&json!({"click": at})).unwrap();
+    assert!(h.widget(label).is_some(), "the Hole dialog's Options have it");
+    // The card may have to scroll to it, below the hole's own rows.
+    h.step(&json!({"widget": label})).unwrap();
+    h.frames(2);
     assert!(h.app.preferences.hole_off_face_points, "the option is on");
     h.step(&json!({"click": click})).unwrap();
     let places = face_places(&h);
@@ -1326,13 +1328,18 @@ fn hole_presets_dirty_invalid_expression_refuses_overwrite_and_cancel_changes_no
     let saved = serde_json::to_value(&h.app.preferences.hole_presets).unwrap();
     let doc = h.app.session.doc.to_json();
     dirty_depth(&mut h, "bad length");
+    // The card glides to the depth's own error at its end, once, and stays where it is scrolled then.
+    h.frames(60);
+    let body = crate::scenario::rect_of("dialog:body:viewport").expect("the dialog's body");
+    h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": 2000}));
+    h.frames(60);
     assert!(preset_dirty_save_enabled(&h));
     dirty_save(&mut h);
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), saved);
-    let body = rect_of("dialog:body:viewport").expect("the dialog's body");
-    h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": -2000}));
-    h.frames(30);
-    h.step(&json!({"expect":{"shown":"Complete the hole parameters using valid expressions of reasonable length."}})).unwrap();
+    // The refusal is right under the preset's buttons, seen without scrolling.
+    h.frames(4);
+    let refusal = "Complete the hole parameters using valid expressions of reasonable length.";
+    h.step(&json!({"expect":{"shown": refusal}})).unwrap();
     assert!(preset_dirty_save_enabled(&h));
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), saved);
