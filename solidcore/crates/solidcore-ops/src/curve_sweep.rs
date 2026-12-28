@@ -35,7 +35,7 @@ pub struct Sample {
 pub fn sweep_direction(
     samples: &[Sample],
     given: Option<[f64; 3]>,
-) -> Result<[f64; 3], SweepRefusal> {
+) -> std::result::Result<[f64; 3], SweepRefusal> {
     let samples: Vec<k::Sample> = samples
         .iter()
         .map(|s| k::Sample {
