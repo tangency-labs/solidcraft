@@ -868,8 +868,9 @@ fn matched_pair(
 /// `first` that is empty or may be a whole operand stands only where all it leaves out is a sliver
 /// a boolean's tolerances leave open ([`sliver::leaves_out_a_sliver`]). Else it is refused, as one
 /// whose intersection could not be imprinted: a join tries other ways round after most other
-/// errors, and would give that operand back. Every other `first` stands, and a refusal never
-/// becomes a whole operand.
+/// errors, and would give that operand back. An empty `first` that was refused because a point of
+/// an operand stands out ([`Error::EmptyRefuted`]) is empty after all where only such a sliver
+/// does. Every other `first` stands, and a refusal never becomes a whole operand.
 fn with_pieces_joined(
     k: &mut Kernel,
     first: KernelResult<Done>,
@@ -895,6 +896,7 @@ fn with_pieces_joined(
             BooleanFailure::IntersectionNotImprinted,
         )
     };
+    let refuted = matches!(first, Ok(Done::Refused(Error::EmptyRefuted { .. })));
     let whole = match &first {
         Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }) => return first,
         Err(_) | Ok(Done::Refused(_)) => false,
@@ -927,6 +929,13 @@ fn with_pieces_joined(
             Ok(Done::Body(b, outward))
         }
         Ok(Done::Empty) if matches!(first, Ok(Done::Empty)) => first,
+        _ if refuted => {
+            if sliver::leaves_out_a_sliver(k, None, &all_a, &all_b, op)? {
+                Ok(Done::Empty)
+            } else {
+                first
+            }
+        }
         _ if whole => {
             let result = match &first {
                 Ok(Done::Body(b, _)) if is_valid(k, b)? => Some(&**b),
