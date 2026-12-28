@@ -992,7 +992,7 @@ fn levelled_edges(edges: &[IsoEdge], sides: &[Vec<SidePiece>]) -> Option<Vec<Iso
 impl Quilt {
     #[cfg(test)]
     fn new(edges: &[IsoEdge], loop_sides: &[Vec<SidePiece>], ring: bool, extra: &[Vec<f64>; 2], degree: usize) -> SplineResult<Quilt> {
-        Quilt::laid(edges, loop_sides, ring, extra, degree, false)
+        Quilt::laid(edges, loop_sides, ring, extra, degree, false, 0.0, &[])
     }
 
     /// The fill's patches over the loop's sides at degree `degree` (at least) in spaces refined
@@ -1002,7 +1002,17 @@ impl Quilt {
     /// halves it meets those patches beside.
     /// `align` makes one of each pair of near breaks on a single patch's opposite sides
     /// ([`aligned`]).
-    fn laid(edges: &[IsoEdge], loop_sides: &[Vec<SidePiece>], ring: bool, extra: &[Vec<f64>; 2], degree: usize, align: bool) -> SplineResult<Quilt> {
+    #[allow(clippy::too_many_arguments)]
+    fn laid(
+        edges: &[IsoEdge],
+        loop_sides: &[Vec<SidePiece>],
+        ring: bool,
+        extra: &[Vec<f64>; 2],
+        degree: usize,
+        align: bool,
+        angle_tol: f64,
+        leaves: &[Option<Vec3>],
+    ) -> SplineResult<Quilt> {
         let n = loop_sides.len();
         let scales = corner_scales(edges)?;
         let whole: Vec<Curve> = loop_sides.iter().map(|side| side_curve(edges, &scales, side)).collect::<SplineResult<_>>()?;
@@ -1018,7 +1028,7 @@ impl Quilt {
             piece_on_unit(c.space.degree(), c.space.knots(), &c.points, range, reverse)
         };
         if ring {
-            return Quilt::ring(edges, loop_sides, &whole, extra, degree);
+            return Quilt::ring(edges, loop_sides, &whole, extra, degree, angle_tol, leaves);
         }
         if n <= 4 {
             // One patch: the loop's sides are its sides (side 2 and 3 run back along their rows).
@@ -1197,7 +1207,15 @@ impl Quilt {
     /// row in ring patch `k` tied to its points there ([`Quilt::tied`]: the same curve, by knot
     /// insertion), and a side's breaks stay in its own patch: in one space round the ring, the
     /// inner patch would hold every side's breaks both ways, the square of them all.
-    fn ring(edges: &[IsoEdge], loop_sides: &[Vec<SidePiece>], whole: &[Curve], extra: &[Vec<f64>; 2], degree: usize) -> SplineResult<Quilt> {
+    fn ring(
+        edges: &[IsoEdge],
+        loop_sides: &[Vec<SidePiece>],
+        whole: &[Curve],
+        extra: &[Vec<f64>; 2],
+        degree: usize,
+        angle_tol: f64,
+        leaves: &[Option<Vec3>],
+    ) -> SplineResult<Quilt> {
         let bad = || SplineError::Invalid("a ring of four sides".into());
         if whole.len() != 4 || loop_sides.len() != 4 {
             return Err(bad());
@@ -1354,7 +1372,11 @@ impl Quilt {
             let (Some(a), Some(b)) = (patches.get(prev), patches.get(k)) else { return Err(bad()) };
             let (da, db) = (a.eval(1.0, 0.0, 1, 0)?, b.eval(0.0, 0.0, 1, 0)? * -1.0);
             let l = b.eval(0.0, 0.0, 0, 1)?;
-            let gluing = foot_gluing(da, db, l);
+            // When neighbouring faces share a tangent plane at the spoke foot (G1/G2), the solved
+            // patch leaves along their shared `leave` direction rather than along the flat Coons
+            // chord `l`, so evaluate the foot gluing against that tangent-plane direction.
+            let l_ref = leaves.get(k).copied().flatten().map_or(l, |dir| dir * l.len());
+            let gluing = foot_gluing(da, db, l_ref, angle_tol);
             let foot = loop_sides.get(k).and_then(|s| s.first()).map(|sp| SpokeEnd::Loop { edge: sp.edge, t: sp.range[0] }).ok_or_else(bad)?;
             spokes.push(Seam {
                 a: (prev, 1),
@@ -1597,17 +1619,20 @@ fn targets(s: &Station, c: &[Vec3]) -> Vec<f64> {
 
 /// To what order the neighbours agree at each corner of the region (`[k]`: where side `k`
 /// starts), from their conditions at its two edges' ends ([`corner_agreement`]); no cap
-/// (`usize::MAX`) where either edge asks only G0.
+/// (`usize::MAX`) where either edge asks only G0. Also returns the shared unit `leave` direction
+/// at each corner where both neighbours share a tangent plane (`agreed >= 1`), so a ring spoke
+/// foot on a G1/G2 boundary evaluates its gluing in that tangent plane.
 fn corner_orders(
     edges: &[IsoEdge],
     sides: &[Vec<SidePiece>],
     across: &mut dyn FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String>,
     size: f64,
     angle_tol: f64,
-) -> SplineResult<Vec<usize>> {
+) -> SplineResult<(Vec<usize>, Vec<Option<Vec3>>)> {
     let n = sides.len();
     let mut out = vec![usize::MAX; n];
-    for (k, slot) in out.iter_mut().enumerate() {
+    let mut leaves = vec![None; n];
+    for (k, (slot, leave)) in out.iter_mut().zip(&mut leaves).enumerate() {
         // The corner where side k starts: the end of the side before's last edge, the start of
         // its own first.
         let (Some(last), Some(first)) = (sides.get((k + n - 1) % n).and_then(|s| s.last()), sides.get(k).and_then(|s| s.first())) else { continue };
@@ -1617,10 +1642,14 @@ fn corner_orders(
         let before = across(prev, &[end]).map_err(SplineError::Invalid)?.into_iter().next().flatten();
         let after = across(k, &[start]).map_err(SplineError::Invalid)?.into_iter().next().flatten();
         if let (Some(x), Some(y), Some(d0), Some(d1)) = (before, after, ea.tangent(end), eb.tangent(start)) {
-            *slot = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
+            let agreed = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
+            *slot = agreed;
+            if agreed >= 1 {
+                *leave = (x.leave + y.leave).normalized();
+            }
         }
     }
-    Ok(out)
+    Ok((out, leaves))
 }
 
 /// To what order the neighbours `before` and `after` the loop's corner agree there (where no
@@ -1752,7 +1781,7 @@ pub fn iso_fill(
             sides.len()
         )));
     }
-    let corners = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
+    let (corners, leaves) = corner_orders(edges, &sides, &mut *across, size, spec.angle_tol)?;
     // The same curves at the same parameters, so the sides and the conditions stand.
     let levelled = levelled_edges(edges, &sides);
     let edges = levelled.as_deref().unwrap_or(edges);
@@ -1763,7 +1792,7 @@ pub fn iso_fill(
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
         loop {
-            let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree, align)?;
+            let quilt = Quilt::laid(edges, &sides, !cornered, &extra, degree, align, spec.angle_tol, &leaves)?;
             if align && quilt.maps.iter().all(Vec::is_empty) {
                 return invalid("no near breaks to make one");
             }

@@ -13,6 +13,7 @@
 //! make four distinct sides, gives `None`.
 
 use cad_geom::bezier::HPoint;
+use cad_geom::det::DetMath;
 use cad_geom::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 
@@ -299,10 +300,12 @@ pub struct FootGluing {
 /// whose bisector stands nearly perpendicular to `L`, as two tilted half-ellipses on a tube
 /// do), projecting `D_a + β·D_b` onto `L` gives a vanishing `α`, and holding `D_a + β·D_b = α·L`
 /// forces `L` to scale by `1 / α` straight out of the opening into a tall dome. Whenever the
-/// out-of-plane residual `|D_a + β·D_b − α·L|` exceeds `|α·L|` (and is above numerical noise),
-/// the foot is reported as an out-of-plane kink with `α = 0` and `β = |D_a| / |D_b|`.
+/// out-of-plane residual `|D_a + β·D_b − α·L|` exceeds `|α·L|`, `α` is dropped to `0` and
+/// `β = |D_a| / |D_b|`; the foot is flagged `kink = true` only when that out-of-plane bend also
+/// exceeds `angle_tol` (`residual > sin(angle_tol) · |D_a|`, floored at `1e-9 · |D_a|`), so a
+/// near-level rim within the tangency tolerance stays smooth and never frees the seam.
 #[must_use]
-pub fn foot_gluing(da: Vec3, db: Vec3, l: Vec3) -> FootGluing {
+pub fn foot_gluing(da: Vec3, db: Vec3, l: Vec3, angle_tol: f64) -> FootGluing {
     let (la, lb) = (da.len(), db.len());
     let ratio = if lb > 0.0 { la / lb } else { 1.0 };
     let beta_speed = if ratio.is_finite() { ratio } else { 1.0 };
@@ -328,12 +331,20 @@ pub fn foot_gluing(da: Vec3, db: Vec3, l: Vec3) -> FootGluing {
     }
     let residual = (da + db * beta - l * alpha).len();
     let projected = (l * alpha).len();
-    let noise = 1e-9 * (la + lb);
-    if residual > noise && residual > projected {
+    let sin_tol = if angle_tol.is_finite() && angle_tol > 0.0 {
+        angle_tol
+            .min(std::f64::consts::FRAC_PI_2)
+            .det_sin()
+            .max(1e-9)
+    } else {
+        1e-9
+    };
+    let tol = sin_tol * la;
+    if residual > projected {
         return FootGluing {
             beta: beta_speed,
             alpha: 0.0,
-            kink: true,
+            kink: residual > tol,
         };
     }
     FootGluing {
@@ -481,32 +492,50 @@ mod tests {
     /// spoke is not blown up by `1 / alpha`.
     #[test]
     fn foot_gluing_distinguishes_smooth_in_plane_and_out_of_plane_kinks() {
+        let angle_tol = 0.05_f64.to_radians();
         // Smooth point with speed ratio 2:1.
         let smooth = foot_gluing(
             Vec3::new(0.0, 4.0, 0.0),
             Vec3::new(0.0, -2.0, 0.0),
             Vec3::new(-5.0, 0.0, 0.0),
+            angle_tol,
         );
         assert!(!smooth.kink);
         assert!((smooth.beta - 2.0).abs() < 1e-12);
         assert!(smooth.alpha.abs() < 1e-12);
+
+        // Near-level rim within angle_tol (e.g. 0.001 mm rise on a 10 mm tube, slope 1e-4):
+        // must NOT flag as a kink (keeps alpha = 0 without freeing the seam).
+        for s in [1e-7_f64, 1e-4] {
+            let gentle = foot_gluing(
+                Vec3::new(0.0, 1.0, -s),
+                Vec3::new(0.0, -1.0, -s),
+                Vec3::new(-5.0, 0.0, 2.5 * s),
+                angle_tol,
+            );
+            assert!(!gentle.kink, "tiny slope {s} must stay smooth: {gentle:?}");
+            assert_eq!(gentle.alpha, 0.0);
+            assert!((gentle.beta - 1.0).abs() < 1e-12);
+        }
 
         // In-plane 60° lens corner: da + db lies right along -l.
         let lens = foot_gluing(
             Vec3::new(0.5, 0.866_025_403_784_438_6, 0.0),
             Vec3::new(0.5, -0.866_025_403_784_438_6, 0.0),
             Vec3::new(-5.0, 0.0, 0.0),
+            angle_tol,
         );
         assert!(!lens.kink);
         assert!((lens.beta - 1.0).abs() < 1e-12);
         assert!((lens.alpha + 0.2).abs() < 1e-12);
 
-        // Out-of-plane kinks for rises 0.1, 1, 3, 6 on a radius-10 cylinder.
+        // Out-of-plane kinks above angle_tol for rises 0.1, 1, 3, 6 on a radius-10 cylinder.
         for s in [0.01_f64, 0.1, 0.3, 0.6] {
             let g = foot_gluing(
                 Vec3::new(0.0, 1.0, -s),
                 Vec3::new(0.0, -1.0, -s),
                 Vec3::new(-5.0, 0.0, 2.5 * s),
+                angle_tol,
             );
             assert!(g.kink, "slope {s} should be an out-of-plane kink: {g:?}");
             assert_eq!(g.alpha, 0.0);

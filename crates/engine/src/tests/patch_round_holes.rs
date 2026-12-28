@@ -147,16 +147,27 @@ fn a_two_curve_round_opening_with_nearly_flat_tilted_halves_fills_near_its_rim()
     let exact_ellipse = circle_area * (1.0 + 0.09_f64).sqrt();
     assert!((flat_area - exact_ellipse).abs() < 1e-2, "+3/-3: area {flat_area} against {exact_ellipse}");
 
-    // With G1 continuity on the 0.1 mm crease, both halves share the cylinder's tangent plane
-    // all round the rim (including at (±10, 0, 20), where the two boundary tangents span the
-    // same vertical tangent plane), so G1 builds a smooth tangent dome cap (5 faces, height ~7.8
-    // mm, area ~568 mm²; cf. hemisphere area 2π·10² ≈ 628.3 mm²).
-    let mut s = build_tube(0.1, 0.1);
-    run(&mut s, "surface.patch", json!({"body": "P1", "edges": [[0.0, 10.0, 20.1], [0.0, -10.0, 20.1]], "continuity": "g1", "body_name": "P"}));
-    let g1 = s.world_state().unwrap().body("P").unwrap().body.clone();
-    assert_eq!(g1.face_count(), 5, "g1 0.1/0.1: ring of 5 faces");
-    let g1_area = solidcraft_kernel::measure(&g1).unwrap().area;
-    let g1_bounds = g1.exact_bounds().unwrap();
+    // With G1 continuity, a rim 0.001 mm off level matches the level rim's tangent cap height
+    // (~4.77 mm) without jumping, and the 0.1 mm crease (refused on main) builds a smooth tangent
+    // dome cap (~5.6 mm high).
+    let g1_height = |rise: f64| -> (f64, f64) {
+        let mut s = build_tube(rise, rise);
+        run(
+            &mut s,
+            "surface.patch",
+            json!({"body": "P1", "edges": [[0.0, 10.0, 20.0 + rise], [0.0, -10.0, 20.0 + rise]], "continuity": "g1", "body_name": "P"}),
+        );
+        let body = s.world_state().unwrap().body("P").unwrap().body.clone();
+        assert_eq!(body.face_count(), 5, "g1 {rise}: ring of 5 faces");
+        let area = solidcraft_kernel::measure(&body).unwrap().area;
+        let bounds = body.exact_bounds().unwrap();
+        assert!(bounds.min.z >= 20.0 - 1e-2, "g1 {rise}: z_min={}", bounds.min.z);
+        (bounds.max.z - 20.0, area)
+    };
+    let (h_level, _) = g1_height(0.0);
+    let (h_tiny, _) = g1_height(0.001);
+    assert!((h_tiny - h_level).abs() < 0.05, "g1 0.001 mm off level jumped: {h_tiny} vs level {h_level}");
+    let (h_01, g1_area) = g1_height(0.1);
     assert!(g1_area > circle_area && g1_area < 2.0 * circle_area + 50.0, "g1 0.1/0.1 area {g1_area}");
-    assert!(g1_bounds.min.z >= 20.0 - 1e-2 && g1_bounds.max.z <= 30.5, "g1 0.1/0.1 z=[{}, {}]", g1_bounds.min.z, g1_bounds.max.z);
+    assert!(h_01 > h_level - 0.5 && h_01 < h_level + 1.5, "g1 0.1/0.1 height {h_01} vs level {h_level}");
 }

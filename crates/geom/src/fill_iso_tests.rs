@@ -1205,4 +1205,55 @@ fn a_nearly_flat_two_curve_round_opening_fills_near_its_rim() {
         assert!(area >= circle_area - 1e-3 && area <= max_area + 1e-3, "{r1}/{r2}: area {area} outside [{circle_area}, {max_area}]");
         assert!(z_min >= 20.0 - 1e-3 && height <= rise_max + 1e-2, "{r1}/{r2}: z=[{z_min}, {z_max}]");
     }
+
+    // G1 tangent cap on a radius-10 tube: a tiny off-level perturbation (1e-6 mm or 0.001 mm) must
+    // match the level rim's cap height (~4.77 mm) without jumping, and both 2-arc and 4-arc rims
+    // at 0.1 mm off level must build smooth tangent domes without freeing the seam into a tall cap.
+    let quarter_ellipse = |rise: f64, q: usize| -> IsoEdge {
+        let r = 10.0_f64;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let z_top = 20.0 + rise;
+        let pts = match q {
+            0 => vec![Vec3::new(r, 0.0, 20.0), Vec3::new(r, r, z_top), Vec3::new(0.0, r, z_top)],
+            1 => vec![Vec3::new(0.0, r, z_top), Vec3::new(-r, r, z_top), Vec3::new(-r, 0.0, 20.0)],
+            2 => vec![Vec3::new(-r, 0.0, 20.0), Vec3::new(-r, -r, z_top), Vec3::new(0.0, -r, z_top)],
+            _ => vec![Vec3::new(0.0, -r, z_top), Vec3::new(r, -r, z_top), Vec3::new(r, 0.0, 20.0)],
+        };
+        IsoEdge { degree: 2, knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: pts, weights: Some(vec![1.0, w, 1.0]) }
+    };
+    let radial = |p: Vec3| (Vec3::new(p.x, p.y, 0.0).normalized().unwrap(), Vec3::Z);
+    let s_g1 = IsoSpec { tol: 2e-5, ..spec() };
+    let level_2 = iso_fill(
+        &[half_ellipse(0.0, 1.0), half_ellipse(0.0, -1.0)],
+        &mut beside_by(&[half_ellipse(0.0, 1.0), half_ellipse(0.0, -1.0)], radial),
+        &s_g1,
+    )
+    .unwrap();
+    let (_, _, level_2_zmax) = measure_quilt(&level_2);
+    let level_2_h = level_2_zmax - 20.0;
+    let q4_0: Vec<IsoEdge> = (0..4).map(|q| quarter_ellipse(0.0, q)).collect();
+    let level_4 = iso_fill(&q4_0, &mut beside_by(&q4_0, radial), &s_g1).unwrap();
+    let (_, _, level_4_zmax) = measure_quilt(&level_4);
+    let level_4_h = level_4_zmax - 20.0;
+    for rise in [1e-6_f64, 1e-3, 1e-2, 0.1] {
+        let e2 = vec![half_ellipse(rise, 1.0), half_ellipse(rise, -1.0)];
+        let f2 = iso_fill(&e2, &mut beside_by(&e2, radial), &s_g1).unwrap_or_else(|e| panic!("2-arc g1 rise={rise}: {e}"));
+        assert!(!any_fold(&f2), "2-arc g1 rise={rise} folds");
+        let (_, _, zmax2) = measure_quilt(&f2);
+        let h2 = zmax2 - 20.0;
+
+        let e4: Vec<IsoEdge> = (0..4).map(|q| quarter_ellipse(rise, q)).collect();
+        let f4 = iso_fill(&e4, &mut beside_by(&e4, radial), &s_g1).unwrap_or_else(|e| panic!("4-arc g1 rise={rise}: {e}"));
+        assert!(!any_fold(&f4), "4-arc g1 rise={rise} folds");
+        let (_, _, zmax4) = measure_quilt(&f4);
+        let h4 = zmax4 - 20.0;
+
+        if rise <= 1e-3 {
+            assert!((h2 - level_2_h).abs() < 0.05, "2-arc g1 rise={rise}: h={h2} vs level {level_2_h}");
+            assert!((h4 - level_4_h).abs() < 0.05, "4-arc g1 rise={rise}: h={h4} vs level {level_4_h}");
+        } else {
+            assert!((h2 - level_2_h).abs() < 1.5, "2-arc g1 rise={rise}: h={h2} vs level {level_2_h}");
+            assert!((h4 - level_4_h).abs() < 1.5, "4-arc g1 rise={rise}: h={h4} vs level {level_4_h}");
+        }
+    }
 }
