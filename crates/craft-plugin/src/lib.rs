@@ -734,6 +734,39 @@ pub enum UiSlot {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_group: Option<bool>,
     },
+    /// The context menu a right-click opens on `name`.
+    Context {
+        name: ContextPlace,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+}
+
+/// What a `context` slot's row is about. Unlike the other slots' names this is a closed list: a
+/// row in the wrong menu would run on the wrong thing, so an unknown place refuses the manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextPlace {
+    Body,
+    Face,
+    Edge,
+    /// A sketch that is not open for editing.
+    Sketch,
+    /// The sketch being edited, with none of its points, curves or dimensions selected.
+    OpenSketch,
+    /// A point or curve of the sketch being edited.
+    SketchEntity,
+    /// A dimension of the sketch being edited.
+    SketchDimension,
+}
+
+impl ContextPlace {
+    pub const ALL: [Self; 7] = [Self::Body, Self::Face, Self::Edge, Self::Sketch, Self::OpenSketch, Self::SketchEntity, Self::SketchDimension];
+
+    /// Every place as a manifest names it, for a message.
+    pub fn names() -> String {
+        Self::ALL.iter().filter_map(|place| serde_json::to_string(place).ok()).collect::<Vec<_>>().join(", ")
+    }
 }
 
 fn empty_input_schema() -> Value {
@@ -1203,9 +1236,19 @@ impl RuntimeManifest {
                     UiSlot::Menu { name, label } | UiSlot::Ribbon { name, label, .. } => {
                         !plain(name, 80) || label.as_ref().is_some_and(|l| !plain(l, 80))
                     }
+                    UiSlot::Context { label, .. } => label.as_ref().is_some_and(|l| !plain(l, 80)),
                 })
             {
-                return Err(invalid("runtime.entries.slots", "requires at most 16 named menu or ribbon slots"));
+                return Err(invalid("runtime.entries.slots", "requires at most 16 named menu, ribbon or context slots"));
+            }
+            if entry.kind.is_format() && entry.slots.iter().any(|slot| matches!(slot, UiSlot::Context { .. })) {
+                return Err(invalid(
+                    "runtime.entries.slots",
+                    format!(
+                        "`{}` has a context slot, which only a command entry may have: importers and exporters do not act on the selection",
+                        entry.name
+                    ),
+                ));
             }
             if entry.host_ui == Some(false) && !entry.slots.is_empty() {
                 return Err(invalid(
@@ -1616,6 +1659,24 @@ fn check_storage(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a `context` slot without a known place: strict deserialization would only say
+/// that the entry matches no known form.
+fn check_context_places(manifest: &Value) -> Result<()> {
+    let entries = manifest.get("runtime").and_then(|runtime| runtime.get("entries")).and_then(Value::as_array);
+    let slots = entries.into_iter().flatten().filter_map(|entry| entry.get("slots")?.as_array()).flatten();
+    for slot in slots.filter(|slot| slot.get("kind").and_then(Value::as_str) == Some("context")) {
+        let problem = match slot.get("name") {
+            None => "a context slot has no \"name\"".to_owned(),
+            Some(name) if serde_json::from_value::<ContextPlace>(name.clone()).is_err() => {
+                format!("{} is not a place a context slot can name", name.to_string().chars().take(64).collect::<String>())
+            }
+            Some(_) => continue,
+        };
+        return Err(invalid("runtime.entries.slots", format!("{problem}: use one of {}", ContextPlace::names())));
+    }
+    Ok(())
+}
+
 pub fn parse_manifest(text: &[u8], folder: &str) -> Result<Manifest> {
     parse_manifest_for(text, folder, "the app")
 }
@@ -1682,6 +1743,7 @@ pub fn parse_manifest_with_layouts(
         {
             check_capabilities(&requested, app)?;
         }
+        check_context_places(value)?;
     }
     // Shared field definitions are inlined first; a manifest without them keeps its exact
     // deserialization (and error positions).

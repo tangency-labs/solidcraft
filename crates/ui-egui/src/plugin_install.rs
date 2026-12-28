@@ -495,6 +495,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 crate::plugin_slots::ribbon_name(name)
                                     .map_or_else(|| tr!("ui.plugins").to_string(), |tab| crate::toolbar::ribbon_label(app, tab)),
                             ),
+                            solidcraft_engine::plugin::UiSlot::Context { name, .. } => {
+                                ("prefs.plugin_slot_context", context_place_label(*name).to_owned())
+                            }
                         };
                         ui_kit::text(ui, &format(key, &[("name", &name)]), ui_kit::Text::Hint("plugin_entry_slot"));
                     }
@@ -553,6 +556,20 @@ pub(crate) fn installed(app: &mut SolveApp, plugin: &Value) {
     let shown = std::format!("{} {}", text(plugin, "name"), text(plugin, "version"));
     app.set_status(tr!("plugin_install.done", plugin = &shown), false);
 }
+
+fn context_place_label(place: solidcraft_engine::plugin::ContextPlace) -> &'static str {
+    use solidcraft_engine::plugin::ContextPlace;
+    match place {
+        ContextPlace::Body => tr!("Body"),
+        ContextPlace::Face => tr!("Face"),
+        ContextPlace::Edge => tr!("Edge"),
+        ContextPlace::Sketch => tr!("Sketch"),
+        ContextPlace::OpenSketch => tr!("prefs.plugin_place_open_sketch"),
+        ContextPlace::SketchEntity => tr!("prefs.plugin_place_sketch_entity"),
+        ContextPlace::SketchDimension => tr!("ui.sketch_dimension"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +593,7 @@ mod tests {
                     assert!(text.contains("Browse…"), "{text}");
                     if size.x > 1000.0 {
                         assert!(text.contains("Menu: Plugins") && text.contains("Ribbon: Plugins"), "{text}");
+                        assert!(text.contains("Context menu: Sketch point or curve"), "{text}");
                     }
                     if let Ok(directory) = std::env::var("SOLIDCRAFT_PLUGINS_EVIDENCE") {
                         let image = crate::ui_kit::test_raster(&ctx, output.shapes, output.pixels_per_point, bounds, &textures);
@@ -1068,7 +1086,7 @@ mod tests {
         let plugins = h.dir.join("plugins");
         h.app.session.plugin_state.plugins_dir = Some(plugins.clone());
         let manifest = json!({"id":"gears","name":"Gears","version":"0.1.0","description":"Spur gears","capabilities":["commands@0.1"],
-            "runtime":{"limits":{"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000},"module":"gears.wasm","entries":[{"name":"make","slots":[{"kind":"menu","name":"Manufacturing"},{"kind":"ribbon","name":"Manufacturing"}]}],"commands":["solid.box","file.export_stl"],
+            "runtime":{"limits":{"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000},"module":"gears.wasm","entries":[{"name":"make","slots":[{"kind":"menu","name":"Manufacturing"},{"kind":"ribbon","name":"Manufacturing"},{"kind":"context","name":"sketch_entity"}]}],"commands":["solid.box","file.export_stl"],
             "permissions":{"command_groups":["file"],"files":[{"name":"exports","write":true}]}}});
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (name, bytes) in [("gears/plugin.json", serde_json::to_vec(&manifest).unwrap()), ("gears/gears.wasm", b"\0asm".to_vec())] {

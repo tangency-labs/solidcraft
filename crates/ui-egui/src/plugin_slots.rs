@@ -8,6 +8,10 @@ use std::sync::mpsc::Receiver;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError};
 
+use solidcraft_engine::plugin::ContextPlace;
+#[cfg(not(target_arch = "wasm32"))]
+use solidcraft_engine::plugin::UiSlot;
+
 use crate::{SolveApp, plugins, ui_kit};
 
 /// How often the folder watcher looks at the plugins' directory ([`start_watch`]): a plugin
@@ -15,8 +19,6 @@ use crate::{SolveApp, plugins, ui_kit};
 /// meanwhile.
 #[cfg(not(target_arch = "wasm32"))]
 const WATCH_MS: u64 = 2000;
-#[cfg(not(target_arch = "wasm32"))]
-use solidcraft_engine::plugin::UiSlot;
 
 #[derive(Clone)]
 pub(crate) struct Item {
@@ -34,6 +36,7 @@ pub(crate) struct Item {
 pub(crate) enum Slot {
     Menu(&'static str),
     Ribbon(&'static str),
+    Context(ContextPlace),
 }
 #[derive(Default)]
 pub(crate) struct State {
@@ -139,6 +142,7 @@ fn declared(plugin: &plugins::Plugin) -> Vec<Item> {
                     let Some(name) = ribbon_name(name) else { continue };
                     (Slot::Ribbon(name), label.as_deref())
                 }
+                UiSlot::Context { name, label } => (Slot::Context(*name), label.as_deref()),
             };
             let command = format!("{}.{}", plugin.id, entry.name);
             if solidcraft_engine::find_command(&command).is_some() {

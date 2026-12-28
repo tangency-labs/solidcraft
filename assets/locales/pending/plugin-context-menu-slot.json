@@ -1,0 +1,42 @@
+{
+  "en": {
+    "prefs.plugin_slot_context": "Context menu: {name}",
+    "prefs.plugin_place_open_sketch": "Open sketch",
+    "prefs.plugin_place_sketch_entity": "Sketch point or curve"
+  },
+  "ar": {
+    "prefs.plugin_slot_context": "القائمة السياقية: {name}",
+    "prefs.plugin_place_open_sketch": "الرسم المفتوح",
+    "prefs.plugin_place_sketch_entity": "نقطة أو منحنى في الرسم"
+  },
+  "de": {
+    "prefs.plugin_slot_context": "Kontextmenü: {name}",
+    "prefs.plugin_place_open_sketch": "Offene Skizze",
+    "prefs.plugin_place_sketch_entity": "Skizzenpunkt oder -kurve"
+  },
+  "he": {
+    "prefs.plugin_slot_context": "תפריט הקשר: {name}",
+    "prefs.plugin_place_open_sketch": "סקיצה פתוחה",
+    "prefs.plugin_place_sketch_entity": "נקודה או עקומה בסקיצה"
+  },
+  "ja": {
+    "prefs.plugin_slot_context": "コンテキスト メニュー: {name}",
+    "prefs.plugin_place_open_sketch": "編集中のスケッチ",
+    "prefs.plugin_place_sketch_entity": "スケッチの点または曲線"
+  },
+  "ko": {
+    "prefs.plugin_slot_context": "컨텍스트 메뉴: {name}",
+    "prefs.plugin_place_open_sketch": "열려 있는 스케치",
+    "prefs.plugin_place_sketch_entity": "스케치 점 또는 곡선"
+  },
+  "vi": {
+    "prefs.plugin_slot_context": "Menu ngữ cảnh: {name}",
+    "prefs.plugin_place_open_sketch": "Bản phác thảo đang mở",
+    "prefs.plugin_place_sketch_entity": "Điểm hoặc đường cong phác thảo"
+  },
+  "zh": {
+    "prefs.plugin_slot_context": "上下文菜单：{name}",
+    "prefs.plugin_place_open_sketch": "打开的草图",
+    "prefs.plugin_place_sketch_entity": "草图点或曲线"
+  }
+}

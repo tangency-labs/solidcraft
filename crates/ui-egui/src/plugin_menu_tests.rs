@@ -5384,6 +5384,56 @@ mod native {
         }
     }
 
+    /// A real right-click on a face, then on an edge added to it, and a pick of the plugin's row:
+    /// the entry runs as from its button, and `selection.get` gives it what was clicked.
+    #[test]
+    fn a_context_menu_row_runs_its_entry_on_what_was_right_clicked() {
+        let root = package("context-menu");
+        let dir = root.join("boxes");
+        let (name, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+        let source = include_str!("plugin_menu_fixture.wat")
+            .replace("PLUGIN_PACKAGE", name)
+            .replace("PLUGIN_VERSION", version)
+            .replace("i32.const 9", "i32.const 13")
+            .replace("solid.box", "selection.get");
+        std::fs::write(dir.join("plugin.wasm"), wat::parse_str(&source).unwrap()).unwrap();
+        let mut m: Value = serde_json::from_slice(&std::fs::read(dir.join("plugin.json")).unwrap()).unwrap();
+        m["runtime"]["commands"] = json!(["selection.get"]);
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object","properties":{}},
+            "slots":[{"kind":"context","name":"face"},{"kind":"context","name":"edge"}]}]);
+        std::fs::write(dir.join("plugin.json"), m.to_string()).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Plate"})).unwrap();
+        h.use_plugins_dir(root.clone());
+        crate::plugin_slots::refresh(&mut h.app);
+        crate::plugin_slots::wait_for_discovery(&mut h.app);
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.settle();
+        let seen = |h: &mut crate::scenario::Harness| -> Vec<Value> {
+            h.step(&json!({"click":{"world":[20,20,10]},"button":"right"})).unwrap();
+            let picked = h.call("ui.menuPick", json!({"item":"plugin_slot:boxes.make"}));
+            assert_eq!(picked["ok"], true, "{picked}");
+            assert_eq!(h.app.plugin_menu.dialog().unwrap().entry, "make", "an entry without x-solidcraft-dialog opens its dialog");
+            run(&mut h.app).unwrap();
+            settle(h);
+            let dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+            assert_eq!(dialog.error, None);
+            let result: Value = serde_json::from_str(&dialog.result.unwrap()).unwrap();
+            result["items"].as_array().unwrap().clone()
+        };
+        let items = seen(&mut h);
+        assert_eq!(items.len(), 1);
+        assert_eq!((&items[0]["kind"], &items[0]["body"]), (&json!("face"), &json!("Plate")));
+        let face = h.app.session.selection[0].clone();
+        h.app.session.selection.push(solidcraft_engine::Sel::Edge { body: "Plate".into(), index: 0, point: cad_values::Vec3::new(20.0, 0.0, 0.0) });
+        let items = seen(&mut h);
+        assert_eq!(items.iter().map(|i| i["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["face", "edge"]);
+        assert_eq!(h.app.session.selection[0], face, "a right-click on a selected face keeps the selection");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn interactive_guest_import_opens_the_same_prefilled_form_after_success() {
         let root = package("guest-form");

@@ -4898,6 +4898,18 @@ mod native {
     }
 
     #[test]
+    fn check_lists_the_places_a_context_slot_can_name() {
+        let f = Fixture::new("unreachable");
+        let mut m = manifest();
+        m["runtime"]["entries"] = json!([{"name":"make","slots":[{"kind":"context","name":"toolbar"}]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let checked = Session::default().execute("plugin.check", &json!({"path":f.path()})).unwrap();
+        assert_eq!((&checked["ok"], &checked["problems"][0]["field"]), (&json!(false), &json!("runtime.entries.slots")), "{checked}");
+        let fix = checked["problems"][0]["fix"].as_str().unwrap();
+        assert!(fix.contains(&craft_plugin::ContextPlace::names()), "{fix}");
+    }
+
+    #[test]
     fn inspect_and_check_describe_capability_negotiation_without_running_plugins() {
         let f = Fixture::new("unreachable");
         let mut m = manifest();

@@ -23,6 +23,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     Sel,
     doc::{FeatureKind, ModelBody},
+    plugin::ContextPlace,
 };
 
 use crate::SolveApp;
@@ -1165,7 +1166,97 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     if crate::render_workspace::active(app) {
         v.retain(|item| item.id != "ui.zoomTo");
     }
+    v.extend(plugin_rows(app, target));
     v
+}
+
+/// The id of a plugin entry's row: this, then its `plugin_id.entry`.
+const PLUGIN_ROW: &str = "plugin_slot:";
+/// More plugin rows than this fold into one Plugins flyout, so they never outweigh the menu's own.
+const PLUGIN_ROWS_INLINE: usize = 3;
+
+/// The plugin entries with a `context` slot for what `target`'s menu is about: always the menu's
+/// last rows, whichever menu it is.
+fn plugin_rows(app: &SolveApp, target: &Target) -> Vec<Item> {
+    let mut rows: Vec<Item> = Vec::new();
+    for place in context_places(app, target) {
+        for entry in crate::plugin_slots::items(app, crate::plugin_slots::Slot::Context(place)) {
+            let id = format!("{PLUGIN_ROW}{}", entry.command);
+            // An entry can name several places, and a mixed selection is in several at once.
+            if !rows.iter().any(|row| row.id == id) {
+                rows.push(act(&id, &entry.label, &entry.icon));
+            }
+        }
+    }
+    if rows.len() > PLUGIN_ROWS_INLINE {
+        let mut flyout = act("ui.pluginRows", tr!("ui.plugins"), "prefs_plugins");
+        flyout.children = rows;
+        rows = vec![flyout];
+    }
+    if !rows.is_empty() {
+        rows.insert(0, Item::sep());
+    }
+    rows
+}
+
+/// The places a plugin's `context` slot can name that `target`'s menu is about. An entry finds
+/// what was clicked with `selection.get`, so a place counts only while the selection names it:
+/// Select All on a design with too many bodies to list names none.
+fn context_places(app: &SolveApp, target: &Target) -> Vec<ContextPlace> {
+    if crate::render_workspace::active(app) || crate::drawing_workspace::active(app) {
+        return Vec::new();
+    }
+    let selection = &app.session.selection;
+    let sketch_of = |s: &Sel| match s {
+        Sel::ExternalSketchCurve { sketch, .. }
+        | Sel::ExternalSketchPoint { sketch, .. }
+        | Sel::PlacedSketchPoint { sketch, .. }
+        | Sel::Profile { sketch, .. } => Some(*sketch),
+        Sel::Feature { id } if app.session.doc.feature(*id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) => Some(*id),
+        _ => None,
+    };
+    match target {
+        Target::Body { name } if selection.iter().any(|s| matches!(s, Sel::Body { name: selected } if selected == name)) => vec![ContextPlace::Body],
+        Target::Sketch { id } | Target::Timeline { feature: id }
+            if app.session.active_sketch != Some(*id) && selection.iter().any(|s| sketch_of(s) == Some(*id)) =>
+        {
+            vec![ContextPlace::Sketch]
+        }
+        Target::Viewport => {
+            let Some(open) = app.session.active_sketch else {
+                return distinct_places(selection.iter().map(|s| match s {
+                    Sel::Body { .. } => Some(ContextPlace::Body),
+                    Sel::Face { .. } => Some(ContextPlace::Face),
+                    Sel::Edge { .. } => Some(ContextPlace::Edge),
+                    _ => sketch_of(s).map(|_| ContextPlace::Sketch),
+                }));
+            };
+            let world = crate::open_meshing::session_world(&app.session);
+            let is_dimension =
+                |id: &str| world.sketch(open).is_some_and(|s| s.sketch.constraints.iter().any(|c| c.id == id && c.kind.value().is_some()));
+            let places = distinct_places(selection.iter().map(|s| match s {
+                Sel::SketchCurve { sketch, .. } if sketch.is_none_or(|id| id == open) => Some(ContextPlace::SketchEntity),
+                // A brush stroke of the open sketch is picked as this.
+                Sel::ExternalSketchCurve { sketch, .. } if *sketch == open => Some(ContextPlace::SketchEntity),
+                Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => Some(ContextPlace::SketchEntity),
+                Sel::SketchConstraint { id } if is_dimension(id) => Some(ContextPlace::SketchDimension),
+                _ => None,
+            }));
+            // The menu is still the open sketch's when a click inside a closed shape selected its profile.
+            if places.is_empty() { vec![ContextPlace::OpenSketch] } else { places }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn distinct_places(places: impl Iterator<Item = Option<ContextPlace>>) -> Vec<ContextPlace> {
+    let mut distinct = Vec::new();
+    for place in places.flatten() {
+        if !distinct.contains(&place) {
+            distinct.push(place);
+        }
+    }
+    distinct
 }
 
 /// Resolve the picked face's creator, rather than the feature that first made its body.
@@ -3503,6 +3594,10 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
     if !item.enabled || item.is_sep() || item.is_heading() {
         return;
     }
+    if let Some(command) = item.id.strip_prefix(PLUGIN_ROW) {
+        crate::plugin_slots::begin(app, command);
+        return;
+    }
     let p = item.params.as_ref().unwrap_or(&Value::Null);
     let bodies = strs(p, "bodies");
     if crate::context_menu_view::run(app, item, p, &bodies, at)
@@ -4799,6 +4894,145 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    /// Installs one plugin per manifest `entries` list, as the folder scan finds them.
+    fn with_plugins(h: &mut crate::scenario::Harness, plugins: &[(&str, Value)]) {
+        let root = h.dir.join("context-plugins");
+        let _ = std::fs::remove_dir_all(&root);
+        for (id, entries) in plugins {
+            let package = root.join(id);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("entry.wasm"), []).unwrap();
+            let manifest = json!({"id":id,"name":id,"version":"1","capabilities":["commands@0.1"],
+                "runtime":{"module":"entry.wasm","commands":[],"entries":entries}});
+            std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+        }
+        h.app.session.plugin_state.plugins_dir = Some(root);
+        crate::plugin_slots::invalidate(&mut h.app);
+        crate::plugin_slots::refresh(&mut h.app);
+        crate::plugin_slots::wait_for_discovery(&mut h.app);
+    }
+
+    fn ids(menu: &[Item]) -> Vec<String> {
+        menu.iter().map(|i| i.id.clone()).collect()
+    }
+
+    /// The places whose entries `target`'s menu offers, from [`one_entry_per_place`].
+    fn offered(app: &SolveApp, target: &Target) -> Vec<String> {
+        let all = entries(app, target);
+        all.iter().filter_map(|i| i.id.strip_prefix("plugin_slot:places.")).map(str::to_owned).collect()
+    }
+
+    fn one_entry_per_place(h: &mut crate::scenario::Harness) {
+        let places = ["body", "face", "edge", "sketch", "open_sketch", "sketch_entity", "sketch_dimension"];
+        let entries: Vec<Value> = places.iter().map(|p| json!({"name": p.replace('_', "-"), "slots":[{"kind":"context","name":p}]})).collect();
+        with_plugins(h, &[("places", json!(entries))]);
+    }
+
+    #[test]
+    fn a_plugins_context_slot_adds_its_row_only_to_the_menu_of_its_place() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0],"body_name":"B"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = h.app.run("sketch.line", json!({"points":[[0,40],[20,47]],"connect":false,"infer":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.app.run("sketch.dimension", json!({"entities":[line],"value":30})).unwrap();
+        let glyphs = h.app.run("sketch.glyphs", json!({})).unwrap();
+        let dimension = glyphs["glyphs"].as_array().unwrap().iter().find(|g| g["param"].is_string()).unwrap()["id"].as_str().unwrap().to_owned();
+        let level = h.app.run("sketch.constrainer", json!({"entities":[line]})).unwrap()["constraint"].as_str().unwrap().to_owned();
+        one_entry_per_place(&mut h);
+
+        // In the open sketch.
+        let curve = Sel::SketchCurve { id: line.clone(), sketch: None };
+        let dimension = Sel::SketchConstraint { id: dimension };
+        for (selection, places) in [
+            (vec![], vec!["open-sketch"]),
+            (vec![curve.clone()], vec!["sketch-entity"]),
+            (vec![dimension.clone()], vec!["sketch-dimension"]),
+            (vec![dimension, curve], vec!["sketch-dimension", "sketch-entity"]),
+            (vec![Sel::ExternalSketchCurve { sketch, id: line.clone() }], vec!["sketch-entity"]),
+            (vec![Sel::SketchConstraint { id: level }], vec!["open-sketch"]),
+            (vec![Sel::Profile { sketch, index: 0 }], vec!["open-sketch"]),
+        ] {
+            h.app.session.selection = selection.clone();
+            assert_eq!(offered(&h.app, &Target::Viewport), places, "{selection:?}");
+        }
+
+        // Outside it.
+        h.app.session.selection.clear();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let body = |name: &str| Sel::Body { name: name.into() };
+        let face = Sel::Face { body: "A".into(), index: 0, point: cad_values::Vec3::new(5.0, 5.0, 0.0) };
+        let edge = Sel::Edge { body: "A".into(), index: 0, point: cad_values::Vec3::new(5.0, 0.0, 0.0) };
+        for (selection, places) in [
+            (vec![], vec![]),
+            (vec![body("A"), body("B")], vec!["body"]),
+            (vec![face.clone()], vec!["face"]),
+            (vec![edge.clone()], vec!["edge"]),
+            (vec![face, edge], vec!["face", "edge"]),
+            (vec![Sel::ExternalSketchCurve { sketch, id: line.clone() }], vec!["sketch"]),
+            (vec![Sel::Feature { id: sketch }], vec!["sketch"]),
+        ] {
+            h.app.session.selection = selection.clone();
+            assert_eq!(offered(&h.app, &Target::Viewport), places, "{selection:?}");
+        }
+
+        // A row of the Browser or History, only while the selection holds what the row is.
+        let (row_a, row_sketch, step) = (Target::Body { name: "A".into() }, Target::Sketch { id: sketch }, Target::Timeline { feature: sketch });
+        h.app.session.selection = vec![body("A")];
+        assert_eq!(offered(&h.app, &row_a), ["body"]);
+        assert!(offered(&h.app, &row_sketch).is_empty() && offered(&h.app, &step).is_empty());
+        h.app.session.selection = vec![body("B"), Sel::Feature { id: sketch }];
+        assert!(offered(&h.app, &row_a).is_empty());
+        assert_eq!((offered(&h.app, &row_sketch), offered(&h.app, &step)), (vec!["sketch".into()], vec!["sketch".into()]));
+        for part in [Sel::ExternalSketchCurve { sketch, id: line }, Sel::Profile { sketch, index: 0 }] {
+            h.app.session.selection = vec![part];
+            assert_eq!(offered(&h.app, &row_sketch), ["sketch"], "its row stays selected while a part of it is");
+        }
+        h.app.run("select.all", json!({})).unwrap();
+        assert_eq!(offered(&h.app, &row_a), ["body"]);
+    }
+
+    #[test]
+    fn plugin_rows_come_after_the_menus_own_and_only_from_enabled_plugins_with_the_slot() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "A".into() }];
+        let own = ids(&items(&h.app, &Target::Viewport));
+        with_plugins(&mut h, &[("older", json!([{"name":"make","slots":[{"kind":"menu","name":"File"},{"kind":"ribbon","name":"Inspect"}]}]))]);
+        assert_eq!(ids(&items(&h.app, &Target::Viewport)), own, "a plugin without the slot changes no menu");
+
+        with_plugins(&mut h, &[("tidy", json!([{"name":"run","slots":[{"kind":"context","name":"body","label":"Tidy up"}]}]))]);
+        let menu = items(&h.app, &Target::Viewport);
+        let (kept, added) = menu.split_at(own.len());
+        assert_eq!(ids(kept), own);
+        assert_eq!(ids(added), ["-", "plugin_slot:tidy.run"]);
+        assert_eq!(added[1].label, "tidy · Tidy up");
+        assert_eq!(&*added[1].icon, crate::plugin_slots::items(&h.app, crate::plugin_slots::Slot::Context(ContextPlace::Body))[0].icon);
+
+        h.app.preferences.disabled_plugins.insert("tidy".into());
+        assert_eq!(ids(&items(&h.app, &Target::Viewport)), own);
+    }
+
+    #[test]
+    fn more_than_three_plugin_rows_fold_into_one_flyout() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "A".into() }];
+        let own = items(&h.app, &Target::Viewport).len();
+        let entries = |n: usize| -> Value {
+            (0..n).map(|i| json!({"name":format!("e{i}"),"slots":[{"kind":"context","name":"body"},{"kind":"context","name":"face"}]})).collect()
+        };
+        let added = |h: &crate::scenario::Harness| items(&h.app, &Target::Viewport).split_off(own);
+        with_plugins(&mut h, &[("few", entries(3))]);
+        assert_eq!(added(&h).len(), 4, "a separator and three rows");
+        with_plugins(&mut h, &[("few", entries(3)), ("more", entries(1))]);
+        let rows = added(&h);
+        assert_eq!((rows.len(), rows[1].children.len()), (2, 4), "a separator and one flyout");
+    }
 
     /// #28152: Show/Hide on a construction row changes only the plane when a body has its name,
     /// from the plane's own menu and from its Features row menu.

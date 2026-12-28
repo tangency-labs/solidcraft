@@ -440,11 +440,49 @@ Plugins declare placement in their manifests and supply no widget, menu or ribbo
 | Any other `menu` name | No host menu item; the entry remains in the Plugins menu |
 | `ribbon` named for a Design ribbon tab other than Model | A group named for the plugin in that tab |
 | `ribbon` named Model, or any other name | No button besides the entry's own in the Model tab's Plugins group, which [`model_group`](#button-and-menu-labels) can turn off |
+| `context` named for a [place](#context-menu-entries) | The context menu that a right-click opens on that place |
 
 The Design tab names are Model, Surface, Assemble, Insert, Inspect, Manage, View, Sketch,
 Sheet Metal and Weldments. Existing tab visibility and workspace rules still apply.
 For example, `{"kind":"menu","name":"File"}` places an entry in File;
 `{"kind":"ribbon","name":"Model"}` places it in Model.
+
+### Context menu entries
+
+A `context` slot puts a command entry in the menu a right-click opens. Its `name` is the place:
+
+| `name` | The menu of | What `selection.get` reports (`kind`) |
+|---|---|---|
+| `body` | A body, in the Browser, or in the view while bodies are what a click selects | `body` |
+| `face` | A face | `face` |
+| `edge` | An edge | `edge` |
+| `sketch` | A sketch that is not open: its curves, points and profiles in the view, or its row in the Browser or History | `external_sketch_curve`, `external_sketch_point`, `placed_sketch_point` or `profile`, with the sketch's id in `sketch`; or `feature`, with it in `id` |
+| `open_sketch` | The sketch being edited, with none of its points, curves or dimensions selected | Nothing, or something else, such as the `profile` that a click inside a closed shape selects |
+| `sketch_entity` | A point, midpoint or curve of the sketch being edited | `sketch_curve`, `sketch_point` or `sketch_midpoint`; `external_sketch_curve` for a brush stroke |
+| `sketch_dimension` | A dimension of the sketch being edited | `sketch_constraint` |
+
+```json
+"slots": [
+  {"kind": "context", "name": "sketch_dimension", "label": "Tidy dimensions"},
+  {"kind": "context", "name": "open_sketch", "label": "Tidy dimensions"}
+]
+```
+
+A right-click selects what is under the pointer, or keeps the selection when that is already part
+of it. The entry reads what was clicked with `selection.get`, which can hold several items, and of
+several kinds: a menu opened on a selected face and edge offers both the `face` and the `edge`
+entries. After Select All in a design with more than 10,000 bodies, `selection.get` lists none of
+them, so no `body` entry is offered.
+The Drawing and Render workspaces' menus offer no plugin entries.
+
+The rows are the last ones of the menu, with the entry's [icon](#icons-and-pictures) and the plugin's
+name. More than three fold into one **Plugins** submenu. A click does what the entry's button does: it
+opens the entry's dialog, or runs the entry when its schema says `"x-solidcraft-dialog": false`.
+
+An unknown place makes the manifest invalid, as does a `context` slot on an importer or exporter.
+A `context` slot does not bring an entry that only serves a docked panel into the **Plugins** menu.
+SolidCraft 0.75.0 and older refuse a manifest that has one, so the plugin does not load there; set
+[`min_host_version`](#versions) to match.
 
 ### Button and menu labels
 
@@ -464,7 +502,7 @@ A button in the Model tab's **Plugins** group shows the first of these that is s
 5. the plugin's name, for a plugin with one entry;
 6. the entry's name.
 
-An item in another tab, or in the File or Help menu, shows that slot's `label`, else the entry's
+An item in another tab, in the File or Help menu, or in a context menu shows that slot's `label`, else the entry's
 `label`, else the entry's name.
 
 Rows in the Plugins menu and the entry's dialog show the first of these that is set: the entry's
@@ -1353,8 +1391,8 @@ relative path to an `.svg` file inside the package:
 ```
 
 - At the top of a command or importer entry's `input_schema` it is the entry's icon: its ribbon
-  button, its rows in the Plugins, File and Help menus, and its dialog's header. Without one the
-  entry has the generic plugin icon. Importers use the same image checks and fallback as commands.
+  button, its rows in the Plugins, File, Help and context menus, and its dialog's header. Without
+  one the entry has the generic plugin icon. Importers use the same image checks and fallback as commands.
 - On a `oneOf` option it is that option's picture in the dropdown. Pictures show when every option
   of the choice names one that passed the check below; otherwise the dropdown shows the titles alone.
 - The image is drawn like the app's own icons, and must be one: SolidCraft's icon SVG subset
