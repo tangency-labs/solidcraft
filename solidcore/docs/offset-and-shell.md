@@ -1169,22 +1169,25 @@ whose walls run along its normal (a drilled hole, a pocket, an outline) is swept
 prism and cut out of it, or keeps only what is inside it. So is a loop that a side hole breaks
 through, closed along the wall or on to the corner of the two walls beside the hole. A surface
 across the layer for each of those walls would double the cells, and the number of holes, pockets
-and corners a plate may have would be bounded. Outward the move is refused where a hole, or a post
-that leans over it, has taken a wall at the old plane, all of it or a part, that would stand again
-further out, or the whole wall that a floor beside it ended at, unless the hole or the post still
-covers that wall's place at the new height, or an edge beside the hole shows that the wall ends
-there: at a step's floor (not where the hole ends, at that place along it or next to it, on either
-side, at a face that looks down, the roof of a groove: the wall may go on over it), at the wall
-round the corner, or round the corner from a side that leans back (under the hole that edge goes on
-to the next face that ends at the hole, a step's end wall, and no further). A hole goes on past a
-pocket, to the walls behind it, also where a step of another radius or only its pointed end is left
-there. The move is refused too where two leaning sides of a hole meet past the old plane and a rib
-shows only one of them there. Without an event the local operation builds it. The local operation is
-not tried after the Booleans, nor they after it: a move the chosen one cannot build is refused, with
-the Booleans' own error where they fail, else naming the distance at which the surface beside it
-ends where that is the event (`OffsetRefusal::PastSide`). (Inside the Booleans, the body's own part
-is tried before the cells of the layer; and a whole cylinder wall moved as a ring, #27064, still
-gives way to the local operation where the ring fails once built.)
+and corners a plate may have would be bounded. Outward the move is left to the local operation where
+a hole, or a post that leans over it, has taken a wall at the old plane, all of it or a part, that
+would stand again further out, or the whole wall that a floor beside it ended at: the layer's cells
+are cut by the faces beside the moved one and do not know such a wall. Not where the hole or the
+post still covers that wall's place at the new height, or an edge beside the hole shows that the
+wall ends there: at a step's floor (but not where a face that looks down, the roof of a groove, is
+over that floor: the wall may go on over it), at the wall round the corner, or round the corner from
+a side that leans back (under the hole that edge goes on to the next face that ends at the hole, a
+step's end wall, and no further). A hole goes on past a pocket, to the walls behind it, also where a
+step of another radius or only its pointed end is left there. Nor does the layer take a move where
+two leaning sides of a hole meet past the old plane and a rib shows only one of them there. This is
+read off the body and the layer's cells before anything is added to the body, and errs to the local
+operation, which moves the face, or refuses, as it does without an event. Of the two ways one alone
+changes the body: the local operation is not tried after the Booleans with the body, nor they after
+it. A move the chosen one cannot build is refused, with the Booleans' own error where they fail,
+else naming the distance at which the surface beside it ends where that is the event
+(`OffsetRefusal::PastSide`). (Inside the Booleans, the body's own part is tried before the cells of
+the layer; and a whole cylinder wall moved as a ring, #27064, still gives way to the local operation
+where the ring fails once built.)
 
 A bore's wall can be cut into arcs by round holes that stand on its rim, parallel to it. While the
 moved wall still crosses the holes, the local operation trims them to it. Moved past them, it meets

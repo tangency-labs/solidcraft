@@ -65,6 +65,10 @@ pub enum FlatPast {
     RunsOver,
     /// The faces beside the moved ones do not close the layer.
     Open,
+    /// A hole beside the moved faces, or a post that leans over them, may hide a wall that would
+    /// go on over it ([`passes_a_wall`]), which the layer does not know: the general move's case.
+    /// The body tells it, before anything is added to it.
+    HidesAWall,
 }
 
 /// The layer's face on the old plane.
@@ -2008,61 +2012,26 @@ fn ends_at(b: &Brep, wall: FaceId, e: EdgeId, deck: &Deck) -> Result<bool> {
     Ok(false)
 }
 
-/// A face that looks down and that a deck ends at: the roof of a groove under a hole.
-struct Roof {
-    /// The middle of the edge between the two.
-    at: Point3,
-    /// The way from one end of that edge to the other, with no rise, and how far it goes to both
-    /// sides of `at`; `None` for an edge that has no such way.
-    along: Option<(Vec3, [f64; 2])>,
-}
-
-impl Roof {
-    /// The roofs that the `deck` ends at. A round hole is none: it comes down to the lowest line of
-    /// its cylinder.
-    fn of(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec<Self>> {
-        let mut roofs = Vec::new();
-        for &g in &deck.faces {
-            for e in face4::edges(b, g, None, false, None)? {
-                let Some(curve) = edge::curve(b, e)? else {
-                    continue;
-                };
-                let on = edge::interval(b, e)?;
-                let [at, start, end] = [0.5 * on.min() + 0.5 * on.max(), on.min(), on.max()]
-                    .map(|t| curve.evaluate_point(k, t));
-                let (at, way) = (at?, end? - start?);
-                let mut closes = false;
-                for f in edge::faces(b, e, None)? {
-                    closes = closes || !deck.faces.contains(&f) && looks_down(k, b, m, at, f)?;
+/// The middles of the edges at which the `deck` ends at a face that looks down: the roof of a groove
+/// under a hole. A round hole is none: it comes down to the lowest line of its cylinder.
+fn roofs(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec<Point3>> {
+    let mut roofs = Vec::new();
+    for &g in &deck.faces {
+        for e in face4::edges(b, g, None, false, None)? {
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let on = edge::interval(b, e)?;
+            let at = curve.evaluate_point(k, 0.5 * on.min() + 0.5 * on.max())?;
+            for f in edge::faces(b, e, None)? {
+                if !deck.faces.contains(&f) && looks_down(k, b, m, at, f)? {
+                    roofs.push(at);
+                    break;
                 }
-                if !closes {
-                    continue;
-                }
-                let along = match (way - m.n * way.dot(m.n)).unitize() {
-                    Ok(along) if way.length() > m.tol => {
-                        heights(k, b, e, at, along)?.map(|[from, to, ..]| (along, [from, to]))
-                    }
-                    _ => None,
-                };
-                roofs.push(Self { at, along });
             }
         }
-        Ok(roofs)
     }
-
-    /// Whether the edge `e`, at which a wall ends on its way up, is lower than this roof and beside
-    /// it, or next to it along the hole (the hole has taken all of the roof over `e` itself): there
-    /// the wall goes on over the roof. A roof further along the hole says nothing of it.
-    fn is_over(&self, k: &Kernel, b: &Brep, m: &Moved<'_>, e: EdgeId) -> Result<bool> {
-        if heights(k, b, e, self.at, m.n)?.is_none_or(|[low, ..]| low >= -m.tol) {
-            return Ok(false);
-        }
-        let Some((way, [from, to])) = self.along else {
-            return Ok(true);
-        };
-        Ok(heights(k, b, e, self.at, way)?
-            .is_none_or(|[low, high, ..]| high.min(to) - low.max(from) >= -m.tol))
-    }
+    Ok(roofs)
 }
 
 /// Whether the face `f` looks down at the point `at` of it, and is no round hole.
@@ -2083,12 +2052,12 @@ fn looks_down(k: &Kernel, b: &mut Brep, m: &Moved<'_>, at: Point3, f: FaceId) ->
 
 /// The walls that end at the `deck` on the way up, or at a face that leans over them on the way
 /// there. At a floor beside the deck a wall has ended in the open, and so has one round the corner
-/// from a side that leans back; but not under a [`Roof`] that the deck ends at. That one tells of
-/// the walls below it wherever they end, for the way to them may lead past the moved faces: along a
-/// groove that is open above on both sides of a bridge.
+/// from a side that leans back; but not below one of the [`roofs`] that the deck ends at, wherever
+/// on the body: the wall may go on over the roof, and the way to it may lead past the moved faces,
+/// along a groove that is open above on both sides of a bridge.
 fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec<Hidden>> {
     let mut hidden: Vec<Hidden> = Vec::new();
-    let roofs = Roof::of(k, b, m, deck)?;
+    let roofs = roofs(k, b, m, deck)?;
     let (mut seen, mut next) = (deck.faces.clone(), deck.faces.clone());
     while let Some(g) = next.pop() {
         for e in face4::edges(b, g, None, false, None)? {
@@ -2117,8 +2086,9 @@ fn hidden_by(k: &Kernel, b: &mut Brep, m: &Moved<'_>, deck: &Deck) -> Result<Vec
         let leans_back = between && up.is_some_and(|up| up > 1e-9);
         for e in face4::edges(b, g, None, false, None)? {
             let mut goes_on = false;
-            for over in &roofs {
-                goes_on = goes_on || leans_back && over.is_over(k, b, m, e)?;
+            for &roof in roofs.iter().filter(|_| leans_back) {
+                let height = heights(k, b, e, roof, m.n)?;
+                goes_on = goes_on || height.is_some_and(|[low, ..]| low < -m.tol);
             }
             if at >= near && !goes_on {
                 continue;
@@ -2421,7 +2391,8 @@ fn can_be(
 /// So does a hole that no moved face has an edge on ([`stumps`]).
 ///
 /// Such a hole or post is a [`Deck`]. The faces told of here are those of a deck and those that
-/// end under it.
+/// end under it. In doubt the answer is yes: the general move then takes the faces, as it does
+/// where nothing ends on the way ([`FlatPast::HidesAWall`]).
 fn passes_a_wall(
     k: &Kernel,
     b: &mut Brep,
@@ -2767,7 +2738,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, depth: f64
     // told by whole cells: the pieces taken out of them below can hold the strip between a hole
     // that closes and a pocket's side that comes back beside it
     if m.adds && passes_a_wall(k, b, m, &tools, &mut cells, None, depth)? {
-        return Ok(Found::Answer(None));
+        return Ok(Found::Answer(Some(FlatPast::HidesAWall)));
     }
     // where each cell stands on the old plane: on a moved face, off them, or not at all
     let mut taken: Vec<Option<Option<FaceId>>> = Vec::new();
@@ -3025,7 +2996,7 @@ fn cells_on(k: &mut Kernel, b: &mut Brep, m: &Moved<'_>, layer: Brep, depth: f64
     let standing: Vec<bool> = taken.iter().map(|on| on.flatten().is_some()).collect();
     let stand = Some((&supports[..], &standing[..]));
     if m.adds && passes_a_wall(k, b, m, &tools, &mut cells, stand, depth)? {
-        return Ok(Found::Answer(None));
+        return Ok(Found::Answer(Some(FlatPast::HidesAWall)));
     }
     // A cell that stands beside them at the plane with a piece that does not reach it (past
     // where two of the surfaces cross, the other piece far on the other side) is told by that

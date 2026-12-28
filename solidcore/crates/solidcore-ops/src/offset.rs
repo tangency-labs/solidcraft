@@ -1129,27 +1129,34 @@ pub fn offset_faces_with(
         }
         // (#33705) Flat faces that pass a place where the faces of the body no longer meet as
         // they did (one beside them ends, two of their edges meet) move by Booleans with the
-        // layer they sweep; all others move the general way. Which it is the shape says, before
-        // either is begun: the general move is not tried after the layer's Booleans, nor they
-        // after it, and what they refuse with is the call's answer. (The ring below, #27064,
-        // still gives way to the general move where it fails once built, as it did before.)
+        // layer they sweep; all others move the general way, and so do those where a hole hides
+        // a wall that the layer's cells do not know (#33940). Which it is the shape says, before
+        // the body is changed: the general move is not tried after the layer's Booleans with it,
+        // nor they after it, and what they refuse with is the call's answer. (The ring below,
+        // #27064, still gives way to the general move where it fails once built, as it did
+        // before.)
         let event = if only == 0 {
             flat_event(k, b, &picked, distance, room.is_ok())?
         } else {
             Some(FlatEvent::EdgeEnds)
         };
-        let past = event.is_some();
+        let mut past = event.is_some();
         if let Some(event) = event {
-            let answer = match offset_flat_past_neighbours(k, b, &picked, distance, only != 2) {
-                Ok(answer) => answer,
+            match offset_flat_past_neighbours(k, b, &picked, distance, only != 2) {
+                Ok(Some(FlatPast::Moved)) => {}
+                // a wall the body does not show there: the layer is not begun
+                Ok(Some(FlatPast::HidesAWall)) if only == 0 => past = false,
+                Ok(answer) => {
+                    let face = faces.first().copied();
+                    return Ok(Err(event_refused(event, answer, room, face, distance)));
+                }
                 Err(e) => return Ok(Err(status(e, &in_order(order)))),
-            };
-            if !matches!(answer, Some(FlatPast::Moved)) {
-                let face = faces.first().copied();
-                return Ok(Err(event_refused(event, answer, room, face, distance)));
             }
-        } else if let Err(e) = room {
-            return Ok(Err(e));
+        }
+        if !past {
+            if let Err(e) = room {
+                return Ok(Err(e));
+            }
         }
         // (#27064) a whole cylinder wall between two planes square to its axis (a drilled hole,
         // a turned boss) moves by one Boolean with the ring between its radii, not by the
