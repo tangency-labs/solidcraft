@@ -756,7 +756,7 @@ mod tests {
                     .iter()
                     .all(|c| height_over(&plane, *c).abs() < 1e-12)
             );
-            let area = crate::vector::length(cross(
+            let area = length(cross(
                 sub(corners[1], corners[0]),
                 sub(corners[3], corners[0]),
             ));
