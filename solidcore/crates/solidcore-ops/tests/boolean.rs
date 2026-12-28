@@ -9840,6 +9840,34 @@ fn coincident_vertices_of_bodies_touching_at_a_point_are_not_glued() {
     assert_eq!(r.counts().unwrap(), [12, 24, 16]);
 }
 
+/// Two fillet beads of SolidCraft's own weld builder (a tube 33.7 mm across set 21.2 mm off the axis
+/// of one 76.1 mm across), each other's mirror image about x = 0 and 0.28 mm apart, 8 fitted faces
+/// each. Their tolerances differ by 2e-15, so the list unites them with the full boolean. The ray
+/// along x from a point on an edge of the first meets the same edge of the second, 25 mm on: the
+/// point was read as inside it and the union was the second solid alone, without an error. That is
+/// the order a, b; b, a was never seen to fail. Both must be there: 16 faces, 2 solids and the two
+/// volumes together.
+#[test]
+fn union_all_keeps_both_of_two_mirrored_fitted_solids() {
+    all_fixes();
+    let pair = || {
+        [
+            smb_gz(include_bytes!("data/mirrored_fitted_solids_a.smb.gz")),
+            smb_gz(include_bytes!("data/mirrored_fitted_solids_b.smb.gz")),
+        ]
+    };
+    let [a, b] = pair();
+    let [c, d] = pair();
+    let want = volume(&a) + volume(&b);
+    for (order, given) in [("a, b", vec![a, b]), ("b, a", vec![d, c])] {
+        let made = union_all(given).unwrap_or_else(|e| panic!("{order}: {e:?}"));
+        assert_eq!(made.solid_count().unwrap(), 2, "{order}");
+        assert_eq!(made.counts().unwrap()[0], 16, "{order}");
+        let v = volume(&made);
+        assert!(near(v, want), "{order}: {v} of {want}");
+    }
+}
+
 #[test]
 fn union_all_mixed_touching_and_apart_preserves_volume_solids_and_validity() {
     let mut bodies = vec![
