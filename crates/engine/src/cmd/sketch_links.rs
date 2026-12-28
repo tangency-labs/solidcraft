@@ -906,6 +906,9 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.curve_edges.clear();
     }
     sk.set_link_wires(&link, &wires)?;
+    if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
+        l.wire_pieces = new.wire_pieces;
+    }
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);

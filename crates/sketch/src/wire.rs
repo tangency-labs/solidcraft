@@ -7,7 +7,7 @@ use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 
-use crate::link::{Link, LinkGeom, LinkKind, LinkSource};
+use crate::link::{Link, LinkGeom, LinkKind, LinkSource, WirePlace};
 use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
 use crate::wire_blend::WireBlend;
 use crate::wire_solve::{WireConstraintKind, WirePoint};
@@ -507,15 +507,47 @@ impl Sketch {
 
     /// Replace a link's wires (ids are kept in order; extra wires get new ids).
     pub fn set_link_wires(&mut self, id: &str, wires: &[Vec<Vec3>]) -> Result<()> {
-        if self.link(id).is_none() {
+        self.set_link_wires_placed(id, wires, &[])
+    }
+
+    /// [`Self::set_link_wires`] for the wires of a projection onto a face, each with its place
+    /// (none: ids are kept in order). A link with as many wires as before keeps their ids in order,
+    /// and so does one saved without its wires' pieces ([`Link::wire_pieces`]), in the order of the
+    /// curves in sight: where two of them have become one, those after them keep their ids and the
+    /// second one's id is gone. Otherwise a wire keeps the id of the one it shares a piece with.
+    pub fn set_link_wires_placed(&mut self, id: &str, wires: &[Vec<Vec3>], places: &[WirePlace]) -> Result<()> {
+        let Some(link) = self.link(id) else {
             return Err(SketchError::Unknown(id.into()));
-        }
+        };
+        let held = link.wire_pieces.clone();
         let ws = clean_wires(wires)?;
         self.wire_budget(Some(id), ws.len(), ws.iter().map(Vec::len).sum())?;
         let old: Vec<String> = self.link_wires(id).iter().filter_map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
+        // (a wire deleted since leaves the others' pieces untold)
+        let held = if held.len() == old.len() { held } else { Vec::new() };
+        let before: Vec<Option<usize>> = if held.is_empty() {
+            (0..ws.len()).map(|k| Some(places.get(k).map_or(k, |p| p.in_sight))).collect()
+        } else if places.is_empty() || old.len() == ws.len() {
+            (0..ws.len()).map(Some).collect()
+        } else {
+            let mut had: std::collections::BTreeMap<usize, usize> =
+                held.iter().enumerate().flat_map(|(i, pieces)| pieces.iter().map(move |piece| (*piece, i))).collect();
+            places
+                .iter()
+                .map(|p| {
+                    let i = p.pieces.iter().find_map(|piece| had.get(piece).copied())?;
+                    // (each id once: the first wire of one that came apart)
+                    had.retain(|_, wire| *wire != i);
+                    Some(i)
+                })
+                .collect()
+        };
+        if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
+            link.wire_pieces = places.iter().map(|p| p.pieces.clone()).collect();
+        }
         self.wires.retain(|w| w.link.as_deref() != Some(id));
         for (k, pts) in ws.into_iter().enumerate() {
-            let wid = match old.get(k) {
+            let wid = match before.get(k).copied().flatten().and_then(|i| old.get(i)) {
                 Some(o) => o.clone(),
                 None => self.fresh(if pts.len() == 1 { "q" } else { "w" })?,
             };
@@ -1333,5 +1365,65 @@ mod tests {
         sk.add_drawn_arc_in(&[Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)], WireSpace::World).unwrap();
         sk.wires[0].arc.as_mut().unwrap().radius = 1.0; // claims a circle its ends are not on
         assert!(sk.validate_wires().is_err());
+    }
+
+    /// #41363: a projection onto a face whose curves are `made`, each the pieces it is made of and its
+    /// index among the curves in sight, put on link `id`: the ids the curves have then.
+    fn placed(sk: &mut Sketch, id: &str, made: &[(usize, &[usize])]) -> Vec<String> {
+        let wires: Vec<Vec<Vec3>> = (0..made.len()).map(|k| vec![Vec3::new(k as f64, 0.0, 0.0), Vec3::new(k as f64, 1.0, 0.0)]).collect();
+        let places: Vec<WirePlace> = made.iter().map(|(in_sight, pieces)| WirePlace { in_sight: *in_sight, pieces: pieces.to_vec() }).collect();
+        sk.set_link_wires_placed(id, &wires, &places).unwrap();
+        sk.link_wires(id).iter().map(|i| sk.wires[*i].id.clone()).collect()
+    }
+
+    /// A link with `n` 3D curves as a build before #41363 saved it.
+    fn saved_link(n: usize) -> (Sketch, String) {
+        let mut sk = Sketch::new();
+        let wires: Vec<Vec<Vec3>> = (0..n).map(|k| vec![Vec3::new(k as f64, 0.0, 0.0), Vec3::new(k as f64, 1.0, 0.0)]).collect();
+        let id = sk.add_link_with_wires(LinkKind::Project, LinkSource::SketchPoint { sketch: 1, point: "p1".into() }, &[], &wires).unwrap();
+        (sk, id)
+    }
+
+    /// Four curves saved before; the first three are one now, by hidden pieces between them. The last
+    /// keeps its own id, not the second one's, and the ids stay when the design is saved with the
+    /// pieces and read again, also when the hidden pieces come into sight.
+    #[test]
+    fn curves_after_joined_ones_keep_their_ids() {
+        let (mut sk, id) = saved_link(4);
+        let joined: &[(usize, &[usize])] = &[(0, &[0, 2, 4, 1, 3]), (3, &[6])];
+        assert_eq!(placed(&mut sk, &id, joined), ["w1", "w4"]);
+        let mut sk: Sketch = serde_json::from_str(&serde_json::to_string(&sk).unwrap()).unwrap();
+        assert_eq!(placed(&mut sk, &id, joined), ["w1", "w4"]);
+        assert_eq!(placed(&mut sk, &id, &[(0, &[0, 1, 2, 3, 4]), (1, &[6])]), ["w1", "w4"]);
+    }
+
+    /// A joined curve comes apart: its first part keeps the id, the others get ids no curve had, and
+    /// the curve after them keeps its own. Joined again, all is as before. A piece that was in no
+    /// curve and is one of its own now takes no other's id.
+    #[test]
+    fn a_curve_that_comes_apart_leaves_the_others_ids() {
+        let (mut sk, id) = saved_link(4);
+        let joined: &[(usize, &[usize])] = &[(0, &[0, 2, 4, 1, 3]), (3, &[6])];
+        placed(&mut sk, &id, joined);
+        let apart = placed(&mut sk, &id, &[(0, &[0, 1, 2]), (1, &[4]), (2, &[6])]);
+        assert_eq!((apart[0].as_str(), apart[2].as_str()), ("w1", "w4"));
+        assert!(!["w1", "w2", "w3", "w4"].contains(&apart[1].as_str()), "{apart:?}");
+        assert_eq!(placed(&mut sk, &id, joined), ["w1", "w4"]);
+        let more = placed(&mut sk, &id, &[(0, &[5]), (1, &[0, 2, 4, 1, 3]), (2, &[6])]);
+        assert_eq!((more[1].as_str(), more[2].as_str()), ("w1", "w4"));
+        assert!(!["w1", "w2", "w3", "w4"].contains(&more[0].as_str()), "{more:?}");
+    }
+
+    /// Without joined curves a link saved before keeps its ids in order, and so does one whose wires
+    /// carry no pieces.
+    #[test]
+    fn curves_that_are_not_joined_keep_their_ids_in_order() {
+        let (mut sk, id) = saved_link(3);
+        assert_eq!(placed(&mut sk, &id, &[(0, &[0]), (1, &[2])]), ["w1", "w2"]);
+        let (mut sk, id) = saved_link(3);
+        let wires = vec![vec![Vec3::ZERO, Vec3::X]; 2];
+        sk.set_link_wires(&id, &wires).unwrap();
+        assert_eq!(sk.link_wires(&id).iter().map(|i| sk.wires[*i].id.as_str()).collect::<Vec<_>>(), ["w1", "w2"]);
+        assert!(sk.link(&id).unwrap().wire_pieces.is_empty());
     }
 }

@@ -20,6 +20,9 @@
   "ja": {
     "ui.project_surface_part_hidden": "曲線の一部を省きました：ボディの別の面が手前にあります。"
   },
+  "ko": {
+    "ui.project_surface_part_hidden": "곡선의 일부를 제외했습니다: 바디의 다른 면이 그 앞에 있습니다."
+  },
   "vi": {
     "ui.project_surface_part_hidden": "Một phần của đường cong đã bị bỏ qua: một mặt khác của khối nằm phía trước."
   },

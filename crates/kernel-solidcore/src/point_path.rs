@@ -418,9 +418,10 @@ fn middle((curve, [a, b]): &(brep::Curve, [f64; 2])) -> Result<Vec3> {
 /// middle meets the face.
 pub fn projection_leaves_body(body: &Body, face: usize, piece: &(brep::Curve, [f64; 2]), direction: Vec3) -> Result<Option<bool>> {
     let mid = middle(piece)?;
-    let start = mid - direction * (2.0 * body.size().max(1e-9));
-    let ahead = start.dist(mid);
-    let hits = body.face_hits_by_ray(start.into(), direction.into())?;
+    // (from outside the body: `direction` is unit, so the middle lies `ahead` from there)
+    let ahead = 2.0 * body.size().max(1e-9);
+    let Some(start) = solidcore_ops::measure::point_along_line(mid.into(), direction.into(), -ahead) else { return Ok(None) };
+    let hits = body.face_hits_by_ray(start, direction.into())?;
     let on_face = hits.iter().filter(|h| h.face == face).min_by(|p, q| (p.distance - ahead).abs().total_cmp(&(q.distance - ahead).abs()));
     let Some(on_face) = on_face else { return Ok(None) };
     let normal = body.face_normal_at(face, on_face.point.into())?;

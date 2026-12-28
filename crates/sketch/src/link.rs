@@ -462,6 +462,18 @@ impl SectionReading {
     }
 }
 
+/// Where a wire of a projection onto a face comes from, by which it keeps its id
+/// ([`Sketch::set_link_wires_placed`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WirePlace {
+    /// Its index among the curves in sight alone, as a link saved before #41363 holds them: where
+    /// hidden pieces join two of those, the index of the first, and the other's is no wire's.
+    pub in_sight: usize,
+    /// The numbers of the pieces it is made of, counted over all the pieces of the projection,
+    /// hidden or not.
+    pub pieces: Vec<usize>,
+}
+
 /// One link and its state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Link {
@@ -536,6 +548,12 @@ pub struct Link {
     /// follow edits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scan_fit: bool,
+    /// For a projection onto a face: the pieces of the projection each of the link's 3D curves is
+    /// made of ([`WirePlace::pieces`]), in the order of [`Sketch::link_wires`]. By them a curve keeps
+    /// its id when the link is read again and pieces are joined or come apart, as they are hidden
+    /// or come into sight (#41363). Empty on a link saved before, and on every other link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wire_pieces: Vec<Vec<usize>>,
     /// How the link's section is read.
     #[serde(default, skip_serializing_if = "SectionReading::is_exact")]
     pub section: SectionReading,
@@ -612,6 +630,7 @@ impl Link {
             hidden: false,
             omit_edges: Vec::new(),
             scan_fit: false,
+            wire_pieces: Vec::new(),
             section: SectionReading::Exact,
             read_planes: None,
         }

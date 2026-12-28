@@ -184,6 +184,7 @@ pub use link::SectionReading;
 pub use link::SketchPlacement;
 pub use link::SurfaceDirection;
 pub use link::TextExprs;
+pub use link::WirePlace;
 pub use link::sketch_axis_geom;
 pub use model::AddedMark;
 pub use model::CEILING_CONSTRAINTS;

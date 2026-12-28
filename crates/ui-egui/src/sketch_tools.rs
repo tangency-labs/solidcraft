@@ -2638,36 +2638,37 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
     match app.run(cmd, params) {
         Ok(v) => {
             tool.picks.clear();
-            let left_out: Vec<&str> = v
-                .get("skipped")
-                .and_then(Value::as_array)
-                .map(|s| s.iter().filter_map(|c| c.get("curve").and_then(Value::as_str)).collect())
-                .unwrap_or_default();
-            // A curve the face's surface could not be continued far enough for stops short of its
-            // end: say so, unless curves were left out, which is said instead.
-            let cut = v.get("cut_at_edge").and_then(Value::as_array).is_some_and(|cut| !cut.is_empty());
-            let hidden = v.get("part_hidden").and_then(Value::as_array).is_some_and(|hidden| !hidden.is_empty());
-            if left_out.is_empty() && hidden {
-                let text = tr!(app, "ui.project_surface_part_hidden").to_string();
-                app.set_status(text, false);
-            } else if left_out.is_empty() && cut {
-                let text = tr!(app, "ui.project_surface_cut_at_edge").to_string();
-                app.set_status(text, false);
-            } else if left_out.is_empty() {
-                app.set_tool_hint(project_to_surface_hint(app, tool));
-            } else {
-                let landed = v.get("links").and_then(Value::as_array).map_or(0, Vec::len).to_string();
-                let count = left_out.len().to_string();
-                let curves = left_out.join(", ");
+            match projected_notice(app, &v) {
                 // Curve ids are names, so the text is shown as built.
-                app.set_localized_status(
-                    tr!(app, "sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &curves).to_string(),
-                    true,
-                );
+                Some((notice, missed)) => app.set_localized_status(notice, missed),
+                None => app.set_tool_hint(project_to_surface_hint(app, tool)),
             }
         }
         Err(e) => app.set_status(e, true),
     }
+}
+
+/// What to say about curves that `sketch.project_to_surface` made (`made`, its answer) and did not make
+/// whole, and whether some missed the face: what is missing of the curves that landed (a part hidden by
+/// another face of the body, the end of one the face's surface could not be continued far enough for),
+/// then the curves that missed the face, each said. `None` when nothing is missing.
+fn projected_notice(app: &SolveApp, made: &Value) -> Option<(String, bool)> {
+    let listed = |what: &str| made.get(what).and_then(Value::as_array).filter(|list| !list.is_empty());
+    let mut notes: Vec<String> = Vec::new();
+    if listed("part_hidden").is_some() {
+        notes.push(tr!(app, "ui.project_surface_part_hidden").to_string());
+    }
+    if listed("cut_at_edge").is_some() {
+        notes.push(tr!(app, "ui.project_surface_cut_at_edge").to_string());
+    }
+    let left_out: Vec<&str> = listed("skipped").into_iter().flatten().filter_map(|c| c.get("curve").and_then(Value::as_str)).collect();
+    if !left_out.is_empty() {
+        let landed = listed("links").map_or(0, Vec::len).to_string();
+        let count = left_out.len().to_string();
+        let curves = left_out.join(", ");
+        notes.push(tr!(app, "sketch.hint.project_to_surface.left_out", landed = &landed, count = &count, curves = &curves).to_string());
+    }
+    (!notes.is_empty()).then(|| (notes.join(" "), !left_out.is_empty()))
 }
 
 /// What Project to Surface asks for next: curves, or with curves picked, the face (or more).
@@ -5041,6 +5042,39 @@ mod project_surface_tests {
         h.frames(2);
         assert!(!super::surface_past_edge());
         h.step(&json!({"key": "Escape"})).unwrap();
+    }
+
+    /// #41363: a plate 60 x 20 x 10 with a bridge over x 40..50, and two lines above it: `l` along the
+    /// plate's middle, whose part under the bridge is left out, and `beside`, which misses the plate.
+    /// The status line says both, the hidden part first.
+    #[test]
+    fn a_hidden_part_and_a_curve_that_misses_are_both_said() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        // (a hole through the plate: the piece the bridge hides runs on from no other)
+        h.app.run("solid.box", json!({"corner": [25, 5, -1], "length": 10, "width": 10, "height": 12, "operation": "cut"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [40, -5, 5], "length": 10, "width": 5, "height": 25, "operation": "join"})).unwrap();
+        h.app.run("solid.box", json!({"corner": [40, -5, 20], "length": 10, "width": 20, "height": 10, "operation": "join"})).unwrap();
+        let src = h.app.run("sketch.create", json!({"plane": "XY", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[5, 10], [55, 10]], "ids": ["l"]})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[5, 50], [55, 50]], "ids": ["beside"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 60})).unwrap();
+        super::set_surface_along_curves(false);
+        super::set_surface_past_edge(false);
+        h.call("ui.view", json!({"view": "top"}));
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+        for curve in ["l", "beside"] {
+            h.app.tool.as_mut().unwrap().picks.push(json!({"sketch": src, "curve": curve}).to_string());
+        }
+        h.app.tool.as_mut().unwrap().picks.push("|".into());
+        h.step(&json!({"click": {"world": [10, 3, 10]}})).unwrap();
+        h.settle();
+        let (said, _, error) = h.app.status.clone().unwrap();
+        let hidden = said.find("another face of the body lies in front of it");
+        let missed = said.find("beside");
+        assert!(error && hidden.is_some() && hidden < missed, "{said}");
     }
 
     /// Project to Surface without the right-click: with curves of another sketch picked, a click

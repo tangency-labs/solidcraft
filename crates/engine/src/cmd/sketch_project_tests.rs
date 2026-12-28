@@ -4663,6 +4663,84 @@ fn a_projection_cut_short_by_0_73_0_opens_as_saved_and_keeps_its_name() {
     assert_eq!(wires, ["w1"]);
 }
 
+/// The id and length of each 3D curve of sketch `name`.
+fn named_wires(s: &Session, name: &str) -> Vec<(String, f64)> {
+    let length = |c: &solidcraft_sketch::WireCurve| -> f64 { solidcraft_kernel::curves::length_and_midpoint(&c.curve, Some(c.interval)).unwrap().0 };
+    let st = s.model.state();
+    let sketch = &st.sketches.iter().find(|k| k.name == name).unwrap().sketch;
+    sketch.wires.iter().map(|w| (w.id.clone(), w.exact.iter().map(length).sum())).collect()
+}
+
+/// #41363: `projected-spline-in-tube-0.75.0.sc` was saved by SolidCraft 0.75.0. A spline on a plane at
+/// x = 21, between the bore (radius 20) and the outer wall (23) of a tube, and the outer wall hides
+/// pieces of its projection onto the bore: 0.75.0 kept w1 to w4, with pipes of 1 mm along w1, w2 and w4. The first three are one curve now, named w1. The curve named w4 stays the one it
+/// was, and its pipe with it; the pipe along w2, which is gone, says so and is not put on another.
+#[test]
+fn curves_after_a_joined_one_keep_their_names_in_a_design_saved_by_0_75_0() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-spline-in-tube-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session, name: &str| {
+        let measured = run(s, "inspect.measure", json!({}));
+        measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap()["volume_mm3"].as_f64().unwrap()
+    };
+    let saved: Vec<f64> = ["Rib-w1", "Rib-w2", "Rib-w4"].iter().map(|n| volume(&mut s, n)).collect();
+    s.settle_recheck(true);
+    run(&mut s, "edit.undo", json!({}));
+    let wires = named_wires(&s, "Prj");
+    assert_eq!(wires.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["w1", "w4"], "{wires:?}");
+    // (the saved pipes are as long as their curves: w1 now holds the old w1 and w2 and more, w4 is as it was)
+    let area = std::f64::consts::FRAC_PI_4;
+    assert!(wires[0].1 > (saved[0] + saved[1]) / area, "{wires:?} against {saved:?}");
+    assert!((wires[1].1 - saved[2] / area).abs() < 0.01, "{wires:?} against {saved:?}");
+    assert!((volume(&mut s, "Rib-w4") - saved[2]).abs() < 0.01, "the pipe on w4");
+    let errors: Vec<&String> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(errors.len() == 1 && errors[0].contains("w2"), "{errors:?}");
+}
+
+/// #41363: the same spline and tube, projected by this build, with the spline's plane at a parameter's
+/// offset. At 21 the outer wall hides pieces of the curve, and it lands as w1 and w2. At 15 nothing is
+/// hidden and the first curve comes apart: its first part is still w1, w2 is still
+/// the curve it was, and the new one has a new name. Back at 21, and saved and opened again, the names
+/// are as they were.
+#[test]
+fn a_curve_that_comes_apart_keeps_the_names_of_the_others() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "off", "expression": "21"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 23, "height": 50, "axis": [0, 0, 1], "operation": "new", "body_name": "T"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 20, "height": 52, "axis": [0, 0, 1], "operation": "cut", "targets": ["T"]}));
+    let src = run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": "off", "name": "Src"}))["sketch"].as_u64().unwrap();
+    let points = [[4, 8], [1, 12], [-6, 15], [-15, 20], [-6, 25], [1, 28], [4, 33], [4, 42], [5, 54], [7, 56], [8, 44], [8, 30]];
+    let spline = run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 100, "name": "Prj"}));
+    run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "s1"}], "face": [20, 0, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = named_wires(&s, "Prj");
+    assert_eq!(made.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["w1", "w2"], "{spline}: {made:?}");
+    let same = |now: &[(String, f64)]| now.len() == 2 && now.iter().zip(&made).all(|(a, b)| a.0 == b.0 && (a.1 - b.1).abs() < 1e-3);
+    run(&mut s, "parameters.change", json!({"name": "off", "expression": "15"}));
+    let apart = named_wires(&s, "Prj");
+    assert_eq!(apart.len(), 3, "{apart:?}");
+    assert_eq!(apart[0].0, "w1", "{apart:?}");
+    assert!(!["w1", "w2"].contains(&apart[1].0.as_str()), "{apart:?}");
+    assert!(apart[2].0 == "w2" && (apart[2].1 - made[1].1).abs() < 1e-3, "{apart:?} against {made:?}");
+    // (what was one curve is still there, in two)
+    assert!((apart[0].1 + apart[1].1 - made[0].1).abs() < 0.05, "{apart:?} against {made:?}");
+    run(&mut s, "parameters.change", json!({"name": "off", "expression": "21"}));
+    assert!(same(&named_wires(&s, "Prj")), "{made:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spline.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    opened.settle_recheck(true);
+    assert!(same(&named_wires(&opened, "Prj")), "{made:?}");
+    run(&mut opened, "parameters.change", json!({"name": "off", "expression": "15"}));
+    let again = named_wires(&opened, "Prj");
+    assert_eq!(again.iter().map(|w| &w.0).collect::<Vec<_>>(), apart.iter().map(|w| &w.0).collect::<Vec<_>>());
+}
+
 /// The ends of the one straight line sketch `name` holds, in 3D or on a sketch on XY or XZ
 /// (there as (x, y, 0)).
 fn linked_line(s: &Session, name: &str) -> (cad_values::Vec3, cad_values::Vec3) {

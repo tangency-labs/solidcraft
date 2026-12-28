@@ -1374,6 +1374,7 @@ fn add_link_unless_present(
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
             l.scan_fit = r.scan_fit;
+            l.wire_pieces = r.wire_places.into_iter().map(|p| p.pieces).collect();
         }
         return Ok(Added::Link(link, LeftOut { cut_at_edge: r.cut_at_edge, part_hidden: r.part_hidden }));
     }
@@ -1451,6 +1452,7 @@ fn add_link_unless_present(
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
         l.scan_fit = r.scan_fit;
+        l.wire_pieces = r.wire_places.into_iter().map(|p| p.pieces).collect();
         l.read_planes = read_planes;
     }
     Ok(Added::Link(link, left_out))
@@ -1884,7 +1886,11 @@ pub(super) fn relink<T>(
             l.sketch_placements = sketch_placements;
         }
         sk.set_link_lost(link, false);
+        // (another source: its pieces are not the old one's, so the ids are kept in order)
         sk.set_link_wires(link, &r.wires)?;
+        if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
+            l.wire_pieces = r.wire_places.into_iter().map(|p| p.pieces).collect();
+        }
         sk.set_link_wire_curves(link, &r.exact)?;
         let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
         // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D
