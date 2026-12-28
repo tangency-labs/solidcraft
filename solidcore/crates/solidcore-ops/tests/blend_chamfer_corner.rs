@@ -5070,3 +5070,110 @@ fn a_bounded_pocket_must_contain_a_whole_omitted_corner_piece() {
 fn mirrored_bounded_pockets_cannot_excuse_a_partial_corner_piece() {
     check_whole_piece_at_bounded_pockets(true);
 }
+
+/// The pocket in y=0 cuts the already-present end alternative, not the missing foot by
+/// x=0. Its floors 2.30 and 2.92 are below the one-plane cap/contact junction at 3.0,
+/// but above the completed two-flat foot (whose maximum is below 1.5). The pocket
+/// therefore removes `2 J` from the round, where `J = integral_2^2.4 X(t) dt` and
+/// `X(t) = r-sqrt(r^2-(r-t)^2)`. Integrating gives
+/// `J = r u - (u sqrt(r^2-u^2) + r^2 asin(u/r))/2`, `u = r-2`.
+/// The full two-plane addition and the block/chamfer volumes are derived in
+/// [`pocketed_corner_round_volume`] and [`check_pocket_crossing_round_foot`].
+/// The pocket starting at 3.0 is the working neighbor: it misses the radius-2.4 band,
+/// so it restores `2 J` to that addition, with the same unrounded volume 5807.049.
+///
+/// Before per-piece opening certification, a nonempty difference in the pocket was
+/// sent to union even when the other piece needed filling. A rejected union then
+/// discarded that needed fill. Each orientation includes both such pockets and the
+/// distant neighbor; a refusal in either near case fails at the round's `unwrap`.
+fn check_pocket_in_present_end_alternative(turned: bool) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, PointClass, Turn};
+
+    all_fixes();
+    let r = 2.4_f64;
+    let u = r - 2.0;
+    let pocket = 2.0 * (r * u - (u * (r * r - u * u).sqrt() + r * r * (u / r).asin()) / 2.0);
+    for (from, floor, neighbor) in [(2.0, 2.3, false), (2.0, 2.92, false), (3.0, 2.3, true)] {
+        let mut b = boolean(
+            make_box([-9.0, -9.0, 0.0], [34.0, 34.0, 11.0]).unwrap(),
+            make_box([0.0, 0.0, -1.0], [26.0, 26.0, 13.0]).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        for (at, size) in [([12.0, 0.0, 0.0], 0.9), ([0.0, 12.0, 0.0], 0.6)] {
+            blend(
+                &b,
+                Blend::Chamfer,
+                &[edge_at(&b, at)],
+                &[size],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+        }
+        b = boolean(
+            b,
+            make_box([from, -4.0, floor], [2.4, 4.0, 2.0]).unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let map = |p: [f64; 3]| {
+            if turned {
+                [-p[1], p[0], 11.0 - p[2]]
+            } else {
+                p
+            }
+        };
+        if turned {
+            b.transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 0.0, 11.0, 1.0],
+            ])
+            .unwrap();
+        }
+        let before = b.volume(1e-12).unwrap();
+        assert!((before - 5807.049).abs() < 1e-6, "{before}");
+        blend_with(
+            &b,
+            Blend::Round,
+            &[edge_at(&b, map([0.0, 0.0, 6.0]))],
+            &[r],
+            &[],
+            Corners::Filled,
+            BlendOptions {
+                turn: Turn::Auto,
+                ..BlendOptions::default()
+            },
+        )
+        .unwrap();
+        let want = pocketed_corner_round_volume() + if neighbor { pocket } else { 0.0 };
+        let added = b.volume(1e-12).unwrap() - before;
+        assert!(
+            (added - want).abs() < 1e-6,
+            "turned={turned} from={from} floor={floor}: {added} vs {want}"
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(
+            b.classify_point(map([from + 0.2, 0.005, floor + 1.0]))
+                .unwrap(),
+            PointClass::Outside
+        );
+    }
+}
+
+/// A pocket in one end alternative must not undo the fill needed by the other.
+#[test]
+fn a_pocket_in_the_present_end_alternative_keeps_the_other_foot() {
+    check_pocket_in_present_end_alternative(false);
+}
+
+/// Exchanging the walls and reversing the upright keeps the same exact additions.
+#[test]
+fn a_turned_pocket_in_the_present_end_alternative_keeps_the_other_foot() {
+    check_pocket_in_present_end_alternative(true);
+}

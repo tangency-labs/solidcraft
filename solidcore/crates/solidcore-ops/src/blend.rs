@@ -4688,7 +4688,7 @@ fn blend_impl_tried(
     if let (Ok(blended), Some(planned)) = (&made, &to_mitres) {
         let failed = crate::session::failed_so_far();
         let made = match crate::attempts::run_opt("ops.blend.fill_to_mitre", || {
-            fill_to_mitre::join(body, blended, &planned.fills, options)
+            fill_to_mitre::join(given, body, blended, &planned.fills, options)
         }) {
             Ok(Some(filled)) => filled,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {

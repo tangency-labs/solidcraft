@@ -137,12 +137,14 @@ fn plan_on_copy(
 /// The rounded `body` with each of `fills` it lacks joined on, and `blended` with its faces'
 /// indices on the result. `None`, `body` untouched, where a piece cannot be built, does not
 /// close against the walls and the flat the round ended on (an opening in one of them), or a
-/// join makes or loses a solid. Pieces already present are left alone by exact subtraction.
+/// join makes or loses a solid. Pieces already present are left alone by exact subtraction;
+/// differences certified as openings of `original` stay open without undoing other fills.
 ///
 /// # Errors
 /// The kernel's from the joins; the contract's refusals of `options`; [`Error::ChangedMeanwhile`]
 /// where another call changed `body` meanwhile.
 pub(super) fn join(
+    original: &Body,
     body: &Body,
     blended: &Blended,
     fills: &[FillToMitre],
@@ -161,15 +163,30 @@ pub(super) fn join(
             return Ok(None);
         };
         // The whole piece, not one interior witness, decides whether anything is missing.
-        if boolean_with(
+        let Some(missing) = boolean_with(
             piece.copy()?,
             out.copy()?,
             BooleanOp::Subtract,
             options.contract,
         )?
-        .is_none()
-        {
+        else {
             continue;
+        };
+        // The other end alternative can already be present except for an opening.
+        // Filling that void would put the pocket back and can discard a needed fill
+        // joined earlier in this loop. Certify the omission before attempting the union.
+        let failed = crate::session::failed_so_far();
+        let note = crate::session::note();
+        match omitted_in_opening(original, &piece, &missing) {
+            Ok(true) => continue,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            // An unavailable certificate changes nothing about the ordinary join.
+            Ok(false) | Err(_) => {
+                crate::session::failure_back(failed);
+                crate::session::note_back(note);
+            }
         }
         let [round, hidden] = read_body(CALL, &piece, |k, b| {
             Ok(Ok::<_, Error>(kernel::faces_of(k, b, fill)?))
@@ -240,9 +257,6 @@ fn unfilled_in_openings(
     fills: &[FillToMitre],
     contract: Contract,
 ) -> Result<bool> {
-    let openings = read_body(CALL, original, |k, b| {
-        Ok(Ok::<_, Error>(kernel::openings(k, b)?))
-    })??;
     for fill in fills {
         let Some(piece) = piece(fill, contract)? else {
             return Ok(false);
@@ -258,14 +272,24 @@ fn unfilled_in_openings(
         };
         // A pocket may cut a corner off a piece that is otherwise there: only what is
         // missing has to be the pocket's.
-        if read_body(CALL, &missing, |k, b| kernel::in_opening(k, b, &openings))?
-            || read_body(CALL, &piece, |k, b| kernel::covers_opening(k, b, &openings))?
-        {
+        if omitted_in_opening(original, &piece, &missing)? {
             continue;
         }
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Whether the existing opening certificates permit leaving this difference unfilled.
+/// Construction and final validation ask the same question of the same whole piece.
+fn omitted_in_opening(original: &Body, piece: &Body, missing: &Body) -> Result<bool> {
+    let openings = read_body(CALL, original, |k, b| {
+        Ok(Ok::<_, Error>(kernel::openings(k, b)?))
+    })??;
+    Ok(
+        read_body(CALL, missing, |k, b| kernel::in_opening(k, b, &openings))?
+            || read_body(CALL, piece, |k, b| kernel::covers_opening(k, b, &openings))?,
+    )
 }
 
 /// Marks the faces of `piece` at the places `hidden`, which its join must leave nothing of.
