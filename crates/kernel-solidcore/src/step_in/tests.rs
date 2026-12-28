@@ -7642,8 +7642,11 @@ fn a_solid_refused_at_a_coarse_stated_tolerance_is_read_finer() {
     assert!(body.closed, "{:?}", imp.warnings);
     assert_eq!(body.body.face_count(), 10);
     assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{:?}", imp.warnings);
-    let notes = imp.warnings.iter().filter(|w| w.contains("but at it the solid cannot be made (") && w.contains("): read at ")).count();
+    // The first finer read, at a quarter of what the file states, is enough.
+    let note = "): read at 8.304e-2 mm";
+    let notes = imp.warnings.iter().filter(|w| w.contains(" the solid cannot be made (") && w.ends_with(note)).count();
     assert_eq!(notes, 1, "{:?}", imp.warnings);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     // The chamfer cuts a triangle of 0.2 by 0.2 mm, its centroid a third of that inside the rim.
     let c = 0.2;
     let ring = 2.0 * PI * (5.0 - c / 3.0) * c * c / 2.0;

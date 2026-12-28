@@ -1,1 +1,1 @@
-exchange: a STEP solid that the reader or SMLib refuses at the tolerance the file states is read and made again at a quarter of it, up to three times, where it came in as open surfaces with a face left out (#43413)
+exchange: a STEP solid that the reader or SMLib refuses is read and made again at a quarter of the tolerance it was refused at, up to three times, where it came in as open surfaces with a face left out (#43413)
