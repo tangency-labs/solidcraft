@@ -7411,6 +7411,31 @@ mod tests {
     }
 
     #[test]
+    fn a_sheets_four_open_edges_are_read_and_a_solid_or_a_mesh_body_has_none() {
+        // The sheet halfway through a plate 40 x 30 x 2: its outline at z = 1, one open edge a side.
+        let plate = block(40.0, 30.0, 2.0);
+        let sheet = surface_body(&sheets(&plate, &analyze(&plate, &opts(5.0)).unwrap().pairs).unwrap()).unwrap();
+        let ends = open_edge_points(&sheet).unwrap();
+        assert_eq!(ends.len(), 4, "{ends:?}");
+        let corners = [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (0.0, 30.0)].map(|(x, y)| Vec3::new(x, y, 1.0));
+        for side in 0..4 {
+            // Nine points evenly along the side, one way or the other.
+            let (from, to) = (corners[side], corners[(side + 1) % 4]);
+            let along = |points: &[Vec3], a: Vec3, b: Vec3| {
+                points.len() == 9 && points.iter().zip(0..9).all(|(p, k)| p.dist(a + (b - a) * (f64::from(k) / 8.0)) < 1e-9)
+            };
+            let on_side = ends.iter().filter(|points| along(points, from, to) || along(points, to, from)).count();
+            assert_eq!(on_side, 1, "side {side}: {ends:?}");
+        }
+        // Each edge of the solid plate bounds two faces.
+        assert!(open_edge_points(&plate).unwrap().is_empty());
+        // A mesh body has no exact edges.
+        let tri = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let mesh = solidcraft_kernel::mesh_body(&tri, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        assert!(open_edge_points(&mesh).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_blind_pocket_in_a_tubes_outside_keeps_the_round_wall_from_being_built() {
         // The tube of radii 8 and 10, 50 long, with a pocket of radius 1 from outside at z = 25,
         // its floor 9.5 from the axis: the outer face has an opening the bore has not. Its chart
