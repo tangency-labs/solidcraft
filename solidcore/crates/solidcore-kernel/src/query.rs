@@ -60,6 +60,7 @@ pub mod same_surface;
 pub mod seam_bound;
 pub mod section_corners;
 pub mod self_intersection;
+pub mod shared_edges;
 pub mod sheet_bend;
 pub mod tangent_edge;
 pub mod tangent_side;
