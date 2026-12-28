@@ -86,18 +86,40 @@ struct DrivenPiece {
 /// the crossing there is a double root.
 #[derive(Clone, Debug)]
 pub(crate) struct DrivenOffset {
-    pieces: Vec<DrivenPiece>,
+    pieces: std::rc::Rc<Vec<DrivenPiece>>,
     free_ends: bool,
     /// The signed distance to hold, or None for a driven (measured) distance.
     held: Option<f64>,
+    /// The one piece whose rows these are ([`Self::per_piece`]), or None for all of them.
+    only: Option<usize>,
 }
 
 type At<'a> = &'a dyn Fn(usize) -> Vec2;
 type Round<'a> = &'a dyn Fn(usize) -> (Vec2, f64);
 
 impl DrivenOffset {
+    /// With the distance held, a piece's rows read only itself and the piece before, so each
+    /// piece gets rows of its own: one block for all of them reads every point of the offset,
+    /// and the solver's matrix is then full (#43036). A measured distance is read by every row,
+    /// so it stays whole.
+    pub(crate) fn per_piece(self) -> Vec<Self> {
+        if self.held.is_none() || self.pieces.iter().any(|p| p.along == Along::Circle) {
+            return vec![self];
+        }
+        (0..self.pieces.len()).map(|i| Self { only: Some(i), ..self.clone() }).collect()
+    }
+
     /// The points and the curves the rows read.
     pub(crate) fn reads(&self) -> (Vec<usize>, Vec<usize>) {
+        if let Some(i) = self.only {
+            let Some(piece) = self.pieces.get(i) else { return Default::default() };
+            let points = std::iter::once(piece.start).chain(piece.open_end.then_some(piece.end)).collect();
+            let mut curves = vec![piece.source];
+            if piece.join != Join::Open && (i != 0 || !self.free_ends) {
+                curves.extend(self.pieces.get((i + self.pieces.len() - 1) % self.pieces.len()).map(|before| before.source));
+            }
+            return (points, curves);
+        }
         let points = self.pieces.iter().filter(|p| p.along != Along::Circle).flat_map(|p| [p.start, p.end]).collect();
         let curves = self.pieces.iter().flat_map(|p| [Some(p.source), (p.along == Along::Circle).then_some(p.output)]).flatten().collect();
         (points, curves)
@@ -114,11 +136,25 @@ impl DrivenOffset {
         if first.along == Along::Circle {
             return;
         }
-        let d = first.signed(p(first.start), p, round);
-        if let Some(held) = self.held {
-            out.push(d - held);
-        }
-        for (i, piece) in self.pieces.iter().enumerate() {
+        let measured = || first.signed(p(first.start), p, round);
+        // One piece's rows compare with the held distance itself, not with the first piece's
+        // reading of it, which the first piece's own row holds to it.
+        let (d, mine) = match (self.only, self.held) {
+            (Some(i), Some(held)) => {
+                if i == 0 {
+                    out.push(measured() - held);
+                }
+                (held, i..i + 1)
+            }
+            _ => {
+                let d = measured();
+                if let Some(held) = self.held {
+                    out.push(d - held);
+                }
+                (d, 0..n)
+            }
+        };
+        for (i, piece) in self.pieces.iter().enumerate().skip(mine.start).take(mine.len()) {
             let before = self.pieces.get((i + n - 1) % n).unwrap_or(piece);
             let start = p(piece.start);
             // Only the two outer ends slide. A round inside the chain also has
@@ -276,7 +312,7 @@ impl Sketch {
             pieces.push(DrivenPiece { along, source, output, forward: *forward, from, to, start, end, join: Join::Open, open_end: true });
         }
         if pieces.len() != n || pieces.iter().any(|p| p.along == Along::Circle) {
-            return Some(DrivenOffset { pieces, free_ends: false, held: None });
+            return Some(DrivenOffset { pieces: pieces.into(), free_ends: false, held: None, only: None });
         }
         for i in 0..n {
             let Some(h) = (if i > 0 { Some(i - 1) } else { offset.closed.then(|| n - 1) }) else { continue };
@@ -292,7 +328,7 @@ impl Sketch {
                 slot.open_end = false;
             }
         }
-        Some(DrivenOffset { pieces, free_ends: offset.has_free_ends(), held: None })
+        Some(DrivenOffset { pieces: pieces.into(), free_ends: offset.has_free_ends(), held: None, only: None })
     }
 
     /// The ends of offset `index` that its distance alone leaves free to slide along their curves:

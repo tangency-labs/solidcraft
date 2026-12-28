@@ -3735,7 +3735,7 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
         }
     }
     for (_, offset) in sk.driven_offsets() {
-        raw.push(Block::Offset(std::rc::Rc::new(offset)));
+        raw.extend(offset.per_piece().into_iter().map(|piece| Block::Offset(std::rc::Rc::new(piece))));
     }
     for (fi, f) in sk.frame_rows().into_iter().enumerate() {
         let (o, x) = (f.o, f.x);
@@ -7172,5 +7172,67 @@ mod lm_buffer_tests {
         let (saved, whole) = lm_trial_copies::take();
         assert!(saved >= 300 * 6, "every corner went to LM: saved {saved}");
         assert!(saved * 100 <= whole, "saved {saved}, whole sketch {whole}");
+    }
+
+    /// A held offset's rows are one block per piece, each reading that piece and the one before:
+    /// as one block they read every point, and an edit of a side's length took eight times longer
+    /// for twice the lines (#43036).
+    #[test]
+    fn a_held_offset_reads_only_neighbouring_pieces_per_block() {
+        // A comb of seven teeth, fully dimensioned, and its offset by 2 mm.
+        let teeth = 7;
+        let mut at = vec![(0.0, 0.0), (teeth as f64 * 20.0, 0.0)];
+        for x in (0..teeth).rev().map(|i| i as f64 * 20.0) {
+            let low = if x > 0.0 { 15.0 } else { 20.0 };
+            at.extend([(x + 20.0, 30.0), (x + 10.0, 30.0), (x + 10.0, low), (x, low)]);
+        }
+        let at: Vec<Vec2> = at.into_iter().map(|(x, y)| Vec2::new(x, y)).collect();
+        let n = at.len();
+        let mut sk = Sketch::new();
+        let outline = |sk: &mut Sketch, at: &[Vec2]| -> Vec<usize> {
+            let p: Vec<usize> = at.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+            (0..n).map(|i| sk.add_line_pts(p[i], p[(i + 1) % n], None).unwrap()).collect()
+        };
+        let sides = outline(&mut sk, &at);
+        let normal = |i: usize| (at[(i + 1) % n] - at[i % n]).normalized().unwrap().perp() * -2.0;
+        let moved: Vec<Vec2> = (0..n).map(|i| at[i] + normal(i) + normal(i + n - 1)).collect();
+        let copies = outline(&mut sk, &moved);
+        sk.add_constraint(ConstraintKind::Fix { p: 1 }, None).unwrap();
+        for (i, &l) in sides.iter().enumerate() {
+            let level = at[i].y == at[(i + 1) % n].y;
+            sk.add_constraint(if level { ConstraintKind::Horizontal { l } } else { ConstraintKind::Vertical { l } }, None).unwrap();
+            if (1..n - 2).contains(&i) {
+                sk.add_constraint(ConstraintKind::Length { l, value: at[i].dist(at[i + 1]) }, None).unwrap();
+            }
+        }
+        // A length on a side of the offset: the solver places the offset and holds its distance.
+        let value = teeth as f64 * 20.0 + 4.0;
+        sk.add_constraint(ConstraintKind::Length { l: copies[0], value }, None).unwrap();
+        let id = |c: &usize| sk.curves[*c].id.clone();
+        let (sources, outputs) = (sides.iter().map(|c| (id(c), true)).collect(), copies.iter().map(id).collect());
+        sk.offsets.push(crate::OffsetChain { sources, outputs, distance: -2.0, closed: true, free_ends: false, topology: None, left_out: vec![] });
+        sk.refresh_offsets().unwrap();
+        assert!(solve(&mut sk).ok());
+        let lay = layout(&sk, &Hold::default());
+        let (blocks, _) = build_blocks(&sk, &lay, &points_on_curves(&sk));
+        let widest: Vec<usize> = blocks.iter().filter(|(b, _)| matches!(b, Block::Offset(_))).map(|(_, vars)| vars.len()).collect();
+        assert_eq!(widest.len(), n, "one block per piece");
+        assert!(widest.iter().all(|vars| *vars <= 12), "a block reads more than two pieces: {widest:?}");
+        let old = sk.driving_values();
+        sk.constraints.last_mut().unwrap().kind.set_value(value + 4.0);
+        let rep = solve_after_edit(&mut sk, &old, None);
+        assert!(rep.ok(), "{rep:?}");
+        for (source, copy) in sides.iter().zip(&copies) {
+            let ends = |c: usize| match sk.curves[c].kind {
+                CurveKind::Line { a, b } => Some((sk.points[a].pos, sk.points[b].pos)),
+                _ => None,
+            };
+            let ((a, b), (c, d)) = (ends(*source).unwrap(), ends(*copy).unwrap());
+            let across = (b - a).normalized().unwrap().perp();
+            for q in [c, d] {
+                let off = (q - a).dot(across);
+                assert!((off.abs() - 2.0).abs() < 1e-7, "distance {off}");
+            }
+        }
     }
 }
