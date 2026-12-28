@@ -1,8 +1,12 @@
 {
   "en": {
-    "diagnostic.sheet_recognize_fold_on_bend": "Cannot recognise sheet metal: a hem or fold follows a bend at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
+    "diagnostic.sheet_recognize_fold_on_bend": "Cannot recognize sheet metal: a hem or fold follows a bend at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
     "diagnostic.sheet_recognize_skip_all": "The same goes for: {faces}. Pick all of these faces in Skip Faces to leave them out.",
     "diagnostic.sheet_recognize_skip_one": "Pick this face in Skip Faces to leave it out.",
+    "diagnostic.sheet_recognize_unaccounted_face": "Cannot recognize sheet metal: face `{face}` at {point} is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged."
+  },
+  "en-GB": {
+    "diagnostic.sheet_recognize_fold_on_bend": "Cannot recognise sheet metal: a hem or fold follows a bend at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. The solid is unchanged.",
     "diagnostic.sheet_recognize_unaccounted_face": "Cannot recognise sheet metal: face `{face}` at {point} is not accounted for by a panel, bend, roll or sheet edge. The solid is unchanged."
   },
   "ar": {
