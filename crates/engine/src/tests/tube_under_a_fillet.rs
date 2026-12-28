@@ -1144,11 +1144,19 @@ fn check_low_wall_round_over_a_covered_bore(mirrored: bool, swapped: bool) {
         run(&mut s, "solid.box", box_params([0.0, 0.0, 0.0], [100.0, 80.0, 20.0], "new"));
         run(&mut s, "solid.box", box_params([0.0, 60.0, 20.0], [100.0, 20.0, 8.0], "join"));
         if bore {
-            run(&mut s, "solid.cylinder", json!({"base": point([50.0, 57.0 - 5.0*sin, 20.0 - 5.0*cos]),
-                "axis": vector([0.0, sin, cos]), "radius": 1, "height": 60, "operation": "cut", "targets": ["B"]}));
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": point([50.0, 57.0 - 5.0*sin, 20.0 - 5.0*cos]),
+                "axis": vector([0.0, sin, cos]), "radius": 1, "height": 60, "operation": "cut", "targets": ["B"]}),
+            );
         }
-        run(&mut s, "solid.cylinder", json!({"base": point([50.0, 57.0, 19.0]), "axis": vector([0.0, 0.0, 1.0]),
-            "radius": 1.5, "height": 1.5, "operation": "join", "targets": ["B"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": point([50.0, 57.0, 19.0]), "axis": vector([0.0, 0.0, 1.0]),
+            "radius": 1.5, "height": 1.5, "operation": "join", "targets": ["B"]}),
+        );
         let before = volume(&mut s);
         run(&mut s, "solid.fillet", json!({"edges": [point([3.0, 60.0, 20.0])], "radius": 12}));
         let added = volume(&mut s) - before;
