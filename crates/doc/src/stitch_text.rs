@@ -17,6 +17,8 @@ use cad_values::Vec3;
 const OPEN: &str = "Stitch result ";
 /// What stands between [`OPEN`] and a name with a backtick in it, [`quoted`].
 const NAMED: &str = "named ";
+/// What joins two warnings.
+const JOIN: &str = "; ";
 const REMAINS: &str = " remains open (boundary edges: ";
 const ONE: &str = " edge lies along an edge that two other faces already share, near ";
 const SEVERAL: &str = " edges each lie along an edge that two other faces already share, the first near ";
@@ -44,13 +46,32 @@ pub(crate) fn unquoted(text: &str) -> Option<(Cow<'_, str>, &str)> {
 }
 
 /// Each place where `words` stand in `text` outside every name [`quoted`] in it: what is before them
-/// and what is after. An odd number of backticks in all tells that some name isn't written so, by
-/// another warning or before they were doubled, and nothing can be told by them: then each place.
+/// and what is after. A name another warning wrote as it is is passed over ([`beside_names`]).
 pub(crate) fn outside_names<'a>(text: &'a str, words: &str) -> impl Iterator<Item = (&'a str, &'a str)> {
-    let paired = even(text);
     text.match_indices(words)
         .filter_map(move |(at, _)| Some((text.get(..at)?, text.get(at + words.len()..)?)))
-        .filter(move |(before, _)| !paired || even(before))
+        .filter(|(before, _)| beside_names(before))
+}
+
+/// Whether the end of `before` is outside every name in it: the backticks before it pair up. They are
+/// paired from the last join of two warnings (`; `) that is outside a name, as some warnings write a
+/// name as it is, and one backtick in it leaves theirs odd. Such a warning has none [`quoted`] and
+/// ends behind its name, whose last backtick follows a letter of it; the one before a name [`quoted`]
+/// follows a space, or nothing.
+fn beside_names(before: &str) -> bool {
+    let mut rest = before;
+    let mut from = 0;
+    while let Some(at) = rest.get(from..).and_then(|r| r.find(JOIN)).map(|at| from + at) {
+        let said = rest.get(..at).unwrap_or_default();
+        let closed = said.rfind('`').and_then(|tick| said.get(..tick)?.chars().last()).is_some_and(|c| !c.is_whitespace());
+        if even(said) || (closed && !said.contains("``")) {
+            rest = rest.get(at + JOIN.len()..).unwrap_or_default();
+            from = 0;
+        } else {
+            from = at + JOIN.len();
+        }
+    }
+    even(rest)
 }
 
 /// Whether `text` has an even number of backticks.
@@ -282,6 +303,18 @@ mod tests {
             assert_eq!((found.before, &*found.body, found.count), (missing, body, "14"), "{text}");
             let next = stitch_open_parts(found.after).unwrap_or_else(|| panic!("{text}"));
             assert_eq!((&*next.body, next.count, next.after), ("B`", "9", ""), "{text}");
+        }
+        // Such a warning on either side changes nothing, nor lets a sentence be read out of a name.
+        let missing = "`Missing`body` is missing and was skipped";
+        let edge = stitch_shared_edges(1, Vec3::new(0.0, 0.0, 0.0));
+        let both = format!("{missing}; {edge}; {missing}");
+        let found = shared_edge_parts(&both).unwrap_or_else(|| panic!("{both}"));
+        assert_eq!((found.before.len(), found.count), (missing.len() + 2, 1), "{both}");
+        for name in [edge.clone(), format!("Plate; {edge}"), format!("Lid`; {edge}"), format!("; {edge}")] {
+            let divided = stitch_divided_faces(&name, 1, 2);
+            for text in [divided.clone(), format!("{divided}; {missing}"), format!("{missing}; {divided}")] {
+                assert_eq!(shared_edge_parts(&text), None, "{text}");
+            }
         }
         // After another warning whose name has a single backtick.
         let found = stitch_open_parts("Body `C`d` is thin; Stitch result `A` remains open (boundary edges: 14).").unwrap();
