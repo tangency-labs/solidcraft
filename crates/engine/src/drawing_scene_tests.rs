@@ -9104,6 +9104,36 @@ fn sheet_sketch_provider_caches_named_source_failures_and_recovers_without_globa
     assert_eq!(settled(&mut s, sheet).sketches[0].status, SketchStatus::Drawn);
 }
 
+/// A sheet sketch whose parameter is gone (a file saved before #39397) still shows, at its saved
+/// size, and opens for repair; the sheet counts it as failed until then, so no export leaves with
+/// a stale size.
+#[test]
+fn a_sheet_sketch_with_a_missing_parameter_is_shown_and_repaired_but_not_exported() {
+    let (mut s, _, id) = stroke_editor();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    run(&mut s, "sketch.line", json!({"points":[[10,10],[50,10]],"ids":["sized"],"infer":false}));
+    run(&mut s, "sketch.dimension", json!({"entities":["sized"],"value":"2 * Inset"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let drawn = |scene: &SheetView| scene.scene.groups.iter().filter(|group| group.kind == ObjectKind::Sketch).cloned().collect::<Vec<_>>();
+    let before = drawn(&settled(&mut s, sheet));
+    s.doc_mut().params.retain(|param| param.name != "Inset");
+    let shown = settled(&mut s, sheet);
+    assert!(matches!(&shown.sketches[0].status, SketchStatus::Failed(why) if why.contains("unknown source parameter `Inset`")));
+    assert_eq!(drawn(&shown), before, "drawn as it was saved");
+    let path = std::env::temp_dir().join("solidcraft-missing-parameter.pdf");
+    let why = s.execute("drawing.export", &json!({"sheet":ids::encode(sheet),"format":"pdf","path":path})).unwrap_err().to_string();
+    assert!(why.contains("Inset") && !path.exists(), "{why}");
+
+    let opened = run(&mut s, "drawing.sketch.edit", json!({"sketch":ids::encode(id)}));
+    assert_eq!(opened["missing_parameters"], json!(["Inset"]));
+    let dimension = opened["constraints"].as_array().unwrap().last().unwrap().clone();
+    run(&mut s, "sketch.delete", json!({"entities":[dimension]}));
+    run(&mut s, "sketch.dimension", json!({"entities":["sized"],"value":"30 mm"}));
+    let finished = run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(finished.get("missing_parameters"), None);
+    assert_eq!(settled(&mut s, sheet).sketches[0].status, SketchStatus::Drawn);
+}
+
 #[test]
 fn sheet_sketch_provider_invalid_header_failures_follow_repairs_with_the_same_sketch_arc() {
     let (mut s, _, id) = stroke_editor();

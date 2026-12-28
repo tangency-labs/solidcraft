@@ -234,11 +234,13 @@ impl Tree {
         };
         let id = *path.last()?;
         let o = doc.occurrences.iter().find(|o| o.id == id && o.parent == component)?;
-        if !solidcraft_doc::is_placement(&o.transform) {
+        // Inside a flexible subassembly: where this copy's joints have it.
+        let local = doc.posed_local(path, o);
+        if !solidcraft_doc::is_placement(&local) {
             return None;
         }
-        let m = solidcraft_doc::mat_mul(&above, &o.transform);
-        self.nodes.push(GlbNode { name: o.name.clone(), parent, matrix: o.transform });
+        let m = solidcraft_doc::mat_mul(&above, &local);
+        self.nodes.push(GlbNode { name: o.name.clone(), parent, matrix: local });
         let found = (self.nodes.len() - 1, m);
         self.by_path.insert(path.to_vec(), found);
         Some(found)
