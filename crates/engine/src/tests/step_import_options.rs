@@ -1028,3 +1028,42 @@ fn a_design_saved_with_a_hollow_written_first_keeps_its_picks() {
     assert_eq!(bodies.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["P", "P (1)"], "{built}");
     assert!((bodies[0].1 - 1956.0).abs() < 1e-6 && (bodies[1].1 - 130.0).abs() < 1e-6, "{built}");
 }
+
+/// #42564: a colour on a wall of the hollow, its own or one per configuration, whichever shell the
+/// file lists first, stays on that wall when the design is opened again, also where the wall is
+/// saved by its number in the file alone, as 0.75.0 saves it.
+#[test]
+fn a_wall_of_a_hollow_keeps_its_colour() {
+    // The walls painted on P: each one's lowest and highest x, and its height.
+    let painted = |s: &Session| -> Vec<[f64; 3]> {
+        let state = s.model.state();
+        let body = state.body("P").unwrap();
+        let boxes = body.body.face_boxes().unwrap();
+        s.doc.face_colors(body).iter().map(|(face, _)| &boxes[*face]).map(|b| [b.min.x, b.max.x, b.max.z - b.min.z]).collect()
+    };
+    let wall = [3.0, 4.5, 5.0]; // on the hollow's wall at x = 3
+    for (hollow_first, by_configuration) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": cube_with_a_hollow_as_a_surface_model(dir.path(), hollow_first)}));
+        if by_configuration {
+            let table = run(&mut s, "config.configure", json!({"face_appearances": [{"body": "P", "point": wall}]}));
+            let key = table["columns"][0].as_str().unwrap();
+            run(&mut s, "config.row", json!({"name": "Painted", "values": {key: "ABS - Red"}}));
+        } else {
+            run(&mut s, "appearance.assign", json!({"faces": [wall], "color": "#ff0000"}));
+        }
+        let saved = s.doc.to_json();
+        let by_number = saved.replace(":within:", ":face:");
+        assert_eq!(by_number != saved, hollow_first, "only a hollow the file lists first is named so");
+        for design in [saved, by_number] {
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&design).unwrap());
+            if by_configuration {
+                assert!(painted(&s).is_empty(), "{:?}", painted(&s));
+                run(&mut s, "config.activate", json!({"row": "Painted"}));
+            }
+            let [[low, high, tall]] = painted(&s)[..] else { panic!("hollow first: {hollow_first}: {:?}", painted(&s)) };
+            assert!((low - 3.0).abs() < 1e-3 && (high - 3.0).abs() < 1e-3 && (tall - 5.0).abs() < 1e-3, "{low} {high} {tall}");
+        }
+    }
+}
