@@ -2090,11 +2090,15 @@ fn fit_members(
         let reach = |f: &Fit| ends.get(f.member).and_then(|e| e.get(usize::from(!f.at_start))).copied().flatten().map_or(0.0, |e| e.1);
         fits.iter().filter(|f| reach(f) > 0.0).collect()
     };
-    let mut cut_tools: Vec<(&Fit, kernel::Body)> = Vec::new();
-    let tool = |cut: &[(&Fit, kernel::Body)], f: &Fit, t: usize| {
+    // Each with its faces' roles.
+    let mut cut_tools: Vec<(&Fit, kernel::Body, Vec<String>)> = Vec::new();
+    let tool = |cut: &[(&Fit, kernel::Body, Vec<String>)], f: &Fit, t: usize| {
         let same = |g: &Fit| g.member == t && gap_of(g).to_bits() == gap_of(f).to_bits() && coped_of(g) == coped_of(f) && meet(f, g);
-        let own = cut.iter().find(|(g, _)| same(g)).map(|(_, b)| b);
-        own.or_else(|| tools.get(&(t, gap_of(f).to_bits(), coped_of(f)))).cloned()
+        if let Some((_, body, roles)) = cut.iter().find(|(g, ..)| same(g)) {
+            return Some((body.clone(), roles.clone()));
+        }
+        let body = tools.get(&(t, gap_of(f).to_bits(), coped_of(f)))?;
+        Some((body.clone(), (0..body.face_count()).map(|k| format!("face:{k}")).collect()))
     };
     // One laid later at a point fits to all those before it there, so to more of them.
     let mut order: Vec<(usize, &Fit)> = fits.iter().enumerate().collect();
@@ -2106,13 +2110,20 @@ fn fit_members(
         }
         let (Some((id, a, b)), Some(middle)) = (segments.get(f.member), middles.get(i).copied().flatten()) else { continue };
         let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
-        let own = member_tool(segments, regions, placed, ends, f.member, coped_of(f), gap_of(f))?;
-        let against: Vec<Traced> = f.against.iter().filter_map(|&t| Some(Traced::made(tool(&cut_tools, f, t)?, None))).collect();
+        // A face the cut leaves is known by its place in the whole tool, as where nothing cuts it; the cut's are `cut`.
+        let own = member_tool(segments, regions, placed, ends, f.member, coped_of(f), gap_of(f))?.body;
+        let places = (0..own.face_count()).map(|k| vec![format!("tool:{k}")]).collect();
+        let own = Traced::made(own, Some(places));
+        let against: Vec<Traced> = f.against.iter().filter_map(|&t| Some(Traced::unnamed(tool(&cut_tools, f, t)?.0))).collect();
         let against: Vec<&Traced> = against.iter().collect();
-        let fit = || frame_multi_trim::fit_corner_end(&own, end, toward, middle, &against, gap_of(f), id);
-        // One that can't be cut, or has nothing left, stays whole: its member's own fit says so.
+        // The tools are grown by the weld gap already: cut to them as they are, this one stands off by it at its end too.
+        let fit = || frame_multi_trim::fit_corner_end(&own, end, toward, middle, &against, 0.0, id);
+        // One that can't be cut, or has nothing left, stays whole: the others there stop at it as at any tool.
         if let Ok(Some(left)) = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit)) {
-            cut_tools.push((f, left.body));
+            let kept = left.lineage.as_ref().map(|l| l.roles_kept("tool:")).unwrap_or_default();
+            let role = |k: usize| kept.get(k).copied().flatten().and_then(|r| r.strip_prefix("tool:")).map_or("cut".into(), |k| format!("face:{k}"));
+            let roles = (0..left.body.face_count()).map(role).collect();
+            cut_tools.push((f, left.body, roles));
         }
     }
     // A fit changes only its own member's body, and its tools come from the cut ends, not from the members: each
@@ -2140,8 +2151,8 @@ fn fit_members(
                 .against
                 .iter()
                 .filter_map(|&t| {
-                    let (body, line) = (tool(&cut_tools, f, t)?, &segments.get(t)?.0);
-                    let roles = (0..body.face_count()).map(|k| vec![format!("{end_role}:{line}:face:{k}")]).collect();
+                    let ((body, roles), line) = (tool(&cut_tools, f, t)?, &segments.get(t)?.0);
+                    let roles = roles.into_iter().map(|role| vec![format!("{end_role}:{line}:{role}")]).collect();
                     Some(Traced::made(body, Some(roles)))
                 })
                 .collect();

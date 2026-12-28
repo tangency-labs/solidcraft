@@ -271,6 +271,30 @@ impl Lineage {
         found
     }
 
+    /// The role starting with `prefix` of the face the feature built that each face of the body this is the lineage of
+    /// is, or is a part of, through every stage; `None` for a face that came from none.
+    pub(crate) fn roles_kept(&self, prefix: &str) -> Vec<Option<&str>> {
+        let role = |face: usize| {
+            let mut open = vec![(self, face)];
+            while let Some((lineage, face)) = open.pop() {
+                for origin in lineage.history.faces.get(face).map(|f| f.origins.as_slice()).unwrap_or_default() {
+                    let FaceOrigin::Face { operand, face } = *origin else { continue };
+                    match lineage.operands.get(operand).map(Arc::as_ref) {
+                        Some(Operand::Stage(stage)) => open.push((&stage.lineage, face)),
+                        Some(Operand::Made(roles)) => {
+                            if let Some(role) = roles.get(face).and_then(|r| r.iter().find(|r| r.starts_with(prefix))) {
+                                return Some(role.as_str());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None
+        };
+        (0..self.history.faces.len()).map(role).collect()
+    }
+
     /// `tool`, a body the feature built whose faces have no role, with its faces and its edges: a
     /// cut by it reports where its edges went, and a lineage without them could not take that in,
     /// leaving the whole result to be named from geometry (a modelled Thread, #18460).

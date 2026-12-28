@@ -3070,6 +3070,53 @@ fn two_posts_at_an_offset_tube_never_overlap() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Where a rail offset both ways leaves a strip of each post beside it, the strips keep the weld gap between them.
+#[test]
+fn two_posts_beside_an_offset_tube_keep_the_weld_gap() {
+    for corner in ["auto", "butt"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        for (id, a, b) in [("a", [0, 0], [600, 0]), ("b", [300, 0], [300, 200]), ("c", [300, 0], [300, -300])] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let groups = json!([{"lines": ["a"], "offset": [-60, 10]}, {"lines": ["b", "c"]}]);
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": square_of(40.0), "corner": corner, "gap": 3, "groups": groups}));
+        let tubes = bodies(&mut s);
+        let b = tubes.iter().find(|t| (t.3[1] - 200.0).abs() < 1e-3).unwrap();
+        let c = tubes.iter().find(|t| (t.2[1] + 300.0).abs() < 1e-3).unwrap();
+        assert!((b.2[1] - c.3[1] - 3.0).abs() < 1e-3, "{corner}: {tubes:?}");
+    }
+}
+
+/// A tube's end cut by another keeps the name of its cut face as a tube they both meet is moved off its line.
+#[test]
+fn a_cut_face_keeps_its_name_as_the_tube_beside_it_is_offset() {
+    let name = |offset: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+        for (id, a, b) in [("a", [0, 0], [600, 0]), ("b", [300, 0], [300, 200]), ("c", [300, 0], [300, -300]), ("d", [300, 0], [500, 200])] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let groups = json!([{"lines": ["a"], "offset": [offset, 0]}, {"lines": ["b", "c", "d"]}]);
+        let names = json!({"a": "A", "b": "B", "c": "C", "d": "D"});
+        run(&mut s, "frame.member", json!({"sketch": "F", "profile": square_of(40.0), "corner": "auto", "names": names, "groups": groups}));
+        // b's end lies on d's upper side; its walls' names only mention that face, after a `#`.
+        let state = s.model.state();
+        let b = state.body("B").unwrap();
+        let on = solidcraft_doc::naming::face_names(b);
+        let mut fitted: Vec<String> = on.iter().filter(|n| n.split('#').next().is_some_and(|n| n.contains("corner_start:d:"))).cloned().collect();
+        fitted.sort();
+        fitted
+    };
+    let names = name(0.0);
+    assert!(!names.is_empty());
+    for offset in [-60.0, -80.0] {
+        assert_eq!(name(offset), names, "offset {offset}");
+    }
+}
+
 /// Removing a tube from a pasted frame keeps the names of a tube cut in three by one other, two of its pieces having
 /// one id.
 #[test]
