@@ -62,7 +62,7 @@
 //!   the geodesics that find its corners run). A side the trim is then found to pass as well is
 //!   continued too: every trim is refused only if it runs past a side already continued.
 //! - For a Tangent or Curvature continuation, a surface an earlier extension carried on is first
-//!   written with that extension's joins as plain knots, within [`JOIN_SHARE`] of the tolerance
+//!   written with that extension's joins as plain knots, the surface as it was to its rounding
 //!   ([`with_plain_joins`]): continued past the side beside it, it would be creased along them. (Not
 //!   for a trim grown as releases to 0.75.0 grew it, nor a torus held as a B-spline.)
 //! - The face is built again on that surface from its loops' 3D curves (its pcurves the face
@@ -131,11 +131,6 @@ pub const REACH: f64 = 2.0;
 /// to grow the trim on: the moved edge lies within the distance of the face across the surface,
 /// and each geodesic finding a corner within [`REACH`] times it from there, so `1 + REACH`.
 pub const GROWTH: f64 = 1.0 + REACH;
-
-/// How far, as a share of the tolerance, the surface may move for each knot taken out of an earlier
-/// extension's join ([`with_plain_joins`]): the knots taken out say nothing about the surface, so
-/// it moves by its rounding, and one that says more than that stays.
-const JOIN_SHARE: f64 = 0.01;
 
 /// Points sampled along each new curve of the grown trim, its ends included (33), to find the
 /// sides of the box it crosses: a curve bulging past a side between two samples by less than
@@ -497,7 +492,7 @@ fn trim_moved(
         if beside.geodesics_only || !mirrored || TorusForm::read(k, &s)?.is_some() {
             return Ok(s);
         }
-        Ok(with_plain_joins(&s, JOIN_SHARE * tol)?.unwrap_or(s))
+        Ok(with_plain_joins(&s)?.unwrap_or(s))
     };
     own = plain(k, own)?;
     let whole = own.natural_uv_domain_with_nurb(k)?;
@@ -842,6 +837,8 @@ fn grown(
             Err(e) => return Err(e),
         }
         let turns = in_order(s, across_u, across_v);
+        // Where this fails, a solve that does not settle included, all go on together, as releases to
+        // 0.75.0 took them: what they built so still builds.
         if let Some(on) = native_failure(each_as_far(k, s, &turns, how, distance))? {
             return Ok(on);
         }
@@ -2539,13 +2536,16 @@ fn trimmed(
             return Ok(None);
         };
         let on_way = geodesic(k, on, &to.dom, lines, c.at, c.carried, reach, tol);
+        // (one that does not settle is not carried on either: the way at the angle is measured by
+        // itself, and refused where that does not settle)
         if let Some(on_way) = native_failure(on_way)? {
             let met = ending_on(k, &Carry::geodesic(on_way), tip.moved, tol)?;
             if met.is_some() {
                 return Ok(met);
             }
         }
-        let Some((curve, speed)) = middle::at_the_angle(k, on, &dom, c, &to, tol)? else {
+        let Some((curve, speed)) = middle::at_the_angle(k, on, &dom, (c.at, c.carried), &to, tol)?
+        else {
             return Ok(None);
         };
         let carry = Carry {

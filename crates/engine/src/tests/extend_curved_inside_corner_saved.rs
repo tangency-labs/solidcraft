@@ -104,3 +104,71 @@ fn a_side_0_75_0_trimmed_without_is_still_left_out() {
     run(&mut s, "edit.undo", json!({}));
     shows(&mut s, "undone");
 }
+
+/// Opens fixture `file`, rebuilds it, then for each of `edits` sets that feature's distance, undoes it
+/// and rebuilds it by setting the distance it had: its bodies have the areas `saved`, and after an edit
+/// the one given has that area, to a billionth. Nothing is said on the way.
+fn extensions_stay_as_saved(file: &str, saved: [(&str, f64); 2], edits: &[(&str, f64, f64, f64)]) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let shows = |s: &mut Session, what: &str, edited: Option<(&str, f64)>| {
+        for (name, was) in saved {
+            let want = edited.filter(|(body, _)| *body == name).map_or(was, |(_, area)| area);
+            let got = area(s, name);
+            assert!(rel(got, want) < 1e-9, "{file}, {what}: {name} is {got}, not {want}");
+        }
+    };
+    shows(&mut s, "as saved", None);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(s.model.recomputed > 0, "the saved extensions are another build's: evaluated again");
+    assert!(said.is_empty(), "{said}");
+    shows(&mut s, "rebuilt", None);
+    for &(body, had, distance, area) in edits {
+        let set = |s: &mut Session, d: f64| run(s, "timeline.edit", json!({"feature": format!("Grow {body}"), "set": {"distance": d}}));
+        set(&mut s, distance);
+        shows(&mut s, "edited", Some((body, area)));
+        run(&mut s, "edit.undo", json!({}));
+        shows(&mut s, "undone", None);
+        set(&mut s, distance);
+        set(&mut s, had);
+        shows(&mut s, "edited back", None);
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
+/// Two sides extended in one feature, the second picked at its end. `Square`, 20 by 20, by 1: its right
+/// side first, then its top left corner. 0.75.0 took the edge nearest that point by then, the left side,
+/// so an extension by `d` is 20 (20 + 2 d); 0.76.0 follows the edge the point picks first, the top, so it
+/// is (20 + d)², and saves the very same feature. Only the format of the design tells the two apart.
+/// Each is opened, rebuilt, edited and undone as the release that saved it does it.
+///
+/// `surface-extend-picks-0.75.0.sc`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`), has
+/// `Trap` as well, picked on its slanted right side and at the top of that: its areas are those 0.75.0
+/// measures. (0.76.0 refuses it: "no edge at [8, 50, 20]".)
+#[test]
+fn picks_0_75_0_saved_are_found_by_their_points_as_it_found_them() {
+    let (trap, half, four) = (400.171_371_719_619_23, 346.909_240_002_863_1, 477.101_174_660_979);
+    extensions_stay_as_saved(
+        "surface-extend-picks-0.75.0.sc",
+        [("Square", 440.0), ("Trap", trap)],
+        &[("Square", 1.0, 2.0, 480.0), ("Trap", 2.0, 0.5, half), ("Trap", 2.0, 4.0, four)],
+    );
+}
+
+/// The same `Square` saved by SolidCraft 0.76.0 in `surface-extend-picks-0.76.0.sc`, and `Step`, an L 20
+/// wide below z = 16 and 10 above it, up to 30, on an arc 1.5 deep below z = 10. Its step is extended up by
+/// `d` first, which cuts the wall above it, picked 2 above the step, to 14 − d: 10 d and d (14 − d) more.
+/// By 3 the point is on the piece the step added, which 0.75.0 would have extended (it refused this one).
+#[test]
+fn picks_0_76_0_saved_are_followed_as_it_followed_them() {
+    // the segment of the circle through (±10, 0) and (0, −1.5)
+    let r = (100.0 + 2.25) / 3.0;
+    let segment = r * r * cad_geom::det::asin(10.0 / r) - 10.0 * (r - 1.5);
+    let step = |d: f64| 20.0 * 6.0 + 10.0 * 14.0 + segment + 10.0 * d + d * (14.0 - d);
+    extensions_stay_as_saved(
+        "surface-extend-picks-0.76.0.sc",
+        [("Square", 441.0), ("Step", step(3.0))],
+        &[("Square", 1.0, 2.0, 484.0), ("Step", 3.0, 0.5, step(0.5)), ("Step", 3.0, 4.0, step(4.0))],
+    );
+}

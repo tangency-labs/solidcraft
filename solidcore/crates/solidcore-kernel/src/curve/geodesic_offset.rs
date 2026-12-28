@@ -698,6 +698,7 @@ pub(crate) fn at_constant_angle(
                     let mut x = at + h * i as f64;
                     let mut left = h;
                     while left > CUT_MARGIN * h {
+                        shoot.poll()?;
                         y = onto_line(y, toward, others, period);
                         let [end, long, turned] = step(x, y, left, toward, None)?;
                         let same = rounding(y, others, period);

@@ -322,26 +322,43 @@ pub(super) fn way_to(
     }))
 }
 
-/// The curve the neighbour of corner `c` is carried on by to a side's line of `on` (over `dom`),
-/// `way` there, where its geodesic does not come to it: at the angle it has at the corner to the lines
+/// The curve a neighbour that leaves its corner `at` along `carried` is carried on by to a side's line
+/// of `on` (over `dom`), `way` there, where its geodesic does not come to it: at the angle it has at the
+/// corner to the lines
 /// that cross that one ([`at_constant_angle`]), ending on it. With how fast it runs at the corner.
 /// `None` for a neighbour that does not leave towards the line, and where the surface ends or lies
 /// along the way first.
+///
+/// # Errors
+///
+/// `NotConverged` where the curve does not settle within a tenth of `tol`: that says nothing about
+/// where the neighbour goes. A stop or a port defect ([`native_failure`]).
 pub(super) fn at_the_angle(
     k: &Kernel,
     on: &Surface,
     dom: &Extent2d,
-    c: &ends::Corner<'_>,
+    (at, carried): (Point3, Vec3),
     way: &WayTo,
     tol: f64,
 ) -> Result<Option<(Curve, f64)>> {
     let stop = 0.1 * tol;
     let made = Shoot::new(k, on, dom, None, 1.0, Side::Left, stop)
-        .and_then(|shoot| at_constant_angle(&shoot, c.at, c.carried, way.held, way.to, stop))
+        .and_then(|shoot| at_constant_angle(&shoot, at, carried, way.held, way.to, stop))
         .map_err(GeodesicError::into_solid_error);
-    let Some(made) = native_failure(made)?.filter(|made| made.worst <= stop) else {
+    let made = match made {
+        Err(e @ SolidError::NotConverged { .. }) => return Err(e),
+        made => native_failure(made)?,
+    };
+    let Some(made) = made else {
         return Ok(None);
     };
+    #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+    if !(made.worst <= stop) {
+        return Err(SolidError::NotConverged {
+            operation: OP,
+            iterations: u32::try_from(made.stations).unwrap_or(u32::MAX),
+        });
+    }
     let speed = made
         .curve
         .evaluate(k, made.curve.natural_interval().min(), 1, false, true)?
@@ -430,4 +447,44 @@ pub(super) fn step_at_middle(
     } else {
         (0.0, step)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::surface::sphere::Sphere;
+
+    /// A curve on a sphere of radius 20 that leaves the equator at 45 degrees comes to the circle at
+    /// latitude 30, but not to within 1e-19: that is a curve that did not settle, not a neighbour that
+    /// never comes to the side's line. At the tolerance asked for a body it is there.
+    #[test]
+    fn a_way_at_the_angle_that_does_not_settle_is_no_way_that_misses() {
+        let k = Kernel::default();
+        let frame = Axis2Placement::default();
+        let s = Surface::from(Sphere::create_canonical(&k, &frame, 20.0).expect("a sphere"));
+        let dom = s.natural_uv_domain_with_nurb(&k).expect("a box");
+        let foot = |lat: f64| {
+            let (sin, cos) = crate::math::det::sin_cos(lat.to_radians());
+            let p = Point3::new(0.0, 20.0 * cos, 20.0 * sin);
+            (p, super::foot(&k, &s, &dom, p).expect("a foot").0)
+        };
+        let ((at, from), (_, up)) = (foot(0.0), foot(30.0));
+        let held_v = (up.y - from.y).abs() > (up.x - from.x).abs();
+        let way = WayTo {
+            dom,
+            held: if held_v {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            },
+            to: if held_v { up.y } else { up.x },
+        };
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let run =
+            |tol: f64| at_the_angle(&k, &s, &dom, (at, Vec3::new(half, 0.0, half)), &way, tol);
+        assert!(run(1e-6).expect("a curve").is_some());
+        let e = run(1e-19).err();
+        assert!(matches!(e, Some(SolidError::NotConverged { .. })), "{e:?}");
+    }
 }

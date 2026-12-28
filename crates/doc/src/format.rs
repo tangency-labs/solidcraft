@@ -695,6 +695,7 @@ pub fn read(s: &str) -> Result<Document> {
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
+        mark_followed_edges(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -713,6 +714,7 @@ pub fn read(s: &str) -> Result<Document> {
     mark_piece_names(&mut d, version, applied.as_deref());
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
+    mark_followed_edges(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1229,6 +1231,19 @@ const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
 fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
         crate::project::mark_sampled_sections(d, version);
+    }
+}
+
+/// The change since which features name the rules they are made by.
+const RULES_NAMED: &str = "feature-result-rules";
+/// The format 0.76.0 writes, the first release that followed the edges picked for an extension.
+const EDGES_FOLLOWED: u32 = 105;
+
+/// The extensions of `d`, just read from a design 0.76.0 saved, say that they follow their edges
+/// ([`crate::saved_rules::mark_followed_edges`]).
+fn mark_followed_edges(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if version >= EDGES_FOLLOWED && DESIGN.predates_change(version, applied, RULES_NAMED) {
+        crate::saved_rules::mark_followed_edges(d);
     }
 }
 

@@ -364,6 +364,28 @@ fn picked(op: &str, selection: &Value, length: Option<usize>) -> Result<Vec<usiz
     }
 }
 
+/// `selection` without its misses, for picks of which one near nothing names nothing. Each miss is
+/// checked first, as [`picked`] checks it: bad data fails, not dropped.
+fn without_misses(op: &str, selection: &Value) -> Result<Value, Stop> {
+    let bad = |what: &str| Stop::Fail(format!("{op}: parameter {what}"));
+    let mut named = selection.clone();
+    let picks = named["picked"]
+        .as_array_mut()
+        .ok_or_else(|| bad("picked"))?;
+    for pick in picks.iter() {
+        if let Some(miss) = pick.get("miss") {
+            if !miss.is_string() {
+                return Err(bad("miss"));
+            }
+            if pick.get("index").is_some() {
+                return Err(bad("pick must hit or miss"));
+            }
+        }
+    }
+    picks.retain(|pick| pick.get("miss").is_none());
+    Ok(named)
+}
+
 /// Parses typed record picks without reordering them: misses are unsupported; bad data fails.
 fn record_picks(
     op: &str,
@@ -710,14 +732,17 @@ fn call_with_copy(
             let kept = if p["kept"].is_null() {
                 Vec::new()
             } else {
-                let mut named = p["kept"].clone();
-                if let Some(picks) = named["picked"].as_array_mut() {
-                    picks.retain(|pick| pick.get("miss").is_none());
-                }
+                let named = without_misses("extend_sheet", &p["kept"])?;
                 record_picks("extend_sheet", &named, "edge", order.edges.len())?
+            };
+            let geodesics_only = match &p["geodesics_only"] {
+                Value::Null => false,
+                Value::Bool(only) => *only,
+                _ => return Err(bad("geodesics_only")),
             };
             let keep = Keeping {
                 corners: &kept,
+                geodesics_only,
                 ..Keeping::default()
             };
             made(
@@ -2663,6 +2688,108 @@ fn a_volume_interval_is_graded_inclusively_and_unwidened() {
             matches!(grade(bad.clone()), Err(Stop::Fail(why)) if why.contains("volume interval")),
             "{bad}"
         );
+    }
+}
+
+/// The quarter cone between the circles of radius 10 at z = 0 and 5 at z = 10, its straight side at 90
+/// degrees extended by 2: its record and that side's index in it.
+fn cone_side() -> (serde_json::Map<String, Value>, usize) {
+    let quarter = |r: f64, z: f64| solidcore_ops::sweep::Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [r, 0.0, z, 1.0],
+            [r, r, z, std::f64::consts::FRAC_1_SQRT_2],
+            [0.0, r, z, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let body = solidcore_ops::sweep::loft(
+        &[vec![quarter(10.0, 0.0)], vec![quarter(5.0, 10.0)]],
+        1,
+        false,
+    )
+    .unwrap();
+    let (record, order) = body.to_record().unwrap();
+    let side = (0..order.edges.len())
+        .find(|&i| {
+            let at = body.edge_closest_point(&order, i, [0.0, 7.5, 5.0]);
+            at.unwrap().is_some_and(|at| at.distance < 1e-9)
+        })
+        .unwrap();
+    let mut records = serde_json::Map::new();
+    records.insert("cone".to_owned(), serde_json::to_value(record).unwrap());
+    (records, side)
+}
+
+/// An extension is replayed by the rule its trace names. Unrolled, the cone's circles are arcs of radius
+/// `10 sqrt 5` and `5 sqrt 5` about its apex, and the side a radius of them. The strip 2 wide beside it
+/// lies between those arcs, which the sides next to it run on along; grown as releases to 0.75.0 grew it
+/// (`geodesics_only`) they leave along the arcs' tangents, and it is the rectangle `2 * 5 sqrt 5`.
+#[test]
+fn an_extension_is_replayed_by_the_rule_it_was_made_by() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let (records, side) = cone_side();
+    let area = |params: &[(&str, Value)], strip: f64| {
+        let whole = 0.25 * std::f64::consts::PI * 15.0 * 5.0 * 5.0_f64.sqrt() + strip;
+        let mut e = serde_json::json!({
+            "bodies": {"cone": {"trusted": true}},
+            "calls": [{"op": "extend_sheet", "inputs": ["cone"], "outputs": ["longer"], "params":
+                {"distance": 2.0, "how": "natural", "edge": {"picked": [{"index": side}]}}}],
+            "result": [{"made": "longer"}],
+            "expected": {"area_mm2": [whole - 1e-3, whole + 1e-3]}
+        });
+        for (key, value) in params {
+            e["calls"][0]["params"][*key] = value.clone();
+        }
+        run_case_with_records(&e, || records.clone())
+    };
+    // the area between the side and the chord 2 from it, in a circle of radius `r`
+    let beside = |r: f64| {
+        let far = (r * r - 4.0).sqrt();
+        far + 0.5 * r * r * det::atan2(2.0, far)
+    };
+    let slant = 5.0 * 5.0_f64.sqrt();
+    let (arcs, tangents) = (beside(2.0 * slant) - beside(slant), 2.0 * slant);
+    assert!(arcs - tangents > 0.05, "{arcs} {tangents}");
+    let only = |on: bool| [("geodesics_only", Value::Bool(on))];
+    for (params, strip) in [
+        (&[] as &[_], arcs),
+        (&only(false), arcs),
+        (&only(true), tangents),
+    ] {
+        let made = area(params, strip);
+        assert!(made.is_ok(), "{params:?}: {made:?}");
+    }
+    let bad = area(&[("geodesics_only", serde_json::json!(1))], arcs);
+    assert!(matches!(bad, Err(Stop::Fail(_))), "{bad:?}");
+}
+
+/// A side kept for a neighbour that a point is near names it; one a point misses names none. A miss that
+/// is no reason, or that names an edge too, is a damaged record, not a miss.
+#[test]
+fn a_kept_side_that_is_a_damaged_miss_fails() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let (records, side) = cone_side();
+    let run = |pick: Value| {
+        let e = serde_json::json!({
+            "bodies": {"cone": {"trusted": true}},
+            "calls": [{"op": "extend_sheet", "inputs": ["cone"], "outputs": ["longer"], "params":
+                {"distance": 2.0, "how": "natural", "edge": {"picked": [{"index": side}]},
+                 "kept": {"picked": [pick]}}}],
+            "result": [{"made": "longer"}],
+            "expected": {"body_count": 1}
+        });
+        run_case_with_records(&e, || records.clone())
+    };
+    let near_none = run(serde_json::json!({"miss": "no edge there"}));
+    assert!(near_none.is_ok(), "{near_none:?}");
+    for bad in [
+        serde_json::json!({"miss": 5}),
+        serde_json::json!({"miss": null}),
+        serde_json::json!({"miss": "no edge there", "index": 0}),
+    ] {
+        let out = run(bad.clone());
+        assert!(matches!(out, Err(Stop::Fail(_))), "{bad}: {out:?}");
     }
 }
 

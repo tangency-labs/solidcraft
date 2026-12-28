@@ -189,6 +189,9 @@ impl Brep {
             if let (false, Some(params)) = (keep.corners.is_empty(), params.as_object_mut()) {
                 params.insert("kept".into(), trace::picks(self, trace::PickKind::NearestEdge, keep.corners, tolerance));
             }
+            if let (true, Some(params)) = (keep.geodesics_only, params.as_object_mut()) {
+                params.insert("geodesics_only".into(), json!(true));
+            }
             params
         });
         r.map(|b| (b, note))

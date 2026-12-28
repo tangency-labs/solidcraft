@@ -1935,6 +1935,12 @@ fn as_first_built() -> bool {
     !solidcraft_kernel_api::result_rules::has(solidcraft_kernel_api::result_rules::Rule::ExtendAlongLines)
 }
 
+/// Whether each edge picked is followed to where the ones extended before it left it ([`still_there`]),
+/// as since 0.76.0, or found again by its point, as before. The one place this adapter reads it.
+fn follows_edges() -> bool {
+    solidcraft_kernel_api::result_rules::has(solidcraft_kernel_api::result_rules::Rule::ExtendFollowsEdges)
+}
+
 /// The one face of `body` continued `distance` past each picked edge, as `mode` says, the
 /// distance met where `measure` says ([`Measure::AllAlong`]: every point of the new edge the
 /// distance from the old; [`Measure::AtMiddle`]: at the middle of the side of its surface's box
@@ -1945,8 +1951,8 @@ fn as_first_built() -> bool {
 /// only, in the order picked. Last, the edges of `body` it moved, as the extension itself picked
 /// them; none where one of them cannot be told.
 ///
-/// [`as_first_built`], several edges are extended as picked too, each found again on the sheet as it is
-/// then by the point that picked it.
+/// [`as_first_built`], several edges are extended in the order picked. Unless they are followed
+/// ([`follows_edges`]), each is found again on the sheet as it is then by the point that picked it.
 #[allow(clippy::too_many_arguments)]
 fn one_face(
     body: &Body,
@@ -1957,7 +1963,7 @@ fn one_face(
     measure: Measure,
     keep_side_splits: bool,
 ) -> Attempted<(Body, Vec<ExtendNote>, Option<BTreeSet<usize>>)> {
-    let before = as_first_built();
+    let (before, follows) = (as_first_built(), follows_edges());
     let how = match mode {
         ExtendMode::Natural => Continuation::Natural,
         // Tangent goes on flat, straight along the surface's tangent across the edge: the
@@ -1991,11 +1997,11 @@ fn one_face(
         let edge = picks.get(pick).copied().flatten().filter(|e| !ahead.contains(&Some(*e)));
         ahead.push(picks.get(pick).copied().flatten());
         let on = match edge {
-            Some(edge) if !first && !before => still_there(body, &sheet, ob.as_ref(), edge, *p)?,
+            Some(edge) if !first && follows => still_there(body, &sheet, ob.as_ref(), edge, *p)?,
             _ => *p,
         };
         // (a point that picks what one ahead of it did picks again on the sheet as it is now)
-        let edge = if first || (!before && edge.is_some()) { edge } else { picked_now(&sheet, ob.as_ref(), on, reach)? };
+        let edge = if first || (follows && edge.is_some()) { edge } else { picked_now(&sheet, ob.as_ref(), on, reach)? };
         moved = moved.zip(edge).map(|(mut moved, edge)| {
             moved.insert(edge);
             moved
