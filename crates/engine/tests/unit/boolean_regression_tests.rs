@@ -5789,6 +5789,25 @@ fn a_block_sunk_a_hair_past_the_corner_of_two_rounds_joins_both_ways() {
     }
 }
 
+/// #42255: another such join, of which only the union the other way round, with each face placed as
+/// in the first try, gives a body.
+/// Expected, by the parts themselves: both less what they share, the block's foot 3e-6 deep.
+#[test]
+fn a_block_sunk_a_hair_over_the_corner_of_two_rounds_joins_the_other_way_round() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 80, "height": 20, "operation": "new", "body_name": "A"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[100, 40, 20]], "radius": 4.292487758, "body": "A", "type": "curvature"})).unwrap();
+    s.execute("solid.fillet", &json!({"edges": [[50, 80, 20]], "radius": 1.159418563, "body": "A"})).unwrap();
+    let (x, length, width) = (75.51320000000001, 31.579366, 92.109481);
+    let block = json!({"corner": [x, -11.486048000000002, 19.999997], "length": length, "width": width, "height": 7.455485, "operation": "new", "body_name": "B"});
+    s.execute("solid.box", &block).unwrap();
+    let both = volume(&s, "A") + volume(&s, "B");
+    s.execute("solid.combine", &json!({"target": "B", "tools": ["A"], "operation": "join"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let shared = both - volume(&s, "B");
+    assert!((-1e-3..=3e-6 * (100.0 - x) * 80.0 + 1e-3).contains(&shared), "shared {shared}");
+}
+
 /// #42255: a cylinder sunk 3e-6 into the corner of a slab with two rounded edges is joined. The
 /// first try leaves the slab open to the outside, the repeat with the plain search fails another
 /// way, and only the join the other way round builds: it is still tried. Expected, by the parts
@@ -9818,6 +9837,39 @@ fn a_channels_floor_beside_a_stepped_corner_is_drafted() {
     let want = 6000.0 - channel + 2.0_f64.to_radians().det_tan() * 10.0 * 6.4 * 6.4 / 2.0;
     let got = volume(&s, "B");
     assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+}
+
+/// The sensor enclosure's case shelled again through the top of its snap-fit arm, at 0.4, 0.5 and
+/// 0.6 mm: the last two were refused after #37821. The faces stay the same up to 0.48 mm, so the
+/// volume is a cubic in the wall `t`, which four thinner walls give. Past 0.48 the inset of the
+/// hook's upright, `1.5 + t` before the arm's end, is behind the inset of its slope where that
+/// meets the open top, `2.125 t` before the end. The cubic then leaves out the slope's wall
+/// between the two, a triangle `3.125 t - 1.5` wide and `5 t / 3 - 0.8` high along the arm's
+/// `6 - 2 t`.
+#[test]
+fn the_sensor_enclosures_snap_fit_arm_can_be_shelled_from_its_top() {
+    let script: Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/package-inputs/examples/acceptance/sensor_enclosure.json"))).unwrap();
+    let mut s = crate::session();
+    s.run_script(&script).unwrap();
+    let mut volume = |t: f64| {
+        s.execute("solid.shell", &json!({"faces": [[1, -25.8, 20]], "thickness": t})).unwrap_or_else(|e| panic!("{t}: {e}"));
+        let m = s.execute("inspect.measure", &json!({})).unwrap();
+        let case = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Case").unwrap().clone();
+        assert_eq!(case["closed"], true, "{t}: {case}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        case["volume_mm3"].as_f64().unwrap()
+    };
+    let known = [0.1, 0.2, 0.3, 0.45].map(|t| (t, volume(t)));
+    let cubic = |t: f64| {
+        let others = |a: f64| known.iter().map(move |k| k.0).filter(move |b| *b != a);
+        known.iter().map(|&(a, v)| v * others(a).map(|b| (t - b) / (a - b)).product::<f64>()).sum::<f64>()
+    };
+    for (t, behind) in [(0.4, false), (0.5, true), (0.6, true)] {
+        let slope = if behind { (3.125 * t - 1.5) * (5.0 * t / 3.0 - 0.8) / 2.0 * (6.0 - 2.0 * t) } else { 0.0 };
+        let (got, want) = (volume(t), cubic(t) + slope);
+        assert!((got - want).abs() < 1e-4, "{t}: {got}, not {want}");
+    }
 }
 
 /// The heights above y = 0, 0.1 … 10 of [`creased_lens`]'s top along its middle control points: an arch
