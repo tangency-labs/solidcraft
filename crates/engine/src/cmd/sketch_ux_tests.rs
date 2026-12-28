@@ -3387,7 +3387,12 @@ fn only_a_ratio_marks_an_angle_as_a_taper() {
     run(&mut s, "parameters.change", json!({"changes": {"slope": "1:10"}}));
     assert_eq!(sketch(&s).diametral_tapers.len(), 1);
     assert!((pt(&s, "l1.end").y - 5.0).abs() < 1e-6);
-    run(&mut s, "parameters.change", json!({"name": angle["param"], "expression": "atan2((1) / 2; (10))"}));
+    let name = angle["param"].as_str().unwrap();
+    run(&mut s, "parameters.change", json!({"changes": {name: "5 deg", "slope": "1:20"}}));
+    assert!(sketch(&s).diametral_tapers.is_empty());
+    assert_eq!(s.doc.param(name).unwrap().expr, "5 deg");
+    run(&mut s, "parameters.change", json!({"name": name, "expression": "1:10"}));
+    run(&mut s, "parameters.change", json!({"name": name, "expression": "atan2((1) / 2; (10))"}));
     assert!(sketch(&s).diametral_tapers.is_empty());
 }
 

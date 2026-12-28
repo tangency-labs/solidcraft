@@ -331,36 +331,52 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
 
 /// A ratio can replace an existing sketch angle as well as edit a taper. An ordinary
 /// angle may have its rays in either order, depending on where the user put the text.
-fn taper_input(s: &mut Session, name: &str, input: &mut String) -> Result<()> {
-    let expression = expr::diametral_taper_expression(input);
-    if expression.is_none() && s.doc.param(name).is_none_or(|p| p.kind() != Kind::Angle) {
+fn taper_inputs<'a>(s: &mut Session, changes: impl Iterator<Item = (&'a str, &'a mut String)>) -> Result<()> {
+    // A batch can edit both the angle and its named source. Decide the display once,
+    // using the final reference, independently of which entry comes first.
+    let mut pending = HashMap::new();
+    let mut ratios = HashMap::new();
+    for (name, input) in changes {
+        if s.doc.param(name).is_some_and(|p| p.kind() == Kind::Angle) {
+            if let Some(expression) = expr::diametral_taper_expression(input) {
+                ratios.insert(name, expression);
+            }
+            pending.insert(name, input);
+        }
+    }
+    if pending.is_empty() {
         return Ok(());
     }
-    // A named taper defined inline has a model parameter that refers to its user parameter.
     let mut updates = Vec::new();
+    let mut used = std::collections::HashSet::new();
     for feature in &s.doc.features {
         let FeatureKind::Sketch { sketch, .. } = &feature.kind else { continue };
-        if expression.is_none() && sketch.diametral_tapers.is_empty() {
+        if ratios.is_empty() && sketch.diametral_tapers.is_empty() {
             continue;
         }
         let mut updated = None;
         for (i, c) in sketch.constraints.iter().enumerate() {
             let ConstraintKind::Angle { a, b, .. } = c.kind else { continue };
-            let Some(param) = c.param.as_deref() else { continue };
-            let marked = sketch.diametral_tapers.contains(&c.id);
-            if c.driven || (!marked && expression.is_none()) {
+            let Some(param) = c.param.as_deref().filter(|_| !c.driven) else { continue };
+            let Some(old) = s.doc.param(param) else { continue };
+            let source = pending.get(param).map_or(old.expr.as_str(), |input| input.trim());
+            // An inline name can still receive a ratio in the batch that detaches it.
+            for key in [param, old.expr.as_str(), source] {
+                if let Some((&name, _)) = ratios.get_key_value(key) {
+                    used.insert(name);
+                }
+            }
+            if !pending.contains_key(param) && !pending.contains_key(source) {
                 continue;
             }
-            if param != name && s.doc.param(param).is_none_or(|p| p.expr != name) {
+            let taper = ratios.contains_key(param) || ratios.contains_key(source);
+            if taper == sketch.diametral_tapers.contains(&c.id) {
                 continue;
             }
             let sk = updated.get_or_insert_with(|| sketch.clone());
-            if expression.is_some() {
-                // Once authored, preserve the reference even if the line type has since changed.
-                if !marked {
-                    let target = sk.constraints.get_mut(i).ok_or_else(|| bad("parameters.change", "missing taper dimension"))?;
-                    target.kind = super::sketch::taper_angle(sketch, a, b)?.0;
-                }
+            if taper {
+                let target = sk.constraints.get_mut(i).ok_or_else(|| bad("parameters.change", "missing taper dimension"))?;
+                target.kind = super::sketch::taper_angle(sketch, a, b)?.0;
                 sk.diametral_tapers.insert(c.id.clone());
             } else {
                 sk.diametral_tapers.remove(&c.id);
@@ -370,11 +386,13 @@ fn taper_input(s: &mut Session, name: &str, input: &mut String) -> Result<()> {
             updates.push((feature.id, sk));
         }
     }
-    if !updates.is_empty() {
-        for (id, sk) in updates {
-            sketch_store::write(s.doc_mut(), id, sk)?;
-        }
-        if let Some(expression) = expression {
+    for (id, sk) in updates {
+        sketch_store::write(s.doc_mut(), id, sk)?;
+    }
+    for (name, input) in pending {
+        if used.contains(name)
+            && let Some(expression) = ratios.remove(name)
+        {
             *input = expression;
         }
     }
@@ -457,7 +475,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         e = Some(rhs);
     }
     if let Some(input) = &mut e {
-        taper_input(s, &name, input)?;
+        taper_inputs(s, std::iter::once((name.as_str(), input)))?;
     }
     let (unit, comment) = (str_(p, "unit"), str_(p, "comment"));
     let patterned = patterned_sketches(s);
@@ -795,7 +813,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     }
     let mut list = Vec::with_capacity(map.len());
     for (name, e) in map {
-        let mut e = expr_arg(&json!({"e": e}), "e").ok_or_else(|| bad(cmd, format!("`changes.{name}` must be a number or text")))?;
+        let e = expr_arg(&json!({"e": e}), "e").ok_or_else(|| bad(cmd, format!("`changes.{name}` must be a number or text")))?;
         // Renaming is one parameter at a time (#4071).
         if let Some((new, _)) = expr::definition(&e).filter(|_| !is_text(s, name.trim(), None)) {
             return Err(bad(cmd, format!("`changes.{name}`: `{new} = …` would rename `{name}`; change it on its own to rename it")));
@@ -803,9 +821,9 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
         if !is_text(s, name.trim(), None) {
             crate::cmd::features::typed(&e).map_err(|why| bad(cmd, format!("`changes.{name}`: {why}")))?;
         }
-        taper_input(s, name.trim(), &mut e)?;
         list.push((name.trim().to_string(), e));
     }
+    taper_inputs(s, list.iter_mut().map(|(name, input)| (name.as_str(), input)))?;
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
     let warned = WarnedFeature::before(&s.model.results);
