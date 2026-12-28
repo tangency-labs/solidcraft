@@ -2775,7 +2775,8 @@ pub(crate) fn body_face_rgba(app: &SolveApp, b: &solidcraft_engine::doc::ModelBo
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
     let resolved = resolve_appearance(app, doc, b);
-    let base = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
+    let own = resolved.component.or(resolved.body).unwrap_or(Tokens::get().body);
+    let base = if app.session.weld_beads_in_error().contains(&b.name) { Tokens::get().error } else { own };
     let faces = (0..b.body.face_count())
         .map(|f| c4(resolved.face_looks.get(&f).map_or(base, |l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]))))
         .collect();
@@ -4622,6 +4623,9 @@ fn body_scene(
     // on the fallback path, keeping wireframe and explicit inspection styles intact.
     sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
+    // The beads of welds that do not build now (Q24). Not a look of the appearance cache: a weld can stop building
+    // with no edit of the design, which is what clears that.
+    let in_error = s.weld_beads_in_error();
     let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
     for (b, (faded, identity, slots, copy, triangle_edge)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
@@ -4664,7 +4668,13 @@ fn body_scene(
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
         let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b));
-        let base = if ghosted { tk.body } else { resolved.component.or(resolved.body).unwrap_or(tk.body) };
+        let base = if in_error.contains(&b.name) {
+            tk.error
+        } else if ghosted {
+            tk.body
+        } else {
+            resolved.component.or(resolved.body).unwrap_or(tk.body)
+        };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
         // Appearances: the body's opacity, and faces with looks of their own.
@@ -25236,6 +25246,49 @@ mod tests {
         state.panel.process = "141".into();
         h.frames(2);
         assert_ne!(looks(&h.app), before);
+    }
+
+    /// W529: the last good bead of a weld whose stem was set 15 mm up, off its plate, is drawn in the error colour
+    /// without its process's texture. With the stem suppressed neither bead nor symbol is drawn; both are back with
+    /// it. The suppressed stem deleted, the joint is gone: the error colour again.
+    #[test]
+    fn a_weld_that_lost_its_joint_is_red_and_one_on_a_suppressed_part_is_hidden_w529() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, width, height, corner) in [("Plate", 60, 8, [-50, -30, -8]), ("Stem", 8, 40, [-50, -4, 0])] {
+            let params = json!({"length":100,"width":width,"height":height,"corner":corner,"operation":"new","name":name,"body_name":name});
+            h.app.run("solid.box", params).unwrap();
+        }
+        let world = h.app.session.world_state().unwrap();
+        let foot = world.body("Stem").unwrap().body.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap().0;
+        let line = json!([{"body":"Stem","index":foot,"edge":[0,-4,0]}]);
+        h.app.run("weld.create", json!({"weld_type":"fillet","process":"135","size":{"a":4},"picks":{"line":line}})).unwrap();
+        let id = h.app.session.doc.welds[0].id;
+        // of the bead, where it is drawn: whether it is in the error colour, and whether it has its process's texture
+        let bead = |app: &SolveApp| {
+            crate::open_meshing::shown_world(app).body("W1 fillet 1")?;
+            let scene = build_scene(app);
+            let face = app.viewport.palette.lock().unwrap().slots("W1 fillet 1")?.face(0);
+            Some((scene.palette.get(face) == Some(c4(Tokens::get().error)), scene.palette.materials().iter().any(|m| m.strip.is_some())))
+        };
+        let symbols = |h: &mut crate::scenario::Harness| {
+            h.frames(3);
+            crate::model_weld_symbols::drawn_count(id)
+        };
+        let good = Some((false, true));
+        assert_eq!((bead(&h.app), symbols(&mut h)), (good, 1));
+        h.app.run("timeline.edit", json!({"feature":"Stem","set":{"corner":[-50, -4, 15]}})).unwrap();
+        assert_eq!(bead(&h.app), Some((true, false)));
+        h.app.run("timeline.edit", json!({"feature":"Stem","set":{"corner":[-50, -4, 0]}})).unwrap();
+        assert_eq!(bead(&h.app), good);
+        h.app.run("timeline.suppress", json!({"feature":"Stem","suppressed":true})).unwrap();
+        assert_eq!((bead(&h.app), symbols(&mut h)), (None, 0));
+        h.app.run("timeline.suppress", json!({"feature":"Stem","suppressed":false})).unwrap();
+        assert_eq!((bead(&h.app), symbols(&mut h)), (good, 1));
+        h.app.run("timeline.suppress", json!({"feature":"Stem","suppressed":true})).unwrap();
+        assert_eq!(bead(&h.app), None);
+        h.app.run("timeline.delete", json!({"feature":"Stem"})).unwrap();
+        assert_eq!(bead(&h.app), Some((true, false)));
     }
 
     #[test]

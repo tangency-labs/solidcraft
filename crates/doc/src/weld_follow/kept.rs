@@ -3,7 +3,7 @@
 //! distances from the two ends of its edge or two edges of its face, which give the same place on a part that is drawn
 //! longer, thicker or elsewhere. It is always followed from where it was made, so a change taken back brings it back.
 
-use crate::weld_build::welded_to;
+use crate::weld_build::{clicked_lengths, welded_to};
 use cad_geom::about_line::{between_along, carried_round};
 use cad_geom::vec_geom::line_point_distance;
 use cad_values::Vec3;
@@ -321,6 +321,28 @@ pub(super) fn keep_partner(settings: &mut WeldSettings, parts: &[&ModelBody]) {
     for (pick, foot) in line.iter_mut().zip(feet) {
         if let (Some(from), Some(foot)) = (pick.from_edges.as_mut(), foot) {
             from.on = Some(foot);
+        }
+    }
+}
+
+/// Keeps with each click of a fillet, of tacks, of a butt or an edge weld how long the joint is that it was made at ([`FromEdges::long`]), once.
+pub(super) fn keep_length(settings: &mut WeldSettings, parts: &[&ModelBody]) {
+    let fresh = |p: &WeldPick| p.from_edges.as_ref().is_some_and(|from| from.at.is_some() && from.long.is_none());
+    let clicks = match settings.weld_type.as_str() {
+        "fillet" | "tack" | "edge" => "line",
+        "butt" => "groove",
+        _ => return,
+    };
+    if !settings.picks.get(clicks).is_some_and(|clicked| clicked.iter().any(fresh)) {
+        return;
+    }
+    let bodies: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let lengths = clicked_lengths(settings, &bodies);
+    for (pick, long) in settings.picks.get_mut(clicks).into_iter().flatten().zip(lengths) {
+        if fresh(pick)
+            && let Some(from) = pick.from_edges.as_mut()
+        {
+            from.long = long;
         }
     }
 }

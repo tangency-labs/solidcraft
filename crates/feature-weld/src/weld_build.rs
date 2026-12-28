@@ -183,7 +183,7 @@ pub use plate_edge::{at_steps, step_sizes, steps_told};
 pub use size_arrows::{SizeArrows, size_arrows};
 pub use size_side::{fillet_leg_per_throat, fillet_legs_per_throat, other_side_alone};
 pub use mitre::on_mitre;
-pub use one_foot::one_foot_clicked;
+pub use one_foot::{clicked_lengths, one_foot_clicked};
 pub use side_by_side::rods_as_flare;
 pub(crate) use whole_faces::asked as asked_whole;
 pub use whole_faces::{one_in_halves, one_in_pieces};
@@ -373,7 +373,8 @@ pub enum WeldNotice {
     },
     /// `count` of a spot weld's spots find no sheet under them (none picked below, none within
     /// [`STACK_REACH`]): each is drawn as its mark on the picked sheet and joins nothing, so the
-    /// weld does not count as built (`weld.status` says failed, with these words; WW3, 18 Dec).
+    /// weld does not count as built where no other spot of it joins (`weld.status` says failed, with these
+    /// words; WW3, 18 Dec). The marks are the last `count` of its bodies.
     SpotJoinsNothing {
         count: usize,
     },
@@ -1582,6 +1583,20 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
         && let Ok((built, start)) = build_with(&filled.asked, &filled.parts(parts), task, curved)
     {
         return Ok((built, start.map(|pick| filled.back(pick, parts))));
+    }
+    // made at a bearer that is joined into another part now, it stays there; at several, at each (W948)
+    if let Some(own) = one_foot::at_own_bearers(settings, parts) {
+        let (mut each, mut from, mut tacks): (Vec<BuiltWeld>, _, _) = (Vec::with_capacity(own.len()), None, 0);
+        for one in own {
+            let (built, start) = one_foot::at_this_one(&one.asked, tacks, |asked| build_with(asked, &one.parts(parts), task, curved))?;
+            from = from.or_else(|| start.map(|pick| one.back(pick, parts)));
+            tacks += one_foot::tacks_placed(&built.notices);
+            each.push(built);
+        }
+        if each.iter().all(|built| built.bodies.is_empty()) {
+            return Err(WeldBuildRefusal::Picks("every tack is left out: untick one in Instances to skip"));
+        }
+        return Ok((one_foot::as_one_weld(each, settings), from));
     }
     // a round side picked for the foot it stands on: that foot's edges (W372)
     if let Some(by_edges) = as_edges(settings, parts) {
@@ -15569,6 +15584,8 @@ fn each_spot(
     mut lay: impl FnMut(SpotPlace) -> Result<BuiltWeld>,
 ) -> Result<()> {
     let mut refused: Vec<(u32, WeldBuildRefusal)> = Vec::new();
+    // the marks of spots with no sheet under them, which join nothing: after the others
+    let mut marks = Vec::new();
     for &(spot, place) in places {
         let (part, face, at) = place;
         // a spot presses sheets: a round bar or wire has none (guide SP31); a projection weld of
@@ -15578,6 +15595,7 @@ fn each_spot(
             None => lay(place),
         };
         match made {
+            Ok(one) if matches!(one.notices.as_slice(), [WeldNotice::SpotJoinsNothing { .. }]) => marks.extend(one.bodies),
             Ok(one) => {
                 built.bodies.extend(one.bodies);
                 for notice in one.notices {
@@ -15590,6 +15608,10 @@ fn each_spot(
         }
     }
     built.notices.extend(refused.iter().map(|(spot, why)| WeldNotice::SpotLeftOut { spot: *spot, why: in_plain_words(why) }));
+    if !marks.is_empty() {
+        built.notices.push(WeldNotice::SpotJoinsNothing { count: marks.len() });
+        built.bodies.extend(marks);
+    }
     match refused.into_iter().next() {
         Some((_, why)) if built.bodies.is_empty() => Err(why),
         _ => Ok(()),
@@ -15618,8 +15640,6 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let no_sheet = |(part, face, at): SpotPlace, under: &Result<Vec<usize>>| {
         under.as_ref().map_or(true, |sheets| sheets.len() < 2) && !folded_under(parts[part].1, face, at)
     };
-    // the marks of spots with no sheet under them, which join nothing
-    let mut alone = 0;
     match heat(s)? {
         Heat::Resistance => {
             let lay = |place: SpotPlace| -> Result<BuiltWeld> {
@@ -15644,7 +15664,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                     Ok(found) => found,
                     Err(_) if no_sheet(place, &under) => {
                         built.bodies.push(spot_mark(body, face, at, d)?);
-                        alone += 1;
+                        built.notices.push(WeldNotice::SpotJoinsNothing { count: 1 });
                         return Ok(built);
                     }
                     Err(e) => return Err(e),
@@ -15688,7 +15708,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                     Ok(found) => found,
                     Err(_) if no_sheet(place, &under) => {
                         built.bodies.push(spot_mark(body, face, at, d)?);
-                        alone += 1;
+                        built.notices.push(WeldNotice::SpotJoinsNothing { count: 1 });
                         return Ok(built);
                     }
                     Err(e) => return Err(e),
@@ -15743,9 +15763,6 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     if built.bodies.is_empty() {
         return Err(WeldBuildRefusal::Picks("a spot weld needs a place on the top sheet in `point`"));
     }
-    if alone > 0 {
-        built.notices.push(WeldNotice::SpotJoinsNothing { count: alone });
-    }
     if s.both_sides {
         built.notices.push(WeldNotice::OtherSideNotBuilt { why: "a spot joins the sheets from one side".to_owned() });
     }
@@ -15788,6 +15805,15 @@ pub fn spots_added(before: &WeldSettings, now: &WeldSettings) -> Option<WeldSett
 /// The `point` picks of `s`.
 fn point_picks(s: &WeldSettings) -> &[WeldPick] {
     s.picks.get("point").map_or(&[][..], Vec::as_slice)
+}
+
+/// Which of a spot weld's spots, by their number in the order laid, have their mark among `marks`, as its builder told
+/// (`notices`) where each spot is.
+pub fn spots_marked(marks: &[&Body], notices: &[WeldNotice]) -> Vec<u32> {
+    let told = notices.iter().filter_map(|n| if let WeldNotice::Sections { sections, .. } = n { Some(sections) } else { None });
+    // (no mark reaches a spot that joins: that one has its whole width on a sheet, and a mark's middle has none under it)
+    let marked = |at: [f64; 3]| marks.iter().any(|mark| mark.face_within(at.into(), TOUCH).is_ok_and(|on| on.is_some()));
+    told.flatten().filter(|spot| !spot.skip && marked(spot.ends[0])).map(|spot| spot.number).collect()
 }
 
 /// A spot's mark on face `face` of `body` at `at`: a thin disc of diameter `d`.

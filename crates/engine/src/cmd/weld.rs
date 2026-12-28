@@ -679,6 +679,7 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
 pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str) -> Result<Vec<WeldStatusEntry>> {
     use solidcraft_doc::weld_follow::{WeldStatus, follow_document};
     let state = s.world_state().map_err(|e| bad(cmd, e.to_string()))?;
+    let state = s.assembled(state);
     let numbers: Vec<(u32, bool)> = doc.welds.iter().map(|w| (w.number, w.suppressed)).collect();
     // the welds converted to bodies (weld.to_bodies): told as such, not built again over their
     // own body (SY17, WW8: "failed" or "built")
@@ -719,6 +720,49 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
             s.keep_weld_beads(f.id, &state, built.bodies.clone(), built.notices.clone().into());
         }
     }
+    // a weld refused because a part it finds by contact is left out of the design says so, not the
+    // builder's refusal (W99): no pick names that part, so no pick was lost. The design with its
+    // left out features back is evaluated once, and only where a weld does not build
+    let mut whole = None;
+    let mut spots_aside = std::collections::BTreeMap::new();
+    let mut on_another = std::collections::BTreeMap::new();
+    for f in &mut all {
+        let Some(w) = doc.welds.iter().find(|w| w.id == f.id && !w.suppressed && !converted.contains(&w.id)) else { continue };
+        let refused = match &f.status {
+            WeldStatus::Failed(_) | WeldStatus::NoLongerFits { .. } => true,
+            // (a spot with no sheet under it is drawn as its mark, and told as failed below where no other one joins)
+            WeldStatus::Built => {
+                f.built.iter().flat_map(|b| &b.notices).any(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::SpotJoinsNothing { .. }))
+            }
+            _ => false,
+        };
+        // (one that builds may have found another part nearby in its place, W932)
+        if !refused && !(matches!(f.status, WeldStatus::Built) && crate::weld_beads::names_one_part(&w.settings)) {
+            continue;
+        }
+        // (looked at already as its beads were built: the design is not evaluated again for it)
+        if !refused && let Some(known) = s.on_another_known(w.id, &state) {
+            on_another.extend(known.map(|told| (w.id, told)));
+            continue;
+        }
+        let Some(whole) = whole.get_or_insert_with(|| s.world_with_left_out()) else { break };
+        if !refused {
+            let laid = f.built.as_ref().map_or(&[][..], |b| b.bodies.as_slice());
+            if let Some(told) = s.weld_on_another(w.id, &w.settings, laid, &state, whole) {
+                on_another.insert(w.id, told);
+            }
+            continue;
+        }
+        let Some(why) = s.weld_left_out(&w.settings, &state, whole) else { continue };
+        match f.built.as_mut().map(|built| (s.weld_spots_alone(w.id, built), built)) {
+            // some of its spots only: hidden alone, the others stand
+            Some((alone, built)) if alone > 0 => {
+                built.notices.retain(|n| !matches!(n, solidcraft_doc::weld_build::WeldNotice::SpotJoinsNothing { .. }));
+                spots_aside.insert(w.id, crate::weld_beads::spots_hidden(alone, &why));
+            }
+            _ => f.status = WeldStatus::Suppressed(why),
+        }
+    }
     let welds = all
         .into_iter()
         .zip(numbers)
@@ -737,15 +781,19 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                 last_good_shape: false,
             };
             entry.last_good_shape = !matches!(w.status, WeldStatus::Built) && s.weld_shows_last_good(w.id);
+            let some_joined = w.built.as_ref().is_some_and(|b| s.weld_spots_alone(w.id, b) > 0);
             match w.status {
                 WeldStatus::Built => {
                     let notices = w.built.map(|b| b.notices).unwrap_or_default();
                     // a spot with no sheet under it is drawn as its mark and joins nothing: not
-                    // built (WW3, 18 Dec)
-                    if let Some(alone) = notices.iter().find(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::SpotJoinsNothing { .. })) {
+                    // built (WW3, 18 Dec), where no other spot of the weld joins; a notice of it otherwise
+                    let alone = notices.iter().find(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::SpotJoinsNothing { .. }));
+                    if let Some(alone) = alone.filter(|_| !some_joined) {
                         (entry.status, entry.why) = (WeldStatusKind::Failed, alone.text());
                     }
                     entry.notices = solidcraft_doc::weld_build::in_words(&notices);
+                    entry.notices.extend(spots_aside.remove(&w.id));
+                    entry.notices.extend(on_another.remove(&w.id));
                     entry.notes = notices
                         .iter()
                         .filter_map(solidcraft_doc::weld_build::WeldNotice::told)

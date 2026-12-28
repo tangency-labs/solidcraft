@@ -9,13 +9,13 @@
 //!
 //! The feet of one wall may stand at unequal heights ([`one_wall`]), and over a curved floor ([`curved_floor`]): W617.
 //!
-//! An opening in the floor parts no feet: the wall stands on over it, and its bead stops there and goes on.
+//! An opening in the floor parts no feet: the wall stands on over it, and its bead stops there and goes on. Not so between
+//! two parts joined into one floor since the click: the weld stays at the one it was made at ([`joined_since`], W948).
 //!
 //! A round foot is read by its arcs ([`round`]), a wall over bends lying on the floor by the heel nearest the
 //! click ([`bends::heels_clicked`], W536).
 //! shortcut: what a foot not clicked does to the size is undone ([`freed`]) on straight joints only.
 
-use super::{GAP_SLACK, NEIGHBOUR_REACH, NO_BEAD_ON, Result, WeldBuildRefusal, apart_legs, bends, bends_for_face, beside, box_beyond, build_as_set, direct, dot, end_shapes, face_fit, fillet_apart_along, fillet_faces, fillet_passes, fillet_size, fillet_told, foot_off, holds, in_plain_words, kept, larger_than_parts, level, meant, out_of_parts, picked_as_saved, stand_apart, unread_picks, vadd, vscale, vsub};
 use std::collections::BTreeSet;
 
 use solidcraft_kernel::bead::JointRead;
@@ -34,9 +34,11 @@ use crate::weld_fillet::{FilletFace, FilletNotice, FilletPick};
 use crate::weld_fillet_apart::FilletNotice as Apart;
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, corners_within, find_joints, max_gap};
 
+mod at_bearer;
 mod curved_floor;
 mod round;
 
+pub(super) use at_bearer::{as_one_weld, at_own_bearers, at_this_one, tacks_placed};
 pub(super) use curved_floor::{over_curved, row_over_curved, under};
 
 /// A straight stretch of a joint, by its ends.
@@ -52,6 +54,95 @@ pub(super) type Named = ([[f64; 3]; 2], [(usize, usize, [f64; 3]); 2]);
 pub(super) fn on_whole_joint(s: &WeldSettings) -> bool {
     let lengths = s.extent.is_some() || s.spans.is_some() || s.spans_of(true).is_some();
     s.weld_type != "fillet" || s.path.is_some() || s.all_around || s.stretch.is_some() || lengths
+}
+
+/// How long the joint is that each of the picks `line` of the fillet or the tacks `s` (of a butt weld `groove`, of an edge weld `line`) is
+/// clicked at, from end to end over the openings in the floor; `None` for one at no straight joint of two parts.
+pub fn clicked_lengths(s: &WeldSettings, parts: &[(&str, &Body)]) -> Vec<Option<f64>> {
+    if matches!(s.weld_type.as_str(), "butt" | "edge") {
+        return at_bearer::seam_lengths(s, parts);
+    }
+    let picks = s.picks.get("line").map_or(&[][..], Vec::as_slice);
+    let joints = picked(s, "line", parts).map(|line| fillet_joints(&line, parts).0).unwrap_or_default();
+    let straight = |(_, on): &Named| on[0].0 != on[1].0;
+    let named = joints.iter().filter_map(|pick| joint_faces(pick, parts)).filter(straight).filter(|named| round::feet(named, parts).is_none());
+    let all: Vec<Foot> = named.flat_map(|named| feet(&named, parts)).flatten().collect();
+    if all.is_empty() && s.weld_type == "tack" {
+        return at_bearer::seam_lengths(s, parts);
+    }
+    let far = |q: [f64; 3], foot: &Foot| foot.iter().map(|&path| to_segment(q, path)).fold(f64::INFINITY, f64::min);
+    let long = |p: &WeldPick| {
+        let q = p.edge.or(p.face)?;
+        let foot = all.iter().min_by(|x, y| far(q, x).total_cmp(&far(q, y)))?;
+        Some(run_length([foot.first()?[0], foot.last()?[1]]))
+    };
+    picks.iter().map(long).collect()
+}
+
+/// Of the stretches `foot`, in order along it, those of the joint `long` that a click at `q` was made at, where others are
+/// beside it now: the nearest, and on from it as far as that length goes, or over openings no wider than those in it (a
+/// joint over several, drawn longer). `gone`: its part is joined into another. Where it is not known to be, only a joint as long as it was,
+/// and further from the next than that or with nothing at all between them (`open`: neither floor nor rib), is told from one that openings
+/// cut since. `None`: all of them.
+/// shortcut: one over a single opening that is joined and then drawn longer keeps the piece clicked; upgrade when a click is saved
+/// anew as its part changes.
+pub(super) fn own_run(
+    foot: &[Path],
+    q: [f64; 3],
+    long: f64,
+    gone: bool,
+    open: &dyn Fn(Path) -> bool,
+) -> Option<std::ops::RangeInclusive<usize>> {
+    let near = (0..foot.len()).min_by(|&x, &y| to_segment(q, foot[x]).total_cmp(&to_segment(q, foot[y])))?;
+    let (mut from, mut to, mut widest) = (near, near, 0.0_f64);
+    let span = |from: usize, to: usize| run_length([foot[from][0], foot[to][1]]);
+    let next = loop {
+        let before = (from > 0).then(|| ([foot[from - 1][1], foot[from][0]], from - 1, to));
+        let after = (to + 1 < foot.len()).then(|| ([foot[to][1], foot[to + 1][0]], from, to + 1));
+        let steps: Vec<(Path, usize, usize)> = [before, after].into_iter().flatten().collect();
+        let gaps = steps.iter().map(|&(opening, first, last)| (run_length(opening), first, last));
+        let own = gaps.filter(|&(gap, first, last)| span(first, last) <= long + 2.0 * TOUCH || gap <= widest + TOUCH);
+        let Some((gap, first, last)) = own.min_by(|x, y| x.0.total_cmp(&y.0)) else {
+            break steps.into_iter().map(|(opening, ..)| opening).collect::<Vec<Path>>();
+        };
+        (from, to, widest) = (first, last, widest.max(gap));
+    };
+    let as_it_was = (span(from, to) - long).abs() <= 2.0 * TOUCH;
+    let past = |&opening: &Path| run_length(opening) > long || open(opening);
+    (!next.is_empty() && (gone || (as_it_was && next.iter().all(past)))).then_some(from..=to)
+}
+
+/// Whether there is nothing at all in the opening `opening` of the floor of the joint `named`, in front of its wall: no floor under
+/// it, as between two bearers, and nothing standing there.
+fn nothing_there(named: &Named, opening: Path, parts: &[(&str, &Body)]) -> bool {
+    let [stand, seat] = standing(named, parts).map(|k| named.1[k]);
+    let before = vadd(openings::between(opening, 0.5), vscale(stand.2, 2.0 * TOUCH));
+    let [over, under] = [2.0 * TOUCH, -2.0 * TOUCH].map(|by| vadd(before, vscale(seat.2, by)));
+    parts.iter().all(|(_, body)| !holds(body, over) && !holds(body, under))
+}
+
+/// The stretches of `foot`, by their places in it, that are on what was joined to the part welded there after the clicks `at` on
+/// it were made ([`own_run`]): the weld goes on to none of them. None where a click does not know how long its joint was.
+/// `named`: the joint.
+fn joined_since(s: &WeldSettings, named: &Named, foot: &[Path], at: &[[f64; 3]], parts: &[(&str, &Body)]) -> BTreeSet<usize> {
+    let picks = s.picks.get("line").map_or(&[][..], Vec::as_slice);
+    since(picks, foot, at, parts, &|opening| nothing_there(named, opening, parts))
+}
+
+/// [`joined_since`] of the clicks `picks`; `open`: whether there is nothing in an opening of the joint but the part that runs on over it.
+fn since(picks: &[WeldPick], foot: &[Path], at: &[[f64; 3]], parts: &[(&str, &Body)], open: &dyn Fn(Path) -> bool) -> BTreeSet<usize> {
+    let mut own: BTreeSet<usize> = BTreeSet::new();
+    for &q in at.iter().filter(|_| foot.len() > 1) {
+        let far = |p: &WeldPick| p.edge.or(p.face).map_or(f64::INFINITY, |at| to_segment(q, [at, at]));
+        let from = picks.iter().min_by(|x, y| far(x).total_cmp(&far(y))).and_then(|p| p.from_edges.as_ref());
+        let run = from.and_then(|from| {
+            let gone = from.beside.as_deref().is_some_and(|beside| parts.iter().all(|(name, _)| *name != beside));
+            own_run(foot, q, from.long?, gone, open)
+        });
+        let Some(run) = run else { return BTreeSet::new() };
+        own.extend(run);
+    }
+    if own.is_empty() { own } else { (0..foot.len()).filter(|k| !own.contains(k)).collect() }
 }
 
 /// How long `paths` are together.
@@ -432,10 +523,22 @@ pub(super) fn only_clicked(s: &WeldSettings, parts: &[(&str, &Body)], built: &mu
                 let kept = |foot: usize| near.contains(&(l, foot)) || near.iter().all(|&(k, _)| k != l);
                 let (own, left): (Vec<(usize, Vec<Stretch>)>, Vec<(usize, Vec<Stretch>)>) =
                     by_stretch(&named, line, parts).into_iter().enumerate().partition(|(foot, _)| kept(*foot));
-                let own: Vec<Stretch> = own.into_iter().flat_map(|(_, foot)| foot).collect();
-                let left: Vec<Vec<Stretch>> = left.into_iter().map(|(_, foot)| foot).collect();
+                // (on what was joined to the part clicked since: taken out as another foot is, and not told)
+                let (mut on_own, mut joined): (Vec<Stretch>, Vec<Stretch>) = (Vec::new(), Vec::new());
+                for (k, foot) in own {
+                    let clicks: Vec<[f64; 3]> = at.iter().copied().filter(|&q| nearest(&lines, q, &off) == Some((l, k))).collect();
+                    let others = line.get(k).map(|paths| joined_since(s, &named, paths, &clicks, parts)).unwrap_or_default();
+                    for (i, stretch) in foot.into_iter().enumerate() {
+                        if others.contains(&i) { joined.push(stretch) } else { on_own.push(stretch) }
+                    }
+                }
+                let own = on_own;
+                let mut left: Vec<Vec<Stretch>> = left.into_iter().map(|(_, foot)| foot).collect();
                 if side == 0 {
                     told.extend(left.iter().flatten().filter(|stretch| !told.contains(stretch)).cloned().collect::<Vec<Stretch>>());
+                }
+                if !joined.is_empty() {
+                    left.push(joined);
                 }
                 clicked.extend(own.iter().flat_map(|(places, _)| places).map(|&path| within(path)));
                 bare.extend(left.iter().flatten().flat_map(|(places, _)| places).map(|&path| within(path)));

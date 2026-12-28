@@ -874,7 +874,8 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         forget_ties();
         return;
     }
-    if crate::sketch_view::active_sketch(app).is_some() || !shown(app) {
+    // (nor in an exploded view, which shows no welds: Q201)
+    if crate::sketch_view::active_sketch(app).is_some() || !shown(app) || app.session.shown_apart() {
         return;
     }
     let t = Tokens::get();

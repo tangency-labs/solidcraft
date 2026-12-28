@@ -623,6 +623,7 @@ fn weld_rows(
         let listed = app.session.visibility.hidden_weld_symbols.contains(&id);
         let tree_hidden = app.session.folder_hidden(&hide);
         let visible = !listed && !tree_hidden;
+        let aside = app.session.weld_put_aside(id).is_some();
         let label = crate::model_weld_symbols::caption(w, |s| ctx.fonts_mut(|f| f.has_glyphs(&font, s)));
         let r = crate::browser::weld_item_row(
             app,
@@ -640,7 +641,7 @@ fn weld_rows(
                 handle: Some(&w.name),
                 name: true,
                 selected: picked.contains(&id),
-                dim: !visible || place.faded || w.suppressed,
+                dim: !visible || place.faded || w.suppressed || aside,
                 ..Default::default()
             },
         );

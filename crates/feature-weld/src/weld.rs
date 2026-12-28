@@ -356,6 +356,10 @@ pub struct FromEdges {
     /// by it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub away: Option<f64>,
+    /// A fillet's, tacks', a butt or an edge weld's: how long the joint it was made at was, mm, the openings in it included: joined into a longer part since,
+    /// that joint alone is welded still (W948).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub long: Option<f64>,
     /// On a round edge or face, a post's foot or a pipe's side: the circle nearest the click, then the one at the other end
     /// of that face. They take it along where the part is drawn or aligned elsewhere, which `at` does not know of.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -382,7 +386,7 @@ impl FromEdges {
             && self.edges.iter().chain(&self.part).chain(&self.on).chain(&self.beside).all(named)
             && self.round.len() <= 2
             && self.round.iter().all(|c| named(&c.edge) && c.axis.iter().flatten().all(measured))
-            && self.inward.iter().chain(&self.lengths).chain(self.at.iter().flatten()).chain(&self.away).all(measured)
+            && self.inward.iter().chain(&self.lengths).chain(self.at.iter().flatten()).chain(&self.away).chain(&self.long).all(measured)
     }
 }
 impl WeldPick {

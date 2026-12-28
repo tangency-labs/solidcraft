@@ -7,7 +7,7 @@ use cad_geom::det::DetMath;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldSettings};
 use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal, WeldNotice, WeldTask};
-use solidcraft_doc::{Mat, ModelBody, ModelState, apply_point};
+use solidcraft_doc::{Document, Mat, ModelBody, ModelState, apply_point};
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::api::record::Vec3;
 use std::borrow::Cow;
@@ -177,16 +177,18 @@ pub struct WeldBeads {
     /// The parts the beads of a weld that does not build now touched when it last built: what it
     /// stood on ([`on_flat`]).
     stood_on: BTreeMap<u64, BTreeSet<String>>,
+    /// Per weld that did not build when it was last tried ([`Tried`]).
+    left_out: BTreeMap<u64, (u64, Option<String>)>,
     /// What the user is still to be told of those.
     news: Vec<WeldNews>,
-    /// What the beads in `built`, each weld's whole as if it were alone, leave each other ([`shared`]).
-    shared: shared::Shared,
     /// Welds whose beads were placed since the build off the window thread started: what it still
     /// builds of them is of the weld as it was, and never takes their place.
     newer: BTreeSet<u64>,
     /// Goes up when a weld's beads, and what its builder told of them, are kept anew
     /// ([`Session::weld_beads_told`]).
     told: u64,
+    /// What the beads in `built`, each weld's whole as if it were alone, leave each other ([`shared`]).
+    shared: shared::Shared,
 }
 
 /// How many welds' beads are kept for an undo ([`WeldBeads::before`]).
@@ -196,6 +198,7 @@ impl WeldBeads {
     /// Keep `built` as the beads of weld `id`, and the ones it had for an undo.
     fn keep(&mut self, id: u64, built: Built) {
         self.told = self.told.wrapping_add(1);
+        self.left_out.remove(&id);
         if let Some(old) = self.built.insert(id, built) {
             self.set_aside(id, old);
         }
@@ -212,6 +215,28 @@ impl WeldBeads {
             self.before.remove(0);
         }
         self.before.push((id, old));
+    }
+
+    /// Why weld `id`, or some of its spots, is put aside with a part, if it is.
+    fn aside(&self, id: u64) -> Option<&String> {
+        self.left_out.get(&id)?.1.as_ref()
+    }
+
+    /// Why weld `id` is put aside with its part, all of it ([`Session::weld_put_aside`]).
+    fn put_aside(&self, id: u64) -> Option<&String> {
+        self.aside(id).filter(|_| !self.built.get(&id).is_some_and(Built::partly))
+    }
+
+    /// The beads of weld `id` the view draws: none while it is put aside with its part, nor the marks of its spots
+    /// that are.
+    /// The metal a weld made before it lays there too is that one's ([`shared`]).
+    fn drawn(&self, id: u64) -> Cow<'_, [ModelBody]> {
+        let Some(built) = self.built.get(&id) else { return Cow::Borrowed(&[]) };
+        if self.aside(id).is_some() {
+            return Cow::Borrowed(built.good());
+        }
+        let whole = built.beads.as_deref().unwrap_or_default();
+        self.shared.left_of(id, whole).map_or(Cow::Borrowed(whole), Cow::Owned)
     }
 
     /// Let go of the kernel forms of every bead held here (CodeRabbit on #29046: a tab sent to the
@@ -299,6 +324,7 @@ fn made_for(kept: &Kept, settings: &WeldSettings, world: &Arc<ModelState>) -> Op
     (same && built_on.upgrade().is_some_and(on_world)).then(|| (beads.clone(), start))
 }
 
+#[derive(Clone)]
 struct Built {
     /// The world the beads were built on or carried to (held: a later world is compared with it).
     model: Arc<ModelState>,
@@ -326,6 +352,192 @@ struct Built {
     /// The parts of `model` the beads touch besides the picked ones ([`touched`]); the design ties
     /// them ([`solidcraft_doc::Document::weld_touches`]).
     touches: BTreeSet<String>,
+    /// Whether it lies on another part than with the features back that the design left out then
+    /// ([`Session::weld_elsewhere`]); none where that was not looked at.
+    elsewhere: Tried,
+}
+
+impl Built {
+    /// Whether what [`Built::elsewhere`] tells still holds with the features left out that `key` stands for.
+    fn told_still(&self, key: u64) -> bool {
+        self.elsewhere.as_ref().is_none_or(|(then, told)| told.is_none() || *then == key)
+    }
+
+    /// How many of its beads, the last ones, join nothing: all of them where the weld does not build now and they are
+    /// its last good ones, else the marks of its spots with no sheet under them.
+    fn lost(&self) -> usize {
+        let laid = self.beads.as_ref().map_or(0, Vec::len);
+        if self.failed.is_some() { laid } else { spots_alone(&self.notices).min(laid) }
+    }
+
+    /// Whether some of its spots find no sheet and the others join theirs.
+    fn partly(&self) -> bool {
+        self.lost() > 0 && !self.good().is_empty()
+    }
+
+    /// Its beads without the [`Built::lost`] ones.
+    fn good(&self) -> &[ModelBody] {
+        let beads = self.beads.as_deref().unwrap_or_default();
+        beads.get(..beads.len().saturating_sub(self.lost())).unwrap_or_default()
+    }
+
+}
+
+/// How many spots of the weld its builder told `notices` of find no sheet under them: its last beads are their marks.
+fn spots_alone(notices: &[WeldNotice]) -> usize {
+    notices.iter().map(|n| if let WeldNotice::SpotJoinsNothing { count } = n { *count } else { 0 }).sum()
+}
+
+/// `notices`, told of a weld laid as `beads`, with its spots that find no sheet left out for `why`, each by its number:
+/// they are hidden, and the weld's symbols and its count of spots are of the others.
+fn spots_left_out(beads: &[&Body], notices: &[WeldNotice], why: &str) -> Vec<WeldNotice> {
+    let marks = beads.get(beads.len().saturating_sub(spots_alone(notices))..).unwrap_or_default();
+    let hidden = solidcraft_doc::weld_build::spots_marked(marks, notices).into_iter();
+    let told = notices.iter().filter(|n| !matches!(n, WeldNotice::SpotJoinsNothing { .. })).cloned();
+    told.chain(hidden.map(|spot| WeldNotice::SpotLeftOut { spot, why: why.to_owned() })).collect()
+}
+
+/// That `count` spots of a weld are hidden, the others not, and `why` ([`Session::weld_put_aside`]'s words).
+pub(crate) fn spots_hidden(count: usize, why: &str) -> String {
+    format!("{count} spot(s) are hidden: {why}")
+}
+
+/// Of a weld that did not build when it was tried: the features the design left out then
+/// ([`solidcraft_doc::weld_follow::left_out_key`]), and why it is put aside with one of them, if it is.
+/// Of one that did ([`Built::elsewhere`]): the same, and that it lies on another part for one of them, if it does.
+type Tried = Option<(u64, Option<String>)>;
+
+/// What tells a weld put aside with a part whose feature is suppressed or rolled back from one whose joint is gone,
+/// as `weld.status` tells them: the design, and its world with those features back in it, worked out once and only
+/// where a weld that does not build has lost no pick.
+struct LeftOut {
+    key: u64,
+    doc: Arc<Document>,
+    flat: BTreeMap<String, String>,
+    moves: BTreeMap<u64, Mat>,
+    /// Taken when `whole` is worked out; none where nothing is left out.
+    model: Mutex<Option<solidcraft_doc::Model>>,
+    whole: std::sync::OnceLock<Option<ModelState>>,
+}
+
+impl LeftOut {
+    fn of(s: &Session, key: u64) -> Self {
+        Self {
+            key,
+            doc: s.doc.clone(),
+            flat: s.flat_sheets(),
+            moves: s.uncaptured_moves().into_owned(),
+            model: Mutex::new((key != 0).then(|| s.model.clone())),
+            whole: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The weld of `settings`, just built on `now` as `beads`, which touch the parts `touches`: why it is put aside,
+    /// and whether it lies on another part.
+    fn tried(
+        &self,
+        settings: &WeldSettings,
+        beads: &(Result<Vec<ModelBody>, String>, Arc<[WeldNotice]>),
+        touches: &BTreeSet<String>,
+        now: &ModelState,
+    ) -> [Tried; 2] {
+        if beads.0.is_err() || spots_alone(&beads.1) > 0 {
+            return [Some((self.key, self.why(settings, now))), None];
+        }
+        if self.key == 0 || touches.is_empty() || !names_one_part(settings) {
+            return [None, None];
+        }
+        let told = self.whole().and_then(|whole| on_another(&self.doc, settings, touches, now, whole));
+        [None, Some((self.key, told))]
+    }
+
+    /// The design's world with the left out features back in it.
+    fn whole(&self) -> Option<&ModelState> {
+        let whole = self.whole.get_or_init(|| {
+            let model = self.model.lock().ok()?.take()?;
+            world_with_left_out(&self.doc, model, &self.moves)
+        });
+        whole.as_ref()
+    }
+
+    fn why(&self, settings: &WeldSettings, now: &ModelState) -> Option<String> {
+        if self.key == 0 {
+            return None;
+        }
+        if let Err(why) = solidcraft_doc::weld_follow::picks_found(&self.doc, settings, now) {
+            return why;
+        }
+        weld_left_out(&self.doc, &self.flat, settings, now, self.whole()?)
+    }
+}
+
+/// Whether the picks of a weld name one part, so that it finds the other by contact.
+pub(crate) fn names_one_part(settings: &WeldSettings) -> bool {
+    let named: BTreeSet<&str> = settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+    named.len() == 1
+}
+
+/// [`Session::weld_on_another`] in `doc`, of a weld whose beads touch the parts `here` on `now`.
+fn on_another(doc: &Document, settings: &WeldSettings, here: &BTreeSet<String>, now: &ModelState, whole: &ModelState) -> Option<String> {
+    let there = touched(settings, whole, &Ok(named("", settings, build(settings, whole).ok()?.0)));
+    let part = here.difference(&there).next()?;
+    let gone: BTreeSet<String> = there.iter().filter(|name| now.body(name).is_none()).cloned().collect();
+    let why = solidcraft_doc::weld_follow::left_out_contact(doc, now, parts_of(whole, &gone))?;
+    Some(format!("it lies on part `{part}` now, and on another one with every feature back: {why}"))
+}
+
+/// [`Session::world_with_left_out`] of `doc`, evaluated on `model`, with `moves` not captured yet.
+fn world_with_left_out(doc: &Document, mut model: solidcraft_doc::Model, moves: &BTreeMap<u64, Mat>) -> Option<ModelState> {
+    let mut doc = doc.clone();
+    doc.marker = None;
+    for f in &mut doc.features {
+        f.suppressed = false;
+    }
+    model.evaluate(&doc);
+    let state = model.state();
+    let flat = solidcraft_doc::weld_follow::flat_sheets(&doc.features, None, &state);
+    if !flat.is_empty() {
+        for sheet in flat.keys() {
+            let component = state.body(sheet).map_or(0, |b| doc.model_body_component(b));
+            let refold = solidcraft_doc::FeatureKind::SheetUnfold { body: Some(sheet.into()), refold: true, fixed: None };
+            doc.add_feature_in(refold, None, component).ok()?;
+        }
+        model.evaluate(&doc);
+    }
+    // (a left out Capture Position puts its parts where it has them: the design holds them where they are now)
+    for o in &mut doc.occurrences {
+        if let Some(there) = model.resolved_occurrences().get(&o.id) {
+            o.transform = *there;
+        }
+    }
+    let mut placed = solidcraft_doc::PlacedBodies::default();
+    solidcraft_doc::world_state_moved_reusing_keeping_forms(&doc, &model.state(), moves, &mut placed).ok()
+}
+
+/// [`Session::weld_left_out`] in `doc`, its sheets `flat` unfolded.
+fn weld_left_out(doc: &Document, flat: &BTreeMap<String, String>, settings: &WeldSettings, now: &ModelState, whole: &ModelState) -> Option<String> {
+    use solidcraft_doc::weld_follow::{flat_part, left_out_contact, left_out_move};
+    let (beads, told) = build(settings, whole).ok()?;
+    // (a spot that finds no sheet there either has really lost it)
+    if spots_alone(&told) > 0 {
+        return None;
+    }
+    let mut on = touched(settings, whole, &Ok(named("", settings, beads)));
+    let by_contact = on.iter().find_map(|part| flat_part(part, flat, whole)).or_else(|| left_out_contact(doc, now, parts_of(whole, &on)));
+    by_contact.or_else(|| {
+        // every part and face of it is there, but apart. (Built without the welds beside it, as it was on `whole`:
+        // one that only those keep from building is no matter of a left out feature.)
+        if build(settings, now).is_ok_and(|(_, told)| spots_alone(&told) == 0) {
+            return None;
+        }
+        on.extend(settings.picks.values().flatten().filter_map(|p| p.body.clone()));
+        left_out_move(doc, parts_of(whole, &on))
+    })
+}
+
+/// The bodies of `model` named in `on`.
+fn parts_of<'a>(model: &'a ModelState, on: &'a BTreeSet<String>) -> impl Iterator<Item = &'a ModelBody> {
+    model.bodies.iter().filter(move |b| on.contains(&b.name))
 }
 
 /// The parts of `model` that the beads of a weld touch, by name, besides the parts its picks name:
@@ -438,6 +650,10 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
     if now.bodies.iter().filter(left_standing).any(|b| b.body.exact_bounds().ok().is_none_or(|c| bead_boxes.iter().any(|r| !apart(r, &c, 0.0)))) {
         return None;
     }
+    // (one that did not build may fit again where it goes: built there, not carried on as refused)
+    if built.failed.is_some() && now.bodies.iter().filter(left_standing).any(|b| !clear(&b.body, &region)) {
+        return None;
+    }
     let moved = |b: &ModelBody| {
         solidcraft_kernel::place_matrix(&b.body, m)
             .ok()
@@ -532,20 +748,6 @@ fn region(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<ModelB
         region.push(bounds(&bead.body)?);
     }
     (!region.is_empty()).then_some(region)
-}
-
-/// Whether `region`, read from a file nothing vouches for, can be what [`region`] measured: the corners of each part
-/// the weld of `settings` is picked on, and of each of its `beads`, lie in one box of it. One that says
-/// less would keep the beads as good with their part moved away. (By the corners: measuring the exact boxes again
-/// would hold the window thread.)
-fn covers(region: &[Aabb3], settings: &WeldSettings, model: &ModelState, beads: &[ModelBody]) -> bool {
-    let mut picked = settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref());
-    let in_one = |body: &Body| {
-        let corners: Vec<Vec3> = (0..body.vertex_count()).filter_map(|i| body.vertex_point(i)).collect();
-        let reach = solidcraft_doc::weld_tolerance::ACCURACY;
-        region.iter().any(|r| corners.iter().all(|&p| !apart(r, &Aabb3 { min: p, max: p }, reach)))
-    };
-    picked.all(|name| model.body(name).is_some_and(|part| in_one(&part.body))) && beads.iter().all(|bead| in_one(&bead.body))
 }
 
 /// Whether boxes `a` and `b` stand more than `gap` apart along some axis (false for a box that is
@@ -677,14 +879,6 @@ fn build(settings: &WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Arc<
         (WeldStatus::NoLongerFits { why, .. } | WeldStatus::Ambiguous { why, .. }, _) => Err(why),
         (WeldStatus::Built, None) => Err("it has no bead".into()),
     }
-}
-
-/// Whether the work of this thread was told to stop (a computation cancelled): a weld that does not
-/// build then may only have been cut short, and is no answer to keep.
-fn cut_short() -> bool {
-    solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled())
-        || solidcraft_kernel::watch::cancelled()
-        || solidcraft_doc::progress::cancelled()
 }
 
 /// [`build`] as the view keeps it: the beads named after weld `name`, and the builder's notices
@@ -921,7 +1115,8 @@ pub fn build_weld_preview_adding(
     last: Option<&(WeldSettings, Arc<ModelState>, WeldPreview)>,
 ) -> Result<WeldPreview, String> {
     let reuse = last
-        .filter(|(_, model, _)| Arc::ptr_eq(model, world))
+        // (the marks of spots that join nothing are the last beads: with one shown, the whole weld is built)
+        .filter(|(_, model, shown)| Arc::ptr_eq(model, world) && spots_alone(&shown.notices) == 0)
         .and_then(|(before, _, shown)| Some((solidcraft_doc::weld_build::spots_added(before, settings)?, shown)));
     let Some((mut alone, shown)) = reuse else {
         return build_weld_preview_saving(settings, world);
@@ -1002,7 +1197,7 @@ pub fn asked_once<R>(world: &ModelState, ask: impl FnOnce() -> R) -> R {
 /// choose. For a thread of its own, like the preview.
 pub fn weld_rings_a_gap(settings: &WeldSettings, world: &ModelState) -> bool {
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::fillet_rings_a_gap(settings, &parts)
+    solidcraft_doc::weld_build::fillet_turns_no_corner(settings, &parts)
 }
 
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring
@@ -1145,13 +1340,14 @@ fn last_good<'a>(held: &'a WeldBeads, weld: &Stale) -> Option<&'a Built> {
 }
 
 /// Keep `beads`, built for `weld` on the model `model`, or its last good ones ([`last_good`]) where
-/// they cannot be rebuilt, with the parts those touch there ([`touched`], worked out before the lock
-/// is taken).
+/// they cannot be rebuilt, with the parts those touch there ([`touched`]) and what [`LeftOut`] tells of it (both
+/// worked out before the lock is taken).
 fn keep_rebuilt(
     held: &mut WeldBeads,
     weld: Stale,
     (mut beads, mut notices): (Result<Vec<ModelBody>, String>, Arc<[WeldNotice]>),
     touches: BTreeSet<String>,
+    [tried, elsewhere]: [Tried; 2],
     model: &Arc<ModelState>,
 ) {
     let mut failed = None;
@@ -1166,6 +1362,8 @@ fn keep_rebuilt(
     if falls_back && let Some(kept) = held.built.remove(&weld.id) {
         failed = beads.err();
         if kept.failed.is_none() {
+            // (an undo of what broke the joint takes the beads back with no build)
+            held.set_aside(weld.id, kept.clone());
             held.stood_on.insert(weld.id, kept.touches);
         }
         (beads, notices) = (kept.beads, kept.notices);
@@ -1189,8 +1387,20 @@ fn keep_rebuilt(
             failed,
             seen: Vec::new(),
             touches,
+            elsewhere,
         },
     );
+    if let Some(tried) = tried {
+        held.left_out.insert(weld.id, tried);
+    }
+}
+
+/// Whether the work of this thread was told to stop (a computation cancelled): a weld that does not
+/// build then may only have been cut short, and is no answer to keep.
+fn cut_short() -> bool {
+    solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled())
+        || solidcraft_kernel::watch::cancelled()
+        || solidcraft_doc::progress::cancelled()
 }
 
 /// Says the build off the window thread is over when its thread ends, however it ends.
@@ -1201,6 +1411,7 @@ impl Drop for Building {
         if let Ok(mut held) = self.0.lock() {
             held.building = false;
             held.meshing = false;
+            held.shared.cutting = false;
             held.shown = None;
         }
     }
@@ -1209,8 +1420,14 @@ impl Drop for Building {
 /// Build the beads of `stale` on `world` (the session's model `model` as the view draws it) on a
 /// thread of their own, each kept in `shared` as it is ready. False where no thread can be
 /// started (the web build): the caller then builds them in place.
-fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model: &Arc<ModelState>, stale: &[Stale]) -> bool {
-    let (shared, world, model) = (shared.clone(), world.clone(), model.clone());
+fn start_building(
+    shared: &Arc<Mutex<WeldBeads>>,
+    left_out: &Arc<LeftOut>,
+    world: &Arc<ModelState>,
+    model: &Arc<ModelState>,
+    stale: &[Stale],
+) -> bool {
+    let (shared, left_out, world, model) = (shared.clone(), left_out.clone(), world.clone(), model.clone());
     let stale = stale.to_vec();
     let all = move || {
         let done = Building(shared);
@@ -1240,9 +1457,10 @@ fn start_building(shared: &Arc<Mutex<WeldBeads>>, world: &Arc<ModelState>, model
                     Err(_) => done.0.lock().ok().and_then(|held| last_good(&held, &weld).map(|b| b.beads.clone())),
                 };
                 let touches = touched(&weld.settings, &model, last.as_ref().unwrap_or(&beads.0));
+                let tried = left_out.tried(&weld.settings, &beads, &touches, &world);
                 let Ok(mut held) = done.0.lock() else { return };
                 if !held.newer.contains(&weld.id) {
-                    keep_rebuilt(&mut held, weld, beads, touches, &model);
+                    keep_rebuilt(&mut held, weld, beads, touches, tried, &model);
                 }
                 held.shown = None;
             }
@@ -1273,14 +1491,53 @@ impl Drop for Looking<'_> {
 }
 
 /// Make the display meshes of `beads`, taken from the design's file, off the window thread, which
-/// made them all as it first drew them. False where no thread can be started (the web build).
-fn mesh_ahead(shared: &Arc<Mutex<WeldBeads>>, beads: Vec<ModelBody>) -> bool {
+/// made them all as it first drew them; then see which of their welds lie on another part, with the features of
+/// `left_out` left out ([`look_elsewhere`]). False where no thread can be started (the web build).
+fn mesh_ahead(shared: &Arc<Mutex<WeldBeads>>, beads: Vec<ModelBody>, left_out: LeftOut) -> bool {
     let shared = shared.clone();
     let all = move || {
-        let _done = Building(shared);
+        let done = Building(shared.clone());
         solidcraft_kernel::for_each_on_threads(&beads, solidcraft_doc::weld_follow::weld_workers(), ModelBody::make_drawn);
+        // (they are drawn from here on, and no command waits for the look; the window goes on drawing for it)
+        let _looking = (left_out.key != 0).then(|| Looking::begin(&shared));
+        drop(done);
+        look_elsewhere(&shared, &left_out);
     };
     solidcraft_kernel::kernel_thread("weld-beads").spawn(all).is_ok()
+}
+
+/// Look whether the welds whose beads came from the design's file lie on another part than with the features of
+/// `left_out` back ([`Built::elsewhere`]), which the file does not say (H71). No bead is built again for it.
+fn look_elsewhere(shared: &Arc<Mutex<WeldBeads>>, left_out: &LeftOut) {
+    if left_out.key == 0 {
+        return;
+    }
+    let asked = |b: &Built| {
+        b.failed.is_none() && b.region.is_some() && b.elsewhere.is_none() && !b.touches.is_empty() && names_one_part(&b.settings)
+    };
+    let ids: Vec<u64> = match shared.lock() {
+        Ok(held) => held.built.iter().filter(|(_, b)| asked(b)).map(|(id, _)| *id).collect(),
+        Err(_) => return,
+    };
+    let Some(whole) = (!ids.is_empty()).then(|| left_out.whole()).flatten() else { return };
+    for id in ids {
+        // (its design closed)
+        if Arc::strong_count(shared) == 1 {
+            return;
+        }
+        let there = shared.lock().ok().and_then(|held| {
+            let built = held.built.get(&id).filter(|b| asked(b))?;
+            Some((built.settings.clone(), built.touches.clone(), built.model.clone()))
+        });
+        let Some((settings, touches, now)) = there else { continue };
+        let told = on_another(&left_out.doc, &settings, &touches, &now, whole);
+        // (not where it was edited or built again meanwhile)
+        if let Ok(mut held) = shared.lock()
+            && let Some(built) = held.built.get_mut(&id).filter(|b| asked(b) && Arc::ptr_eq(&b.model, &now) && b.settings == settings)
+        {
+            built.elsewhere = Some((left_out.key, told));
+        }
+    }
 }
 
 impl Session {
@@ -1306,7 +1563,20 @@ impl Session {
             }
             held.keep(
                 id,
-                Built { model, settings: weld.settings.clone(), over, name, beads, notices, course, region, failed: None, seen: Vec::new(), touches },
+                Built {
+                    model,
+                    settings: weld.settings.clone(),
+                    over,
+                    name,
+                    beads,
+                    notices,
+                    course,
+                    region,
+                    failed: None,
+                    seen: Vec::new(),
+                    touches,
+                    elsewhere: None,
+                },
             );
             held.newer.insert(id);
             // (placed early before, still being built in the background: here are its beads)
@@ -1328,6 +1598,7 @@ impl Session {
     pub fn weld_beads_told(&self) -> u64 {
         self.weld_beads.lock().map_or(0, |held| held.told)
     }
+
     /// What weld `id`'s builder told of it when its beads were last built or placed in this
     /// session (#24180 W19: the notices the Weld panel words, the passes `weld.export` reads).
     /// `None` when it has no beads built from its settings as they are.
@@ -1441,6 +1712,158 @@ impl Session {
         }
         let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.failed.is_none() && b.settings == weld.settings)?;
         untouched(built, world).then(|| built.notices.clone())
+    }
+
+    /// The sheets unfolded flat now, each with the Unfold that did it.
+    pub(crate) fn flat_sheets(&self) -> BTreeMap<String, String> {
+        solidcraft_doc::weld_follow::flat_sheets(&self.doc.features, self.doc.marker, &self.model.state())
+    }
+
+    /// The world with every suppressed or rolled back feature of the design back in it (W99),
+    /// evaluated on a copy that is dropped. `None` where the design leaves no feature out.
+    pub(crate) fn world_with_left_out(&self) -> Option<ModelState> {
+        if self.doc.marker.is_none() && !self.doc.features.iter().any(|f| f.suppressed) && self.flat_sheets().is_empty() {
+            return None;
+        }
+        world_with_left_out(&self.doc, self.model.clone(), &self.uncaptured_moves())
+    }
+
+    /// `world`, the design as it is shown, with its parts where the design has them where an exploded view shows
+    /// them apart: a weld stands on its joint there.
+    pub(crate) fn assembled(&self, world: Arc<ModelState>) -> Arc<ModelState> {
+        if !self.shown_apart() {
+            return world;
+        }
+        let mut placed = solidcraft_doc::PlacedBodies::default();
+        let (state, moves) = (self.model.state(), self.uncaptured_moves());
+        solidcraft_doc::world_state_moved_reusing_keeping_forms(&self.doc, &state, &moves, &mut placed).map_or(world, Arc::new)
+    }
+
+    /// Why the weld of `settings`, which does not build on `now`, is left out with a part it finds
+    /// by contact (W99): it builds on `whole` ([`Session::world_with_left_out`]), where its beads
+    /// touch a part no pick names that a left out feature makes, or a sheet that is flat now. The weld
+    /// saves no name of that part, so it is read from the beads, whatever the weld's type.
+    pub(crate) fn weld_left_out(&self, settings: &WeldSettings, now: &ModelState, whole: &ModelState) -> Option<String> {
+        weld_left_out(&self.doc, &self.flat_sheets(), settings, now, whole)
+    }
+
+    /// That the weld `id` of `settings`, which builds on `now` as `laid`, lies on another part there than on `whole`
+    /// ([`Session::world_with_left_out`]), the one it finds by contact there being left out (W932). Only of a weld
+    /// whose picks name one part: one that names both finds none by contact. It may have been laid with that part left
+    /// out already, which no weld saves: told, not refused.
+    pub(crate) fn weld_on_another(&self, id: u64, settings: &WeldSettings, laid: &[Body], now: &Arc<ModelState>, whole: &ModelState) -> Option<String> {
+        let laid = if laid.is_empty() { self.held_weld(id, now)?.bodies } else { laid.to_vec() };
+        let here = touched(settings, now, &Ok(named("", settings, laid)));
+        let told = if here.is_empty() { None } else { on_another(&self.doc, settings, &here, now, whole) };
+        // (kept with its beads: the next status and the Welds folder take it from there)
+        let saved = self.doc.welds.iter().find(|w| w.id == id).map(|w| &w.settings);
+        if let Ok(mut held) = self.weld_beads.lock()
+            && let Some(built) = held.built.get_mut(&id).filter(|b| b.failed.is_none() && Some(&b.settings) == saved && untouched(b, now))
+        {
+            built.elsewhere = Some((solidcraft_doc::weld_follow::left_out_key(&self.doc), told.clone()));
+        }
+        told
+    }
+
+    /// What [`Session::weld_on_another`] tells of the weld `id` on `now`, where that was looked at when its beads were
+    /// built with the same features left out; none where it was not.
+    pub(crate) fn on_another_known(&self, id: u64, now: &Arc<ModelState>) -> Option<Option<String>> {
+        let saved = &self.doc.welds.iter().find(|w| w.id == id)?.settings;
+        let held = self.weld_beads.lock().ok()?;
+        let built = held.built.get(&id).filter(|b| b.failed.is_none() && b.settings == *saved && !held.early.contains(&id))?;
+        let (then, told) = built.elsewhere.as_ref()?;
+        (*then == solidcraft_doc::weld_follow::left_out_key(&self.doc) && untouched(built, now)).then(|| told.clone())
+    }
+
+    /// That weld `id`, as last built, lies on another part than it would with every feature back: the one it finds by
+    /// contact is suppressed or rolled back (H28).
+    pub fn weld_elsewhere(&self, id: u64) -> Option<String> {
+        self.weld_beads.lock().ok()?.built.get(&id)?.elsewhere.as_ref()?.1.clone()
+    }
+
+    /// Weld `id`'s beads as this session holds them for `world`, a draft's too: nothing is built. `None` where there is
+    /// none to show of it yet.
+    fn held_weld(&self, id: u64, world: &Arc<ModelState>) -> Option<BuiltWeld> {
+        let weld = self.doc.welds.iter().find(|w| w.id == id)?;
+        let held = self.weld_beads.lock().ok()?;
+        let built = held.built.get(&id).filter(|b| b.failed.is_none() && shape_of(&b.settings) == shape_of(&weld.settings))?;
+        if !held.early.contains(&id) && !untouched(built, world) {
+            return None;
+        }
+        let beads = built.beads.as_ref().ok().filter(|beads| !beads.is_empty())?;
+        Some(BuiltWeld { bodies: beads.iter().map(|b| b.body.clone()).collect(), notices: built.notices.to_vec() })
+    }
+    /// Weld `id` laid on `world`, for `weld.export`: its beads as this session holds them, else
+    /// built here and kept for the view, as weld.status keeps what it builds. A weld that draws no
+    /// beads (suppressed, or bodies now: `weld.to_bodies`) is laid without those bodies among its
+    /// parts, and not kept. A fillet with penetration is laid without it ([`deposited_only`]), never
+    /// kept so. `None` where the weld as it is saved does not build.
+    /// Its spots put aside with their sheet are left out ([`spots_left_out`]); `None` where all of them are.
+    pub(crate) fn weld_laid_on(&self, id: u64, world: &Arc<ModelState>) -> Option<BuiltWeld> {
+        let built = self.laid_on(id, world)?;
+        let (alone, key) = (spots_alone(&built.notices), solidcraft_doc::weld_follow::left_out_key(&self.doc));
+        if alone == 0 || key == 0 {
+            return Some(built);
+        }
+        let weld = self.doc.welds.iter().find(|w| w.id == id)?;
+        // (told already where the view tried it; not of one built just now)
+        let tried = self.weld_beads.lock().ok()?.left_out.get(&id).filter(|(then, _)| *then == key).cloned();
+        let why = tried.map_or_else(|| LeftOut::of(self, key).why(&weld.settings, world), |(_, why)| why);
+        let Some(why) = why else { return Some(built) };
+        let BuiltWeld { mut bodies, notices } = built;
+        let notices = spots_left_out(&bodies.iter().collect::<Vec<_>>(), &notices, &why);
+        bodies.truncate(bodies.len().saturating_sub(alone));
+        (!bodies.is_empty()).then_some(BuiltWeld { bodies, notices })
+    }
+
+    /// `world` without the bodies weld `id` was made into: the parts it is laid on.
+    pub(crate) fn without_its_bodies<'a>(&self, id: u64, world: &'a Arc<ModelState>) -> Cow<'a, Arc<ModelState>> {
+        let own: BTreeSet<u64> = self.doc.weld_bodies.iter().filter(|b| b.weld == id).map(|b| b.feature).collect();
+        let mut parts = Cow::Borrowed(world);
+        if !own.is_empty() {
+            Arc::make_mut(parts.to_mut()).bodies.retain(|b| !own.contains(&b.feature));
+        }
+        parts
+    }
+
+    /// [`Session::weld_laid_on`], the mark of every spot with no sheet among its beads.
+    fn laid_on(&self, id: u64, world: &Arc<ModelState>) -> Option<BuiltWeld> {
+        let weld = self.doc.welds.iter().find(|w| w.id == id)?;
+        let asked = WeldSettings { over: self.seams_beside(&weld.settings, None, world), ..weld.settings.clone() };
+        let settings = deposited_only(&asked);
+        let fused = matches!(settings, Cow::Owned(_));
+        let (early, stands) = {
+            let held = self.weld_beads.lock().ok()?;
+            let (early, mut stands) = (held.early.contains(&id), false);
+            let same = |b: &&Built| shape_of(&b.settings) == shape_of(&weld.settings) && untouched(b, world);
+            if !early && let Some(built) = held.built.get(&id).filter(same) {
+                // (beads kept from before the weld stopped building are not laid here)
+                let beads = built.beads.as_ref().ok().filter(|_| built.failed.is_none())?;
+                if !fused {
+                    return Some(BuiltWeld { bodies: beads.iter().map(|b| b.body.clone()).collect(), notices: built.notices.to_vec() });
+                }
+                stands = true;
+            }
+            (early, stands)
+        };
+        let own: BTreeSet<u64> = self.doc.weld_bodies.iter().filter(|b| b.weld == id).map(|b| b.feature).collect();
+        let mut parts = Cow::Borrowed(&**world);
+        if !own.is_empty() {
+            parts.to_mut().bodies.retain(|b| !own.contains(&b.feature));
+        }
+        // (as it is saved first, with its penetration: without it another builder may take the joint
+        // of a weld that does not build, which has no length and no mass)
+        if !stands {
+            let (bodies, notices) = build(&asked, &parts).ok()?;
+            if own.is_empty() && !early && !weld.suppressed && !bodies.is_empty() {
+                self.keep_weld_beads(id, world, bodies.clone(), notices.clone());
+            }
+            if !fused {
+                return Some(BuiltWeld { bodies, notices: notices.to_vec() });
+            }
+        }
+        let (bodies, notices) = build(&settings, &parts).ok()?;
+        Some(BuiltWeld { bodies, notices: notices.to_vec() })
     }
 
     /// Keep `beads`, built off the window thread as the preview of `settings` on `world`, with
@@ -1635,6 +2058,7 @@ impl Session {
                     failed: None,
                     seen: Vec::new(),
                     touches,
+                    elsewhere: None,
                 },
             );
             held.shown = None;
@@ -1761,49 +2185,10 @@ impl Session {
         self.weld_beads.lock().is_ok_and(|held| held.building)
     }
 
-    /// The sheets unfolded flat now, each with the Unfold that did it.
-    pub(crate) fn flat_sheets(&self) -> BTreeMap<String, String> {
-        solidcraft_doc::weld_follow::flat_sheets(&self.doc.features, self.doc.marker, &self.model.state())
-    }
-
-    /// The design's butt and edge welds that are drawn, but for `besides` and those of `converted`, bodies now
-    /// ([`Session::converted_welds`]).
-    fn seams<'a>(&'a self, besides: Option<u64>, converted: &'a BTreeSet<u64>) -> impl Iterator<Item = &'a WeldSettings> {
-        let drawn = move |w: &&solidcraft_doc::weld::WeldRecord| !w.suppressed && Some(w.id) != besides && !converted.contains(&w.id);
-        let settings = self.doc.welds.iter().filter(drawn).map(|w| &w.settings);
-        settings.filter(|s| matches!(s.weld_type.as_str(), "butt" | "edge") && s.path.is_none())
-    }
-
-    /// The butt and edge welds a fillet of `settings` may run on over on `world` ([`WeldSettings::over`]), as
-    /// they are there: those whose parts all stand at one of its own (B42-1). Not the weld `besides`, which
-    /// the fillet takes the place of. None for another weld.
-    pub(crate) fn seams_beside(&self, settings: &WeldSettings, besides: Option<u64>, world: &ModelState) -> Vec<WeldSettings> {
-        if settings.weld_type != "fillet" || settings.path.is_some() {
-            return Vec::new();
-        }
-        let converted = self.converted_welds();
-        let mut seams = self.seams(besides, &converted).peekable();
-        if seams.peek().is_none() {
-            return Vec::new();
-        }
-        let bounds = |pick: &solidcraft_doc::weld::WeldPick| world.body(pick.body.as_deref()?)?.body.exact_bounds().ok();
-        let own: Vec<Aabb3> = settings.picks.values().flatten().filter_map(bounds).collect();
-        let parts: Vec<&ModelBody> = world.bodies.iter().collect();
-        let beside = |seam: &&WeldSettings| {
-            let on: Vec<Aabb3> = ["groove", "line"].into_iter().filter_map(|group| seam.picks.get(group)).flatten().filter_map(bounds).collect();
-            !on.is_empty() && own.iter().any(|o| on.iter().all(|b| !apart(o, b, CLEAR_MM)))
-        };
-        // (their look, which no builder reads, is no reason to build the fillet again)
-        let there = |seam: &WeldSettings| {
-            let now = shape_of(&solidcraft_doc::weld_follow::follow_picks(seam, &parts).ok()?);
-            Some(WeldSettings { extent: seam.extent, ..now })
-        };
-        seams.filter(beside).filter_map(there).collect()
-    }
-
     /// `parted`: each weld without the metal an earlier one lays there too ([`shared`]).
     fn weld_beads_on(&self, world: Arc<ModelState>, soon: bool, parted: bool) -> Arc<ModelState> {
-        if self.doc.welds.is_empty() {
+        // (an exploded view shows no welds, Q201: its parts are only drawn apart, no joint is broken)
+        if self.doc.welds.is_empty() || self.shown_apart() {
             return world;
         }
         let converted = self.converted_welds();
@@ -1812,7 +2197,8 @@ impl Session {
         let standard = held.standard;
         // the beads of a design just opened are drawn once their meshes are made
         if soon && !held.building && !held.from_file.is_empty() {
-            held.meshing = mesh_ahead(&self.weld_beads, std::mem::take(&mut held.from_file));
+            let left_out = LeftOut::of(self, solidcraft_doc::weld_follow::left_out_key(&self.doc));
+            held.meshing = mesh_ahead(&self.weld_beads, std::mem::take(&mut held.from_file), left_out);
             held.building = held.meshing;
         }
         if soon && held.meshing {
@@ -1836,6 +2222,7 @@ impl Session {
                 built.seen.clear();
             }
         }
+        let left_out = solidcraft_doc::weld_follow::left_out_key(&self.doc);
         let mut rebuilt = false;
         let stale: Vec<Stale> = self
             .doc
@@ -1857,7 +2244,15 @@ impl Session {
                     }
                     rebuilt = true;
                 }
-                let current = held.built.get_mut(&weld.id).filter(|b| b.settings == weld.settings && b.name == name).is_some_and(|b| {
+                // one that did not build is tried again once other features are left out: its part may be back,
+                // or gone for good
+                let same_out = match held.left_out.get(&weld.id) {
+                    Some((then, _)) => *then == left_out,
+                    None => left_out == 0 || !held.built.get(&weld.id).is_some_and(|b| spots_alone(&b.notices) > 0),
+                };
+                // (nor is one told to lie on another part for one of them, H28)
+                let same_out = same_out && held.built.get(&weld.id).is_none_or(|b| b.told_still(left_out));
+                let current = held.built.get_mut(&weld.id).filter(|b| same_out && b.settings == weld.settings && b.name == name).is_some_and(|b| {
                     if b.seen.iter().any(|w| w.upgrade().is_some_and(|w| Arc::ptr_eq(&w, &model))) {
                         return true;
                     }
@@ -1882,28 +2277,24 @@ impl Session {
                     rebuilt = true;
                     return None;
                 }
-                let kept = held.built.get(&weld.id).filter(|b| b.settings == weld.settings && b.name == name);
+                let kept = held.built.get(&weld.id).filter(|b| same_out && b.settings == weld.settings && b.name == name);
                 // a weldment moved as one carries its beads, built again only when a part changed
-                // (with the welds beside it, moved along: only their picks lie elsewhere)
-                let over = if current { Vec::new() } else { self.seams_beside(&weld.settings, None, &model) };
-                let along = |b: &&Built| {
-                    let alike = b.over.len() == over.len() && b.over.iter().zip(&over).all(|(a, b)| same_but_place(a, b));
-                    b.over == over || (alike && !untouched(b, &model))
-                };
-                if !current && let Some(mut carried) = kept.filter(along).and_then(|b| carry(b, &model, standard)) {
-                    carried.over = over;
+                if !current && let Some(carried) = kept.and_then(|b| carry(b, &model, standard)) {
                     held.built.insert(weld.id, carried);
                     rebuilt = true;
                     return None;
                 }
+                let over = if current { Vec::new() } else { self.seams_beside(&weld.settings, None, &model) };
                 (!current).then(|| Stale { id: weld.id, settings: weld.settings.clone(), over, name })
             })
             .collect();
         // one build runs off the window thread at a time: until it is done the welds are drawn as
         // they are, and what is stale when it ends is built after it
         let waits = soon && held.building;
+        held.shared.behind = waits && !stale.is_empty();
         if !stale.is_empty() && !waits {
-            if soon && start_building(&self.weld_beads, &world, &model, &stale) {
+            let left_out = Arc::new(LeftOut::of(self, left_out));
+            if soon && start_building(&self.weld_beads, &left_out, &world, &model, &stale) {
                 held.building = true;
                 held.newer.clear();
             } else {
@@ -1915,7 +2306,8 @@ impl Session {
                     let last = last_good(held, &weld).filter(|_| beads.0.is_err()).map(|b| &b.beads);
                     let touches = touched(&weld.settings, &model, last.unwrap_or(&beads.0));
                     held.newer.insert(weld.id);
-                    keep_rebuilt(held, weld, beads, touches, &model);
+                    let tried = left_out.tried(&weld.settings, &beads, &touches, &world);
+                    keep_rebuilt(held, weld, beads, touches, tried, &model);
                 }
             }
         }
@@ -1928,7 +2320,7 @@ impl Session {
             rebuilt |= held.share_metal(&made, &bodies, &self.doc.welds);
             if let Some(due) = held.shared.due(&world) {
                 if soon && shared::cut_soon(&self.weld_beads, due.clone()) {
-                    held.building = true;
+                    (held.building, held.shared.cutting) = (true, true);
                 } else {
                     // (the lock let go meanwhile, as for a build)
                     drop(guard);
@@ -1952,6 +2344,8 @@ impl Session {
             .filter(|weld| !weld.suppressed && !converted.contains(&weld.id))
             // (a weld on a sheet unfolded flat is hidden until it is refolded, WS1)
             .filter(|weld| flat.is_empty() || solidcraft_doc::weld_follow::hidden_in_flat(&weld.settings, &flat, &world).is_none())
+            // (nor one put aside with its part, until the part is back)
+            .filter(|weld| held.put_aside(weld.id).is_none())
             .map(|weld| weld.id)
             .filter(|id| {
                 !held.folder_hidden && !held.hidden.contains(id) && held.built.get(id).is_some_and(|b| b.beads.as_ref().is_ok_and(|v| !v.is_empty()))
@@ -1969,9 +2363,7 @@ impl Session {
         }
         let mut st = (*world).clone();
         for id in &live {
-            if let Some(Ok(beads)) = held.built.get(id).map(|b| &b.beads) {
-                st.bodies.extend(beads.iter().cloned());
-            }
+            st.bodies.extend(held.drawn(*id).iter().cloned());
         }
         let shown = Arc::new(st);
         held.shown = Some((Arc::downgrade(&world), live, shown.clone()));
@@ -1990,7 +2382,7 @@ impl Session {
         let is_moved = |name: &str| moved.iter().any(|m| m == name);
         let mut carried = Vec::new();
         for weld in self.doc.welds.iter().filter(|w| !held.hidden.contains(&w.id) && !w.suppressed) {
-            let Some(Ok(beads)) = held.built.get(&weld.id).map(|b| &b.beads) else { continue };
+            let beads = held.drawn(weld.id);
             let picked: BTreeSet<&str> = weld.settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
             if beads.is_empty() || !picked.iter().any(|b| is_moved(b)) {
                 continue;
@@ -2025,14 +2417,44 @@ impl Session {
                     (distance, on.into_iter().step_by(step).collect())
                 })
                 .collect();
-            carried.push(CarriedWeld { beads: beads.clone(), standing, gap });
+            carried.push(CarriedWeld { beads: beads.to_vec(), standing, gap });
         }
         carried
     }
 
-    /// Why weld `id` has no beads on the model as last drawn, if it has none.
+    /// Why weld `id`, its joint gone or no longer fitting, does not build on the model as last drawn, or some of its
+    /// spots do not. `None` for one hidden with its part: put aside with it ([`Session::weld_put_aside`],
+    /// [`Session::weld_spots_aside`]), or its sheet unfolded flat (WS1).
     pub fn weld_problem(&self, id: u64) -> Option<String> {
         self.weld_beads.lock().ok()?.built.get(&id).and_then(|b| b.beads.as_ref().err().cloned())
+    }
+
+    /// Why weld `id` is put aside, its bead and symbol hidden until the part is back (AlexanderMech, 24 Dec): a part of its
+    /// joint is suppressed or rolled back, whether it was picked there or finds it by contact.
+    pub fn weld_put_aside(&self, id: u64) -> Option<String> {
+        self.weld_beads.lock().ok()?.put_aside(id).cloned()
+    }
+
+    /// All the welds put aside so.
+    pub fn welds_put_aside(&self) -> BTreeSet<u64> {
+        let Ok(held) = self.weld_beads.lock() else { return BTreeSet::new() };
+        held.left_out.keys().copied().filter(|id| held.put_aside(*id).is_some()).collect()
+    }
+
+    /// That spots of weld `id` are put aside so, alone: their marks are hidden and its other spots stay.
+    pub fn weld_spots_aside(&self, id: u64) -> Option<String> {
+        let held = self.weld_beads.lock().ok()?;
+        let built = held.built.get(&id).filter(|b| b.partly())?;
+        Some(spots_hidden(built.lost(), held.aside(id)?))
+    }
+
+    /// How many spots of weld `id`, `built` now (its bodies left out where they are the ones held here), find no
+    /// sheet under them where others do: 0 where all or none do.
+    pub(crate) fn weld_spots_alone(&self, id: u64, built: &BuiltWeld) -> usize {
+        let alone = spots_alone(&built.notices);
+        let held = || self.weld_beads.lock().ok()?.built.get(&id)?.beads.as_ref().ok().map(Vec::len);
+        let laid = if alone > 0 && built.bodies.is_empty() { held().unwrap_or(0) } else { built.bodies.len() };
+        if alone < laid { alone } else { 0 }
     }
 
     /// The weld whose bead the view drew as body `name`.
@@ -2043,7 +2465,7 @@ impl Session {
 
     /// The process look of each bead the view draws (W73), by its body's name, with the colour of
     /// its own its weld has; none for a weld whose texture is off or whose process has no
-    /// look.
+    /// look, nor for beads in the error colour ([`Session::weld_beads_in_error`]).
     pub fn weld_bead_looks(&self) -> std::collections::HashMap<String, (solidcraft_doc::weld_process::Look, Option<[u8; 3]>)> {
         if self.doc.welds.is_empty() {
             return Default::default();
@@ -2053,7 +2475,7 @@ impl Session {
             .built
             .values()
             .filter_map(|b| {
-                Some((solidcraft_doc::weld_process::look_of(&b.settings)?, b.settings.bead_colour.or(held.standard), b.beads.as_ref().ok()?))
+                Some((solidcraft_doc::weld_process::look_of(&b.settings)?, b.settings.bead_colour.or(held.standard), b.good()))
             })
             .flat_map(|(look, own, beads)| beads.iter().map(move |bead| (bead.name.clone(), (look, own))))
             .collect();
@@ -2120,9 +2542,16 @@ impl Session {
     /// Whether weld `id` does not build now and the beads drawn for it are its last good shape
     /// (#24180 W67, Q24), drawn in the theme's error colour rather than as a built bead.
     pub fn weld_shows_last_good(&self, id: u64) -> bool {
-        self.weld_beads
-            .lock()
-            .is_ok_and(|held| held.built.get(&id).is_some_and(|b| b.failed.is_some() && b.beads.as_ref().is_ok_and(|beads| !beads.is_empty())))
+        let last_good = |b: &Built| b.failed.is_some() && b.beads.as_ref().is_ok_and(|beads| !beads.is_empty());
+        self.weld_beads.lock().is_ok_and(|held| held.put_aside(id).is_none() && held.built.get(&id).is_some_and(last_good))
+    }
+
+    /// The names of the beads the view draws in the theme's error colour: the last good ones of a weld that does not
+    /// build now ([`Session::weld_shows_last_good`]), and the marks of the spots that join nothing.
+    pub fn weld_beads_in_error(&self) -> BTreeSet<String> {
+        let Ok(held) = self.weld_beads.lock() else { return BTreeSet::new() };
+        let shown = held.built.iter().filter(|(id, _)| held.aside(**id).is_none());
+        shown.flat_map(|(_, b)| b.beads.iter().flatten().rev().take(b.lost())).map(|bead| bead.name.clone()).collect()
     }
 
     /// The beads of weld `id` as last built ([`Session::with_weld_beads`]), or why it has none.
@@ -2133,7 +2562,8 @@ impl Session {
             return Err(why.clone());
         }
         match held.built.get(&id).map(|b| &b.beads) {
-            Some(Ok(beads)) if !beads.is_empty() => Ok(beads.clone()),
+            // (not the marks of spots put aside with their sheet)
+            Some(Ok(_)) if !held.drawn(id).is_empty() => Ok(held.drawn(id).to_vec()),
             Some(Err(why)) => Err(why.clone()),
             _ => Err("it has no bead".into()),
         }

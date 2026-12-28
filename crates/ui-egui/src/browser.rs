@@ -3629,7 +3629,13 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
         let suppressed = w.suppressed;
         let shown = !app.session.weld_hidden(id);
         // a suppressed weld builds nothing: no problem to tell
-        let problem = if suppressed { None } else { app.session.weld_problem(id) };
+        // nor does one put aside with its suppressed part: grey too, its tip says which feature it is (some of its
+        // spots put aside alone leave the row as it is, and its tip says so)
+        let (aside, problem) = if suppressed { (None, None) } else { (app.session.weld_put_aside(id), app.session.weld_problem(id)) };
+        // (one that found another part nearby while its own is suppressed is drawn there: marked, its tip says so)
+        let elsewhere = app.session.weld_elsewhere(id).filter(|_| !suppressed && aside.is_none());
+        let lost = problem.is_some() || elsewhere.is_some();
+        let problem = problem.or_else(|| aside.clone()).or_else(|| app.session.weld_spots_aside(id).filter(|_| !suppressed)).or(elsewhere);
         let row_key = weld_row_key(id);
         let r = weld_item_row(
             app,
@@ -3646,10 +3652,10 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
                 label: &label,
                 name: true,
                 // suppressed reads faded, as a suppressed joint does
-                dim: !shown || folder_hidden || place.faded || suppressed,
+                dim: !shown || folder_hidden || place.faded || suppressed || aside.is_some(),
                 selected: picked.contains(&id),
                 tip: problem.as_deref(),
-                status: problem.as_ref().map(|_| Status::Warning),
+                status: lost.then_some(Status::Warning),
                 ..Default::default()
             },
         );
