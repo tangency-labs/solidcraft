@@ -1409,6 +1409,14 @@ pub fn noting_unread<T>(f: impl FnOnce() -> T) -> (T, bool) {
     (made, unread)
 }
 
+/// Runs `f`, which reads what its caller does well without: a file it did not get is not noted ([`noting_unread`]).
+pub fn optional<T>(f: impl FnOnce() -> T) -> T {
+    let before = UNREAD.get();
+    let made = f();
+    UNREAD.set(before);
+    made
+}
+
 /// The system failed to give a file, or a part of it ([`noting_unread`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn unread(_: &Error) {
@@ -1434,11 +1442,12 @@ impl std::io::Seek for NotedFile {
 }
 
 /// Whether the open file `held` is the one at `path`, and not one deleted or replaced since. A drive that can't tell
-/// files apart is taken at its word.
+/// files apart is taken at its word; without another handle to ask with, nothing is known, and it is not.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_at(held: &std::fs::File, path: &std::path::Path) -> bool {
     let Ok(there) = same_file::Handle::from_path(path) else { return false };
-    held.try_clone().and_then(same_file::Handle::from_file).map_or(true, |held| held == there)
+    let Ok(held) = held.try_clone() else { return false };
+    same_file::Handle::from_file(held).map_or(true, |held| held == there)
 }
 
 /// Count one file system call (native).

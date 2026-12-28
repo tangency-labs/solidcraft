@@ -575,7 +575,8 @@ impl ColdPictures {
     }
 
     /// The time is up: the design being built stops. If it had all of the time its mark is the answer; one that had the rest
-    /// that others left is tried again ([`Open::ShortOfTime`]). Neither when the app began to close before that
+    /// that others left is tried again ([`Open::ShortOfTime`]). A failure before that stays what is known of it
+    /// ([`Open::NotDrawn`]). Neither when the app began to close before that
     /// ([`Self::cut_off`]), however long the mark waits to be deleted.
     fn time_up(&self, stop: &solidcraft_engine::doc::progress::Progress) {
         let mut cold = self.lock();
@@ -584,7 +585,7 @@ impl ColdPictures {
         if !self.cut_off(&cold)
             && let Some(mark) = cold.mark.as_mut().filter(|m| m.begun)
         {
-            if mark.whole {
+            if mark.whole && mark.open.is_none() {
                 mark.no_picture();
             } else {
                 mark.open.get_or_insert(Open::ShortOfTime);
@@ -620,10 +621,13 @@ impl ColdPictures {
         let _ = std::thread::Builder::new().name("thumbnails mark".into()).spawn(move || {
             let mut cold = this.lock();
             let cut_off = this.cut_off(&cold);
-            if let Some(mark) = cold.mark.as_mut().filter(|m| !cut_off && m.begun && m.whole) {
+            if let Some(mark) = cold.mark.as_mut().filter(|m| !cut_off && m.begun && m.whole && m.open.is_none()) {
                 mark.no_picture();
             }
-            if let Some(mark) = cold.mark.take_if(|m| !m.answers) {
+            // One that failed before the time was up is counted, as when its build comes first ([`Self::built`]).
+            if let Some(mark) = cold.mark.take_if(|m| !m.answers)
+                && (cut_off || !mark.begun || !matches!(mark.open, Some(Open::NotDrawn)))
+            {
                 mark.take_back();
             }
             drop(cold);
@@ -2820,15 +2824,18 @@ mod tests {
 
     /// A renderer that fails after the time, on a design with only the rest of it, is no failed build (#36829 review): the
     /// time says that the design is tried again, though the thread that stops it has not come yet. Before, that build
-    /// was counted, and with one before it the design was never tried again. A failure within the time counts.
+    /// was counted, and with one before it the design was never tried again. A failure within the time counts as one build,
+    /// whether the end of the build, the thread that stops it or the closing app gets to the mark first (#42890 review).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_picture_that_fails_after_the_time_is_judged_by_the_time() {
         let dir = std::env::temp_dir().join(format!("solidcraft-late-failure-{}", std::process::id()));
-        for (name, late, counted) in [("late.none", true, None), ("in-time.none", false, Some(1))] {
-            let mark = dir.join(name);
-            let cold = ColdPictures::default();
-            cold.lock().shared = true;
+        let cases = [true, false].into_iter().flat_map(|late| [true, false].map(|shared| (late, shared)));
+        for ((late, shared), first) in cases.flat_map(|c| ["build", "time", "close"].map(|first| (c, first))) {
+            let name = format!("late {late}, shared {shared}, {first} first");
+            let mark = dir.join(format!("{late}-{shared}-{first}.none"));
+            let cold = std::sync::Arc::new(ColdPictures::lasting(std::time::Duration::from_secs(600)));
+            cold.lock().shared = shared;
             assert!(cold.start(Some(mark.clone())).is_ok() && cold.begin());
             let over = || cold.lock().until = Some(std::time::Instant::now());
             if late {
@@ -2836,7 +2843,16 @@ mod tests {
             }
             cold.not_drawn();
             over();
+            match first {
+                "time" => cold.time_up(&solidcraft_engine::doc::progress::Progress::default()),
+                "close" => {
+                    let gone = cold.close().recv_timeout(std::time::Duration::from_secs(60));
+                    assert_eq!(gone, Err(std::sync::mpsc::RecvTimeoutError::Disconnected), "{name}");
+                }
+                _ => {}
+            }
             cold.built(false);
+            let counted = if late { (!shared).then_some(TRIES) } else { Some(1) };
             assert_eq!(std::fs::metadata(&mark).map(|m| m.len()).ok(), counted, "{name}");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -2907,15 +2923,17 @@ mod tests {
     }
 
     /// A file that can't be read when its card is drawn says nothing of the design (#36829 review), while one that is read and
-    /// is no design does.
+    /// is no design does. So does a board: KiCad's settings and its project, which it opens without, are not it (#42890 review).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_file_that_cant_be_read_just_now_is_no_answer() {
         let dir = std::env::temp_dir().join(format!("solidcraft-unreadable-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let [away, broken] = ["away.sc", "broken.sc"].map(|n| dir.join(n));
-        std::fs::write(&broken, b"no design").unwrap();
-        for (path, told) in [(away, true), (broken, false)] {
+        let [away, broken, board] = ["away.sc", "broken.sc", "broken.kicad_pcb"].map(|n| dir.join(n));
+        for path in [&broken, &board] {
+            std::fs::write(path, b"no design").unwrap();
+        }
+        for (path, told) in [(away, true), (broken, false), (board, false)] {
             let said = std::cell::Cell::new(false);
             let made = make_unless(path.to_str().unwrap(), &|| false, &|| true, &|| said.set(true));
             assert!(made.1.is_none());
