@@ -527,7 +527,7 @@ fn zone(end: Vec3, toward: Vec3, (w, out): (f64, f64), depth: f64) -> Result<ker
 /// `toward`, of the vertices nearer the end along it than `middle` is (all of them when none is): a section offset
 /// from the line counts whole, however short the member.
 fn diagonal(body: &kernel::Body, end: Vec3, toward: Vec3, middle: Vec3) -> f64 {
-    let along = |p: Vec3| (p - end).dot(toward).abs();
+    let along = |p: Vec3| solidcraft_kernel::affine::distance_along(end.into(), toward.into(), p.into()).abs();
     let half = along(middle);
     let points: Vec<Vec3> = (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).collect();
     let off = |p: &Vec3| {
