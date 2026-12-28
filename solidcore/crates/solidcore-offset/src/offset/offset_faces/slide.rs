@@ -16,13 +16,17 @@
 //! wall parallel to the move ([`clear`]). Then the space swept is all empty: from a point of the
 //! body in it, going back against the move, the body can end only at a face that is not such a
 //! wall, and that is either a moved face, which has the body behind it and not before it, or a
-//! face near the space swept, which there is none of. Moved in, the same test makes the space
-//! swept all material: from a point of it outside the body, going back against the move towards
-//! the moved face it was swept from, the outside can end only at a face that is not such a wall,
-//! and that is a face near the space swept, which there is none of (the moved face is reached from
-//! behind, where the body is, and the pieces of fillet stand on its outer side). The moved faces
-//! then take that material away, and the walls they meet shrink along the move. Anything else is
-//! left as it is, for the caller to move in another way.
+//! face near the space swept, which there is none of. A piece of fillet that slots cut free of the
+//! flat, with no edge on it or on a face of its plane, is no piece any face holds, and nothing
+//! finds it beside one taken: where one stands on the flat's plane ([`fillet_cut_free`]), the move
+//! is left alone too. Moved out, it stands in the space swept anyway; moved in, the flat would
+//! leave it where it was. Moved in, the same test makes the space swept all material: from a point
+//! of it outside the body, going back against the move towards the moved face it was swept from,
+//! the outside can end only at a face that is not such a wall, and that is a face near the space
+//! swept, which there is none of (the moved face is reached from behind, where the body is, and the
+//! pieces of fillet stand on its outer side). The moved faces then take that material away, and the
+//! walls they meet shrink along the move. Anything else is left as it is, for the caller to move in
+//! another way.
 
 use super::{
     face_across, face_edges, holes, identify_along, rises_from, IdentifyFilletOptions, OP,
@@ -65,9 +69,10 @@ struct Slide {
 /// Moves the flat face `picked` of `b` by the part of `by` along its normal, out or in, with every
 /// piece of fillet that fills an inside corner of it and is tangent to it along a whole edge,
 /// without changing the topology (module docs). `false`, with `b` as it came in, where the face is
-/// no plane or does not leave its plane, where no such fillet is beside it, and where some other
-/// face near the space swept is not a plane or cylinder parallel to the move, or an edge cannot be
-/// drawn along it. The caller checks the body made.
+/// no plane or does not leave its plane, where no such fillet is beside it, where a piece of such a
+/// fillet stands on its plane cut free of it ([`fillet_cut_free`]), and where some other face near
+/// the space swept is not a plane or cylinder parallel to the move, or an edge cannot be drawn
+/// along it. The caller checks the body made.
 ///
 /// # Errors
 ///
@@ -84,7 +89,10 @@ pub fn slide_with_fillets(k: &mut Kernel, b: &mut Brep, picked: FaceId, by: Vec3
         return Ok(false);
     }
     let moving = with_inside_fillets(k, b, picked, tol)?;
-    if moving.len() < 2 || !clear(k, b, &moving, along, reach, tol)? {
+    if moving.len() < 2
+        || fillet_cut_free(k, b, picked, &moving)?
+        || !clear(k, b, &moving, along, reach, tol)?
+    {
         return Ok(false);
     }
     let Some(slide) = planned(k, b, &moving, along, reach, tol)? else {
@@ -199,6 +207,116 @@ fn rolled_on(k: &Kernel, b: &Brep, f: FaceId, tol: f64) -> Result<Option<Analyti
         }),
         _ => None,
     })
+}
+
+/// Whether a face of `b` but `taken` lies on a cylinder or a torus that touches the plane of the
+/// flat face `picked` from its outer side, as a fillet in an inside corner of a face of that plane
+/// does ([`touches_from_above`]), and has no edge on a face lying in that plane
+/// ([`on_the_plane`]): a piece of such a fillet that slots cut free of the flat
+/// (tangency-labs/solidcraft#43159 review). A move of `picked` that takes the faces `taken` along
+/// would leave it where it is. `false` for a face that is no plane. A face with no proved box
+/// counts as such a piece.
+///
+/// # Errors
+///
+/// A cancellation; those of the surface readings and the boxes.
+pub fn fillet_cut_free(k: &Kernel, b: &Brep, picked: FaceId, taken: &[FaceId]) -> Result<bool> {
+    let Some(plane) = consumed::plane(b, picked)? else {
+        return Ok(false);
+    };
+    let tol = b.tolerance();
+    let mut scratch = None;
+    for &f in b.face_list() {
+        k.check_cancelled(OP)?;
+        if f == picked || taken.contains(&f) {
+            continue;
+        }
+        let Some(round) = rolled_on(k, b, f, tol)? else {
+            continue;
+        };
+        let Some(region) = proved_face_box(k, b, f, &mut scratch)? else {
+            return Ok(true);
+        };
+        if touches_from_above(&round, plane, region.size().length(), tol)?
+            && !on_the_plane(k, b, f, plane, tol)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the cylinder or torus `round` touches `plane` from its outer side, within `tol` over
+/// `reach`: a cylinder whose axis is parallel to the plane and the radius above it, a torus whose
+/// axis is the plane's normal and whose ring is the tube's radius above it.
+///
+/// # Errors
+///
+/// That of a direction of no length.
+fn touches_from_above(
+    round: &Analytic,
+    plane: consumed::Plane,
+    reach: f64,
+    tol: f64,
+) -> Result<bool> {
+    let up = plane.normal;
+    let above = |p: Vec3| up.dot(p - plane.origin);
+    Ok(match *round {
+        Analytic::Cylinder {
+            origin,
+            axis,
+            radius,
+        } => {
+            leans_within(axis.unitize()?.dot(up), reach, tol)
+                && (above(origin) - radius).abs() <= tol
+        }
+        Analytic::Torus {
+            centre,
+            axis,
+            minor,
+            ..
+        } => {
+            leans_within(axis.unitize()?.cross(up).length(), reach, tol)
+                && (above(centre) - minor).abs() <= tol
+        }
+        _ => false,
+    })
+}
+
+/// Whether face `f` has an edge on a face of `b` that lies in `plane` ([`same_surface`] over that
+/// face's box): a fillet that face holds.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the boxes.
+fn on_the_plane(k: &Kernel, b: &Brep, f: FaceId, plane: consumed::Plane, tol: f64) -> Result<bool> {
+    let flat = Analytic::Plane {
+        point: plane.origin,
+        normal: plane.normal,
+    };
+    let mut scratch = None;
+    for e in face_edges(b, f)? {
+        if !edge::is_manifold(b, e)? {
+            continue;
+        }
+        let Some(g) = face_across(b, e, f)? else {
+            continue;
+        };
+        let (Some(other), Some(region)) = (
+            consumed::plane(b, g)?,
+            proved_face_box(k, b, g, &mut scratch)?,
+        ) else {
+            continue;
+        };
+        let other = Analytic::Plane {
+            point: other.origin,
+            normal: other.normal,
+        };
+        if same_surface(&flat, &other, tol, &region)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether face `f` is a plane or an exact cylinder parallel to the unit vector `along`, near

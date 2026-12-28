@@ -211,7 +211,7 @@ mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 pub use edge_rests::{may_rest_on_edges, rounds_left_on_edges};
-pub use slide::slide_with_fillets;
+pub use slide::{fillet_cut_free, slide_with_fillets};
 pub use through_holes::close_openings;
 
 const OP: &str = "offset::offset_faces";

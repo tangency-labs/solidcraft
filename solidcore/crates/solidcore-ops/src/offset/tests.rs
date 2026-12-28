@@ -30000,6 +30000,80 @@ fn a_threaded_rod_bored_in_its_end_gets_its_cores_cavity() {
     }
 }
 
+/// tangency-labs/solidcraft#43159 review: at the inside corner of an L-shaped rib on a plate, with a
+/// foot fillet of 0.461131 all round, two slots cut a piece of the fillet free of the plate. The
+/// plate's face moved 0.058888 in took the pieces of fillet beside it along and left that one where
+/// it was: 4305.7297 where the part built 0.058888 lower is 4305.6288, the piece's 1.713 of section
+/// moved by nobody. No face of the plate's plane holds that piece, so the flat and its fillet do not
+/// move as one there, and the move is refused, as it was before they moved in at all.
+#[test]
+fn a_piece_of_fillet_slots_cut_free_of_the_flat_stops_it_moving_in_with_its_fillet() {
+    all_fixes();
+    let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let plate = make_box(
+        [0.0, -16.942752, -14.913993],
+        [3.879601, 33.885504, 29.827986],
+    )
+    .unwrap();
+    let arm = make_box([1.939801, -9.0, -1.995925], [8.937717, 15.0, 3.99185]).unwrap();
+    let leg = make_box(
+        [1.939801, 2.008149, -1.995925],
+        [8.937717, 3.991851, 10.995925],
+    )
+    .unwrap();
+    let ribbed = join(
+        join(plate, arm, crate::BooleanOp::Union),
+        leg,
+        crate::BooleanOp::Union,
+    );
+    let feet = [
+        [3.879601, -5.0, 1.995925],
+        [3.879601, 2.008149, 6.0],
+        [3.879601, -5.0, -1.995925],
+        [3.879601, 6.0, 4.0],
+    ]
+    .map(|p| edge_at(&ribbed, p));
+    blend(
+        &ribbed,
+        Blend::Round,
+        &feet,
+        &[0.461131; 4],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let across = make_box([1.512184, -2.0, -2.457057], [20.242852, 3.5, 4.914114]).unwrap();
+    let up = make_box(
+        [1.512184, 0.411385, 2.272604],
+        [20.242852, 1.362987, 27.555383],
+    )
+    .unwrap();
+    let part = join(
+        join(ribbed, across, crate::BooleanOp::Subtract),
+        up,
+        crate::BooleanOp::Subtract,
+    );
+    let (before, faces) = (volume(&part), part.counts().unwrap()[0]);
+    let o = order(&part);
+    let f = through(&part, &o, [3.879601, -16.642752, -14.613993]);
+    let moved = transform_face(
+        &part,
+        &o,
+        f,
+        [-0.058888, 0.0, 0.0],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        0.0,
+    );
+    assert!(moved.is_err(), "{moved:?}: {}", volume(&part));
+    assert!(
+        rel(volume(&part), before) < 1e-12,
+        "{} not {before}",
+        volume(&part)
+    );
+    assert_eq!(part.counts().unwrap()[0], faces);
+}
+
 /// What a round of radius `f` adds in the corner between a post of radius `r` and the flat it
 /// stands on: the square corner turned round the axis, less the ball's quarter circle.
 #[allow(clippy::disallowed_methods)] // closed-form volume, not ops geometry

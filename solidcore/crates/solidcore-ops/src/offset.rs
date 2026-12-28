@@ -53,8 +53,9 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
-    may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
-    slide_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
+    fillet_cut_free, may_rest_on_edges, outward_move,
+    rounds_left_on_edges as rounds_left_on_edges_of, slide_with_fillets, OffsetFacesExecutive,
+    OffsetFacesRefusal,
 };
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
@@ -1513,7 +1514,8 @@ fn transform_face_once(
 /// ([`face_offset_room_of_proved`]): a pocket's floor moved onto or through the underside is no
 /// face offset, and moves as without this, to a through hole (solidcraft#36367). `false`, with `b`
 /// as it came in, where the move does not take the face off its plane, no such fillet is beside
-/// the face, a move in has no such room, or the body made does not meet `expect` under `contract`;
+/// the face, a piece of one stands cut free of it ([`fillet_cut_free`]), a move in has no such
+/// room, or the body made does not meet `expect` under `contract`;
 /// the operation's error only where the check of the body made was cancelled or ran out of fuel.
 ///
 /// # Errors
@@ -1538,7 +1540,14 @@ fn moved_with_fillets(
         |b| {
             let mut exec = OffsetFacesExecutive::inside_corners();
             let tol = b.tolerance();
-            if exec.collect(k, b, &[picked], tol)?.is_empty() {
+            let found = exec.collect(k, b, &[picked], tol)?;
+            if found.is_empty() {
+                return Ok(Ok(false));
+            }
+            // (tangency-labs/solidcraft#43159 review) a piece of such a fillet that slots cut free
+            // of the flat is none of those found: the move would leave it where it was
+            let taken: Vec<FaceId> = found.iter().filter_map(|x| x.blend).collect();
+            if fillet_cut_free(k, b, picked, &taken)? {
                 return Ok(Ok(false));
             }
             if out < 0.0 {

@@ -180,6 +180,63 @@ fn a_fillet_0_74_0_left_behind_a_rib_s_wall_moved_in_follows_it_after_undo() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+/// `transform-face-fillet-cut-free-0.75.0.sc`, saved by SolidCraft 0.75.0: a plate with an L-shaped
+/// rib on it, a foot fillet of 0.461131 all round the rib, two slots that cut a piece of that fillet
+/// free of the plate at the rib's inside corner, and a Transform Face that moves the plate's face
+/// 0.03 out. 0.75.0 moved the plate and the pieces of fillet beside it and left the free piece where
+/// it was, so the part is short of the same part built with the plate 0.03 thicker by that piece's
+/// section times 0.03 (#43159 review). Opened, it is shown as saved; the rebuild refuses the move,
+/// says the body came out differently and keeps the saved one, and Undo shows the part before the
+/// move.
+#[test]
+fn a_plate_0_75_0_moved_out_without_a_piece_of_fillet_slots_cut_free_is_refused_when_rebuilt() {
+    // the part with the plate `thick` thick, its fillet on the plate's face at x = `thick`
+    let part = |thick: f64| {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, -16.942752, -14.913993], "length": thick, "width": 33.885504, "height": 29.827986, "body_name": "P", "operation": "new"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [1.939801, -9, -1.995925], "length": 8.937717, "width": 15, "height": 3.99185, "body_name": "P", "operation": "join"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [1.939801, 2.008149, -1.995925], "length": 8.937717, "width": 3.991851, "height": 10.995925, "body_name": "P", "operation": "join"}),
+        );
+        let feet = json!([[thick, -5, 1.995925], [thick, 2.008149, 6], [thick, -5, -1.995925], [thick, 6, 4]]);
+        run(&mut s, "solid.fillet", json!({"edges": feet, "radius": 0.461131}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [1.512184, -2, -2.457057], "length": 20.242852, "width": 3.5, "height": 4.914114, "body_name": "P", "operation": "cut"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [1.512184, 0.411385, 2.272604], "length": 20.242852, "width": 1.362987, "height": 27.555383, "body_name": "P", "operation": "cut"}),
+        );
+        volume(&mut s)
+    };
+    let (before, thicker) = (part(3.879601), part(3.909601));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/transform-face-fillet-cut-free-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!(saved > before && saved < thicker - 1e-3, "shown as 0.75.0 saved it: {saved}, between {before} and {thicker}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "the part before the move: {} not {before}", volume(&mut s));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("transform face: the face can't be moved by this amount")), "{refused:?}");
+}
+
 /// #42585: the side a rib stands on moved 1 in takes the fillet at the rib's foot along, as its wall
 /// moved in does: the block 19 deep, the rib 9 out, and the fillet, `(1 - pi/4) 2^2` along 10.
 #[test]
