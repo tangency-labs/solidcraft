@@ -253,3 +253,56 @@ fn a_ball_joined_to_each_end_of_a_tilted_tube_keeps_every_sliver() {
         }
     });
 }
+
+/// The ball at the tube's end, cut out of it. With the ball turned about its centre the cut took the
+/// wrong one of the two circles and left the tube `8/9 (a r)^3` short, `a` the tilt: the exact
+/// circles, which are right here, have to come first. `want` is the tube less what `Part::volumes`
+/// sums, by Gauss' rule of 200 points over the radius: that sum itself is several slivers off.
+#[test]
+fn a_ball_cut_out_of_the_end_of_a_tilted_tube_takes_no_sliver_too_much() {
+    as_the_app(|| {
+        for (part, want) in [
+            (Part { radius: 9.304, degrees: 0.25, length: 27.539_84, ball: 27.539_84, turned: 0.0 }, 5_802.575_898_874),
+            (Part { radius: 1.0, degrees: 2.0, length: 13.4, ball: 13.4, turned: 5.714_930_384_087_785 }, 39.977_339_690),
+            (Part { radius: 2.643, degrees: 1.0, length: 22.703_37, ball: 22.703_37, turned: 0.0 }, 459.491_683_190),
+        ] {
+            let width = part.degrees.to_radians() * part.radius;
+            let sliver = 8.0 / 9.0 * width * width * width;
+            let mut s = part.bodies();
+            run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Ball"], "operation": "cut"}));
+            let got = volume(&mut s, "Tube");
+            assert!((got - want).abs() < 0.1 * sliver, "{}°: {got}, want {want}, a sliver is {sliver:e}", part.degrees);
+        }
+    });
+}
+
+/// A tube swept onto a ball that stands out past the tube's start, tilted by 0.01°. With the ball
+/// turned the union lost the cap out there, 187 mm³, and passed every check. The volume is the one
+/// of a round tube, which the tilt changes by less than 0.0001 mm³: the tube, the ball, less the
+/// ball without its two caps past the tube's ends.
+#[test]
+fn a_tilted_tube_joined_to_a_ball_keeps_the_cap_past_its_start() {
+    as_the_app(|| {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [-13.980612124071865, 9.618572455014037]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let plane = json!({
+            "origin": [0, 0, 0],
+            "x_dir": [-0.40094127490441256, -0.5827688542333987, -0.7068426675106109],
+            "y_dir": [-0.4007857121153391, -0.582234819312589, 0.7073707854755082],
+        });
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Section"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 11.867}));
+        run(&mut s, "sketch.finish", json!({}));
+        let center = [-7.8672894799656525, 5.412645255877378, 0.0];
+        run(&mut s, "solid.sphere", json!({"radius": 11.867, "center": center, "operation": "new", "body_name": "Ball"}));
+        run(
+            &mut s,
+            "solid.sweep",
+            json!({"sketch": "Section", "path_sketch": "Path", "path": ["l1"], "name": "Tube", "operation": "join", "targets": ["Ball"]}),
+        );
+        let got = volume(&mut s, "Ball");
+        assert!((got - 8_340.006_28).abs() < 0.001, "{got}");
+    });
+}

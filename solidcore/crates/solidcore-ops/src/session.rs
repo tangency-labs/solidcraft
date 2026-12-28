@@ -919,6 +919,13 @@ pub fn settling_tilted_tubes<T>(
     )
 }
 
+/// Whether the operation this thread is in has met a ball centred on the axis of an obliquely swept
+/// circle of its own radius ([`settling_tilted_tubes`]).
+#[must_use]
+pub fn met_a_tilted_tube() -> bool {
+    CONTACTS.with(|c| c.borrow().tilted_tubes().met())
+}
+
 /// `attempt`, an operation that makes one shell, with the narrow gaps in its offset faces' loops
 /// left open ([`solidcore::kernel::NarrowGaps`], tangency-labs/solidcraft#37182). Where its answer
 /// does not stand (`stands`) and the kernel refused a shell at such a gap, it is made once more with

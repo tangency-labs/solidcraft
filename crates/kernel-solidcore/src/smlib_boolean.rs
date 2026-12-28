@@ -224,18 +224,27 @@ mod smlib {
                 Err(_) => refused = Some(made),
             }
         }
-        // (the two second tries never run one inside the other: the one along a ball's and a tube's
-        // circles is made after all of this has failed, and makes the boolean once, on the ball as
-        // it lies)
+        // (the second tries never run one inside the other: the one along a ball's and a tube's circles
+        // is made after all of this has failed, and makes the boolean once, on the ball as it lies;
+        // where a ball met such a tube, it is turned only after that)
         let grazed = || {
             solidcore_ops::session::settling_grazes(
-                || settled(&[a, b], |turn| refused.take().unwrap_or_else(|| attempt(turn)), passes),
+                || {
+                    settled(
+                        &[a, b],
+                        |turn| match refused.take() {
+                            Some(made) => made,
+                            None => attempt(turn),
+                        },
+                        passes,
+                    )
+                },
                 |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
                 |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
                 |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
             )
         };
-        let made = settled_on_tilted_tubes(op, &[a, b], grazed, || attempt(None), passes);
+        let made = settled_on_tilted_tubes(op, &[a, b], grazed, attempt, passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -250,11 +259,15 @@ mod smlib {
     /// possible answer: a tube and a ball that are nearly tangent all round can come out as one of
     /// them alone, a valid body, or as nothing. Along the circles an answer that is only a sliver
     /// ([`SLIVER`]) is refused too: thinner than the tolerance, those that a ball leaves beside its tube can be missing.
+    ///
+    /// Only where the circles give no such answer either is one whole ball turned about its centre
+    /// ([`settled`] leaves it to this): beside its tube a turned ball can be cut along the wrong one
+    /// of the two circles, a sliver off, or lose its cap past the tube's end, and pass every check.
     fn settled_on_tilted_tubes(
         op: BoolOp,
         operands: &[&Body],
         attempt: impl FnOnce() -> Result<Option<Body>>,
-        again: impl FnOnce() -> Result<Option<Body>>,
+        again: impl Fn(Option<BallTurn>) -> Result<Option<Body>>,
         passes: impl Fn(&Result<Option<Body>>) -> bool,
     ) -> Result<Option<Body>> {
         if !operands.iter().any(|b| has_ball_face(b)) {
@@ -265,16 +278,21 @@ mod smlib {
             r.as_ref().map_or(true, |made| possible(op, made.as_ref(), operands) && keeps_slivers(op, made.as_ref(), operands, beside))
         };
         let unread = |r: &Result<Option<Body>>, look: &dyn Fn() -> bool| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), look);
-        let slivers = |r: &Result<Option<Body>>| r.as_ref().is_ok_and(|made| only_slivers(made.as_ref(), operands));
-        let along_circles = || match again() {
-            r if unread(&r, &|| slivers(&r)) => Err(KernelError::Failed("SMLib boolean: only slivers would be left, too thin to be sure of".into())),
-            r => r,
-        };
+        let along_circles = || sure_of_slivers(again(None), operands);
         let made = solidcore_ops::session::settling_tilted_tubes(attempt, along_circles, |r, beside| {
             met.replace(beside.to_vec());
             unread(r, &|| passes(r) && possible(r, beside))
         });
         let met = met.into_inner();
+        let made = if !met.is_empty() && operands.iter().any(|b| is_whole_ball(b)) {
+            solidcore_ops::session::settling_turned_balls(
+                made,
+                |turn| sure_of_slivers(again(Some(turn)), operands),
+                |r| unread(r, &|| passes(r) && possible(r, &met)),
+            )
+        } else {
+            made
+        };
         if !met.is_empty() && !unread(&made, &|| possible(&made, &met)) {
             return Err(KernelError::Failed(
                 "SMLib boolean: the result holds more or less than the bodies it was made from allow, so an intersection was missed. Move or turn one of them a little and try again".into(),
@@ -357,6 +375,17 @@ mod smlib {
                     BoolOp::Intersect => first && rest.all(|inside| *inside),
                 }
         })
+    }
+
+    /// `made`, a later try's answer to a boolean of `operands` where a ball met a tilted tube of its own
+    /// radius, refused where only slivers are left ([`only_slivers`]): along their exact circles, and
+    /// with the ball turned, one of the two that a ball leaves beside its tube can be missing.
+    fn sure_of_slivers(made: Result<Option<Body>>, operands: &[&Body]) -> Result<Option<Body>> {
+        let slivers = || made.as_ref().is_ok_and(|made| only_slivers(made.as_ref(), operands));
+        if leaving_no_form(made.as_ref().ok().and_then(Option::as_ref), slivers) {
+            return Err(KernelError::Failed("SMLib boolean: only slivers would be left, too thin to be sure of".into()));
+        }
+        made
     }
 
     /// Whether `made` (`None`: nothing) measures less than [`SLIVER`] of the smallest of `operands`,
@@ -552,7 +581,8 @@ mod smlib {
     /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
     /// ([`solidcore_ops::session::settling_latitudes`]). Where one of them is one whole ball and none
     /// of those passes, it is tried last with the ball turned about its centre, its poles and seam
-    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271).
+    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271), unless it met a tilted tube
+    /// of its own radius: [`settled_on_tilted_tubes`] turns it then, after the exact circles.
     ///
     /// `attempt` makes the operation, with its whole balls turned as it is told ([`turned`]).
     fn settled<T>(operands: &[&Body], mut attempt: impl FnMut(Option<BallTurn>) -> T, passes: impl Fn(&T) -> bool) -> T {
@@ -560,7 +590,7 @@ mod smlib {
             return attempt(None);
         }
         let made = solidcore_ops::session::settling_latitudes(|| attempt(None), &passes);
-        if operands.iter().any(|b| is_whole_ball(b)) {
+        if operands.iter().any(|b| is_whole_ball(b)) && !solidcore_ops::session::met_a_tilted_tube() {
             solidcore_ops::session::settling_turned_balls(made, |turn| attempt(Some(turn)), passes)
         } else {
             made
@@ -803,7 +833,7 @@ mod smlib {
             ),
             _ => attempt(),
         };
-        let made = settled_on_tilted_tubes(BoolOp::Union, bodies, || grazed().map(Some), || once(None).map(Some), holds)
+        let made = settled_on_tilted_tubes(BoolOp::Union, bodies, || grazed().map(Some), |turn| once(turn).map(Some), holds)
             .and_then(|made| made.ok_or_else(lost_material));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
