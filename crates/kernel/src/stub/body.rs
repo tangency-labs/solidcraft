@@ -415,6 +415,12 @@ impl Body {
         refused("the centres of the faces' meshes")
     }
 
+    /// Where the centres of [`Body::mesh_face_centres`] can lie; none (counted) in the stub build.
+    #[must_use]
+    pub fn mesh_face_centre_balls(&self, _faces: &[usize], _tol: f64) -> Option<Vec<(Vec3, f64)>> {
+        unanswered("Body::mesh_face_centre_balls", None)
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
@@ -1552,6 +1558,14 @@ impl Body {
         refused("open boundary edges")
     }
 
+    /// The edges that lie whole along an edge two other faces share.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn edges_on_shared_edges(&self, _tol: f64) -> Result<Vec<usize>> {
+        refused("edges on shared edges")
+    }
+
     /// Whether the body reads back in the kernel's own form.
     ///
     /// # Errors
@@ -2435,6 +2449,14 @@ pub fn offset_surface_with(
     _tolerance: f64,
     _corners: solidcraft_kernel_api::OffsetCorners,
 ) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
+    refused("offset")
+}
+
+/// Two faces of `body` whose offsets in `moved` cross each other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn offsets_that_cross(_body: &Body, _moved: &Body) -> Result<Option<solidcraft_kernel_api::OffsetsCross>> {
     refused("offset")
 }
 

@@ -4965,7 +4965,6 @@ impl FilletBrep {
     /// `depth` counts those continuations (at most
     /// [`crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS`], then `SM_ERR`; the fork
     /// has no bound).
-    #[allow(clippy::too_many_arguments)]
     /// Not upstream (#23834): the face the rail at `rail_index` lies on (its original face),
     /// where the corner is a convex round's End on its end face: only there does the rail end
     /// on the end face's tangent continuation past its side edge

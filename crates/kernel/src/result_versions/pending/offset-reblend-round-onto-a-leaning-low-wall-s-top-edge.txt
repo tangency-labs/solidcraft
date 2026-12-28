@@ -1,1 +1,0 @@
-offset: Move and Offset Faces put a round at the foot of a wall too low for it, that leans over the floor or falls away steeply, back onto the wall's top edge, where it came out too large with a ledge or was refused (#40901)
