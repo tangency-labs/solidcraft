@@ -7,6 +7,10 @@ description: "Use when changing geometry, the kernel or solidcore, or any test o
 
 The kernel is `solidcore/`. Where code goes is in `.agents/skills/solidcraft-layers/SKILL.md`; these are the rules for changing it.
 
+## A big new kernel feature? Build it in scx
+- [scx](https://github.com/tangency-labs/scx) will become the default kernel. A big kernel feature nobody has started goes there, not in `solidcore/`; its open work is in [scx's issues](https://github.com/tangency-labs/scx/issues).
+- Fixes to solidcore stay welcome here, and a big kernel PR that is already open can be finished here (CONTRIBUTING.md, "New kernel work goes in scx").
+
 ## One implementation
 - Every kernel job (an intersection, a fit, a mesh, a STEP reader, a blend) has exactly one implementation, in solidcore. Two implementations of one job is a bug. One feature's math (a cam profile, a flat pattern, shaft spline teeth) is not a kernel job: it goes in a SolidCraft feature crate and calls the kernel through `kernel-api` (`.agents/skills/solidcraft-layers/SKILL.md`).
 - Before you write one, search solidcore for the existing one and improve it. Don't add a parallel version beside it.

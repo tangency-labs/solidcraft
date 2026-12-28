@@ -17,10 +17,28 @@ Before choosing a task, check the [command inventory](docs/features.md) and
 
 Questions, ideas or want to say what you're working on? Join the [Discord](https://discord.gg/FtU4NQNVDH).
 
+## New kernel work goes in scx
+
+[scx](https://github.com/tangency-labs/scx) will become SolidCraft's default kernel
+([the plan](https://github.com/tangency-labs/solidcraft/issues/42580)). solidcore ships until then, so
+fixes to it are still welcome.
+
+- **Want kernel work, for yourself or your agent?** Start with
+  [scx's ready issues](https://github.com/tangency-labs/scx/issues?q=is%3Aissue+is%3Aopen+label%3A%22state%3A+ready%22)
+  and [how to claim one](https://github.com/tangency-labs/scx/blob/main/docs/15-issue-tracking.md#claim-an-issue).
+  Most of them haven't been checked on scx's latest main, so run the shape first. If it already works, say so
+  on the issue and it gets closed.
+- **Bug fixes to solidcore:** yes, as before, in `solidcore/`.
+- **App work, and anything that isn't tied to one kernel:** yes, as before.
+- **Big new kernel features you haven't started:** please build them in scx.
+- **Big kernel pull requests already open here:** finish them here or move them to scx, your choice.
+
+The next section is for fixes to solidcore and for kernel pull requests that are already open here.
+
 ## Kernel work goes in solidcore/
 
-Kernel work is welcome: booleans, fillets, chamfers, shell, offsets, sweeps and lofts, curves and
-surfaces, STEP/IGES import and export, tessellation. It goes in `solidcore/`, the vendored solidcore
+Kernel work in this repository (booleans, fillets, chamfers, shell, offsets, sweeps and lofts, curves and
+surfaces, STEP/IGES import and export, tessellation) goes in `solidcore/`, the vendored solidcore
 kernel, following [`solidcore/docs/layers.md`](solidcore/docs/layers.md) and
 `.agents/skills/solidcraft-layers/SKILL.md`. SolidCraft's own `crates/kernel`, `crates/smlib` and
 `crates/geom` only shrink toward the seam (ops, tess, record); please don't grow them.
