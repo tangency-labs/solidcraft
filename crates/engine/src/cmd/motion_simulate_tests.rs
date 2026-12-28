@@ -123,7 +123,7 @@ fn ball_reporting_refuses_degrees_that_would_overflow() {
     // Inject that internal branch directly; public joint commands already bound their values.
     map.initial_values.insert(joint, vec![f64::MAX / 4.0, 0.0, 0.0]);
     let mut near = std::collections::BTreeMap::new();
-    let error = super::sample(&map, first, first, &mut near).unwrap_err().to_string();
+    let error = super::sample(&map, first, first, &[], &mut near).unwrap_err().to_string();
     assert!(error.contains("invalid values") && error.contains(&joint.to_string()), "{error}");
     assert!(near.is_empty(), "a rejected sample must not update the Ball branch");
 }
@@ -623,6 +623,22 @@ fn a_table_drive_holds_its_points() {
     for smp in r["samples"].as_array().unwrap() {
         let t = num(&smp["time"]);
         assert!((joint_value(smp, 0) - 40.0 * t.min(0.5)).abs() < 1e-6, "t={t}: {}", smp["joints"]);
+    }
+}
+
+#[test]
+fn a_driven_angle_counts_from_the_first_key_even_if_it_starts_on_another_turn() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let params = json!({"duration":1.0, "output_interval":0.1, "step":0.001, "gravity":[0,0,0],
+        "drives":[{"joint":"Arm hinge","profile":{"type":"table","points":[[0,450],[1,810]]}}]});
+    let run = run(&mut s, "motion.simulate", params);
+    let samples = run["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 11);
+    for sample in samples {
+        let t = num(&sample["time"]);
+        assert!((joint_value(sample, 0) - (450.0 + 360.0 * t)).abs() < 1e-6, "{sample}");
+        assert!((num(&sample["drives"][0]["velocity"]) - 360.0).abs() < 1e-6, "{sample}");
     }
 }
 

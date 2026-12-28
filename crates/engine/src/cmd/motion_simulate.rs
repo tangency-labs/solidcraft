@@ -59,6 +59,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          damping? (N·m·s/rad or N·s/mm), rest? (deg or mm)} | {type: spring, a: {occurrence, point?}, b: {occurrence, point?}, stiffness (N/mm), damping? (N·s/mm), \
          free_length (mm), preload? (N)} | {type: load, occurrence, point?, force? [N], torque? [N·m]}] (points are world mm at the start, default the centre of \
          mass, or the world origin on the ground: occurrence 0 or a grounded one); \
+         require_closure?: bool (reject poses with separated joints; default true for drives starting at the assembly pose, false for diagnostic replays); \
          use_joint_dynamics?: bool (default false: apply the damping of joint.dynamics; its friction is not simulated); \
          end_stops?: {stiffness? (N/mm or N·m/rad: compliant end-stops), damping? (N·s/mm or N·m·s/rad), \
          limits?: [{joint, index?, bound?: min|max, stiffness?, damping?}]} (a joint value's saved limits are rigid stops by default; with a \
@@ -368,13 +369,21 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             matches!(e, dyn_::DynamicsError::Diverged { .. } | dyn_::DynamicsError::StepTooSmall { .. } | dyn_::DynamicsError::Singular { .. });
         bad(CMD, if unsolvable { format!("{e}{}", inputs::drive_hint(&map, &inputs)) } else { e.to_string() })
     })?;
+    // A finite trajectory can still be mechanically impossible. Preserve
+    // diagnostic poses and the warning for replays from another pose.
+    let torn = inputs::torn_warning(&map, &inputs, &traj.samples);
+    if params.require_closure.unwrap_or(!inputs.drives.is_empty() && !inputs.repositioned)
+        && let Some(message) = &torn
+    {
+        return Err(bad(CMD, format!("the motion diverged: {message}")));
+    }
     let first = traj.samples.first().ok_or_else(|| bad(CMD, "the simulation returned no samples"))?;
     let mut ball_near = BTreeMap::new();
     let samples = if keep {
         traj.samples
             .iter()
             .map(|smp| {
-                let mut out = sample(&map, smp, first, &mut ball_near)?;
+                let mut out = sample(&map, smp, first, &model.drives, &mut ball_near)?;
                 inputs::extend(&mut out, &map, &inputs, smp, reactions);
                 Ok(out)
             })
@@ -386,7 +395,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = map.warnings.clone();
     warnings.extend(inputs.warnings.iter().cloned());
     warnings.extend(inputs::limit_warnings(&map, &inputs, &traj.samples));
-    warnings.extend(inputs::torn_warning(&map, &inputs, &traj.samples));
+    warnings.extend(torn);
     warnings.extend(stop_warnings(&map, &traj.samples));
     warnings.extend(stops.warnings.iter().cloned());
     let (impacts, impact_warnings) = limits::report(&stops, &model, &map, &traj.impacts, &traj.stop_energy, duration);
@@ -421,7 +430,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut BTreeMap<u64, [f64; 3]>) -> Result<SimulationSample> {
+fn sample(
+    map: &Mapping,
+    s: &dyn_::Sample,
+    first: &dyn_::Sample,
+    drives: &[dyn_::Drive],
+    ball_near: &mut BTreeMap<u64, [f64; 3]>,
+) -> Result<SimulationSample> {
     let v = |v: Vec3| [v.x, v.y, v.z];
     let groups = map
         .bodies
@@ -468,14 +483,18 @@ fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut
                     .iter()
                     .enumerate()
                     .map(|(i, value)| {
-                        let reported = if kind.is_angle(i) {
+                        let reported = if !kind.is_angle(i) {
+                            *value
+                        } else if drives.iter().any(|d| d.at == Coord::new(at, i)) {
+                            // A driven angle already counts turns from its first key. Mapping
+                            // it back to the design's branch can lose whole revolutions.
+                            value.to_degrees()
+                        } else {
                             let start = initial.get(i).ok_or_else(invalid)?;
                             let first = first.joints.get(at).and_then(|j| j.values.get(i)).ok_or_else(invalid)?;
                             // The solver counts turns at integration steps. Restore only the
                             // document's initial whole-turn branch, using a constant offset.
                             (value + TAU * ((start - first) / TAU).round()).to_degrees()
-                        } else {
-                            *value
                         };
                         if reported.is_finite() { Ok(reported) } else { Err(invalid()) }
                     })

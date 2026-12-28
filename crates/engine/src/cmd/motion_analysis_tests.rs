@@ -271,6 +271,16 @@ fn motion_analysis_refuses_what_it_cannot_do() {
     assert!(r["point"]["speed"].as_array().is_some_and(|v| v.len() == 16 && v.iter().all(|x| x.as_f64() == Some(0.0))), "{r}");
 }
 
+#[test]
+fn a_repositioned_drive_cannot_report_loads_past_closure_when_requested() {
+    let (mut s, _, _) = four_bar();
+    run(&mut s, "motion.study", json!({"name":"Past", "steps":10, "keys":[{"joint":"Rocker","points":[[0,0],[10,150]]}]}));
+    run(&mut s, "motion.play", json!({"study":"Past","step":10}));
+    let params = json!({"study":"Past","duration":1.0,"step":0.001,"output_interval":0.25,"gravity":[0,0,0],"require_closure":true});
+    let error = s.execute("motion.simulate", &params).unwrap_err().to_string();
+    assert!(error.contains("diverged") && error.contains("`Rocker`"), "{error}");
+}
+
 /// The four-bar's rocker reaches about 50° from where it is assembled (`motion.play` stops there
 /// with `stopped_by_loop`). A run that drives it to 150° cannot go on: the message names the driven
 /// joint. Started from the pose `motion.play` left, the same drive carries on with the joints

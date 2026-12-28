@@ -8,7 +8,7 @@
 //! rests on a limit is met again only after it has left it.
 
 use crate::endstop::{Bound, Impact, ImpactOn, MAX_IMPACTS};
-use crate::model::{Integrator, MAX_MAGNITUDE, MAX_STEPS, Model, Settings};
+use crate::model::{Integrator, MAX_MAGNITUDE, MAX_STEPS, Model, Profile, Settings};
 use crate::system::{StopPush, System};
 use crate::{DynamicsError, Result, Sample, Stats, Trajectory};
 use cad_geom::det::DetMath;
@@ -86,7 +86,22 @@ struct Pending {
     hits: Vec<Impact>,
 }
 
+/// The next possible discontinuity of a prescribed speed or acceleration.
+/// Walk only the drives, without copying or sorting all their tables.
+fn next_drive_key(model: &Model, t: f64) -> f64 {
+    model
+        .drives
+        .iter()
+        .filter_map(|drive| match &drive.motion {
+            Profile::Table { points } | Profile::Eased { points, .. } => points.get(points.partition_point(|p| p.0 <= t)).map(|p| p.0),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 struct Run<'a> {
+    /// Integration stages see the inside of this segment, even at its endpoints.
+    drive_segment: std::ops::Range<f64>,
     sys: &'a System,
     settings: &'a Settings,
     stats: Stats,
@@ -107,6 +122,11 @@ fn side(bound: Bound) -> usize {
 
 impl Run<'_> {
     fn deriv(&self, t: f64, y: &[f64]) -> Result<Vec<f64>> {
+        // An RK stage at a key must use the derivative on the side being
+        // integrated. Using the outgoing acceleration to finish the preceding
+        // segment would add spurious motor work. Projection and sampling still
+        // use the exact key time and the profile's usual reporting convention.
+        let t = t.max(self.drive_segment.start.next_up()).min(self.drive_segment.end.next_down());
         self.sys.accelerations(t, y).map(|a| a.ydot)
     }
 
@@ -272,13 +292,16 @@ impl Run<'_> {
         match self.settings.integrator {
             Integrator::Rk4 { step } => {
                 // Equal steps no longer than `step` that land on t_end.
-                let n = (span / step).ceil().max(1.0);
-                let h = span / n;
-                for _ in 0..n as usize {
+                let n = (span / step).ceil().max(1.0) as usize;
+                let h = span / n as f64;
+                for k in 1..=n {
                     self.count_step(*t)?;
-                    let mut next = self.rk4(*t, y, h).map_err(|e| at_time(e, *t))?;
                     let t0 = *t;
-                    *t += h;
+                    // Keep the RK stages equally spaced. A rounded time difference
+                    // perturbs sensitive closed loops. At a drive key project at
+                    // the exact key time, before switching to the next segment.
+                    let mut next = self.rk4(t0, y, h).map_err(|e| at_time(e, t0))?;
+                    *t = if k == n && t_end == self.drive_segment.end { t_end } else { t0 + h };
                     let pending = self.finish_step(&y[..], t0, &mut next, *t)?;
                     *y = next;
                     self.stats.steps += 1;
@@ -343,6 +366,7 @@ pub fn simulate(model: &Model, settings: &Settings) -> Result<Trajectory> {
     let sys = System::new(model, settings.baumgarte)?;
     let mut y = sys.initial_state(model)?;
     let mut run = Run {
+        drive_segment: f64::NEG_INFINITY..next_drive_key(model, 0.0),
         sys: &sys,
         settings,
         stats: Stats::default(),
@@ -367,11 +391,23 @@ pub fn simulate(model: &Model, settings: &Settings) -> Result<Trajectory> {
         Integrator::Adaptive { min_step, max_step, .. } => (settings.output_interval * 0.1).clamp(min_step, max_step),
     };
     for k in 1..=count {
-        let t_end = (k as f64 * settings.output_interval).min(settings.duration);
+        // Division and multiplication can round in opposite directions, leaving
+        // a spurious last interval or missing the exact final key.
+        let nominal = k as f64 * settings.output_interval;
+        let t_end = if k == count || settings.duration - nominal <= 4.0 * f64::EPSILON * settings.duration { settings.duration } else { nominal };
         if t_end <= t {
             continue;
         }
-        run.advance(&mut y, &mut t, t_end, &mut h_next)?;
+        // Do not straddle a key, even when it falls between output times.
+        // Landing here is internal and must not add samples to the trajectory.
+        while run.drive_segment.end <= t_end {
+            let key = run.drive_segment.end;
+            run.advance(&mut y, &mut t, key, &mut h_next)?;
+            run.drive_segment = key..next_drive_key(model, key);
+        }
+        if t < t_end {
+            run.advance(&mut y, &mut t, t_end, &mut h_next)?;
+        }
         samples.push(run.sample(&y, t)?);
     }
     run.end(&mut y);
