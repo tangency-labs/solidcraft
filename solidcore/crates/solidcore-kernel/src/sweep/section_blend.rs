@@ -744,7 +744,9 @@ pub fn share_corners(
         ));
     }
     for j in 1..strips.len() {
-        let (before, here) = strips.split_at_mut(j);
+        let Some((before, here)) = strips.split_at_mut_checked(j) else {
+            continue;
+        };
         let (Some(before), Some(here)) = (before.last(), here.first_mut()) else {
             continue;
         };
