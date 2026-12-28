@@ -1833,33 +1833,64 @@ fn a_plate_past_a_wall_of_two_thicknesses_reaches_the_sheets_of_both() {
     assert_joined_whole(&mut part(10.0, 110.0), "the last pair first", json!({"max_thickness": "6 mm", "pairs": pairs}), want(110.0));
 }
 
-/// Two tabs 20 wide lean out 30 degrees from the end x = 0 of a plate 60 x 100 x 4, their inner
-/// faces from its top edge up to z = 24. At the plate's halfway plane, 2 below that edge, the halfway
-/// plane of a tab `t` thick is at x = t / (2 cos 30) - 2 tan 30 = (t - 2) tan 30. So the plate's sheet
-/// goes 20 tan 30 further under the tab 3 thick, and it already ends on the other's line, 2 thick:
-/// that part of its side stays, and doesn't keep the first from being joined, whichever comes first
-/// along the side. Each tab's own sheet is 20 by 22 / cos 30.
+/// A tab 20 wide and `t` thick from y = `y` on, leaning out 30 degrees from the end x = 0 of a plate 4
+/// thick, its inner face from the plate's top edge up to z = 24.
+fn leaning_tab(name: &str, t: f64, y: f64) -> [(&'static str, Value); 4] {
+    let lean = 30.0_f64.to_radians();
+    let x = |z: f64, off: f64| (z - 4.0) * lean.det_tan() + off / lean.det_cos();
+    let points = json!([[x(0.0, 0.0), 0], [x(0.0, t), 0], [x(24.0, t), 24], [x(24.0, 0.0), 24]]);
+    [
+        ("sketch.create", json!({"name": format!("S{name}"), "plane": {"origin": [0, y + 20.0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})),
+        ("sketch.line", json!({"points": points, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": format!("S{name}"), "distance": 20, "operation": "new", "body_name": name})),
+    ]
+}
+
+/// Two tabs lean out 30 degrees from the end x = 0 of a plate 60 x 100 x 4 ([`leaning_tab`]). At the
+/// plate's halfway plane, 2 below its top edge, the halfway plane of a tab `t` thick is at
+/// x = t / (2 cos 30) - 2 tan 30 = (t - 2) tan 30. So the plate's sheet goes 20 tan 30 further under the
+/// tab 3 thick, and it already ends on the other's line, 2 thick: that part of its side stays, and
+/// doesn't keep the first from being joined, whichever comes first along the side. Each tab's own
+/// sheet is 20 by 22 / cos 30.
 #[test]
 fn a_part_of_a_side_that_lies_on_its_line_leaves_the_others_to_be_joined() {
     let lean = 30.0_f64.to_radians();
-    let (tan, cos) = (lean.det_tan(), lean.det_cos());
-    let tab = |name: &str, t: f64, y: f64| {
-        let x = |z: f64, off: f64| (z - 4.0) * tan + off / cos;
-        let points = json!([[x(0.0, 0.0), 0], [x(0.0, t), 0], [x(24.0, t), 24], [x(24.0, 0.0), 24]]);
-        [
-            ("sketch.create", json!({"name": format!("S{name}"), "plane": {"origin": [0, y + 20.0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})),
-            ("sketch.line", json!({"points": points, "closed": true})),
-            ("sketch.finish", json!({})),
-            ("solid.extrude", json!({"sketch": format!("S{name}"), "distance": 20, "operation": "new", "body_name": name})),
-        ]
-    };
-    let want = 6_000.0 + 2.0 * 20.0 * 22.0 / cos + 20.0 * tan;
+    let want = 6_000.0 + 2.0 * 20.0 * 22.0 / lean.det_cos() + 20.0 * lean.det_tan();
     for (what, thick, thin) in [("the part to move first", 10.0, 60.0), ("the part on its line first", 60.0, 10.0)] {
         let mut commands = vec![("solid.box", json!({"corner": [-60, 0, 0], "length": 60, "width": 100, "height": 4, "body_name": "Part"}))];
-        commands.extend(tab("Thick", 3.0, thick));
-        commands.extend(tab("Thin", 2.0, thin));
+        commands.extend(leaning_tab("Thick", 3.0, thick));
+        commands.extend(leaning_tab("Thin", 2.0, thin));
         commands.push(("solid.combine", json!({"target": "Part", "tools": ["Thick", "Thin"], "operation": "join"})));
         assert_joined_whole(&mut design(&commands), what, json!({"max_thickness": "6 mm"}), want);
+    }
+}
+
+/// The same two tabs on a plate whose end has a corner where the thin one stops, and runs on from it
+/// in the same line, or 0.2 back over the last 40 (0.29 degrees, less than the angular tolerance): the
+/// thin tab's part of the plate's side runs to that corner, which stays on its line, and the thick
+/// tab is still joined. Bent back, the plate is 40 * 0.2 / 2 smaller. With the corner at either end of
+/// the side.
+#[test]
+fn a_part_that_stays_up_to_a_corner_the_plates_end_runs_on_from_leaves_the_others_to_be_joined() {
+    let lean = 30.0_f64.to_radians();
+    let joined = 2.0 * 20.0 * 22.0 / lean.det_cos() + 20.0 * lean.det_tan();
+    for back in [0.0, 0.2] {
+        let after = json!([[-60, 0], [0, 0], [0, 60], [-back, 100], [-60, 100]]);
+        let before = json!([[-60, 0], [-back, 0], [0, 40], [0, 100], [-60, 100]]);
+        for (what, points, thick) in [("the corner after it", after, 10.0), ("the corner before it", before, 70.0)] {
+            let mut commands = vec![
+                ("sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})),
+                ("sketch.line", json!({"points": points, "closed": true})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch": "S", "distance": 4, "operation": "new", "body_name": "Part"})),
+            ];
+            commands.extend(leaning_tab("Thick", 3.0, thick));
+            commands.extend(leaning_tab("Thin", 2.0, 40.0));
+            commands.push(("solid.combine", json!({"target": "Part", "tools": ["Thick", "Thin"], "operation": "join"})));
+            let what = format!("{what}, {back} back");
+            assert_joined_whole(&mut design(&commands), &what, json!({"max_thickness": "6 mm"}), 6_000.0 - 20.0 * back + joined);
+        }
     }
 }
 

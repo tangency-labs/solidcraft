@@ -469,7 +469,9 @@ pub struct Stepped {
 /// `polygon` with parts of side `edge` (from its corner `edge` to the next) moved onto other
 /// lines, each as its [`Contact`] says, in order along the side; the rest of the side stays where
 /// it is. So does a part that lies on its line already (both its ends stay within the zone
-/// tolerance of the side's line): it is not cut out of the side, nor among [`Stepped::parts`].
+/// tolerance of the side's line): it is not cut out of the side, nor among [`Stepped::parts`]. A
+/// corner of the side that is on its part's line needs no side beside it to slide along: that one
+/// may run on in the same line, or have no length.
 /// `None` when no part moves, or when that makes no outline: a side of no length, corners all on
 /// the side's line, a line the side is not parallel to within the angular tolerance, a step that
 /// crosses the side past its ends or not at all, contacts out of order, or an outline folded over
@@ -561,7 +563,7 @@ pub fn step_side(
     let mut cuts: Vec<Point3> = Vec::new();
     let mut stand: Vec<Point3> = Vec::new();
     let mut parts = Vec::with_capacity(contacts.len());
-    // How far along the side the outline has been read, and whether its far corner was moved.
+    // How far along the side the outline has been cut, and whether a part ran to its far corner.
     let (mut reached, mut ended) = (0.0, false);
     for (i, contact) in contacts.iter().enumerate() {
         let target = line_of(&contact.line)?;
@@ -580,13 +582,18 @@ pub fn step_side(
             Ok(on.zip(to))
         };
         // Where a corner of the side slides to along the side beside it, not past that side's
-        // other corner `far`.
+        // other corner `far`. One that cannot slide there, as where the two sides run on in one
+        // line, stays where it is if that is on the contact's line.
         let slide = |at: Point3, far: Point3| -> Result<Option<Point3>> {
-            let Some(out) = longer(at - far) else {
-                return Ok(None);
+            let to = match longer(at - far) {
+                Some(out) => {
+                    crossing(kernel, (far, out), target)?.filter(|to| (*to - far).dot(out) >= -zone)
+                }
+                None => None,
             };
-            let to = crossing(kernel, (far, out), target)?;
-            Ok(to.filter(|to| (*to - far).dot(out) >= -zone))
+            let r = at - target.0;
+            let stays = (r - (target.1 * r.dot(target.1))).length() <= zone;
+            Ok(to.or(stays.then_some(at)))
         };
         // Where the part's ends are cut on the side (nowhere at the side's own corners), and where
         // they go.
@@ -641,7 +648,8 @@ pub fn step_side(
     if parts.is_empty() {
         return Ok(None);
     }
-    if !ended && along(b) <= reached + zone {
+    // Every cut lies before the side's far corner, also where the last part runs to it.
+    if along(b) <= reached + zone {
         return Ok(None);
     }
     let mut corners = polygon.to_vec();
@@ -2676,6 +2684,132 @@ mod tests {
         let flat = [v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(20.0, 0.0, 0.0)];
         let one = [part(-2.0, 5.0, 10.0)];
         assert_eq!(step_side(&k, &flat, 0, &one).unwrap(), None);
+    }
+
+    #[test]
+    fn a_step_past_the_sides_end_is_none_also_where_the_part_runs_to_the_other_end() {
+        // The bottom side's far part goes up to y = 2, its step leaning back 10 in 1. From (35, 0)
+        // that meets y = 2 at (15, 2): between the two heights the plate loses 5 to 25 of its
+        // width, 30 in all. From (45, 0), past the side's end, it would meet it at (25, 2), still
+        // before the corner's new place (40, 2), but there is nothing to cut at x = 45.
+        let k = kernel();
+        let lean = |x: f64, back: f64| {
+            Some(Line3 {
+                point: v(x, 0.0, 0.0),
+                direction: v(-20.0 * back, 2.0, 0.0),
+            })
+        };
+        let line = level(2.0);
+        let mut turned = plate();
+        turned.rotate_left(1);
+        // The outline as it is, and starting at the side's far corner.
+        for (outline, edge) in [(plate(), 0), (turned, 3)] {
+            let on = |ends| step_side(&k, &outline, edge, &[Contact { line, ends }]).unwrap();
+            // The same from the side's first corner: a step from (5, 0) to (25, 2), or from (-5, 0).
+            for ends in [[lean(35.0, 1.0), None], [None, lean(5.0, -1.0)]] {
+                let s = on(ends).unwrap();
+                assert!((area(&s.corners) - 770.0).abs() < 1e-9, "{s:?}");
+            }
+            assert_eq!(on([lean(45.0, 1.0), None]), None);
+            assert_eq!(on([None, lean(-5.0, -1.0)]), None);
+        }
+        // Nor after a part that is stepped, nor where the part stays on the side's line.
+        let first = Contact {
+            line: level(-2.0),
+            ends: [Some(upright(5.0)), Some(upright(10.0))],
+        };
+        for y in [2.0, 0.0] {
+            let last = Contact {
+                line: level(y),
+                ends: [lean(45.0, 1.0), None],
+            };
+            assert_eq!(step_side(&k, &plate(), 0, &[first, last]).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_corner_on_its_parts_line_stays_where_the_side_beside_it_runs_on_in_one_line() {
+        // The plate's bottom side with more corners on it, x 10..30 the side stepped: a part of it
+        // on y = 0 that runs to its corner stays, and x 17..22 goes down by 2. 800 + 5 * 2.
+        let k = kernel();
+        let part = |y: f64, ends: [Option<f64>; 2]| Contact {
+            line: level(y),
+            ends: ends.map(|end| end.map(upright)),
+        };
+        let [first, down, last] = [
+            part(0.0, [None, Some(12.0)]),
+            part(-2.0, [Some(17.0), Some(22.0)]),
+            part(0.0, [Some(28.0), None]),
+        ];
+        let split = [
+            v(10.0, 0.0, 0.0),
+            v(30.0, 0.0, 0.0),
+            v(40.0, 0.0, 0.0),
+            v(40.0, 20.0, 0.0),
+            v(0.0, 20.0, 0.0),
+            v(0.0, 0.0, 0.0),
+        ];
+        let want = [
+            [10.0, 0.0],
+            [17.0, 0.0],
+            [17.0, -2.0],
+            [22.0, -2.0],
+            [22.0, 0.0],
+            [30.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 20.0],
+            [0.0, 20.0],
+            [0.0, 0.0],
+        ];
+        for contacts in [vec![first, down], vec![down, last], vec![first, down, last]] {
+            let s = step_side(&k, &split, 0, &contacts).unwrap().unwrap();
+            assert!(close(&s.corners, &want), "{s:?}");
+            assert!((area(&s.corners) - 810.0).abs() < 1e-9, "{s:?}");
+            assert_eq!((s.cuts.len(), s.parts), (4, vec![2]));
+        }
+        // The outline the other way round: the side is the fifth, and its parts come in the other
+        // order, each from its end.
+        let mut back = split;
+        back.reverse();
+        let turned = |c: Contact| Contact {
+            ends: [c.ends[1], c.ends[0]],
+            ..c
+        };
+        let contacts = [turned(last), turned(down), turned(first)];
+        let s = step_side(&k, &back, 4, &contacts).unwrap().unwrap();
+        assert!((area(&s.corners) - 810.0).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.parts, [6]);
+        // The sides beside it 0.05 in 10 off its line (0.29 degrees, within the angular tolerance of
+        // 0.5): two triangles of 0.25 less.
+        let mut bent = split;
+        bent[2] = v(40.0, 0.05, 0.0);
+        bent[5] = v(0.0, 0.05, 0.0);
+        let s = step_side(&k, &bent, 0, &[first, down, last]);
+        assert!((area(&s.unwrap().unwrap().corners) - 809.5).abs() < 1e-9);
+        // The sides beside it with no length.
+        let mut closed = split;
+        closed[2] = split[1];
+        closed[5] = split[0];
+        let s = step_side(&k, &closed, 0, &[first, down, last]);
+        let s = s.unwrap().unwrap();
+        // The trapezium 20 and 40 wide, 20 high, and the same 5 * 2.
+        assert!((area(&s.corners) - 610.0).abs() < 1e-9, "{s:?}");
+        // A part whose line only starts at the corner, down by 1 in 256 (0.22 degrees) to x = 26:
+        // 16 * (16 / 256) / 2 more.
+        let slanted = Contact {
+            line: Line3 {
+                point: v(10.0, 0.0, 0.0),
+                direction: v(256.0, -1.0, 0.0),
+            },
+            ends: [None, Some(upright(26.0))],
+        };
+        let s = step_side(&k, &split, 0, &[slanted]).unwrap().unwrap();
+        assert!((area(&s.corners) - 800.5).abs() < 1e-9, "{s:?}");
+        assert_eq!(s.parts, [0]);
+        // A corner that has to leave the line still has nothing to slide along.
+        for ends in [[None, Some(12.0)], [Some(28.0), None]] {
+            assert_eq!(step_side(&k, &split, 0, &[part(-2.0, ends)]).unwrap(), None);
+        }
     }
 
     #[test]
