@@ -556,6 +556,41 @@ fn a_copys_move_belongs_to_the_component_that_holds_it() {
     assert!(world_min(&s, &[asm, copy]).dist(Vec3::new(-20.0, 50.0, 0.0)) < 1e-6, "{:?}", world_min(&s, &[asm, copy]));
 }
 
+/// #42663: a move reads the bare 1 of `Gap + 1` as a millimetre, the timeline in the design's unit.
+/// In an inch design the copy still stands where the same Move brings the original, and follows
+/// `Gap`. A formula the unit can't be written into is kept as numbers (the last one).
+#[test]
+fn a_copy_in_an_inch_design_stands_where_the_move_put_it() {
+    for (typed, at_one_inch, at_two_inches) in [
+        ("Gap + 1", 26.4, 51.8),
+        ("2 * Gap - 1", 49.8, 100.6),
+        ("3 + 1", 4.0, 4.0),
+        ("Gap + 1 in", 50.8, 76.2),
+        ("2 * Gap", 50.8, 101.6),
+        ("1", 1.0, 1.0),
+        ("max(Gap, 2)", 25.4, 25.4),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "Gap", "expression": "1 in"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}))["occurrence"].as_u64().unwrap();
+        cube20(&mut s, "Peg");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let start = world_min(&s, &[part]).x;
+        let reply = run(&mut s, "solid.move", json!({"occurrences": [[part]], "copy": true, "translate": [typed, 0, 0]}));
+        let copy = reply["occurrences"][0].as_u64().unwrap();
+        let assert_moved = |s: &Session, by: f64, when: &str| {
+            let moved = world_min(s, &[copy]).x - start;
+            assert!((moved - by).abs() < 1e-6, "{typed}, {when}: moved {moved} mm, not {by}");
+        };
+        assert_moved(&s, at_one_inch, "at once");
+        run(&mut s, "occurrence.move", json!({"occurrence": part, "translate": [typed, 0, 0], "capture": false}));
+        assert_moved(&s, world_min(&s, &[part]).x - start, "as a Move of the original");
+        run(&mut s, "parameters.change", json!({"name": "Gap", "expression": "2 in"}));
+        assert_moved(&s, at_two_inches, "Gap = 2 in");
+    }
+}
+
 #[test]
 fn a_copied_component_turns_with_the_move() {
     let mut s = Session::default();

@@ -2361,7 +2361,11 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn capture_moves_of(s: &mut Session, ids: &[u64]) -> Result<()> {
     let cmd = "component.capture_position";
     let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
-    let (vals, _) = s.doc.param_values();
+    // As the timeline reads the step: a bare number in a formula is in the design's unit there, where
+    // the move read millimetres.
+    let vals = s.doc.evaluation_values();
+    let look = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
+    let in_mm = solidcraft_doc::expr::unit_info(s.doc.units.trim()).is_none_or(|(_, scale)| scale == 1.0);
     let mut steps: Vec<(u64, Vec<(CapturedOccurrenceMove, Mat)>)> = Vec::new();
     for &id in ids {
         let Some(next) = s.uncaptured_moves().get(&id).copied() else { continue };
@@ -2381,6 +2385,15 @@ pub(super) fn capture_moves_of(s: &mut Session, ids: &[u64]) -> Result<()> {
                 step.space = MoveSpace::Local;
             }
             step.path = None;
+            // `Gap + 1` is kept as `Gap + 1 mm`, so it still follows `Gap`. A move that can't be
+            // written that way is read differently below, and is kept as numbers.
+            if !in_mm {
+                for e in step.translate.iter_mut().chain(step.origin.iter_mut().flatten()) {
+                    if let Some(written) = solidcraft_doc::expr::with_unit_on_added_numbers(e.as_str(), "mm", 1.0, &look) {
+                        *e = written.into();
+                    }
+                }
+            }
             let to = s.doc.compute_capture_position_step(&vals, std::slice::from_ref(&step)).ok()?;
             to.iter().any(|(_, m)| close(m, &next)).then_some(step)
         });
