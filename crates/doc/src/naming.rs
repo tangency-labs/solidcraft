@@ -920,7 +920,7 @@ fn matching_close(s: &str) -> Option<usize> {
 
 /// A name and the copy it names (`@F<feature>.<instance>`, a pattern's or a paste's copy of a
 /// tool face; empty for the original).
-fn split_instance(name: &str) -> (&str, &str) {
+pub(crate) fn split_instance(name: &str) -> (&str, &str) {
     match name.rfind('@') {
         Some(i) if name.get(i + 1..).is_some_and(|t| t.starts_with('F') && t.bytes().skip(1).all(|c| c.is_ascii_digit() || c == b'.')) => {
             (name.get(..i).unwrap_or(name), name.get(i..).unwrap_or(""))
