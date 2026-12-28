@@ -296,6 +296,15 @@ mod weld_tests {
         doc.welds[0].settings = plug(0.0);
         assert!(place_taken(&doc.welds, &plug(0.0)).is_some());
         assert!(place_taken(&doc.welds, &plug(24.0)).is_none());
+        // studs clicked at two places on one plate are two studs (w831)
+        let stud = |x: f64| {
+            let mut s = WeldSettings { weld_type: "stud".into(), ..WeldSettings::default() };
+            s.picks.insert("ring".into(), vec![pick("Top", 0, [x, 0.0, 18.0])]);
+            s
+        };
+        doc.welds[0].settings = stud(0.0);
+        assert!(place_taken(&doc.welds, &stud(0.0)).is_some());
+        assert!(place_taken(&doc.welds, &stud(24.0)).is_none());
     }
     #[test]
     fn weld_settings_validate_names_sizes_and_spans() {

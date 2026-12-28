@@ -914,6 +914,66 @@ mod tests {
         }
     }
 
+    /// B27-U5: sketch curves that do not meet, picked for one floating weld, are each welded. A
+    /// rectangle 150 × 110 with a circle of 40 in it, legs 6 flat (18 mm²): inside the rectangle
+    /// 18 · 520, less 6³/3 at each corner; inside the circle a ring whose section's middle is 6 / 3 in
+    /// from radius 20 (Pappus), 18 · 36 π. Two lines 80 long apart from each other, and three 40 long
+    /// from one point: two of those are one path, the third its own. By runs for the Weld panel, the
+    /// lines apart are two welds, an end on the middle of a line and two lines crossing one, a contour
+    /// and the circle in it two. A layer on an outline and the one in it is refused, on two beside each
+    /// other laid on both.
+    #[test]
+    fn weld_floating_along_curves_that_do_not_meet() {
+        use solidcraft_doc::weld_path::{PathPick, connected_runs};
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let mut drawn = |command: &str, shape: serde_json::Value| -> Vec<String> {
+            let made = s.execute(command, &shape).unwrap_or_else(|e| panic!("{shape}: {e}"));
+            serde_json::from_value(made["curves"].clone()).unwrap()
+        };
+        let outline = drawn("sketch.line", json!({"points":[[0, 0], [150, 0], [150, 110], [0, 110]],"closed":true}));
+        let circle = drawn("sketch.circle.center", json!({"center":[75, 55],"diameter":40}));
+        let one = drawn("sketch.line", json!({"points":[[0, -60], [80, -60]]}));
+        let two = drawn("sketch.line", json!({"points":[[0, -160], [80, -160]]}));
+        let on_one = drawn("sketch.line", json!({"points":[[40, -60], [40, -100]]}));
+        let across_two = drawn("sketch.line", json!({"points":[[60, -140], [60, -180]]}));
+        let star: Vec<String> = [[340, 0], [260, 0], [300, 40]]
+            .iter()
+            .flat_map(|end| drawn("sketch.line", json!({"points":[[300, 0], end]})))
+            .collect();
+        let far = drawn("sketch.line", json!({"points":[[400, 0], [420, 0], [420, 10], [400, 10]],"closed":true}));
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let mut volumes = |weld: serde_json::Value| -> std::result::Result<Vec<f64>, String> {
+            let id = s.execute("weld.create", &weld).map_err(|e| e.to_string())?["id"].as_u64().unwrap();
+            let number = s.doc.welds.iter().find(|w| w.id == id).unwrap().number;
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            let beads = shown.bodies.iter().filter(|b| b.name.starts_with(&format!("W{number} ")));
+            Ok(beads.map(|b| b.body.volume_at(1e-9).unwrap()).collect())
+        };
+        let mut fillet = |curves: Vec<&String>| {
+            volumes(json!({"weld_type":"fillet","size":{"z":6},"face":"flat","path":{"sketch":sketch,"curves":curves}})).unwrap()
+        };
+        let near = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6 * b);
+        let got = fillet(outline.iter().chain(&circle).collect());
+        assert!(near(&got, &[18.0 * 520.0 - 4.0 * 72.0, 18.0 * 36.0 * std::f64::consts::PI]), "an outline and a circle: {got:?}");
+        let got = fillet(one.iter().chain(&two).collect());
+        assert!(near(&got, &[1440.0, 1440.0]), "two lines apart: {got:?}");
+        let got = fillet(star.iter().collect());
+        assert!(near(&[got.iter().sum()], &[2160.0]), "three lines from one point: {got:?}");
+        let mut layer = |curves: Vec<&String>| volumes(json!({"weld_type":"surfacing","size":{"t":2},"path":{"sketch":sketch,"curves":curves}}));
+        let got = layer(outline.iter().chain(&far).collect()).unwrap();
+        assert!(near(&got, &[2.0 * 150.0 * 110.0, 2.0 * 20.0 * 10.0]), "two outlines filled: {got:?}");
+        assert!(layer(outline.iter().chain(&circle).collect()).is_err_and(|why| why.contains("contour")));
+
+        let state = s.world_state().unwrap();
+        let runs = |picks: Vec<PathPick>| connected_runs(&state, &picks.into_iter().map(|pick| (sketch, pick)).collect::<Vec<_>>());
+        let curve = |ids: &[String]| PathPick::Curve(ids[0].clone());
+        assert_eq!(runs(vec![curve(&one), curve(&two)]), [[0], [1]]);
+        assert_eq!(runs(vec![curve(&one), curve(&two), curve(&on_one), curve(&across_two)]), [[0, 2], [1, 3]]);
+        let ring = state.sketch(sketch).unwrap().profiles.iter().position(|p| outline.iter().all(|id| p.outer_curves.contains(id))).unwrap();
+        assert_eq!(runs(vec![PathPick::Contour(ring), curve(&circle), curve(&outline)]), [vec![0, 2], vec![1]]);
+    }
+
     /// FO44: Tangent Chain on an edge picked by command. A block 40 × 20 × 10 rounded 5 at its
     /// upright edge at (40, 0): the top's front edge brings the round's top arc and the right
     /// side's top edge (a square corner ends the chain), each once; again, nothing more; off,
@@ -1303,7 +1363,8 @@ pub struct WeldCreateParams {
     /// Material density in kg/m³, as a number or unitless expression. Omitted: no mass.
     #[serde(default)]
     pub density: Option<NumberExpr>,
-    /// Optional overlap (mm); omitted follows h.
+    /// Optional overlap (mm): of neighbouring rows of a surfacing layer (0: they only touch; omitted: half a
+    /// row), or of blended toes over the parts (omitted: 2).
     #[serde(default)]
     pub overlap: Option<LengthExpr>,
     /// Welding symbol built from the settings; validated using the geometry record's rules.

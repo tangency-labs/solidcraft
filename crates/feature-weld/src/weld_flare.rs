@@ -189,23 +189,35 @@ fn past_round(wall: &Seg2, toe: Vec2, zone: f64) -> Result<Option<Region2>> {
     Ok(Some(Region2 { outer: Loop2 { segs }, holes: Vec::new() }))
 }
 
+/// The rounds of `chains` from a hair (`zone`) inside their toes: the face starts level with each round, so
+/// which side of the round a blended toe lies on would hang on rounding.
+pub(crate) fn inside_toes(chains: &mut [Vec<Seg2>; 2], zone: f64) {
+    for chain in chains {
+        if let Some(Seg2::Arc { radius, start, sweep, .. }) = chain.first_mut() {
+            let hair = (zone / *radius).copysign(*sweep);
+            *start += hair;
+            *sweep -= hair;
+        }
+    }
+}
+
 /// The channel between `walls` (left, then right, each from its toe down), open to the side `up`,
 /// filled and swept. `whole`: the parts' own walls they are cut from, past the toes too. A depth lies at the
 /// face, the root under it left open, not from the root up as in a cut groove: ISO 2553:2019 Table 6 No. 1.6 and
 /// 1.7 draw a flare's `s` so, and fusion seldom gets to its narrow root (AWS A2.4:2012 D7.2.10, Figure D.3).
-fn filled(frame: &Plane, length: f64, walls: [&[Seg2]; 2], toes: [Vec2; 2], up: Vec2, options: &FillOptions, whole: [&Seg2; 2]) -> Result<FlareBead> {
+fn filled(
+    frame: &Plane,
+    length: f64,
+    walls: [&[Seg2]; 2],
+    toes: [Vec2; 2],
+    up: Vec2,
+    options: &FillOptions,
+    whole: [&Seg2; 2],
+) -> Result<FlareBead> {
     let zone = zone()?;
     let mut chains = walls.map(<[Seg2]>::to_vec);
     if options.run_out.is_some() {
-        // the face starts level with each round, so which side of the round a blended toe lies on would
-        // hang on rounding: the round is taken from a hair (the zone tolerance) inside its toe
-        for chain in &mut chains {
-            if let Some(Seg2::Arc { radius, start, sweep, .. }) = chain.first_mut() {
-                let hair = (zone / *radius).copysign(*sweep);
-                *start += hair;
-                *sweep -= hair;
-            }
-        }
+        inside_toes(&mut chains, zone);
     }
     let fill = match fill_channel(&chains[0], &chains[1], None, options)? {
         Ok(f) => f,
@@ -636,7 +648,9 @@ impl<'a> Round<'a> {
         let across = |r: &Round<'a>| s * affine::distance_along(view.origin, view.x, xyz(r.c.axis_point));
         let level = |r: &Round<'a>| face * affine::distance_along(view.origin, view.y, xyz(r.c.axis_point)) + r.c.radius;
         let beside = |r: &Round<'a>| {
-            r.along(o, a).is_ok_and(|([from, to], _, off)| off <= zone * ALLOWANCE && to.min(self.c.end) - from.max(self.c.start) > zone)
+            r.along(o, a).is_ok_and(|([from, to], _, off)| {
+                off <= zone * ALLOWANCE && to.min(self.c.end) - from.max(self.c.start) > zone
+            })
         };
         rounds_of(self.body)
             .into_iter()

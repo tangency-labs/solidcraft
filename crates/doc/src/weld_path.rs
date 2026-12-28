@@ -9,11 +9,13 @@ use crate::ModelState;
 use crate::weld::{WeldPath, WeldPick, WeldSettings};
 use crate::weld_build::{BuiltWeld, WeldBuildRefusal};
 use crate::weld_float::FloatPath;
+use crate::weld_follow::{on_sketches, point_of};
 use crate::weld_symbol_place::Tie;
 
 /// What a floating weld follows on `state`: its sketch curves chained and its contours' outlines,
 /// with the sketch's normal, the weld's up (Q19). `None` for a weld picked on parts.
 pub fn float_path(s: &WeldSettings, state: &ModelState) -> Option<Result<FloatPath, WeldBuildRefusal>> {
+    let s = &*on_sketches(s, state);
     let path = s.path.as_ref()?;
     let chained = state.sketch(path.sketch).filter(|_| s.tangent_chain).map(|solved| chained_path(path, &solved.sketch));
     let found = crate::eval::weld_path(state, chained.as_ref().unwrap_or(path)).map_err(|e| WeldBuildRefusal::Path(e.to_string()));
@@ -55,6 +57,130 @@ fn chained_path(path: &WeldPath, sketch: &solidcraft_sketch::Sketch) -> WeldPath
         }
     }
     WeldPath { curves, ..path.clone() }
+}
+
+/// A pick of a floating weld's path: a curve of its sketch by its id, or a closed contour by its
+/// place among the sketch's profiles, as the view picks it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PathPick {
+    Curve(String),
+    Contour(usize),
+}
+
+/// The welds sketch picks make (B27-U5; AlexanderMech, 19 Dec: one weld and symbol per connected run), each
+/// pick with its sketch: the picks' indices, in pick order. Two picks of one sketch are one run
+/// where their curves meet: end to end, an end on the middle of another, or crossing.
+///
+/// shortcut: a 3D curve meets another at their ends only; compare them along their length when a
+/// 3D sketch with a T turns up.
+pub fn connected_runs(state: &ModelState, picks: &[(u64, PathPick)]) -> Vec<Vec<usize>> {
+    let drawn: Vec<Drawn> = picks.iter().map(|(sketch, pick)| Drawn::of(state, *sketch, pick)).collect();
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for (i, own) in drawn.iter().enumerate() {
+        let (met, apart): (Vec<_>, Vec<_>) =
+            runs.into_iter().partition(|run: &Vec<usize>| run.iter().filter_map(|&j| drawn.get(j)).any(|other| own.meets(other)));
+        runs = apart;
+        runs.push(met.into_iter().flatten().chain([i]).collect());
+    }
+    for run in &mut runs {
+        run.sort_unstable();
+    }
+    runs.sort_unstable();
+    runs
+}
+
+/// A pick of a path as [`connected_runs`] compares it: where its curve ends (none for a contour)
+/// and its pieces in the sketch's plane (none for a 3D curve).
+struct Drawn {
+    sketch: u64,
+    ends: Option<[Vec3; 2]>,
+    flat: Vec<cad_values::Seg2>,
+}
+
+impl Drawn {
+    fn of(state: &ModelState, sketch: u64, pick: &PathPick) -> Self {
+        let solved = state.sketch(sketch);
+        let (ends, flat) = match pick {
+            PathPick::Contour(index) => (None, solved.and_then(|ss| ss.profiles.get(*index)).map(|p| p.region.outer.segs.clone())),
+            PathPick::Curve(id) => (
+                solved.and_then(|ss| curve_ends(ss, id)),
+                solved.and_then(|ss| ss.sketch.curve_index(id).map(|curve| ss.sketch.segs(curve))),
+            ),
+        };
+        Self { sketch, ends, flat: flat.unwrap_or_default() }
+    }
+
+    fn meets(&self, other: &Self) -> bool {
+        let touch = crate::weld_build::TOUCH;
+        let end_to_end = |p: &Vec3| other.ends.iter().flatten().any(|q| p.dist(*q) <= touch);
+        self.sketch == other.sketch
+            && (self.ends.iter().flatten().any(end_to_end) || self.flat.iter().any(|a| other.flat.iter().any(|b| pieces_meet(a, b, touch))))
+    }
+}
+
+/// Whether two pieces of one sketch meet: an end of one on the other, or the two crossing.
+fn pieces_meet(a: &cad_values::Seg2, b: &cad_values::Seg2, touch: f64) -> bool {
+    use solidcraft_kernel::affine::{segment_crossings, segment_distance};
+    let on = |seg: &cad_values::Seg2, p: cad_values::Vec2| segment_distance(seg, p).is_some_and(|d| d <= touch);
+    // (they cross as the whole lines or circles they lie on: only a point on both pieces counts)
+    [a.start(), a.end()].into_iter().any(|p| on(b, p))
+        || [b.start(), b.end()].into_iter().any(|p| on(a, p))
+        || segment_crossings(a, b).into_iter().any(|p| on(a, p) && on(b, p))
+}
+
+/// Where curve `id` of a sketch, flat or 3D, starts and ends, as a path takes it. None for a curve
+/// that is not there.
+fn curve_ends(ss: &crate::eval::SolvedSketch, id: &str) -> Option<[Vec3; 2]> {
+    if let Some(curve) = ss.sketch.curve_index(id) {
+        let segs = ss.sketch.exact_segs(curve).unwrap_or_else(|| ss.sketch.segs(curve));
+        return Some([ss.plane.to_world(segs.first()?.start()), ss.plane.to_world(segs.last()?.end())]);
+    }
+    let wire = ss.sketch.wires.iter().find(|w| w.id == id)?;
+    let points = solidcraft_kernel::piece_points(&crate::eval::wire_piece(wire).ok()?);
+    Some([*points.first()?, *points.last()?])
+}
+
+/// The curves `ids` of a sketch as chains that each run end to end, for a path that is not one
+/// chain (B27-U5): lines apart from each other, a closed outline and the circle in it, three lines
+/// from one point. Each chain in the order it runs, from its end picked first. All of them as one
+/// chain where a curve is not there, for the path's own refusal to name it.
+pub(crate) fn end_to_end(ss: &crate::eval::SolvedSketch, ids: &[String]) -> Vec<Vec<String>> {
+    /// An end of a curve, and whether the curve is flat.
+    type CurveEnd = (Vec3, bool);
+    // as near as the path's own chaining asks: 3D curves may be linked, and only that close
+    let meets = |p: CurveEnd, q: CurveEnd| p.0.dist(q.0) <= if p.1 && q.1 { 1e-5 } else { 1e-3 };
+    let mut rest: Vec<(usize, [CurveEnd; 2])> = Vec::with_capacity(ids.len());
+    for (i, id) in ids.iter().enumerate() {
+        let Some(ends) = curve_ends(ss, id) else { return vec![ids.to_vec()] };
+        let flat = ss.sketch.curve_index(id).is_some();
+        rest.push((i, ends.map(|p| (p, flat))));
+    }
+    let mut chains = Vec::new();
+    while !rest.is_empty() {
+        let (first, [mut start, mut end]) = rest.remove(0);
+        let mut chain = vec![first];
+        while !meets(start, end) {
+            let next = |at: CurveEnd| rest.iter().position(|(_, [a, b])| !meets(*a, *b) && (meets(*a, at) || meets(*b, at)));
+            let (found, on) = match (next(end), next(start)) {
+                (Some(found), _) => (found, true),
+                (None, Some(found)) => (found, false),
+                (None, None) => break,
+            };
+            let (curve, [a, b]) = rest.remove(found);
+            if on {
+                end = if meets(a, end) { b } else { a };
+                chain.push(curve);
+            } else {
+                start = if meets(a, start) { b } else { a };
+                chain.insert(0, curve);
+            }
+        }
+        if chain.last() < chain.first() {
+            chain.reverse();
+        }
+        chains.push(chain.into_iter().filter_map(|i| ids.get(i).cloned()).collect());
+    }
+    chains
 }
 
 /// Tangent Chain on a weld picked on parts (FO44): each edge picked brings every edge of its part
@@ -158,6 +284,10 @@ const ON_CURVE_END: f64 = 0.5;
 /// still hold: its parts are none, so a sketch edit changes only this. True for a weld picked on
 /// parts.
 pub fn same_float_path(s: &WeldSettings, was: &ModelState, now: &ModelState) -> bool {
+    // (nor has a point it was put at moved in its sketch, on parts or not: W89)
+    if on_sketches(s, was).picks != on_sketches(s, now).picks {
+        return false;
+    }
     s.path.is_none() || float_path(s, was).map(Result::ok) == float_path(s, now).map(Result::ok)
 }
 
@@ -168,11 +298,15 @@ pub fn same_float_path(s: &WeldSettings, was: &ModelState, now: &ModelState) -> 
 /// [`WeldBuildRefusal::Picks`] for a weld with no path, [`WeldBuildRefusal::Path`] for a path not
 /// in the model, and the builder's.
 pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
+    let s = &*on_sketches(s, state);
     let path = float_path(s, state).ok_or(WeldBuildRefusal::Picks("a floating weld needs a path"))??;
     // a seam along a sketch curve on the top sheet (SE16): on the parts it lies on
     if s.weld_type == "seam" {
         let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
         let segs = path.paths.first().ok_or(WeldBuildRefusal::Picks("a seam weld along a sketch needs a curve"))?;
+        if path.paths.len() > 1 {
+            return Err(WeldBuildRefusal::Picks("a seam weld follows one line of curves that meet: make a weld along each"));
+        }
         return crate::weld_build::seam_along(s, &parts, segs);
     }
     crate::weld_build::build_floating(s, path)
@@ -181,7 +315,7 @@ pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld,
 /// Where a floating weld's symbol is drawn on `state` ([`crate::weld_symbol_place::float_tie`]).
 /// None for a weld picked on parts, or a path that is not there.
 pub fn float_tie(settings: &WeldSettings, state: &ModelState) -> Option<Tie> {
-    crate::weld_symbol_place::float_tie(settings, &float_path(settings, state)?.ok()?)
+    crate::weld_symbol_place::float_tie(&on_sketches(settings, state), &float_path(settings, state)?.ok()?)
 }
 
 /// Tangent Chain on a sketch's 3D curves: curve `start` with every 3D curve that carries it on

@@ -18,12 +18,13 @@
 //! # The geometry
 //!
 //! A tack is a dome lying in the joint's corner: an ellipsoid centred on the joint at the
-//! tack's middle, `l / 2` along the joint's tangent there and [`RADIUS`] across it, whatever
-//! the length, with both parts taken away, then kept on the inner side
+//! tack's middle, `l / 2` along the joint's tangent there and [`RADIUS`] across it, whatever the
+//! length and however thin the parts, with both parts taken away, then kept on the inner side
 //! of each flat face's plane, so it stays in the angle between the faces (a thin plate does not
 //! let it through to the far side). A curved face gets no such plane, which would leave a gap
 //! where the face curves away from it: the dome keeps the face itself, and of what is left only
-//! the piece in the joint's corner stays (not one through a thin curved wall). On a T joint that
+//! the piece in the joint's corner stays (not one through a thin curved wall; through a gap it ends
+//! half way through such a wall, [`past_sheet`]). On a T joint that
 //! is a quarter of the ellipsoid, on a butt joint a half; on a tube standing on a plate it meets
 //! the tube all along.
 //!
@@ -62,7 +63,7 @@ use solidcraft_kernel::api::{Loop2, Plane as Frame, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::curves;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{
-    Body, BoolOp, FaceSurface, KernelError, PointClass, SectionNearest, affine, face_surface, half_space, intersect_prism, revolve,
+    Body, BoolOp, FaceSurface, KernelError, PathSeg, PointClass, SectionNearest, affine, face_surface, half_space, intersect_prism, revolve,
 };
 
 use crate::weld_build::TOUCH;
@@ -74,7 +75,7 @@ use crate::weld_seam::{add, len, scale, sub};
 /// The radius of a tack's section, whatever its length (12 Dec: changing the length does not change
 /// the height; it was the length / 2.25): the legs of the fillet the tool opens with, throat 3 mm
 /// at a right angle (3·√2). No standard on hand sizes a tack's section (BS EN 1090-2:2008 7.5.7 and
-/// AWS D1.1:2025 7.17 set its length and quality only).
+/// AWS D1.1:2025 7.17 set its length and quality only). The same on every sheet, however thin (27 Dec).
 pub const RADIUS: f64 = 3.0 * std::f64::consts::SQRT_2;
 
 /// The most tacks one weld makes, as the saved spans allow ([`crate::weld::WeldSpans`]).
@@ -615,11 +616,56 @@ pub(crate) fn laid_along(path: &[Curve], placement: &TackPlacement) -> Result<La
             clip([0.0, path.length], (0..count).map(|i| [i as f64 * pitch, i as f64 * pitch + l]).collect())
         }
         _ => tack_spans(path.length, placement)?,
-    };
-    let r = RADIUS;
-    let mut bodies = Vec::new();
+    })
+}
+
+/// The tacks `laid` along `joint`. `sheet`: how thick the thinner of its two parts is, to [`RADIUS`] at most; no tack
+/// goes through a gap to the other side of a thinner one ([`past_sheet`]).
+/// `round`: the joints all around the parts, from this one on in the order walked, each with whether it is walked
+/// from its end to its start; none for a joint alone. A tack that runs on past this joint's end then bends round
+/// the corner there ([`over_corner`]), or is moved to one side of it and told ([`beside_corner`]).
+///
+/// # Errors
+/// As [`tack_weld`]'s for a tack at its place.
+pub(crate) fn tacks_at(joint: &TackJoint, round: &[(TackJoint, bool)], (mut spans, mut notices): LaidTacks, sheet: f64) -> Result<Tacks> {
+    let tol = profiles::zone_tolerance()?;
+    let path = Path::new(&joint.path, tol)?;
+    if !round.is_empty() {
+        let all = round.iter().map(|(joint, _)| path_length(&joint.path)).sum::<Result<f64>>()?;
+        notices.extend(cut_to_ring(&mut spans, all));
+    }
+    // (on a splice's rounded corner, both faces round, a tack follows the turn wherever it lies)
+    let turns = !round.is_empty() && !joint.faces.iter().any(|(body, face)| matches!(body.face_plane_normal(*face), Ok(Some(_))));
+    let _repeats = weld_repeat::Repeats::start();
+    let (mut bodies, mut places) = (Vec::new(), Vec::new());
     for (i, &[a, b]) in spans.iter().enumerate() {
-        let (body, gap) = dome(joint, &path, i, (a + b) / 2.0, b - a, r, tol, true)?;
+        let past = !round.is_empty() && (a < -TOUCH || b > path.length + TOUCH);
+        let over = if past || turns { over_corner(round, i, [a, b], tol) } else { Ok(None) };
+        let (body, gap, place) = match over {
+            Ok(Some(made)) => made,
+            Ok(None) if !past => {
+                let (body, gap) = dome(joint, &path, i, (a + b) / 2.0, b - a, sheet, tol, true)?;
+                (body, gap, [path.at(a)?.0, path.at(b)?.0])
+            }
+            over => {
+                let (k, [a, b], by) = beside_corner(round, [a, b], tol)?;
+                let Some((joint, _)) = round.get(k) else { return bad("a tack beside no joint") };
+                if by > TOUCH {
+                    // (an opening lies between two sides on one line)
+                    notices.push(if over.is_ok() { TackNotice::OffOpening { tack: i, by } } else { TackNotice::NotRound { tack: i, by: Some(by) } });
+                }
+                let [long, asked] = [b - a, spans[i][1] - spans[i][0]];
+                if asked - long > HAIR {
+                    // (cut to all of the sides before: this is what is laid)
+                    notices.retain(|n| !matches!(n, TackNotice::Cut { tack, .. } if *tack == i));
+                    notices.push(TackNotice::Cut { tack: i, length: long });
+                }
+                let path = Path::new(&joint.path, tol)?;
+                let (body, gap) = dome(joint, &path, i, (a + b) / 2.0, long, sheet, tol, true)?;
+                (body, gap, [path.at(a)?.0, path.at(b)?.0])
+            }
+        };
+        places.push(place);
         if gap > tol {
             notices.push(TackNotice::Gap { tack: i, gap });
         }
@@ -638,22 +684,284 @@ pub(crate) fn laid_along(path: &[Curve], placement: &TackPlacement) -> Result<La
         | TackNotice::Opening { tack, .. }
         | TackNotice::Gap { tack, .. } => tack,
     });
-    let places = spans.iter().map(|&[a, b]| Ok([path.at(a)?.0, path.at(b)?.0])).collect::<Result<_>>()?;
     Ok(Tacks { bodies, length: spans.iter().map(|[a, b]| b - a).sum(), notices, places })
 }
 
-/// Tack `i` and the gap it bridges: the ellipsoid of `length` along the path at `s` and radius `r`
-/// across it, centred midway between the two faces' nearest points in the path's section there,
-/// less the parts, kept on the inner side of each flat face's plane (through its point), and only
-/// its piece in the corner. The nearest points and their distance, the gap, are the kernel's
-/// ([`Body::nearest_in_section`]): each face's nearest point, slid along the face back into the
-/// section, by turns until the gap stops shrinking. The section holds the tack at its station: a
-/// face sloping along the path does not draw it away. A face that does not reach the section, or
-/// a gap that does not settle, refuses the tack rather than guess a gap.
+/// Tack `i` at `[a, b]` along the first of the joints `round` ([`tacks_at`]), running on past an end of it: one
+/// body bent round the corners between the joints it lies over as a tack on a sketch is
+/// ([`weld_float::tack_over`]), against the faces along all of them; the gap it bridges, and its
+/// two ends. `None` where an opening lies between two of the joints on one line.
+///
+/// - Upright walls on a flat face, touching it: the quarter between the two. Off it: the half beside the wall, down to
+///   that face.
+/// - Faces flush with each other: the half over them.
+/// - A leaning wall or a groove's two sides: the half over the flat face, or out of the groove, less both parts
+///   (W679).
+///
+/// # Errors
+/// [`TackRefusal::Invalid`] where the joints do not meet, the gap between them changes, a leaning wall stands off its
+/// plate, or the kernel does not bend the tack; as [`dome`]'s otherwise.
+fn over_corner(round: &[(TackJoint, bool)], i: usize, [a, b]: [f64; 2], tol: f64) -> Result<Option<(Body, f64, [[f64; 3]; 2])>> {
+    const UNBENT: TackRefusal = TackRefusal::Invalid("a tack that does not bend round the corner beside it");
+    let unbent = |_: weld_float::FloatRefusal| UNBENT;
+    let dot = |a: [f64; 3], b: [f64; 3]| affine::distance_along([0.0; 3], a, b);
+    let paths = round.iter().map(|(joint, _)| Path::new(&joint.path, tol)).collect::<Result<Vec<_>>>()?;
+    let n = paths.len();
+    let (Some(own), Some(&(_, turned))) = (paths.first(), round.first()) else { return Err(UNBENT) };
+    let [from, to] = if turned { [own.length - b, own.length - a] } else { [a, b] };
+    if to - from > paths.iter().map(|path| path.length).sum::<f64>() {
+        return Err(UNBENT);
+    }
+    // the joints under it in the order walked, each with where it starts
+    let mut under: Vec<(usize, f64)> = vec![(0, 0.0)];
+    let (mut k, mut start) = (0, 0.0);
+    while start > from + TOUCH {
+        k = (k + n - 1) % n;
+        start -= paths[k].length;
+        under.insert(0, (k, start));
+    }
+    let (mut k, mut end) = (0, own.length);
+    while end < to - TOUCH {
+        k = (k + 1) % n;
+        under.push((k, end));
+        end += paths[k].length;
+    }
+    let end_of = |k: usize, last: bool| -> Result<([f64; 3], [f64; 3])> {
+        let turned = round[k].1;
+        let (p, t) = paths[k].at(if last == turned { 0.0 } else { paths[k].length })?;
+        Ok((p, if turned { scale(t, -1.0) } else { t }))
+    };
+    for pair in under.windows(2) {
+        let [(one, _), (next, _)] = *pair else { continue };
+        let ((p, t), (q, on)) = (end_of(one, true)?, end_of(next, false)?);
+        let off = len(sub(q, p));
+        if off > TOUCH && 1.0 - dot(t, on) <= SQUARE {
+            return Ok(None);
+        }
+        if off > tol {
+            return Err(UNBENT);
+        }
+    }
+    let mut part = Vec::new();
+    for &(k, _) in &under {
+        part.extend(walked(&round[k].0.path, round[k].1)?);
+    }
+    let from = from.max(start);
+    let part = weld_float::sub_path(&part, [from - start, to - start]).map_err(unbent)?;
+    // read in the middle of what lies over each: how far along the tack, and how far the tack lies off the path
+    let mut read = Vec::new();
+    for &(k, start) in &under {
+        let long = paths[k].length;
+        let s = (from.max(start) + to.min(start + long)) / 2.0 - start;
+        let own = if round[k].1 { long - s } else { s };
+        let (at, gap) = station_at(&round[k].0, &paths[k], i, own, tol)?;
+        read.push((start + s - from, at, gap, sub(at.p, paths[k].at(own)?.0)));
+    }
+    let Some(&(first_at, first, _, shift)) = read.first() else { return Err(UNBENT) };
+    let gap = read.iter().map(|(_, _, gap, _)| *gap).fold(0.0, f64::max);
+    let whole = weld_float::path_length(&part).map_err(unbent)?;
+    // the face that runs on beside all of it (a foot's plate); a splice has none
+    let mut ways: Vec<[f64; 3]> = read.iter().map(|(_, at, ..)| at.t).collect();
+    for s in [0.0, whole] {
+        let (_, way) = weld_float::station(&part, s).map_err(unbent)?;
+        ways.push(affine::directed_unit(way.into()).ok_or(UNBENT)?);
+    }
+    let level = first.normals.into_iter().find(|n| ways.iter().all(|t| dot(*n, *t).abs() <= SQUARE));
+    let between = |at: &Station| dot(at.normals[0], at.normals[1]);
+    let flush = read.iter().all(|(_, at, ..)| 1.0 - between(at) <= SQUARE);
+    let upright = level.is_some() && read.iter().all(|(_, at, ..)| between(at).abs() <= SQUARE);
+    let leaning = !flush && !upright;
+    // (a foot off its plate: the tack stands on the wall, across the gap)
+    let off = upright && gap > tol;
+    if leaning && level.is_some() && gap > tol {
+        return Err(UNBENT);
+    }
+    let floor_of = |at: &Station| level.and_then(|up| (0..2).find(|&k| 1.0 - dot(at.normals[k], up) <= SQUARE));
+    let up_of = |at: &Station| match floor_of(at) {
+        Some(floor) if off => at.normals[1 - floor],
+        Some(floor) => at.normals[floor],
+        None => at.into,
+    };
+    let up = up_of(&first);
+    let back: Vec<PathSeg> = weld_float::sub_path(&part, [0.0, first_at]).map_err(unbent)?.iter().rev().map(PathSeg::reversed).collect();
+    let up = weld_float::up_at(&back, up, first_at, false).map_err(unbent)?;
+    let mut side = None;
+    for (k, (s, at, _, shifted)) in read.iter().enumerate() {
+        let here = weld_float::up_at(&part, up, *s, false).map_err(unbent)?;
+        let own = match floor_of(at) {
+            // (the wall looks left or right of the path)
+            Some(floor) if upright && !off => {
+                let (_, t) = weld_float::station(&part, *s).map_err(unbent)?;
+                Some(dot(at.normals[1 - floor], affine::frame_axes(t.into(), here)?[0]).signum())
+            }
+            _ => None,
+        };
+        let in_plane = !flush || (0..2).all(|j| affine::distance_along(at.feet[j], at.normals[j], at.p).abs() <= tol);
+        if !(1.0 - dot(up_of(at), here) <= SQUARE && in_plane && len(sub(*shifted, shift)) <= TOUCH && (k == 0 || own == side)) {
+            return Err(UNBENT);
+        }
+        side = own;
+    }
+    let shift = Vec3::from(shift);
+    let part = part.iter().map(|piece| piece.mapped(|p| p + shift, |v| v)).collect::<Option<Vec<_>>>().ok_or(UNBENT)?;
+    let mut body = weld_float::tack_over(&part, up, TackAcross { radius: RADIUS, side }).map_err(unbent)?;
+    if off && let Some(floor) = floor_of(&first) {
+        let plane = Plane::from_normal(first.feet[floor].into(), first.normals[floor]).ok_or(UNBENT)?;
+        body = half_space(&body, &plane, true)?.0.ok_or(UNBENT)?;
+    }
+    // what of the two parts stands in it past those faces (a section's web), as [`domed`] takes it off; not beside a
+    // round face, which the tack lies against already. Between leaning faces all but the plate it stands on
+    let mut cuts: Vec<&Body> = Vec::new();
+    for (&(k, _), (_, at, ..)) in under.iter().zip(&read) {
+        let joint = &round[k].0;
+        if leaning {
+            cuts.extend(joint.faces.iter().enumerate().filter(|(j, _)| floor_of(at) != Some(*j)).map(|(_, (one, _))| *one));
+        }
+        if leaning || read.iter().all(|(_, at, ..)| at.flat == [true, true]) {
+            cuts.extend(reaching(joint, at, tol));
+        }
+    }
+    for (j, part) in cuts.iter().enumerate() {
+        if !cuts[..j].iter().any(|cut| std::ptr::eq(*cut, *part)) {
+            body = solidcraft_kernel::boolean(&body, part, BoolOp::Cut)?.ok_or(UNBENT)?;
+        }
+    }
+    let from_middle = |s: f64| (s - whole / 2.0).abs();
+    if leaning && let Some((s, at, ..)) = read.iter().min_by(|x, y| from_middle(x.0).total_cmp(&from_middle(y.0))) {
+        // (as high as the tack is there)
+        let along = 2.0 * from_middle(*s) / whole;
+        body = in_corner(body, at, i, RADIUS * (1.0 - along * along).max(0.0).sqrt())?;
+    }
+    let [p, q] = [weld_float::station(&part, 0.0), weld_float::station(&part, whole)];
+    let ends = [p.map_err(unbent)?.0.into(), q.map_err(unbent)?.0.into()];
+    Ok(Some((body, gap, if turned { [ends[1], ends[0]] } else { ends })))
+}
+
+/// A joint's `path` as the lines and arcs a tack is bent along, the other way round where it is `turned`.
+fn walked(path: &[Curve], turned: bool) -> Result<Vec<PathSeg>> {
+    let mut out = Vec::with_capacity(path.len());
+    for piece in path {
+        out.push(match *piece {
+            Curve::Line { start, end } => PathSeg::Line { a: start.into(), b: end.into() },
+            Curve::Arc { center, axis, start, end, .. } => {
+                PathSeg::Arc { a: point(piece, 0.0)?.0.into(), center: center.into(), axis: axis.into(), angle: end - start }
+            }
+            Curve::Nurbs { .. } => return bad("a tack bent along a free curve"),
+        });
+    }
+    if turned {
+        out = out.iter().rev().map(PathSeg::reversed).collect();
+    }
+    Ok(out)
+}
+
+/// Where a tack at `[a, b]` along the first of the joints `round` ([`tacks_at`]) goes that is not bent round the
+/// corner it reaches past: on the nearest joint it fits on whole, cut to the nearest where it fits on none. Which one,
+/// its place along that, and how far it moved.
+fn beside_corner(round: &[(TackJoint, bool)], [a, b]: [f64; 2], tol: f64) -> Result<(usize, [f64; 2], f64)> {
+    let long = round.iter().map(|(joint, _)| Ok(Path::new(&joint.path, tol)?.length)).collect::<Result<Vec<f64>>>()?;
+    let (middle, half) = ((a + b) / 2.0, (b - a) / 2.0);
+    let middle = if round.first().is_some_and(|(_, turned)| *turned) { long[0] - middle } else { middle };
+    let total: f64 = long.iter().sum();
+    let fits = |side: f64| side + TOUCH >= 2.0 * half;
+    let any = long.iter().any(|&side| fits(side));
+    let mut best: Option<(usize, [f64; 2], f64)> = None;
+    let mut from = 0.0;
+    for (k, (&side, (_, turned))) in long.iter().zip(round).enumerate() {
+        let room = half.min(side / 2.0);
+        // (round them either way)
+        for middle in [middle, middle + total] {
+            let at = (middle - from).max(room).min(side - room);
+            let off = (middle - from - at).abs();
+            if (fits(side) || !any) && best.is_none_or(|(.., least)| off < least) {
+                let at = if *turned { side - at } else { at };
+                best = Some((k, [at - room, at + room], off));
+            }
+        }
+        from += side;
+    }
+    best.ok_or(TackRefusal::Invalid("a tack beside no joint"))
+}
+
+/// Tack `i` and the gap it bridges: the ellipsoid of `length` along the path at `s` and [`RADIUS`]
+/// across it, centred midway between the two faces' nearest points in the path's section there
+/// ([`station_at`]), less the parts, kept on the inner side of each flat face's plane (through its point), and only
+/// its piece in the corner; through a gap no further than half way through a part `sheet` thick, thinner than
+/// the tack is high ([`past_sheet`]).
 /// `quick`: two flat faces whose planes both hold the joint's line get the same dome from
 /// [`wedge`] (false: tests only).
 #[allow(clippy::too_many_arguments)]
-fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, tol: f64, quick: bool) -> Result<(Body, f64)> {
+fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, sheet: f64, tol: f64, quick: bool) -> Result<(Body, f64)> {
+    let (at, gap) = station_at(joint, path, i, s, tol)?;
+    let r = RADIUS;
+    let ridge = over_ridge(joint, &at, tol);
+    let cuts = if ridge { both_parts(joint) } else { reaching(joint, &at, tol) };
+    // (between two pipes apart in their bore alone, as deep into the gap as `past_sheet` lets it go)
+    let slot = (gap > tol).then(|| [gap, if sheet < r { sheet / 2.0 } else { 2.0 * r }]);
+    let wall = if quick && !ridge { flush_wall(joint, &at, &cuts, [r.max(length / 2.0) + tol, gap], tol) } else { None };
+    let build = || {
+        let backs = if gap > tol && sheet < r { past_sheet(joint, &at, [length, sheet], ridge, tol)? } else { Vec::new() };
+        let cuts: Vec<&Body> = backs.iter().chain(cuts.iter().copied()).collect();
+        match &wall {
+            Some(wall) => on_wall(&at, wall, i, [length, r], slot),
+            None if ridge => less_parts(ellipsoid(&at, length, r)?, &at, &cuts, i, r),
+            None => domed(&at, &cuts, i, length, r, tol, quick),
+        }
+    };
+    let body = match at.sizes(path.piece(s), &cuts, path.at(s)?.0, [length, sheet, gap], tol) {
+        Some(sizes) => weld_repeat::body("tack", &sizes, &weld_repeat::frame([at.t, at.into, at.side], at.p), build)?,
+        None => build()?,
+    };
+    Ok((body, gap))
+}
+
+/// What a tack of `length` at `at` is kept out of where its joint is open and the thinner part, `sheet` thick, is
+/// thinner than the tack is high: all past the middle of the sheet. Through the gap it would come out on the sheet's
+/// other side. Behind a round wall that is all past the cylinder half way through it; behind the two walls of an
+/// outside corner (`ridge`) all past the middle of both. Between flat faces their planes keep the tack on its side.
+///
+/// shortcut: a cone's or a free curve's wall is not read; upgrade when a tack through a gap in thin sheet of that form
+/// turns up on its other side.
+fn past_sheet(joint: &TackJoint, at: &Station, [length, sheet]: [f64; 2], ridge: bool, tol: f64) -> Result<Vec<Body>> {
+    let half = sheet / 2.0;
+    if ridge {
+        // (from a ball twice the tack's size, so that none of its round faces lies in the tack's)
+        let mut back = ellipsoid(at, 2.0 * length, 2.0 * RADIUS)?;
+        for (n, foot) in at.normals.into_iter().zip(at.feet) {
+            let plane = Plane::from_normal(add(foot, scale(n, -half)).into(), scale(n, -1.0));
+            let plane = plane.ok_or(TackRefusal::Invalid("a face's plane the kernel cannot make"))?;
+            let Some(kept) = half_space(&back, &plane, true)?.0 else { return Ok(Vec::new()) };
+            back = kept;
+        }
+        return Ok(vec![back]);
+    }
+    let reach = 2.0 * length.max(RADIUS);
+    let mut walls: Vec<Round> = Vec::new();
+    let mut backs = Vec::new();
+    for ((body, face), (n, foot)) in joint.faces.into_iter().zip(at.normals.into_iter().zip(at.feet)) {
+        let Some(wall) = Round::at(body, face, foot, n, tol) else { continue };
+        // (the two sides of a butt or a rolled seam are one wall)
+        if walls.iter().any(|one| (one.radius - wall.radius).abs() <= tol && len(sub(one.centre, wall.centre)) <= RADIUS) {
+            continue;
+        }
+        walls.push(wall);
+        if !wall.outward(n) {
+            backs.push(wall.wall([wall.radius + half, wall.radius + half + reach], [-reach, reach])?);
+        } else if wall.radius - half > tol {
+            backs.push(Round { radius: wall.radius - half, ..wall }.solid([-reach, reach])?);
+        }
+    }
+    Ok(backs)
+}
+
+/// Where tack `i` at `s` along `path` lies between the joint's two faces, and the gap it bridges there. The
+/// faces' nearest points in the path's section and their distance, the gap, are the kernel's
+/// ([`Body::nearest_in_section`]): each face's nearest point, slid along the face back into the
+/// section, by turns until the gap stops shrinking. The section holds the tack at its station: a
+/// face sloping along the path does not draw it away. A face that does not reach the section, or
+/// a gap that does not settle, refuses the tack rather than guess a gap; where the path lies on both
+/// faces they touch, and there is none to guess (W549).
+fn station_at(joint: &TackJoint, path: &Path, i: usize, s: f64, tol: f64) -> Result<(Station, f64)> {
     let (on, t) = path.at(s)?;
     let normal = |k: usize, p: [f64; 3]| -> Result<[f64; 3]> {
         let (body, face) = joint.faces[k];
@@ -689,14 +997,7 @@ fn dome(joint: &TackJoint, path: &Path, i: usize, s: f64, length: f64, r: f64, t
     let [t, into] = affine::orthonormal_axes(t, add(normals[0], normals[1]))?;
     let side = affine::apply_point(&affine::rotation([0.0; 3], t, -FRAC_PI_2)?, into);
     let flat = [joint.faces[0].0.face_plane_normal(joint.faces[0].1)?.is_some(), joint.faces[1].0.face_plane_normal(joint.faces[1].1)?.is_some()];
-    let at = Station { p, t, into, side, feet, normals, flat };
-    let cuts = reaching(joint, &at, tol);
-    let build = || domed(&at, &cuts, i, length, r, tol, quick);
-    let body = match at.sizes(path.piece(s), &cuts, on, [length, r, gap], tol) {
-        Some(sizes) => weld_repeat::body("tack", &sizes, &weld_repeat::frame([t, into, side], p), build)?,
-        None => build()?,
-    };
-    Ok((body, gap))
+    Ok((Station { p, t, into, side, feet, normals, flat }, gap))
 }
 
 /// Where a tack lies: its middle `p`, the joint's unit tangent `t` there, the way `into` the corner and
@@ -715,12 +1016,12 @@ struct Station {
 
 impl Station {
     /// Every number the tack's body comes from ([`domed`]) as read in its own frame: its `length`,
-    /// radius and gap, the faces it lies between, and the parts cut from it (`cuts`) by their faces
+    /// thinner part's thickness and gap, the faces it lies between, and the parts cut from it (`cuts`) by their faces
     /// within its reach, where those run on alike along the joint's piece `curve` (`on`: the joint's
     /// point there). `None` where one does not: that tack is the only one of its shape.
-    fn sizes(&self, curve: Option<&Curve>, cuts: &[&Body], on: [f64; 3], [length, r, gap]: [f64; 3], tol: f64) -> Option<Vec<f64>> {
+    fn sizes(&self, curve: Option<&Curve>, cuts: &[&Body], on: [f64; 3], [length, sheet, gap]: [f64; 3], tol: f64) -> Option<Vec<f64>> {
         let read = |v: [f64; 3]| [self.t, self.into, self.side].map(|axis| affine::distance_along([0.0; 3], axis, v));
-        let mut sizes = vec![length, r, gap];
+        let mut sizes = vec![length, sheet, gap];
         for k in 0..2 {
             sizes.extend(read(self.normals[k]));
             sizes.extend(read(sub(self.feet[k], self.p)));
@@ -732,7 +1033,7 @@ impl Station {
         let curve = curve?;
         sizes.extend(read(sub(on, self.p)));
         for &part in cuts {
-            let near = part.faces_within(self.p.into(), r.max(length / 2.0) + tol).ok()?;
+            let near = part.faces_within(self.p.into(), RADIUS.max(length / 2.0) + tol).ok()?;
             if near.is_empty() || !near.iter().all(|&(face, _)| runs_along(part, face, curve, tol)) {
                 return None;
             }

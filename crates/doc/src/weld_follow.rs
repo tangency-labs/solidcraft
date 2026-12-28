@@ -17,10 +17,14 @@
 
 mod halves;
 mod kept;
+mod on_sketch;
 mod pieces;
 use halves::halves;
 pub use kept::tie_points;
+pub(crate) use on_sketch::point_of;
+pub use on_sketch::{on_sketches, tie_sketch_points};
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
@@ -29,7 +33,7 @@ use solidcraft_feature_weld::edge_place::{self, FaceEdge};
 use crate::name_lookup::{edge_pieces, faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
-use crate::weld::{FromEdges, WeldPick, WeldSettings};
+use crate::weld::{FromEdges, WeldPick, WeldRecord, WeldSettings};
 use crate::weld_build::{BuiltWeld, TOUCH, WeldBuildRefusal, WeldNotice, build_saving_start, corner_sides};
 use crate::weld_fillet_apart::FilletRefusal as ApartRefusal;
 use crate::weld_fusion::FusionRefusal;
@@ -167,6 +171,12 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
         if record.settings.path.is_some() {
             return Ok((follow_floating(&record.settings, state), None));
         }
+        // (its points at a sketch's points first, where the sketch has them: W89)
+        let moved = match on_sketches(&record.settings, state) {
+            Cow::Owned(settings) => Some(WeldRecord { settings, ..record.clone() }),
+            Cow::Borrowed(_) => None,
+        };
+        let record = moved.as_ref().unwrap_or(record);
         // a part unfolded flat: hidden, never followed onto the flat (its picks stay for the refold)
         match hidden_in_flat(&record.settings, &flat, state) {
             Some(why) => Err(WeldStatus::Suppressed(why)),

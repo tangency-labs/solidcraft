@@ -9,7 +9,6 @@
 //! through another part the two faces clicked say in which of the corners it lies (w916). Two faces of one surface body that
 //! have no bend of their own, one of three on an edge or one standing on the other, are read as two surfaces ([`Apart`]).
 
-use super::OFF_JOINT;
 use std::cell::RefCell;
 
 use cad_geom::sheet_side;
@@ -17,8 +16,8 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, BoolOp};
 
 use super::{
-    BuiltWeld, PICK_SNAP, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, arr, beside, build_with, on_face, other_side_added,
-    picked_as_saved, tacks_not_around, to_segment,
+    BuiltWeld, OFF_JOINT, PICK_SNAP, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, arr, beside, build_with, on_face,
+    other_side_added, picked_as_saved, tacks_not_around, to_segment,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::FilletNotice;
@@ -26,8 +25,8 @@ use crate::weld_fillet::FilletNotice;
 /// How thick (mm) the solid read for a surface is. No bead shows it, and what the builders tell of it is left out
 /// ([`of_thickness`]): it only keeps clear of what else stands behind the surface.
 const BEHIND_MM: f64 = 1.0;
-/// The same under tacks: a tack is as high as the thinner part is thick, to its [`RADIUS`](crate::weld_tack::RADIUS) at
-/// most, and a surface has no thickness to hold it to. A little more, so that the solid's back is clear of the tack.
+/// The same under tacks: thicker than a tack is high ([`RADIUS`](crate::weld_tack::RADIUS)), so that the solid's back is
+/// clear of the tack.
 const BEHIND_TACK_MM: f64 = crate::weld_tack::RADIUS + BEHIND_MM;
 /// From how much lean (the sine of the angle) a surface leans over one side of the part it stands on.
 const LEANS: f64 = 1e-6;
@@ -221,7 +220,10 @@ fn on_solids(mut solids: Solids, parts: &[(&str, &Body)], task: Option<&WeldTask
 }
 
 /// The side or sides `s` asks for, each laid by `one`: on the arrow side of the surfaces read for it, or on the far one.
-fn on_sides(s: &WeldSettings, one: impl Fn(&WeldSettings, bool) -> Result<(BuiltWeld, Option<WeldPick>)>) -> Result<(BuiltWeld, Option<WeldPick>)> {
+fn on_sides(
+    s: &WeldSettings,
+    one: impl Fn(&WeldSettings, bool) -> Result<(BuiltWeld, Option<WeldPick>)>,
+) -> Result<(BuiltWeld, Option<WeldPick>)> {
     if !s.both_sides {
         let far = s.side == "other";
         return one(&WeldSettings { side: "arrow".to_owned(), ..s.clone() }, far);
@@ -318,14 +320,7 @@ fn corner_picks(j: &Joint, s: &WeldSettings, parts: &[(&str, &Body)], far: bool)
     let [stand, base] = [j.stand, j.base].map(|i| parts[i].1);
     let [up, across] = [Vec3::from(j.up), Vec3::from(j.across)];
     let sides = sheet_side::beside_fold(j.foot.into(), across, up, OFF_JOINT)?.map(|q| on_face(base, j.base_face, arr(q), TOUCH));
-    let [Some((out, _)), None] = (if j.front == far {
-        let [a, b] = sides;
-        [b, a]
-    } else {
-        sides
-    }) else {
-        return None;
-    };
+    let [Some((out, _)), None] = (if j.front == far { let [a, b] = sides; [b, a] } else { sides }) else { return None };
     let [on, _] = sheet_side::beside_fold(j.foot.into(), up, across, OFF_JOINT)?;
     let own = stand.edge_faces_and_points();
     let (face, on) = own.get(j.edge)?.0.iter().find_map(|&f| Some((f as usize, on_face(stand, f as usize, arr(on), TOUCH)?.0)))?;

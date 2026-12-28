@@ -355,6 +355,8 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         // web left its unnamed edge pick "not where it was picked", lost)
         let parts: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
         solidcraft_doc::weld_follow::name_new_picks(&mut settings, &parts);
+        // (and with the sketch point it is, W89)
+        solidcraft_doc::weld_follow::tie_sketch_points(&mut settings, &state);
         settings.over.clear();
     }
     if let Some(old) = replace {

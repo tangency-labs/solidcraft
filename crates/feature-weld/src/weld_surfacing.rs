@@ -480,18 +480,23 @@ fn rows_on(o: [f64; 3], n: [f64; 3], along: [f64; 3], [room, whole]: [&Body; 2],
     let [_, a] = affine::orthonormal_axes(n, along)?;
     let quarter = affine::rotation([0.0; 3], n, std::f64::consts::FRAC_PI_2)?;
     let s = affine::apply_point(&quarter, a);
-    let bb = room.exact_bounds()?;
-    let (min, max) = ([bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.max.y, bb.max.z]);
-    let o = add(point, scale(n, base));
-    let [a0, a1] = affine::span_along(min, max, o, a)?;
-    let [s0, s1] = affine::span_along(min, max, o, s)?;
+    // (measured along the rows and across them: on a plate lying at a slant its box reaches past it, and the
+    // first row lay off its edge, another way at every slant, W675)
+    let level = affine::inverse(&crate::weld_repeat::frame([a, s, n], o))?;
+    let bb = solidcraft_kernel::transform_matrix(room, level)?.exact_bounds()?;
+    let ([a0, a1], [s0, s1]) = ([bb.min.x, bb.max.x], [bb.min.y, bb.max.y]);
     let w = rows.width;
     let pitch = w * (1.0 - rows.overlap);
-    let count = ((s1 - s0) / pitch).ceil() + 1.0;
+    let count = ((s1 - s0) / pitch - 1e-9).ceil() + 1.0;
     if !count.is_finite() || count > 10_000.0 {
         return bad("bead rows so narrow that the face has too many");
     }
     let length = a1 - a0 + 2.0;
+    // (beads that only touch meet in a line, no body between them: the prism joins them, as the rings are)
+    if one_prism() || rows.overlap <= 0.0 {
+        let from = add(add(o, scale(a, a0 - 1.0)), scale(s, s0));
+        return within(&round::straight(from, [a, s, n], [s1 - s0, length], t, rows)?, whole, n, t);
+    }
     let mut beads = Vec::new();
     for i in 0..count as usize {
         // the rows after the first are that one, moved over

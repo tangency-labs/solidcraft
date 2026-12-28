@@ -15,7 +15,7 @@ use solidcraft_kernel::{Body, BoolOp};
 
 use super::{
     Asking, BuiltWeld, NO_INSIDE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, carried, curved, distance_within,
-    distances, dot, edge_samples, fillet_leg, named, other_side_added, picked, plate_thickness, round_joint, run_length, vscale, vsub,
+    distances, dot, edge_samples, fillet_leg, lengths, named, other_side_added, picked, plate_thickness, round_joint, run_length, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_joints::{GapLimit, max_gap};
@@ -274,6 +274,10 @@ fn laid(
     let _asking = Asking::start(&now);
     let joint = curved::joint(&asked, &now, None)?;
     Some(curved::build(&asked, &now, &joint, None).and_then(|built| round_joint::in_passes(&asked, &now, &joint, built)).map(|mut built| {
+        // (the model's own foot has no edge where this bead lies: told here, for a From/To and lengths to be cut along)
+        let courses = lengths::courses(&asked, &now, true, &built);
+        built.notices.retain(|n| !matches!(n, WeldNotice::PathCourse { .. }));
+        built.notices.extend(courses);
         built.notices.extend(told);
         built
     }))

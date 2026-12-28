@@ -24027,7 +24027,7 @@ fn path_segments(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Vec<k
 }
 
 /// What a floating weld follows in `st` (T79): the curves `path` names chained from the first one's
-/// start as a sweep's path is, then the outline of each contour it names, found again as a
+/// start as a sweep's path is, each run of them that meets a path of its own (B27-U5), then the outline of each contour it names, found again as a
 /// feature's profiles are; and the sketch's normal, the weld's up (Q19). 3D curves come as the arcs
 /// and splines they are, where a sweep's path takes their chords.
 pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result<crate::weld_float::FloatPath> {
@@ -24035,17 +24035,31 @@ pub(crate) fn weld_path(st: &ModelState, path: &crate::weld::WeldPath) -> Result
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     let up = ss.plane.normal();
     let mut found = crate::weld_float::FloatPath { paths: Vec::new(), regions: Vec::new(), up: [up.x, up.y, up.z] };
-    // a 3D curve has no planar segments: its chain starts at its end nearest the sketch's origin
-    let start = ids
-        .first()
-        .and_then(|id| ss.sketch.curve_index(id))
-        .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
-        .unwrap_or(ss.plane.origin);
-    if !ids.is_empty() {
-        found.paths.push(match path_points(&curves_in(ss, ids), start)? {
+    let chained = |ids: &[String]| -> Result<Vec<kernel::PathSeg>> {
+        // a 3D curve has no planar segments: its chain starts at its end nearest the sketch's origin
+        let start = ids
+            .first()
+            .and_then(|id| ss.sketch.curve_index(id))
+            .and_then(|ci| ss.sketch.segs(ci).first().map(|seg| ss.plane.to_world(seg.start())))
+            .unwrap_or(ss.plane.origin);
+        Ok(match path_points(&curves_in(ss, ids), start)? {
             Some(path) => kernel::path_segs(&path)?,
             None => path_segments(ss, ids, start)?,
-        });
+        })
+    };
+    if !ids.is_empty() {
+        match chained(ids) {
+            Ok(path) => found.paths.push(path),
+            Err(why) => {
+                let chains = crate::weld_path::end_to_end(ss, ids);
+                if chains.len() < 2 {
+                    return Err(why);
+                }
+                for chain in &chains {
+                    found.paths.push(chained(chain)?);
+                }
+            }
+        }
     }
     for contour in &path.contours {
         for region in select_profiles(ss, &ProfileSel::Curves { loops: vec![contour.clone()], sides: Vec::new() })? {

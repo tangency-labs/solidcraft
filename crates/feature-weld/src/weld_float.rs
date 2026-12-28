@@ -26,10 +26,13 @@
 //! path. Where two pieces meet at an angle (a corner), the frame turns about the line square to
 //! both pieces, by the angle between them, and the part of the section that turn moves forward
 //! is turned with it: on the outside of the bend that closes the gap (wrapped round, Q03 a), on the
-//! inside nothing is added and the pieces' overlap is united (Q182, Q198). A path that doubles back
+//! inside nothing is added and the pieces' overlap is united (Q182, Q198), a fillet's lines cut halfway
+//! round where each would run through the other's wall (a corner sharper than 90 degrees, [`Turn`]). A
+//! corner asked for as a mitre comes to a point on the outside instead ([`Turning`]). A path that doubles back
 //! on itself (a U-turn) has no line to turn about: the weld is split there into two (Q182) and the
 //! frame carries on unchanged. A part of a path (From/To, a shaped end, a tack) stands as the whole
 //! weld does there ([`up_at`]): a 3D sketch's path may have turned out of its first plane by then.
+//! A path that starts straight along the sketch's normal has no `up` in it: [`start_up`] gives it one.
 //!
 //! # Free curves
 //!
@@ -167,17 +170,22 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
     if path.is_empty() {
         return Err(FloatRefusal::Invalid("a floating weld needs a path"));
     }
+    let fill = fill_section(section, options)?;
+    let (welds, notes) = carried(path, up, &fill.region, &Turning::of(legs_along(section), &[]))?;
+    Ok(FloatWeld { welds, fill, notes })
+}
+
+/// `region`, a weld's section or a part of it, carried along `path` as [`float_weld`] says: a body per
+/// weld, and what the user is told; its corners turned as `turning` says.
+fn carried(path: &[PathSeg], up: [f64; 3], region: &Region2, turning: &Turning<'_>) -> Result<(Vec<Body>, Vec<FloatNote>)> {
     // every piece a line or an arc; `from[i]` is the piece of `path` piece `i` follows
     let (path, from) = &lines_and_arcs(path)?;
     let from = |i: usize| from.get(i).copied().unwrap_or(i);
-    let fill = fill_section(section, options)?;
-    let region = fill.region.clone();
     let zone = profiles::zone_tolerance()?;
-    let mut welds = Vec::new();
     let mut notes = Vec::new();
-    let mut bodies: Vec<Body> = Vec::new();
-    // the pieces since the last corner, each with its section's plane: swept as one body
-    let mut run: Vec<(PathSeg, Plane)> = Vec::new();
+    let (mut stretches, mut turns): (Vec<Stretch>, Vec<Turn>) = (Vec::new(), Vec::new());
+    // the pieces since the last corner
+    let mut run = Stretch::default();
     // the frame at the end of the piece before: where it ends, its direction, up
     let mut before: Option<(Vec3, Vec3, Vec3)> = None;
     // where the path starts and its direction there, to close a path that ends where it starts
@@ -200,18 +208,25 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
                     return Err(FloatRefusal::NotJoined { joint: from(i) });
                 }
                 let [t, _] = affine::orthonormal_axes(tangent.into(), n_before.into())?;
-                match corner(&region, end, t_before, n_before, t.into(), zone)? {
+                let t = Vec3::from(t);
+                match corner(region, end, t_before, n_before, t, zone)? {
                     Corner::Straight => n_before,
                     Corner::UTurn => {
                         notes.push(FloatNote::UTurn { joint: from(i) });
-                        bodies.extend(run_bodies(&region, &std::mem::take(&mut run))?);
-                        welds.push(united(&bodies)?);
-                        bodies.clear();
+                        run.doubles_back = true;
+                        stretches.push(std::mem::take(&mut run));
                         n_before
                     }
-                    Corner::Turned { up, fill, out_of_plane } => {
-                        bodies.extend(run_bodies(&region, &std::mem::take(&mut run))?);
-                        bodies.extend(fill);
+                    Corner::Turned { up, fill, out_of_plane, .. } => {
+                        let lines = [i.checked_sub(1).and_then(|k| path.get(k)), Some(piece)];
+                        let turn = Turn::of([stretches.len(), stretches.len() + 1], end, [t_before, n_before, t], lines, region, turning)?;
+                        let on = turn.as_ref().map_or(0.0, |turn| turn.on);
+                        // (a mitre: the lines run on to it, so there is nothing to close)
+                        run.fill = if on > 0.0 { Vec::new() } else { fill };
+                        run.on[1] = on;
+                        turns.extend(turn);
+                        stretches.push(std::mem::take(&mut run));
+                        run.on[0] = on;
                         if let Some(angle) = out_of_plane {
                             notes.push(FloatNote::CornerOutOfPlane { joint: from(i), angle });
                         }
@@ -223,13 +238,13 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
         let [t, n] = affine::orthonormal_axes(tangent.into(), up_here.into())?;
         let (t, n): (Vec3, Vec3) = (t.into(), n.into());
         first.get_or_insert((start, t));
-        let plane = Plane { origin: start, x: left_of(t, n)?, y: n };
+        let plane = section_plane(start, t, n)?;
         match *piece {
             PathSeg::Line { b, .. } => before = Some((b, t, n)),
             PathSeg::Arc { a, center, axis, angle } => {
                 let radius = len(a - center);
                 let centre = plane.to_local(center);
-                let reach = reach(&region, Vec2::new(centre.x / radius, centre.y / radius))?;
+                let reach = reach(region, Vec2::new(centre.x / radius, centre.y / radius))?;
                 if reach >= radius - zone {
                     return Err(FloatRefusal::ArcTighterThanSection { piece: from(i), radius, reach });
                 }
@@ -239,23 +254,242 @@ pub fn float_weld(path: &[PathSeg], up: [f64; 3], section: &FloatSection, option
             }
             PathSeg::Curve { .. } | PathSeg::Bezier(_) => return Err(FloatRefusal::FreeCurve { piece: from(i) }),
         }
-        run.push((*piece, plane));
+        run.pieces.push((*piece, plane));
     }
-    bodies.extend(run_bodies(&region, &run)?);
     // a closed path (a sketched rectangle) turns at its start too
     if let (Some((end, t, n)), Some((start, first_t))) = (before, first)
         && path.len() > 1
         && len(end - start) <= zone
-        && let Corner::Turned { fill, out_of_plane, .. } = corner(&region, end, t, n, first_t, zone)?
+        && let Corner::Turned { fill, out_of_plane, .. } = corner(region, end, t, n, first_t, zone)?
     {
-        bodies.extend(fill);
+        let turn = Turn::of([stretches.len(), 0], end, [t, n, first_t], [path.last(), path.first()], region, turning)?;
+        let on = turn.as_ref().map_or(0.0, |turn| turn.on);
+        run.fill = if on > 0.0 { Vec::new() } else { fill };
+        run.on[1] = on;
+        stretches.first_mut().unwrap_or(&mut run).on[0] = on;
+        turns.extend(turn);
         if let Some(angle) = out_of_plane {
             notes.push(FloatNote::CornerOutOfPlane { joint: 0, angle });
         }
     }
+    stretches.push(run);
+    let (mut welds, mut bodies) = (Vec::new(), Vec::new());
+    for (i, stretch) in stretches.iter().enumerate() {
+        let cuts = [turn_cut(region, &stretches, &turns, [i, 0], zone)?, turn_cut(region, &stretches, &turns, [i, 1], zone)?];
+        // (of several pieces, the line that is cut is a body of its own)
+        let pieces = &stretch.run_on();
+        let mut own = Vec::new();
+        let alone = |cut: &Option<Plane>| usize::from(pieces.len() > 1 && cut.is_some());
+        let (a, b) = (alone(&cuts[0]), pieces.len() - alone(&cuts[1]));
+        let middle = if pieces.len() > 1 { &cuts[..0] } else { &cuts[..] };
+        for (pieces, cuts) in [(&pieces[..a], &cuts[..1]), (&pieces[a..b], middle), (&pieces[b..], &cuts[1..])] {
+            for body in run_bodies(region, pieces)? {
+                let mut left = Some(body);
+                for plane in cuts.iter().flatten() {
+                    left = match left {
+                        Some(bead) => half_space(&bead, plane, true)?.0,
+                        None => None,
+                    };
+                }
+                own.extend(left);
+            }
+        }
+        for side in [0, 1] {
+            for wall in behind_wall(region, &stretches, &turns, turning.legs, [i, side], zone) {
+                // (left as it is where the kernel refuses the cut)
+                own = own.into_iter().filter_map(|bead| boolean(&bead, &wall, BoolOp::Cut).unwrap_or(Some(bead))).collect();
+            }
+        }
+        bodies.extend(own);
+        bodies.extend(stretch.fill.iter().cloned());
+        if stretch.doubles_back {
+            welds.push(united(&bodies)?);
+            bodies.clear();
+        }
+    }
     welds.push(united(&bodies)?);
-    Ok(FloatWeld { welds, fill, notes })
+    Ok((welds, notes))
 }
+
+/// A path's pieces from one corner to the next, each with its section's plane, swept as one body.
+#[derive(Default)]
+struct Stretch {
+    pieces: Vec<(PathSeg, Plane)>,
+    /// What closes the outside of the corner it ends at.
+    fill: Vec<Body>,
+    /// Whether the path doubles back at its end: the weld is split there.
+    doubles_back: bool,
+    /// How far its first and its last line run on past their corners to a mitre there.
+    on: [f64; 2],
+}
+
+impl Stretch {
+    /// Its pieces, the first and the last line run on to their mitres.
+    fn run_on(&self) -> Vec<(PathSeg, Plane)> {
+        let mut pieces = self.pieces.clone();
+        // (a quarter further than the section needs: the mitre cuts it)
+        let more = |from: Vec3, to: Vec3, on: f64| (to - from) * (1.25 * on / len(to - from));
+        if self.on[0] > 0.0
+            && let Some((PathSeg::Line { a, b }, plane)) = pieces.first_mut()
+        {
+            let back = more(*a, *b, self.on[0]);
+            (*a, plane.origin) = (*a - back, plane.origin - back);
+        }
+        if self.on[1] > 0.0
+            && let Some((PathSeg::Line { a, b }, _)) = pieces.last_mut()
+        {
+            let onward = more(*a, *b, self.on[1]);
+            *b += onward;
+        }
+        pieces
+    }
+}
+
+/// How a weld's lines turn the corners of their path.
+struct Turning<'a> {
+    /// Cut where they meet at a corner whose cosine is below this ([`Turn`]).
+    mitred: f64,
+    /// The corners whose outside comes to a point too, the lines run on to the mitre (B27-U9); at the
+    /// others it is wrapped round.
+    sharp: &'a [Vec3],
+    /// The ways a fillet's legs run, where the wall of an arc cuts the line beside it ([`behind_wall`]).
+    legs: Option<[Vec2; 2]>,
+}
+
+impl<'a> Turning<'a> {
+    /// A whole weld's, a fillet with its `legs`.
+    fn of(legs: Option<[Vec2; 2]>, sharp: &'a [Vec3]) -> Self {
+        Self { mitred: mitred_below(legs), sharp, legs }
+    }
+}
+
+/// A corner of a path whose two lines are cut where they meet, in the plane halfway round it, each
+/// keeping its own side: a fillet in a corner sharper than 90 degrees, which would stick out through
+/// the other line's wall (B27-4), and a pass, which would run into the other line's other passes.
+/// Shapes that only overlap there are the same united and cut.
+struct Turn {
+    /// The stretch that ends at the corner and the one that starts there.
+    stretches: [usize; 2],
+    at: Vec3,
+    /// Square to that plane, onward.
+    onward: Vec3,
+    /// How far each line has to run on past the corner to reach that plane on the outside, at a corner
+    /// that comes to a point there; 0 at the others.
+    on: f64,
+    /// Whether the section reaches to the inside of the corner, where each line ends in the other's wall.
+    inside: bool,
+}
+
+impl Turn {
+    /// The corner at `at` where the path, going `t` with the section's up at `up`, turns to `next` (unit),
+    /// between the pieces `lines`; `None` where nothing is cut there.
+    fn of(
+        stretches: [usize; 2],
+        at: Vec3,
+        [t, up, next]: [Vec3; 3],
+        lines: [Option<&PathSeg>; 2],
+        region: &Region2,
+        turning: &Turning<'_>,
+    ) -> Result<Option<Self>> {
+        let zone = profiles::zone_tolerance()?;
+        let (inward, half) = turned_toward(t, up, next)?;
+        let sharp = turning.sharp.iter().any(|p| len(*p - at) <= zone) && lines.iter().all(|piece| matches!(piece, Some(PathSeg::Line { .. })));
+        let out = if sharp { reach(region, Vec2::new(-inward.x, -inward.y))? } else { 0.0 };
+        let on = if out > zone { out * half } else { 0.0 };
+        let cos = affine::distance_along([0.0; 3], t.into(), next.into());
+        let Some(onward) = affine::directed_unit((t + next).into()).filter(|_| on > 0.0 || cos < turning.mitred) else { return Ok(None) };
+        Ok(Some(Self { stretches, at, onward: onward.into(), on, inside: reach(region, inward)? > zone }))
+    }
+}
+
+/// Where a path going `t`, the section's up at `up`, turns to `next` (unit, neither along `t` nor against
+/// it): the way to the inside of the corner in the section's plane (unit), and the tangent of half the turn.
+pub(crate) fn turned_toward(t: Vec3, up: Vec3, next: Vec3) -> Result<(Vec2, f64)> {
+    let along = |v: Vec3| affine::distance_along([0.0; 3], v.into(), next.into());
+    let inward = Vec2::new(along(left_of(t, up)?), along(up));
+    let sin = inward.x.det_hypot(inward.y);
+    Ok((inward * (1.0 / sin), sin / (1.0 + along(t))))
+}
+
+/// What lies behind the wall a fillet stands on, along the pieces the other side of the corner that
+/// stretch `i` starts (`side` 0) or ends (1) at: in a corner sharper than 90 degrees the stretch's bead
+/// ends at that wall. Only beside an arc, two lines are cut in one plane ([`turn_cut`]); nothing where the
+/// arc turns tighter than that.
+fn behind_wall(region: &Region2, stretches: &[Stretch], turns: &[Turn], legs: Option<[Vec2; 2]>, [i, side]: [usize; 2], zone: f64) -> Vec<Body> {
+    let none = Vec::new;
+    let (Some([foot, wall]), Some(turn)) = (legs, turns.iter().find(|turn| turn.stretches[1 - side] == i && turn.inside)) else { return none() };
+    let beside = [stretches.get(turn.stretches[0]).and_then(|s| s.pieces.last()), stretches.get(turn.stretches[1]).and_then(|s| s.pieces.first())];
+    let Some(other) = stretches.get(turn.stretches[side]) else { return none() };
+    if beside.iter().all(|piece| matches!(piece, Some((PathSeg::Line { .. }, _)))) {
+        return none();
+    }
+    let ways = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
+    let far = 1.5 * ways.iter().filter_map(|&(x, y)| reach(region, Vec2::new(x, y)).ok()).fold(0.0, f64::max);
+    let corners = [Vec2::ZERO, wall * far, (wall - foot) * far, foot * -far];
+    let behind = Region2 { outer: Loop2::polygon(&corners).ccw(), holes: Vec::new() };
+    let wide = |(piece, plane): &(PathSeg, Plane)| match *piece {
+        PathSeg::Arc { a, center, .. } => {
+            let (radius, centre) = (len(a - center), plane.to_local(center));
+            reach(&behind, Vec2::new(centre.x / radius, centre.y / radius)).is_ok_and(|reach| reach < radius - zone)
+        }
+        _ => true,
+    };
+    if !other.pieces.iter().all(wide) {
+        return none();
+    }
+    run_bodies(&behind, &other.pieces).unwrap_or_default()
+}
+
+/// The cosine of the turn below which a weld's lines are cut at a corner ([`Turn`]). A fillet's: 0, a
+/// corner sharper than 90 degrees; at any corner where its legs stand less than 90 degrees apart, as
+/// its wall then leans over the other line's bead. Never a groove's or a cap's (no `legs`): they reach
+/// as far on both sides of their path, so neither line's passes the other's.
+fn mitred_below(legs: Option<[Vec2; 2]>) -> f64 {
+    match legs {
+        None => f64::NEG_INFINITY,
+        Some([a, b]) if cad_geom::section_points::leaning(a, b) > 1e-9 => f64::INFINITY,
+        Some(_) => -1e-9,
+    }
+}
+
+/// The plane stretch `i` is cut at where it starts (`side` 0) or ends (1), its normal toward the stretch;
+/// `None` where nothing of the section lies past it, or a piece beside the corner is no line ([`behind_wall`]).
+fn turn_cut(region: &Region2, stretches: &[Stretch], turns: &[Turn], [i, side]: [usize; 2], zone: f64) -> Result<Option<Plane>> {
+    let Some(turn) = turns.iter().find(|turn| turn.stretches[1 - side] == i) else { return Ok(None) };
+    let before = stretches.get(turn.stretches[0]).and_then(|s| s.pieces.last());
+    let after = stretches.get(turn.stretches[1]).and_then(|s| s.pieces.first());
+    let (Some((PathSeg::Line { .. }, before)), Some((PathSeg::Line { .. }, after))) = (before, after) else { return Ok(None) };
+    let (own, past) = if side == 0 { (after, -turn.onward) } else { (before, turn.onward) };
+    // how far past the plane the section reaches at the corner
+    let along = |v: Vec3| affine::distance_along([0.0; 3], past.into(), v.into());
+    let seen = Vec2::new(along(own.x), along(own.y));
+    let long = seen.x.det_hypot(seen.y);
+    if long <= 1e-9 || (turn.on <= 0.0 && reach(region, seen * (1.0 / long))? * long <= zone) {
+        return Ok(None);
+    }
+    Ok(Plane::from_normal(turn.at, -past))
+}
+
+/// The section's plane at `at` on the path, along `t` there, the section's `up` square to it.
+fn section_plane(at: Vec3, t: Vec3, up: Vec3) -> Result<Plane> {
+    Ok(Plane { origin: at, x: left_of(t, up)?, y: up })
+}
+
+/// The ways a fillet's two legs run from its root (unit); `None` for a groove or a cap, which lies on
+/// both sides of its path.
+pub(crate) fn legs_along(section: &FloatSection) -> Option<[Vec2; 2]> {
+    let FloatSection::Fillet { angle, flip_side, flip_up, .. } = *section else { return None };
+    let (side, lift) = (if flip_side { -1.0 } else { 1.0 }, if flip_up { -1.0 } else { 1.0 });
+    let (sin, cos) = angle.det_sin_cos();
+    Some([Vec2::new(side, 0.0), Vec2::new(side * cos, lift * sin)])
+}
+
+/// Where a fillet's two legs end, its root at the origin; `None` as [`legs_along`].
+pub(crate) fn toes_of(section: &FloatSection) -> Option<[Vec2; 2]> {
+    let FloatSection::Fillet { legs: [z1, z2], .. } = *section else { return None };
+    legs_along(section).map(|[a, b]| [a * z1, b * z2])
+}
+
 /// A groove's preparation (ISO 9692-1:2004 Tables 1 and 2).
 struct Preparation {
     /// The flank's angle from square to the plates (degrees): β, or half of a V's α.
@@ -586,6 +820,63 @@ pub fn edge_section(width: f64, melt: f64, flip_up: bool) -> Result<FloatSection
     Ok(placed(&side(-width / 2.0), &side(width / 2.0), 1.0, 1.0, if flip_up { -1.0 } else { 1.0 }))
 }
 
+/// The way `v` runs, unit, against `up` (unit): whether it is along it, either way.
+fn along_up(v: Vec3, up: Vec3) -> bool {
+    let v = v * (1.0 / len(v));
+    len(v - up) <= 1e-9 || len(v + up) <= 1e-9
+}
+
+/// The up a weld along `path` starts with: `up`, the sketch's normal, or, where the path starts straight along
+/// it (a 3D sketch's vertical line, B27-2), the up that has turned into the sketch's normal where
+/// the path first leaves it, so an L drawn from either end is one weld; along the normal all the
+/// way, a direction square to it, the same one for the same normal.
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for an empty path or an `up` of no length; as [`exact_path`]'s.
+pub fn start_up(path: &[PathSeg], up: [f64; 3]) -> Result<[f64; 3]> {
+    let path = exact_path(path)?;
+    let normal = Vec3::from(affine::directed_unit(up).ok_or(FloatRefusal::Invalid("a sketch plane with no normal"))?);
+    if !along_up(station(&path, 0.0)?.1, normal) {
+        return Ok(up);
+    }
+    for (k, piece) in path.iter().enumerate() {
+        let (_, leaves) = station(std::slice::from_ref(piece), piece_length(piece)?)?;
+        if !along_up(leaves, normal) {
+            // carried back from there to the start
+            let back: Vec<PathSeg> = path.iter().take(k + 1).rev().map(PathSeg::reversed).collect();
+            return up_at(&back, up, path_length(&back)?, false);
+        }
+    }
+    let [_, square] = affine::orthonormal_axes(normal.into(), normal.into())?;
+    Ok(square)
+}
+
+/// The side a surfacing layer in the closed `path` is laid on: `up`, the sketch's normal, or for a loop of 3D lines
+/// that does not lie in the sketch's plane its own plane's normal (B27-3), on the sketch's side;
+/// of a loop standing square to the sketch, the way its first coordinate that is not 0 is positive.
+///
+/// # Errors
+/// As [`path_course`]'s.
+pub fn layer_up(path: &[PathSeg], up: [f64; 3]) -> Result<[f64; 3]> {
+    let path = exact_path(path)?;
+    let zone = profiles::zone_tolerance()?;
+    let (origin, along) = station(&path, 0.0)?;
+    let (Some(along), Some(normal)) = (affine::directed_unit(along.into()), affine::directed_unit(up)) else { return Ok(up) };
+    let points: Vec<Vec3> = path_course(&path)?.into_iter().map(|(_, p)| p.into()).collect();
+    if points.iter().all(|&p| affine::distance_along(origin.into(), normal, p.into()).abs() <= zone) {
+        return Ok(up);
+    }
+    // its plane: through its first direction and its point farthest off that line
+    let off = |p: Vec3| p - origin - Vec3::from(along) * affine::distance_along(origin.into(), along, p.into());
+    let Some(widest) = points.into_iter().map(off).max_by(|a, b| len(*a).total_cmp(&len(*b))).filter(|v| len(*v) > zone) else {
+        return Ok(up);
+    };
+    let [own, _] = affine::frame_axes(along, widest.into())?;
+    let toward = affine::distance_along([0.0; 3], own, normal);
+    let sign = std::iter::once(toward).chain(own).find(|c| c.abs() > 1e-9).map_or(1.0, f64::signum);
+    Ok(own.map(|c| c * sign))
+}
+
 /// How long `path` is (mm), every piece a line or an arc as [`float_weld`] takes them.
 ///
 /// # Errors
@@ -710,30 +1001,80 @@ pub fn sub_path(path: &[PathSeg], [from, to]: [f64; 2]) -> Result<Vec<PathSeg>> 
 /// # Errors
 /// As [`float_weld`]'s.
 pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, options: &FillOptions, ends: [End; 2]) -> Result<FloatWeld> {
-    let path = exact_path(path)?;
-    let length = path_length(&path)?;
+    let fill = fill_section(section, options)?;
+    let run = FloatRun::of(path, up, section, &fill.region, ends)?;
+    let (welds, notes) = run.weld(&fill.region)?;
+    Ok(FloatWeld { welds, fill, notes })
+}
+
+/// How a floating weld runs ([`float_weld_ended`]), its section apart: what carries the section, and
+/// each of its passes' ([`crate::weld_passes`]).
+#[derive(Debug, Clone)]
+pub(crate) struct FloatRun {
+    path: Vec<PathSeg>,
+    up: [f64; 3],
+    ends: [End; 2],
+    legs: Option<[Vec2; 2]>,
+    /// The whole section's, so a pass's ends lie in the weld's.
+    shape: EndShape,
+    /// As [`Turning::sharp`].
+    sharp: Vec<Vec3>,
+}
+
+impl FloatRun {
+    /// The run of the weld of `section`, filled as `region`, along `path`.
+    pub(crate) fn of(path: &[PathSeg], up: [f64; 3], section: &FloatSection, region: &Region2, ends: [End; 2]) -> Result<Self> {
+        Ok(Self { path: exact_path(path)?, up, ends, legs: legs_along(section), shape: EndShape::of(section, region)?, sharp: Vec::new() })
+    }
+
+    /// The run with its outside corners at `sharp` mitred.
+    pub(crate) fn mitred(self, sharp: &[Vec3]) -> Self {
+        Self { sharp: sharp.to_vec(), ..self }
+    }
+
+    /// The weld's bodies, `region` its whole section, and what the user is told.
+    pub(crate) fn weld(&self, region: &Region2) -> Result<(Vec<Body>, Vec<FloatNote>)> {
+        carried_ended(self, region, &Turning::of(self.legs, &self.sharp))
+    }
+
+    /// The plane the section lies in where the path starts, and the way out of the joint in it: halfway
+    /// between a fillet's legs, as its passes are built up on parts, square to a groove's plates.
+    pub(crate) fn start(&self) -> Result<(Plane, Vec2)> {
+        let (at, along) = station(&self.path, 0.0)?;
+        let [t, n] = affine::orthonormal_axes(along.into(), self.up)?;
+        let out = self.legs.map_or(self.shape.out, |[a, b]| (a + b) * (1.0 / (a + b).len()));
+        Ok((section_plane(at, t.into(), n.into())?, out))
+    }
+
+    /// The bodies of one of the weld's passes, `region` its part of the section, as the weld runs.
+    pub(crate) fn pass(&self, region: &Region2) -> Result<Vec<Body>> {
+        Ok(carried_ended(self, region, &Turning { mitred: f64::INFINITY, sharp: &self.sharp, legs: None })?.0)
+    }
+}
+
+/// `region`, the section of `run`'s weld or a part of it, as the weld runs, its ends too; as [`carried`].
+fn carried_ended(run: &FloatRun, region: &Region2, turning: &Turning<'_>) -> Result<(Vec<Body>, Vec<FloatNote>)> {
+    let FloatRun { path, up, ends, legs, shape, .. } = run;
+    let (up, ends, legs) = (*up, *ends, *legs);
+    let length = path_length(path)?;
     let zone = profiles::zone_tolerance()?;
-    let up_from = |s: f64| up_at(&path, up, s, true);
-    let closed = len(station(&path, length)?.0 - station(&path, 0.0)?.0) <= zone;
+    let up_from = |s: f64| up_at(path, up, s, true);
+    let closed = len(station(path, length)?.0 - station(path, 0.0)?.0) <= zone;
     let (Some(first), Some(last)) = (path.first(), path.last()) else {
         return Err(FloatRefusal::Invalid("a floating weld needs a path"));
     };
     if closed || ends == [End::Square; 2] {
-        return float_weld(&path, up, section, options);
+        return carried(path, up, region, turning);
     }
-    let fill = fill_section(section, options)?;
-    let shape = EndShape::of(section, &fill.region)?;
-    if path.len() >= SMOOTH_PIECES && matches!(section, FloatSection::Fillet { .. }) {
+    if path.len() >= SMOOTH_PIECES && legs.is_some() {
         let smooth = |end: End| match end {
             End::Square => PathEnd::Square,
             End::Taper => PathEnd::Taper((shape.high - shape.low).min(length / 2.0)),
             _ => PathEnd::Round(shape.reach.min(length / 2.0)),
         };
-        let (start, along) = station(&path, 0.0)?;
-        let [t, n] = affine::orthonormal_axes(along.into(), up)?;
-        let plane = Plane { origin: start, x: left_of(t.into(), n.into())?, y: n.into() };
-        if let Ok(Some(weld)) = sweep_smooth(&plane, &fill.region, &path, SMOOTH_TOL, ends.map(smooth)) {
-            return Ok(FloatWeld { welds: vec![weld], fill, notes: Vec::new() });
+        let (plane, _) = run.start()?;
+        if let Ok(Some(weld)) = sweep_smooth(&plane, region, path, SMOOTH_TOL, ends.map(smooth)) {
+            return Ok((vec![weld], Vec::new()));
         }
     }
     let long = |end: End, piece: &PathSeg| -> Result<f64> {
@@ -747,17 +1088,16 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
     let (a, b) = (long(ends[0], first)?, long(ends[1], last)?);
     let (mut welds, mut notes) = (Vec::new(), Vec::new());
     if length - a - b > zone {
-        let middle = float_weld(&sub_path(&path, [a, length - b])?, up_from(a)?, section, options)?;
-        (welds, notes) = (middle.welds, middle.notes);
+        (welds, notes) = carried(&sub_path(path, [a, length - b])?, up_from(a)?, region, turning)?;
     }
     for (at_start, end, l) in [(true, ends[0], a), (false, ends[1], b)] {
         if l <= zone {
             continue;
         }
         let span = if at_start { [0.0, l] } else { [length - l, length] };
-        let part = sub_path(&path, span)?;
+        let part = sub_path(path, span)?;
         let [piece] = part[..] else { return Err(FloatRefusal::Invalid("a weld's end over a corner of its path")) };
-        let tip = end_body(piece, l, up_from(span[0])?, section, options, &shape, end, at_start)?;
+        let tip = end_body(piece, l, up_from(span[0])?, region, shape, end, at_start)?;
         // the start's end goes on the first weld, the last one's on the last (a U-turn splits it)
         let on = if at_start { welds.first_mut() } else { welds.last_mut() };
         match on {
@@ -765,7 +1105,7 @@ pub fn float_weld_ended(path: &[PathSeg], up: [f64; 3], section: &FloatSection, 
             None => welds.push(tip),
         }
     }
-    Ok(FloatWeld { welds, fill, notes })
+    Ok((welds, notes))
 }
 
 /// The prism of `region` in `frame` (its origin on the joint, `out` the way out of it in the section)
@@ -815,6 +1155,7 @@ pub(crate) fn prism_ended(frame: &Plane, region: &Region2, out: Vec2, [from, to]
 }
 
 /// How far a section reaches, for its ends' shapes.
+#[derive(Debug, Clone)]
 struct EndShape {
     /// The way out of the joint in the section's plane (unit): square to the line between a
     /// fillet's toes, square to a cap's plates.
@@ -853,17 +1194,7 @@ impl EndShape {
 
 /// The end of a weld along `piece` (one line or arc, `l` long, the section's `up` at its start),
 /// shaped as `end`: its tip at the piece's start (`at_start`) or its end.
-#[allow(clippy::too_many_arguments)]
-fn end_body(
-    piece: PathSeg,
-    l: f64,
-    up: [f64; 3],
-    section: &FloatSection,
-    options: &FillOptions,
-    shape: &EndShape,
-    end: End,
-    at_start: bool,
-) -> Result<Body> {
+fn end_body(piece: PathSeg, l: f64, up: [f64; 3], region: &Region2, shape: &EndShape, end: End, at_start: bool) -> Result<Body> {
     const NOTHING: FloatRefusal = FloatRefusal::Invalid("a weld's shaped end with nothing left of it");
     // the section's axes where the path is at `s`: along it, left of it, up
     let axes = |s: f64| -> Result<(Vec3, [Vec3; 3])> {
@@ -872,12 +1203,12 @@ fn end_body(
         let (t, n): (Vec3, Vec3) = (t.into(), n.into());
         Ok((p, [t, left_of(t, n)?, n]))
     };
-    let body_along = |piece: PathSeg, up: [f64; 3]| float_weld(&[piece], up, section, options)?.welds.into_iter().next().ok_or(NOTHING);
+    let body_along = |piece: PathSeg, up: [f64; 3]| carried(&[piece], up, region, &Turning::of(None, &[]))?.0.into_iter().next().ok_or(NOTHING);
     let (tip, root) = if at_start { (0.0, l) } else { (l, 0.0) };
     if end == End::Taper {
         let (p, [t, x, n]) = axes(tip)?;
         let outward = if at_start { -t } else { t };
-        let raised = x * shape.out.x + n * shape.out.y;
+        let raised = cad_geom::space_points::in_axes([x, n], shape.out);
         let plane = Plane::from_normal(p + raised * shape.low, -(outward + raised)).ok_or(NOTHING)?;
         return half_space(&body_along(piece, up)?, &plane, true)?.0.ok_or(NOTHING);
     }
@@ -1002,34 +1333,326 @@ pub fn up_at(path: &[PathSeg], up: [f64; 3], s: f64, ahead: bool) -> Result<[f64
 
 /// Floating tacks (T79): at each of `spans` along `path` (from its start, mm) a dome, the half of
 /// the ellipsoid tacks on parts are ([`crate::weld_tack`]: the span's length along the path,
-/// `radius` across) standing on the sketch on its `up` side.
+/// `radius` across) standing on the sketch on its `up` side. On a bend it follows the path
+/// ([`bent_tack`], B27-6), and so it does over a corner ([`turned_tack`]); on a closed path a span may lie over
+/// the start. And the places in `spans` of those the kernel does not bend: each is the straight dome, laid on past
+/// the corner or the bend.
 ///
 /// # Errors
 /// [`FloatRefusal::Invalid`] for a radius that is not finite and positive; as [`float_weld`]'s for
 /// the path; the kernel's refusals otherwise.
-pub fn float_tacks(path: &[PathSeg], up: [f64; 3], spans: &[[f64; 2]], radius: f64) -> Result<Vec<Body>> {
+pub fn float_tacks(path: &[PathSeg], up: [f64; 3], spans: &[[f64; 2]], radius: f64) -> Result<(Vec<Body>, Vec<usize>)> {
     if !(radius.is_finite() && radius > 0.0) {
         return Err(FloatRefusal::Invalid("a tack's radius must be finite and positive"));
     }
     let (path, _) = lines_and_arcs(path)?;
-    let axis = |v: Vec3, k: f64| [v.x * k, v.y * k, v.z * k, 0.0];
+    let mut spans = spans.to_vec();
+    if closes(&path)? {
+        // (told where they are laid)
+        crate::weld_tack::cut_to_ring(&mut spans, path_length(&path)?);
+    }
     let _repeats = crate::weld_repeat::Repeats::start();
-    let mut out = Vec::with_capacity(spans.len());
-    for &[a, b] in spans {
-        let middle = (a + b) / 2.0;
+    let (mut out, mut straight) = (Vec::with_capacity(spans.len()), Vec::new());
+    for (i, &[a, b]) in spans.iter().enumerate() {
+        let (low, high) = (on_path(&path, a)?, on_path(&path, b)?);
+        let (middle, half) = (on_path(&path, (a + b) / 2.0)?, (b - a) / 2.0);
         let (p, along) = station(&path, middle)?;
         let [t, n] = affine::orthonormal_axes(along.into(), up_at(&path, up, middle, false)?)?;
         let (t, n): (Vec3, Vec3) = (t.into(), n.into());
-        let left = left_of(t, n)?;
-        let at = crate::weld_repeat::frame([t.into(), left.into(), n.into()], p.into());
-        out.push(crate::weld_repeat::body("floating tack", &[b - a, radius], &at, || {
-            let place = [axis(t, (b - a) / 2.0), axis(left, radius), axis(n, radius), [p.x, p.y, p.z, 1.0]];
-            let ball = profiles::ball([0.0; 3], 1.0, Some(&place))?;
-            let plane = Plane::from_normal(p, n).ok_or(FloatRefusal::Invalid("a sketch plane the kernel cannot make"))?;
-            half_space(&ball, &plane, true)?.0.ok_or(FloatRefusal::Invalid("a tack with nothing on the sketch's side"))
-        })?);
+        let strays = |s: f64, off: f64| station(&path, s).is_ok_and(|(q, _)| len(q - (p + t * off)) > SMOOTH_TOL);
+        if strays(low, -half) || strays(high, half) {
+            // (a closed path's start may lie within it)
+            let part = if low < high {
+                sub_path(&path, [low, high])?
+            } else {
+                [[low, path_length(&path)?], [0.0, high]].into_iter().flat_map(|span| sub_path(&path, span).unwrap_or_default()).collect()
+            };
+            let up = up_at(&path, up, low, true)?;
+            if let Ok(tack) = tack_over(&part, up, TackAcross { radius, side: None }) {
+                out.push(tack);
+                continue;
+            }
+            // (the straight dome where the bend is tighter than the tack is wide)
+            straight.push(i);
+        }
+        out.push(straight_tack(p, t, n, (b - a) / 2.0, radius)?);
     }
-    Ok(out)
+    Ok((out, straight))
+}
+
+/// What a tack is across its path: a half disc `radius` high over it, or against a wall along the path only the
+/// half of it on one `side`, left of the path (`1.0`) or right of it (`-1.0`).
+#[derive(Clone, Copy)]
+pub(crate) struct TackAcross {
+    pub radius: f64,
+    pub side: Option<f64>,
+}
+
+/// One tack along the whole of `part` (lines and arcs, `up` at its start), round its corners ([`turned_tack`]) and
+/// along its bends ([`bent_tack`]).
+///
+/// # Errors
+/// As [`bent_tack`]'s.
+pub(crate) fn tack_over(part: &[PathSeg], up: [f64; 3], across: TackAcross) -> Result<Body> {
+    tack_there(part, up, across).or_else(|refused| tack_brought_there(part, up, across).map_err(|_| refused))
+}
+
+/// [`tack_over`], built in the frame of its own start and moved to its place: the kernel refuses a tack at one place that it
+/// builds at another (W948), and there the numbers are the same wherever the parts stand.
+fn tack_brought_there(part: &[PathSeg], up: [f64; 3], across: TackAcross) -> Result<Body> {
+    let (start, along) = station(part, 0.0)?;
+    let [t, n] = affine::orthonormal_axes(along.into(), up)?;
+    let axes = [t, left_of(t.into(), n.into())?.into(), n];
+    let back = affine::inverse(&crate::weld_repeat::frame(axes, [0.0; 3]))?;
+    let turned = |v: Vec3| Vec3::from(affine::apply_point(&back, v.into()));
+    let own = part.iter().map(|piece| piece.mapped(|p| turned(p - start), turned)).collect::<Option<Vec<_>>>();
+    let own = own.ok_or(FloatRefusal::Invalid("a tack's path that cannot be moved"))?;
+    let tack = tack_there(&own, [0.0, 0.0, 1.0], across)?;
+    Ok(solidcraft_kernel::transform_matrix(&tack, crate::weld_repeat::frame(axes, start.into()))?)
+}
+
+/// [`tack_over`] at its place.
+fn tack_there(part: &[PathSeg], up: [f64; 3], across: TackAcross) -> Result<Body> {
+    // (refused by the kernel from one end, the same tack from the other, before one cut halfway round, W675)
+    let turned = turned_tack(part, up, across, false)
+        .or_else(|_| from_the_other_end(part, up, across).and_then(|(part, up, across)| turned_tack(&part, up, across, false)))
+        .or_else(|_| turned_tack(part, up, across, true));
+    turned.and_then(|turned| turned.map_or_else(|| bent_tack(part, up, across), Ok))
+}
+
+/// The tack on `part` run the other way: its pieces from the last back to the first, the up where it then starts,
+/// and its side seen from there.
+fn from_the_other_end(part: &[PathSeg], up: [f64; 3], across: TackAcross) -> Result<(Vec<PathSeg>, [f64; 3], TackAcross)> {
+    let end = up_at(part, up, path_length(part)?, false)?;
+    let back = |piece: &PathSeg| match *piece {
+        PathSeg::Line { a, b } => Ok(PathSeg::Line { a: b, b: a }),
+        PathSeg::Arc { center, axis, angle, .. } => {
+            let (a, _) = station(std::slice::from_ref(piece), piece_length(piece)?)?;
+            Ok(PathSeg::Arc { a, center, axis, angle: -angle })
+        }
+        PathSeg::Curve { .. } | PathSeg::Bezier(_) => Err(FloatRefusal::Invalid("a free curve left in a weld's path")),
+    };
+    let pieces = part.iter().rev().map(back).collect::<Result<Vec<_>>>()?;
+    Ok((pieces, end, TackAcross { side: across.side.map(|side| -side), ..across }))
+}
+
+/// A tack on a line: the dome `half` to each side of `p` along `t` and `radius` across it, standing on the
+/// side of `n` (both unit, square to each other).
+fn straight_tack(p: Vec3, t: Vec3, n: Vec3, half: f64, radius: f64) -> Result<Body> {
+    let axis = |v: Vec3, k: f64| [v.x * k, v.y * k, v.z * k, 0.0];
+    let left = left_of(t, n)?;
+    let at = crate::weld_repeat::frame([t.into(), left.into(), n.into()], p.into());
+    crate::weld_repeat::body("floating tack", &[2.0 * half, radius], &at, || {
+        let place = [axis(t, half), axis(left, radius), axis(n, radius), [p.x, p.y, p.z, 1.0]];
+        let ball = profiles::ball([0.0; 3], 1.0, Some(&place))?;
+        let plane = Plane::from_normal(p, n).ok_or(FloatRefusal::Invalid("a sketch plane the kernel cannot make"))?;
+        half_space(&ball, &plane, true)?.0.ok_or(FloatRefusal::Invalid("a tack with nothing on the sketch's side"))
+    })
+}
+
+/// The half disc a tack's section is, `radius` high, its flat side across the path; or the half of it on one `side`
+/// ([`TackAcross`]).
+fn half_disc(radius: f64, side: Option<f64>) -> Region2 {
+    let quarter = |start: f64| Seg2::Arc { center: Vec2::ZERO, radius, start, sweep: std::f64::consts::FRAC_PI_2 };
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let (left, right) = (quarter(0.0), quarter(std::f64::consts::FRAC_PI_2));
+    let segs = match side {
+        None => vec![line([-radius, 0.0], [radius, 0.0]), left, right],
+        Some(side) if side > 0.0 => vec![line([0.0; 2], [radius, 0.0]), left, line([0.0, radius], [0.0; 2])],
+        Some(_) => vec![line([-radius, 0.0], [0.0; 2]), line([0.0; 2], [0.0, radius]), right],
+    };
+    Region2 { outer: Loop2 { segs }, holes: Vec::new() }
+}
+
+/// A tack over corners of its path (AlexanderMech, 24 Dec 2026: it stays where it was set and bends round the corner):
+/// on each smooth stretch of `part` what lies there of the whole tack, laid as if the path ran straight on past
+/// that stretch, its corners closed on the outside as a bead's are ([`corner`]); inside a corner the two
+/// only meet. `part` is the tack's length of the path, `up` at its start. `None` where it has no corner.
+///
+/// Where a corner lies in the middle of the tack the two sides are alike and touch all along where they meet:
+/// they are cut halfway round the corner there, as one shape (`mitred`: at every corner between lines). Not where all
+/// of the section lies outside the corner, against walls or up round an edge: the sides share nothing there.
+/// A tack shorter than it is wide is higher across its path than along it, so there each side is the higher one
+/// before that cut, not past it: cut halfway round, the two would lose weld (W614). Each is kept in two pieces, what
+/// lies clear of the other and its half of what both would fill, so they meet flat there as well.
+/// With the corner `m` past the tack's middle (half length `h`, `radius` `r`) both sides are as high in a plane
+/// alongside that cut, `2 m r² / (h² - r²)` further on: `mitred` then keeps each in two pieces up to there (W679).
+///
+/// # Errors
+/// As [`bent_tack`]'s.
+// shortcut: where a path doubles straight back on itself the end of the turn stays square; round it when one is met
+fn turned_tack(part: &[PathSeg], up: [f64; 3], across: TackAcross, mitred: bool) -> Result<Option<Body>> {
+    let TackAcross { radius, side } = across;
+    const NOTHING: FloatRefusal = FloatRefusal::Invalid("a tack with nothing left of it beside a corner");
+    let zone = profiles::zone_tolerance()?;
+    let way = |path: &[PathSeg], s: f64| -> Result<(Vec3, Vec3)> {
+        let (p, along) = station(path, s)?;
+        Ok((p, along * (1.0 / len(along))))
+    };
+    let lines = |stretch: &[PathSeg]| stretch.iter().all(|piece| matches!(piece, PathSeg::Line { .. }));
+    let mut stretches: Vec<Vec<PathSeg>> = Vec::new();
+    for piece in part {
+        let next = way(std::slice::from_ref(piece), 0.0)?.1;
+        let before = match stretches.last() {
+            Some(stretch) => Some(way(stretch, path_length(stretch)?)?.1),
+            None => None,
+        };
+        // (a turn that moves no point of the tack by more than the zone tolerance is none, as for a bead)
+        match stretches.last_mut() {
+            Some(stretch) if before.is_some_and(|t| 2.0 * radius * len(next - t) <= zone) => stretch.push(*piece),
+            _ => stretches.push(vec![*piece]),
+        }
+    }
+    if stretches.len() < 2 {
+        return Ok(None);
+    }
+    let whole = path_length(part)?;
+    let half = whole / 2.0;
+    let mut bodies = Vec::new();
+    // the up and the place along the tack where the stretch starts, and what the corner there cuts off it: a
+    // point of each plane and the way to the side kept
+    let (mut up, mut from) = (up, 0.0);
+    let mut cut: Vec<(Vec3, Vec3)> = Vec::new();
+    // the two pieces that corner leaves of it, where the tack is shorter than it is wide: by the way each keeps
+    let mut halved: Option<Vec<Vec<(Vec3, Vec3)>>> = None;
+    for (k, stretch) in stretches.iter().enumerate() {
+        let long = path_length(stretch)?;
+        let ((start, t), (end, on)) = (way(stretch, 0.0)?, way(stretch, long)?);
+        let after = stretches.get(k + 1);
+        let mut cuts = std::mem::take(&mut cut);
+        let mut pieces = halved.take();
+        let mut body = if lines(stretch) {
+            let [t, n] = affine::orthonormal_axes(t.into(), up)?;
+            let t = Vec3::from(t);
+            if let Some(side) = side {
+                cuts.push((start, left_of(t, n.into())? * side));
+            }
+            straight_tack(start + t * (half - from), t, n.into(), half, radius)?
+        } else {
+            let mut path = stretch.clone();
+            if k > 0 {
+                path.insert(0, PathSeg::Line { a: start - t * from, b: start });
+            }
+            if after.is_some() {
+                path.push(PathSeg::Line { a: end, b: end + on * (whole - from - long) });
+            }
+            bent_tack(&path, up, across)?
+        };
+        from += long;
+        if let Some(after) = after {
+            let next = way(after, 0.0)?.1;
+            cuts.push((end, -on));
+            cut.push((end, next));
+            let [_, n] = affine::orthonormal_axes(on.into(), up_at(stretch, up, long, false)?)?;
+            up = n;
+            // how high the tack is at the corner: its half ellipse there
+            let off = (from - half) / half;
+            let high = radius * (1.0 - off * off).max(0.0).sqrt();
+            let (mut apart, mut inside) = (false, false);
+            if let Corner::Turned { up: turned, fill, outside, .. } = corner(&half_disc(high, side), end, on, n.into(), next, zone)? {
+                up = turned.into();
+                inside = fill.is_empty();
+                bodies.extend(fill);
+                apart = outside;
+            }
+            let halfway = on + next;
+            let middle = (from - half).abs() <= zone;
+            if !apart && (mitred || middle) && lines(stretch) && lines(after) && len(halfway) > 1e-9 {
+                if middle && (mitred || half + zone >= radius) {
+                    cuts.push((end, -halfway));
+                    cut.push((end, halfway));
+                } else {
+                    // over 0 where the path turns by more than a right angle
+                    let sharp = len(next - on) - len(halfway);
+                    // (a section all inside such a corner has nothing clear of the other side's)
+                    let clear = !inside || sharp < -1e-9;
+                    // where both are as high, no further off than the tack reaches, and the way to the first one's part
+                    let beside = 2.0 * (from - half) * radius * radius / (half * half - radius * radius);
+                    let far = 4.0 * (half + radius);
+                    let level = if middle { end } else { end + halfway * (beside.clamp(-far, far) / (len(halfway) * len(halfway))) };
+                    let higher = if half >= radius { -halfway } else { halfway };
+                    let keeps = |own: Vec3, shared: Vec3| match (clear, middle) {
+                        (false, _) => vec![vec![(level, shared)]],
+                        (true, true) => vec![vec![(end, own)], vec![(level, shared)]],
+                        (true, false) => vec![vec![(end, own)], vec![(end, -own), (level, shared)]],
+                    };
+                    pieces = Some(keeps(-next, higher));
+                    halved = Some(keeps(on, -higher));
+                    // (between walls that close on each other each side ends at the other one's wall)
+                    if let Some(side) = side
+                        && sharp > 1e-9
+                    {
+                        cuts.push((end, left_of(next, Vec3::from(up))? * side));
+                        cut.push((end, left_of(on, n.into())? * side));
+                    }
+                }
+            }
+        }
+        for (at, keep) in cuts {
+            let plane = Plane::from_normal(at, keep).ok_or(NOTHING)?;
+            body = half_space(&body, &plane, true)?.0.ok_or(NOTHING)?;
+        }
+        match pieces {
+            None => bodies.push(body),
+            Some(pieces) => {
+                for planes in pieces {
+                    let mut piece = Some(body.clone());
+                    for (at, keep) in planes {
+                        let plane = Plane::from_normal(at, keep).ok_or(NOTHING)?;
+                        piece = match piece {
+                            Some(piece) => half_space(&piece, &plane, true)?.0,
+                            None => None,
+                        };
+                    }
+                    // (none where one side is the higher all through what both would fill)
+                    bodies.extend(piece);
+                }
+            }
+        }
+    }
+    Ok(Some(united(&bodies)?))
+}
+
+/// The place `s` mm along `path` (lines and arcs, [`exact_path`]): on a closed one past its start or its end
+/// too, round it.
+///
+/// # Errors
+/// As [`station`]'s.
+pub(crate) fn on_path(path: &[PathSeg], s: f64) -> Result<f64> {
+    let length = path_length(path)?;
+    let past = !(0.0..=length).contains(&s);
+    Ok(if past && closes(path)? { s.rem_euclid(length) } else { s })
+}
+
+/// Whether `path` (lines and arcs, [`exact_path`]) ends where it starts.
+///
+/// # Errors
+/// As [`station`]'s.
+pub(crate) fn closes(path: &[PathSeg]) -> Result<bool> {
+    Ok(len(station(path, path_length(path)?)?.0 - station(path, 0.0)?.0) <= profiles::zone_tolerance()?)
+}
+
+/// A tack on a bend, along the whole of `part` (tangent lines and arcs, `up` at its start): its section `across`
+/// the path, grown from a small tip at one end and back to one at the other as the
+/// ellipsoid of [`float_tacks`] does, so along a line it is that dome.
+///
+/// # Errors
+/// [`FloatRefusal::Invalid`] for a bend tighter than the tack is wide; the kernel's refusals otherwise.
+fn bent_tack(part: &[PathSeg], up: [f64; 3], TackAcross { radius, side }: TackAcross) -> Result<Body> {
+    let (at, along) = station(part, 0.0)?;
+    let [t, n] = affine::orthonormal_axes(along.into(), up)?;
+    let plane = section_plane(at, t.into(), n.into())?;
+    let across = half_disc(radius, side);
+    let length = path_length(part)?;
+    let build = || {
+        sweep_smooth(&plane, &across, part, SMOOTH_TOL, [PathEnd::Round(length / 2.0); 2])?
+            .ok_or(FloatRefusal::Invalid("a tack on a bend tighter than it is wide"))
+    };
+    // round one arc every tack as long is the same body, moved
+    let [PathSeg::Arc { center, .. }] = *part else { return build() };
+    let centre = plane.to_local(center);
+    let frame = crate::weld_repeat::frame([t, plane.x.into(), n], at.into());
+    crate::weld_repeat::body("bent floating tack", &[length, radius, centre.x, centre.y, side.unwrap_or(0.0)], &frame, build)
 }
 
 /// A floating surfacing layer (T79): the region the closed `path` bounds, in the plane through
@@ -1042,6 +1665,30 @@ pub fn float_layer(path: &[PathSeg], up: [f64; 3], thickness: f64) -> Result<Bod
     if !(thickness.is_finite() && thickness > 0.0) {
         return Err(FloatRefusal::Invalid("a layer's thickness must be finite and positive"));
     }
+    let (plane, region) = layer_region(path, up)?;
+    Ok(extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, thickness)?)
+}
+
+/// Whether one of the closed `paths` lies inside another in its plane: which of them is the hole is
+/// the sketch's contour to say, not a layer's on each.
+///
+/// # Errors
+/// As [`layer_region`]'s for each path.
+pub fn one_within_another(paths: &[Vec<PathSeg>], up: [f64; 3]) -> Result<bool> {
+    let zone = profiles::zone_tolerance()?;
+    let flat = paths.iter().map(|path| layer_region(path, layer_up(path, up)?)).collect::<Result<Vec<_>>>()?;
+    let within = |k: usize, p: Vec3| {
+        flat.iter().enumerate().any(|(j, (plane, region))| j != k && plane.height(p).abs() <= zone && region.contains(plane.to_local(p)))
+    };
+    Ok(paths.iter().enumerate().any(|(k, path)| path.first().is_some_and(|piece| within(k, piece.start()))))
+}
+
+/// The region the closed `path` bounds ([`float_layer`]), on the plane through its start whose
+/// normal is `up`.
+///
+/// # Errors
+/// As [`float_layer`]'s for its path.
+pub fn layer_region(path: &[PathSeg], up: [f64; 3]) -> Result<(Plane, Region2)> {
     let (path, _) = lines_and_arcs(path)?;
     let zone = profiles::zone_tolerance()?;
     let (origin, along) = station(&path, 0.0)?;
@@ -1050,7 +1697,7 @@ pub fn float_layer(path: &[PathSeg], up: [f64; 3], thickness: f64) -> Result<Bod
     let plane = Plane { origin, x: t, y: left_of(t, n)? };
     let flat = |v: Vec3| -> Result<Vec2> {
         if plane.height(v).abs() > zone {
-            return Err(FloatRefusal::Invalid("a surfacing layer's profile leaves the sketch's plane"));
+            return Err(FloatRefusal::Invalid("a surfacing layer's profile does not lie in one plane"));
         }
         Ok(plane.to_local(v))
     };
@@ -1081,7 +1728,7 @@ pub fn float_layer(path: &[PathSeg], up: [f64; 3], thickness: f64) -> Result<Bod
 }
 
 /// `wall` with x scaled by `sx` and y by `sy` (each 1 or -1).
-fn mirrored(wall: &[Seg2], sx: f64, sy: f64) -> Vec<Seg2> {
+pub(crate) fn mirrored(wall: &[Seg2], sx: f64, sy: f64) -> Vec<Seg2> {
     let m = |p: Vec2| Vec2::new(sx * p.x, sy * p.y);
     wall.iter()
         .map(|&seg| match seg {
@@ -1192,9 +1839,9 @@ enum Corner {
     Straight,
     /// The path doubles back.
     UTurn,
-    /// The frame turned: its new `up`, the bodies that close the outside of the bend, and the
-    /// angle where the turn left the section's plane.
-    Turned { up: Vec3, fill: Vec<Body>, out_of_plane: Option<f64> },
+    /// The frame turned: its new `up`, the bodies that close the outside of the bend, the
+    /// angle where the turn left the section's plane, and whether all of the section lies `outside` the bend.
+    Turned { up: Vec3, fill: Vec<Body>, out_of_plane: Option<f64>, outside: bool },
 }
 
 /// The corner at `at` from direction `t` (unit, with unit `up` square to it) to `next` (unit):
@@ -1226,22 +1873,15 @@ fn corner(region: &Region2, at: Vec3, t: Vec3, up: Vec3, next: Vec3, zone: f64) 
         return Ok(Corner::Straight);
     }
     let far = 10.0 * most + 10.0;
-    let half = Region2 {
-        outer: Loop2::polygon(&[
-            Vec2::new(-far * a.x, -far * a.y),
-            Vec2::new(far * a.x, far * a.y),
-            Vec2::new(far * (a.x + forward.x), far * (a.y + forward.y)),
-            Vec2::new(far * (forward.x - a.x), far * (forward.y - a.y)),
-        ]),
-        holes: Vec::new(),
-    };
+    let half = Region2 { outer: Loop2::polygon(&[a * -far, a * far, (a + forward) * far, (forward - a) * far]), holes: Vec::new() };
     let ahead = planar_regions_boolean(std::slice::from_ref(region), &[half], BoolOp::Intersect, zone.clamp(1e-9, 1.0))?;
     let mut fill = Vec::new();
     for part in &ahead {
         fill.extend(revolve_whole(&plane, std::slice::from_ref(part), Vec2::ZERO, a, angle)?);
     }
     let in_plane = len(axis - up) <= 1e-9 || len(axis + up) <= 1e-9;
-    Ok(Corner::Turned { up: turned_up, fill, out_of_plane: (!in_plane).then_some(angle) })
+    let outside = reach(region, Vec2::new(-forward.x, -forward.y))? <= zone;
+    Ok(Corner::Turned { up: turned_up, fill, out_of_plane: (!in_plane).then_some(angle), outside })
 }
 
 /// The turn from direction `t` to `next` (both unit, neither along the other): its axis, square to
@@ -1278,7 +1918,7 @@ fn left_of(t: Vec3, up: Vec3) -> Result<Vec3> {
 /// overstate a convex fillet face's flat arc several times over: FP09, a 5 read as reaching 17.95,
 /// refused on bends it fits and its tapered ends cut back 20 mm).
 fn reach(region: &Region2, u: Vec2) -> Result<f64> {
-    let along = |p: Vec2| p.x * u.x + p.y * u.y;
+    let along = |p: Vec2| cad_geom::section_points::leaning(p, u);
     let tau = std::f64::consts::TAU;
     let mut most = f64::NEG_INFINITY;
     for seg in region.loops().flat_map(|l| &l.segs) {
@@ -1296,7 +1936,11 @@ fn reach(region: &Region2, u: Vec2) -> Result<f64> {
                     end(start).max(end(start + sweep))
                 }
             }
-            _ => return Err(FloatRefusal::Invalid("a section bounded by curves other than lines and arcs")),
+            // (a pass's round edges)
+            _ => {
+                let whole = affine::region_extent_along(region, u, 1e-9);
+                return whole.map(|(_, most)| most).ok_or(FloatRefusal::Invalid("a section the kernel cannot measure"));
+            }
         });
     }
     Ok(most)

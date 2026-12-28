@@ -54,6 +54,10 @@ use solidcraft_kernel::{
     plane_section_regions, revolve, sweep_smooth, sweep_with, transform_matrix,
 };
 
+use crate::weld_float::FloatRun;
+
+mod drifting;
+
 /// The most layers a layout may have, and the most passes in one layer.
 pub const MAX_LAYERS: usize = 20;
 pub const MAX_PASSES_PER_LAYER: u32 = 20;
@@ -412,6 +416,13 @@ impl Section {
         }
     }
 
+    /// The section of the floating weld that is `region`, in `from`'s coordinates, carried as `run`
+    /// runs: laid out in `frame`, the same plane with its axes turned in it.
+    #[must_use]
+    pub(crate) fn floating(frame: &Plane, from: &Plane, region: &Region2, run: FloatRun) -> Self {
+        Self { plane: *frame, regions: vec![turned_axes(region, from, frame)], run: Run::Floating { from: *from, run: Box::new(run) }, down: false }
+    }
+
     /// The section of the weld that is `region` (in `plane`'s coordinates) turned a whole turn about
     /// the line through the plane's origin along `axis`: [`Section::ring`]'s, the ring not needed.
     #[must_use]
@@ -672,11 +683,29 @@ impl Section {
             }
             Run::Ring { origin, axis } => joined(revolve(&self.plane, regions, *origin, *axis, TAU)?),
             Run::Arc { origin, axis, sweep } => joined(revolve(&self.plane, regions, *origin, *axis, *sweep)?),
+            Run::Floating { from, run } => {
+                let mut made = Vec::new();
+                for region in regions {
+                    let bodies = run.pass(&turned_axes(region, &self.plane, from));
+                    made.extend(bodies.map_err(|e| KernelError::Failed(e.to_string()))?);
+                }
+                joined(made)
+            }
             Run::Swept { path } => {
                 joined(regions.iter().map(|r| sweep_with(&self.plane, r, path, &SweepOptions::default())).collect::<std::result::Result<_, _>>()?)
             }
         }
     }
+}
+
+/// `region`, in the coordinates of `from`, in those of `to`: one plane, its axes turned about its origin.
+fn turned_axes(region: &Region2, from: &Plane, to: &Plane) -> Region2 {
+    use cad_geom::profile::{ArcMap, Seg2Geom as _};
+    use cad_geom::{about_line::lean, section_points::leaning};
+    let [x, y] = [to.x, to.y].map(|axis| Vec2::new(lean(from.x, axis), lean(from.y, axis)));
+    let map = |p: Vec2| Vec2::new(leaning(p, x), leaning(p, y));
+    let turned = |l: &Loop2| Loop2 { segs: l.segs.iter().map(|s| s.mapped(map, ArcMap::rigid(map))).collect() };
+    Region2 { outer: turned(&region.outer), holes: region.holes.iter().map(turned).collect() }
 }
 
 /// How far `regions` reach along the unit `d`, from and to.

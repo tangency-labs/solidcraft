@@ -205,6 +205,76 @@ fn a_collar_past_the_face_s_edge_is_refused_with_the_diameter_that_fits() {
     assert!(matches!(got, Err(StudRefusal::CollarPastEdge { fits }) if (fits - 6.0).abs() < 1e-6), "{got:?}");
 }
 
+/// The metal between the plane of a collar's foot and a bar of radius `big`, over the ring from `r` to `ro`: the integral
+/// of big - root(big² - y²), y = rho sin(phi), by the midpoint rule.
+fn under(big: f64, r: f64, ro: f64) -> f64 {
+    let n = 400_u32;
+    let (step, turn) = ((ro - r) / f64::from(n), 2.0 * PI / f64::from(n));
+    let mut sum = 0.0;
+    for i in 0..n {
+        let rho = r + step * (f64::from(i) + 0.5);
+        for k in 0..n {
+            let y = rho * (turn * (f64::from(k) + 0.5)).det_sin();
+            sum += rho * (big - (big * big - y * y).sqrt());
+        }
+    }
+    sum * step * turn
+}
+
+/// w831: a stud of 10 on a bar of radius 30: the flat collar (13 across, 4 high, 144.8021 mm3) and under it the metal
+/// down to the bar, 15.2957 mm3 ([`under`]; by hand to second order y² / 60 over the ring, pi (6.5⁴ - 5⁴) / 240 = 15.185).
+/// The same at a point, from the foot edge, from the side, and of a stud cut to the bar. On a bar of radius 9 the
+/// collar passes an eighth of a turn (6.5 > 6.364): refused.
+#[test]
+fn a_stud_on_a_round_bar_has_its_collar_down_to_the_bar_w831() {
+    let bar = |r: f64| cylinder(Vec3::new(-40.0, 0.0, -r), Vec3::new(1.0, 0.0, 0.0), r, 80.0).unwrap();
+    let crest = |bar: &Body| bar.face_hits_by_ray([0.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap()[0].face;
+    let (thick, thin) = (bar(30.0), bar(9.0));
+    let on = crest(&thick);
+    let want = collar_volume(10.0, StudCollar { outer: 13.0, height: 4.0 }) + under(30.0, 5.0, 6.5);
+    let set = WeldSettings::default();
+    let upright = |from: f64| cylinder(Vec3::new(0.0, 0.0, from), Vec3::new(0.0, 0.0, 1.0), 5.0, 14.0 - from).unwrap();
+    let whole = upright(0.0);
+    let cut = boolean(&upright(-5.0), &thick, BoolOp::Cut).unwrap().unwrap();
+    let from_side = |stud: &Body| stud_site_from_side(stud, side(stud), &thick, on, StudProcess::DrawnArc, None, &set, Level::C).unwrap();
+    let cases = [
+        ("point", stud_site_at_point(&thick, on, [0.0; 3], 10.0, StudProcess::DrawnArc, None, &set, Level::C).unwrap()),
+        ("edge", stud_site_from_edge(&whole, foot_edge(&whole, 0.0), &thick, on, StudProcess::DrawnArc, None, &set, Level::C).unwrap()),
+        ("side", from_side(&whole)),
+        ("cut to the bar", from_side(&cut)),
+    ];
+    for (what, s) in &cases {
+        check(&s.body, what);
+        close(volume(&s.body), want, 1e-5, what);
+        assert!(s.notices.is_empty(), "{what}: {:?}", s.notices);
+        let bb = s.body.exact_bounds().unwrap();
+        let low = (900.0_f64 - 6.5 * 6.5).sqrt() - 30.0;
+        assert!((bb.max.z - 4.0).abs() < 1e-6 && (bb.min.z - low).abs() < 1e-4, "{what}: {bb:?}");
+    }
+    let got = stud_site_at_point(&thin, crest(&thin), [0.0; 3], 10.0, StudProcess::DrawnArc, None, &set, Level::C);
+    assert!(matches!(got, Err(StudRefusal::FaceTooTight)), "{got:?}");
+}
+
+/// w831: inside a hollow of radius 40 the wall rises beside the stud and ends the collar: of the flat collar's 144.8021
+/// mm3 it takes what lies under the wall, 11.3834 of the 11.4352 there ([`under`]; the rest is over the collar's low toe).
+/// 4 high still, its foot on the wall. 1 mm off the wall it is told so.
+#[test]
+fn a_stud_inside_a_round_hollow_ends_at_its_wall_w831() {
+    let block = box_solid(Vec3::new(-30.0, -50.0, -50.0), Vec3::new(30.0, 50.0, 50.0)).unwrap();
+    let hole = cylinder(Vec3::new(-31.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 40.0, 62.0).unwrap();
+    let hollow = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+    let wall = hollow.face_hits_by_ray([0.0; 3], [0.0, 0.0, -1.0]).unwrap()[0].face;
+    let on =
+        |z: f64| stud_site_at_point(&hollow, wall, [0.0, 0.0, z], 10.0, StudProcess::DrawnArc, None, &WeldSettings::default(), Level::C).unwrap();
+    let s = on(-40.0);
+    check(&s.body, "in a hollow");
+    close(volume(&s.body), collar_volume(10.0, StudCollar { outer: 13.0, height: 4.0 }) - 11.3834, 1e-5, "in a hollow");
+    let bb = s.body.exact_bounds().unwrap();
+    assert!((bb.min.z + 40.0).abs() < 1e-4 && (bb.max.z + 36.0).abs() < 1e-6, "{bb:?}");
+    let off = on(-39.0);
+    assert!(matches!(off.notices[..], [StudNotice::Gap { by }] if (by - 1.0).abs() < 1e-9), "{:?}", off.notices);
+}
+
 #[test]
 fn a_leaning_stud_builds_round_its_axis_with_a_notice() {
     let plate = box_solid(Vec3::new(-15.0, -15.0, -4.0), Vec3::new(15.0, 15.0, 0.0)).unwrap();

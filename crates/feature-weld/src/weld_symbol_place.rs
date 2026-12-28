@@ -403,7 +403,8 @@ pub fn float_tie(settings: &WeldSettings, path: &crate::weld_float::FloatPath) -
     };
     let run = [[a.x, a.y, a.z], [b.x, b.y, b.z]];
     let lift = if settings.flip_up { -1.0 } else { 1.0 };
-    Tie::new(run, path.up.map(|v| v * lift))
+    let up = crate::weld_float::start_up(path.paths.first()?, path.up).unwrap_or(path.up);
+    Tie::new(run, up.map(|v| v * lift))
 }
 
 /// Where each spot of a spot weld is, in pick order: a tie at each saved point, leader from

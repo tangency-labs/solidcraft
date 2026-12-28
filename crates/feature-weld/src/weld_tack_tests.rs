@@ -501,6 +501,108 @@ fn a_gap_wider_than_the_tack_or_a_part_reaching_into_the_other_is_refused() {
     assert!(matches!(got, Err(TackRefusal::Gap { tack: 0, gap, .. }) if (gap + 1.0).abs() < 1e-6), "{got:?}");
 }
 
+/// W538: a post 40 square on a plate, a tack of 10 with its middle on the corner of two sides of its foot. It bends
+/// round it: the quarter ellipsoid cut in half there, and between the halves an eighth of the ball of radius r,
+/// 1/6 π r³; from 15 along the first side to 5 up the second. The post 0.5 off the plate (W679): the same round the
+/// middle of the gap, c = 0.25 over the plate, and down to it: ½ π 5 r (⅔ r + c - c³ / 3r²) and ¼ π (⅔ r³ + r² c - c³ / 3),
+/// 146.08; the gap is told. A foot cut askew, 0.5 off at that side and 4.5 at the far one: not bent, but whole on
+/// the first side, 5 back, and told.
+#[test]
+fn a_tack_over_a_foot_s_corner_bends_round_it_or_is_told_w538() {
+    let plate = bx([-50.0, -50.0, -8.0], [50.0, 50.0, 0.0]);
+    let floor = face_at(&plate, [0.0, -35.0, 0.0]);
+    let tack = |z: f64, far: f64| {
+        let foot = [[-20.0, z], [20.0, far], [20.0, 60.0], [-20.0, 60.0]].map(|[y, z]| [-20.0, y, z]);
+        let sides: Vec<Curve> = (0..4).map(|k| line(foot[k], foot[(k + 1) % 4])).collect();
+        let post = profiles::extrude_curves(&sides, [1.0, 0.0, 0.0], 40.0, true).unwrap();
+        let side = |start: [f64; 3], end: [f64; 3], on: [f64; 3]| {
+            (TackJoint { path: vec![line(start, end)], faces: [(&plate, floor), (&post, face_at(&post, on))] }, false)
+        };
+        let corner = [20.0, -20.0, z];
+        let round = [side([-20.0, -20.0, z], corner, [0.0, -20.0, 30.0]), side(corner, [20.0, 20.0, far], [20.0, 0.0, 30.0])];
+        tacks_at(&round[0].0, &round, (vec![[35.0, 45.0]], Vec::new()), RADIUS).unwrap()
+    };
+    let bent = tack(0.0, 0.0);
+    assert!(bent.notices.is_empty(), "{:?}", bent.notices);
+    let want = quarter(10.0) + PI * RADIUS.det_powi(3) / 6.0;
+    assert!((vol(&bent.bodies[0]) - want).abs() < 1e-4 * want, "{} for {want}", vol(&bent.bodies[0]));
+    let b = bent.bodies[0].exact_bounds().unwrap();
+    let is = |got: f64, want: f64| assert!((got - want).abs() < 1e-3, "{got} for {want}: {b:?}");
+    is(b.min.x, 15.0);
+    is(b.max.x, 20.0 + RADIUS);
+    is(b.min.y, -20.0 - RADIUS);
+    is(b.max.y, -15.0);
+    is(b.min.z, 0.0);
+    is(b.max.z, RADIUS);
+    let [p, q] = bent.places[0];
+    assert!(len(sub(p, [15.0, -20.0, 0.0])) < 1e-6 && len(sub(q, [20.0, -15.0, 0.0])) < 1e-6, "{p:?} {q:?}");
+    let off = tack(0.5, 0.5);
+    assert!(matches!(off.notices[..], [TackNotice::Gap { tack: 0, gap }] if (gap - 0.5).abs() < 1e-6), "{:?}", off.notices);
+    let (r, c) = (RADIUS, 0.25_f64);
+    let want = PI / 2.0 * 5.0 * r * (2.0 * r / 3.0 + c - c.det_powi(3) / (3.0 * r * r))
+        + PI / 4.0 * (2.0 * r.det_powi(3) / 3.0 + r * r * c - c.det_powi(3) / 3.0);
+    assert!((vol(&off.bodies[0]) - want).abs() < 1e-4 * want, "{} for {want}", vol(&off.bodies[0]));
+    let b = off.bodies[0].exact_bounds().unwrap();
+    assert!(b.min.z.abs() < 1e-6 && (b.max.z - c - r).abs() < 1e-3 && (b.min.y + 20.0 + r).abs() < 1e-3, "{b:?}");
+    let off = tack(0.5, 4.5);
+    let told = |n: &TackNotice| matches!(n, TackNotice::NotRound { tack: 0, by: Some(by) } if (by - 5.0).abs() < 1e-9);
+    assert!(off.notices.iter().any(told), "{:?}", off.notices);
+    let b = off.bodies[0].exact_bounds().unwrap();
+    assert!((b.min.x - 10.0).abs() < 1e-3 && (b.max.x - 20.0).abs() < 1e-3, "{b:?}");
+}
+
+/// W679: the post above with its side at x 20 leaning, the tack as before over the corner of an upright side and that
+/// one. Between plate and wall lie 90° + `lean`: half of ⅔ 5 r² (π / 2 + `lean`) beside it, half of 30 π beside the
+/// upright one, 1/6 π r³ outside. Leaning out by 30°, 118.53; leaning in, 149.94 and the little of the first side's
+/// dome over the second's beside the post's edge, 150.06 summed on a fine grid.
+/// A post 3 square with a tack of 15 round it, 12: 11.95 long, told. Sides 3 √2 high, ⅓ π 5.975 18, and outside the
+/// corners 1.5 and 4.5 from its middle 1/6 π h³, h = 3 √2 √(1 - (s / 5.975)²): 207.93.
+#[test]
+fn a_tack_bends_round_a_leaning_wall_and_all_round_a_small_post_w679() {
+    let plate = bx([-50.0, -50.0, -8.0], [50.0, 50.0, 0.0]);
+    let floor = face_at(&plate, [0.0, -35.0, 0.0]);
+    for (lean, want) in [(-30.0_f64, 118.53), (30.0, 150.06)] {
+        let out = |z: f64| 20.0 - z * lean.to_radians().det_tan();
+        let front = [[-20.0, 0.0], [20.0, 0.0], [out(30.0), 30.0], [-20.0, 30.0]].map(|[x, z]| [x, -20.0, z]);
+        let sides: Vec<Curve> = (0..4).map(|k| line(front[k], front[(k + 1) % 4])).collect();
+        let post = profiles::extrude_curves(&sides, [0.0, 1.0, 0.0], 40.0, true).unwrap();
+        let side = |start: [f64; 3], end: [f64; 3], on: [f64; 3]| {
+            (TackJoint { path: vec![line(start, end)], faces: [(&plate, floor), (&post, face_at(&post, on))] }, false)
+        };
+        let corner = [20.0, -20.0, 0.0];
+        let round = [side([-20.0, -20.0, 0.0], corner, [0.0, -20.0, 15.0]), side(corner, [20.0, 20.0, 0.0], [out(15.0), 0.0, 15.0])];
+        let got = tacks_at(&round[0].0, &round, (vec![[35.0, 45.0]], Vec::new()), RADIUS).unwrap();
+        assert!(got.notices.is_empty(), "{lean}: {:?}", got.notices);
+        let v = vol(&got.bodies[0]);
+        assert!((v - want).abs() < 1e-3 * want, "{lean}: {v} for {want}");
+        assert!(got.bodies[0].exact_bounds().unwrap().min.z > -1e-6, "{lean}: in the plate");
+    }
+    let post = bx([0.0; 3], [3.0, 3.0, 40.0]);
+    let at = [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 3.0, 0.0], [0.0, 3.0, 0.0]];
+    let on = [[1.5, 0.0, 20.0], [3.0, 1.5, 20.0], [1.5, 3.0, 20.0], [0.0, 1.5, 20.0]];
+    let round = [0, 1, 2, 3]
+        .map(|k| (TackJoint { path: vec![line(at[k], at[(k + 1) % 4])], faces: [(&plate, floor), (&post, face_at(&post, on[k]))] }, false));
+    let got = tacks_at(&round[0].0, &round, (vec![[-6.0, 9.0]], Vec::new()), RADIUS).unwrap();
+    assert!(matches!(got.notices[..], [TackNotice::Cut { tack: 0, length }] if (length - 11.95).abs() < 1e-9), "{:?}", got.notices);
+    let outside = |s: f64| PI / 6.0 * (RADIUS * (1.0 - (s / 5.975) * (s / 5.975)).sqrt()).det_powi(3);
+    let want = PI / 3.0 * 5.975 * 18.0 + 2.0 * (outside(1.5) + outside(4.5));
+    assert!((vol(&got.bodies[0]) - want).abs() < 1e-3 * want, "{} for {want}", vol(&got.bodies[0]));
+}
+
+/// W679 (check10-rows-tacks.md): two bars 4 wide end to end, a tack of 10 on the top side, the bottom one the only other: it
+/// bends to none and is laid 4 long, told so once. It was told cut to 7.95, the two sides together, as well.
+#[test]
+fn a_tack_longer_than_a_splice_s_two_sides_is_told_cut_once_w679() {
+    let (a, b) = (bx([-20.0, 0.0, 0.0], [0.0, 4.0, 5.0]), bx([0.0, 0.0, 0.0], [20.0, 4.0, 5.0]));
+    let side = |z: f64| {
+        let faces = [(&a, face_at(&a, [-10.0, 2.0, z])), (&b, face_at(&b, [10.0, 2.0, z]))];
+        TackJoint { path: vec![line([0.0, 0.0, z], [0.0, 4.0, z])], faces }
+    };
+    let round = [(side(5.0), false), (side(0.0), true)];
+    let got = tacks_at(&round[0].0, &round, (vec![[-3.0, 7.0]], Vec::new()), RADIUS).unwrap();
+    assert!(matches!(got.notices[..], [TackNotice::Cut { tack: 0, length }] if (length - 4.0).abs() < 1e-9), "{:?}", got.notices);
+}
+
 /// T216: tacks across the gap of a stem lifted 1 off its plate follow both parts turned 37° about
 /// (1, 2, 3), moved by (10, -20, 5) and read back from their records.
 #[test]

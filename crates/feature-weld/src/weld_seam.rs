@@ -963,8 +963,11 @@ fn column_reach(sheets: &[&Body], on: &[SpotSheet], laid: &[Laid], width: f64) -
 /// The seam's column within `r` of the path `laid` seen along unit `u` (module docs), `reach`
 /// each way off the path's plane: each piece's outline extruded along `u`, united. `quarter`
 /// turns a quarter about `u`.
-fn column(laid: &[Laid], u: [f64; 3], quarter: &affine::Matrix, r: f64, reach: f64) -> Result<Body> {
-    let lift = scale(u, -reach);
+pub(crate) fn column(laid: &[Laid], u: [f64; 3], quarter: &affine::Matrix, r: f64, reach: f64) -> Result<Body> {
+    // made from the end nearer the model's origin: the other end's arcs carried there (a column that ends on
+    // the axis of a tube) keep the rounding of where they came from, more than their record allows there
+    let from = if affine::distance_along([0.0; 3], u, start_of(laid)?) < 0.0 { 1.0 } else { -1.0 };
+    let (lift, way) = (scale(u, from * reach), scale(u, -from));
     let bodies = laid
         .iter()
         .enumerate()

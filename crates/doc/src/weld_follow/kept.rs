@@ -578,7 +578,7 @@ pub(super) fn follow_corners(settings: &mut WeldSettings, parts: &[&ModelBody]) 
 }
 
 /// What ties the point `at` to the first of `parts` it is a corner of, else the first it lies on.
-fn tied(at: [f64; 3], parts: &[&ModelBody]) -> Option<FromEdges> {
+pub(super) fn tied(at: [f64; 3], parts: &[&ModelBody]) -> Option<FromEdges> {
     let at = Vec3::from(at);
     let lies_on = |b: &ModelBody| {
         let (_, face) = b.body.face_and_dist_at(at, TOUCH)?;
@@ -592,9 +592,8 @@ fn tied(at: [f64; 3], parts: &[&ModelBody]) -> Option<FromEdges> {
 
 /// Ties each fixed point of `settings` clicked just now, and each corner turned on its own, to the part it is a corner
 /// of, else the one it lies on, so it goes with that part: a part the weld is picked on first. Not a point its weld
-/// has as saved (`had`), nor one that was imported, which is a place in the world.
-// shortcut: a point of a sketch goes with the part it lies on, not with the sketch as that is changed; keep the sketch's
-// and the point's id when a design asks for it
+/// has as saved (`had`), nor one that was imported, which is a place in the world. (A tack's or a spot's at a point of a sketch
+/// goes with that first: [`super::tie_sketch_points`].)
 pub fn tie_points(settings: &mut WeldSettings, had: &[[f64; 3]], parts: &[&ModelBody]) {
     let picked: Vec<String> = settings.picks.values().flatten().filter_map(|p| p.body.clone()).collect();
     let mut order: Vec<&ModelBody> = parts.iter().copied().filter(|b| !b.body.is_mesh()).collect();

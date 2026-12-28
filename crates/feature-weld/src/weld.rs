@@ -266,6 +266,17 @@ pub struct FromCircle {
     /// Its centre, and the point 1 mm from there along its axis, in the part's own frame.
     pub axis: [[f64; 3]; 2],
 }
+/// The point of a sketch that a fixed point was put at ([`FromEdges::sketch`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FromSketch {
+    /// The sketch's feature id.
+    pub sketch: u64,
+    /// The point's id in it; a 3D curve's: the curve's id, a colon and which of its points.
+    pub point: String,
+    /// Where the sketch had it then. A fixed point that is elsewhere now has left it.
+    pub at: [f64; 3],
+}
 /// Where a click sits on its part ([`WeldPick::from_edges`]): its place in the part's own frame, and on a flat face
 /// or a straight edge its distances from what bounds it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -304,6 +315,9 @@ pub struct FromEdges {
     /// of that face. They take it along where the part is drawn or aligned elsewhere, which `at` does not know of.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub round: Vec<FromCircle>,
+    /// A fixed point's put at a point of a sketch: which one, whose changes it follows before its part's (W89).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<FromSketch>,
 }
 impl FromEdges {
     /// Whether it can say where a click on a face (`face`) or a fixed point (`point`) sits, else one on an edge.
@@ -315,8 +329,11 @@ impl FromEdges {
             2 => (face || point) && self.inward.len() == 2 && matches!(self.lengths.len(), 0 | 2),
             _ => false,
         };
+        // (a tack on a sketch alone goes with no part)
+        let sketch = self.sketch.as_ref().is_none_or(|s| point && named(&s.point) && s.at.iter().all(measured));
         edges
-            && self.part.is_some() == point
+            && sketch
+            && (self.part.is_some() == point || self.sketch.is_some())
             && self.edges.iter().chain(&self.part).chain(&self.on).chain(&self.beside).all(named)
             && self.round.len() <= 2
             && self.round.iter().all(|c| named(&c.edge) && c.axis.iter().flatten().all(measured))
@@ -500,6 +517,8 @@ pub struct WeldSettings {
     pub nugget_depth: Option<f64>,
     pub reference_plane: String,
     pub density: Option<f64>,
+    /// How far neighbouring bead rows of a surfacing layer lap, mm (0: they only touch; none: half a row), or
+    /// blended toes run out over the parts.
     pub overlap: Option<f64>,
     /// The user's own silent bands by deviation key (`weld_tolerance::Deviation::key`), mm or
     /// degrees; empty = the standards' values. Left out of the file when empty, so files without
@@ -905,13 +924,11 @@ impl WeldSettings {
             }
         } else {
             // the one size the symbol carries: a spot's or a stud's diameter, a seam's or an edge
-            // weld's width, a surfacing layer's thickness, a plug's depth of filling where it is
-            // not full (its hole is the model's)
+            // weld's width, a surfacing layer's thickness (a plug's hole is the model's)
             let key = match self.weld_type.as_str() {
                 "spot" | "stud" => "d",
                 "seam" | "edge" => "w",
                 "surfacing" => "t",
-                "plug" => "s",
                 _ => "",
             };
             self.size.get(key).map(|value| Size::Nominal(*value))
@@ -1229,8 +1246,9 @@ impl WeldSettings {
         if let Some(other) = self.other_settings() {
             other.validate().map_err(|e| format!("other side: {e}"))?;
         }
-        if [self.density, self.overlap].into_iter().flatten().any(|v| !dimension(v)) {
-            return Err("density and overlap must be finite and between 1e-6 and 100000".into());
+        let overlap = self.overlap.filter(|v| !(self.weld_type == "surfacing" && *v == 0.0));
+        if [self.density, overlap].into_iter().flatten().any(|v| !dimension(v)) {
+            return Err("density and overlap must be finite and between 1e-6 and 100000 (0 is for surfacing rows that only touch)".into());
         }
         if self
             .tolerances
@@ -1393,15 +1411,17 @@ pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opti
 pub fn places_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Vec<&'a WeldRecord> {
     // each pick by its part and face or edge; a place on it (a spot's, a stud's, a tack's point)
     // and a pick on no part by where it is too (to 0.001 mm); a plug's face too, where the click
-    // says which of the plate's holes (pg-guide-s2 PL16)
+    // says which of the plate's holes (pg-guide-s2 PL16), and a stud's, where it says the place on
+    // the plate (w831: a second stud on one plate was refused as the same weld)
     let place = |s: &WeldSettings| -> BTreeSet<String> {
         let at = |p: Option<[f64; 3]>| p.map(|p| format!("{:.3},{:.3},{:.3}", p[0], p[1], p[2])).unwrap_or_default();
+        let stud = s.weld_type == "stud";
         s.picks
             .iter()
             .filter(|(group, _)| group.as_str() != "start")
             .flat_map(|(group, picks)| {
                 picks.iter().map(move |p| match (&p.body, p.index) {
-                    (Some(body), Some(index)) if group != "point" && p.point.is_none() && !(group == "hole" && p.edge.is_none()) => {
+                    (Some(body), Some(index)) if group != "point" && p.point.is_none() && !((stud || group == "hole") && p.edge.is_none()) => {
                         format!("{group}|{body}|{index}|{}", p.edge.is_some())
                     }
                     _ => format!("{group}|{:?}|{:?}|{}|{}|{}", p.body, p.index, at(p.point), at(p.edge), at(p.face)),

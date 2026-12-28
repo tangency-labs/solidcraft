@@ -161,6 +161,25 @@ pub(super) fn over_gap(
     }
 }
 
+/// Whether one of the two faces a joint is `on` is a round wall whose edges on the other part close on themselves. Read off
+/// those edges, not across the wall: opposite a slanting branch's near side there is only its run (W918).
+fn foot_goes_round(on: &[(usize, usize, P3); 2], parts: &[(&str, &Body)]) -> bool {
+    [0, 1].into_iter().any(|wall| {
+        let ((part, side, _), (under, _, _)) = (on[wall], on[1 - wall]);
+        let body = parts[part].1;
+        if body.planar_face(side).is_some() {
+            return false;
+        }
+        let walls = crate::weld_surfacing::whole_face(body, side);
+        let of_wall = |f: &u32| walls.contains(&(*f as usize));
+        let lies = |points: &[Vec3]| !points.is_empty() && super::all_touch(parts[under].1, &points.iter().map(|&p| arr(p)).collect::<Vec<_>>());
+        let edges = body.edge_faces_and_points();
+        let rim = edges.iter().enumerate().filter(|(_, (faces, points))| faces.iter().any(of_wall) && !faces.iter().all(of_wall) && lies(points));
+        let rim: Vec<usize> = rim.map(|(edge, _)| edge).collect();
+        !rim.is_empty() && super::edges_close(body, rim)
+    })
+}
+
 /// The joints of fillet `s` closed, every one open by a gap in turn. `None` where none is, or one
 /// cannot be closed.
 pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std::result::Result<Closed, TooWide>> {
@@ -186,16 +205,21 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
     for _ in 0..=line.len() {
         let now: Vec<(&str, &Body)> = parts.iter().zip(&bodies).map(|(&(name, _), body)| (name, body)).collect();
         let line = picked(&asked, "line", &now).ok()?;
+        let thick = |of: &[usize]| of.iter().filter_map(|&i| plate_thickness(now[i].1)).reduce(f64::min);
+        // (a square coped foot no further off than a fillet bridges is laid across its gap by its own builder)
+        let near = |open: &Open| {
+            matches!(open.by, By::Seat(round_seat::Seat::Foot { arcs: true, .. }))
+                && max_gap(s, thick(&open.pair)).is_none_or(|limit| open.gap[1] <= limit.mm + GAP_SLACK)
+        };
         let open = if sides {
             foot_off(true, &line, &moved, &now).filter(|open| open.gap[1] <= TOUCH)
         } else {
             foot_off(s.all_around, &line, &moved, &now)
                 .or_else(|| loose_bar(&line, &now))
                 .or_else(|| end_in_bore(&line, &now))
-                .or_else(|| round_seat::open(&line, s.all_around || s.both_sides || s.side == "other", &now))
+                .or_else(|| round_seat::open(&line, s.all_around || s.both_sides || s.side == "other", &now).filter(|open| !near(open)))
         };
         let Some(open) = open else { break };
-        let thick = |of: &[usize]| of.iter().filter_map(|&i| plate_thickness(now[i].1)).reduce(f64::min);
         let reach = max_gap(s, thick(&open.pair))?.mm + GAP_SLACK;
         // (all around, a part clicked by itself stands on all that is under its foot: the one floor [`picked`] puts beside the
         // click is not the user's choice, and hid the other level from a box section, W809)
@@ -291,11 +315,15 @@ pub(super) fn closed_up(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<std
         let now: Vec<(&str, &Body)> = parts.iter().zip(&bodies).map(|(&(name, _), body)| (name, body)).collect();
         for joint in fillet_joints(&picked(&asked, "line", &now).ok()?, &now).0 {
             let Some((_, on)) = joint_faces(&joint, &now) else { continue };
+            // (a round branch cut to its round run, straight or slanting: its one foot edge goes all the way round)
+            if foot_goes_round(&on, &now) {
+                continue;
+            }
             if on.iter().any(|(part, _, _)| stepped.contains(part)) || super::closed_joint(&joint, &now) {
                 continue;
             }
             let ring = if behind { None } else { super::around_foot(&joint, &now) };
-            if let Some(ring) = ring.and_then(|ring| super::heels::face_picks(&ring, &now)) {
+            if let Some(ring) = ring.and_then(|ring| super::face_picks(&ring, &now)) {
                 asked.picks.entry("line".to_owned()).or_default().extend(ring);
             } else {
                 let why = "All around: a part welded beside the one on two levels has a bead only where it was picked. Weld it on its own.";

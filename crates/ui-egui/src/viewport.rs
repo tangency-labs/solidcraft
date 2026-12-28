@@ -6822,11 +6822,14 @@ fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_none_or(|d| {
         matches!(d.kind, crate::dialogs::Kind::OffsetPlane { .. } | crate::dialogs::Kind::Construct { .. })
             || d.active_input().is_some_and(|input| input.accept == crate::dialogs_move::PLACEMENT_POINTS)
+            || crate::dialogs_weld::takes_points(d)
     })
 }
 
 fn picking_3d_curve_points(app: &SolveApp) -> bool {
-    app.preferences.select_3d_curve_points && dialog_accepts_3d_curve_points(app)
+    // (a weld at points asks for them, whatever the preference for idle picking)
+    let asked = app.preferences.select_3d_curve_points || app.dialog.as_ref().is_some_and(crate::dialogs_weld::takes_points);
+    asked && dialog_accepts_3d_curve_points(app)
 }
 
 fn edge_pickable(app: &SolveApp, mesh: &solidcraft_engine::geom::Mesh, index: usize) -> bool {

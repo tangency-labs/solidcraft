@@ -135,7 +135,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
                   deposited_length_mm,passes,layer_count,pass_total,process,position,wps,execution_class,quality,ndt_vt_percent,\
                   ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason,size_h2_mm";
     let rows = records(text);
-    assert_eq!(rows[0], header.split(',').collect::<Vec<_>>());
+    assert_eq!(rows[0], header.split(',').chain(["root_insert"]).collect::<Vec<_>>());
     assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"\"\n") && !text.contains('\r'), "{text}");
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| row.len() == rows[0].len()));
@@ -165,6 +165,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
         assert_eq!((row["joint_length_mm"].as_str(), row["execution_class"].as_str(), row["status_reason"].as_str()), ("", "", ""));
     }
 }
+
 
 /// Text goes out as entered: other scripts, separators and quotes stay in their field,
 /// and a field a spreadsheet would run as a formula is written as text.
@@ -304,6 +305,7 @@ fn a_weld_laid_in_passes_by_itself_lists_its_passes() {
     let weld = &list["welds"][0];
     assert_eq!((&weld["passes"], &weld["layer_count"], &weld["pass_total"]), (&json!([1, 2]), &json!(2), &json!(3)), "{list}");
 }
+
 
 #[test]
 fn a_weld_on_the_other_side_alone_is_one_other_row() {

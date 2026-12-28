@@ -1496,8 +1496,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
     let root = solidcraft_engine::doc::weld::ROOTS.get(p.root).copied().filter(|_| p.weld_type == WeldType::Butt).unwrap_or("as_welded");
     let tack_mode = ["pitch", "count", "points"].get(p.tack_mode).copied().unwrap_or("pitch");
     // blended toes (a groove weld's cap or a fillet's face) with an overlap of 0 are the plain
-    // convex face
-    let no_overlap = crate::ui_kit::parse_number(&p.overlap).is_some_and(|v| v <= 0.0);
+    // convex face; between a surfacing layer's rows 0 is a size: they only touch
+    let no_overlap = p.weld_type != WeldType::Surfacing && crate::ui_kit::parse_number(&p.overlap).is_some_and(|v| v <= 0.0);
     let blended = p.blend_toes && matches!(p.weld_type, WeldType::Butt | WeldType::Fillet);
     let face = if blended && no_overlap { Face::Convex } else { p.face };
     // the overlap is a blended cap's over the plates, or a surfacing layer's between its rows
@@ -1786,7 +1786,7 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
     }
     // sketch curves and contours picked: a floating weld along them (T79), all of one sketch, in
     // pick order
-    let items = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    let items = d.inputs.first().map(|i| row_items(state, &i.items)).unwrap_or_default();
     if let Some(sketch) = items.iter().find_map(sketched) {
         if items.iter().filter_map(sketched).any(|other| other != sketch) {
             return Err(tr!("ui.weld.path.one_sketch").into());
@@ -1794,6 +1794,8 @@ pub(crate) fn request(d: &Dialog) -> Result<Value, String> {
         let curves: Vec<&str> = items.iter().filter_map(sketch_curve).map(|(_, id)| id).collect();
         let profiles: Vec<usize> = items.iter().filter_map(|sel| if let Sel::Profile { index, .. } = sel { Some(*index) } else { None }).collect();
         p["path"] = json!({"sketch": sketch, "curves": curves, "profiles": profiles});
+    } else if let Some(sketch) = points_sketch(state, &items) {
+        p["path"] = json!({"sketch": sketch});
     }
     let mut picks = d.inputs.first().map(|i| grouped(state, &row_items(state, &i.items))).unwrap_or_default();
     // an edited weld keeps its saved start; one no longer at the joint's end is chosen afresh
@@ -2422,7 +2424,9 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             let at = id.split_once(':').and_then(|(sketch, point)| {
                 let sketch = sketch.parse::<u64>().ok()?;
                 sketch_picked = Some(sketch);
+                // (else a point of a 3D curve, `curve:index`)
                 crate::primitive_placement::world_point(&app.session, &Sel::ExternalSketchPoint { sketch, id: point.to_string() })
+                    .or_else(|| solidcraft_engine::doc::construct::sketch_point_position(&world, sketch, point))
             });
             if let Some(point) = at {
                 *sel = Sel::Vertex { body: String::new(), point };
