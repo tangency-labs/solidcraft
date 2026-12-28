@@ -197,15 +197,16 @@ fn same_support(what: &str, a: &SupportRecord, b: &SupportRecord) {
             assert_eq!(k0, k1, "{what}: a support");
             if f0 != f1 {
                 // Longer along straight lines, and the same surface where it was.
-                assert_eq!([f0.u_degree, f0.v_degree], [1, 1], "{what}: a support");
                 let knots = |n: &NurbsSurfaceRecord| [(n.u_knots[0], n.u_knots[n.u_knots.len() - 1]), (n.v_knots[0], n.v_knots[n.v_knots.len() - 1])];
-                for (was, is) in knots(f0).into_iter().zip(knots(f1)) {
+                for ((was, is), degree) in knots(f0).into_iter().zip(knots(f1)).zip([f0.u_degree, f0.v_degree]) {
                     assert!(is.0 <= was.0 && is.1 >= was.1, "{what}: a support over {is:?} that was over {was:?}");
+                    assert!(is == was || degree == 1, "{what}: a support longer along what is no line");
                 }
                 let [a, b] = [f0, f1].map(|n| {
-                    assert!(n.weights.is_none(), "{what}: a support");
-                    let points = n.points.chunks(n.v_count as usize).map(<[_]>::to_vec).collect();
-                    SurfaceEval::new(&Surface::Spline { u_knots: n.u_knots.clone(), v_knots: n.v_knots.clone(), points }).unwrap()
+                    let weight = |i: usize| n.weights.as_ref().map_or(1.0, |w| w[i]);
+                    let points: Vec<[f64; 4]> = n.points.iter().enumerate().map(|(i, p)| [p[0], p[1], p[2], weight(i)]).collect();
+                    let homogeneous = points.chunks(n.v_count as usize).map(<[_]>::to_vec).collect();
+                    SurfaceEval::new(&Surface::RationalSpline { u_knots: n.u_knots.clone(), v_knots: n.v_knots.clone(), homogeneous }).unwrap()
                 });
                 let [(u0, u1), (w0, w1)] = knots(f0);
                 for (i, j) in (0..=8).flat_map(|i| (0..=8).map(move |j| (f64::from(i) / 8.0, f64::from(j) / 8.0))) {
@@ -2842,8 +2843,8 @@ fn a_round_whose_law_would_reach_nothing_over_its_net_is_not_stated() {
         })
     };
     for (what, body, says) in [
-        ("a radius of 0", before([0.004, 2.0], None), "its radius would reach 0"),
-        ("a weight of 0", before([1.0, 2.0], Some([0.004, 2.0])), "its radius would reach a weight of 0"),
+        ("a radius of 0", before([0.004, 2.0], None), "its radius is not seen to stay over 0"),
+        ("a weight of 0", before([1.0, 2.0], Some([0.004, 2.0])), "its radius is not seen to keep its weights over 0"),
     ] {
         let given = to_neutral(&body).unwrap();
         let lost: Vec<&NotKept> = definitions(&given).collect();
@@ -2899,4 +2900,161 @@ fn a_round_over_the_start_of_a_closed_spine_crosses_as_it_is() {
     // The same body as with the spine started where the round does.
     let (was, is) = (measure_mass(&plain).unwrap(), measure_mass(&back.body).unwrap());
     close("over the start", is.volume, was.volume, 1.0 + was.area);
+    written_again("over the start", &given, &back);
+}
+
+/// What was read written again: the same kinds of definition, on the same grounds and within the
+/// same bound, none lost.
+fn written_again(what: &str, given: &NeutralBody, back: &HandedOver<Body>) {
+    assert!(back.not_kept.is_empty(), "{what}: read: {:?}", back.not_kept);
+    let again = to_neutral(&back.body).unwrap();
+    assert_eq!(definitions(&again).count(), 0, "{what}: written again: {:?}", again.not_kept);
+    let claims = |m: &NeutralBody| {
+        let defined = m.model.surfaces.iter().filter_map(|s| if let model::SurfaceCarrier::Defined(d) = &s.carrier { Some(d) } else { None });
+        defined.map(|d| (discriminant(&d.definition), d.claim.basis, d.claim.bound.unwrap())).collect::<Vec<_>>()
+    };
+    let (was, is) = (claims(given), claims(&again));
+    assert_eq!(was.len(), is.len(), "{what}: its definitions");
+    for (a, b) in was.iter().zip(&is) {
+        // A round whose two sizes were a rounding apart, and its bound an estimate for that, has
+        // one size now.
+        let estimate = a.1 == ClaimBasis::Estimated;
+        assert!(a.0 == b.0 && (a.1 == b.1 || estimate), "{what}: its kind and its grounds: {:?} and then {:?}", a.1, b.1);
+        // The motion's rounding is taken in.
+        assert!(b.2 <= a.2 + 1e-10 && (b.2 >= a.2 - 1e-10 || estimate), "{what}: within {} and then {}", a.2, b.2);
+    }
+}
+
+/// A rod of radius 5 along Z, 10 long, cut flat at x = 3, its edge at (3, 4) rounded from 0.5 to 1:
+/// one support is the plane and the other the rod's own side, a rational net met along a line of
+/// its generators. `swapped`: the rod's side by its other parameter first.
+fn cut_rod(swapped: bool) -> Body {
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+    let cut = boolean(&rod, &box_solid(v(3.0, -9.0, -1.0), v(9.0, 9.0, 11.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let body = crate::fillet_variable(&cut, v(3.0, 4.0, 5.0), v(3.0, 4.0, 0.0), 0.5, 1.0).unwrap();
+    if !swapped {
+        return body;
+    }
+    redefined(&body, |d| {
+        for ((s, foot), side) in d.supports.iter_mut().zip(&mut d.seeds).zip(&mut d.sides) {
+            let SupportRecord::Nurbs { form: n, .. } = s else { panic!("a net") };
+            if n.weights.is_none() {
+                continue;
+            }
+            let (nu, nv) = (n.u_count as usize, n.v_count as usize);
+            let order: Vec<usize> = (0..nv).flat_map(|j| (0..nu).map(move |i| i * nv + j)).collect();
+            n.points = order.iter().map(|i| n.points[*i]).collect();
+            n.weights = n.weights.as_ref().map(|w| order.iter().map(|i| w[*i]).collect());
+            std::mem::swap(&mut n.u_knots, &mut n.v_knots);
+            std::mem::swap(&mut n.u_degree, &mut n.v_degree);
+            std::mem::swap(&mut n.u_count, &mut n.v_count);
+            foot.points.iter_mut().for_each(|p| p.swap(0, 1));
+            // Its normal is turned over with them.
+            *side = -*side;
+        }
+    })
+}
+
+#[test]
+fn a_round_on_a_rods_side_crosses_with_the_side_longer_along_its_generators() {
+    let mut along = Vec::new();
+    for swapped in [false, true] {
+        let what = if swapped { "a cut rod, its side the other way about" } else { "a cut rod" };
+        let body = cut_rod(swapped);
+        let (d, _) = procedural(&body);
+        let side = d.supports.iter().position(|s| matches!(s, SupportRecord::Nurbs { form, .. } if form.weights.is_some())).expect("the rod's side");
+        let SupportRecord::Nurbs { form, .. } = &d.supports[side] else { panic!("a net") };
+        let given = to_neutral(&body).unwrap();
+        assert_eq!(definitions(&given).count(), 0, "{what}: {:?}", given.not_kept);
+        whole_as_stated(what, &given);
+        // It was short along the one direction of degree 1, and is longer there and nowhere else.
+        let id = over_the_net(&given).0.supports[side].surface.clone();
+        let net = net_of(&given, &id);
+        let longer = [&net.u_knots != &form.u_knots, &net.v_knots != &form.v_knots];
+        assert_ne!(longer[0], longer[1], "{what}: one direction");
+        assert_eq!(if longer[0] { form.u_degree } else { form.v_degree }, 1, "{what}: a generator");
+        assert!(net.weights.is_some(), "{what}: a rational net");
+        along.push(longer);
+
+        // The strict read of what was written, as it is and placed.
+        let volume = measure_mass(&body).unwrap();
+        for (what, given) in [(what.to_owned(), given.clone()), (format!("{what}, placed"), placed(&given))] {
+            let back = from_neutral(&given).unwrap();
+            written_again(&what, &given, &back);
+            close(&what, measure_mass(&back.body).unwrap().volume, volume.volume, 1.0 + volume.area);
+            let (read, _) = procedural(&back.body);
+            assert!(read.bound >= d.bound && read.bound <= d.bound + 1e-10, "{what}: within {} of {}", read.bound, d.bound);
+        }
+        // With the side as the record has it, not made longer, the same reader refuses it.
+        let mut short = given.clone();
+        for s in short.model.surfaces.iter_mut().filter(|s| s.id == id) {
+            let (model::SurfaceCarrier::Nurbs(n) | model::SurfaceCarrier::NurbsWeighted(n)) = &mut s.carrier else { panic!("a net") };
+            (n.u_knots, n.v_knots) = (form.u_knots.clone(), form.v_knots.clone());
+            n.points = form.points.chunks(form.v_count as usize).map(<[_]>::to_vec).collect();
+        }
+        falls_to_its_net(what, &short, "the support is there for");
+    }
+    assert_ne!(along[0], along[1], "both orders of the parameters");
+}
+
+#[test]
+fn a_closed_spine_short_by_less_than_the_readers_room_is_gone_round_and_not_made_longer() {
+    // The rim's round once round the rod, its net starting 5e-10 of the spine before it: over what
+    // the writer leaves as it is and under what the reader does by the parameter alone.
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 4.0).unwrap();
+    let (mut d, net) = procedural(&crate::fillet_g2(&rod, &[v(5.0, 0.0, 4.0)], 1.0).unwrap());
+    let own = d.leader.clone();
+    let [from, to] = ends_of(&own.knots);
+    let before = 5e-10 * (to - from);
+    d.map.a[0] -= before;
+    d.seeds.iter_mut().flat_map(|s| &mut s.knots).for_each(|t| *t -= before);
+    let net = net_record(&net);
+    assert_eq!(super::cover::round(&mut d, &net, super::cover::Short::Lengthened), Ok(false));
+    assert_eq!(d.leader, own, "written as it is");
+    assert_eq!(super::cover::round(&mut d, &net, super::cover::Short::Refused), Ok(true));
+    let [start, end] = ends_of(&d.leader.knots);
+    assert!((start - (2.0 * from - to)).abs() <= 1e-9 && end == to, "read a turn before it: {start} to {end}");
+}
+
+/// A piece of the ball of radius 1 about `centre`, an eighth of a turn up from its middle and a
+/// quarter round: `uneven` to the power of its place along each direction is on each weight, which
+/// moves the parameter and no point of the surface.
+fn ball_piece(centre: Vec3, uneven: f64) -> Surface {
+    let half = PI / 8.0;
+    // An arc of half angle `half` and the quarter round, by their places and weights.
+    let up = [[1.0, 0.0, 1.0], [half.det_cos(), half.det_sin(), half.det_cos()], [(2.0 * half).det_cos(), (2.0 * half).det_sin(), 1.0]];
+    let c = 0.5_f64.sqrt();
+    let round = [[1.0, 0.0, 1.0], [c, c, c], [0.0, 1.0, 1.0]];
+    let point = |i: usize, j: usize| {
+        let ([r, z, w], [x, y, q]) = (up[i], round[j]);
+        let (w, by) = (w * q, uneven.det_powi((i + j) as i32));
+        [r * x + centre.x * w, r * y + centre.y * w, z * q + centre.z * w, w].map(|x| x * by)
+    };
+    let knots = [[0.0; 3], [1.0; 3]].concat();
+    Surface::RationalSpline { u_knots: knots.clone(), v_knots: knots, homogeneous: (0..3).map(|i| (0..3).map(|j| point(i, j)).collect()).collect() }
+}
+
+#[test]
+fn a_balls_net_is_taken_within_the_readers_tolerance_of_it() {
+    let given = |centre: Vec3, uneven: f64| {
+        let net = ball_piece(centre, uneven);
+        let mut record = super::loose::nothing(1e-6).brep;
+        record.faces.push(solidcore_record::brep::Face { surface: net, nurbs: None, domain: [[0.0, 1.0]; 2], loops: Vec::new() });
+        let ball = Surface::BallPatch { center: [centre.x, centre.y, centre.z], radius: 1.0 };
+        let said = super::rebuild::give(&mut record, 0, ball, false).unwrap();
+        assert_eq!(matches!(record.faces[0].surface, Surface::BallPatch { .. }), said.is_ok(), "{said:?}");
+        (said, super::prove::off_ball(&ball_piece(centre, uneven), [centre.x, centre.y, centre.z], 1.0))
+    };
+    // About the origin and 10 m from it: proved within a rounding there.
+    let (said, near) = given(v(0.0, 0.0, 0.0), 1.0);
+    assert_eq!(said, Ok(()));
+    let (said, far) = given(v(6e3, -8e3, 0.0), 1.0);
+    assert_eq!(said, Ok(()));
+    assert!(near.unwrap() <= 1e-10 && far.unwrap() > near.unwrap() && far.unwrap() <= 1e-6, "{near:?}, {far:?}");
+    // The kernel's certificate is by the largest weight: over weights from 1 to 10^12 it says
+    // nothing of a place of the least.
+    let (said, off) = given(v(0.0, 0.0, 0.0), 1e3);
+    assert!(off.unwrap() > super::rebuild::RECEIVED, "{off:?}");
+    let said = said.unwrap_err();
+    assert!(said.contains("the ball it states, and"), "{said}");
 }

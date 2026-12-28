@@ -56,30 +56,42 @@ fn degree(knots: &[f64], points: usize) -> Option<usize> {
     (p >= 1 && points > p && rise && knots.get(p)? < knots.get(points)?).then_some(p)
 }
 
+/// What is worked out and, number by number, no less than its rounding.
+type Within<const D: usize> = ([f64; D], [f64; D]);
+
 /// The polar form of the piece of a spline on its knots `k` and `k + 1`, at the `p` places `at`.
-fn polar<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], k: usize, at: &[f64]) -> Option<[f64; D]> {
+fn polar<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], k: usize, at: &[f64]) -> Option<Within<D>> {
     let first = k.checked_sub(p)?;
-    let mut d = points.get(first..=k)?.to_vec();
+    let mut d: Vec<Within<D>> = points.get(first..=k)?.iter().map(|x| (*x, [0.0; D])).collect();
     for (r, at) in (1..=p).zip(at) {
         for i in (r..=p).rev() {
             let (lo, hi) = (*knots.get(first + i)?, *knots.get(first + i + 1 + p - r)?);
             let f = (at - lo) / (hi - lo);
-            let before = *d.get(i - 1)?;
-            for (x, y) in d.get_mut(i)?.iter_mut().zip(before) {
+            let (before, off_before) = *d.get(i - 1)?;
+            let (now, off) = d.get_mut(i)?;
+            for (((x, e), y), ey) in now.iter_mut().zip(off).zip(before).zip(off_before) {
+                // Past the piece's ends f is no share between 0 and 1, and the rounding grows.
+                let made = 4.0 * f64::EPSILON * ((1.0 + f.abs()) * y.abs() + f.abs() * x.abs());
+                *e = (1.0 - f).abs() * ey + f.abs() * *e + made;
                 *x = (1.0 - f) * y + f * *x;
             }
         }
     }
-    d.pop().filter(|c| c.iter().all(|x| x.is_finite()))
+    d.pop().filter(|(c, e)| c.iter().chain(e).all(|x| x.is_finite()))
+}
+
+/// [`piece`], each coefficient with its rounding.
+pub(super) fn piece_within<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], [a, b]: [f64; 2]) -> Option<Vec<Within<D>>> {
+    let middle = 0.5 * (a + b);
+    let last = points.len().checked_sub(1).filter(|last| *last >= p)?;
+    let k = knots.partition_point(|t| *t <= middle).saturating_sub(1).clamp(p, last);
+    (0..=p).map(|j| polar(knots, p, points, k, &(1..=p).map(|r| if r <= p - j { a } else { b }).collect::<Vec<_>>())).collect()
 }
 
 /// The Bernstein coefficients over `[a, b]`, which may fall, of the piece of a spline that its
-/// middle is on: the piece's polar form at `a` and `b`.
-pub(super) fn piece<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], [a, b]: [f64; 2]) -> Option<Vec<[f64; D]>> {
-    let middle = 0.5 * (a + b);
-    let last = points.len().checked_sub(1).filter(|last| *last >= p)?;
-    let k = knots.partition_point(|t| *t <= middle).checked_sub(1)?.clamp(p, last);
-    (0..=p).map(|j| polar(knots, p, points, k, &(1..=p).map(|r| if r <= p - j { a } else { b }).collect::<Vec<_>>())).collect()
+/// middle is on, or that ends or starts nearest it: the piece's polar form at `a` and `b`.
+pub(super) fn piece<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]], over: [f64; 2]) -> Option<Vec<[f64; D]>> {
+    Some(piece_within(knots, p, points, over)?.into_iter().map(|c| c.0).collect())
 }
 
 /// The knots and control points of a spline whose first piece starts at `lo` and whose last ends
@@ -101,7 +113,7 @@ pub(super) fn longer<const D: usize>(knots: &[f64], p: usize, points: &[[f64; D]
         }
         let mut long = knots.clone();
         long.get_mut(ends)?.fill(to);
-        let moved: Option<Vec<_>> = under.clone().map(|i| polar(&knots, p, &points, k, long.get(i + 1..=i + p)?)).collect();
+        let moved: Option<Vec<_>> = under.clone().map(|i| Some(polar(&knots, p, &points, k, long.get(i + 1..=i + p)?)?.0)).collect();
         points.get_mut(under)?.copy_from_slice(&moved?);
         knots = long;
     }

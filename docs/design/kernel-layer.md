@@ -758,22 +758,32 @@ a definition made from other surfaces and curves of the model.
   over the whole of its net by the Bernstein coefficients of the difference, never by samples. A
   ball patch's net and edges must have the kernel's certificate, because the kernel keeps the net
   without a word where they do not. A net said to be a line, circle or ellipse is bounded the same
-  way and must run along it one way. A definition that fails, or that says too little for
+  way and must be proved to run along it one way, and no more than once round. Two breaks of a
+  definition too close together to be told apart in the net cost it. A definition that fails, or that says too little for
   solidcore, leaves the face on its net, and the reason comes back with the body
   (`HandedOver::not_kept`). It is never replaced by a guess.
 - **The reader's tolerance is its own.** A net is taken for its definition within 0.001 mm (a
   screw wall within a ten-thousandth of its pitch where that is more, up to 0.01 mm, as solidcore
-  builds one). A bound the model states can only ask for more. That holds again after a placement.
+  builds one). A round, a chamfer or an offset is proved within the bound the model states where
+  that is tighter. A tighter bound on a screw wall or a ball asks for no more: those are proved by
+  what they are measured to be. That holds again after a placement.
+- **The bound on a body read is the reader's own.** For a screw wall it is the larger of the
+  sender's and the one the reader has just proved, and for an offset that was placed it is one
+  proved where the net now is. A placement's rounding is added to the others. What the sender
+  claimed, and on what grounds, stays in the model as it came and is not changed to match.
 - **Each round another is made from is proved on its own net.** If it is lost, what is made from it
   is lost too, and the reason names it. A wall past its profile's range is refused.
 - **A definition is stated for the whole of its net.** Over the net's whole range along the spine,
   taken through the map, the spine and the law are defined, and each support is defined where the
-  section meets it. A closed curve or a surface direction that is periodic is defined everywhere.
+  section meets it. A closed curve or a surface direction that is periodic is defined everywhere;
+  one is closed by its own ends, its weights included, not by where it is. What is short by a
+  rounding stands only where going on over it is proved to stay within what a section is solved to
+  and over 0.
   Where that fails the definition is lost by name; the net still builds the face. The spine's ends
   are not the edge's ends; the face's trims say what is used. solidcore goes on past those ends by
   itself, so the writer makes the last pieces longer (the same polynomials, with no new knot) and
   has the kernel prove the net against the result before it writes it. It never does that to a
-  freeform support, or through a weight or a radius of 0.
+  freeform support, or where a weight or a radius is not seen to stay over 0.
 - **A chamfer whose offsets' rounding is over a thousandth of them is refused.** That is a policy
   for chamfers in very narrow wedges, not a proof of the offsets' signs. The kernel still checks
   the sides and distances of those let through.

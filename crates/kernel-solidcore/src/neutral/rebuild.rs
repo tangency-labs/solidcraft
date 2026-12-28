@@ -14,11 +14,13 @@
 //! offset of, the net that is left.
 //!
 //! How near a net is to be to its definition is this reader's own ([`RECEIVED`],
-//! [`wall_tolerance`]). A bound the model states can ask for more than that, never for less, and
-//! that is so again after the two are moved. Each round another is made from is proved on its own
-//! net ([`nested_proved`]). A wall, which the kernel only labels, is bounded over the whole of its
-//! net ([`super::prove::off_wall`]), and a ball's net and edges are asked for the certificate
-//! without which the kernel would quietly keep the net alone.
+//! [`wall_tolerance`]). A bound the model states can ask for more than that of what the kernel
+//! proves within it, a round or an offset, never for less, and that is so again after the two are
+//! moved. A wall's bound on the body read, and that of an offset moved, are ones newly established
+//! here ([`give`]): the sender's claim stays in the model and is not what they repeat. Each round
+//! another is made from is proved on its own net ([`nested_proved`]). A wall, which the kernel only
+//! labels, is bounded over the whole of its net ([`super::prove::off_wall`]), and a ball's net and
+//! edges are asked for the certificate without which the kernel would quietly keep the net alone.
 //!
 //! A screw wall's half angles are not in the model, which has each as half its span's width. One
 //! that comes out above the kernel's limit by the stations' rounding is set to the limit, and how
@@ -1015,6 +1017,7 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
         if let Surface::Blend { definition } = &mut label
             && let BlendDefinition::Offset(o) = definition.as_mut()
         {
+            // A new bound, worked out here of the net where it now is: not the sender's.
             match solidcore_ops::blend_definition::offset_bound(o, &f.surface) {
                 Ok(bound) if bound <= RECEIVED => o.bound = bound,
                 Ok(bound) => return Ok(Err(format!("its net is {bound} mm off it, and {RECEIVED} is the most taken"))),
@@ -1029,7 +1032,8 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
     held_to(&mut label);
     if let Surface::Sweep { definition } = &mut label {
         // The kernel holds a wall's definition as a label and evaluates the net alone, so its
-        // proof is this one. The bound kept is the one proved, where that is the wider.
+        // proof is this one. The bound kept is the one proved here, where that is the wider: a
+        // new one, and not what the sender claimed, which stays in the model as it came.
         let tolerance = wall_tolerance(definition);
         match off_wall(definition, &f.surface) {
             Ok(off) if off <= tolerance => definition.bound = definition.bound.min(tolerance).max(off),
@@ -1061,11 +1065,17 @@ pub(super) fn give(record: &mut Brep, face: usize, mut label: Surface, moved: bo
     }
     let ball = if let Surface::BallPatch { center, radius } = &label { Some((*center, *radius)) } else { None };
     f.nurbs = Some(std::mem::replace(&mut f.surface, label));
-    let on_ball = ball.is_none_or(|(centre, radius)| f.nurbs.as_ref().is_some_and(|net| off_ball(net, centre, radius).is_some()));
+    // The kernel's certificate is of the radius squared and of the largest weight, so what it says
+    // in mm is held to what is taken of every kind.
+    let off = ball.map(|(centre, radius)| f.nurbs.as_ref().and_then(|net| off_ball(net, centre, radius)));
     let proved = match FaceSurface::of(record, face) {
         // Where the ball is not proved the kernel answers with the net and no error, so what it
         // asks before it keeps the ball is asked here.
-        Ok(_) if !on_ball => Err("its net is not on the ball it states".to_owned()),
+        Ok(_) if off == Some(None) => Err("its net is not on the ball it states".to_owned()),
+        Ok(_) if off.flatten().is_some_and(|off| off > RECEIVED) => Err(format!(
+            "its net is only proved to be within {} mm of the ball it states, and {RECEIVED} is the most taken",
+            off.flatten().unwrap_or(0.0)
+        )),
         Ok(_) if ball.is_some_and(|(centre, radius)| !edges_on_ball(record, face, centre, radius)) => {
             Err("its edges are not on the ball it states".to_owned())
         }
