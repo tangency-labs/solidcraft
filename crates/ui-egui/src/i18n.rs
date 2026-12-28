@@ -456,7 +456,7 @@ fn stitch_results_open(locale: Locale, text: &str) -> Option<String> {
         out.push_str(&tr!(locale, "diagnostic.stitch_open_edges", body = &body, count = found.count));
         rest = found.after;
     }
-    (rest.len() < text.len()).then(|| out + &beside(rest))
+    (rest.len() < text.len()).then(|| out + beside(rest).as_str())
 }
 
 /// Translate a single Mutual Trim extension-gap warning clause when it matches one of the three
