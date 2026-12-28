@@ -37736,6 +37736,7 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
+pub use surface::extend_picks_now;
 pub use surface::refined_symmetric_uses_half_walls;
 pub use surface::{patch_names_kept, surface_edge_names};
 #[path = "eval_tab_slot.rs"]
@@ -41526,6 +41527,10 @@ fn eval_feature_kind(
                     if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
                         append_warning(warning, note);
                     }
+                    let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                    if let Some(note) = crate::construct::plane_redrawn_corner_note(&ctx, &framed) {
+                        append_warning(warning, note);
+                    }
                     pl
                 }
             };
@@ -41546,6 +41551,9 @@ fn eval_feature_kind(
             let (origin, dir) = crate::construct::resolve_axis(&ctx, def)?;
             // Reverse direction (#30164): what reads the axis reads it pointing the other way.
             let dir = if *reverse { -dir } else { dir };
+            if let Some(note) = crate::construct::redrawn_corner_note(&ctx, &def.refs()) {
+                append_warning(warning, note);
+            }
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
@@ -41559,6 +41567,9 @@ fn eval_feature_kind(
             let cst = construction_state(doc, st, f.component)?;
             let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
             let p = crate::construct::resolve_point(&ctx, def)?;
+            if let Some(note) = crate::construct::redrawn_corner_note(&ctx, &def.refs()) {
+                append_warning(warning, note);
+            }
             let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,

@@ -7190,6 +7190,26 @@ fn run_shell_offset_closing(
         };
         // (a second run is made apart from the caller's stores, which the first one wrote to)
         let again = gaps != LoopGaps::default();
+        // (not upstream, solidcraft#41917) a hole that parts the opening's plane, whose wall
+        // the cavity lost where it came to the wall of the body's side
+        let mut parts = false;
+        let lost = if strips.closed.is_empty() {
+            super::lost_bores::cavity(
+                kernel,
+                &source,
+                &open,
+                options,
+                rim_triangles,
+                gaps,
+                &mut parts,
+            )?
+        } else {
+            None
+        };
+        if let Some(cavity) = lost {
+            *mated |= parts;
+            return super::isolated::adopt(cavity, notifications);
+        }
         let split = !strips.closed.is_empty();
         let changed = was_clipped || joined || sharpened || seams || triangles || split;
         (changed || again).then_some((source, open, rim_triangles, strips))
