@@ -2038,7 +2038,7 @@ fn grown_section(
         return Ok(None);
     };
     let normal = tangent.unitize()?;
-    let offsets = [&first.surface, &second.surface].map(|s| s.offset_distance());
+    let offsets = [&first.surface, &second.surface].map(OffsetSurface::offset_distance);
     let mut uvs = [Point2::UNDEF; 2];
     for ((slot, domain), uv) in [first, second].into_iter().zip(domains).zip(&mut uvs) {
         let base = slot.surface.base_surface();
@@ -2088,7 +2088,7 @@ fn grown_section(
         match at_share(next, uvs) {
             Ok(Some(section)) => {
                 // (a solve can name a contact whole turns round a cylinder from the last one)
-                let bases = [&first.surface, &second.surface].map(|s| s.base_surface());
+                let bases = [&first.surface, &second.surface].map(OffsetSurface::base_surface);
                 for ((base, uv), found) in bases.into_iter().zip(&mut uvs).zip(section.uvs) {
                     *uv = turn_name_nearest(k, base, found, *uv)?;
                 }
@@ -5826,9 +5826,8 @@ impl FilletBrep {
                 let at = target.vertex(vertex)?.point;
                 let astray = match section_contacts(k, solvers.solver(si)?, &tsect1) {
                     Ok(Some([a, b])) => !lies_between(at, a, b),
-                    Ok(None) => false,
                     Err(e) if e.is_cancelled() => return Err(e),
-                    Err(_) => false,
+                    Ok(None) | Err(_) => false,
                 };
                 if astray {
                     let mut own = tsect1.clone();
