@@ -77,6 +77,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// An intersection of solids whose result is a whole operand, though the point `at` of that
+    /// operand's boundary lies outside the other: an intersection of the operands was missed
+    /// (#37969).
+    IntersectionKeptOutside {
+        /// The operand's point the result must not hold.
+        at: [f64; 3],
+    },
     /// A union of solids whose result leaves the point `at` of an operand's boundary outside its
     /// material, though a union holds all of both: the result lost material of that operand,
     /// and an intersection of the operands was missed (#35905).
@@ -605,6 +612,18 @@ pub enum Error {
     /// bare status (a blend run on past its ends, a face closing to a point, a draft with its
     /// blends taken off) still do.
     NoSectorForNewEdgeuse,
+    /// A union that left one of the solids open to the outside (the kernel's
+    /// `BooleanFailure::SolidLeaks`). Status `SM_ERR`.
+    ///
+    /// A generic kernel failure ([`Error::is_generic_kernel_failure`]), as the bare status it
+    /// was before: named so that a caller knows which union can still help
+    /// ([`crate::boolean::union_after_leak`], [`crate::boolean::union_copies`]).
+    SolidLeaks {
+        /// Whether the union placed a face by the rule only [`crate::boolean::boolean`] has,
+        /// where [`crate::boolean::union_copies`] places it elsewhere. If not, the first union
+        /// of `union_copies` leaks the same way.
+        by_rule: bool,
+    },
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -801,25 +820,28 @@ impl Error {
     /// status (a measure that is not finite, an unclassified locate). A caller that treats every such failure
     /// alike (for example as one a thinner wall may cure) asks this rather than matching the
     /// variant, so it stays correct when the status leaves the error (RFC 0024 §7.2, §7.4).
-    /// Also true for [`Error::NoSectorForNewEdgeuse`], a kernel failure that names where the
-    /// kernel stopped and was a bare status before it was named: naming it changes no caller's
-    /// path.
+    /// Also true for [`Error::NoSectorForNewEdgeuse`] and [`Error::SolidLeaks`], kernel failures
+    /// that name where the kernel stopped and were a bare status before they were named: naming
+    /// them changes no caller's path.
     #[must_use]
     #[allow(deprecated)] // the status variant this predicate stands in for
     pub const fn is_generic_kernel_failure(&self) -> bool {
-        matches!(self, Error::Status(_) | Error::NoSectorForNewEdgeuse)
+        matches!(
+            self,
+            Error::Status(_) | Error::NoSectorForNewEdgeuse | Error::SolidLeaks { .. }
+        )
     }
 
     /// The kernel status a generic kernel failure ([`Error::is_generic_kernel_failure`])
     /// stands for: a bare status's own number, and `SM_ERR` (1001) for
-    /// [`Error::NoSectorForNewEdgeuse`]; `None` for every other error. For a caller that still
+    /// [`Error::NoSectorForNewEdgeuse`] and [`Error::SolidLeaks`]; `None` for every other error. For a caller that still
     /// reads the number; it goes with the status (RFC 0024 §7.4).
     #[must_use]
     #[allow(deprecated)] // the status variant's number
     pub const fn generic_status(&self) -> Option<i32> {
         match self {
             Error::Status(s) => Some(*s),
-            Error::NoSectorForNewEdgeuse => Some(FAILED),
+            Error::NoSectorForNewEdgeuse | Error::SolidLeaks { .. } => Some(FAILED),
             _ => None,
         }
     }
@@ -876,6 +898,8 @@ impl Error {
     pub const fn passed_status(&self) -> Option<i32> {
         match self {
             Error::Status(status) => Some(*status),
+            // passed on as this before it was named, and still
+            Error::SolidLeaks { .. } => Some(FAILED),
             _ => None,
         }
     }
@@ -910,6 +934,7 @@ impl Error {
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
+            Error::IntersectionKeptOutside { .. } => "IntersectionKeptOutside",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
             Error::PieceLost { .. } => "PieceLost",
@@ -976,6 +1001,7 @@ impl Error {
             Error::OperandSelfIntersects { .. } => "OperandSelfIntersects",
             Error::ResultBoundsNoMaterial => "ResultBoundsNoMaterial",
             Error::NoSectorForNewEdgeuse => "NoSectorForNewEdgeuse",
+            Error::SolidLeaks { .. } => "SolidLeaks",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -1044,6 +1070,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::IntersectionKeptOutside { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
             | Error::PieceLost { .. }
@@ -1224,6 +1251,7 @@ impl Error {
             | Error::LoopLeftOpen(..)
             | Error::OperandSelfIntersects { .. }
             | Error::NoSectorForNewEdgeuse
+            | Error::SolidLeaks { .. }
             | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
@@ -2239,7 +2267,11 @@ impl std::fmt::Display for Error {
             Error::Empty => write!(f, "the result is empty"),
             Error::EmptyRefuted { at: [x, y, z] } => write!(
                 f,
-                "the result is empty, but the operand's vertex ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+                "the result is empty, but the operand's point ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+            ),
+            Error::IntersectionKeptOutside { at: [x, y, z] } => write!(
+                f,
+                "the intersection is a whole operand, but the operand's point ({x}, {y}, {z}) lies outside the other: an intersection was missed"
             ),
             Error::UnionLostMaterial { at: [x, y, z] } => write!(
                 f,
@@ -2552,6 +2584,11 @@ impl std::fmt::Display for Error {
                 "solidcore failed (status {FAILED}): building the result's faces, no radial \
                  sector of an edge takes a new face's edge use"
             ),
+            Error::SolidLeaks { .. } => write!(
+                f,
+                "solidcore failed (status {FAILED}): the union left one of the solids open to \
+                 the outside"
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -2816,6 +2853,16 @@ fn typed(e: SolidError) -> Error {
         ) =>
         {
             Error::NoSectorForNewEdgeuse
+        }
+        // a union that left one of the solids open to the outside, by its name: a generic
+        // failure still
+        e if matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. })) => {
+            Error::SolidLeaks {
+                by_rule: matches!(
+                    e.boolean_failure(),
+                    Some(BooleanFailure::SolidLeaks { by_rule: true, .. })
+                ),
+            }
         }
         // a Boolean whose result face's loops touch within the tolerance (#33627)
         e if matches!(e.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch)) => {
@@ -3328,8 +3375,8 @@ mod no_answer_tests {
         defeature::DefeatureFailure, fill::FillFailure, geom::GeomFailure, heal::HealFailure,
         intersect::IntersectFailure, mass::MassFailure, nurbs::NurbsFailure, offset::OffsetFailure,
         primitive::PrimitiveFailure, query::QueryFailure, surface::SurfaceFailure,
-        sweep::SweepFailure, teeth::TeethFailure, threads::ThreadFailure,
-        topology::TopologyFailure, Failure, Reason, SM_ERR, SM_ERR_INVALID_INPUT,
+        sweep::SweepFailure, threads::ThreadFailure, topology::TopologyFailure, Failure, Reason,
+        SM_ERR, SM_ERR_INVALID_INPUT,
     };
     use solidcore::surface::extend::ExtendRefusal;
     use solidcore::topology::{EdgeId, FaceId, RegionId};
@@ -3465,12 +3512,6 @@ mod no_answer_tests {
                 stations: 64,
             })),
             typed(Reason::Fill(FillFailure::NoTouchingLine)),
-            typed(Reason::Teeth(TeethFailure::OutOfRange {
-                what: "x",
-                value: 0.0,
-                above: 0.0,
-                up_to: 1.0,
-            })),
             typed(Reason::Threads(ThreadFailure::NotFinite { what: "x" })),
             typed(Reason::FootPastDomainEnd {
                 support: 0,
@@ -3923,6 +3964,8 @@ mod remedy_tests {
             // an intersection was missed: the kernel's fault
             (Error::EmptyRefuted { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
+            (Error::IntersectionKeptOutside { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
@@ -4328,6 +4371,7 @@ mod remedy_tests {
             (Error::ResultBoundsNoMaterial, REPORT),
             // face building stopped at an edge: a generic failure, no way out named
             (Error::NoSectorForNewEdgeuse, None),
+            (Error::SolidLeaks { by_rule: true }, None),
             (Error::Record("why".into()), None),
             // a panic: the kernel's fault
             (Error::Internal("fillet: panicked".into()), REPORT),

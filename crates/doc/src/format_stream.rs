@@ -4244,12 +4244,31 @@ fn peek_feature_type(s: &str) -> Option<String> {
     de.deserialize_map(V).and_then(|k| de.end().map(|()| k)).ok().flatten()
 }
 
+/// Serialize `Document.features`, each as [`crate::Feature::as_saved`] has it.
+pub(crate) fn serialize_features<S: serde::Serializer>(features: &[crate::Feature], serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(features.iter().map(crate::Feature::as_saved))
+}
+
+/// The mark [`crate::Feature::as_saved`] saved holds only while the step has the bodies it lists: with
+/// others, they are the user's choice.
+fn settle_added_by_open(f: &mut crate::Feature) {
+    if let Some(marked) = f.added_by_open.take()
+        && let crate::FeatureKind::Remove { bodies, body_features } = &f.kind
+        && *bodies == marked
+        && body_features.is_empty()
+    {
+        f.added_by_open = Some(Vec::new());
+    }
+}
+
 /// Deserialize `Document.features` without unbounded `#[serde(flatten)]` / `Content` buffering on
 /// the current-version streaming path. Large feature variants (`sketch`, `import`, `mesh_import`)
 /// decode directly into typed wire structs; all other variants decode under [`from_str_bounded_typed`].
 pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<crate::Feature>, D::Error> {
     if !STREAMING_FEATURES.with(Cell::get) {
-        return serde::Deserialize::deserialize(deserializer);
+        let mut features: Vec<crate::Feature> = serde::Deserialize::deserialize(deserializer)?;
+        features.iter_mut().for_each(settle_added_by_open);
+        return Ok(features);
     }
 
     #[derive(serde::Deserialize)]
@@ -4282,6 +4301,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         old_cap_names: Vec<String>,
         #[serde(default)]
         require_sheet_faces: bool,
+        #[serde(default)]
+        exact_box_pick: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -4328,6 +4349,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 sheet_by_order: false,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
                 participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
@@ -4349,6 +4371,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                added_by_open: None,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
         }
@@ -4384,6 +4407,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         old_cap_names: Vec<String>,
         #[serde(default)]
         require_sheet_faces: bool,
+        #[serde(default)]
+        exact_box_pick: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -4440,6 +4465,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 sheet_by_order: false,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
                 participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
@@ -4461,6 +4487,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                added_by_open: None,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
                     step: w.step,
@@ -4503,6 +4530,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         old_cap_names: Vec<String>,
         #[serde(default)]
         require_sheet_faces: bool,
+        #[serde(default)]
+        exact_box_pick: bool,
         #[serde(default)]
         participants: Vec<String>,
         #[serde(default)]
@@ -4549,6 +4578,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 sheet_by_order: false,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
                 participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
@@ -4570,6 +4600,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                added_by_open: None,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }
         }
@@ -4584,7 +4615,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<crate::Feature>, A::Error> {
             let mut features = Vec::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                let feature = match peek_feature_type(raw.get()).as_deref() {
+                let mut feature = match peek_feature_type(raw.get()).as_deref() {
                     Some("sketch") => from_str_bounded_typed::<SketchWire>(raw.get(), MAX_VALUE_MEMORY_BYTES)
                         .map(crate::Feature::from)
                         .map_err(de::Error::custom)?,
@@ -4596,6 +4627,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                         .map_err(de::Error::custom)?,
                     _ => from_str_bounded_typed::<crate::Feature>(raw.get(), MAX_VALUE_MEMORY_BYTES).map_err(de::Error::custom)?,
                 };
+                settle_added_by_open(&mut feature);
                 features.push(feature);
             }
             Ok(features)

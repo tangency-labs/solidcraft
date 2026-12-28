@@ -2,6 +2,7 @@
 //! body before and after them (#6478): a pattern's copies of a round, blended together, give the
 //! body one blend of each copy after the other gives only where no two copies' blends meet.
 
+use crate::disjoint::root;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Aabb3;
@@ -105,21 +106,6 @@ fn groups_of_meeting(boxes: &[Aabb3]) -> Vec<usize> {
         }
     }
     (0..boxes.len()).map(|i| root(&mut parent, i)).collect()
-}
-
-/// The root of `i` in the union-find `parent`, halving the path on the way.
-fn root(parent: &mut [usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i) {
-        if p == i {
-            break;
-        }
-        let up = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(i) {
-            *slot = up;
-        }
-        i = p;
-    }
-    i
 }
 
 #[cfg(test)]
