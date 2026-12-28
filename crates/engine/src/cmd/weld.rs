@@ -820,7 +820,7 @@ fn weld_metal_name(k: usize) -> String {
 fn is_weld_metal(name: &str) -> bool {
     let k = name.strip_prefix("Weld metal (").and_then(|rest| rest.strip_suffix(')'));
     let counts = |k: &str| k != "1" && !k.starts_with('0') && !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit());
-    name == "Weld metal" || k.is_some_and(counts)
+    name.len() <= super::materials::NAME_BYTES && (name == "Weld metal" || k.is_some_and(counts))
 }
 /// The design materials converted welds are made of, looked up once for a conversion.
 struct WeldMetals {
@@ -978,6 +978,12 @@ fn to_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     let (mut made, mut skipped) = (Vec::new(), Vec::new());
     let (mut held, mut metals) = (names_in_design(s).map_err(|e| bad(CMD, e.to_string()))?, WeldMetals::new(&s.doc));
+    if s.doc.newer_file.is_some() {
+        // what a newer version saved of a material may not be read here (its contact properties, for
+        // example): none there is known to be just a density, and none of its names is free
+        metals.bare.clear();
+        metals.held.extend(held.iter().map(|name| name.to_ascii_lowercase()));
+    }
     held.extend(world.bodies.iter().chain(&s.model.state().bodies).map(|b| b.name.clone()));
     for id in ids {
         let Some(weld) = s.doc.welds.iter().find(|w| w.id == id) else { continue };

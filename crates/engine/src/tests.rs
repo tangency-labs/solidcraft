@@ -746,7 +746,7 @@ mod weld_tests {
             row["mass_kg"].as_f64().unwrap() * 1000.0
         };
         let converted = |s: &mut Session| s.execute("weld.to_bodies", &json!({})).unwrap()["converted"].as_array().unwrap().clone();
-        // with the base features that hold them, so their names are free again
+        // with the base features that hold them, so the weld can be converted again
         let delete = |s: &mut Session, made: &[Value]| {
             for body in made {
                 s.execute("timeline.delete", &json!({"feature": body["feature"].clone()})).unwrap();
