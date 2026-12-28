@@ -71,6 +71,41 @@ fn copies_follow_the_height() {
     }
 }
 
+/// The same steps as a release saved them, when the round was one face: the copy's pick lies a quarter
+/// of the way round, under the round's own name. However many faces the round has here, the copy is
+/// all of it, never the one face that kept the name (scx starts this rim with a piece of a ball of
+/// 0.0031 mm2), and it follows the height. A quarter round of radius r at a rim of radius R has the
+/// area 2 pi r (pi / 2 (R - r) + r), which grows with r: this one's lies between that of its least
+/// radius and that of its largest.
+#[test]
+fn a_pick_saved_on_a_round_of_one_face_is_the_whole_round_however_many_faces_it_has() {
+    let area = |r: f64| 2.0 * PI * r * (PI / 2.0 * (RADIUS - r) + r);
+    for height in [15.37, 16.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": RADIUS, "height": height, "base": [0, 0, 0], "body_name": "Part"}));
+        let law = json!({"edges": [[0, RADIUS, height]], "radius": 1.405, "type": "variable", "radius2": 1.405, "start": [RADIUS, 0, height], "mid": [[0.5, 1.605]]});
+        run(&mut s, "solid.fillet", law);
+        run(
+            &mut s,
+            "surface.offset",
+            json!({"body": "Part", "faces": [[0, 35.709196, height - 15.37 + 14.929196]], "distance": 0, "body_name": "Copy"}),
+        );
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let copy = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "surface_offset").unwrap();
+        copy["face_names"] = json!(["F2:blend(F1:side|F1:top)"]);
+        copy["faces"] = json!([[0.0, 35.709196, 14.929196]]);
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let reply = run(&mut s, "model.faces", json!({"body": "Part"}));
+        let of_round = |f: &&Value| f["name"].as_str().is_some_and(|n| n.starts_with("F2:blend("));
+        let round: f64 = reply["faces"].as_array().unwrap().iter().filter(of_round).map(|f| f["area"].as_f64().unwrap()).sum();
+        let copy = s.world_state().unwrap().body("Copy").unwrap().body.clone();
+        let copied: f64 = (0..copy.face_count()).map(|f| copy.face_area(f).unwrap().unwrap()).sum();
+        assert!((copied - round).abs() < 1e-5 * round, "{height}: {copied} of {round}");
+        assert!(copied > area(1.405) && copied < area(1.605), "{height}: {copied}, not from {} to {}", area(1.405), area(1.605));
+    }
+}
+
 /// A notch cut through the round, with a chamfer on its edge that also takes a corner off the
 /// round. The part was kept as saved and no longer followed its height.
 #[test]
