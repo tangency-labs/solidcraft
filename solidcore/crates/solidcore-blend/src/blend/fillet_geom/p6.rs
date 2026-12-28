@@ -3283,6 +3283,10 @@ impl FilletBrep {
         let mut del_faces: Vec<FaceId> = Vec::new();
         let mut collected_faces: Vec<FaceId> = Vec::new();
         let pieces_wanted = !self.any_rail_mated(geom, env)?;
+        // A rail rolled onto a sharp far edge names the face beyond that edge as its own. With
+        // one side rolled the other rail's piece reaches the faces the round swallows; with both
+        // rolled neither rail names one, and the piece is the one across its edge.
+        let both_on_edges = fs.rolled_edges.iter().all(Option::is_some);
 
         // For both Fillet sides (both rails):
         for ii in 0..2usize {
@@ -3459,7 +3463,10 @@ impl FilletBrep {
                 let mut pieces = Vec::new();
                 for (index, &eu) in edgeuses.iter().enumerate().step_by(2) {
                     let eu_face = eu1::face(target, eu)?;
-                    if !(eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f))) {
+                    if !(both_on_edges
+                        || eu_face == orig_face
+                        || eu_face.is_some_and(|f| splt_faces.contains(&f)))
+                    {
                         continue;
                     }
                     // Get OrigBrep->Edge->Binormal evaluation

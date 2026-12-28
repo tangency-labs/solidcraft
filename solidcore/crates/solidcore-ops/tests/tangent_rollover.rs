@@ -7692,7 +7692,7 @@ fn a_round_past_both_faces_tries_the_two_sharp_rims_together() {
             outer: Loop2::polygon(&points),
             holes: vec![],
         };
-        for r in [7.95_f64, 8.0, 8.05] {
+        for r in [5.0_f64, 7.95, 8.0, 8.05, 9.0, 12.0] {
             let b =
                 extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, 40.0).unwrap();
             let e = edge_at(&b, [0.0, sign * 17.0, 0.0]);

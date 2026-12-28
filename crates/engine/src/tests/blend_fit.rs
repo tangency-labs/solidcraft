@@ -4514,7 +4514,7 @@ fn a_round_over_a_floor_with_a_blind_boss_hole_keeps_both_outer_rims() {
         assert!((volume(&mut s) - before).abs() < 1e-6);
         let reply = run(&mut s, "solid.fillet", json!({"edges": [[0, sign * 17.0, 0]], "radius": radius}));
         assert!(reply["warning"].is_null(), "sign {sign}, R{radius}: {reply}");
-        let want = if radius == 8.0 { 4366.191_552_673_5 } else { before + 40.0 * radius * radius * (0.5 - 0.6_f64.det_acos() / 2.0) };
+        let want = if radius == 8.0 { 4_366.191_552_673_5 } else { before + 40.0 * radius * radius * (0.5 - 0.6_f64.det_acos() / 2.0) };
         let got = volume(&mut s);
         assert!((got - want).abs() < 1e-4, "sign {sign}, R{radius}: {got}, want {want}");
         let state = s.model.state();
@@ -4537,12 +4537,12 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     let saved = volume(&mut opened);
-    assert!((saved - 4377.636_085_109_9).abs() < 1e-4, "shown as 0.75.0 saved it: {saved}");
+    assert!((saved - 4_377.636_085_109_9).abs() < 1e-4, "shown as 0.75.0 saved it: {saved}");
     assert!(opened.rechecking(), "the saved round must be rechecked");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("A came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.75.0 saved it");
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = volume(&mut opened);
-    assert!((rebuilt - 4366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
+    assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
 }
