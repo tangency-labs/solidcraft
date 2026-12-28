@@ -177,7 +177,7 @@ impl SolveApp {
         }
         // Read now, not at the start of the frame: a tab's menu switches designs, then saves.
         *self.services.save_dialog_own.borrow_mut() = self.session.path.iter().chain(self.session.drawing_files.values()).cloned().collect();
-        let name = offered_file_name(name, cfg!(any(windows, target_arch = "wasm32")));
+        let name = offered_file_name(name, cfg!(windows));
         self.begin_picker(|services| services.pick_save.as_ref().map(|pick| pick(&name, extensions)), Box::new(complete));
     }
 
@@ -419,7 +419,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// `name` as a save dialog is offered it. A design, body or drawing name may hold a `/`
 /// (`1/4 inch`), which no file name can. `windows`: the characters Windows refuses go too; elsewhere
-/// an open file's own name may hold them, and it is offered as it is.
+/// an open file's own name may hold them (on the web too, in browser storage), and it is offered as it is.
 fn offered_file_name(name: &str, windows: bool) -> String {
     let refused = |c: char| c == '/' || c.is_control() || (windows && matches!(c, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'));
     name.chars().map(|c| if refused(c) { '_' } else { c }).collect()
