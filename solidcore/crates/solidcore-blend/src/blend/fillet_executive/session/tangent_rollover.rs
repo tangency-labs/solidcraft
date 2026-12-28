@@ -1456,7 +1456,8 @@ const LIMIT_BISECTIONS: usize = 40;
 /// (`sm_TestManifoldTangentRollover`), has a face beyond that carries the ball at every one
 /// ([`carried`]). The first such edge in the face's edge order is taken. Where both sides roll
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
-/// rolls, unless the one side was a ledge rolled off by a hair: then the other rolls alone. A
+/// rolls, unless the one side was a ledge rolled off by a hair, or a sharp edge the ball hangs past
+/// by less than `inputs.tangency`: then the other rolls alone. A
 /// side whose rail comes onto its own face at one of `joints` (the vertices of the edge another
 /// round of the blend runs on from) does not roll over: its contact lies on its face past the
 /// edge's sections ([`rail_starts_at_a_joint`]); `kept` is set where a side stays so. The ball is
@@ -1633,6 +1634,36 @@ fn rails_wholly_past(
                     let past_a_wall = sides.past_a_wall && other.iter().any(Option::is_some);
                     return Ok((other, past_a_wall));
                 }
+            }
+            // a sharp edge the ball hangs past by less than the tangency tolerance is let go where the
+            // other side's roll holds without that margin (#43150): beside the whole floor a foot's
+            // round a little larger than its post is high hangs a hair past the post's top edge, and
+            // on the round of the floor's rim it touches the post below its top. The other side
+            // rolls alone, and where its ball leaves the post's top too, that names the size that fits
+            let mut slight = [false; 2];
+            for (rail, slot) in slight.iter_mut().enumerate() {
+                let mut own = none;
+                if let (Some(own), Some(roll)) = (own.get_mut(rail), out.get(rail)) {
+                    *own = *roll;
+                }
+                *slot = own.iter().flatten().any(|r| r.onto_edge)
+                    && !carried(
+                        k,
+                        copy_of(&mut copy, target)?,
+                        solver,
+                        inputs,
+                        &sides,
+                        own,
+                        false,
+                    )?;
+            }
+            if slight.iter().filter(|s| **s).count() == 1 {
+                for (slot, slight) in out.iter_mut().zip(slight) {
+                    if slight {
+                        *slot = None;
+                    }
+                }
+                return Ok((out, sides.past_a_wall));
             }
             return Ok((none, false));
         }
