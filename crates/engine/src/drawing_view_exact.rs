@@ -345,6 +345,10 @@ impl PreparedBodies {
     /// indexes and scenes first, and the prepared bodies all at once (their edge flags stay while
     /// they fit, as [`PreparedBodies::rest`] keeps them).
     pub(crate) fn shrink(&mut self, kind: KeptKind, most: usize) {
+        // The last view's scene holds the same index and meshes.
+        if matches!(kind, KeptKind::Index | KeptKind::Meshes) {
+            self.meshes = None;
+        }
         match kind {
             KeptKind::Index => {
                 self.body_meshes.index.trim(most.saturating_sub(self.projection_bytes()));
@@ -440,6 +444,14 @@ impl PreparedBodies {
     #[cfg(test)]
     pub fn holds_meshes(&self) -> bool {
         self.meshes.is_some()
+    }
+
+    /// Asked later: the bytes of the index, and the number of the last view's meshes, that anything still holds.
+    #[cfg(test)]
+    pub fn watch_meshes(&self) -> impl Fn() -> (usize, usize) + use<> {
+        let index = self.body_meshes.index.watch();
+        let meshes: Vec<_> = self.meshes.iter().flat_map(|(_, scene, _)| scene.meshes.iter().map(Arc::downgrade)).collect();
+        move || (index(), meshes.iter().filter(|mesh| mesh.strong_count() > 0).count())
     }
 }
 

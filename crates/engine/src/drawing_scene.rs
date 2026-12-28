@@ -80,7 +80,7 @@ use cad_geom::circle_points;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_doc::bom::{Tree, Unlisted};
@@ -1698,7 +1698,7 @@ fn record_built(s: &mut Session, d: &Drawing, recorded: Vec<RecordedView>) {
         cache.serial = cache.serial.wrapping_add(1);
         cache.keep_dimensions(records, lines, &state, view_serial, &lettering, revision, d);
     }
-    cache.keep_within(SHEET_KEPT_BYTES);
+    hold_to_limit(s);
 }
 
 /// Sheet `sheet` of `d`, the drawing open, as a command reads it: drawn at once ([`build`]), or for a
@@ -1726,7 +1726,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
             }
             lent_sections.prune(d);
             s.drawing_scenes.section_prepared = lent_sections;
-            s.drawing_scenes.keep_within(SHEET_KEPT_BYTES);
+            hold_to_limit(s);
         }
         let built = result?;
         record_built(s, d, built.recorded);
@@ -1804,6 +1804,7 @@ pub(crate) fn take_read(s: &mut Session, read: Session) {
     let (Ok(d), Ok(state)) = (s.drawing(CMD).cloned(), s.world_state()) else { return };
     catch_up(s, &d, read.drawing_scenes.views.keys().copied(), &state);
     s.drawing_scenes.take_views(read.drawing_scenes, &state);
+    hold_to_limit(s);
 }
 
 /// `d`, the drawing open, is deferred and the model has moved on from its last [`update`].
@@ -4525,6 +4526,12 @@ pub struct Cache {
     prepared: Option<Box<PreparedBodies>>,
     /// Recently drawn sections' prepared cut bodies and scale-independent HLR drawings.
     section_prepared: SectionCaches,
+    /// The drawing's page has been left ([`forget_closed`]) and not read since: no view of it is about to
+    /// borrow `prepared`. Shared with the job in hand, which ends on another thread.
+    left: Arc<AtomicBool>,
+    /// What the sheet may keep, for tests: [`SHEET_KEPT_BYTES`] when None.
+    #[cfg(test)]
+    most: Option<usize>,
     /// Held only between building a new section and accepting or rolling back its command.
     pub(crate) staged_section: Option<Box<StagedSection>>,
     last: Option<Assembled>,
@@ -5081,7 +5088,113 @@ impl Assembled {
 /// this one bounds their sum.
 const SHEET_KEPT_BYTES: usize = 512 << 20;
 
+/// Holds the sheet to what it may keep ([`SHEET_KEPT_BYTES`]), after anything that puts something in its
+/// stores. While a view still to draw borrows the design's prepared bodies, those stay whole and the rest
+/// alone is held to the limit: let go of now, the next view's job would only prepare them again.
+fn hold_to_limit(s: &mut Session) {
+    if borrower_waits(s) {
+        let lent = s.drawing_scenes.prepared.take();
+        s.drawing_scenes.keep_within(s.drawing_scenes.most());
+        s.drawing_scenes.prepared = lent;
+    } else {
+        rest(s);
+    }
+}
+
+/// [`hold_to_limit`] once no view waits for the design's prepared bodies: the meshes go, and what a view drawn
+/// again can still use stays, within what the sheet keeps.
+fn rest(s: &mut Session) {
+    if let Some(prepared) = &mut s.drawing_scenes.prepared {
+        prepared.rest();
+    }
+    if let Ok(d) = s.drawing(CMD).cloned() {
+        s.drawing_scenes.section_prepared.prune(&d);
+    }
+    s.drawing_scenes.keep_within(s.drawing_scenes.most());
+}
+
+/// Whether a view of the sheet last extracted waits for the design's prepared bodies. None does on a page
+/// that was left, or while a deferred drawing holds: nothing draws them then.
+fn borrower_waits(s: &Session) -> bool {
+    let cache = &s.drawing_scenes;
+    let (Ok(d), Some(sheet), Ok(state)) = (s.drawing(CMD), cache.sheet, s.world_state()) else { return false };
+    !cache.left.load(Ordering::Relaxed)
+        && cache.drawing == Some(d.id)
+        && !cache.holds(d, &state)
+        && views_on(s, d, sheet).is_ok_and(|on| waiting_borrower(s, &on, &state, None).is_some())
+}
+
+/// The first view of `on` out of date that draws from the design's prepared bodies, other than `but`: one of
+/// the design as it places its parts, with no cut. A section prepares its own, and a view of another state
+/// of the design keeps none ([`job_for`]).
+fn waiting_borrower<'a>(s: &Session, on: &'a [(u64, DrawnView, Vec2)], state: &Arc<ModelState>, but: Option<u64>) -> Option<(u64, &'a DrawnView)> {
+    let sessions = ViewSessions::new(s);
+    on.iter()
+        .filter(|(id, view, _)| Some(*id) != but && !s.drawing_scenes.fresh(*id, state, view))
+        .find(|(_, view, _)| view.cut.is_none() && sessions.choice(view).is_placed())
+        .map(|(id, view, _)| (*id, view))
+}
+
+/// What the sheet may keep, and what it holds beside the design's prepared bodies while a view's job has
+/// them: how much of them the job lets go of on its own thread, when no other view waits for them.
+struct Room {
+    most: usize,
+    /// The original strokes kept for another break edit, which go first.
+    sources: usize,
+    /// The sections' stores, by kind: of each kind they go before the design's.
+    sections: [usize; KeptKind::ALL.len()],
+}
+
+impl Room {
+    /// Lets go of what [`Cache::keep_within`] would of `prepared`, beside a view just drawn that keeps
+    /// `source` bytes of original strokes.
+    fn hold(&self, prepared: &mut PreparedBodies, source: usize) {
+        prepared.rest();
+        let held = KeptKind::ALL.map(|kind| prepared.kept_bytes(kind));
+        let first = self.sources.saturating_add(source);
+        let all = self.sections.iter().chain(&held).copied().fold(first, usize::saturating_add);
+        let mut over = all.saturating_sub(self.most).saturating_sub(first);
+        for (kind, sections) in KeptKind::ALL.into_iter().zip(self.sections) {
+            over = over.saturating_sub(sections);
+            if over == 0 {
+                continue;
+            }
+            let before = prepared.kept_bytes(kind);
+            prepared.shrink(kind, before.saturating_sub(over));
+            over = over.saturating_sub(before.saturating_sub(prepared.kept_bytes(kind)));
+        }
+    }
+}
+
+/// `prepared` after a sheet that keeps nothing else let go of what is over `most` bytes.
+#[cfg(test)]
+pub(crate) fn kept_within(prepared: PreparedBodies, most: usize) -> PreparedBodies {
+    let mut cache = Cache { prepared: Some(Box::new(prepared)), ..Cache::default() };
+    cache.keep_within(most);
+    cache.prepared.take().map(|prepared| *prepared).unwrap_or_default()
+}
+
 impl Cache {
+    /// The bytes the sheet may keep.
+    fn most(&self) -> usize {
+        #[cfg(test)]
+        if let Some(most) = self.most {
+            return most;
+        }
+        SHEET_KEPT_BYTES
+    }
+
+    /// What the sheet holds beside the design's prepared bodies once `view` is drawn again: the strokes
+    /// kept of it now are replaced by then.
+    fn room(&mut self, view: u64) -> Room {
+        let most = self.most();
+        let others = self.views.iter().filter(|(id, _)| **id != view);
+        let sources = others.map(|(_, entry)| entry.drawn.break_source_bytes()).fold(0, usize::saturating_add);
+        let stores = self.section_prepared.stores_oldest_first();
+        let of = |kind: KeptKind| stores.iter().map(|store| store.kept_bytes(kind)).fold(0, usize::saturating_add);
+        Room { most, sources, sections: KeptKind::ALL.map(of) }
+    }
+
     /// Lets go of what the sheet keeps until its stores together hold at most `most` bytes: each
     /// kind in turn, quickest to make again first ([`KeptKind::ALL`]), from the section drawn longest
     /// ago to the design's own store last. Optional break-edit sources go first, oldest view first;
@@ -5131,7 +5244,6 @@ impl Cache {
         {
             self.section_prepared.keep(view, *section);
         }
-        self.keep_within(SHEET_KEPT_BYTES);
     }
 
     /// What [`as_shown`] reads of the drawing open, for a copy of the session that exports it
@@ -5178,7 +5290,6 @@ impl Cache {
                 self.dimensions.insert(*record, DimensionEntry { view_serial, serial: view_serial, ..held.clone() });
             }
         }
-        self.keep_within(SHEET_KEPT_BYTES);
     }
 
     /// Drawing `drawing`'s entries kept when it closed, back as its views' and dimensions', numbered
@@ -5491,6 +5602,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
 /// for a reader that keeps what it gets ([`as_shown`]).
 fn extract_waiting(s: &mut Session, sheet: u64, wait: bool) -> Result<SheetView> {
     forget_closed(s);
+    s.drawing_scenes.left.store(false, Ordering::Relaxed);
     let d = s.drawing(CMD)?.clone();
     let state = s.world_state()?;
     let lettering = Lettering::of(s, &d);
@@ -5841,8 +5953,7 @@ fn step_within(s: &mut Session, spent: &mut dyn FnMut() -> bool) -> bool {
     };
     match work {
         Next::View(id, view) => {
-            let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
-            let done = job_for(s, &d, id, view.clone(), state.clone(), near).run();
+            let done = job_for(s, &d, id, view.clone(), state.clone(), &on).run();
             finish_view(s, done);
         }
         Next::Dimensions(stale) => step_dimensions(s, &d, &on, &state, stale),
@@ -5934,8 +6045,8 @@ fn drawable(s: &mut Session) -> Option<(Arc<Drawing>, Vec<(u64, DrawnView, Vec2)
 /// The provider's next piece of work, in its one order: [`begin`] hands out the long kinds and
 /// [`step`] does whichever comes, so the two never take work out of turn.
 enum Next<'a> {
-    /// The first view out of date of `on`, as it resolves: its lines, with its dimensions read in the
-    /// same swap.
+    /// The first view out of date of `on`, as it resolves, those that share the design's prepared bodies
+    /// before the others: its lines, with its dimensions read in the same swap.
     View(u64, &'a DrawnView),
     /// The dimensions and notes out of date on views up to date, by view and id ([`step_dimensions`]).
     Dimensions(Vec<Annotation>),
@@ -5954,16 +6065,15 @@ enum Next<'a> {
 
 /// What [`drawable`]'s `d`, `on` and `state` have the provider do next; None when nothing waits.
 fn next<'a>(s: &mut Session, d: &Arc<Drawing>, on: &'a [(u64, DrawnView, Vec2)], state: &Arc<ModelState>) -> Option<Next<'a>> {
+    // The views that share the design's prepared bodies come first, so that those are held whole for them
+    // alone and never beside a section's own.
+    if let Some((id, view)) = waiting_borrower(s, on, state, None) {
+        return Some(Next::View(id, view));
+    }
+    rest(s);
     if let Some((id, view, _)) = on.iter().find(|(id, view, _)| !s.drawing_scenes.fresh(*id, state, view)) {
         return Some(Next::View(*id, view));
     }
-    // No view left to draw: the meshes go, and what a view drawn again can still use stays, within
-    // what the sheet keeps.
-    if let Some(prepared) = &mut s.drawing_scenes.prepared {
-        prepared.rest();
-    }
-    s.drawing_scenes.section_prepared.prune(d);
-    s.drawing_scenes.keep_within(SHEET_KEPT_BYTES);
     let stale = s.drawing_scenes.stale_dimensions(d, on, state, &Lettering::of(s, d), s.revision);
     if !stale.is_empty() {
         return Some(Next::Dimensions(stale));
@@ -6054,6 +6164,10 @@ struct ViewJob {
     /// For a placed section view, its own cut bodies' prepared cache, kept apart from `prepared`.
     /// Boxed: a job moves between threads.
     section_prepared: Option<Box<SectionPrepared>>,
+    /// While another view of the sheet waits for `prepared`: whether its page was left ([`Cache::left`]).
+    lends_on: Option<Arc<AtomicBool>>,
+    /// What `prepared` is held to when no other view waits for it.
+    room: Room,
     /// The boxes of the other views on its sheet as the cache last drew them, from its centre: what its
     /// ordinate sets keep off ([`neighbours`]).
     neighbours: Vec<Aabb2>,
@@ -6094,7 +6208,8 @@ struct ViewDone {
 impl ViewJob {
     /// Works the view's lines, dimensions and notes out: the one long piece of work, on any thread.
     fn run(self) -> ViewDone {
-        let ViewJob { copy, refused, later, placed, base, drawing, ticket, shown, mut prepared, mut section_prepared, neighbours } = self;
+        let ViewJob { copy, refused, later, placed, base, drawing, ticket, shown, mut prepared, mut section_prepared, lends_on, room, neighbours } =
+            self;
         // A view of another configuration: its copy, made here ([`copy_for`]). A panic while it is made
         // fails the view, as `Session::execute` fails a command, and the view is then up to date: its
         // job isn't asked for again until the design changes.
@@ -6156,8 +6271,18 @@ impl ViewJob {
             marks::unframed(&drawing, ticket.view, &drawn.status)
         };
         let shown = placed.then_some((state, shown));
-        let prepared = placed.then_some(prepared).flatten();
-        let section_prepared = placed.then_some(section_prepared).flatten();
+        let mut prepared = placed.then_some(prepared).flatten();
+        let mut section_prepared = placed.then_some(section_prepared).flatten();
+        // What no other view waits for goes here: letting go of a large design's prepared bodies takes the
+        // better part of a second.
+        if lends_on.is_none_or(|left| left.load(Ordering::Relaxed))
+            && let Some(prepared) = &mut prepared
+        {
+            room.hold(prepared, drawn.break_source_bytes());
+        }
+        if let Some(section) = &mut section_prepared {
+            section.prepared.rest();
+        }
         ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared }
     }
 }
@@ -6205,19 +6330,18 @@ pub(crate) mod copy_panics {
 pub fn begin(s: &mut Session) -> Option<Job> {
     let (d, on, state) = drawable(s)?;
     match next(s, &d, &on, &state)? {
-        Next::View(id, view) => {
-            let near = neighbours(&d, id, &s.drawing_scenes.boxes(&on));
-            Some(Job(Work::View(Box::new(job_for(s, &d, id, view.clone(), state, near)))))
-        }
+        Next::View(id, view) => Some(Job(Work::View(Box::new(job_for(s, &d, id, view.clone(), state, &on))))),
         Next::Images => images::job(s).map(|job| Job(Work::Image(Box::new(job)))),
         Next::PictureSetup(waiting) => picture_job(s, waiting, &state).map(|job| Job(Work::Picture(Box::new(job)))),
         Next::Dimensions(_) | Next::Fills | Next::Sketches | Next::Bands => None,
     }
 }
 
-/// Asks for view `id` of drawing `d`, resolved as `view`, of the world `state`: the latest request
-/// from now on.
-fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: Arc<ModelState>, neighbours: Vec<Aabb2>) -> ViewJob {
+/// Asks for view `id` of drawing `d`, resolved as `view`, of the world `state`, one of the views `on` its
+/// sheet: the latest request from now on.
+fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: Arc<ModelState>, on: &[(u64, DrawnView, Vec2)]) -> ViewJob {
+    let neighbours = neighbours(d, id, &s.drawing_scenes.boxes(on));
+    let lends_on = waiting_borrower(s, on, &state, Some(id)).is_some().then(|| s.drawing_scenes.left.clone());
     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     s.drawing_scenes.requested = Some(request);
     let lettering = Lettering::of(s, d);
@@ -6252,7 +6376,8 @@ fn job_for(s: &mut Session, d: &Arc<Drawing>, id: u64, view: DrawnView, state: A
     };
     let ticket =
         Ticket { request, drawing: d.id, view: id, resolved: view, state, revision: s.revision, model_revision: s.model_revision(), lettering };
-    ViewJob { copy, refused, later, placed, base, drawing: d.clone(), ticket, shown, prepared, section_prepared, neighbours }
+    let room = s.drawing_scenes.room(id);
+    ViewJob { copy, refused, later, placed, base, drawing: d.clone(), ticket, shown, prepared, section_prepared, lends_on, room, neighbours }
 }
 
 /// Takes a job's work into the cache when it is for its latest request and nothing it was asked from
@@ -6294,6 +6419,7 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let ViewDone { ticket, drawn, shows, dimensions, lines, marks, shown, prepared, section_prepared } = done;
     if s.drawing_scenes.requested != Some(ticket.request) {
         s.drawing_scenes.take_back(ticket.view, prepared, section_prepared);
+        hold_to_limit(s);
         return false;
     }
     s.drawing_scenes.requested = None;
@@ -6309,6 +6435,7 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let drawing = s.drawing(CMD).ok().filter(|_| holds).cloned();
     let Some(drawing) = drawing else {
         s.drawing_scenes.take_back(ticket.view, prepared, section_prepared);
+        hold_to_limit(s);
         return false;
     };
     let centre_key = ViewCentreKey::of(&drawing, ticket.view);
@@ -6329,13 +6456,13 @@ fn finish_view(s: &mut Session, done: ViewDone) -> bool {
     let entry = Entry { state: ticket.state.clone(), shows, view: ticket.resolved, drawn, marks, centre_key, serial, pixels, retold: false };
     cache.views.insert(ticket.view, entry);
     cache.keep_dimensions(dimensions, lines, &ticket.state, serial, &ticket.lettering, ticket.revision, &drawing);
-    // Include the new view's optional original strokes, also when it was the last view to draw
-    // (a sheet with none waiting asks [`next`] nothing more).
-    cache.keep_within(SHEET_KEPT_BYTES);
     #[cfg(test)]
     {
         cache.projections += 1;
     }
+    // Include the new view's optional original strokes, also when it was the last view to draw
+    // (a sheet with none waiting asks [`next`] nothing more).
+    hold_to_limit(s);
     true
 }
 
@@ -6444,7 +6571,7 @@ pub(crate) fn finish_new_section(s: &mut Session, staged: StagedSection) {
     let mut section = cache.section_prepared.take(id, &cut);
     section.measured = Some(measured);
     cache.section_prepared.keep(id, section);
-    cache.keep_within(SHEET_KEPT_BYTES);
+    hold_to_limit(s);
 }
 
 /// Sets the text of each dimension and note on `on` that waited for its font, once the search has
@@ -6857,6 +6984,8 @@ pub(crate) fn forget_closed(s: &mut Session) {
     let switches = current.drawing.is_some_and(|drawing| s.open_drawing != Some(drawing) || s.doc.drawing(drawing).is_none())
         || (current.drawing.is_none() && s.open_drawing.is_some_and(|drawing| parked.contains_key(&drawing)));
     if switches {
+        // Its job in hand, if any, lends what it prepared to no other view.
+        current.left.store(true, Ordering::Relaxed);
         if let Some(drawing) = current.drawing
             && s.doc.drawing(drawing).is_some()
         {
