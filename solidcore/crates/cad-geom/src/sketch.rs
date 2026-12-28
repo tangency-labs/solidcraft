@@ -650,11 +650,19 @@ pub fn along(v: Vec2, d: Vec2) -> f64 {
 /// The sine of the angle at which a line along the unit direction `d` through `p` meets the segment
 /// `length` long from `origin` along the unit direction `dir`, whichever way either runs. `None`
 /// where `p` is farther than `tol` from the segment, or where the sine is `tol` or less.
-pub fn sine_onto_segment(p: Vec2, d: Vec2, origin: Vec2, dir: Vec2, length: f64, tol: f64) -> Option<f64> {
+pub fn sine_onto_segment(
+    p: Vec2,
+    d: Vec2,
+    origin: Vec2,
+    dir: Vec2,
+    length: f64,
+    tol: f64,
+) -> Option<f64> {
     use crate::vec_geom::Vec2Geom;
     let sine = Vec2Geom::cross(dir, d).abs();
     let reach = Vec2Geom::dot(p - origin, dir);
-    let on = Vec2Geom::cross(dir, p - origin).abs() <= tol && reach >= -tol && reach <= length + tol;
+    let on =
+        Vec2Geom::cross(dir, p - origin).abs() <= tol && reach >= -tol && reach <= length + tol;
     (on && sine > tol).then_some(sine)
 }
 
@@ -2247,7 +2255,11 @@ mod tests {
             assert_eq!(on(Vec2::new(x, 2.0), up), Some(1.0));
             assert_eq!(on(Vec2::new(x, 2.0), Vec2::new(0.8, -0.6)), Some(0.6));
         }
-        for p in [Vec2::new(0.9, 2.0), Vec2::new(11.1, 2.0), Vec2::new(5.0, 2.1)] {
+        for p in [
+            Vec2::new(0.9, 2.0),
+            Vec2::new(11.1, 2.0),
+            Vec2::new(5.0, 2.1),
+        ] {
             assert_eq!(on(p, up), None);
         }
         assert_eq!(on(Vec2::new(5.0, 2.0), Vec2::new(1.0, 0.0)), None);
