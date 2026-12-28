@@ -7403,6 +7403,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         added_by_open,
+        material: _, // No geometry reads it.
         plate_face_history,
         network_face_history,
         sheet_walls,
@@ -7474,6 +7475,7 @@ fn import_json(f: &Feature, step: &Arc<str>, digest: u64, of_records: Option<u64
     let mut g = f.clone();
     g.requested_body_names.clear();
     g.inactive_pattern_pieces = None;
+    g.material = None;
     if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
         *kept = None;
         *text = match of_records {
@@ -7493,7 +7495,8 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
     // The grids its copies had count only where they number a copy otherwise (`kept_apart`).
-    let f = if f.requested_body_names.is_empty()
+    let f = if f.material.is_none()
+        && f.requested_body_names.is_empty()
         && f.requested_kept_names.is_empty()
         && f.copy_places.is_empty()
         && !f.sheet_by_order
@@ -7503,6 +7506,8 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     } else {
         definition = {
             let mut feature = f.clone();
+            // Looked up when a body is weighed or drawn: no result is made with it.
+            feature.material = None;
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
             feature.copy_places.clear();

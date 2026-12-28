@@ -1,0 +1,79 @@
+//! The material a step gives the bodies that come from it ([`crate::Feature::material`],
+//! [`crate::BodyOrigin`]). It is looked up, never copied onto the bodies: a changed grade reaches
+//! every tube, plate, piece and copy at once, with nothing evaluated again.
+
+use serde::{Deserialize, Serialize};
+
+use crate::document::BodyCreators;
+use crate::{Document, FeatureKind, PlaneRef};
+
+/// The material a Frame Member or an Endplate Connector gives its bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeatureMaterial {
+    /// A material by name, as `material.assign` names one.
+    Named(String),
+    /// Each plate has the material of the member it is on.
+    Member,
+}
+
+impl FeatureMaterial {
+    /// The material it names itself.
+    pub fn named(&self) -> Option<&str> {
+        match self {
+            FeatureMaterial::Named(name) => Some(name),
+            FeatureMaterial::Member => None,
+        }
+    }
+}
+
+/// Where a body's material comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialSource<'a> {
+    /// The body's own entry in [`Document::materials`].
+    Own,
+    /// The entry of the body it is a copy of.
+    Copy(&'a str),
+    /// The step it comes from.
+    Step(u64),
+    /// Its connector (`step`), which follows the member `body`.
+    Member { step: u64, body: &'a str },
+}
+
+impl Document {
+    /// Where `body`'s material comes from; `None` for a body with none, weighed as the default.
+    pub fn material_source(&self, body: &str) -> Option<MaterialSource<'_>> {
+        self.resolved_material_entry(body, &BodyCreators::search(self)).map(|(source, _)| source)
+    }
+
+    /// Whether `body` is a copy or comes from a frame or connector: without a material of its own it
+    /// follows theirs, so one that is to weigh as the default needs an entry that says so.
+    pub fn follows_a_material(&self, body: &str) -> bool {
+        self.body_origins.contains_key(body) || self.has_copy_material_lineage(body)
+    }
+
+    /// The material the step `body` comes from gives it. `resolve` finds that of a member's body.
+    pub(crate) fn step_material<'a>(
+        &'a self,
+        body: &str,
+        creators: &BodyCreators<'a>,
+        resolve: impl FnOnce(&'a str) -> Option<&'a str>,
+    ) -> Option<(MaterialSource<'a>, &'a str)> {
+        let origin = self.body_origins.get(body)?;
+        let f = creators.step(origin.step)?;
+        let FeatureMaterial::Member = f.material.as_ref()? else {
+            return f.material.as_ref()?.named().map(|name| (MaterialSource::Step(f.id), name));
+        };
+        let FeatureKind::FrameEndPlate { ends, .. } = &f.kind else { return None };
+        let end = ends.get(origin.end?)?;
+        let PlaneRef::Face { anchor: Some(anchor), .. } = &end.plane else { return None };
+        let member = anchor.target.body.as_str();
+        // A tube joined into another body since is found by the frame that made it.
+        let of_frame = || creators.step(end.member.feature.0)?.material.as_ref()?.named();
+        resolve(member).or_else(of_frame).map(|name| (MaterialSource::Member { step: f.id, body: member }, name))
+    }
+}
+
+#[cfg(test)]
+#[path = "step_material_tests.rs"]
+mod tests;

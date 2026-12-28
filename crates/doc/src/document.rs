@@ -10,6 +10,7 @@ use crate::expr::{self, Expr, Kind};
 use crate::ids::ObjectId;
 use crate::names::{BodyName, FeatureId, SketchId, copy_name};
 use crate::points::{Dir, FacePick, Position};
+use crate::step_material::MaterialSource;
 use crate::{DocError, Result};
 
 pub const MAX_FEATURES: usize = 10_000;
@@ -8023,6 +8024,11 @@ pub struct Feature {
     /// doesn't know it changed them ([`Feature::as_saved`]). The list is empty otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_by_open: Option<Vec<BodyName>>,
+    /// The material a Frame Member or an Endplate Connector gives the bodies that come from it
+    /// ([`Document::body_origins`]). `None`: not set, they weigh as the default. No geometry reads
+    /// it, so it is no part of what an evaluated result is kept by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<crate::FeatureMaterial>,
     #[serde(flatten)]
     pub kind: FeatureKind,
 }
@@ -8908,6 +8914,11 @@ pub struct Document {
     /// the session notes it after each evaluation, on opening too.
     #[serde(skip)]
     pub copied_bodies: std::sync::Arc<std::collections::BTreeMap<u64, Vec<String>>>,
+    /// The Frame Member or Endplate Connector each body comes from, by body name, as the last
+    /// evaluation found them: a tube, plate, piece or copy has that step's material by it
+    /// ([`Feature::material`]). Never saved: the session notes it from the model it shows.
+    #[serde(skip)]
+    pub body_origins: std::sync::Arc<std::collections::BTreeMap<String, crate::BodyOrigin>>,
     /// Named image intent and immutable embedded HDR sources. Active jobs and device state are not saved.
     #[serde(default, skip_serializing_if = "crate::render_settings::RenderSettings::is_empty")]
     pub render: std::sync::Arc<crate::render_settings::RenderSettings>,
@@ -9782,6 +9793,7 @@ impl Document {
             container_generator: None,
             weld_touches: Default::default(),
             copied_bodies: Default::default(),
+            body_origins: Default::default(),
             render: Default::default(),
             format: default_format(),
             format_pending: crate::format::pending_names(),
@@ -9966,6 +9978,9 @@ impl Document {
                     *name = new.to_string();
                 }
             }
+        }
+        if pairs.iter().any(|(old, _)| self.body_origins.contains_key(*old)) {
+            remap_body_map(std::sync::Arc::make_mut(&mut self.body_origins), pairs);
         }
         let targets: std::collections::HashSet<&str> = pairs.iter().map(|&(_, new)| new).collect();
         for f in &mut self.appearances.faces {
@@ -10317,6 +10332,7 @@ impl Document {
             weld_touches: _,
             // read from the evaluation, never an edit
             copied_bodies: _,
+            body_origins: _,
             body_name_log: _,
             param_name_log: _,
             remade_log: _,
@@ -10872,7 +10888,8 @@ impl Document {
 
     /// The material explicitly assigned to `body` in [`Self::materials`], or inherited
     /// from its copy-seed lineage (`Pattern`, `Mirror`, `Move` copy) when `body` has no
-    /// explicit assignment of its own.
+    /// explicit assignment of its own. After those, the material of the Frame Member or Endplate
+    /// Connector it comes from ([`Feature::material`]).
     ///
     /// An explicit entry in [`Self::materials`] for `body` (including [`DEFAULT_MATERIAL`])
     /// always takes precedence over any seed body's material.
@@ -10886,11 +10903,12 @@ impl Document {
         self.resolved_material_entry(body, creators).map(|(_, material)| material)
     }
 
-    /// [`Self::resolved_body_material_with`] with the body whose entry in [`Self::materials`] it
-    /// is: `body` itself, or the copy seed it inherits from (the first, of unanimous seeds).
-    fn resolved_material_entry<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> Option<(&'a str, &'a str)> {
-        if let Some((key, m)) = self.materials.get_key_value(body) {
-            return Some((key.as_str(), m.as_str()));
+    /// [`Self::resolved_body_material_with`] with where it comes from: `body`'s own entry in
+    /// [`Self::materials`], that of the copy seed it inherits from (the first, of unanimous seeds),
+    /// or the step the body or its seed comes from.
+    pub(crate) fn resolved_material_entry<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> Option<(MaterialSource<'a>, &'a str)> {
+        if let Some(m) = self.materials.get(body) {
+            return Some((MaterialSource::Own, m.as_str()));
         }
         let mut visited: Vec<&str> = Vec::new();
         let mut budget = self.features.len().saturating_mul(8).max(64);
@@ -10908,10 +10926,18 @@ impl Document {
     /// [`Self::material_from_file`], with the features that created `body` and its seeds found
     /// through `creators` (see [`Self::resolved_body_material_with`]).
     pub(crate) fn material_from_file_with<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> bool {
-        self.resolved_material_entry(body, creators)
-            .is_some_and(|(key, material)| self.file_materials.get(key).is_some_and(|from_file| from_file.eq_ignore_ascii_case(material)))
+        self.resolved_material_entry(body, creators).is_some_and(|(source, material)| {
+            let key = match source {
+                MaterialSource::Own => body,
+                MaterialSource::Copy(seed) => seed,
+                MaterialSource::Step(_) | MaterialSource::Member { .. } => return false,
+            };
+            self.file_materials.get(key).is_some_and(|from_file| from_file.eq_ignore_ascii_case(material))
+        })
     }
 
+    /// The material of `current`, which has no entry of its own: its copy seed's, else that of the
+    /// step it comes from.
     fn resolved_inherited_material<'a>(
         &'a self,
         current: &str,
@@ -10919,16 +10945,29 @@ impl Document {
         creators: &BodyCreators<'a>,
         visited: &mut Vec<&'a str>,
         budget: &mut usize,
-    ) -> Option<(&'a str, &'a str)> {
+    ) -> Option<(MaterialSource<'a>, &'a str)> {
         if *budget == 0 || visited.len() >= self.features.len() {
             return None;
         }
         *budget -= 1;
+        self.resolved_copied_material(current, root, creators, visited, budget).or_else(|| {
+            self.step_material(current, creators, |member| self.resolve_seed_material(member, root, creators, visited, budget).map(|(_, m)| m))
+        })
+    }
+
+    fn resolved_copied_material<'a>(
+        &'a self,
+        current: &str,
+        root: &str,
+        creators: &BodyCreators<'a>,
+        visited: &mut Vec<&'a str>,
+        budget: &mut usize,
+    ) -> Option<(MaterialSource<'a>, &'a str)> {
         match creators.copy_material_sources(current) {
             CopyMaterialSources::None => None,
             CopyMaterialSources::Single(seed) => self.resolve_seed_material(seed, root, creators, visited, budget),
             CopyMaterialSources::Unanimous(seeds) => {
-                let mut unanimous: Option<(&'a str, &'a str)> = None;
+                let mut unanimous: Option<(MaterialSource<'a>, &'a str)> = None;
                 for seed in seeds {
                     let mat = self.resolve_seed_material(seed.0.as_str(), root, creators, visited, budget)?;
                     match unanimous {
@@ -10949,12 +10988,12 @@ impl Document {
         creators: &BodyCreators<'a>,
         visited: &mut Vec<&'a str>,
         budget: &mut usize,
-    ) -> Option<(&'a str, &'a str)> {
+    ) -> Option<(MaterialSource<'a>, &'a str)> {
         if seed == root || visited.contains(&seed) {
             return None;
         }
-        if let Some((key, m)) = self.materials.get_key_value(seed) {
-            return Some((key.as_str(), m.as_str()));
+        if let Some(m) = self.materials.get(seed) {
+            return Some((MaterialSource::Copy(seed), m.as_str()));
         }
         visited.push(seed);
         let result = self.resolved_inherited_material(seed, root, creators, visited, budget);
@@ -11633,6 +11672,7 @@ impl Document {
             split_names: Vec::new(),
             profile_frame: None,
             added_by_open: None,
+            material: None,
             kind,
         };
         self.place_feature(f);
@@ -12770,6 +12810,8 @@ pub(crate) struct BodyCreators<'a> {
     has_occurrences: bool,
     /// The index, built on the first lookup; `None` searches the timeline for each lookup.
     index: Option<std::cell::OnceCell<std::collections::HashMap<&'a str, (&'a Feature, usize)>>>,
+    /// The active features by id, for [`Self::step`]; built and used as `index` is.
+    steps: std::cell::OnceCell<std::collections::HashMap<u64, &'a Feature>>,
 }
 
 impl<'a> BodyCreators<'a> {
@@ -12780,7 +12822,16 @@ impl<'a> BodyCreators<'a> {
             copied_bodies: &doc.copied_bodies,
             has_occurrences: !doc.occurrences.is_empty(),
             index: None,
+            steps: std::cell::OnceCell::new(),
         }
+    }
+
+    /// The active feature `id`.
+    pub(crate) fn step(&self, id: u64) -> Option<&'a Feature> {
+        if self.index.is_none() {
+            return self.features.iter().find(|f| f.id == id);
+        }
+        self.steps.get_or_init(|| self.features.iter().map(|f| (f.id, f)).collect()).get(&id).copied()
     }
 
     /// For many lookups: the timeline is indexed on the first one.

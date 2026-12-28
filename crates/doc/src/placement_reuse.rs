@@ -1337,6 +1337,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         weld_touches: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
@@ -1552,6 +1553,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         require_sheet_faces,
         profile_frame,
         added_by_open,
+        material: _, // No geometry reads it.
         kind,
     } = a;
     *id == b.id
