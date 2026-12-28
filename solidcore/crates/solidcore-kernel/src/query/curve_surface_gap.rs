@@ -7507,7 +7507,13 @@ fn surface_piece(
     centre: bool,
     limit: f64,
 ) -> Result<Option<PieceBound>> {
-    let snapped = s.onto_knot_lines_within(feet)?;
+    // (where a point there cannot be judged, the feet stay too: any witnesses give a bound, #40645
+    // review)
+    let snapped = match s.onto_knot_lines_within(feet) {
+        Ok(snapped) => snapped,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => feet,
+    };
     let mut moved = None;
     if snapped != feet {
         match surface_piece_between(cn, range, s, snapped, piece, centre) {

@@ -282,7 +282,7 @@ pub(super) fn keeps_off(
         return Ok(false);
     }
     // (a normal that may turn by more than a third of a right angle leaves nothing to tell)
-    let Some(cone) = a.cone(binomials)?.filter(|c| c.cos > 0.5) else {
+    let Some(cone) = a.cone(k, binomials)?.filter(|c| c.cos > 0.5) else {
         return Ok(false);
     };
     let over = Over {
@@ -372,11 +372,12 @@ pub(super) fn is_plane(base: &Surface, net: Option<&crate::nurbs::srf_basic::Sur
 /// Pinned by `a_face_that_bends_more_than_its_wall_is_not_told_clear_of_its_inset`: without it a cusp
 /// 5.76 from its face passes for one farther than 5.93.
 pub(super) fn is_regular(
+    k: &Kernel,
     (a, leaf): (&Part, &Leaf),
     (above, side): (f64, f64),
     binomials: &Binomials,
 ) -> Result<bool> {
-    let Some(cone) = a.cone(binomials)?.filter(|c| c.cos > 0.5) else {
+    let Some(cone) = a.cone(k, binomials)?.filter(|c| c.cos > 0.5) else {
         return Ok(false);
     };
     let over = Over {

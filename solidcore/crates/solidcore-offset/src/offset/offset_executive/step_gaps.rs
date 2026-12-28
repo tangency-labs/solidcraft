@@ -3375,7 +3375,9 @@ impl OffsetExecutive {
         ) {
             Ok(Held::One(piece)) => Ok(Some(piece)),
             Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
-            Ok(Held::None | Held::Two) | Err(_) => Ok(None),
+            // two ways round: no other bridge is to choose between them (#35649 review)
+            Ok(Held::Two) => Err(self.loop_gap_uncertified(original, f)),
+            Ok(Held::None) | Err(_) => Ok(None),
         }
     }
 

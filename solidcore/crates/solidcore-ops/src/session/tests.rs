@@ -1814,6 +1814,21 @@ fn an_internal_failure_of_a_second_try_is_the_answer() {
         })
     };
     assert!(matches!(run(spent), Err(Error::OutOfFuel { .. })));
+    // a defect the kernel has a name for is one too, a refusal it names is not (#35649 review)
+    let named = |defect| Error::OffsetRefused {
+        face: None,
+        why: crate::OffsetRefusal::Phrase {
+            class: solidcore::error::ErrorKind::StageFailed,
+            defect,
+            phrase: "the second".into(),
+        },
+    };
+    for defect in [true, false] {
+        let second = || Err(named(defect));
+        let first = settling_by(refused(), second, is_the_answer);
+        let made = settling_by(first, || Ok(()), is_the_answer);
+        assert_eq!(made, if defect { Err(named(true)) } else { Ok(()) });
+    }
     let twice = settling_by(
         refused(),
         || Err(Error::Record("the second".into())),

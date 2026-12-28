@@ -588,8 +588,6 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             answer => answer,
         }
     };
-    // Whether a fast run was refused and left the tries that may cure it to the certified run.
-    let left_to_certified = std::sync::atomic::AtomicBool::new(false);
     let tried = |t: f64, further: bool| {
         let left = solidcore_ops::offset::shells_leaving_a_closing_hair();
         let mut usual = settled(t, ShellRules::Usual);
@@ -598,7 +596,6 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             usual = if pole && solidcore_ops::offset::shells_leaving_a_closing_hair() != left {
                 if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                     crate::rigor::worded_by_rigor();
-                    left_to_certified.store(true, std::sync::atomic::Ordering::Relaxed);
                     return Err(first);
                 }
                 match retried(first, &|| once(t, ShellRules::ClosingHairs)) {
@@ -634,7 +631,6 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         };
         if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
             crate::rigor::worded_by_rigor();
-            left_to_certified.store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(first);
         }
         retried(first, &|| settled(t, ShellRules::TouchingWalls))
@@ -644,21 +640,24 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // where the wall of a hole at the rim meets the wall of the side, the curve nearer to the edge's
     // copies can part two faces at their corner. It comes after every other way, so that what one of
     // them builds keeps its body: before them it gave a wall of a circle-to-slot loft whose equal
-    // quarters differed. The thinner walls a refusal tries are left out, or the tries would multiply,
-    // and so is a fast run that left a way to the certified run. Pinned by
+    // quarters differed. So a fast run, which has not every way, leaves it to the certified run too,
+    // and says so. The thinner walls a refusal tries are left out, or the tries would multiply. Pinned by
     // `shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole` and
     // `a_later_way_that_builds_a_lofted_shell_keeps_its_corners_alike` (engine).
     let attempt = |t: f64, further: bool| {
-        if !further {
-            return tried(t, false);
+        if !further || crate::rigor::rigor() == crate::rigor::Rigor::Fast {
+            let done = tried(t, further);
+            if further && done.is_err() {
+                crate::rigor::worded_by_rigor();
+            }
+            return done;
         }
         let again = std::cell::Cell::new(false);
         let each = || if again.replace(true) { settled(t, ShellRules::Usual) } else { tried(t, true) };
         let codes = RefCell::new(FirstCode::default());
         let noted = || codes.borrow_mut().noting(each(), |refusal| &refusal.0);
         let made = solidcore_ops::session::settling_offset_edges(noted, |done| {
-            left_to_certified.load(std::sync::atomic::Ordering::Relaxed)
-                || done.as_ref().err().is_none_or(|refusal| ends_the_search(&refusal.0) || crate::smlib_boolean::stopped(&refusal.0))
+            done.as_ref().err().is_none_or(|refusal| ends_the_search(&refusal.0) || crate::smlib_boolean::stopped(&refusal.0))
         });
         made.map_err(|refusal| {
             let (error, failure) = *refusal;

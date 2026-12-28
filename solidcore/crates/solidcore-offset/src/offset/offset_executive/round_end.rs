@@ -78,6 +78,9 @@ pub(super) struct RoundEnds {
     /// For each use, on a last piece, of an edge along the round: at each of its vertices, the
     /// use of the mated face met on from there.
     pub(super) sides: BTreeMap<EdgeuseId, [(VertexId, EdgeuseId); 2]>,
+    /// Whether a foot in parts ([`whole_feet`]) is among them. That it is passed is told at points of
+    /// its edges, so the caller proves the wall of what comes out (#40645 review).
+    pub(super) passed_a_foot: bool,
 }
 
 /// One last piece: its edge on the plane, its edges along the round, and what is before it.
@@ -460,7 +463,10 @@ impl RoundEnds {
             .flat_map(|l| [Some(l.piece), l.zone])
             .flatten()
             .collect();
-        let mut all = Self::default();
+        let mut all = Self {
+            passed_a_foot: found.iter().any(|l| !l.creased.is_empty()),
+            ..Self::default()
+        };
         for last in &found {
             // two pieces that go beside each other are not decided here
             if gone.contains(&last.before) {

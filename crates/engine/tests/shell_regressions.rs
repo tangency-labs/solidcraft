@@ -1366,7 +1366,10 @@ fn a_lofted_shell_whose_edge_steps_sideways_builds() {
 /// 18185.635 four times.
 #[test]
 fn a_later_way_that_builds_a_lofted_shell_keeps_its_corners_alike() {
-    quarters_are_alike(&[(ROUND_END, 4.7, 72_742.541)]);
+    let shells: &[(&[[i32; 3]], f64, f64)] = &[(ROUND_END, 4.7, 72_742.541)];
+    quarters_are_alike(shells);
+    // As the app and the CLI make it: a fast run first, which has not that later way.
+    solidcraft_kernel::rigor::following_designs(|| quarters_are_alike(shells));
 }
 
 /// A point of each face the dome of #25995 is opened at: its wide end, its narrow end, its bottom.
