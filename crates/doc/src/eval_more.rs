@@ -8,6 +8,7 @@ use crate::lineage::{Lineage, Operand};
 use crate::sheet;
 use cad_geom::det::DetMath;
 use cad_geom::extrude::WallSection;
+use cad_geom::panel_drill;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_geom::profile::Region2Geom;
 use cad_values::{Loop2, Seg2};
@@ -2604,6 +2605,27 @@ pub(super) fn sheet_unfold_on_cut_sheet(f: &Feature, st: &ModelState) -> bool {
     matches!(&f.kind, FeatureKind::SheetUnfold { .. }) && st.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty())
 }
 
+/// The salt for a fixed unfold whose picked plane contains competing connected anchors.
+/// Other unfolds keep their fingerprints, including coplanar panels separated by rips.
+pub(super) fn unfold_held_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash("sheet-unfold-held-panel-42974", &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Whether this fixed unfold can change which panel stays in place. Resolve the sheet exactly
+/// as evaluation does, then count only competing anchors in the picked panel's connected piece.
+pub(super) fn sheet_unfold_has_competing_anchors(doc: &Document, f: &Feature, st: &ModelState) -> bool {
+    if f.suppressed {
+        return false;
+    }
+    let FeatureKind::SheetUnfold { refold: false, fixed: Some(p), .. } = &f.kind else { return false };
+    let Some(sk) = feature_sheet(doc, st, f).ok().flatten().and_then(|i| st.surface_sheets.get(i)) else { return false };
+    let Some(flat) = sk.flat_at(p.0) else { return false };
+    let q = flat.inverse().point(p.0);
+    sk.has_competing_flat_anchors(&flat, Vec2::new(q.x, q.y))
+}
+
 /// The stretches the `k`th edge `e` of an edge flange bends in, each `(from, to, height, angle,
 /// flip)`: `from` and `to` fractions of the stretch of the edge the sheet still has, in order
 /// along it. An edge with no segments is one stretch, the whole edge, at `height` and `angle` (its
@@ -4464,7 +4486,10 @@ pub(super) fn sheet_eval(
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
                 if let (Some(at), false) = (fixed, *refold) {
-                    sk.flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
+                    let flat = sk.flat_at(at.0).ok_or_else(|| DocError::Invalid("the fixed point lies on no flat panel of the sheet".into()))?;
+                    let p = flat.inverse().point(at.0);
+                    sk.flat = flat;
+                    sk.held = Some(Vec2::new(p.x, p.y));
                 }
                 sk.unfolded = !*refold;
             }
@@ -4900,7 +4925,8 @@ fn stops_inside(sk: &crate::SurfaceSheet, reach: &[Option<Aabb3>], plane: &Plane
 /// What the drills of hole feature `f` take from the sheets made from surfaces they reach, of the
 /// bodies the hole cuts (see [`takes_part`]) (#6748): a drill square across a flat panel, through
 /// its thickness and clear inside its material, is a round hole in its outline; one along a flat
-/// panel, inside its thickness, a bore of it (see [`crate::sheet::SheetBore`]). Each drill must
+/// panel, inside its thickness, a bore of it (see [`crate::sheet::SheetBore`]), which takes of the
+/// panel all that the drill's whole width does, at a slanted rim too (#41520). Each drill must
 /// meet one panel so and nothing else of the sheet. The sheets' bodies drilled; none, and nothing
 /// changed, for any other hole, which the generic path takes.
 pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super::HoleTool]) -> Result<Vec<String>> {
@@ -4912,7 +4938,10 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
         // A drill meets a panel by what the tool holds whole, and reaches all its cylinder may.
         let Some(PrimitivePrism::Cylinder { base, axis, radius, height, reach, part }) = tool.prism else { return Ok(Vec::new()) };
         let role = tool.point_role.as_ref().map(|point| format!("{point}:{part}"));
-        drills.push((base, axis, radius, height, drill_box(base, axis, radius, reach), role));
+        // Where the tool holds its cylinder whole only up to `height`, material having been left out
+        // of it past there.
+        let left_out = reach > height + 1e-7;
+        drills.push((base, axis, radius, height, drill_box(base, axis, radius, reach), role, left_out));
     }
     let mut plans: Vec<(usize, crate::SurfaceSheet)> = Vec::new();
     for (i, sk) in st.surface_sheets.iter().enumerate() {
@@ -4931,7 +4960,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
         let t = sk.thickness;
         let tol = 1e-7;
         let mut out = sk.clone();
-        for &(base, axis, radius, height, reach, ref role) in reaching {
+        for &(base, axis, radius, height, reach, ref role, left_out) in reaching {
             let mut found: Option<(usize, bool, Vec3, Vec3, (f64, f64), (f64, f64))> = None;
             for (p, frame, own) in &panels {
                 let inv = frame.inverse();
@@ -4954,23 +4983,37 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                     }
                     through
                 } else if a.z.abs() <= 1e-9 {
-                    // Along the panel: its line through the panel's material, inside its thickness.
+                    // Along the panel: through the panel's material, inside its thickness.
                     // A drill clear of the panel's slab meets nothing of it: one square across
                     // the base, beside a flange standing on it, runs along the flange's plane.
                     let (b2, a2) = (Vec2::new(b.x, b.y), Vec2::new(a.x, a.y));
                     let clear = b.z - radius > t + tol || b.z + radius < -tol;
                     let material = crate::sheet_surface_convert::extent_across(own, (b2, a2));
-                    let inside = material.map(|(s0, s1)| (s0.max(span.0), s1.min(span.1)));
-                    let through = !clear && inside.is_some_and(|(u0, u1)| u0 < u1);
-                    if let (Some(inside), Some((s0, s1))) = (inside.filter(|_| through), material) {
-                        let hair = t * 1e-2;
-                        past = (if inside.0 <= s0 + tol { hair } else { 0.0 }, if inside.1 >= s1 - tol { hair } else { 0.0 });
-                        span = inside;
-                    }
-                    if through && !(b.z - radius > tol && b.z + radius < t - tol) {
+                    let within = b.z - radius > tol && b.z + radius < t - tol;
+                    // The rims its whole width meets, not only those its axis crosses: at a slanted
+                    // one a side of the drill leaves the material later than its axis (#41520), and a
+                    // drill whose axis runs beside the panel may still cut into it. One that opens
+                    // through a face of the panel goes the general way, as its axis alone tells.
+                    let hair = t * 1e-2;
+                    let band = if within && !clear {
+                        let outline = own.loops().flat_map(|l| &l.segs);
+                        panel_drill::stretches_in_band(outline, b2, a2, radius - panel_drill::SIDE_SLACK, hair * 0.25)
+                    } else {
+                        Vec::new()
+                    };
+                    let bore = if clear { None } else { panel_drill::bore_along(span, material, &band, hair) };
+                    if bore.is_some() && !within {
                         return Ok(Vec::new());
                     }
-                    through
+                    // Past the material left out of the tool, the tool takes what is left of the
+                    // slanted rim it comes out of, which no one cylinder says.
+                    if bore.is_some() && left_out && panel_drill::rim_passes(height, material.map(|(_, s1)| s1), &band) {
+                        return Ok(Vec::new());
+                    }
+                    if let Some(bore) = &bore {
+                        (span, past) = (bore.at, bore.past);
+                    }
+                    bore.is_some()
                 } else {
                     false
                 };
@@ -5050,7 +5093,7 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
                 panel.region.holes.push(circle.outer.ccw().reversed());
                 out.remember_panel_origins(p, origins);
             } else {
-                // Through the panel's material only, a hair past it where it runs out of it.
+                // Through the panel's material only, a hair past it where its whole width is out of it.
                 let source = role.as_ref().map(|role| crate::sheet::BoreSource { feature: f.id, role: role.clone() });
                 out.bores.push(crate::sheet::SheetBore { panel: p, base: b + a * (u0 - p0), axis: a, radius, height: u1 - u0 + p0 + p1, source });
             }

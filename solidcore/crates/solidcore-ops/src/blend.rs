@@ -155,6 +155,7 @@ mod rim_round;
 mod room;
 mod round_into_wall;
 mod sized_cut;
+mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
@@ -6638,6 +6639,40 @@ fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
     })
 }
 
+/// Whether any vertex of the picked edges has three or more incident edges, all of which are
+/// picked. Only such a corner differs between `ChamferCorner::Mitre` and `ChamferCorner::Facet`.
+fn has_all_picked_corner(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<bool> {
+    read_body("has_all_picked_corner", body, |_, b| {
+        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            if let Some(&e) = edge_order.get(i) {
+                if b.edge_list().contains(&e) {
+                    picked.push(e);
+                }
+            }
+        }
+        let mut seen_vertices = Vec::new();
+        for &e in &picked {
+            for v in edge::vertices(b, e, None)?.into_iter().flatten() {
+                if seen_vertices.contains(&v) {
+                    continue;
+                }
+                seen_vertices.push(v);
+                let incident = vertex::edges(b, v, None)?;
+                if incident.len() >= 3 && incident.iter().all(|inc| picked.contains(inc)) {
+                    return Ok(Ok::<_, Error>(true));
+                }
+            }
+        }
+        Ok(Ok(false))
+    })?
+}
+
 /// The routes of [`blend_impl_in`], without the split's last try.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn blend_routes(
@@ -6676,6 +6711,13 @@ fn blend_routes(
         return Err(Error::Unsupported(
             "a chamfer's corners are bevelled: they take no setback",
         ));
+    }
+    let mut options = options;
+    if kind == Blend::Chamfer
+        && options.chamfer_corner == ChamferCorner::Facet
+        && !has_all_picked_corner(body, order, edges)?
+    {
+        options.chamfer_corner = ChamferCorner::Mitre;
     }
     let each: Vec<f64> = (0..edges.len())
         .map(|i| {
@@ -6831,11 +6873,26 @@ fn blend_routes(
         })? {
             return Ok(made);
         }
+        // (not upstream, #40562) rounds of one radius where one rolls right across a flat strip
+        // whose own short edge is rounded too, an event of the geometry
+        // ([`strip_under_round::rounds_without_strips`]: the kernel's plan). The executives have
+        // no corner there, so the strip is taken out first and the rounds are built on that, and
+        // nothing else is tried; on any other edges the plan does not apply and the blend goes
+        // on as before
+        if let Some(made) = crate::attempts::run_opt("ops.blend.rounds_without_strips", || {
+            strip_under_round::rounds_without_strips(body, asked, options)
+        })? {
+            return Ok(made);
+        }
     }
     // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
     // that turns into a curved one: the executives would cap it with a wall in that face's
     // plane, so it is carried on past the face first ([`blend_running_out`])
-    if kind == Blend::Chamfer && in_turn == InTurn::No && setbacks.is_empty() {
+    if kind == Blend::Chamfer
+        && options.chamfer_corner == ChamferCorner::Mitre
+        && in_turn == InTurn::No
+        && setbacks.is_empty()
+    {
         match crate::attempts::run_opt("ops.blend.running_out_narrow", || {
             blend_running_out(
                 body,
@@ -6908,6 +6965,7 @@ fn blend_routes(
     // meeting across it, so the chain's prisms are cut together first ([`blend_running_out`])
     // (a swept turn is not a mitre: those rounds are the executives' to build or refuse)
     if matches!(kind, Blend::Chamfer | Blend::Round)
+        && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
         && in_turn == InTurn::No
         && setbacks.is_empty()
         && corners == Corners::Filled
@@ -7438,6 +7496,7 @@ fn blend_routes(
             if in_turn == InTurn::No
                 && limit.get().near
                 && matches!(kind, Blend::Round | Blend::Chamfer)
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && corners == Corners::Filled
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
@@ -7483,6 +7542,7 @@ fn blend_routes(
                 || refused.is_no_room()
                 || matches!(refused, Error::TooLarge { .. } | Error::BlendFailed { .. }))
                 && matches!(kind, Blend::Chamfer | Blend::Round)
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && setbacks.is_empty() =>
         {
             // a run-out that cannot be built (`body` untouched) leaves the kernel's refusal,
@@ -7552,6 +7612,7 @@ fn blend_routes(
             // (tangency-labs/solidcraft#36478). Only here, so that chamfers that build keep their
             // result; the rounds were tried before the executives
             if kind == Blend::Chamfer
+                && options.chamfer_corner == ChamferCorner::Mitre
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && !any_swept(turn, edge_turns)
@@ -7608,6 +7669,7 @@ fn blend_routes(
             // a whole circular rim's round or chamfer likewise, its section turned about the
             // rim's axis ([`solidcore::blend::rim_run_out`])
             if matches!(kind, Blend::Round | Blend::Chamfer)
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && in_turn == InTurn::No
                 && !any_swept(turn, edge_turns)
             {
@@ -7666,7 +7728,9 @@ fn blend_routes(
                     crossing_in_turns(body, asked, kind, options, &crossing, None)
                 }) {
                     Ok(Some(made)) => return Ok(made),
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -7718,6 +7782,7 @@ fn blend_routes(
             // ([`taken_whole::at_limit_apart`])
             let taken_at_limit = in_turn == InTurn::No
                 && limit.get().at
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
                 && corners == Corners::Filled
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
@@ -7788,7 +7853,9 @@ fn blend_routes(
                     full_round_in_turns(body, asked, options)
                 }) {
                     Ok(Some(made)) => return Ok(made),
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -7922,6 +7989,7 @@ fn blend_routes(
         // refused for anything else but the picks: nothing above is tried for those
         Err(refused)
             if kind == Blend::Chamfer
+                && options.chamfer_corner == ChamferCorner::Mitre
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
@@ -8348,7 +8416,18 @@ fn crossing_in_turns(
         edge_turns,
         split,
     } = asked;
-    let Some(places) = native_places(body, order, edges)? else {
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    #[cfg(test)]
+    if let Some(edit) = AFTER_IN_TURNS_COPY.with(std::cell::Cell::take) {
+        edit(body);
+    }
+    let Some(places) = native_places(&snapshot, copied_order.as_ref(), edges)? else {
         return Ok(None);
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
@@ -8356,7 +8435,7 @@ fn crossing_in_turns(
     let chain_of = if group.is_some() {
         group
     } else if kind == Blend::Chamfer {
-        with_body("blend_in_turns", body, |k, b| {
+        with_body("blend_in_turns", &snapshot, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
             let Some(at) = at else {
@@ -8434,7 +8513,7 @@ fn crossing_in_turns(
             alone: false,
             later_contact: LaterContact::Allow,
         };
-        let built = match in_turns(body, turned, &sequence) {
+        let built = match in_turns(&snapshot, turned, &sequence) {
             // the other order is only a comparison: out of work, the one already built stands
             Err(Error::OutOfFuel { .. }) if held.is_some() => break,
             built => built?,
@@ -8447,7 +8526,7 @@ fn crossing_in_turns(
                 held = Some((out, made));
             }
         } else {
-            let specks = speck_edges(&out, each)? > speck_edges(body, each)?;
+            let specks = speck_edges(&out, each)? > speck_edges(&snapshot, each)?;
             held = Some((out, made));
             if !specks {
                 break;
@@ -8457,7 +8536,9 @@ fn crossing_in_turns(
     let Some((out, made)) = held else {
         return Ok(None);
     };
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     Ok(Some(Blended {
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
@@ -8722,7 +8803,19 @@ fn touching_faces_first(
         split,
     } = asked;
     let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
-    let Some(places) = native_places(body, order, edges)? else {
+    let picked = read_held("blend_touching_faces", body, |_, held| {
+        let native = held.edge_list();
+        let edge_order = order.map_or(native, |o| o.edges.as_slice());
+        let places: Option<Vec<usize>> = edges
+            .iter()
+            .map(|&i| {
+                let e = edge_order.get(i)?;
+                native.iter().position(|n| n == e)
+            })
+            .collect();
+        Ok(places.map(|places| (places, held.edits())))
+    })?;
+    let Some((places, seen)) = picked else {
         return Ok(None);
     };
     // the copy keeps the order: an edge's place in it is its place in the body
@@ -8755,7 +8848,10 @@ fn touching_faces_first(
     let Some(first_round) = rounds.first() else {
         return Ok(None);
     };
-    let mut out = body.copy()?;
+    let (mut out, copy_seen) = body.copy_counted()?;
+    if copy_seen != seen {
+        return Err(Error::ChangedMeanwhile);
+    }
     with_body("blend_touching_faces", &out, |_, b| {
         let native = b.edge_list().to_vec();
         for (i, place) in places.iter().enumerate() {
@@ -8939,7 +9035,9 @@ fn touching_faces_first(
         made.sort_unstable();
         Ok(Ok::<_, Error>(made))
     })??;
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     // an asked edge is dropped where a larger round took all that the cut left of it
     let dropped = (0..edges.len())
         .map(|i| {
@@ -9459,15 +9557,17 @@ fn turned_over_in_turns(
     };
     let mut refused = None;
     match in_turns_noting(body, turned, &[0, 1], &mut refused) {
-        Ok(Some((out, made, _))) => {
-            body.take_from(&out);
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
             }))
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => {
             note_turns_ended(refused);
             Ok(None)
@@ -9585,11 +9685,13 @@ fn sides_turned_over_in_turns(
     };
     let mut refused = None;
     match in_turns_noting(body, turned, &[0, 1], &mut refused) {
-        Ok(Some((out, ..))) => {
-            body.take_from(&out);
+        Ok(Some((out, _, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(true)
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => {
             note_turns_ended(refused);
             Ok(false)
@@ -9779,6 +9881,12 @@ fn in_turns(
     sequence: &[usize],
 ) -> Result<Option<(Body, Vec<usize>, u64)>> {
     in_turns_noting(body, turned, sequence, &mut None)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_IN_TURNS_COPY: std::cell::Cell<Option<fn(&Body)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// [`in_turns`]; where a turn is refused, `refused` takes that turn ([`TurnRefused`]).
@@ -10224,15 +10332,17 @@ fn full_round_in_turns(
         later_contact: LaterContact::Allow,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made, _))) => {
-            body.take_from(&out);
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
             }))
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
 }
@@ -13351,6 +13461,36 @@ fn blend_running_out(
                 return Ok(None);
             };
             blended = next;
+        }
+        // The overlap behind a concave round's supports is only a boolean aid. A slot
+        // opening at an end wall is not a band island and can leave air in that strip.
+        // Restore exactly the old void after the join, while keeping the added round on
+        // the air side of the supports. Trim only the actual run, including its end stops.
+        if let Some((frame, strip)) = p.backing_strip() {
+            let strip = crate::prism::extrude_in_frame(&frame, &strip, [prism.from, prism.to])?;
+            if let Some(void) =
+                crate::boolean::boolean(strip, out.copy()?, crate::BooleanOp::Subtract)?
+            {
+                // Beyond a slanted or rounded end the strip holds air that the round never
+                // filled. Cutting it away would change no shape but write the body anew,
+                // so an ordinary round is left exactly as it was built.
+                let untouched = matches!(
+                    crate::boolean::boolean(
+                        blended.copy()?,
+                        void.copy()?,
+                        crate::BooleanOp::Intersect
+                    ),
+                    Ok(None)
+                );
+                if !untouched {
+                    let Some(kept) =
+                        crate::boolean::boolean(blended, void, crate::BooleanOp::Subtract)?
+                    else {
+                        return Ok(None);
+                    };
+                    blended = kept;
+                }
+            }
         }
         // The part as cut is kept unless it came apart and what came loose can be left
         // standing. A failure here leaves it so too, except a stop, or where all that stands
