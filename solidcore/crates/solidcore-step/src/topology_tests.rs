@@ -13954,9 +13954,13 @@ fn a_cross_hole_s_spline_rims_are_read_without_healing_its_faces() {
 /// its side one spline face of degree 12 by 1 on the knots 0, π and 2π as they are written to 12
 /// digits, with no pcurves of its own. Each rim's pcurve is a fitted cubic with a knot a rounding
 /// off the face's knot at π. The proof of its gap moved the piece there into its patch by a share
-/// of the span, which alone cost 2.9e-8 mm of the 5e-8 mm the rim may lie off, so both rims were
-/// bisected into 50,000 pieces. The half circle is the polynomial through `cos πs` and `sin πs` at
-/// nine interior places, with their values and slopes at the ends: 4.1e-8 mm off at radius 1200.
+/// of the span, which alone cost 2.9e-8 mm of the 5e-8 mm a rim may lie off in the issue's file, so
+/// both its rims were bisected, into 50,000 pieces. This cone is that file's, but for the half
+/// circle, which is the polynomial through `cos πs` and `sin πs` at nine interior places, with
+/// their values and slopes at the ends: 4.1e-8 mm off at radius 1200.
+/// The pcurve is fitted to 5e-8 mm, and its largest gap, 4.9995e-8 mm, is nearer to that than the
+/// roundings of a proof at 1200 mm, some 1e-11 mm. So the large rim's tolerance is twice a bound a
+/// rounding past it, still the file's 1e-7 mm to a thousandth; the other edges keep the file's.
 /// The work is the kernel's own count of its checks for a stop, the same on every machine. The
 /// section at each height is a circle whose radius runs evenly from one to the other, so the
 /// volume is `π h (R² + R r + r²) / 3`.
@@ -14016,9 +14020,10 @@ fn an_oblique_cone_s_rims_are_proved_on_its_spline_face_without_bisecting_them()
     let polls = work.polls().unwrap();
     assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2]);
     assert!(s.notes.is_empty(), "{:?}", s.notes);
-    for e in &s.brep.edges {
-        assert_eq!(e.tolerance, 1e-7, "the file's");
-    }
+    let mut tolerances: Vec<f64> = s.brep.edges.iter().map(|e| e.tolerance).collect();
+    tolerances.sort_by(f64::total_cmp);
+    assert_eq!(tolerances[..2], [1e-7; 2], "the file's");
+    assert!((1e-7..=1.001e-7).contains(&tolerances[2]), "{tolerances:?}");
     let (volume, report) = volume_and_check(&s);
     let whole = PI * height * (big * big + big * small + small * small) / 3.0;
     assert!((volume - whole).abs() < 1e-9 * whole, "{volume} vs {whole}");

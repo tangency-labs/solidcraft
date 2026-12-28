@@ -15642,7 +15642,9 @@ mod tests {
     /// row's knots. The edge is that cubic `4.99e-8` mm up in `z`: its gap at every parameter, but
     /// for the rounding of coordinates up to 2000 mm. The trim's own knots lie elsewhere, so its
     /// piece is cut at the surface's knot only to a rounding; moved into its patch by a share of
-    /// the span, it cost some `3e-9` mm, thirty times the room left.
+    /// the span, it cost some `3e-9` mm, thirty times the room left. Against a cutoff of the gap
+    /// itself no bound in doubles is on either side for sure (they are some `1e-11` mm wide here),
+    /// so the bound within `floor` of the gap is the answer, not a bisection that rounds as much.
     #[test]
     fn a_gap_just_under_the_cutoff_on_a_large_surface_is_bounded_across_its_knot() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
@@ -15678,17 +15680,19 @@ mod tests {
             .collect();
         let trim = NurbCurve::new(trim, 3, at).unwrap();
         let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
-        let before = k.work_counters.same_parameter_bisections();
-        let cut = [5e-8, 5e-5];
-        let g = trim_same_parameter_gap_bound_near(&k, &s, &edge, &trim, [0.0, 2.0], 1e-9, cut)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            k.work_counters.same_parameter_bisections(),
-            before,
-            "bisected: {g:e}"
-        );
-        assert!(gap - 1e-12 <= g && g <= 5e-8, "{g:e}");
+        for (enough, most) in [(5e-8, 5e-8), (gap, gap + 1e-9)] {
+            let before = k.work_counters.same_parameter_bisections();
+            let cut = [enough, 5e-5];
+            let g = trim_same_parameter_gap_bound_near(&k, &s, &edge, &trim, [0.0, 2.0], 1e-9, cut)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                k.work_counters.same_parameter_bisections(),
+                before,
+                "bisected: {g:e} for {enough:e}"
+            );
+            assert!(gap - 1e-12 <= g && g <= most, "{g:e} for {enough:e}");
+        }
     }
 
     /// An arc on a cylinder's side, the net's row at `v1` over half its turn, and its trim, the
