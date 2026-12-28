@@ -10402,10 +10402,7 @@ fn a_ball_offsets_as_a_sheet() {
 /// vertices.
 #[track_caller]
 fn sheet_thickens(b: &Body, points: &[[f64; 3]], t: f64, want: f64, counts: [usize; 3]) {
-    let o = order(b);
-    let kept: Vec<usize> = points.iter().map(|&p| through(b, &o, p)).collect();
-    let others: Vec<usize> = (0..o.faces.len()).filter(|i| !kept.contains(i)).collect();
-    let sheet = crate::trim::remove_faces(b, &o, &others).unwrap();
+    let sheet = sheet_through(b, points);
     thicken(&sheet, t, false).unwrap_or_else(|e| panic!("by {t}: {e:?}"));
     let report = sheet.check(crate::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "by {t}: {}", report.text);
@@ -10502,6 +10499,272 @@ fn a_wall_that_ends_where_the_floor_bends_thickens_to_both_sides() {
         let outside = slabs + ring(10.0 + t) + t * t * 50.0;
         sheet_thickens(&b, &points, t, inside, [12, 27, 17]);
         sheet_thickens(&b, &points, -t, outside, [13, 28, 17]);
+    }
+}
+
+/// A flat wall for [`walls_in_a_row`]: its length, its height at its start and at its end.
+type Wall = [f64; 3];
+
+/// A solid whose front is the `walls` in a row, each turned left from the one before by `turn`
+/// radians, so they are concave there. The first starts at the origin along x. A wall runs on
+/// behind a taller neighbour's.
+#[allow(clippy::disallowed_methods)] // the fixture's placement, not ops geometry
+fn walls_in_a_row(walls: &[Wall], turn: f64) -> Body {
+    use crate::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    const DEEP: f64 = 10.0;
+    let mut start = [0.0, 0.0];
+    let mut made: Option<Body> = None;
+    for (i, &[length, from, to]) in walls.iter().enumerate() {
+        let a = turn * i as f64;
+        let along = [det::cos(a), det::sin(a)];
+        let rise = (to - from) / length;
+        let lower = |n: Option<&Wall>| n.is_some_and(|n| n[1].min(n[2]) > from.max(to));
+        let lo = if lower(i.checked_sub(1).and_then(|p| walls.get(p))) {
+            -DEEP
+        } else {
+            0.0
+        };
+        let hi = if lower(walls.get(i + 1)) {
+            length + DEEP
+        } else {
+            length
+        };
+        let p = [
+            Vec2::new(lo, 0.0),
+            Vec2::new(hi, 0.0),
+            Vec2::new(hi, from + rise * hi),
+            Vec2::new(lo, from + rise * lo),
+        ];
+        let section = Region2 {
+            outer: Loop2 {
+                segs: (0..4)
+                    .map(|j| Seg2::Line {
+                        a: p[j],
+                        b: p[(j + 1) % 4],
+                    })
+                    .collect(),
+            },
+            holes: Vec::new(),
+        };
+        // its normal points behind the wall
+        let upright = Plane {
+            origin: Vec3::new(start[0], start[1], 0.0),
+            x: Vec3::new(along[0], along[1], 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let block =
+            extrude_planar_regions(&upright, std::slice::from_ref(&section), 0.0, DEEP).unwrap();
+        made = Some(match made {
+            Some(m) => crate::boolean::union_copies(&m, &block).unwrap().unwrap(),
+            None => block,
+        });
+        start = [start[0] + length * along[0], start[1] + length * along[1]];
+    }
+    made.unwrap()
+}
+
+/// The faces of the solid `b` through `points` as one sheet.
+fn sheet_through(b: &Body, points: &[[f64; 3]]) -> Body {
+    let o = order(b);
+    let kept: Vec<usize> = points.iter().map(|&p| through(b, &o, p)).collect();
+    let others: Vec<usize> = (0..o.faces.len()).filter(|i| !kept.contains(i)).collect();
+    crate::trim::remove_faces(b, &o, &others).unwrap()
+}
+
+/// solidcraft#42394: flat walls in a row, each other one lower, its top level or rising away
+/// from the corner, thickened into their corners. Over the end of a rising top the ends of the two walls enclose a small
+/// space, which lies in the taller wall.
+///
+/// The solid is the slabs over the walls. Two neighbours share the kite between the perpendiculars
+/// at their corner, up to the lower one's top: legs `t` and `m = t tan(turn / 2)`, so its area is
+/// `t m`, and its two halves lie `m / 3` and `(m + t sin(turn)) / 3` from the corner along the
+/// lower wall in the mean.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed form of the expected value, not ops geometry
+fn walls_of_different_heights_thicken_into_their_corners() {
+    all_fixes();
+    // (the corner's height, the lower wall's rise away from it)
+    let (corner, tall) = (30.0, 60.0);
+    for turn in [0.4_f64, 1.0] {
+        for t in [0.5, 2.0] {
+            for rise in [0.3, 0.05, 0.0] {
+                let far = |length: f64| corner + rise * length;
+                let rows: [&[Wall]; 3] = [
+                    &[[50.0, far(50.0), corner], [40.0, tall, tall]],
+                    &[[40.0, tall, tall], [50.0, corner, far(50.0)]],
+                    &[
+                        [50.0, far(50.0), corner],
+                        [40.0, tall, tall],
+                        [30.0, corner, far(30.0)],
+                    ],
+                ];
+                for walls in rows {
+                    let b = walls_in_a_row(walls, turn);
+                    let mut at = [0.0, 0.0];
+                    let mut middles = Vec::new();
+                    for (i, w) in walls.iter().enumerate() {
+                        let a = turn * i as f64;
+                        let half = [0.5 * w[0] * a.cos(), 0.5 * w[0] * a.sin()];
+                        middles.push([at[0] + half[0], at[1] + half[1], 10.0]);
+                        at = [at[0] + 2.0 * half[0], at[1] + 2.0 * half[1]];
+                    }
+                    let sheet = sheet_through(&b, &middles);
+                    let what = format!("{walls:?} turned {turn} by {t}");
+                    thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                    let report = sheet.check(crate::CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{what}: {}", report.text);
+                    assert!(sheet.is_manifold_solid().unwrap(), "{what}");
+                    let m = t * (0.5 * turn).tan();
+                    let shared = t * m * (corner + rise * (2.0 * m + t * turn.sin()) / 6.0);
+                    let slabs: f64 = walls.iter().map(|w| 0.5 * w[0] * (w[1] + w[2]) * t).sum();
+                    let want = slabs - shared * (walls.len() - 1) as f64;
+                    let v = volume(&sheet);
+                    assert!(rel(v, want) < 1e-9, "{what}: {v} not {want}");
+                }
+            }
+        }
+    }
+}
+
+/// solidcraft#42394: the small space at such a corner is in the solid. It has four corners: the
+/// walls' own, the point `t` from it square to the taller wall (at two heights), and the mitre.
+/// A cube 0.02 wide in its middle lies wholly in the wall, and one behind the sheet outside it.
+#[test]
+#[allow(clippy::disallowed_methods)] // the points' places, not ops geometry
+fn the_space_at_a_corner_of_walls_of_different_heights_is_in_the_solid() {
+    all_fixes();
+    let (turn, t, rise) = (1.0_f64, 2.0, 0.3);
+    let b = walls_in_a_row(&[[50.0, 45.0, 30.0], [40.0, 60.0, 60.0]], turn);
+    let on_tall = [50.0 + 20.0 * turn.cos(), 20.0 * turn.sin(), 10.0];
+    let sheet = sheet_through(&b, &[[25.0, 0.0, 10.0], on_tall]);
+    thicken(&sheet, t, false).unwrap();
+    let m = t * (0.5 * turn).tan();
+    let away = 0.25 * (m + 2.0 * t * turn.sin());
+    let height = 30.0 + 0.25 * rise * (m + t * turn.sin());
+    let middle = [50.0 - away, 0.25 * (t + 2.0 * t * turn.cos()), height];
+    let cube = |at: [f64; 3]| make_box(at.map(|x| x - 0.01), [0.02; 3]).unwrap();
+    let within = crate::boolean::intersect_copies(&sheet, &cube(middle))
+        .unwrap()
+        .unwrap();
+    assert!((volume(&within) / 8e-6 - 1.0).abs() < 1e-6);
+    let behind = cube([40.0, -0.5, 20.0]);
+    let outside = crate::boolean::intersect_copies(&sheet, &behind);
+    assert!(!matches!(outside, Ok(Some(_))), "{:?}", outside.err());
+}
+
+/// A pit 50 long and 40 deep, whose two long sides lean in from 40 apart at its floor to 4, in a
+/// block at x = -130 to -70, clear of [`walls_in_a_row`]. Its faces face into the pit.
+fn pit_in_a_block() -> Body {
+    use crate::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+    let p = [
+        [-30.0, -10.0],
+        [30.0, -10.0],
+        [30.0, 40.0],
+        [2.0, 40.0],
+        [20.0, 0.0],
+        [-20.0, 0.0],
+        [-2.0, 40.0],
+        [-30.0, 40.0],
+    ]
+    .map(|[x, z]| Vec2::new(x, z));
+    let section = Region2 {
+        outer: Loop2 {
+            segs: (0..p.len())
+                .map(|j| Seg2::Line {
+                    a: p[j],
+                    b: p[(j + 1) % p.len()],
+                })
+                .collect(),
+        },
+        holes: Vec::new(),
+    };
+    // its normal is -y, so the pit runs from y = 0 to y = 50
+    let upright = Plane {
+        origin: Vec3::new(-100.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let trough =
+        extrude_planar_regions(&upright, std::slice::from_ref(&section), -50.0, 0.0).unwrap();
+    let end = |y: f64| make_box([-130.0, y, -10.0], [60.0, 10.0, 50.0]).unwrap();
+    let union = |a: &Body, b: &Body| crate::boolean::union_copies(a, b).unwrap().unwrap();
+    union(&union(&trough, &end(-10.0)), &end(50.0))
+}
+
+/// Points on the five faces of the pit of [`pit_in_a_block`].
+const PIT: [[f64; 3]; 5] = [
+    [-100.0, 25.0, 0.0],
+    [-89.0, 25.0, 20.0],
+    [-111.0, 25.0, 20.0],
+    [-100.0, 0.0, 20.0],
+    [-100.0, 50.0, 20.0],
+];
+
+/// Thickened into it by 1 or 2, the pit's walls stay apart. By 2.5 or more they meet under the top
+/// and close over a hollow: refused, whichever way round the sheet is, and left as it came in.
+#[test]
+fn a_pit_whose_walls_would_close_over_a_hollow_is_refused() {
+    all_fixes();
+    let b = pit_in_a_block();
+    for turned in [false, true] {
+        for t in [1.0, 2.0, 2.5, 3.0, 3.5] {
+            let sheet = sheet_through(&b, &PIT);
+            if turned {
+                sheet.turn_over(&order(&sheet)).unwrap();
+            }
+            let before = sheet.to_smb(false).unwrap();
+            let into = if turned { -t } else { t };
+            let made = thicken(&sheet, into, false);
+            if t < 2.5 {
+                assert_eq!(made, Ok(()), "{t}, turned {turned}");
+                assert!(sheet.is_manifold_solid().unwrap(), "{t}, turned {turned}");
+            } else {
+                assert_eq!(made, Err(Error::NotSolid), "{t}, turned {turned}");
+                assert_eq!(sheet.to_smb(false).unwrap(), before);
+            }
+        }
+    }
+}
+
+/// solidcraft#42394: one sheet of two walls of different heights and the pit, so that the small
+/// space at a corner and a hollow lie beside each other. While the pit stays open the sheet builds
+/// as its two parts do alone; with the hollow it is refused, whichever way round it is, though the
+/// corner's space is wall.
+#[test]
+#[allow(clippy::disallowed_methods)] // the points' places, not ops geometry
+fn a_hollow_beside_the_space_at_a_corner_is_refused() {
+    all_fixes();
+    let pit = pit_in_a_block();
+    for turn in [0.4_f64, 1.0] {
+        let row = walls_in_a_row(&[[50.0, 45.0, 30.0], [40.0, 60.0, 60.0]], turn);
+        let on_tall = [50.0 + 20.0 * turn.cos(), 20.0 * turn.sin(), 10.0];
+        let walls = [[25.0, 0.0, 10.0], on_tall];
+        let both = crate::boolean::union_copies(&row, &pit).unwrap().unwrap();
+        let points: Vec<[f64; 3]> = PIT.into_iter().chain(walls).collect();
+        for t in [1.0, 2.0] {
+            let [together, first, second] =
+                [(&both, &points[..]), (&pit, &PIT[..]), (&row, &walls[..])].map(|(b, points)| {
+                    let sheet = sheet_through(b, points);
+                    thicken(&sheet, t, false).unwrap_or_else(|e| panic!("{turn}, {t}: {e:?}"));
+                    volume(&sheet)
+                });
+            assert!(
+                rel(together, first + second) < 1e-9,
+                "{turn}, {t}: {together} not {first} + {second}"
+            );
+        }
+        for (t, turned) in [(2.5, false), (3.0, false), (2.5, true), (3.0, true)] {
+            let sheet = sheet_through(&both, &points);
+            if turned {
+                sheet.turn_over(&order(&sheet)).unwrap();
+            }
+            let before = sheet.to_smb(false).unwrap();
+            let made = thicken(&sheet, if turned { -t } else { t }, false);
+            assert_eq!(made, Err(Error::NotSolid), "{turn}, {t}, turned {turned}");
+            assert_eq!(sheet.to_smb(false).unwrap(), before);
+        }
     }
 }
 
