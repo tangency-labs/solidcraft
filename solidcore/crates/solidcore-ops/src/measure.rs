@@ -37,6 +37,7 @@ use solidcore::query::face::p1 as face_p1;
 use solidcore::query::face_normal_angle::{
     normal_angle_interval, normal_angle_interval_on_arcs, normal_angle_interval_on_rounds,
 };
+use solidcore::query::farthest_point::farthest_point;
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::topology::brep::{
     outward_solid_failure, solid_allowing_kinks_failure, validity_allowing_kinks, KinkedValidity,
@@ -620,6 +621,7 @@ fn each_measured(found: Vec<solidcore::Result<q::MembersClosest>>) -> solidcore:
                 distance: c.distance,
                 from: array(c.on_probe),
                 to: array(c.on_members),
+                unproved: c.unproved,
             }),
             // (the kernel ends its call on a stop, so no point brings one here today.
             // Kept on purpose: a point's error can be a stop by its type, and a stop is
@@ -641,6 +643,10 @@ pub struct MembersClosest {
     pub from: [f64; 3],
     /// On the faces (as they are trimmed) or edges (over their intervals).
     pub to: [f64; 3],
+    /// How much nearer than `distance` a curve and edges could still be, where the search stopped
+    /// before it proved the distance ([`Body::closest_to_curve`]): infinite where nothing is known,
+    /// 0 where it is proved to 1e-6, for a point and where faces are measured.
+    pub unproved: f64,
 }
 
 /// The entity a ray meets first ([`Body::fire_ray`]), by its index in the body's record.
@@ -1198,6 +1204,7 @@ impl<'b> MeasuredFaces<'b> {
                     distance: c.distance,
                     from: array(c.on_probe),
                     to: array(c.on_members),
+                    unproved: c.unproved,
                 })
             },
         )
@@ -1326,7 +1333,7 @@ impl Body {
     /// A box around the whole body for culling rays, with no extremum solved: [`Body::loose_bounds`]
     /// widened by the surface box of each face that is linear in one direction
     /// (`solidcore::query::api_queries::brep_ray_box`), so it also holds such a face where it
-    /// bulges between interior knots, which the loose box holds only by the face's edges.
+    /// bulges between interior knots, however the loose box is made.
     ///
     /// # Errors
     /// As [`Body::bounds`].
@@ -1920,6 +1927,29 @@ impl Body {
         self.closest_to(order, faces, edges, probe, "closest_to_point")
     }
 
+    /// The point of this body farthest from `p`, on its exact vertices, edges and trimmed faces
+    /// (`query::farthest_point`): found by bounds on their rational pieces, never on a
+    /// tessellation. `from` is `p`. `None` where the body has an edge or a face the search can't
+    /// bound (an offset surface).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite; any other kernel error.
+    pub fn farthest_from_point(&self, p: [f64; 3]) -> Result<Option<MembersClosest>> {
+        let at = point(p)?;
+        let found = with_body("farthest_from_point", self, |k, b| {
+            match farthest_point(k, b, at) {
+                Err(solidcore::SolidError::Unsupported { .. }) => Ok(None),
+                found => found.map(Some),
+            }
+        })?;
+        Ok(found.map(|f| MembersClosest {
+            distance: f.distance,
+            from: p,
+            to: array(f.point),
+            unproved: 0.0,
+        }))
+    }
+
     /// [`Body::closest_to_point`] of each of `points`, in order, in one kernel call: the faces'
     /// shape and the solve's search objects are made once for all the points, where a call a
     /// point makes them again each time (`query::api_queries::closest_to_points`). `None` for a
@@ -2059,6 +2089,7 @@ impl Body {
             distance: c.distance,
             from: array(c.on_probe),
             to: array(c.on_members),
+            unproved: c.unproved,
         }))
     }
 
@@ -4966,6 +4997,34 @@ pub(crate) mod tests {
             close(&c.from, &[3.0, 4.0, 0.0]) && close(&c.to, &[7.2, 9.6, 0.0]),
             "{c:?}"
         );
+    }
+
+    /// Two balls 0.001 apart: their centres are r + s + 0.001 apart, so the nearest points lie on
+    /// the line between the centres, r and r + 0.001 from the first. The search reached them to a
+    /// double's rounding, and the check that they are square to both balls, which allowed for
+    /// none, refused them: the distance came out as 3.24.
+    #[test]
+    fn closest_faces_of_two_balls_almost_touching_are_their_gap_apart() {
+        all_fixes();
+        let (r, s, gap) = (11.432489043601, 5.470367417648, 0.001);
+        let centre = [8.345775510472, 11.48114707818, 9.179959485777];
+        let a = crate::make_sphere([0.0, 0.0, 0.0], r).unwrap();
+        let b = crate::make_sphere(centre, s).unwrap();
+        let (ao, bo) = (kernel_order(&a), kernel_order(&b));
+        let af = faces_on(&a, &ao, |s| matches!(s, SurfaceKind::Sphere(_)));
+        let bf = faces_on(&b, &bo, |s| matches!(s, SurfaceKind::Sphere(_)));
+        let on_a = centre.map(|x| x * r / (r + s + gap));
+        let on_b = centre.map(|x| x * (r + gap) / (r + s + gap));
+        for (c, from, to) in [
+            (a.closest_faces(&ao, &af, &b, &bo, &bf), on_a, on_b),
+            (b.closest_faces(&bo, &bf, &a, &ao, &af), on_b, on_a),
+        ] {
+            let c = c.unwrap();
+            assert!((c.distance - gap).abs() <= 1e-9, "{c:?}");
+            for (got, want) in c.from.iter().chain(&c.to).zip(from.iter().chain(&to)) {
+                assert!((got - want).abs() <= 1e-6, "{c:?}");
+            }
+        }
     }
 
     /// Separated unit boxes: the selected top at z = 1 and bottom at z = 4 come nearest

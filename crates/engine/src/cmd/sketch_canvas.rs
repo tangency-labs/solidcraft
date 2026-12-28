@@ -1258,6 +1258,28 @@ mod tests {
         assert!(s.doc.canvases.is_empty());
     }
 
+    /// A canvas given twice in one `selection.delete` goes once, with the answer and the one undo
+    /// step of giving it once: a canvas named like its id stays (#9738).
+    #[test]
+    fn a_canvas_given_twice_to_delete_takes_no_canvas_named_like_its_id() {
+        let mut s = Session::default();
+        let path = png(10, 10);
+        let mut insert = |name: &str| s.execute("canvas.insert", &json!({"path": path, "name": name})).unwrap()["canvas"].as_u64().unwrap();
+        let first = insert("Plan");
+        let (namesake, alone) = (insert(&first.to_string()), insert("Alone"));
+        let left = |s: &Session| s.doc.canvases.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        let once = s.execute("selection.delete", &json!({"canvases": [first]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        for canvases in [json!([first, first]), json!(["Plan", first]), json!([first, "Plan"])] {
+            let depth = s.undo.len();
+            let r = s.execute("selection.delete", &json!({"canvases": canvases})).unwrap();
+            assert_eq!(left(&s), [namesake, alone], "{canvases}");
+            assert_eq!(r, once, "{canvases}: the answer");
+            assert_eq!(s.undo.len(), depth + 1, "{canvases}: one undo step");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+
     /// A locked canvas (#12310) refuses a move, a resize, a turn, a flip, Calibrate and Delete,
     /// keeps taking opacity, visibility and a new name, is saved locked, and moves again once
     /// unlocked. Delete of a selection with it deletes the rest and says why it stayed.
