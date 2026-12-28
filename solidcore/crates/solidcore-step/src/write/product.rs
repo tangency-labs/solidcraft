@@ -628,8 +628,9 @@ const LOOSEST_OVER_ACCURACY: f64 = 100.0;
 /// The accuracy a body is written with, at least [`MIN_UNCERTAINTY`]: the largest of its record's
 /// tolerance, a hundredth ([`LOOSEST_OVER_ACCURACY`]) of its loosest edge's or vertex's, and what
 /// a reader needs to cover the vertices that lie off their edges' ends or their face
-/// ([`crate::assembly::accuracy_for_vertices`]) and to close each spline surface that nearly meets
-/// itself ([`crate::topology::accuracy_closing`]). Never more than its loosest tolerance.
+/// ([`crate::assembly::accuracy_for_vertices`]) and to close each spline surface and each edge
+/// that nearly meets itself ([`crate::topology::accuracy_closing`],
+/// [`crate::assembly::accuracy_for_closed_edges`]). Never more than its loosest tolerance.
 ///
 /// STEP keeps no tolerance per edge, and a reader takes the one accuracy for every face of the
 /// body. The loosest tolerance itself merged every detail smaller than one loose corner's gap
@@ -643,7 +644,11 @@ fn accuracy(r: &Brep) -> f64 {
     }
     let covered = crate::assembly::accuracy_for_vertices(r, own.max(loosest / LOOSEST_OVER_ACCURACY)).min(loosest);
     // A face whose loop lies across the seam of a surface left open is refused and left out.
-    r.faces.iter().fold(covered, |stated, face| crate::topology::accuracy_closing(&face.surface, stated, loosest))
+    let closed = (r.faces.iter()).fold(covered, |stated, face| {
+        let written = if topology::as_form(face, r.tolerance) { face.parameters() } else { &face.surface };
+        crate::topology::accuracy_closing(written, stated, loosest)
+    });
+    crate::assembly::accuracy_for_closed_edges(r, closed, loosest)
 }
 
 /// A geometric representation context `Context #number` in millimetres, radians and steradians
@@ -1337,49 +1342,106 @@ mod tests {
         assert_eq!(accuracy(&record), 0.0401);
     }
 
-    /// A spline surface that nearly meets itself is closed on reading only within the stated
-    /// accuracy: a body that is loose enough states that gap, along either parameter and along
-    /// both, and no more than a little over it. One whose ends lie farther apart than the body is
-    /// loose is left open, as before.
-    #[test]
-    fn a_nearly_closed_surface_states_its_gap() {
+    /// A square ring round Z, `open` short of closing; its section a square of half diagonal
+    /// `half`, `slit` short of closing; weighted where `weight` is not 1 all over.
+    fn nearly_closed_ring(open: f64, slit: f64, half: f64, rational: bool) -> solidcore_record::brep::Surface {
         use solidcore_record::brep::Surface;
-        // A square ring round Z, `open` short of closing; its section a square, `slit` short.
-        let ring = |open: f64, slit: f64| -> Vec<Vec<[f64; 3]>> {
-            let round = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
-            (round.iter().enumerate())
-                .map(|(i, [x, y])| {
-                    (round.iter().enumerate())
-                        .map(|(k, [out, up])| {
-                            let r = 10.0 + 2.0 * out;
-                            [r * x, r * y + if i == 4 { open } else { 0.0 }, 2.0 * up + if k == 4 { slit } else { 0.0 }]
+        let round = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
+        let point = |i: usize, k: usize| {
+            let ([x, y], [out, up]) = (round[i], round[k]);
+            let r = 10.0 + half * out;
+            [r * x, r * y + if i == 4 { open } else { 0.0 }, half * up + if k == 4 { slit } else { 0.0 }]
+        };
+        let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+        let (u_knots, v_knots) = (knots.clone(), knots);
+        if rational {
+            let homogeneous = (0..5)
+                .map(|i| {
+                    (0..5)
+                        .map(|k| {
+                            let [x, y, z] = point(i, k);
+                            [2.0 * x, 2.0 * y, 2.0 * z, 2.0]
                         })
                         .collect()
                 })
-                .collect()
-        };
-        let knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
-        let mut stated = Vec::new();
-        for (open, slit) in [(2e-3, 5.0), (5.0, 2e-3), (2e-3, 1e-3), (2e-3, 0.0), (0.0, 0.0), (0.2, 5.0)] {
+                .collect();
+            Surface::RationalSpline { u_knots, v_knots, homogeneous }
+        } else {
+            Surface::Spline { u_knots, v_knots, points: (0..5).map(|i| (0..5).map(|k| point(i, k)).collect()).collect() }
+        }
+    }
+
+    /// A spline surface that nearly meets itself is closed on reading only within the stated
+    /// accuracy: a body that is loose enough states that gap and a little over it, along either
+    /// parameter and along both. One whose ends lie farther apart than the body is loose is left
+    /// open, as before. A narrow one, which a coarse accuracy leaves open, does not coarsen it.
+    #[test]
+    fn a_nearly_closed_surface_states_its_gap() {
+        let cases = [
+            // The ends along u and v apart, half the section, the loosest edge, what is stated.
+            (2e-3, 5.0, 2.0, 0.03, 2.02e-3),
+            (5.0, 2e-3, 2.0, 0.03, 2.02e-3),
+            (2e-3, 1e-3, 2.0, 0.03, 2.02e-3),
+            (2e-3, 2e-3, 2.0, 0.03, 2.02e-3),
+            (2e-3, 0.0, 2.0, 0.03, 2.02e-3),
+            (0.0, 0.0, 2.0, 0.03, 3e-4),
+            (0.2, 5.0, 2.0, 0.03, 3e-4),
+            (3e-3, 5e-4, 0.5, 0.25, 3.03e-3),
+        ];
+        for ((open, slit, half, loosest, want), rational) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+            let what = format!("{open} {slit} {half}, rational {rational}");
             let mut record = box_record();
-            record.edges[0].tolerance = 0.03;
-            let hundredth = accuracy(&record);
-            assert_eq!(hundredth, 0.03 / 100.0);
-            let surface = Surface::Spline { u_knots: knots.clone(), v_knots: knots.clone(), points: ring(open, slit) };
+            record.edges[0].tolerance = loosest;
+            assert!((accuracy(&record) - loosest / 100.0).abs() < 1e-12, "{what}");
+            let surface = nearly_closed_ring(open, slit, half, rational);
             // Without loops, so that no vertex lies off it.
             let mut face = record.faces[0].clone();
             (face.surface, face.loops) = (surface.clone(), Vec::new());
             record.faces.push(face);
-            let got = accuracy(&record) / hundredth;
-            // The reader closes it at that accuracy as far as at the loosest edge's tolerance.
-            assert_eq!(crate::topology::closed_within(&surface, got * hundredth), crate::topology::closed_within(&surface, 0.03), "{open} {slit}");
-            stated.push((got * hundredth * 1e4).round() / 1e4);
+            let stated = accuracy(&record);
+            assert!((stated - want).abs() < 1e-9, "{what}: {stated}");
+            assert_eq!(crate::topology::closed_within(&surface, stated).is_some(), want > loosest / 100.0, "{what}");
         }
-        assert_eq!(stated[0], 2e-3);
-        assert_eq!(stated[1], 2e-3);
-        assert_eq!(stated[2], 2e-3);
-        assert_eq!(stated[3], 2e-3);
-        assert_eq!(stated[4..], [3e-4, 3e-4]);
+    }
+
+    /// A face kept as a spline under another definition is written as that spline, so its gap
+    /// counts (#42543).
+    #[test]
+    fn a_nearly_closed_form_of_a_face_states_its_gap() {
+        use solidcore_record::brep::{Frame, Surface};
+        let mut record = box_record();
+        record.edges[0].tolerance = 0.03;
+        let mut face = record.faces[0].clone();
+        face.loops = Vec::new();
+        face.surface = Surface::Torus {
+            frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+            major_radius: 5.0,
+            minor_radius: 5.0,
+        };
+        face.nurbs = Some(nearly_closed_ring(2e-3, 5.0, 2.0, false));
+        assert!(topology::as_form(&face, record.tolerance));
+        record.faces.push(face);
+        let stated = accuracy(&record);
+        assert!((stated - 2.02e-3).abs() < 1e-9, "{stated}");
+    }
+
+    /// An edge with one vertex is read as closed only where its curve's ends meet within the stated
+    /// accuracy.
+    #[test]
+    fn a_closed_edge_states_the_gap_between_its_ends() {
+        use solidcore_record::brep::Curve;
+        for (gap, want) in [(2e-3, 2.04e-3), (0.2, 3e-4)] {
+            let mut record = box_record();
+            record.edges[0].tolerance = 0.03;
+            let mut edge = record.edges[0].clone();
+            edge.vertices = [0, 0];
+            edge.curve = Curve::Polyline { points: vec![[0.0; 3], [5.0, 0.0, 0.0], [5.0, 5.0, 0.0], [gap, 0.0, 0.0]] };
+            edge.interval = [0.0, 3.0];
+            edge.nurbs = None;
+            record.edges.push(edge);
+            let stated = accuracy(&record);
+            assert!((stated - want).abs() < 1e-9, "{gap}: {stated}");
+        }
     }
 
     /// A lone vertex loop's vertex off its face asks for four times its gap too.

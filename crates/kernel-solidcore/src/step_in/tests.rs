@@ -15514,7 +15514,15 @@ fn a_wall_across_a_nearly_closed_seam_stays_in_our_own_export() {
     let volume = measure(&whole.bodies[0].body).unwrap().volume;
     assert!(whole.bodies[0].closed && (volume - 3142.47).abs() < 0.01, "{volume}: {:?}", whole.warnings);
     for gap in [0.001, 0.002, 0.005] {
-        let mut text = step_export(&[&step_import(&half_tube_across_a_seam(gap, 1e-4)).unwrap().bodies[0].body], "Tube").unwrap();
+        // The file states less than the gap, so the first import leaves the surface open.
+        let first = step_import(&half_tube_across_a_seam(gap, 1e-4)).unwrap();
+        let ends_apart = |f: &solidcore_record::brep::Face| match &f.surface {
+            solidcore_record::brep::Surface::Spline { points, .. } => Some(Vec3::from(points[0][0]).dist(Vec3::from(points[points.len() - 1][0]))),
+            _ => None,
+        };
+        let left = first.bodies[0].body.record().faces.iter().filter_map(ends_apart).fold(0.0, f64::max);
+        assert!((left - gap).abs() < 1e-9, "{left} for {gap}");
+        let mut text = step_export(&[&first.bodies[0].body], "Tube").unwrap();
         for trip in 0..3 {
             let what = format!("ends {gap} apart, trip {trip}");
             let imp = step_import(&text).unwrap();

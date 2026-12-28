@@ -173,6 +173,18 @@ pub(crate) fn accuracy_for_vertices(brep: &Brep, own: f64) -> f64 {
     at_ends.chain(alone).chain(poles).filter(|least| *least > own).map(|least| STATED_GAP_MARGIN * least).fold(own, f64::max)
 }
 
+/// The accuracy a file must state, from `own` to `loosest`, for the reader to close every edge of
+/// `brep` that has one vertex: it does where the ends of the edge's curve lie within that of each
+/// other (`topology::open_or_closed`).
+pub(crate) fn accuracy_for_closed_edges(brep: &Brep, own: f64, loosest: f64) -> f64 {
+    let gaps = brep.edges.iter().filter(|e| e.vertices[0] == e.vertices[1]).filter_map(|e| {
+        let curve = CurveEval::new(e.parameters()).ok()?;
+        let [a, b] = e.interval.map(|t| curve.point(t));
+        Some(STATED_GAP_MARGIN * a?.dist(b?))
+    });
+    gaps.filter(|gap| *gap <= loosest).fold(own, f64::max)
+}
+
 /// The ends of the one edge that bounds a face on a whole sphere, run there and back, and the
 /// sphere's two poles.
 fn ball_seam(brep: &Brep, face: &Face) -> Option<([u32; 2], [Vec3; 2])> {

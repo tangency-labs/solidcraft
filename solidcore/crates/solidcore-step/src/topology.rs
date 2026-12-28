@@ -2293,32 +2293,45 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
     closed_where_it_meets(s, tol, true)
 }
 
-/// The least accuracy (to a few hundredths) from `from` to `most` at which [`closed_within`] closes `s` as far as it does
-/// at `most`; `from` where that is no farther than it does there. A file has to state it for the
-/// reader to take the surface as closed, as a face whose loop lies across the seam needs.
+/// The accuracy a file must state, from `from` to `most`, for the reader to close `s` as far as it
+/// can be closed ([`closed_within`]); `from` where nothing of it closes by `most`. A face whose
+/// loop lies across the seam is refused on a surface left open.
 pub(crate) fn accuracy_closing(s: &BSurface, from: f64, most: f64) -> f64 {
-    let at_most = closed_within(s, most);
-    if at_most.is_none() || closed_within(s, from) == at_most {
-        return from;
-    }
-    // Every bound of the rule but the surface's width, which holds at `most`, is a gap at most
-    // the tolerance: from the least accuracy that closes it on, all do.
-    let (mut open, mut closed) = (from, most);
-    while closed > CLOSING_STEP * open {
-        let middle = (open * closed).sqrt();
-        if closed_within(s, middle) == at_most {
-            closed = middle;
-        } else {
-            open = middle;
-        }
-    }
-    // Room for the rounding of a file in another unit.
-    (CLOSING_STEP * closed).min(most)
+    let Some(meetings) = spline_net(s).and_then(|net| meetings(&net)) else { return from };
+    // Room for the rounding of the written file.
+    let stated = |least: f64| (CLOSING_MARGIN * least).max(from);
+    let closing = meetings.map(|m| m.filter(|m| m.gap > EFF_ZERO && m.within(stated(m.least())) && stated(m.least()) <= most));
+    let each = closing.iter().flatten().map(Meeting::least).fold(0.0, f64::max);
+    let together = closing.iter().flatten().map(|m| m.moves).sum::<f64>();
+    let both = stated(each.max(together));
+    if both <= most { both } else { stated(each) }
 }
 
-/// How close to the least accuracy that closes a surface [`accuracy_closing`] comes, and the room
-/// it leaves over that.
-const CLOSING_STEP: f64 = 1.01;
+/// How much more than the least accuracy that closes a surface a file states.
+const CLOSING_MARGIN: f64 = 1.01;
+
+/// How a spline surface's two ends along one parameter lie to each other (mm).
+#[derive(Clone, Copy)]
+struct Meeting {
+    /// The widest gap between the first control line and the last.
+    gap: f64,
+    /// How wide the surface is along the parameter, from its first control line to its middle one.
+    width: f64,
+    /// How far making the two lines one may move the surface.
+    moves: f64,
+}
+
+impl Meeting {
+    /// Whether the two ends are one to within `tol`, on a surface wide enough to tell.
+    fn within(&self, tol: f64) -> bool {
+        self.gap <= tol && self.width > 10.0 * tol && self.moves <= tol
+    }
+
+    /// The least tolerance the ends are one within.
+    fn least(&self) -> f64 {
+        self.gap.max(self.moves)
+    }
+}
 
 /// [`closed_within`] for a surface that meets itself within `tol` along one parameter only, and is
 /// not taken as closed there already: `None` for a ring.
@@ -2326,14 +2339,30 @@ pub(crate) fn closed_one_way(s: &BSurface, tol: f64) -> Option<BSurface> {
     closed_where_it_meets(s, tol, false)
 }
 
-fn closed_where_it_meets(s: &BSurface, tol: f64, rings: bool) -> Option<BSurface> {
-    let (u_knots, v_knots, rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
+/// A spline surface's knots and its rows of homogeneous control points.
+struct SplineNet {
+    u_knots: Vec<f64>,
+    v_knots: Vec<f64>,
+    rows: Vec<Vec<[f64; 4]>>,
+    rational: bool,
+}
+
+/// The net of a spline surface; `None` for any other.
+fn spline_net(s: &BSurface) -> Option<SplineNet> {
+    let (u_knots, v_knots, rows, rational) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
             (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
         }
         BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone(), true),
         _ => return None,
     };
+    Some(SplineNet { u_knots: u_knots.clone(), v_knots: v_knots.clone(), rows, rational })
+}
+
+/// How `net`'s ends lie to each other along u and along v; `None` inside where its knots are not
+/// clamped there. `None` for a net with a weight that is not positive or of no points.
+fn meetings(net: &SplineNet) -> Option<[Option<Meeting>; 2]> {
+    let rows = &net.rows;
     let point = |h: &[f64; 4]| (h[3] > 0.0).then(|| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]));
     // The end control lines are the surface's ends only where its knots are clamped there
     // (each end knot repeated degree + 1 times).
@@ -2343,7 +2372,7 @@ fn closed_where_it_meets(s: &BSurface, tol: f64, rings: bool) -> Option<BSurface
         head.windows(2).all(|w| w.first() == w.last()) && tail.windows(2).all(|w| w.first() == w.last())
     };
     let counts = [rows.len(), rows.first().map_or(0, Vec::len)];
-    let ends_clamped = [clamped(u_knots, counts[0]), clamped(v_knots, counts[1])];
+    let ends_clamped = [clamped(&net.u_knots, counts[0]), clamped(&net.v_knots, counts[1])];
     // The control net's size: no point of the surface lies farther than it from a control point.
     let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for p in rows.iter().flatten().filter_map(point) {
@@ -2356,13 +2385,12 @@ fn closed_where_it_meets(s: &BSurface, tol: f64, rings: bool) -> Option<BSurface
     let size = v3(hi).dist(v3(lo));
     let least_weight = rows.iter().flatten().map(|h| h[3]).fold(f64::INFINITY, f64::min);
     // Each direction's two end lines and a line across the middle, as lists of control points.
-    let columns = transposed(&rows);
+    let columns = transposed(rows);
     let lines = |d: usize| -> Option<(&Vec<[f64; 4]>, &Vec<[f64; 4]>, &Vec<[f64; 4]>)> {
-        let set = if d == 0 { &rows } else { &columns };
+        let set = if d == 0 { rows } else { &columns };
         Some((set.first()?, set.get(set.len() / 2)?, set.last()?))
     };
-    // How far closing it along `d` may move the surface; `None` inside where it does not meet itself.
-    let meets = |d: usize| -> Option<Option<f64>> {
+    let meets = |d: usize| -> Option<Option<Meeting>> {
         let (a, mid, b) = lines(d)?;
         if a.len() != b.len() || a.is_empty() || !ends_clamped.get(d).copied().unwrap_or(false) {
             return Some(None);
@@ -2379,10 +2407,16 @@ fn closed_where_it_meets(s: &BSurface, tol: f64, rings: bool) -> Option<BSurface
         // most δ / 2 × the net's size / its least weight. Together within the tolerance.
         let by_weights = 0.5 * weights * size / least_weight;
         let moves = 0.5 * gap + by_weights;
-        let apart = if rings { EFF_ZERO } else { 0.0 };
-        Some((gap > apart && gap <= tol && width > 10.0 * tol && moves <= tol).then_some(moves))
+        Some(Some(Meeting { gap, width, moves }))
     };
-    let moves = [meets(0)?, meets(1)?];
+    Some([meets(0)?, meets(1)?])
+}
+
+fn closed_where_it_meets(s: &BSurface, tol: f64, rings: bool) -> Option<BSurface> {
+    let net = spline_net(s)?;
+    let apart = if rings { EFF_ZERO } else { 0.0 };
+    let moves = meetings(&net)?.map(|m| m.filter(|m| m.gap > apart && m.within(tol)).map(|m| m.moves));
+    let SplineNet { u_knots, v_knots, rows, rational } = net;
     if moves == [None, None] {
         return None;
     }
@@ -2421,7 +2455,6 @@ fn closed_where_it_meets(s: &BSurface, tol: f64, rings: bool) -> Option<BSurface
             }
         }
     }
-    let (u_knots, v_knots) = (u_knots.clone(), v_knots.clone());
     Some(if rational {
         BSurface::RationalSpline { u_knots, v_knots, homogeneous: rows }
     } else {
