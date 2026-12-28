@@ -229,6 +229,43 @@ fn bad_input_is_refused() {
     ));
 }
 
+/// An edge of another face, given before or after one that would build, is a wrong edge in either
+/// order, not a distance too far.
+#[test]
+fn an_edge_of_another_face_is_bad_input_in_either_order() {
+    let mut k = Kernel::default();
+    let sides = |x: f64| {
+        let p = [[x, 0.0], [x + 10.0, 0.0], [x + 10.0, 10.0], [x, 10.0]];
+        [
+            flat(p[0], p[1]),
+            flat(p[1], p[2]),
+            flat(p[2], p[3]),
+            flat(p[3], p[0]),
+        ]
+    };
+    let outline: Vec<Curve> = sides(0.0).into_iter().chain(sides(20.0)).collect();
+    let b = create_planar_faces(&mut k, &outline).unwrap();
+    let own = edge_at(&k, &b, [5.0, 0.0, 0.0]);
+    let other = edge_at(&k, &b, [25.0, 0.0, 0.0]);
+    let f = *b
+        .face_list()
+        .iter()
+        .find(|&&f| {
+            let loops = loops_of(&k, &b, f).unwrap();
+            loops.iter().flatten().any(|u| u.edge == own)
+        })
+        .unwrap();
+    assert!(shrink_trim(&mut k, &b, f, &[own], 1.0).is_ok());
+    for edges in [[own, other], [other, own]] {
+        let made = shrink_trim(&mut k, &b, f, &edges, 1.0);
+        assert!(
+            matches!(made, Err(SolidError::InvalidInput { .. })),
+            "{:?}",
+            made.map(|_| ())
+        );
+    }
+}
+
 /// The trapezoid (0, 0), (10, 0), (7, 6), (2, 6) (its left side x = y / 3, its right side
 /// x = 10 - y / 2), its base pulled back 3: the sides narrow upward, so the moved base (y = 3) is
 /// cut by them, at x = 1 and 8.5. Area (7.5 + 5) / 2 * 3 = 18.75. Its top pulled back 3 instead:

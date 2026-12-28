@@ -1228,7 +1228,7 @@ enum Way {
 
 /// Where a point of a surface lies by the seam at the two ends of its box in one parameter.
 struct BySeam {
-    /// How far it is from the seam, across it.
+    /// How far it is from the point of the seam straight across from it: no less than from the seam.
     distance: f64,
     /// Whether it lies at the box's upper end.
     high: bool,
@@ -1250,6 +1250,21 @@ fn by_seam(
     let Some((uv, _)) = native_failure(foot(k, on, dom, p))? else {
         return Ok(None);
     };
+    beside_seam(k, on, dom, along, uv, p)
+}
+
+/// [`by_seam`] for a point whose foot is at `uv`. The side is told by the surface's derivatives
+/// there; the distance is measured in space. The derivative times the way to the seam in the
+/// parameter is no distance: where the parameter runs slowly it is next to nothing however far the
+/// seam.
+fn beside_seam(
+    k: &Kernel,
+    on: &Surface,
+    dom: &Extent2d,
+    along: SurfParamType,
+    uv: Point2,
+    p: Point3,
+) -> Result<Option<BySeam>> {
     let Some((su, sv)) = native_failure(tangents(k, on, uv))? else {
         return Ok(None);
     };
@@ -1265,11 +1280,31 @@ fn by_seam(
         d
     };
     let (low, up) = (x - side.min(), side.max() - x);
-    let distance = low.min(up) * across.length();
+    let high = up < low;
+    // straight across, not along the parameter's own line, which may run at a slant to the seam
+    let way = if high { up } else { -low };
+    let shift = if b2 > 0.0 {
+        -way * d.dot(beside) / b2
+    } else {
+        0.0
+    };
+    let to = if along == SurfParamType::U {
+        let v = dom.v_interval();
+        let end = if high { side.max() } else { side.min() };
+        Point2::new(end, (uv.y + shift).max(v.min()).min(v.max()))
+    } else {
+        let u = dom.u_interval();
+        let end = if high { side.max() } else { side.min() };
+        Point2::new((uv.x + shift).max(u.min()).min(u.max()), end)
+    };
+    let Some(q) = native_failure(on.evaluate_point(k, to))? else {
+        return Ok(None);
+    };
+    let distance = (p - q).length();
     Ok(
         (across.length() > 0.0 && distance.is_finite()).then_some(BySeam {
             distance,
-            high: up < low,
+            high,
             across,
             normal: su.cross(sv),
         }),
@@ -2785,6 +2820,46 @@ mod tests {
                 "{got} vs {want}"
             );
         }
+    }
+
+    /// A closed tube of two cubic spans whose parameter comes to a stand at (14, 0), halfway round
+    /// from its seam up the z axis: 1e-9 short of that the derivative times the way to the seam is
+    /// under 1e-7, and the seam is 14 away. A point 1e-6 from the seam in the parameter lies
+    /// `3e-6 |(5, -3)|` = 1.7493e-5 from it.
+    #[test]
+    fn the_seam_is_as_far_as_it_is_in_space_where_the_parameter_runs_slowly() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        let round = [
+            [0.0, 0.0],
+            [5.0, -3.0],
+            [14.0, 0.0],
+            [14.0, 0.0],
+            [14.0, 8.0],
+            [-5.0, 3.0],
+            [0.0, 0.0],
+        ];
+        let net: Vec<Vec<CPoint>> = round
+            .iter()
+            .map(|&[x, y]| [0.0, 20.0].map(|z| CPoint::new(x, y, z, 1.0)).to_vec())
+            .collect();
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let up = [0.0, 0.0, 1.0, 1.0];
+        let s = BSplineSurface::from_data(6, 1, 3, 1, 10, 3, &net, &knots, &up).unwrap();
+        let s = Surface::from(s);
+        let dom = Extent2d::from_bounds(0.0, 0.0, 2.0, 1.0);
+        let at = |u: f64| {
+            let uv = Point2::new(u, 0.5);
+            let p = s.evaluate_point(&k, uv).unwrap();
+            let (su, _) = tangents(&k, &s, uv).unwrap();
+            let by = beside_seam(&k, &s, &dom, SurfParamType::U, uv, p).unwrap();
+            (by.expect("a side").distance, su.length() * u)
+        };
+        let (far, estimate) = at(1.0 - 1e-9);
+        assert!(estimate < 1e-7, "{estimate}");
+        assert!((far - 14.0).abs() < 1e-6, "{far}");
+        let (near, _) = at(1e-6);
+        assert!((near - 1.7493e-5).abs() < 1e-8, "{near}");
     }
 
     /// The seam's piece takes an edge's place only where the whole edge is proved beside it: an edge

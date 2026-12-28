@@ -250,6 +250,7 @@ fn moved_trim(
             return Err(SolidError::invalid_input(OP, "an edge given twice"));
         }
     }
+    // (told before any is moved: an edge a step before cut away is one too far, not a wrong one)
     let runs = runs_of(&loops_of(k, b, f)?, edges)?;
     let (refusal, bound) = match all_runs(k, b, f, &runs, distance, way, Proof::Now)? {
         Ok(made) => return Ok(made),
