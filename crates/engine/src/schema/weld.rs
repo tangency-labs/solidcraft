@@ -1226,7 +1226,7 @@ mod tests {
             (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"other_side":vee}), "`other_side`", one_side),
             (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true}), "`both_sides`", one_side),
             (json!({"weld_type":"fillet","size":{"z":5},"both_sides":true}), "`both_sides`", one_side),
-            (json!({"weld_type":"seam","size":{"w":4},"both_sides":true,"other_side":vee}), "`other_side`", one_side),
+            (json!({"weld_type":"seam","size":{"w":4},"both_sides":true,"other_side":vee}), "`other_side`", "a seam weld along a sketch"),
             (
                 json!({"weld_type":"butt","groove":"x","size":{"t":12},"both_sides":true,"other_side":vee}),
                 "`other_side`",
@@ -1248,13 +1248,42 @@ mod tests {
             s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{weld}: {e}"));
         }
         assert_eq!(s.weld_beads().len(), 4, "a fillet each side and the double V's two halves");
-        let other_side = Some(solidcraft_doc::weld::WeldOtherSide { weld_type: "butt".into(), ..Default::default() });
-        let first = &mut s.doc_mut().welds[0].settings;
-        (first.both_sides, first.other_side) = (true, other_side);
+        // the bevel with its V as an older version saved it
+        let bevel = json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"path":path});
+        s.execute("weld.create", &bevel).unwrap();
+        let last = s.doc.welds.len() - 1;
+        let old = &mut s.doc_mut().welds[last].settings;
+        old.other_side = Some(solidcraft_doc::weld::WeldOtherSide { groove: "v".into(), ..solidcraft_doc::weld::WeldOtherSide::of(old) });
+        old.both_sides = true;
         let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
         assert_eq!(back.welds, s.doc.welds);
         let mut opened = Session::new(back);
-        assert_eq!(opened.execute("weld.status", &json!({})).unwrap()["welds"][0]["status"], "built");
+        assert_eq!(opened.execute("weld.status", &json!({})).unwrap()["welds"][last]["status"], "built");
+    }
+
+    /// A seam clicked at the ends of a guide sketch's line follows the line, and so is one weld along
+    /// a sketch: another weld asked for on its other side is refused, though no path was given.
+    #[test]
+    fn weld_seam_clicked_on_a_guide_sketch_refuses_the_other_side_it_does_not_build() {
+        let mut s = Session::default();
+        for (name, z) in [("Lower", -4), ("Upper", -2)] {
+            let sheet = json!({"length":60,"width":40,"height":2,"corner":[-30,-20,z],"operation":"new","body_name":name});
+            s.execute("solid.box", &sheet).unwrap();
+        }
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[-15, 0], [15, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let state = s.model.state();
+        let top = state.body("Upper").unwrap().body.face_hits_by_ray([0.0, 0.0, 10.0], [0.0, 0.0, -1.0]).unwrap()[0].face;
+        let click = |x: f64| json!({"face":[x, 0, 0],"body":"Upper","index":top});
+        let mut seam = json!({"weld_type":"seam","size":{"w":4},"both_sides":true,"picks":{"line":[click(-15.0), click(15.0)]}});
+        seam["other_side"] = json!({"weld_type":"butt","groove":"v"});
+        let error = s.execute("weld.create", &seam).unwrap_err().to_string();
+        assert!(error.contains("`other_side`: a seam weld along a sketch"), "{error}");
+        assert!(s.doc.welds.is_empty());
+        seam.as_object_mut().unwrap().remove("other_side");
+        s.execute("weld.create", &seam).unwrap();
+        assert!(s.doc.welds[0].settings.path.is_some(), "the clicks give the line as its path");
     }
 
     /// FO44: Tangent Chain on an edge picked by command. A block 40 × 20 × 10 rounded 5 at its
@@ -1534,13 +1563,13 @@ pub struct WeldCreateParams {
     /// With path: the second leg, or the groove, below the sketch's plane. Default: false.
     #[serde(default)]
     pub flip_up: Option<bool>,
-    /// both sides. Refused for a fillet, butt, edge, tack or surfacing weld with path, except a
-    /// groove x, k, uu or jj with no other_side. Default: false.
+    /// both sides. weld.create refuses it for a fillet, butt, edge, tack or surfacing weld with path,
+    /// except a groove x, k, uu or jj with no other_side. Default: false.
     #[serde(default)]
     pub both_sides: Option<bool>,
     /// With both_sides: the other side's own weld where it differs from the arrow side's (its
-    /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides. Refused
-    /// without both_sides, and for a weld with path.
+    /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides.
+    /// weld.create refuses it without both_sides, and for a weld with path.
     #[serde(default)]
     pub other_side: Option<WeldOtherSideParams>,
     /// staggered. Default: false.

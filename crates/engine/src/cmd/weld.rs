@@ -186,19 +186,22 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     if settings.sharp_mitre && !matches!(kind, "fillet" | "edge") {
         return Some("`sharp_mitre`: corners are turned by fillet and edge welds".into());
     }
-    // along a sketch a weld is laid on one side, a seam guided on its sheets too; a double groove is
-    // prepared, and built, from both faces as it is (a seam lies between its sheets: `both_sides`
-    // drops no weld of it)
-    let floats = settings.path.is_some() && matches!(kind, "fillet" | "butt" | "edge" | "tack" | "surfacing" | "seam");
-    let double = kind == "butt" && matches!(settings.groove.as_str(), "x" | "k" | "uu" | "jj");
+    // a seam guided by a sketch is one weld through its sheets, with no other side to weld
     let own = settings.other_side.is_some();
+    if settings.path.is_some() && kind == "seam" && own {
+        return Some("`other_side`: a seam weld along a sketch is built as one weld through its sheets: leave `other_side` out".into());
+    }
+    // along a sketch the types that float are laid on one side; a double groove is prepared, and
+    // built, from both faces as it is
+    let floats = settings.path.is_some() && matches!(kind, "fillet" | "butt" | "edge" | "tack" | "surfacing");
+    let double = kind == "butt" && matches!(settings.groove.as_str(), "x" | "k" | "uu" | "jj");
     if floats && double && own {
         return Some(format!(
             "`other_side`: a groove {} along a sketch is built with the same shape on both faces: leave `other_side` out, or add each side's weld as a weld of its own",
             settings.groove
         ));
     }
-    if floats && !double && (own || (settings.both_sides && kind != "seam")) {
+    if floats && !double && (own || settings.both_sides) {
         let key = if own { "other_side" } else { "both_sides" };
         let same = if kind == "butt" { ", or take groove x, k, uu or jj for the same shape on both sides" } else { "" };
         return Some(format!("`{key}`: a weld along a sketch is built on one side only: add the other side's weld as a weld of its own{same}"));
