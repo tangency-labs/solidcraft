@@ -13750,6 +13750,7 @@ fn a_member_given_the_name_of_one_taken_out_stays_what_it_is() {
         run(&mut s, "material.assign", json!({"bodies": [set], "material": "Steel"}));
         run(&mut s, "appearance.assign", json!({"bodies": [set], "color": "#d01c1c"}));
         run(&mut s, "browser.visibility", json!({"items": [set], "visible": false}));
+        run(&mut s, "browser.opacity", json!({"bodies": [set], "percent": 40}));
         run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [0, 0, 50]}));
         run(&mut s, "select.set", json!({"items": [{"type": "body", "name": set}]}));
         let look = s.doc.appearances.bodies.get(set).cloned();
@@ -13768,11 +13769,13 @@ fn a_member_given_the_name_of_one_taken_out_stays_what_it_is() {
         };
         check(&s);
         assert_eq!(s.visibility.hidden_bodies.iter().any(|n| n == "A"), !gone_is_set);
+        assert_eq!(s.visibility.opacity.bodies().contains_key("A"), !gone_is_set);
         assert_eq!(s.selection.iter().filter_map(crate::Sel::body_name).collect::<Vec<_>>(), if gone_is_set { vec![] } else { vec!["A"] });
         check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
         assert_eq!(s.undo.len(), undo + 1, "one undo step");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((s.doc.body_material(set).as_str(), s.doc.appearances.bodies.get(set)), ("Steel", look.as_ref()));
         assert_eq!(s.model.state().bodies.len(), 2);
+        assert_eq!(s.visibility.hidden_bodies, [set]);
     }
 }

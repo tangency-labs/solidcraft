@@ -4450,7 +4450,11 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         s.doc = before;
         return false;
     }
-    s.selection.retain(|item| item.body_name().is_none_or(|name| !taken.contains(name)));
+    // Nor is the body that takes the name hidden, locked, see-through or selected for the one that is gone.
+    let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
+    let shown: BTreeSet<String> = copies.chain(taken.iter().cloned()).collect();
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
     s.follow_body_renames_batch(&before, &st, &renames);
     s.refresh();
     if !placed.is_empty() {
