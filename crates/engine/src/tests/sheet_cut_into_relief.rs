@@ -58,6 +58,48 @@ fn a_flange_after_a_cut_into_a_bend_relief_stops_at_the_cut() {
     }
 }
 
+/// A sheet whose long sides have flanges set back 5, its end cut off at a slant from x = 62 to 58,
+/// then a flange set back 8 on that end. The set-back there would count from the bend beside it, not
+/// from the corner (#42768): the flange is refused, or it is the one of the sheet drawn with that end.
+#[test]
+fn a_flange_on_an_end_cut_at_a_slant_through_reliefs_is_as_drawn_or_refused() {
+    let (low, high) = (62.0, 58.0);
+    let part = |ends: [f64; 2]| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [ends[0], 0], [ends[1], 40], [0, 40]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        s
+    };
+    let sides = |s: &mut Session| {
+        for y in [0.0, 40.0] {
+            let side = json!({"type": "edge", "edges": [[20, y, 2.5]], "height": 10, "start_setback": 5, "end_setback": 5});
+            run(s, "sheet.flange", side);
+        }
+    };
+    let last = json!({"type": "edge", "edges": [[(low + high) / 2.0, 20, 2.5]], "height": 10, "start_setback": 8, "end_setback": 8});
+    let mut drawn = part([low, high]);
+    sides(&mut drawn);
+    let plain = size(&mut drawn)[0];
+    run(&mut drawn, "sheet.flange", last.clone());
+    let adds = size(&mut drawn)[0] - plain;
+
+    let mut s = part([72.0, 72.0]);
+    sides(&mut s);
+    // The slanted line carried on past both long sides.
+    let at = |y: f64| low + (high - low) * y / 40.0;
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -90], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+    run(&mut s, "sketch.line", json!({"points": [[at(-60.0), -60], [200, -60], [200, 100], [at(100.0), 100]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 180, "operation": "cut"}));
+    let cut = size(&mut s)[0];
+    if s.execute("sheet.flange", &last).is_ok() {
+        let got = size(&mut s)[0] - cut;
+        assert!((got - adds).abs() < 1e-6 * plain, "the last flange adds {got}, not {adds}");
+    }
+}
+
 /// The relief of a flange on the end, set back 3, runs into the bend of the flange beside it, which
 /// has its material there. The end cut off just before the relief's bottom takes what the cutting
 /// box and the sheet share, no more and no less, with that flange on either side and on both.

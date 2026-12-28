@@ -3392,8 +3392,8 @@ fn onto_panels(
                     own.push(across_laps(sk, p, g, &rips, tol)?);
                 }
             }
-            let slotted = match dev.placements.get(p).copied().flatten().map(|pl| pl.inverse()) {
-                Some(back) if !own.is_empty() => with_slots(own.clone(), &slots.iter().map(|s| back.region(s)).collect::<Vec<_>>(), tol)?,
+            let slotted = match dev.placements.get(p).copied().flatten() {
+                Some(place) if !own.is_empty() => with_slots(own.clone(), &slots, &place, tol)?,
                 _ => own.clone(),
             };
             let holders = holders(sk, p);
@@ -3495,15 +3495,14 @@ fn onto_panels(
             taken.bend_gone = true;
         }
     }
-    if !slots.is_empty() {
+    if !slots.slots.is_empty() {
         let read = out.sheet.cuts.split_off(sk.sheet.cuts.len().min(out.sheet.cuts.len()));
         for Cut { panel, region } in read {
-            let Some(back) = dev.placements.get(panel).copied().flatten().map(|pl| pl.inverse()) else {
+            let Some(place) = dev.placements.get(panel).copied().flatten() else {
                 out.sheet.cuts.push(Cut { panel, region });
                 continue;
             };
-            let slots: Vec<Region2> = slots.iter().map(|s| back.region(s)).collect();
-            out.sheet.cuts.extend(with_slots(vec![region], &slots, tol)?.into_iter().map(|region| Cut { panel, region }));
+            out.sheet.cuts.extend(with_slots(vec![region], &slots, &place, tol)?.into_iter().map(|region| Cut { panel, region }));
         }
     }
     if strict {
@@ -3512,10 +3511,19 @@ fn onto_panels(
     Ok((out, taken))
 }
 
+/// The slots of the bends' reliefs in the flat (see [`slots`]).
+#[derive(Default)]
+struct Slots {
+    /// Each with the way its bend's joint runs.
+    slots: Vec<(Region2, Vec2)>,
+    /// The sides of the slots and of the panels: an edge along one of them is not a cut's own.
+    sides: Vec<Seg2>,
+}
+
 /// What the slots of the bends' reliefs take from the panels' outlines, in the flat `dev`. The
 /// outlines run on across them, and the slots are cut when the sheet is built.
-fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<Vec<Region2>, String> {
-    let mut out = Vec::new();
+fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<Slots, String> {
+    let mut out = Slots::default();
     for trim in dev.trims.iter().filter(|t| t.slot) {
         let (Some(panel), Some(place)) = (sk.sheet.panels.get(trim.panel), dev.placements.get(trim.panel).copied().flatten()) else { continue };
         let own = [place.region(&panel.region)];
@@ -3523,27 +3531,56 @@ fn slots(sk: &SurfaceSheet, dev: &Development, tol: f64) -> std::result::Result<
         // The slot is cut into the panel alone: where it runs on into another bend, that has its
         // material.
         let bends: Vec<Region2> = dev.zones.iter().filter(|z| z.panels.contains(&trim.panel)).map(|z| z.region.clone()).collect();
-        out.extend(planar_regions_boolean(&slot, &bends, BoolOp::Cut, tol).map_err(|e| e.to_string())?);
+        let slot = planar_regions_boolean(&slot, &bends, BoolOp::Cut, tol).map_err(|e| e.to_string())?;
+        let along = trim.line[1] - trim.line[0];
+        out.slots.extend(slot.into_iter().map(|region| (region, along)));
+    }
+    if !out.slots.is_empty() {
+        let panels = sk.sheet.panels.iter().zip(&dev.placements).filter_map(|(panel, place)| Some(place.as_ref()?.region(&panel.region)));
+        let sides = panels.chain(out.slots.iter().map(|(slot, _)| slot.clone()));
+        out.sides = sides.flat_map(|r| r.loops().flat_map(|l| l.segs.clone()).collect::<Vec<_>>()).collect();
     }
     Ok(out)
 }
 
-/// What a cut took (`gone`) with each of the `slots` it runs into. A slot has no material, so the
-/// cut takes none there and its regions stop at the slot's sides: without the slot, the outline
-/// would keep the slot's far part past the cut's edge, and it would come back as a strip where the
-/// bend's relief no longer reaches it.
-fn with_slots(gone: Vec<Region2>, slots: &[Region2], tol: f64) -> std::result::Result<Vec<Region2>, String> {
+/// What a cut took (`gone`, in the chart of the panel placed by `place`) with each of the slots it
+/// runs into. A slot has no material, so the cut takes none there and its regions stop at the
+/// slot's sides: without the slot, the outline would keep the slot's far part past the cut's edge,
+/// and it would come back as a strip where the bend's relief no longer reaches it.
+///
+/// A cut that runs at a slant to the bend is left without the slot. A flange on such an end takes
+/// its set-back from the bend beside it, not from the sheet's corner (#42768), so with nothing
+/// past the cut in its way it would be built too short.
+fn with_slots(gone: Vec<Region2>, all: &Slots, place: &Rigid2, tol: f64) -> std::result::Result<Vec<Region2>, String> {
     // Two regions that share a stretch of edge, or overlap, lose length of outline when joined.
     let meet = |g: &Region2, s: &Region2| -> std::result::Result<bool, String> {
         let apart = perimeter(std::slice::from_ref(g)) + perimeter(std::slice::from_ref(s));
         let joined = union(vec![g.clone(), s.clone()], tol).map_err(|e| e.to_string())?;
         Ok(apart - perimeter(&joined) > tol * 100.0)
     };
+    let old = |a: Vec2, b: Vec2| {
+        let on = |side: &Seg2, p: Vec2| solidcraft_kernel::affine::segment_distance(side, p).is_some_and(|d| d <= tol * 10.0);
+        all.sides.iter().any(|side| on(side, a) && on(side, b))
+    };
+    let own: Vec<(Vec2, Vec2)> = gone
+        .iter()
+        .map(|g| place.region(g))
+        .flat_map(|g| g.loops().flat_map(|l| l.segs.clone()).collect::<Vec<_>>())
+        .filter_map(|s| if let Seg2::Line { a, b } = s { Some((a, b)) } else { None })
+        .filter(|(a, b)| a.dist(*b) > tol * 100.0 && !old(*a, *b))
+        .collect();
+    let flat = |v: Vec2| [v.x, v.y, 0.0];
+    let slanted = |along: Vec2| own.iter().any(|(a, b)| !cad_geom::vector::square_or_parallel_to_any(flat(*b - *a), &[flat(along)], 1e-6));
+    let back = place.inverse();
     let mut met = Vec::new();
-    for s in slots {
+    for (slot, along) in &all.slots {
+        if slanted(*along) {
+            continue;
+        }
+        let slot = back.region(slot);
         for g in &gone {
-            if meet(g, s)? {
-                met.push(s.clone());
+            if meet(g, &slot)? {
+                met.push(slot);
                 break;
             }
         }
