@@ -232,6 +232,8 @@ pub(super) struct Cache {
     colors: [Color32; 2],
     /// The interface language the defect tips are worded in.
     language: &'static str,
+    /// On-demand catalog revision when the defect tips were built.
+    catalog_revision: u64,
     components: BTreeMap<u64, Component>,
     ids: BTreeMap<u64, usize>,
     /// The linked component that keeps an occurrence for its linked design, by the occurrence:
@@ -254,11 +256,13 @@ impl Cache {
         let t = Tokens::get();
         let colors = [t.error, t.sketch_accent];
         let language = solidcraft_ui_text::locale().catalog().id;
+        let catalog_revision = solidcraft_ui_text::catalog_revision();
         let form = crate::forms_prototype::editing(app);
         if self.sketch == app.session.active_sketch
             && self.form == form
             && self.colors == colors
             && self.language == language
+            && self.catalog_revision == catalog_revision
             && ((std::ptr::eq(self.doc.as_ptr(), Arc::as_ptr(&app.session.doc)) && std::ptr::eq(self.model.as_ptr(), Arc::as_ptr(&state)))
                 || self.follow_body_rename(app, &state))
         {
@@ -306,6 +310,7 @@ impl Cache {
         self.form = form;
         self.colors = colors;
         self.language = language;
+        self.catalog_revision = catalog_revision;
     }
 
     fn follow_body_rename(&mut self, app: &SolveApp, state: &Arc<ModelState>) -> bool {

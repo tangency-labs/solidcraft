@@ -10,11 +10,14 @@ extern crate alloc;
 pub mod special_emojis;
 
 #[cfg(target_arch = "wasm32")]
-fn inflate_zlib(compressed: &[u8]) -> alloc::vec::Vec<u8> {
+fn inflate_zlib(compressed: &[u8], name: &str) -> alloc::vec::Vec<u8> {
     use std::io::Read as _;
     let mut out = alloc::vec::Vec::new();
     let mut dec = flate2::read::ZlibDecoder::new(compressed);
-    let _ = dec.read_to_end(&mut out);
+    if let Err(err) = dec.read_to_end(&mut out) {
+        log::error!("failed to inflate embedded font {name}: {err}");
+        out.clear();
+    }
     out
 }
 
@@ -45,7 +48,7 @@ pub fn hack_regular() -> &'static [u8] {
     #[cfg(target_arch = "wasm32")]
     {
         static BYTES: std::sync::OnceLock<alloc::vec::Vec<u8>> = std::sync::OnceLock::new();
-        BYTES.get_or_init(|| inflate_zlib(HACK_REGULAR_Z)).as_slice()
+        BYTES.get_or_init(|| inflate_zlib(HACK_REGULAR_Z, "Hack-Regular.ttf")).as_slice()
     }
 }
 
@@ -86,7 +89,7 @@ pub fn ubuntu_light() -> &'static [u8] {
     #[cfg(target_arch = "wasm32")]
     {
         static BYTES: std::sync::OnceLock<alloc::vec::Vec<u8>> = std::sync::OnceLock::new();
-        BYTES.get_or_init(|| inflate_zlib(UBUNTU_LIGHT_Z)).as_slice()
+        BYTES.get_or_init(|| inflate_zlib(UBUNTU_LIGHT_Z, "Ubuntu-Light.ttf")).as_slice()
     }
 }
 

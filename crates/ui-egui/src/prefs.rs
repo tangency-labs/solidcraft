@@ -3770,8 +3770,12 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         // Restore the selected theme's dark/light mode even when its saved id did not change.
         stop_following(app);
     }
+    let language_selected = rest.contains_key("language");
     app.prefs_window.follow = follow;
     let mut out = apply_preferences(app, new, &serde_json::Value::Object(rest))?;
+    if language_selected {
+        solidcraft_ui_text::notify_language_selected();
+    }
     match button.as_ref().and_then(|b| b.as_str()) {
         Some("ok") => prefs_window::press(app, WINDOW_PAGES, prefs_window::Button::Ok)?,
         Some("cancel") => prefs_window::press(app, WINDOW_PAGES, prefs_window::Button::Cancel)?,

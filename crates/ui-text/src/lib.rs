@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod bidi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod catalog_build;
 pub mod numbered;
 
 pub use numbered::{Filled, Msg};
@@ -84,8 +86,22 @@ pub fn merge_shared(language: &str, messages: &mut Messages) -> Vec<String> {
 /// [`language`] rebuild once the fetched translations arrive.
 static CATALOG_REVISION: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic counter bumped whenever the user explicitly selects a language (even the one already
+/// active), so an on-demand web host retries a previously failed catalog fetch immediately.
+static LANGUAGE_CHOICE_REVISION: AtomicU64 = AtomicU64::new(0);
+
 /// Shared empty map returned by an unloaded on-demand catalog without locking its [`OnceLock`].
 static EMPTY_MESSAGES: OnceLock<Messages> = OnceLock::new();
+
+/// Notify that the user explicitly chose a language (including re-selecting the active one).
+pub fn notify_language_selected() {
+    LANGUAGE_CHOICE_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Revision incremented whenever [`notify_language_selected`] is called.
+pub fn language_choice_revision() -> u64 {
+    LANGUAGE_CHOICE_REVISION.load(Ordering::Relaxed)
+}
 
 /// Revision incremented whenever an on-demand catalog is populated at run time.
 pub fn catalog_revision() -> u64 {

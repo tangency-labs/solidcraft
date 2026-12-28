@@ -661,9 +661,13 @@ mod web {
         /// The fonts a drawing's text asked for, other than Japanese, each fetched once a session.
         drawing_fonts_asked: std::collections::HashSet<solidcraft_engine::sketch::fallback::WebFont>,
         drawing_fonts_done: DrawingFontsDone,
-        /// Non-English message catalogs whose fetch has already been started this session.
+        /// Non-English message catalogs whose fetch is currently in flight.
         locales_in_flight: std::collections::HashSet<&'static str>,
-        locale_last_failed: Option<&'static str>,
+        /// Backoff state after a failed locale catalog fetch: `(id, failure_count, next_retry_time_s)`.
+        locale_retry: Option<(&'static str, u32, f64)>,
+        /// Last seen [`solidcraft_ui_text::language_choice_revision`], so re-picking the same
+        /// language clears `locale_retry` and retries immediately.
+        locale_choice_revision: u64,
         locales_done: LocalesDone,
         space_mouse: SpaceMouse,
         wheel_gestures: solidcraft_ui_egui::WebWheelGestures,
@@ -1587,20 +1591,32 @@ mod web {
                     Err(err) => log::warn!("failed to fetch locale catalog {id}: {err}"),
                 }
                 if ok {
-                    if self.locale_last_failed == Some(id) {
-                        self.locale_last_failed = None;
+                    if self.locale_retry.is_some_and(|(failed, _, _)| failed == id) {
+                        self.locale_retry = None;
                     }
                 } else {
-                    self.locale_last_failed = Some(id);
+                    let prev_attempts = self.locale_retry.filter(|(failed, _, _)| *failed == id).map_or(0, |(_, n, _)| n);
+                    let delay_secs = 30u64.saturating_mul(1u64 << prev_attempts.min(3)).min(300);
+                    let delay = std::time::Duration::from_secs(delay_secs);
+                    let now = ctx.input(|i| i.time);
+                    self.locale_retry = Some((id, prev_attempts.saturating_add(1), now + delay_secs as f64));
+                    ctx.request_repaint_after(delay);
                 }
             }
             let effective = solidcraft_ui_text::effective_language(&self.app.preferences.language);
-            if self.locale_last_failed.is_some_and(|failed| failed != effective) {
-                self.locale_last_failed = None;
+            let choice_rev = solidcraft_ui_text::language_choice_revision();
+            if choice_rev != self.locale_choice_revision {
+                self.locale_choice_revision = choice_rev;
+                self.locale_retry = None;
             }
+            if self.locale_retry.is_some_and(|(failed, _, _)| failed != effective) {
+                self.locale_retry = None;
+            }
+            let now = ctx.input(|i| i.time);
+            let waiting_retry = self.locale_retry.is_some_and(|(failed, _, next_at)| failed == effective && now < next_at);
             if let Some(catalog) = solidcraft_ui_text::catalog(effective)
                 && !catalog.is_loaded()
-                && self.locale_last_failed != Some(catalog.id)
+                && !waiting_retry
                 && self.locales_in_flight.insert(catalog.id)
             {
                 let id = catalog.id;
@@ -2151,7 +2167,8 @@ mod web {
                             drawing_fonts_asked: Default::default(),
                             drawing_fonts_done: Default::default(),
                             locales_in_flight: Default::default(),
-                            locale_last_failed: None,
+                            locale_retry: None,
+                            locale_choice_revision: solidcraft_ui_text::language_choice_revision(),
                             locales_done: Default::default(),
                             space_mouse: SpaceMouse::default(),
                             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::default(),

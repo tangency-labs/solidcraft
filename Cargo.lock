@@ -2392,6 +2392,7 @@ name = "epaint_default_fonts"
 version = "0.38.1"
 dependencies = [
  "flate2",
+ "log",
 ]
 
 [[package]]
