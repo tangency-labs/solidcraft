@@ -1757,13 +1757,22 @@ fn refusal_names_fit() -> bool {
     EVAL_VALIDATION.get() != kernel::Validation::Off && !REFUSAL_UNREAD.get()
 }
 
-/// Runs a search for the largest chamfer that fits, counted for the tests.
+/// Runs `f`, chamfers tried to name a size, at the design's own rigor, also in the certified run
+/// of a feature whose fast run failed: there a size can build that the fast run refuses as too
+/// large, and that refusal is final ([`proofs_cannot_change`]), so the size would be refused when
+/// it is asked for (#42547).
+fn as_the_design_builds<R>(f: impl FnOnce() -> R) -> R {
+    if kernel::rigor::certified_for_fast() { kernel::with_rigor(kernel::rigor::Rigor::Fast, f) } else { f() }
+}
+
+/// Runs a search for the largest chamfer that fits ([`as_the_design_builds`]), counted for the
+/// tests.
 fn chamfer_fit_search(
     search: impl FnOnce() -> std::result::Result<kernel::FitSearch, kernel::KernelError>,
 ) -> std::result::Result<kernel::FitSearch, kernel::KernelError> {
     #[cfg(test)]
     CHAMFER_FIT_SEARCHES.with(|c| c.set(c.get().saturating_add(1)));
-    search()
+    as_the_design_builds(search)
 }
 
 /// A blend's refusal as too large (`why`) with the largest `size` (radius, distance) that fits,
@@ -14208,7 +14217,7 @@ impl Model {
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
                             // worded beyond its cause (kernel::rigor::CertifiedRetry).
-                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
+                            let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some() || at != feature_rigor(doc, f));
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
                             // The kernel stopped the run before it answered (`Stopped`: cancelled,
@@ -39066,7 +39075,7 @@ fn chamfer_with(
                 if refusal_names_fit() && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
             {
                 if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
-                    && kernel::chamfer_angle_builds(b, edges, fits, a, first)
+                    && as_the_design_builds(|| kernel::chamfer_angle_builds(b, edges, fits, a, first))
                 {
                     return Err(kernel::KernelError::TooLarge(why).into());
                 }

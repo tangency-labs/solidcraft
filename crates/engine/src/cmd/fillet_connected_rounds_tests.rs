@@ -3408,9 +3408,22 @@ fn leaning_lobed_rim_for_fit() -> Session {
     s
 }
 
+/// #42547, with "Certify geometry" on and off, as the application runs a design: with it off, the
+/// certified run after a failed fast one named 0.0017 mm, which only builds with the proofs, and
+/// the command refused it.
 #[test]
 fn a_leaning_lobed_rims_chamfer_refusal_only_names_a_distance_the_command_builds() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        for certify in [true, false] {
+            chamfer_refusals_name_what_builds(certify);
+        }
+    });
+}
+
+fn chamfer_refusals_name_what_builds(certify: bool) {
     let mut s = leaning_lobed_rim_for_fit();
+    run(&mut s, "document.certify_geometry", json!({"on": certify}));
+    assert_eq!(s.doc.certify_geometry, certify);
     let before = s.doc.to_json();
     let edge = [[26.8895, 33.7184, 29.3562]];
     for distance in [0.346, 0.1, 0.01, 0.0017, 0.00176] {
