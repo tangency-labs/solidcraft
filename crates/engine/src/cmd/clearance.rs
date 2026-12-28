@@ -1086,14 +1086,16 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     } else {
         Vec::new()
     };
-    // Pairs declared intended, for the session or saved in the design (#32248), are listed apart.
+    // Pairs declared intended, for the session or saved in the design (#32248), or cable bodies
+    // meeting right at their shared branch split anchor (#32650), are listed apart.
     // A review names the contact that is the pair's decision.
     let (declared, reviewed) = (super::interference::Declared::new(s), pairs_asked.is_some());
+    let cable_junctions = super::motion::CableJunctions::new(s, &st);
     let mut intended = Vec::new();
     let overlaps: Vec<_> = overlaps
         .into_iter()
-        .filter(|o| match declared.declaration(&o.a, &o.b, reviewed) {
-            Some(d) => {
+        .filter(|o| {
+            if let Some(d) = declared.declaration(&o.a, &o.b, reviewed) {
                 let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
                 intended.push(IntendedPair {
                     a: o.a.clone(),
@@ -1104,15 +1106,29 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
                     saved,
                     session,
                 });
-                false
+                return false;
             }
-            None => true,
+            if !declared.has_undone_decision(&o.a, &o.b)
+                && let Some(reason) = cable_junctions.why_overlap(&o.a, &o.b, o.bbox.min, o.bbox.max)
+            {
+                intended.push(IntendedPair {
+                    a: o.a.clone(),
+                    b: o.b.clone(),
+                    reason,
+                    volume_mm3: Some(o.volume_mm3),
+                    distance_mm: None,
+                    saved: None,
+                    session: false,
+                });
+                return false;
+            }
+            true
         })
         .collect();
     let near: Vec<_> = near
         .into_iter()
-        .filter(|n| match declared.declaration(&n.a, &n.b, reviewed) {
-            Some(d) => {
+        .filter(|n| {
+            if let Some(d) = declared.declaration(&n.a, &n.b, reviewed) {
                 let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
                 intended.push(IntendedPair {
                     a: n.a.clone(),
@@ -1123,9 +1139,23 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
                     saved,
                     session,
                 });
-                false
+                return false;
             }
-            None => true,
+            if !declared.has_undone_decision(&n.a, &n.b)
+                && let Some(reason) = cable_junctions.why_near(&n.a, &n.b, n.from, n.to, n.distance_mm)
+            {
+                intended.push(IntendedPair {
+                    a: n.a.clone(),
+                    b: n.b.clone(),
+                    reason,
+                    volume_mm3: None,
+                    distance_mm: Some(n.distance_mm),
+                    saved: None,
+                    session: false,
+                });
+                return false;
+            }
+            true
         })
         .collect();
     let unchecked_count = unchecked.len();

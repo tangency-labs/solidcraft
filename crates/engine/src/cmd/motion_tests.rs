@@ -8666,3 +8666,417 @@ fn undo_of_an_edited_earlier_sketch_names_the_view_shown_when_the_edit_began() {
     let shown = run(&mut s, "explode.list", json!({}))["shown"].clone();
     assert_eq!(shown, second, "the view shown when the edit began, not the first that places alike ({first})");
 }
+
+/// Acceptance test for branching cable routes (#32650): a Y-harness with a 120 mm trunk along X
+/// to a split anchor on a movable occurrence, an 80 mm branch continuing along X and a 60 mm
+/// branch leaving along Y (all Ø4 mm). Physical segments sum to 260 mm without double-counting,
+/// the two conductor paths sum to 200 mm and 180 mm, moving the split occurrence moves all three
+/// routes and their Cable bodies together as one point, and interference/clearance checks do not
+/// flag false clashes at the split junction.
+#[test]
+fn y_harness_branch_acceptance_lengths_motion_and_junction_checks() {
+    let mut s = Session::default();
+    // Place the split anchor on a movable slider occurrence (`Split`) that travels along +Y while
+    // `Base` stays grounded.
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [115, -30, -25]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Split"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [115, -10, -25]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [120, -20, -20]}, "b": {"face": [120, -10, -20]}, "name": "SlideY"}));
+    run(&mut s, "joint.drive", json!({"joint": "SlideY", "value": 10}));
+
+    let trunk = run(
+        &mut s,
+        "route.create",
+        json!({"name": "Trunk", "od": 4, "anchors": [
+            {"occurrence": "Base", "point": [0, 0, 0]},
+            {"occurrence": "Split", "point": [120, 0, 0]}
+        ]}),
+    );
+    let trunk_id = trunk["route"].as_u64().unwrap();
+    let bx = run(
+        &mut s,
+        "route.create",
+        json!({"name": "BranchX", "od": 4, "from": {"route": "Trunk", "anchor": 1}, "anchors": [
+            {"occurrence": "Base", "point": [200, 0, 0]}
+        ]}),
+    );
+    assert_eq!(bx["anchors"], 2, "{bx}");
+    let by = run(
+        &mut s,
+        "route.create",
+        json!({"name": "BranchY", "od": 4, "from": {"route": trunk_id, "anchor": 1}, "anchors": [
+            {"occurrence": "Base", "point": [120, 60, 0]}
+        ]}),
+    );
+    assert_eq!(by["anchors"], 2, "{by}");
+
+    // `route.list` surfaces the tree relationship, per-branch segment lengths and end-to-end
+    // conductor lengths without double-counting the shared trunk.
+    let listed = run(&mut s, "route.list", json!({}));
+    let routes = listed["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 3, "{listed}");
+    assert!((routes[0]["segment_length_mm"].as_f64().unwrap() - 120.0).abs() < 1e-9, "{listed}");
+    assert!(routes[0].get("from").is_none(), "{listed}");
+    assert_eq!(routes[0]["branches"].as_array().map(Vec::len), Some(2), "{listed}");
+    assert_eq!(routes[1]["from"], json!({"route": trunk_id, "name": "Trunk", "anchor": 1}), "{listed}");
+    assert!((routes[1]["segment_length_mm"].as_f64().unwrap() - 80.0).abs() < 1e-9, "{listed}");
+    assert!((routes[1]["conductor_length_mm"].as_f64().unwrap() - 200.0).abs() < 1e-9, "{listed}");
+    assert!((routes[2]["segment_length_mm"].as_f64().unwrap() - 60.0).abs() < 1e-9, "{listed}");
+    assert!((routes[2]["conductor_length_mm"].as_f64().unwrap() - 180.0).abs() < 1e-9, "{listed}");
+
+    // `route.check` on Trunk reports the 260 mm physical total and the two 200 mm / 180 mm
+    // conductor paths; checking each branch reports its trunk prefix and end-to-end length.
+    let check_trunk = run(&mut s, "route.check", json!({"route": "Trunk", "current_pose": true}));
+    let harness = &check_trunk["branch"]["harness"];
+    assert!((harness["total_segment_mm"][0].as_f64().unwrap() - 260.0).abs() < 1e-9, "{check_trunk}");
+    let segs = harness["segments"].as_array().unwrap();
+    assert_eq!(segs.len(), 3, "{check_trunk}");
+    assert_eq!(segs[0]["leaf"], false);
+    assert_eq!(segs[1]["leaf"], true);
+    assert_eq!(segs[2]["leaf"], true);
+    assert!((segs[1]["conductor_mm"][0].as_f64().unwrap() - 200.0).abs() < 1e-9, "{check_trunk}");
+    assert!((segs[2]["conductor_mm"][0].as_f64().unwrap() - 180.0).abs() < 1e-9, "{check_trunk}");
+
+    let check_bx = run(&mut s, "route.check", json!({"route": "BranchX", "current_pose": true}));
+    assert!((check_bx["routed_mm"][0].as_f64().unwrap() - 80.0).abs() < 1e-9, "{check_bx}");
+    assert!((check_bx["branch"]["trunk_prefix_mm"][0].as_f64().unwrap() - 120.0).abs() < 1e-9, "{check_bx}");
+    assert!((check_bx["branch"]["conductor_mm"][0].as_f64().unwrap() - 200.0).abs() < 1e-9, "{check_bx}");
+
+    let check_by = run(&mut s, "route.check", json!({"route": "BranchY", "current_pose": true}));
+    assert!((check_by["routed_mm"][0].as_f64().unwrap() - 60.0).abs() < 1e-9, "{check_by}");
+    assert!((check_by["branch"]["trunk_prefix_mm"][0].as_f64().unwrap() - 120.0).abs() < 1e-9, "{check_by}");
+    assert!((check_by["branch"]["conductor_mm"][0].as_f64().unwrap() - 180.0).abs() < 1e-9, "{check_by}");
+
+    // Sweep Cable bodies for all three segments: exact cylinder volumes and no false clashes at
+    // the split in either `inspect.interference` or `inspect.clearance`.
+    run(&mut s, "route.body", json!({"route": "Trunk", "body_name": "TrunkBody"}));
+    run(&mut s, "route.body", json!({"route": "BranchX", "body_name": "BranchXBody"}));
+    run(&mut s, "route.body", json!({"route": "BranchY", "body_name": "BranchYBody"}));
+    let area = std::f64::consts::PI * 2.0 * 2.0;
+    for (name, len) in [("TrunkBody", 120.0), ("BranchXBody", 80.0), ("BranchYBody", 60.0)] {
+        let vol = crate::kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+        assert!((vol - area * len).abs() < 1e-3 * area * len, "{name} volume {vol} vs {}", area * len);
+    }
+
+    let cable_bodies = json!(["TrunkBody", "BranchXBody", "BranchYBody"]);
+    let inter = run(&mut s, "inspect.interference", json!({"bodies": cable_bodies}));
+    let unintended: Vec<&Value> = inter["interferences"].as_array().unwrap().iter().filter(|h| h["intent"] == "unintended").collect();
+    assert!(unintended.is_empty(), "split junction must not be flagged unintended: {inter}");
+    for hit in inter["interferences"].as_array().unwrap() {
+        assert_eq!(hit["intent"], "intended: cable branch junction (Trunk anchor 1)", "{hit}");
+    }
+
+    let clear = run(&mut s, "inspect.clearance", json!({"bodies": cable_bodies, "clearance": 2.0}));
+    assert_eq!(clear["overlaps"], json!([]), "no false split overlaps: {clear}");
+    assert_eq!(clear["near"], json!([]), "no false split contact/near noise: {clear}");
+    assert!(!clear["intended"].as_array().unwrap().is_empty(), "split junction pairs listed as intended: {clear}");
+
+    // Driving the slider joint +10 mm along Y moves the split point to [120, 10, 0] for all three
+    // routes and rebuilds all three bodies cleanly with zero false clashes.
+    let motion_check = run(&mut s, "route.check", json!({"route": "Trunk", "joint": "SlideY", "from": 10, "to": 20, "samples": 2}));
+    let moved_trunk = Vec3::new(120.0, 10.0, 0.0).len();
+    let moved_bx = Vec3::new(80.0, 10.0, 0.0).len();
+    let moved_by = 50.0;
+    let total_moved = moved_trunk + moved_bx + moved_by;
+    assert!((motion_check["branch"]["harness"]["total_segment_mm"][1].as_f64().unwrap() - total_moved).abs() < 1e-6, "{motion_check}");
+    assert!(
+        (motion_check["branch"]["harness"]["segments"][1]["conductor_mm"][1].as_f64().unwrap() - (moved_trunk + moved_bx)).abs() < 1e-6,
+        "{motion_check}"
+    );
+    assert!(
+        (motion_check["branch"]["harness"]["segments"][2]["conductor_mm"][1].as_f64().unwrap() - (moved_trunk + moved_by)).abs() < 1e-6,
+        "{motion_check}"
+    );
+
+    run(&mut s, "joint.drive", json!({"joint": "SlideY", "value": 20}));
+    let after_move = run(&mut s, "route.list", json!({}));
+    for (idx, anchor_idx) in [(0, 1), (1, 0), (2, 0)] {
+        let at = after_move["routes"][idx]["anchors"][anchor_idx]["at"].as_array().unwrap();
+        assert!((at[0].as_f64().unwrap() - 120.0).abs() < 1e-6, "{after_move}");
+        assert!((at[1].as_f64().unwrap() - 10.0).abs() < 1e-6, "{after_move}");
+        assert!(at[2].as_f64().unwrap().abs() < 1e-6, "{after_move}");
+    }
+    let shown = s.shown_routes();
+    assert_eq!(shown.len(), 3);
+    assert!((shown[0].1[1] - Vec3::new(120.0, 10.0, 0.0)).len() < 1e-6);
+    assert!((shown[1].1[0] - Vec3::new(120.0, 10.0, 0.0)).len() < 1e-6);
+    assert!((shown[2].1[0] - Vec3::new(120.0, 10.0, 0.0)).len() < 1e-6);
+
+    // The CableBody for BranchY shortened from 60 mm to 50 mm as the split moved.
+    let vol_by = crate::kernel::measure(&s.model.state().body("BranchYBody").unwrap().body).unwrap().volume;
+    assert!((vol_by - area * 50.0).abs() < 1e-3 * area * 50.0, "BranchYBody did not rebuild: {vol_by} vs {}", area * 50.0);
+    let clear_moved = run(&mut s, "inspect.clearance", json!({"bodies": cable_bodies, "clearance": 2.0}));
+    assert_eq!(clear_moved["overlaps"], json!([]), "{clear_moved}");
+    assert_eq!(clear_moved["near"], json!([]), "{clear_moved}");
+}
+
+/// Only the split junction itself is treated as intended: if a branch loops back and collides
+/// with its trunk away from the split anchor, both `inspect.interference` and `inspect.clearance`
+/// still report it as a real clash.
+#[test]
+fn a_branch_collision_away_from_the_split_is_still_flagged() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Trunk", "od": 4, "anchors": [
+            {"occurrence": "root", "point": [0, 0, 0]},
+            {"occurrence": "root", "point": [120, 0, 0]}
+        ]}),
+    );
+    // Leaves at (120, 0, 0), loops up to y=30, back to x=60, and straight through Trunk at (60, 0, 0).
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "LoopBack", "od": 4, "from": {"route": "Trunk", "anchor": 1}, "anchors": [
+            {"occurrence": "root", "point": [120, 30, 0], "round": true, "radius": 8},
+            {"occurrence": "root", "point": [60, 30, 0], "round": true, "radius": 8},
+            {"occurrence": "root", "point": [60, -20, 0]}
+        ]}),
+    );
+    run(&mut s, "route.body", json!({"route": "Trunk", "body_name": "TrunkBody"}));
+    run(&mut s, "route.body", json!({"route": "LoopBack", "body_name": "LoopBody"}));
+
+    let inter = run(&mut s, "inspect.interference", json!({"bodies": ["TrunkBody", "LoopBody"]}));
+    assert_eq!(inter["count"], 1, "{inter}");
+    assert_eq!(inter["interferences"][0]["intent"], "unintended", "remote collision must stay unintended: {inter}");
+
+    let clear = run(&mut s, "inspect.clearance", json!({"bodies": ["TrunkBody", "LoopBody"]}));
+    assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(1), "remote collision must stay in overlaps: {clear}");
+    assert!(clear.get("intended").is_none(), "{clear}");
+}
+
+/// Branching guards: cycles (self, direct, indirect), out-of-range split anchors, deleting a
+/// parent route while children still branch from it, shrinking a parent route past a child's split
+/// anchor, T-breakout interior prefix lengths, different branch `od`, detaching via `from: null`,
+/// and save/reopen round-trip.
+#[test]
+fn branch_routes_guard_cycles_deletion_and_parent_edits() {
+    let mut s = Session::default();
+    let refused = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_err().to_string();
+    let trunk = run(
+        &mut s,
+        "route.create",
+        json!({"name": "Trunk", "od": 6, "anchors": [
+            {"occurrence": "root", "point": [0, 0, 0]},
+            {"occurrence": "root", "point": [120, 0, 0]},
+            {"occurrence": "root", "point": [200, 0, 0]}
+        ]}),
+    );
+    let trunk_id = trunk["route"].as_u64().unwrap();
+    // Out-of-range split anchor is refused.
+    let e = refused(
+        &mut s,
+        "route.create",
+        json!({"name": "Bad", "from": {"route": "Trunk", "anchor": 3}, "anchors": [{"occurrence": "root", "point": [200, 20, 0]}]}),
+    );
+    assert!(e.contains("no anchor 3"), "{e}");
+
+    // T-breakout from interior anchor 1 of Trunk with a smaller OD (3 mm vs 6 mm trunk), plus a
+    // second-level sub-branch off Branch1 with OD 2 mm.
+    let b1 = run(
+        &mut s,
+        "route.create",
+        json!({"name": "Branch1", "od": 3, "from": {"route": "Trunk", "anchor": 1}, "anchors": [
+            {"occurrence": "root", "point": [120, 60, 0]}
+        ]}),
+    );
+    let b1_id = b1["route"].as_u64().unwrap();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "SubBranch", "od": 2, "from": {"route": "Branch1", "anchor": 1}, "anchors": [
+            {"occurrence": "root", "point": [150, 60, 0]}
+        ]}),
+    );
+
+    // Multi-level T-breakout lengths:
+    // Trunk = 200 mm (prefix to anchor 1 = 120 mm)
+    // Branch1 = 60 mm, conductor = 120 + 60 = 180 mm
+    // SubBranch = 30 mm, conductor = 120 + 60 + 30 = 210 mm
+    // Physical total = 200 + 60 + 30 = 290 mm (no double counting).
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!((listed["routes"][1]["conductor_length_mm"].as_f64().unwrap() - 180.0).abs() < 1e-9, "{listed}");
+    assert!((listed["routes"][2]["conductor_length_mm"].as_f64().unwrap() - 210.0).abs() < 1e-9, "{listed}");
+    let checked = run(&mut s, "route.check", json!({"route": "Trunk", "current_pose": true}));
+    assert!((checked["branch"]["harness"]["total_segment_mm"][0].as_f64().unwrap() - 290.0).abs() < 1e-9, "{checked}");
+    assert!((checked["branch"]["harness"]["segments"][2]["conductor_mm"][0].as_f64().unwrap() - 210.0).abs() < 1e-9, "{checked}");
+
+    // Cycle prevention: self, direct child, indirect descendant.
+    let e_self = refused(&mut s, "route.edit", json!({"route": "Trunk", "from": {"route": "Trunk", "anchor": 0}}));
+    assert!(e_self.contains("itself"), "{e_self}");
+    let e_direct = refused(&mut s, "route.edit", json!({"route": "Trunk", "from": {"route": "Branch1", "anchor": 1}}));
+    assert!(e_direct.contains("cycle"), "{e_direct}");
+    let e_indirect = refused(&mut s, "route.edit", json!({"route": "Trunk", "from": {"route": "SubBranch", "anchor": 1}}));
+    assert!(e_indirect.contains("cycle"), "{e_indirect}");
+
+    // Shrinking a parent past a child's split anchor is refused and names the child.
+    let b_end = run(
+        &mut s,
+        "route.create",
+        json!({"name": "TailBranch", "from": {"route": trunk_id, "anchor": 2}, "anchors": [
+            {"occurrence": "root", "point": [240, 0, 0]}
+        ]}),
+    );
+    let e_shrink = refused(
+        &mut s,
+        "route.edit",
+        json!({"route": "Trunk", "anchors": [
+            {"occurrence": "root", "point": [0, 0, 0]},
+            {"occurrence": "root", "point": [120, 0, 0]}
+        ]}),
+    );
+    assert!(e_shrink.contains("TailBranch"), "{e_shrink}");
+    run(&mut s, "route.delete", json!({"route": b_end["route"]}));
+
+    // Deletion guard refuses deleting a route with child branches and names them.
+    let e_del_trunk = refused(&mut s, "route.delete", json!({"route": "Trunk"}));
+    assert!(e_del_trunk.contains("Branch1"), "{e_del_trunk}");
+    let e_del_b1 = refused(&mut s, "route.delete", json!({"route": b1_id}));
+    assert!(e_del_b1.contains("SubBranch"), "{e_del_b1}");
+
+    // Save/reopen round-trip preserves `from` verbatim.
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.cable_routes, s.doc.cable_routes);
+
+    // Deleting the leaf and detaching Branch1 (`from: null` + 2 own anchors) allows deleting Trunk.
+    run(&mut s, "route.delete", json!({"route": "SubBranch"}));
+    // Detaching without supplying a second anchor is refused (would leave 1 anchor).
+    let e_detach = refused(&mut s, "route.edit", json!({"route": "Branch1", "from": null}));
+    assert!(e_detach.contains("2…64"), "{e_detach}");
+    run(
+        &mut s,
+        "route.edit",
+        json!({"route": "Branch1", "from": null, "anchors": [
+            {"occurrence": "root", "point": [120, 0, 0]},
+            {"occurrence": "root", "point": [120, 60, 0]}
+        ]}),
+    );
+    run(&mut s, "route.delete", json!({"route": "Trunk"}));
+    assert_eq!(run(&mut s, "route.list", json!({}))["routes"].as_array().map(Vec::len), Some(1));
+    // Undo brings Trunk back intact.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "route.list", json!({}))["routes"].as_array().map(Vec::len), Some(2));
+}
+
+/// A branch stays with the place on its parent it starts from: anchors added before it move its
+/// index in the same undo step, and an edit that takes the place out, or leaves the cable not
+/// fixed there, is refused.
+#[test]
+fn a_branch_stays_with_its_split_as_the_parents_anchors_change() {
+    let mut s = Session::default();
+    let refused = |s: &mut Session, cmd: &str, p: Value| s.execute(cmd, &p).unwrap_err().to_string();
+    let at = |x: i32, y: i32| json!({"occurrence": "root", "point": [x, y, 0]});
+    run(&mut s, "route.create", json!({"name": "Trunk", "anchors": [at(0, 0), at(100, 0), at(200, 0)]}));
+    run(&mut s, "route.create", json!({"name": "Branch", "from": {"route": "Trunk", "anchor": 1}, "anchors": [at(100, 50)]}));
+
+    run(&mut s, "route.edit", json!({"route": "Trunk", "anchors": [at(0, 0), at(50, 0), at(100, 0), at(200, 0)]}));
+    let branch = run(&mut s, "route.list", json!({}))["routes"][1].clone();
+    assert_eq!((&branch["from"]["anchor"], &branch["segment_length_mm"]), (&json!(2), &json!(50.0)), "{branch}");
+    assert_eq!(branch["conductor_length_mm"], 150.0, "{branch}");
+    run(&mut s, "edit.undo", json!({}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["anchors"].as_array().map(Vec::len), Some(3), "{listed}");
+    assert_eq!(listed["routes"][1]["from"]["anchor"], 1, "one undo step takes both back: {listed}");
+
+    // The split point itself given a new place takes the branch with it.
+    run(&mut s, "route.edit", json!({"route": "Trunk", "anchors": [at(0, 0), at(100, 10), at(200, 0)]}));
+    let branch = run(&mut s, "route.list", json!({}))["routes"][1].clone();
+    assert_eq!((&branch["from"]["anchor"], &branch["segment_length_mm"]), (&json!(1), &json!(40.0)), "{branch}");
+    run(&mut s, "edit.undo", json!({}));
+
+    // Taken out: anchor 1 is still there to read, but it is another place.
+    let e = refused(&mut s, "route.edit", json!({"route": "Trunk", "anchors": [at(0, 0), at(200, 0)]}));
+    assert!(e.contains("`Branch` (anchor 1)"), "{e}");
+    let mut round = at(100, 0);
+    round["round"] = json!(true);
+    round["radius"] = json!(10);
+    let e = refused(&mut s, "route.edit", json!({"route": "Trunk", "anchors": [at(0, 0), round.clone(), at(200, 50)]}));
+    assert!(e.contains("`Branch`") && e.contains("`round`"), "{e}");
+    let mut slides = at(100, 0);
+    slides["slides"] = json!(true);
+    let e = refused(&mut s, "route.edit", json!({"route": "Trunk", "cut_length": 220, "anchors": [at(0, 0), slides.clone(), at(200, 0)]}));
+    assert!(e.contains("`Branch`") && e.contains("`slides`"), "{e}");
+
+    // Nor can one be started there.
+    run(&mut s, "route.create", json!({"name": "Rounded", "anchors": [at(0, 0), round, at(200, 50)]}));
+    run(&mut s, "route.create", json!({"name": "Ringed", "cut_length": 220, "anchors": [at(0, 0), slides, at(200, 0)]}));
+    for (parent, why) in [("Rounded", "`round`"), ("Ringed", "`slides`")] {
+        let e = refused(&mut s, "route.create", json!({"from": {"route": parent, "anchor": 1}, "anchors": [at(100, 90)]}));
+        assert!(e.contains(why), "{e}");
+    }
+}
+
+/// A split is no clash whatever the angle, diameters and set lengths of the cables that meet
+/// there, siblings included, until the pair is decided still to be dealt with.
+#[test]
+fn a_split_is_intended_at_an_acute_angle_and_until_it_is_decided_otherwise() {
+    let mut s = Session::default();
+    let at = |x: i32, y: i32| json!({"occurrence": "root", "point": [x, y, 0]});
+    run(&mut s, "route.create", json!({"name": "Trunk", "od": 6, "anchors": [at(0, 0), at(100, 0), at(200, 0)]}));
+    let from = json!({"route": "Trunk", "anchor": 1});
+    run(&mut s, "route.create", json!({"name": "Acute", "od": 3, "from": from, "anchors": [at(170, 40)]}));
+    run(&mut s, "route.create", json!({"name": "Slack", "od": 4, "from": from, "cut_length": 90, "anchors": [at(100, -80)]}));
+    run(&mut s, "route.create", json!({"name": "Back", "od": 4, "from": from, "anchors": [at(30, 40)]}));
+    let names = ["Trunk", "Acute", "Slack", "Back"];
+    for name in names {
+        run(&mut s, "route.body", json!({"route": name, "body_name": format!("{name}Body")}));
+    }
+    let bodies: Vec<String> = names.iter().map(|name| format!("{name}Body")).collect();
+    let found = run(&mut s, "inspect.interference", json!({"bodies": bodies}));
+    let hits = found["interferences"].as_array().unwrap();
+    assert!(hits.len() >= 3, "{found}");
+    assert!(hits.iter().all(|h| h["intent"] == "intended: cable branch junction (Trunk anchor 1)"), "{found}");
+    let clear = run(&mut s, "inspect.clearance", json!({"bodies": bodies, "clearance": 0.5}));
+    assert_eq!((&clear["overlaps"], &clear["near"]), (&json!([]), &json!([])), "{clear}");
+
+    for state in ["to_fix", "open"] {
+        run(&mut s, "assembly.clash_review.set", json!({"a": "TrunkBody", "b": "AcuteBody", "state": state}));
+        let found = run(&mut s, "inspect.interference", json!({"bodies": ["TrunkBody", "AcuteBody"]}));
+        assert_eq!(found["interferences"][0]["intent"], "unintended", "{state}: {found}");
+        let clear = run(&mut s, "inspect.clearance", json!({"bodies": ["TrunkBody", "AcuteBody"]}));
+        assert_eq!(clear["overlaps"].as_array().map(Vec::len), Some(1), "{state}: {clear}");
+    }
+}
+
+/// A harness with a branch that cannot be laid has no total: never one that leaves the branch out.
+#[test]
+fn a_harness_total_is_missing_where_a_branch_cannot_be_laid() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Base"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [95, 55, -5]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Slide"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [95, 75, -5]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [100, 65, 0]}, "b": {"face": [100, 75, 0]}, "name": "Out"}));
+    run(&mut s, "joint.drive", json!({"joint": "Out", "value": 10}));
+    let at = |part: &str, x: i32, y: i32| json!({"occurrence": part, "point": [x, y, 0]});
+    run(&mut s, "route.create", json!({"name": "Trunk", "anchors": [at("Base", 0, 0), at("Base", 100, 0)]}));
+    let from = json!({"route": "Trunk", "anchor": 1});
+    run(&mut s, "route.create", json!({"name": "Tied", "from": from, "cut_length": 90, "anchors": [at("Slide", 100, 80)]}));
+    run(&mut s, "route.create", json!({"name": "Leaf", "from": {"route": "Tied", "anchor": 1}, "anchors": [at("Slide", 130, 80)]}));
+
+    // 90 mm of cable reaches 80 mm, but not the 100 mm of the last pose.
+    let checked = run(&mut s, "route.check", json!({"route": "Trunk", "joint": "Out", "from": 10, "to": 30, "samples": 2}));
+    let harness = &checked["branch"]["harness"];
+    assert_eq!(harness["total_segment_mm"], json!([220.0, null]), "{checked}");
+    assert_eq!(harness["segments"][1]["segment_mm"], json!([90.0, null]), "{checked}");
+    assert_eq!(harness["segments"][2]["segment_mm"], json!([30.0, 30.0]), "{checked}");
+    assert_eq!(harness["segments"][2]["conductor_mm"], json!([220.0, null]), "{checked}");
+    assert!(harness.get("total_segment_length").is_none_or(Value::is_null), "{checked}");
+
+    // A broken branch stays in the list, without a length.
+    run(&mut s, "component.delete", json!({"component": "Slide"}));
+    let checked = run(&mut s, "route.check", json!({"route": "Trunk", "current_pose": true}));
+    let harness = &checked["branch"]["harness"];
+    assert_eq!(harness["segments"].as_array().map(Vec::len), Some(3), "{checked}");
+    assert_eq!(harness["total_segment_mm"], json!([null]), "{checked}");
+}

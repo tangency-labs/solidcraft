@@ -9,14 +9,41 @@ use super::motion::require;
 use super::route_check::{RouteAnchorParam, route_key, route_schema};
 use super::types::present;
 
+/// Where a branch route starts on its parent route: the parent route (id or name) and the anchor
+/// index on it (0 first, in the parent's anchor list).
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = branch_required)]
+pub struct RouteBranchParam {
+    #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "route_schema")]
+    pub route: Option<Value>,
+    /// The anchor index on the parent route where this branch starts (0 first). Not one that is
+    /// `round` or `slides`: the cable has no fixed place there.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "usize")]
+    pub anchor: Option<usize>,
+}
+
+fn branch_required(schema: &mut schemars::Schema) {
+    require(schema, "route");
+    require(schema, "anchor");
+}
+
 /// Make a saved cable route from anchors in `route.check`'s form. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct RouteCreateParams {
-    /// The route's anchors, in order along it: 2 to 64, as `route.check` takes them. Each is
-    /// resolved to the part as shown and kept in that part's local coordinates. A shorthand
-    /// occurrence with multiple placements requires its full occurrence path.
+    /// The route's anchors, in order along it: 2 to 64 (or 1 to 63 after the split when `from`
+    /// is given, so 2 to 64 in all), as `route.check` takes them. Each is resolved to the part
+    /// as shown and kept in that part's local coordinates. A shorthand occurrence with multiple
+    /// placements requires its full occurrence path.
     pub anchors: Vec<RouteAnchorParam>,
+    /// Start this route as a branch from an existing route's anchor: `{route: id|name, anchor}`.
+    /// Anchor 0 of the new route follows that parent anchor whenever the parent or assembly
+    /// moves, and `anchors` lists the branch's own anchors after the split. The inherited anchor
+    /// takes no `direction` or `normal` of the branch's own. Default: none (a standalone route).
+    #[serde(default)]
+    pub from: Option<RouteBranchParam>,
     /// The route's name. Default: "Route" and the first number no route's name has.
     #[serde(default)]
     pub name: Option<String>,
@@ -65,9 +92,18 @@ pub struct RouteEditParams {
     #[serde(default, deserialize_with = "route_key", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "route_schema")]
     pub route: Option<Value>,
-    /// The route's new anchors, replacing them all, in `route.check`'s form. Default: keep them.
+    /// The route's new anchors, replacing them all, in `route.check`'s form (when the route
+    /// branches with `from`, these are the branch's own anchors after the split). Default: keep
+    /// them. A branch of this route stays with the place it starts from as anchors are added,
+    /// taken out or reordered, and goes with that anchor when it is moved; an edit that takes it
+    /// out is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchors: Option<Vec<RouteAnchorParam>>,
+    /// Change where this route branches from (`{route: id|name, anchor}`), `null` to detach it
+    /// into a standalone route, or omit to keep it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<RouteBranchParam>")]
+    pub from: Option<Option<RouteBranchParam>>,
     /// The route's new name; blank text keeps the name.
     #[serde(default)]
     pub name: Option<String>,
@@ -219,6 +255,21 @@ pub enum RouteAnchorBroken {
     /// The linked source under the anchor changed: the part was re-sourced. Re-attach the
     /// anchor to accept the new source.
     Source,
+    /// The parent route or split anchor this branch starts from is missing, out of range or
+    /// forms a cycle.
+    Parent,
+}
+
+/// A breakout relationship on a listed route (its parent route and split anchor, or a child
+/// branch leaving this route at that anchor).
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RouteBranchListed {
+    /// The related route's id.
+    pub route: u64,
+    /// The related route's name.
+    pub name: String,
+    /// The split anchor index on the parent route (0 first).
+    pub anchor: usize,
 }
 
 /// One listed route.
@@ -230,7 +281,8 @@ pub struct RouteShown {
     pub name: String,
     /// The route's outside diameter, in mm, or `null`: none was given.
     pub od: Option<f64>,
-    /// The route's anchors, in order, each with where it sits or why it cannot be read.
+    /// The route's anchors, in order, each with where it sits or why it cannot be read. For a
+    /// branch route, anchor 0 is the live split anchor inherited from its parent route.
     pub anchors: Vec<RouteAnchorShown>,
     /// The cable's length on each span, in mm, or `null`: the route is a path.
     pub lengths: Option<Vec<f64>>,
@@ -238,6 +290,22 @@ pub struct RouteShown {
     pub section: Option<RouteSectionParam>,
     /// The installation the user accepted, or `null`: none was (the solve starts cold).
     pub accepted: Option<RouteAcceptedListed>,
+    /// Where this route branches from, when it is a branch; omitted on standalone routes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<RouteBranchListed>,
+    /// Direct child routes that branch off this route; omitted when none do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<RouteBranchListed>,
+    /// This route's own physical length at the shown pose, in mm (its set lengths, rounded
+    /// centreline, or straight polyline — not counting any parent trunk prefix). Omitted when
+    /// any anchor is broken or a rounded path cannot be laid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_length_mm: Option<f64>,
+    /// End-to-end conductor length from the harness root through every parent trunk prefix up
+    /// to its split anchor plus this branch's own length, in mm, at the shown pose. Omitted on
+    /// standalone routes or when any anchor along the ancestor chain is broken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conductor_length_mm: Option<f64>,
 }
 
 /// An accepted installation, as `route.list` reads it back.

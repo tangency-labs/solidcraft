@@ -43,13 +43,14 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Optio
         .filter(|d| d.is_finite() && *d > 0.0)
         .map(|d| d / 2.0)
         .ok_or_else(|| invalid(format!("cable route `{}` needs the cable's outside diameter for its body", route.name)))?;
-    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
-    let frame = first_part_frame(doc, route, &placed);
+    let anchors = effective_anchors(doc, route)?;
+    let placed = anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let frame = first_part_frame(doc, &anchors, &placed);
     // Where the user accepted an installation, the body follows it: a fold with two mirror
     // shapes lays the side the user installed, wherever the design was moved from. That seed
     // is in the world, so such a cable is never one moved from before.
     let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
-    let key = frame.filter(|_| route.accepted.is_none()).map(|frame| CableKey::of(route, radius, corner_radius, &placed, frame));
+    let key = frame.filter(|_| route.accepted.is_none()).map(|frame| CableKey::of(route, &anchors, radius, corner_radius, &placed, frame));
     let kept = key.as_ref().and_then(|key| CABLES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(|k| k.matches(key)));
     let body = match (kept, &key) {
         (Some((body, then, smaller)), Some(key)) => {
@@ -62,8 +63,8 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64, corner_radius: Optio
         }
         _ => {
             let (segs, smaller): (Vec<kernel::PathSeg>, Vec<(usize, f64)>) = match &route.lengths {
-                Some(lengths) => (solved(route, &placed, lengths, accepted.as_ref(), frame)?, Vec::new()),
-                None => laid(route, &placed, corner_radius)?,
+                Some(lengths) => (solved(route, &anchors, &placed, lengths, accepted.as_ref(), frame)?, Vec::new()),
+                None => laid(route, &anchors, &placed, corner_radius)?,
             };
             if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
                 *warning = Some(said);
@@ -142,9 +143,10 @@ fn ribbon_tool(
             "cable route `{name}` is a flat cable of set lengths, whose shape is not solved yet: clear its lengths to lay it along its anchors"
         )));
     }
-    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
-    let normals = route.anchors.iter().map(|a| placed_normal(doc, a)).collect::<Vec<_>>();
-    let (path, lay) = laid_ribbon(route, &placed, &normals, corner_radius, warning)?;
+    let anchors = effective_anchors(doc, route)?;
+    let placed = anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let normals = anchors.iter().map(|a| placed_normal(doc, a)).collect::<Vec<_>>();
+    let (path, lay) = laid_ribbon(route, &anchors, &placed, &normals, corner_radius, warning)?;
     let body = swept_ribbon_body(&path, &lay, width, thickness).map_err(|e| invalid(format!("the flat cable of route `{name}`: {e}")))?;
     Ok(crate::lineage::pipe_tool(body, 4))
 }
@@ -153,13 +155,14 @@ fn ribbon_tool(
 /// its corners as [`corners`] rounds them. The errors name the route and the anchor.
 fn laid_ribbon(
     route: &CableRoute,
+    anchors: &[RouteAnchor],
     placed: &[(Vec3, Option<Vec3>)],
     normals: &[Option<Vec3>],
     corner_radius: Option<f64>,
     warning: &mut Option<String>,
 ) -> Result<(Vec<kernel::PathSeg>, Lay)> {
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
-    let (corners, smaller) = corners(route, &pose, corner_radius)?;
+    let (corners, smaller) = corners(route, anchors, &pose, corner_radius)?;
     if let Some(said) = smaller_corners_warning(route, corner_radius, &smaller) {
         *warning = Some(said);
     }
@@ -254,16 +257,28 @@ fn anchor_frame(doc: &Document, a: &RouteAnchor) -> Option<Mat> {
     (component == a.component).then_some(m)
 }
 
+/// Effective anchors of `route`, including its inherited start anchor when it branches from a
+/// parent route.
+fn effective_anchors(doc: &Document, route: &CableRoute) -> Result<Vec<RouteAnchor>> {
+    doc.route_effective_anchors(route).ok_or_else(|| {
+        invalid(format!(
+            "cable route `{}` branches from a parent route or anchor that is missing or forms a cycle: edit its `from` anchor",
+            route.name
+        ))
+    })
+}
+
 /// The least-bending cable of `lengths` through the placed anchors, as tangent arcs through its
 /// solved centreline: each anchor and evenly spaced points of each span between.
 fn solved(
     route: &CableRoute,
+    anchors: &[RouteAnchor],
     placed: &[(Vec3, Option<Vec3>)],
     lengths: &[f64],
     seed: Option<&Shape>,
     frame: Option<Rigid3>,
 ) -> Result<Vec<kernel::PathSeg>> {
-    solved_shape(route, placed, lengths, seed, frame)?
+    solved_shape(route, anchors, placed, lengths, seed, frame)?
         .arcs(SWEEP_ARC_TURN)
         .ok_or_else(|| invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name)))
 }
@@ -275,13 +290,13 @@ fn solved(
 /// first anchor's part ([`part_frame`]), where it is given.
 pub fn solved_shape(
     route: &CableRoute,
+    anchors: &[RouteAnchor],
     placed: &[(Vec3, Option<Vec3>)],
     lengths: &[f64],
     seed: Option<&Shape>,
     frame: Option<Rigid3>,
 ) -> Result<Shape> {
-    let anchors: Vec<ShapeAnchor> = route
-        .anchors
+    let anchors: Vec<ShapeAnchor> = anchors
         .iter()
         .zip(placed)
         .map(|(a, &(point, direction))| ShapeAnchor { point, hold: if a.slides { Hold::Sliding } else { Hold::Tied }, direction })
@@ -312,9 +327,28 @@ pub fn installation_now(doc: &Document, route: &CableRoute) -> Result<(Shape, Ve
     let lengths = route.lengths.as_deref().ok_or_else(|| {
         invalid(format!("cable route `{}` holds no lengths: there is no cable shape to accept — give it `lengths` or `cut_length`", route.name))
     })?;
-    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
-    let solved = solved_shape(route, &placed, lengths, None, first_part_frame(doc, route, &placed))?;
+    let anchors = effective_anchors(doc, route)?;
+    let placed = anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let solved = solved_shape(route, &anchors, &placed, lengths, None, first_part_frame(doc, &anchors, &placed))?;
     Ok((solved, placed))
+}
+
+/// The centreline a Cable feature with `corner_radius` lays `route` along where the parts are
+/// placed now, as points along it (`steps` to each rounded corner): the solved shape of a route
+/// with lengths, the accepted installation followed as the body follows it, else the anchors with
+/// their corners rounded.
+pub fn cable_centreline_now(doc: &Document, route: &CableRoute, corner_radius: Option<f64>, steps: usize) -> Result<Vec<Vec3>> {
+    let anchors = effective_anchors(doc, route)?;
+    let placed = anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    if let Some(lengths) = &route.lengths {
+        let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
+        let frame = first_part_frame(doc, &anchors, &placed);
+        return Ok(solved_shape(route, &anchors, &placed, lengths, accepted.as_ref(), frame)?.points());
+    }
+    let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
+    let (corners, _) = corners(route, &anchors, &pose, corner_radius)?;
+    solidcraft_feature_route::centreline(&pose, &corners, steps)
+        .ok_or_else(|| invalid(format!("the rounded corners of cable route `{}` do not fit where the parts are now", route.name)))
 }
 
 /// The frame a cable is solved in: the part placed by `m` (its first anchor's), at `origin`
@@ -325,9 +359,9 @@ pub fn part_frame(m: &Mat, origin: Vec3) -> Option<Rigid3> {
     Rigid3::frame(origin, Vec3::from(x), Vec3::from(y))
 }
 
-/// The frame route `route`'s cable is solved in, with its anchors placed at `placed`.
-fn first_part_frame(doc: &Document, route: &CableRoute, placed: &[(Vec3, Option<Vec3>)]) -> Option<Rigid3> {
-    let m = anchor_frame(doc, route.anchors.first()?)?;
+/// The frame route `route`'s cable is solved in, with its effective anchors placed at `placed`.
+fn first_part_frame(doc: &Document, anchors: &[RouteAnchor], placed: &[(Vec3, Option<Vec3>)]) -> Option<Rigid3> {
+    let m = anchor_frame(doc, anchors.first()?)?;
     part_frame(&m, placed.first()?.0)
 }
 
@@ -360,7 +394,14 @@ struct CableKey {
 }
 
 impl CableKey {
-    fn of(route: &CableRoute, radius: f64, corner_radius: Option<f64>, placed: &[(Vec3, Option<Vec3>)], frame: Rigid3) -> CableKey {
+    fn of(
+        route: &CableRoute,
+        anchors: &[RouteAnchor],
+        radius: f64,
+        corner_radius: Option<f64>,
+        placed: &[(Vec3, Option<Vec3>)],
+        frame: Rigid3,
+    ) -> CableKey {
         let mut bits = vec![radius.to_bits(), corner_radius.map_or(u64::MAX, f64::to_bits)];
         match &route.lengths {
             Some(lengths) => {
@@ -369,7 +410,7 @@ impl CableKey {
             }
             None => bits.push(0),
         }
-        for a in &route.anchors {
+        for a in anchors {
             bits.extend([u64::from(a.slides), u64::from(a.round), a.radius.map_or(u64::MAX, f64::to_bits)]);
         }
         let back = frame.inverse();
@@ -425,17 +466,22 @@ fn moved(body: &kernel::Body, then: Rigid3, now: Rigid3) -> Result<kernel::Body>
 /// radius (with the corners rounded smaller, each anchor and radius). A corner it turns without
 /// rounding, or rounds more widely than its spans hold, is the feature's error, naming the
 /// anchor: a tube swept through either would not keep the route.
-fn laid(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], corner_radius: Option<f64>) -> Result<(Vec<kernel::PathSeg>, Vec<(usize, f64)>)> {
+fn laid(
+    route: &CableRoute,
+    anchors: &[RouteAnchor],
+    placed: &[(Vec3, Option<Vec3>)],
+    corner_radius: Option<f64>,
+) -> Result<(Vec<kernel::PathSeg>, Vec<(usize, f64)>)> {
     let pose: Vec<Vec3> = placed.iter().map(|&(p, _)| p).collect();
-    let (corners, smaller) = corners(route, &pose, corner_radius)?;
+    let (corners, smaller) = corners(route, anchors, &pose, corner_radius)?;
     Ok((laid_arcs(&pose, &corners).map_err(|e| laid_error(&route.name, e))?, smaller))
 }
 
 /// The corners a cable's body rounds along `pose`, each its anchor and radius: the route's own
 /// rounded corners, and with `corner_radius` every other corner it turns at, as large as fits up
 /// to that radius, and those rounded smaller ([`body_corners`]; [`smaller_corners_warning`]).
-fn corners(route: &CableRoute, pose: &[Vec3], corner_radius: Option<f64>) -> Result<(Vec<(usize, f64)>, Vec<(usize, f64)>)> {
-    let corners: Vec<(usize, f64)> = route.anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
+fn corners(route: &CableRoute, anchors: &[RouteAnchor], pose: &[Vec3], corner_radius: Option<f64>) -> Result<(Vec<(usize, f64)>, Vec<(usize, f64)>)> {
+    let corners: Vec<(usize, f64)> = anchors.iter().enumerate().filter_map(|(i, a)| a.round.then_some((i, a.radius?))).collect();
     let Some(radius) = corner_radius else { return Ok((corners, Vec::new())) };
     body_corners(pose, &corners, radius)
         .ok_or_else(|| invalid(format!("the Cable feature of route `{}` needs a corner radius above 0 mm", route.name)))
@@ -515,6 +561,7 @@ mod tests {
             id: 1,
             name: "Loop".into(),
             anchors: local.iter().map(|&(p, d)| anchor(p, d)).collect(),
+            from: None,
             od: Some(3.0),
             lengths: Some(vec![30.0, 20.0]),
             section: None,
@@ -525,14 +572,14 @@ mod tests {
         let turn = Rigid3::frame(v(40.0, -7.0, 3.0), Vec3::from(x), Vec3::from(y)).unwrap();
         let placed = |f: Rigid3| local.iter().map(|&(p, d)| (f.point(p), d.map(|d| f.vector(d)))).collect::<Vec<_>>();
         let lengths = [30.0, 20.0];
-        let body = |f: Rigid3| swept_cable_body(1.5, &solved(&route, &placed(f), &lengths, None, Some(f)).unwrap()).unwrap();
-        let key = |f: Rigid3, at: &[(Vec3, Option<Vec3>)]| CableKey::of(&route, 1.5, None, at, f);
+        let body = |f: Rigid3| swept_cable_body(1.5, &solved(&route, &route.anchors, &placed(f), &lengths, None, Some(f)).unwrap()).unwrap();
+        let key = |f: Rigid3, at: &[(Vec3, Option<Vec3>)]| CableKey::of(&route, &route.anchors, 1.5, None, at, f);
         assert!(key(home, &placed(home)).matches(&key(turn, &placed(turn))));
         let mut nudged = placed(turn);
         nudged[2].0 += v(0.0, 0.0, 1e-6);
         assert!(!key(home, &placed(home)).matches(&key(turn, &nudged)), "a micron off is another cable");
         let longer = CableRoute { lengths: Some(vec![31.0, 20.0]), ..route.clone() };
-        assert!(!key(home, &placed(home)).matches(&CableKey::of(&longer, 1.5, None, &placed(turn), turn)));
+        assert!(!key(home, &placed(home)).matches(&CableKey::of(&longer, &longer.anchors, 1.5, None, &placed(turn), turn)));
         let moved = moved(&body(home), home, turn).unwrap();
         let (moved, fresh) = (kernel::measure_mass(&moved).unwrap(), kernel::measure_mass(&body(turn)).unwrap());
         assert!((moved.volume - fresh.volume).abs() < 1e-6 * fresh.volume, "{} vs {}", moved.volume, fresh.volume);

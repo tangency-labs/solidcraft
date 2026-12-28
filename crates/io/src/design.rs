@@ -8182,6 +8182,7 @@ mod tests {
             id,
             name: "Cable".into(),
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
+            from: None,
             od: Some(3.0),
             lengths: None,
             section: None,
@@ -8191,6 +8192,7 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert!(raw.get("assembly").is_none(), "routes do not need a joint record");
         assert!(raw["cable_routes"].is_array(), "older readers keep the independent field");
+        assert!(raw["cable_routes"][0].get("from").is_none(), "standalone route omits `from`");
         for bytes in [plain, write_design_container(&doc).unwrap()] {
             let reopened = crate::read_design(&bytes).unwrap();
             assert_eq!(reopened.cable_routes, doc.cable_routes);
@@ -8215,6 +8217,55 @@ mod tests {
         let edited = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(edited.cable_routes, doc.cable_routes);
         assert_eq!(edited.assembly.origins[0].name, "First origin");
+    }
+
+    #[test]
+    fn a_branched_route_round_trips_through_json_and_container() {
+        use cad_values::Vec3;
+        use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteBranch};
+
+        let mut doc = Document::new("Y-Harness");
+        let trunk_id = doc.allocate_id().unwrap();
+        let branch_id = doc.allocate_id().unwrap();
+        let anchor = |point| RouteAnchor {
+            occurrence: vec![],
+            component: 0,
+            point,
+            radius: None,
+            round: false,
+            direction: None,
+            slides: false,
+            normal: None,
+            sources: vec![],
+        };
+        doc.cable_routes.push(CableRoute {
+            id: trunk_id,
+            name: "Trunk".into(),
+            anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(120.0, 0.0, 0.0))],
+            from: None,
+            od: Some(4.0),
+            lengths: None,
+            section: None,
+            accepted: None,
+        });
+        doc.cable_routes.push(CableRoute {
+            id: branch_id,
+            name: "Branch".into(),
+            anchors: vec![anchor(Vec3::new(120.0, 60.0, 0.0))],
+            from: Some(RouteBranch { route: trunk_id, anchor: 1 }),
+            od: Some(4.0),
+            lengths: None,
+            section: None,
+            accepted: None,
+        });
+        let plain = crate::write_design(&doc).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(raw["cable_routes"][0].get("from").is_none());
+        assert_eq!(raw["cable_routes"][1]["from"], serde_json::json!({"route": trunk_id, "anchor": 1}));
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!(reopened.cable_routes, doc.cable_routes);
+        }
     }
 
     #[test]

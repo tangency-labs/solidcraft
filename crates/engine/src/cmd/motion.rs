@@ -55,7 +55,7 @@ pub(crate) mod contact_sweep;
 mod route_check;
 #[path = "routes.rs"]
 mod routes;
-pub(crate) use routes::route_id;
+pub(crate) use routes::{CableJunctions, route_id};
 #[path = "motion_sweep.rs"]
 mod sweep;
 

@@ -5,23 +5,27 @@
 //! deleted, suppressed, reparented or replaced leaves the anchor broken, named by its
 //! index, and the route is never silently shortened or re-bound to another copy.
 
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
 use serde_json::Value;
-use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, CableRoute, RouteAnchor, RouteSection};
+use solidcraft_doc::routes::{AcceptedInstallation, AcceptedSpan, BranchStart, CableRoute, RouteAnchor, RouteBranch, RouteSection};
 use solidcraft_geom::Vec3Geom;
 
 use crate::params::{bad, unique_reference, vec3};
 use crate::schema::route_check::RouteAnchorParam;
 use crate::schema::routes::{
-    RouteAcceptParams, RouteAccepted, RouteAcceptedListed, RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteCreateParams, RouteCreated,
-    RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteListed, RouteSectionParam, RouteShown,
+    RouteAcceptParams, RouteAccepted, RouteAcceptedListed, RouteAnchorBroken, RouteAnchorShown, RouteBodyParams, RouteBranchListed, RouteBranchParam,
+    RouteCreateParams, RouteCreated, RouteDeleteParams, RouteDeleted, RouteEditParams, RouteEdited, RouteListed, RouteSectionParam, RouteShown,
 };
 use crate::{Result, Session, Vec3};
 
 use super::route_check::{Bends, anchor_count, radius};
 
 pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrence path, point: [x,y,z] world point on it, \
-     radius?: mm, round?: true}…] (2…64, in order along the route, as `route.check` takes them); name? (default: Route and the \
-     first number no route has); od?: the cable's outside diameter (mm, above 0) → route (its id), name, anchors. Each anchor is \
+     radius?: mm, round?: true}…] (2…64, or 1…63 after the split when `from` is given, in order along the route, as `route.check` takes them); \
+     from?: {route: id|name, anchor: index} (start this route as a branch from an existing route's anchor: anchor 0 follows that parent anchor whenever the parent or assembly moves; not one that is `round` or `slides`); \
+     name? (default: Route and the first number no route has); od?: the cable's outside diameter (mm, above 0) → route (its id), name, anchors. Each anchor is \
      resolved to the part as shown and kept in that part's local coordinates. A component name must select one placement. If an \
      occurrence has several parent placements, give the full occurrence path. A rounded corner needs its own `radius`. A part under a linked source also keeps the source's \
      fingerprint, so a re-sourced link breaks the anchor instead of silently moving the point. A cable of a set length: lengths?: [mm, one a span] or cut_length?: mm (shared out over the spans as laid at the pose shown), with each anchor's direction?: [x,y,z] (the cable's world direction there, which turns with the part) and slides?: true (a ring or guide, not a tie; corners only); `route.check` then solves the shape the cable takes. A route with lengths passes through every anchor: `round` is refused with them. A flat cable (ribbon): section?: {kind: ribbon, width, thickness} (mm; no `od`, no \
@@ -29,12 +33,12 @@ pub(super) const CREATE_DOC: &str = "anchors: [{occurrence: id|name or occurrenc
      at those anchors and along each rounded corner (flat around the bend without a normal), and twists evenly between them. \
      One undo step";
 
-pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, section?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides, normal?} | \
-     {state: broken, anchor, reason: path|point|component|source}]}]: every saved route, each anchor where it sits now or why it \
-     cannot be read. Use `path` as `occurrence` and `at` as `point` when reusing a listed anchor. Read-only";
+pub(super) const LIST_DOC: &str = "→ routes: [{route, name, od?, section?, from?, branches?, segment_length_mm?, conductor_length_mm?, anchors: [{state: at, anchor, occurrence: name, path, at: [x,y,z] world, radius?, round, direction?, slides, normal?} | \
+     {state: broken, anchor, reason: path|point|component|source|parent}]}]: every saved route, each anchor where it sits now or why it \
+     cannot be read, plus breakout parent/child links and per-branch and end-to-end conductor lengths. Use `path` as `occurrence` and `at` as `point` when reusing a listed anchor. Read-only";
 
 pub(super) const EDIT_DOC: &str = "route: id|name; anchors?: [{occurrence, point, radius?, round?}…] (replace them all, \
-     `route.create`'s form); name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
+     `route.create`'s form); from? ({route, anchor} to branch from a parent anchor, null to detach; omit to keep); a branch of this route stays with the place it starts from as anchors are added, taken out or reordered, and goes with that anchor when it is moved; an edit that takes it out, or makes it `round` or `slides`, is refused; name?; od? (null clears the diameter; omit to keep it); lengths? (null clears them; omit to keep \
      them) or cut_length? (shared out over the spans as laid at the pose shown); section? (null clears it; omit to keep it) → \
      route (unchanged), name. One undo step";
 
@@ -298,7 +302,7 @@ fn cable_lengths(s: &Session, anchors: &[RouteAnchor], lengths: Option<Vec<f64>>
 /// Refuse `lengths` that cannot reach the anchors as shown: a tied span shorter than its
 /// anchors are apart, or spans joined by sliding anchors shorter together than theirs (length
 /// moves through a sliding anchor, so only the sum must reach).
-fn reaches(anchors: &[RouteAnchor], lengths: &[f64], points: &[Vec3], cmd: &str) -> Result<()> {
+pub(super) fn reaches(anchors: &[RouteAnchor], lengths: &[f64], points: &[Vec3], cmd: &str) -> Result<()> {
     let reach: Vec<f64> = points.windows(2).map(|p| (p[1] - p[0]).len()).collect();
     let mut first = 0;
     for last in 0..lengths.len() {
@@ -406,10 +410,11 @@ impl Session {
             return out;
         }
         for route in self.doc.cable_routes.iter().filter(|r| !self.visibility.hidden_routes.contains(&r.id)) {
-            let Ok(bends) = Bends::saved(&route.anchors, None, &route.name, "route.show") else { continue };
+            let Some(effective) = self.doc.route_effective_anchors(route) else { continue };
+            let Ok(bends) = Bends::saved(&effective, None, &route.name, "route.show") else { continue };
             // Every anchor resolves, or the route draws nothing: a partial line would stand
             // for a part of the route the design no longer has.
-            let points: Option<Vec<Vec3>> = route.anchors.iter().map(|anchor| anchor_at(self, anchor, true).ok()).collect();
+            let points: Option<Vec<Vec3>> = effective.iter().map(|anchor| anchor_at(self, anchor, true).ok()).collect();
             let Some(points) = points else { continue };
             let line = if bends.corners.is_empty() {
                 points
@@ -422,71 +427,243 @@ impl Session {
     }
 }
 
+/// Resolve a `from: {route, anchor}` branch parameter against the design's saved routes,
+/// rejecting self-branching, cycles, broken parents and out-of-range anchor indices.
+fn resolve_branch_param(s: &Session, given: &RouteBranchParam, self_route: Option<(u64, &str)>, cmd: &str) -> Result<RouteBranch> {
+    let key = given.route.as_ref().ok_or_else(|| bad(cmd, "`from.route` must be an id or a name"))?;
+    let anchor = given.anchor.ok_or_else(|| bad(cmd, "`from.anchor` must be a whole number (0 first)"))?;
+    let parent_idx = route_index(s, key, cmd)?;
+    let parent = &s.doc.cable_routes[parent_idx];
+    if let Some((self_id, self_name)) = self_route {
+        if parent.id == self_id {
+            return Err(bad(cmd, format!("route `{self_name}` cannot branch from itself")));
+        }
+        if s.doc.route_branch_creates_cycle(self_id, parent.id) {
+            return Err(bad(cmd, format!("route `{self_name}` cannot branch from `{}`: that would form a cycle", parent.name)));
+        }
+    }
+    let count = s.doc.route_effective_anchor_count(parent);
+    if anchor >= count {
+        return Err(bad(cmd, format!("route `{}` has {count} anchors (0…{}): no anchor {anchor}", parent.name, count.saturating_sub(1))));
+    }
+    let branch = RouteBranch { route: parent.id, anchor };
+    let split = s
+        .doc
+        .route_split_anchor(branch)
+        .ok_or_else(|| bad(cmd, format!("route `{}` anchor {anchor} cannot be resolved (its own parent branch is broken)", parent.name)))?;
+    if let Some(why) = unfixed(split) {
+        return Err(bad(cmd, format!("a branch cannot start at anchor {anchor} of route `{}`: {why}", parent.name)));
+    }
+    Ok(branch)
+}
+
+/// Why no branch can start from `split`, an anchor as its route keeps it: a cable rounds past a
+/// `round` corner without reaching it, and slides through a ring, so neither is a fixed place on
+/// the cable. `None`: one can.
+fn unfixed(split: &RouteAnchor) -> Option<&'static str> {
+    if split.round {
+        Some(
+            "the cable rounds past a `round` corner without reaching it. End that route at the split and start a branch each way from its last anchor",
+        )
+    } else if split.slides {
+        Some("the cable slides through it, so no place on the cable stays there. Tie it (leave `slides` out), or start from another anchor")
+    } else {
+        None
+    }
+}
+
+/// Where the branches of `route` start once its effective anchors are `new`, the first of them
+/// inherited where `inherited`: each branch whose anchor index changes, and its new one. Each
+/// stays with its place on the route; an edit that takes a branch's split out, or makes it a
+/// corner the cable does not stay at, is refused.
+fn carried_splits(s: &Session, route: &CableRoute, new: &[RouteAnchor], inherited: bool, cmd: &str) -> Result<Vec<(u64, usize)>> {
+    let mut carried = Vec::new();
+    let mut lost = Vec::new();
+    for (child, split) in s.doc.route_moved_splits(route, new, inherited) {
+        let was = child.from.map_or(0, |b| b.anchor);
+        let Some(split) = split else {
+            lost.push(format!("`{}` (anchor {was})", child.name));
+            continue;
+        };
+        if let Some(why) = new.get(split).and_then(unfixed) {
+            return Err(bad(cmd, format!("route `{}` starts at anchor {split} of route `{}`: {why}", child.name, route.name)));
+        }
+        if split != was {
+            carried.push((child.id, split));
+        }
+    }
+    if !lost.is_empty() {
+        return Err(bad(
+            cmd,
+            format!(
+                "the new anchors of route `{}` leave out the place child branches start from: {}. Keep that anchor, or start those branches elsewhere first (`route.edit` from)",
+                route.name,
+                lost.join(", ")
+            ),
+        ));
+    }
+    Ok(carried)
+}
+
+/// Build the full effective anchors of a route being authored or edited, prepending the inherited
+/// parent start anchor when `from` is present.
+fn combine_effective_anchors(s: &Session, from: Option<RouteBranch>, own: &[RouteAnchor], cmd: &str) -> Result<Vec<RouteAnchor>> {
+    match from {
+        None => Ok(own.to_vec()),
+        Some(branch) => {
+            let start = s.doc.route_branch_anchor(branch).ok_or_else(|| bad(cmd, "the parent route or split anchor in `from` cannot be resolved"))?;
+            let mut out = Vec::with_capacity(own.len() + 1);
+            out.push(start);
+            out.extend(own.iter().cloned());
+            Ok(out)
+        }
+    }
+}
+
+/// A saved route's physical prefix length up to anchor `up_to` (inclusive) at the shown pose,
+/// in mm ([`laid_prefix`]). `None` when any anchor is broken or a rounded bend does not fit.
+fn shown_prefix_length(s: &Session, route: &CableRoute, up_to: usize) -> Option<f64> {
+    let effective = s.doc.route_effective_anchors(route)?;
+    let points: Vec<Vec3> = effective.iter().map(|a| anchor_at(s, a, true).ok()).collect::<Option<_>>()?;
+    let bends = Bends::saved(&effective, None, &route.name, "route.list").ok()?;
+    laid_prefix(route, &effective, &points, &bends.corners, up_to)
+}
+
+/// How much of `route`'s cable runs from its start to its effective anchor `up_to`, in mm, with
+/// its anchors at `pose`: its set lengths where it holds them, else its rounded centreline or
+/// straight polyline. `None` where the bends do not fit, and at a corner the cable rounds past or
+/// slides through, which is no fixed place on it.
+pub(super) fn laid_prefix(route: &CableRoute, effective: &[RouteAnchor], pose: &[Vec3], corners: &[(usize, f64)], up_to: usize) -> Option<f64> {
+    if up_to == 0 {
+        return Some(0.0);
+    }
+    match &route.lengths {
+        Some(_) if effective.get(up_to)?.slides => None,
+        Some(lengths) => Some(lengths.get(..up_to)?.iter().sum()),
+        None => solidcraft_feature_route::prefix_length(pose, corners, up_to),
+    }
+}
+
+/// A saved route's own physical length at the shown pose, in mm.
+fn shown_segment_length(s: &Session, route: &CableRoute) -> Option<f64> {
+    let last = s.doc.route_effective_anchor_count(route).checked_sub(1)?;
+    shown_prefix_length(s, route, last)
+}
+
+/// A branch route's end-to-end conductor length from the harness root through every ancestor
+/// trunk prefix up to its split anchor, plus this branch's own length, at the shown pose, in mm.
+fn shown_conductor_length(s: &Session, route: &CableRoute) -> Option<f64> {
+    let mut total = shown_segment_length(s, route)?;
+    for (parent_id, split_anchor) in s.doc.route_ancestors(route) {
+        let parent = s.doc.cable_route(parent_id)?;
+        total += shown_prefix_length(s, parent, split_anchor)?;
+    }
+    Some(total)
+}
+
+/// The parent `route` branches from and the anchor it starts at, as a reply lists them.
+pub(super) fn branch_parent(s: &Session, route: &CableRoute) -> Option<RouteBranchListed> {
+    route.from.map(|b| RouteBranchListed {
+        route: b.route,
+        name: s.doc.cable_route(b.route).map(|p| p.name.clone()).unwrap_or_default(),
+        anchor: b.anchor,
+    })
+}
+
+/// The routes that branch from `route`, each with the anchor it starts at.
+pub(super) fn branch_children(s: &Session, route: &CableRoute) -> Vec<RouteBranchListed> {
+    let children = s.doc.route_branch_children(route.id).into_iter();
+    children.map(|child| RouteBranchListed { route: child.id, name: child.name.clone(), anchor: child.from.map_or(0, |b| b.anchor) }).collect()
+}
+
 pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.create";
     let params: RouteCreateParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-    Bends::given(&params.anchors, None, cmd)?;
+    let from = params.from.as_ref().map(|b| resolve_branch_param(s, b, None, cmd)).transpose()?;
+    if params.anchors.iter().any(|a| a.occurrence.is_none() || a.point.is_none()) {
+        return Err(bad(cmd, "each anchor needs `occurrence` and `point`"));
+    }
     let od = radius(params.od, cmd, "`od`")?;
-    let anchors = params.anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()?;
+    // Counted before any is read: a list of any length is refused at once.
+    anchor_count(params.anchors.len().saturating_add(usize::from(from.is_some())), None, cmd)?;
+    let own_anchors = params.anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()?;
+    let effective = combine_effective_anchors(s, from, &own_anchors, cmd)?;
+    Bends::saved_effective(&effective, None, None, cmd)?;
     let section = params.section.map(|given| section_of(given, cmd)).transpose()?;
     let normals_given = params.anchors.iter().any(|anchor| anchor.normal.is_some());
     let given_lengths = (params.lengths.is_some() || params.cut_length.is_some()).then_some(&[][..]);
     section_inputs(section.as_ref(), od, given_lengths, normals_given, cmd)?;
-    let lengths = cable_lengths(s, &anchors, params.lengths, params.cut_length, cmd)?;
-    shape_inputs(&flags(&anchors), lengths.as_deref(), cmd)?;
-    let count = anchors.len();
+    let lengths = cable_lengths(s, &effective, params.lengths, params.cut_length, cmd)?;
+    shape_inputs(&flags(&effective), lengths.as_deref(), cmd)?;
+    let count = effective.len();
     let id = s.doc_mut().allocate_id()?;
     let name = params.name.clone().unwrap_or_else(|| super::free_name("Route", s.doc.cable_routes.iter().map(|route| route.name.as_str())));
-    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors, od, lengths, section, accepted: None });
+    s.doc_mut().cable_routes.push(CableRoute { id, name: name.clone(), anchors: own_anchors, from, od, lengths, section, accepted: None });
     super::typed_reply(cmd, RouteCreated { route: id, name, anchors: count, param_warnings: Vec::new() })
 }
 
 pub(super) fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     let cmd = "route.list";
+    let anchor_shown = |route: &CableRoute, i: usize, anchor: &RouteAnchor| match anchor_at(s, anchor, true) {
+        Ok(at) => RouteAnchorShown::At {
+            anchor: i,
+            occurrence: if anchor.occurrence.is_empty() {
+                "root".to_string()
+            } else {
+                s.doc.occurrences.iter().find(|o| Some(&o.id) == anchor.occurrence.last()).map(|o| o.name.clone()).unwrap_or_default()
+            },
+            path: anchor.occurrence.clone(),
+            at: [at.x, at.y, at.z],
+            radius: anchor.radius,
+            round: anchor.round,
+            direction: anchor.direction.and_then(|d| shown_direction(s, anchor, d)).map(|d| [d.x, d.y, d.z]),
+            slides: anchor.slides,
+            // A round route reads no normals: one kept from a ribbon it was stays saved, unlisted.
+            normal: anchor.normal.filter(|_| route.section.is_some()).and_then(|d| shown_direction(s, anchor, d)).map(|d| [d.x, d.y, d.z]),
+        },
+        Err(broken) => RouteAnchorShown::Broken { anchor: i, reason: broken.reason() },
+    };
     let routes = s
         .doc
         .cable_routes
         .iter()
         .map(|route| {
-            anchor_count(route.anchors.len(), Some(&route.name), cmd)?;
+            let eff_count = s.doc.route_effective_anchor_count(route);
+            anchor_count(eff_count, Some(&route.name), cmd)?;
+            let mut anchors = Vec::with_capacity(eff_count);
+            let offset = match s.doc.route_start_anchor(route) {
+                BranchStart::None => 0,
+                BranchStart::Anchor(start) => {
+                    anchors.push(anchor_shown(route, 0, &start));
+                    1
+                }
+                BranchStart::Broken => {
+                    anchors.push(RouteAnchorShown::Broken { anchor: 0, reason: RouteAnchorBroken::Parent });
+                    1
+                }
+            };
+            for (j, anchor) in route.anchors.iter().enumerate() {
+                anchors.push(anchor_shown(route, j + offset, anchor));
+            }
+            let from = branch_parent(s, route);
+            let branches = branch_children(s, route);
+            let segment_length_mm = shown_segment_length(s, route);
+            let conductor_length_mm = route.from.and_then(|_| shown_conductor_length(s, route));
             Ok(RouteShown {
                 route: route.id,
                 name: route.name.clone(),
                 od: route.od,
-                anchors: route
-                    .anchors
-                    .iter()
-                    .enumerate()
-                    .map(|(i, anchor)| match anchor_at(s, anchor, true) {
-                        Ok(at) => RouteAnchorShown::At {
-                            anchor: i,
-                            occurrence: if anchor.occurrence.is_empty() {
-                                "root".to_string()
-                            } else {
-                                s.doc.occurrences.iter().find(|o| Some(&o.id) == anchor.occurrence.last()).map(|o| o.name.clone()).unwrap_or_default()
-                            },
-                            path: anchor.occurrence.clone(),
-                            at: [at.x, at.y, at.z],
-                            radius: anchor.radius,
-                            round: anchor.round,
-                            direction: anchor.direction.and_then(|d| shown_direction(s, anchor, d)).map(|d| [d.x, d.y, d.z]),
-                            slides: anchor.slides,
-                            // A round route reads no normals: one kept from a ribbon it was stays saved, unlisted.
-                            normal: anchor
-                                .normal
-                                .filter(|_| route.section.is_some())
-                                .and_then(|d| shown_direction(s, anchor, d))
-                                .map(|d| [d.x, d.y, d.z]),
-                        },
-                        Err(broken) => RouteAnchorShown::Broken { anchor: i, reason: broken.reason() },
-                    })
-                    .collect(),
+                anchors,
                 lengths: route.lengths.clone(),
                 section: route.section.map(section_param),
                 accepted: route.accepted.as_ref().map(|accepted| RouteAcceptedListed {
                     spans: accepted.spans.len(),
                     length_mm: accepted.spans.iter().map(|span| span.length_mm).sum(),
                 }),
+                from,
+                branches,
+                segment_length_mm,
+                conductor_length_mm,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -504,52 +681,67 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let od = params.od.map(|od| radius(od, cmd, "`od`")).transpose()?;
     let section = params.section.map(|given| given.map(|given| section_of(given, cmd)).transpose()).transpose()?;
     let normals_given = params.anchors.as_ref().is_some_and(|anchors| anchors.iter().any(|anchor| anchor.normal.is_some()));
-    let anchors = params
+    let route_id = s.doc.cable_routes[index].id;
+    let route_name = s.doc.cable_routes[index].name.clone();
+    let new_from = match &params.from {
+        None => s.doc.cable_routes[index].from,
+        Some(None) => None,
+        Some(Some(branch)) => Some(resolve_branch_param(s, branch, Some((route_id, &route_name)), cmd)?),
+    };
+    let own_anchors = params
         .anchors
         .map(|anchors| {
-            Bends::given(&anchors, None, cmd)?;
+            if anchors.iter().any(|a| a.occurrence.is_none() || a.point.is_none()) {
+                return Err(bad(cmd, "each anchor needs `occurrence` and `point`"));
+            }
+            anchor_count(anchors.len().saturating_add(usize::from(new_from.is_some())), Some(&route_name), cmd)?;
             anchors.iter().map(|anchor| make_anchor(s, anchor, cmd)).collect::<Result<Vec<_>>>()
         })
         .transpose()?;
     let route = &s.doc.cable_routes[index];
-    let replaced = anchors.is_some();
-    let anchors = anchors.unwrap_or_else(|| route.anchors.clone());
+    let re_branched = new_from != route.from;
+    let replaced = own_anchors.is_some() || re_branched;
+    let own_anchors = own_anchors.unwrap_or_else(|| route.anchors.clone());
+    let effective = combine_effective_anchors(s, new_from, &own_anchors, cmd)?;
+    Bends::saved_effective(&effective, None, Some(&route.name), cmd)?;
+    let carried = if replaced { carried_splits(s, route, &effective, new_from.is_some(), cmd)? } else { Vec::new() };
     let lengths = match (params.lengths, params.cut_length) {
         (Some(Some(_)), Some(_)) => return Err(bad(cmd, "give `lengths` or `cut_length`, not both")),
         (Some(None), Some(_)) => return Err(bad(cmd, "`lengths: null` clears the lengths: leave `cut_length` out")),
-        (Some(Some(given)), None) => cable_lengths(s, &anchors, Some(given), None, cmd)?,
-        (None, Some(cut)) => cable_lengths(s, &anchors, None, Some(cut), cmd)?,
+        (Some(Some(given)), None) => cable_lengths(s, &effective, Some(given), None, cmd)?,
+        (None, Some(cut)) => cable_lengths(s, &effective, None, Some(cut), cmd)?,
         (Some(None), None) => None,
         // Kept: they must still be one a span of the new anchors, and reach them as shown. A
         // name or diameter edit checks nothing: a motion may well have taken the cable past
         // its reach, and Route Check reports that.
         (None, None) => match &route.lengths {
-            Some(kept) if kept.len() + 1 != anchors.len() => {
+            Some(kept) if kept.len() + 1 != effective.len() => {
                 return Err(bad(cmd, "the route holds one length a span: give `lengths` or `cut_length` for the new anchors, or `lengths: null`"));
             }
             Some(kept) if replaced => {
-                let shown = anchors
+                let shown = effective
                     .iter()
                     .enumerate()
                     .map(|(i, anchor)| anchor_at(s, anchor, true).map_err(|broken| bad(cmd, format!("anchor {i} is broken: {}", broken.word()))))
                     .collect::<Result<Vec<_>>>()?;
-                reaches(&anchors, kept, &shown, cmd)?;
+                reaches(&effective, kept, &shown, cmd)?;
                 Some(kept.clone())
             }
             kept => kept.clone(),
         },
     };
-    shape_inputs(&flags(&anchors), lengths.as_deref(), cmd)?;
+    shape_inputs(&flags(&effective), lengths.as_deref(), cmd)?;
     let section = section.unwrap_or(route.section);
     let od = od.unwrap_or(route.od);
     section_inputs(section.as_ref(), od, lengths.as_deref(), normals_given, cmd)?;
     // An acceptance answers the route's anchors and lengths as they were: replacing either
     // clears it (a name or diameter edit keeps it, and so does an edit that changes nothing).
-    let accepted = if re_anchored || re_lengthed { None } else { route.accepted.clone() };
+    let accepted = if re_anchored || re_lengthed || re_branched { None } else { route.accepted.clone() };
     let updated = CableRoute {
         id: route.id,
         name: params.name.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| route.name.clone()),
-        anchors,
+        anchors: own_anchors,
+        from: new_from,
         od,
         lengths,
         section,
@@ -558,7 +750,19 @@ pub(super) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = RouteEdited { route: updated.id, name: updated.name.clone(), param_warnings: Vec::new() };
     // An identical edit must leave the document shared, or it adds an empty undo step.
     if updated != *route {
-        s.doc_mut().cable_routes[index] = updated;
+        let descendants = if re_anchored || re_branched { s.doc.route_descendants(route.id) } else { Vec::new() };
+        let doc = s.doc_mut();
+        doc.cable_routes[index] = updated;
+        for (child_id, split) in carried {
+            if let Some(from) = doc.cable_routes.iter_mut().find(|r| r.id == child_id).and_then(|r| r.from.as_mut()) {
+                from.anchor = split;
+            }
+        }
+        for desc_id in descendants {
+            if let Some(desc) = doc.cable_routes.iter_mut().find(|r| r.id == desc_id) {
+                desc.accepted = None;
+            }
+        }
     }
     super::typed_reply(cmd, reply)
 }
@@ -590,7 +794,18 @@ pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let params: RouteDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
-    let id = s.doc.cable_routes[index].id;
+    let route = &s.doc.cable_routes[index];
+    let children = s.doc.route_branch_children(route.id);
+    if !children.is_empty() {
+        let names: Vec<String> = children.iter().map(|c| format!("`{}`", c.name)).collect();
+        let noun = if children.len() == 1 { "branch" } else { "branches" };
+        let verb = if children.len() == 1 { "starts" } else { "start" };
+        return Err(bad(
+            cmd,
+            format!("cannot delete route `{}`: child {noun} still {verb} from it ({}); delete or detach them first", route.name, names.join(", ")),
+        ));
+    }
+    let id = route.id;
     s.doc_mut().cable_routes.remove(index);
     s.visibility.hidden_routes.retain(|h| *h != id);
     super::typed_reply(cmd, RouteDeleted { route: id, param_warnings: Vec::new() })
@@ -631,4 +846,102 @@ pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let kind = solidcraft_doc::FeatureKind::CableBody { route: route.id, corner_radius: params.corner_radius };
     super::super::features::add_feature(s, p, kind)
+}
+
+/// The splits where the Cable bodies of a branching harness join, for `inspect.interference` and
+/// `inspect.clearance`: a branch's body overlaps its trunk's where it leaves it, which is meant,
+/// while the two meeting again anywhere else is a clash.
+pub(crate) struct CableJunctions<'a> {
+    s: &'a Session,
+    /// Each live Cable body by name; empty where no route branches.
+    bodies: HashMap<String, CableLine>,
+}
+
+/// The cable a Cable body is swept along.
+struct CableLine {
+    route: u64,
+    corner_radius: Option<f64>,
+    /// Its centreline as the body lays it, read once when a pair first asks; `None` within: the
+    /// route cannot be laid.
+    line: OnceCell<Option<Vec<Vec3>>>,
+}
+
+/// Where two Cable bodies join: what to call it, and the box that holds all of it.
+struct Junction {
+    label: String,
+    min: Vec3,
+    max: Vec3,
+    /// How far outside the box is still in it, for the straight pieces the centrelines and the
+    /// bodies are read as, in mm.
+    margin: f64,
+}
+
+impl Junction {
+    fn holds(&self, min: [f64; 3], max: [f64; 3], margin: f64) -> bool {
+        let (low, high) = (<[f64; 3]>::from(self.min), <[f64; 3]>::from(self.max));
+        let margin = self.margin + margin;
+        (0..3).all(|i| min[i] >= low[i] - margin && max[i] <= high[i] + margin)
+    }
+}
+
+impl<'a> CableJunctions<'a> {
+    pub(crate) fn new(s: &'a Session, st: &solidcraft_doc::ModelState) -> Self {
+        let mut bodies = HashMap::new();
+        if s.doc.cable_routes.iter().any(|r| r.from.is_some()) {
+            for b in &st.bodies {
+                if let Some(solidcraft_doc::FeatureKind::CableBody { route, corner_radius }) = s.doc.feature(b.feature).map(|f| &f.kind) {
+                    bodies.insert(b.name.clone(), CableLine { route: *route, corner_radius: *corner_radius, line: OnceCell::new() });
+                }
+            }
+        }
+        Self { s, bodies }
+    }
+
+    /// Why an overlap of bodies `a` and `b` bounded by `[min, max]` is the split where the two
+    /// cables join; `None`: they share no split, or the overlap reaches past it (a branch that
+    /// loops back into its trunk).
+    pub(crate) fn why_overlap(&self, a: &str, b: &str, min: [f64; 3], max: [f64; 3]) -> Option<String> {
+        let junction = self.junction(a, b)?;
+        junction.holds(min, max, 0.0).then_some(junction.label)
+    }
+
+    /// Why bodies `a` and `b` being `distance_mm` apart between `from` and `to` is the split
+    /// where the two cables join; `None`: it is not.
+    pub(crate) fn why_near(&self, a: &str, b: &str, from: [f64; 3], to: [f64; 3], distance_mm: f64) -> Option<String> {
+        let junction = self.junction(a, b)?;
+        let near = distance_mm.max(0.0);
+        (junction.holds(from, from, near) && junction.holds(to, to, near)).then_some(junction.label)
+    }
+
+    /// The centreline of `body`'s cable, as the body is swept along it.
+    fn line<'l>(&self, body: &'l CableLine) -> Option<&'l [Vec3]> {
+        const STEPS: usize = 64;
+        let laid = || solidcraft_doc::cable_centreline_now(&self.s.doc, self.s.doc.cable_route(body.route)?, body.corner_radius, STEPS).ok();
+        body.line.get_or_init(laid).as_deref()
+    }
+
+    /// Where the cables of bodies `a` and `b` join: a branch and the route it starts from, or two
+    /// branches that start from one place.
+    fn junction(&self, a: &str, b: &str) -> Option<Junction> {
+        let (body_a, body_b) = (self.bodies.get(a)?, self.bodies.get(b)?);
+        let doc = &self.s.doc;
+        let (ra, rb) = (doc.cable_route(body_a.route)?, doc.cable_route(body_b.route)?);
+        let split_of = |r: &CableRoute| r.from.and_then(|f| doc.route_resolved_split(f));
+        let (from_a, from_b) = (split_of(ra), split_of(rb));
+        let (route, anchor) = match (from_a, from_b) {
+            (_, Some(split)) if split.0 == ra.id => split,
+            (Some(split), _) if split.0 == rb.id => split,
+            (Some(x), Some(y)) if x == y => x,
+            _ => return None,
+        };
+        let parent = doc.cable_route(route)?;
+        let split = anchor_at(self.s, doc.route_split_anchor(RouteBranch { route, anchor })?, false).ok()?;
+        let half_width = |r: &CableRoute| match r.section {
+            Some(RouteSection::Ribbon { width, thickness }) => 0.5 * cad_geom::vector::length([width, thickness, 0.0]),
+            None => r.od.unwrap_or(0.0) * 0.5,
+        };
+        let (wa, wb) = (half_width(ra), half_width(rb));
+        let (min, max) = solidcraft_feature_route::junction_box(self.line(body_a)?, self.line(body_b)?, wa, wb, split)?;
+        Some(Junction { label: format!("cable branch junction ({} anchor {anchor})", parent.name), min, max, margin: 0.02 * (wa + wb) })
+    }
 }
