@@ -63,9 +63,10 @@ struct Job {
 }
 
 impl Job {
-    fn start(mut scratch: Session, study: Value, inputs: Inputs) -> Result<Self, String> {
+    fn start(scratch: Session, study: Value, inputs: Inputs) -> Result<Self, String> {
         let (send, receive) = mpsc::channel();
         let work = move || {
+            let mut scratch = scratch;
             let _ = send.send(simulate(&mut scratch, &study, inputs).map(Arc::new));
         };
         #[cfg(not(target_arch = "wasm32"))]
