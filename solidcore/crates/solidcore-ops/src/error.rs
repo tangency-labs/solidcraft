@@ -612,6 +612,18 @@ pub enum Error {
     /// bare status (a blend run on past its ends, a face closing to a point, a draft with its
     /// blends taken off) still do.
     NoSectorForNewEdgeuse,
+    /// A union that left one of the solids open to the outside (the kernel's
+    /// `BooleanFailure::SolidLeaks`). Status `SM_ERR`.
+    ///
+    /// A generic kernel failure ([`Error::is_generic_kernel_failure`]), as the bare status it
+    /// was before: named so that a caller knows which union can still help
+    /// ([`crate::boolean::union_after_leak`], [`crate::boolean::union_copies`]).
+    SolidLeaks {
+        /// Whether the union placed a face by the rule only [`crate::boolean::boolean`] has,
+        /// where [`crate::boolean::union_copies`] places it elsewhere. If not, the first union
+        /// of `union_copies` leaks the same way.
+        by_rule: bool,
+    },
     /// A record the conversion cannot carry to the kernel, and why.
     Record(String),
     /// The kernel panicked; the session caught it: the call, then the panic's message.
@@ -808,25 +820,28 @@ impl Error {
     /// status (a measure that is not finite, an unclassified locate). A caller that treats every such failure
     /// alike (for example as one a thinner wall may cure) asks this rather than matching the
     /// variant, so it stays correct when the status leaves the error (RFC 0024 §7.2, §7.4).
-    /// Also true for [`Error::NoSectorForNewEdgeuse`], a kernel failure that names where the
-    /// kernel stopped and was a bare status before it was named: naming it changes no caller's
-    /// path.
+    /// Also true for [`Error::NoSectorForNewEdgeuse`] and [`Error::SolidLeaks`], kernel failures
+    /// that name where the kernel stopped and were a bare status before they were named: naming
+    /// them changes no caller's path.
     #[must_use]
     #[allow(deprecated)] // the status variant this predicate stands in for
     pub const fn is_generic_kernel_failure(&self) -> bool {
-        matches!(self, Error::Status(_) | Error::NoSectorForNewEdgeuse)
+        matches!(
+            self,
+            Error::Status(_) | Error::NoSectorForNewEdgeuse | Error::SolidLeaks { .. }
+        )
     }
 
     /// The kernel status a generic kernel failure ([`Error::is_generic_kernel_failure`])
     /// stands for: a bare status's own number, and `SM_ERR` (1001) for
-    /// [`Error::NoSectorForNewEdgeuse`]; `None` for every other error. For a caller that still
+    /// [`Error::NoSectorForNewEdgeuse`] and [`Error::SolidLeaks`]; `None` for every other error. For a caller that still
     /// reads the number; it goes with the status (RFC 0024 §7.4).
     #[must_use]
     #[allow(deprecated)] // the status variant's number
     pub const fn generic_status(&self) -> Option<i32> {
         match self {
             Error::Status(s) => Some(*s),
-            Error::NoSectorForNewEdgeuse => Some(FAILED),
+            Error::NoSectorForNewEdgeuse | Error::SolidLeaks { .. } => Some(FAILED),
             _ => None,
         }
     }
@@ -883,6 +898,8 @@ impl Error {
     pub const fn passed_status(&self) -> Option<i32> {
         match self {
             Error::Status(status) => Some(*status),
+            // passed on as this before it was named, and still
+            Error::SolidLeaks { .. } => Some(FAILED),
             _ => None,
         }
     }
@@ -984,6 +1001,7 @@ impl Error {
             Error::OperandSelfIntersects { .. } => "OperandSelfIntersects",
             Error::ResultBoundsNoMaterial => "ResultBoundsNoMaterial",
             Error::NoSectorForNewEdgeuse => "NoSectorForNewEdgeuse",
+            Error::SolidLeaks { .. } => "SolidLeaks",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
             Error::Unported(..) => "Unported",
@@ -1233,6 +1251,7 @@ impl Error {
             | Error::LoopLeftOpen(..)
             | Error::OperandSelfIntersects { .. }
             | Error::NoSectorForNewEdgeuse
+            | Error::SolidLeaks { .. }
             | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
@@ -2098,6 +2117,11 @@ pub enum RoomReason {
     /// The round's end misses the edge it should end on: a contact line runs past where its
     /// face meets the face the round ends on (an opening cut beside the round's end).
     EndOverflowsSideEdge,
+    /// A chamfer of two sizes ends past the face its first size runs along (solidcraft#41301).
+    PastFirstFace,
+    /// A chamfer of two sizes ends past the other face, the one its first size does not run along
+    /// (solidcraft#41301).
+    PastSecondFace,
     /// A round over both floor edges of a groove would fill a hole in the floor, or in a side
     /// below its contact line.
     HoleInBand,
@@ -2161,6 +2185,12 @@ impl RoomReason {
             }
             RoomReason::EndOverflowsSideEdge => {
                 "the round runs past the edge where it should end, into an opening beside its end"
+            }
+            RoomReason::PastFirstFace => {
+                "it reaches past the end of the face its first distance runs along"
+            }
+            RoomReason::PastSecondFace => {
+                "it reaches past the end of the other face, the one its first distance does not run along"
             }
             RoomReason::HoleInBand => {
                 "the round would remove the hole inside its band, which it cannot keep yet: round it smaller, or make the hole after the round"
@@ -2565,6 +2595,11 @@ impl std::fmt::Display for Error {
                 "solidcore failed (status {FAILED}): building the result's faces, no radial \
                  sector of an edge takes a new face's edge use"
             ),
+            Error::SolidLeaks { .. } => write!(
+                f,
+                "solidcore failed (status {FAILED}): the union left one of the solids open to \
+                 the outside"
+            ),
             Error::NotOneFoot { found } => write!(
                 f,
                 "a classification found {found} nearest points on the face's surface, where one is needed"
@@ -2829,6 +2864,16 @@ fn typed(e: SolidError) -> Error {
         ) =>
         {
             Error::NoSectorForNewEdgeuse
+        }
+        // a union that left one of the solids open to the outside, by its name: a generic
+        // failure still
+        e if matches!(e.boolean_failure(), Some(BooleanFailure::SolidLeaks { .. })) => {
+            Error::SolidLeaks {
+                by_rule: matches!(
+                    e.boolean_failure(),
+                    Some(BooleanFailure::SolidLeaks { by_rule: true, .. })
+                ),
+            }
         }
         // a Boolean whose result face's loops touch within the tolerance (#33627)
         e if matches!(e.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch)) => {
@@ -4337,6 +4382,7 @@ mod remedy_tests {
             (Error::ResultBoundsNoMaterial, REPORT),
             // face building stopped at an edge: a generic failure, no way out named
             (Error::NoSectorForNewEdgeuse, None),
+            (Error::SolidLeaks { by_rule: true }, None),
             (Error::Record("why".into()), None),
             // a panic: the kernel's fault
             (Error::Internal("fillet: panicked".into()), REPORT),
