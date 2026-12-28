@@ -1,0 +1,1 @@
+make: a Midsurface of a drafted wall has its round holes and rounded corners as exact circles and ellipses, where they were many short straight edges (#38544)

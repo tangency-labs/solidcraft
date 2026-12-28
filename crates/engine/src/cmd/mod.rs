@@ -62,6 +62,7 @@ pub(crate) mod annotation_mode;
 pub(crate) mod annotation_rules;
 mod annotation_sketch;
 mod annotation_zone;
+mod annotation_zone_check;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
 mod bend_notes;
@@ -345,9 +346,9 @@ pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
-pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
+pub use file::{save_all_failure, save_all_skip_reason};
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
 mod file_locks;
@@ -1124,6 +1125,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(annotation_zone::COMMANDS.iter());
+    v.extend(annotation_zone_check::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
     v.extend(drag_scope::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
