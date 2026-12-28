@@ -6428,8 +6428,10 @@ mod imp {
     /// path along `side` turns back toward that plane before the whole profile is past it
     /// ([`PathCorner::turns_back`]). Part of the walls never comes past the plane then, and the
     /// walls behind it beside the corner run on behind it to those further on: a cut on the plane
-    /// would take them all (#42844). A profile not square to the path, or a side not of lines and
-    /// arcs in the corner's plane, is not looked at.
+    /// would take them all (#42844). The profile's reach in and out is its farthest point's, never
+    /// less ([`cad_geom::space_section::farthest_along`]): samples of a free-form piece could miss
+    /// its farthest point and let a profile pass that never comes past the plane. A profile not
+    /// square to the path, or a side not of lines and arcs in the corner's plane, is not looked at.
     fn mitre_parts_the_walls(
         before: &[crate::PathSeg],
         after: &[crate::PathSeg],
@@ -6438,11 +6440,11 @@ mod imp {
         chain: &[Numbered],
     ) -> Result<()> {
         let Some(corner) = PathCorner::new(before, after).filter(|c| c.is_square(section, side)) else { return Ok(()) };
-        let segs: Vec<Seg2> = chain.iter().map(|(s, _)| *s).collect();
-        let reach = |d: Vec3| cad_geom::path::section_reach(section, &segs, corner.at(), d);
+        let spans: Vec<crate::PathSeg> = chain.iter().map(|(seg, _)| crate::PathSeg::Curve { plane: *section, seg: *seg }).collect();
+        let reach = |d: Vec3| cad_geom::space_section::farthest_along(&spans, corner.at(), d);
         let (inward, axis) = (corner.inward(side), corner.axis());
-        let reach = SectionReach { inner: reach(inward), outer: reach(-inward), up: reach(axis), down: reach(-axis) };
-        match corner.turns_back(side, &reach) {
+        let (Some(inner), Some(outer), Some(up), Some(down)) = (reach(inward), reach(-inward), reach(axis), reach(-axis)) else { return Ok(()) };
+        match corner.turns_back(side, &SectionReach { inner, outer, up, down }) {
             None => Ok(()),
             Some(p) => {
                 let c = corner.at();
@@ -7947,6 +7949,30 @@ mod tests {
             let got = measure(&sweep_sheet(&Plane::XZ, &circle, &[up, round(r)]).unwrap()).unwrap().area;
             assert!(rel(got, want) < 1e-6, "{r}: {got} vs {want}");
         }
+    }
+
+    /// A profile of one parabola on XZ, square to the path, reaching in from it (along -x) as far
+    /// as `1 - 4 (t - 65/128)²` (controls -0.031494140625, 1.999755859375, 0.031005859375): 1 at
+    /// its farthest, between two of 65 samples of it, which reach only 0.999755859375. Swept along
+    /// 20 up y, a right-angle corner and a half turn of radius r = 3.413796788256595 bending on to
+    /// the left, which comes r (1 - sin 45°) = 0.9998779296875 past the plane halving the corner:
+    /// the profile's farthest point stays 1.22e-4 behind that plane, and the sweep is refused.
+    #[test]
+    fn a_free_form_profile_at_a_corner_is_measured_to_its_farthest_point() {
+        use crate::PathSeg;
+        use std::f64::consts::PI;
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let parabola = vec![vec![Seg2::Conic {
+            a: Vec2::new(0.031_494_140_625, 0.0),
+            apex: Vec2::new(-1.999_755_859_375, -0.5),
+            b: Vec2::new(-0.031_005_859_375, -1.0),
+            w: 1.0,
+        }]];
+        let r = 3.413_796_788_256_595;
+        let up = PathSeg::Line { a: at(0.0, 0.0), b: at(0.0, 20.0) };
+        let round = PathSeg::Arc { a: at(0.0, 20.0), center: at(0.0, 20.0 - r), axis: Vec3::Z, angle: PI };
+        let err = sweep_sheet(&Plane::XZ, &parabola, &[up, round]).unwrap_err().to_string();
+        assert!(err.contains("the path turns back"), "{err}");
     }
 
     /// A line along x swept up z: straight (length × height), then on round a quarter turn
