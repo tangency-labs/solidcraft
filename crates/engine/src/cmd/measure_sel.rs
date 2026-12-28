@@ -164,6 +164,8 @@ fn body_edge_len(b: &solidcraft_doc::ModelBody, index: usize, pts: &[Vec3], roun
         return curve_len(&shape, true, polyline);
     }
     let exact = || -> Option<f64> {
+        #[cfg(test)]
+        crate::tests::exact_edge_lengths::record();
         let edge = b.body.edge_exact(index)?;
         let interval = Some(edge.interval);
         let curve = edge.form.unwrap_or(edge.curve);
@@ -565,7 +567,10 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
                 let pts = m.edges.get(edge).map_or(&[][..], Vec::as_slice);
                 body_edge_len(b, edge, pts, edge_round_within(b, &m, edge, false, tol), tol)
             };
-            if let Some(perimeter) = super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len).filter(|_| measure) {
+            // The exact length of a spline edge is worked out step by step along it: only for a Measure
+            // that shows it. A drag in Assemble mode reads every face here for its points (#35177).
+            let perimeter = measure.then(|| super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len)).flatten();
+            if let Some(perimeter) = perimeter {
                 json["perimeter_mm"] = json!(perimeter.total);
                 if let Some((outer, inner)) = perimeter.outer_inner {
                     json["outer_perimeter_mm"] = json!(outer);
