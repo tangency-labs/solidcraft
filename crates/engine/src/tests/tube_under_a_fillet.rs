@@ -1476,3 +1476,45 @@ fn a_round_over_a_leaning_hole_is_not_open_over_the_boss_beside_it() {
     );
     assert!((made - right).abs() < 1e-2, "{made} against {right}");
 }
+
+/// #38792: three designs with a round or chamfer at the foot of a low step, saved by SolidCraft 0.75.0
+/// (`solidcraft-cli run --save`): a curvature round of 5.75 on [`step_with_a_round_top`], a chamfer of
+/// 6.75 on the one longer than the plate, both with the ledge at the end of the flat wall, and the first
+/// part of [`a_low_step_s_rounds_the_hole_stops_are_refused_not_cut_short`], 72.312 mm³ too small.
+///
+/// Each opens as it was saved, says that it came out differently and keeps the saved body. Undo shows the
+/// rebuild: the first two roll on over the top round, with the sections worked out by hand for
+/// [`blends_at_the_foot_of_a_low_step_roll_on_over_its_top_round`], and the third fillet is refused, which
+/// leaves the block with the step and the hole. That is with proofs, as tests build. Built from nothing
+/// with the design's own setting, Certify Geometry off as in the app, each is the same.
+#[test]
+fn ledges_0_75_0_left_at_the_foot_of_a_low_step_are_kept_and_go_on_undo() {
+    let step = |long: f64| 7800.0 + long * (12.0 * 8.0 - 9.0 * (1.0 - PI / 4.0));
+    let (width, wall, high) = (20.0, 8.114, 7.728);
+    let holed = 30.0 * (width * 10.0 + (width - wall) * high) - PI * 0.36 * (10.0 + high);
+    for (name, saved, right, refused) in [
+        ("low-step-curvature-fillet", 10_834.853_6, step(30.0) + 30.0 * 8.972401, false),
+        ("long-low-step-chamfer", 11_823.969, step(36.0) + 30.0 * rolled_chamfer_section(6.75), false),
+        ("low-step-rounds-at-a-hole", 8_466.801_1, holed, true),
+    ] {
+        let failed = |s: &Session| s.model.results.iter().any(|r| r.error.is_some());
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/{name}-0.75.0.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((volume(&mut s) - saved).abs() < 1e-3, "{name} as saved: {}", volume(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Part came out differently"), "{name}: {said}");
+        assert!((volume(&mut s) - saved).abs() < 1e-3, "{name} kept: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - right).abs() < 1e-3, "{name} rebuilt: {} against {right}", volume(&mut s));
+        assert_eq!(failed(&s), refused, "{name}: {:?}", s.model.results);
+        // (the rebuild above has a thread of its own, which `following_designs` doesn't reach)
+        assert!(!s.doc.certify_geometry, "{name}: off");
+        let recipe = s.doc.to_json();
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut fast = Session::new(solidcraft_doc::Document::from_json(&recipe).unwrap());
+            assert!((volume(&mut fast) - right).abs() < 1e-3, "{name} without proofs: {} against {right}", volume(&mut fast));
+            assert_eq!(failed(&fast), refused, "{name} without proofs: {:?}", fast.model.results);
+        });
+    }
+}

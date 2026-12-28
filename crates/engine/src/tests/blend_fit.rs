@@ -594,6 +594,36 @@ fn a_round_at_the_foot_of_a_boss_as_wide_as_the_flat_is_right_or_refused() {
     assert!(rel(narrower, 129.43) < 5e-3, "{narrower}");
 }
 
+/// #42380: `boss-foot-between-rounds-0.75.0.sc`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`),
+/// is the plate above with its long edges rounded by 5, the boss as wide as the flat, and the round of 2
+/// at its foot that adds 122.397 mm³ where the ball leaves 129.43. It opens as it was saved, says that it
+/// came out differently and keeps the saved body. Undo shows the rebuild: the round is refused, or adds
+/// the right volume, never the saved one. Without proofs (Certify Geometry off, as saved) it is the same.
+#[test]
+fn a_round_0_75_0_left_too_thin_at_a_boss_s_foot_is_kept_and_goes_on_undo() {
+    let plain = 60.0 * 80.0 * 20.0 - 2.0 * 80.0 * 25.0 * (1.0 - PI / 4.0) + PI * 625.0 * 15.0;
+    let right = |s: &mut Session| {
+        let added = volume(s) - plain;
+        if s.model.results.iter().any(|r| r.error.is_some()) { added.abs() < 1e-3 } else { rel(added, 129.43) < 1e-3 }
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boss-foot-between-rounds-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - plain - 122.397).abs() < 1e-3, "as saved: {}", volume(&mut s) - plain);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    assert!((volume(&mut s) - plain - 122.397).abs() < 1e-3, "kept: {}", volume(&mut s) - plain);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(right(&mut s), "rebuilt: {} more, {:?}", volume(&mut s) - plain, s.model.results);
+    // (the rebuild above has a thread of its own, which `following_designs` doesn't reach)
+    assert!(!s.doc.certify_geometry, "off");
+    let recipe = s.doc.to_json();
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut fast = Session::new(solidcraft_doc::Document::from_json(&recipe).unwrap());
+        assert!(right(&mut fast), "without proofs: {} more, {:?}", volume(&mut fast) - plain, fast.model.results);
+    });
+}
+
 /// the round is cut by an opening in the floor, as the ordinary round is, not added over
 /// it. A cut `depth` through the plate (z from -2 to 0) leaves the plate's top with a hole.
 fn cut_through(s: &mut Session, sketch: impl FnOnce(&mut Session)) {
