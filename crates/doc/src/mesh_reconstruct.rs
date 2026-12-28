@@ -5,9 +5,10 @@
 //! progress as one bar through the fitter's stages and stops on Cancel at the fitter's next check.
 //!
 //! The solid must have the mesh's shape (#36372): once built, it is measured against the mesh both ways
-//! ([`mesh_shape::stray`]), and one that has left it is refused, with how far and where.
+//! ([`mesh_shape::stray`]). One that has left it is built only if no other reading of the mesh keeps to it,
+//! and then says how far off it is and where: a right round of a coarse mesh can stand as far off its facets.
 
-use cad_geom::mesh_shape::{self, Stray};
+use cad_geom::mesh_shape::{self, Pieces as _, Stray};
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
 use solidcraft_feature_mesh_fit::untessellator::{Reconstruction, reconstruct_watched};
@@ -32,14 +33,17 @@ pub(crate) struct Reconstructed {
     pub also_bands: usize,
     /// How far those faces are from the middles of the sides of the mesh's facets, at most (mm).
     pub also_bands_off: f64,
+    /// What to say of a solid that is off the mesh, or that could not be compared with it.
+    pub off_the_mesh: Option<String>,
 }
 
-/// `triangles` over `positions` rebuilt as a solid on fitted primitives within `tolerance` (mm).
+/// `triangles` over `positions` rebuilt as a solid on fitted primitives within `tolerance` (mm): the first
+/// reading of the mesh whose solid keeps to it, else the first the kernel builds, with
+/// [`Reconstructed::off_the_mesh`].
 ///
 /// # Errors
 /// A malformed, too large, open or several-body mesh (the fitter's words), a solid the kernel does
-/// not build, one that is off the mesh ([`stray`]), or one whose volume is not the mesh's
-/// ([`holds_the_meshs_volume`]).
+/// not build, or one whose volume is not the mesh's ([`holds_the_meshs_volume`]).
 pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<Reconstructed, KernelError> {
     if triangles.len() > MAX_TRIANGLES {
         return Err(KernelError::Invalid(format!("the mesh has {} triangles, more than {MAX_TRIANGLES}", triangles.len())));
@@ -65,35 +69,44 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
     let quiet = |_: Stage, _: usize, _: usize| {};
     let again = Watch::new(&cancelled, &quiet);
     let source = Mesh { positions: positions.to_vec(), triangles: triangles.to_vec(), ..Mesh::default() };
-    let mut refusal = None;
+    let (mut off, mut refusal) = (None, None);
     loop {
-        // the first choice is the likeliest, so what is said of it is what the user reads
-        let why = match built(&fitted, &source) {
-            Err(why) if !cancelled() => refusal.take().unwrap_or(why),
-            made => return made,
-        };
+        // the first choice is the likeliest, so what is built or said of it is what the user gets
+        match built(&fitted, &source) {
+            Ok(made) if made.off_the_mesh.is_none() => return Ok(made),
+            Ok(made) => off = off.or(Some(made)),
+            Err(why) if cancelled() => return Err(why),
+            Err(why) => refusal = refusal.or(Some(why)),
+        }
         fitted = match solidcraft_kernel::guard("mesh fitting", || fitted.or_else(&again).map_err(refused)) {
             Ok(Some(other)) => other,
             Err(e) if cancelled() => return Err(e),
-            Ok(None) | Err(_) => return Err(why),
+            Ok(None) | Err(_) => {
+                let why = refusal.unwrap_or_else(|| KernelError::Failed("the mesh could not be reconstructed".into()));
+                return off.ok_or(why);
+            }
         };
-        refusal = Some(why);
     }
 }
 
 /// The fitter's solid as a body, with what was read of the mesh `source`.
 fn built(fitted: &Reconstruction, source: &Mesh) -> Result<Reconstructed, KernelError> {
     let body = solidcraft_kernel::solid_from_faces(&solid(&fitted.brep))?;
-    if let Some(Stray { distance, at }) = stray(&body, source, fitted.tolerance)? {
-        return Err(KernelError::Invalid(format!(
-            "the reconstructed solid is {distance:.3} mm off the mesh near ({:.3}, {:.3}, {:.3}), past the {} mm tolerance, so it would not be the same shape: use a smaller tolerance, or convert the mesh with the Standard method instead",
-            at.x, at.y, at.z, fitted.tolerance
-        )));
-    }
     // A solid that cannot be measured is kept, as it was before its volume was compared.
     if let Ok(measured) = solidcraft_kernel::measure(&body) {
         holds_the_meshs_volume(measured.volume, fitted.brep.mesh_volume, fitted.brep.volume_gap)?;
     }
+    let off_the_mesh = match stray(&body, source, fitted.tolerance) {
+        Ok(None) => None,
+        Ok(Some(Stray { distance, at })) => Some(format!(
+            "the solid is {distance:.3} mm off the mesh near ({:.3}, {:.3}, {:.3}), past the {} mm tolerance: compare its shape there, or use the Standard method, which keeps to the mesh",
+            at.x, at.y, at.z, fitted.tolerance
+        )),
+        Err(stopped) if OnThreads.stopped() => return Err(stopped),
+        Err(_) => {
+            Some("part of the solid could not be compared with the mesh: check its shape, or use the Standard method, which keeps to the mesh".into())
+        }
+    };
     Ok(Reconstructed {
         body,
         surface_faces: fitted.brep.surface_faces(),
@@ -102,6 +115,7 @@ fn built(fitted: &Reconstruction, source: &Mesh) -> Result<Reconstructed, Kernel
         also_round: fitted.also_round,
         also_bands: fitted.also_bands,
         also_bands_off: fitted.also_bands_off,
+        off_the_mesh,
     })
 }
 
@@ -115,9 +129,7 @@ fn stray(body: &Body, source: &Mesh, tolerance: f64) -> Result<Option<Stray>, Ke
     let made = body.mesh(&MeshTolerance::chord(tolerance * mesh_shape::CHORD))?;
     let missing = without_triangles(&made, body.face_count());
     if missing > 0 {
-        return Err(KernelError::Invalid(format!(
-            "{missing} of the reconstructed solid's faces could not be compared with the mesh, so it may not be the same shape: use another tolerance, or convert the mesh with the Standard method instead"
-        )));
+        return Err(KernelError::Failed(format!("{missing} of the solid's faces have no mesh to compare")));
     }
     mesh_shape::stray(source, &made, tolerance, &OnThreads).map_err(|_| KernelError::Failed("measuring the reconstructed solid cancelled".into()))
 }

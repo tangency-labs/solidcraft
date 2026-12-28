@@ -43631,6 +43631,9 @@ fn eval_feature_kind(
                             None => note,
                         });
                     };
+                    if let Some(off) = made.off_the_mesh {
+                        also(off);
+                    }
                     if made.also_round > 0 {
                         also(format!(
                             "bands read as cylinders or cones in {} place(s) could also be one round face of a ball or ring, as the mesh's corners fit both",

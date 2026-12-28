@@ -1143,12 +1143,13 @@ fn reconstruct_rebuilds_a_meshed_cone_on_a_cone() {
     assert!(s.model.state().bodies[0].body.is_mesh());
 }
 
-/// (#36372) Reconstruct never hands over a solid of another shape. No primitive fits a loft from a circle to a square as
-/// a whole, and a face its walls are taken for bulges 1.39 mm off the mesh by a corner of the top, some seventy times the
-/// 0.02 mm asked for: that is refused with the distance and the place, the mesh stays as it was, and the Standard method
-/// the message names converts it. (Once the fitter holds this loft, it belongs with the meshes that convert.)
+/// (#36372) Reconstruct says so when its solid has another shape than the mesh. No primitive fits a loft from a circle to
+/// a square as a whole, and a face its walls are taken for bulges 1.39 mm off the mesh by a corner of the top, some seventy
+/// times the 0.02 mm asked for. The solid is built, as no limit tells it from a right one of a coarse mesh, and its warning
+/// gives the distance, the place and the Standard method, which converts the mesh without one. (Once the fitter holds this
+/// loft, it belongs with the meshes that convert.)
 #[test]
-fn reconstruct_refuses_a_loft_it_would_change() {
+fn reconstruct_says_how_far_a_loft_is_off_its_mesh() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane":"XY","name":"Floor"}));
     run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":15}));
@@ -1162,14 +1163,18 @@ fn reconstruct_refuses_a_loft_it_would_change() {
     run(&mut s, "doc.open", json!({"path":path}));
     std::fs::remove_file(&path).unwrap();
     let name = s.model.state().bodies[0].name.clone();
-    let before = s.doc.to_json();
-    let refused = s.execute("mesh.convert", &json!({"body":name,"tolerance":"0.02 mm","method":"reconstruct"})).unwrap_err().to_string();
-    let far: f64 = refused.split(" mm off the mesh").next().and_then(|t| t.rsplit(' ').next()).and_then(|d| d.parse().ok()).expect(&refused);
-    assert!((1.3..1.5).contains(&far), "{refused}");
-    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.02 mm","method":"reconstruct"}));
+    assert_no_errors(&s);
+    assert!(!s.model.state().bodies[0].body.is_mesh());
+    let said = s.model.results.last().unwrap().warning.clone().unwrap_or_default();
+    let far: f64 = said.split(" mm off the mesh").next().and_then(|t| t.rsplit(' ').next()).and_then(|d| d.parse().ok()).expect(&said);
+    assert!((1.3..1.5).contains(&far) && said.contains("past the 0.02 mm tolerance") && said.contains("use the Standard method"), "{said}");
+    run(&mut s, "edit.undo", json!({}));
     assert!(s.model.state().bodies[0].body.is_mesh());
     run(&mut s, "mesh.convert", json!({"body":name,"tolerance":"0.02 mm"}));
     assert!(!s.model.state().bodies[0].body.is_mesh());
+    let said = s.model.results.last().unwrap().warning.clone().unwrap_or_default();
+    assert!(!said.contains("off the mesh"), "{said}");
 }
 
 /// (#36372) The shape check lets a part through that is the mesh's: a plate with a low collar, a boss with a thin wall, a
@@ -1267,6 +1272,31 @@ fn reconstruct_keeps_the_rounds_of_a_coarse_mesh_saved_here() {
         let got = volume(&mut s);
         assert!((got - exact).abs() < 1e-7 * exact, "part {i}: {got} against {exact}");
     }
+}
+
+/// (#36372) A right solid is never refused for a coarse mesh: a cone of radius `r` and height `h` with a bore of radius `b`
+/// along its axis, whose walls the mesh draws with a few sides. By hand it is the cone less the bore up to
+/// where the cone is as narrow, `h (1 - b / r)`, and less the tip above.
+#[test]
+fn reconstruct_keeps_a_cone_with_a_coarse_bore() {
+    let (r, h, b) = (8.2367, 20.8126, 1.6473);
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": r, "top_radius": 0, "height": h, "body_name": "Cone"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": b, "height": h + 2.0, "operation": "cut"}));
+    let exact = PI * (r * r * h / 3.0 - b * b * h * (1.0 - b / r) - b * b * h * b / r / 3.0);
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 1e-7 * exact, "the part itself: {got} against {exact}");
+    let path = std::env::temp_dir().join(format!("solidcraft-mesh-coarse-bore-{}.stl", std::process::id()));
+    run(&mut s, "file.export_stl", json!({"path": path, "chord": 0.4}));
+    run(&mut s, "doc.open", json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    let name = s.model.state().bodies[0].name.clone();
+    run(&mut s, "mesh.convert", json!({"body": name, "tolerance": "0.05 mm", "method": "reconstruct"}));
+    assert_no_errors(&s);
+    assert!(!s.model.state().bodies[0].body.is_mesh());
+    let got = volume(&mut s);
+    println!("coarse bore: {got} against {exact}, {:?}", s.model.results.last().unwrap().warning);
+    assert!((got - exact).abs() < 1e-3 * exact, "{got} against {exact}");
 }
 
 /// (#36372) Rings and rounded boxes come back from their own STL, coarse and fine. @bherbruck found these five refused,
