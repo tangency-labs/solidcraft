@@ -9742,6 +9742,54 @@ fn a_part_grounded_inside_a_captured_component_stays_across_opens_32931() {
     }
 }
 
+/// Two parts of a group nothing fixed holds, one captured, and a joint to a grounded part held
+/// from a later Capture Position (`Joint::starts_at`). Rolled back to between the two captures,
+/// both stand where they did before that joint, at each opening, and the save keeps the model
+/// cache (#32931): the joint was taken to place them already, and the carried part lost its start.
+#[test]
+fn a_carried_part_keeps_its_start_before_a_joint_held_from_a_later_capture_32931() {
+    for held in ["E:1", "B:1"] {
+        let mut s = carried_pair();
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        boxed_component(&mut s, "A", "root", true, 0.0);
+        boxed_component(&mut s, "D", "root", false, 300.0);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let between = s.doc.features.len();
+        run(&mut s, "occurrence.move", json!({"occurrence": "D:1", "translate": [0, 40, 0], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        let at = |s: &Session| ["B", "E"].map(|n| place(s, n, Vec3::ZERO));
+        let stood = at(&s);
+        // The joint holds the parts where they are, so it moves nothing and is put on the later
+        // marker by hand, in the design as it was before the joint.
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let marker = doc.features.last().unwrap().id;
+        run(&mut s, "joint.as_built", json!({"type": "rigid", "a": held, "b": "A:1", "name": "Hold"}));
+        let mut hold = s.doc.assembly.joints.iter().find(|j| j.name == "Hold").unwrap().clone();
+        hold.starts_at = Some(marker);
+        doc.assembly.joints.push(hold);
+        let mut s = Session::new(doc);
+        let stands = |s: &Session, when: &str| {
+            let now = at(s);
+            assert!(now.iter().zip(&stood).all(|(a, b)| near(*a, *b)), "{held}, {when}: {now:?}, not {stood:?}");
+            assert!(s.model.is_current(&s.doc), "{held}, {when}");
+        };
+        stands(&s, "opened");
+        run(&mut s, "timeline.rollback", json!({"position": between}));
+        stands(&s, "rolled back");
+        for open in 1..=3 {
+            let (saved, again) = saved_and_reopened(&mut s, "held-later");
+            assert!(saved.get("cache_not_saved").is_none(), "{held}, opening {open}: {saved}");
+            s = again;
+            stands(&s, &format!("rolled back, opening {open}"));
+        }
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        stands(&s, "at the end again");
+        let (saved, again) = saved_and_reopened(&mut s, "held-later-end");
+        assert!(saved.get("cache_not_saved").is_none(), "{held}, at the end: {saved}");
+        stands(&again, "at the end, opened again");
+    }
+}
+
 /// A joint of a group nothing fixed holds, driven after the capture and not captured itself
 /// (#32931): the refresh swung between the driven and the captured places and ended with a model
 /// of neither, so the save left its cache out and the drive was lost.
@@ -9755,9 +9803,12 @@ fn a_joint_driven_after_a_capture_in_a_loose_group_holds_and_its_cache_is_saved_
     run(&mut s, "joint.create", json!({"type": "revolute", "a": face("Eb", 125.0, "E:1"), "b": face("Db", 95.0, "D:1"), "name": "Turn"}));
     run(&mut s, "occurrence.move", json!({"occurrence": "D:1", "translate": [0, "d", 0], "axis": [0, 0, 1], "angle": "31 deg", "capture": false}));
     run(&mut s, "component.capture_position", json!({}));
+    let turned = |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Turn").unwrap().values[0];
     run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 3.1}));
+    assert!((turned(&s) - 3.1_f64.to_radians()).abs() < 1e-9, "driven to {}", turned(&s));
     assert!(s.model.is_current(&s.doc), "the model is the design's after the drive");
     let (saved, again) = saved_and_reopened(&mut s, "driven");
+    assert!((turned(&s) - 3.1_f64.to_radians()).abs() < 1e-9, "{} once saved", turned(&s));
     assert!(saved.get("cache_not_saved").is_none(), "{saved}");
     assert!(again.model.is_current(&again.doc));
 }
