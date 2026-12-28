@@ -4,7 +4,7 @@
 //!
 //! The handler (`cmd/motion_animation.rs`) reads its parameters from the raw JSON one after the
 //! other, so the contract reads the whole call in the same order and with the same messages:
-//! `path`, `width` and `height`, `fps`, `grid` and `axes`, what moves (an exploded `view` with
+//! `path`, `width` and `height`, `fps`, `grid` and `axes`, `grid_base_mm` and `grid_factor`, what moves (an exploded `view` with
 //! `back`, a `study`, or a `joint` with `from` and `to`), the `camera`, and `samples`, whose
 //! upper end follows from the frame size and the format. A key given as `null` is given, as the
 //! handler reads it. Keys the handler doesn't read in a case aren't read here either: `back` only
@@ -26,6 +26,7 @@ use serde_json::{Map, Value};
 
 use super::check::whole;
 use super::motion_analysis::StudyStop;
+use super::motion_play::UnmovedJoint;
 use super::types::not_blank_pattern;
 use solidcraft_viewport::Camera;
 
@@ -227,6 +228,7 @@ impl ExportAnimationParams {
             Some(v) => v.as_f64().filter(|n| n.is_finite() && (1.0..=50.0).contains(n)).ok_or("`fps` must be 1…50")?,
         };
         let (grid, axes) = (flag(o, "grid", true)?, flag(o, "axes", true)?);
+        ladder_fields(o)?;
         let background = o.get("background").map(parse_background).transpose()?;
         if format == OutputFormat::Gif && background == Some(AnimationBackground::Transparent) {
             return Err("transparent background requires a PNG directory or .apng file".into());
@@ -258,6 +260,17 @@ fn side(o: &Map<String, Value>, key: &str, default: u32) -> Result<u32, String> 
             .map(|n| n.round() as u32)
             .ok_or_else(|| format!("`{key}` must be 16…{MAX_SIDE} pixels")),
     }
+}
+
+/// `grid_base_mm` and `grid_factor`, left out for the default millimetre ladder.
+fn ladder_fields(o: &Map<String, Value>) -> Result<(), String> {
+    if let Some(v) = o.get("grid_base_mm") {
+        v.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or("`grid_base_mm` must be a positive finite number")?;
+    }
+    if let Some(v) = o.get("grid_factor") {
+        v.as_u64().filter(|n| (2..=10_000).contains(n)).ok_or("`grid_factor` must be 2…10000")?;
+    }
+    Ok(())
 }
 
 /// True or false, or `default` left out.
@@ -504,6 +517,19 @@ impl JsonSchema for ExportAnimationParams {
                 },
                 "grid": {"description": "Draw the ground grid. Default: true.", "type": "boolean", "default": true},
                 "axes": {"description": "Draw the origin's axes. Default: true.", "type": "boolean", "default": true},
+                "grid_base_mm": {
+                    "description": "The grid ladder's spacing at level 0, in millimetres. Default: 1. A positive finite number.",
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "default": 1
+                },
+                "grid_factor": {
+                    "description": "How many minor spaces make the next coarser grid line, 2…10000. Default: 10.",
+                    "type": "integer",
+                    "minimum": 2,
+                    "maximum": 10000,
+                    "default": 10
+                },
                 "background": {
                     "description": "Frame backdrop: `\"light\"` (default), `\"dark\"`, `\"transparent\"` (PNG folder or `.apng` only), \
                         `[r, g, b]` solid colour (0…255), or `{top, bottom, middle?}` gradient.",
@@ -638,6 +664,10 @@ pub struct AnimationExported {
     pub stop: StudyStop,
     /// Where two parts in a contact set touched and stopped the motion, or `null`.
     pub stopped_by_contact: Option<Map<String, Value>>,
+    /// The driven joints that can move nothing, each with why, as `motion.play` names them: the
+    /// frames show them standing still.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmoved: Vec<UnmovedJoint>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

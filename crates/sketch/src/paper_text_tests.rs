@@ -230,6 +230,26 @@ fn a_line_falls_back_per_character_at_the_same_em_on_its_baseline() {
     assert_eq!(runs.iter().map(|r| r.text.len()).sum::<usize>(), "Size \u{30c6}\u{30b9}\u{30c8} 12 A".len());
 }
 
+/// #42133: a symbol the text's font lacks is set in another font alone. The spaces, digits and
+/// marks after it are back in the text's own font, also where the other font has them; only a letter
+/// keeps them in its font.
+#[test]
+fn a_symbol_from_another_font_does_not_keep_the_digits_after_it() {
+    let own_first = |text: &str| {
+        let (runs, fonts) = set_mixed(text, None, "");
+        let own = fonts.iter().find(|f| f.postscript_name.starts_with("Liberation")).map(|f| f.id);
+        runs.into_iter().map(|r| (r.text, Some(r.font) == own)).collect::<Vec<_>>()
+    };
+    let expect = |parts: &[(&str, bool)]| parts.iter().map(|(text, own)| ((*text).to_owned(), *own)).collect::<Vec<_>>();
+    assert_eq!(
+        own_first("\u{2605} 11.00 \u{2605}\u{3012} 6.50"),
+        expect(&[("\u{2605}", false), (" 11.00 ", true), ("\u{2605}\u{3012}", false), (" 6.50", true)])
+    );
+    assert_eq!(own_first("M6 \u{3012} 10"), expect(&[("M6 ", true), ("\u{3012}", false), (" 10", true)]));
+    assert_eq!(own_first("\u{30c6}\u{2605} 12"), expect(&[("\u{30c6}\u{2605} 12", false)]), "a letter leads");
+    assert_eq!(own_first("\u{2605}\u{30c6} 12"), expect(&[("\u{2605}\u{30c6} 12", false)]), "a letter follows the symbol");
+}
+
 /// Fonts of different units per em: the same em on paper.
 #[test]
 fn a_fallback_takes_the_em_of_the_text_font() {
@@ -372,6 +392,50 @@ fn indic_and_lao_lists_precede_directory_scan_and_name_the_script() {
     // Web has no bundled Indic or Lao fonts: refused with WEB_COVERS instead of returning FontPending.
     let e = paper_text_in(&[], "\u{0915}", None, "hi", AT, 5.0, 0.0, &TextStyle::default()).unwrap_err().to_string();
     assert!(e.contains("no glyph for") && e.contains(crate::fonts::fallback::WEB_COVERS), "{e}");
+}
+
+/// A font's bytes with its `OS/2` style saying bold.
+fn emboldened(mut bytes: Vec<u8>) -> Vec<u8> {
+    let tables = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let os2 = (0..tables).map(|table| 12 + 16 * table).find(|&record| &bytes[record..record + 4] == b"OS/2").unwrap();
+    let at = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().unwrap()) as usize;
+    // The low byte of `fsSelection`: bold on, regular off.
+    bytes[at + 63] = (bytes[at + 63] | 0x20) & !0x40;
+    bytes
+}
+
+/// The file the search finds for `ch` in a style, by its name.
+fn styled(folder: &Folder, han: Han, bold: bool, italic: bool, ch: char) -> Option<String> {
+    let answer = crate::fonts::fallback::answers(&[Query::new(&folder.dirs(), han, bold, italic, ch)], true).unwrap().remove(0);
+    answer.map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+}
+
+/// `Sans-Bold.ttf` sorts before `Sans.ttf`: the last resort still takes the face in the style asked
+/// for, and another one only when that is all there is.
+#[test]
+fn the_last_resort_takes_a_face_in_the_style_asked_for() {
+    let folder = Folder::new("style", &["Sans.ttf"]);
+    std::fs::write(folder.0.join("Sans-Bold.ttf"), emboldened(gothic())).unwrap();
+    assert_eq!(folder.found(Han::SimplifiedChinese, 'A').as_deref(), Some("Sans.ttf"));
+    // No italic face: the upright Regular is nearer than the Bold that sorts first.
+    assert_eq!(styled(&folder, Han::SimplifiedChinese, false, true, 'A').as_deref(), Some("Sans.ttf"));
+    assert_eq!(styled(&folder, Han::SimplifiedChinese, true, true, 'A').as_deref(), Some("Sans-Bold.ttf"));
+    let bold = Folder::new("style-bold-only", &[]);
+    std::fs::write(bold.0.join("Sans-Bold.ttf"), emboldened(gothic())).unwrap();
+    assert_eq!(bold.found(Han::SimplifiedChinese, 'A').as_deref(), Some("Sans-Bold.ttf"));
+}
+
+/// Linux's Noto Sans CJK is on the Hangul list: without it the search took the collection that
+/// sorts first, the Bold one.
+#[test]
+fn hangul_is_set_from_noto_sans_cjk_regular() {
+    let folder = Folder::new("noto-cjk", &[]);
+    let korean = std::fs::read(repo_font("noto-sans-kr/NotoSansKR-Regular.otf")).unwrap();
+    std::fs::write(folder.0.join("NotoSansCJK-Bold.ttc"), emboldened(korean.clone())).unwrap();
+    std::fs::write(folder.0.join("NotoSansCJK-Regular.ttc"), korean).unwrap();
+    assert_eq!(folder.found(Han::Korean, '\u{d55c}').as_deref(), Some("NotoSansCJK-Regular.ttc"));
+    assert_eq!(styled(&folder, Han::Korean, true, false, '\u{d55c}').as_deref(), Some("NotoSansCJK-Bold.ttc"));
+    assert_eq!(styled(&folder, Han::Korean, true, true, '\u{d55c}').as_deref(), Some("NotoSansCJK-Bold.ttc"));
 }
 
 /// A right-to-left line in a font with no Hebrew: its letters come from one that has them, shaped,
@@ -656,16 +720,26 @@ fn the_status_names_what_fell_back_and_looks_for_nothing() {
 
 #[test]
 fn hole_callout_symbols_are_searchable_paper_text_without_installed_fonts() {
-    let callout = "⌴ Ø12 ↧ 4\n⌵ Ø10 × 90°";
+    let callout = "⌴ ⌀12 ↧ 4\n⌵ ⌀10 × 90°";
     let style = TextStyle::default();
     let (runs, fonts) = mixed(paper_text_in(&[], callout, None, "", AT, 5.0, 0.0, &style).unwrap().unwrap());
     let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
     assert_eq!(symbols.embed, Embed::Subset);
-    assert_eq!(symbols.glyphs.len(), 3);
+    assert_eq!(symbols.glyphs.len(), 4);
     assert!(symbols.glyphs.values().all(|glyph| !glyph.outline.is_empty()));
     let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
-    assert_eq!(text, "⌴↧⌵");
+    assert_eq!(text, "⌴⌀↧⌵⌀");
     assert!(fonts.iter().any(|font| font.family == "Liberation Sans"));
+}
+
+#[test]
+fn diameter_needs_no_font_search_and_keeps_the_letter_o_with_stroke_distinct() {
+    let folder = Folder::new("diameter", &[]);
+    let (runs, fonts) = mixed(paper_text_now(&folder.dirs(), "Ø ⌀12", None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap().unwrap());
+    let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
+    let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
+    assert_eq!(text, "⌀");
+    assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<String>(), "Ø ⌀12");
 }
 
 /// No font folders, as in the browser: each script the web covers waits for its own font, is set by
@@ -1163,8 +1237,7 @@ fn a_long_right_to_left_run_splits_at_whole_clusters_without_moving_glyphs() {
     assert!(runs.iter().flat_map(|run| &run.clusters).any(|cluster| cluster.glyphs.len() > 1));
 }
 
-/// The marks dimensions and tolerances write that the built-in font has are set as its own glyphs,
-/// never its missing-glyph box: Ø ° ± ′ ″ × ≤ ≥ (#4890 B3b).
+/// The built-in font still sets the Ø in older notes and the marks ° ± ′ ″ × ≤ ≥ (#4890 B3b).
 #[test]
 fn dimension_marks_are_the_built_in_fonts_own_glyphs() {
     let (runs, font) = set("\u{d8}12 30\u{b0} \u{b1}0.1 5\u{2032} 7\u{2033} 2\u{d7} \u{2264} \u{2265}", &TextStyle::default());
@@ -1233,6 +1306,80 @@ fn a_wrapped_line_measures_its_fallback_words_in_their_font() {
     let joined = texts(&wrapped).join("\n");
     let measured = mixed(wrapped.set(AT, 0.0).unwrap().unwrap());
     assert_eq!(measured, mixed(paper_text_in(&repo_fonts(), &joined, None, "ja", AT, 5.0, 0.0, &plain).unwrap().unwrap()));
+}
+
+/// The next number below `n` of a repeatable random order.
+fn next_of(seed: &mut u64, n: usize) -> usize {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 7;
+    *seed ^= *seed << 17;
+    (*seed % n as u64) as usize
+}
+
+/// A title block's rows break Japanese and Chinese between any two characters (#22084), so a text with no
+/// spaces fills the rows its cell has; none starts with a mark that closes or belongs to what it follows, nor
+/// ends with one that opens. Notes and tables break between words only, as before.
+#[test]
+fn rows_break_between_chinese_and_japanese_characters_as_their_marks_allow() {
+    let plain = TextStyle::default();
+    let fonts = PaperFonts::in_dirs(repo_fonts(), "", "ja", true);
+    for text in
+        ["指示なき寸法の普通公差は、JIS B 0405-mによる。ショットの面は「Ra 6.3」とする。", "未注公差按GB/T 1804-m级；锐边去毛刺（0.2～0.5）。"]
+    {
+        let words = fonts.lines(text, 2.5, Some(30.0), &plain).unwrap();
+        assert_eq!(
+            texts(&words),
+            paper_lines_in(&repo_fonts(), text, None, "ja", 2.5, Some(30.0), &plain)
+                .unwrap()
+                .lines
+                .iter()
+                .map(|(t, _)| t.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(words.lines.iter().any(|(_, wide)| *wide > 30.0), "between words only, a row is too wide: {words:?}");
+        for width in [15.0, 20.0, 30.0, 45.0, 60.0] {
+            let rows = fonts.rows(text, 2.5, width, &plain).unwrap();
+            let letters = |t: &str| t.replace(' ', "");
+            assert_eq!(letters(&texts(&rows).concat()), letters(text), "{width}");
+            for (row, wide) in &rows.lines {
+                assert!(*wide <= width, "{width}: `{row}` is {wide} wide");
+                assert!(!row.starts_with(['、', '。', '；', '）', '」', 'ョ', 'ッ', '～']), "{width}: {row}");
+                assert!(!row.ends_with(['「', '（']), "{width}: {row}");
+            }
+            // As full as they go: a row's rest and the next one's first word or character are too wide for it.
+            for pair in rows.lines.windows(2) {
+                let first = pair[1].0.chars().take_while(|c| *c != ' ').take(12).collect::<String>();
+                assert!(fonts.lines(&format!("{}{first}", pair[0].0), 2.5, None, &plain).unwrap().lines[0].1 > width, "{width}: {pair:?}");
+            }
+            rows.set_with_flow(AT, 0.0).unwrap();
+        }
+    }
+}
+
+/// Where a language has spaces, a title block's rows are the ones notes and saved drawings have, however many
+/// words a row takes (#22084). Lao has none and needs a dictionary: it isn't broken inside a word.
+#[test]
+fn rows_of_words_are_those_that_notes_have() {
+    let plain = TextStyle::default();
+    let words = ["A", "of", "bracket", "left-hand", "0.05", "\u{5e9}\u{5dc}\u{5d5}\u{5dd}", "\u{ac00}\u{ac01}", "Wm", "i"];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let fonts = PaperFonts::in_dirs(repo_fonts(), "", "", true);
+    for _ in 0..150 {
+        let text: String = (0..next_of(&mut seed, 60))
+            .map(|_| format!("{}{}", words[next_of(&mut seed, words.len())], [" ", "  ", "\n"][next_of(&mut seed, 9) / 4]))
+            .collect();
+        let width = [0.0, 6.0, 15.0, 40.0, 200.0][next_of(&mut seed, 5)];
+        let (rows, lines) = (fonts.rows(&text, 2.5, width, &plain).unwrap(), fonts.lines(&text, 2.5, Some(width), &plain).unwrap());
+        assert_eq!((rows.lines, rows.source_spans), (lines.lines, lines.source_spans), "{text:?} {width}");
+    }
+    assert!(!super::breaks_between('\u{e81}', '\u{e9a}') && !super::breaks_between('\u{ac00}', '\u{ac01}') && !super::breaks_between('a', 'b'));
+    assert!(
+        super::breaks_between('面', '粗')
+            && super::breaks_between('。', 'A')
+            && super::breaks_between('m', '级')
+            && !super::breaks_between('a', '。')
+            && !super::breaks_between('「', 'A')
+    );
 }
 
 /// Measuring refuses what setting would, and a width that isn't a number (#4890 B3b).

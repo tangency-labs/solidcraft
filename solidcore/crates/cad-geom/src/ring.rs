@@ -142,6 +142,20 @@ impl<P: Planar> Ring<P> {
             .sum::<f64>()
     }
 
+    /// Nonzero containment: directed crossings of a ray from `p` along +x.
+    /// Unlike even-odd containment, an area covered twice in the same direction stays inside.
+    pub fn contains_nonzero(&self, p: P) -> bool {
+        let (px, py) = p.xy();
+        let mut winding = 0i64;
+        for (a, b) in self.edges() {
+            let ((ax, ay), (bx, by)) = (a.xy(), b.xy());
+            if (ay > py) != (by > py) && px < ax + (py - ay) / (by - ay) * (bx - ax) {
+                winding += if by > ay { 1 } else { -1 };
+            }
+        }
+        winding != 0
+    }
+
     /// Even-odd containment: whether a ray from `p` along +x crosses the ring an odd number of
     /// times.
     pub fn contains(&self, p: P) -> bool {
@@ -170,6 +184,47 @@ impl Ring<Vec3> {
             .fold(Vec3::ZERO, |s, (a, b)| s + (*a - o).cross(*b - o))
             * 0.5
     }
+}
+
+/// A mesh file's polygon seen flat and counter-clockwise, when a fan of triangles about its first
+/// corner does not fill it: a concave face, such as an L, whose fan covers the notch and folds back.
+/// The coordinates are two of the corners' own three, so nothing is rounded; the view is slanted
+/// when the polygon is, which moves no triangle across the outline.
+///
+/// `None` when the fan is right (every convex polygon, and a concave one whose first corner sees all
+/// the others), and for a polygon with fewer than four corners, no area or a corner not finite.
+#[must_use]
+pub fn outline_a_fan_leaves(polygon: &[Vec3]) -> Option<Vec<[f64; 2]>> {
+    let (&o, rest) = polygon.split_first()?;
+    if rest.len() < 3 {
+        return None;
+    }
+    let fan = || {
+        rest.iter()
+            .zip(rest.iter().skip(1))
+            .map(|(a, b)| (*a - o).cross(*b - o))
+    };
+    let normal = fan().fold(Vec3::ZERO, |s, n| s + n);
+    let whole = normal.dot(normal);
+    if !(whole > 0.0 && whole.is_finite()) {
+        return None;
+    }
+    // Rounding turns a triangle whose corners are in line by far less than this share of the face.
+    if fan().all(|n| n.dot(normal) >= -1e-9 * whole) {
+        return None;
+    }
+    let (x, y, z) = (normal.x.abs(), normal.y.abs(), normal.z.abs());
+    let flat = |p: &Vec3| {
+        let (u, v, up) = if z >= x && z >= y {
+            (p.x, p.y, normal.z)
+        } else if y >= x {
+            (p.z, p.x, normal.y)
+        } else {
+            (p.y, p.z, normal.x)
+        };
+        if up > 0.0 { [u, v] } else { [v, u] }
+    };
+    Some(polygon.iter().map(flat).collect())
 }
 
 /// [`Ring::edges`] of items held elsewhere, for a type that keeps a closed ring in a field of its
@@ -224,6 +279,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nonzero_contains_keeps_twice_covered_regions() {
+        let square = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+        let twice: Ring<_> = square.into_iter().chain(square).collect();
+        assert!(!twice.contains([1.0, 1.0]));
+        assert!(twice.contains_nonzero([1.0, 1.0]));
+        assert!(!twice.contains_nonzero([3.0, 1.0]));
+        let reversed: Ring<_> = twice.iter().rev().copied().collect();
+        assert!(reversed.contains_nonzero([1.0, 1.0]));
+        let cancelled: Ring<_> = square.into_iter().chain(square.into_iter().rev()).collect();
+        assert!(!cancelled.contains_nonzero([1.0, 1.0]));
+    }
+
+    #[test]
     fn a_ring_closes_and_a_path_does_not() {
         assert_eq!(
             Ring::from([1, 2, 3]).edges().collect::<Vec<_>>(),
@@ -243,6 +311,56 @@ mod tests {
             vec![(&3, &1, &2), (&1, &2, &3), (&2, &3, &1)]
         );
         assert_eq!(Ring::<u8>::default().corners().count(), 0);
+    }
+
+    /// An L of area 3 in the planes across each axis and a slanted one, either way round, from each
+    /// of its corners: a fan fills it only from the outer corner and the notch's, which see all the
+    /// others. From the rest the outline comes back counter-clockwise with its corners in order.
+    #[test]
+    fn a_fan_leaves_the_outline_of_a_concave_polygon() {
+        let ell = [
+            [0.0, 0.0],
+            [2.0, 0.0],
+            [2.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 2.0],
+            [0.0, 2.0],
+        ];
+        let planes: [fn([f64; 2]) -> Vec3; 4] = [
+            |[u, v]| Vec3::new(u, v, 5.0),
+            |[u, v]| Vec3::new(v, 5.0, u),
+            |[u, v]| Vec3::new(5.0, u, v),
+            |[u, v]| Vec3::new(u, v, 0.5 * u + 0.25 * v),
+        ];
+        for place in planes {
+            for backwards in [false, true] {
+                for start in 0..ell.len() {
+                    let mut polygon: Vec<Vec3> = (0..ell.len())
+                        .map(|k| place(ell[(start + k) % 6]))
+                        .collect();
+                    if backwards {
+                        polygon[1..].reverse();
+                    }
+                    let outline = outline_a_fan_leaves(&polygon);
+                    assert_eq!(outline.is_some(), start % 3 != 0, "{start} {backwards}");
+                    if let Some(outline) = outline {
+                        assert_eq!(outline.len(), 6);
+                        assert_eq!(Ring::from(outline).signed_area(), 3.0);
+                    }
+                }
+            }
+        }
+        // Convex ones, a corner in line with its neighbours, too few corners, no area, not finite.
+        let flat = |points: &[[f64; 2]]| {
+            let points: Vec<Vec3> = points.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect();
+            outline_a_fan_leaves(&points)
+        };
+        assert!(flat(&[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]).is_none());
+        assert!(flat(&[[0.0, 0.0], [0.1, 0.1], [0.3, 0.3], [0.0, 1.0]]).is_none());
+        assert!(flat(&[[0.0, 0.0], [2.0, 0.0], [0.5, 0.5]]).is_none());
+        assert!(flat(&[[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]]).is_none());
+        assert!(flat(&[[0.0, 0.0], [1.0, 0.0], [f64::NAN, 1.0], [0.0, 1.0]]).is_none());
+        assert!(flat(&[]).is_none());
     }
 
     #[test]

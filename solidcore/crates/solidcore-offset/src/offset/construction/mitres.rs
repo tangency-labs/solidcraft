@@ -42,20 +42,25 @@ use solidcore_kernel::curve::curve::{Curve, CurveKind};
 use solidcore_kernel::curve::ellipse::{Ellipse, EllipseOptions};
 use solidcore_kernel::curve::line::Line;
 use solidcore_kernel::error::offset::OffsetFailure;
-use solidcore_kernel::error::{Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT};
+use solidcore_kernel::error::{
+    ErrorKind, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT,
+};
 use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
+use solidcore_kernel::geom::geom_utility::p2::ContinuityType;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::vector2d::Point2;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{EFF_ZERO_SQRT, PI};
+use solidcore_kernel::nurbs::crv_adv::p1::CurveEnd;
 use solidcore_kernel::nurbs::knots::Side;
 use solidcore_kernel::offset::construction::sheets::SheetClass;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
 use solidcore_kernel::surface::surface::p4::NoObject;
+use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::{
-    edgeuse::p1 as eu1, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId,
+    edge, edgeuse::p1 as eu1, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId,
 };
 
 use self::edges::{
@@ -65,7 +70,7 @@ use self::edges::{
     trim_curve_between_points, StepWallSurface,
 };
 use self::sheets::{build_offset_sheets, PreparedSheet, SheetPlan};
-use self::vertices::solve_vertex_mitre;
+use self::vertices::{corner_has_a_point, solve_vertex_mitre};
 
 pub use self::verify::{ClosednessDefect, ClosednessReport};
 
@@ -333,6 +338,10 @@ pub struct RawOffsetSurface {
     /// solved by the vertex graph instead (the construction's path before the convention), each
     /// with its cause. Empty where every lamina corner was solved by the convention.
     pub vertex_graph_corners: Vec<VertexGraphCorner>,
+    /// A thicken's unmoved sheets whose extension failed, so they keep their face's own domain
+    /// (an aid to the proof only, tangency-labs/solidcraft#32027): each with the failure's
+    /// kind and the operation it came from, for a gap on such a sheet to name as its cause.
+    pub unextended: Vec<(FaceId, SheetSide, ErrorKind, &'static str)>,
 }
 
 /// A lamina corner solved by the vertex graph because the convention (α) could not solve it
@@ -362,7 +371,9 @@ impl RawOffsetSurface {
     }
 }
 
-const OP: &str = "offset::construction::mitres";
+/// The operation S2's own failures name (the joined sheet offset names a lamina corner's cause
+/// by it too).
+pub(super) const OP: &str = "offset::construction::mitres";
 
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
@@ -404,6 +415,59 @@ fn extend_offset_candidate(
             Ok((full, full_ivl))
         }
         _ => Ok((curve.clone(), ivl)),
+    }
+}
+
+/// A step wall's rail, `curve` over `ivl`, reaching `reach` past each end so it reaches the
+/// mitre vertices it is trimmed to (taken as S2 solved them, never solved again here):
+/// [`extend_offset_candidate`]'s lines and circles, and an open B-spline rail (a curved face's
+/// free edge, #32027) that runs over its whole curve, continued along its end tangents (G1).
+/// The sheet the rail lies on is extended ruled, along the same tangents where the rail
+/// crosses its domain's edge, so the continued rail runs on into the extension where the mitre
+/// meets it. A rail over part of its curve (the curve goes on past the edge, not along the
+/// sheet) or a closed one (ends within `tol`) is left as it is; so is one whose extension the
+/// B-spline refuses. The closedness check reports a rail that then falls short of its vertex,
+/// and the joined offset says so; a cancellation stops.
+///
+/// # Errors
+///
+/// Those of [`extend_offset_candidate`] and of evaluating the rail.
+fn extend_step_rail(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+    reach: f64,
+    tol: f64,
+) -> Result<(Curve, Extent1d)> {
+    let CurveKind::BSpline(bsp) = curve.kind() else {
+        return extend_offset_candidate(k, curve, ivl, reach);
+    };
+    let natural = curve.natural_interval();
+    let slack = natural.length().abs() * 1e-9;
+    let whole =
+        (ivl.min() - natural.min()).abs() <= slack && (ivl.max() - natural.max()).abs() <= slack;
+    let start = curve.evaluate_point(k, ivl.min())?;
+    let end = curve.evaluate_point(k, ivl.max())?;
+    let reaches = reach.is_finite() && reach > 0.0;
+    if !(whole && reaches) || start.distance(end) <= tol {
+        return Ok((curve.clone(), ivl));
+    }
+    let both = bsp
+        .create_extended_curve_by_distance(reach, CurveEnd::Start, ContinuityType::G1)
+        .and_then(|grown| match grown {
+            Some(grown) => {
+                grown.create_extended_curve_by_distance(reach, CurveEnd::End, ContinuityType::G1)
+            }
+            None => Ok(None),
+        });
+    match both {
+        Ok(Some(grown)) => {
+            let grown = Curve::from(grown);
+            let grown_ivl = grown.natural_interval();
+            Ok((grown, grown_ivl))
+        }
+        Err(e @ SolidError::Cancelled { .. }) => Err(e),
+        Ok(None) | Err(_) => Ok((curve.clone(), ivl)),
     }
 }
 
@@ -502,7 +566,10 @@ struct PendingSharedEdge {
     expected_quarter: Point3,
     expected_tangent_line: Option<(Point3, Vec3)>,
     edge_tol: f64,
+    /// Empty for a sharp mitre until every corner is known to have a point (step 6).
     candidates: Vec<(Curve, Extent1d)>,
+    /// How long the original edge is between its ends, at least 1.
+    span: f64,
 }
 
 /// Pending step wall connecting two rails (`sheet_a` and `sheet_b`) along an original edge.
@@ -762,6 +829,88 @@ fn surface_normal_near(
         .unitize()
 }
 
+/// Whether two faces of the sheet `brep` meet across an edge Stage S2 classifies sharp for the
+/// thicken from `0` to `distance` (tangency-labs/solidcraft#32027): the edges' fast sampled
+/// test ([`edges::brep_turns_sharply`]) is a witness when it finds one, and an edge it passes
+/// is classified as S2 classifies it ([`classify_edge_pair`], whose whole-edge tangency proof
+/// catches a face that tilts between the samples) on the `distance` side's sheets. A sheet with
+/// such an edge is one the joined sheet offset joins; one without offsets face by face.
+///
+/// # Errors
+///
+/// S1's refusals for the faces at `distance` (`Folds`, `NotCertified`, ...), kernel
+/// cancellation and topology errors.
+pub fn sheet_meets_sharply(
+    k: &Kernel,
+    brep: &mut Brep,
+    distance: f64,
+    options: &MitreOptions,
+) -> Result<bool> {
+    if edges::brep_turns_sharply(k, brep, options.tangency_tol_rad)? {
+        return Ok(true);
+    }
+    // No edge two faces share (a single face): nothing to prove, and no sheets to build.
+    let mut shared = false;
+    for e in bp1::edges(brep, None)? {
+        if edge::faces(brep, e, None)?.len() >= 2 {
+            shared = true;
+            break;
+        }
+    }
+    if !shared {
+        return Ok(false);
+    }
+    let tol = brep.tolerance();
+    let spec = OffsetSpec::Thicken {
+        d1: 0.0,
+        d2: distance,
+    };
+    let plan = build_offset_sheets(k, brep, &spec, options)?;
+    let side = if distance > 0.0 {
+        SheetSide::Forward
+    } else {
+        SheetSide::Reversed
+    };
+    let mut seen = BTreeSet::new();
+    for sheet_a in plan.sheets.iter().filter(|s| s.side == side) {
+        k.check_cancelled(OP)?;
+        for lu in brep.faceuse(sheet_a.source_faceuse)?.loopuses.clone() {
+            if !loopuse::is_edge_loopuse(brep, lu)? {
+                continue;
+            }
+            for eu_a in eu1::loopuse_edgeuses(brep, lu)? {
+                let (Some(e), Some(eu_b)) = (eu1::edge(brep, eu_a)?, eu1::radial(brep, eu_a)?)
+                else {
+                    continue;
+                };
+                let Some(fb) = eu1::face(brep, eu_b)? else {
+                    continue;
+                };
+                if fb == sheet_a.source_face || !seen.insert(e) {
+                    continue;
+                }
+                let Some(sheet_b) = plan
+                    .by_face
+                    .get(&(fb, side))
+                    .and_then(|id| plan.sheets.get(id.0))
+                else {
+                    continue;
+                };
+                let eu_b = if eu1::faceuse(brep, eu_b)? == Some(sheet_b.source_faceuse) {
+                    eu_b
+                } else {
+                    eu1::mate(brep, eu_b)?.unwrap_or(eu_b)
+                };
+                let kind = classify_edge_pair(k, brep, eu_a, eu_b, sheet_a, sheet_b, tol, options)?;
+                if matches!(kind, MitreKind::Sharp | MitreKind::AcrossSpine) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Builds the closed, oriented Stage S2 raw offset surface `Σ` for `brep` under `spec`, and
 /// certifies closedness (`∂Σ = 0` and geometric curve-on-surface incidence) via
 /// [`RawOffsetSurface::verify_closed`] before returning.
@@ -772,6 +921,33 @@ fn surface_normal_near(
 /// missing `ApexCap` support on outward pointed cones, or [`OffsetFailure::NotCertified`] /
 /// [`OffsetFailure::Defect`] when any corner or loop cannot be certified closed.
 pub fn build_raw_offset_surface(
+    k: &Kernel,
+    brep: &mut Brep,
+    spec: &OffsetSpec,
+    options: &MitreOptions,
+) -> Result<RawOffsetSurface> {
+    let raw = assemble_raw_offset_surface(k, brep, spec, options)?;
+
+    // 11. Self-certify before returning: never return an unclosed or uncertified `Σ`.
+    let report = raw.verify_closed(k)?;
+    if !report.is_closed() {
+        return Err(failed(OffsetFailure::Defect {
+            why: "built raw offset surface failed certified closedness verification",
+        }));
+    }
+
+    Ok(raw)
+}
+
+/// Steps 1 to 10 of [`build_raw_offset_surface`]: `Σ` as built, not yet certified closed. A
+/// caller that reads the [`RawOffsetSurface::verify_closed`] report itself (the joined sheet
+/// offset, #32027, which says where `Σ` is open) takes it from here; every other caller takes
+/// [`build_raw_offset_surface`].
+///
+/// # Errors
+///
+/// Those of [`build_raw_offset_surface`] but the closedness check's.
+pub(crate) fn assemble_raw_offset_surface(
     k: &Kernel,
     brep: &mut Brep,
     spec: &OffsetSpec,
@@ -941,9 +1117,9 @@ pub fn build_raw_offset_surface(
                     .max(tol * 100.0)
                     * 4.0;
                 let (rail_a_curve, rail_a_ivl) =
-                    extend_offset_candidate(k, &off_top.curve, off_top.interval, step_reach)?;
+                    extend_step_rail(k, &off_top.curve, off_top.interval, step_reach, tol)?;
                 let (rail_b_curve, rail_b_ivl) =
-                    extend_offset_candidate(k, &off_bot.curve, off_bot.interval, step_reach)?;
+                    extend_step_rail(k, &off_bot.curve, off_bot.interval, step_reach, tol)?;
 
                 let rail_top_id = MitreEdgeId(next_edge_idx);
                 next_edge_idx += 1;
@@ -1080,9 +1256,9 @@ pub fn build_raw_offset_surface(
                     .max(tol * 100.0)
                     * 4.0;
                 let (rail_a_curve, rail_a_ivl) =
-                    extend_offset_candidate(k, &off_a.curve, off_a.interval, step_reach)?;
+                    extend_step_rail(k, &off_a.curve, off_a.interval, step_reach, tol)?;
                 let (rail_b_curve, rail_b_ivl) =
-                    extend_offset_candidate(k, &rail_b_raw, rail_b_raw_ivl, step_reach)?;
+                    extend_step_rail(k, &rail_b_raw, rail_b_raw_ivl, step_reach, tol)?;
 
                 let rail_a_id = MitreEdgeId(next_edge_idx);
                 next_edge_idx += 1;
@@ -1189,22 +1365,15 @@ pub fn build_raw_offset_surface(
                 | MitreKind::CornerStep
                 | MitreKind::ApexCap => None,
             };
+            let span = brep
+                .vertex(vs)?
+                .point
+                .distance(brep.vertex(ve)?.point)
+                .max(1.0);
             let (candidates, edge_tol) = match kind {
                 MitreKind::Sharp | MitreKind::AcrossSpine => {
-                    let p0 = brep.vertex(vs)?.point;
-                    let p1 = brep.vertex(ve)?.point;
-                    let span = p0.distance(p1).max(1.0);
-                    let cands = sharp_mitre_curves(
-                        k,
-                        &sheet_a,
-                        &sheet_b,
-                        expected_mid,
-                        span,
-                        tol,
-                        options,
-                    )?;
                     let etol = sheet_a.tolerance.max(sheet_b.tolerance).max(tol);
-                    (cands, etol)
+                    (Vec::new(), etol)
                 }
                 MitreKind::TangentSame
                 | MitreKind::Seam
@@ -1299,11 +1468,39 @@ pub fn build_raw_offset_surface(
                 expected_tangent_line,
                 edge_tol,
                 candidates,
+                span,
             });
         }
     }
 
-    // 6. Solve every vertex corner (rank-1/rank-2, k = 3, and k >= 4 vertex mitre graphs).
+    // 6. The sharp mitres' curves, the slow part on curved faces: traced only once no corner is
+    //    refused by its faces' planes alone, which would throw them all away.
+    for (ckey, sids) in &vertex_sheets {
+        // (a corner of two sheets may still be a lamina corner, which has its own solve)
+        if sids.len() < 3 {
+            continue;
+        }
+        let sheets: Vec<&PreparedSheet> = sids
+            .iter()
+            .filter_map(|sid| plan.sheets.get(sid.0))
+            .collect();
+        corner_has_a_point(k, brep.vertex(ckey.vertex)?.point, &sheets, tol)?;
+    }
+    for se in &mut shared_edges {
+        if !matches!(se.kind, MitreKind::Sharp | MitreKind::AcrossSpine) {
+            continue;
+        }
+        k.check_cancelled(OP)?;
+        let (Some(sheet_a), Some(sheet_b)) =
+            (plan.sheets.get(se.sheet_a.0), plan.sheets.get(se.sheet_b.0))
+        else {
+            continue;
+        };
+        se.candidates =
+            sharp_mitre_curves(k, sheet_a, sheet_b, se.expected_mid, se.span, tol, options)?;
+    }
+
+    // 7. Solve every vertex corner (rank-1/rank-2, k = 3, and k >= 4 vertex mitre graphs).
     let mut corner_shared_edges: BTreeMap<CornerKey, Vec<usize>> = BTreeMap::new();
     for (idx, se) in shared_edges.iter().enumerate() {
         corner_shared_edges
@@ -1482,7 +1679,7 @@ pub fn build_raw_offset_surface(
         corner_vertex_ids.get(&ckey)?.get(idx).copied()
     };
 
-    // 7. Finalize trimmed MitreEdges for shared edges and step walls.
+    // 8. Finalize trimmed MitreEdges for shared edges and step walls.
     let mut final_edges: BTreeMap<MitreEdgeId, MitreEdge> = BTreeMap::new();
     for ee in extra_edges {
         final_edges.insert(ee.id, ee);
@@ -1863,10 +2060,23 @@ pub fn build_raw_offset_surface(
             },
         );
 
+        // A thicken's plane or cone wall runs past its rails by the boundary margin, so each
+        // rail and end ruling lies inside its domain for the incidence proof (#32027), on the
+        // same exact surface, so it keeps the wall's recorded tolerance; a ruled B-spline wall
+        // is left as it is built.
         let StepWallSurface {
             surface: wall_surf,
             tolerance: wall_tol,
         } = build_step_wall_surface(k, &ra_c, ra_ivl, &rb_c, rb_ivl, tol)?;
+        let wall_surf = if plan.is_thicken
+            && matches!(
+                wall_surf.kind(),
+                SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
+            ) {
+            sheets::extend_analytic_surface(k, &wall_surf, sheets::boundary_margin(tol))?
+        } else {
+            wall_surf
+        };
         let wall_dom = wall_surf.natural_uv_domain_with_nurb(k)?;
         let outward_reversed = step_wall_outward_reversed(
             k, &wall_surf, &wall_dom, &ra_c, ra_ivl, &rb_c, rb_ivl, tol,
@@ -1939,7 +2149,7 @@ pub fn build_raw_offset_surface(
         }
     }
 
-    // 8. Assemble dense edge vector (strictly indexed 0..N by MitreEdgeId).
+    // 9. Assemble dense edge vector (strictly indexed 0..N by MitreEdgeId).
     let mut out_edges: Vec<MitreEdge> = Vec::new();
     for idx in 0..next_edge_idx {
         if let Some(e) = final_edges.remove(&MitreEdgeId(idx)) {
@@ -1947,7 +2157,7 @@ pub fn build_raw_offset_surface(
         }
     }
 
-    // 9. Assemble trimmed loops for every surviving offset sheet, splicing in any `VertexGraph`
+    // 10. Assemble trimmed loops for every surviving offset sheet, splicing in any `VertexGraph`
     //    or unbalanced `StepWall` ruling edges wherever consecutive loop edges differ at vertices.
     let mut out_sheets: Vec<TrimmedSheet> = Vec::new();
     for sheet in &plan.sheets {
@@ -2053,22 +2263,17 @@ pub fn build_raw_offset_surface(
         }
     }
 
-    let raw = RawOffsetSurface {
+    Ok(RawOffsetSurface {
         tolerance: tol,
         sheets: out_sheets,
         edges: out_edges,
         vertices: out_vertices,
         dropped_spines: plan.spine_faces.into_iter().collect(),
         vertex_graph_corners,
-    };
-
-    // 10. Self-certify before returning: never return an unclosed or uncertified `Σ`.
-    let report = raw.verify_closed(k)?;
-    if !report.is_closed() {
-        return Err(failed(OffsetFailure::Defect {
-            why: "built raw offset surface failed certified closedness verification",
-        }));
-    }
-
-    Ok(raw)
+        unextended: plan
+            .unextended
+            .into_iter()
+            .map(|((face, side), (kind, operation))| (face, side, kind, operation))
+            .collect(),
+    })
 }

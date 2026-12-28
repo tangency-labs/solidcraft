@@ -16,9 +16,11 @@ use cad_values::Vec3;
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::environment::Environment;
+pub use crate::environment::expect_classic;
 use crate::pbr;
 
 mod ao;
+pub mod bead_texture;
 pub use ao::GroundAo;
 mod cell_occlusion;
 mod clouds;
@@ -65,7 +67,8 @@ pub const INSTANCE_SIZE: usize = 64;
 /// Copies of a part placed many times share their palette entries, so each copy's own motion is
 /// named here.
 pub const INSTANCE_MOTION_AT: usize = 60;
-/// Model edges drawn this wide (pixels), as a body's edges in its block are.
+/// Model edges drawn this wide (pixels), as a body's edges in its block are. The shader knows a
+/// model edge by this exact width (`MODEL_EDGE`) and draws it lighter where the studio lights the faces.
 pub const EDGE_WIDTH: f32 = 1.3;
 /// Hidden model edges drawn this wide (pixels).
 pub const HIDDEN_EDGE_WIDTH: f32 = 1.0;
@@ -110,6 +113,9 @@ pub struct Palette {
     /// PBR materials by palette index ([`Material`]); entries past its end, or with no
     /// material, are not PBR. Only the product preview has any.
     materials: Vec<Material>,
+    /// Per entry, whether it draws the edges of a solid body ([`Palette::set_solid`]); entries past
+    /// its end do not.
+    solid: Vec<bool>,
 }
 
 /// An opaque PBR surface for the entry of the same index: its linear base colour, metallic
@@ -176,7 +182,15 @@ impl Material {
 impl Palette {
     /// A palette whose entries are all stable (the model scene's body/face slots).
     pub fn with_stable(entries: Vec<[u8; 4]>) -> Palette {
-        Palette { stable_len: entries.len(), entries, lookup: Default::default(), hatches: Vec::new(), motions: Vec::new(), materials: Vec::new() }
+        Palette {
+            stable_len: entries.len(),
+            entries,
+            lookup: Default::default(),
+            hatches: Vec::new(),
+            motions: Vec::new(),
+            materials: Vec::new(),
+            solid: Vec::new(),
+        }
     }
 
     /// This palette with each entry's motion slot by index (entries past `motions` have none).
@@ -356,12 +370,34 @@ impl Palette {
         self.hatches.get(i.0 as usize).and_then(|h| h.checked_sub(1)).map(solidcraft_viewport::hatch::Hatch)
     }
 
+    /// Say whether entry `i` draws the edges of a closed body whose faces are all drawn and opaque:
+    /// the shader then leaves out the edges the body itself hides ([`sided_width`]). Entry 0 stays
+    /// as it is: every body shares it once the palette is full, so it speaks for none of them.
+    pub fn set_solid(&mut self, i: PaletteIndex, solid: bool) {
+        let at = i.0 as usize;
+        if at == 0 || at >= self.entries.len() || (!solid && at >= self.solid.len()) {
+            return;
+        }
+        if self.solid.len() <= at {
+            self.solid.resize(at + 1, false);
+        }
+        if let Some(held) = self.solid.get_mut(at) {
+            *held = solid;
+        }
+    }
+
+    /// Whether entry `i` draws a solid body's edges ([`Palette::set_solid`]).
+    pub fn is_solid(&self, i: PaletteIndex) -> bool {
+        self.solid.get(i.0 as usize).copied().unwrap_or(false)
+    }
+
     /// Entry `i` as the shader's `Rg32Uint` texel: the rgba bytes packed little-endian, then
     /// 1 + its hatch (0: the cap's own) in the low byte with its motion slot above it.
     fn texel(&self, i: usize) -> [u32; 2] {
         let colour = self.entries.get(i).map_or(0, |[r, g, b, a]| u32::from_le_bytes([*r, *g, *b, *a]));
         let motion = self.motions.get(i).copied().unwrap_or(UNMOVED_SLOT);
-        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8)]
+        let solid = u32::from(self.solid.get(i).copied().unwrap_or(false)) << 31;
+        [colour, u32::from(self.hatches.get(i).copied().unwrap_or(0)) | (motion << 8) | solid]
     }
 }
 
@@ -374,6 +410,26 @@ pub fn lifted_width(width: f32, normals: [[f32; 3]; 2]) -> u32 {
     let [a, b] = normals.map(octahedral6);
     0x8000_0000 | (w << 24) | (b << 12) | a
 }
+
+/// The width slot of a model edge that says which faces lie beside it (`sides`), so the shader
+/// can leave it out where its body hides it: the top bits 0111 (as no plain width has them, and a
+/// [`hatch_width`] has 0110), bit 25 set for the thinner edges of a headless picture (1.2 px; else
+/// [`EDGE_WIDTH`]), bit 24 for an inner corner, then the two normals as in [`lifted_width`].
+pub fn sided_width(sides: &solidcraft_viewport::EdgeSides, thin: bool) -> u32 {
+    let [a, b] = sides.normals.map(|n| octahedral6(n.to_f32()));
+    0x7000_0000 | (u32::from(thin) << 25) | (u32::from(sides.inner) << 24) | (b << 12) | a
+}
+
+/// The width word of a cosmetic thread's stroke ([`GpuScene::hatch_line`]): the top bits 0110 (no line
+/// is 2^65 pixels wide, so no plain width has them), then in 14 bits each the diameter of the thread
+/// and how far apart its strokes are, in millimetres. Each is an `f32` from 2^-14 up to 2^18 cut to
+/// its last 5 exponent bits and its first 9 fraction bits (`hatch_mm` in the shader).
+fn hatch_width(apart: f32, diameter: f32) -> u32 {
+    let bits = |mm: f32| ((mm.clamp(HATCH_MM[0], HATCH_MM[1]).to_bits() >> 14) - (HATCH_MM[0].to_bits() >> 14)) & 0x3fff;
+    0x6000_0000 | (bits(diameter) << 14) | bits(apart)
+}
+/// The least and the greatest length a [`hatch_width`] holds: 2^-14 mm, and just under 2^18 mm.
+const HATCH_MM: [f32; 2] = [1.0 / 16384.0, 262_143.0];
 
 /// A unit normal in octahedral form, 6 bits a component (12 bits); a zero or non-finite
 /// normal is 0, which reads back as "unknown".
@@ -874,6 +930,9 @@ pub struct SharedEdges {
     pub levels: Vec<(Vec<u8>, f32)>,
 }
 
+/// A level's simplified edges, each with the index of its edge in the mesh ([`SharedEdges::sided`]).
+pub type EdgePolylines = Vec<(usize, Vec<[f32; 3]>)>;
+
 /// How far (pixels) a coarser level of a placement's edges may stray from its edges: as far as a
 /// body's edges in its block are simplified (`edge_detail::TOLERANCE_PX` in the UI).
 pub const EDGE_PX: f32 = 0.25;
@@ -888,18 +947,31 @@ impl SharedEdges {
     /// with the B-rep edge they are on, and `levels` coarser copies: `(tolerance, simplified
     /// polylines)` from a caller that knows how it simplifies.
     pub fn new(mesh: &cad_mesh::Mesh, shown: impl Fn(usize) -> bool, levels: Vec<(f32, Vec<Vec<[f32; 3]>>)>) -> SharedEdges {
+        let unknown = |polylines: Vec<Vec<[f32; 3]>>| polylines.into_iter().map(|p| (usize::MAX, p)).collect();
+        SharedEdges::sided(mesh, shown, levels.into_iter().map(|(t, polylines)| (t, unknown(polylines))).collect(), &[])
+    }
+
+    /// [`SharedEdges::new`] with the faces beside each edge (`sides`, by edge; none past its end),
+    /// so a solid body's hidden edges are left out. Each level's polylines name their edge.
+    pub fn sided(
+        mesh: &cad_mesh::Mesh,
+        shown: impl Fn(usize) -> bool,
+        levels: Vec<(f32, EdgePolylines)>,
+        sides: &[Option<solidcraft_viewport::EdgeSides>],
+    ) -> SharedEdges {
+        let word = |i: usize| sides.get(i).and_then(Option::as_ref).map_or(0, |s| sided_width(s, false));
         let mut full = Vec::new();
         for (i, polyline) in mesh.edges.iter().enumerate().filter(|(i, _)| shown(*i)) {
             for w in polyline.windows(2) {
-                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), 0, u32::try_from(i).unwrap_or(u32::MAX));
+                push_edge_seg(&mut full, w[0].to_f32(), w[1].to_f32(), word(i), u32::try_from(i).unwrap_or(u32::MAX));
             }
         }
         let mut out = SharedEdges { levels: vec![(full, 0.0)] };
         for (tolerance, polylines) in levels {
             let mut records = Vec::new();
-            for polyline in &polylines {
+            for (i, polyline) in &polylines {
                 for w in polyline.windows(2) {
-                    push_edge_seg(&mut records, w[0], w[1], 0, u32::MAX);
+                    push_edge_seg(&mut records, w[0], w[1], word(*i), u32::MAX);
                 }
             }
             out.levels.push((records, tolerance));
@@ -1030,6 +1102,10 @@ pub struct GpuScene {
     /// that comes back unchanged keeps its buffers: a design changing one body at a time (an
     /// agent adding bodies over MCP) uploads only the blocks that changed, not the whole model.
     pub blocks: Vec<SceneBlock>,
+    /// Pictures laid on this scene's faces the way reference images are, placed with the scene
+    /// (a dragged layer's move with it): the weld beads' process textures ([`bead_texture`]).
+    /// Uploaded with the scene, so drawing a frame costs no upload.
+    pub images: Vec<GpuImage>,
 }
 
 impl GpuScene {
@@ -1406,6 +1482,11 @@ impl BlockBuilder {
         self.lines.extend_from_slice(&line_record(a, b, c, width.to_bits()));
     }
 
+    /// A model edge with its width word already worked out ([`sided_width`]).
+    pub fn sided_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, word: u32) {
+        self.lines.extend_from_slice(&line_record(a, b, c, word));
+    }
+
     pub fn hidden_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: f32) {
         self.hidden.extend_from_slice(&line_record(a, b, c, width.to_bits()));
     }
@@ -1563,6 +1644,12 @@ impl GpuScene {
     pub fn lifted_line_word(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, word: u32) {
         self.lines.extend_from_slice(&line_record(a, b, c, word));
     }
+    /// A stroke of a cosmetic thread, whose neighbours are `apart` millimetres away on a wall of this
+    /// `diameter`. The shader fades it where either is small on the screen (`hatch_fade`), so the
+    /// scene stays as it is while the view zooms.
+    pub fn hatch_line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, [apart, diameter]: [f32; 2]) {
+        self.lines.extend_from_slice(&line_record(a, b, c, hatch_width(apart, diameter)));
+    }
     pub fn line(&mut self, a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: f32, on_top: bool) {
         let out = if on_top { &mut self.overlay } else { &mut self.lines };
         out.extend_from_slice(&line_record(a, b, c, width.to_bits()));
@@ -1581,7 +1668,7 @@ impl GpuScene {
 }
 
 /// One line's [`LINE_SIZE`] bytes: its ends, its palette index and its width word (an `f32`'s
-/// bits, or [`lifted_width`]'s).
+/// bits, [`lifted_width`]'s or [`hatch_width`]'s).
 fn line_record(a: [f32; 3], b: [f32; 3], c: PaletteIndex, width: u32) -> [u8; LINE_SIZE] {
     let mut out = [0u8; LINE_SIZE];
     let words = a.into_iter().chain(b).map(f32::to_bits).chain([c.0, width]);
@@ -1614,6 +1701,13 @@ pub struct GpuImage {
     /// and up the left edge). A decal's face, without a hole cut after it (#25562). `None`: the
     /// whole quad.
     pub region: Option<Arc<Vec<[[f32; 5]; 3]>>>,
+    /// The motion slot of the body under each triangle of `region`, in their order: a picture on a
+    /// body the frame draws moved ([`Frame::motions`]) moves with it. Empty: none of it moves.
+    pub moved_by: Vec<u32>,
+    /// The picture repeats along its width past `s` 0 to 1 (a weld bead's texture,
+    /// [`bead_texture`]), drawn with mip levels so it fades, not shimmers, as it gets smaller.
+    /// Off: a reference image, clamped to its edges.
+    pub tiled: bool,
 }
 
 /// Texture dimensions are adapter limits, independently of the source image's tracing grid.
@@ -1621,8 +1715,8 @@ fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
     w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
 }
 
-/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
-const IMG_SIZE: usize = 24;
+/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32), motion slot (u32).
+const IMG_SIZE: usize = 28;
 
 /// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad on its four
 /// corners as given (a plugin screen's tile on a curved face need not be flat), or the triangles
@@ -1636,13 +1730,18 @@ fn image_vertices(img: &GpuImage) -> Vec<u8> {
             for v in c[k].iter().chain(&uv[k]).chain(std::iter::once(&img.opacity)) {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
+            bytes.extend_from_slice(&UNMOVED_SLOT.to_le_bytes());
         }
         return bytes;
     };
     let mut bytes = Vec::with_capacity(tris.len() * 3 * IMG_SIZE);
-    for [x, y, z, s, t] in tris.iter().flatten() {
-        for v in [*x, *y, *z, *s, 1.0 - t, img.opacity] {
-            bytes.extend_from_slice(&v.to_le_bytes());
+    for (i, tri) in tris.iter().enumerate() {
+        let motion = img.moved_by.get(i).copied().unwrap_or(UNMOVED_SLOT);
+        for [x, y, z, s, t] in tri {
+            for v in [*x, *y, *z, *s, 1.0 - t, img.opacity] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            bytes.extend_from_slice(&motion.to_le_bytes());
         }
     }
     bytes
@@ -1756,8 +1855,8 @@ pub struct Frame {
     pub hatch: [[f32; 3]; solidcraft_viewport::hatch::HATCH_COLOURS],
     /// The world's up direction and 1 to shade in linear light with a sky fill that follows it
     /// (#7974); 0 shades as before. Plus 2: opaque faces get their material finish (a palette
-    /// entry's PBR material, else a satin one) in a studio around that up direction. Zero (the
-    /// product preview, captures): lit as before.
+    /// entry's PBR material, else a satin one) in a studio around that up direction; plus 8: in the
+    /// classic look. Zero (the product preview, captures): lit as before.
     pub sky: [f32; 4],
     /// Bodies being dragged (a component's Move triad), drawn moved; `None`: none.
     pub moving: Option<MovingLayer>,
@@ -2731,13 +2830,14 @@ const MAX_CHUNK_BODIES: usize = 128;
 /// A block's see-through triangles as the global glass stream took them ([`Batches::glass_from`]).
 #[derive(Clone)]
 struct GlassSource {
-    key: u64,
     vertices: Arc<Vec<u8>>,
     glass: Arc<Vec<std::ops::Range<u32>>>,
 }
 
 #[derive(Default, Clone)]
 struct Batches {
+    /// The scene's own images ([`GpuScene::images`]).
+    images: Vec<SceneImage>,
     projection: Option<Arc<ground_shadow::Projection>>,
     /// The scene key whose last upload was refused by the device, and why: the same key is not
     /// retried on every repaint frame (preventing a tight-loop GPU OOM storm), and a later failure
@@ -2932,6 +3032,19 @@ impl Batches {
         {
             self.uploads = UploadStats::default();
             self.projection = sc.projected_shadow.clone();
+            // A picture that comes back with its id and version keeps its texture.
+            let before = std::mem::take(&mut self.images);
+            for img in &sc.images {
+                let kept = before.iter().find(|i| i.id == img.id && i.version == img.version).map(|i| i.bind.clone());
+                let Some(bind) = kept.or_else(|| bgl.image.bind(device, queue, img)) else { continue };
+                let bytes = image_vertices(img);
+                if let Some(quad) = (!bytes.is_empty()).then(|| upload(device, "sc_scene_image", &bytes, IMG_SIZE)).flatten() {
+                    self.images.push(SceneImage { id: img.id, version: img.version, bind, quad });
+                }
+            }
+            if upload_refused() {
+                return;
+            }
             self.shadow_fallback = sc.projected_shadow.as_ref().and_then(|p| upload(device, "sc_shadow_fallback", &p.fallback, TRI_SIZE));
             if upload_refused() {
                 return;
@@ -3106,16 +3219,13 @@ impl Batches {
                 sc.blocks
                     .iter()
                     .filter(|b| !b.bytes.glass.is_empty())
-                    .map(|b| GlassSource { key: b.key, vertices: b.bytes.vertices.clone(), glass: b.bytes.glass.clone() })
+                    .map(|b| GlassSource { vertices: b.bytes.vertices.clone(), glass: b.bytes.glass.clone() })
                     .collect()
             };
             let same_glass = sc.glass.is_empty()
                 && self.glass_from.as_ref().is_some_and(|was| {
                     was.len() == from.len()
-                        && was
-                            .iter()
-                            .zip(&from)
-                            .all(|(a, b)| a.key == b.key && Arc::ptr_eq(&a.vertices, &b.vertices) && Arc::ptr_eq(&a.glass, &b.glass))
+                        && was.iter().zip(&from).all(|(a, b)| Arc::ptr_eq(&a.vertices, &b.vertices) && Arc::ptr_eq(&a.glass, &b.glass))
                 });
             if !same_glass {
                 self.glass_cpu.clear();
@@ -3797,6 +3907,8 @@ pub struct Renderer {
     /// Group 0 with a one-entry palette: draws that do not read colours (images, AO, depth).
     bind: wgpu::BindGroup,
     linear_out: bool,
+    /// [`slope_gain`] of the device's backend, which the shaders' own slope pushes take as well.
+    slope_gain: f32,
     moving_uniform: wgpu::Buffer,
     moving_bind: wgpu::BindGroup,
     product: Batches,
@@ -4088,6 +4200,75 @@ pub(crate) struct Group0 {
     /// Group 3 of the instanced edge pipelines (their segments), where the renderer draws
     /// instanced edges ([`edges`]).
     pub edges: Option<wgpu::BindGroupLayout>,
+    /// Group 1 of the image pipeline and its samplers (clamped, repeating along): what a scene's
+    /// own images ([`GpuScene::images`]) are bound with.
+    pub image: ImageBinding,
+}
+
+/// How an image's picture is bound for the image pipeline: its group's layout, the sampler of a
+/// reference image (clamped to its edges) and that of a tiled one (repeating along, mip mapped).
+#[derive(Clone)]
+pub(crate) struct ImageBinding {
+    pub layout: wgpu::BindGroupLayout,
+    pub clamped: wgpu::Sampler,
+    pub tiled: wgpu::Sampler,
+}
+
+impl ImageBinding {
+    /// `img`'s picture uploaded, bound with its sampler; `None` when the device can't take it.
+    /// A tiled picture gets its mip levels ([`bead_texture::mip_levels`]).
+    fn bind(&self, device: &wgpu::Device, queue: &wgpu::Queue, img: &GpuImage) -> Option<wgpu::BindGroup> {
+        let [w, h] = img.size;
+        if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
+            return None;
+        }
+        let levels = if img.tiled { bead_texture::mip_levels(img.size, &img.rgba) } else { Vec::new() };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sc_image"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: u32::try_from(levels.len()).unwrap_or(1).max(1),
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let first = [(img.size, img.rgba.as_slice())];
+        let all: Vec<([u32; 2], &[u8])> = if levels.is_empty() { first.to_vec() } else { levels.iter().map(|(s, p)| (*s, p.as_slice())).collect() };
+        for (mip, ([lw, lh], pixels)) in all.into_iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: u32::try_from(mip).unwrap_or(0),
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * lw), rows_per_image: Some(lh) },
+                wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
+            );
+        }
+        let view = tex.create_view(&Default::default());
+        let sampler = if img.tiled { &self.tiled } else { &self.clamped };
+        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sc_image"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        }))
+    }
+}
+
+/// A scene's own image on the GPU ([`GpuScene::images`]): its picture's bind (kept while its id
+/// and version stay) and its triangles.
+#[derive(Clone)]
+struct SceneImage {
+    id: u64,
+    version: u64,
+    bind: wgpu::BindGroup,
+    quad: Batch,
 }
 
 impl Group0 {
@@ -4232,6 +4413,23 @@ pub fn depth_compare(reversed: bool, compare: wgpu::CompareFunction) -> wgpu::Co
 /// for reversed depth.
 pub fn depth_bias(reversed: bool, b: wgpu::DepthBiasState) -> wgpu::DepthBiasState {
     if reversed { wgpu::DepthBiasState { constant: -b.constant, slope_scale: -b.slope_scale, clamp: -b.clamp } } else { b }
+}
+
+/// How much more slope a pipeline on `backend` pushes faces back by: the GPU's slope scale and the
+/// slope the section cap's shader pushes its own depth by (`pushed` in viewport.wgsl). On an Apple
+/// GPU (Metal) the same values pushed less than on D3D12 and Vulkan: an edge lying on a face
+/// turned 60° kept 1 pixel row of its 2, the hidden copy of a visible edge showed through the face
+/// beside it, and an edge on a section's cut face lost a tenth of its pixels to the cap
+/// (`crates/gpu/tests/depth.rs`). Twice the slope draws what the other backends draw, with the
+/// washers and edges that lie behind a face still hidden.
+pub fn slope_gain(backend: wgpu::Backend) -> f32 {
+    if backend == wgpu::Backend::Metal { 2.0 } else { 1.0 }
+}
+
+/// `b` with its slope scale multiplied by `gain` ([`slope_gain`]); the constant steps and the clamp
+/// stay as they are.
+pub fn with_slope_gain(b: wgpu::DepthBiasState, gain: f32) -> wgpu::DepthBiasState {
+    wgpu::DepthBiasState { slope_scale: b.slope_scale * gain, ..b }
 }
 
 /// `ds` with its constant depth bias taken off for the vertex shader to apply (`FACE_PUSH` in
@@ -4399,6 +4597,7 @@ impl Renderer {
             ],
         });
         let reversed = t.reversed_depth();
+        let gain = slope_gain(device.adapter_info().backend);
         let depth = |compare: wgpu::CompareFunction, write: bool| -> Option<wgpu::DepthStencilState> {
             t.depth.map(|format| wgpu::DepthStencilState {
                 format,
@@ -4420,7 +4619,7 @@ impl Renderer {
         };
         // Opaque faces pushed back by their own slope (FACE_BIAS); ghosts twice as far.
         let pushed = |compare: wgpu::CompareFunction, write: bool, bias: wgpu::DepthBiasState| -> Option<wgpu::DepthStencilState> {
-            depth(compare, write).map(|d| wgpu::DepthStencilState { bias: depth_bias(reversed, bias), ..d })
+            depth(compare, write).map(|d| wgpu::DepthStencilState { bias: depth_bias(reversed, with_slope_gain(bias, gain)), ..d })
         };
         let pipeline = |label: &str,
                         vs: &str,
@@ -4527,7 +4726,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&bgl), Some(&image_bgl)],
             immediate_size: 0,
         });
-        const IA: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32];
+        const IA: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32, 3 => Uint32];
         let image = || {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_image"),
@@ -4692,6 +4891,15 @@ impl Renderer {
             label: Some("sc_image"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // A weld bead's picture repeats along the bead and is mip mapped ([`GpuImage::tiled`]).
+        let tile_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sc_image_tiled"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let ss_module =
@@ -5020,8 +5228,8 @@ impl Renderer {
                 frames: 0,
                 lowered: false,
                 image: image.join(),
-                image_bgl,
-                sampler,
+                image_bgl: image_bgl.clone(),
+                sampler: sampler.clone(),
                 textures: Default::default(),
                 quads: Vec::new(),
                 cloud_pipes: cloud_pipes.join(),
@@ -5081,10 +5289,12 @@ impl Renderer {
                     environment: environment.clone(),
                     motions: motions.view().clone(),
                     edges: edge_layout.clone(),
+                    image: ImageBinding { layout: image_bgl.clone(), clamped: sampler.clone(), tiled: tile_sampler },
                 },
                 motions,
                 bind,
                 linear_out: t.format.is_srgb(),
+                slope_gain: gain,
                 moving_uniform,
                 moving_bind,
                 product: Batches::default(),
@@ -5569,6 +5779,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
         img.size.hash(&mut h);
         img.corners.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
         img.opacity.to_bits().hash(&mut h);
+        img.tiled.hash(&mut h);
         match &img.region {
             Some(r) => {
                 r.len().hash(&mut h);
@@ -5758,7 +5969,9 @@ impl Renderer {
                 None,
             ));
         }
-        res.uniform_bgl.environment.upload(queue);
+        if let Some(light) = crate::environment::Light::of(cb.sky[3]) {
+            res.uniform_bgl.environment.upload(queue, light);
+        }
         res.motions.set(queue, &cb.motions);
         let tess = res.tess.as_ref().map(|t| (t, &mut *encoder));
         uploads.push(res.pic.model.take_sharing(
@@ -5777,7 +5990,11 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(&res.moving_uniform, 0, &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), mv.transform));
+                queue.write_buffer(
+                    &res.moving_uniform,
+                    0,
+                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform),
+                );
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -5811,9 +6028,13 @@ impl Renderer {
         // See-through surfaces are drawn without sorting where the device can (order-independent
         // transparency, in an offscreen frame); else their triangles are sorted for the view.
         // The dragged bodies' own (their blocks' glass is drawn only there with it) count too.
-        let see_through = res.oit.is_some() && (res.pic.model.see_through() || (res.pic.moving_on && res.pic.moving.see_through()));
+        let preview_glass = !cb.pv_hide && res.preview.glass.is_some();
+        let see_through = res.oit.is_some() && (res.pic.model.see_through() || (res.pic.moving_on && res.pic.moving.see_through()) || preview_glass);
         if !see_through {
             res.pic.model.sort_glass(queue, cb.back);
+            if preview_glass {
+                res.preview.sort_glass(queue, cb.back);
+            }
         }
         // The frame of its own this one is drawn into, made before the cull: only a frame drawn
         // into one may leave out what the last frame hid, and whether one can be made (a
@@ -5870,7 +6091,11 @@ impl Renderer {
             res.pic.ground_ao_for = cb.ground;
         }
         res.prepare_shadow(device, queue, encoder, cb);
-        queue.write_buffer(&res.uniform, 0, &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth()));
+        queue.write_buffer(
+            &res.uniform,
+            0,
+            &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain),
+        );
         if let Some(a) = &cb.access
             && a.version != res.access_version
         {
@@ -5890,37 +6115,8 @@ impl Renderer {
         res.textures.retain(|id, _| cb.images.iter().any(|i| i.id == *id));
         res.quads.clear();
         for img in &cb.images {
-            let [w, h] = img.size;
-            if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
-                continue;
-            }
             if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
-                let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("sc_image"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    &img.rgba,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
-                    size,
-                );
-                let view = tex.create_view(&Default::default());
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("sc_image"),
-                    layout: &res.image_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&res.sampler) },
-                    ],
-                });
+                let Some(bind) = res.uniform_bgl.image.bind(device, queue, img) else { continue };
                 res.textures.insert(img.id, (img.version, bind));
             }
             let bytes = image_vertices(img);
@@ -6424,6 +6620,25 @@ impl Renderer {
                 }
             }
         }
+        // The scenes' own images (weld beads' textures), each with its scene's bind: a dragged
+        // layer's are placed with it. In a product picture too: they are the beads' look.
+        let moved = res.pic.moving_on.then(|| (&res.pic.moving, scene_bind(&res.pic.moving, &res.moving_bind)));
+        for (scene, bind) in [Some((m, scene_bind(m, &res.bind))), moved, Some((pv, scene_bind(pv, &res.bind)))].into_iter().flatten() {
+            // (a surface analysis colours the faces itself: nothing lies over its colours)
+            if scene.images.is_empty() || cb.analysis[0] != 0.0 {
+                continue;
+            }
+            pass.set_pipeline(&res.image);
+            pass.set_bind_group(0, bind, &[]);
+            for img in &scene.images {
+                pass.set_bind_group(1, &img.bind, &[]);
+                for (buffer, count) in &img.quad.parts {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..*count, 0..1);
+                    tally.triangles(*count, 1);
+                }
+            }
+        }
         pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
         tris(pass, &res.ghost, &pv.ghost);
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
@@ -6454,10 +6669,16 @@ impl Renderer {
         // The model's edges' depth, so the see-through faces drawn next do not blend over an edge
         // in front of them (they write no depth, and the edges were drawn before them). Only
         // where there are any: the edges are drawn a second time.
-        let see_through = m.see_through() || moving.is_some_and(|mv| mv.see_through()) || sk.trans.is_some() || h.trans.is_some();
+        let see_through =
+            m.see_through() || moving.is_some_and(|mv| mv.see_through()) || pv.glass.is_some() || sk.trans.is_some() || h.trans.is_some();
         if see_through {
             lines(pass, &res.line_depth, model_lines);
             in_moving(pass, &|pass, mv| lines(pass, &res.line_depth, &mv.lines));
+            if pv.glass.is_some() {
+                pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+                lines(pass, &res.line_depth, &pv.lines);
+                pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
+            }
             // And the instanced bodies' edges.
             let edge_depth = |pass: &mut wgpu::RenderPass<'static>, b: &Batches| {
                 if let (Some(e), Some(p)) = (&b.edges, &res.edge_pipes) {
@@ -6475,14 +6696,24 @@ impl Renderer {
             |pass: &mut wgpu::RenderPass<'static>, look: InstanceLook, (smooth, flat): &(wgpu::RenderPipeline, wgpu::RenderPipeline), b: &Batches| {
                 b.draw_instanced(pass, look, false, smooth, flat, tally);
             };
+        // The preview has its own palette, including each new body's opacity.
+        let preview_glass = |pass: &mut wgpu::RenderPass<'static>, pipeline: &wgpu::RenderPipeline| {
+            if pv.glass.is_some() {
+                pass.set_bind_group(0, scene_bind(pv, &res.bind), &[]);
+                tris(pass, pipeline, &pv.glass);
+                pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
+            }
+        };
         tris(pass, &res.glass_far, &m.glass);
         see_through(pass, InstanceLook::Glass, &res.glass_far_instanced, m);
         in_moving(pass, &|pass, mv| {
             tris(pass, &res.glass_far, &mv.glass);
             see_through(pass, InstanceLook::Glass, &res.glass_far_instanced, mv);
         });
+        preview_glass(pass, &res.glass_far);
         tris(pass, &res.glass_near, &m.glass);
         see_through(pass, InstanceLook::Glass, &res.glass_near_instanced, m);
+        preview_glass(pass, &res.glass_near);
         in_moving(pass, &|pass, mv| {
             tris(pass, &res.glass_near, &mv.glass);
             see_through(pass, InstanceLook::Glass, &res.glass_near_instanced, mv);
@@ -6523,12 +6754,11 @@ impl Renderer {
             pass.set_bind_group(0, scene_bind(mv, &res.moving_bind), &[]);
             lines(pass, &res.overlay, &mv.overlays);
         }
-        pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
-        lines(pass, &res.overlay, &sk.overlays);
-        pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
-        lines(pass, &res.overlay, &h.overlays);
         // A picked profile or face x-rayed through the bodies covering it is not drawn over the
         // preview grown from it: the preview's faces again where they are nearest, then its edges.
+        // Before the sketch's and the highlight's lines on top: those stay over everything, the
+        // preview too. Drawn after them, the preview's faces covered the sketch an Extrude grows
+        // from as soon as its window opened (owner, 0.67).
         if h.xray.is_some() && (pv.tris.is_some() || pv.open_tris.is_some()) {
             // Their pipeline's groups again: the ground shadow and the images drawn before leave
             // their own image in group 1, and wgpu refuses the whole frame for that (#27428).
@@ -6539,14 +6769,31 @@ impl Renderer {
             tris(pass, &res.preview_over, &pv.open_tris);
             lines(pass, &res.line, &pv.lines);
         }
+        pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
+        lines(pass, &res.overlay, &sk.overlays);
+        pass.set_bind_group(0, scene_bind(h, &res.bind), &[]);
+        lines(pass, &res.overlay, &h.overlays);
     }
 
-    /// The model's see-through surfaces into the order-independent transparency's targets, then
-    /// a drag's layer's with its own palette and uniform.
-    fn draw_see_through(&self, pass: &mut wgpu::RenderPass<'static>, p: &oit::Pipelines, tally: &Tally) {
+    /// Each visible layer's see-through surfaces in the order-independent transparency
+    /// targets, with that layer's palette and uniform.
+    fn draw_see_through(&self, cb: &Frame, pass: &mut wgpu::RenderPass<'static>, p: &oit::Pipelines, tally: &Tally) {
         Self::see_through_of(&self.pic.model, scene_bind(&self.pic.model, &self.bind), pass, p, tally);
         if self.pic.moving_on {
             Self::see_through_of(&self.pic.moving, scene_bind(&self.pic.moving, &self.moving_bind), pass, p, tally);
+        }
+        // The live preview's see-through bodies: its glass alone, which is all the sorted path
+        // draws of it too, so both paths show the same preview.
+        if !cb.pv_hide
+            && let Some(glass) = &self.preview.glass
+        {
+            pass.set_bind_group(0, scene_bind(&self.preview, &self.bind), &[]);
+            pass.set_pipeline(&p.built);
+            for (buffer, count) in &glass.parts {
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
+                tally.triangles(*count, 1);
+            }
         }
     }
 
@@ -6840,7 +7087,9 @@ impl Renderer {
             self.draw(cb, &mut first, Phase::BeforeSeeThrough, &tally);
         }
         let timer = self.timer.as_ref();
-        p.accumulate(encoder, t, ss.depth.as_ref(), stencil, timer.and_then(|t| t.writes("sc_oit")), |pass| self.draw_see_through(pass, p, &tally));
+        p.accumulate(encoder, t, ss.depth.as_ref(), stencil, timer.and_then(|t| t.writes("sc_oit")), |pass| {
+            self.draw_see_through(cb, pass, p, &tally)
+        });
         p.composite(encoder, t, &ss.color, ss.resolve.as_ref(), timer.and_then(|t| t.writes("sc_oit_composite")));
         tally.call();
         {
@@ -6985,13 +7234,13 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
 }
 
 /// Uniform bytes for a frame.
-pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, IDENTITY)
+pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32) -> Vec<u8> {
+    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY)
 }
 
 /// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, model)
+fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
+    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7000,7 +7249,7 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, model: [[f32; 4]; 4]) -> Vec<u8> {
+fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7021,7 +7270,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
     v.extend(cb.eye);
     v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
     v.extend(cb.analysis_colors);
-    v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE, first_moved]);
+    v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_gain, first_moved]);
     v.extend(model.iter().flatten());
     v.extend([cb.hover_tint[0], cb.hover_tint[1], cb.hover_tint[2], 0.0]);
     // The fourth: 1 when every shown body is selected, so the solid shaders take the selection
@@ -7139,10 +7388,8 @@ mod tests {
         use super::*;
         let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
         // The finish entry 0 already has: the face's own finish is another one.
-        let held =
-            Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
-        let finish =
-            Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
+        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, ..Material::default() };
+        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, ..Material::default() };
         palette.set_material(PaletteIndex(0), held);
         let before = palette.materials()[0];
         assert_ne!(before, finish, "the test writes another finish");
@@ -7917,7 +8164,7 @@ mod tests {
             let mut f = cached_frame();
             f.ao_radius = 123.5;
             f.ao_samples = samples;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let radius = v.iter().position(|&x| x == 123.5).unwrap();
             v[radius + 1]
@@ -7935,7 +8182,7 @@ mod tests {
         let last = |sky: [f32; 4]| {
             let mut f = cached_frame();
             f.sky = sky;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             assert_eq!(bytes.len() as u64, super::UNIFORM_SIZE);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             v[v.len() - 4..].to_vec()
@@ -7962,7 +8209,7 @@ mod tests {
         let previous = super::frame_key(&frame);
         frame.product_lights = Some(vec![[0.0; 16]]);
         assert_ne!(super::frame_key(&frame), previous);
-        assert_eq!(super::uniform_bytes(&frame, 800.0, 600.0, false, false).len() as u64, super::UNIFORM_SIZE);
+        assert_eq!(super::uniform_bytes(&frame, 800.0, 600.0, false, false, 1.0).len() as u64, super::UNIFORM_SIZE);
         let previous = super::frame_key(&frame);
         frame.product_lights = Some(Vec::new());
         assert_ne!(super::frame_key(&frame), previous);
@@ -7975,7 +8222,7 @@ mod tests {
         let mut f = cached_frame();
         f.view_proj = solidcraft_viewport::Camera::default().view_proj(1.5, 40.0).to_f32();
         for reversed in [false, true] {
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, reversed);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, reversed, 1.0);
             let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
             let at = v.len() - 4 - 4 * super::MAX_SECTION_PLANES - 16;
             let vp: [[f32; 4]; 4] = std::array::from_fn(|c| std::array::from_fn(|r| v[4 * c + r]));
@@ -8001,7 +8248,7 @@ mod tests {
         f.clip[super::MAX_SECTION_PLANES - 1] = [0.0, 0.0, 1.0, 7.25];
         f.clip_hatch = super::clip_hatches(&[0, 1, 2, 3, 4, 5]);
         f.view_proj = solidcraft_viewport::Camera::default().view_proj(1.0, 40.0).to_f32();
-        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
         assert_eq!(bytes.len() as u64, super::UNIFORM_SIZE);
         let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         assert_eq!(v[24..28], [1.0, 0.0, 0.0, 1.0], "the first plane follows the screen");
@@ -8019,7 +8266,7 @@ mod tests {
         assert_ne!(hatch[..2], hatch[4..6], "the first two planes, alike but for their hatch, hatch differently");
         // The hatch goes with the plane, not its slot: the second plane alone keeps its own.
         f.clip_hatch = super::clip_hatches(&[1]);
-        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+        let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
         let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         let [x, y] = solidcraft_viewport::section_hatch(&vp, super::Vec3::X, 1, 64.0, 64.0);
         assert_eq!(hatches(&v)[..2], [x as f32, y as f32]);
@@ -8121,7 +8368,7 @@ mod tests {
         let range = |motions: super::Motions| {
             let mut f = cached_frame();
             f.motions = motions;
-            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false);
+            let bytes = super::uniform_bytes(&f, 64.0, 64.0, false, false, 1.0);
             let at = |i: usize| bytes.get(i..i + 4).and_then(|b| b.try_into().ok()).map(f32::from_le_bytes);
             // `depth` is the uniform's floats 120 to 123, `screen` its floats 20 to 23.
             (at(4 * 123), at(4 * 22))
@@ -8141,6 +8388,11 @@ mod tests {
         assert!(p.set_hatch(PaletteIndex(1), solidcraft_viewport::hatch::Hatch(2)));
         assert_eq!(p.texel(1)[1], 3 | (9 << 8), "the hatch byte, the slot above it");
         assert_eq!(p.texel(0)[1], 0);
+        p.set_solid(PaletteIndex(1), true);
+        assert_eq!(p.texel(1)[1], 3 | (9 << 8) | (1 << 31), "a solid body's edges, above the slot");
+        p.set_solid(PaletteIndex(1), false);
+        p.set_solid(PaletteIndex(0), true);
+        assert!(!p.is_solid(PaletteIndex(0)), "the entry bodies share when the palette is full");
         let plain = p.intern([9, 9, 9, 255]);
         let moved = p.intern_moved([9, 9, 9, 255], 12);
         assert_ne!(plain, moved);
@@ -8204,7 +8456,17 @@ mod tests {
     }
 
     fn image(version: u64) -> super::GpuImage {
-        super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0, region: None }
+        super::GpuImage {
+            id: 1,
+            version,
+            size: [2, 2],
+            rgba: std::sync::Arc::new(vec![0; 16]),
+            corners: [[0.0; 3]; 4],
+            opacity: 1.0,
+            region: None,
+            moved_by: Vec::new(),
+            tiled: false,
+        }
     }
 
     /// An image draws its whole quad, or only the triangles of its region, each corner at its
@@ -8214,6 +8476,7 @@ mod tests {
         let floats = |bytes: Vec<u8>| -> Vec<[f32; 6]> {
             let (vertices, rest) = bytes.as_chunks::<{ super::IMG_SIZE }>();
             assert!(rest.is_empty(), "whole vertices only");
+            assert!(vertices.iter().all(|v| v[24..] == [0; 4]), "a picture on no moving body names no motion");
             vertices.iter().map(|v| std::array::from_fn(|k| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]))).collect()
         };
         let mut img = image(1);
@@ -8560,6 +8823,48 @@ mod glass_tests {
         assert_eq!(cut(&[(0, 12), (15, 24)], &[]), r(&[(0, 12), (15, 24)]));
     }
 
+    /// A thread stroke's width word holds its two lengths to a 512th, reads back in the shader's way,
+    /// and is told from every other line's; lengths past what it holds are the nearest it does.
+    #[test]
+    fn a_thread_strokes_width_word_holds_its_sizes() {
+        let is_hatch = |word: u32| word & 0xe000_0000 == 0x6000_0000;
+        let read = |bits: u32| f32::from_bits(((bits & 16383) + 57856) << 14);
+        for apart in [0.000_1f32, 0.2, 0.5, 1.75, 3.5, 100.0] {
+            for diameter in [0.3f32, 3.0, 12.0, 47.9, 200_000.0] {
+                let word = hatch_width(apart, diameter);
+                assert!(is_hatch(word) && word & 0x1000_0000 == 0, "{word:x}");
+                let near = |got: f32, want: f32| got <= want && got > want * (1.0 - 1.0 / 512.0);
+                assert!(near(read(word), apart) && near(read(word >> 14), diameter), "{apart} {diameter}: {word:x}");
+            }
+        }
+        for odd in [f32::NAN, -1.0, 0.0, f32::INFINITY, f32::MAX] {
+            let got = read(hatch_width(odd, odd));
+            assert!(is_hatch(hatch_width(odd, odd)) && (HATCH_MM[0]..=HATCH_MM[1]).contains(&got), "{odd}: {got}");
+        }
+        for width in [0.0f32, 0.85, EDGE_WIDTH, 2.0, 6.0, 64.0, 10_000.0, -1.0] {
+            assert!(!is_hatch(width.to_bits()), "{width}");
+            assert!(!is_hatch(lifted_width(width, [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])), "{width}");
+        }
+        let mut sc = GpuScene::default();
+        sc.hatch_line([1.0; 3], [2.0; 3], PaletteIndex(7), [0.5, 3.0]);
+        assert_eq!(sc.lines, line_record([1.0; 3], [2.0; 3], PaletteIndex(7), hatch_width(0.5, 3.0)));
+    }
+
+    /// The shader tells a model edge with the faces beside it from a thread's stroke by the top four
+    /// bits of the width word, whatever the two hold below them.
+    #[test]
+    fn a_sided_edges_width_word_is_no_thread_strokes() {
+        for normals in [[Vec3::Z, Vec3::X], [-Vec3::Z, -Vec3::X]] {
+            for (thin, inner) in [(false, false), (true, false), (false, true), (true, true)] {
+                let word = sided_width(&solidcraft_viewport::EdgeSides { normals, inner }, thin);
+                assert_eq!(word >> 28, 0b0111, "{word:x}");
+            }
+        }
+        for length in [0.0, 0.5, 12.0, f32::MAX] {
+            assert_eq!(hatch_width(length, length) >> 28, 0b0110, "{length}");
+        }
+    }
+
     /// A line is written as one record: its ends, its palette index and its width word, each
     /// four little-endian bytes, as the shader reads them; a lifted line's word is
     /// [`lifted_width`]'s, whether worked out per segment or once for many.
@@ -8760,6 +9065,72 @@ mod glass_tests {
         }
     }
 
+    /// The sketch an Extrude grows from, drawn on top (its lines in `overlay`), stays over the
+    /// preview of the extrude while its profile is picked and x-rayed: the preview's faces drawn
+    /// again over the pick came after the sketch's lines and covered them, so the sketch went as
+    /// soon as the window opened (owner, 0.67). The preview still covers the x-rayed fill itself.
+    /// Skipped without a GPU.
+    #[test]
+    fn a_sketch_drawn_on_top_stays_over_the_preview_of_its_x_rayed_profile() {
+        let square = |sc: &mut GpuScene, z: f32, colour: [u8; 4], xray: bool| {
+            let c = sc.color(colour);
+            let at = |x: f32, y: f32| [x, y, z];
+            for t in [[at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0)], [at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)]] {
+                for p in t {
+                    if xray {
+                        sc.xray_tri(p, [0.0, 0.0, 1.0], c);
+                    } else {
+                        sc.tri(p, [0.0, 0.0, 1.0], c);
+                    }
+                }
+            }
+        };
+        // The face the sketch lies on, at z 0 (the eye looks down from +z).
+        let model = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.0, [128, 128, 128, 255], false);
+            sc
+        };
+        // The sketch: a thick red line across the middle, on the face, drawn on top.
+        let sketch = |line: bool| {
+            let mut sc = GpuScene::default();
+            if line {
+                let red = sc.color([255, 0, 0, 255]);
+                sc.line([-9.0, 0.0, 0.0], [9.0, 0.0, 0.0], red, 6.0, true);
+            }
+            sc
+        };
+        // The picked profile, x-rayed, just above the face, and the preview's top face 5 mm up.
+        let pick = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 0.1, [255, 128, 0, 160], true);
+            Some(sc)
+        };
+        let preview = || {
+            let mut sc = GpuScene::default();
+            square(&mut sc, 5.0, [0, 0, 255, 255], false);
+            Some(sc)
+        };
+        let Ok(_) = crate::open_headless(crate::test_env::policy()) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        for oit in [false, true] {
+            let pixel = |line: bool, layers: [Option<GpuScene>; 2]| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(), sketch(line), layers, oit, 1, [0.0; 4])
+            };
+            let Some(preview_alone) = pixel(false, [pick(), preview()]) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            let unpicked = pixel(true, [None, preview()]).expect("drawn");
+            let picked = pixel(true, [pick(), preview()]).expect("drawn");
+            assert_ne!(unpicked, preview_alone, "oit {oit}: the sketch on top shows over the preview: {unpicked:?}");
+            assert_eq!(picked, unpicked, "oit {oit}: picking its profile leaves the sketch on top of the preview: {picked:?} vs {unpicked:?}");
+            assert!(picked[0] > 200 && picked[2] < 60, "oit {oit}: the middle pixel is the sketch's red: {picked:?}");
+        }
+    }
+
     /// #32073: the ground shadow keeps its GPU buffers from frame to frame. A part placed twice
     /// casts it; the coverage is worked out again for each new section plane, and every time it
     /// writes into the buffers it has (the quad's and the placements'), so a software WebGPU
@@ -8826,6 +9197,80 @@ mod glass_tests {
         assert_eq!(shadow.kept.made, 2, "one buffer for the quad, one for the placements");
     }
 
+    /// #25519: the eye looks down on an edge at an inner corner of a face that looks down, as where
+    /// a boss meets the underside of a plate. Its body hides it, so it is not drawn, from a block
+    /// and from a part's shared edges alike. It is where the edge's colour does not say the body is
+    /// drawn solid, where a section may open the body, and where the part is placed mirrored, its
+    /// face looking up. Skipped without a GPU, unless one is required.
+    #[test]
+    fn an_edge_its_solid_body_hides_is_not_drawn() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the edge check needs a GPU: {e}"),
+        };
+        let edges = edges::supported(&device);
+        let sides = solidcraft_viewport::EdgeSides { normals: [Vec3::new(0.0, 0.0, -1.0), Vec3::ZERO], inner: true };
+        let (a, b) = (Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0));
+        let palette = |solid: bool| {
+            let mut p = Palette::with_stable(vec![[0, 0, 255, 255], [255, 0, 0, 255]]);
+            p.set_solid(PaletteIndex(1), solid);
+            p
+        };
+        let block = |solid: bool| {
+            let mut sc = GpuScene::with_palette(palette(solid));
+            let mut out = BlockBuilder::default();
+            out.sided_line(a.to_f32(), b.to_f32(), PaletteIndex(1), sided_width(&sides, false));
+            sc.blocks.push(SceneBlock { key: 1, bytes: out.freeze() });
+            sc
+        };
+        let mesh = cad_mesh::Mesh {
+            positions: vec![a, b, Vec3::Y],
+            normals: vec![Vec3::Z; 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            edges: vec![vec![a, b]],
+            edge_faces: vec![vec![0]],
+            ..Default::default()
+        };
+        let placed = |solid: bool, up: f32| {
+            let mut part = InstancedMesh {
+                key: 1,
+                tris: Arc::new(SharedTris::new(&mesh)),
+                instances: Vec::new(),
+                look: InstanceLook::Opaque,
+                levels: Vec::new(),
+                closed: true,
+                edges: Some(Arc::new(SharedEdges::sided(&mesh, |_| true, Vec::new(), &[Some(sides)]))),
+            };
+            let rows = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, up, 0.0]];
+            part.place_edged(rows, PaletteIndex(0), PaletteIndex(1), PaletteIndex(1));
+            let mut sc = GpuScene::with_palette(palette(solid));
+            sc.instanced.push(part);
+            sc
+        };
+        let target = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges };
+        let drawn = |scene: GpuScene, cut: bool| {
+            let mut r = Renderer::new(&device, target, None);
+            let mut frame = test_frame(scene, 1.0);
+            if cut {
+                frame.clip[0] = [0.0, 0.0, 1.0, 50.0];
+            }
+            render_frame(&mut r, &device, &queue, &frame, false).as_chunks::<4>().0.iter().any(|p| p[0] > 200 && p[1] < 200)
+        };
+        assert!(!drawn(block(true), false), "hidden by its body");
+        assert!(drawn(block(false), false), "a body not drawn solid");
+        assert!(drawn(block(true), true), "with a section");
+        if !edges {
+            eprintln!("skipping the shared edges: this device does not draw them");
+            return;
+        }
+        assert!(!drawn(placed(true, 1.0), false), "a placement's edge hidden by its body");
+        assert!(drawn(placed(false, 1.0), false), "a placement not drawn solid");
+        assert!(drawn(placed(true, 1.0), true), "a placement with a section");
+        assert!(drawn(placed(true, -1.0), false), "mirrored, its face looks up");
+    }
+
     /// A flat colour comes out as the same bytes whether the window's surface is sRGB or not,
     /// near black too: the shader decodes for an sRGB surface with sRGB's straight segment, which
     /// the surface's encoding then undoes. Without that segment, 1/255 showed as 13/255.
@@ -8861,8 +9306,7 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material =
-                Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None, sphere: false };
+            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, ..Material::default() };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -8894,6 +9338,80 @@ mod glass_tests {
         assert_eq!((word(0, TRI_COLOR_AT), word(3, TRI_COLOR_AT)), (5, 6));
         assert_eq!([0, 1, 2].map(|k| f32::from_bits(word(k, TRI_VALUE_AT))), [-1.0, 0.0, 1.0]);
         assert_eq!([3, 4, 5].map(|k| word(k, TRI_VALUE_AT)), [NO_VALUE; 3]);
+    }
+
+    /// W73: a weld bead's texture is a picture laid over its face the way a decal is
+    /// ([`GpuScene::images`], [`bead_texture`]): darker on a ripple's stop line, in its bands'
+    /// colour with bands; a face without it is drawn plain; a see-through face (a ghost preview)
+    /// shows it too. Skipped without a GPU.
+    ///
+    /// The same numbers and the same point as when every face shader drew the texture: the middle
+    /// of the picture at 98.4 mm along, 0.92 of the way through a 20 mm ripple, where the stop
+    /// line is inked fully (`smoothstep(0.74, 0.89, f) * (1 - smoothstep(0.95, 1, f))` is 1).
+    /// The line covers 0.62 of the face in black (the face's brightness 0.39 is past 0.28), so
+    /// the blue channel loses about 0.62 of itself, well over 20 of 255 (`bead_texture`'s own
+    /// test pins the coverage). The bands' red covers 0.8 of the face's blue. Without the image
+    /// nothing changes, as without places before.
+    #[test]
+    fn a_bead_s_texture_is_drawn_as_a_picture_over_its_face() {
+        let p = [[-20.0_f32, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let along = [78.4_f32, 118.4, 98.4];
+        let image = |numbers: [f32; 12], face: [u8; 3]| {
+            let tile = bead_texture::bake(&numbers, face);
+            let tri = [0, 1, 2].map(|k| {
+                let [s, t] = tile.uv([along[k], 0.0]);
+                [p[k][0], p[k][1], p[k][2], s, t]
+            });
+            GpuImage {
+                id: bead_texture::tile_key(&numbers, face),
+                version: 1,
+                size: tile.size,
+                rgba: tile.rgba,
+                corners: [[0.0; 3]; 4],
+                opacity: 1.0,
+                region: Some(Arc::new(vec![tri])),
+                moved_by: Vec::new(),
+                tiled: true,
+            }
+        };
+        let scene = |numbers: Option<[f32; 12]>, rgba: [u8; 4], class: TriClass| {
+            let mut b = BlockBuilder::default();
+            b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), class);
+            GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![rgba])),
+                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+                images: numbers.map(|n| image(n, [rgba[0], rgba[1], rgba[2]])).into_iter().collect(),
+                ..GpuScene::default()
+            }
+        };
+        let blue = [47, 111, 191, 255];
+        let Some(plain) = middle_pixel(scene(None, blue, TriClass::Opaque), false) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let pixel = |numbers: [f32; 12]| middle_pixel(scene(Some(numbers), blue, TriClass::Opaque), false).unwrap_or_default();
+        let ripple = [1.0, 20.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.35, 10.0];
+        let line = pixel(ripple);
+        assert!(line[2] + 20 < plain[2], "the stop line is darker: {line:?}, plain {plain:?}");
+        let red = 0xE0_20_20 as f32;
+        let banded = pixel([7.0, red, red, red, red, red, red, red, 0.0, 0.0, 0.35, 10.0]);
+        assert!(banded[0] > banded[2], "the middle takes the bands' colour: {banded:?}");
+        // a ghost preview's see-through bead shows it too
+        let ghost = [255, 214, 10, 150];
+        let see_through = |numbers: Option<[f32; 12]>| middle_pixel(scene(numbers, ghost, TriClass::Glass), false).unwrap_or_default();
+        let (with, without) = (see_through(Some(ripple)), see_through(None));
+        assert!(with[0] + 20 < without[0], "the stop line shows on a see-through bead: {with:?}, without {without:?}");
+    }
+
+    /// A tiled picture repeats along: a point a whole picture further along the bead reads the
+    /// same place on it.
+    #[test]
+    fn a_bead_tile_repeats_along_the_bead() {
+        let tile = bead_texture::bake(&[1.0, 2.0, 0.1, 0.5, 0.2, 2.0, 0.8, 0.0, 0.0, 0.0, 0.35, 4.0], [120, 120, 120]);
+        let [s0, t0] = tile.uv([3.0, 0.25]);
+        let [s1, t1] = tile.uv([3.0 + tile.length_mm, 0.25]);
+        assert!((s1 - s0 - 1.0).abs() < 1e-5 && t0 == t1, "{s0} {s1}");
+        assert!((t0 - 0.625).abs() < 1e-6);
     }
 
     /// A product scene whose PBR material changes (the same blocks, another material table)
@@ -8936,6 +9454,61 @@ mod glass_tests {
         let edited = take(&mut r, 2, scene(material(0.6)));
         assert_eq!(edited.geometry, 0, "a material edit uploads no geometry: {edited:?}");
         assert_eq!(edited.palette, u64::from(MATERIAL_TEXEL_ROWS * PALETTE_WIDTH * 16), "one row of materials (its texel rows): {edited:?}");
+    }
+
+    /// A PBR face takes its own material whatever row of the palette its entry is in: past the
+    /// first row (2048 entries) it is drawn as it is in the first, as built triangles and as a
+    /// placement of shared ones, and not as the entry in the same column of the first row.
+    #[test]
+    fn a_material_past_the_palettes_first_row_is_the_entry_s_own() {
+        let p = [[-20.0_f32, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let mesh = cad_mesh::Mesh {
+            positions: p.map(|[x, y, z]| Vec3::new(f64::from(x), f64::from(y), f64::from(z))).to_vec(),
+            normals: vec![Vec3::new(0.0, 0.0, 1.0); 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            ..Default::default()
+        };
+        let tris = Arc::new(SharedTris::new(&mesh));
+        let finish = |base: [f32; 3]| Material { base, metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, ..Default::default() };
+        let (blue, red) = (finish([0.05, 0.1, 0.8]), finish([0.8, 0.05, 0.05]));
+        // Entry `at` is blue and every other one red.
+        let scene = |at: u32, placed: bool| {
+            let entries = 2 * PALETTE_WIDTH as usize;
+            let mut materials = vec![red; entries];
+            materials[at as usize] = blue;
+            let mut sc = GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[128, 128, 128, 255]; entries]).with_materials(materials)),
+                ..GpuScene::default()
+            };
+            if placed {
+                let mut inst = InstancedMesh {
+                    key: 1,
+                    tris: tris.clone(),
+                    instances: Vec::new(),
+                    look: InstanceLook::Pbr,
+                    levels: Vec::new(),
+                    closed: true,
+                    edges: None,
+                };
+                inst.place([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], PaletteIndex(at));
+                sc.instanced = vec![inst];
+            } else {
+                let mut b = BlockBuilder::default();
+                b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(at), TriClass::Pbr);
+                sc.blocks = vec![SceneBlock { key: 3, bytes: b.freeze() }];
+            }
+            sc
+        };
+        for placed in [false, true] {
+            let Some(first) = middle_pixel(scene(5, placed), false) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert!(first[2] > first[0].saturating_add(60), "placed {placed}: blue in the first row: {first:?}");
+            let past = middle_pixel(scene(PALETTE_WIDTH + 5, placed), false);
+            assert_eq!(past, Some(first), "placed {placed}: and past it");
+        }
     }
 
     /// #20870: what a section's crossing count, fill and cap draw of a block
@@ -9123,7 +9696,7 @@ mod glass_tests {
         let (color_view, depth_view) = (color.create_view(&Default::default()), depth_tex.create_view(&Default::default()));
         let mut encoder = device.create_command_encoder(&Default::default());
         r.prepare(&device, &queue, &mut encoder, &frame);
-        if !r.pic.model.see_through() {
+        if !r.pic.model.see_through() && r.preview.glass.is_none() {
             assert!(r.pic.ss.is_none(), "opaque geometry and the ground shadow use the direct path");
         }
         {
@@ -9363,6 +9936,62 @@ mod glass_tests {
 
         let mut renderer = Renderer::new(&device, GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false }, None);
         assert_eq!(pixel(&render(&mut renderer, 7, &[far_opaque, near_thin], false), 32), first);
+    }
+
+    /// A raised line lying on a sloping face shows its whole width however finely the frame is
+    /// supersampled. The faces' own push back shrinks with the frame's pixels, so a plain line
+    /// loses part of its width there (a Form's patch lines broke into dashes).
+    #[test]
+    fn a_raised_line_on_a_sloping_face_stays_whole_when_supersampled() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = Some(crate::depth_format(&device, true));
+        let mut renderer = Renderer::new(&device, GpuTarget { format, depth, samples: 1, tess: false, oit: false, edges: false }, None);
+        #[derive(Clone, Copy, Debug)]
+        enum Line {
+            None,
+            Plain,
+            Raised,
+            OnTop,
+        }
+        let mut key = 0;
+        let mut drawn = |tilt: f32, ssaa: f32, line: Line| -> i64 {
+            let slope = tilt.to_radians().tan();
+            let normal = [0.0, -tilt.to_radians().sin(), tilt.to_radians().cos()];
+            let mut scene = GpuScene::default();
+            let (white, black) = (scene.color([255; 4]), scene.color([0, 0, 0, 255]));
+            for [x, y] in [[-5.0_f32, -5.0_f32], [5.0, -5.0], [5.0, 5.0], [-5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]] {
+                scene.tri([x, y, y * slope], normal, white);
+            }
+            let ends = [[-4.0, 0.4, 0.4 * slope], [4.0, 0.7, 0.7 * slope]];
+            match line {
+                Line::None => {}
+                Line::Plain => scene.line(ends[0], ends[1], black, 1.4, false),
+                Line::Raised => scene.lifted_line(ends[0], ends[1], black, 1.4, [[0.0; 3]; 2]),
+                Line::OnTop => scene.line(ends[0], ends[1], black, 1.4, true),
+            }
+            key += 1;
+            let mut frame = test_frame(scene, ssaa);
+            frame.key = key;
+            render_frame(&mut renderer, &device, &queue, &frame, true).as_chunks::<4>().0.iter().map(|p| i64::from(p[0])).sum()
+        };
+        for tilt in [0.0, 45.0, 70.0, 80.0] {
+            for ssaa in [1.0, 2.0] {
+                let bare = drawn(tilt, ssaa, Line::None);
+                let whole = bare - drawn(tilt, ssaa, Line::OnTop);
+                assert!(whole > 1000, "tilt {tilt}, {ssaa}x: the line itself ({whole})");
+                let raised = bare - drawn(tilt, ssaa, Line::Raised);
+                assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: {raised} of {whole} drawn");
+                if tilt > 60.0 && ssaa > 1.0 {
+                    let plain = bare - drawn(tilt, ssaa, Line::Plain);
+                    assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: a plain line is whole too, so this shows nothing: {plain} of {whole}");
+                }
+            }
+        }
     }
 
     /// A frame of opaque triangles at the fixed view.
@@ -10402,6 +11031,23 @@ mod glass_tests {
         assert!(preview[2] > preview[0] + 60, "the preview shows its own blue square: {preview:?}");
     }
 
+    /// A device lost before or during the startup check ends it with `DeviceLost` instead of
+    /// waiting on the lost device, which panics inside wgpu (#35617).
+    #[test]
+    fn startup_msaa_check_on_a_lost_device_returns_an_error() {
+        let (_adapter, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(d) => d,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the startup check needs a GPU: {e}"),
+        };
+        let depth = crate::depth_format(&device, true);
+        let window = GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let mut renderer = Renderer::with_window_target(&device, GpuTarget { depth: Some(depth), ..window }, window, None);
+        let lost = crate::DeviceLost::default();
+        lost.mark("test: device lost");
+        assert!(matches!(renderer.check_msaa_watching(&device, &queue, &lost), Err(crate::GpuError::DeviceLost)));
+    }
+
     /// The startup check that picks the viewport's anti-aliasing: it passes where the device
     /// draws the multisampled view, and a blank 1x resolve is detected. A machine with no
     /// software adapter has nothing to check, so the check is skipped there instead of failing
@@ -10556,6 +11202,130 @@ mod glass_tests {
             }
         }
         sc
+    }
+
+    /// An opaque part seen through translucent stock has the same colour in the
+    /// live preview as after applying it, with either transparency path.
+    #[test]
+    fn preview_glass_blends_over_the_model_as_after_apply() {
+        let part = || {
+            let mut sc = GpuScene::default();
+            let blue = sc.color([40, 80, 220, 255]);
+            for [x, y] in [[-8.0, -8.0], [8.0, -8.0], [0.0, 8.0]] {
+                sc.tri([x, y, 0.0], [0.0, 0.0, 1.0], blue);
+            }
+            sc
+        };
+        let stock = |sc: &mut GpuScene| {
+            let amber = sc.color([245, 158, 11, 89]);
+            for [x, y] in [[-9.0, -9.0], [9.0, -9.0], [0.0, 9.0]] {
+                sc.glass_tri([x, y, 5.0], [0.0, 0.0, 1.0], amber);
+            }
+        };
+        for oit in [true, false] {
+            let Some(bare) = middle_pixel(part(), oit) else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            let mut applied = part();
+            stock(&mut applied);
+            let expected = middle_pixel(applied, oit).unwrap();
+            assert_ne!(expected, bare, "the stock tints the part");
+            let mut preview = GpuScene::default();
+            stock(&mut preview);
+            let pixel =
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, part(), GpuScene::default(), [None, Some(preview)], oit, 1, [0.0; 4]);
+            assert_eq!(pixel, Some(expected), "preview and applied stock, OIT {oit}");
+            // A preview hidden while it is rolled back for a pick (`pv_hide`) takes its stock along.
+            let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
+            let target = GpuTarget {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                depth: Some(crate::depth_format(&device, true)),
+                samples: 1,
+                tess: false,
+                oit: false,
+                edges: false,
+            };
+            let mut r = Renderer::new(&device, target, None);
+            if !oit {
+                r.oit = None;
+            }
+            let middle = |pixels: Vec<u8>| -> Option<[u8; 4]> { pixels.get((32 * 64 + 32) * 4..)?.get(..4)?.try_into().ok() };
+            let mut preview = GpuScene::default();
+            stock(&mut preview);
+            let mut frame = test_frame(part(), 1.0);
+            frame.pv_key = 4;
+            frame.pv_slot = Arc::new(Mutex::new(Some(preview)));
+            assert_eq!(middle(render_frame(&mut r, &device, &queue, &frame, true)), Some(expected), "the same renderer shows it, OIT {oit}");
+            frame.pv_hide = true;
+            assert_eq!(middle(render_frame(&mut r, &device, &queue, &frame, true)), Some(bare), "a hidden preview's stock is not drawn, OIT {oit}");
+        }
+    }
+
+    /// A section caps the cut of a closed see-through body the live preview draws as it caps the
+    /// applied body's (#20870): the preview's `cut_glass` is in the crossing count, the fill and
+    /// the cap. Left out of it, as an open body is, the cut shows the far wall see-through.
+    #[test]
+    fn a_section_caps_closed_preview_glass_as_after_apply() {
+        // The wall of a body towards the eye (z = 5) and the one away from it (z = -5), both
+        // wound outwards, seen down -Z.
+        let walls = |closed: bool| {
+            let mut sc = GpuScene::default();
+            let amber = sc.color([245, 158, 11, 89]);
+            let near = ([[-9.0, -9.0, 5.0], [9.0, -9.0, 5.0], [0.0, 9.0, 5.0]], [0.0, 0.0, 1.0]);
+            let far = ([[-9.0, -9.0, -5.0], [0.0, 9.0, -5.0], [9.0, -9.0, -5.0]], [0.0, 0.0, -1.0]);
+            for (corners, normal) in [near, far] {
+                for p in corners {
+                    if closed {
+                        sc.closed_glass_tri(p, normal, amber, None);
+                    } else {
+                        sc.glass_tri(p, normal, amber);
+                    }
+                }
+            }
+            sc
+        };
+        // Hides everything with z > 0, the near wall with it: the middle pixel looks into the body.
+        let cut = [0.0, 0.0, 1.0, 0.0];
+        for oit in [true, false] {
+            let pixel = |model: GpuScene, preview: Option<GpuScene>| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model, GpuScene::default(), [None, preview], oit, 1, cut)
+            };
+            let Some(applied) = pixel(walls(true), None) else {
+                crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+                return;
+            };
+            let uncapped = pixel(GpuScene::default(), Some(walls(false)));
+            assert_ne!(uncapped, Some(applied), "the cap is not what a see-through wall shows, OIT {oit}");
+            assert_eq!(pixel(GpuScene::default(), Some(walls(true))), Some(applied), "preview and applied cut, OIT {oit}");
+        }
+    }
+
+    /// Two bodies' far walls in one plane, seen through a section: the cut takes one body's
+    /// colour, the earlier hatch's, whichever body is drawn first. Skipped without a GPU adapter.
+    #[test]
+    fn a_section_colours_coincident_far_walls_by_hatch_not_drawing_order() {
+        let walls = |order: [u8; 2]| {
+            let mut palette = Palette::with_stable(vec![[40, 80, 220, 255], [220, 40, 40, 255]]);
+            for hatch in [0, 1] {
+                assert!(palette.set_hatch(PaletteIndex(hatch.into()), solidcraft_viewport::hatch::Hatch(hatch)));
+            }
+            let mut sc = GpuScene::with_palette(palette);
+            for hatch in order {
+                for p in [[-9.0, -9.0, -5.0], [0.0, 9.0, -5.0], [9.0, -9.0, -5.0]] {
+                    sc.tri(p, [0.0, 0.0, -1.0], PaletteIndex(hatch.into()));
+                }
+            }
+            sc
+        };
+        let cut = [0.0, 0.0, 1.0, 0.0];
+        let pixel = |order| middle_pixel_cut(walls(order), GpuScene::default(), false, 1, cut);
+        let Some(first) = pixel([0, 1]) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        assert!(first[2] > first[0], "the earlier hatch's body colours the cut: {first:?}");
+        assert_eq!(pixel([1, 0]), Some(first), "drawn the other way round");
     }
 
     /// Order-independent transparency: the same see-through layers give the same picture in

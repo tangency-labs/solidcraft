@@ -20,7 +20,11 @@ use crate::format::MAX_REAL;
 use crate::json_budget::{
     BorrowedKey, MAX_SMALL_VALUE_BYTES, MAX_VALUE_MEMORY_BYTES, NumberDepthSeed, check_numbers_str, from_str_bounded, from_str_bounded_typed,
 };
+use crate::profile_refs::{MAX_MODEL_WHOLE_HOLES, MAX_SIDED_CURVES, MAX_SIDED_LOOP_CURVES, MAX_SIDED_PROFILES};
 use crate::{DocError, Result};
+
+/// Upper bound on arrays and objects visited looking for face anchors.
+const MAX_ANCHOR_VISITS: usize = 2_000_000;
 
 /// Keys the face-anchor walk does not enter (bulk geometry and payloads that hold no anchors).
 fn skips_anchors(key: &str) -> bool {
@@ -156,7 +160,7 @@ impl<'de> Visitor<'de> for NumberDepthAnchorSeed<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         if self.check_anchors {
             *self.anchor_visited = self.anchor_visited.saturating_add(1);
-            if *self.anchor_visited > 2_000_000 {
+            if *self.anchor_visited > MAX_ANCHOR_VISITS {
                 return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
             }
         }
@@ -174,7 +178,7 @@ impl<'de> Visitor<'de> for NumberDepthAnchorSeed<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         if self.check_anchors {
             *self.anchor_visited = self.anchor_visited.saturating_add(1);
-            if *self.anchor_visited > 2_000_000 {
+            if *self.anchor_visited > MAX_ANCHOR_VISITS {
                 return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
             }
         }
@@ -769,7 +773,7 @@ impl<'de> Visitor<'de> for FeaturesSeed<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         *self.anchor_visited = self.anchor_visited.saturating_add(1);
-        if *self.anchor_visited > 2_000_000 {
+        if *self.anchor_visited > MAX_ANCHOR_VISITS {
             return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
         }
         while seq
@@ -782,6 +786,59 @@ impl<'de> Visitor<'de> for FeaturesSeed<'_> {
         {}
         Ok(())
     }
+}
+
+// An import's inline geometry must fit even when only the feature itself can still be
+// visited by the face anchor walk (#33022). Keep the fixture small by starting near the limit.
+#[test]
+fn import_records_do_not_spend_the_face_anchor_budget() {
+    let check = |feature: &str| {
+        let mut error = None;
+        let mut visited = MAX_ANCHOR_VISITS - 1;
+        let result = FeatureItemSeed { error: &mut error, total_offset_roles: &mut 0, anchor_visited: &mut visited }
+            .deserialize(&mut serde_json::Deserializer::from_str(feature));
+        result.map_err(|_| error.unwrap().to_string())
+    };
+    check(r#"{"type":"import","records":{"bodies":[{"name":"Part","mesh":{"positions":[[0,0,0]],"triangles":[]}}]}}"#).unwrap();
+    let extra = check(r#"{"type":"import","records":{},"plane":{"type":"face"}}"#).unwrap_err();
+    assert!(extra.contains("face anchor structure exceeds work limits"), "{extra}");
+    let large = check(r#"{"records":{"bodies":[{"placement":[[1e12]]}]},"type":"import"}"#).unwrap_err();
+    assert!(large.contains("out of range"), "{large}");
+    let deep = format!(r#"{{"type":"import","records":{}0{}}}"#, "[".repeat(65), "]".repeat(65));
+    let nested = check(&deep).unwrap_err();
+    assert!(nested.contains("nested too deeply"), "{nested}");
+}
+
+// Repeated seed-group references across patterns do not spend the copy-group ceiling, while an
+// over-limit per-pattern `groups` array or copy-group total across instances is still refused.
+#[test]
+fn pattern_seed_groups_do_not_spend_copy_group_budget() {
+    let run_item = |item: &str, start_groups: usize| -> (Option<String>, usize) {
+        let mut summary = SketchSummary::default();
+        let (mut points, mut curves, mut constraints, mut groups) = (0, 0, 0, start_groups);
+        let mut error = None;
+        let _ = PatternItemSeed {
+            summary: &mut summary,
+            points: &mut points,
+            curves: &mut curves,
+            constraints: &mut constraints,
+            groups: &mut groups,
+            error: &mut error,
+        }
+        .deserialize(&mut serde_json::Deserializer::from_str(item));
+        (summary.size_err.or(error).map(|e| e.to_string()), groups)
+    };
+    let cap = solidcraft_sketch::CEILING_CURVES;
+    let (err, after) = run_item(r#"{"entities":["c1"],"groups":["g1","g2","g3"],"instances":[]}"#, cap);
+    assert!(err.is_none(), "seed group references must not consume copy-group budget: {err:?}");
+    assert_eq!(after, cap, "shared copy-group counter must not include seed references");
+
+    let (err, _) = run_item(r#"{"entities":["c1"],"groups":123,"instances":[]}"#, 0);
+    assert!(err.as_deref().is_some_and(|e| e.contains("sketch too large")), "non-array groups must be refused: {err:?}");
+
+    let (err, _) =
+        run_item(r#"{"entities":["c1"],"groups":["g1"],"instances":[{"points":[],"curves":[],"constraints":[],"groups":[["g1","g2"]]}]}"#, cap);
+    assert!(err.as_deref().is_some_and(|e| e.contains("sketch too large")), "copy-group budget must still enforce ceiling: {err:?}");
 }
 
 struct FeatureItemSeed<'a> {
@@ -831,7 +888,7 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
     }
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         *self.anchor_visited = self.anchor_visited.saturating_add(1);
-        if *self.anchor_visited > 2_000_000 {
+        if *self.anchor_visited > MAX_ANCHOR_VISITS {
             return Err(fail(self.error, DocError::Invalid("face anchor structure exceeds work limits".into())));
         }
         let mut feature_type: Option<String> = None;
@@ -887,7 +944,9 @@ impl<'de> Visitor<'de> for FeatureItemSeed<'_> {
                 "sketch" => {
                     sketch = Some(map.next_value_seed(SketchSeed { error: self.error })?);
                 }
-                "step" | "meshes" => {
+                // JSON embeds the import records that a native design keeps in a blob.
+                // They hold geometry, never design face anchors (#33022).
+                "step" | "meshes" | "records" => {
                     map.next_value_seed(NumberDepthSeed { noun: "design", depth: 3, error: self.error })?;
                 }
                 _ => {
@@ -970,7 +1029,9 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("linked_faces")
         && !s.contains("sided_curves")
         && !s.contains("sides")
+        && !s.contains("holes")
         && !s.contains("mixed")
+        && !s.contains("drawn_material")
         && !s.contains("\\u")
     {
         return Ok(());
@@ -1352,6 +1413,9 @@ impl<'de> Visitor<'de> for SketchSeed<'_> {
                 }
                 "patterns" => {
                     map.next_value_seed(SketchPatternsSeed { summary: &mut summary, error: self.error })?;
+                }
+                "groups" => {
+                    map.next_value_seed(SketchGroupsSeed { summary: &mut summary, error: self.error })?;
                 }
                 "links" => {
                     map.next_value_seed(SketchLinksSeed { summary: &mut summary, error: self.error })?;
@@ -1852,13 +1916,14 @@ impl<'de> Visitor<'de> for SketchPatternsSeed<'_, 'de> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
         let mut count = 0usize;
-        let (mut points, mut curves, mut constraints) = (0usize, 0usize, 0usize);
+        let (mut points, mut curves, mut constraints, mut groups) = (0usize, 0usize, 0usize, 0usize);
         while seq
             .next_element_seed(PatternItemSeed {
                 summary: self.summary,
                 points: &mut points,
                 curves: &mut curves,
                 constraints: &mut constraints,
+                groups: &mut groups,
                 error: self.error,
             })?
             .is_some()
@@ -1877,6 +1942,7 @@ struct PatternItemSeed<'a, 'de> {
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -1931,10 +1997,21 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
         let mut entities: Option<(bool, usize)> = None;
         let mut instances: Option<(bool, usize)> = None;
+        let mut groups_ok = true;
         while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
             match key.0.as_ref() {
                 "entities" => {
                     entities = Some(map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?);
+                }
+                "groups" => {
+                    // `pattern.groups` lists seed group references (like `pattern.entities`) and
+                    // may repeat the same seed groups across multiple patterns; enforce the
+                    // per-pattern bound here while `*self.groups` budgets distinct created copy
+                    // groups across `instances`.
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if !is_arr || len > solidcraft_sketch::CEILING_CURVES {
+                        groups_ok = false;
+                    }
                 }
                 "instances" => {
                     instances = Some(map.next_value_seed(PatternInstancesSeed {
@@ -1942,6 +2019,7 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
                         points: self.points,
                         curves: self.curves,
                         constraints: self.constraints,
+                        groups: self.groups,
                         error: self.error,
                     })?);
                 }
@@ -1950,7 +2028,8 @@ impl<'de> Visitor<'de> for PatternItemSeed<'_, 'de> {
                 }
             }
         }
-        let ok = matches!(entities, Some((true, e)) if e <= solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS)
+        let ok = groups_ok
+            && matches!(entities, Some((true, e)) if e <= solidcraft_sketch::CEILING_CURVES + solidcraft_sketch::CEILING_POINTS)
             && matches!(instances, Some((true, i)) if i < 500);
         if !ok {
             self.mark_too_large();
@@ -1967,11 +2046,276 @@ impl PatternItemSeed<'_, '_> {
     }
 }
 
+/// Streaming preflight for `Sketch::groups`: bounds group count, per-group collections,
+/// `GroupPattern` list length, and each `GroupPattern`'s `offsets`/`offsets2` before typed
+/// deserialization allocates vectors.
+struct SketchGroupsSeed<'a, 'de> {
+    summary: &'a mut SketchSummary<'de>,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for SketchGroupsSeed<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SketchGroupsSeed<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("sketch groups array")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 4, error: self.error }.visit_map(map)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        let mut count = 0usize;
+        let mut group_patterns = 0usize;
+        while seq.next_element_seed(GroupItemSeed { summary: self.summary, group_patterns: &mut group_patterns, error: self.error })?.is_some() {
+            count += 1;
+            if count > solidcraft_sketch::CEILING_CURVES && self.summary.size_err.is_none() {
+                self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct GroupItemSeed<'a, 'de> {
+    summary: &'a mut SketchSummary<'de>,
+    group_patterns: &'a mut usize,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for GroupItemSeed<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for GroupItemSeed<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("sketch group object")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 5, error: self.error }.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let mut too_large = false;
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            match key.0.as_ref() {
+                "curves" | "radii" | "texts" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if is_arr && len > solidcraft_sketch::CEILING_CURVES {
+                        too_large = true;
+                    }
+                }
+                "points" | "loose" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if is_arr && len > solidcraft_sketch::CEILING_POINTS {
+                        too_large = true;
+                    }
+                }
+                "held" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    if is_arr && len > solidcraft_sketch::CEILING_CONSTRAINTS {
+                        too_large = true;
+                    }
+                }
+                "patterns" => {
+                    map.next_value_seed(GroupPatternsSeed { summary: self.summary, group_patterns: self.group_patterns, error: self.error })?;
+                }
+                _ => {
+                    map.next_value_seed(NumberDepthSeed { noun: "design", depth: 6, error: self.error })?;
+                }
+            }
+        }
+        if too_large && self.summary.size_err.is_none() {
+            self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+        }
+        Ok(())
+    }
+}
+
+struct GroupPatternsSeed<'a, 'de> {
+    summary: &'a mut SketchSummary<'de>,
+    group_patterns: &'a mut usize,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for GroupPatternsSeed<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for GroupPatternsSeed<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("group patterns array")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 6, error: self.error }.visit_map(map)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+        while seq.next_element_seed(GroupPatternItemSeed { summary: self.summary, error: self.error })?.is_some() {
+            *self.group_patterns = self.group_patterns.saturating_add(1);
+            if *self.group_patterns > solidcraft_sketch::CEILING_CONSTRAINTS && self.summary.size_err.is_none() {
+                self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct GroupPatternItemSeed<'a, 'de> {
+    summary: &'a mut SketchSummary<'de>,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for GroupPatternItemSeed<'_, 'de> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for GroupPatternItemSeed<'_, 'de> {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("group pattern object")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<(), E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<(), E> {
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<(), A::Error> {
+        NumberDepthSeed { noun: "design", depth: 7, error: self.error }.visit_seq(seq)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+        let mut too_large = false;
+        while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
+            match key.0.as_ref() {
+                "offsets" | "offsets2" | "spacing_list" | "spacing_list2" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 8, error: self.error })?;
+                    if is_arr && len > 500 {
+                        too_large = true;
+                    }
+                }
+                _ => {
+                    map.next_value_seed(NumberDepthSeed { noun: "design", depth: 8, error: self.error })?;
+                }
+            }
+        }
+        if too_large && self.summary.size_err.is_none() {
+            self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
+        }
+        Ok(())
+    }
+}
+
 struct PatternInstancesSeed<'a, 'de> {
     summary: &'a mut SketchSummary<'de>,
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -2023,6 +2367,7 @@ impl<'de> Visitor<'de> for PatternInstancesSeed<'_, 'de> {
                 points: self.points,
                 curves: self.curves,
                 constraints: self.constraints,
+                groups: self.groups,
                 error: self.error,
             })?
             .is_some()
@@ -2038,6 +2383,7 @@ struct PatternInstanceItemSeed<'a, 'de> {
     points: &'a mut usize,
     curves: &'a mut usize,
     constraints: &'a mut usize,
+    groups: &'a mut usize,
     error: &'a mut Option<DocError>,
 }
 
@@ -2101,6 +2447,12 @@ impl<'de> Visitor<'de> for PatternInstanceItemSeed<'_, 'de> {
                         *self.constraints = self.constraints.saturating_add(len);
                     }
                 }
+                "groups" => {
+                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 8, error: self.error })?;
+                    if is_arr {
+                        *self.groups = self.groups.saturating_add(len);
+                    }
+                }
                 _ => {
                     map.next_value_seed(NumberDepthSeed { noun: "design", depth: 8, error: self.error })?;
                 }
@@ -2108,7 +2460,8 @@ impl<'de> Visitor<'de> for PatternInstanceItemSeed<'_, 'de> {
         }
         if (*self.points > solidcraft_sketch::CEILING_POINTS
             || *self.curves > solidcraft_sketch::CEILING_CURVES
-            || *self.constraints > solidcraft_sketch::CEILING_CONSTRAINTS)
+            || *self.constraints > solidcraft_sketch::CEILING_CONSTRAINTS
+            || *self.groups > solidcraft_sketch::CEILING_CURVES)
             && self.summary.size_err.is_none()
         {
             self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
@@ -2853,6 +3206,7 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
             let mut links: Option<&'de RawValue> = None;
             let mut loops: Option<&'de RawValue> = None;
             let mut sides: Option<&'de RawValue> = None;
+            let mut holes: Option<&'de RawValue> = None;
             let mut picks: Option<&'de RawValue> = None;
             let mut other_key = false;
             while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
@@ -2863,6 +3217,7 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     "links" => links = Some(map.next_value::<&'de RawValue>()?),
                     "loops" => loops = Some(map.next_value::<&'de RawValue>()?),
                     "sides" => sides = Some(map.next_value::<&'de RawValue>()?),
+                    "holes" => holes = Some(map.next_value::<&'de RawValue>()?),
                     "picks" => picks = Some(map.next_value::<&'de RawValue>()?),
                     _ => {
                         other_key = true;
@@ -2870,7 +3225,8 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     }
                 }
             }
-            // `picks` belongs to a mixed list alone.
+            // `picks` belongs to a mixed list alone. `holes` is read for a curve pick only and
+            // ignored on another kind: a release before it keeps it when the pick is made again.
             let other_key = other_key || (picks.is_some() && kind.as_deref() != Some("mixed"));
             match kind.as_deref() {
                 Some("mixed") => {
@@ -2918,6 +3274,11 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                     }
                 }
                 Some("curves") => {
+                    if let Some(holes_raw) = holes
+                        && let Err(err) = validate_curve_holes_str(holes_raw.get())
+                    {
+                        return Err(fail(self.0, err));
+                    }
                     if let Some(sides_raw) = sides {
                         let Some(loops_raw) = loops else {
                             return Err(fail(self.0, invalid_offset_ref()));
@@ -2925,6 +3286,13 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                         if let Err(err) = validate_curve_sides_str(loops_raw.get(), sides_raw.get()) {
                             return Err(fail(self.0, err));
                         }
+                    }
+                }
+                // What a feature left without `profiles` takes (#33362): the type alone, and never a
+                // pick of a mixed list, which names one profile.
+                Some("drawn_material" | "drawn_material_filled") => {
+                    if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
                     }
                 }
                 Some("offset_boundaries") => {
@@ -2990,7 +3358,7 @@ fn validate_link_ids_str(s: &str) -> Result<()> {
     validate_offset_associations_str(s)
 }
 
-fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
+fn parse_sided_loop_curves(s: &str, remaining: &mut usize) -> Result<BTreeSet<String>> {
     struct EntrySeed;
     impl<'de> DeserializeSeed<'de> for EntrySeed {
         type Value = String;
@@ -3035,7 +3403,7 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<BTreeSet<String>, A::Error> {
             let mut seen = BTreeSet::new();
             while let Some(curve) = seq.next_element_seed(EntrySeed)? {
-                if seen.len() >= 512 || !seen.insert(curve) {
+                if seen.len() >= MAX_SIDED_LOOP_CURVES || !seen.insert(curve) {
                     return Err(de::Error::custom("too many or duplicate sided curves"));
                 }
             }
@@ -3046,7 +3414,9 @@ fn parse_sided_loop_curves(s: &str) -> Result<BTreeSet<String>> {
         }
     }
     let mut de = serde_json::Deserializer::from_str(s);
-    de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())
+    let seen = de.deserialize_seq(LoopVisitor).and_then(|seen| de.end().map(|()| seen)).map_err(|_| invalid_offset_ref())?;
+    *remaining = remaining.checked_sub(seen.len()).ok_or_else(invalid_offset_ref)?;
+    Ok(seen)
 }
 
 fn validate_sided_loops_str(s: &str) -> Result<()> {
@@ -3058,12 +3428,13 @@ fn validate_sided_loops_str(s: &str) -> Result<()> {
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
             let mut count = 0usize;
+            let mut remaining = MAX_SIDED_CURVES;
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
                 count = count.saturating_add(1);
-                if count > 128 {
+                if count > MAX_SIDED_PROFILES {
                     return Err(de::Error::custom("too many sided loops"));
                 }
-                parse_sided_loop_curves(raw.get()).map_err(|_| de::Error::custom("invalid sided loop"))?;
+                parse_sided_loop_curves(raw.get(), &mut remaining).map_err(|_| de::Error::custom("invalid sided loop"))?;
             }
             if count == 0 {
                 return Err(de::Error::custom("empty sided loops"));
@@ -3075,28 +3446,51 @@ fn validate_sided_loops_str(s: &str) -> Result<()> {
     de.deserialize_seq(LoopsVisitor).and_then(|()| de.end()).map_err(|_| invalid_offset_ref())
 }
 
-fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
-    fn parse_raw_list(s: &str, max: usize) -> Result<Vec<&RawValue>> {
-        struct RawListVisitor(usize);
-        impl<'de> Visitor<'de> for RawListVisitor {
-            type Value = Vec<&'de RawValue>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("bounded JSON array")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<&'de RawValue>, A::Error> {
-                let mut out = Vec::new();
-                while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                    if out.len() >= self.0 {
-                        return Err(de::Error::custom("too many entries"));
-                    }
-                    out.push(raw);
+/// A JSON array of at most `max` entries, each left as text.
+fn parse_raw_list(s: &str, max: usize) -> Result<Vec<&RawValue>> {
+    struct RawListVisitor(usize);
+    impl<'de> Visitor<'de> for RawListVisitor {
+        type Value = Vec<&'de RawValue>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("bounded JSON array")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<&'de RawValue>, A::Error> {
+            let mut out = Vec::new();
+            while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                if out.len() >= self.0 {
+                    return Err(de::Error::custom("too many entries"));
                 }
-                Ok(out)
+                out.push(raw);
+            }
+            Ok(out)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(s);
+    de.deserialize_seq(RawListVisitor(max)).and_then(|v| de.end().map(|()| v)).map_err(|_| invalid_offset_ref())
+}
+
+/// The size of a curve pick's `holes`: lists of the curves of each hole, one list per loop. How
+/// many lists there are is not compared with the loops (evaluation does that).
+fn validate_curve_holes_str(holes_s: &str) -> Result<()> {
+    let holes = parse_raw_list(holes_s, MAX_SIDED_PROFILES)?;
+    let mut remaining = MAX_SIDED_CURVES;
+    for of_loop in holes {
+        for hole in parse_raw_list(of_loop.get(), MAX_MODEL_WHOLE_HOLES)? {
+            let curves = parse_raw_list(hole.get(), MAX_SIDED_LOOP_CURVES)?;
+            remaining = remaining.checked_sub(curves.len()).ok_or_else(invalid_offset_ref)?;
+            if curves.is_empty() {
+                return Err(invalid_offset_ref());
+            }
+            for curve in curves {
+                let mut de = serde_json::Deserializer::from_str(curve.get());
+                BoundedIdSeed.deserialize(&mut de).map_err(|_| invalid_offset_ref())?;
             }
         }
-        let mut de = serde_json::Deserializer::from_str(s);
-        de.deserialize_seq(RawListVisitor(max)).and_then(|v| de.end().map(|()| v)).map_err(|_| invalid_offset_ref())
     }
+    Ok(())
+}
+
+fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
     fn is_empty_array(s: &str) -> bool {
         struct EmptyVisitor;
         impl<'de> Visitor<'de> for EmptyVisitor {
@@ -3135,16 +3529,17 @@ fn validate_curve_sides_str(loops_s: &str, sides_s: &str) -> Result<()> {
         let mut de = serde_json::Deserializer::from_str(s);
         de.deserialize_seq(NamesVisitor(named)).and_then(|()| de.end()).map_err(|_| invalid_offset_ref())
     }
-    let loops = parse_raw_list(loops_s, 128)?;
-    let sides = parse_raw_list(sides_s, 128)?;
+    let loops = parse_raw_list(loops_s, MAX_SIDED_PROFILES)?;
+    let sides = parse_raw_list(sides_s, MAX_SIDED_PROFILES)?;
     if sides.len() != loops.len() {
         return Err(invalid_offset_ref());
     }
+    let mut remaining = MAX_SIDED_CURVES;
     for (curves_raw, loop_sides_raw) in loops.iter().zip(&sides) {
         if is_empty_array(loop_sides_raw.get()) {
             continue;
         }
-        let named = parse_sided_loop_curves(loop_sides_raw.get())?;
+        let named = parse_sided_loop_curves(loop_sides_raw.get(), &mut remaining)?;
         check_curve_names_match(curves_raw.get(), &named)?;
     }
     Ok(())
@@ -3849,12 +4244,31 @@ fn peek_feature_type(s: &str) -> Option<String> {
     de.deserialize_map(V).and_then(|k| de.end().map(|()| k)).ok().flatten()
 }
 
+/// Serialize `Document.features`, each as [`crate::Feature::as_saved`] has it.
+pub(crate) fn serialize_features<S: serde::Serializer>(features: &[crate::Feature], serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    serializer.collect_seq(features.iter().map(crate::Feature::as_saved))
+}
+
+/// The mark [`crate::Feature::as_saved`] saved holds only while the step has the bodies it lists: with
+/// others, they are the user's choice.
+fn settle_added_by_open(f: &mut crate::Feature) {
+    if let Some(marked) = f.added_by_open.take()
+        && let crate::FeatureKind::Remove { bodies, body_features } = &f.kind
+        && *bodies == marked
+        && body_features.is_empty()
+    {
+        f.added_by_open = Some(Vec::new());
+    }
+}
+
 /// Deserialize `Document.features` without unbounded `#[serde(flatten)]` / `Content` buffering on
 /// the current-version streaming path. Large feature variants (`sketch`, `import`, `mesh_import`)
 /// decode directly into typed wire structs; all other variants decode under [`from_str_bounded_typed`].
 pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<crate::Feature>, D::Error> {
     if !STREAMING_FEATURES.with(Cell::get) {
-        return serde::Deserialize::deserialize(deserializer);
+        let mut features: Vec<crate::Feature> = serde::Deserialize::deserialize(deserializer)?;
+        features.iter_mut().for_each(settle_added_by_open);
+        return Ok(features);
     }
 
     #[derive(serde::Deserialize)]
@@ -3882,7 +4296,17 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
+        piece_face_names: bool,
+        #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
+        exact_box_pick: bool,
+        #[serde(default)]
         participants: Vec<String>,
+        #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
         #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
@@ -3896,7 +4320,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         made_component: Option<u64>,
         #[serde(default)]
-        link_faces: Vec<Vec<String>>,
+        link_faces: std::sync::Arc<Vec<Vec<String>>>,
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
@@ -3921,13 +4345,23 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
+                sheet_by_order: false,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                sheet_walls: Vec::new(),
+                closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
+                pattern_names_by_place: false,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
@@ -3937,6 +4371,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                added_by_open: None,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
         }
@@ -3967,7 +4402,17 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
+        piece_face_names: bool,
+        #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
+        exact_box_pick: bool,
+        #[serde(default)]
         participants: Vec<String>,
+        #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
         #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
@@ -3977,11 +4422,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         section_face_order: bool,
         #[serde(default)]
+        closed_surface_models: bool,
+        #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
         made_component: Option<u64>,
         #[serde(default)]
-        link_faces: Vec<Vec<String>>,
+        link_faces: std::sync::Arc<Vec<Vec<String>>>,
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
@@ -4014,13 +4461,23 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
+                sheet_by_order: false,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                sheet_walls: Vec::new(),
+                closed_surface_models: w.closed_surface_models,
                 pattern_names_in_order: w.pattern_names_in_order,
+                pattern_names_by_place: false,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
@@ -4030,6 +4487,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                added_by_open: None,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
                     step: w.step,
@@ -4067,7 +4525,17 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         plain_face_names: bool,
         #[serde(default)]
+        piece_face_names: bool,
+        #[serde(default)]
+        old_cap_names: Vec<String>,
+        #[serde(default)]
+        require_sheet_faces: bool,
+        #[serde(default)]
+        exact_box_pick: bool,
+        #[serde(default)]
         participants: Vec<String>,
+        #[serde(default)]
+        participant_features: Vec<crate::FeatureId>,
         #[serde(default)]
         shell_piece_order: bool,
         #[serde(default)]
@@ -4081,7 +4549,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         made_component: Option<u64>,
         #[serde(default)]
-        link_faces: Vec<Vec<String>>,
+        link_faces: std::sync::Arc<Vec<Vec<String>>>,
         #[serde(default)]
         link_threads: Vec<Vec<crate::ThreadInfo>>,
         #[serde(default)]
@@ -4106,13 +4574,23 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 edge_names: w.edge_names,
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
+                piece_face_names: w.piece_face_names,
+                sheet_by_order: false,
+                old_cap_names: w.old_cap_names,
+                require_sheet_faces: w.require_sheet_faces,
+                exact_box_pick: w.exact_box_pick,
                 participants: w.participants,
+                participant_features: w.participant_features,
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
+                sheet_walls: Vec::new(),
+                closed_surface_models: false,
                 pattern_names_in_order: w.pattern_names_in_order,
+                pattern_names_by_place: false,
                 made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
@@ -4122,6 +4600,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 requested_kept_names: Vec::new(),
                 split_names: Vec::new(),
                 profile_frame: w.profile_frame,
+                added_by_open: None,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }
         }
@@ -4136,7 +4615,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<crate::Feature>, A::Error> {
             let mut features = Vec::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                let feature = match peek_feature_type(raw.get()).as_deref() {
+                let mut feature = match peek_feature_type(raw.get()).as_deref() {
                     Some("sketch") => from_str_bounded_typed::<SketchWire>(raw.get(), MAX_VALUE_MEMORY_BYTES)
                         .map(crate::Feature::from)
                         .map_err(de::Error::custom)?,
@@ -4148,6 +4627,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                         .map_err(de::Error::custom)?,
                     _ => from_str_bounded_typed::<crate::Feature>(raw.get(), MAX_VALUE_MEMORY_BYTES).map_err(de::Error::custom)?,
                 };
+                settle_added_by_open(&mut feature);
                 features.push(feature);
             }
             Ok(features)

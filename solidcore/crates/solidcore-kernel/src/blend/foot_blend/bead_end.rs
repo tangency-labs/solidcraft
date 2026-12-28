@@ -190,6 +190,11 @@ fn rim_falls_away(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<Option<bool
         let normal =
             evaluate_binormal_step_off(k, b, flat, middle, 0.0, &StepOffOptions::default())?
                 .face_normal;
+        // a wall on a cylinder (a bolt hole, a round boss): decided from its axis in one reading,
+        // not bounded piece by piece (an imported I-beam web's holes took minutes that way)
+        if let Some(falls) = cylinder_rim_falls(k, b, other, normal, middle)? {
+            return Ok(Some(falls));
+        }
         return Ok(match side_along(k, b, other, normal, RIM_FALLS)? {
             SideAlong::Within => Some(true),
             SideAlong::RunsOn { .. } => Some(false),
@@ -198,6 +203,59 @@ fn rim_falls_away(k: &Kernel, b: &mut Brep, eu: EdgeuseId) -> Result<Option<bool
     }
     Ok(None)
 }
+
+/// [`rim_falls_away`] where the wall (edge use `wall`) lies on a cylinder whose axis `z` is at
+/// most 60 degrees off the planar face's normal `normal`, exactly. The rim lies in the planar
+/// face, so its tangent `t` is square to `normal`, and the wall's tangent plane holds both `t`
+/// and `z`: the wall's binormal is `±(z - (z.t) t)` made unit, whose part along the unit normal
+/// is `±(z.n) / |z - (z.t) t|`, at least `|z.n|` (`STEEP_AXIS`) in size all along the edge and,
+/// never zero there, of one sign. That sign, read at the edge's middle `middle`, decides it:
+/// `Some(true)` where it falls away. `None` where the wall is not on such a cylinder, or the
+/// reading is not clear of zero (left to [`side_along`](crate::query::tangent_edge::side_along)).
+///
+/// # Errors
+///
+/// Those of the topology and of the binormal's evaluation.
+fn cylinder_rim_falls(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: EdgeuseId,
+    normal: Vec3,
+    middle: f64,
+) -> Result<Option<bool>> {
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
+    let Some(face) = eu1::face(b, wall)? else {
+        return Ok(None);
+    };
+    let axis = match crate::topology::face::p2::surface(b, face)?.map(Surface::kind) {
+        Some(SurfaceKind::Cone(c)) if c.is_cylinder() => c.canonical().origin.z_axis(),
+        _ => return Ok(None),
+    };
+    let (n, z) = (normal.length(), axis.length());
+    if n.is_nan() || z.is_nan() || n <= 0.0 || z <= 0.0 {
+        return Ok(None);
+    }
+    if (axis.dot(normal) / (z * n)).abs() < STEEP_AXIS {
+        return Ok(None);
+    }
+    let options = BinormalOptions::default();
+    let binormal = evaluate_binormal(k, b, wall, middle, true, &options)?.binormal;
+    let len = binormal.length();
+    if len.is_nan() || len <= 0.0 {
+        return Ok(None);
+    }
+    let part = binormal.dot(normal) / (len * n);
+    // proved at least `STEEP_AXIS` in size: a reading near zero is not this case
+    if part.is_nan() || part.abs() < 0.5 * STEEP_AXIS {
+        return Ok(None);
+    }
+    Ok(Some(part < 0.0))
+}
+
+/// The least part along a planar face's unit normal of a cylinder's axis for
+/// [`cylinder_rim_falls`] to decide its rim (the cosine of 60 degrees).
+const STEEP_AXIS: f64 = 0.5;
 
 /// The part along the planar face's outward normal that a rim edge's other face's binormal must
 /// stay under all along for [`rim_falls_away`] to prove it convex: the faces meet at least a

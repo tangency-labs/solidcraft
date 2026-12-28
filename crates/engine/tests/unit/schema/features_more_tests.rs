@@ -30,6 +30,20 @@ fn bracket(level: ParamCheck) -> Session {
     )
 }
 
+/// A straight path clear of its support. The diagonal on the L bracket
+/// starts against the wall, so a tilted cap can start inside the part.
+fn above_plate(level: ParamCheck) -> Session {
+    session(
+        level,
+        &[
+            ("solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5})),
+            ("sketch.create", json!({"plane":"XY","offset":10,"name":"RibSketch"})),
+            ("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})),
+            ("sketch.finish", json!({})),
+        ],
+    )
+}
+
 /// Two 20 mm cubes, `A` and `B`, overlapping where 10 ≤ x ≤ 20.
 fn boxes(level: ParamCheck) -> Session {
     session(
@@ -92,13 +106,19 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_name",
             "body_names",
+            "copies_keep_side",
             "curves",
             "depth",
             "direction",
+            "draft",
             "extend",
+            "fillet",
             "flip",
+            "growth",
             "name",
+            "operation",
             "participants",
+            "pull",
             "sketch",
             "symmetric",
             "thickness",
@@ -106,7 +126,7 @@ fn schemas_and_the_key_check_agree() {
             "whole_curves",
         ],
     );
-    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_name", "body_names", "name", "participants"]);
+    assert_keys(input_schema_for::<RemoveParams>(), &["bodies", "body_features", "body_name", "body_names", "name", "participants"]);
     assert_keys(
         input_schema_for::<EmbossParams>(),
         &[
@@ -122,6 +142,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "profiles",
             "sketch",
+            "target_features",
             "targets",
         ],
     );
@@ -138,6 +159,7 @@ fn schemas_and_the_key_check_agree() {
             "participants",
             "planes",
             "remove_tools",
+            "tool_features",
             "tools",
             "touching",
         ],
@@ -170,6 +192,7 @@ fn schemas_and_the_key_check_agree() {
             "section_size",
             "sketch",
             "start_angle",
+            "target_features",
             "targets",
             "turns",
         ],
@@ -353,6 +376,8 @@ fn strict_keeps_todays_errors() {
             ("solid.rib", with(&rib(), "thickness", json!(null))),
             ("solid.rib", with(&rib(), "thickness", json!("nope"))),
             ("solid.rib", with(&rib(), "depth", json!("2 deg"))),
+            ("solid.rib", with(&rib(), "draft", json!("2 mm"))),
+            ("solid.web", with(&with(&rib(), "draft", json!("2 deg")), "pull", json!([0, 0, 0]))),
             ("solid.rib", with(&rib(), "direction", json!("sideways"))),
             ("solid.web", with(&rib(), "direction", json!("SIDEWAYS"))),
         ],
@@ -396,6 +421,25 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
     for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
         let error = bracket(level).execute("solid.rib", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("`depth`"), "{p}: {error}");
+    }
+}
+
+#[test]
+fn rib_root_fillet_accepts_blank_lengths_in_strict_mode() {
+    let schema = input_schema_for::<RibParams>();
+    let schema = schema.as_value();
+    for id in ["solid.rib", "solid.web"] {
+        for value in [json!(""), json!(" \t\u{2003}"), json!(null), json!(0)] {
+            let p = with(&rib(), "fillet", value);
+            assert!(conforms(schema, schema, &p), "{id} {p}");
+            bracket(ParamCheck::Strict).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        }
+        for value in [json!(true), json!([]), json!(1e10)] {
+            let p = with(&rib(), "fillet", value);
+            assert!(!conforms(schema, schema, &p), "{id} {p}");
+            let error = bracket(ParamCheck::Strict).execute(id, &p).unwrap_err();
+            assert!(error.to_string().contains("`fillet`"), "{id} {p}: {error}");
+        }
     }
 }
 
@@ -449,12 +493,28 @@ fn the_schemas_take_what_the_handlers_take() {
             with(&rib(), "curves", json!("l1")),
             with(&rib(), "thickness", json!("4 mm")),
             with(&rib(), "depth", json!(2)),
+            with(&with(&rib(), "draft", json!("2 deg")), "pull", json!("Z")),
             with(&with(&rib(), "flip", json!(false)), "direction", json!("in_plane")),
             with(&rib(), "curves", json!([])),
             with(&rib(), "thickness", json!("")),
             with(&rib(), "sketch", json!([1])),
         ],
     );
+    let custom = with(&rib(), "direction", json!("custom"));
+    // The Z axis and the plate's vertical edge point up. Flip them towards the plate.
+    let down = with(&custom, "flip", json!(true));
+    for command in ["solid.rib", "solid.web"] {
+        agree(
+            above_plate,
+            command,
+            input_schema_for::<RibParams>(),
+            &[
+                with(&custom, "growth", json!([0, 3, -4])),
+                with(&down, "growth", json!({"axis":"Z"})),
+                with(&down, "growth", json!({"edge":[0,0,-2.5]})),
+            ],
+        );
+    }
     agree(
         boxes,
         "solid.boundary_fill",

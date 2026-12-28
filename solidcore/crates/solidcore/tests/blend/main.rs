@@ -21,6 +21,8 @@ mod blend_refusal;
 mod brep_file_round_trip;
 #[path = "../chamfer_band_scale.rs"]
 mod chamfer_band_scale;
+#[path = "../chamfer_knife_edge_by_the_ball.rs"]
+mod chamfer_knife_edge_by_the_ball;
 #[path = "../chamfer_knife_edge_equal_distances.rs"]
 mod chamfer_knife_edge_equal_distances;
 #[path = "../chamfer_past_wall_foot_trimmed.rs"]
@@ -33,6 +35,8 @@ mod fillet_approximation_tolerance;
 mod fillet_closed_rim_rail;
 #[path = "../fillet_copied_body.rs"]
 mod fillet_copied_body;
+#[path = "../fillet_corner_pole_check.rs"]
+mod fillet_corner_pole_check;
 #[path = "../fillet_face_owned_surface_context.rs"]
 mod fillet_face_owned_surface_context;
 #[path = "../fillet_law_face_owned_drop_point.rs"]

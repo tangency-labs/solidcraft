@@ -15,8 +15,9 @@
 //!
 //! 1. builds the opening's column: the floor's outline seen along the walls' direction
 //!    ([`PastOpening::profile`], each boundary edge's wall's trace, as
-//!    [`crate::blend::fill_past_rim`] reads it) extruded along the direction from below the
-//!    floor to above the end face ([`PastOpening::levels`]). Its sides are the opening's walls'
+//!    [`crate::blend::fill_past_rim`] reads it) extruded along the direction from the floor
+//!    to above the end face ([`PastOpening::levels`], trimmed by [`PastOpening::floor_bound`]
+//!    when the floor is a tilted plane or a cone about the direction). Its sides are the opening's walls'
 //!    own surfaces, so it lies within the part's own outline wherever the opening's walls do
 //!    (an opening that breaks out through the part's outer wall has that wall among its walls,
 //!    and the column stops there);
@@ -44,6 +45,8 @@ use crate::blend::fill_past_rim::{
     Ruling,
 };
 use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::math::Vec2;
+use crate::prism::profile::{Loop2, Seg2};
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::implicit::Implicit;
@@ -54,8 +57,9 @@ use crate::{Brep, Kernel, Point3, Result, SolidError, Vec3};
 
 const OP: &str = "blend::past_opening::plan";
 
-/// How far the column reaches past the floor below and the end face above, and the support
-/// solids past the column, in radii of the round: room for the round's section about the edge.
+/// How far the column reaches past the end face above (and below a floor trimmed by
+/// [`PastOpening::floor_bound`]), and the support solids past the column, in radii of the
+/// round: room for the round's section about the edge.
 const MARGIN: f64 = 4.0;
 
 /// How near the picked edges' middles lie to the filled part's edges that carry them, and the
@@ -123,6 +127,11 @@ pub struct PastOpening {
     pub profile: Vec<Vec<Piece>>,
     /// The column's extent along the direction from the frame's origin.
     pub levels: [f64; 2],
+    /// The void side of the floor, when the floor is a tilted plane or a cone about
+    /// [`Self::direction`]: trimming the column to this side keeps it from reaching below the
+    /// floor through a thin back wall. `None` when [`Self::levels`]`[0]` already stops at a
+    /// perpendicular planar floor, or when the floor has no such bounding surface.
+    pub floor_bound: Option<Support>,
     /// The material of the round's two faces at its end, carried on.
     pub supports: [Support; 2],
     /// The material of the faces the opening's walls rise to over the floor (the part's top
@@ -355,7 +364,15 @@ fn face_levels(k: &Kernel, b: &Brep, f: FaceId, origin: Point3, d: Vec3) -> Resu
 
 /// Whether `q` (in the frame) lies on the profile's boundary, within `tol`.
 fn on_profile(profile: &[Vec<Piece>], q: [f64; 2], tol: f64) -> bool {
-    profile.iter().flatten().any(|piece| match *piece {
+    profile
+        .iter()
+        .flatten()
+        .any(|piece| on_piece(piece, q, tol))
+}
+
+/// Whether `q` lies on the profile's piece `piece`, within `tol`.
+fn on_piece(piece: &Piece, q: [f64; 2], tol: f64) -> bool {
+    match *piece {
         Piece::Line { a, b } => {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let len2 = dx * dx + dy * dy;
@@ -383,7 +400,122 @@ fn on_profile(profile: &[Vec<Piece>], q: [f64; 2], tol: f64) -> bool {
             let slack = if radius > 0.0 { tol / radius } else { 0.0 };
             along <= sweep.abs() + slack || along >= turn - slack
         }
-    })
+    }
+}
+
+/// Whether the profile holds `q`, by the even-odd rule over its loops; `None` where that is not
+/// decided (`q` on the boundary).
+fn in_profile(profile: &[Vec<Piece>], q: [f64; 2]) -> Option<bool> {
+    let v = |p: [f64; 2]| Vec2::new(p[0], p[1]);
+    let mut held = false;
+    for pieces in profile {
+        let ring = Loop2 {
+            segs: pieces
+                .iter()
+                .map(|piece| match *piece {
+                    Piece::Line { a, b } => Seg2::Line { a: v(a), b: v(b) },
+                    Piece::Arc {
+                        center,
+                        radius,
+                        start,
+                        sweep,
+                    } => Seg2::Arc {
+                        center: v(center),
+                        radius,
+                        start,
+                        sweep,
+                    },
+                })
+                .collect(),
+        };
+        held ^= ring.holds(v(q))?;
+    }
+    Some(held)
+}
+
+/// How far the line from the frame's origin along `dir` runs, in lengths of `dir`, before it next
+/// meets the profile's boundary, farther than `tol` from the origin; `None` where it does not.
+fn next_crossing(profile: &[Vec<Piece>], dir: [f64; 2], tol: f64) -> Option<f64> {
+    let len = crate::math::det::hypot(dir[0], dir[1]);
+    if !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    let unit = [dir[0] / len, dir[1] / len];
+    let mut first: Option<f64> = None;
+    for piece in profile.iter().flatten() {
+        let met = match *piece {
+            Piece::Line { a, b } => {
+                let (ex, ey) = (b[0] - a[0], b[1] - a[1]);
+                let across = unit[0] * ey - unit[1] * ex;
+                let least = crate::blend::fill_past_rim::SQUARE * crate::math::det::hypot(ex, ey);
+                // a piece along the line is left at the next piece's end
+                [
+                    (across.abs() > least).then(|| (a[0] * ey - a[1] * ex) / across),
+                    None,
+                ]
+            }
+            Piece::Arc { center, radius, .. } => {
+                let middle = center[0] * unit[0] + center[1] * unit[1];
+                let off = center[1] * unit[0] - center[0] * unit[1];
+                // half the chord the line cuts from the circle, squared
+                let half2 = (radius - off) * (radius + off);
+                if half2 > 0.0 {
+                    let half = half2.sqrt();
+                    [Some(middle - half), Some(middle + half)]
+                } else {
+                    [None, None]
+                }
+            }
+        };
+        for t in met.into_iter().flatten() {
+            if t > tol
+                && first.is_none_or(|f| t < f)
+                && on_piece(piece, [unit[0] * t, unit[1] * t], tol)
+            {
+                first = Some(t);
+            }
+        }
+    }
+    first.map(|t| t / len)
+}
+
+impl Support {
+    /// The other side of the same surface.
+    fn turned_over(self) -> Self {
+        match self {
+            // the frame's directions exchanged: `x` × `y` turns round
+            Self::Behind {
+                origin,
+                x,
+                y,
+                outline,
+                from,
+                to,
+            } => Self::Behind {
+                origin,
+                x: y,
+                y: x,
+                outline,
+                from,
+                to,
+            },
+            Self::Turned {
+                axis_from,
+                rim_from,
+                rim_to,
+                axis_to,
+                axis,
+                inside,
+            } => Self::Turned {
+                axis_from,
+                rim_from,
+                rim_to,
+                axis_to,
+                axis,
+                inside: !inside,
+            },
+        }
+    }
 }
 
 /// The faces across `f`'s boundary edges.
@@ -409,7 +541,7 @@ fn neighbours_of(b: &Brep, group: &[FaceId]) -> Result<Vec<FaceId>> {
 /// Whether two implicit surfaces are one: planes with parallel normals through one another's
 /// points, cones (cylinders) with one axis line and the same radius along it, within `tol` in
 /// length and `tol / size` in angle.
-fn same_implicit(p: &Implicit, q: &Implicit, tol: f64, size: f64) -> bool {
+pub fn same_implicit(p: &Implicit, q: &Implicit, tol: f64, size: f64) -> bool {
     let turn = tol / size;
     match (*p, *q) {
         (
@@ -505,6 +637,7 @@ fn floor_faces(k: &Kernel, b: &Brep, floor: FaceId, tol: f64, size: f64) -> Resu
 
 /// The plan at the chain's end vertex `v` on its edge `e`; `None` where it does not apply.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 fn plan_at(
     k: &Kernel,
     b: &mut Brep,
@@ -514,6 +647,7 @@ fn plan_at(
     tol: f64,
     near: f64,
     size: f64,
+    runs_on: bool,
 ) -> Result<Option<PastOpening>> {
     let faces = edge::faces(b, e, None)?;
     let [s0, s1] = faces.as_slice() else {
@@ -608,9 +742,11 @@ fn plan_at(
             floor_hi = floor_hi.max(hi);
         }
         let [_, wall_hi] = face_levels(k, b, wall, end, d)?;
+        let turn = near / size;
         // the end stands above the floor
-        let under = match exact_implicit_of(k, b, floor)? {
-            Some(i) => level_under(&i, end, d, near / size),
+        let floor_implicit = exact_implicit_of(k, b, floor)?;
+        let under = match floor_implicit {
+            Some(i) => level_under(&i, end, d, turn),
             None => None,
         };
         if under.unwrap_or(floor_hi) >= -tol {
@@ -623,13 +759,36 @@ fn plan_at(
             continue;
         };
         let margin = MARGIN * radius;
-        let levels = [floor_lo - margin, wall_hi.max(0.0) + margin];
+        let top_level = wall_hi.max(0.0) + margin;
+        // Stop the column at the floor so it never reaches through a thin wall or boss behind
+        // the opening into space on the far side (#41236): a perpendicular planar floor sets
+        // the exact lower level directly (rotation-invariant); a tilted plane or cone about `d`
+        // trims the raw column on its void side (`floor_bound`), with a margin below `floor_lo`
+        // keeping that cut transverse; any other floor starts at `floor_lo`.
+        let (exact_floor, trim_floor) = match floor_implicit {
+            Some(Implicit::Plane { normal, .. }) if normal.cross(d).length() <= turn => {
+                (under, false)
+            }
+            Some(Implicit::Plane { .. }) => (None, true),
+            Some(Implicit::Cone {
+                axis, tan_angle, ..
+            }) if axis.cross(d).length() <= turn && tan_angle != 0.0 => (None, true),
+            _ => (None, false),
+        };
+        let levels = if let Some(at) = exact_floor {
+            [at, top_level]
+        } else if trim_floor {
+            [floor_lo - margin, top_level]
+        } else {
+            [floor_lo, top_level]
+        };
+        let support_lo = floor_lo.min(levels[0]) - margin;
         let [o, x, y] = frame;
         let corners: Vec<Point3> = (0..8)
             .map(|i| {
                 let px = if i & 1 == 0 { plo[0] } else { phi[0] };
                 let py = if i & 2 == 0 { plo[1] } else { phi[1] };
-                let h = if i & 4 == 0 { levels[0] } else { levels[1] };
+                let h = if i & 4 == 0 { support_lo } else { top_level };
                 o + x * px + y * py + d * h
             })
             .collect();
@@ -637,6 +796,17 @@ fn plan_at(
             return Ok(None);
         };
         let reach = (last - first).length() + margin;
+        let floor_bound = if trim_floor {
+            let t_floor = b.edge(fe)?.interval.evaluate(0.5);
+            support(k, b, floor, fu, t_floor, &corners, reach)?.map(Support::turned_over)
+        } else {
+            None
+        };
+        let levels = if trim_floor && floor_bound.is_none() {
+            [floor_lo, top_level]
+        } else {
+            levels
+        };
         let mut supports = Vec::with_capacity(2);
         for s in [s0, s1] {
             let Some(su) = edge::edgeuse_of_face(b, e, Some(s))? else {
@@ -688,17 +858,41 @@ fn plan_at(
                     if !on_profile(&profile, seen(&frame, mid), near) {
                         continue;
                     }
+                    // a ceiling (a blind cut's end, where the opening is let into one of the
+                    // round's faces) bounds the fill from above: its own material lies over it
+                    let (_, out) = outward(k, b, hu, t)?;
+                    let ceiling = out.dot(d) < -crate::blend::fill_past_rim::SQUARE;
                     match support(k, b, h, hu, t, &corners, reach)? {
-                        Some(sp) => lids.push(sp),
+                        Some(sp) => lids.push(if ceiling { sp.turned_over() } else { sp }),
                         None => return Ok(None),
                     }
                     lid_faces.push(h);
                 }
             }
         }
-        // a step past the end along the edge, inside the opening
-        let step = 0.25 * radius;
-        let beyond = end + onward * step;
+        // a step past the end along the edge, inside the opening; (T-7369) where the chain runs
+        // on through the end, the opening's rim only touching it, a step down into the opening
+        // over its outline's middle
+        let mut step = 0.25 * radius;
+        if !runs_on {
+            // (#38092) the line of the edge can leave the opening again before that step (a
+            // hole that only nicks the edge): half way across it then. A floor the line does
+            // not run over at all (the ceiling of a hole let into one of the round's faces, seen
+            // from below) is not the opening the round ends in.
+            let along = seen(&frame, end + onward);
+            let inside = |s: f64| in_profile(&profile, [along[0] * s, along[1] * s]);
+            if inside(step) == Some(false) {
+                match next_crossing(&profile, along, near) {
+                    Some(across) if inside(0.5 * across) == Some(true) => step = 0.5 * across,
+                    _ => continue,
+                }
+            }
+        }
+        let beyond = if runs_on {
+            o + x * (0.5 * (plo[0] + phi[0])) + y * (0.5 * (plo[1] + phi[1])) - d * step
+        } else {
+            end + onward * step
+        };
         let seen_beyond = seen(&frame, beyond);
         if !seen_beyond.iter().all(|q| q.is_finite()) {
             continue;
@@ -710,6 +904,7 @@ fn plan_at(
             frame,
             profile,
             levels,
+            floor_bound,
             supports: [*a, *c],
             lids,
             end,
@@ -723,6 +918,33 @@ fn plan_at(
         found = Some(plan);
     }
     Ok(found)
+}
+
+/// Not upstream (T-7369): whether the chain `edges` runs on straight through `v` where an
+/// opening's rim touches it: two of its edges meet there, both between the same two faces, and
+/// one face more meets `v`, the opening's wall. At a turn of the chain (an L-shaped wall's foot,
+/// the floor and two walls at its inner corner) the two edges lie on different walls: no.
+///
+/// # Errors
+/// Those of the topology walks.
+pub fn runs_on_through(b: &Brep, v: VertexId, edges: &[EdgeId]) -> Result<bool> {
+    let mut at = Vec::new();
+    for &e in edges {
+        if edge::start_vertex(b, e)? == Some(v) || edge::end_vertex(b, e)? == Some(v) {
+            at.push(e);
+        }
+    }
+    let [e0, e1] = at.as_slice() else {
+        return Ok(false);
+    };
+    let faces_of = |e: EdgeId| -> Result<Vec<FaceId>> {
+        let mut f = edge::faces(b, e, None)?;
+        f.sort_unstable();
+        f.dedup();
+        Ok(f)
+    };
+    let (f0, f1) = (faces_of(*e0)?, faces_of(*e1)?);
+    Ok(f0.len() == 2 && f0 == f1 && vertex::faces(b, v)?.len() == 3)
 }
 
 /// Where a concave round of `radius` along the chain `edges` ends on an opening's wall and is
@@ -752,7 +974,7 @@ pub fn plan(
     }
     let tol = (size * crate::blend::fill_past_rim::SQUARE).max(1e-9);
     // the chain's end vertices: those one edge of the chain meets
-    let mut ends: Vec<(EdgeId, VertexId)> = Vec::new();
+    let mut ends: Vec<(EdgeId, VertexId, bool)> = Vec::new();
     let mut seen_at: Vec<(VertexId, usize)> = Vec::new();
     for &e in edges {
         if !is_concave_edge(k, b, e)? {
@@ -769,21 +991,65 @@ pub fn plan(
         }
     }
     for &(v, n) in &seen_at {
-        if n != 1 {
+        // (T-7369) and where the chain runs on through a vertex that an opening's rim touches:
+        // a third face there, the opening's wall
+        let runs_on = n == 2 && runs_on_through(b, v, edges)?;
+        if n != 1 && !runs_on {
             continue;
         }
         for &e in edges {
             if edge::start_vertex(b, e)? == Some(v) || edge::end_vertex(b, e)? == Some(v) {
-                ends.push((e, v));
+                ends.push((e, v, runs_on));
                 break;
             }
         }
     }
     let mut plans = Vec::new();
-    for (e, v) in ends {
-        if let Some(p) = plan_at(k, b, e, v, radius, tol, size * FIND, size)? {
+    for (e, v, runs_on) in ends {
+        if let Some(p) = plan_at(k, b, e, v, radius, tol, size * FIND, size, runs_on)? {
             plans.push(p);
         }
     }
     Ok((!plans.is_empty()).then_some(plans))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The circle of radius 1 whose centre lies 0.998 to the side of the line along x through
+    /// the origin, which is where the line enters it: the chord is 2 sqrt(1 - 0.998^2) =
+    /// 0.126428 long, and its middle, 0.998 from the centre, is inside.
+    #[test]
+    fn the_line_of_an_edge_leaves_a_hole_that_only_nicks_it_at_the_chord_s_end() {
+        let chord = 2.0 * (1.0_f64 - 0.998 * 0.998).sqrt();
+        let hole = [vec![Piece::Arc {
+            center: [0.5 * chord, -0.998],
+            radius: 1.0,
+            start: 0.0,
+            sweep: std::f64::consts::TAU,
+        }]];
+        // the direction's own length is the measure's unit
+        for len in [1.0, 0.5] {
+            let t = next_crossing(&hole, [len, 0.0], 1e-6).unwrap();
+            assert!((t * len - chord).abs() < 1e-12, "{t}");
+        }
+        assert_eq!(in_profile(&hole, [0.5 * chord, 0.0]), Some(true));
+        assert_eq!(in_profile(&hole, [0.75, 0.0]), Some(false));
+        // away from the hole the line meets nothing
+        assert_eq!(next_crossing(&hole, [-1.0, 0.0], 1e-6), None);
+    }
+
+    /// A 2 x 3 rectangle left through its far side, 2 along x, and never along its own side.
+    #[test]
+    fn a_line_leaves_a_rectangle_through_the_side_it_meets() {
+        let corners = [[0.0, -1.0], [2.0, -1.0], [2.0, 2.0], [0.0, 2.0]];
+        let sides: Vec<Piece> = corners
+            .iter()
+            .zip(corners.iter().cycle().skip(1))
+            .map(|(&a, &b)| Piece::Line { a, b })
+            .collect();
+        let t = next_crossing(&[sides], [1.0, 0.0], 1e-6).unwrap();
+        assert!((t - 2.0).abs() < 1e-12, "{t}");
+    }
 }

@@ -1,1 +1,0 @@
-make: a curve sweep whose profile has a curve running along the path (its wall of no width dropped by the face builder) is refused, where it returned the sweep without that wall (a sheet missing a leg, or an empty body) (#33633)

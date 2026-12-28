@@ -37,6 +37,8 @@
 //! - **Kept UV trims (not upstream).** Each B-rep's kept UV trim curves are held to
 //!   their edges by a proved bound after it is built (`p2::cover_kept_uv_trim_curves`, as
 //!   a B-rep file's read; tangency-labs/solidcraft#18195).
+//! - **Cavities (not upstream).** Each B-rep's inside-out cavities are then turned round
+//!   (`cavity_shells::orient_cavity_shells`, as a B-rep file's read).
 //! - **Counts (not upstream; upstream trusts them).** A header-declared count is
 //!   [`SolidError::InvalidInput`] when it is above its sanity cap
 //!   ([`MAX_PART_ITEMS`] curves, surfaces, tree nodes or attributes,
@@ -463,6 +465,9 @@ pub fn read_part_from_db(
         // bound, as a B-rep file's read holds it after its end check
         // (`p2::cover_kept_uv_trim_curves`)
         crate::topology::brep::p2::cover_kept_uv_trim_curves(k, &mut b, false)?;
+        // not upstream: a cavity whose shell the part turns inside out is read as a cavity
+        // (`cavity_shells::orient_cavity_shells`, as a B-rep file's read)
+        crate::topology::brep::cavity_shells::orient_cavity_shells(k, &mut b)?;
         breps.push(b);
         after_item(db, start, OP_PART)?;
     }

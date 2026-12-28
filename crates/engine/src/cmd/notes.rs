@@ -1,12 +1,14 @@
 //! Note commands (#1631): personal notes anchored to points in model space, saved with the
 //! design and drawn in the viewport as screen-facing callouts. `note.add` anchors a note,
-//! `note.update` edits its text, anchor, or hidden flag, `note.delete` removes it, and
+//! `note.update` edits its text, anchor, color, or hidden flag, `note.delete` removes it, and
 //! `note.list` reads them back. Everything lives in the document, so notes are saved and
 //! undone like any other design change.
 
 use serde_json::{Value, json};
 
 use solidcraft_doc::Note;
+use solidcraft_doc::ids::ObjectId;
+use solidcraft_doc::notes::NoteColor;
 
 use super::CommandSpec;
 use crate::params::{bad, bool_, req_vec3, str_};
@@ -28,12 +30,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<NoteId>)
-        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root) → note: id"),
+        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); color?: red, orange, yellow, green, blue or purple (the callout's fill; default: none); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root) → note: id"),
     CommandSpec::new("note.update", "Edit Note", crate::checked!("note.update", note_update)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .contract(&UPDATE)
         .output(output_schema_for::<NoteId>)
-        .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor); hidden?: bool (show or hide) → note: id"),
+        .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor); hidden?: bool (show or hide); color?: red, orange, yellow, green, blue, purple, or default (no color) → note: id"),
     CommandSpec::new("note.delete", "Delete Note", crate::checked!("note.delete", note_delete))
         .icon("delete")
         .contract(&DELETE)
@@ -46,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .doc_only()
-        .params("→ notes: [{id, anchor: [x,y,z], text, hidden, component, plane?}] in creation order"),
+        .params("→ notes: [{id, anchor: [x,y,z], text, hidden, component, plane?, color?}] in creation order"),
 ];
 
 fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -84,15 +86,28 @@ fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
     if component != 0 && !s.doc.components.iter().any(|c| c.id == component) {
         return Err(bad(CMD, format!("no component {component}")));
     }
-    let id = s.doc_mut().allocate_id()?;
+    let color = color(CMD, p)?.flatten();
+    let id = s.doc_mut().new_object_id()?;
     let hidden = bool_(p, "hidden").unwrap_or(false);
-    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane });
+    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane, color });
     Ok(json!({ "note": id }))
+}
+
+/// `color` as given: `Some(None)` for `default`, no colour; None when it is left out.
+fn color(cmd: &str, p: &Value) -> Result<Option<Option<NoteColor>>> {
+    match p.get("color") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) if v.as_str() == Some("default") => Ok(Some(None)),
+        Some(v) => match v.as_str().and_then(NoteColor::from_name) {
+            Some(color) => Ok(Some(Some(color))),
+            None => Err(bad(cmd, format!("`color` must be {} or default", NoteColor::ALL.map(NoteColor::name).join(", ")))),
+        },
+    }
 }
 
 /// The index of a note by id.
 fn note_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    let id = p.get("note").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`note` must be a note id"))?;
+    let id = p.get("note").and_then(Value::as_u64).map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`note` must be a note id"))?;
     s.doc.notes.iter().position(|n| n.id == id).ok_or_else(|| bad(cmd, format!("no note {id}")))
 }
 
@@ -111,8 +126,9 @@ fn note_update(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let hidden = bool_(p, "hidden");
-    if text.is_none() && anchor.is_none() && hidden.is_none() {
-        return Err(bad(CMD, "give at least one of `text`, `anchor`, `hidden`"));
+    let color = color(CMD, p)?;
+    if text.is_none() && anchor.is_none() && hidden.is_none() && color.is_none() {
+        return Err(bad(CMD, "give at least one of `text`, `anchor`, `hidden`, `color`"));
     }
     let id = {
         let n = &mut s.doc_mut().notes[i];
@@ -124,6 +140,9 @@ fn note_update(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(h) = hidden {
             n.hidden = h;
+        }
+        if let Some(c) = color {
+            n.color = c;
         }
         n.id
     };
@@ -148,6 +167,7 @@ fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
             hidden: n.hidden,
             component: n.component,
             plane: n.plane,
+            color: n.color.map(NoteColor::name),
         })
         .collect();
     Ok(json!({ "notes": notes }))

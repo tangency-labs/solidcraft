@@ -730,7 +730,7 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
     for l in &f.loops {
         let Loop::Edges { edges } = l else { continue };
         for u in edges {
-            let vs: Vec<Option<f64>> = match &u.pcurve {
+            let vs: Vec<Option<f64>> = match &*u.pcurve {
                 Curve2::Spline { points, .. } => points.iter().map(|p| Some(p[1])).collect(),
                 Curve2::RationalSpline { homogeneous, .. } => {
                     homogeneous.iter().map(|h| (h[2].is_finite() && h[2] > 0.0).then(|| h[1] / h[2])).collect()
@@ -771,7 +771,7 @@ fn frame_extent(f: &Face) -> Option<[f64; 2]> {
 /// a form, on another label, where the form does not evaluate, or where its points at the two `v`
 /// lie at one height (a form with the angle round the axis in `v`): the `v` then stand as read.
 fn form_heights(f: &Face, vs: [f64; 2]) -> Option<[f64; 2]> {
-    let form = f.nurbs.as_ref()?;
+    let form = f.nurbs.as_deref()?;
     let (Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. }) = &f.surface else {
         return None;
     };
@@ -1254,6 +1254,30 @@ fn apart(a: &Bore, b: &Bore) -> f64 {
         (w - b.axis * w.dot(b.axis)).len()
     };
     at(a.t[0]).max(at(a.t[1])).max(at(b0)).max(at(b1))
+}
+
+/// `bores` with each of `whole` in place of the pieces of it: a bore the faces give only in
+/// part (a modelled thread's groove breaks its wall into strips) is given by the caller whole.
+/// The round bores of its diameter on its line that meet it are those pieces; their extent
+/// joins its own.
+#[must_use]
+pub fn with_whole(mut bores: Vec<Bore>, whole: &[Bore]) -> Vec<Bore> {
+    for w in whole {
+        let mut w = w.clone();
+        bores.retain(|b| {
+            if b.slot.is_some() || (b.d - w.d).abs() > NEAR || !parallel(b.axis, w.axis) || apart(&w, b) > COAXIAL {
+                return true;
+            }
+            let (lo, hi) = extent(b, w.point, w.axis);
+            if hi < w.t[0] - COAXIAL || lo > w.t[1] + COAXIAL {
+                return true;
+            }
+            w.t = [w.t[0].min(lo), w.t[1].max(hi)];
+            false
+        });
+        bores.push(w);
+    }
+    bores
 }
 
 /// Whether a slot lies along the line through `p` along `axis`: parallel, within `tol` across.

@@ -71,6 +71,14 @@ pub(crate) struct Rules<'a> {
     /// The parameters of a 3D point on or near the surface (within the distance given), from
     /// the parameters given, unwrapped to them: the face's surface's closest point.
     pub project: &'a dyn Fn(Vec3, [f64; 2], f64) -> Option<[f64; 2]>,
+    /// How far a point near the surface lies off it, given the parameters it stands for (0 where
+    /// the surface does not evaluate there).
+    pub off: &'a dyn Fn([f64; 2], Vec3) -> f64,
+    /// How far the middle of the triangle with these corners on the surface lies off it, given the
+    /// mean of their parameters.
+    pub middle_off: &'a dyn Fn([f64; 2], [Vec3; 3]) -> f64,
+    /// Where the surface lies off a side though its middle does not ([`super::cdt::Sag::strays`]).
+    pub strays: super::cdt::Strays<'a>,
 }
 
 /// A point is not added nearer a node than this fraction of the longest side of the triangle it
@@ -411,6 +419,8 @@ pub(crate) fn shape(
         t.sort_unstable();
         t
     };
+    // Whether each side looked at strays between its middle and its ends: its nodes never move.
+    let mut strays: BitsMap<(u32, u32), bool> = BitsMap::default();
     let mut queue: VecDeque<u32> = (0..m.tris.len()).filter_map(|t| u32::try_from(t).ok()).collect();
     while let Some(ti) = queue.pop_front() {
         let Some(&t) = m.tris.get(ti as usize) else { continue };
@@ -425,15 +435,21 @@ pub(crate) fn shape(
         // evaluate is taken where it is, as `off` takes a middle that does not evaluate.
         let on = |i: u32, p: Vec3| on_surface.get(i as usize).copied().flatten().unwrap_or(p);
         let (sa, sb, sc) = (on(t[0], a), on(t[1], b), on(t[2], c));
-        let centroid = (sa + sb + sc) * (1.0 / 3.0);
         let middle = [(qa[0] + qb[0] + qc[0]) / 3.0, (qa[1] + qb[1] + qc[1]) / 3.0];
-        let off = |q: [f64; 2], x: Vec3| point(q).map_or(0.0, |s| s.dist(x));
+        let off = rules.off;
         let long = [(a, b), (b, c), (c, a)].iter().any(|(x, y)| x.dist(*y) > LONG * h_at((*x + *y) * 0.5));
-        let sags = off(middle, centroid) > rules.tol
+        let sags = (rules.middle_off)(middle, [sa, sb, sc]) > rules.tol
             || (0..3).any(|k| {
                 let [i, j, _] = super::rot3(t, k);
                 let ([pi, pj, _], [ui, uj, _]) = (super::rot3([sa, sb, sc], k), super::rot3([qa, qb, qc], k));
                 !m.kept(key(i, j)) && off([(ui[0] + uj[0]) * 0.5, (ui[1] + uj[1]) * 0.5], (pi + pj) * 0.5) > rules.tol
+            });
+        // A side whose middle is on the surface may still cut across a narrow bump beside it.
+        let sags = sags
+            || (0..3).any(|k| {
+                let [i, j, _] = super::rot3(t, k);
+                let ([pi, pj, _], [ui, uj, _]) = (super::rot3([sa, sb, sc], k), super::rot3([qa, qb, qc], k));
+                !m.kept(key(i, j)) && *strays.entry(key(i, j)).or_insert_with(|| (rules.strays)([ui, uj], [pi, pj]).is_some())
             });
         let sharp = sharpest < rules.min_angle;
         if !(sharp || long || sags) {

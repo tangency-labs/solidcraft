@@ -92,6 +92,8 @@
 //!   (`SM_NO_COPY`), as upstream's live on the objects.
 //! - No recursion.
 
+use std::collections::BTreeMap;
+
 use crate::boolean::merge::p3::BooleanDriver;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
@@ -894,6 +896,34 @@ impl<'a> FeatureExecutive<'a> {
         self.marks = Marks::default();
     }
 
+    /// Whether the one feature is a ring, between two loops, whose removal must shrink a face
+    /// along it ([`trim_neighbours::ring_has_shrinking_neighbour`]): [`Self::do_defeature`] only
+    /// extends them, and [`Self::take_off_shrinking_ring`] is for these.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads.
+    pub fn ring_shrinks_a_neighbour(&self, k: &Kernel) -> Result<bool> {
+        match self.features.as_slice() {
+            [ring] => trim_neighbours::ring_has_shrinking_neighbour(k, self.base, ring),
+            _ => Ok(false),
+        }
+    }
+
+    /// Removes the one feature, a ring between two loops, by rebuilding the faces along it whole
+    /// ([`trim_neighbours::remove`]). `Ok(false)` where they do not close; the base is then as it
+    /// was.
+    ///
+    /// # Errors
+    ///
+    /// Those of the kernel calls it makes, unported and cancelled ones among them.
+    pub fn take_off_shrinking_ring(&mut self, k: &mut Kernel) -> Result<bool> {
+        match self.features.as_mut_slice() {
+            [ring] => trim_neighbours::remove(k, self.base, ring, &mut []),
+            _ => Ok(false),
+        }
+    }
+
     /// [`Self::do_defeature`]'s work on the base, which the caller puts back on any error.
     fn take_off(&mut self, k: &mut Kernel) -> Result<Vec<KeptFeature>> {
         let mut kept: Vec<KeptFeature> = Vec::new();
@@ -943,18 +973,21 @@ impl<'a> FeatureExecutive<'a> {
             // root round): `ext_surface_rebuild`'s `manifold_xor` punches a hole out of shrinking
             // neighbours, so this branch handles that geometric class directly without attempting
             // and catching the growing-neighbour patch builder.
-            if trim_neighbours::has_shrinking_neighbour(k, self.base, feature)? {
+            let shrinks = trim_neighbours::has_shrinking_neighbour(k, self.base, feature)?;
+            if shrinks != trim_neighbours::Shrinks::No {
                 if trim_neighbours::remove(k, self.base, feature, pending)? {
                     off += 1;
-                } else {
+                    continue;
+                }
+                if shrinks == trim_neighbours::Shrinks::InsideEdge {
                     untouched.push(i);
                     kept.push(KeptFeature {
                         feature: i,
                         open_loop: open_loop_edge(feature),
                         limit: None,
                     });
+                    continue;
                 }
-                continue;
             }
             // Partition cuts the selected faces out even when no patch can be built.
             // Only a batch with a joint patch needs the original arena ids put back here.
@@ -2703,37 +2736,7 @@ fn ext_surface_rebuild(
             // Get an edge on this face that is part of crLoopEdges: `pe`, the first loop
             // edge the face was collected from
 
-            // Get the loops of the face to copy
-            let loops = crate::topology::face::p2::loops(source, face, false, None)?;
-
-            // For the face to copy, remove all loops except the inner loop that shares an
-            // edge w/ crLoopEdges. Make that one loop the outer loop by flipping it.
-            let mut this_loop: Option<LoopId> = None;
-            for &lp in &loops {
-                let l_edges = crate::topology::loopuse::loop_edges(source, lp)?;
-                if l_edges.contains(&Some(pe)) {
-                    crate::topology::loopuse::flip_loop_orientation(source, lp)?;
-                    this_loop = Some(lp);
-                } else {
-                    crate::topology::face::p1::remove_loop(source, face, lp)?;
-                }
-            }
-
-            // Place a copy of this face into pFaceBrep
-            keep_unported(copy_faces_carrying(k, source, &[face], &mut face_brep, true).map(drop))?;
-
-            // Put the face back together for subsequent testing
-            let this_loop = this_loop.ok_or_else(|| {
-                broken_link(
-                    "no loop of the face holds the loop edge it was collected from, though \
-                     that edge is one of the face's edges",
-                )
-            })?;
-            crate::topology::loopuse::flip_loop_orientation(source, this_loop)?;
-            crate::topology::face::p1::remove_loop(source, face, this_loop)?;
-            for &lp in &loops {
-                crate::topology::face::p1::insert_loop(source, face, lp)?;
-            }
+            keep_unported(copy_filled_loop(k, source, face, pe, &mut face_brep)?.map(drop))?;
         } else {
             // Extend the surface (status ignored; upstream dereferences the NULL result)
             let surface = source.face(face)?.surface.clone().ok_or_else(|| {
@@ -2807,6 +2810,50 @@ fn ext_surface_rebuild(
     Ok(ext)
 }
 
+/// Copies into `into` the part of `face`'s surface inside the inner loop that uses `loop_edge`: the
+/// face with that loop, flipped, as its outer one and no other. `source` is put back as it was.
+/// The inner result is the copy's own, whether it is whole as [`copy_faces_carrying`] says.
+fn copy_filled_loop(
+    k: &mut Kernel,
+    source: &mut Brep,
+    face: FaceId,
+    loop_edge: EdgeId,
+    into: &mut Brep,
+) -> Result<Result<bool>> {
+    // Get the loops of the face to copy
+    let loops = crate::topology::face::p2::loops(source, face, false, None)?;
+
+    // For the face to copy, remove all loops except the inner loop that shares an
+    // edge w/ crLoopEdges. Make that one loop the outer loop by flipping it.
+    let mut this_loop: Option<LoopId> = None;
+    for &lp in &loops {
+        let l_edges = crate::topology::loopuse::loop_edges(source, lp)?;
+        if l_edges.contains(&Some(loop_edge)) {
+            crate::topology::loopuse::flip_loop_orientation(source, lp)?;
+            this_loop = Some(lp);
+        } else {
+            crate::topology::face::p1::remove_loop(source, face, lp)?;
+        }
+    }
+
+    // Place a copy of this face into pFaceBrep
+    let copied = copy_faces_carrying(k, source, &[face], into, true).map(|(_, whole)| whole);
+
+    // Put the face back together for subsequent testing
+    let this_loop = this_loop.ok_or_else(|| {
+        broken_link(
+            "no loop of the face holds the loop edge it was collected from, though \
+             that edge is one of the face's edges",
+        )
+    })?;
+    crate::topology::loopuse::flip_loop_orientation(source, this_loop)?;
+    crate::topology::face::p1::remove_loop(source, face, this_loop)?;
+    for &lp in &loops {
+        crate::topology::face::p1::insert_loop(source, face, lp)?;
+    }
+    Ok(copied)
+}
+
 /// `sm_TrimPatches`: removes the patch faces that use no loop curve and those whose
 /// interior point lies in one of `faces` of `source` (or that contain one of theirs).
 fn trim_patches(
@@ -2839,20 +2886,23 @@ fn trim_patches(
             }
 
             // Get one point in this patch face
-            let (puv, ppt) = match crate::topology::face::p2::points_in_face(k, patch, pf, 1) {
-                Ok(p) => {
-                    if let (Some(&uv), Some(&pt)) = (p.uv.first(), p.pv.first()) {
-                        (uv, pt)
-                    } else {
+            let found = match crate::topology::face::p2::points_in_face(k, patch, pf, 1) {
+                Ok(p) => p.uv.first().copied().zip(p.pv.first().copied()),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            let (puv, ppt) = match found {
+                Some((uv, pt)) => (Some(uv), pt),
+                // not upstream (#42125): one line across the box of the face's trims can miss a
+                // face bounded by an arc, whose control points reach far past it
+                None => match crate::query::api_queries::face_internal_point(k, patch, pf) {
+                    Ok(pt) => (None, pt),
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => {
                         to_delete.push(pf);
                         continue;
                     }
-                }
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => {
-                    to_delete.push(pf);
-                    continue;
-                }
+                },
             };
 
             // Compare with every face that should be done already
@@ -2872,7 +2922,7 @@ fn trim_patches(
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => continue,
                     };
-                if point_in_face(k, patch, pf, tpt, tol, tuv)? {
+                if point_in_face(k, patch, pf, tpt, tol, Some(tuv))? {
                     delete_face = true;
                     break;
                 }
@@ -2896,11 +2946,11 @@ fn point_in_face(
     f: FaceId,
     pt: Point3,
     tol: f64,
-    uv: crate::geom::vector2d::Point2,
+    uv: Option<crate::geom::vector2d::Point2>,
 ) -> Result<bool> {
     let mut pc = PointClassification::new(tol);
     let opts = crate::query::face::p1::Point3dClassifyOptions {
-        guess_uv: Some(uv),
+        guess_uv: uv,
         ..Default::default()
     };
     ignore_status(crate::query::face::p1::point_3d_classify(
@@ -2929,16 +2979,16 @@ pub fn fix_edge_chain_list(
     };
     // SER_MSG(SM_ERR, "Edge chains cannot intersect (e.g., no figure-8 allowed)")
     let figure8 = |vertex| SolidError::blend(OP, BlendFailure::LoopEdgesBranch { vertex });
-    let common = |unused: &[EdgeId], local: &[EdgeId]| -> Vec<EdgeId> {
+    let common = |unused: &UnusedEdges, local: &[EdgeId]| -> Vec<EdgeId> {
         local
             .iter()
             .copied()
-            .filter(|e| unused.contains(e))
+            .filter(|&e| unused.contains(e))
             .collect()
     };
 
     let mut chain_start_count = 0usize;
-    let mut unused = edges.clone();
+    let mut unused = UnusedEdges::new(edges.clone());
     let mut e = first; // Arbitrary starting edge
     let (start_vertex, mut v) = edge_vertices(b, e)?;
 
@@ -2972,10 +3022,7 @@ pub fn fix_edge_chain_list(
         }
 
         // Remove Edge from list sUnusedEdges
-        let id = unused.iter().position(|&x| x == e).unwrap_or(0);
-        if id < unused.len() {
-            unused.remove(id);
-        }
+        unused.take(e);
 
         // Add to output
         edges.push(e);
@@ -2993,7 +3040,7 @@ pub fn fix_edge_chain_list(
         }
 
         // Start a new chain if needed
-        if let Some(&first) = unused.first() {
+        if let Some(first) = unused.first() {
             e = first;
             let (sv, nv) = edge_vertices(b, e)?;
             v = nv;
@@ -3007,6 +3054,85 @@ pub fn fix_edge_chain_list(
         }
     }
     Ok(())
+}
+
+/// The edges `fix_edge_chain_list` has not chained yet, in their input order. Asking for
+/// an edge, taking one and finding the first one left cost a map lookup each, not a walk
+/// of the list, so ordering E edges is no longer quadratic in E (#35835). An id given
+/// more than once counts once per copy, and taking an id takes its earliest copy left,
+/// as removing it from the list did.
+struct UnusedEdges {
+    /// The input edges, in order.
+    order: Vec<EdgeId>,
+    /// For each input position, how many copies of its edge come before it.
+    copy: Vec<usize>,
+    /// For each edge, how many of its copies have been taken.
+    taken: BTreeMap<EdgeId, usize>,
+    /// For each edge, how many of its copies are left.
+    left: BTreeMap<EdgeId, usize>,
+    /// How many copies are left in all.
+    count: usize,
+    /// No position before this one is left.
+    next: usize,
+}
+
+impl UnusedEdges {
+    fn new(order: Vec<EdgeId>) -> Self {
+        let mut left = BTreeMap::new();
+        let copy = order
+            .iter()
+            .map(|&e| {
+                let seen = left.entry(e).or_insert(0usize);
+                *seen += 1;
+                *seen - 1
+            })
+            .collect();
+        Self {
+            count: order.len(),
+            order,
+            copy,
+            taken: BTreeMap::new(),
+            left,
+            next: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn contains(&self, e: EdgeId) -> bool {
+        self.left.get(&e).is_some_and(|&n| n > 0)
+    }
+
+    /// The first edge left in input order.
+    fn first(&mut self) -> Option<EdgeId> {
+        while let (Some(&e), Some(&copy)) = (self.order.get(self.next), self.copy.get(self.next)) {
+            if copy >= self.taken.get(&e).copied().unwrap_or(0) {
+                return Some(e);
+            }
+            self.next += 1;
+        }
+        None
+    }
+
+    /// Takes the earliest copy of `e` left. When none is left this takes the first edge
+    /// left instead, as `FindElement`'s index 0 did.
+    fn take(&mut self, e: EdgeId) {
+        let e = if self.contains(e) {
+            e
+        } else {
+            match self.first() {
+                Some(first) => first,
+                None => return,
+            }
+        };
+        if let Some(n) = self.left.get_mut(&e) {
+            *n -= 1;
+        }
+        *self.taken.entry(e).or_insert(0) += 1;
+        self.count -= 1;
+    }
 }
 
 /// `SmEdge::GetEdgeNumberInBrep` (CO-PORTED): the index of `e` in its B-rep's
@@ -3342,6 +3468,120 @@ mod tests {
         fix_edge_chain_list(&b, &mut edges, &mut starts).unwrap();
         assert_eq!(edges, closed);
         assert_eq!(starts, vec![0, 1]);
+    }
+
+    /// `fix_edge_chain_list` as it was before #35835, walking a list of the unused edges.
+    fn fix_edge_chain_list_by_list(
+        b: &Brep,
+        edges: &mut Vec<EdgeId>,
+        chain_start: &mut Vec<usize>,
+    ) -> Result<()> {
+        let Some(&first) = edges.first() else {
+            chain_start.clear();
+            return Ok(());
+        };
+        let figure8 = |vertex| SolidError::blend(OP, BlendFailure::LoopEdgesBranch { vertex });
+        let common = |unused: &[EdgeId], local: &[EdgeId]| -> Vec<EdgeId> {
+            local
+                .iter()
+                .copied()
+                .filter(|e| unused.contains(e))
+                .collect()
+        };
+        let mut chain_start_count = 0usize;
+        let mut unused = edges.clone();
+        let mut e = first;
+        let (start_vertex, mut v) = edge_vertices(b, e)?;
+        edges.clear();
+        chain_start.clear();
+        chain_start.push(0);
+        let local = vertex::edges(b, start_vertex, None)?;
+        if common(&unused, &local).len() > 2 {
+            return Err(figure8(start_vertex));
+        }
+        while !unused.is_empty() {
+            chain_start_count += 1;
+            let mut local = vertex::edges(b, v, None)?;
+            let id = local.iter().position(|&x| x == e).unwrap_or(0);
+            if id < local.len() {
+                local.remove(id);
+            }
+            let connected = common(&unused, &local);
+            if connected.len() > 1 {
+                return Err(figure8(v));
+            }
+            let id = unused.iter().position(|&x| x == e).unwrap_or(0);
+            if id < unused.len() {
+                unused.remove(id);
+            }
+            edges.push(e);
+            if let [next] = connected.as_slice() {
+                e = *next;
+                v = edge::other_vertex(b, e, Some(v))?.unwrap();
+                continue;
+            }
+            if let Some(&first) = unused.first() {
+                e = first;
+                let (sv, nv) = edge_vertices(b, e)?;
+                v = nv;
+                chain_start.push(chain_start_count);
+                let local = vertex::edges(b, sv, None)?;
+                if common(&unused, &local).len() > 2 {
+                    return Err(figure8(sv));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The edge sets tracked by id give the same chains, chain starts and refusals as the
+    /// list they replace (#35835): two face loops of a box, shuffled, with repeated ids,
+    /// and every edge of the box (three meet at each corner, a figure 8).
+    #[test]
+    fn fix_edge_chain_list_matches_the_list_it_replaces() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let faces = bp1::faces(&b, None).unwrap();
+        let loops: Vec<Vec<EdgeId>> = faces
+            .iter()
+            .map(|&f| face_edges(&b, f, false).unwrap())
+            .collect();
+        // Two faces that share no edge.
+        let other = loops[1..]
+            .iter()
+            .find(|l| l.iter().all(|e| !loops[0].contains(e)))
+            .unwrap();
+        let two: Vec<EdgeId> = loops[0].iter().chain(other).copied().collect();
+        let mut cases = vec![
+            loops[0].clone(),
+            two.clone(),
+            bp1::edges(&b, None).unwrap(),
+            vec![two[0], two[0]],
+            vec![two[0], two[1], two[0], two[5], two[1]],
+            vec![two[2], two[6], two[2], two[4], two[0], two[6]],
+        ];
+        // Deterministic shuffles of the two loops.
+        for step in [3usize, 5, 7] {
+            let n = two.len();
+            cases.push((0..n).map(|i| two[(i * step) % n]).collect());
+        }
+        // The refusals differ only in the line that made them.
+        let shown = |result: Result<()>| {
+            let text = format!("{result:?}");
+            text.split(", origin:")
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        for case in cases {
+            let (mut new, mut new_starts) = (case.clone(), vec![9]);
+            let (mut old, mut old_starts) = (case.clone(), vec![9]);
+            let new_result = fix_edge_chain_list(&b, &mut new, &mut new_starts);
+            let old_result = fix_edge_chain_list_by_list(&b, &mut old, &mut old_starts);
+            assert_eq!(shown(new_result), shown(old_result), "{case:?}");
+            assert_eq!(new, old, "{case:?}");
+            assert_eq!(new_starts, old_starts, "{case:?}");
+        }
     }
 
     #[test]

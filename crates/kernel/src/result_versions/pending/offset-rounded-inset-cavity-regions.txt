@@ -1,1 +1,0 @@
-offset: a rounded inset keeps only the regions that are cavity, dropping a lump the merge closed past a corner where a hole's offset reaches beyond the corner's walls (#33641)

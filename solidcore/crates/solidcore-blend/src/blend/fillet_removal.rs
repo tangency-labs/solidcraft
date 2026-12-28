@@ -42,6 +42,9 @@
 //!   corner is where that edge's curve crosses the other tangent surface
 //!   (`corner_on_touching_side`), not the srf/srf/srf intersection, which is singular there
 //!   and finds no corner.
+//! - **An elliptical side edge running on (not upstream).** A side edge that is an arc of an
+//!   ellipse (a sloping wall's section of the next round) and stops short of the new corner
+//!   runs on along its own ellipse, except in exact-only mode, which refuses it.
 //! - **A circular side edge running on (not upstream).** A side edge that is an arc and
 //!   stops short of the new corner runs on along its own circle where the corner lies on
 //!   it (a bottom round's arc on a wall, cut short by an upright round in a pocket's
@@ -94,6 +97,17 @@
 //!   made at its face's size (an extruded side, or a plane imported from a STEP file) would
 //!   stop the trace at the old corner, a new edge of no length (WR-606 did it in exact-only
 //!   mode alone).
+//! - **The analytic domain is the net's (not upstream).** Upstream sets a grown face's analytic
+//!   domain to the face's, though a net that runs past the face stays as it is: a cylinder
+//!   then evaluates at other heights than its net, and a trim made on it later lies apart from
+//!   its edge.
+//! - **Doubled ends taken out (not upstream).** At a corner of more than three edges the end
+//!   edge stays, now where the end and tangent faces meet, and can lie on the end face's next
+//!   edge: the upright edge of a wall that ends at the plate's own side, which the round cut in
+//!   two there. The end face would run up one and back down the other, which its check refuses
+//!   as (partially) coincident edges. The two are folded into one where they are proved to lie
+//!   on each other (`fold_doubled_end`, by the heal's
+//!   [`fold_face_hairpin`]).
 //! - **Failures.** Where upstream returns `SM_ERR` because the face and its neighbours are
 //!   not a fillet it removes, or because the removal would continue a face or an edge past
 //!   its geometry, the port refuses with a typed cause
@@ -106,6 +120,7 @@
 //!   upstream's.
 //! - No recursion.
 
+use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::curve::curve::p6::DroppedPoint;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, RemovalInput, RemovalRefusal as R, RemovalStop};
@@ -120,6 +135,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::NotifyOperation;
 use crate::geom::tol;
 use crate::geom::vector2d::{Point2, Vec2};
+use crate::heal::coincident_edges::fold_face_hairpin;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -153,11 +169,24 @@ fn refused(reason: R) -> SolidError {
     SolidError::blend(OP, BlendFailure::RemovalRefused(reason))
 }
 
+/// [`refused`], keeping `cause`, the error of the stage the refusal comes from.
+#[track_caller]
+fn refused_for(reason: R, cause: SolidError) -> SolidError {
+    Failure::new(OP, BlendFailure::RemovalRefused(reason))
+        .caused_by(cause)
+        .into_error()
+}
+
 /// The removal stops, for `stop` ([`BlendFailure::RemovalStopped`], with the stop's kind
 /// and status).
 #[track_caller]
 fn stopped(stop: RemovalStop) -> SolidError {
     SolidError::blend(OP, BlendFailure::RemovalStopped(stop))
+}
+
+/// Whether `e` is the removal's stop `stop` ([`stopped`]).
+fn is_stop(e: &SolidError, stop: RemovalStop) -> bool {
+    e.blend_failure() == Some(&BlendFailure::RemovalStopped(stop))
 }
 
 /// The removal stops, for `stop`, after a call it made failed with `cause`, which is kept
@@ -950,6 +979,45 @@ impl FilletRemoval {
         let uv_tan0 = c0.uv_tan_surf_old;
         let uv_tan1 = c1.uv_tan_surf_old;
 
+        // Not upstream: an end plane with both tangent faces ruled square to it (planes square
+        // to it, cylinders about its normal) meets them in lines and circles, and the corner
+        // is where those cross: a closed form, decided from the surfaces before any solve. It
+        // only ever adds a corner: where the sections do not cross, or the crossing does not
+        // drop onto the three surfaces within the tolerance, the general solve below decides,
+        // as without it.
+        if let Some(section) = EndSection::of(k, &end_surf, [&tan0, &tan1], self.tol_3d)? {
+            let near = end_surf.evaluate_point(k, uv_end)?;
+            if let Some(point) = section.corner(near, self.tol_3d) {
+                let drop =
+                    |s: &Surface, domain: &Extent2d, guess: Point2| -> Result<Option<Point2>> {
+                        use crate::surface::surface::p4::NoObject;
+                        use crate::surface::surface::p5::DropPointOptions;
+                        let opts = DropPointOptions {
+                            guess_uv: Some(guess),
+                            ..DropPointOptions::default()
+                        };
+                        let dropped = s.drop_point::<NoObject>(k, point, domain, &opts)?;
+                        Ok(dropped.success.then_some(dropped.result_uv))
+                    };
+                if let (Some(e), Some(t0), Some(t1)) = (
+                    drop(&end_surf, &end_dom, uv_end)?,
+                    drop(&tan0, &tan_dom0, uv_tan0)?,
+                    drop(&tan1, &tan_dom1, uv_tan1)?,
+                ) {
+                    match self.set_new_corner(
+                        k,
+                        which_end,
+                        [(&end_surf, e), (&tan0, t0), (&tan1, t1)],
+                    ) {
+                        Ok(()) => return Ok(()),
+                        // the crossing past the surfaces' domains: the general solve decides
+                        Err(err) if is_stop(&err, RemovalStop::CornerSurfacesApart) => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+
         let sol = match end_surf.local_surface_surface_intersect(
             k, &end_dom, &tan0, &tan_dom0, &tan1, &tan_dom1, uv_end, uv_tan0, uv_tan1,
         ) {
@@ -1179,16 +1247,30 @@ impl FilletRemoval {
             }
         }
 
-        // Not upstream (WR-606, exact only): a side edge too short to reach the new
-        // corner runs on along its own line (its end span continued: the same line); a
-        // curved one would need a fitted intersection.
-        if self.exact_only && !(stat_ok && success && crv_dist <= tol) {
+        // Not upstream (WR-606 in exact-only mode, now in every mode): a side edge too short
+        // to reach the new corner runs on along its own geometry where it is a line, a circle
+        // or an ellipse (its end span continued: the same line, or for a rational arc the same
+        // conic), instead of a fitted intersection, which cannot be joined onto a conic. An
+        // ellipse is where a plane leaning along the next round cuts it (a sloping wall across
+        // the round of the wall beside it). In exact-only mode an ellipse is refused, as any
+        // other curve is, so that what Move and Offset Faces make stays as it was.
+        let reached = stat_ok && success && crv_dist <= tol;
+        let runs_on = match side_edge {
+            Some(side) if !reached => {
+                let c = edge_curve(b, side)?;
+                bspline_part(c).is_some()
+                    && (matches!(c.kind(), CurveKind::Ellipse(e) if !self.exact_only || e.is_circle())
+                        || c.is_linear(k, tol, false)?.linear)
+            }
+            _ => false,
+        };
+        if (self.exact_only || runs_on) && !reached {
             // a corner of more than three edges keeps its end edge, on a fitted intersection
             let Some(side) = side_edge else {
                 return Err(refused(R::CornerNeedsFittedIntersection));
             };
             let side_curve = edge_curve(b, side)?.clone();
-            if bspline_part(&side_curve).is_none() || !side_curve.is_linear(k, tol, false)?.linear {
+            if !runs_on {
                 let decided = stat_ok && success;
                 // (an undecided drop proves no inexactness)
                 self.not_exact = decided;
@@ -1275,10 +1357,10 @@ impl FilletRemoval {
                 }
             }
 
-            // Not upstream (WR-606, exact only): nothing changes before DoRemoval(), which
-            // makes this side edge's UV trims anew from its curve once its interval
-            // reaches the corner.
-            if self.exact_only {
+            // Not upstream (WR-606, exact only, and any side edge run on along its own
+            // geometry): nothing changes before DoRemoval(), which makes this side edge's UV
+            // trims anew from its curve once its interval reaches the corner.
+            if self.exact_only || self.corner(which_end, which_side)?.new_side_curve.is_some() {
                 self.corner_mut(which_end, which_side)?.rebuild_side_uvs = true;
                 return Ok(());
             }
@@ -1359,8 +1441,8 @@ impl FilletRemoval {
             )?;
             let start_dir: Vec3 = new_vtx_pt - b.vertex(vtx)?.point;
 
-            let end_surf = out_of_bounds_copy(b, self.end_face(which_end)?)?;
-            let tan_surf = out_of_bounds_copy(b, self.tan_face(which_side)?)?;
+            let mut end_surf = out_of_bounds_copy(b, self.end_face(which_end)?)?;
+            let mut tan_surf = out_of_bounds_copy(b, self.tan_face(which_side)?)?;
             let mut uv_domain_end = end_surf.natural_uv_domain_with_nurb(k)?;
             let mut uv_domain_tan = tan_surf.natural_uv_domain_with_nurb(k)?;
 
@@ -1368,20 +1450,47 @@ impl FilletRemoval {
             uv_domain_end.expand_relative(2.0);
             uv_domain_tan.expand_relative(2.0);
 
-            let int = end_surf
-                .point_based_surface_intersect(
-                    k,
-                    &uv_domain_end,
-                    &tan_surf,
-                    &uv_domain_tan,
-                    &surface0_points,
-                    &surface1_points,
-                    [false, false],
-                    [Some(start_dir), None],
-                    Some(tol),
-                    None,
-                )
-                .map_err(|e| stopped_after(RemovalStop::SideExtensionNotFound, e))?;
+            // Not upstream: traced within the surfaces' own domains first; a trace that stops
+            // short of the new corner is made again with planes continued, as for the new
+            // edge (a plane imported or extruded at its face's size ends at the old corner).
+            // An edge that does not reach its vertex is no edge: refused.
+            let reach = 10.0 * tol;
+            let mut found = None;
+            for continued in [false, true] {
+                if continued {
+                    continue_plane(&mut end_surf, &uv_domain_end);
+                    continue_plane(&mut tan_surf, &uv_domain_tan);
+                }
+                let int = end_surf
+                    .point_based_surface_intersect(
+                        k,
+                        &uv_domain_end,
+                        &tan_surf,
+                        &uv_domain_tan,
+                        &surface0_points,
+                        &surface1_points,
+                        [false, false],
+                        [Some(start_dir), None],
+                        Some(tol),
+                        None,
+                    )
+                    .map_err(|e| stopped_after(RemovalStop::SideExtensionNotFound, e))?;
+                let Some(curve) = int.curve_3d.as_ref() else {
+                    continue;
+                };
+                let span = curve.natural_interval();
+                let mut reaches = false;
+                for t in [span.min(), span.max()] {
+                    reaches |= curve.evaluate_point(k, t)?.closer_than(reach, new_vtx_pt);
+                }
+                if reaches {
+                    found = Some(int);
+                    break;
+                }
+            }
+            let Some(int) = found else {
+                return Err(stopped(RemovalStop::SideExtensionNotFound));
+            };
             let Some(int_crv_3d) = int.curve_3d else {
                 return Err(stopped(RemovalStop::SideExtensionNotFound));
             };
@@ -2010,9 +2119,92 @@ impl FilletRemoval {
             }
         }
 
+        // Not upstream: the kept end edge, now along the tangent face, can lie on the end face's
+        // next edge at the corner of more than three edges (the end of a wall that stands on the
+        // edge of a plate: the round's end cut the wall's upright edge there in two).
+        for which_end in 0..2 {
+            let kept = match [self.corner(which_end, 0)?, self.corner(which_end, 1)?] {
+                [c0, c1] if c0.no_side_edge() && !c1.no_side_edge() => c0.vertex,
+                [c0, c1] if c1.no_side_edge() && !c0.no_side_edge() => c1.vertex,
+                _ => continue,
+            };
+            let end_face = self.end_face(which_end)?;
+            let end_edge = self.end_edge(which_end)?;
+            let Some(tip) = kept else {
+                continue;
+            };
+            // (the cap above may have gone with its edge)
+            if b.face(end_face).is_ok() && b.edge(end_edge).is_ok() {
+                fold_doubled_end(k, b, end_face, end_edge, tip)?;
+            }
+        }
+
         // And that should do it.
         Ok(())
     }
+}
+
+/// Not upstream: takes out the stretch along which the loop of the end face `f` runs up to `tip`
+/// on one edge and back on another, `end_edge` one of the two: the faces across them then meet
+/// at one edge, and `f` ends at the sharp corner. The vertex `tip` goes too where only the two
+/// pieces of one edge are left at it. The B-rep stays as it is where the two edges are not
+/// proved to lie on each other.
+fn fold_doubled_end(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    end_edge: EdgeId,
+    tip: VertexId,
+) -> Result<()> {
+    let mut beside = Vec::new();
+    for e in vertex::edges(b, tip, None)? {
+        if e != end_edge && edge::faces(b, e, None)?.contains(&f) {
+            beside.push(e);
+        }
+    }
+    let [other] = beside[..] else {
+        return Ok(());
+    };
+    let (Some(corner), Some(far)) = (
+        edge::other_vertex(b, end_edge, Some(tip))?,
+        edge::other_vertex(b, other, Some(tip))?,
+    ) else {
+        return Ok(());
+    };
+    let folded = b.with_rollback_untouched(
+        |b| {
+            // The sharp corner on the old one: one vertex, the old one, in its place.
+            if corner != far {
+                let (old, new) = (b.vertex(far)?, b.vertex(corner)?);
+                let widest = old.tolerance.max(new.tolerance);
+                if old.point.distance(new.point) <= widest {
+                    crate::topology::brep::p5::glue_vertices(k, b, Some(far), Some(corner), None)?;
+                    vertex::set_tolerance(b, far, widest, true, true)?;
+                }
+            }
+            with_kernel_callbacks(k, b, |k, b, env| fold_face_hairpin(k, b, env, f))
+        },
+        |r| matches!(r, Ok(true)),
+    );
+    match folded {
+        Ok(true) => {}
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Ok(false) | Err(_) => return Ok(()),
+    }
+    b.refresh_cached_topology();
+    if b.vertex(tip).is_ok() && vertex::edges(b, tip, None)?.len() == 2 {
+        let edges = b.edge_list().to_vec();
+        let mut ends = b.vertex_list().to_vec();
+        ends.retain(|&v| v != tip);
+        crate::topology::brep::p5::remove_topological_edges_and_vertices(
+            k,
+            b,
+            Some(&edges),
+            Some(&ends),
+        )?;
+        b.refresh_cached_topology();
+    }
+    Ok(())
 }
 
 /// Not upstream: the other edge of face `f` when its one loop is edge `e` and that edge, the
@@ -2198,6 +2390,159 @@ fn continue_plane(s: &mut Surface, domain: &Extent2d) {
     }
 }
 
+/// Not upstream: the section of two tangent faces by an end plane, where both are ruled square
+/// to it: a plane square to the end plane is a line in it, a cylinder about the end plane's
+/// normal a circle. Points are kept in the end plane's own coordinates (`origin`, `x`, `y`).
+struct EndSection {
+    origin: Point3,
+    x: Vec3,
+    y: Vec3,
+    curves: [SectionCurve; 2],
+}
+
+/// A line (a point and a unit direction) or a circle (a centre and a radius) in the end plane.
+#[derive(Clone, Copy)]
+enum SectionCurve {
+    Line { at: Point2, dir: Vec2 },
+    Circle { centre: Point2, radius: f64 },
+}
+
+impl EndSection {
+    /// The section of `tangent` by `end`, or `None` where `end` is no plane or a tangent face
+    /// is not ruled square to it (then the corner needs the general solve).
+    fn of(k: &Kernel, end: &Surface, tangent: [&Surface; 2], tol: f64) -> Result<Option<Self>> {
+        let quadric = |s: &Surface| -> Result<Option<BlendQuadric>> {
+            Ok(BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol).ok())
+        };
+        let Some(e) = quadric(end)?.filter(|q| q.kind == QuadricKind::Plane) else {
+            return Ok(None);
+        };
+        let Ok(n) = e.dir.unitize() else {
+            return Ok(None);
+        };
+        let seed = if n.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let (Ok(x), origin) = (n.cross(seed).unitize(), e.point) else {
+            return Ok(None);
+        };
+        let y = n.cross(x);
+        let flat = |p: Point3| Point2::new((p - origin).dot(x), (p - origin).dot(y));
+        let mut curves = [SectionCurve::Circle {
+            centre: Point2::new(0.0, 0.0),
+            radius: 0.0,
+        }; 2];
+        for (slot, s) in curves.iter_mut().zip(tangent) {
+            let Some(q) = quadric(s)? else {
+                return Ok(None);
+            };
+            *slot = match q.kind {
+                QuadricKind::Plane if q.dir.dot(n).abs() <= EFF_ZERO_SQRT => {
+                    let along = n.cross(q.dir);
+                    let Ok(dir) = Vec2::new(along.dot(x), along.dot(y)).unitize() else {
+                        return Ok(None);
+                    };
+                    SectionCurve::Line {
+                        at: flat(q.point),
+                        dir,
+                    }
+                }
+                QuadricKind::Cylinder if q.dir.cross(n).length() <= EFF_ZERO_SQRT => {
+                    SectionCurve::Circle {
+                        centre: flat(q.point),
+                        radius: q.radius,
+                    }
+                }
+                _ => return Ok(None),
+            };
+        }
+        Ok(Some(Self {
+            origin,
+            x,
+            y,
+            curves,
+        }))
+    }
+
+    /// Where the two section curves cross nearest `near` (a point of the end plane), in 3D;
+    /// `None` where they do not cross. Curves within `tol` of touching touch.
+    fn corner(&self, near: Point3, tol: f64) -> Option<Point3> {
+        let g = Point2::new(
+            (near - self.origin).dot(self.x),
+            (near - self.origin).dot(self.y),
+        );
+        let crossings = section_crossings(self.curves[0], self.curves[1], tol);
+        let best = crossings
+            .into_iter()
+            .min_by(|a, b| a.distance(g).total_cmp(&b.distance(g)))?;
+        Some(self.origin + self.x * best.x + self.y * best.y)
+    }
+}
+
+/// The 2D cross product of `a` and `b`.
+fn cross2(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+/// Where two section curves cross: none, one or two points. A line within `tol` of touching a
+/// circle, or two circles within `tol` of touching, touch at one point.
+fn section_crossings(a: SectionCurve, b: SectionCurve, tol: f64) -> Vec<Point2> {
+    use SectionCurve::{Circle, Line};
+    match (a, b) {
+        (Line { at: p, dir: d }, Line { at: q, dir: e }) => {
+            let den = cross2(d, e);
+            if den.abs() <= EFF_ZERO_SQRT {
+                return Vec::new();
+            }
+            vec![p + d * (cross2(q - p, e) / den)]
+        }
+        (Line { at, dir }, Circle { centre, radius })
+        | (Circle { centre, radius }, Line { at, dir }) => {
+            // the foot of the centre on the line, then half the chord either way
+            let foot = at + dir * (centre - at).dot(dir);
+            let off = (centre - foot).length();
+            if off > radius + tol {
+                return Vec::new();
+            }
+            if off >= radius - tol {
+                // touching: the point of the circle nearest the line
+                return vec![foot];
+            }
+            let h = (radius * radius - off * off).sqrt();
+            vec![foot + dir * h, foot - dir * h]
+        }
+        (
+            Circle {
+                centre: c0,
+                radius: r0,
+            },
+            Circle {
+                centre: c1,
+                radius: r1,
+            },
+        ) => {
+            let d = c1 - c0;
+            let dist = d.length();
+            if dist <= EFF_ZERO_SQRT || dist > r0 + r1 + tol || dist < (r0 - r1).abs() - tol {
+                return Vec::new();
+            }
+            let u = d * (1.0 / dist);
+            if dist >= r0 + r1 - tol {
+                // touching outside: the point between them on the line of centres
+                return vec![c0 + u * (r0 + (dist - r0 - r1) / 2.0)];
+            }
+            if dist <= (r0 - r1).abs() + tol {
+                // touching inside: the point on the larger circle's side
+                let s = if r0 >= r1 { r0 } else { -r0 };
+                return vec![c0 + u * s];
+            }
+            let a = (r0 * r0 - r1 * r1 + dist * dist) / (2.0 * dist);
+            let h = (r0 * r0 - a * a).max(0.0).sqrt();
+            let mid = c0 + u * a;
+            let perp = Vec2::new(-u.y, u.x);
+            vec![mid + perp * h, mid - perp * h]
+        }
+    }
+}
+
 /// `pVertex->SetPoint(p)` through the kernel's callbacks.
 fn set_vertex_point(k: &mut Kernel, b: &mut Brep, v: VertexId, p: Point3) -> Result<()> {
     with_kernel_callbacks(k, b, |_k, b, env| {
@@ -2236,7 +2581,14 @@ fn grow_face(k: &Kernel, b: &mut Brep, f: FaceId, domain: &Extent2d) -> Result<(
     ] {
         ignore_status(expand_boundary_span(k, f, surface, param, dir))?;
     }
-    ignore_status(update_analytical_domain(k, surface, domain))
+    // (not upstream: the net grows but never shrinks, and can run past the face: a cylindrical
+    // wall cut at a plate's top keeps its net down to the plate's bottom. The analytic domain
+    // is the whole net's, or the surface would evaluate at other heights than its net does)
+    let mut spanned = *domain;
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        spanned = spanned.union(&surface.natural_uv_domain_with_nurb(k)?);
+    }
+    ignore_status(update_analytical_domain(k, surface, &spanned))
 }
 
 /// `SmBSplineSurface::ExpandBoundarySpan` on a surface's `SmBSplineSurface` part, its
@@ -2260,8 +2612,16 @@ fn expand_boundary_span(
         SurfaceKind::Torus(s) => s.base_mut().base_mut(),
         SurfaceKind::SurfOfExtrusion(s) => s.base_mut(),
         // (the fork's SmProceduralBlend is an SmBSplineSurface: its net's span, the
-        // definition and its map untouched, as ExpandBoundarySpan is not overridden)
-        SurfaceKind::ProceduralBlend(pb) => pb.net_mut(),
+        // definition and its map untouched, as ExpandBoundarySpan is not overridden; a net
+        // that grew is longer than the one proved, so its reader proves it again)
+        SurfaceKind::ProceduralBlend(pb) => {
+            let proved = pb.net_mut().natural_uv_domain();
+            let grown = pb.net_mut().expand_boundary_span(param, dir);
+            if pb.net_mut().natural_uv_domain() != proved {
+                pb.def.proved_with_room = false;
+            }
+            return grown;
+        }
         // (the fork's SmBallPatch is an SmBSplineSurface too: its net)
         SurfaceKind::BallPatch(pb) => pb.net_mut(),
         _ => {
@@ -2828,6 +3188,28 @@ mod tests {
         assert!(end.distance(Point3::new(2.0, 0.0, 0.0)) <= 1e-12, "{end:?}");
     }
 
+    /// #38239: a blend proved with room whose net a removal grows is longer than the net
+    /// proved, so its reader proves it again; one whose net already reaches keeps its proof.
+    #[test]
+    fn a_grown_blend_net_is_not_proved_with_room() {
+        let face = FaceId::from_index(0);
+        for (param, dir, kept) in [
+            (0.5, SurfParamType::U, true),
+            (1.0, SurfParamType::V, true),
+            (1.25, SurfParamType::U, false),
+            (-0.25, SurfParamType::V, false),
+        ] {
+            let (k, mut pb) = crate::surface::extend::test_support::round_blend(1, true);
+            pb.def.proved_with_room = true;
+            let mut s = Surface::from(pb);
+            expand_boundary_span(&k, face, &mut s, param, dir).unwrap();
+            let SurfaceKind::ProceduralBlend(pb) = s.kind() else {
+                panic!("not a blend: {:?}", s.kind());
+            };
+            assert_eq!(pb.def.proved_with_room, kept, "{param} {dir:?}");
+        }
+    }
+
     /// #13790: removing a face while editing is off fails with the topology's typed
     /// cause, editing not enabled, under the `SM_ERR` status of the bare `Upstream` it
     /// replaced, and the body is left alone.
@@ -3197,5 +3579,56 @@ mod tests {
             ..e0
         };
         assert_eq!(pair_meets(&not_straight, &e2, tol), Meet::Unknown);
+    }
+
+    /// The end section's crossings (#33759 review): a line and a circle, or two circles, a
+    /// rounding apart from touching, touch at one point (the general solve was never needed
+    /// for them, and a refusal there would be new); clear of touching by more than the
+    /// tolerance, none; crossing, the two closed-form points.
+    #[test]
+    fn end_sections_within_the_tolerance_of_touching_touch() {
+        let tol = 1e-6;
+        let line = |y: f64| SectionCurve::Line {
+            at: Point2::new(0.0, y),
+            dir: Vec2::new(1.0, 0.0),
+        };
+        let circle = |x: f64, r: f64| SectionCurve::Circle {
+            centre: Point2::new(x, 0.0),
+            radius: r,
+        };
+        // a line a rounding outside the circle's top touches it at the top
+        let touch = section_crossings(line(2.0 + 1e-9), circle(0.0, 2.0), tol);
+        assert_eq!(touch.len(), 1, "{touch:?}");
+        assert!(touch[0].distance(Point2::new(0.0, 2.0)) < 1e-8, "{touch:?}");
+        // clear by more than the tolerance: none
+        assert!(section_crossings(line(2.0 + 1e-3), circle(0.0, 2.0), tol).is_empty());
+        // crossing: x = +-sqrt(4 - 1)
+        let two = section_crossings(line(1.0), circle(0.0, 2.0), tol);
+        assert_eq!(two.len(), 2);
+        for p in &two {
+            assert!(
+                (p.x.abs() - 3.0_f64.sqrt()).abs() < 1e-12 && (p.y - 1.0).abs() < 1e-12,
+                "{p:?}"
+            );
+        }
+        // circles touching outside, a rounding apart: at the point between them
+        let out = section_crossings(circle(0.0, 2.0), circle(5.0 + 1e-9, 3.0), tol);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].distance(Point2::new(2.0, 0.0)) < 1e-8, "{out:?}");
+        // touching inside: on the larger circle's side
+        let inside = section_crossings(circle(0.0, 5.0), circle(2.0 - 1e-9, 3.0), tol);
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert!(
+            inside[0].distance(Point2::new(5.0, 0.0)) < 1e-8,
+            "{inside:?}"
+        );
+        let inside = section_crossings(circle(0.0, 3.0), circle(2.0, 5.0), tol);
+        assert_eq!(inside.len(), 1, "{inside:?}");
+        assert!(
+            inside[0].distance(Point2::new(-3.0, 0.0)) < 1e-8,
+            "{inside:?}"
+        );
+        // apart: none
+        assert!(section_crossings(circle(0.0, 2.0), circle(6.0, 3.0), tol).is_empty());
     }
 }

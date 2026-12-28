@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use solidcraft_kernel::api::record::Vec3;
 
-use crate::{Sel, Session};
+use crate::{SectionPlane, Sel, Session};
 
 /// Model picks retain an on-surface point, but their identity is the body and topology index.
 pub fn same_item(a: &Sel, b: &Sel) -> bool {
@@ -101,6 +101,9 @@ pub struct Entry {
     /// The pill in the message it was picked for (`«n: …»`), 0 for what is not placed in the text
     /// (Attach selection).
     pub group: u32,
+    /// The section's plane a cut face, its edge or its corner was picked in: it stands for no other
+    /// plane's cut, however near that one is.
+    pub cut: Option<SectionPlane>,
     /// Also attached with Attach selection while it was a pill: listed once, under the pill, and
     /// kept as not placed if the pill is taken out of a queued message.
     pub attached: bool,
@@ -118,7 +121,7 @@ impl Entry {
     }
 
     fn new(kind: Kind, label: String, detail: String) -> Entry {
-        Entry { kind, label, detail, sels: Vec::new(), names: Vec::new(), group: 0, attached: false }
+        Entry { kind, label, detail, sels: Vec::new(), names: Vec::new(), group: 0, cut: None, attached: false }
     }
 }
 
@@ -286,16 +289,19 @@ impl Context {
         for item in &self.items {
             let sel = item.sels.first();
             match sel {
-                Some(Sel::Face { .. }) => faces += 1,
-                Some(Sel::Edge { .. }) => edges += 1,
-                Some(Sel::Vertex { .. }) => vertices += 1,
+                Some(Sel::Face { .. } | Sel::CutFace { .. }) => faces += 1,
+                Some(Sel::Edge { .. } | Sel::CutEdge { .. }) => edges += 1,
+                Some(Sel::Vertex { .. } | Sel::CutVertex { .. }) => vertices += 1,
                 Some(Sel::Feature { .. }) => features += 1,
                 Some(Sel::Body { .. }) => bodies += 1,
                 _ => other += 1,
             }
             let of = match sel {
-                Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } | Sel::Body { name: body }) => Some(body.as_str()),
-                _ => None,
+                Some(
+                    Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } | Sel::Body { name: body } | Sel::CutFace { body, .. },
+                ) => Some(body.as_str()),
+                Some(sel) => sel.cut().map(|(body, ..)| body),
+                None => None,
             };
             body = match body {
                 None => Some(of),
@@ -353,6 +359,8 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
     match sel {
         Sel::Body { name } => state.body(name).is_none(),
         Sel::Feature { id } => session.doc.feature(*id).is_none(),
+        Sel::JointOrigin { name } => !session.doc.assembly.origins.iter().any(|origin| &origin.name == name),
+        Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => cut_is_gone(session, entry),
         Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
             let Some(model_body) = state.body(body) else { return true };
             if entry.names.is_empty() {
@@ -366,6 +374,15 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
         }
         _ => false,
     }
+}
+
+/// Whether `entry` stands for a cut face, or an edge or corner of one, the section doesn't show any
+/// more: another plane is at the picked point, or none, or the body isn't cut there. The last is
+/// known once somebody looked for it in the design as it is ([`Session::cut_face_work`]), as finding
+/// it can take a while.
+pub fn cut_is_gone(session: &Session, entry: &Entry) -> bool {
+    let Some((sel, (_, plane, point))) = entry.sels.first().and_then(|sel| Some((sel, sel.cut()?))) else { return false };
+    session.cut_plane_at(plane, point) != entry.cut || matches!(session.cut_face_ready(sel), Some(Err(_)))
 }
 
 /// What `entry` stands for in the design as it is now. A face or edge is looked up by its persistent
@@ -579,6 +596,16 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
             entry
         }
         Sel::Vertex { body, point } => Entry::new(Kind::Element, format!("Vertex of {body}"), format!("at {}", point3(&json!(point)))),
+        Sel::CutFace { body, plane, point } | Sel::CutEdge { body, plane, point } | Sel::CutVertex { body, plane, point } => {
+            let (what, not) = match sel {
+                Sel::CutEdge { .. } => ("Edge of a cut face", "an edge"),
+                Sel::CutVertex { .. } => ("Corner of a cut face", "a vertex"),
+                _ => ("Cut face", "a face"),
+            };
+            let detail = format!("where plane {plane} of the Section Analysis cuts it (not {not} of the body), at {}", point3(&json!(point)));
+            let cut = session.cut_plane_at(*plane, *point);
+            Entry { cut, ..Entry::new(Kind::Element, format!("{what} of {body}"), detail) }
+        }
         Sel::Body { name } => Entry::new(Kind::Body, name.clone(), String::new()),
         Sel::Occurrence { path } => Entry::new(
             Kind::Body,
