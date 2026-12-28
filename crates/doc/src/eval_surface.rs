@@ -226,7 +226,21 @@ pub(super) fn eval(
                         (false, true) => kernel::stitch_sheets_at_requested_tolerance(bodies, tol),
                         (false, false) => kernel::stitch_at_requested_tolerance(bodies, tol),
                     })?;
-                (sewn, kernel::stitch_distance(&refs, tol))
+                let distance = kernel::stitch_distance(&refs, tol);
+                // The kernel's history is over the bodies in this order, each as it was sewn, so a
+                // face keeps the name it had on its own body (#20633).
+                let sources: Vec<Traced> = idx
+                    .iter()
+                    .zip(placed)
+                    .filter_map(|(&i, p)| {
+                        let kept = st.bodies.get(i)?.traced();
+                        Some(match p {
+                            Some(moved) => Traced::step(moved, &[&kept]),
+                            None => kept,
+                        })
+                    })
+                    .collect();
+                (Traced::step(sewn, &sources.iter().collect::<Vec<_>>()), distance)
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -255,12 +269,12 @@ pub(super) fn eval(
                 }
                 None => (mb.name, mb.feature),
             };
-            let open = sewn.open_edge_count()?;
+            let open = sewn.body.open_edge_count()?;
             if open > 0 && !*allow_open {
                 append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
-                note_shared_edges(&sewn, distance, warning)?;
+                note_shared_edges(&sewn.body, distance, warning)?;
             }
-            let mut out = ModelBody::new(name, sewn, creator);
+            let mut out = ModelBody::traced_new(name, sewn, creator);
             // Sewn closed, the result is a solid unless the Stitch keeps it a surface body.
             out.sheet = *stays_surface;
             out.component = mb.component;
