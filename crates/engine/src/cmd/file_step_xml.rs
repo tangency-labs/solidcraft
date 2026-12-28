@@ -653,6 +653,7 @@ impl Build<'_> {
             split_files: None,
             surface_bodies,
             representations,
+            step_tasks: Vec::new(),
             step_import: None,
             pmi: None,
         };

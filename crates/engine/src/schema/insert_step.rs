@@ -472,6 +472,9 @@ pub struct StepInserted {
     /// Only for a STEP file that names alternatives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub representations: Vec<StepRepresentation>,
+    /// AP242 Edition 4 work instructions, as file-local records for inspection only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_tasks: Vec<StepTask>,
     /// The STEP header the file gives, for `split_to_files` to write into the top-level `.sc` as
     /// `step.import`. Only for a STEP file read by SolidCraft's own reader.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -479,6 +482,24 @@ pub struct StepInserted {
     /// With `pmi: true`: what of the file's semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiRead>,
+}
+
+/// A supplied task, relationship, condition or target. References never denote design objects.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StepTask {
+    /// Part 21 entity number within this file.
+    pub id: u64,
+    /// STEP entity type, including the distinction between concurrent and simultaneous groups.
+    pub kind: String,
+    /// Literal attributes, including relationship names and condition descriptions.
+    pub text: std::collections::BTreeMap<String, String>,
+    /// Named references, each with one entity number or the members of a SET in id order.
+    pub references: std::collections::BTreeMap<String, Vec<u64>>,
+    /// For links in cycles: `loop_return` leaving a loop element, or `unmarked` for a cycle without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<String>,
+    /// Missing and unsupported references or invalid records. Conditions are never evaluated.
+    pub issues: Vec<String>,
 }
 
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.

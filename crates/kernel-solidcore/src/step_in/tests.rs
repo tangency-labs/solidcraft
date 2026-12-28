@@ -16,6 +16,7 @@ fn recent_step_lookups_survive_more_than_four_live_imports() {
             tree: Vec::new(),
             warnings: Vec::new(),
             report: ImportReport::default(),
+            step_tasks: Vec::new(),
             representations: Vec::new(),
             schema: String::new(),
             system: String::new(),
@@ -4675,6 +4676,189 @@ fn shaped_block(unit: &str, shapes: &[&str]) -> String {
                 shapes.concat()
             ),
         )
+}
+
+/// The two equal bores are 20 mm apart. Their occurrence records have the same kind
+/// and diameter. Only the second is a target, by reference through its property.
+#[test]
+fn step_tasks_follow_only_the_second_hole_and_keep_the_inspection_return() {
+    use crate::step_out::{Ap242Edition, ExportBody, StepHeader, step_export_bodies};
+    let mut plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 5.0)).unwrap();
+    for x in [10.0, 30.0] {
+        let cutter = cylinder(Vec3::new(x, 10.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap();
+        plate = boolean(&plate, &cutter, BoolOp::Cut).unwrap().unwrap();
+    }
+    let header = StepHeader { edition: Ap242Edition::Fourth, ..Default::default() };
+    let file = step_export_bodies(&[ExportBody { body: &plate, name: "Plate".into(), color: None }], &header).unwrap();
+    let ex = p21::parse(&file).unwrap();
+    let shape = ex.entities.iter().find(|(_, e)| e.name() == "PRODUCT_DEFINITION_SHAPE").unwrap().0;
+    let context = ex.entities.iter().find(|(_, e)| e.has("GEOMETRIC_REPRESENTATION_CONTEXT")).unwrap().0;
+    let records = format!(
+        "#90000=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+#90001=POSITIVE_LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(4.),#90000);
+#90002=CARTESIAN_POINT('',(10.,10.,5.));
+#90003=CARTESIAN_POINT('',(30.,10.,5.));
+#90004=AXIS2_PLACEMENT_3D('',#90002,$,$);
+#90005=AXIS2_PLACEMENT_3D('',#90003,$,$);
+#90006=SHAPE_REPRESENTATION('',(#90004),#{context});
+#90007=SHAPE_REPRESENTATION('',(#90005),#{context});
+#90008=BASIC_ROUND_HOLE('Bore',$,$,$,#90001,$,#90006,.T.);
+#90009=BASIC_ROUND_HOLE('Bore',$,$,$,#90001,$,#90007,.T.);
+#90010=BASIC_ROUND_HOLE_OCCURRENCE('H1',$,#{shape},.T.,#90008);
+#90011=BASIC_ROUND_HOLE_OCCURRENCE('H2',$,#{shape},.T.,#90009);
+#90012=PROPERTY_DEFINITION('hole',$,#90011);
+#90013=ACTION_METHOD_ROLE('target',$);
+#90014=APPLIED_ACTION_METHOD_ASSIGNMENT(#90101,#90013,(#90012));
+{INSPECTION}"
+    );
+    let read = |s: &str| step_import(&file.replacen("DATA;", &format!("DATA;\n{s}\n"), 1)).unwrap();
+    let imp = read(&records);
+    let rows = &imp.step_tasks;
+    let kept = super::store::encode(&imp).unwrap();
+    assert_eq!(super::store::decode(&kept).unwrap().step_tasks, *rows);
+    assert_eq!(super::store::decode_serial(&kept).unwrap().step_tasks, *rows);
+    assert_eq!(rows.iter().filter(|r| r.kind == "TASK_STEP").count(), 4);
+    assert_eq!(rows.iter().filter(|r| r.kind == "DECISION_POINT").count(), 1);
+    assert!(rows.iter().all(|r| r.issues.is_empty()), "{rows:?}");
+    let row = |id| rows.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(row(90014).references["assigned_action_method"], [90101]);
+    assert_eq!(row(90014).references["items"], [90012]);
+    assert_eq!(row(90012).references["definition"], [90011]);
+    assert_eq!(row(90011).text["name"], "H2");
+    assert!(!rows.iter().any(|r| r.id == 90010));
+    assert_eq!(row(90120).references["applicable_relationships"], [90112]);
+    assert_eq!(row(90121).references["applicable_relationships"], [90113]);
+    assert_eq!(row(90120).text["condition_description"], "pass");
+    assert_eq!(row(90121).text["condition_description"], "fail");
+    assert_eq!(row(90115).cycle.as_deref(), Some("loop_return"));
+    assert_eq!(rows.iter().filter(|r| r.cycle.is_some()).count(), 1);
+    assert_eq!(row(90130).text["name"], "Rework B");
+    assert_eq!(row(90132).references["relating_method"], [90104]);
+    assert_eq!(row(90132).references["related_method"], [90130]);
+    assert_eq!(row(90133).references["relating_method"], [90130]);
+    assert_eq!(row(90133).references["related_method"], [90131]);
+    assert_eq!(row(90131).kind, "PROCESS_OPERATION");
+    assert_eq!(read(&records.lines().rev().collect::<Vec<_>>().join("\n")).step_tasks, *rows);
+    let missing = read(&records.replace("#90012=PROPERTY_DEFINITION('hole',$,#90011)", "#90012=PROPERTY_DEFINITION('hole',$,#99999)"));
+    assert_eq!(missing.bodies.len(), 1);
+    assert!(missing.step_tasks.iter().any(|r| r.id == 90012 && r.issues.iter().any(|s| s.contains("#99999"))));
+    assert!(!missing.step_tasks.iter().any(|r| r.id == 90010 || r.id == 90011));
+}
+
+// Four steps. The decision and the loop control are separate records, not extra operations.
+const INSPECTION: &str = "#90101=TASK_STEP('Drill',$,'','');
+#90102=TASK_STEP('Check',$,'','');
+#90103=TASK_STEP('Finish',$,'','');
+#90104=TASK_STEP('Rework',$,'','');
+#90105=DECISION_POINT('Result',$,'',*,*);
+#90106=LOOPING_ELEMENT('Repeat check',$,'','');
+#90110=TASK_ELEMENT_RELATIONSHIP('next',$,#90101,#90102);
+#90111=TASK_ELEMENT_RELATIONSHIP('next',$,#90102,#90105);
+#90112=TASK_ELEMENT_RELATIONSHIP('outcome',$,#90105,#90103);
+#90113=TASK_ELEMENT_RELATIONSHIP('outcome',$,#90105,#90104);
+#90114=TASK_ELEMENT_RELATIONSHIP('repeat',$,#90104,#90106);
+#90115=TASK_ELEMENT_RELATIONSHIP('next',$,#90106,#90102);
+#90120=RELATIONSHIP_CONDITION('result',(#90112),'pass');
+#90121=RELATIONSHIP_CONDITION('result',(#90113),'fail');
+#90130=TASK_METHOD_VERSION('Rework B',$,'','');
+#90131=PROCESS_OPERATION('Finishing stage',$,'','');
+#90132=ACTION_METHOD_RELATIONSHIP('uses',$,#90104,#90130);
+#90133=ACTION_METHOD_RELATIONSHIP('stage',$,#90130,#90131);";
+
+fn task_file(records: &str) -> String {
+    shaped_block(MILLIMETRES, &[EXACT, records]).replace("10303 442 1 1 4", "10303 442 7 1 4")
+}
+
+#[test]
+fn step_tasks_report_cycles_broken_branches_and_older_editions_without_losing_the_part() {
+    // A real loop does not excuse a different cycle sharing one of its steps.
+    let mixed = task_file(&format!("{INSPECTION}\n#90140=TASK_ELEMENT_RELATIONSHIP('back',$,#90102,#90101);"));
+    let imp = step_import(&mixed).unwrap();
+    let cycles: Vec<_> = imp.step_tasks.iter().filter_map(|r| r.cycle.as_ref().map(|c| (r.id, c.as_str()))).collect();
+    assert_eq!(cycles, [(90110, "unmarked"), (90115, "loop_return"), (90140, "unmarked")]);
+    for (from, to, affected) in [
+        ("#90105,#90103", "#90105,#99999", 90112),
+        ("(#90113),'fail'", "(#90113),$", 90121),
+        ("(#90113),'fail'", "(#90113),'  '", 90113),
+        ("LOOPING_ELEMENT", "TASK_STEP", 90115),
+    ] {
+        let imp = step_import(&task_file(&INSPECTION.replace(from, to))).unwrap();
+        assert_eq!(imp.bodies.len(), 1);
+        assert!(imp.step_tasks.iter().any(|r| r.id == affected && !r.issues.is_empty()));
+        assert!(imp.step_tasks.iter().any(|r| r.id == 90131 && r.kind == "PROCESS_OPERATION"));
+        assert!(imp.warnings.iter().any(|w| w.contains("work instructions")));
+    }
+    let older = step_import(&mixed.replace("10303 442 7 1 4", "10303 442 4 1 4")).unwrap();
+    assert_eq!(older.bodies.len(), 1);
+    assert!(older.step_tasks.is_empty());
+    assert!(older.warnings.iter().any(|w| w.contains("require AP242 Edition 4")));
+}
+
+#[test]
+fn step_tasks_omit_an_ambiguous_or_excessive_graph_without_losing_geometry() {
+    let repeated = format!("{INSPECTION}\n#90102=TASK_STEP('Other',$,'','');");
+    let excessive = format!("#801=TASK_STEP('Check',$,'','{}');", "x".repeat((1 << 20) + 1));
+    for (records, reason) in [(repeated, "duplicate entity"), (excessive, "report limit")] {
+        let imp = step_import(&task_file(&records)).unwrap();
+        assert_eq!(imp.bodies.len(), 1);
+        assert!(imp.step_tasks.is_empty());
+        assert!(imp.warnings.iter().any(|w| w.contains("work instructions") && w.contains(reason)));
+    }
+}
+
+const PARALLEL_CHECKS: &str = "#801=TASK_STEP('Prepare',$,'','');
+#802=TASK_STEP('Check A',$,'','');
+#803=TASK_STEP('Check B',$,'','');
+#804=TASK_STEP('Release',$,'','');
+#805=CONCURRENT_TASK_ELEMENT('Checks',$,'','');
+#806=TASK_ELEMENT_RELATIONSHIP('member',$,#805,#802);
+#807=TASK_ELEMENT_RELATIONSHIP('member',$,#805,#803);
+#811=SERIAL_ACTION_METHOD('before',$,#801,#802);
+#812=SERIAL_ACTION_METHOD('before',$,#801,#803);
+#813=SERIAL_ACTION_METHOD('before',$,#802,#804);
+#814=SERIAL_ACTION_METHOD('before',$,#803,#804);
+#820=DOCUMENT_TYPE('instruction');
+#821=DOCUMENT('A-1','Check A',$,#820);
+#822=DOCUMENT('B-1','Check B',$,#820);
+#823=APPLIED_DOCUMENT_REFERENCE(#821,'supplier',(#802));
+#824=APPLIED_DOCUMENT_REFERENCE(#822,'supplier',(#803));
+#825=TASK_METHOD_VERSION('A revision 1',$,'','');
+#826=TASK_METHOD_VERSION('B revision 3',$,'','');
+#827=ACTION_METHOD_RELATIONSHIP('uses',$,#802,#825);
+#828=ACTION_METHOD_RELATIONSHIP('uses',$,#803,#826);";
+
+#[test]
+fn step_tasks_keep_the_supplied_coordination_and_each_checks_own_document() {
+    for kind in ["CONCURRENT_TASK_ELEMENT", "SIMULTANEOUS_TASK_ELEMENT"] {
+        let input = PARALLEL_CHECKS.replace("CONCURRENT_TASK_ELEMENT", kind);
+        let imp = step_import(&task_file(&input)).unwrap();
+        assert!(imp.step_tasks.iter().any(|r| r.kind == kind));
+        let row = |id| imp.step_tasks.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(row(827).references["relating_method"], [802]);
+        assert_eq!(row(827).references["related_method"], [825]);
+        assert_eq!(row(828).references["relating_method"], [803]);
+        assert_eq!(row(828).references["related_method"], [826]);
+        assert_eq!(row(824).references["items"], [803]);
+        assert_eq!(row(824).references["assigned_document"], [822]);
+        assert!(imp.step_tasks.iter().all(|r| r.issues.is_empty() && r.cycle.is_none()));
+        assert_eq!(imp.step_tasks.iter().filter(|r| r.kind == "SERIAL_ACTION_METHOD").count(), 4);
+        let reverse = input.lines().rev().collect::<Vec<_>>().join("\n");
+        assert_eq!(imp.step_tasks, step_import(&task_file(&reverse)).unwrap().step_tasks);
+        let changed = step_import(&task_file(&input.replace("B-1", "B-2"))).unwrap();
+        let diff: Vec<_> = imp.step_tasks.iter().zip(&changed.step_tasks).filter(|(a, b)| a != b).map(|(a, _)| a.id).collect();
+        assert_eq!(diff, [822]);
+        assert!(changed.step_tasks.iter().any(|r| r.id == 821 && r.text["id"] == "A-1"));
+    }
+    let ordered = task_file(&format!("{PARALLEL_CHECKS}\n#815=SERIAL_ACTION_METHOD('before',$,#802,#803);"));
+    let imp = step_import(&ordered).unwrap();
+    let extra = imp.step_tasks.iter().find(|r| r.id == 815).unwrap();
+    assert_eq!(extra.references["relating_method"], [802]);
+    assert_eq!(extra.references["related_method"], [803]);
+    let cycle = step_import(&task_file(&format!("{PARALLEL_CHECKS}\n#816=SERIAL_ACTION_METHOD('after',$,#804,#802);"))).unwrap();
+    let flagged: Vec<_> = cycle.step_tasks.iter().filter(|r| r.cycle.as_deref() == Some("unmarked")).map(|r| r.id).collect();
+    assert_eq!(flagged, [813, 816]);
+    let broken = step_import(&ordered.replace("#824=APPLIED_DOCUMENT_REFERENCE(#822", "#824=APPLIED_DOCUMENT_REFERENCE(#999")).unwrap();
+    assert!(broken.step_tasks.iter().any(|r| r.id == 824 && r.issues.iter().any(|s| s.contains("#999"))));
 }
 
 /// Each of the import's bodies: whether it is a mesh, and its volume.
