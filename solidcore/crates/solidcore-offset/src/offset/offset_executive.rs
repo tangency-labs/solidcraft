@@ -27,7 +27,7 @@ mod empty;
 mod empty_lens;
 mod extinct_branches;
 mod face;
-pub(in crate::offset) mod isolated;
+mod isolated;
 mod left_recess;
 mod lost_bores;
 mod meeting_index;
@@ -50,7 +50,7 @@ mod round_end;
 mod short_wall;
 mod spline_seams;
 mod spurs;
-pub(in crate::offset) mod step_gaps;
+mod step_gaps;
 pub mod tube_pinch;
 mod vertex;
 

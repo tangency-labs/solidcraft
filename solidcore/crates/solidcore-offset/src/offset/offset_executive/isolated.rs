@@ -46,7 +46,7 @@ pub(super) fn shell_offset(
 /// # Errors
 ///
 /// Those of the offset and of the attribute stores.
-pub(in crate::offset) fn private_cavity(
+pub(super) fn private_cavity(
     kernel: &mut Kernel,
     source: &mut Brep,
     options: ShellOptions,

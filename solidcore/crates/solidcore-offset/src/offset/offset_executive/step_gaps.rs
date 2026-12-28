@@ -61,7 +61,7 @@ const OP: &str = "offset::offset_executive::step_gaps";
 
 /// Which gaps in an offset face's loops the gap search closes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::offset) enum LoopGaps {
+pub(super) enum LoopGaps {
     /// Those past ten times the edges' tolerance, as the fork does: a narrower one stays, and
     /// the edge's and its corner's tolerances grow over it.
     #[default]

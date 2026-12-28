@@ -38,7 +38,6 @@ use crate::boolean::api_brep::boolean_union;
 use crate::error::EntityRef;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::math::{Point3, Vec3};
-use crate::nurbs::math::gamma;
 use crate::offset::offset_executive::cancel::privately;
 use crate::offset::offset_executive::consumed::{faces_on_planes, openings_area, plane};
 use crate::offset::offset_executive::p2::copy_local_sweep_attributes;
@@ -46,6 +45,7 @@ use crate::offset::offset_executive::past_opening::as_it_came;
 use crate::offset::offset_faces::outward_normal;
 use crate::offset::thin_features::remove_cap_rims;
 use crate::primitive::api_primitives::{create_cone, create_cylinder_on};
+use crate::query::api_queries::brep_bounding_box;
 use crate::surface::procedural_sweep::section_order::{parallel_cylinder_band, screw_meridian};
 use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
 use crate::sweep::screw::moved_screw_source;
@@ -68,6 +68,14 @@ struct End {
     chamfer: Option<Round>,
 }
 
+/// The two ends of a thread, and the faces that close its free ones: each with the label of its
+/// end ([`cell::four_chains`]), 2 for the low one and 3 for the high.
+struct Ends {
+    low: End,
+    high: End,
+    closing: BTreeMap<FaceId, usize>,
+}
+
 /// A face on a cone, or a cylinder (`rate` zero), about the screw axis: its radius is
 /// `radius + rate h` at the height `h`.
 #[derive(Clone, Copy)]
@@ -77,9 +85,27 @@ struct Round {
     rate: f64,
 }
 
-/// How far from where they are read the surfaces of `body`'s threads may lie.
-fn slack(body: &Brep) -> f64 {
-    body.tolerance() * 1e-3
+/// How far from where they are read the surfaces of a body's threads may lie.
+#[derive(Clone, Copy)]
+struct Slack {
+    off: f64,
+    /// How far the body reaches: a direction that leans takes a surface this times its lean off.
+    size: f64,
+}
+
+impl Slack {
+    fn of(k: &Kernel, body: &Brep) -> Result<Self> {
+        let bounds = brep_bounding_box(k, body, false)?;
+        Ok(Self {
+            off: body.tolerance() * 1e-3,
+            size: (bounds.max() - bounds.min()).length(),
+        })
+    }
+
+    /// Whether the unit vector `d` leans further off the line of the unit vector `axis`.
+    fn leaves(self, d: Vec3, axis: Vec3) -> bool {
+        d.cross(axis).length() * self.size > self.off
+    }
 }
 
 /// A thread's core: the cylinder of `radius` from the end `low` to the end `high`, cut by the
@@ -131,6 +157,7 @@ fn without_a_thread(
     t: f64,
 ) -> Result<Option<(Brep, Vec<FaceId>)>> {
     let mut seen: BTreeSet<FaceId> = BTreeSet::new();
+    let mut near: Option<Slack> = None;
     for f in bp1::faces(body, None)? {
         let Some(motion) = screw(body, f)? else {
             continue;
@@ -138,17 +165,23 @@ fn without_a_thread(
         if seen.contains(&f) {
             continue;
         }
+        let slack = match near {
+            Some(slack) => slack,
+            None => *near.insert(Slack::of(k, body)?),
+        };
         // A reading or a proof that fails shows no consumed thread: the ordinary offset runs.
-        let Some(side) = crate::error::ignored(side(body, f, motion))? else {
+        let Some(side) = crate::error::ignored(side(body, f, motion, slack))? else {
             continue;
         };
         seen.extend(side.iter().copied());
-        let Some(Some(core)) = crate::error::ignored(consumed(k, body, &side, t))? else {
+        let Some(Some(core)) = crate::error::ignored(consumed(k, body, &side, t, slack))? else {
             continue;
         };
         if core.low.foot || core.high.foot {
             // nor is a foot that does not come off as the module says
-            if let Some(Some(made)) = crate::error::ignored(on_its_foot(k, body, &core, open))? {
+            if let Some(Some(made)) =
+                crate::error::ignored(on_its_foot(k, body, &core, open, slack))?
+            {
                 return Ok(Some(made));
             }
         } else if core.radius > t
@@ -157,7 +190,7 @@ fn without_a_thread(
                 .iter()
                 .all(|&f| f == core.low.face || f == core.high.face)
         {
-            let made = core.solid(k, body)?;
+            let made = core.solid(k, body, slack)?;
             let openings = [core.low.face, core.high.face]
                 .iter()
                 .zip([-1.0, 1.0])
@@ -188,6 +221,7 @@ fn on_its_foot(
     body: &Brep,
     core: &Core,
     open: &[FaceId],
+    slack: Slack,
 ) -> Result<Option<(Brep, Vec<FaceId>)>> {
     let mut planes = Vec::new();
     for &f in open {
@@ -210,7 +244,7 @@ fn on_its_foot(
     if taken.is_none() || !is_manifold_solid(&base)? {
         return Ok(None);
     }
-    let column = core.solid(k, body)?;
+    let column = core.solid(k, body, slack)?;
     let mut made = as_it_came(k, |k| privately(k, |k| boolean_union(k, base, column)))?;
     made.refresh_cached_topology();
     let Some(openings) = faces_on_planes(&made, &planes)? else {
@@ -249,7 +283,7 @@ fn beside(body: &Brep, f: FaceId) -> Result<BTreeSet<FaceId>> {
 
 /// The faces reached from the thread wall `from` of `body` across edges, through walls swept by
 /// its `motion` and cylinders about its axis.
-fn side(body: &Brep, from: FaceId, motion: &ScrewMotion) -> Result<BTreeSet<FaceId>> {
+fn side(body: &Brep, from: FaceId, motion: &ScrewMotion, slack: Slack) -> Result<BTreeSet<FaceId>> {
     let (mut found, mut todo) = (BTreeSet::from([from]), vec![from]);
     while let Some(f) = todo.pop() {
         for g in beside(body, f)? {
@@ -259,7 +293,8 @@ fn side(body: &Brep, from: FaceId, motion: &ScrewMotion) -> Result<BTreeSet<Face
             let of_it = if surface.kept_sweep().is_some() {
                 family::same_motion(screw(body, g)?, Some(motion))
             } else {
-                round(body, g, motion.origin(), motion.axis())?.is_some_and(|r| r.rate == 0.0)
+                round(body, g, (motion.origin(), motion.axis()), slack)?
+                    .is_some_and(|r| r.rate == 0.0)
             };
             if of_it && found.insert(g) {
                 todo.push(g);
@@ -275,7 +310,8 @@ fn ends(
     body: &Brep,
     side: &BTreeSet<FaceId>,
     (origin, axis): (Vec3, Vec3),
-) -> Result<Option<([End; 2], BTreeMap<FaceId, usize>)>> {
+    slack: Slack,
+) -> Result<Option<Ends>> {
     let mut next: BTreeSet<FaceId> = BTreeSet::new();
     for &f in side {
         next.extend(beside(body, f)?.difference(side));
@@ -286,7 +322,7 @@ fn ends(
         if plane(body, f)?.is_some() {
             continue;
         }
-        let Some(chamfer) = round(body, f, origin, axis)?.filter(|c| c.rate != 0.0) else {
+        let Some(chamfer) = round(body, f, (origin, axis), slack)?.filter(|c| c.rate != 0.0) else {
             return Ok(None);
         };
         let [low, high] = &mut chamfers;
@@ -299,7 +335,7 @@ fn ends(
         let Some(p) = plane(body, f)? else {
             return Ok(None);
         };
-        if p.normal.cross(axis).length() > gamma(64) {
+        if slack.leaves(p.normal, axis) {
             return Ok(None);
         }
         found.push((f, axis.dot(p.origin - origin), p.normal.dot(axis)));
@@ -322,7 +358,7 @@ fn ends(
             // one cone, between the thread and this cap
             let same = chamfer.is_some_and(|c| {
                 let off = |h: f64| ((piece.rate - c.rate) * h + piece.radius - c.radius).abs();
-                off(low.1).max(off(high.1)) <= slack(body)
+                off(low.1).max(off(high.1)) <= slack.off
             });
             let between = |g: FaceId| own(g) || g == face;
             if foot || !same || !beside(body, piece.face)?.into_iter().all(between) {
@@ -347,11 +383,16 @@ fn ends(
     let &[low, high] = made.as_slice() else {
         return Ok(None);
     };
-    Ok(Some(([low, high], closing)))
+    Ok(Some(Ends { low, high, closing }))
 }
 
 /// Face `f` of `body` where it lies on a cone or a cylinder about the axis at `origin`.
-fn round(body: &Brep, f: FaceId, origin: Vec3, axis: Vec3) -> Result<Option<Round>> {
+fn round(
+    body: &Brep,
+    f: FaceId,
+    (origin, axis): (Vec3, Vec3),
+    slack: Slack,
+) -> Result<Option<Round>> {
     use crate::surface::implicit::{AnalyticSupport, Implicit};
     let surface = body.face(f)?.surface.as_ref();
     let Some(Implicit::Cone {
@@ -364,7 +405,7 @@ fn round(body: &Brep, f: FaceId, origin: Vec3, axis: Vec3) -> Result<Option<Roun
         return Ok(None);
     };
     let off = (at - origin).cross(axis).length();
-    if along.cross(axis).length() > gamma(64) || off > slack(body) {
+    if slack.leaves(along, axis) || off > slack.off {
         return Ok(None);
     }
     let rate = tan_angle * along.dot(axis);
@@ -377,7 +418,7 @@ fn round(body: &Brep, f: FaceId, origin: Vec3, axis: Vec3) -> Result<Option<Roun
 
 impl Core {
     /// The core as a solid that carries the attributes of the thread's root and caps.
-    fn solid(&self, k: &mut Kernel, body: &Brep) -> Result<Brep> {
+    fn solid(&self, k: &mut Kernel, body: &Brep, slack: Slack) -> Result<Brep> {
         // where each chamfer reaches the root's radius, if it does before its cap
         let cut = |end: &End, out: f64| {
             end.chamfer.and_then(|c| {
@@ -413,7 +454,9 @@ impl Core {
             let from = match plane(&core, f)? {
                 Some(cap) if cap.normal.dot(self.axis) < 0.0 => self.low.face,
                 Some(_) => self.high.face,
-                None => match round(&core, f, self.origin, self.axis)?.map_or(0.0, |r| r.rate) {
+                None => match round(&core, f, (self.origin, self.axis), slack)?
+                    .map_or(0.0, |r| r.rate)
+                {
                     rate if rate > 0.0 => self.low.chamfer.map_or(self.root, |c| c.face),
                     rate if rate < 0.0 => self.high.chamfer.map_or(self.root, |c| c.face),
                     _ => self.root,
@@ -429,13 +472,19 @@ impl Core {
 
 /// Reads the thread of `body` whose walls and lands are `side` (module docs) and proves that the
 /// body's inset by `t` keeps nothing of it.
-fn consumed(k: &Kernel, body: &Brep, side: &BTreeSet<FaceId>, t: f64) -> Result<Option<Core>> {
+fn consumed(
+    k: &Kernel,
+    body: &Brep,
+    side: &BTreeSet<FaceId>,
+    t: f64,
+    slack: Slack,
+) -> Result<Option<Core>> {
     let faces: Vec<FaceId> = side.iter().copied().collect();
     let Some(motion) = family::edited_motion(body, &faces)? else {
         return Ok(None);
     };
     let (origin, axis) = (motion.origin(), motion.axis());
-    let Some(([low, high], closing)) = ends(body, side, (origin, axis))? else {
+    let Some(Ends { low, high, closing }) = ends(body, side, (origin, axis), slack)? else {
         return Ok(None);
     };
     let mut walls: Vec<(FaceId, Surface)> = Vec::new();
@@ -457,23 +506,22 @@ fn consumed(k: &Kernel, body: &Brep, side: &BTreeSet<FaceId>, t: f64) -> Result<
         if normal.dot(out - axis * axis.dot(out)) <= 0.0 {
             return Ok(None);
         }
-        lands.extend(round(body, id, origin, axis)?);
+        lands.extend(round(body, id, (origin, axis), slack)?);
     }
     lands.sort_by(|a, b| a.radius.total_cmp(&b.radius));
     let (Some(root), Some(crest)) = (lands.first().copied(), lands.last().copied()) else {
         return Ok(None);
     };
-    let slack = slack(body);
     let mut labels = closing.clone();
     labels.extend([(low.face, 2), (high.face, 3)]);
     for land in &lands {
-        let outer = land.radius - root.radius > slack;
+        let outer = land.radius - root.radius > slack.off;
         labels.insert(land.face, usize::from(outer));
-        if outer && crest.radius - land.radius > slack {
+        if outer && crest.radius - land.radius > slack.off {
             return Ok(None);
         }
     }
-    if crest.radius - root.radius <= slack {
+    if crest.radius - root.radius <= slack.off {
         return Ok(None);
     }
 
@@ -525,16 +573,17 @@ fn consumed(k: &Kernel, body: &Brep, side: &BTreeSet<FaceId>, t: f64) -> Result<
     let &[one, two] = faced.as_slice() else {
         return Ok(None);
     };
-    let radial = if let Some(radial) = none_of_the_ridge(motion, [one, two], root.radius, t, slack)?
-    {
-        radial
-    } else {
-        let lands: Vec<FaceId> = lands.iter().map(|l| l.face).collect();
-        let Some(radial) = closed_at_the_root(k, body, motion, &lands, sections, t)? else {
-            return Ok(None);
+    let radial =
+        if let Some(radial) = none_of_the_ridge(motion, [one, two], root.radius, t, slack.off)? {
+            radial
+        } else {
+            let lands: Vec<FaceId> = lands.iter().map(|l| l.face).collect();
+            let Some(radial) = closed_at_the_root(k, body, motion, &lands, sections, t, slack.off)?
+            else {
+                return Ok(None);
+            };
+            radial
         };
-        radial
-    };
     Ok(Some(Core {
         origin,
         axis,
@@ -558,6 +607,7 @@ fn closed_at_the_root(
     lands: &[FaceId],
     sections: [Wall; 2],
     t: f64,
+    slack: f64,
 ) -> Result<Option<Vec3>> {
     let (origin, axis) = (motion.origin(), motion.axis());
     let mut moved = Vec::new();
@@ -568,7 +618,7 @@ fn closed_at_the_root(
         let SurfaceKind::Cone(cone) = surface.kind_with_nurb(k)? else {
             return Ok(None);
         };
-        let Some(band) = parallel_cylinder_band(cone, origin, axis, slack(body))? else {
+        let Some(band) = parallel_cylinder_band(cone, origin, axis, slack)? else {
             return Ok(None);
         };
         let radius = cone.canonical().radius;
@@ -654,7 +704,7 @@ fn none_of_the_ridge(
     for flank in flanks {
         let [a, b] = flank.points.map(|p| p - origin);
         let [ra, rb] = [a, b].map(|p| p.dot(radial));
-        if [a, b].iter().any(|p| p.dot(across).abs() > slack) || !(ra.min(rb) > slack) {
+        if [a, b].iter().any(|p| p.dot(across).abs() > slack) || ra.min(rb) <= slack {
             return Ok(None);
         }
         if (rb - ra).abs() <= 1e3 * slack {

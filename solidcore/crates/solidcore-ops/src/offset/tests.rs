@@ -268,7 +268,7 @@ fn a_cut_sphere_notched_through_its_rim_shells_past_the_notch() {
             .split_once("; with the seams turned clear: ")
             .unwrap_or_else(|| panic!("{deg}: no retry in {words}"));
         assert!(
-            first.contains("loses its surface's seam") && first.contains("at 1 end on 1 rim:"),
+            first.contains("loses its seam") && first.contains("at 1 end on 1 rim:"),
             "{deg}: {words}"
         );
         assert!(
@@ -291,16 +291,16 @@ fn a_cut_sphere_notched_through_its_rim_shells_past_the_notch() {
 #[test]
 fn a_notched_ball_shells_at_any_wall_size_and_place() {
     all_fixes();
-    for (wall, turn, size, shift) in [
-        (1.01, 0.0, 1.0, 0.0),
-        (3.0, 25.0, 1.0, 0.0),
-        (2.0, 25.0, 1.0, 5000.0),
-        (2.0, 0.0, 1000.0, 0.0),
-        (2.0, 0.0, 0.01, 0.0),
+    for (wall, turned, size, shift) in [
+        (1.01, false, 1.0, 0.0),
+        (3.0, true, 1.0, 3000.0),
+        (2.0, true, 1.0, 5000.0),
+        (2.0, false, 1000.0, 0.0),
+        (2.0, false, 0.01, 0.0),
     ] {
-        let name = format!("wall {wall}, turned {turn}, size {size}, shifted {shift}");
+        let name = format!("wall {wall}, turned {turned}, size {size}, shifted {shift}");
         let (b, flat) = notched_ball(30.0);
-        b.transform(&placed(turn, size, shift)).unwrap();
+        b.transform(&placed(turned, size, shift)).unwrap();
         let before = volume(&b);
         shell(&b, &order(&b), &[flat], -wall * size).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(
@@ -316,9 +316,11 @@ fn a_notched_ball_shells_at_any_wall_size_and_place() {
     }
 }
 
-/// Turned by `turn` degrees about x and then about z, `size` times as large, and moved off.
-fn placed(turn: f64, size: f64, shift: f64) -> [[f64; 4]; 4] {
-    let (s, c) = det::sin_cos(turn.to_radians());
+/// Where `turned`, turned about x and then about z by the angle of a 3-4-5 triangle, `size` times
+/// as large, and moved off. The rows of that turn are of length 1 as computed too: a thread moved
+/// by a map that is longer one way than another, be it by a last digit, is no thread any more.
+fn placed(turned: bool, size: f64, shift: f64) -> [[f64; 4]; 4] {
+    let (s, c) = if turned { (0.6, 0.8) } else { (0.0, 1.0) };
     let rows = [[c, s, 0.0], [-c * s, c * c, s], [s * s, -s * c, c]];
     let [x, y, z] = rows.map(|[x, y, z]| [x * size, y * size, z * size, 0.0]);
     [x, y, z, [shift, 0.4 * shift, -0.7 * shift, 1.0]]
@@ -429,18 +431,18 @@ fn threaded_bosses_and_chamfered_rods_shell_at_any_size_and_place() {
     all_fixes();
     let (r, pitch, height) = (5.0, 1.5, 12.0);
     let root = thread_root(r, pitch);
-    for (on_a_plate, chamfer, wall, turn, size, shift) in [
-        (true, 0.0, 1.0, 0.0, 1.0, 0.0),
-        (true, 0.6, 1.0, 25.0, 1.0, 0.0),
-        (true, 2.5, 1.2, 0.0, 1.0, 3000.0),
-        (true, 1.2, 1.0, 0.0, 1000.0, 0.0),
-        (true, 1.2, 4.0, 0.0, 1.0, 0.0),
-        (false, 0.6, 1.0, 0.0, 1.0, 0.0),
-        (false, 2.0, 1.0, 25.0, 1.0, 0.0),
-        (false, 1.2, 1.0, 0.0, 0.01, 0.0),
+    for (on_a_plate, chamfer, wall, turned, size, shift) in [
+        (true, 0.0, 1.0, false, 1.0, 0.0),
+        (true, 0.6, 1.0, true, 1.0, 5000.0),
+        (true, 2.5, 1.2, false, 1.0, 3000.0),
+        (true, 1.2, 1.0, false, 1000.0, 0.0),
+        (true, 1.2, 4.0, false, 1.0, 0.0),
+        (false, 0.6, 1.0, false, 1.0, 0.0),
+        (false, 2.0, 1.0, true, 1.0, 0.0),
+        (false, 1.2, 1.0, false, 0.01, 0.0),
     ] {
         let name = format!(
-            "plate {on_a_plate}, chamfer {chamfer}, wall {wall}, turned {turn}, size {size}, \
+            "plate {on_a_plate}, chamfer {chamfer}, wall {wall}, turned {turned}, size {size}, \
              shifted {shift}"
         );
         let mut b = threaded(r, pitch, height, chamfer);
@@ -450,7 +452,7 @@ fn threaded_bosses_and_chamfered_rods_shell_at_any_size_and_place() {
                 .unwrap()
                 .unwrap();
         }
-        b.transform(&placed(turn, size, shift)).unwrap();
+        b.transform(&placed(turned, size, shift)).unwrap();
         let before = volume(&b);
         shell(&b, &order(&b), &[], -wall * size).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(

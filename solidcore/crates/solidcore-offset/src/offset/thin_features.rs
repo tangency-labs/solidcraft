@@ -107,6 +107,14 @@ pub fn refused_for_a_thin_feature(e: &SolidError) -> bool {
     )
 }
 
+/// Whether `e` is the refusal of an offset whose loops cross in a way it does not resolve.
+fn loops_cross(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::LoopsCross { .. }))
+    )
+}
+
 /// Whether a shell may leave solid a feature the wall under which is then thicker than asked
 /// ([`thicker_under_a_cap`], solidcraft#36479). SolidCraft 0.69.0 did, silently, for every
 /// refusal it took a feature off for: an offset that collapses, folds or meets its opposite, or
@@ -1017,9 +1025,13 @@ pub fn shell_brep_with_walls(
         if let Some(made) = shell_hollowing_bosses(k, b, options, open, None)? {
             return Ok((made, Vec::new()));
         }
-        // (solidcraft#22792) a round pocket that the wall breaks out through the outside
-        if let Some(made) = shell_growing_pockets(k, b, options, open)? {
-            return Ok((made, Vec::new()));
+        // (solidcraft#22792) a round pocket that the wall breaks out through the outside. A
+        // refusal that names how the offset's loops cross stands, as a hole through a flat side
+        // that comes back out past the next one (solidcraft#37123)
+        if !loops_cross(&refused) {
+            if let Some(made) = shell_growing_pockets(k, b, options, open)? {
+                return Ok((made, Vec::new()));
+            }
         }
     }
     // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
