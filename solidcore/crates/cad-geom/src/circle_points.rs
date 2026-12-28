@@ -6,12 +6,43 @@
 //! mark's arm or a centre line's end, dragged along its own line, is moved here too.
 
 use crate::prelude::*;
-use cad_values::Vec2;
+use cad_values::{Seg2, Vec2};
+use std::f64::consts::TAU;
 
 /// How far `p` stands off the line through `a` along the unit `along`: positive on its left.
 #[must_use]
 pub fn off_line(a: Vec2, along: Vec2, p: Vec2) -> f64 {
     along.cross(p - a)
+}
+
+/// How far `corner` stands off the line from `p` to `q`: positive on its right. `None` when the two
+/// coincide.
+#[must_use]
+pub fn off_chord(p: Vec2, q: Vec2, corner: Vec2) -> Option<f64> {
+    Some(-off_line(p, (q - p).normalized()?, corner))
+}
+
+/// The arc counter-clockwise from `p` to `q` round `corner`, which stands on the right of the line
+/// between them: it crosses the line through the corner square to that one `reach` from it. `None`
+/// when the corner does not stand between the two, or for a `reach` that is no length.
+#[must_use]
+pub fn arc_round(p: Vec2, q: Vec2, corner: Vec2, reach: f64) -> Option<Seg2> {
+    let along = (q - p).normalized()?;
+    let (before, after) = ((corner - p).dot(along), (q - corner).dot(along));
+    if !(before > 0.0 && after > 0.0 && reach > 0.0 && reach.is_finite()) {
+        return None;
+    }
+    // the chord p-q and the one square to it through the corner cut each other in parts of one
+    // product, so that one runs `before * after / reach` past p-q on the other side; the centre
+    // stands off p-q as its middle does
+    let centre = p.lerp(q, 0.5) - along.perp() * ((reach - before * after / reach) / 2.0);
+    let start = (p - centre).angle();
+    Some(Seg2::Arc {
+        center: centre,
+        radius: p.dist(centre),
+        start,
+        sweep: ((q - centre).angle() - start).rem_euclid(TAU),
+    })
 }
 
 /// Three of `points` spread as far apart as they go, as indices: the first, the one farthest from
@@ -127,6 +158,20 @@ mod tests {
         assert_eq!(off_line(a, along, Vec2::new(5.0, 3.0)), 2.0);
         assert_eq!(off_line(a, along, Vec2::new(-5.0, -2.0)), -3.0);
         assert_eq!(off_line(a, along, Vec2::new(9.0, 1.0)), 0.0);
+    }
+
+    /// Toes 4 out from a square corner, the arc 4 from the line between them (the corner stands
+    /// 4/√2 from it, half that line is as long): radius (4² + 8) / (2·4) = 3, the centre 1 from the
+    /// line towards the corner, the farthest point 1/√2 + 3/√2 the same way from its middle (2, 2).
+    #[test]
+    fn an_arc_round_a_corner_runs_through_both_toes_and_its_depth() {
+        let (p, q, corner) = (Vec2::new(0.0, 4.0), Vec2::new(4.0, 0.0), Vec2::ZERO);
+        assert!((off_chord(p, q, corner).unwrap() - 8.0_f64.sqrt()).abs() < TOL);
+        let arc = arc_round(p, q, corner, 4.0).unwrap();
+        assert!(arc.start().dist(p) < TOL && arc.end().dist(q) < TOL);
+        let deepest = 2.0 - 8.0_f64.sqrt();
+        assert!(arc.mid().dist(Vec2::new(deepest, deepest)) < TOL);
+        assert!(arc_round(p, q, Vec2::new(9.0, -9.0), 4.0).is_none());
     }
 
     /// A square of four: the first, the opposite one, then the one farthest from the line between

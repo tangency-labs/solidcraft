@@ -66,6 +66,69 @@ pub struct Strips {
     pub length: Option<f64>,
 }
 
+/// The most points of a face [`strips_without`] asks about.
+const LOOKS: usize = 16;
+
+/// The strips of `mesh` as if its curved faces that `out` picks were not there: they get no places,
+/// and the faces beside them are laid out by themselves, never on from one of those. `out` is asked
+/// with points spread over a face, the middles of up to [`LOOKS`] of its triangles.
+#[must_use]
+pub fn strips_without(mesh: &Mesh, out: impl Fn(&[Vec3]) -> bool) -> Strips {
+    let mut faces: BTreeMap<u32, Vec<&[u32; 3]>> = BTreeMap::new();
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        faces.entry(*f).or_default().push(t);
+    }
+    faces.retain(|f, triangles| {
+        if normal(mesh, *f).is_some_and(|(_, flat)| flat) {
+            return false;
+        }
+        let step = triangles.len().div_ceil(LOOKS).max(1);
+        let points: Vec<Vec3> = triangles
+            .iter()
+            .step_by(step)
+            .filter_map(|t| mesh.tri(t))
+            .map(|[a, b, c]| (a + b + c) * (1.0 / 3.0))
+            .collect();
+        out(&points)
+    });
+    if faces.is_empty() {
+        return strips(mesh);
+    }
+    let kept = |f: &u32| !faces.contains_key(f);
+    let mut left = Mesh {
+        positions: mesh.positions.clone(),
+        normals: mesh.normals.clone(),
+        ..Mesh::default()
+    };
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        if kept(f) {
+            left.triangles.push(*t);
+            left.tri_face.push(*f);
+        }
+    }
+    for (e, (points, beside)) in mesh.edges.iter().zip(&mesh.edge_faces).enumerate() {
+        let beside: Vec<u32> = beside.iter().copied().filter(kept).collect();
+        if !beside.is_empty() {
+            left.edges.push(points.clone());
+            left.edge_faces.push(beside);
+            left.seams.push(mesh.seams.get(e) == Some(&true));
+        }
+    }
+    let mut found = strips(&left);
+    let mut placed = std::mem::take(&mut found.corners).into_iter();
+    let places = mesh.tri_face.iter();
+    found.corners = places
+        .map(|f| {
+            if kept(f) {
+                placed.next().flatten()
+            } else {
+                None
+            }
+        })
+        .collect();
+    found
+}
+
 /// The strips of `mesh`.
 ///
 /// shortcut: a face of more than [`MOST_EDGES`] edges is left out; search its ends by their

@@ -43,6 +43,7 @@ pub use solidcraft_kernel::bead::{CornerRead, End, OutsideCorner, OutsideCorners
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
+pub(crate) mod openings;
 
 /// The default height of a convex or concave fillet face when none was used before (Q282).
 pub const DEFAULT_HEIGHT: f64 = 1.0;
@@ -345,7 +346,7 @@ pub enum FilletNotice {
     StopsAtPartEnd { joint: usize, length: f64, edge_length: f64 },
     /// Joint `joint` runs in `stretches` stretches with gaps between them (a hole, cope or notch in
     /// the joint's path, #24180 W19): the bead stops at each gap and restarts past it, `length` in
-    /// all. Told for a whole weld, not one of spans or intermittent lengths, which say where it runs.
+    /// all. Of a row ([`Row`]) told only where a gap cuts one of its lengths: the pieces of bead laid.
     StopsAtGap { joint: usize, stretches: usize, length: f64 },
     /// A hole lies under a toe of joint `joint`'s bead, in part `part` (0 the weld's part, then its
     /// others in order), without crossing the joint: the root and the throat are whole, so the bead
@@ -353,7 +354,8 @@ pub enum FilletNotice {
     HoleUnderToe { joint: usize, part: usize },
     /// The intermittent lengths ([`Row`]) reach past the end of joint `joint`, `length` long
     /// (T345): `built` of the `saved` lengths are built, the last one cut at the joint's end where
-    /// it runs past.
+    /// it runs past; none of them on a joint that ends before the first one starts, beside others
+    /// they reach.
     RowPastJoint { joint: usize, length: f64, built: usize, saved: usize },
     /// The effective throat `throat` of joint `joint` is under `minimum`, the least `source` gives
     /// a fillet weld (ISO documents, [`MIN_THROAT`]); the weld builds all the same.
@@ -666,9 +668,11 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     size_notices(weld, size, face, &sides, &mut notices);
     // each span's end shapes, the start's at the end the row is laid from (6c), a length's own
     // where set (6d)
-    let (groups, start, from, sections) = match &weld.row {
-        None => (vec![(weld.ends, weld.spans.clone(), Vec::new())], None, None, Vec::new()),
-        Some(row) => {
+    let mut course = Course::new();
+    let (groups, start, from, sections) = match weld.row.as_ref() {
+        None if weld.ends[0] == weld.ends[1] || !weld.spans.is_empty() => (vec![(weld.ends, weld.spans.clone(), Vec::new())], None, None, Vec::new()),
+        // (none: a whole weld whose two ends differ, one length from its start)
+        row => {
             let no_ends = || FilletRefusal::Invalid("the joint's edge has no ends to start intermittent lengths from");
             let mut each = Vec::with_capacity(runs.len());
             for run in &runs {
@@ -769,6 +773,83 @@ pub(crate) fn by_shapes(laid: &[Laid], shapes: [End; 2]) -> Vec<([End; 2], Vec<[
     groups
 }
 
+/// Each joint's stretches, as [`bead::weld`]'s `within`.
+type Stretches = Vec<Option<Vec<[f64; 2]>>>;
+
+/// One length on `chain`, on the stretches `spans` of its path (the one it starts in last, where it
+/// runs over a closed path's start), with the end shapes `shapes` along the path: each joint's
+/// stretches, with the shapes at the joints' own starts and ends (W123). The kernel shapes every
+/// joint's stretch from that joint's own start, and the path may run against it. A length that
+/// starts on a joint the path runs along and ends on one it runs against (or the other way round)
+/// has no two shapes that are right for both: its shaped ends are laid as pieces of their own, cut
+/// off half way along their joints' stretches ([`rejoined`] makes them one bead again), what is
+/// between them first.
+fn end_shaped(chain: &bead::Chain, lengths: &[f64], spans: &[[f64; 2]], shapes: [End; 2]) -> Vec<([End; 2], Stretches)> {
+    let along = bead::chain_stretches(chain, lengths, spans);
+    if shapes[0] == shapes[1] {
+        return vec![(shapes, along)];
+    }
+    // the joint the length starts on, or ends on: its place, whether the path runs against it, and
+    // the length's stretch of it
+    let on = |span: Option<&[f64; 2]>, last: bool| -> Option<(usize, bool, [f64; 2])> {
+        let own = bead::chain_stretches(chain, lengths, &[*span?]);
+        let mut found = chain.order.iter().filter_map(|&(i, back)| Some((i, back, *own.get(i)?.as_ref()?.first()?)));
+        if last { found.next_back() } else { found.next() }
+    };
+    let (Some(first), Some(last)) = (on(spans.last(), false), on(spans.first(), true)) else { return vec![(shapes, along)] };
+    if first.1 == last.1 {
+        return vec![(if first.1 { [shapes[1], shapes[0]] } else { shapes }, along)];
+    }
+    let mut rest = along;
+    let mut tips = Vec::new();
+    for ((joint, back, [from, to]), shape, start) in [(first, shapes[0], true), (last, shapes[1], false)] {
+        if shape == End::Square {
+            continue;
+        }
+        let half = 0.5 * (from + to);
+        // whether the length's end is where the stretch starts on its joint
+        let at_start = start != back;
+        let (tip, left, own) =
+            if at_start { ([from, half], [half, to], [shape, End::Square]) } else { ([half, to], [from, half], [End::Square, shape]) };
+        let mut only: Stretches = vec![Some(Vec::new()); lengths.len()];
+        if let (Some(only), Some(rest)) = (only.get_mut(joint), rest.get_mut(joint)) {
+            (*only, *rest) = (Some(vec![tip]), Some(vec![left]));
+        }
+        tips.push((own, only));
+    }
+    let mut out = vec![([End::Square; 2], rest)];
+    out.extend(tips);
+    out
+}
+
+/// A weld's bodies, one for each of `groups`, those of a length laid in pieces ([`end_shaped`])
+/// joined into the first where two groups' stretches touch; one the kernel does not join stays a
+/// body of its own.
+fn rejoined(body: Body, more: Vec<Body>, groups: &[([End; 2], Vec<[f64; 2]>, Stretches)]) -> (Body, Vec<Body>) {
+    let touch = |a: &Stretches, b: &Stretches| {
+        a.iter().zip(b).any(|(a, b)| a.iter().flatten().any(|s| b.iter().flatten().any(|t| s[1] == t[0] || s[0] == t[1])))
+    };
+    if !groups.iter().enumerate().any(|(i, (_, _, a))| groups.iter().skip(i + 1).any(|(_, _, b)| touch(a, b))) {
+        return (body, more);
+    }
+    let (mut one, mut apart) = (body, Vec::new());
+    for piece in more {
+        match solidcraft_kernel::boolean(&one, &piece, solidcraft_kernel::BoolOp::Union) {
+            Ok(Some(whole)) => one = whole,
+            _ => apart.push(piece),
+        }
+    }
+    (one, apart)
+}
+
+/// The lengths of `row` along a path `length` long ([`row_spans`]); no row: the whole path as one.
+fn laid_on(row: Option<&Row>, length: f64, joint: usize, notices: &mut Vec<FilletNotice>) -> Result<Vec<Laid>> {
+    match row {
+        Some(row) => row_spans(row, length, joint, notices),
+        None => Ok(vec![Laid { number: 1, span: [0.0, 1.0], ends: [None; 2], skip: false }]),
+    }
+}
+
 /// The lengths of `laid`, spans of the joint `ends` (its first end first) `length` long, in space
 /// and along it from the end the row is laid from, its last end when `turned` (shortcut: on the
 /// chord between the joint's ends, which a curved edge's lengths are shown on too; upgrade when
@@ -799,12 +880,14 @@ pub(crate) fn placed_sections(laid: &[Laid], [a, b]: [Vec3; 2], length: f64, tur
 /// ([`bead::chain_stretches`]), the start chosen afresh, the path's ends from the end the row is
 /// laid from, and its lengths in space. `joint`: the number the row's notices name.
 /// Joints that make several paths apart (SM37: two stiffeners in one weld) get a row each, its
-/// lengths numbered on from the last path's, the saved start the first path's.
+/// lengths numbered on from the last path's, the saved start the first path's; the others start at
+/// their end nearest the first's start, whichever way their edges run, so that a fillet's other
+/// side lays each of its rows from the same end (W114). `row` none: the paths whole.
 #[allow(clippy::type_complexity)]
 fn row_over(
     weld: &FilletWeld,
     parts: &[&Body],
-    row: &Row,
+    row: Option<&Row>,
     each: &[([Vec3; 2], f64, Vec<[f64; 3]>)],
     joint: usize,
     notices: &mut Vec<FilletNotice>,
@@ -832,25 +915,29 @@ fn row_over(
     let mut out: (Vec<([End; 2], Vec<Option<Vec<[f64; 2]>>>)>, Option<RowStart>, [Vec3; 2], Vec<PlacedSection>, Course) =
         (Vec::new(), None, [Vec3::ZERO; 2], Vec::new(), Vec::new());
     let (mut numbered, mut along) = (0, 0.0);
-    let mut used = vec![false; row.sections.len()];
+    let mut used = vec![false; row.map_or(0, |row| row.sections.len())];
     for (k, &first) in firsts.iter().enumerate() {
         let mine: Vec<usize> = (0..each.len()).filter(|&i| path[i] == first).collect();
         let own: Vec<([Vec3; 2], f64, Vec<[f64; 3]>)> = mine.iter().filter_map(|&i| each.get(i).cloned()).collect();
         // the panel numbers the lengths on across the paths: this path's own settings, numbered
         // from 1 (shortcut: a length the last path left out past its end shares its number with
         // this path's first; upgrade if a setting on such a length is seen to land on both)
-        let mut path_row = row.clone();
-        path_row.sections = row
-            .sections
-            .iter()
-            .zip(used.iter_mut())
-            .filter_map(|(s, used)| {
+        let path_row = row.map(|row| {
+            let mine = |(s, used): (&RowSection, &mut bool)| {
                 let number = s.number.checked_sub(numbered).filter(|n| (1..=row.count).contains(n))?;
                 *used = true;
                 Some(RowSection { number, ..*s })
-            })
-            .collect();
-        let (groups, start, from, sections) = row_one(weld, parts, &path_row, &own, joint, k == 0, notices)?;
+            };
+            Row { sections: row.sections.iter().zip(used.iter_mut()).filter_map(mine).collect(), ..row.clone() }
+        });
+        let after = (k > 0).then_some(out.2[0]);
+        let (groups, start, from, sections, course) = match row_one(weld, parts, path_row.as_ref(), &own, joint, after, notices) {
+            // (a whole weld whose joints branch: each joint shaped as it runs)
+            Err(FilletRefusal::RowNotOnePath { .. }) if row.is_none() => {
+                (vec![(weld.ends, vec![None; own.len()])], None, [Vec3::ZERO; 2], Vec::new(), Course::new())
+            }
+            made => made?,
+        };
         for (shapes, stretches) in groups {
             let mut all = vec![Some(Vec::new()); each.len()];
             for (&i, s) in mine.iter().zip(stretches) {
@@ -866,22 +953,22 @@ fn row_over(
         out.3.extend(sections.into_iter().map(|s| PlacedSection { number: s.number + numbered, along: s.along.map(|a| a + along), ..s }));
         (numbered, along) = (numbered + count, along + length);
     }
-    for (s, _) in row.sections.iter().zip(used).filter(|(_, used)| !used) {
+    for (s, _) in row.iter().flat_map(|row| &row.sections).zip(used).filter(|(_, used)| !used) {
         notices.push(FilletNotice::SectionNotInRow { number: s.number });
     }
     Ok(out)
 }
 
-/// [`row_over`] on joints `each` that make one path; `first`: the weld's first path, the one its
-/// saved start is laid from.
+/// [`row_over`] on joints `each` that make one path; `after`: where the weld's first path starts,
+/// for one after it (none: this is the first, the one its saved start is laid from).
 #[allow(clippy::type_complexity)]
 fn row_one(
     weld: &FilletWeld,
     parts: &[&Body],
-    row: &Row,
+    row: Option<&Row>,
     each: &[([Vec3; 2], f64, Vec<[f64; 3]>)],
     joint: usize,
-    first: bool,
+    after: Option<Vec3>,
     notices: &mut Vec<FilletNotice>,
 ) -> Result<(Vec<([End; 2], Vec<Option<Vec<[f64; 2]>>>)>, Option<RowStart>, [Vec3; 2], Vec<PlacedSection>, Course)> {
     let saved = if after.is_none() { weld.start } else { None };
@@ -890,20 +977,26 @@ fn row_one(
     let paths: Vec<Vec<[f64; 3]>> = each.iter().map(|(.., p)| p.clone()).collect();
     let reach = profiles::zone_tolerance()?;
     let chain = bead::chain(&ends, &lengths, reach).ok_or(FilletRefusal::RowNotOnePath { joints: each.len() })?;
-    let laid = row_spans(row, chain.length, joint, notices)?;
+    let laid = laid_on(row, chain.length, joint, notices)?;
     let [first, last] = chain.ends.map(Vec3::from);
     // a closed path has no end to start from: the row starts at the saved start's point, else
     // at the path's start, saved (Weld Bead Geometry p60); one length may then run over the
     // path's start (shortcut: built there as two pieces that touch, upgrade if the seam shows)
-    let (laid, start, from, turned, phase) = if closes(chain.ends, reach) {
+    let round = closes(chain.ends, reach);
+    let (laid, start, from, turned, phase) = if round {
         let (phase, start) = match saved.and(weld.start_at) {
-            Some(p) => (bead::chain_place(&chain, &paths, &lengths, p), None),
-            None => (0.0, ring_start(parts, first)?),
+            // (a whole one has no lengths to start anywhere)
+            Some(p) if row.is_some() => (bead::chain_place(&chain, &paths, &lengths, p), None),
+            _ => (0.0, ring_start(parts, first)?),
         };
         let at = Vec3::from(bead::chain_point(&chain, &paths, &lengths, phase));
         (laid, start, [at, at], false, phase)
     } else {
-        let (laid, start, from, turned) = from_start(saved, parts, laid, [first, last])?;
+        let off = |from: Vec3, p: Vec3| solidcraft_kernel::points::point_distance(from.into(), p.into()).map_or(f64::INFINITY, |d| d.value);
+        let (laid, start, from, turned) = match after {
+            Some(p) if off(last, p) + reach < off(first, p) => (turned_round(&laid), None, [last, first], true),
+            _ => from_start(saved, parts, laid, [first, last])?,
+        };
         (laid, start, from, turned, 0.0)
     };
     // fractions of the row to fractions of the path from its start
@@ -921,7 +1014,30 @@ fn row_one(
         out
     };
     let shapes = if turned { [weld.ends[1], weld.ends[0]] } else { weld.ends };
-    let groups = by_shapes(&laid, shapes).into_iter().map(|(s, spans)| (s, bead::chain_stretches(&chain, &lengths, &over(spans)))).collect();
+    // the lengths built, grouped by their end shapes as [`by_shapes`] groups them on one joint
+    let mut groups: Vec<([End; 2], Stretches)> = Vec::new();
+    for l in laid.iter().filter(|l| !l.skip) {
+        let own = [l.ends[0].unwrap_or(shapes[0]), l.ends[1].unwrap_or(shapes[1])];
+        let spans = over(vec![l.span]);
+        let made = if round && l.span[1] - l.span[0] >= 1.0 {
+            // (all round: no end to shape)
+            vec![(own, bead::chain_stretches(&chain, &lengths, &spans))]
+        } else {
+            end_shaped(&chain, &lengths, &spans, own)
+        };
+        for (own, along) in made {
+            let Some((_, all)) = groups.iter_mut().find(|(s, _)| *s == own) else {
+                groups.push((own, along));
+                continue;
+            };
+            for (mine, new) in all.iter_mut().zip(along) {
+                if let (Some(mine), Some(new)) = (mine.as_mut(), new) {
+                    mine.extend(new);
+                    mine.sort_by(|x, y| x[0].total_cmp(&y[0]));
+                }
+            }
+        }
+    }
     let at = |t: f64| bead::chain_point(&chain, &paths, &lengths, shift(t));
     let from_row = |t: f64| if turned { 1.0 - t } else { t };
     let sections = laid
@@ -1029,6 +1145,11 @@ fn tube_stops(
     Ok((within, leg_cut))
 }
 
+/// `spans` laid from a joint's other end: turned round, each length's own end shapes with it.
+fn turned_round(spans: &[Laid]) -> Vec<Laid> {
+    spans.iter().rev().map(|l| Laid { span: [1.0 - l.span[1], 1.0 - l.span[0]], ends: [l.ends[1], l.ends[0]], ..*l }).collect()
+}
+
 /// `spans`, fractions of a joint with ends `ends` from its first, laid from the end the weld's
 /// saved start `start` touches ([`FilletWeld::start`]): turned round when that is the joint's last
 /// end (each length's own end shapes swapped with it). A start that touches neither end alone is chosen afresh at the first end, with a face of
@@ -1045,10 +1166,7 @@ pub(crate) fn from_start(
         let touches = |p: Vec3| -> Result<bool> { Ok(part.point_lies_on_face(face, p, reach)?.is_some()) };
         match (touches(ends[0])?, touches(ends[1])?) {
             (true, false) => return Ok((spans, None, ends, false)),
-            (false, true) => {
-                let turned = spans.iter().rev().map(|l| Laid { span: [1.0 - l.span[1], 1.0 - l.span[0]], ends: [l.ends[1], l.ends[0]], ..*l });
-                return Ok((turned.collect(), None, [ends[1], ends[0]], true));
-            }
+            (false, true) => return Ok((turned_round(&spans), None, [ends[1], ends[0]], true)),
             _ => {}
         }
     }
@@ -1085,7 +1203,7 @@ fn closes([a, b]: [[f64; 3]; 2], reach: f64) -> bool {
 
 /// The start of a row round a closed path chosen afresh at its start `at` (#24180 W10), for the
 /// weld to save: a face of `parts` there, the first found; none where no face is.
-fn ring_start(parts: &[&Body], at: Vec3) -> Result<Option<RowStart>> {
+pub(crate) fn ring_start(parts: &[&Body], at: Vec3) -> Result<Option<RowStart>> {
     let reach = profiles::zone_tolerance()?;
     for (place, part) in parts.iter().enumerate() {
         if let Some((face, _)) = part.faces_within(at, reach)?.into_iter().next() {
@@ -1955,9 +2073,11 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     angle_notices(weld, size, face, &angles, &mut notices);
     size_notices(weld, size, face, &sides, &mut notices);
     // each span's end shapes, the start's at the end the row is laid from (6c)
-    let (groups, start, from, sections) = match &weld.row {
-        None => (vec![(weld.ends, weld.spans.clone(), Vec::new())], None, None, Vec::new()),
-        Some(row) => {
+    let mut course = Course::new();
+    let (groups, start, from, sections) = match weld.row.as_ref() {
+        None if weld.ends[0] == weld.ends[1] || !weld.spans.is_empty() => (vec![(weld.ends, weld.spans.clone(), Vec::new())], None, None, Vec::new()),
+        // (none: a whole weld whose two ends differ, one length from its start)
+        row => {
             let no_ends = || FilletRefusal::Invalid("the joint has no ends to start intermittent lengths from");
             // each joint's ends and length: the joint the kernel found, its length where a part
             // ends first only the stretch the faces meet along; faces meeting along several
@@ -1971,7 +2091,9 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                         (ends, edge_length(p, run.edge)?, edge_points(p, run.edge, ends))
                     }
                     Placed::Meet(_) => match meets.next() {
-                        Some((1, length, ends, points)) => (*ends, *length, points.clone()),
+                        // shortcut: a whole weld along several stretches is laid by its first
+                        // one's direction; upgrade when another is seen to run against it
+                        Some((n, length, ends, points)) if *n == 1 || row.is_none() => (*ends, *length, points.clone()),
                         Some(&(joints, ..)) => return Err(FilletRefusal::RowOnSeveralJoints { joints }),
                         None => return Err(no_ends()),
                     },
@@ -2090,8 +2212,8 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     }
     let mut bodies = bodies.into_iter();
     let body = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)?;
-    let more: Vec<Body> = bodies.collect();
-    Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, corners })
+    let (body, more) = rejoined(body, bodies.collect(), &groups);
+    Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, course, corners, short_ends })
 }
 
 /// The width of a fillet's face, between its toes, at the angle `angle` (radians) between its
@@ -2305,6 +2427,37 @@ mod tests {
             w.face = FilletFace::Convex { height: 1.0 };
             assert!(fillet_weld(&w).unwrap().body.volume_at(1e-9).unwrap() > 0.0, "{ends:?}");
         }
+    }
+
+    /// W123: a path along a joint 10 long and then against one 20 long, tapered at its start and
+    /// rounded at its last end. Both free ends are their joints' own starts, so no two shapes are
+    /// right for both: the square middle from half way along each, then each end half a joint long
+    /// with its own shape. Along two joints that run its way, one piece; against both, the shapes
+    /// swapped.
+    #[test]
+    fn a_length_over_a_corner_takes_its_ends_by_the_way_its_joints_run_w123() {
+        let chain = |back: [bool; 2]| bead::Chain { order: vec![(0, back[0]), (1, back[1])], length: 30.0, ends: [[0.0; 3], [10.0, 20.0, 0.0]] };
+        let made = |back: [bool; 2]| end_shaped(&chain(back), &[10.0, 20.0], &[[0.0, 1.0]], [End::Taper, End::Round]);
+        let whole = || vec![Some(vec![[0.0, 1.0]]), Some(vec![[0.0, 1.0]])];
+        let near = |got: &Stretches, want: &Stretches| {
+            got.len() == want.len()
+                && got.iter().zip(want).all(|(a, b)| {
+                    let flat = |s: &Option<Vec<[f64; 2]>>| s.iter().flatten().flatten().copied().collect::<Vec<f64>>();
+                    let (a, b) = (flat(a), flat(b));
+                    a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-9)
+                })
+        };
+        for (back, want) in [([false; 2], [End::Taper, End::Round]), ([true; 2], [End::Round, End::Taper])] {
+            let got = made(back);
+            assert!(matches!(&got[..], [(shapes, along)] if *shapes == want && near(along, &whole())), "{back:?}: {got:?}");
+        }
+        let got = made([false, true]);
+        let want: [([End; 2], Stretches); 3] = [
+            ([End::Square; 2], vec![Some(vec![[0.5, 1.0]]), Some(vec![[0.5, 1.0]])]),
+            ([End::Taper, End::Square], vec![Some(vec![[0.0, 0.5]]), Some(Vec::new())]),
+            ([End::Round, End::Square], vec![Some(Vec::new()), Some(vec![[0.0, 0.5]])]),
+        ];
+        assert!(got.len() == 3 && got.iter().zip(&want).all(|(g, w)| g.0 == w.0 && near(&g.1, &w.1)), "{got:?}");
     }
 
     /// No picks, sizes and heights that are not positive, spans out of order, an outside edge, a

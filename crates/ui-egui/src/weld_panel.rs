@@ -807,6 +807,18 @@ impl WeldPanelState {
         }
     }
 
+    /// The preview's path is `path` mm long. A From/To still as ticking it filled it in, 0 and the
+    /// whole path, covers all of a path that has another length now: ticked before the edges a
+    /// Tangent Chain brought were built, it kept the first edge's length (B9-U3).
+    pub fn path_told(&mut self, path: Option<f64>) {
+        let whole = |old: f64| self.extent && self.extent_from() <= 0.0 && self.extent_length == self.shown(old);
+        let follows = self.path_length.is_some_and(whole);
+        self.path_length = path;
+        if let Some(path) = path.filter(|_| follows) {
+            self.cover_length(path, path);
+        }
+    }
+
     /// The spacing chosen the other way (pitch or gap): the same lengths, its box filled in to say
     /// so, as far as the boxes hold numbers.
     pub fn respaced(&mut self) {

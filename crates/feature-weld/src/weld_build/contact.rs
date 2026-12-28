@@ -116,7 +116,7 @@ pub fn curved_joint_roots(settings: &WeldSettings, parts: &[(&str, &Body)]) -> O
 #[doc(hidden)]
 pub fn curved_joint_ends(settings: &WeldSettings, parts: &[(&str, &Body)], roots: &[Root]) -> Vec<solidcraft_weld_curved::Ends> {
     let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
-    curved::ends_of(&parents, roots, curved::end_of(settings))
+    curved::ends_of(&parents, roots, super::end_shapes(settings), curved::begin_of(settings, parts))
 }
 
 /// The parts a joint was read from, to see whether they are still the same.
@@ -338,6 +338,7 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
         return None;
     }
     let mut paired = faces.is_empty();
+    let mut further: Vec<(ContactEdge, bool)> = Vec::new();
     for (a, b) in pairs {
         {
             // At a cope both parts can have a coincident trim. Only the edge
@@ -354,25 +355,35 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
                         .into_iter()
                         .map(|index| Picked { index, ..*below })
                         .collect();
+                let welds = |e: &ContactEdge| {
+                    let (runs, _) = contact_roots(&bodies, std::slice::from_ref(e), false);
+                    runs.iter().any(|(run, _)| run.iter().any(|root| root.wall == rest.index))
+                };
                 // Use the same incidence query as the edge picker. A trimmed
                 // cylinder can have several loops and repeated seam uses.
                 let edges: Vec<_> = (0..top.edge_count())
                     .filter(|&edge| top.edge_face_pair(edge).is_some_and(|pair| pair.contains(&(rest.index as u32))))
                     .filter_map(|edge| seats.iter().find_map(|seat| candidate(rest.part, edge, Some(seat))))
-                    .filter(|(e, _)| {
-                        let (runs, _) = contact_roots(&bodies, std::slice::from_ref(e), false);
-                        runs.iter().any(|(run, _)| run.iter().any(|root| root.wall == rest.index))
-                    })
+                    .filter(|(e, _)| welds(e))
                     .collect();
-                (!edges.is_empty()).then_some(edges)
+                if edges.is_empty() {
+                    return None;
+                }
+                let on = run_on(parts.get(rest.part)?.1, &edges, rest.index, |edge| candidate(rest.part, edge, None).filter(|(e, _)| welds(e)));
+                Some((edges, on))
             });
             paired |= edges.is_some();
-            seeds.extend(edges.into_iter().flatten());
+            if let Some((edges, on)) = edges {
+                seeds.extend(edges);
+                further.extend(on);
+            }
         }
     }
     if !paired {
         return None;
     }
+    // (after the edges on the picked faces: of an edge named twice the first is kept)
+    seeds.extend(further);
     seeds.sort_by_key(|(e, _)| (e.part, e.edge));
     seeds.dedup_by_key(|(e, _)| (e.part, e.edge));
     if all_around {

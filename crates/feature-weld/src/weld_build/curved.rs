@@ -145,7 +145,8 @@ impl JointRead {
 pub(super) struct SewnJoint {
     joint: Arc<JointRead>,
     size: Size,
-    end: End,
+    ends: [End; 2],
+    begin: Option<Begin>,
     roots: Vec<SewnRoot>,
     corners: SewnCorners,
 }
@@ -197,21 +198,30 @@ fn takes(s: &WeldSettings) -> bool {
     }
     // what this builder does not have: the playground's own builders take it (passes too where
     // the process lays them by itself, a leg past its single-pass fillet: pg2 group 5c)
-    !(s.extent.is_some() || wants_passes(s) || fillet_in_passes(s) || s.different_halves || s.last_end.as_ref().is_some_and(|end| *end != s.ends))
+    !(s.extent.is_some() || wants_passes(s) || fillet_in_passes(s) || s.different_halves)
 }
 
-/// The shape asked for of the weld's ends.
-pub(super) fn end_of(s: &WeldSettings) -> End {
-    match s.ends.as_str() {
-        "tapered" => End::Taper,
-        "rounded" => End::Round,
-        _ => End::Square,
+/// What tells a weld's start end from its last end: a pick's part, its face where the weld starts
+/// at the end that face touches (a saved start), and its point, which the start is nearest else.
+pub(super) type Begin = (usize, Option<usize>, [f64; 3]);
+
+/// Where the weld of `s` starts: its saved start, else its first pick. `None` where its two ends
+/// are the same shape, and it does not matter which is which.
+pub(super) fn begin_of(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Begin> {
+    let [first, last] = super::end_shapes(s);
+    if first == last {
+        return None;
     }
+    let pick = |kind: &str| -> Option<Begin> {
+        let face = |p: &Picked| (kind == "start" && !p.edge).then_some(p.index);
+        picked(s, kind, parts).ok()?.iter().find_map(|p| Some((p.part, face(p), p.at?)))
+    };
+    pick("start").or_else(|| pick("line"))
 }
 
 /// Whether the weld's ends are asked for tapered or rounded.
 fn shaped(s: &WeldSettings) -> bool {
-    matches!(s.ends.as_str(), "tapered" | "rounded")
+    super::end_shapes(s) != [End::Square; 2]
 }
 
 /// Whether the joint is looked for on past the picks: all around, but not where the picks close the
@@ -292,16 +302,18 @@ fn others<'c>(root: &Root, covers: &'c [Cover]) -> Vec<&'c Cover> {
 /// this joint and size.
 pub(super) fn sewn(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<JointRead>, task: Option<&WeldTask>) -> Result<Arc<SewnJoint>> {
     let size = size_of(s)?;
-    let end = end_of(s);
+    let (ends, begin) = (super::end_shapes(s), begin_of(s, parts));
     let sew = || -> Result<Arc<SewnJoint>> {
-        Ok(Arc::new(SewnJoint { joint: joint.clone(), size, end, roots: sew_roots(parts, joint, size, end, task)? }))
+        let roots = sew_roots(parts, joint, size, ends, begin, task)?;
+        let corners = sew_corners(parts, joint, &roots, size, task)?;
+        Ok(Arc::new(SewnJoint { joint: joint.clone(), size, ends, begin, roots, corners }))
     };
     let Some(task) = task else { return sew() };
     // Held while the beads are sewn: the build that starts behind a preview waits for them.
     let mut held = task.edit.sewn.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(beads) = held.as_ref()
         && beads.size == size
-        && beads.end == end
+        && (beads.ends, beads.begin) == (ends, begin)
         && Arc::ptr_eq(&beads.joint, joint)
     {
         return Ok(beads.clone());
@@ -438,12 +450,44 @@ pub(super) fn ends_of(parents: &[&Body], roots: &[Root], shapes: [End; 2], begin
     // (a root that closes on itself goes on from its own end)
     let goes_on =
         |i: usize, p: Vec3| tips.iter().enumerate().any(|(j, other)| other.iter().flatten().filter(|q| met(p, **q)).count() > usize::from(j == i));
+    // each root's path, by the lowest root it reaches end to end, and the free end each path starts
+    // at: its root and which end of it
+    let mut path: Vec<usize> = (0..roots.len()).collect();
+    let mut changed = true;
+    let joined = |i: usize, j: usize| tips[i].iter().flatten().any(|p| tips[j].iter().flatten().any(|q| met(*p, *q)));
+    while changed {
+        changed = false;
+        for i in 0..roots.len() {
+            for j in 0..roots.len() {
+                if path[j] < path[i] && joined(i, j) {
+                    path[i] = path[j];
+                    changed = true;
+                }
+            }
+        }
+    }
+    let off = |p: Vec3| {
+        begin.map_or(0.0, |(part, face, at)| {
+            let touches = |f: usize| parents.get(part).is_some_and(|b| b.point_lies_on_face(f, p, TOUCH).ok().flatten().is_some());
+            if face.is_some_and(touches) { -1.0 } else { (p - Vec3::from(at)).len() }
+        })
+    };
+    let mut starts: BTreeMap<usize, (f64, usize, usize)> = BTreeMap::new();
+    for (i, own) in tips.iter().enumerate() {
+        for (k, p) in own.iter().flatten().enumerate().filter(|(_, p)| !goes_on(i, **p)) {
+            let off = off(*p);
+            if starts.get(&path[i]).is_none_or(|start| off < start.0) {
+                starts.insert(path[i], (off, i, k));
+            }
+        }
+    }
+    let starts_at = |i: usize, k: usize| starts.get(&path[i]).is_some_and(|start| (start.1, start.2) == (i, k));
     lines
         .iter()
         .zip(&tips)
         .enumerate()
         .map(|(i, (line, own))| {
-            let Some(own) = own else { return Ends::both(end) };
+            let Some(own) = own else { return Ends::both(shapes[0]) };
             // (twice the touch: a curved root bows off the steps it is read in)
             let along = |p: Vec3| !own.iter().any(|q| met(p, *q)) && line.windows(2).any(|w| p.dist_to_segment(w[0], w[1]) <= 2.0 * TOUCH);
             // the parts the next beads at its ends lie on, as `others` gives them to its bead
@@ -475,9 +519,16 @@ pub(super) fn ends_of(parents: &[&Body], roots: &[Root], shapes: [End; 2], begin
         .collect()
 }
 
-fn sew_roots(parts: &[(&str, &Body)], joint: &JointRead, size: Size, end: End, task: Option<&WeldTask>) -> Result<Vec<SewnRoot>> {
+fn sew_roots(
+    parts: &[(&str, &Body)],
+    joint: &JointRead,
+    size: Size,
+    shapes: [End; 2],
+    begin: Option<Begin>,
+    task: Option<&WeldTask>,
+) -> Result<Vec<SewnRoot>> {
     let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
-    let ends = ends_of(&parents, &joint.roots, end);
+    let ends = ends_of(&parents, &joint.roots, shapes, begin);
     // the longest roots first, so that none of them starts last and holds up the rest
     let long = |r: &Root| {
         parents.get(r.rest).and_then(|b| b.edge_curve(r.edge)).map_or(0.0, |curve| {
@@ -610,7 +661,8 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         ));
     }
     let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
-    if joint.end != End::Square && ends_of(&parents, &joint.joint.roots, joint.end).iter().all(|ends| ends.shapes == [None; 2]) {
+    let free = ends_of(&parents, &joint.joint.roots, joint.ends, joint.begin).iter().flat_map(|ends| ends.shapes).flatten().count();
+    if joint.ends != [End::Square; 2] && free == 0 {
         notices.push("This weld runs all the way round: it has no ends to taper or round.".to_owned());
     }
     // (round one standing part: on a frame a root also ends where another part covers it)
@@ -627,7 +679,16 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         let open: Vec<&str> = joint.joint.covers.iter().zip(parts).filter(|(cover, _)| cover.left_open()).map(|(_, part)| part.0).collect();
         notices.extend(hollow_notice(&open));
     }
-    Ok(BuiltWeld { bodies, notices: notices.into_iter().map(WeldNotice::Curved).collect() })
+    let mut notices: Vec<WeldNotice> = notices.into_iter().map(WeldNotice::Curved).collect();
+    notices.extend(standards_told(s, parts, &joint));
+    if bare > 1.0 {
+        notices.push(WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint: 1, stretches: bodies.len(), length: covered }));
+    }
+    // shortcut: no penetration under a curved bead; upgrade with a root swept along with its section
+    if s.size.contains_key("s") {
+        notices.push(WeldNotice::PenetrationNotDrawn);
+    }
+    Ok(BuiltWeld { bodies, notices })
 }
 
 /// The one line told where beads run into the hollow of parts (`open`, by name) that could not be

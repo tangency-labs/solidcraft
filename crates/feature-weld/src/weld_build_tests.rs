@@ -394,6 +394,56 @@ fn a_fillet_s_blended_toes_run_out_over_both_parts() {
 }
 
 #[test]
+fn a_fillet_past_a_slot_flush_with_the_web_is_laid_on_both_sides_of_it() {
+    // A 120 x 10 web on a 120 x 90 x 10 plate, its front face at y 40; a slot through the plate at
+    // x 50 to 62, y 20 to 40, ends right under that face at the joint's middle. Legs 5, flat: a
+    // section of 5 * 5 / 2 on the 50 and the 58 mm beside the slot, 1350; behind the web on all
+    // 120, 1500. It was refused whole as a flush joint.
+    use crate::weld_fillet_apart::FilletNotice;
+    let web = block([0.0, 40.0, 10.0], [120.0, 50.0, 60.0]);
+    let slot = block([50.0, 20.0, -1.0], [62.0, 40.0, 11.0]);
+    let plate = solidcraft_kernel::boolean(&block([0.0, 0.0, 0.0], [120.0, 90.0, 10.0]), &slot, BoolOp::Cut).unwrap().unwrap();
+    let parts = [("web", &web), ("plate", &plate)];
+    // (the web clicked 20 over the plate: a face alone names its joint within 25, NEIGHBOUR_REACH)
+    let (w, p) = ([60.0, 40.0, 30.0], [60.0, 10.0, 10.0]);
+    let faces = vec![face("web", face_at(&web, [0.0, 1.0, 0.0], w), w), face("plate", face_at(&plate, UP, p), p)];
+    let foot = |q: [f64; 3]| vec![edge_pick("web", web.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q)];
+    let fillet = |line: Vec<WeldPick>| {
+        saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+            s.face = "flat".into();
+            s.size_by_leg = true;
+        })
+    };
+    let volume = |bodies: &[Body]| -> f64 { bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum() };
+    for (what, line) in [("faces", faces.clone()), ("foot beside it", foot([20.0, 40.0, 10.0])), ("foot over it", foot([56.0, 40.0, 10.0]))] {
+        let picked = line[0].edge.unwrap_or(w);
+        assert_eq!(super::weld_type_for(&parts, &[("web", line[0].index.unwrap(), line[0].edge.is_some(), picked)]), Some("fillet"), "{what}");
+        let got = build_weld(&fillet(line), &parts).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let v = volume(&got.bodies);
+        assert!((v - 1350.0).abs() < 1e-3, "{what}: {v}");
+        // a point in the section 1.2 off both faces, beside the slot and over it
+        let holds = |b: &Body, x: f64| matches!(b.classify_point([x, 38.8, 11.2].into()), Ok(solidcraft_kernel::PointClass::Inside));
+        let inside = |x: f64| got.bodies.iter().any(|b| holds(b, x));
+        assert!(inside(20.0) && inside(90.0) && !inside(56.0), "{what}");
+        let told = |n: &WeldNotice| match n {
+            WeldNotice::FilletApart(FilletNotice::CutAway { cut, kept }) => (cut - 12.0).abs() < 1e-3 && (kept - 108.0).abs() < 1e-3,
+            // (as a slot that ends a little beside the web is told)
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { stretches: 2, length, .. }) => (length - 108.0).abs() < 1e-3,
+            _ => false,
+        };
+        assert!(got.notices.iter().any(told), "{what}: {:?}", got.notices);
+    }
+    // every joint found, welded at once
+    let bodies = [&web, &plate];
+    let joints = crate::weld_joints::find_joints_among(&bodies, crate::weld_joints::DEFAULT_REACH_MM).unwrap();
+    let all = crate::weld_joints::welds_on_joints(&fillet(faces), &joints, &bodies, &["web", "plate"]);
+    let mut volumes: Vec<f64> = all.welds.iter().map(|(_, s)| volume(&built(s, &parts))).collect();
+    volumes.sort_by(f64::total_cmp);
+    assert_eq!(volumes.len(), 2, "{volumes:?}");
+    assert!((volumes[0] - 1350.0).abs() < 1e-3 && (volumes[1] - 1500.0).abs() < 1e-3, "{volumes:?}");
+}
+
+#[test]
 fn a_fillet_between_two_parts_builds_from_its_record() {
     let build = |there: bool| {
         let [web, base] = placed([block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0])], there);
@@ -821,6 +871,9 @@ fn a_butt_weld_on_a_rolled_tube_s_seam_is_not_taken_for_a_notched_corner() {
     assert_eq!(super::groove_shape_of(&click, &[("tube", &tube)]), Some("square"));
     let on_edge = |p: [f64; 3]| edge_pick("tube", tube.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p);
     let s = saved("butt", &[("h", 0.5)], vec![("groove", vec![on_edge([0.5, -20.0, 75.0]), on_edge([-0.5, -20.0, 75.0])])], |_| {});
+    // the groove's shape and the bead ask for the tube's two halves in turn: cut once (W141)
+    let [one, again] = [0, 1].map(|_| super::one_part_halves(&s, &[("tube", &tube)]).unwrap().1);
+    assert!(one.iter().zip(&again).all(|(a, b)| a.1.same(&b.1)), "the tube cut twice for one weld");
     match build_weld(&s, &[("tube", &tube)]) {
         Err(WeldBuildRefusal::NotchTooWide { gap, max, .. }) => panic!("taken for a notched corner: {gap} past {max}"),
         Err(e) => {
@@ -1310,6 +1363,80 @@ fn an_edge_weld_on_a_touching_mitre_builds_the_mitre_bead() {
     assert!(r.max.z > 34.9 && r.max.x > 34.0 && r.min.y < -34.0, "the whole outside seam: {r:?}");
 }
 
+/// B23-U1, B23-U7: two flat bars 40 x 5 mitred at 45° (a frame's corner, the cut from (-20, -20) to
+/// (20, 20)). A click on the top seam or on the outside corner means an edge weld, on the inside
+/// corner a fillet. The top seam gave a fillet, read 5 mm "into" the other bar's underside, and it
+/// was saved as built with a bead of 0.0 mm3.
+#[test]
+fn a_mitred_flat_bar_frame_s_seams_are_edge_welds_and_its_inside_corner_a_fillet() {
+    let bar = |ring: [[f64; 2]; 4]| {
+        let line = |k: usize| Curve::Line { start: [ring[k][0], ring[k][1], 0.0], end: [ring[(k + 1) % 4][0], ring[(k + 1) % 4][1], 0.0] };
+        profiles::extrude_curves(&[line(0), line(1), line(2), line(3)], UP, 5.0, true).unwrap()
+    };
+    let a = bar([[-20.0, -20.0], [60.0, -20.0], [60.0, 20.0], [20.0, 20.0]]);
+    let b = bar([[-20.0, -20.0], [20.0, 20.0], [20.0, 60.0], [-20.0, 60.0]]);
+    let parts = [("a", &a), ("b", &b)];
+    let (top, outside, inside) = ([0.0, 0.0, 5.0], [-20.0, -20.0, 2.5], [20.0, 20.0, 2.5]);
+    let clicks = [("top seam", top, "edge"), ("outside corner", outside, "edge"), ("inside corner", inside, "fillet")];
+    for (name, body) in parts {
+        for (what, q, want) in clicks {
+            let index = body.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0;
+            assert_eq!(super::weld_type_for(&parts, &[(name, index, true, q)]), Some(want), "{what}, {name}'s edge");
+            if want == "edge" {
+                // asked for as a fillet it is refused, and the refusal names the weld that goes there
+                let s = saved("fillet", &[("z", 4.0)], vec![("line", vec![edge_pick(name, index, q)])], |s| s.face = "flat".into());
+                let why = build_weld(&s, &parts).map(|b| b.bodies.len()).unwrap_err().to_string();
+                assert!(why.contains("edge weld"), "{what}, {name}'s edge: {why}");
+            }
+        }
+    }
+}
+
+/// B34-1, B37-4 (and the fillet of B26-3): a 2 mm strip lapped on a 2 mm panel, its toe's top edge
+/// clicked. The bead lay on the panel's underside with legs of 0.00 mm and was saved as built. It is
+/// the toe's fillet, as from the bottom edge: 2 x 2 / 2 x 240 = 480 mm3, over the panel, nothing told
+/// of an overlap or of a leg cut short.
+#[test]
+fn a_fillet_on_a_thin_lap_s_top_edge_is_the_toe_s_fillet() {
+    let (panel, strip) = (block([0.0, 0.0, -2.0], [300.0, 200.0, 0.0]), block([30.0, 100.0, 0.0], [270.0, 120.0, 2.0]));
+    let parts = [("panel", &panel), ("strip", &strip)];
+    let q = [150.0, 120.0, 2.0];
+    let pick = edge_pick("strip", strip.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
+    let s = saved("fillet", &[("z", 2.0)], vec![("line", vec![pick])], |s| {
+        s.face = "flat".into();
+        s.size_by_leg = true;
+    });
+    let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{e}"));
+    let v = volume_of(&got.bodies);
+    assert!((v - 480.0).abs() < 1e-3, "{v}");
+    let r = got.bodies[0].exact_bounds().unwrap();
+    assert!(r.min.z > -1e-6 && r.max.z < 2.0 + 1e-6 && r.min.y > 120.0 - 1e-6, "{r:?}");
+    let false_word =
+        |n: &WeldNotice| matches!(n, WeldNotice::LegCapped { .. } | WeldNotice::FilletApart(crate::weld_fillet_apart::FilletNotice::Overlap { .. }));
+    assert!(!got.notices.iter().any(false_word), "{:?}", got.notices);
+}
+
+/// B33-3, B28-4: a weld that would leave no metal is refused, never "built" with nothing in it: the
+/// corner of a T filled by a third part, and a sheet's foot edge deep inside a block that holds the
+/// whole sheet.
+#[test]
+fn a_fillet_of_no_metal_is_refused() {
+    let (base, web) = (block([-30.0, -20.0, -8.0], [30.0, 20.0, 0.0]), block([-4.0, -20.0, 0.0], [4.0, 20.0, 40.0]));
+    let filler = block([4.0, -20.0, 0.0], [30.0, 20.0, 30.0]);
+    let (side, top) = ([4.0, 0.0, 20.0], [15.0, 0.0, 0.0]);
+    let line = vec![face("web", face_at(&web, [1.0, 0.0, 0.0], side), side), face("base", face_at(&base, UP, top), top)];
+    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| s.face = "flat".into());
+    let got = build_weld(&s, &[("web", &web), ("base", &base), ("filler", &filler)]);
+    assert!(got.is_err(), "{:?}", got.map(|b| volume_of(&b.bodies)));
+
+    let (wall, sheet) = (block([0.0, 0.0, 0.0], [100.0, 20.0, 60.0]), block([10.0, 4.0, 38.0], [90.0, 6.0, 40.0]));
+    let q = [50.0, 4.0, 40.0];
+    let pick = edge_pick("sheet", sheet.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
+    let s = saved("fillet", &[("z", 2.0)], vec![("line", vec![pick])], |s| s.face = "flat".into());
+    let got = build_weld(&s, &[("sheet", &sheet), ("wall", &wall)]);
+    assert!(got.is_err(), "{:?}", got.map(|b| volume_of(&b.bodies)));
+}
+
 /// F5 (SM45): an edge weld picked along the inside of two mitred angles' seam (the bottoms' flush
 /// diagonal, round the bend, up the uprights' corner), or on a bottom's top beside it, builds the
 /// mitre bead along the whole seam (F1), where the edge builder refused it: the bottoms' stack,
@@ -1591,6 +1718,195 @@ fn two_edges_of_a_gusset_in_one_fillet_build_both() {
     }
 }
 
+/// #24180 W133 (S24): a 100x50x6 channel cut at a slant to stand 40 degrees off square on an end
+/// plate, its web's edge and both flanges' edges picked, a3. The flanges' legs run off past the
+/// web only at the slanted corner: they were left out ("name no inside corner"), and the 6 mm web
+/// was read as 0.46 mm thick, out through the slanted end.
+#[test]
+fn a_fillet_on_a_channel_s_slanted_end_builds_every_pick() {
+    // the plate's face is x = 0; the channel runs off along (0.766, 0.643)
+    let (c, s) = (0.766_044_443_118_978, 0.642_787_609_686_539_3);
+    let run = |y: f64| [300.0 * c, y + 300.0 * s];
+    // a part of the section `wide` across the channel, from z `lo` to `hi`
+    let slab = |wide: f64, lo: f64, hi: f64| {
+        let far = wide / c;
+        let ring = [[0.0, 0.0], run(0.0), run(far), [0.0, far]];
+        let sides: Vec<Curve> =
+            (0..4).map(|k| (ring[k], ring[(k + 1) % 4])).map(|(p, q)| Curve::Line { start: [p[0], p[1], lo], end: [q[0], q[1], lo] }).collect();
+        profiles::extrude_curves(&sides, UP, hi - lo, true).unwrap()
+    };
+    let (web, top, bottom) = (slab(6.0, -50.0, 50.0), slab(50.0, 42.0, 50.0), slab(50.0, -50.0, -42.0));
+    let channel = solidcraft_kernel::union_all(&[&web, &top, &bottom]).unwrap();
+    let plate = block([-10.0, -37.0, -70.0], [0.0, 68.0, 70.0]);
+    let picks = [[0.0, 0.0, 0.0], [0.0, 32.0, 50.0], [0.0, 32.0, -50.0]]
+        .map(|q: [f64; 3]| edge_pick("channel", channel.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q));
+    let weld = saved("fillet", &[("a", 3.0)], vec![("line", picks.to_vec())], |s| s.face = "flat".into());
+    let built = build_weld(&weld, &[("channel", &channel), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+    let off = |n: &WeldNotice| matches!(n, WeldNotice::PicksSkipped { .. } | WeldNotice::SizeReduced { .. });
+    assert!(!built.notices.iter().any(off), "{:?}", built.notices);
+    // the web is read 6 thick, and told: a3 has legs of 3 / cos 65 = 7.0986 in its 130 degree corner (W352)
+    let larger =
+        built.notices.iter().find_map(|n| if let WeldNotice::LargerThanParts { legs, thinner } = n { Some([*legs, *thinner]) } else { None });
+    assert!(larger.is_some_and(|[legs, thinner]| (legs - 7.0986).abs() < 1e-3 && (thinner - 6.0).abs() < 1e-6), "{:?}", built.notices);
+    // a3 in the web's 130 degree corner: 19.3 mm2 along 100 mm; at the flanges 9 mm2 along 65.3 mm
+    let total: f64 = built.bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    assert!((2900.0..3600.0).contains(&total), "all three beads: {total} mm3");
+    let holds = |p: [f64; 3]| built.bodies.iter().any(|b| b.contains(p.into()));
+    for p in [[0.5, 32.0, 50.5], [0.5, 32.0, -50.5], [0.5, -0.5, 0.0]] {
+        assert!(holds(p), "no bead at {p:?}");
+    }
+}
+
+/// Whether `built` says its bead stops short of the joint's end.
+fn told_short(built: &super::BuiltWeld) -> bool {
+    built.notices.iter().any(|n| matches!(n, WeldNotice::Curved(why) if why.contains("stops short")))
+}
+
+/// #24180 W133: the channel as one section, leaning 40 degrees either way: one bead round both of the
+/// web's corners, with no bare length beside the web, in neither part. Where the flanges' tips lean
+/// away it stops with them, and says so. The volumes by hand: the web's wedge along 100 mm (19.30 mm2
+/// in its 130 degree corner, 4.20 in the 50 degree one), 9 mm2 along each flange, and at each corner
+/// the cone from the bead's tip over the quarter ellipse between the toes with what each side gains
+/// or loses up to it (24.5 mm3 and 19.6).
+#[test]
+fn a_fillet_on_a_channel_s_slanted_end_wraps_its_web_corners() {
+    use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
+    let (c, sine) = (0.766_044_443_118_978, 0.642_787_609_686_539_3);
+    let plate = block([-10.0, -40.0, -80.0], [0.0, 90.0, 80.0]);
+    let half = [[0.0, 50.0], [50.0, 50.0], [50.0, 42.0], [6.0, 42.0]];
+    let ring: Vec<Vec2> = half.iter().map(|&[x, y]| Vec2::new(x, -y)).chain(half.iter().rev().map(|&[x, y]| Vec2::new(x, y))).collect();
+    // the flanges are 50 / cos 40 = 65.27 long on the plate; a tip leaning away leaves the 4.243 leg
+    // 4.243 * 0.98 * tan 40 = 3.49 early, less the 0.11 the builder's touch tolerances give back
+    for (what, s, volume, end) in [("the web leaning away", sine, 3153.9, 65.27), ("the web leaning over", -sine, 1572.9, 61.89)] {
+        let square = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(-s, c, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let region = Region2 { outer: Loop2::polygon(&ring), holes: Vec::new() };
+        let bar = solidcraft_kernel::extrude_planar_regions(&square, &[region], -60.0, 300.0).unwrap();
+        let channel = solidcraft_kernel::boolean(&bar, &block([-200.0, -200.0, -100.0], [0.0, 200.0, 100.0]), BoolOp::Cut).unwrap().unwrap();
+        let picks = [[0.0, 0.0, 0.0], [0.0, 32.0, 50.0], [0.0, 32.0, -50.0]]
+            .map(|q: [f64; 3]| edge_pick("channel", channel.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q));
+        let weld = saved("fillet", &[("a", 3.0)], vec![("line", picks.to_vec())], |s| s.face = "flat".into());
+        let built = build_weld(&weld, &[("channel", &channel), ("plate", &plate)]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let off = |n: &WeldNotice| matches!(n, WeldNotice::PicksSkipped { .. } | WeldNotice::SizeReduced { .. });
+        assert!(!built.notices.iter().any(off), "{what}: {:?}", built.notices);
+        assert_eq!(told_short(&built), s < 0.0, "{what}: {:?}", built.notices);
+        assert_eq!(built.bodies.len(), 1, "{what}: one bead, {:?}", built.notices);
+        about(what, &built, volume, 0.005);
+        for z in [50.5, -50.5] {
+            for y in [-0.5, 1.5, 32.0, end - 0.2] {
+                assert!(holds(&built, [0.5, y, z]), "{what}: bare at y {y}, z {z}");
+            }
+            assert!(!holds(&built, [0.5, end + 0.2, z]), "{what}: past the flange at z {z}");
+        }
+        for part in [&channel, &plate] {
+            assert!(!runs_into(&built.bodies[0], part), "{what}: the bead runs into a part");
+        }
+    }
+}
+
+/// A leg past the face it stands on gets the size that fits, with a notice naming the face (design
+/// rules, #24180), and never stops short of it: a 10 mm gusset with a 5 mm nose, then rising at 45
+/// degrees, a5. Its legs of 5 * sqrt 2 = 7.07 stand 5 high at the nose at most, so they are built at
+/// 0.98 * 5 = 4.9: 4.9^2 / 2 = 12.005 mm2 along the 80 mm foot, 960.4 mm3.
+#[test]
+fn a_fillet_too_large_for_a_gusset_s_nose_is_built_at_the_leg_that_fits() {
+    let corners = [[0.0, 0.0, 0.0], [80.0, 0.0, 0.0], [80.0, 0.0, 5.0], [0.0, 0.0, 85.0]];
+    let outline: Vec<Curve> = (0..4).map(|k| Curve::Line { start: corners[k], end: corners[(k + 1) % 4] }).collect();
+    let gusset = profiles::extrude_curves(&outline, [0.0, 1.0, 0.0], 10.0, true).unwrap();
+    let plate = block([-20.0, -40.0, -10.0], [120.0, 50.0, 0.0]);
+    let q = [40.0, 0.0, 0.0];
+    let pick = edge_pick("gusset", gusset.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
+    let weld = saved("fillet", &[("a", 5.0)], vec![("line", vec![pick])], |s| s.face = "flat".into());
+    let built = build_weld(&weld, &[("gusset", &gusset), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+    about("a gusset with a low nose", &built, 960.4, 0.005);
+    for x in [0.5, 79.5] {
+        assert!(holds(&built, [x, -0.5, 0.5]), "bare at x {x}: {:?}", built.notices);
+    }
+    let capped: Vec<_> = built.notices.iter().filter(|n| matches!(n, WeldNotice::LegCapped { .. })).collect();
+    let [WeldNotice::LegCapped { part, rising, asked, legs }] = capped[..] else { panic!("told once: {:?}", built.notices) };
+    assert!(part == "gusset" && *rising && (asked - 7.071).abs() < 1e-3 && (legs - 4.9).abs() < 1e-6, "{capped:?}");
+    // (told as that alone: no size reduced besides, no bead stopping short, no size or angle notice twice)
+    assert!(!told_short(&built) && !built.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { .. })), "{:?}", built.notices);
+    let twice = |n: &WeldNotice| built.notices.iter().filter(|m| *m == n).count() > 1;
+    assert!(!built.notices.iter().any(twice), "{:?}", built.notices);
+}
+
+/// #24180 W134 (S25): a fillet a3 all round the foot of a tray's 1.5 mm rim (its four sides and
+/// the twelve arcs of its cut-in corners picked): one bead at the rim's height, the size told. The
+/// four sides were built at that size, the arcs tried at 3, 2.25 and 1.5 only and left out.
+#[test]
+fn a_fillet_round_a_low_rim_takes_the_arcs_of_its_corners_too() {
+    // a corner of the rim, in the first quarter: arcs r2.25 about a and c, r10.5 about b between
+    let (small, large) = (2.25, 10.5);
+    let d = (12.75_f64 * 12.75 - 3.75 * 3.75).sqrt();
+    let (a, b, c) = ([50.75, 15.5 - d], [54.5, 15.5], [54.5 - d, 11.75]);
+    let towards = |p: [f64; 2]| [0, 1].map(|k| p[k] + (b[k] - p[k]) * small / (small + large));
+    let points = [[53.0, a[1]], towards(a), towards(c), [c[0], 14.0]];
+    let (mut curves, mut mids) = (Vec::new(), Vec::new());
+    let mut last = [53.0, -a[1]];
+    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+        let flip = |p: [f64; 2]| [sx * p[0], sy * p[1]];
+        let (mut at, mut centres) = (points.map(flip), [a, b, c].map(flip));
+        if sx * sy < 0.0 {
+            at.reverse();
+            centres.reverse();
+        }
+        curves.push(Curve::Line { start: [last[0], last[1], 0.0], end: [at[0][0], at[0][1], 0.0] });
+        mids.push([(last[0] + at[0][0]) / 2.0, (last[1] + at[0][1]) / 2.0, 0.0]);
+        for (k, m) in centres.into_iter().enumerate() {
+            // counter-clockwise round the small arcs, clockwise round the large one
+            let (r, turn) = if k == 1 { (large, -1.0) } else { (small, 1.0) };
+            let from = |p: [f64; 2]| [p[0] - m[0], p[1] - m[1]];
+            let (p, q) = (from(at[k]), from(at[k + 1]));
+            let angle = |v: [f64; 2]| (turn * v[1]).det_atan2(v[0]);
+            let (start, mut end) = (angle(p), angle(q));
+            if end < start {
+                end += TAU;
+            }
+            curves.push(Curve::Arc { center: [m[0], m[1], 0.0], axis: [0.0, 0.0, turn], reference: [1.0, 0.0, 0.0], radius: r, start, end });
+            let half = [p[0] + q[0], p[1] + q[1]];
+            let len = (half[0] * half[0] + half[1] * half[1]).sqrt();
+            mids.push([m[0] + r * half[0] / len, m[1] + r * half[1] / len, 0.0]);
+        }
+        last = at[3];
+    }
+    let pocket = profiles::extrude_curves(&curves, UP, 3.0, true).unwrap();
+    let tray = solidcraft_kernel::boolean(&block([-60.0, -20.0, -1.5], [60.0, 20.0, 1.5]), &pocket, BoolOp::Cut).unwrap().unwrap();
+    assert_eq!(mids.len(), 16);
+    let picks = mids.iter().map(|&q| edge_pick("tray", tray.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q)).collect();
+    let weld = saved("fillet", &[("a", 3.0)], vec![("line", picks)], |s| s.face = "flat".into());
+    let built = build_weld(&weld, &[("tray", &tray)]).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!built.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })), "{:?}", built.notices);
+    assert!(built.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { share } if *share < 0.36)), "{:?}", built.notices);
+    assert_eq!(built.bodies.len(), 1, "one bead round the rim: {:?}", built.notices);
+    // legs 1.5: 1.125 mm2 along the 246 mm of the rim
+    let total = built.bodies[0].volume_at(1e-9).unwrap();
+    assert!((240.0..300.0).contains(&total), "round the whole rim: {total} mm3");
+}
+
+/// W134: a fillet a3 on the four sharp foot edges of a post only 2 high, each clicked: one bead
+/// wrapped round the corners at the post's height, the size told, flat and convex. By hand, legs z
+/// round a 20 square: 80 z²/2 along the sides and π z³/3 round the four corners: 168.4 mm³ at 2,
+/// 161.5 at 1.96 (a little under the height). It was four open-ended beads, the size not told.
+#[test]
+fn a_fillet_on_a_low_post_s_four_foot_edges_wraps_them_at_its_height() {
+    let post = block([-10.0, -10.0, 0.0], [10.0, 10.0, 2.0]);
+    let plate = block([-60.0, -60.0, -8.0], [60.0, 60.0, 0.0]);
+    let picks: Vec<WeldPick> = [[0.0, -10.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [-10.0, 0.0, 0.0]]
+        .map(|p: [f64; 3]| edge_pick("post", post.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p))
+        .to_vec();
+    let weld = |look: &str| {
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", picks.clone())], |s| s.face = look.into());
+        let got = build_weld(&s, &[("post", &post), ("plate", &plate)]).unwrap_or_else(|e| panic!("{look}: {e}"));
+        assert_eq!(got.bodies.len(), 1, "{look}: one bead round the post: {:?}", got.notices);
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })), "{look}: {:?}", got.notices);
+        assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::SizeReduced { share } if *share < 0.48)), "{look}: {:?}", got.notices);
+        got.bodies[0].volume_at(1e-9).unwrap()
+    };
+    let flat = weld("flat");
+    assert!((160.0..169.0).contains(&flat), "{flat} mm3");
+    assert!(weld("convex") > flat + 1.0, "the convex face holds more");
+}
+
 /// BT04: a 20 mm stem on a 12 mm base, cut from its +y face to a single J (3 mm root face on
 /// the base, R8 round rising from it, then a 20 degree bevel to the stem's side), its round
 /// picked with the base's top, or alone: one bead filling the J (the J's area along the 120 mm
@@ -1730,6 +2046,137 @@ fn a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record() {
     assert_eq!(bodies[0].lumps().unwrap().len(), 1);
 }
 
+/// #24180 W129 (S20): a 40 x 40 plate, one corner cut off, standing 0.08 or 2 mm inside a web: its
+/// side, its cut corner and the web picked, or the two edges buried in the web, were refused "meet
+/// at no edge". One bead on the outer faces, the overlap told only past the 0.1 mm a bead is built to.
+#[test]
+fn a_fillet_on_a_plate_a_little_inside_the_other_part_is_built_on_the_outer_faces() {
+    use crate::weld_fillet_apart::FilletNotice;
+    let web = block([-60.0, -60.0, -10.0], [60.0, 60.0, 0.0]);
+    // legs 3: 4.5 mm2 along the 30 mm side and the 10 √2 mm cut corner, and turned 45° about the
+    // plate's edge between them, its centroid 1 mm out
+    let want = 4.5 * (30.0 + 10.0 * std::f64::consts::SQRT_2 + std::f64::consts::FRAC_PI_4);
+    for (depth, told) in [(0.08, false), (2.0, true)] {
+        let ring = [[20.0, -20.0], [20.0, 20.0], [-20.0, 20.0], [-20.0, -10.0], [-10.0, -20.0]];
+        let outline: Vec<Curve> = (0..5)
+            .map(|k| (ring[k], ring[(k + 1) % 5]))
+            .map(|(p, q): ([f64; 2], [f64; 2])| Curve::Line { start: [p[0], p[1], -depth], end: [q[0], q[1], -depth] })
+            .collect();
+        let plate = profiles::extrude_curves(&outline, UP, depth + 8.0, true).unwrap();
+        let (side, cut, top) = ([-20.0, 5.0, 4.0], [-15.0, -15.0, 4.0], [-40.0, 0.0, 0.0]);
+        let slant = -std::f64::consts::FRAC_1_SQRT_2;
+        let faces = vec![
+            face("plate", face_at(&plate, [-1.0, 0.0, 0.0], side), side),
+            face("plate", face_at(&plate, [slant, slant, 0.0], cut), cut),
+            face("web", face_at(&web, UP, top), top),
+        ];
+        let edges = [[-20.0, 5.0, -depth], [-15.0, -15.0, -depth]]
+            .map(|q: [f64; 3]| edge_pick("plate", plate.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q))
+            .to_vec();
+        for (what, line) in [("faces", faces), ("edges", edges)] {
+            let s = saved("fillet", &[("z", 3.0)], vec![("line", line)], |s| {
+                s.face = "flat".into();
+                s.size_by_leg = true;
+            });
+            let weld = build_weld(&s, &[("plate", &plate), ("web", &web)]).unwrap_or_else(|e| panic!("{what} at {depth}: {e}"));
+            assert_eq!(weld.bodies.len(), 1, "{what} at {depth}");
+            let volume = weld.bodies[0].volume_at(1e-9).unwrap();
+            assert!((volume - want).abs() < 1e-3, "{what} at {depth}: {volume} against {want}");
+            for part in [&plate, &web] {
+                assert!(inside_of(&weld.bodies[0], part) < 1e-3, "{what} at {depth}: the bead starts inside a part");
+            }
+            let overlap = |n: &WeldNotice| matches!(n, WeldNotice::FilletApart(FilletNotice::Overlap { by }) if (by - depth).abs() < 1e-6);
+            assert_eq!(weld.notices.iter().any(overlap), told, "{what} at {depth}: {:?}", weld.notices);
+            assert!(!weld.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })), "{:?}", weld.notices);
+        }
+    }
+}
+
+/// The beads of a flat fillet between a 120 x 90 plate and a 10 thick web 120 long standing `gap`
+/// off it (y 40 to 50), as pieces: the ones in front of the web (y up to 40) and the ones behind it.
+/// `picks`: its front face ("f"), the plate ("p"), its back face ("b"), its foot edges ("F", "B").
+fn web_off_plate(gap: f64, size: (&str, f64), picks: &str, edit: impl FnOnce(&mut WeldSettings)) -> [Vec<Body>; 2] {
+    let plate = block([0.0, 0.0, -10.0], [120.0, 90.0, 0.0]);
+    let web = block([0.0, 40.0, gap], [120.0, 50.0, 50.0 + gap]);
+    // (the faces clicked 30 mm and more off the joint, as in the hunter's files)
+    let wall = |y: f64, n: f64| face("web", face_at(&web, [0.0, n, 0.0], [60.0, y, 40.0]), [60.0, y, 40.0]);
+    let foot = |y: f64| edge_pick("web", solidcraft_kernel::bead::edge_near(&web, [60.0, y, gap]).unwrap().unwrap(), [60.0, y, gap]);
+    let on_plate = [60.0, 10.0, 0.0];
+    let line = picks
+        .chars()
+        .map(|c| match c {
+            'f' => wall(40.0, -1.0),
+            'b' => wall(50.0, 1.0),
+            'F' => foot(40.0),
+            'B' => foot(50.0),
+            _ => face("plate", face_at(&plate, UP, on_plate), on_plate),
+        })
+        .collect();
+    let s = saved("fillet", &[size], vec![("line", line)], |s| {
+        s.face = "flat".into();
+        edit(s);
+    });
+    let got = build_weld(&s, &[("plate", &plate), ("web", &web)]).unwrap_or_else(|e| panic!("{gap} mm, {picks}: {e}"));
+    let lost = |n: &WeldNotice| matches!(n, WeldNotice::OtherSideNotBuilt { .. } | WeldNotice::PicksSkipped { .. });
+    assert!(!got.notices.iter().any(lost), "{gap} mm, {picks}: {:?}", got.notices);
+    let pieces: Vec<Body> = got.bodies.iter().flat_map(|b| b.lumps().unwrap()).collect();
+    let (front, back): (Vec<Body>, Vec<Body>) = pieces.into_iter().partition(|b| b.exact_bounds().unwrap().max.y <= 40.0 + 1e-6);
+    assert!(back.iter().all(|b| b.exact_bounds().unwrap().min.y >= 50.0 - 1e-6), "{gap} mm, {picks}: a bead under the web");
+    [front, back]
+}
+
+/// B14-2, B14-U2: a web 0.06 or 1 mm off its plate, legs 5: Both gave the front alone and "these
+/// parts have no other side", Other side the front, the web's two faces with the plate's a refusal.
+/// A bead is 5 x 5 / 2 x 120 = 1500 mm3 (1 mm is inside the 0.5 + 0.2 a = 1.21 mm of ISO 5817:2023
+/// Table 1 row 3.2 at level C, so the legs stay 5).
+#[test]
+fn a_fillet_across_a_gap_is_laid_on_the_sides_asked() {
+    let both = |s: &mut WeldSettings| s.both_sides = true;
+    let other = |s: &mut WeldSettings| s.side = "other".into();
+    let arrow = |_: &mut WeldSettings| {};
+    let cases: [(&str, &dyn Fn(&mut WeldSettings), [f64; 2]); 8] = [
+        ("fp", &both, [1500.0, 1500.0]),
+        ("pf", &both, [1500.0, 1500.0]),
+        ("fp", &other, [0.0, 1500.0]),
+        ("bp", &other, [1500.0, 0.0]),
+        ("F", &both, [1500.0, 1500.0]),
+        ("F", &other, [0.0, 1500.0]),
+        ("fpb", &arrow, [1500.0, 1500.0]),
+        ("FB", &arrow, [1500.0, 1500.0]),
+    ];
+    for gap in [0.06, 1.0] {
+        for (picks, edit, want) in &cases {
+            let got = web_off_plate(gap, ("z", 5.0), picks, |s| edit(s)).map(|beads| volume_of(&beads));
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3), "{gap} mm, {picks}: {got:?} against {want:?}");
+        }
+    }
+    // further off than a part is looked for under an edge (2 mm): a 5 bridges 2.5 mm
+    let [front, back] = web_off_plate(2.3, ("a", 5.0), "F", both).map(|beads| volume_of(&beads));
+    assert!(front > 1.0 && (front - back).abs() < 1e-6 * front, "{front} in front, {back} behind");
+}
+
+/// B14-2: 3 lengths of 20 at a pitch of 40, staggered, on a 120 web 1 mm off its plate: the second
+/// row filled the front's gaps. Each side has its own three, and the six cover the joint once: they
+/// start at 0, 20, 40, 60, 80 and 100.
+#[test]
+fn staggered_lengths_across_a_gap_lie_on_both_sides() {
+    let sides = web_off_plate(1.0, ("z", 5.0), "fp", |s| {
+        (s.both_sides, s.staggered) = (true, true);
+        s.spans = Some(WeldSpans { count: 3, length_mm: 20.0, pitch_mm: 40.0 });
+    });
+    let mut starts = Vec::new();
+    for beads in &sides {
+        assert_eq!(beads.len(), 3);
+        assert!((volume_of(beads) - 3.0 * 250.0).abs() < 1e-3, "{}", volume_of(beads));
+        let mut own: Vec<f64> = beads.iter().map(|b| b.exact_bounds().unwrap().min.x).collect();
+        own.sort_by(f64::total_cmp);
+        assert!((own[1] - own[0] - 40.0).abs() < 1e-6 && (own[2] - own[1] - 40.0).abs() < 1e-6, "{own:?}");
+        starts.extend(own);
+    }
+    starts.sort_by(f64::total_cmp);
+    assert!(starts.iter().zip([0.0, 20.0, 40.0, 60.0, 80.0, 100.0]).all(|(s, w)| (s - w).abs() < 1e-6), "{starts:?}");
+}
+
 /// T264: a pair of face picks across the clearance names its corner only when they are the
 /// corner's two faces: one side of the tab and the plate's top builds, a second pair both on the
 /// plate's top is refused rather than taken for whichever corner has that face.
@@ -1755,13 +2202,13 @@ fn a_fillet_across_a_gap_refuses_a_pair_of_picks_on_one_face() {
     assert!(build_weld(&fillet(good.iter().chain(&one_face).cloned().collect()), &parts).is_err());
     // pg2-1 #6: a penetration across the gap is drawn as the fused zone past the corner of the
     // tab's side and the plate's top (legs 2.5, throat 1.77, s 4: 2.23 past the corner along the
-    // throat), into the tab and across the 0.3 opening
-    // (Test change: it was not drawn, with a notice)
+    // throat), into the tab and across the 0.3 opening, in one with the bead
+    // (Test change: it was a body of its own, W137)
     let mut deep = fillet(good.to_vec());
     deep.size.insert("s".into(), 4.0);
     let got = build_weld(&deep, &parts).unwrap();
     assert!(!got.notices.contains(&WeldNotice::PenetrationNotDrawn), "{:?}", got.notices);
-    assert_eq!(got.bodies.len(), 2);
+    assert_eq!(got.bodies.len(), 1);
     use solidcraft_kernel::PointClass;
     for (p, what) in [([9.5, 0.0, -0.5], "in the tab"), ([10.15, 0.0, -0.5], "across the opening")] {
         let fused = got.bodies.iter().any(|b| b.classify_point(p.into()).unwrap() == PointClass::Inside);
@@ -2492,6 +2939,41 @@ fn a_straight_fillet_past_the_single_pass_size_is_laid_in_passes() {
     let told = WeldNotice::PassesByThemselves { passes: 3, limit: 10.0, table: "AWS D1.1:2025 Table 5.3, no process set: 135 taken" };
     assert!(unnamed.notices.contains(&told), "{:?}", unnamed.notices);
     assert!(told.text().is_some_and(|t| t.contains("135 taken")));
+}
+
+/// W106, W137: the passes are the weld's size, not the depth fused in the parts: legs 12 are laid
+/// 1, 2 with a throat with penetration s of 10 as without it, the passes over the root pass the same
+/// bodies, the root under the root pass. The throat is 12/√2, half the line between the toes as long,
+/// so the root's circle has its centre (10 - 72/10) / 2 = 1.4 from that line and the radius
+/// √(1.4² + 72) = 8.6; the root is the circle's part past the line less the legs' triangle of 72.
+#[test]
+fn a_deep_penetration_leaves_a_fillet_s_passes_as_they_are() {
+    let web = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let (w, b) = ([-4.0, -15.0, 20.0], [-20.0, -15.0, 8.0]);
+    let line = vec![face("web", face_at(&web, [-1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let build = |size: &[(&str, f64)]| {
+        let s = saved("fillet", size, vec![("line", line.clone())], |s| {
+            (s.face, s.size_by_leg, s.process) = ("flat".into(), true, Some("135".into()));
+        });
+        build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let (plain, deep) = (build(&[("z", 12.0)]), build(&[("z", 12.0), ("s", 10.0)]));
+    let told = |built: &super::BuiltWeld| -> Vec<WeldNotice> {
+        let of_passes = |n: &&WeldNotice| matches!(n, WeldNotice::PassLayout { .. } | WeldNotice::PassesByThemselves { .. });
+        built.notices.iter().filter(of_passes).cloned().collect()
+    };
+    assert_eq!(told(&deep), told(&plain));
+    assert!(told(&deep).contains(&WeldNotice::PassLayout { layout: vec![1, 2] }), "{:?}", deep.notices);
+    let volume = |b: &Body| b.volume_at(1e-9).unwrap();
+    for k in [1, 2] {
+        let (a, b) = (&plain.bodies[k], &deep.bodies[k]);
+        assert!((volume(a) - volume(b)).abs() < 1e-9 * volume(a), "pass {}", k + 1);
+        assert_eq!(a.exact_bounds().unwrap(), b.exact_bounds().unwrap(), "pass {}", k + 1);
+    }
+    let root = 40.0 * (8.6 * 8.6 * (std::f64::consts::PI - (1.4_f64 / 8.6).det_acos()) + 1.4 * 72.0_f64.sqrt() - 72.0);
+    let more = deep.bodies.iter().map(volume).sum::<f64>() - plain.bodies.iter().map(volume).sum::<f64>();
+    assert!((more - root).abs() < 1e-3 * root, "{more} against {root}");
 }
 
 /// pg2 group 5b: passes on the fillets past one straight bead: intermittent lengths (each length
@@ -3883,6 +4365,48 @@ fn pick_by_ray(name: &str, body: &Body, from: [f64; 3], way: [f64; 3]) -> WeldPi
     face(name, hit.face, hit.point)
 }
 
+/// W106, W137: a fillet's penetration is one body with its bead, its root an arc from toe to toe
+/// through the depth s, along a web and round a stud. Legs 4 and s 4: the throat is 4/√2, half the
+/// line between the toes as long, so the circle through both toes and the point 4 from that line has
+/// the radius (4² + 8) / (2·4) = 3 and its centre 1 from the line, towards the corner. The section is
+/// the circle's part past the line: 9·(π - acos(1/3)) + √8 = 20.024, its centroid (2/3)·√8³ / 20.024
+/// past the centre.
+#[test]
+fn a_deep_fillet_s_root_is_rounded_toe_to_toe_and_one_with_its_bead_w137() {
+    let area = 9.0 * (std::f64::consts::PI - (1.0_f64 / 3.0).det_acos()) + 8.0_f64.sqrt();
+    let fillet = |s: f64, line: &[WeldPick]| {
+        saved("fillet", &[("z", 4.0), ("s", s)], vec![("line", line.to_vec())], |s| (s.face, s.size_by_leg) = ("flat".into(), true))
+    };
+    let whole = |s: &WeldSettings, parts: &[(&str, &Body)]| {
+        let got = build_weld(s, parts).unwrap();
+        assert_eq!((got.bodies.len(), got.bodies[0].lumps().unwrap().len()), (1, 1), "{:?}", got.notices);
+        (got.bodies[0].volume_at(1e-9).unwrap(), got.notices)
+    };
+    // a web 40 long
+    let (web, base) = (block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]), block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]));
+    let (w, b) = ([4.0, 0.0, 20.0], [15.0, 0.0, 8.0]);
+    let line = [face("web", face_at(&web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+    let parts = [("web", &web), ("base", &base)];
+    let (v, notices) = whole(&fillet(4.0, &line), &parts);
+    assert!((v - 40.0 * area).abs() < 1e-6 * v, "{v} against {}", 40.0 * area);
+    assert!(!notices.contains(&WeldNotice::PenetrationNotDrawn));
+    // s under the throat 2.83: the bead alone (8 x 40), and the user told
+    let (v, notices) = whole(&fillet(2.5, &line), &parts);
+    assert!((v - 320.0).abs() < 1e-6 * v, "{v}");
+    assert!(notices.iter().any(|n| matches!(n, WeldNotice::PenetrationTooSmall { .. })), "{notices:?}");
+    // round a stud of radius 5 (Pappus): the middle between the toes lies 2 out from its side, the
+    // circle's centre and the centroid from there towards the corner, at 45 degrees
+    let stud = solidcraft_kernel::cylinder([0.0, 0.0, 0.0].into(), UP.into(), 5.0, 40.0).unwrap();
+    let plate = block([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0]);
+    let p = [12.0, 0.0, 0.0];
+    let line = [pick_by_ray("stud", &stud, [100.0, 0.0, 20.0], [-1.0, 0.0, 0.0]), face("plate", face_at(&plate, UP, p), p)];
+    let (v, notices) = whole(&fillet(4.0, &line), &[("stud", &stud), ("plate", &plate)]);
+    let past = 1.0 + 2.0 / 3.0 * 8.0 * 8.0_f64.sqrt() / area;
+    let want = TAU * (7.0 - past / std::f64::consts::SQRT_2) * area;
+    assert!((v - want).abs() < 1e-4 * want, "{v} against {want}");
+    assert!(!notices.contains(&WeldNotice::PenetrationNotDrawn));
+}
+
 #[test]
 fn a_fillet_round_a_stud_runs_closed_whatever_its_face_ends_or_side() {
     use super::fillet_runs_closed;
@@ -5149,6 +5673,50 @@ fn a_staggered_fillet_s_other_side_lies_in_the_gaps_opposite() {
     assert!(near2([near[0].min(far[0]), near[1].max(far[1])], [-20.0, 20.0]) && !near2(near, far), "staggered: {near:?}, {far:?}");
 }
 
+/// W114: both sides on, with both sides of the web picked as well, lays each side once: the same
+/// staggered lengths as one side picked (2 of 10 at a pitch of 20 a side, legs 5: 40 long in all,
+/// 12.5 across), where each side was laid again in its own gaps, twice the bead. And two webs, each
+/// picked on one side: each web's two sides lie in the gaps opposite, 30 of its 40 a side and the
+/// whole 40 together, whichever way its foot's edges run.
+#[test]
+fn staggered_lengths_on_two_joints_do_not_double_up_w114() {
+    let x = [1.0, 0.0, 0.0];
+    let top = |base: &Body, at: f64| face("base", face_at(base, UP, [at, 0.0, 8.0]), [at, 0.0, 8.0]);
+    let side = |name: &str, web: &Body, at: f64| face(name, face_at(web, x, [at, 0.0, 20.0]), [at, 0.0, 20.0]);
+    let weld = |line: Vec<WeldPick>, parts: &[(&str, &Body)]| {
+        let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
+            (s.face, s.size_by_leg, s.both_sides, s.staggered) = ("flat".into(), true, true, true);
+            s.spans = Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 20.0 });
+        });
+        let got = build_weld(&s, parts).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!got.notices.iter().any(|n| matches!(n, WeldNotice::OtherSideNotBuilt { .. })), "{:?}", got.notices);
+        got.bodies.iter().flat_map(|b| b.lumps().unwrap()).collect::<Vec<Body>>()
+    };
+    let volume = |beads: &[Body]| beads.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    // the lengths in the gaps opposite, beside a web from x = `from` to `to`
+    let staggered = |beads: &[Body], [from, to]: [f64; 2]| {
+        let beside = |lo: f64| {
+            let here = |b: &&Body| b.exact_bounds().is_ok_and(|b| b.min.x > lo - 1e-6 && b.max.x < lo + 5.0 + 1e-6);
+            reach_along(&beads.iter().filter(here).cloned().collect::<Vec<Body>>(), 1)
+        };
+        let (left, right) = (beside(from - 5.0), beside(to));
+        assert!((left[1] - left[0] - 30.0).abs() < 1e-6 && (right[1] - right[0] - 30.0).abs() < 1e-6, "{left:?}, {right:?}");
+        assert!(near2([left[0].min(right[0]), left[1].max(right[1])], [-20.0, 20.0]), "{left:?}, {right:?}");
+    };
+
+    let [web, base] = web_on_base(false);
+    let beads = weld(vec![side("web", &web, -4.0), side("web", &web, 4.0), top(&base, -15.0)], &[("web", &web), ("base", &base)]);
+    assert!((volume(&beads) - 12.5 * 40.0).abs() < 1e-3, "both sides picked: {}", volume(&beads));
+    staggered(&beads, [-4.0, 4.0]);
+
+    let (a, b) = (block([-20.0, -20.0, 8.0], [-12.0, 20.0, 40.0]), block([12.0, -20.0, 8.0], [20.0, 20.0, 40.0]));
+    let line = vec![side("a", &a, -20.0), top(&base, -28.0), side("b", &b, 12.0), top(&base, 0.0)];
+    let beads = weld(line, &[("a", &a), ("b", &b), ("base", &base)]);
+    assert!((volume(&beads) - 12.5 * 80.0).abs() < 1e-3, "two webs: {}", volume(&beads));
+    staggered(&beads, [-20.0, -12.0]);
+    staggered(&beads, [12.0, 20.0]);
+}
+
 /// The volume of `bodies` on the side of the plane through `at` square to `normal` it points to
 /// (`positive`) or away from.
 fn volume_beside(bodies: &[Body], at: [f64; 3], normal: [f64; 3], positive: bool) -> f64 {
@@ -5181,6 +5749,105 @@ fn a_fillet_s_start_and_last_end_take_their_own_shapes() {
     assert!(lower < upper - 1.0 && (upper - 12.5 * 20.0).abs() < 1e-6, "from y = -20: {lower}, {upper}");
     let turned = halves(20.0);
     assert!((turned[0] - upper).abs() < 1e-6 && (turned[1] - lower).abs() < 1e-6, "from y = 20: {turned:?}");
+}
+
+/// W123: a whole fillet tapered at its start and rounded at its last end, along one side of a post
+/// 20 square and round its corner along the next, each corner whose edges may run either way, from
+/// a start saved at either end. Legs 5: 12.5 across, 5/√2 high, 5 wide. A taper is as long as the
+/// bead is high, its section the square of the way along it: two thirds of it lost, 29.46 mm³. A
+/// rounded end is 5 long, its section x(2 - x): one third lost, 20.83 mm³. Each is lost off the
+/// 10 mm at its own end (125 mm³ square), and nothing where the pieces it is laid in meet.
+#[test]
+fn a_fillet_round_a_corner_has_its_start_and_last_end_each_at_its_own_end_w123() {
+    let (post, base) = (block([-10.0, -10.0, 8.0], [10.0, 10.0, 40.0]), block([-30.0, -30.0, 0.0], [30.0, 30.0, 8.0]));
+    let parts = [("post", &post), ("base", &base)];
+    let on = |normal: [f64; 3], p: [f64; 3]| face("post", face_at(&post, normal, p), p);
+    let top = |p: [f64; 3]| face("base", face_at(&base, UP, p), p);
+    let volume = |bodies: &[Body]| bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum::<f64>();
+    let (taper, round) = (12.5 * 5.0 / 2.0_f64.sqrt() * 2.0 / 3.0, 12.5 * 5.0 / 3.0);
+    for k in [-1.0, 1.0] {
+        // along x = -10, then along y = 10 k; the free ends at (-10, -10 k) and (10, 10 k)
+        let line = vec![
+            on([-1.0, 0.0, 0.0], [-10.0, 0.0, 20.0]),
+            top([-20.0, 0.0, 8.0]),
+            on([0.0, k, 0.0], [0.0, 10.0 * k, 20.0]),
+            top([0.0, 20.0 * k, 8.0]),
+        ];
+        let weld = |ends: &str, last: Option<&str>, start: Option<WeldPick>| {
+            let s = saved("fillet", &[("z", 5.0)], vec![("line", line.clone())], |s| {
+                (s.face, s.size_by_leg, s.ends, s.last_end) = ("flat".into(), true, ends.into(), last.map(Into::into));
+                if let Some(start) = start {
+                    s.picks.insert("start".into(), vec![start]);
+                }
+            });
+            let bodies = built(&s, &parts);
+            let tips = [[0.0, -k, 0.0], [1.0, 0.0, 0.0]].map(|way| volume_beside(&bodies, [0.0; 3], way, true));
+            (bodies.len(), volume(&bodies), tips)
+        };
+        let (_, square, tips) = weld("square", None, None);
+        assert!(near2(tips, [125.0; 2]), "corner {k}: square {tips:?}");
+        let ends = [on([0.0, -k, 0.0], [0.0, -10.0 * k, 20.0]), on([1.0, 0.0, 0.0], [10.0, 0.0, 20.0])];
+        for (start, lost) in ends.into_iter().zip([[taper, round], [round, taper]]) {
+            let (count, all, tips) = weld("tapered", Some("rounded"), Some(start));
+            let what = format!("corner {k}, lost {lost:?}: {tips:?}, {all} of {square}");
+            assert_eq!(count, 1, "{what}");
+            assert!((125.0 - tips[0] - lost[0]).abs() < 0.1 && (125.0 - tips[1] - lost[1]).abs() < 0.1, "{what}");
+            assert!((square - all - taper - round).abs() < 0.2, "{what}");
+        }
+    }
+}
+
+/// W123: the same along one straight joint built whole, with no From/To: the taper at the end the
+/// saved start touches, 29.46 mm³ of the 250 mm³ of its half (the web's 40 foot, legs 5), the
+/// rounded end at the other, 20.83 mm³ of its half.
+#[test]
+fn a_whole_fillet_s_start_end_is_at_its_saved_start_w123() {
+    let [web, base] = web_on_base(false);
+    let parts = [("web", &web), ("base", &base)];
+    let (taper, round) = (12.5 * 5.0 / 2.0_f64.sqrt() * 2.0 / 3.0, 12.5 * 5.0 / 3.0);
+    for end in [-20.0_f64, 20.0] {
+        let p = [0.0, end, 20.0];
+        let mut s = intermittent(&web, &base, ["web", "base"], WeldSpans { count: 1, length_mm: 10.0, pitch_mm: 25.0 }, false);
+        (s.spans, s.ends, s.last_end) = (None, "tapered".into(), Some("rounded".into()));
+        s.picks.insert("start".into(), vec![face("web", face_at(&web, [0.0, end.signum(), 0.0], p), p)]);
+        let bodies = built(&s, &parts);
+        let halves = [end.signum(), -end.signum()].map(|way| volume_beside(&bodies, [0.0; 3], [0.0, way, 0.0], true));
+        assert!((250.0 - halves[0] - taper).abs() < 0.1 && (250.0 - halves[1] - round).abs() < 0.1, "from y = {end}: {halves:?}");
+    }
+}
+
+/// W123: the curved builder takes a weld whose two ends differ, each at its own end: a post on a
+/// round along two of its sides, its free ends at (20, -20) and (-20, 20), from the face at either.
+#[test]
+fn a_curved_fillet_s_start_and_last_end_are_each_at_its_own_end_w123() {
+    use solidcraft_kernel::bead::End;
+    let round = solidcraft_kernel::cylinder([0.0, -100.0, 0.0].into(), [0.0, 1.0, 0.0].into(), 60.0, 200.0).unwrap();
+    let post = solidcraft_kernel::boolean(&block([-20.0, -20.0, 0.0], [20.0, 20.0, 100.0]), &round, BoolOp::Cut).unwrap().unwrap();
+    let parts = [("post", &post), ("seat", &round)];
+    let on_round = |q: [f64; 3]| (q[2] - (3600.0 - q[0] * q[0]).sqrt()).abs() < 1e-3;
+    let mut line = foot_picks("post", &post, |q| (q[0] - 20.0).abs() < 1e-6 && on_round(q));
+    line.extend(foot_picks("post", &post, |q| (q[1] - 20.0).abs() < 1e-6 && on_round(q)));
+    for (normal, at, tapered) in [([0.0, -1.0, 0.0], [0.0, -20.0, 80.0], [20.0, -20.0]), ([-1.0, 0.0, 0.0], [-20.0, 0.0, 80.0], [-20.0, 20.0])] {
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", line.clone())], |s| {
+            (s.face, s.ends, s.last_end) = ("flat".into(), "tapered".into(), Some("rounded".into()));
+            s.picks.insert("start".into(), vec![face("post", face_at(&post, normal, at), at)]);
+        });
+        assert!(super::curved::chosen(&s, &parts), "chosen up front");
+        let roots = super::curved_joint_roots(&s, &parts).expect("a joint for the curved builder");
+        let mut free = Vec::new();
+        for (root, ends) in roots.iter().zip(super::curved_joint_ends(&s, &parts, &roots)) {
+            let curve = post.edge_curve(root.edge).unwrap();
+            for (t, shape) in curve.interval().into_iter().zip(ends.shapes) {
+                let p = curve.point(t).unwrap();
+                free.extend(shape.map(|shape| ([p.x, p.y], shape)));
+            }
+        }
+        assert_eq!(free.len(), 2, "two free ends: {free:?}");
+        for (p, shape) in free {
+            let there = (p[0] - tapered[0]).abs() < 1e-3 && (p[1] - tapered[1]).abs() < 1e-3;
+            assert_eq!(shape, if there { End::Taper } else { End::Round }, "at {p:?}, tapered at {tapered:?}");
+        }
+    }
 }
 
 /// 6c: an edge weld's ends are shaped (they were left square whatever was set): along plates 30

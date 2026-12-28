@@ -35,11 +35,11 @@
 //! below: the parts overlap) and hold the whole bottom loop: no edge of the floor
 //! within the zone tolerance of the loop (the gap added when the parts do not touch), and no loop of
 //! the floor inside it. A gap between the parts is not filled: the weld stands on the top part's
-//! bottom face, and [`Plug::gap`] names the gap for a notice (Alexander, 26 Nov).
+//! bottom face, and [`Plug::gap`] names the gap for a notice (AlexanderMech, 26 Nov).
 //!
 //! Where nothing lies under the hole but the part below stands in it (a tab through its slot,
-//! reaching out past the bottom face), there is no floor: the fill is the clearance round the
-//! part, through the plate, flush or partly (Alexander, 19 Dec, F12).
+//! reaching out past the bottom face, or no deeper than the plate), there is no floor: the fill is the clearance round the
+//! part, through the plate, flush or partly (AlexanderMech, 19 Dec, F12).
 //!
 //! # Not covered
 //!
@@ -529,7 +529,7 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
 }
 
 /// Whether `b` stands in the hole whose bottom loop is `bottom_loop` (a tab in its slot, F12): it
-/// reaches out past the bottom face, down, and shares volume with the hole's prism up to the top
+/// reaches out past the bottom face, down, or no higher than the plate, and shares volume with the hole's prism up to the top
 /// face. shortcut: a failed intersection reads as no shared volume, like weld_build's shared
 /// volume; upgrade if a tab is ever missed so.
 fn stands_in(t: &Body, b: &Body, bottom_loop: &[usize], up: [f64; 3], at: [f64; 3], thickness: f64, tol: f64) -> Result<bool> {
@@ -540,7 +540,7 @@ fn stands_in(t: &Body, b: &Body, bottom_loop: &[usize], up: [f64; 3], at: [f64; 
     let high: f64 = (0..3).map(|i| ((if up[i] > 0.0 { hi[i] } else { lo[i] }) - at[i]) * up[i]).sum();
     // a tab proud of the top too is read from the side it reaches farther out of, so its slot is
     // listed once (TS05)
-    if low >= -tol || high - thickness > -low {
+    if high - thickness > tol - low {
         return Ok(false);
     }
     let prism = profiles::extrude_curves(&curves(t, bottom_loop)?, up, thickness, true)?;
@@ -552,7 +552,10 @@ fn stands_in(t: &Body, b: &Body, bottom_loop: &[usize], up: [f64; 3], at: [f64; 
         return Ok(false);
     }
     let common = solidcraft_kernel::boolean(&prism, b, BoolOp::Intersect).ok().flatten();
-    Ok(common.is_some_and(|c| c.volume_at(1e-9).unwrap_or(0.0) > tol))
+    let shares = common.is_some_and(|c| c.volume_at(1e-9).unwrap_or(0.0) > tol);
+    // (a part no deeper than the plate that leaves nothing of the hole, a plug weld made a body, is
+    // no tab: W140)
+    Ok(shares && (low < -tol || matches!(solidcraft_kernel::boolean(&prism, b, BoolOp::Cut), Ok(Some(_)))))
 }
 
 /// The gap under the hole, once the floor is found flat, square and holding the whole bottom loop.

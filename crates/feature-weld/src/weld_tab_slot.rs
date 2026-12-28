@@ -168,7 +168,9 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
         })
     };
     let depth = tab_depth()?.map_or(depth, |t| depth.min(t));
-    Ok(Some(TabInSlot { plane, normal, hole, tab: tab_region.clone(), depth }))
+    // (a pipe's end by its outline: its bore is no clearance to fill)
+    let tab = Region2 { outer: tab_region.outer.clone(), holes: Vec::new() };
+    Ok(Some(TabInSlot { plane, normal, hole, tab, depth }))
 }
 
 /// How far off the slot's edge the plate's thickness is read when the gap's edge was picked (mm).

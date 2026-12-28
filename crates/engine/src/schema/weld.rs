@@ -421,12 +421,12 @@ mod tests {
         assert!(alone["why"].as_str().is_some_and(|why| why.contains("joins nothing")), "{alone}");
     }
     /// W83: a built weld's notices reach weld.status in the builder's words: a spot on two sheets
-    /// 0.5 mm apart builds and says the sheet before the lower one ends 0.50 mm short of it.
+    /// 0.15 mm apart builds and says the sheet before the lower one ends 0.15 mm short of it.
     #[test]
     fn weld_status_tells_a_built_welds_notices() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
         s.execute("solid.box", &json!({"length":40,"width":40,"height":1.5,"corner":[-20,-20,0],"operation":"new","body_name":"Lower"})).unwrap();
-        s.execute("solid.box", &json!({"length":40,"width":40,"height":1,"corner":[-20,-20,2],"operation":"new","body_name":"Upper"})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":40,"height":1,"corner":[-20,-20,1.65],"operation":"new","body_name":"Upper"})).unwrap();
         let state = s.model.state();
         let top_at = |name: &str, z: f64| {
             state
@@ -439,7 +439,7 @@ mod tests {
                 .find(|h| (h.point[2] - z).abs() < 1e-6)
                 .unwrap()
         };
-        let (upper_top, lower_top) = (top_at("Upper", 3.0), top_at("Lower", 1.5));
+        let (upper_top, lower_top) = (top_at("Upper", 2.65), top_at("Lower", 1.5));
         let weld = json!({"weld_type":"spot","size":{"d":5},"picks":{
             "point":[{"face":upper_top.point,"body":"Upper","index":upper_top.face}],
             "area":[{"face":lower_top.point,"body":"Lower","index":lower_top.face}]
@@ -451,7 +451,7 @@ mod tests {
         let entry = &reply["welds"][0];
         assert_eq!(entry["status"], "built", "{reply}");
         let notices = entry["notices"].as_array().unwrap_or_else(|| panic!("no notices: {reply}"));
-        assert!(notices.iter().any(|n| n.as_str().is_some_and(|t| t.contains("0.50 mm") && t.contains("off the sheet before it"))), "{reply}");
+        assert!(notices.iter().any(|n| n.as_str().is_some_and(|t| t.contains("0.15 mm") && t.contains("off the sheet before it"))), "{reply}");
         assert_eq!(s.execute("weld.status", &json!({"id":id})).unwrap()["welds"][0]["notices"].as_array().map(Vec::len), Some(notices.len()));
     }
     /// #24180 W19: a built weld's notices the panel words come back as notes, a code and its
@@ -851,6 +851,75 @@ mod tests {
         off.picks.insert("line".into(), vec![pick]);
         solidcraft_doc::weld_path::chain_edge_picks(&mut off, &state);
         assert_eq!(indices(&off), [front], "off: the pick alone");
+    }
+
+    /// B3-11, B47-U4: Tangent Chain on picked faces. A block 40 × 20 × 10 on a plate, rounded 5 at its
+    /// upright edge at (40, 0), legs 3 flat (4.5 mm²). Its front face, with the plate or alone, goes
+    /// on round the corner as its foot edge does: 35 + 15 straight and a quarter turn at radius
+    /// 5 + 3 / 3 (Pappus), 4.5 · (50 + 6 π / 2) = 267.41. Off: the front alone, 4.5 · 35 = 157.5.
+    #[test]
+    fn weld_tangentchain_on_faces_goes_round_the_foot() {
+        // each weld on a fresh design, so two on one joint are not refused as one place
+        let volume = |plate: bool, chain: bool| -> f64 {
+            let mut s = Session::default();
+            for (name, corner, size) in [("Plate", [-20, -20, -5], [80, 60, 5]), ("Block", [0, 0, 0], [40, 20, 10])] {
+                let [length, width, height] = size;
+                let mut solid = json!({"corner":corner,"length":length,"width":width,"height":height,"body_name":name});
+                (solid["operation"], solid["touching"]) = (json!("new_body"), json!("separate"));
+                s.execute("solid.box", &solid).unwrap();
+            }
+            s.execute("solid.fillet", &json!({"body":"Block","edges":[[40, 0, 5]],"radius":5})).unwrap();
+            let state = s.world_state().unwrap();
+            let face = |name: &str, p: [f64; 3]| {
+                let index = state.body(name).unwrap().body.face_within(p.into(), 1e-6).unwrap().unwrap();
+                json!({"face":p,"body":name,"index":index})
+            };
+            let mut line = vec![face("Block", [17.5, 0.0, 5.0])];
+            if plate {
+                line.push(face("Plate", [-10.0, -10.0, 0.0]));
+            }
+            let weld = json!({"weld_type":"fillet","size":{"z":3},"face":"flat","tangent_chain":chain,"picks":{"line":line}});
+            s.execute("weld.create", &weld).unwrap();
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            shown.bodies.iter().filter(|b| b.name.starts_with("W1")).map(|b| b.body.volume_at(1e-6).unwrap()).sum()
+        };
+        let round = 4.5 * (50.0 + 6.0 * std::f64::consts::FRAC_PI_2);
+        for (plate, chain, want) in [(true, true, round), (false, true, round), (true, false, 157.5)] {
+            let got = volume(plate, chain);
+            assert!((got - want).abs() <= 1e-3 * want, "plate {plate}, chain {chain}: {got}, by hand {want}");
+        }
+    }
+
+    /// Tangent Chain past another part: the block and plate of the test above, legs 3 flat (4.5 mm²), a rib 10 high against
+    /// the block. All along its side (y 5 to 20) it covers that edge: the front clicked brings the round corner alone,
+    /// 4.5 · (35 + 6 π / 2) = 199.91. On x 15 to 20 of the front it covers that edge's middle: the side clicked brings the
+    /// corner and the front, bare under the rib, 4.5 · (15 + 6 π / 2 + 35 - 5) = 244.91.
+    #[test]
+    fn weld_tangentchain_leaves_out_what_another_part_covers() {
+        let round = 6.0 * std::f64::consts::FRAC_PI_2;
+        let cases = [
+            ([40, 5, 0], [20, 15, 10], [17.5, 0.0, 0.0], 2, 4.5 * (35.0 + round)),
+            ([15, -10, 0], [5, 10, 10], [40.0, 12.5, 0.0], 3, 4.5 * (45.0 + round)),
+        ];
+        for (corner, size, click, picks, want) in cases {
+            let mut s = Session::default();
+            for (name, corner, size) in [("Rib", corner, size), ("Plate", [-20, -20, -5], [100, 60, 5]), ("Block", [0, 0, 0], [40, 20, 10])] {
+                let [length, width, height] = size;
+                let mut solid = json!({"corner":corner,"length":length,"width":width,"height":height,"body_name":name});
+                (solid["operation"], solid["touching"]) = (json!("new_body"), json!("separate"));
+                s.execute("solid.box", &solid).unwrap();
+            }
+            s.execute("solid.fillet", &json!({"body":"Block","edges":[[40, 0, 5]],"radius":5})).unwrap();
+            let state = s.world_state().unwrap();
+            let index = state.body("Block").unwrap().body.nearest_edge(click.into(), 1e-6).unwrap().unwrap().0;
+            let line = json!([{"edge":click,"body":"Block","index":index}]);
+            let weld = json!({"weld_type":"fillet","size":{"z":3},"face":"flat","tangent_chain":true,"picks":{"line":line}});
+            s.execute("weld.create", &weld).unwrap();
+            assert_eq!(s.doc.welds[0].settings.picks["line"].len(), picks, "rib at {corner:?}: the edges with an open stretch");
+            let shown = s.with_weld_beads(s.world_state().unwrap());
+            let got: f64 = shown.bodies.iter().filter(|b| b.name.starts_with("W1")).map(|b| b.body.volume_at(1e-6).unwrap()).sum();
+            assert!((got - want).abs() <= 1e-3 * want, "rib at {corner:?}: {got}, by hand {want}");
+        }
     }
 
     /// FP06, FP30: Tangent Chain on a floating weld given by command, one curve named: a line 40

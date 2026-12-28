@@ -268,6 +268,19 @@ pub(crate) fn revolved_groove_fill(picks: [&GroovePick<'_>; 2], options: &FillOp
         for s in walls.iter_mut().flatten() {
             *s = swapped(s, x, y).ok_or(GrooveRefusal::Invalid("an arc of the section the kernel cannot place"))?;
         }
+        // a pipe or a bar let into the hole, its round side the wall, runs on past the plate: its wall
+        // ends level with the other's root (a disc's, no larger than its face, slopes to it)
+        for (k, (pick, chain)) in picks.into_iter().zip(&chains).enumerate() {
+            let area = |f: usize| pick.part.face_area(f).ok().flatten().unwrap_or(0.0);
+            let Some(level) = walls[1 - k].last().map(|s| ends(s).1.y) else { continue };
+            if let [side] = *chain.faces()
+                && area(side) > area(pick.outer)
+                && let [Seg2::Line { b, .. }] = walls[k].as_mut_slice()
+                && b.y < level
+            {
+                b.y = level;
+            }
+        }
         (Plane { origin: v(origin), x: v(radial.map(|c| c * x)), y: v(axis.map(|c| c * y)) }, Vec2::new(0.0, 1.0))
     } else {
         // welded from the bore (the toe nearer the axis than the root): the section mirrored

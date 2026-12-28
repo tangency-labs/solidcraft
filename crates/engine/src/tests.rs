@@ -293,7 +293,8 @@ mod weld_tests {
     fn a_weld_picked_by_an_edge_follows_its_moved_part_and_a_lost_one_is_not_converted() {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
-        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem","name":"stem"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem","name":"stem"}))
+            .unwrap();
         let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
         let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
         s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
@@ -357,7 +358,7 @@ mod weld_tests {
         assert!(((at[0] * at[0] + at[1] * at[1]).sqrt() - 20.0).abs() < 1e-6 && at[2].abs() < 1e-6, "on the rim: {at:?}");
         assert!(pick.name.as_deref().is_some_and(|n| !n.is_empty()), "saved named: {pick:?}");
     }
-    /// WS1 (weld test guide; Alexander 18 Dec): a weld on a sheet is hidden while the sheet is
+    /// WS1 (weld test guide; AlexanderMech 18 Dec): a weld on a sheet is hidden while the sheet is
     /// unfolded flat, says so (not "lost"), is not converted to a body then, and is back after the
     /// refold (weldflathidden).
     #[test]
@@ -593,6 +594,48 @@ mod weld_tests {
         assert_eq!((s.world_state().unwrap().bodies.len(), beads(&s)), (2, 1), "one undo step each");
         assert!(s.doc.weld_bodies.is_empty());
     }
+    /// W137: a fillet with a throat 4, and 6 with its penetration, is one body with its root. The
+    /// texture lies on its flat face as on the same weld without a root, 100 long and 8 from toe to
+    /// toe (twice the throat), and on its ends, not on the curved root; so too once it is a body.
+    #[test]
+    fn the_root_of_a_deep_fillet_has_no_texture_and_leaves_its_face_s_alone() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let state = s.world_state().unwrap();
+        let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+            let body = &state.body(name).unwrap().body;
+            let index = (0..body.face_count())
+                .find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
+                .unwrap();
+            json!({"face":p,"body":name,"index":index})
+        };
+        let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+        s.execute("weld.create", &json!({"weld_type":"fillet","process":"135","face":"flat","size":{"a":4,"s":6},"picks":{"line":line}})).unwrap();
+        let check = |bead: &solidcraft_doc::ModelBody, s: &Session| {
+            let (mesh, course) = (bead.mesh(), s.weld_course(&bead.name).unwrap());
+            let strips = crate::weld_beads::along(&mesh, &course);
+            let curved: Vec<u32> = (0..bead.body.face_count()).filter(|&f| bead.body.planar_face(f).is_none()).map(|f| f as u32).collect();
+            assert!(!curved.is_empty(), "the root is rounded");
+            assert_eq!(strips.widths.len(), bead.body.face_count() - curved.len());
+            assert!(strips.widths.values().all(|w| (w - 8.0).abs() < 1e-3), "{:?}", strips.widths);
+            assert_eq!(strips.corners.len(), mesh.triangles.len());
+            assert!(strips.corners.iter().zip(&mesh.tri_face).all(|(at, f)| at.is_none() == curved.contains(f)));
+            // along the flat face, the one whose normal lies square to the run
+            let top = (0..bead.body.face_count()).find(|&f| bead.body.face_plane_normal(f).ok().flatten().is_some_and(|n| n.value[0].abs() < 0.5));
+            let on = strips.corners.iter().zip(&mesh.tri_face).filter(|(_, f)| Some(**f as usize) == top);
+            let along: Vec<f32> = on.filter_map(|(at, _)| *at).flatten().map(|[s, _]| s).collect();
+            let (lo, hi) = along.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
+            assert!((hi - lo - 100.0).abs() < 1e-2, "{lo} to {hi}");
+        };
+        let shown = s.with_weld_beads(s.world_state().unwrap());
+        assert_eq!(shown.bodies.len(), 3, "the root is no body of its own");
+        check(&shown.bodies[2], &s);
+        s.execute("weld.to_bodies", &json!({})).unwrap();
+        let world = s.world_state().unwrap();
+        check(&world.bodies[2], &s);
+    }
+
     #[test]
     fn weld_beads_are_drawn_weld_blue_hidden_by_their_eyes_and_never_bodies() {
         let mut s = Session::default();

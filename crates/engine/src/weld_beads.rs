@@ -13,7 +13,30 @@ use solidcraft_kernel::api::record::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
-pub use cad_geom::strip::{Course, Strips, along, dome, strips};
+pub use cad_geom::strip::{Strips, dome, strips};
+
+/// What a bead's own mesh does not tell of how its process's texture lies on it ([`along`]).
+pub struct Course {
+    /// The path the texture runs along, where the bead's faces do not tell it ([`run_of`]).
+    run: Option<cad_geom::strip::Course>,
+    /// The parts a deep fillet's root is fused into, each with its box ([`fused_into`]).
+    parts: Vec<(Aabb3, Body)>,
+}
+
+/// Where the texture of the bead drawn as `mesh` lies, with its `course`. The faces of a root fused
+/// into the parts, the curved ones that lie for the most part in them, get none (W137): no process
+/// marks the metal in there, and the face over them is laid out as if they were not there.
+pub fn along(mesh: &solidcraft_geom::Mesh, course: &Course) -> Strips {
+    if let Some(run) = &course.run {
+        return cad_geom::strip::along(mesh, run);
+    }
+    let in_a_part = |p: Vec3| {
+        course.parts.iter().any(|(bounds, part)| {
+            !apart(bounds, &Aabb3 { min: p, max: p }, 0.0) && part.classify_point(p).is_ok_and(|c| c != solidcraft_kernel::PointClass::Outside)
+        })
+    };
+    cad_geom::strip::strips_without(mesh, |points| 2 * points.iter().filter(|p| in_a_part(**p)).count() > points.len())
+}
 
 /// The colour the beads of `settings` are shown in ([`solidcraft_doc::weld_process::bead_colour`]):
 /// the weld's own (W68), else the `standard` one, weld blue where none is set.
@@ -354,8 +377,11 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
     };
     let beads = beads.iter().map(moved).collect::<Option<Vec<_>>>()?;
     let course = built.course.as_ref().map(|c| {
-        let up = apply_point(&m, c.up) - apply_point(&m, Vec3::ZERO);
-        Arc::new(Course { path: c.path.iter().map(|p| apply_point(&m, *p)).collect(), up, half: c.half })
+        let run = c.run.as_ref().map(|run| {
+            let up = apply_point(&m, run.up) - apply_point(&m, Vec3::ZERO);
+            cad_geom::strip::Course { path: run.path.iter().map(|p| apply_point(&m, *p)).collect(), up, half: run.half }
+        });
+        Arc::new(Course { run, parts: fused_into(&built.settings, now) })
     });
     Some(Built {
         model: now.clone(),
@@ -373,13 +399,32 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
 
 /// The path a weld's texture runs along, for a weld whose bead is several bodies and lengths of one
 /// run: a seam's. None for the others, whose beads tell it themselves ([`strips`]).
-fn course(settings: &WeldSettings, model: &ModelState) -> Option<Arc<Course>> {
+fn run_of(settings: &WeldSettings, model: &ModelState) -> Option<cad_geom::strip::Course> {
+    let parts: Vec<(&str, &Body)> = model.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     if settings.weld_type != "seam" {
         return None;
     }
     let (path, up) = solidcraft_doc::weld_build::seam_run(settings, &parts)?;
     let half = settings.size.get("w")? / 2.0;
-    Some(Arc::new(Course { path: path.into_iter().map(Vec3::from).collect(), up: up.into(), half }))
+    Some(cad_geom::strip::Course { path: path.into_iter().map(Vec3::from).collect(), up: up.into(), half })
+}
+
+/// The [`Course`] of the weld `settings` on `model`; none where its beads tell all of it themselves.
+fn course(settings: &WeldSettings, model: &ModelState) -> Option<Arc<Course>> {
+    let (run, parts) = (run_of(settings, model), fused_into(settings, model));
+    (run.is_some() || !parts.is_empty()).then(|| Arc::new(Course { run, parts }))
+}
+
+/// The parts of `model` the root of the fillet `settings` may lie in, each with its box: those at
+/// its picks and beside them. Empty for a weld with no penetration given (s).
+fn fused_into(settings: &WeldSettings, model: &ModelState) -> Vec<(Aabb3, Body)> {
+    if settings.weld_type != "fillet" || !settings.size.contains_key("s") {
+        return Vec::new();
+    }
+    let picked: BTreeSet<&str> = settings.picks.values().flatten().filter_map(|p| p.body.as_deref()).collect();
+    let boxed: Vec<(&ModelBody, Aabb3)> = model.bodies.iter().filter_map(|b| Some((b, b.body.exact_bounds().ok()?))).collect();
+    let own: Vec<Aabb3> = boxed.iter().filter(|(b, _)| picked.contains(b.name.as_str())).map(|(_, bounds)| *bounds).collect();
+    boxed.into_iter().filter(|(_, bounds)| own.iter().any(|o| !apart(o, bounds, CLEAR_MM))).map(|(b, bounds)| (bounds, b.body.clone())).collect()
 }
 
 /// The box round box `b` moved by `m`.
@@ -1544,8 +1589,10 @@ impl Session {
     pub fn weld_course(&self, name: &str) -> Option<Arc<Course>> {
         // (a bead that is a body now: its weld's path on the parts as they are)
         if let Some(weld) = self.weld_copied_in(name) {
-            let world = self.world_state().ok()?;
-            return course(&weld.settings, &world);
+            // (converted beads are no parts a root is fused into, least of all this one's own body)
+            let mut parts = (*self.world_state().ok()?).clone();
+            parts.bodies.retain(|b| self.weld_copied_in(&b.name).is_none());
+            return course(&weld.settings, &parts);
         }
         let held = self.weld_beads.lock().ok()?;
         held.built.values().find(|b| b.beads.as_ref().is_ok_and(|v| v.iter().any(|bead| bead.name == name)))?.course.clone()
