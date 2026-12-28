@@ -412,12 +412,87 @@ pub struct ContactReadings {
     kept_short: KeptShort,
     /// Where a vertex beside a seam goes ([`Self::on_loose_edges`]).
     loose_edges: LooseEdges,
+    /// How a ball on a tilted tube of its own radius is cut ([`Self::tilted_tubes`]).
+    tilted_tubes: TiltedTubes,
     /// Whether a plane and a cylinder coincide only where one of the two faces lies along the
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
     grazes: Grazes,
     /// ([`Self::without_lines_beside`])
     drops_lines_beside: bool,
+}
+
+/// Whether a ball centred on the axis of an obliquely swept circle of its own radius is cut along
+/// their two exact great circles (`surface::ball_extrusion`, not upstream,
+/// tangency-labs/solidcraft#35904), and whether an operation met such a pair. The general
+/// intersection gets through some of these pairs and the circles through others, so an operation
+/// is done with the circles only where it is refused without ([`Self::met`]). A clone notes into
+/// the same record.
+#[derive(Clone, Debug, Default)]
+pub struct TiltedTubes {
+    by_circles: bool,
+    met: Arc<AtomicBool>,
+    beside: Arc<Mutex<Vec<BallBeside>>>,
+}
+
+/// A ball that stands out beside a tilted tube of its own radius ([`TiltedTubes`]): a sliver on
+/// either side, thickest where the tube's section square to its axis is narrowest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BallBeside {
+    /// The ball's centre.
+    pub center: [f64; 3],
+    /// Its radius, and the tube's.
+    pub radius: f64,
+    /// From the centre to the middle of one sliver, halfway from the tube's side to the ball's
+    /// where that is most. The other sliver's middle is as far the other way.
+    pub out: [f64; 3],
+}
+
+impl TiltedTubes {
+    /// Such pairs are cut along the two circles.
+    #[must_use]
+    pub fn by_circles() -> Self {
+        Self::default().along_circles()
+    }
+
+    /// As these, noting into the same record, with such pairs cut along the two circles.
+    #[must_use]
+    pub fn along_circles(&self) -> Self {
+        Self {
+            by_circles: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such pairs are cut along the two circles ([`Self::by_circles`]).
+    #[must_use]
+    pub const fn takes_circles(&self) -> bool {
+        self.by_circles
+    }
+
+    /// Notes that an operation met such a pair, with its ball.
+    pub fn note(&self, ball: BallBeside) {
+        self.met.store(true, Ordering::Relaxed);
+        let mut beside = self.beside.lock().unwrap_or_else(PoisonError::into_inner);
+        if !beside.contains(&ball) {
+            beside.push(ball);
+        }
+    }
+
+    /// Whether an operation met such a pair.
+    #[must_use]
+    pub fn met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
+    }
+
+    /// The balls of the pairs an operation met.
+    #[must_use]
+    pub fn beside(&self) -> Vec<BallBeside> {
+        self.beside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -756,6 +831,21 @@ impl ContactReadings {
     #[must_use]
     pub const fn kept_short(&self) -> &KeptShort {
         &self.kept_short
+    }
+
+    /// These readings, cutting balls on tilted tubes as `tilted_tubes` says and noting them there.
+    #[must_use]
+    pub fn with_tilted_tubes(self, tilted_tubes: TiltedTubes) -> Self {
+        Self {
+            tilted_tubes,
+            ..self
+        }
+    }
+
+    /// How balls on tilted tubes are cut, and where they are noted.
+    #[must_use]
+    pub const fn tilted_tubes(&self) -> &TiltedTubes {
+        &self.tilted_tubes
     }
 
     /// How points near poles are read.

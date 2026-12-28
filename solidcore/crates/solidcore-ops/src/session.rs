@@ -48,10 +48,11 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
+pub use solidcore::kernel::BallBeside;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, GapClosing,
     Grazes, HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
-    UpstreamFixes,
+    TiltedTubes, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -358,7 +359,8 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let own = CONTACTS.with(|c| c.borrow().clone());
     let readings = readings
         .with_poles(own.poles().clone())
-        .with_kept_short(own.kept_short().clone());
+        .with_kept_short(own.kept_short().clone())
+        .with_tilted_tubes(own.tilted_tubes().clone());
     with_readings(readings, f)
 }
 
@@ -875,6 +877,53 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// `attempt`, an operation that may cut a ball centred on the axis of an obliquely swept circle of
+/// its own radius ([`TiltedTubes`], tangency-labs/solidcraft#35904). The first answer is made by
+/// the general intersection. Where it does not stand (`stands`) and such a pair was met, the
+/// operation runs once more, by `again`, with the pair cut along its two exact great circles, a
+/// later try ([`trying_again`]). That answer is taken where it stands, and the first is kept
+/// otherwise, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` is asked only where such a pair was met, so it can look closer, and is told where the
+/// balls met stand out beside their tubes: an answer can lack one of those slivers and be a valid
+/// body of nearly the right volume. It is to be `true` for
+/// stopped work, which is then passed on and not tried again.
+pub fn settling_tilted_tubes<T>(
+    attempt: impl FnOnce() -> T,
+    again: impl FnOnce() -> T,
+    stands: impl Fn(&T, &[BallBeside]) -> bool,
+) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.tilted_tubes().takes_circles() {
+        return attempt();
+    }
+    let tubes = TiltedTubes::default();
+    let first = with_readings(own.clone().with_tilted_tubes(tubes.clone()), attempt);
+    if !tubes.met() {
+        return first;
+    }
+    // (an attempt this one is part of met them too)
+    for ball in tubes.beside() {
+        own.tilted_tubes().note(ball);
+    }
+    settling_by(
+        first,
+        || {
+            let circles = own.with_tilted_tubes(tubes.along_circles());
+            trying_again(|| with_readings(circles, again))
+        },
+        |r| stands(r, &tubes.beside()),
+    )
+}
+
+/// Whether the operation this thread is in has met a ball centred on the axis of an obliquely swept
+/// circle of its own radius ([`settling_tilted_tubes`]).
+#[must_use]
+pub fn met_a_tilted_tube() -> bool {
+    CONTACTS.with(|c| c.borrow().tilted_tubes().met())
 }
 
 /// `attempt`, an operation that makes one shell, with the narrow gaps in its offset faces' loops

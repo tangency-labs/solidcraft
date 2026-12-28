@@ -9,13 +9,13 @@
 
 pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
 #[cfg(test)]
-pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
+pub(crate) use smlib::{boolean_as_read, possible, refuse_ahead, tries};
 
 mod smlib {
-    use solidcore_ops::session::BallTurn;
+    use solidcore_ops::session::{BallBeside, BallTurn};
     use solidcraft_smlib::{BooleanOp, CheckLevel};
 
-    use crate::body::Body;
+    use crate::body::{Body, PointClass};
     use crate::history::History;
     use crate::native::{
         body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
@@ -23,6 +23,7 @@ mod smlib {
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
+    use solidcore_record::Vec3;
 
     #[cfg(test)]
     thread_local! {
@@ -189,10 +190,23 @@ mod smlib {
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the other ways now, and so is one that may be wrong however it is judged, for two
-            // crossings kept apart
-            let (made, apart) = solidcore_ops::session::noting_grazes(|| attempt(None));
+            // crossings kept apart, or that met a tube and a ball nearly tangent all round and
+            // measures what no cut can or lacks a sliver of one ([`settled_on_tilted_tubes`])
+            let met = std::cell::RefCell::new(Vec::new());
+            let (made, apart) = solidcore_ops::session::noting_grazes(|| {
+                solidcore_ops::session::settling_tilted_tubes(
+                    || attempt(None),
+                    || attempt(None),
+                    |_, beside| {
+                        met.replace(beside.to_vec());
+                        true
+                    },
+                )
+            });
+            let met = met.into_inner();
             match &made {
                 Ok(_) if apart => {}
+                Ok(left) if !met.is_empty() && !(possible(op, left.as_ref(), &[a, b]) && keeps_slivers(op, left.as_ref(), &[a, b], &met)) => {}
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
                     AHEAD.with(|h| {
@@ -205,17 +219,32 @@ mod smlib {
                 Ok(None) => return made,
                 Err(e) if stopped(e) => return made,
                 // the first of the ways below, already made; made again where two crossings were
-                // kept apart, which only the run below notes
-                Err(_) if apart => {}
+                // kept apart or a ball met a tilted tube, which only the run below notes
+                Err(_) if apart || !met.is_empty() => {}
                 Err(_) => refused = Some(made),
             }
         }
-        let made = solidcore_ops::session::settling_grazes(
-            || settled(&[a, b], |turn| refused.take().unwrap_or_else(|| attempt(turn)), passes),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
-            |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
-        );
+        // (the second tries never run one inside the other: the one along a ball's and a tube's circles
+        // is made after all of this has failed, and makes the boolean once, on the ball as it lies;
+        // where a ball met such a tube, it is turned only after that)
+        let grazed = || {
+            solidcore_ops::session::settling_grazes(
+                || {
+                    settled(
+                        &[a, b],
+                        |turn| match refused.take() {
+                            Some(made) => made,
+                            None => attempt(turn),
+                        },
+                        passes,
+                    )
+                },
+                |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || passes(r)),
+                |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || disproved(a, b, op, r.as_ref().map(Option::as_ref)).map(Err)),
+                |r| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), || agrees(a, b, op, r.as_ref().map(Option::as_ref))),
+            )
+        };
+        let made = settled_on_tilted_tubes(op, &[a, b], grazed, attempt, passes);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -224,10 +253,165 @@ mod smlib {
         !body.is_mesh() && body.kernel_record().faces.iter().any(|f| matches!(f.surface, solidcore_record::brep::Surface::Sphere { .. }))
     }
 
+    /// `attempt`, or where its answer fails `passes`, measures what no `op` of `operands` can or
+    /// is wrong about a sliver of a ball beside its tube ([`keeps_slivers`]), `again`, along the exact circles of a ball and an obliquely swept circle of its own radius
+    /// ([`solidcore_ops::session::settling_tilted_tubes`], #35904). Refused where neither gives a
+    /// possible answer: a tube and a ball that are nearly tangent all round can come out as one of
+    /// them alone, a valid body, or as nothing. Along the circles an answer that is only a sliver
+    /// ([`SLIVER`]) is refused too: thinner than the tolerance, those that a ball leaves beside its tube can be missing.
+    ///
+    /// Only where the circles give no such answer either is one whole ball turned about its centre
+    /// ([`settled`] leaves it to this): beside its tube a turned ball can be cut along the wrong one
+    /// of the two circles, a sliver off, or lose its cap past the tube's end, and pass every check.
+    fn settled_on_tilted_tubes(
+        op: BoolOp,
+        operands: &[&Body],
+        attempt: impl FnOnce() -> Result<Option<Body>>,
+        again: impl Fn(Option<BallTurn>) -> Result<Option<Body>>,
+        passes: impl Fn(&Result<Option<Body>>) -> bool,
+    ) -> Result<Option<Body>> {
+        if !operands.iter().any(|b| has_ball_face(b)) {
+            return attempt();
+        }
+        let met = std::cell::RefCell::new(Vec::new());
+        let possible = |r: &Result<Option<Body>>, beside: &[BallBeside]| {
+            r.as_ref().map_or(true, |made| possible(op, made.as_ref(), operands) && keeps_slivers(op, made.as_ref(), operands, beside))
+        };
+        let unread = |r: &Result<Option<Body>>, look: &dyn Fn() -> bool| leaving_no_form(r.as_ref().ok().and_then(Option::as_ref), look);
+        let along_circles = || sure_of_slivers(again(None), operands);
+        let made = solidcore_ops::session::settling_tilted_tubes(attempt, along_circles, |r, beside| {
+            met.replace(beside.to_vec());
+            unread(r, &|| passes(r) && possible(r, beside))
+        });
+        let met = met.into_inner();
+        let made = if !met.is_empty() && operands.iter().any(|b| is_whole_ball(b)) {
+            solidcore_ops::session::settling_turned_balls(
+                made,
+                |turn| sure_of_slivers(again(Some(turn)), operands),
+                |r| unread(r, &|| passes(r) && possible(r, &met)),
+            )
+        } else {
+            made
+        };
+        if !met.is_empty() && !unread(&made, &|| possible(&made, &met)) {
+            return Err(KernelError::Failed(
+                "SMLib boolean: the result holds more or less than the bodies it was made from allow, so an intersection was missed. Move or turn one of them a little and try again".into(),
+            ));
+        }
+        made
+    }
+
+    /// Whether `made` (`None`: nothing is left) measures what `op` of `operands` can: a union holds
+    /// its largest piece and at most all of them, a cut leaves at most the first and takes off at
+    /// most the second, and what two bodies share is in the smaller. `true` where a volume cannot
+    /// be told, and where one of them is a sheet, which has none.
+    pub(crate) fn possible(op: BoolOp, made: Option<&Body>, operands: &[&Body]) -> bool {
+        if operands.iter().copied().chain(made).any(|b| b.material_region_count() == 0) {
+            return true;
+        }
+        let volumes: Option<Vec<f64>> = operands.iter().map(|b| b.measured_volume().ok()).collect();
+        let (Some(volumes), Ok(volume)) = (volumes, made.map_or(Ok(0.0), Body::measured_volume)) else { return true };
+        let all: f64 = volumes.iter().sum();
+        let first = volumes.first().copied().unwrap_or(0.0);
+        let largest = volumes.iter().copied().fold(0.0, f64::max);
+        let smallest = volumes.iter().copied().fold(f64::INFINITY, f64::min);
+        let (least, most) = match op {
+            BoolOp::Union => (largest, all),
+            BoolOp::Cut => (2.0 * first - all, first),
+            BoolOp::Intersect => (0.0, smallest),
+        };
+        // (the volumes of the large bodies are only integrated to a share of theirs)
+        let slack = LOST * smallest + MEASURED * all;
+        volume >= least - slack && volume <= most + slack
+    }
+
+    /// Whether `made` (`None`: nothing is left) is right about the slivers in which balls stand out
+    /// beside tilted tubes (`beside`), at the middle of each: too small for [`possible`] to miss.
+    /// Every ball of `operands` of a met one's radius is asked about as that one is, as a tube can
+    /// have been joined to one before; where a point lies against each of `operands` says what is to
+    /// be there. `true` where a point cannot be placed, or lies within the tolerance of a face.
+    fn keeps_slivers(op: BoolOp, made: Option<&Body>, operands: &[&Body], beside: &[BallBeside]) -> bool {
+        let balls = operands.iter().flat_map(|b| b.kernel_record().faces.iter()).filter_map(|f| match &f.surface {
+            solidcore_record::brep::Surface::Sphere { frame, radius, .. } => Some((Vec3::from(frame.origin), *radius)),
+            _ => None,
+        });
+        let balls: Vec<_> = balls.collect();
+        let mut points: Vec<Vec3> = Vec::new();
+        for met in beside {
+            let out = Vec3::from(met.out);
+            let alike = balls.iter().filter(|(_, radius)| (radius - met.radius).abs() <= MEASURED * met.radius).map(|(center, _)| *center);
+            for center in std::iter::once(Vec3::from(met.center)).chain(alike) {
+                for point in [center + out, center - out] {
+                    if !points.contains(&point) {
+                        points.push(point);
+                    }
+                }
+            }
+        }
+        let material = |body: &Body| -> Option<Vec<Option<bool>>> {
+            let classes = body.classify_points(&points).ok()?;
+            Some(
+                classes
+                    .into_iter()
+                    .map(|class| match class {
+                        PointClass::Inside => Some(true),
+                        PointClass::Outside => Some(false),
+                        PointClass::OnBoundary => None,
+                    })
+                    .collect(),
+            )
+        };
+        let Some(found) = made.map_or_else(|| Some(vec![Some(false); points.len()]), material) else { return true };
+        let Some(of_operands) = operands.iter().map(|b| material(b)).collect::<Option<Vec<_>>>() else { return true };
+        found.into_iter().enumerate().all(|(i, found)| {
+            let of_each: Option<Vec<bool>> = of_operands.iter().map(|of| of.get(i).copied().flatten()).collect();
+            let (Some(found), Some(of_each)) = (found, of_each) else { return true };
+            let mut rest = of_each.iter().skip(1);
+            let first = of_each.first().is_some_and(|inside| *inside);
+            found
+                == match op {
+                    BoolOp::Union => first || rest.any(|inside| *inside),
+                    BoolOp::Cut => first && !rest.any(|inside| *inside),
+                    BoolOp::Intersect => first && rest.all(|inside| *inside),
+                }
+        })
+    }
+
+    /// `made`, a later try's answer to a boolean of `operands` where a ball met a tilted tube of its own
+    /// radius, refused where only slivers are left ([`only_slivers`]): along their exact circles, and
+    /// with the ball turned, one of the two that a ball leaves beside its tube can be missing.
+    fn sure_of_slivers(made: Result<Option<Body>>, operands: &[&Body]) -> Result<Option<Body>> {
+        let slivers = || made.as_ref().is_ok_and(|made| only_slivers(made.as_ref(), operands));
+        if leaving_no_form(made.as_ref().ok().and_then(Option::as_ref), slivers) {
+            return Err(KernelError::Failed("SMLib boolean: only slivers would be left, too thin to be sure of".into()));
+        }
+        made
+    }
+
+    /// Whether `made` (`None`: nothing) measures less than [`SLIVER`] of the smallest of `operands`,
+    /// solids all.
+    fn only_slivers(made: Option<&Body>, operands: &[&Body]) -> bool {
+        if operands.iter().copied().chain(made).any(|b| b.material_region_count() == 0) {
+            return false;
+        }
+        let volumes: Option<Vec<f64>> = operands.iter().map(|b| b.measured_volume().ok()).collect();
+        let (Some(volumes), Ok(volume)) = (volumes, made.map_or(Ok(0.0), Body::measured_volume)) else { return false };
+        volume < SLIVER * volumes.into_iter().fold(f64::INFINITY, f64::min)
+    }
+
+    /// The share of the smaller operand below which what a boolean along the exact circles of a tube
+    /// and a ball leaves is a sliver. Of 1,440 such pairs two were cut to nothing where slivers
+    /// thinner than the tolerance are left, less than 2e-8 of the ball.
+    const SLIVER: f64 = 1e-6;
+
     /// How much smaller than its largest piece, as a share of it, a union may measure and still
     /// hold it: far above what the volumes are integrated to (1e-8) and what an edge moved within
     /// the bodies' tolerances takes away, far below a face or a piece gone missing.
     const LOST: f64 = 1e-4;
+
+    /// How closely the volumes [`possible`] compares are known, as a share of all of them: ten times
+    /// what they are integrated to.
+    const MEASURED: f64 = 1e-7;
 
     /// How far (as a share of its volume) a union must stand clear of every piece by the rough
     /// volumes to hold it without a closer look: ten times what those are measured to.
@@ -397,7 +581,8 @@ mod smlib {
     /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
     /// ([`solidcore_ops::session::settling_latitudes`]). Where one of them is one whole ball and none
     /// of those passes, it is tried last with the ball turned about its centre, its poles and seam
-    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271).
+    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271), unless it met a tilted tube
+    /// of its own radius: [`settled_on_tilted_tubes`] turns it then, after the exact circles.
     ///
     /// `attempt` makes the operation, with its whole balls turned as it is told ([`turned`]).
     fn settled<T>(operands: &[&Body], mut attempt: impl FnMut(Option<BallTurn>) -> T, passes: impl Fn(&T) -> bool) -> T {
@@ -405,7 +590,7 @@ mod smlib {
             return attempt(None);
         }
         let made = solidcore_ops::session::settling_latitudes(|| attempt(None), &passes);
-        if operands.iter().any(|b| is_whole_ball(b)) {
+        if operands.iter().any(|b| is_whole_ball(b)) && !solidcore_ops::session::met_a_tilted_tube() {
             solidcore_ops::session::settling_turned_balls(made, |turn| attempt(Some(turn)), passes)
         } else {
             made
@@ -633,11 +818,13 @@ mod smlib {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies, turn), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
+        let holds = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), bodies);
         let passes = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
         let integrates = |r: &Result<Body>| passes(r) && r.as_ref().map_or(true, integrates);
-        let attempt = || settled(bodies, |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates), passes);
+        let once = |turn| solidcore_ops::session::settling_poles(|| contacts(turn), integrates);
+        let attempt = || settled(bodies, once, passes);
         // (only the union of two can be held against points of its pieces)
-        let made = match bodies {
+        let grazed = || match bodies {
             [a, b] => solidcore_ops::session::settling_grazes(
                 attempt,
                 |r| leaving_no_form(r.as_ref().ok(), || passes(r)),
@@ -646,6 +833,8 @@ mod smlib {
             ),
             _ => attempt(),
         };
+        let made = settled_on_tilted_tubes(BoolOp::Union, bodies, || grazed().map(Some), |turn| once(turn).map(Some), holds)
+            .and_then(|made| made.ok_or_else(lost_material));
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 

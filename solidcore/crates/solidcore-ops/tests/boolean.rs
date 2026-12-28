@@ -6478,6 +6478,52 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
     }
 }
 
+/// #35904: the same operands union and intersect. The tube's side and the ball meet in two
+/// great circles (the cap's circle and its mirror image in the plane square to the path), taken
+/// exactly where the general way is refused or gives an impossible volume, so neither operation is
+/// refused: the union is the closed form of [`tilted_tube_and_ball`], and the intersection the two
+/// volumes less the union.
+#[test]
+fn a_ball_on_the_end_of_a_slightly_tilted_tube_unions_and_intersects() {
+    all_fixes();
+    let body = traced_operands("issue_35905_tilted_tube_and_ball");
+    for (key, deg) in [
+        ("tube_0_75deg", 0.75),
+        ("tube_1deg", 1.0),
+        ("tube_1_5deg", 1.5),
+    ] {
+        let (tube, union) = tilted_tube_and_ball(deg);
+        for (op, want) in [
+            (BooleanOp::Union, union),
+            (BooleanOp::Intersect, tube + 4.0 * PI / 3.0 - union),
+        ] {
+            let made = || boolean(body(key), body("ball"), op);
+            // (as the app asks: the general way can give the tube alone as what the two share)
+            let ball = 4.0 * PI / 3.0;
+            let possible = |v: f64| match op {
+                BooleanOp::Union => v >= tube.max(ball) * (1.0 - 1e-4),
+                _ => v <= tube.min(ball) * (1.0 + 1e-4),
+            };
+            let r = session::settling_tilted_tubes(
+                made,
+                made,
+                |r, _| matches!(r, Ok(Some(b)) if possible(volume(b))),
+            );
+            let r = match r {
+                Ok(Some(r)) => r,
+                Ok(None) => panic!("{deg}° {op:?}: empty"),
+                Err(e) => panic!("{deg}° {op:?}: {e}"),
+            };
+            let v = volume(&r);
+            assert!(
+                (v - want).abs() <= 1e-6 * want,
+                "{deg}° {op:?}: {v}, want {want}"
+            );
+            assert_eq!(r.solid_count().unwrap(), 1, "{deg}° {op:?}");
+        }
+    }
+}
+
 /// #38227: four cylinders of radius 2 and length 20, their level axes turned half a degree from
 /// one to the next, their heights a few nanometres apart. Joining the fourth onto the other
 /// three gave the fourth alone. At height `z` each cylinder cuts a rectangle 20 long and

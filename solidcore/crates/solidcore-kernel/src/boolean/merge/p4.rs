@@ -5077,6 +5077,24 @@ fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
         && pc.object() == without.infinite_region().map(EntityRef::Region))
 }
 
+/// Sorts `pairs` by the length of their first edge, an edge of `b`, the longest first; edges of
+/// one length, and those without a curve, stay in order, the latter last.
+fn longest_first(k: &Kernel, b: &Brep, pairs: &mut Vec<(EdgeId, EdgeId)>) -> Result<()> {
+    let mut by_length = Vec::new();
+    for &pair in pairs.iter() {
+        let edge = b.edge(pair.0)?;
+        let length = match edge.curve.as_ref() {
+            Some(c) => ignored(c.approximate_length(k, &edge.interval, 8, false))?.map(|(l, _)| l),
+            None => None,
+        };
+        by_length.push((length.unwrap_or(0.0), pair));
+    }
+    by_length.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+    pairs.clear();
+    pairs.extend(by_length.into_iter().map(|(_, pair)| pair));
+    Ok(())
+}
+
 /// Not upstream (tangency-labs/solidcraft#41755): the solids of `b` that hold no material, each as
 /// its region and its faces: one face (the front) and faces folded back on it.
 /// Every edge of the front with another face is a fold onto a face that lies on the front's
@@ -5264,12 +5282,25 @@ fn editing_stages(
         let mut done = true;
         // A snapshot is required: coincidence repair can invalidate the current
         // common-edge lists and forces a new outer iteration before continuing.
-        let edge_pairs: Vec<_> = state
+        let mut edge_pairs: Vec<_> = state
             .edges
             .iter()
             .copied()
             .zip(state.other_edges.iter().copied())
             .collect();
+        // Not upstream (#35904): the exact circles of a ball on a tilted tube cross each other at
+        // an angle of a degree or less, and the faces part least beside the crossings. A short
+        // piece of a circle there can lie within the tolerance of both, its sectors read either
+        // side, and one of the ball's two slivers beside the tube went with the wrong one. The
+        // edge read first decides for the faces that hang together, so the longest goes first.
+        if kernels
+            .primary
+            .contact_readings()
+            .tilted_tubes()
+            .takes_circles()
+        {
+            longest_first(kernels.primary, primary, &mut edge_pairs)?;
+        }
         for (e, oe) in edge_pairs {
             state.against = Against::default();
             if !classify_edge_faces(

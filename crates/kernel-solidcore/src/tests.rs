@@ -2143,6 +2143,27 @@ fn a_box_corner_the_tolerance_off_a_balls_axis_meets_the_ball() {
     }
 }
 
+/// Whether a boolean's volume is possible (#35904) is asked to what the volumes are measured to: a
+/// hair more than a large block, beside a tiny tool, is the block. A sheet has no volume to ask by.
+#[test]
+fn a_large_block_and_a_tiny_tool_or_a_sheet_have_a_possible_volume() {
+    use crate::smlib_boolean::possible;
+    let cube = |size: f64, height: f64| box_solid(Vec3::ZERO, Vec3::new(size, size, height)).unwrap();
+    let (block, tiny) = (cube(100.0, 100.0), cube(0.1, 0.1));
+    let (hair, more) = (cube(100.0, 100.0 + 1e-7), cube(100.0, 101.0));
+    for op in [BoolOp::Union, BoolOp::Cut] {
+        assert!(possible(op, Some(&hair), &[&block, &tiny]), "{op:?}: 1e-3 of 1e6 mm³");
+        assert!(!possible(op, Some(&more), &[&block, &tiny]), "{op:?}: 1e4 of 1e6 mm³ more");
+    }
+    assert!(!possible(BoolOp::Cut, None, &[&block, &tiny]), "a tiny tool leaves nothing of the block");
+    let side = [Seg2::Line { a: Vec2::new(-1.0, -1.0), b: Vec2::new(1.0, 1.0) }];
+    let sheet = extrude_sheet(&Plane::XY, &[side.to_vec()], -1.0, 1.0).unwrap();
+    for op in [BoolOp::Union, BoolOp::Cut, BoolOp::Intersect] {
+        assert!(possible(op, Some(&more), &[&block, &sheet]), "{op:?} with a sheet");
+        assert!(possible(op, Some(&sheet), &[&block, &tiny]), "{op:?} leaves a sheet");
+    }
+}
+
 /// #41206: an imported block whose edges bow, and a ball with its seam over two of them. Where no
 /// answer stands, the intersection is also made with the vertex beside the seam left on its loose
 /// edge, once: not again with each of the other ways to read the ball.

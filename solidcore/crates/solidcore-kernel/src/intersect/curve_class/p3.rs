@@ -2734,6 +2734,9 @@ impl<O: ClassObject> CurveClassification<O> {
             // Not upstream (#18065): a curved piece leaving the edge tangentially into the ball
             // of one of its vertices, past the band but within that vertex's tolerance
             if !straight {
+                // a classification that may not set tolerances (the seam checks) gets
+                // no raise: the interval is left for the face classification
+                let may_raise = first_raise.is_none() && self.ok_to_set_tolerance();
                 if let Some(gap) = tail_gap_within_vertex_ball(
                     k,
                     geometry,
@@ -2741,6 +2744,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     curve,
                     &ivl.interval,
                     xsect_tol_3d,
+                    may_raise,
                 )? {
                     if gap < xsect_tol_3d {
                         // proved within the band after all (a finer cut than `curve_runs_along`'s)
@@ -2748,9 +2752,7 @@ impl<O: ClassObject> CurveClassification<O> {
                         k.work_counters.add_curved_edge_run();
                         return Ok(None);
                     }
-                    // a classification that may not set tolerances (the seam checks) gets
-                    // no raise: the interval is left for the face classification
-                    if first_raise.is_none() && self.ok_to_set_tolerance() {
+                    if may_raise {
                         first_raise = Some(EdgeToleranceRaise {
                             index,
                             edge,
@@ -2826,6 +2828,7 @@ impl<O: ClassObject> CurveClassification<O> {
             target,
             &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
             tol,
+            f64::INFINITY,
         )?;
         Ok(gap.map(|g| (g, params)))
     }
@@ -4461,6 +4464,11 @@ fn circle_arcs_within(
 /// Every pair's bound holds whatever the cuts ([`pieces_apart_bound`]), so the widest of them
 /// bounds the whole. `None` for a curve of a kind with no enclosure or a NaN bound.
 ///
+/// A caller that has no use for a bound above `most` gets `None` for one as soon as that is
+/// sure: the two points a cut is made at stay paired in every pair after it, whose bound is at
+/// least their distance, so one such distance above `most` settles it. A curve that leaves the
+/// other by more was halved there down to the last digit, up to half a minute (#35904).
+///
 /// # Errors
 ///
 /// Those of the evaluations and of the drops.
@@ -4471,6 +4479,7 @@ fn run_along_gap_bound(
     other: &Curve,
     other_interval: &Extent1d,
     tol: f64,
+    most: f64,
 ) -> Result<Option<f64>> {
     let (t0, t1) = (interval.min(), interval.max());
     let (u0, u1) = (other_interval.min(), other_interval.max());
@@ -4520,6 +4529,10 @@ fn run_along_gap_bound(
         let sm = dropped.parameter;
         if !(dropped.success && lo < sm && sm < hi) {
             break;
+        }
+        // (a millionth less: far more than the two evaluations are off)
+        if mid.distance(other.evaluate_point(k, sm)?) * (1.0 - 1.0e-6) > most {
+            return Ok(None);
         }
         let (Some(a), Some(b)) = (bound(t0, tm, s0, sm)?, bound(tm, t1, sm, s1)?) else {
             return Ok(None);
@@ -4921,7 +4934,9 @@ fn closed_edge<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Res
 /// any piece within that bound of the edge lies within the raised edge's tolerance, wherever
 /// along the piece the bound is reached, so no tangency or position of the gap is required.
 /// Taken only within that vertex's tolerance, the edge is not raised past a tolerance its end
-/// already has (its other vertex can rise to the bound with it). The edge is open (a closed edge's pieces run through its seam,
+/// already has (its other vertex can rise to the bound with it). A caller that may not raise the
+/// edge (`may_raise` false) uses only a bound below `tol`: it gets no wider one, which is told
+/// sooner (#35904). The edge is open (a closed edge's pieces run through its seam,
 /// [`runs_through_seam`]), the piece's ends are farther than `tol` apart and drop onto the edge
 /// at two parameters.
 ///
@@ -4935,6 +4950,7 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
     curve: &Curve,
     interval: &Extent1d,
     tol: f64,
+    may_raise: bool,
 ) -> Result<Option<f64>> {
     if closed_edge(geometry, edge)? {
         return Ok(None);
@@ -4976,6 +4992,7 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
     if ball.partial_cmp(&tol) != Some(core::cmp::Ordering::Greater) {
         return Ok(None);
     }
+    let most = if may_raise { ball } else { tol };
     let gap = run_along_gap_bound(
         k,
         curve,
@@ -4983,8 +5000,9 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
         edge_crv,
         &Extent1d::from_min_max(s0.min(s1), s0.max(s1)),
         tol,
+        most,
     )?;
-    Ok(gap.filter(|&g| g <= ball))
+    Ok(gap.filter(|&g| g <= most))
 }
 
 /// Not upstream (WR-305): whether `curve` over `interval` runs along the closed edge with curve
@@ -6719,9 +6737,13 @@ mod tests {
         );
         assert!((resolution - 7.69e-16).abs() < 1e-18, "{resolution:e}");
         let (piece, edge_piece) = apex_piece(&k, &boss, &edge, tol);
-        let certified = run_along_gap_bound(&k, &boss, &piece, &edge, &edge_piece, tol)
-            .expect("bound")
-            .expect("certified");
+        let up_to = |most: f64| {
+            run_along_gap_bound(&k, &boss, &piece, &edge, &edge_piece, tol, most).expect("bound")
+        };
+        let certified = up_to(f64::INFINITY).expect("certified");
+        // a limit changes no bound under it, and one above it is not worked out
+        assert_eq!(up_to(2.0 * certified), Some(certified));
+        assert_eq!(up_to(0.5 * certified), None);
         assert!(
             certified >= tol + to_f64(&excess),
             "the certificate {certified:e} bounds the closed-form gap"
