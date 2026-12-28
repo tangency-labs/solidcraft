@@ -462,7 +462,7 @@ impl Writer<'_> {
             FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. } => self.repeated(f, vals, st).map(|s| vec![s]),
             FeatureKind::Move { .. } => self.shifted(f, vals, st).map(|copies| vec![Step { tools: Vec::new(), copies }]),
             // A tool grown by a clearance is another shape than the body it is made of.
-            FeatureKind::Combine { offset: Some(e), .. } if val(vals, e, Kind::Length).map_or(true, |v| v != 0.0) => Ok(Vec::new()),
+            FeatureKind::Combine { offset: Some(e), .. } if !val(vals, e, Kind::Length).is_ok_and(|v| v == 0.0) => Ok(Vec::new()),
             FeatureKind::Combine { tools: names, operation, .. } => {
                 let shapes = names.iter().filter_map(|n| self.now.get(n.trim())).map(|(_, s)| s.clone()).collect();
                 Ok(vec![Step { tools: vec![(*operation, shapes)], copies: Vec::new() }])
