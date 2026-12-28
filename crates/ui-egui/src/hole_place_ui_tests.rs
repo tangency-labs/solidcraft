@@ -902,6 +902,10 @@ fn counterbore_on_top(h: &mut Harness) {
 #[test]
 fn a_new_hole_opens_with_the_last_hole_s_settings_when_its_option_is_on() {
     let mut h = block_as_installed();
+    // Tall enough for the new Hole dialog's rows down to its Options, so the option shows above
+    // the dialog's footer (at 1000 px it scrolls under OK since the Allowance row, #36051).
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    h.settle();
     h.step(&json!({"start": "solid.hole"})).unwrap();
     let defaults = hole_form(&h);
     h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
@@ -1241,5 +1245,85 @@ mod face_scan_boxes {
             FACE_SCAN_ALL.with(|a| a.set(false));
             println!("{label}, 10 holes: {old:.2} ms per call measuring every body, {new:.2} ms with the boxes");
         }
+    }
+}
+
+/// #36051: Edit Holes on a folder whose first hole follows a bolt parameter (`screw`, M4 now): a
+/// screw head chosen there is no new bolt size. Each hole keeps its own bolt, and each one that
+/// follows the parameter takes the size it comes to written out, as one hole's window sends it with
+/// a head, so the M6 hole stays M6 and no hole's head is refused.
+#[test]
+fn a_folder_takes_a_head_and_each_hole_keeps_its_bolt() {
+    let mut h = block_as_installed();
+    h.app.run("parameters.add", json!({"name": "screw", "expression": "M4", "unit": "text"})).unwrap();
+    for (name, x, y, bolt) in [("F1", 22, 8, "screw"), ("F2", 32, 22, "M6"), ("F3", 8, 24, "screw")] {
+        h.app.run("solid.hole", json!({"position": [x, y, 20], "clearance": bolt, "name": name})).unwrap();
+    }
+    h.app.run("timeline.group", json!({"name": "Bolts", "features": ["F1", "F2", "F3"]})).unwrap();
+    h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Bolts"}})).unwrap();
+    h.frames(3);
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Hole { kind, opts, .. }) => {
+            assert_eq!((opts.clearance, opts.clearance_size.as_str()), (true, "M4"), "opened from F1, which follows `screw`");
+            *kind = 1;
+            opts.head = crate::dialogs_hole::SCREW_HEADS.iter().position(|h| h.1 == Some("ISO 4762")).unwrap();
+        }
+        _ => panic!("the Hole dialog is open"),
+    }
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let bolt = |h: &Harness, name: &str| match &h.app.session.doc.find_feature(name).unwrap().kind {
+        FeatureKind::Hole { clearance: Some(c), .. } => (c.size.clone(), c.head.clone()),
+        other => panic!("{name}: {other:?}"),
+    };
+    let head = Some("ISO 4762".to_string());
+    assert_eq!(
+        [bolt(&h, "F1"), bolt(&h, "F2"), bolt(&h, "F3")],
+        [("M4".to_string(), head.clone()), ("M6".to_string(), head.clone()), ("M4".to_string(), head)]
+    );
+}
+
+/// #36051: Edit Holes on a folder of tapped holes, one with a modelled thread, takes a new
+/// allowance on the others; the modelled thread, which takes none, is left without, and OK goes
+/// through.
+#[test]
+fn a_folder_with_a_modelled_thread_takes_an_allowance_on_the_others() {
+    let mut h = block_as_installed();
+    h.app.run("solid.hole", json!({"position": [25, 8, 20], "thread": "M3", "name": "Cosmetic"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [32, 22, 20], "thread": "M3", "modeled": true, "name": "Modelled"})).unwrap();
+    h.app.run("timeline.group", json!({"name": "Tapped", "features": ["Cosmetic", "Modelled"]})).unwrap();
+    h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Tapped"}})).unwrap();
+    h.frames(3);
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::Hole { opts, .. }) => opts.allowance = "0.2 mm".into(),
+        _ => panic!("the Hole dialog is open"),
+    }
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let allowance = |h: &Harness, name: &str| match &h.app.session.doc.find_feature(name).unwrap().kind {
+        FeatureKind::Hole { allowance, .. } => allowance.as_ref().map(ToString::to_string),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!((allowance(&h, "Cosmetic").as_deref(), allowance(&h, "Modelled")), (Some("0.2 mm"), None));
+}
+
+/// #36051: Edit Holes on a mixed folder whose first hole follows a bolt parameter opens on the
+/// numbers, and forgets the parameter with the bolt: nothing sends it back.
+#[test]
+fn a_mixed_folder_forgets_the_bolt_parameter_of_its_first_hole() {
+    let mut h = block_as_installed();
+    h.app.run("parameters.add", json!({"name": "screw", "expression": "M4", "unit": "text"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [22, 8, 20], "clearance": "screw", "name": "F1"})).unwrap();
+    h.app.run("solid.hole", json!({"position": [32, 22, 20], "diameter": 3, "name": "P"})).unwrap();
+    h.app.run("timeline.group", json!({"name": "Mixed", "features": ["F1", "P"]})).unwrap();
+    h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Mixed"}})).unwrap();
+    h.frames(3);
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Hole { opts, .. }) => assert_eq!((opts.clearance, opts.clearance_follows.as_ref()), (false, None)),
+        _ => panic!("the Hole dialog is open"),
     }
 }
