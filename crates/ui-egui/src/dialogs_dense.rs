@@ -1,11 +1,17 @@
 //! Dense ports of the common feature forms. Commands and parameter construction stay in dialogs.
 use super::tool_body::{PickLayout, ToolBody, picks_range, render};
 use super::*;
-use crate::tool_form::Field;
+use crate::tool_form::{Content, Field};
 #[cfg(test)]
 use crate::ui_kit;
 use crate::ui_kit::parse_number;
 use solidcraft_engine::kernel::Continuity;
+
+/// The icons of Extrude's Direction: One Side, Two Sides, Symmetric.
+const EXTRUDE_SIDE_ICONS: [&str; 3] = ["side_one", "side_two", "side_symmetric"];
+/// The icons of Extrude's Extent Type: Distance, To Object, All, To Next. The second side offers
+/// the first three.
+const EXTRUDE_EXTENT_ICONS: [&str; 4] = ["extent_distance", "extent_to_object", "extent_all", "extent_to_next"];
 
 /// The command whose icon and label head a dialog of `kind`, when it has one.
 pub(super) fn command(kind: &Kind) -> Option<&'static str> {
@@ -1198,8 +1204,10 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 host,
                 [
                     Field::text("name", "Name", &mut name, ""),
-                    Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
+                    Field::content("ex_shape_rule", Content::Divider),
+                    Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]).with_icons(&EXTRUDE_SIDE_ICONS),
                     Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
+                        .with_icons(&EXTRUDE_EXTENT_ICONS)
                         .reveals(&[TO_OBJECT]),
                 ],
             );
@@ -1267,7 +1275,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 let mut extent2 = if object_on(&d.inputs, TO_OBJECT2) { 1 } else { usize::from(*all2) * 2 };
                 render(
                     host,
-                    [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"]).reveals(&[TO_OBJECT2])],
+                    [Field::choice("ex_ext2", "ui.extrude_extent_type_2", &mut extent2, &["Distance", "To Object", "All"])
+                        .with_icons(&EXTRUDE_EXTENT_ICONS[..3])
+                        .reveals(&[TO_OBJECT2])],
                 );
                 *all2 = extent2 == 2;
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, extent2 == 1);
@@ -1279,6 +1289,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT2, false);
             }
+            render(host, [Field::content("ex_operation_rule", Content::Divider)]);
             if crate::op_auto::component_op_row(host, "ex_op", operation, &mut d.op_auto) {
                 *auto_op = false;
                 smart.point_cut = OPS.get(*operation) == Some(&"cut") && !smart.manual_dir;
@@ -1317,6 +1328,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 return enter;
             };
 
+            // Options and Advanced start closed in every window, unless they hold a value in use.
+            let opening = !std::mem::replace(&mut d.mode_drafts.sections_started, true);
             let was_thin = *thin;
             let was_reversed = matches!(*direction, 1 | TWO_SIDES_REVERSED);
             let mut reverse = was_reversed;
@@ -1339,7 +1352,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if cuts {
                 options.push(keep_removed_field(&mut keep));
             }
-            enter |= render(host, [Field::section("extrude_options", "Options", true, options)]);
+            enter |= render(host, [Field::section("extrude_options", "Options", was_thin || kept, options).starts_afresh(opening)]);
             put_keep_removed(&mut d.extra, kept, keep);
             if was_reversed != reverse {
                 *direction = if two_sided(*direction) { if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES } } else { usize::from(reverse) };
@@ -1381,7 +1394,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     fields.push(Field::step("taper2", "ui.taper_angle_2", taper2, &first, "1°", &step_second));
                 }
             }
-            enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields)]);
+            enter |= render(host, [Field::section("extrude_advanced", "Advanced", expanded, fields).starts_afresh(opening)]);
+            // Body Name comes next: it belongs to the feature, not to Advanced.
+            render(host, [Field::content("ex_body_rule", Content::Divider)]);
             if *taper != first {
                 *taper_present = !taper.trim().is_empty();
             }
@@ -2329,7 +2344,11 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             } else if !d.inputs.first().is_some_and(|i| i.accept == selection::FEATURES) {
                 let mut selected = usize::from(d.extra.get("combine").and_then(Value::as_bool).unwrap_or(false));
                 let mut picked = false;
-                render(host, [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)]);
+                render(
+                    host,
+                    [Field::segments_picked("mirror_operation", "Operation", &mut selected, &["New Body", "Join"], &mut picked)
+                        .with_icons(&crate::dialogs::OP_ICONS[..2])],
+                );
                 if picked {
                     d.extra.insert("combine".into(), json!(selected == 1));
                     crate::preview::mirror_operation_picked(app, d);
@@ -2701,7 +2720,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Combine { operation, keep_tools, offset, round_edges, picked_faces, radius, placement } => {
             let mut op = operation.saturating_sub(1);
-            render(host, [Field::choice("cb_op", "Operation", &mut op, &OP_LABELS[1..])]);
+            render(host, [Field::choice("cb_op", "Operation", &mut op, &OP_LABELS[1..]).with_icons(&crate::dialogs::OP_ICONS[1..])]);
             *operation = op + 1;
             // A cut's clearance: the tools grow by the offset before they cut (#3774).
             if *operation == 2 {

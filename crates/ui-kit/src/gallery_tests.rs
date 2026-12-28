@@ -2045,6 +2045,11 @@ pub const ELEMENTS: &[Element] = &[
             segmented(ui, &mut s.selected, &["One", "Two"], Segments { states: &[true, true], ..Default::default() });
         });
     }),
+    element!("icon_options", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
+        row(ui, "Gallery", |ui| {
+            icon_options(ui, &mut s.selected, &["One", "Two"], &["one", "two"]);
+        });
+    }),
     element!("segmented_icons", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, s| {
         row(ui, "Gallery", |ui| {
             segmented_icons(ui, &mut s.selected, &[IconSegment { key: "normal", icon: "normal", tip: "Normal".into(), enabled: true }], &[]);

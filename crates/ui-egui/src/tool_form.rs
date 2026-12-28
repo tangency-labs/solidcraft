@@ -227,8 +227,14 @@ fn show(
             }
             entered
         }
-        Element::Choice { label, selected, options, targets, picked } => {
-            if let Some(targets) = targets {
+        Element::Choice { label, selected, options, targets, icons, picked } => {
+            if !icons.is_empty() {
+                let response = kit::row(ui, label, |ui| ui.scope(|ui| kit::icon_options(ui, selected, options, icons)));
+                *control_rect = Some(response.response.rect);
+                if let Some(picked) = picked {
+                    *picked = response.inner;
+                }
+            } else if let Some(targets) = targets {
                 let response = kit::row(ui, label, |ui| {
                     // A dropdown when the words don't fit: cut off, the choices could not be told apart (#9083).
                     ui.scope(|ui| kit::segmented(ui, selected, options, kit::Segments { targets, proportional: true, ..Default::default() }))
@@ -244,13 +250,15 @@ fn show(
             }
             false
         }
-        Element::Binary { label, value, options } => {
+        Element::Binary { label, value, options, icons } => {
             let translated = options.map(solidcraft_ui_text::tr_label);
             let mut selected = usize::from(*value);
             let mut switch = |ui: &mut egui::Ui, config| ui.scope(|ui| kit::segmented(ui, &mut selected, &translated, config)).response.rect;
             // Unlabelled, it switches between two sides of the form: the row's full width, its two
             // options always side by side (clipped rather than a dropdown when they don't fit).
-            let rect = if label.is_empty() {
+            let rect = if !icons.is_empty() {
+                kit::row(ui, label, |ui| ui.scope(|ui| kit::icon_options(ui, &mut selected, &translated, icons))).response.rect
+            } else if label.is_empty() {
                 switch(ui, kit::Segments { compact: true, ..Default::default() })
             } else {
                 kit::row(ui, label, |ui| switch(ui, Default::default()))
@@ -302,9 +310,9 @@ fn show(
             kit::value_row(ui, label, text);
             false
         }
-        Element::Section { label, expanded, reveal, children } => {
-            if reveal {
-                ui.ctx().data_mut(|data| data.insert_persisted(host_id, true));
+        Element::Section { label, expanded, reveal, reset, children } => {
+            if reveal || reset {
+                ui.ctx().data_mut(|data| data.insert_persisted(host_id, reveal || expanded));
             }
             kit::section_with_key(ui, host_id, label, expanded, |ui| render_fields(ui, children, scoped)).unwrap_or(false)
         }

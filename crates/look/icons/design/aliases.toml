@@ -37,6 +37,8 @@ ground = "c_fix"
 # Assembly constraints: the same relation as the sketch constraint, between parts (Solid colours).
 constraint_parallel = "c_parallel"
 constraint_perpendicular = "c_perpendicular"
+# Intersect as a solid feature's operation: the sketch command's drawing, in Solid colours.
+operation_intersect = "intersect"
 
 # Visual style: Shaded with edges is the generic style icon.
 style_shaded_edges = "style"

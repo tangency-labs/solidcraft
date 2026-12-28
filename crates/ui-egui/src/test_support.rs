@@ -137,6 +137,14 @@ pub(crate) fn click(h: &mut Harness, handle: &str) {
     h.frames(3);
 }
 
+/// Open the Options section of the Extrude window, which starts closed; an open one stays open.
+pub(crate) fn open_extrude_options(h: &mut Harness) {
+    if h.widget("Thin Extrude").is_none() {
+        click(h, "dialog:section:Options");
+    }
+    assert!(h.widget("Thin Extrude").is_some(), "Options is open");
+}
+
 /// One component named Block, with its original occurrence free and the root active.
 pub(crate) fn component_box() -> (Harness, u64, u64) {
     let mut h = Harness::new();

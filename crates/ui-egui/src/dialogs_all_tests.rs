@@ -1118,6 +1118,9 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
         );
     }
     for label in labels {
+        if *label == "Operation" {
+            assert!(scenario::rect_of("dialog:segments:Operation").is_some(), "{command}: Operation shows its choices side by side");
+        }
         if let Some(role) = control_role(command, label) {
             if *label == "Animate" || *label == "Radius" && command == "joint.rack_pinion" {
                 let control = scenario::rect_of(&format!("dialog:control:{label}")).unwrap();
@@ -1215,8 +1218,8 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "ui.fair_strength" | "ui.fair_iterations" => return None,
         "Size" if matches!(command, "solid.cylinder" | "solid.sphere" | "solid.cone") => return None, // Diameter | Radius
         "Continuity" | "Start continuity" | "End continuity" | "Corners" | "Cells" | "Profile" => return None,
-        "Operation" if command == "solid.mirror" => return None,
-        "Operation" | "Type" | "Orientation" | "Move Type" | "Object Type" | "Rule" | "Rim Edge" | "Catch Direction" | "Shape" | "Holes" | "Size"
+        "Operation" => return None, // a row of icon buttons, checked in `check_form_with`
+        "Type" | "Orientation" | "Move Type" | "Object Type" | "Rule" | "Rim Edge" | "Catch Direction" | "Shape" | "Holes" | "Size"
         | "Bend Line Position" | "From Snap" | "To Snap" | "Joint" | "Joint 1" | "Joint 2" | "Gear 1" | "Gear 2" | "Pinion" | "Rack" | "Screw"
         | "Nut" | "Cam" | "Follower" | "Anchor" | "Bolt Pattern" => Role::ComboBox,
         "Inset By" | "Extent Type" => Role::ComboBox,
@@ -6021,31 +6024,153 @@ fn extrude_dialog_with_typed_distance() -> Harness {
     h
 }
 
+/// The pixels the window draws in each of `rects`, in the state it is in.
+fn drawn_in(h: &mut Harness, rects: &[egui::Rect]) -> Vec<image::RgbaImage> {
+    let screen = h.ctx.content_rect();
+    crate::icons::clear_texture_cache(&h.ctx);
+    let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+        h.app.logic(ui.ctx());
+        h.app.ui(ui);
+    });
+    let mut textures = std::collections::HashMap::from([(egui::TextureId::default(), h.ctx.fonts(|fonts| fonts.image()))]);
+    crate::ui_kit::test_textures_update(&mut textures, &frame.textures_delta);
+    frame.textures_delta.clear();
+    rects.iter().map(|rect| crate::ui_kit::test_raster(&h.ctx, frame.shapes.clone(), frame.pixels_per_point, *rect, &textures)).collect()
+}
+
+/// The icons keep the artwork's colours. As silhouettes in the text's ink, Join and Intersect are
+/// the same two overlapping circles.
+#[test]
+fn extrude_operation_icons_are_told_apart_by_their_colours() {
+    let mut h = extrude_focus_fixture();
+    let rects = ["Join", "Cut", "Intersect"].map(|option| scenario::rect_of(&format!("dialog:Operation:{option}")).unwrap());
+    let drawn = drawn_in(&mut h, &rects);
+    let blue = |image: &image::RgbaImage| image.pixels().filter(|p| i32::from(p[2]) > i32::from(p[0]) + 90).count();
+    let counts: Vec<usize> = drawn.iter().map(blue).collect();
+    assert!(counts.iter().all(|n| *n > 0), "each result is blue: {counts:?}");
+    assert!(counts[0] > 2 * counts[2], "Join fills both circles, Intersect only their overlap: {counts:?}");
+}
+
+/// Extrude's Direction, Extent Type and Operation are rows of icons: every option is in view side
+/// by side without opening anything, has artwork of its own, and one click chooses it.
+#[test]
+fn extrude_choices_are_rows_of_icons() {
+    let mut h = extrude_focus_fixture();
+    let rows: [(&str, &[(&str, &str)]); 3] = [
+        ("Direction", &[("One Side", "side_one"), ("Two Sides", "side_two"), ("Symmetric", "side_symmetric")]),
+        ("Extent Type", &[("Distance", "extent_distance"), ("To Object", "extent_to_object"), ("All", "extent_all"), ("To Next", "extent_to_next")]),
+        (
+            "Operation",
+            &[
+                ("New Body", "body"),
+                ("Join", "operation_join"),
+                ("Cut", "operation_cut"),
+                ("Intersect", "operation_intersect"),
+                ("New Component", "component"),
+            ],
+        ),
+    ];
+    for (row, options) in rows {
+        let control = scenario::rect_of(&format!("dialog:segments:{row}")).unwrap_or_else(|| panic!("{row} is a row of icons"));
+        let mut rects = Vec::new();
+        for (option, icon) in options {
+            assert!(!crate::icon_svg::resolve(icon).placeholder, "{row}: no artwork for {icon}");
+            let at = scenario::rect_of(&format!("dialog:{row}:{option}")).unwrap_or_else(|| panic!("{row} shows {option}"));
+            assert!(control.expand(0.5).contains_rect(at), "{row}: {option} stands in the row");
+            assert!(rects.last().is_none_or(|before: &egui::Rect| before.right() <= at.left() + 0.5), "{row}: {option} follows the option before it");
+            assert!(h.widget(option).is_some(), "{row}: {option} is named for a screen reader");
+            rects.push(at);
+        }
+        let drawn = drawn_in(&mut h, &rects);
+        for (index, image) in drawn.iter().enumerate() {
+            assert!(!drawn[..index].contains(image), "{row}: {} looks like an option before it", options[index].0);
+        }
+    }
+
+    // The second side offers the same extents, and one click is enough to choose.
+    assert!(scenario::rect_of("dialog:segments:ui.extrude_extent_type_2").is_none());
+    crate::test_support::click(&mut h, "dialog:Direction:Two Sides");
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { direction, .. } if *direction == crate::dialogs::TWO_SIDES));
+    assert!(scenario::rect_of("dialog:segments:ui.extrude_extent_type_2").is_some(), "Extent Type 2 is a row of icons too");
+    crate::test_support::click(&mut h, "dialog:ui.extrude_extent_type_2:All");
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { all: false, all2: true, .. }));
+}
+
+/// Options and Advanced start closed in every new Extrude window, also after they were left open
+/// in the last one, and stay open in the window they are opened in.
+#[test]
+fn extrude_options_and_advanced_start_closed_in_every_window() {
+    let mut h = extrude_focus_fixture();
+    let shown = |label: &str| scenario::handle_at(&format!("dialog:{label}")).is_some();
+    for window in ["first", "second"] {
+        assert!(shown("section:Options") && shown("section:Advanced"), "{window}: both headings show");
+        assert!(!shown("Thin Extrude") && !shown("Start"), "{window}: both start closed");
+        crate::test_support::click(&mut h, "dialog:section:Options");
+        crate::test_support::click(&mut h, "dialog:section:Advanced");
+        h.frames(8);
+        assert!(shown("Thin Extrude") && shown("Start"), "{window}: both stay open once opened");
+        h.app.dialog = None;
+        h.frames(2);
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(8);
+    }
+}
+
+/// An edited extrude with a thin wall opens with Options open, so the values in use are in view.
+#[test]
+fn a_thin_extrude_opens_with_its_options_in_view() {
+    let mut h = extrude_focus_fixture();
+    crate::test_support::open_extrude_options(&mut h);
+    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    assert!(h.widget("Wall Thickness").is_some(), "the wall's rows show");
+}
+
+/// Faint rules set apart what the extrude is made of, its shape, its operation and its body's name.
+#[test]
+fn extrude_rows_stand_in_ruled_groups() {
+    let mut h = extrude_focus_fixture();
+    h.frames(3);
+    let y = |key: &str| scenario::rect_of(key).unwrap_or_else(|| panic!("{key} is shown")).center().y;
+    let order = [
+        "dialog:row:Name",
+        "dialog:divider:ex_shape_rule",
+        "dialog:row:Direction",
+        "dialog:row:Distance",
+        "dialog:divider:ex_operation_rule",
+        "dialog:row:Operation",
+        "dialog:divider:ex_body_rule",
+        "dialog:row:ui.body_name",
+    ];
+    for pair in order.windows(2) {
+        assert!(y(pair[0]) < y(pair[1]), "{} stands above {}", pair[0], pair[1]);
+    }
+}
+
 #[test]
 fn extrude_dialog_keyboard_selects_symmetric_and_applies() {
     let mut h = extrude_dialog_with_typed_distance();
     let direction = "dialog:Direction";
     let options = ["dialog:Direction:One Side", "dialog:Direction:Two Sides", "dialog:Direction:Symmetric"];
     tab_to_extrude_control(&mut h, direction, true);
-    h.step(&json!({"key": "Space"})).unwrap();
-    assert!(scenario::handle_at(options[0]).is_some(), "Space on Direction opens its choices");
-
-    h.step(&json!({"key": "ArrowDown"})).unwrap();
-    assert!(extrude_control_focused(&h, options[0]), "Arrow Down enters the open menu");
+    assert!(extrude_control_focused(&h, options[0]), "Tab stops at the chosen option");
     h.step(&json!({"key": "Enter"})).unwrap();
-    assert!(h.app.dialog.is_some(), "Enter on a menu choice must leave Extrude open");
-    assert!(scenario::handle_at(options[0]).is_none(), "Reselecting the current choice closes the popup");
-    assert!(extrude_control_focused(&h, direction), "Direction regains focus after Enter");
+    assert!(h.app.dialog.is_some(), "Enter on an option must leave Extrude open");
+    assert!(extrude_control_focused(&h, options[0]), "the row keeps the focus after Enter");
 
-    h.step(&json!({"key": "Space"})).unwrap();
-    for option in options {
-        h.step(&json!({"key": "ArrowDown"})).unwrap();
-        assert!(extrude_control_focused(&h, option), "Arrow Down should focus {option}");
+    for (option, want) in [(options[1], crate::dialogs::TWO_SIDES), (options[2], 2), (options[2], 2)] {
+        h.step(&json!({"key": "ArrowRight"})).unwrap();
+        h.frames(2);
+        assert!(extrude_control_focused(&h, option), "Arrow Right moves on to {option}, and stays at the last");
+        assert!(
+            matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { distance, direction, .. } if distance == "30 mm" && *direction == want)
+        );
     }
-    h.step(&json!({"key": "Space"})).unwrap();
-    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { distance, direction: 2, .. } if distance == "30 mm"));
-    assert!(scenario::handle_at(options[2]).is_none(), "Selecting Symmetric closes the popup");
-    assert!(extrude_control_focused(&h, direction), "Direction regains focus after Space");
 
     tab_to_extrude_control(&mut h, "dialog:Distance", false);
     h.step(&json!({"key": "Enter"})).unwrap();
@@ -6058,6 +6183,9 @@ fn extrude_dialog_keyboard_selects_symmetric_and_applies() {
 #[test]
 fn extrude_dialog_keyboard_reverses_and_applies() {
     let mut h = extrude_dialog_with_typed_distance();
+    tab_to_extrude_control(&mut h, "dialog:section:Options", false);
+    h.step(&json!({"key": "Space"})).unwrap();
+    h.frames(2);
     tab_to_extrude_control(&mut h, "dialog:Reverse Direction", false);
     h.step(&json!({"key": "Space"})).unwrap();
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Extrude { distance, direction: 1, .. } if distance == "30 mm"));

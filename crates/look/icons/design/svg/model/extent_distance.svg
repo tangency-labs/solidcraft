@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Distance</title>
+  <path d="M27.11 7L59.11 7L59.11 57L27.11 57Z" fill="none" stroke="#328bd3" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12.11 32L12.11 18" fill="none" stroke="currentColor" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12.11 6L20.61 19L3.61 19Z" fill="currentColor"/>
+  <path d="M12.11 32L12.11 46" fill="none" stroke="currentColor" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12.11 58L3.61 45L20.61 45Z" fill="currentColor"/>
+</svg>

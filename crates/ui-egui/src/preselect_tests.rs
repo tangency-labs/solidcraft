@@ -2085,6 +2085,7 @@ fn a_typed_distance_like_extrude_s_start_survives_the_switch() {
 fn a_reversed_formula_distance_is_negated_for_move() {
     let (mut h, _, other) = press_pull_on_a_top();
     toggle_pick(&mut h, &other, false);
+    crate::test_support::open_extrude_options(&mut h);
     h.step(&json!({"widget": "Reverse Direction"})).unwrap();
     h.frames(2);
     type_distance(&mut h, "=3 mm");

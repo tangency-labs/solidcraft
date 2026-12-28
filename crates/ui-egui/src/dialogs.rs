@@ -103,6 +103,8 @@ pub const MODIFIERS: &[ToolModifiers] = &[
 
 pub(crate) const OPS: [&str; 4] = ["new", "join", "cut", "intersect"];
 pub(crate) const OP_LABELS: [&str; 4] = ["New Body", "Join", "Cut", "Intersect"];
+/// The icons of [`OP_LABELS`], in the same order.
+pub(crate) const OP_ICONS: [&str; 4] = ["body", "operation_join", "operation_cut", "operation_intersect"];
 
 /// Whether `kind` is a feature whose command takes `body_name`, and if so whether its operation is
 /// New Body (or Extrude's New Component, which has no entry in [`OPS`]): only then does the
@@ -10214,6 +10216,8 @@ pub(crate) struct ModeDrafts {
     picks: std::collections::BTreeMap<&'static str, SelInput>,
     extend_to_face: Option<Value>,
     second_to_object: bool,
+    /// Extrude: its sections were put in the state a new window shows them in.
+    sections_started: bool,
     /// Patch and Boundary Surface: what decides Fullness and stands in `extra`.
     pub(crate) kept_shape: crate::dialogs_surface::KeptShape,
     /// The Start offset while Profile Plane hides it (or Profile Plane's own while it is shown).

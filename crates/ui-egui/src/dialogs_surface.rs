@@ -719,6 +719,8 @@ const EXTEND_TARGETS: crate::selection::Accept = PLANES | FACES | BODIES;
 /// How far a surface extrude goes: a distance, to a picked face or point, or to the first body
 /// in the way.
 const EXTRUDE_EXTENTS: [&str; 3] = ["Distance", "To Object", "To Next"];
+/// The icons of [`EXTRUDE_EXTENTS`], in the same order.
+const EXTRUDE_EXTENT_ICONS: [&str; 3] = ["extent_distance", "extent_to_object", "extent_to_next"];
 
 /// The sides To Next offers: an index into [`EXTRUDE_SIDES`] for each (no Symmetric).
 const TO_NEXT_SIDES: [usize; 2] = [0, 2];
@@ -917,7 +919,9 @@ pub(crate) fn rows(
             *symmetric = dir == 1;
             enter |= render(
                 host,
-                [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
+                [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS)
+                    .with_icons(&crate::dialogs_new_component::ICONS)
+                    .reveals(&[crate::dialogs::targets::TARGETS])],
             );
         }
         Surf::Extend { distance, to_object, each_other, mode, angle, flip } => {
@@ -988,7 +992,12 @@ pub(crate) fn rows(
                 0
             };
             let old_extent = extent;
-            render(host, [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS).reveals(&[crate::dialogs::TO_OBJECT])]);
+            render(
+                host,
+                [Field::choice("se_ext", "Extent Type", &mut extent, &EXTRUDE_EXTENTS)
+                    .with_icons(&EXTRUDE_EXTENT_ICONS)
+                    .reveals(&[crate::dialogs::TO_OBJECT])],
+            );
             *to_object = extent == 1;
             *to_next = extent == 2;
             // The To Object input, the same one Extrude picks its object in.
@@ -1086,7 +1095,7 @@ pub(crate) fn rows(
             }
             continuity_row(host, "Continuity", "bo_cont", continuity, &orders);
             let mut op = usize::from(*join);
-            render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
+            render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS).with_icons(&crate::dialogs::OP_ICONS[..2])]);
             *join = op == 1;
             let smooth = drafts.kept_shape.smooth.unwrap_or(*continuity != Continuity::G0);
             if boundary_shows_fullness(*join, inputs, smooth, *crown) {

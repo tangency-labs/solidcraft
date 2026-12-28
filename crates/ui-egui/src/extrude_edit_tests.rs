@@ -662,6 +662,7 @@ fn from_object_start_can_be_explicitly_changed_to_profile_plane() {
 fn explicit_reverse_keeps_original_expression_and_parameter_sign() {
     let mut h = make(json!({"distance":"10"}));
     open(&mut h);
+    crate::test_support::open_extrude_options(&mut h);
     h.step(&json!({"widget":"Reverse Direction"})).unwrap();
     h.step(&json!({"widget":"OK"})).unwrap();
     assert_eq!(extent(&h).distance, "10");
@@ -1139,6 +1140,7 @@ fn two_sides_with_all_shows_distance_2_and_reverse_swaps_the_sides() {
     assert!((depth(&h) - 13.0).abs() < 0.05, "{}", depth(&h));
     open(&mut h);
     assert!(h.widget("Distance 2").is_some(), "Two Sides with All shows the second side's distance");
+    crate::test_support::open_extrude_options(&mut h);
     assert!(h.widget("Reverse Direction").is_some(), "Two Sides offers Reverse");
     // The first side's arrow goes up (through all) and the second's down, either side of the
     // hole's centre on screen; Reverse swaps them.
@@ -2729,6 +2731,7 @@ fn extrude_cut_keeps_the_removed_material_as_the_body_named_in_body_name() {
     h.app.run("solid.box", json!({"corner": [5, 5, 0], "length": 20, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
     let mut h = make_in(h, json!({"operation": "cut", "targets": ["Block"]}));
     open(&mut h);
+    crate::test_support::open_extrude_options(&mut h);
     assert!(checkbox(&h));
     assert_eq!(sent(&h), (None, None));
     h.step(&json!({"widget": tr!("ui.cut_keep_removed")})).unwrap();
