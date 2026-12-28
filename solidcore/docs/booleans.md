@@ -125,6 +125,17 @@ union leaves such a copy apart. Left as copies, the other operand's edge along t
 to one copy only, the face sets flood across the other, and a union filling a notch beside the line
 lost a solid to the outside (refused by the leak check of §8).
 
+**A solid folded onto one surface.** Where a face of one operand stands out of a face of the other
+by a hair, the pieces kept on the two sides of the hair bound a lens: a rod's round end, cut across
+by a cylinder a billionth of a millimetre thinner, leaves one 3e-4 wide and 1e-9 thick. Merging
+two faces that run off to the same side of their edge gives the one less the other, which is right
+for a tongue on a larger face; two that cover each other have no boundary left, and the lens became
+the whole ball. Such a pair is never merged (`folds_back` and `only_meet_each_other`,
+`topology/edge.rs`). A solid whose faces all fold back onto one of them, on its surface within the
+clean-up's tolerance (a tenth of the smaller face tolerance), holds no material and is dropped
+before the clean-up (`hairline_solids`, `merge/p4.rs`). A thicker lens stays a solid of its
+own.
+
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
@@ -462,7 +473,9 @@ beside a seam of the other operand: it goes to the seam, and a refused result is
 with the vertex merged as without the seam (`ContactReadings::on_loose_edges`) in two cases. Where
 the edge's own tolerance covers the seam's point (an edge read from a file up to 0.04 beside its
 face) it stays on the edge; where that point is more than a tenth of the tolerance away (a screwed
-groove cut deeper by a disc a hair narrower, whose walls run 2e-5 apart) it goes between the two. Two line edges whose ends then lie within
+groove cut deeper by a disc a hair narrower, whose walls run 2e-5 apart) it goes between the two.
+The last retry is for a flat face and a cylinder's face that stay together along a strip only
+(`ContactReadings::along_all_over`; §6, "A flat side a hair inside a bore"). Two line edges whose ends then lie within
 their intersection tolerance of each other, end for end, are one coincident interval (points at the
 same fraction along both are an affine distance apart, so the ends bound it), and a point where the
 two cross gets no vertex definition (`coincident_line_edges`;
@@ -1296,6 +1309,17 @@ What the port does today:
   B-spline on a plane) is still read as coincident once its relative radius passes about 1.7e7
   times the sum of the two edges' tolerances, 330 mm at 1e-5 each (`query/edge.rs`, the 0.01°
   rule over eight rounds).
+- **A flat side a hair inside a bore.** A plane along a cylinder's axis, δ inside its radius r,
+  stays within the tolerance t of the wall over a strip about √(2 t r) to either side of the line
+  nearest it, which is hundreds of times wider than t. The radial sector at an edge in the strip
+  reads the two faces as coincident, and that is right for the narrow piece the other body cuts off
+  there, and wrong for the rest of either wall, which leaves the strip: a box whose side stops
+  1.7e-7 inside a bore was put on the wrong side of it (#41541). `plane_lies_along_wall`
+  (`boolean/wall_strips.rs`) tells the two apart from the faces' edges, in tubes that hold them: one
+  of the faces lies within t of the other's surface all over, or neither does. Near t either
+  reading can be the one that builds, so the boolean first takes every such pair as coincident, as
+  the sector says, and a refused one is done once more with the pairs of the second kind apart
+  (`session::settling_splits`, §5). What built before is not touched.
 - **Circles a hair less than tangent.** Two coplanar circles that overlap past touching by δ
   cross at two points `2√(2δ r1 r2 / (r1 ± r2))` apart (`2√(rδ)` for equal radii from
   outside), far beyond δ, while the circles stay within δ of each other between them; each
@@ -1769,6 +1793,9 @@ A reviewer can check each of these on a change to the boolean.
 - Coincidence decided from the definitions rather than by samples (§5), and a strip rule for curved
   faces within tolerance beyond parallel cylinders' (§6): cones, one cylinder inside another,
   and a seam on the line two walls touch along.
+- A flat side a hair inside a bore whose seam lies in the strip the two share, and one so near the
+  wall (up to about 3e-7) that the two crossings are one line: the common part's faces then come out
+  of order round it (§6, "A flat side a hair inside a bore").
 - A named tangent refusal in the boolean, with where (§6).
 - The `ssi` crate's proved intersection wired into the boolean ([ssi.md](ssi.md) §9).
 - Exact pcurves for sphere, cone and torus sections, so that exact edges stop carrying fitted trims
