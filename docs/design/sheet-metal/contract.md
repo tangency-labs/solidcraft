@@ -404,8 +404,10 @@ The message names the reason each time.
 2. **The flat of a panel that must stretch (Rule 7), if a bend joins it to another panel.** The engine makes the solid.
    The flat says that it cannot be done yet.
 3. **An edge that more than two panels share.** The part is refused.
-4. **A tool that does not cut straight through.** Examples are a countersink, a counterbore, engraving, a formed shape,
-   and work after Secondary Operations. The step is refused. One general way to do all of these comes later.
+4. **A feature that is made to go only partway.** Examples are a countersink, a counterbore, engraving, a formed shape,
+   and work after Secondary Operations. The step is refused. One general way to do all of these comes later. A plain cut
+   is not one of these: it removes the full fiber wherever its tool goes into the metal, also when the whole tool is
+   inside the metal (Rule 5).
 5. **A position on the flat.** No routine takes a position on the flat and gives a position on the surface. Only
    h0witzer can add one. A size in 7.3 is not such a position. It is measured from its own bend or corner.
 6. **A cut that ends in the metal of a lap past the edge of the surface.** This occurs only if the corner is stored from
