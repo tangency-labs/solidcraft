@@ -891,6 +891,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.kept_names = kept_names;
             nf.split_names = split.iter().map(|(name, _)| name.clone()).collect();
             nf.touching = f.touching;
+            nf.material.clone_from(&f.material);
             nf.suppressed = f.suppressed;
             for (old, new) in f.param_names.iter().zip(&nf.param_names).filter(|(old, new)| !old.is_empty() && !new.is_empty()) {
                 parameters.insert(old.clone(), new.clone());

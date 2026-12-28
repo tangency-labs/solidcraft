@@ -7524,6 +7524,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.participant_features = new.participant_features;
         }
         slot.keep_removed = keep_removed;
+        // An edit that leaves the material out keeps the step's own, not set as well as set.
+        if params.get("material").is_some() || params.get("entry").is_some_and(|v| !v.is_null()) {
+            slot.material = new.material;
+        }
         // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
         if params.get("touching").is_some_and(|v| !v.is_null()) {
             slot.touching = new.touching;
@@ -7740,6 +7744,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         param_warnings: Vec::new(),
         error: failure,
+        material: s.doc.feature(id).and_then(super::step_material::text),
+        entry: params.get("entry").and_then(Value::as_str).filter(|_| s.doc.feature(id).is_some_and(|f| f.material.is_some())).map(str::to_string),
     };
     let mut result = reply(cmd, out)?;
     // Behind the marker the constructor's warning is already in the reply.

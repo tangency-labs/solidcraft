@@ -220,6 +220,9 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
 /// meant is named in `left_out`. `bodies`: the bodies the copy keeps.
 fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<String>) -> Document {
     let mut flat = doc.clone();
+    for body in bodies {
+        flat.keep_material_in_force(body);
+    }
     flat.features.clear();
     flat.marker = None;
     flat.params.clear();

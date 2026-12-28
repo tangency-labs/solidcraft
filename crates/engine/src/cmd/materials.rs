@@ -283,7 +283,13 @@ fn material_columns(s: &Session) -> Vec<bool> {
     s.doc.configs.columns.iter().map(|c| matches!(c, Column::Material(_))).collect()
 }
 
-/// Where material `name` is used: bodies, and configuration rows with a cell naming it.
+/// The Frame Members and Endplate Connectors that give their bodies material `name`.
+fn steps_of(s: &Session, name: &str) -> Vec<String> {
+    let names = |f: &&solidcraft_doc::Feature| f.material.as_ref().and_then(|m| m.named()).is_some_and(|m| m.eq_ignore_ascii_case(name));
+    s.doc.features.iter().filter(names).map(|f| f.name.clone()).collect()
+}
+
+/// Where material `name` is used but for steps ([`steps_of`]): bodies, and configuration rows with a cell naming it.
 fn uses(s: &Session, name: &str) -> (Vec<String>, Vec<String>) {
     let bodies = s.doc.materials.iter().filter(|(_, m)| m.eq_ignore_ascii_case(name)).map(|(b, _)| b.clone()).collect();
     let columns = material_columns(s);
@@ -298,17 +304,22 @@ fn uses(s: &Session, name: &str) -> (Vec<String>, Vec<String>) {
     (bodies, rows)
 }
 
-/// Point every use of material `from` (body assignments, configuration cells) at `to`
-/// ([`DEFAULT_MATERIAL`] removes the body assignments).
+/// Point every use of material `from` (body assignments, steps, configuration cells) at `to`
+/// ([`DEFAULT_MATERIAL`] removes the body assignments and leaves the steps not set).
 fn move_uses(s: &mut Session, from: &str, to: &str) {
     let columns = material_columns(s);
     let d = s.doc_mut();
     let bodies: Vec<String> = d.materials.iter().filter(|(_, m)| m.eq_ignore_ascii_case(from)).map(|(b, _)| b.clone()).collect();
     for b in bodies {
-        if to == DEFAULT_MATERIAL && !d.has_copy_material_lineage(&b) {
+        if to == DEFAULT_MATERIAL && !d.follows_a_material(&b) {
             d.materials.remove(&b);
         } else {
             d.materials.insert(b, to.to_string());
+        }
+    }
+    for f in &mut d.features {
+        if f.material.as_ref().and_then(|m| m.named()).is_some_and(|m| m.eq_ignore_ascii_case(from)) {
+            f.material = (to != DEFAULT_MATERIAL).then(|| solidcraft_doc::FeatureMaterial::Named(to.to_string()));
         }
     }
     // Rows another snapshot shares are copied only when one of their cells names `from`.
@@ -403,6 +414,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let i = existing(s, cmd, p)?;
     let name = s.doc.user_materials.get(i).map(|m| m.name.clone()).ok_or_else(|| bad(cmd, "no such material"))?;
     let (bodies, rows) = uses(s, &name);
+    let features = steps_of(s, &name);
     let replace = match str_(p, "replace") {
         Some(r) => {
             let r = s.doc.material_name(r).ok_or_else(|| bad(cmd, format!("unknown material `{r}` (see material.list)")))?;
@@ -411,10 +423,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Some(r)
         }
-        None if bodies.is_empty() && rows.is_empty() => None,
+        None if bodies.is_empty() && features.is_empty() && rows.is_empty() => None,
         None => {
-            let mut used: Vec<String> =
-                bodies.iter().map(|b| format!("body `{b}`")).chain(rows.iter().map(|r| format!("configuration `{r}`"))).collect();
+            let mut used: Vec<String> = bodies.iter().map(|b| format!("body `{b}`")).collect();
+            used.extend(features.iter().map(|f| format!("feature `{f}`")));
+            used.extend(rows.iter().map(|r| format!("configuration `{r}`")));
             if used.len() > 10 {
                 let more = used.len() - 10;
                 used.truncate(10);
@@ -430,5 +443,5 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     d.user_materials.remove(i);
     // Its contact properties go with it: a material made later under the name starts without them.
     d.material_contacts.retain(|n, _| !n.eq_ignore_ascii_case(&name));
-    reply(cmd, MaterialDeleted { deleted: name, replaced_by: replace, bodies, param_warnings: Vec::new() })
+    reply(cmd, MaterialDeleted { deleted: name, replaced_by: replace, bodies, features, param_warnings: Vec::new() })
 }

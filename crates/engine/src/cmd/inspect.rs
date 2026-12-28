@@ -207,7 +207,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("material")
         .contract(&MATERIAL_ASSIGN_CONTRACT)
         .output(output_schema_for::<MaterialAssignResult>)
-        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`) | entry: a library entry's id (library.entry.list), copied into the design with its receipt in the same undo step (an old built-in material is named, not copied) → entry?, reused?"),
+        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`) | entry: a library entry's id (library.entry.list), copied into the design with its receipt in the same undo step (an old built-in material is named, not copied) | follow: true (take the bodies' own material away, so each has the one of the Frame Member, Endplate Connector or copied body it comes from again; refused for a body that comes from none) → material (the first body's with follow), entry?, reused?"),
     CommandSpec::new("appearance.identification_color", "Identification Color", crate::checked!("appearance.identification_color", set_identification_color))
         .icon("colored_components")
         .contract(&IDENTIFICATION_COLOR_CONTRACT)
@@ -1491,10 +1491,41 @@ fn model_threads(s: &mut Session, _p: &Value) -> Result<Value> {
     reply("model.threads", ModelThreads { threads, param_warnings: Vec::new() })
 }
 
+/// `material.assign` with `follow`: takes away the bodies' own material, so each has the one of the
+/// frame, connector or body it comes from again.
+fn follow_material(s: &mut Session, cmd: &str, bodies: Vec<String>) -> Result<Value> {
+    let st = s.model.state();
+    if bodies.is_empty() || bodies.iter().any(|b| st.body(b).is_none()) {
+        return Err(bad(cmd, "`bodies` must list existing bodies"));
+    }
+    let alone: Vec<String> = bodies.iter().filter(|b| !s.doc.follows_a_material(b)).take(10).map(|b| format!("`{b}`")).collect();
+    if !alone.is_empty() {
+        return Err(bad(cmd, format!("no frame, connector or copied body to follow: {}", alone.join(", "))));
+    }
+    if bodies.iter().any(|b| s.doc.materials.contains_key(b)) {
+        let doc = s.doc_mut();
+        for b in &bodies {
+            doc.materials.remove(b);
+        }
+    }
+    let material = bodies.first().map(|b| s.doc.body_material(b)).unwrap_or_default();
+    typed_reply(cmd, MaterialAssignResult { bodies, material, entry: None, reused: None, param_warnings: Vec::new() })
+}
+
 fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.assign";
     let bodies = string_list(cmd, p, "bodies")?;
     let entry = super::library_copy::entry_param(cmd, p)?;
+    let follow = match p.get("follow") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`follow` must be true or false"))?,
+    };
+    if follow {
+        if str_(p, "material").is_some() || entry.is_some() {
+            return Err(bad(cmd, "give `material`, `entry` or `follow`, not several"));
+        }
+        return follow_material(s, cmd, bodies);
+    }
     let named = match (str_(p, "material"), entry) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `material` or `entry`, not both")),
         (None, None) => return Err(bad(cmd, "`material` must be a material name")),
@@ -1519,7 +1550,7 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
         if doc.copy_material_sources_covered_by(b, &assigned) {
             doc.materials.remove(b);
             deferred_copies.push(b.as_str());
-        } else if canonical == solidcraft_doc::DEFAULT_MATERIAL && !doc.has_copy_material_lineage(b) {
+        } else if canonical == solidcraft_doc::DEFAULT_MATERIAL && !doc.follows_a_material(b) {
             doc.materials.remove(b);
         } else {
             doc.materials.insert(b.clone(), canonical.clone());

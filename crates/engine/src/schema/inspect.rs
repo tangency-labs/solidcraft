@@ -734,10 +734,10 @@ fn require_keys(schema: &mut Schema, keys: &[&str]) {
     schema.insert("required".into(), Value::Array(required));
 }
 
-/// `material.assign` takes its bodies and one of `material` and `entry`.
+/// `material.assign` takes its bodies and one of `material`, `entry` and `follow`.
 fn bodies_and_material_required(schema: &mut Schema) {
     require_keys(schema, &["bodies"]);
-    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}]));
+    schema.insert("anyOf".into(), json!([{"required": ["material"]}, {"required": ["entry"]}, {"required": ["follow"]}]));
     schema.insert("not".into(), json!({"required": ["material", "entry"]}));
 }
 
@@ -1999,6 +1999,11 @@ pub struct MaterialAssignParams {
     /// One of SolidCraft's old built-in materials (Steel, ...) is named, not copied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<String>,
+    /// `true`, in place of `material`: the bodies' own material is taken away, so each has the one
+    /// of the Frame Member, Endplate Connector or copied body it comes from again. Refused when a
+    /// body comes from none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<bool>,
 }
 
 fn material_bodies_schema(_: &mut SchemaGenerator) -> Schema {
@@ -2014,7 +2019,7 @@ fn material_schema(_: &mut SchemaGenerator) -> Schema {
 pub struct MaterialAssignResult {
     /// The bodies that got the material.
     pub bodies: Vec<String>,
-    /// The material's name as the design has it.
+    /// The material's name as the design has it. With `follow`, the one the first body now has.
     pub material: String,
     /// The library entry given, when `entry` named the material.
     #[serde(default, skip_serializing_if = "Option::is_none")]

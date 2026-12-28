@@ -425,7 +425,7 @@ impl Document {
             }
             Column::SuppressJoint(id) => self.joint(*id).map(|j| j.suppressed.to_string()),
             Column::SuppressWeld(id) => self.welds.iter().find(|w| w.id == *id).map(|w| w.suppressed.to_string()),
-            Column::Material(body) => Some(self.materials.get(body).cloned().unwrap_or_else(|| DEFAULT_MATERIAL.into())),
+            Column::Material(body) => Some(self.column_material(body)),
             Column::Appearance(body) => Some(self.appearances.bodies.get(body).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default()),
             Column::ComponentAppearance(id) => {
                 Some(self.appearances.components.get(id).and_then(|look| serde_json::to_string(look).ok()).unwrap_or_default())
@@ -435,6 +435,13 @@ impl Document {
             }
             Column::SuppressFolder(id) => self.folder_suppressed(*id).map(|on| on.to_string()),
         }
+    }
+
+    /// The material a body's column holds: its own, else for a body of a Frame Member or Endplate
+    /// Connector the one in force. A copy without its own says `Default`, as it always has.
+    fn column_material(&self, body: &str) -> String {
+        let in_force = || self.body_origins.contains_key(body).then(|| self.body_material(body));
+        self.materials.get(body).cloned().or_else(in_force).unwrap_or_else(|| DEFAULT_MATERIAL.into())
     }
 
     /// A column's display key, prefixed by its kind to distinguish targets with equal names.
@@ -572,6 +579,10 @@ impl Document {
                 Column::Material(body) => match self.material_cell(v)? {
                     Some(material) => {
                         next.materials.insert(body.clone(), material);
+                    }
+                    // Without an entry it would follow its frame, not be the default.
+                    None if self.body_origins.contains_key(body) => {
+                        next.materials.insert(body.clone(), DEFAULT_MATERIAL.into());
                     }
                     None => {
                         next.materials.remove(body);
@@ -917,7 +928,7 @@ impl Document {
                 self.config_current(c)
                     .is_some_and(|current| current.chars().filter(|c| !c.is_whitespace()).eq(expected.chars().filter(|c| !c.is_whitespace())))
             }
-            Column::Material(body) => self.material_cell(v).is_ok_and(|m| self.materials.get(body) == m.as_ref()),
+            Column::Material(body) => self.material_cell(v).is_ok_and(|m| self.column_material(body) == m.unwrap_or_else(|| DEFAULT_MATERIAL.into())),
             Column::Appearance(body) => appearance_cell(v).is_ok_and(|look| self.appearances.bodies.get(body) == look.as_ref()),
             Column::ComponentAppearance(id) => appearance_cell(v).is_ok_and(|look| self.appearances.components.get(id) == look.as_ref()),
             Column::FaceAppearance(target) => appearance_cell(v).is_ok_and(|look| self.config_face_look(target) == look),

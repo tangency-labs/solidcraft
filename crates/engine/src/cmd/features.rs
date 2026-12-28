@@ -2179,6 +2179,8 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         param_warnings: Vec::new(),
         picks,
         error: failure,
+        material: None,
+        entry: None,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -2392,6 +2394,7 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
         .filter(|(_, from)| now.get(from) > had.get(from))
         .map(|(b, from)| (b.name.clone(), from));
     pieces.extend(split);
+    s.note_body_origins();
     let design = s.doc.clone();
     carry_looks(s, &pieces);
     !std::sync::Arc::ptr_eq(&design, &s.doc)
@@ -2399,10 +2402,16 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
 
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
 /// physical material and appearance, so it is still made of what the body was. A piece that
-/// already has its own (kept under its name from before) keeps it.
+/// already has its own (kept under its name from before) keeps it. One a frame gives the body is
+/// not copied: the piece has it from the frame too, and follows it.
 fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
+    use solidcraft_doc::MaterialSource::{Copy, Own};
+    s.note_body_origins();
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
-        doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
+        let own = matches!(doc.material_source(from), Some(Own | Copy(_)));
+        // `Default` says something only where the piece would follow its frame without it.
+        let says = |m: &&str| own && (*m != solidcraft_doc::DEFAULT_MATERIAL || doc.body_origins.contains_key(from));
+        doc.resolved_body_material(from).filter(says).map(str::to_string)
     };
     // A cell of the active configuration says what the piece is made of, Default and none included.
     let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {

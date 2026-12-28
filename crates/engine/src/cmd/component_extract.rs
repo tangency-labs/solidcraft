@@ -2599,7 +2599,7 @@ fn bring_configurations(next: &mut Session, part: &Session, copied: &crate::cmd:
         }
         for row in &mut source.configs.rows {
             let Some(used) = row.cells.get(index).filter(|used| part.doc.user_material(used).is_some()).cloned() else { continue };
-            crate::cmd::component_clone::bring_materials(next, &part.doc, &[(ROW_MATERIAL.to_string(), used)])?;
+            crate::cmd::component_clone::bring_materials(next, &part.doc, &[(ROW_MATERIAL.to_string(), used)], &[])?;
             if let Some(here) = next.doc_mut().materials.remove(ROW_MATERIAL)
                 && let Some(cell) = std::sync::Arc::make_mut(row).cells.get_mut(index)
             {

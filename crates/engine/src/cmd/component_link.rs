@@ -3921,7 +3921,9 @@ fn forget_contacts(doc: &mut Document, gone: &[String]) {
 }
 
 fn referenced_materials(doc: &Document) -> std::collections::HashSet<String> {
-    let mut referenced: std::collections::HashSet<String> = doc.materials.values().map(|m| m.to_ascii_lowercase()).collect();
+    let steps = doc.features.iter().filter_map(|f| f.material.as_ref()?.named());
+    let mut referenced: std::collections::HashSet<String> =
+        doc.materials.values().map(String::as_str).chain(steps).map(str::to_ascii_lowercase).collect();
     for link in doc.links.values() {
         for snap in &link.inherited {
             if !snap.material.is_empty() {
@@ -4102,6 +4104,13 @@ fn consolidate_and_prune_linked_materials(doc: &mut Document, prune_candidates: 
     if !remap.is_empty() {
         for mat in doc.materials.values_mut() {
             if let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase()) {
+                mat.clone_from(canon);
+            }
+        }
+        for f in &mut doc.features {
+            if let Some(solidcraft_doc::FeatureMaterial::Named(mat)) = &mut f.material
+                && let Some((canon, ..)) = remap.get(&mat.to_ascii_lowercase())
+            {
                 mat.clone_from(canon);
             }
         }

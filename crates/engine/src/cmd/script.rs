@@ -683,7 +683,7 @@ script_fields! {
         // File, load, naming and allocation state.
         load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
         param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
-        copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
+        copied_bodies, body_origins, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
         weld_bodies, weld_sequence, markup_images,
     ],
@@ -1502,10 +1502,11 @@ fn timeline_steps(
 
     // Materials and plastic rules of bodies, once the bodies exist. The
     // default material is no assignment (material.assign removes one) and
-    // comes back with whatever inherited it, so it travels as nothing.
+    // comes back with whatever inherited it, so it travels as nothing; but on
+    // a frame's or connector's body it is one: without it the body has the step's.
     let mut by_material: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (body, material) in &doc.materials {
-        if *material == solidcraft_doc::DEFAULT_MATERIAL {
+        if *material == solidcraft_doc::DEFAULT_MATERIAL && !doc.body_origins.contains_key(body) {
             continue;
         }
         by_material.entry(material.as_str()).or_default().push(body.as_str());

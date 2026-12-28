@@ -341,6 +341,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
     let dummy = |id: u64| solidcraft_doc::Feature {
         id,
         name: format!("Dummy{id}"),
+        material: None,
         suppressed: true,
         body_names: Vec::new(),
         requested_body_names: Vec::new(),

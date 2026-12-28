@@ -407,7 +407,7 @@ fn inspect_schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
-    assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
+    assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "follow", "material"]);
     assert_keys(input_schema_for::<SketchInspectParams>(), &["sketch"]);
     assert_keys(input_schema_for::<DocumentRevisionParams>(), &[]);
 }
@@ -573,6 +573,8 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"bodies": ["A"], "entry": "user.shop/material-steel"}), true),
             (json!({"bodies": ["A"], "material": "Steel", "entry": "user.shop/material-steel"}), false),
             (json!({"bodies": ["A"], "entry": 4}), false),
+            (json!({"bodies": ["A"], "follow": true}), true),
+            (json!({"bodies": ["A"], "follow": "yes"}), false),
         ],
     );
     takes(

@@ -52,6 +52,20 @@ impl Document {
         self.body_origins.contains_key(body) || self.has_copy_material_lineage(body)
     }
 
+    /// Gives `body` an entry of its own for the material in force, before the history it has it from
+    /// goes.
+    pub fn keep_material_in_force(&mut self, body: &str) {
+        let Some((source, material)) = self.resolved_material_entry(body, &BodyCreators::search(self)) else { return };
+        if source == MaterialSource::Own || material == crate::DEFAULT_MATERIAL {
+            return;
+        }
+        let material = material.to_string();
+        if self.material_from_file(body) {
+            self.file_materials.insert(body.to_string(), material.clone());
+        }
+        self.materials.insert(body.to_string(), material);
+    }
+
     /// The material the step `body` comes from gives it. `resolve` finds that of a member's body.
     pub(crate) fn step_material<'a>(
         &'a self,

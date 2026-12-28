@@ -475,7 +475,7 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     for (label, expr, kind) in kind.inputs() {
         super::features::check_expr(s, &expr, kind, cmd, label)?;
     }
-    let mut out = super::features::add_feature_in(s, p, kind, false)?;
+    let mut out = super::step_material::add_feature_in(s, cmd, p, kind, false)?;
     if let Some(o) = out.as_object_mut() {
         o.insert("left_out".into(), serde_json::to_value(&left_out).map_err(|e| bad(cmd, e.to_string()))?);
     }
@@ -757,6 +757,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let new = made.map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(nf) = doc.feature_mut(new) {
         nf.component = f.component;
+        nf.material.clone_from(&f.material);
         nf.body_names = slots(&f.body_names, true, true);
         nf.requested_body_names = slots(&f.requested_body_names, true, false);
     }

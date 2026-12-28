@@ -553,6 +553,7 @@ fn trial(
     want: (Shape, u64),
 ) -> Result<Trial> {
     let mut doc = (*s.doc).clone();
+    doc.keep_material_in_force(name);
     let in_place = in_place_import.filter(|id| removable.first() == Some(id));
     let mut gone: BTreeSet<u64> = removable.iter().copied().collect();
     if let Some(orig_id) = in_place {

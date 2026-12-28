@@ -2473,6 +2473,11 @@ impl Model {
     }
 
     fn adopt_with(doc: &Document, saved: &SavedModel, fingerprints_match: bool, final_only: bool, evaluate_missing: bool) -> Result<Model> {
+        let recovering = final_only && !fingerprints_match;
+        if !recovering && saved.records.get("body_origin_records").is_none() && doc.features.iter().any(|f| f.material.is_some()) {
+            // An older release saved over it: its pieces and copies would be weighed as the default.
+            return Err(bad("saved model: it does not say which frame its bodies come from"));
+        }
         if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. }))
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {

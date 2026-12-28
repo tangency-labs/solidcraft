@@ -504,10 +504,14 @@ fn bring_sheet_rules(
 /// The physical materials the source design defines come with the copied bodies that use them:
 /// this design's of that name where its values are the same, else a copy, numbered where the
 /// name is taken. Each brings its contact properties (`material.contact`), and one that differs in
-/// them is another material. `assigned`: each copy's name with the material its body is made of in `source`.
-pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned: &[(String, String)]) -> Result<()> {
+/// them is another material. `assigned`: each copy's name with the material its body is made of in
+/// `source`. `steps`: the copied features, which may give their bodies one.
+pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned: &[(String, String)], steps: &[u64]) -> Result<()> {
     let mut brought: BTreeMap<&str, String> = BTreeMap::new();
-    for (new, used) in assigned {
+    let steps: Vec<(u64, String)> =
+        steps.iter().filter_map(|id| Some((*id, scratch.doc.feature(*id)?.material.as_ref()?.named()?.to_string()))).collect();
+    let bodies = assigned.iter().map(|(new, used)| (Err(new), used));
+    for (new, used) in bodies.chain(steps.iter().map(|(id, used)| (Ok(*id), used))) {
         let Some(definition) = source.user_materials.iter().find(|m| m.name.eq_ignore_ascii_case(used)) else { continue };
         let name = match brought.get(definition.name.as_str()) {
             Some(name) => name.clone(),
@@ -555,7 +559,16 @@ pub(super) fn bring_materials(scratch: &mut Session, source: &Document, assigned
                 name
             }
         };
-        scratch.doc_mut().materials.insert(new.clone(), name);
+        match new {
+            Err(body) => {
+                scratch.doc_mut().materials.insert(body.clone(), name);
+            }
+            Ok(id) => {
+                if let Some(f) = scratch.doc_mut().feature_mut(id) {
+                    f.material = Some(solidcraft_doc::FeatureMaterial::Named(name));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1754,12 +1767,17 @@ fn build_to(
             scratch.doc_mut().identification.features.insert(*new, color);
         }
     }
+    // A body frozen without its history has the material that history gave it as its own.
+    let made_of = |old: &String| {
+        let from_history = || source.resolved_body_material(old).filter(|m| frozen.contains(old) && *m != solidcraft_doc::DEFAULT_MATERIAL);
+        source.materials.get(old).map(String::as_str).or_else(from_history).map(str::to_string)
+    };
     for (old, new) in &bodies {
         if let Some(tint) = source.identification_body(old) {
             scratch.doc_mut().identification.bodies.insert(new.clone(), tint);
         }
-        if let Some(mat) = source.materials.get(old) {
-            scratch.doc_mut().materials.insert(new.clone(), mat.clone());
+        if let Some(mat) = made_of(old) {
+            scratch.doc_mut().materials.insert(new.clone(), mat);
         }
         // A material a file gave the body is the file's on its clone too (#25169).
         if let Some(mat) = source.file_materials.get(old) {
@@ -1790,9 +1808,8 @@ fn build_to(
     }
     if origin.other_design {
         bring_sheet_rules(&mut scratch, source, &feats, &features, &parameters, &generated_parameters)?;
-        let assigned: Vec<(String, String)> =
-            bodies.iter().filter_map(|(old, new)| source.materials.get(old).map(|used| (new.clone(), used.clone()))).collect();
-        bring_materials(&mut scratch, source, &assigned)?;
+        let assigned: Vec<(String, String)> = bodies.iter().filter_map(|(old, new)| made_of(old).map(|used| (new.clone(), used))).collect();
+        bring_materials(&mut scratch, source, &assigned, &features.values().copied().collect::<Vec<_>>())?;
         bring_built_in_contacts(&mut scratch, source, bodies.keys());
     }
     for (old, new) in &components {

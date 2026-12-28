@@ -1539,9 +1539,8 @@ fn without_origins(mut saved: crate::SavedModel) -> crate::SavedModel {
 fn an_older_saved_model_says_its_origins_are_unknown() {
     let (mut doc, id) = one_tube();
     let ep = add_plates(&mut doc, crate::end_cap::Direction::Outward);
-    let made = |doc: &crate::Document| -> Vec<String> {
-        evaluated(doc).state().bodies.iter().filter(|b| b.feature == ep).map(|b| b.name.clone()).collect()
-    };
+    let made =
+        |doc: &crate::Document| -> Vec<String> { evaluated(doc).state().bodies.iter().filter(|b| b.feature == ep).map(|b| b.name.clone()).collect() };
     let names = made(&doc);
     doc.feature_mut(ep).unwrap().body_names = names;
     add_step(&mut doc, cut_across(300.0));
