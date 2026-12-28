@@ -1964,7 +1964,7 @@ const LATE_WAYS: [&str; 7] =
     ["another command", "another sketch", "dragged", "dragged, then another command", "dragged in the open sketch", "dragged, sketch left", "window"];
 
 fn move_slot_late(s: &mut Session, way: &str, from: [f64; 2], to: [f64; 2]) {
-    let block = json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Other"});
+    let block = json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new"});
     if matches!(way, "another command" | "another sketch" | "dragged, sketch left" | "window") {
         run(s, "sketch.edit", json!({"sketch": "Slot"}));
     } else if way == "dragged in the open sketch" {
