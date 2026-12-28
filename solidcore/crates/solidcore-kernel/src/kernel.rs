@@ -281,7 +281,7 @@ enum Note {
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
