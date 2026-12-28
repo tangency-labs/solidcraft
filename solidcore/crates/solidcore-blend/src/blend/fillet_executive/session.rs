@@ -634,18 +634,6 @@ enum PastWalls {
     Withheld,
 }
 
-/// Whether a round may roll over a sharp edge onto a round an earlier pass of the same blend made
-/// ([`FilletSession::add_earlier_pass_face`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EarlierRounds {
-    /// It may.
-    Ridden,
-    /// It may not ([`FilletSession::refuse_rolls_onto_earlier_rounds`]), and none has tried.
-    Held,
-    /// It may not, and one was refused for it.
-    Refused,
-}
-
 /// Owned objects and the target borrowed by the executive.
 #[derive(Debug)]
 #[allow(clippy::struct_excessive_bools)] // each an independent switch or note of the session
@@ -708,8 +696,8 @@ struct SessionObjects<'target> {
     roll_over_classify: bool,
     /// Not upstream: see [`PastWalls`].
     past_walls: PastWalls,
-    /// Whether a round may roll over a sharp edge onto a round of an earlier pass.
-    earlier_rounds: EarlierRounds,
+    /// Not upstream: see [`FilletSession::bar_rolls_onto`].
+    not_beyond_an_edge: Vec<FaceId>,
     /// Not upstream (#10876): the Roll-over corners noted.
     roll_overs: Vec<crate::blend::blend_corner::rollover::RollOver>,
     /// Not upstream (#10876): the session is the Roll-over's second pass
@@ -2556,7 +2544,7 @@ impl<'target> FilletSession<'target> {
                 edge_turns: Vec::new(),
                 roll_over_classify: false,
                 past_walls: PastWalls::Allowed,
-                earlier_rounds: EarlierRounds::Ridden,
+                not_beyond_an_edge: Vec::new(),
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
                 rail_faces: crate::query::face::p2::FaceClassifyCaches::default(),
@@ -4400,19 +4388,11 @@ impl<'target> FilletSession<'target> {
         self.objects.past_walls == PastWalls::Taken
     }
 
-    /// Not upstream (solidcraft#43194): a round whose ball rolled over a sharp edge onto a round
-    /// an earlier pass of this blend made ([`Self::add_earlier_pass_face`]) is refused, its trim
-    /// noted as a leak, where the trim took that round for covered before #40901. For the caller
-    /// that can build the two one after the other: the earlier pass rolled past the edge the two
-    /// were to meet at. [`Self::refused_onto_an_earlier_round`] says so. Off by default.
-    pub fn refuse_rolls_onto_earlier_rounds(&mut self) {
-        self.objects.earlier_rounds = EarlierRounds::Held;
-    }
-
-    /// Whether a round was refused for [`Self::refuse_rolls_onto_earlier_rounds`].
-    #[must_use]
-    pub fn refused_onto_an_earlier_round(&self) -> bool {
-        self.objects.earlier_rounds == EarlierRounds::Refused
+    /// Not upstream (solidcraft#43194): a round whose ball rolls over a sharp edge onto `face`, a
+    /// face of the target, is refused, its trim noted as a leak, as such rolls were before #40901.
+    /// For the caller that builds a blend in turns, `face` made by an earlier one.
+    pub fn bar_rolls_onto(&mut self, face: FaceId) {
+        self.objects.not_beyond_an_edge.push(face);
     }
 
     /// Not upstream (#16404): the point of the first vertex where the corners step found a

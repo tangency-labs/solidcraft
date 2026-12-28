@@ -578,12 +578,9 @@ pub struct TrimOriginalSurfacesEnv<'a> {
     /// The index in the mark locks of the target B-rep's context
     /// (`pMatchedOrigFace->GetContext()`, found with `sm_FindMarkForContext2`).
     pub target_context: Option<usize>,
-    /// Not upstream (solidcraft#43194): faces of the target a rail may not have rolled onto over
-    /// a sharp edge, the rounds an earlier pass of the same blend made. A rail that did ends the
-    /// trim as a leak, noted in [`Self::met_held`].
-    pub held_faces: &'a [FaceId],
-    /// Set where the trim ended for one of [`Self::held_faces`].
-    pub met_held: &'a core::cell::Cell<bool>,
+    /// Not upstream (solidcraft#43194): faces of the target no rail may have rolled onto over a
+    /// sharp edge. Where one has, the trim ends as a leak.
+    pub not_beyond: &'a [FaceId],
 }
 
 impl core::fmt::Debug for TrimOriginalSurfacesEnv<'_> {
@@ -3512,15 +3509,15 @@ impl FilletBrep {
                 // with the fillet face's binormal passed a fixed 0.2, which refused every
                 // fillet meeting its face at more than 78 degrees.
                 let mut pieces = Vec::new();
-                // Not upstream (solidcraft#40901): nothing beyond a sharp edge is covered.
-                let beyond = beyond_rolled_edge(fs, ii, orig_face);
-                let held = beyond && orig_face.is_some_and(|f| env.held_faces.contains(&f));
                 for (index, &eu) in edgeuses.iter().enumerate().step_by(2) {
                     let eu_face = eu1::face(target, eu)?;
                     if !(eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f))) {
                         continue;
                     }
-                    if beyond && !held {
+                    // Not upstream (solidcraft#40901): nothing beyond a sharp edge is covered.
+                    if beyond_rolled_edge(fs, ii, orig_face) {
+                        // Not upstream (solidcraft#43194): but not onto a face the caller bars.
+                        bad_trim |= orig_face.is_some_and(|f| env.not_beyond.contains(&f));
                         continue;
                     }
                     // Get OrigBrep->Edge->Binormal evaluation
@@ -3582,14 +3579,6 @@ impl FilletBrep {
                     };
                     Ok(other.and_then(|o| fillet_side_at_rail(mid_pnt, fillet_eval.tangent, o)))
                 })?;
-                // Not upstream (solidcraft#43194): the face beyond is a round an earlier pass of
-                // this blend made, which rolled past the edge both were to meet at. The caller
-                // is to build the two another way first.
-                if held && inside.is_some() {
-                    env.met_held.set(true);
-                    bad_trim = true;
-                    continue;
-                }
                 // (a loop, not a lookup, so the marking below keeps upstream's shape)
                 for (index, &eu) in edgeuses.iter().enumerate().step_by(2) {
                     // The inside piece (and all Faces connected to it) get marked for
@@ -5178,8 +5167,7 @@ mod tests {
             brep_mate: &dangling_mate,
             fillet_edge_key: &key,
             target_context: Some(0),
-            held_faces: &[],
-            met_held: &core::cell::Cell::new(false),
+            not_beyond: &[],
         };
         let mut kept = Vec::new();
         let mut deleted = Vec::new();
@@ -5272,8 +5260,7 @@ mod tests {
             brep_mate: &unmated,
             fillet_edge_key: &key,
             target_context: Some(0),
-            held_faces: &[],
-            met_held: &core::cell::Cell::new(false),
+            not_beyond: &[],
         };
         let leaked = fb
             .trim_original_surfaces_with_solver(
@@ -5303,8 +5290,7 @@ mod tests {
             brep_mate: &mated,
             fillet_edge_key: &key,
             target_context: Some(0),
-            held_faces: &[],
-            met_held: &core::cell::Cell::new(false),
+            not_beyond: &[],
         };
         let err = fb
             .trim_original_surfaces_with_solver(
