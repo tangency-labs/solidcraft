@@ -93,7 +93,7 @@ fn an_arm_that_carries_a_mirror_axis_reaches_the_cursor() {
         assert!(solve(&mut sk).ok());
         let target = Vec2::new(12.0, 16.0);
         let moved = if by_line {
-            move_line_towards(&mut sk, link, Vec2::X, target, 1.25, None, |_, _| true)
+            move_line_towards(&mut sk, link, Vec2::X, target, 1.25, &[], None, |_, _| true)
         } else {
             move_point_towards(&mut sk, arm, target, 1.25, None, |_, _| true)
         };

@@ -2689,6 +2689,8 @@ impl Sketch {
                                     infinite,
                                     spline_handle_of: sc.spline_handle_of,
                                     spline_control_polygon_of: sc.spline_control_polygon_of,
+                                    differentiability: sc.differentiability,
+                                    fit_parameters: sc.fit_parameters,
                                     cut_from: None,
                                 },
                             ));
@@ -2718,6 +2720,8 @@ impl Sketch {
                                 infinite,
                                 spline_handle_of: sc.spline_handle_of,
                                 spline_control_polygon_of: sc.spline_control_polygon_of,
+                                differentiability: sc.differentiability,
+                                fit_parameters: sc.fit_parameters,
                                 cut_from: None,
                             });
                         }

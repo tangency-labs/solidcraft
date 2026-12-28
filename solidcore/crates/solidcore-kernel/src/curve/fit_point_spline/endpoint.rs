@@ -1,4 +1,4 @@
-use super::{bad, bounded, handle_derivative, reserve_exact, MAX_BLOCK};
+use super::{bad, bounded, handle_derivative, reserved_vec, MAX_BLOCK};
 use crate::math::Vec2;
 use crate::Result;
 
@@ -18,8 +18,7 @@ pub fn endpoint_derivatives_from_handle_tips(
         return bad("fit-point derivative handles are outside the supported range");
     }
 
-    let mut derivatives = Vec::new();
-    reserve_exact(&mut derivatives, handle_tips.len())?;
+    let mut derivatives = reserved_vec(handle_tips.len())?;
     for (index, tip) in handle_tips.iter().copied().enumerate() {
         let derivative = handle_derivative(point, tip, index + 1, at_final_point)?;
         if !bounded(derivative) {

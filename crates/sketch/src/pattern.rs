@@ -651,6 +651,8 @@ impl Sketch {
                         infinite,
                         spline_handle_of: cu.spline_handle_of,
                         spline_control_polygon_of: cu.spline_control_polygon_of,
+                        differentiability: cu.differentiability,
+                        fit_parameters: cu.fit_parameters,
                         cut_from: None,
                     },
                 ));
@@ -783,6 +785,8 @@ impl Sketch {
                         infinite,
                         spline_handle_of: cu.spline_handle_of,
                         spline_control_polygon_of: cu.spline_control_polygon_of,
+                        differentiability: cu.differentiability,
+                        fit_parameters: cu.fit_parameters,
                         cut_from: None,
                     },
                 ));
@@ -1931,6 +1935,7 @@ mod tests {
         sketch.patterns.push(SketchPattern {
             id,
             entities: vec![entity],
+            groups: Vec::new(),
             kind: kind.clone(),
             count_expression: None,
             instances: Vec::new(),

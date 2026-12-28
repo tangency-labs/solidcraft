@@ -98,10 +98,12 @@ fn singular<T>(measure: f64) -> Result<T> {
     Err(SolidError::geom(OP, GeomFailure::Singular { measure }))
 }
 
-fn reserve_exact<T>(values: &mut Vec<T>, additional: usize) -> Result<()> {
+fn reserved_vec<T>(capacity: usize) -> Result<Vec<T>> {
+    let mut values = Vec::new();
     values
-        .try_reserve_exact(additional)
-        .map_err(|_| SolidError::topology(OP, TopologyFailure::AllocationFailed))
+        .try_reserve_exact(capacity)
+        .map_err(|_| SolidError::topology(OP, TopologyFailure::AllocationFailed))?;
+    Ok(values)
 }
 
 fn finite(point: Vec2) -> bool {
@@ -149,7 +151,7 @@ fn validate_parameters(points: &[Vec2], parameters: &[f64]) -> Result<Vec<f64>> 
     if !parameters.is_empty() && parameters.len() != points.len() {
         return bad("fit-point parameters do not match the fit points");
     }
-    let mut intervals = Vec::with_capacity(points.len().saturating_sub(1));
+    let mut intervals = reserved_vec(points.len().saturating_sub(1))?;
     for index in 0..points.len().saturating_sub(1) {
         let start = if parameters.is_empty() {
             index as f64
@@ -265,8 +267,7 @@ pub fn bezier_endpoint_derivatives(
     if at_end {
         differences.reverse();
     }
-    let mut derivatives = Vec::new();
-    reserve_exact(&mut derivatives, order_count)?;
+    let mut derivatives = reserved_vec(order_count)?;
     for order in 1..=order_count {
         let next_len = differences.len().saturating_sub(1);
         for index in 0..next_len {
@@ -313,8 +314,7 @@ pub fn bezier_derivatives_at(
         return bad("Bezier span cannot provide the requested derivatives");
     }
     let mut differences = controls.to_vec();
-    let mut derivatives = Vec::new();
-    reserve_exact(&mut derivatives, order_count)?;
+    let mut derivatives = reserved_vec(order_count)?;
     for order in 1..=order_count {
         let next_len = differences.len().saturating_sub(1);
         for index in 0..next_len {
@@ -1147,8 +1147,7 @@ pub fn default_fit_point_spline_handle_tips(
         return bad("natural tangent data does not match fit points");
     }
 
-    let mut rows = Vec::new();
-    reserve_exact(&mut rows, points.len())?;
+    let mut rows = reserved_vec(points.len())?;
     for (index, point) in points.iter().copied().enumerate() {
         let at_final = index + 1 == points.len();
         let span_index = if at_final {
@@ -1170,8 +1169,7 @@ pub fn default_fit_point_spline_handle_tips(
         if !bounded(tangent_tip) {
             return bad("natural tangent handle is outside the supported range");
         }
-        let mut row = Vec::new();
-        reserve_exact(&mut row, m)?;
+        let mut row = reserved_vec(m)?;
         row.resize(m, point);
         let Some(first) = row.first_mut() else {
             return bad("fit-point spline has no tangent handle slot");
@@ -1216,11 +1214,11 @@ pub fn fit_point_spline_beziers_with_parameters(
     let local_points: Vec<Vec2> = points.iter().map(|point| *point - chain_origin).collect();
     let hidden_count = continuity - m;
     let hidden_orders: Vec<usize> = (0..hidden_count).map(|index| m - index).collect();
-    let mut derivatives = Vec::with_capacity(points.len());
+    let mut derivatives = reserved_vec(points.len())?;
     for (point_index, (point, row)) in points.iter().copied().zip(handle_tips).enumerate() {
         let at_endpoint = point_index == 0 || point_index + 1 == points.len();
         let at_final = point_index + 1 == points.len();
-        let mut values = Vec::with_capacity(m);
+        let mut values = reserved_vec(m)?;
         for order in 1..=m {
             let Some(tip) = row.get(order - 1).copied() else {
                 return bad("derivative handle slot is missing");
@@ -1297,7 +1295,7 @@ pub fn fit_point_spline_beziers_with_parameters(
         }
     }
 
-    let mut spans = Vec::with_capacity(points.len() - 1);
+    let mut spans = reserved_vec(points.len() - 1)?;
     for index in 0..points.len() - 1 {
         let Some(start) = local_points.get(index).copied() else {
             return bad("fit-point span start is missing");
@@ -1403,10 +1401,10 @@ pub fn fit_point_spline_min_l1_handles(
         return Ok(seeded_handle_tips.to_vec());
     }
 
-    let mut derivatives = Vec::with_capacity(points.len());
+    let mut derivatives = reserved_vec(points.len())?;
     for (point_index, (point, row)) in points.iter().copied().zip(seeded_handle_tips).enumerate() {
         let at_final = point_index + 1 == points.len();
-        let mut values = Vec::with_capacity(m);
+        let mut values = reserved_vec(m)?;
         for order in 1..=m {
             let tip = row.get(order - 1).copied().ok_or_else(|| {
                 SolidError::invalid_input(OP, "fit-point derivative slot is missing")
@@ -1645,9 +1643,9 @@ pub fn fit_point_spline_min_l1_handles(
         }
     }
 
-    let mut normalized_matrix = Vec::with_capacity(equation_count);
-    let mut normalized_rhs_x = Vec::with_capacity(equation_count);
-    let mut normalized_rhs_y = Vec::with_capacity(equation_count);
+    let mut normalized_matrix = reserved_vec(equation_count)?;
+    let mut normalized_rhs_x = reserved_vec(equation_count)?;
+    let mut normalized_rhs_y = reserved_vec(equation_count)?;
     for (row, rhs) in matrix.iter().zip(right_hand_side) {
         let norm = row
             .iter()
@@ -1659,7 +1657,7 @@ pub fn fit_point_spline_min_l1_handles(
             }
             continue;
         }
-        let mut normalized = Vec::with_capacity(row.len());
+        let mut normalized = reserved_vec(row.len())?;
         for value in row {
             normalized.push(*value / norm);
         }
@@ -1673,10 +1671,10 @@ pub fn fit_point_spline_min_l1_handles(
         normalized_rhs_y.push(y);
     }
 
-    let mut x_bounds = Vec::with_capacity(variable_count);
-    let mut y_bounds = Vec::with_capacity(variable_count);
+    let mut x_bounds = reserved_vec(variable_count)?;
+    let mut y_bounds = reserved_vec(variable_count)?;
     let mut old_targets = Vec::new();
-    let mut seed_targets = Vec::with_capacity(variable_count);
+    let mut seed_targets = reserved_vec(variable_count)?;
     for (row_index, ((fit, seed_row), locked_row)) in points
         .iter()
         .copied()
@@ -1856,7 +1854,7 @@ fn solve_handle_axis_lp(
         );
     }
 
-    let mut old_errors = Vec::with_capacity(old_targets.len());
+    let mut old_errors = reserved_vec(old_targets.len())?;
     for &(index, target) in old_targets {
         let variable = variables
             .get(index)
@@ -2324,8 +2322,8 @@ fn solve_block_tridiagonal(
         return bad("continuity system block has invalid dimensions");
     }
 
-    let mut upper_reduced = Vec::with_capacity(rhs.len());
-    let mut rhs_reduced = Vec::with_capacity(rhs.len());
+    let mut upper_reduced = reserved_vec(rhs.len())?;
+    let mut rhs_reduced = reserved_vec(rhs.len())?;
     for (index, source) in rhs.iter().enumerate() {
         let Some(diagonal_block) = diagonal.get(index).copied() else {
             return bad("continuity system diagonal block is missing");

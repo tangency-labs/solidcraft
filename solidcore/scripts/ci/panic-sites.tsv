@@ -2,6 +2,11 @@
 # scripts/ci/check_panic_sites.py --update; may only shrink. Fix a site with a typed
 # SolidError (checked arithmetic, .get(), a length check) and drop its row. `proven` marks
 # a site that cannot panic, with the reason; it is exempt from the ratchet.
+crates/solidcore-kernel/src/curve/fit_point_spline.rs	solve_small	swap	1	proven	swap(pivot_row, column)	column <= pivot_row < size <= MAX_BLOCK by the dimension guard and pivot search. Matrix, rhs and row_scales each have MAX_BLOCK rows.
+crates/solidcore-kernel/src/curve/fit_point_spline.rs	solve_small	swap	2	proven	swap(pivot_row, column)	column <= pivot_row < size <= MAX_BLOCK by the dimension guard and pivot search. Matrix, rhs and row_scales each have MAX_BLOCK rows.
+crates/solidcore-kernel/src/curve/fit_point_spline.rs	solve_small	swap	3	proven	swap(pivot_row, column)	column <= pivot_row < size <= MAX_BLOCK by the dimension guard and pivot search. Matrix, rhs and row_scales each have MAX_BLOCK rows.
+crates/solidcore-kernel/src/curve/fit_spline_hits.rs	reduce	swap	1	proven	swap(pivot, col)	The pivot comes from enumerating coefficients after skipping col, so col <= pivot < MAX_BLOCK. Both coefficients and out have MAX_BLOCK rows.
+crates/solidcore-kernel/src/curve/fit_spline_hits.rs	reduce	swap	2	proven	swap(pivot, col)	The pivot comes from enumerating coefficients after skipping col, so col <= pivot < MAX_BLOCK. Both coefficients and out have MAX_BLOCK rows.
 file	fn	pattern	n	status	code	reason
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)

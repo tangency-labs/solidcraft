@@ -27,7 +27,109 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes both parts and the decision as parameters",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.change_degree",
+            reason: "applies the supplied degree to the selected splines",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.change_differentiability",
+            reason: "applies the requested continuity to the selected splines",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.convert_to_fit_point",
+            reason: "converts the supplied curve directly",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.convert_to_polynomial",
+            reason: "converts the supplied fit spline directly",
+        })
+    },
+    fit_point_registration,
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.join",
+            reason: "joins the two supplied curves at their shared point",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.parameter_interval",
+            reason: "updates one span from the viewport drag or supplied interval",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.split",
+            reason: "splits the supplied curve at the specified fit point",
+        })
+    },
 ];
+
+/// The viewport collects one ordered pick sequence. Each click can include a snap,
+/// and dragging before release sets that point's tangent in the preview.
+fn fit_point_registration() -> Result<solidcraft_ui_intent::form::registration::Registration, String> {
+    use solidcraft_ui_intent::NodeId;
+    use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickOutcome};
+
+    let id = |key: &str| NodeId::new(key).map_err(|e| e.to_string());
+    let boundary = id("tool")?;
+    let pick = GeometryPick {
+        label: "points",
+        prompt: "",
+        help: "",
+        active: true,
+        filled: false,
+        available: true,
+        clearable: false,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    let mut outcome = PickOutcome::default();
+    let fields = [Field::accessory("points", Accessory::GeometryPick(&pick, &mut outcome))];
+    let inputs = [
+        Input {
+            parameter: None,
+            route: Route::PickGroup {
+                field: id("tool/points")?,
+                role: id("fit_points")?,
+                parameters: &[
+                    "points[]",
+                    "points[][]",
+                    "points[].x",
+                    "points[].y",
+                    "points[].ref",
+                    "points[].at[]",
+                    "points[].at.x",
+                    "points[].at.y",
+                    "points[].vertex[]",
+                    "points[].vertex.x",
+                    "points[].vertex.y",
+                    "points[].vertex.z",
+                    "points[].on_edge[]",
+                    "points[].on_edge.x",
+                    "points[].on_edge.y",
+                    "points[].on_edge.z",
+                    "derivative_handles[][][]",
+                ],
+            },
+        },
+        Input { parameter: Some("sketch"), route: Route::System { reason: "uses the active sketch" } },
+        Input { parameter: Some("construction"), route: Route::System { reason: "uses the sketch construction setting" } },
+        Input { parameter: Some("differentiability"), route: Route::System { reason: "creation uses the command default of C2" } },
+    ];
+    let mode = Mode::bind(id("points")?, &boundary, &fields, &inputs, None)?;
+    Ok(Registration::Interactive { command: "sketch.spline.fit_point_5", boundary, modes: vec![mode], inventory: None })
+}
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
