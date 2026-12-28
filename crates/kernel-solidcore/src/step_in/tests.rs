@@ -15499,6 +15499,8 @@ fn a_part_healed_of_a_narrow_side_takes_a_cut() {
     for (from, to, left) in [(v(8.0, 3.0, -2.0), v(12.0, 7.0, 8.0), 920.0), (v(18.0, -1.0, 2.0), v(22.0, 3.0, 12.0), 982.0)] {
         let tool = box_solid(from, to).unwrap();
         let cut = boolean(&bodies[0].body, &tool, BoolOp::Cut).unwrap().expect("a body is left");
+        // (what refuses a feature's result in the program: the cut alone does not check it)
+        crate::validation::check_kept(&cut).unwrap();
         let volume = measure(&cut).unwrap().volume;
         assert!((volume - left).abs() < 0.05, "{volume}, not {left}");
     }
@@ -15690,6 +15692,8 @@ fn a_part_healed_of_a_tiny_edge_takes_a_cut() {
     for (from, to, gone) in [(v(0.8, 2.0, -1.0), v(1.2, 4.0, 1.0), 0.8), (v(0.5, 9.0, 7.0), v(1.5, 11.0, 9.0), 0.2022)] {
         let tool = box_solid(from, to).unwrap();
         let cut = boolean(&bodies[0].body, &tool, BoolOp::Cut).unwrap().expect("a body is left");
+        // (what refuses a feature's result in the program: the cut alone does not check it)
+        crate::validation::check_kept(&cut).unwrap();
         let volume = measure(&cut).unwrap().volume;
         assert!((whole - volume - gone).abs() < 2e-3, "{} went, not {gone}", whole - volume);
     }
