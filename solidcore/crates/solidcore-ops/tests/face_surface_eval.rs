@@ -42,6 +42,31 @@ use solidcore_record::brep::{Brep as Record, Surface};
 
 const TOL: f64 = 1e-12;
 
+/// A sheet in y = -2.5 whose x runs 0, 9, 3 (Bezier controls) turns at u = 9/15 and runs back:
+/// its x covers 0 to 5.4 and then 5.4 to 3, so 30 mm of height gives (5.4 + 2.4) 30 = 234 mm2
+/// where its outline encloses 3 x 30 = 90. It lies in a plane but is no flat side of a part.
+/// The same net with the turn taken out (0, 1, 3) is one, its area those 90 mm2.
+#[test]
+fn a_flat_sheet_folded_over_itself_is_no_plane() {
+    use solidcore_ops::face_surface::spline_plane;
+    let (mut record, _) = make_box([0.0; 3], [1.0; 3]).unwrap().to_record().unwrap();
+    for (middle, flat) in [(9.0, false), (1.0, true)] {
+        record.faces[0].surface = Surface::Spline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: [0.0, middle, 3.0]
+                .map(|x| vec![[x, -2.5, 0.0], [x, -2.5, -30.0]])
+                .to_vec(),
+        };
+        record.faces[0].nurbs = None;
+        record.faces[0].domain = [[0.0, 1.0]; 2];
+        for forward in [false, true] {
+            let plane = spline_plane(&record, 0, forward).unwrap();
+            assert_eq!(plane.is_some(), flat, "middle control {middle}");
+        }
+    }
+}
+
 /// A first-leg side of the reported sweep is 8 by 30 mm on y = -2.5.
 /// Rational weights change its parameters, but not that supporting plane.
 /// A warped corner, even 0.001 mm away, must keep its spline classification.

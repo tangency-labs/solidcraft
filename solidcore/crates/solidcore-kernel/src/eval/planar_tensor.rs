@@ -61,6 +61,28 @@ impl PlanarTensor {
         })
     }
 
+    /// Whether a spline surface is proved to turn nowhere: its normal points to one side
+    /// throughout ([`certify`](crate::geom::form_fill::regularity::certify)). A net in one
+    /// plane doesn't say so. Its surface can run forward, turn and run back over itself inside
+    /// its own outline, and then it isn't the plane's piece within that outline. `false` also
+    /// where the proof is refused.
+    #[must_use]
+    pub fn runs_one_way(surface: &SurfaceEval) -> bool {
+        let SurfaceEval::Eval(super::EvalSurface::Nurbs(nurbs), _) = surface else {
+            return false;
+        };
+        let [u, v] = nurbs.knots();
+        matches!(
+            crate::geom::form_fill::regularity::certify(
+                nurbs.degree(),
+                [u, v],
+                nurbs.count(),
+                nurbs.ctrl(),
+            ),
+            Ok(true)
+        )
+    }
+
     /// Project all the controls of a spline into the plane in their native parameter.
     pub fn parameter_curve(self, curve: Curve) -> Option<Curve2> {
         let point = |x, y, z, w| {
@@ -242,6 +264,89 @@ mod tests {
         let plane = PlanarTensor::of(&SurfaceEval::new(&tensor).unwrap(), [[0.0, 1.0]; 2]).unwrap();
         assert!((plane.oriented_normal(true) - Vec3::Y).len() < 1e-14);
         assert!((plane.oriented_normal(false) + Vec3::Y).len() < 1e-14);
+    }
+
+    /// A strip `x(u)` by `v`, `x` the Bezier curve of the given controls, in the plane z = 7 far
+    /// from the origin. Its area rate is `x'(u)`, whose control values are the controls' steps
+    /// times the degree.
+    ///
+    /// - 0, 3, 1: steps 3, -2. It turns at u = 3/5 and runs back, all in one plane.
+    /// - 0, 3, 1, 4: steps 3, -2, 3, so the controls don't decide it, but
+    ///   x'/3 = 3 (1-u)^2 - 4 u (1-u) + 3 u^2 is least at u = 1/2, where it is 1/2.
+    /// - 0, 3, -1, 2: steps 3, -4, 3, and x'/3 is -1/2 at u = 1/2: a fold inside the patch.
+    /// - 0, 1, 3: steps 1, 2. It runs forward throughout.
+    ///
+    /// Swapping u and v, or running u backwards, turns the plane's normal with it and leaves
+    /// the answer.
+    #[test]
+    fn a_planar_tensor_that_runs_back_over_itself_is_told_from_one_that_does_not() {
+        let clamped = |degree: usize| {
+            let mut knots = vec![0.0; degree + 1];
+            knots.extend(vec![1.0; degree + 1]);
+            knots
+        };
+        let cases: [(&[f64], bool); 4] = [
+            (&[0.0, 3.0, 1.0], false),
+            (&[0.0, 3.0, 1.0, 4.0], true),
+            (&[0.0, 3.0, -1.0, 2.0], false),
+            (&[0.0, 1.0, 3.0], true),
+        ];
+        for (xs, one_way) in cases {
+            for backwards in [false, true] {
+                for swapped in [false, true] {
+                    let mut xs = xs.to_vec();
+                    if backwards {
+                        xs.reverse();
+                    }
+                    let at = |x: f64, y: f64| [400.0 + x, y - 300.0, 7.0];
+                    let knots = clamped(xs.len() - 1);
+                    let (u_knots, v_knots, points) = if swapped {
+                        let rows = [0.0, 2.0]
+                            .map(|y| xs.iter().map(|&x| at(x, y)).collect())
+                            .to_vec();
+                        (clamped(1), knots, rows)
+                    } else {
+                        let rows = xs.iter().map(|&x| vec![at(x, 0.0), at(x, 2.0)]).collect();
+                        (knots, clamped(1), rows)
+                    };
+                    let surface = SurfaceEval::new(&Surface::Spline {
+                        u_knots,
+                        v_knots,
+                        points,
+                    })
+                    .unwrap();
+                    assert!(PlanarTensor::of(&surface, [[0.0, 1.0]; 2]).is_some());
+                    assert_eq!(
+                        PlanarTensor::runs_one_way(&surface),
+                        one_way,
+                        "{xs:?}, backwards {backwards}, swapped {swapped}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A quarter of a ring between the radii 5 and 8: the exact rational quarter circle by a
+    /// radius. Its area rate is `r r' angle'`, above zero throughout, though the directions at
+    /// its two ends stand square to each other.
+    #[test]
+    fn a_bent_flat_side_runs_one_way() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let homogeneous = [(1.0, 0.0, 1.0), (1.0, 1.0, half), (0.0, 1.0, 1.0)]
+            .map(|(x, y, w): (f64, f64, f64)| {
+                [5.0, 8.0]
+                    .map(|r| [r * x * w, r * y * w, 2.0 * w, w])
+                    .to_vec()
+            })
+            .to_vec();
+        let ring = SurfaceEval::new(&Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous,
+        })
+        .unwrap();
+        assert!(PlanarTensor::of(&ring, [[0.0, 1.0]; 2]).is_some());
+        assert!(PlanarTensor::runs_one_way(&ring));
     }
 
     #[test]
