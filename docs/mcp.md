@@ -665,7 +665,8 @@ Who starts what:
 - **Help > Connect AI assistants…** and `solidcraft-cli mcp setup` write the `solidcraft-cli`
   launcher's full path into each assistant's settings, since an assistant starts it later, without
   the window (from the AppImage, the `~/.local/bin` wrapper, as the AppImage's own folder goes away
-  when it closes).
+  when it closes; from the Flatpak, `flatpak run --command=solidcraft-cli io.tangencylabs.solidcraft`,
+  as `/app` exists only inside its sandbox).
 - **The Python client** (`uvx solidcraft`) takes `SOLIDCRAFT_CLI`, then its own download, then a
   `solidcraft-cli` on `PATH` or the installed app's launcher of the same minor version or newer,
   and downloads the CLI only without one (see [Python API](python-api.md)).
@@ -682,7 +683,8 @@ solidcraft-cli mcp setup --client opencode --live
 ```
 
 (`mcp install` is the same.) It adds a `solidcraft` server, using the full path of the
-`solidcraft-cli` that runs it, so nothing has to be on `PATH`. A client counts as installed when its
+`solidcraft-cli` that runs it (in the Flatpak, the `flatpak run` command above), so nothing has to be
+on `PATH`. A client counts as installed when its
 configuration folder exists, and no client program is started. Supported:
 
 | `--client` | Configuration file |
