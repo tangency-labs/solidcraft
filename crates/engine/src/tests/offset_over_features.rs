@@ -803,42 +803,106 @@ fn a_drafted_bars_flat_moved_in_steps_makes_what_one_move_makes() {
     }
 }
 
-/// A side leans in by 10 degrees under a boss near the rounded rim of a block's top, and the boss has a hole
-/// down into the block (10 deep there). The boss came off with its hole and the block, closed over
-/// the foot, filled the lower part of it: 31.416 mm^3 too much, without a word. Such a draft may be
-/// refused, and then the part stays as it was, but it does not fill the hole.
-///
-/// By hand, without the hole: the section is 40 x 20 less the wedge 20^2 tan(10) / 2 and the round's
-/// corner, whose flats meet at 100 degrees, 3^2 (cot(50) - 40 pi / 180), over 60 mm; the boss adds
-/// pi 4^2 8.
-#[test]
-fn a_draft_under_a_bored_boss_does_not_fill_the_hole() {
+/// What a side of a 60 x 40 x 20 block, its top edge there rounded 3, loses when it leans in by
+/// `angle` degrees about its foot: 60 times the wedge, 20^2 tan(angle) / 2, and the round's corner,
+/// 3^2 (cot(45 + angle / 2) - (45 - angle / 2) pi / 180), less the corner before, 3^2 (1 - pi / 4).
+fn leaned_off(angle: f64) -> f64 {
     let deg = PI / 180.0;
     let tan = |a: f64| (a * deg).det_sin() / (a * deg).det_cos();
-    let drafted = 60.0 * (800.0 - 200.0 * tan(10.0) - 9.0 * (1.0 / tan(50.0) - 40.0 * deg)) + 128.0 * PI;
-    let before = 48_000.0 - (1.0 - PI / 4.0) * 9.0 * 60.0 + 128.0 * PI;
-    // (without a hole, with one that ends in the boss, and with one that goes on into the block)
-    for (floor, may_refuse) in [(28.0, false), (25.0, false), (10.0, true)] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
-        run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[30, 0, 20]], "radius": 3}));
+    let corner = 1.0 / tan(45.0 + angle / 2.0) - (45.0 - angle / 2.0) * deg;
+    60.0 * (200.0 * tan(angle) + 9.0 * corner - 9.0 * (1.0 - PI / 4.0))
+}
+
+/// A round hole: a point on its axis, its direction and its radius.
+type Hole = ([f64; 3], [f64; 3], f64);
+
+/// That block, its foot along x, with bosses 8 high of radius `radius` on its top at `middles`,
+/// and round `holes` cut in it, each from its point on.
+fn block_with_bosses(s: &mut Session, radius: f64, middles: &[[f64; 2]], holes: &[Hole]) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
+    run(s, "solid.fillet", json!({"body": "B", "edges": [[30, 0, 20]], "radius": 3}));
+    for &[x, y] in middles {
         run(
-            &mut s,
+            s,
             "solid.cylinder",
-            json!({"base": [30, 9, 20], "axis": [0, 0, 1], "radius": 4, "height": 8, "operation": "join", "targets": ["B"]}),
+            json!({"base": [x, y, 20], "axis": [0, 0, 1], "radius": radius, "height": 8, "operation": "join", "targets": ["B"]}),
         );
-        if floor < 28.0 {
-            run(
-                &mut s,
-                "solid.cylinder",
-                json!({"base": [30, 9, floor], "axis": [0, 0, 1], "radius": 1, "height": 40, "operation": "cut", "targets": ["B"]}),
-            );
-        }
-        let hole = PI * (28.0 - floor);
-        let made = s.execute("solid.draft", &json!({"body": "B", "faces": [[30, 0, 8]], "angle": 10, "neutral": "XY"}));
-        assert!(made.is_ok() || may_refuse, "floor {floor}: {made:?}");
-        let want = if made.is_ok() { drafted } else { before } - hole;
-        let got = volume(&mut s);
-        assert!((got - want).abs() < 1e-4, "floor {floor}: {got} against {want}; {made:?}");
     }
+    for &(base, axis, radius) in holes {
+        run(s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": radius, "height": 40, "operation": "cut", "targets": ["B"]}));
+    }
+}
+
+/// #43428: a side leans in under a boss that its round then reaches, and the boss has a hole that
+/// goes on into the block. The boss came off with the whole hole, the block was closed over the foot,
+/// and the hole was filled below the boss without a word: 31.416 mm^3 of it in the issue's part.
+///
+/// The draft takes the same off whatever holes there are ([`leaned_off`]). One under a boss with
+/// such a hole may be refused, and then the part stays as it was. The others were right in 0.76.0.
+#[test]
+fn a_draft_under_a_bored_boss_does_not_fill_the_hole() {
+    let up = [0.0, 0.0, 1.0];
+    let one: &[[f64; 2]] = &[[30.0, 9.0]];
+    let two: &[[f64; 2]] = &[[18.0, 9.0], [42.0, 9.0]];
+    let into_block = ([30.0, 9.0, 10.0], up, 1.0);
+    let cases: [(&str, f64, f64, &[[f64; 2]], &[Hole], bool); 13] = [
+        ("no hole", 10.0, 4.0, one, &[], false),
+        ("no hole, 5 degrees", 5.0, 4.0, &[[30.0, 7.5]], &[], false),
+        ("two bosses, no hole", 10.0, 4.0, two, &[], false),
+        ("a hole that ends in the boss", 10.0, 4.0, one, &[([30.0, 9.0, 25.0], up, 1.0)], false),
+        ("a hole that ends at the block's top", 10.0, 4.0, one, &[([30.0, 9.0, 20.0], up, 1.0)], false),
+        ("a hole across the boss", 10.0, 4.0, one, &[([20.0, 9.0, 24.0], [1.0, 0.0, 0.0], 1.0)], false),
+        ("the issue's part", 10.0, 4.0, one, &[into_block], true),
+        ("5 degrees", 5.0, 4.0, &[[30.0, 7.5]], &[([30.0, 7.5, 10.0], up, 1.0)], true),
+        ("a screw boss", 10.0, 3.0, &[[30.0, 8.0]], &[([30.0, 8.0, 16.0], up, 1.25)], true),
+        ("a hole down and one out of the side", 10.0, 4.0, one, &[into_block, ([30.0, 9.0, 24.0], [1.0, 0.0, 0.0], 1.0)], true),
+        ("a slanted hole", 10.0, 4.0, one, &[([26.0, 9.0, 12.0], [1.0, 0.0, 1.5], 1.0)], true),
+        ("a slanted hole out of the back", 10.0, 4.0, one, &[([30.0, 13.5, 13.0], [0.0, -1.0, 2.0], 0.8)], true),
+        ("two bosses, one with a hole", 10.0, 4.0, two, &[([18.0, 9.0, 10.0], up, 1.0)], true),
+    ];
+    for (what, angle, radius, middles, holes, may_refuse) in cases {
+        for tilt in [0.0, 30.0] {
+            let mut s = Session::default();
+            block_with_bosses(&mut s, radius, middles, holes);
+            let before = volume_of(&mut s, "B");
+            let (sin, cos) = ((tilt * PI / 180.0).det_sin(), (tilt * PI / 180.0).det_cos());
+            if tilt > 0.0 {
+                run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [1, 0, 0], "angle": tilt, "origin": [0, 0, 0]}));
+            }
+            let up = [0.0, -sin, cos];
+            let made = s.execute(
+                "solid.draft",
+                &json!({"body": "B", "faces": [[30.0, -8.0 * sin, 8.0 * cos]], "angle": angle, "neutral": {"origin": [0, 0, 0], "normal": up}, "pull": up}),
+            );
+            let got = volume_of(&mut s, "B");
+            assert!(made.is_ok() || may_refuse, "{what}, tilted {tilt}: volume {got}, {made:?}");
+            let want = if made.is_ok() { before - leaned_off(angle) } else { before };
+            assert!((got - want).abs() < 1e-4, "{what}, tilted {tilt}: volume {got}, want {want}, before {before}, {made:?}");
+        }
+    }
+}
+
+/// `draft-under-a-bored-boss-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run --save`):
+/// the part of #43428 after its draft, with 10 mm of the hole filled. By hand, the part is
+/// 48000 - (1 - pi/4) 3^2 60 + 128 pi - 18 pi before the draft and [`leaned_off`] less after it; saved,
+/// it has 10 pi more. Opened, it is shown as saved and said not to come out so any more. Undo shows
+/// the rebuild: the draft refused, which leaves the part as before it, or the right one.
+#[test]
+fn a_draft_0_76_0_filled_a_hole_in_says_so_when_opened() {
+    let before = 48_000.0 - (1.0 - PI / 4.0) * 9.0 * 60.0 + 110.0 * PI;
+    let right = before - leaned_off(10.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/draft-under-a-bored-boss-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let opened = volume_of(&mut s, "B");
+    let said = s.settle_recheck(true).join(" ");
+    let kept = volume_of(&mut s, "B");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume_of(&mut s, "B");
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    let all = format!("opened {opened}, kept {kept}, rebuilt {rebuilt} (right {right}, before the draft {before}), errors {errors:?}, said: {said}");
+    assert!((opened - right - 10.0 * PI).abs() < 1e-3 && (kept - opened).abs() < 1e-3, "{all}");
+    assert!(said.contains("no longer builds") || said.contains("came out differently"), "{all}");
+    let want = if errors.is_empty() { right } else { before };
+    assert!((rebuilt - want).abs() < 1e-3, "{all}");
 }
