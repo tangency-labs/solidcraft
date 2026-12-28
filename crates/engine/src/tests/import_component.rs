@@ -661,6 +661,29 @@ fn a_step_xml_part_placed_by_two_frames_goes_where_they_meet() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A 10 mm cube whose part file also names a mesh of it as an alternative, used for two parts: one
+/// body for each placement, and the reply lists the file's shapes once.
+#[test]
+fn a_step_xml_part_file_with_an_alternative_mesh_gives_one_body_and_lists_both_shapes() {
+    let dir = temp_dir("stpx-shapes");
+    box_file(&dir, "cube.stp", [10.0; 3]);
+    let exact = std::fs::read_to_string(dir.join("cube.stp")).unwrap();
+    written(&dir, "cube.stp", &super::step_import_options::with_cube_mesh(&exact, true));
+    let placed = [("Left", "left.1", cartesian(NO_TURN, "0 0 0")), ("Right", "right.1", cartesian(NO_TURN, "50 0 0"))];
+    let parts: [(&str, &str, &[_]); 3] = [("Pair", "", &placed), ("Left", "cube.stp", &[]), ("Right", "cube.stp", &[])];
+    let path = written(&dir, "pair.stpx", &step_xml("milli metre", &parts, ""));
+    for command in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        let r = run(&mut s, command, json!({"path": path}));
+        assert_eq!(shown_boxes(&s), boxes(&[[0.0, 0.0, 0.0, 10.0, 10.0, 10.0], [50.0, 0.0, 0.0, 60.0, 10.0, 10.0]]), "{command}: {r}");
+        assert!((shown_volume(&s) - 2000.0).abs() < 1e-6, "{command}: {}", shown_volume(&s));
+        let listed: Vec<_> = r["representations"].as_array().unwrap().iter().map(|shape| (&shape["kind"], &shape["status"])).collect();
+        assert_eq!(listed, [(&json!("exact"), &json!("used")), (&json!("tessellated"), &json!("left_out"))], "{command}: {r}");
+        assert_eq!(warnings(&r), Vec::<String>::new(), "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What can't be read is told by file and part, and the rest comes in.
 #[test]
 fn a_step_xml_part_file_that_is_missing_or_elsewhere_is_told_and_the_rest_opens() {
