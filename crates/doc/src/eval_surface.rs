@@ -3716,7 +3716,7 @@ fn curves_to_extend_to(ss: &SolvedSketch, ids: Option<&[String]>, in_space: bool
     let count = match ids {
         Some([]) => {
             return Err(DocError::Invalid(format!(
-                "the curves of sketch `{}` it extended up to are gone: name the curves to extend up to now, or leave `curves` out for all of the sketch's",
+                "the curves of sketch `{}` it extended up to are gone: pick another To object or type a distance, or name the curves to extend up to in `up_to`",
                 ss.name
             )));
         }

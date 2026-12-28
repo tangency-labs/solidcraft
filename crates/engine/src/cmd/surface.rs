@@ -2006,7 +2006,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             if named && curves.is_empty() {
                 return Err(bad(
                     cmd,
-                    "`up_to.curves` names no curve: name the curves to extend up to, or leave `curves` out for all of the sketch's",
+                    "`up_to.curves` names no curve (they may have been trimmed away): pick another To object or type a distance, or name the curves to extend up to; without `curves` all of the sketch's count",
                 ));
             }
             Some(ExtendTo::Curves(ExtendCurves { sketch: SketchId(sketch), curves: named.then_some(curves) }))
