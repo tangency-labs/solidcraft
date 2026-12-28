@@ -353,7 +353,7 @@ fn off_centre_cylinder(turn: f64, op: BooleanOp) -> (Body, [f64; 3]) {
 /// #22901: the ball is the same all round Z, so its rim with an off-centre cylinder takes the same
 /// chamfer or round in every direction. At 45 degrees the rim passes 1.14 from the ball's seam
 /// without meeting it, and the blend's line on the ball crosses the seam twice. The chamfer of the
-/// bore's rim then took 25.36 off for 88.59, without a message, and the other three were refused.
+/// bore's rim then took 25.36 off for 88.59, and the other three were refused.
 /// At 135 degrees the seam is out of reach.
 #[test]
 fn a_blend_on_a_rim_beside_the_balls_seam_is_the_one_on_a_rim_away_from_it() {
