@@ -399,6 +399,15 @@ core; the shell's outer operand keeps the thread. The scope is a rod of one sing
 a coordinate direction that runs from one flat cap to the other. A thread on part of a rod or on a
 larger body, or a wall that leaves some of the ridge, takes the ordinary offset.
 
+The rod may hold other faces, such as a socket, slots or a bore in an end. None of them may lie
+beside a flank, and each must lie inside the root land's cylinder, which is proved on the face's
+control hulls (`consumed.rs`, `within_cylinder`). The ridge then stands on the core's side only.
+Its inset is empty whatever the core holds, since only its own flanks bound it. So the core is the
+body cut by the root land's cylinder, which keeps those faces as they are (`thread_core.rs`,
+`cut_core`; `a_threaded_rod_bored_in_its_end_gets_its_cores_cavity`,
+`solidcore-ops/src/offset/tests.rs`). A face that reaches the root, or a cut that leaves no
+manifold solid, leaves the body to the ordinary offset.
+
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
 [6]), for the shapes below.
@@ -480,6 +489,20 @@ longer reach for it: the ridge lies on each neighbour's own side of the circle i
 the band. A band whose sides do not come out in matching arcs, or beside another band that
 closes at the same wall, is offset as any other face, and refused as before where its inset
 turns inside out.
+
+The corner of a boss's foot round goes past its own axis in an inset thicker than the round of the
+boss's upright edge (`offset_executive/foot_corner.rs`). The corner is a piece of the torus of
+radii R = r + f and f about the upright's axis, r the upright's radius and f the foot's. Its inset
+is the tube of radius T = f + d about the same arc, which reaches the axis at the depth
+h = √(T² − R²) under the arc's plane once d is past r. Above that depth the insets of the two foot
+cylinders beside it meet over the axis, in a mitre from the end of the sharp upright edge. Below it
+the tube is still nearer than that mitre, and a mitre alone would leave the wall thinner than d. So
+the corner is taken out for the inset, the two cylinders mated across it, and the piece of the tube
+from its apex on the axis down to the floor's inset is put back into the result
+(`tube_pinch/corners.rs`, as at a rounded outset's pinched rims). It is done only where no other
+face's inset can reach that piece, and the result is kept only where no wall measured in it is
+under d. A shell with no face open is still refused past r (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
+`solidcore-ops/src/offset/tests.rs`).
 
 A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
 edges, two opposite arcs on the corner's cylinder and on the bottom, two ends on the strips
@@ -1218,6 +1241,12 @@ stitch:
    Inside it lies in the floor's material and is left with a free edge. If the stitch leaves
    the shell open, `take_out_walls_inside` takes such faces out (a face with a free edge has the
    same region on both its sides) and stitches again.
+   Where a face ends lower than its neighbour at a crease and its rim rises away from it, the side
+   walls of the two rims and the triangle in the mitre enclose a small space over the crease's end.
+   The offset is still open there, so `do_extended_offset` leaves it as it is, and once the sheet is
+   on, `spaces_the_sheet_grows_into` names the wall: the regions on the sheet's thickened side and
+   such corner spaces. Where any other space is closed (walls that meet over a hollow), the sheet
+   is refused.
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).

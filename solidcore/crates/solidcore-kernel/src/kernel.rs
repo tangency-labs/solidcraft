@@ -1423,6 +1423,28 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#33240): whether an inset takes out the corner patch of a
+/// boss's foot round whose tube passes its axis, its two foot cylinders mated across it. The caller
+/// that asks for it puts the part of the patch short of the axis back into the result; nobody else
+/// may ask, as the wall under a corner without it is thinner than asked.
+#[derive(Debug, Default)]
+pub struct FootCorners {
+    mitred: Cell<bool>,
+}
+
+impl FootCorners {
+    /// Whether such patches are taken out.
+    #[must_use]
+    pub fn mitred(&self) -> bool {
+        self.mitred.get()
+    }
+
+    /// Takes them out from here on, or not. What it was before.
+    pub fn set_mitred(&self, mitred: bool) -> bool {
+        self.mitred.replace(mitred)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#40879): whether an inset leaves out the parts of a flat
 /// that close to no width between an open face and a side that moves up to it, and whether it met
 /// any that it left in. Only a shell asks for it: one that was refused with such a part left in is
@@ -4189,6 +4211,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
     /// up beside a corner of the void.
     pub short_walls: ShortWalls,
+    /// Not upstream (tangency-labs/solidcraft#33240): how an inset takes the corner patches of a
+    /// boss's foot round whose tube passes its axis.
+    pub foot_corners: FootCorners,
     /// Not upstream (tangency-labs/solidcraft#37182): how a shell takes the narrow gaps in its
     /// offset faces' loops.
     pub narrow_gaps: NarrowGaps,
@@ -4435,6 +4460,7 @@ impl Kernel {
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
@@ -4641,6 +4667,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
             short_walls: ShortWalls::default(),
+            foot_corners: FootCorners::default(),
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
