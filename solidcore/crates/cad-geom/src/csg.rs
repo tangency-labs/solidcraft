@@ -374,11 +374,11 @@ impl Solid {
             Solid::Ball(r) => round(*r, 0.0, TAU) || past([0.0, 0.0, *r]) || past([0.0, 0.0, -r]),
             Solid::Prism(loops, height) => loops
                 .iter()
-                .flat_map(|ring| ring.edges())
+                .flat_map(Ring::edges)
                 .any(|(p, _)| past([p.x, p.y, 0.0]) || past([p.x, p.y, *height])),
             Solid::Turned(loops, sweep) => loops
                 .iter()
-                .flat_map(|ring| ring.edges())
+                .flat_map(Ring::edges)
                 .any(|(p, _)| round(p.x, p.y, *sweep)),
             Solid::Facets(facets) => facets.points.iter().any(|p| past(*p)),
             _ => false,
