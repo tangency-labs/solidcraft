@@ -1207,7 +1207,7 @@ fn box_with_dense_edge(points: usize, at: impl Fn(usize, [f64; 3], [f64; 3]) -> 
     let last = (points - 1) as f64;
     for u in brep.edges[0].uses.clone() {
         let brep::Loop::Edges { edges } = &mut brep.faces[u.face as usize].loops[u.r#loop as usize] else { panic!("an edge loop") };
-        let (brep::Curve2::Spline { knots, .. } | brep::Curve2::RationalSpline { knots, .. }) = &mut edges[u.position as usize].pcurve;
+        let (brep::Curve2::Spline { knots, .. } | brep::Curve2::RationalSpline { knots, .. }) = &mut *edges[u.position as usize].pcurve;
         knots.iter_mut().for_each(|k| *k = (*k - old0) / (old1 - old0) * last);
     }
     brep.edges[0].curve = brep::Curve::Polyline { points: (0..points).map(|i| at(i, a, b)).collect() };
