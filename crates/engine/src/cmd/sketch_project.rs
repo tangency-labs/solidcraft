@@ -15,8 +15,8 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
-    IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
-    SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
+    IsoCurveParams, LinkMade, MAX_REFS, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink,
+    SketchBreakLinkParams, SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -1020,7 +1020,9 @@ pub(super) fn placed_candidate<'a>(s: &Session, doc: &'a Document) -> std::borro
     std::borrow::Cow::Owned(placed)
 }
 
-fn owner_frame(s: &Session, doc: &Document, comp: u64) -> solidcraft_doc::Mat {
+/// The frame a sketch of `comp` reads the model in: the active placement of the active component, and
+/// the first of any other.
+pub(super) fn owner_frame(s: &Session, doc: &Document, comp: u64) -> solidcraft_doc::Mat {
     if comp == s.active_component { s.active_component_frame() } else { doc.component_transform(comp) }
 }
 
@@ -1046,13 +1048,26 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
 /// it was stored beside a line that has moved past it, a dimensioned point would give the
 /// edit's solve the other side to keep. A sketch that does not solve that way keeps its stored
 /// geometry, with the links moved.
+///
+/// A dimension on an annotation plane stays until it is deleted: one whose geometry the model
+/// doesn't have now is kept with that geometry as it was ([`Sketch::keep_dimensions`]).
 pub(super) fn refresh(s: &Session, doc: &Document, id: u64, sk: &mut Sketch) -> Vec<String> {
-    refresh_detail(s, doc, id, sk, &mut Vec::new())
+    refresh_for_edit(s, doc, id, sk, &mut Vec::new())
 }
 
-/// [`refresh`], also saying in `lost` which links the sketch fails for because the name of their
-/// face, edge or vertex finds nothing any more (the sketch is then not solved further, and the
-/// warning says so).
+/// [`refresh`], saying in `lost` what [`refresh_detail`] does.
+pub(super) fn refresh_for_edit(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
+    let saved = sketch_store::is_annotation(s, id).then(|| sk.clone());
+    let warnings = refresh_detail(s, doc, id, sk, lost);
+    if let Some(saved) = saved {
+        sk.keep_dimensions(&saved);
+    }
+    warnings
+}
+
+/// [`refresh`] of what the model has now, without a dimension whose geometry it doesn't have, also
+/// saying in `lost` which links the sketch fails for because the name of their face, edge or vertex
+/// finds nothing any more (the sketch is then not solved further, and the warning says so).
 pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, lost: &mut Vec<solidcraft_doc::LostProjection>) -> Vec<String> {
     // A 3D sketch's curves may be held to its 2D geometry and to model planes (#10616): their
     // places are refreshed with the links.
@@ -1093,7 +1108,17 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let Ok(plane) = sketch_plane_with(&doc, &vals, id, &st) else { return Vec::new() };
     let frame = sketch_frame(s, &doc, id);
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
+    let saved = sketch_store::is_annotation(s, id).then(|| sk.clone());
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
+    if let Some(saved) = saved {
+        // The reading drops a dimension on an edge that is another kind of curve now, as the rim of a
+        // hole with a slot cut into it. By the name of its edge it is still found.
+        sk.keep_dimensions(&saved);
+        // A placed copy has a name of its own in the frame of the sketch, and a projection of an exact
+        // placement names the body as it is in its component.
+        let name_now = solidcraft_doc::project::saved_name_now;
+        sk.find_kept_dimensions(|link, name| name_now(&st, link, name).or_else(|| name_now(&raw, link, name)));
+    }
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
     let warnings = match refreshed {
@@ -1336,9 +1361,11 @@ fn add_link_unless_present(
         sk.set_link_wire_curves(&link, &r.exact)?;
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.face_name = new.face_name;
+            l.numbered_piece = new.edge_name.as_deref().is_some_and(solidcraft_doc::project::names_numbered_piece);
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
             l.scan_fit = r.scan_fit;
+            l.closed_control_spline = r.closed_control_spline;
         }
         return Ok(Added::Link(link, r.cut_at_edge));
     }
@@ -1403,6 +1430,7 @@ fn add_link_unless_present(
     };
     let cut_at_edge = r.cut_at_edge;
     let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
+    let numbered_piece = edge_name.as_deref().is_some_and(solidcraft_doc::project::names_numbered_piece);
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).
@@ -1416,7 +1444,9 @@ fn add_link_unless_present(
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
         l.scan_fit = r.scan_fit;
+        l.closed_control_spline = r.closed_control_spline;
         l.read_planes = read_planes;
+        l.numbered_piece = numbered_piece;
     }
     Ok(Added::Link(link, cut_at_edge))
 }
@@ -1461,13 +1491,16 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         Some(_) => return Err(bad(cmd, "`strict_occurrence_references` must be a boolean")),
     };
     let refs: Vec<Value> = match p.get("refs").or_else(|| p.get("ref")) {
-        Some(Value::Array(a)) => a.iter().take(1000).cloned().collect(),
+        Some(Value::Array(a)) => a.iter().take(MAX_REFS).cloned().collect(),
         Some(v) => vec![v.clone()],
         None => return Err(bad(cmd, "`refs` must list what to project")),
     };
     if refs.is_empty() {
         return Err(bad(cmd, "`refs` is empty"));
     }
+    // A longer list is read only so far: the reply says so.
+    let listed = p.get("refs").or_else(|| p.get("ref")).and_then(Value::as_array).map_or(0, Vec::len);
+    let warning = (listed > MAX_REFS).then(|| format!("only the first {MAX_REFS} of {listed} references were read (ignored: {})", listed - MAX_REFS));
     let construction = match p.get("construction") {
         None => s.project_construction,
         Some(Value::Bool(value)) => *value,
@@ -1527,7 +1560,7 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
         }
         Ok((out, present, no_trace.into_iter().map(|(_, named, _)| named).collect::<Vec<String>>()))
     })?;
-    reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing, created: None, param_warnings: Vec::new() })
+    reply(cmd, ProjectResult { links: out, already_projected: present, projects_to_nothing, warning, created: None, param_warnings: Vec::new() })
 }
 
 /// `what`, a reference refused as already in `sk`, with the links that show it there, so the
@@ -2128,12 +2161,23 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
         if sheet
             && (v.get("vertex").is_some()
                 || v.get("on_edge").is_some()
-                || v.as_str().is_some_and(|text| ["vertex:", "mid:", "on:", "x:"].iter().any(|prefix| text.starts_with(prefix))))
+                || v.as_str().is_some_and(|text| super::sketch::SNAP_PREFIXES.iter().any(|prefix| text.starts_with(prefix))))
         {
             return Err(bad(cmd, "not supported yet: automatic snap or projection in a sheet sketch; use a 2D point or exact local point id"));
         }
         let (vertex, edge) = (v.get("vertex").and_then(vec3), v.get("on_edge").and_then(vec3));
-        // String forms from interactive snapping: "vertex:x,y,z" and "mid:<line>".
+        // String forms from interactive snapping: "vertex:x,y,z", "mid:<line>", and
+        // "sketch:<id>:p:<point>" / "sketch:<id>:mid:<curve>".
+        let ext_sketch = v.as_str().and_then(|t| t.strip_prefix("sketch:")).and_then(|t| {
+            let (sk_id, tail) = t.split_once(':')?;
+            let sk_id = sk_id.parse::<u64>().ok()?;
+            if let Some(pid) = tail.strip_prefix("p:").filter(|s| !s.is_empty()) {
+                Some((sk_id, true, pid.to_string()))
+            } else {
+                let cid = tail.strip_prefix("mid:").filter(|s| !s.is_empty())?;
+                Some((sk_id, false, cid.to_string()))
+            }
+        });
         let vertex = vertex.or_else(|| {
             let t = v.as_str()?.strip_prefix("vertex:")?;
             let n: Vec<f64> = t.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -2154,7 +2198,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             }
         });
         let crossing = curve_intersection_arg(v, cmd)?;
-        if vertex.is_none() && edge.is_none() && mid.is_none() && on.is_none() && crossing.is_none() {
+        if vertex.is_none() && edge.is_none() && mid.is_none() && on.is_none() && crossing.is_none() && ext_sketch.is_none() {
             return Ok(());
         }
         let id = target.ok_or_else(|| bad(cmd, "no model sketch is being edited"))?;
@@ -2195,6 +2239,39 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             let pi = sk.add_point((a + b) * 0.5, None)?;
             sk.add_constraint(ConstraintKind::Midpoint { p: pi, l }, None)?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+        } else if let Some((source_sketch, is_point, entity)) = ext_sketch {
+            let picked = if is_point { json!({"sketch": source_sketch, "point": entity}) } else { json!({"sketch": source_sketch, "curve": entity}) };
+            let (src, placement) = pick(s, d, id, sk, &picked, cmd, false, PickedIn::Sketch)?;
+            let existing = sk
+                .links
+                .iter()
+                .find(|l| l.kind == LinkKind::Project && !l.frozen && !l.lost && l.source == src && l.placement == placement)
+                .map(|l| l.id.clone());
+            let l = match existing {
+                Some(l) => l,
+                None => {
+                    let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("sketch: {e}")))?;
+                    if !is_point {
+                        mark_construction(sk, &l);
+                    }
+                    l
+                }
+            };
+            if is_point {
+                let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "sketch point projects to nothing"))?;
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else if let Some(ci) = sk.link_curves(&l).first().copied() {
+                let Some(solidcraft_sketch::Shape::Line { a, b }) = sk.shape(ci) else {
+                    return Err(bad(cmd, "the projected curve is not a line"));
+                };
+                let pi = sk.add_point((a + b) * 0.5, None)?;
+                sk.add_constraint(ConstraintKind::Midpoint { p: pi, l: ci }, None)?;
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else if let Some(pi) = sk.link_points(&l).first().copied() {
+                sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
+            } else {
+                return Err(bad(cmd, "sketch curve projects to nothing"));
+            }
         } else if let Some(point) = vertex {
             // A further placement's vertex follows that placement, as Project's does (#33715).
             let at = in_sketch_frame(point);

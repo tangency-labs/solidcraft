@@ -5,6 +5,10 @@
 file	fn	pattern	n	status	code	reason
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	CylindricalCornerOffsets::smooth_patch	chunks	1	proven	chunks_exact_mut(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	CylindricalCornerOffsets::smooth_patch	chunks	2	proven	chunks_exact_mut(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	fan_net	chunks	1	proven	chunks_exact(ROW)	ROW is the constant 11, so the chunk size is never zero.
+crates/solidcore-kernel/src/blend/blend_corner/tight_smooth.rs	fan_net	chunks	2	proven	chunks_exact(ROW)	ROW is the constant 11, so the chunk size is never zero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	1	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	2	proven	chunks_exact_mut(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
 crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	3	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
@@ -208,6 +212,7 @@ crates/solidcore-kernel/src/blend/blend_setback/certify.rs	t_det4	int-rem	1	prov
 crates/solidcore-kernel/src/blend/blend_setback/convexity.rs	SectorRows::add_patch	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/blend_setback/convexity.rs	patch_curvatures	with_capacity	1	proven	Vec::with_capacity(patches.len())	patches.len(), an in-memory slice
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	containment_curved	int-rem	1	open	(i + 1) % n	
+crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	chunks	1	proven	chunks_exact(free.max(1))	size is max(.., 1)
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	int-rem	1	open	m % n	
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	int-rem	2	open	(m + n - 1) % n	
 crates/solidcore-kernel/src/blend/blend_setback/curved.rs	graph_g1_curved	int-rem	3	open	(m + 1) % n	
@@ -241,6 +246,13 @@ crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	with_capacity	
 crates/solidcore-kernel/src/blend/blend_setback/graph.rs	graph_gk	with_capacity	2	open	Vec::with_capacity(2 * n)	
 crates/solidcore-kernel/src/blend/blend_setback/qp.rs	dual_run	Vec::remove	1	proven	remove(drop)	drop < active.len(): the function returns above when it is not
 crates/solidcore-kernel/src/blend/blend_setback/qp.rs	dual_run	Vec::remove	2	proven	remove(drop)	u is pushed and removed with active, so u.len() == active.len() > drop
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	dual_start	chunks	1	proven	chunks_exact(n)	Only inside the loop over i in 0..n, so n is at least 1.
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	dual_start	chunks	2	proven	chunks_exact(n.max(1))	size is max(.., 1)
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	pick	chunks	1	proven	chunks(LANES)	LANES is the constant 4
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	product_from	chunks	1	proven	chunks_exact(n.max(1))	size is max(.., 1)
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	product_from	chunks	2	proven	chunks_mut(LANES)	LANES is the constant 4
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	transposed_product	chunks	1	proven	chunks_exact(n.max(1))	size is max(.., 1)
+crates/solidcore-kernel/src/blend/blend_setback/qp.rs	turn_columns	chunks	1	proven	chunks_mut(TURNED * n.max(1))	TURNED is the constant 8 and n.max(1) is at least 1; the matrix holds n x n numbers, so 8 n cannot wrap to 0
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	Model::run	with_capacity	1	open	Vec::with_capacity(surfaces.len())	
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	bisect_thousandths	int-div	1	proven	(lo + hi) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/blend/blend_setback/scale.rs	model_rounds	with_capacity	1	open	Vec::with_capacity(n)	
@@ -406,8 +418,6 @@ crates/solidcore-kernel/src/blend/fillet_section/smooth_interior_plan.rs	SmoothI
 crates/solidcore-kernel/src/blend/fillet_section/smooth_interior_plan.rs	SmoothInteriorPlan::prepare	windows	2	proven	windows(3)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/station.rs	gn_evaluate_vn	chunks	1	proven	chunks_exact(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/fillet_section/tay.rs	gn_area_sum	int-rem	1	proven	i % 2	constant non-zero divisor
-crates/solidcore-kernel/src/blend/fillet_solver/ball_fit.rs	ball_fits_its_faces	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/fillet_solver/ball_fit.rs	ball_fits_its_faces	with_capacity	2	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-blend/src/blend/fillet_solver/p1.rs	FilletSolver::set_offsets_data	Vec::remove	1	open	remove(pos)	
 crates/solidcore-blend/src/blend/fillet_solver/p2.rs	FilletSolver::create_cliff_roll_over_side_fg	Vec::insert	1	proven	insert(0, new_eu1)	index 0 is never past the end
 crates/solidcore-blend/src/blend/fillet_solver/p4.rs	c1_collect_points	Vec::insert	1	proven	insert(0, r)	index 0 is never past the end
@@ -449,11 +459,9 @@ crates/solidcore-kernel/src/blend/hcr.rs	-	int-div	1	proven	usize::MAX / 2	const
 crates/solidcore-blend/src/blend/law_corners.rs	LawCornerPieces::classify	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/law_corners.rs	sphere_zone	with_capacity	1	proven	Vec::with_capacity(9)	constant capacity
 crates/solidcore-blend/src/blend/law_corners.rs	sphere_zone	with_capacity	2	proven	Vec::with_capacity(9)	constant capacity
-crates/solidcore-kernel/src/blend/weld_bead.rs	corner_beads	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
-crates/solidcore-kernel/src/blend/weld_bead.rs	frame	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
-crates/solidcore-kernel/src/blend/weld_bead.rs	wall_block	int-rem	1	proven	(i + 1) % 4	constant non-zero divisor
-crates/solidcore-kernel/src/blend/weld_bead.rs	wall_block	with_capacity	1	proven	Vec::with_capacity(4)	constant capacity
 crates/solidcore-kernel/src/boolean/merge/p2.rs	MergeState::merge_added_body	Vec::remove	1	proven	remove(i)	i is position() in the same Vec
+crates/solidcore-kernel/src/boolean/merge/p2.rs	copy_uv_trim_curves_of_other_face	with_capacity	1	proven	Vec::with_capacity(other_uses.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/merge/p2.rs	precompute_other_faces	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/boolean/merge/p4.rs	classify_edge_faces	step_by	1	proven	step_by(2)	constant non-zero step
 crates/solidcore-kernel/src/boolean/topology_intersector/p1.rs	TopologyIntersector::face_face_intersect	Vec::insert	1	open	insert((jj + 1).min(faces2.len()), new_face)	
 crates/solidcore-kernel/src/boolean/topology_intersector/p2.rs	TopologyIntersector::intersect_topology	with_capacity	1	proven	Vec::with_capacity(faces.len())	faces.len(), an in-memory slice
@@ -808,11 +816,11 @@ crates/solidcore-kernel/src/nurbs/crv_tool/p1.rs	Curve::remove_knot	int-rem	1	pr
 crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::reduce_degree_once	int-div	1	proven	(oldr + 2) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::reduce_degree_once	int-div	2	proven	(2 * p - k + 1) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::reduce_degree_once	int-rem	1	proven	k % 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-div	1	proven	(p + s + 1) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-div	2	proven	(p + s) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-div	3	proven	(2 * r - s - p) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-rem	1	proven	(p + s) % 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-rem	2	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-div	1	proven	(p + s + 1) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-div	2	proven	(p + s) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-div	3	proven	(2 * r - s - p) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-rem	1	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-rem	2	proven	(p + s) % 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/fit_arrays.rs	mat_slot	int-div	1	proven	k / cols	returns Err when cols == 0 or k < 0, excluding both zero and MIN / -1
 crates/solidcore-kernel/src/nurbs/fit_arrays.rs	mat_slot	int-rem	1	proven	k % cols	returns Err when cols == 0 or k < 0, excluding both zero and MIN / -1
 crates/solidcore-kernel/src/nurbs/funcs_adv.rs	multiply	int-div	1	proven	(rem + 2) / 2	constant non-zero divisor
@@ -837,12 +845,12 @@ crates/solidcore-kernel/src/nurbs/math.rs	RealMatrix::right_for_back	int-div	1	p
 crates/solidcore-kernel/src/nurbs/math.rs	RealMatrix::transpose_fill	int-div	1	proven	bw / 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/math.rs	pascal_triangle	int-div	1	proven	k / 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	copy_into	copy_from_slice	1	proven	copy_from_slice(src)	destination is checked get_mut(..src.len()), so lengths match
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-div	1	proven	(p + s + 1) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-div	2	proven	(p + s) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-div	3	proven	(2 * r - s - p) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-rem	1	proven	(p + s) % 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-rem	2	proven	(p + s) % 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-rem	3	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-div	1	proven	(p + s + 1) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-div	2	proven	(p + s) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-div	3	proven	(2 * r - s - p) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-rem	1	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-rem	2	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-rem	3	proven	(p + s) % 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/nurbs_srf.rs	compute_net_constants	int-div	1	proven	m / ii	ii is in 1..=m or 1..=n, so ii > 0
 crates/solidcore-kernel/src/nurbs/nurbs_srf.rs	compute_net_constants	int-div	2	proven	n / ii	ii is in 1..=m or 1..=n, so ii > 0
 crates/solidcore-kernel/src/nurbs/nurbs_srf.rs	turn	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
@@ -937,7 +945,7 @@ crates/solidcore-kernel/src/offset/construction/sheets.rs	local	f64::clamp	2	pro
 crates/solidcore-kernel/src/offset/construction/sheets.rs	span_of	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	Ord::clamp	1	proven	clamp(1, MAX_ORDER)	constant bounds 1 <= MAX_ORDER (3)
 crates/solidcore-kernel/src/offset/construction/sheets/revolution.rs	turned	with_capacity	1	proven	Vec::with_capacity(gp.len())	the length of a Vec that already exists, so the capacity cannot overflow
-crates/solidcore-offset/src/offset/offset_executive/consumed.rs	hull	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
+crates/solidcore-offset/src/offset/offset_executive/consumed.rs	hull_over	Ord::clamp	1	proven	clamp(1, MAX_PIECES)	constant bounds 1 <= MAX_PIECES (8)
 crates/solidcore-offset/src/offset/offset_executive/p1.rs	sort_edgeuses	swap	1	open	swap(i - 1, i)	
 crates/solidcore-offset/src/offset/offset_executive/p2.rs	api_shell_brep_full_as	with_capacity	1	open	Vec::with_capacity(faces.len())	
 crates/solidcore-offset/src/offset/offset_executive/step_gaps.rs	OffsetExecutive::split_corner_vertices	int-rem	1	open	(kk + 1) % num	
@@ -946,9 +954,6 @@ crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCre
 crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	1	open	(j + 1) % curves.len()	
 crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	2	proven	(kk + 1) % 3	constant non-zero divisor
 crates/solidcore-offset/src/offset/offset_geometry_creation.rs	OffsetGeometryCreation::vertex_offset_with_backend	int-rem	3	proven	(other + 1) % 3	constant non-zero divisor
-crates/solidcore-kernel/src/plate_contact.rs	footprint_across	int-rem	1	proven	held_by.len() % 2	constant non-zero divisor
-crates/solidcore-kernel/src/plate_contact.rs	footprint_across	int-rem	2	proven	held_by.len() % 2	constant non-zero divisor
-crates/solidcore-kernel/src/plate_contact.rs	seg_distance	f64::clamp	1	proven	clamp(0.0, 1.0)	constant bounds, min <= max
 crates/solidcore-kernel/src/primitive/api_curve_ops.rs	create_curve_interp_points	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/primitive/api_curves.rs	create_curve	with_capacity	1	proven	Vec::with_capacity(num_knots)	num_knots < points.len(), an in-memory slice
 crates/solidcore-kernel/src/primitive/api_curves.rs	create_curve	with_capacity	2	proven	Vec::with_capacity(num_knots)	num_knots < points.len(), an in-memory slice
@@ -981,8 +986,10 @@ crates/solidcore-kernel/src/prism/profile.rs	distance_to_segment	f64::clamp	1	pr
 crates/solidcore-kernel/src/primitive/primitive_creation/p3/sweeps.rs	split_curves_on_axis	with_capacity	1	proven	Vec::with_capacity(middle.len() + 1)	middle.len() + 1 <= at.len() + 1, an in-memory Vec length
 crates/solidcore-kernel/src/query/api_queries.rs	edge_piece_points	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	-	int-div	1	proven	c * (n - k + i) as u64 / i as u64	i runs over 1..=k, so the divisor is at least 1
+crates/solidcore-kernel/src/query/curve_surface_gap.rs	closed_circle_gap	with_capacity	1	proven	Vec::with_capacity(cn.n)	cn.n is the size of a curve already in memory
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	composed_segment_bound	with_capacity	1	proven	Vec::with_capacity(r + 1)	r + 1 is at most the weight curve's control points, already in memory
 crates/solidcore-kernel/src/query/curve_surface_gap.rs	composed_segment_bound	with_capacity	2	proven	Vec::with_capacity(d + 1)	d + 1 is at most the trim curve's control points, already in memory
+crates/solidcore-kernel/src/query/face/p2.rs	points_on_faces_beside	with_capacity	1	proven	Vec::with_capacity(uvs.len())	uvs is a live &[Point2] (two f64, 16 bytes each); uvs.len() i32 (4 bytes each) is a quarter of an allocation that already exists, never past isize::MAX bytes
 crates/solidcore-kernel/src/query/face/p3.rs	find_and_classify_loop_bisector_cached	int-div	1	proven	sample_cnt / 2	constant non-zero divisor
 crates/solidcore-kernel/src/query/face/p3.rs	find_and_classify_loop_bisector_cached	int-rem	1	proven	in_loop.len() % 2	constant non-zero divisor
 crates/solidcore-kernel/src/query/face/p3.rs	find_and_classify_loop_bisector_cached	int-rem	2	proven	(jj + smp_inc) % sample_cnt	inside for jj in 0..sample_cnt, so sample_cnt > 0
@@ -1006,11 +1013,11 @@ crates/solidcore-kernel/src/query/tess.rs	TessSrfCache::implant_uv_segment	Vec::
 crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::apply	Vec::insert	1	proven	insert(k, k_pole)	work.get(k)? established k < len without an intervening mutation. Initial capacity reserves input.len() + insertions.len() using checked_add and try_reserve_exact, and exactly one pole is added per insertion.
 crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::new	Vec::insert	1	proven	insert(at, t)	at = k.checked_add(1)?; the preceding guard rejects at > knots.len(), and knots.try_reserve(1) succeeds before insertion.
 crates/solidcore-kernel/src/surface/bspline_coincide/exact_verify.rs	sort_and_dedup_exact	Vec::insert	1	proven	insert(lo, v)	lo starts at 0 and the binary search keeps lo <= hi <= out.len() (hi starts at out.len(), lo only grows to mid + 1 <= hi), so lo is never past the end.
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	1	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	2	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	3	proven	(ii + cnt - 1) % cnt	cnt >= 2: the function returns above when it is less
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	with_capacity	1	proven	Vec::with_capacity(6)	constant capacity
-crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	with_capacity	2	proven	Vec::with_capacity(cnt)	cnt = xsect_angle.len(), an in-memory Vec
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	int-rem	1	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	int-rem	2	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	int-rem	3	proven	(ii + cnt - 1) % cnt	cnt >= 2: the function returns above when it is less
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	with_capacity	1	proven	Vec::with_capacity(6)	constant capacity
+crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals_on	with_capacity	2	proven	Vec::with_capacity(cnt)	cnt = xsect_angle.len(), an in-memory Vec
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	1	proven	remove(j)	j is from enumerate() over the same Vec, with no intervening mutation
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	2	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
 crates/solidcore-kernel/src/surface/cone/p3.rs	append_boundary_intersections	Vec::remove	3	proven	remove(j)	a Vec checked above to curves_3d's length; each removal takes one from all five
@@ -1178,7 +1185,6 @@ crates/solidcore-sweep/src/sweep/stations.rs	fractions	Ord::clamp	1	proven	clamp
 crates/solidcore-kernel/src/sweep/topology_sweep/store.rs	SweepStore::drop	Vec::drain	1	proven	drain(..)	full drain(..) has no invalid bounds
 crates/solidcore-kernel/src/sweep/topology_sweep/store.rs	SweepStore::unlock_mark	Vec::remove	1	proven	remove(index)	index is rposition() in the same locks Vec
 crates/solidcore-kernel/src/sweep/topology_sweep/store.rs	body_pair_mut	split_at	1	proven	split_at_mut(si.max(di))	entry() validates both base-adjusted indices against the same slots Vec
-crates/solidcore-kernel/src/tab_slot.rs	vary	with_capacity	1	proven	Vec::with_capacity(starts.len())	starts.len() of a slice already in memory
 crates/solidcore-kernel/src/topology.rs	Brep::add_loop	with_capacity	1	open	Vec::with_capacity(edges.len())	
 crates/solidcore-kernel/src/topology.rs	Brep::end_surface_owner_cleared	Vec::remove	1	open	remove(i)	
 crates/solidcore-kernel/src/topology.rs	remove_listed	Vec::remove	1	proven	remove(at)	guarded by if at < list.len() just above
