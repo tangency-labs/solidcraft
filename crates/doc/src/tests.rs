@@ -254,6 +254,22 @@ mod weld_tests {
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.side = "other".into())).is_none());
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.weld_type = "butt".into())).is_none());
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.picks.clear())).is_none());
+        // W34: a weld over a contact area is the one between its two parts, whichever faces were clicked
+        let touching = |faces: [usize; 2], other: &str| WeldSettings {
+            weld_type: "interface".into(),
+            size: Default::default(),
+            picks: [("area".into(), vec![pick("Bar1", faces[0], [0.0; 3]), pick(other, faces[1], [0.0; 3])])].into_iter().collect(),
+            ..WeldSettings::default()
+        };
+        touching([0, 1], "Bar2").validate().unwrap();
+        let there = vec![crate::weld::WeldRecord { settings: touching([0, 1], "Bar2"), ..doc.welds[0].clone() }];
+        assert!(place_taken(&there, &touching([4, 2], "Bar2")).is_some());
+        assert!(place_taken(&there, &touching([0, 1], "Bar3")).is_none());
+        // on "the other side", left in the settings by the type before: the same weld
+        let far = WeldSettings { side: "other".into(), ..touching([0, 1], "Bar2") };
+        assert!(place_taken(&there, &far).is_some());
+        let both = WeldSettings { both_sides: true, ..touching([0, 1], "Bar2") };
+        assert!(both.validate().is_err());
         // two From/Tos: clearance c = d − (a + b) below zero overlaps; end to end (c = 0) is free
         doc.welds[0].settings.extent = Some([0.0, 20.0]);
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([10.0, 30.0]))).is_some());

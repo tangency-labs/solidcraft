@@ -1099,7 +1099,8 @@ fn advanced(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         | WeldType::Spot
         | WeldType::Seam
         | WeldType::Stud
-        | WeldType::Tack => return,
+        | WeldType::Tack
+        | WeldType::Interface => return,
     };
     group(host, "advanced", |sink| {
         render(

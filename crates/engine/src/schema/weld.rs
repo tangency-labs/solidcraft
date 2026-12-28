@@ -19,7 +19,7 @@ mod tests {
         for typ in solidcraft_doc::weld::TYPES {
             saved(json!({"weld_type":typ})).unwrap().validate().unwrap();
         }
-        assert_eq!(solidcraft_doc::weld::TYPES.len(), 9);
+        assert_eq!(solidcraft_doc::weld::TYPES.len(), 10);
         for invalid in [
             json!({"weld_type":"groove"}),
             json!({"weld_type":"fillet","process":"MAG"}),
@@ -1250,7 +1250,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct WeldCreateParams {
-    /// Type id: fillet, butt, edge, plug, spot, seam, stud, surfacing or tack.
+    /// Type id: fillet, butt, edge, plug, spot, seam, stud, surfacing, tack or interface.
     pub weld_type: String,
     /// The weld this one replaces (Edit Weld), keeping its identity and number, and as saved what
     /// is left out here of treatment, nugget_depth, merge_crossing, penetration_shown, add_fillet
@@ -2157,7 +2157,7 @@ pub struct WeldExportParams {
     pub numbers: Option<Vec<u32>>,
     /// Only welds whose process is one of these ISO 4063 texts, exactly as saved (135, 131-D).
     pub process: Option<Vec<String>>,
-    /// Only welds of these types (fillet, butt, edge, plug, spot, seam, stud, surfacing, tack).
+    /// Only welds of these types (fillet, butt, edge, plug, spot, seam, stud, surfacing, tack, interface).
     pub weld_type: Option<Vec<String>>,
     /// Fill each weld's `status` and `status_reason` as weld.status gives them: each weld is found
     /// again on its parts as they are now and built on a copy of the design, which takes longer.

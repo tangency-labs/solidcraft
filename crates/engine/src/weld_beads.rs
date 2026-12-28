@@ -560,6 +560,10 @@ impl CarriedWeld {
 /// band of its standard (Q135, Q190), or the user's own; infinite where none applies.
 fn gap_tolerance(settings: &WeldSettings, parts: &[&ModelBody]) -> f64 {
     use solidcraft_doc::weld_tolerance::{Deviation, Joint, Sizes};
+    // (a weld over a contact area is built where its parts touch, as its builder reads that)
+    if settings.weld_type == "interface" {
+        return solidcraft_doc::weld_build::TOUCH;
+    }
     // shortcut: a tack takes a fillet's band and a laser or beam process (ISO 4063 51, 52) a
     // fusion weld's, whatever joint the builder finds; read the builder's joint when it reports one
     let beam = settings.process.as_deref().is_some_and(|p| p.starts_with("51") || p.starts_with("52"));

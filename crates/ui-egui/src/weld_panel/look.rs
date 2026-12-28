@@ -72,7 +72,11 @@ const PROCESSES: &[(&str, &str, &str)] = &[
     ("ui.weld.process.tig", "141", "ui.weld.process.group.arc"),
     ("ui.weld.process.185", "185", "ui.weld.process.group.arc"),
     ("ui.weld.process.311", "311", "ui.weld.process.group.gas"),
+    ("ui.weld.process.425", "425", "ui.weld.process.group.solid"),
     ("ui.weld.process.441", "441", "ui.weld.process.group.solid"),
+    ("ui.weld.process.442", "442", "ui.weld.process.group.solid"),
+    ("ui.weld.process.451", "451", "ui.weld.process.group.solid"),
+    ("ui.weld.process.493", "493", "ui.weld.process.group.solid"),
 ];
 
 pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] {
@@ -87,6 +91,8 @@ pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] 
         WeldType::Spot => &["21", "23", "52", "51", "41", "135", "141"],
         WeldType::Seam => &["22", "52", "51", "41", "43", "135", "141"],
         WeldType::Stud => &["78"],
+        // (the processes that weld the whole face at once; 42 stands for its variants 421 to 426)
+        WeldType::Interface => &["24", "25", "42", "425", "45", "451", "47", "48", "185", "441", "442", "493"],
         WeldType::Surfacing => &["111", "114", "121", "131", "135", "136", "138", "141", "15", "52", "441"],
     }
 }

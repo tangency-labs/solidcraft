@@ -48,7 +48,7 @@ The input and output schemas are published through `engine.describe`.
 The panel previews plain numeric sizes; the engine builds the supported symbol
 from evaluated settings after resolving size expressions on save.
 The stable type ids, in order, are `fillet`, `butt`, `edge`, `plug`, `spot`,
-`seam`, `stud`, `surfacing`, and `tack`. Save only the chosen type's sizes:
+`seam`, `stud`, `surfacing`, `tack`, and `interface`. Save only the chosen type's sizes:
 
 | Type | Size keys |
 | --- | --- |
@@ -61,6 +61,7 @@ The stable type ids, in order, are `fillet`, `butt`, `edge`, `plug`, `spot`,
 | stud | d; Advanced: e |
 | surfacing | t; Advanced: w |
 | tack | pitch: l, e; count: l, n; points: l |
+| interface | none: it covers the whole area where its two parts touch |
 
 At least one size is required, but for an edge weld and a plug. Default settings contain only fillet `a = 3`.
 Values are length expressions, evaluated once and stored in millimetres.

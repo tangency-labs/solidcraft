@@ -16,7 +16,7 @@ pub const MAX_SOURCE_BYTES: usize = 256;
 pub const MAX_PICKS: usize = 256;
 /// The most layers a surfacing weld is built in.
 pub(crate) const MAX_LAYERS: f64 = 20.0;
-pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack"];
+pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "stud", "surfacing", "tack", "interface"];
 /// Pick groups. `backing` is the face of a backing strip a butt weld's root lies on (T50): one face
 /// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
 /// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
@@ -549,6 +549,10 @@ pub struct WeldSettings {
     /// Left out of the file when empty, as for every other weld.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub corner_sides: Vec<String>,
+    /// Of a weld over a contact area: how many bodies cut off its parts lay against another of them when it was made, so
+    /// that one cut off since is told (W34). None for any other weld, and for one saved before this was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_off: Option<usize>,
     pub merge_crossing: bool,
     pub different_halves: bool,
     pub field_weld: bool,
@@ -809,6 +813,7 @@ impl Default for WeldSettings {
             near_way: None,
             near_ways: None,
             over: Vec::new(),
+            cut_off: None,
         }
     }
 }
@@ -1214,8 +1219,8 @@ impl WeldSettings {
             return Err(format!("`size.{k}` is not a size of a {} weld: give {}", self.weld_type, keys.join(", ")));
         }
         // an edge weld needs no size: its cap spans the stack at its default face; nor does a plug, which
-        // fills its hole
-        if (self.size.is_empty() && !matches!(self.weld_type.as_str(), "edge" | "plug"))
+        // fills its hole, nor a weld over a contact area
+        if (self.size.is_empty() && !matches!(self.weld_type.as_str(), "edge" | "plug" | "interface"))
             || self.size.len() > SIZE_KEYS.len()
             || self.size.iter().any(|(k, v)| !size_keys(&self.weld_type).contains(&k.as_str()) || !dimension(*v))
         {
@@ -1303,6 +1308,11 @@ impl WeldSettings {
             && !matches!(start.as_slice(), [p] if p.point.is_none() && p.edge.is_none() && p.index.is_some())
         {
             return Err("a start pick is one face".into());
+        }
+        let whole = self.other_side.as_ref().is_some_and(|other| other.weld_type == "interface")
+            || (self.weld_type == "interface" && (self.both_sides || self.path.is_some() || self.spans.is_some() || self.extent.is_some()));
+        if whole {
+            return Err("an interface weld covers the whole area where its two parts touch: it has no other side, path, lengths or From/To".into());
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
@@ -1591,6 +1601,10 @@ pub fn places_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Vec
     // says which of the plate's holes (pg-guide-s2 PL16), and a stud's, where it says the place on
     // the plate (w831: a second stud on one plate was refused as the same weld)
     let place = |s: &WeldSettings| -> BTreeSet<String> {
+        // (a weld over a contact area is the one between its two parts, whichever faces name them)
+        if s.weld_type == "interface" {
+            return s.picks.values().flatten().filter_map(|p| p.body.clone()).collect();
+        }
         let at = |p: Option<[f64; 3]>| p.map(|p| format!("{:.3},{:.3},{:.3}", p[0], p[1], p[2])).unwrap_or_default();
         let stud = s.weld_type == "stud";
         s.picks
@@ -1610,7 +1624,7 @@ pub fn places_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Vec
     if wanted.is_empty() {
         return Vec::new();
     }
-    let sides = |s: &WeldSettings| match (s.both_sides, s.side == "other") {
+    let sides = |s: &WeldSettings| match (s.both_sides || s.weld_type == "interface", s.side == "other") {
         (true, _) => [true, true],
         (false, true) => [false, true],
         (false, false) => [true, false],

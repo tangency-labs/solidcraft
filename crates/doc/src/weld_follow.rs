@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 
 use cad_values::Vec3;
 use solidcraft_feature_weld::edge_place::{self, FaceEdge};
+use solidcraft_feature_weld::weld_interface::contacts;
 
 use crate::name_lookup::{edge_pieces, faces_with_stem, locate_edge, locate_on};
 use crate::naming::{edge_names, face_names, face_spot};
@@ -111,6 +112,7 @@ fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Optio
             if cut > 0 {
                 built.notices.push(WeldNotice::ClickCutOff { count: cut });
             }
+            built.notices.extend(cut_off_since(&saved, parts));
             FollowedWeld { settings: saved, status: WeldStatus::Built, built: Some(built) }
         }
         Err(refusal) => FollowedWeld { settings: saved, status: refused(&refusal), built: None },
@@ -386,6 +388,9 @@ fn follow_picks_dropping(
         let mut kept = Vec::with_capacity(picks.len());
         let mut first = None;
         let asked = std::mem::take(picks);
+        if let Some((why, saved)) = on_a_cut_off_piece(&kind_of, &asked, parts) {
+            return Err((WeldStatus::Lost(why), Box::new(saved.clone())));
+        }
         for (mut pick, found) in on_pieces(&kind_of, kind, places, asked, parts) {
             if found {
                 kept.push(pick);
@@ -405,7 +410,10 @@ fn follow_picks_dropping(
                         first = Some((WeldStatus::Lost(why), saved));
                     }
                 }
-                Err(status) => return Err((status, Box::new(saved))),
+                Err(status) => match on_its_part(&kind_of, &saved, parts) {
+                    Some(there) => kept.push(there),
+                    None => return Err((status, Box::new(saved))),
+                },
             }
         }
         // every joint of the group gone: the weld is lost, as before
@@ -434,6 +442,97 @@ fn on_pieces(weld_type: &str, kind: &str, places: bool, picks: Vec<WeldPick>, pa
     }
 }
 
+/// `pick` of a weld over a contact area, its face or edge cut in pieces or gone, on the face of its part now nearest
+/// to where it was, not named: such a pick only says which part is welded. `None` for any other weld, and where the
+/// part is gone.
+fn on_its_part(weld_type: &str, pick: &WeldPick, parts: &[&ModelBody]) -> Option<WeldPick> {
+    let part = parts.iter().find(|b| weld_type == "interface" && pick.body.as_deref() == Some(b.name.as_str()))?;
+    let at = Vec3::from(pick.face.or(pick.edge)?);
+    let off = |f: usize| match solidcraft_kernel::point_closest(at, &part.body, solidcraft_kernel::Members::Faces(&[f])) {
+        Ok(Some(near)) => near.distance,
+        _ => f64::INFINITY,
+    };
+    let (_, face) = (0..part.body.face_count()).map(|f| (off(f), f)).min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let to = if on_face(part, face, at) { at } else { inside(part, face)? };
+    Some(WeldPick { edge: None, face: Some([to.x, to.y, to.z]), index: Some(face), name: None, ..pick.clone() })
+}
+
+/// Why a weld over a contact area picked by `asked` is lost though all its parts are there, and the pick that says so:
+/// the place clicked is on a lump a cut left of its part since ([`ModelBody::split_from`]), which lies against another part of the weld
+/// itself. On what kept the part's name the weld would go on under another foot than the one clicked. `None` for any
+/// other weld.
+// (clicked on the piece that keeps the name it goes on there, and [`cut_off_since`] tells of the other)
+fn on_a_cut_off_piece<'a>(weld_type: &str, asked: &'a [WeldPick], parts: &[&ModelBody]) -> Option<(String, &'a WeldPick)> {
+    if weld_type != "interface" {
+        return None;
+    }
+    let of = |name: &str| parts.iter().copied().find(|b| b.name == name);
+    let cut_off = |b: &ModelBody, part: &ModelBody| cut_off(b, part, parts);
+    asked.iter().find_map(|pick| {
+        let part = of(pick.body.as_deref()?)?;
+        let at = Vec3::from(pick.face.or(pick.edge)?);
+        let there = |b: &ModelBody| (0..b.body.face_count()).any(|f| on_face(b, f, at));
+        // (by its name too, where the pieces were moved since)
+        let named = |b: &ModelBody| {
+            pick.name.as_deref().is_some_and(|name| match pick.edge {
+                Some(_) => locate_edge(b, name, at).is_ok() || !edge_pieces(b, name).is_empty(),
+                None => locate_on(b, name, at).is_some() || !crate::name_lookup::face_pieces(b, name).is_empty(),
+            })
+        };
+        let others: Vec<&ModelBody> = asked.iter().filter_map(|p| of(p.body.as_deref()?)).filter(|b| b.name != part.name).collect();
+        let welded = |b: &ModelBody| others.iter().any(|other| !contacts(&b.body, &other.body, TOUCH).is_empty());
+        let mut pieces = parts.iter().copied().filter(|b| cut_off(b, part)).peekable();
+        if pieces.peek().is_none() || there(part) {
+            return None;
+        }
+        let piece = pieces.find(|b| (there(b) || (named(b) && !named(part))) && welded(b))?;
+        Some((format!("the place picked on part `{}` is on `{}` now, which was cut off it: pick that part instead", part.name, piece.name), pick))
+    })
+}
+
+/// Whether `b` was cut off `part` itself, or off a piece cut off it before.
+fn cut_off(b: &ModelBody, part: &ModelBody, parts: &[&ModelBody]) -> bool {
+    let from = |b: &ModelBody| b.split_from.as_deref().and_then(|name| parts.iter().copied().find(|b| b.name == name));
+    std::iter::successors(from(b), |b| from(b)).take(parts.len()).any(|b| b.name == part.name)
+}
+
+/// The bodies cut off the parts of the contact weld `settings` that lie against another of its parts and are none of
+/// them, nor a half it goes on over ([`halves`]), those of the latest cut last. None for any other weld.
+fn cut_off_pieces<'a>(settings: &WeldSettings, parts: &[&'a ModelBody]) -> Vec<&'a ModelBody> {
+    if settings.weld_type != "interface" {
+        return Vec::new();
+    }
+    let joined = halves(settings, parts);
+    let named = |b: &ModelBody| {
+        let picked = settings.picks.values().flatten().any(|pick| pick.body.as_deref() == Some(b.name.as_str()));
+        picked || joined.iter().flatten().any(|name| *name == b.name)
+    };
+    let own: Vec<&ModelBody> = parts.iter().copied().filter(|b| named(b)).collect();
+    let cut: Vec<Vec<&ModelBody>> = own.iter().map(|part| halves::bodies_of(&part.name, parts)).collect();
+    let off = |b: &ModelBody| {
+        let is_of = |of: &[&ModelBody], b: &ModelBody| of.iter().any(|piece| piece.name == b.name);
+        let of = cut.iter().find(|of| is_of(of, b))?;
+        own.iter().find(|other| !is_of(of, other) && !contacts(&b.body, &other.body, TOUCH).is_empty())
+    };
+    let mut pieces: Vec<&'a ModelBody> = parts.iter().copied().filter(|b| !named(b) && off(b).is_some()).collect();
+    pieces.sort_by_key(|b| b.feature);
+    pieces
+}
+
+/// What is told of the contact weld `settings`, which goes on under the half of a part that keeps its name, where the
+/// other half was cut off since and lies against the weld's other part as well: the area there has no weld now.
+// shortcut: how many there were is saved, not which: where an old piece went as a new one came nothing is told
+fn cut_off_since(settings: &WeldSettings, parts: &[&ModelBody]) -> Option<WeldNotice> {
+    let had = settings.cut_off?;
+    let since: Vec<String> = cut_off_pieces(settings, parts).into_iter().skip(had).map(|b| format!("`{}`", b.name)).collect();
+    (!since.is_empty()).then(|| {
+        let names = since.join(", ");
+        WeldNotice::Curved(format!(
+            "Cut off this weld's part since it was made: {names}. The area where it lies against the other part has no weld now: weld it there as well, or edit this weld and press OK to leave it so."
+        ))
+    })
+}
+
 /// The picks of `settings` without a name (a weld just placed, which weld.create saves named so a
 /// later move or edit of its parts finds them, SY20; a start its intermittent lengths chose
 /// afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved before
@@ -456,6 +555,9 @@ pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
     let sides = corner_sides(settings, &bodies);
     if !sides.is_empty() {
         settings.corner_sides = sides;
+    }
+    if settings.weld_type == "interface" && settings.cut_off.is_none() {
+        settings.cut_off = Some(cut_off_pieces(settings, parts).len());
     }
 }
 

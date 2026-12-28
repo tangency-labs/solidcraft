@@ -130,6 +130,22 @@ fn weld_panel_spot_leaves_out_the_sections_it_does_not_use() {
     assert!(!keys.contains(&"face") && !keys.contains(&"advanced"), "{keys:?}");
 }
 
+/// W34: a weld over a contact area takes its whole size from the parts: only its type, picks and process
+/// are asked for, and its symbol is the process in the tail.
+#[test]
+fn weld_panel_contact_surface_asks_for_picks_and_process_only() {
+    let mut state = WeldPanelState::specimen(WeldType::Interface, true);
+    // (a specimen has its type from the start; picked in the panel the type brings its process)
+    state.process = "42".into();
+    assert!(state.size_letters().is_empty() && !state.extent_built() && !state.blends() && !state.weld_type.floats());
+    let symbol = symbol::record(&state).unwrap();
+    assert_eq!((symbol.arrow_side, symbol.other_side, symbol.tail.as_deref()), (None, None, Some("42")));
+    let (_, m) = render(&context(), &mut state, false, vec![]);
+    let keys: Vec<_> = m.sections.iter().map(|(key, _)| *key).collect();
+    assert!(["type", "where", "process"].iter().all(|key| keys.contains(key)), "{keys:?}");
+    assert!(!["size", "face", "length", "passes", "look", "advanced"].iter().any(|key| keys.contains(key)), "{keys:?}");
+}
+
 #[test]
 fn weld_panel_type_popup_keeps_card_height() {
     let ctx = context();
@@ -186,7 +202,7 @@ fn weld_panel_actions_and_type_selection_emit_events_without_commands() {
 #[test]
 fn weld_panel_type_table_covers_the_board_and_has_registered_icons() {
     crate::i18n::install();
-    assert_eq!(TYPES.len(), 9);
+    assert_eq!(TYPES.len(), 10);
     assert_eq!(TYPES.iter().map(|info| info.label.trim_start_matches("ui.weld.type.")).collect::<Vec<_>>(), solidcraft_engine::doc::weld::TYPES);
     assert_eq!(TYPES.iter().filter(|info| info.visible).count(), 4);
     assert_eq!(TYPES.iter().filter(|info| info.look_tbd).count(), 0);
@@ -706,6 +722,7 @@ fn weld_panel_type_defaults_and_filtered_process_tables() {
         (WeldType::Stud, Face::Standard, "78", vec!["78"]),
         (WeldType::Surfacing, Face::Standard, "135", vec!["111", "114", "121", "131", "135", "136", "138", "141", "15", "52", "441"]),
         (WeldType::Tack, Face::Standard, "135", vec!["111", "131", "135", "141"]),
+        (WeldType::Interface, Face::Standard, "42", vec!["24", "25", "42", "425", "45", "451", "47", "48", "185", "441", "442", "493"]),
     ];
     let mut state = WeldPanelState::default();
     for (typ, face, process, offered) in expected {
@@ -1644,6 +1661,12 @@ fn weld_side_and_corners_are_shown_only_where_the_parts_have_them() {
     // a single-bevel T: no side offered until read as one; then Both as well
     // (Test change: Both was greyed there until his ruling of 21 Dec)
     state.no_other_side = None;
+    // an edge weld on a mitre: its other side is the opposite seam, not the plates' far ends (B23-U7)
+    let hint = |state: &mut WeldPanelState| shown(state).1.unwrap_or_default();
+    assert!(hint(&mut state).contains("far ends"));
+    state.mitre_joint = true;
+    assert!(hint(&mut state).contains("opposite seam"));
+    state.mitre_joint = false;
     state.pick_type(WeldType::Butt);
     // a single groove: Both, a backing run on its back; the other side alone greyed with why (W97)
     // (Test change: no side was shown there, nor on a square gap: B20-U3)
@@ -1652,6 +1675,7 @@ fn weld_side_and_corners_are_shown_only_where_the_parts_have_them() {
     // a mitre has two seams, whatever groove its cut faces were taken for
     state.mitre_joint = true;
     assert_eq!(shown(&mut state).0, Some((true, None, None)));
+    assert!(hint(&mut state).contains("opposite seam"));
     state.mitre_joint = false;
     let single = std::mem::take(&mut state.groove);
     assert_eq!(state.groove_name(), "square");

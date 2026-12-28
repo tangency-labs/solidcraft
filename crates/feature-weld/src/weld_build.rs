@@ -5,7 +5,7 @@
 //! Nothing else dispatches on the weld type: the app's `weld.create` and a weld rebuilt after its
 //! parts changed both come here.
 //!
-//! The record's types are fillet, butt, edge, plug, spot, seam, stud, surfacing and tack. The ISO
+//! The record's types are fillet, butt, edge, plug, spot, seam, stud, surfacing, tack and interface. The ISO
 //! 4063 process picks among the welds a spot or a seam can be: none, 2x or 41 (ultrasonic) a
 //! resistance weld, 23 a projection weld (spots only), 1x (arc), 43 (friction stir), 51 (electron
 //! beam) and 52 (laser) a fusion weld, tapered for the beams and the friction stir pin and straight
@@ -93,6 +93,8 @@ mod face_fit;
 mod foot;
 mod foot_flare;
 mod foot_picks;
+mod hem;
+mod interface;
 mod gapped;
 mod pieces;
 pub(crate) mod plate_edge;
@@ -1366,6 +1368,8 @@ pub enum WeldBuildRefusal {
     Surfacing(#[from] SurfacingRefusal),
     #[error(transparent)]
     Stud(#[from] StudRefusal),
+    #[error(transparent)]
+    Interface(#[from] crate::weld_interface::InterfaceRefusal),
     /// A weld round a tab in a slot (T264).
     #[error(transparent)]
     Slot(#[from] SlotRefusal),
@@ -1484,6 +1488,10 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     if let Some(whole) = whole_faces::whole(settings, parts) {
         let (built, start) = build_with(&whole.asked, &whole.parts(parts), task, curved)?;
         return Ok((built, start.map(|pick| whole.back(pick, parts))));
+    }
+    // (its picks name two parts, no joint: nothing below reads them)
+    if settings.weld_type == "interface" {
+        return Ok((interface::build(settings, parts)?, None));
     }
     // a foot edge rounded or chamfered is welded as the sharp one, its notch filled (B15-9)
     let far = settings.both_sides || settings.all_around || settings.side == "other";

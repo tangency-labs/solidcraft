@@ -56,6 +56,7 @@ types! {
     Stud, "stud", "weld_symbol_stud", Ring, false, false, false, 3;
     Surfacing, "surfacing", "weld_symbol_surfacing", Area, false, false, false, 4;
     Tack, "tack", "weld_symbol_tack", Line, true, false, false, 0;
+    Interface, "interface", "weld_symbol_interface", Area, false, false, false, 4;
 }
 
 impl WeldType {
@@ -1397,6 +1398,8 @@ impl WeldPanelState {
                     _ => {}
                 }
             }
+            // (the parts give its area)
+            WeldType::Interface => {}
             // an edge weld's width: empty, each plate edge melted at most 2 mm (EDGE_MELT)
             WeldType::Edge => {
                 letters.push("w");
@@ -1491,6 +1494,7 @@ impl WeldPanelState {
             WeldType::Spot => "21",
             WeldType::Seam => "22",
             WeldType::Stud => "78",
+            WeldType::Interface => "42",
             _ => "135",
         }
         .into();

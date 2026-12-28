@@ -235,6 +235,26 @@ mod weld_tests {
         assert_eq!(s.doc.welds.len(), 2);
         assert_eq!(s.doc.welds[0].id, id);
     }
+    /// W34: a web 8 x 40 on a base, the web's side and the base's top picked. Over its whole foot, 320 mm2 x 0.4
+    /// = 128 mm3; the line round it is the foot grown by 0.2 (8.4 x 40.4 = 339.36 mm2) less the web above
+    /// (320) and less the base below, which ends level with the web both ways along it (8.4 x 40 = 336),
+    /// each 0.2 high: 4.544. The same two parts by other faces is the same weld, refused.
+    #[test]
+    fn weld_over_a_contact_area_is_built_from_any_face_of_each_part() {
+        let mut s = Session::default();
+        let fillet = crate::tests::tee_weld(&mut s, 0, json!({}));
+        let mut weld = json!({"weld_type":"interface","process":"42","picks":{"area":fillet["picks"]["line"]}});
+        s.execute("weld.create", &weld).unwrap();
+        let volume: f64 = s.weld_beads().iter().map(|b| b.body.volume_at(1e-9).unwrap()).sum();
+        assert!((volume - 132.544).abs() < 1e-3, "{volume}");
+        assert!(s.doc.welds[0].settings.size.is_empty());
+        assert_eq!(s.doc.welds[0].symbol.as_ref().unwrap().tail.as_deref(), Some("42"));
+        let area = weld["picks"]["area"].as_array_mut().unwrap();
+        area.reverse();
+        assert!(s.execute("weld.create", &weld).is_err());
+        weld["picks"]["area"].as_array_mut().unwrap().truncate(1);
+        assert!(s.execute("weld.create", &weld).is_err(), "one part alone");
+    }
     #[test]
     fn weld_topology_picks_validate_exact_indices() {
         let mut s = Session::default();

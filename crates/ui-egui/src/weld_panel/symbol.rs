@@ -56,6 +56,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
                     size.insert(key.into(), value);
                 }
             }
+            WeldType::Interface => {}
             // a tack's lengths go in its tail (`WeldSettings::symbol`), as its mode saves them
             WeldType::Tack => {
                 let second = match state.tack_mode {

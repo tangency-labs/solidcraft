@@ -22,6 +22,7 @@
 //! - Seam welds: their path on the sheet they are picked on, its middle piece where it turns
 //!   ([`seam_run`]), leader out of that sheet. A stake weld's path lies over its web's middle, not
 //!   where the sheet was clicked.
+//! - A weld over a contact area: its rim ([`rim_tie`]).
 //! - Anything else (spot, plug, stud, surfacing, a joint picked another way): the point the
 //!   weld's point pick saved (a spot's `point`, not the sheet its `area` pick names), else the
 //!   first other pick's, leader from above.

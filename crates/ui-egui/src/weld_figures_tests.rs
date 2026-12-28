@@ -49,7 +49,7 @@ fn figure_of(weld_type: WeldType) -> SizeFigure {
         WeldType::Spot => SizeFigure::Spot,
         WeldType::Seam => SizeFigure::Seam,
         WeldType::Stud => SizeFigure::Stud,
-        WeldType::Surfacing => SizeFigure::Overlay,
+        WeldType::Surfacing | WeldType::Interface => SizeFigure::Overlay,
         WeldType::Tack => SizeFigure::Tack,
     }
 }
@@ -114,7 +114,8 @@ fn check(panel: &WeldPanelState) -> Vec<(i32, i32)> {
 
 #[test]
 fn every_type_opens_with_a_sketch_of_its_sizes() {
-    for info in crate::weld_panel::TYPES {
+    // (a contact surface weld has no size, so no sketch)
+    for info in crate::weld_panel::TYPES.iter().filter(|info| info.weld_type != WeldType::Interface) {
         check(&panel(info.weld_type));
     }
 }

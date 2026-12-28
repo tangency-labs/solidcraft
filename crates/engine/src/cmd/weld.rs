@@ -324,7 +324,8 @@ fn sized(s: &Session, cmd: &str, raw: &mut serde_json::Map<String, Value>, tack_
         let sizes = match raw.get("weld_type").and_then(Value::as_str) {
             Some("butt") => serde_json::json!({"h":"1 mm"}),
             // an edge weld's width only when asked: without it the cap spans the stack
-            Some("edge") => serde_json::json!({}),
+            // (nor a weld over a contact area any size)
+            Some("edge" | "interface") => serde_json::json!({}),
             Some("seam") => serde_json::json!({"w":"6 mm"}),
             // a plug's h is its face's crown or dip, 1 mm as the panel and the builder take it (h 20 was
             // saved for a 6 mm deep hole)

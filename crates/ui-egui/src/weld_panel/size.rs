@@ -447,12 +447,17 @@ pub(super) fn figure(weld_type: WeldType) -> SizeFigure {
         WeldType::Spot => SizeFigure::Spot,
         WeldType::Seam => SizeFigure::Seam,
         WeldType::Stud => SizeFigure::Stud,
-        WeldType::Surfacing => SizeFigure::Overlay,
+        // (a contact surface weld shows no Size section: never drawn)
+        WeldType::Surfacing | WeldType::Interface => SizeFigure::Overlay,
         WeldType::Tack => SizeFigure::Tack,
     }
 }
 
 pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: &mut crate::weld_panel::WeldPanelEvent) {
+    // its parts give the area: nothing to size
+    if state.weld_type == WeldType::Interface {
+        return;
+    }
     group(host, "size", |sink| {
         match state.weld_type {
             // (a relief filled has no leg or throat of its own, a butt weld's a depth: w611)
@@ -602,7 +607,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 };
                 render(sink, [Field::hint("size_edge", hint)]);
             }
-            WeldType::Spot | WeldType::Seam => {}
+            WeldType::Spot | WeldType::Seam | WeldType::Interface => {}
         }
     });
 }

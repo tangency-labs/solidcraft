@@ -1445,6 +1445,7 @@ fn collect_for_type(d: &mut Dialog) {
             // sketch curves and closed contours too where the type floats: a weld along them with
             // no part (T79)
             WeldType::Surfacing => FACES | SKETCHED,
+            WeldType::Interface => FACES,
             WeldType::Plug => FACES | EDGES,
             WeldType::Spot => FACES | VERTICES | POINTS,
             WeldType::Stud => FACES | EDGES | VERTICES | POINTS,
@@ -1646,6 +1647,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
             // one smooth layer has no row width
             WeldType::Surfacing => key != "w" || p.surfacing_rows,
+            WeldType::Interface => false,
             WeldType::Plug => match key {
                 "h" => curved(p.face),
                 "s" => p.partial_penetration,
