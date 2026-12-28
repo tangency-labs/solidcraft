@@ -16,12 +16,7 @@ fn painted_frame(ctx: &egui::Context, events: Vec<Event>, mut add: impl FnMut(&m
     registry::clear_handles();
     harness::raw_frame(
         ctx,
-        RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720.0, 720.0))),
-            events,
-            focused: true,
-            ..Default::default()
-        },
+        RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720.0, 720.0))), events, focused: true, ..Default::default() },
         |ui| {
             ui.set_width(560.0);
             scope(ui, &mut add);
@@ -203,15 +198,13 @@ fn last_child_termination_stops_at_mid_y_and_continues_when_siblings_or_children
     let ctx = harness::context();
     let table_left = 10.0;
     let cases = [
-        (0, false, false, true),  // non-last child -> continues to bottom
-        (1, true, false, false),  // last child, no child below -> stops at mid_y
-        (2, true, true, true),    // last direct child, subgroup below -> continues to bottom
-        (3, false, true, true),   // non-last child, subgroup below -> continues to bottom
+        (0, false, false, true), // non-last child -> continues to bottom
+        (1, true, false, false), // last child, no child below -> stops at mid_y
+        (2, true, true, true),   // last direct child, subgroup below -> continues to bottom
+        (3, false, true, true),  // non-last child, subgroup below -> continues to bottom
     ];
-    let row_rects: Vec<Rect> = cases
-        .iter()
-        .map(|(i, ..)| Rect::from_min_size(pos2(table_left + 4.0, 20.0 + *i as f32 * 60.0), vec2(320.0, 36.0)))
-        .collect();
+    let row_rects: Vec<Rect> =
+        cases.iter().map(|(i, ..)| Rect::from_min_size(pos2(table_left + 4.0, 20.0 + *i as f32 * 60.0), vec2(320.0, 36.0))).collect();
     let mut layouts = Vec::new();
     let output = painted_frame(&ctx, vec![], |ui| {
         for (idx, (_, is_last_child, has_child_below, _)) in cases.iter().enumerate() {
@@ -230,8 +223,7 @@ fn last_child_termination_stops_at_mid_y_and_continues_when_siblings_or_children
     for (idx, (_, is_last, has_child, expects_bottom)) in cases.iter().enumerate() {
         let rect = row_rects[idx];
         let layout = layouts[idx];
-        let row_lines: Vec<_> =
-            segments.iter().filter(|(pts, _)| pts[0].y >= rect.top() - 0.5 && pts[1].y <= rect.bottom() + 0.5).collect();
+        let row_lines: Vec<_> = segments.iter().filter(|(pts, _)| pts[0].y >= rect.top() - 0.5 && pts[1].y <= rect.bottom() + 0.5).collect();
 
         // Ancestor trunk at depth 0 always spans the full row height.
         let ancestor = row_lines
@@ -304,13 +296,7 @@ fn draft_row_connectors_distinguish_dotted_and_subdued_solid_while_keeping_ances
                 ui,
                 table_left,
                 dotted_rect,
-                &TreeRowSpec {
-                    depth: 2,
-                    ancestor_continuing: &[true, true],
-                    is_last_child: true,
-                    state: TreeRowState::Draft,
-                    ..Default::default()
-                },
+                &TreeRowSpec { depth: 2, ancestor_continuing: &[true, true], is_last_child: true, state: TreeRowState::Draft, ..Default::default() },
             ));
             paint_tree_connector(
                 ui,
@@ -333,11 +319,7 @@ fn draft_row_connectors_distinguish_dotted_and_subdued_solid_while_keeping_ances
 
         let segments = collect_line_segments(&output);
         let in_band = |rect: Rect| {
-            segments
-                .iter()
-                .copied()
-                .filter(move |(pts, _)| pts[0].y >= rect.top() - 0.5 && pts[1].y <= rect.bottom() + 0.5)
-                .collect::<Vec<_>>()
+            segments.iter().copied().filter(move |(pts, _)| pts[0].y >= rect.top() - 0.5 && pts[1].y <= rect.bottom() + 0.5).collect::<Vec<_>>()
         };
 
         // Committed: 2 solid ancestors + 1 solid own vertical + 1 solid own horizontal = 4 solid segments.
@@ -465,11 +447,8 @@ fn tree_group_supports_light_dark_square_themes_and_independent_trailing_actions
         assert!(!empty_shown, "dark={dark} square={square}");
 
         // Contiguous selected tree_item_rows share one unified selection fill block.
-        let selection_fills = output
-            .shapes
-            .iter()
-            .filter(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == CardSurface(t).selection_fill()))
-            .count();
+        let selection_fills =
+            output.shapes.iter().filter(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == CardSurface(t).selection_fill())).count();
         assert_eq!(selection_fills, 1, "dark={dark} square={square}");
 
         // Count pill respects square themes (radius_xl == 0) and maintains WCAG AA >= 4.5 contrast.
@@ -493,10 +472,7 @@ fn tree_group_supports_light_dark_square_themes_and_independent_trailing_actions
                 _ => None,
             })
             .expect("count text 5 painted");
-        assert!(
-            solidcraft_theme::contrast_ratio(count_color, t.selected_bg) >= 4.5,
-            "dark={dark} square={square}: count text contrast below 4.5"
-        );
+        assert!(solidcraft_theme::contrast_ratio(count_color, t.selected_bg) >= 4.5, "dark={dark} square={square}: count text contrast below 4.5");
 
         // Clicking the trailing action button fires it WITHOUT folding the group.
         let trailing_center = add_rect.get().center();

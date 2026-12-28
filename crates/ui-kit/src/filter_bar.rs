@@ -93,13 +93,7 @@ pub struct SearchBarLayout {
 
 impl SearchBarLayout {
     /// Deterministically compute all sub-rectangles within `outer` without any overlap.
-    pub fn compute(
-        outer: Rect,
-        m: &SearchBarMetrics,
-        mode_label_width: Option<f32>,
-        show_search_icon: bool,
-        show_clear: bool,
-    ) -> Self {
+    pub fn compute(outer: Rect, m: &SearchBarMetrics, mode_label_width: Option<f32>, show_search_icon: bool, show_clear: bool) -> Self {
         let width = dimension(outer.width());
         let height = dimension(outer.height());
         let outer = Rect::from_min_size(outer.min, vec2(width, height));
@@ -131,10 +125,8 @@ impl SearchBarLayout {
             let chev_right = (m_rect.right() - m.chevron_divider_gap).max(m_rect.left());
             let chev_left = (chev_right - m.chevron_size).max(m_rect.left());
             let chev_side = (chev_right - chev_left).min(height);
-            let c_rect = Rect::from_min_max(
-                pos2(chev_left, outer.center().y - chev_side * 0.5),
-                pos2(chev_right, outer.center().y + chev_side * 0.5),
-            );
+            let c_rect =
+                Rect::from_min_max(pos2(chev_left, outer.center().y - chev_side * 0.5), pos2(chev_right, outer.center().y + chev_side * 0.5));
             let text_left = (m_rect.left() + m.category_left_inset).min(chev_left);
             let text_right = (chev_left - m.category_chevron_gap).max(text_left);
             let t_rect = Rect::from_min_max(pos2(text_left, outer.top()), pos2(text_right, outer.bottom()));
@@ -150,10 +142,8 @@ impl SearchBarLayout {
             let icon_left = (after_mode_x + lead_inset).min(content_right);
             let icon_right = (icon_left + m.search_icon_size).min(content_right);
             let icon_side = (icon_right - icon_left).min(height);
-            let i_rect = Rect::from_min_max(
-                pos2(icon_left, outer.center().y - icon_side * 0.5),
-                pos2(icon_right, outer.center().y + icon_side * 0.5),
-            );
+            let i_rect =
+                Rect::from_min_max(pos2(icon_left, outer.center().y - icon_side * 0.5), pos2(icon_right, outer.center().y + icon_side * 0.5));
             let e_rect = Rect::from_min_max(pos2(icon_right, outer.top()), pos2(content_right, outer.bottom()));
             (Some(i_rect), e_rect, m.search_icon_text_gap)
         } else {
@@ -398,10 +388,8 @@ impl<'a> FilterSearchBar<'a> {
         }
 
         let mode_font = egui::FontId::proportional(t.font_body);
-        let mode_label_width = self
-            .scope
-            .as_ref()
-            .map(|scope| ui.painter().layout_no_wrap(scope.label.to_owned(), mode_font.clone(), t.form_ink).size().x);
+        let mode_label_width =
+            self.scope.as_ref().map(|scope| ui.painter().layout_no_wrap(scope.label.to_owned(), mode_font.clone(), t.form_ink).size().x);
         let show_search_icon = self.show_search_icon.unwrap_or(self.scope.is_none());
         let show_clear = enabled && self.show_clear.unwrap_or(!query.is_empty());
         let layout = SearchBarLayout::compute(outer, &metrics, mode_label_width, show_search_icon, show_clear);
@@ -433,12 +421,7 @@ impl<'a> FilterSearchBar<'a> {
                     ui.painter().rect_filled(hi, left_corners, t.hover);
                 }
                 if enabled && mode_resp.has_focus() {
-                    ui.painter().rect_stroke(
-                        mode_rect.shrink(1.0),
-                        left_corners,
-                        egui::Stroke::new(1.5, t.form_primary),
-                        egui::StrokeKind::Inside,
-                    );
+                    ui.painter().rect_stroke(mode_rect.shrink(1.0), left_corners, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
                 }
                 let ink = if !enabled {
                     t.form_dim.gamma_multiply(0.65)
@@ -596,16 +579,7 @@ impl<'a> FilterSearchBar<'a> {
             }
         }
 
-        FilterSearchBarOutput {
-            response,
-            layout,
-            changed,
-            scope_picked,
-            suggestion_picked,
-            committed_enter,
-            backspace_on_empty,
-            cleared,
-        }
+        FilterSearchBarOutput { response, layout, changed, scope_picked, suggestion_picked, committed_enter, backspace_on_empty, cleared }
     }
 }
 

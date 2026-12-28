@@ -47,13 +47,7 @@ impl Default for FilterBarGalleryState {
     }
 }
 
-const CORE_SCOPES: [(&str, &str); 5] = [
-    ("all", "All"),
-    ("category", "Category"),
-    ("owner", "Owner"),
-    ("tags", "Tags"),
-    ("status", "Status"),
-];
+const CORE_SCOPES: [(&str, &str); 5] = [("all", "All"), ("category", "Category"), ("owner", "Owner"), ("tags", "Tags"), ("status", "Status")];
 
 const EXTRA_SCOPES: [(&str, &str); 2] = [("region", "Region"), ("updated", "Updated")];
 
@@ -73,11 +67,7 @@ const SAMPLE_SUGGESTIONS: [(&str, &str, &str); 12] = [
 ];
 
 fn scope_label(index: usize) -> &'static str {
-    CORE_SCOPES
-        .iter()
-        .chain(EXTRA_SCOPES.iter())
-        .nth(index)
-        .map_or("All", |(_, label)| *label)
+    CORE_SCOPES.iter().chain(EXTRA_SCOPES.iter()).nth(index).map_or("All", |(_, label)| *label)
 }
 
 fn build_scope_items(selected: usize) -> Vec<ui_kit::Item> {
@@ -189,11 +179,7 @@ let strip = ui_kit::FilterChipStrip::new(&chip_items)
             state(ui, "Search with category dropdown (All, Category, Owner, Tags, Status)", |ui| {
                 let items = build_scope_items(s.scope_index);
                 let out = ui_kit::FilterSearchBar::new(ui.make_persistent_id("fb_scoped"), "Filter by selected field…")
-                    .scope(
-                        ui_kit::SearchBarScope::new(scope_label(s.scope_index), &items)
-                            .active(s.scope_index != 0)
-                            .tooltip("Choose search scope"),
-                    )
+                    .scope(ui_kit::SearchBarScope::new(scope_label(s.scope_index), &items).active(s.scope_index != 0).tooltip("Choose search scope"))
                     .show_clear(!s.scoped_query.is_empty() || s.scope_index != 0)
                     .show(ui, &mut s.scoped_query);
                 if let Some(pick) = out.scope_picked
@@ -308,10 +294,8 @@ let strip = ui_kit::FilterChipStrip::new(&chip_items)
                             || kind.to_lowercase().contains(&lower)
                     })
                     .collect();
-                let options: Vec<_> = filtered
-                    .iter()
-                    .map(|&(name, detail, kind)| ui_kit::PopupOption { text: name, detail, kind, color: t.form_ink })
-                    .collect();
+                let options: Vec<_> =
+                    filtered.iter().map(|&(name, detail, kind)| ui_kit::PopupOption { text: name, detail, kind, color: t.form_ink }).collect();
 
                 let mut request_focus = false;
                 ui.horizontal(|ui| {

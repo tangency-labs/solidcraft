@@ -26,12 +26,7 @@ fn sample_options(t: &Tokens) -> Vec<PopupOption<'static>> {
 fn run_wide_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: impl FnMut(&mut Ui)) -> egui::FullOutput {
     raw_frame(
         ctx,
-        egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520.0, 520.0))),
-            events,
-            focused: true,
-            ..Default::default()
-        },
+        egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(520.0, 520.0))), events, focused: true, ..Default::default() },
         |ui| {
             registry::clear_handles();
             ui.set_width(360.0);
@@ -113,9 +108,7 @@ fn inline_search_input_respects_padding_and_focuses_on_margin_click() {
     for text_val in ["", "telemetry"] {
         query = text_val.to_owned();
         let output = run_wide_frame(&ctx, vec![], |ui| {
-            let out = FilterSearchBar::new(id, "Search items…")
-                .scope(SearchBarScope::new("All", &items))
-                .show(ui, &mut query);
+            let out = FilterSearchBar::new(id, "Search items…").scope(SearchBarScope::new("All", &items)).show(ui, &mut query);
             last_layout = Some(out.layout);
         });
         let layout = last_layout.unwrap();
@@ -132,10 +125,7 @@ fn inline_search_input_respects_padding_and_focuses_on_margin_click() {
             });
         }
         let x = found_x.unwrap_or_else(|| panic!("missing painted text {expected_str:?}"));
-        assert!(
-            x >= div_x + 10.0,
-            "painted {expected_str:?} at x={x} must leave >= 10 pt clearance after divider_x={div_x}"
-        );
+        assert!(x >= div_x + 10.0, "painted {expected_str:?} at x={x} must leave >= 10 pt clearance after divider_x={div_x}");
     }
 
     // Clicking inside the left padding strip focuses the text input cleanly (no dead margin).
@@ -143,9 +133,7 @@ fn inline_search_input_respects_padding_and_focuses_on_margin_click() {
     let pad_click = pos2(layout.editor_rect.left() + 3.0, layout.editor_rect.center().y);
     assert!(pad_click.x < layout.text_rect.left(), "probe point is inside left padding strip");
     let mut draw = |ui: &mut Ui| {
-        FilterSearchBar::new(id, "Search items…")
-            .scope(SearchBarScope::new("All", &items))
-            .show(ui, &mut query);
+        FilterSearchBar::new(id, "Search items…").scope(SearchBarScope::new("All", &items)).show(ui, &mut query);
     };
     run_wide_frame(&ctx, pointer(pad_click, true), &mut draw);
     run_wide_frame(&ctx, pointer(pad_click, false), &mut draw);
@@ -163,24 +151,24 @@ fn clear_button_target_icon_accessibility_and_clears_without_closing_parent() {
     let mut clear_rect = Rect::NOTHING;
     let mut clear_icon_rect = Rect::NOTHING;
 
-    let mut draw = |ui: &mut Ui| {
+    let draw = |ui: &mut Ui, query: &mut String, cleared: &mut bool, parent_closed: &mut bool, clear_rect: &mut Rect, clear_icon_rect: &mut Rect| {
         let out = FilterSearchBar::new(id, "Search…")
             .clear_tooltip("Clear filter")
             .targets(SearchBarTargets { clear: Some("test:search:clear"), ..Default::default() })
-            .show(ui, &mut query);
-        cleared |= out.cleared;
+            .show(ui, query);
+        *cleared |= out.cleared;
         if let Some(r) = out.layout.clear_rect {
-            clear_rect = r;
+            *clear_rect = r;
         }
         if let Some(r) = out.layout.clear_icon_rect {
-            clear_icon_rect = r;
+            *clear_icon_rect = r;
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            parent_closed = true;
+            *parent_closed = true;
         }
     };
 
-    let output = run_wide_frame(&ctx, vec![], &mut draw);
+    let output = run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut cleared, &mut parent_closed, &mut clear_rect, &mut clear_icon_rect));
     assert!((28.0..=32.0).contains(&clear_rect.width()), "clear target width {:?}", clear_rect);
     assert!(clear_rect.height() >= 28.0, "clear target height {:?}", clear_rect);
     assert!((14.0..=16.0).contains(&clear_icon_rect.width()), "clear icon width {:?}", clear_icon_rect);
@@ -192,8 +180,8 @@ fn clear_button_target_icon_accessibility_and_clears_without_closing_parent() {
     );
 
     let target = registry::rect_of("test:search:clear").unwrap().center();
-    run_wide_frame(&ctx, pointer(target, true), &mut draw);
-    run_wide_frame(&ctx, pointer(target, false), &mut draw);
+    run_wide_frame(&ctx, pointer(target, true), |ui| draw(ui, &mut query, &mut cleared, &mut parent_closed, &mut clear_rect, &mut clear_icon_rect));
+    run_wide_frame(&ctx, pointer(target, false), |ui| draw(ui, &mut query, &mut cleared, &mut parent_closed, &mut clear_rect, &mut clear_icon_rect));
     assert!(cleared, "clicking clear button emits cleared");
     assert!(query.is_empty(), "clicking clear button clears query");
     assert!(!parent_closed, "clicking clear button must not close parent dialog");
@@ -210,19 +198,17 @@ fn popup_list_press_before_blur_and_release_no_double_pick() {
     let mut query = String::new();
     let mut picks = Vec::new();
 
-    let mut draw = |ui: &mut Ui| {
-        let out = FilterSearchBar::new(id, "Search…")
-            .suggestions(SearchBarSuggestions::new(popup_id, &options))
-            .show(ui, &mut query);
+    let draw = |ui: &mut Ui, query: &mut String, picks: &mut Vec<usize>| {
+        let out = FilterSearchBar::new(id, "Search…").suggestions(SearchBarSuggestions::new(popup_id, &options)).show(ui, query);
         if let Some(idx) = out.suggestion_picked {
             picks.push(idx);
         }
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut picks));
     ctx.memory_mut(|m| m.request_focus(id));
     for _ in 0..3 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut picks));
     }
     assert!(PopupList::is_open_for(&ctx, id));
     let rows = ctx.data(|d| d.get_temp::<Vec<Rect>>(popup_id.with("rows"))).unwrap();
@@ -230,12 +216,12 @@ fn popup_list_press_before_blur_and_release_no_double_pick() {
     let target = rows[1].center();
 
     // Pointer press selects immediately before blur can tear down the popup.
-    run_wide_frame(&ctx, pointer(target, true), &mut draw);
+    run_wide_frame(&ctx, pointer(target, true), |ui| draw(ui, &mut query, &mut picks));
     assert_eq!(picks, vec![1], "first press must select row 1");
     assert!(ctx.memory(|m| m.has_focus(id)), "editor focus restored after press pick");
 
     // Pointer release must not double-pick.
-    run_wide_frame(&ctx, pointer(target, false), &mut draw);
+    run_wide_frame(&ctx, pointer(target, false), |ui| draw(ui, &mut query, &mut picks));
     assert_eq!(picks, vec![1], "release must not double-pick");
     assert!(ctx.memory(|m| m.has_focus(id)), "editor focus retained after release");
 }
@@ -251,44 +237,42 @@ fn popup_list_keyboard_nav_enter_tab_armed_vs_unarmed() {
     let mut last_pick = None;
     let mut last_enter = false;
 
-    let mut draw = |ui: &mut Ui| {
-        let out = FilterSearchBar::new(id, "Search…")
-            .suggestions(SearchBarSuggestions::new(popup_id, &options))
-            .show(ui, &mut query);
-        last_pick = out.suggestion_picked;
-        last_enter = out.committed_enter;
+    let draw = |ui: &mut Ui, query: &mut String, last_pick: &mut Option<usize>, last_enter: &mut bool| {
+        let out = FilterSearchBar::new(id, "Search…").suggestions(SearchBarSuggestions::new(popup_id, &options)).show(ui, query);
+        *last_pick = out.suggestion_picked;
+        *last_enter = out.committed_enter;
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter));
     ctx.memory_mut(|m| m.request_focus(id));
     for _ in 0..2 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter));
     }
 
     // Enter while unarmed passes through without accepting a suggestion.
-    run_wide_frame(&ctx, key(egui::Key::Enter), &mut draw);
+    run_wide_frame(&ctx, key(egui::Key::Enter), |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter));
     assert_eq!(last_pick, None, "unarmed Enter must not accept a suggestion");
     assert!(last_enter, "unarmed Enter must pass through as committed_enter");
 
     // Refocus and verify ArrowDown/ArrowUp wrap-around and armed Enter.
     ctx.memory_mut(|m| m.request_focus(id));
     for _ in 0..2 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter));
     }
-    run_wide_frame(&ctx, key(egui::Key::ArrowDown), &mut draw); // arms 0
-    run_wide_frame(&ctx, key(egui::Key::ArrowDown), &mut draw); // -> 1
-    run_wide_frame(&ctx, key(egui::Key::ArrowUp), &mut draw); // -> 0
-    run_wide_frame(&ctx, key(egui::Key::ArrowUp), &mut draw); // wraps -> 2
-    run_wide_frame(&ctx, key(egui::Key::Enter), &mut draw);
+    run_wide_frame(&ctx, key(egui::Key::ArrowDown), |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter)); // arms 0
+    run_wide_frame(&ctx, key(egui::Key::ArrowDown), |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter)); // -> 1
+    run_wide_frame(&ctx, key(egui::Key::ArrowUp), |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter)); // -> 0
+    run_wide_frame(&ctx, key(egui::Key::ArrowUp), |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter)); // wraps -> 2
+    run_wide_frame(&ctx, key(egui::Key::Enter), |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter));
     assert_eq!(last_pick, Some(2), "wrapped ArrowUp + Enter accepts last row");
     assert!(!last_enter, "armed suggestion acceptance must consume Enter");
 
     // Tab acceptance when armed.
     for _ in 0..2 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter));
     }
-    run_wide_frame(&ctx, key(egui::Key::ArrowDown), &mut draw); // arms 0
-    run_wide_frame(&ctx, key(egui::Key::Tab), &mut draw);
+    run_wide_frame(&ctx, key(egui::Key::ArrowDown), |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter)); // arms 0
+    run_wide_frame(&ctx, key(egui::Key::Tab), |ui| draw(ui, &mut query, &mut last_pick, &mut last_enter));
     assert_eq!(last_pick, Some(0), "armed Tab accepts highlighted row");
 }
 
@@ -300,22 +284,20 @@ fn popup_list_zero_count_and_empty_options_safe() {
     let mut query = String::new();
     let empty: [PopupOption<'_>; 0] = [];
 
-    let mut draw = |ui: &mut Ui| {
-        FilterSearchBar::new(id, "Search…")
-            .suggestions(SearchBarSuggestions::new(popup_id, &empty))
-            .show(ui, &mut query);
+    let draw = |ui: &mut Ui, query: &mut String| {
+        FilterSearchBar::new(id, "Search…").suggestions(SearchBarSuggestions::new(popup_id, &empty)).show(ui, query);
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query));
     ctx.memory_mut(|m| m.request_focus(id));
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query));
     assert!(!PopupList::is_open(&ctx), "empty options must never open popup");
 
     // Dismiss after commit stores count=0; ArrowDown/ArrowUp must never `% 0` or underflow.
     PopupList::dismiss_after_commit(&ctx, id, popup_id, "");
-    run_wide_frame(&ctx, key(egui::Key::ArrowDown), &mut draw);
-    run_wide_frame(&ctx, key(egui::Key::ArrowDown), &mut draw);
-    run_wide_frame(&ctx, key(egui::Key::ArrowUp), &mut draw);
+    run_wide_frame(&ctx, key(egui::Key::ArrowDown), |ui| draw(ui, &mut query));
+    run_wide_frame(&ctx, key(egui::Key::ArrowDown), |ui| draw(ui, &mut query));
+    run_wide_frame(&ctx, key(egui::Key::ArrowUp), |ui| draw(ui, &mut query));
     assert!(!PopupList::is_open(&ctx));
 }
 
@@ -329,25 +311,23 @@ fn popup_list_text_mutation_this_frame_guards_stale_enter() {
     let mut query = String::new();
     let mut picked = None;
 
-    let mut draw = |ui: &mut Ui| {
-        let out = FilterSearchBar::new(id, "Search…")
-            .suggestions(SearchBarSuggestions::new(popup_id, &options))
-            .show(ui, &mut query);
-        picked = out.suggestion_picked;
+    let draw = |ui: &mut Ui, query: &mut String, picked: &mut Option<usize>| {
+        let out = FilterSearchBar::new(id, "Search…").suggestions(SearchBarSuggestions::new(popup_id, &options)).show(ui, query);
+        *picked = out.suggestion_picked;
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut picked));
     ctx.memory_mut(|m| m.request_focus(id));
     for _ in 0..2 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut picked));
     }
-    run_wide_frame(&ctx, key(egui::Key::ArrowDown), &mut draw); // arms row 0
+    run_wide_frame(&ctx, key(egui::Key::ArrowDown), |ui| draw(ui, &mut query, &mut picked)); // arms row 0
     assert_eq!(picked, None);
 
     // Same frame carries both Text mutation and Enter: prepare_input must defer so stale row 0 is not accepted.
     let mut events = vec![egui::Event::Text("z".into())];
     events.extend(key(egui::Key::Enter));
-    run_wide_frame(&ctx, events, &mut draw);
+    run_wide_frame(&ctx, events, |ui| draw(ui, &mut query, &mut picked));
     assert_eq!(picked, None, "same-frame Text + Enter must not commit stale suggestion");
     assert!(query.contains('z'));
 }
@@ -363,30 +343,28 @@ fn popup_list_escape_dismisses_popup_first_and_keeps_focus() {
     let mut esc_owned = false;
     let mut dialog_saw_esc = false;
 
-    let mut draw = |ui: &mut Ui| {
-        esc_owned = PopupList::dismiss_on_escape(ui.ctx());
-        dialog_saw_esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        FilterSearchBar::new(id, "Search…")
-            .suggestions(SearchBarSuggestions::new(popup_id, &options))
-            .show(ui, &mut query);
+    let draw = |ui: &mut Ui, query: &mut String, esc_owned: &mut bool, dialog_saw_esc: &mut bool| {
+        *esc_owned = PopupList::dismiss_on_escape(ui.ctx());
+        *dialog_saw_esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        FilterSearchBar::new(id, "Search…").suggestions(SearchBarSuggestions::new(popup_id, &options)).show(ui, query);
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut esc_owned, &mut dialog_saw_esc));
     ctx.memory_mut(|m| m.request_focus(id));
     for _ in 0..2 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut esc_owned, &mut dialog_saw_esc));
     }
     assert!(PopupList::is_open_for(&ctx, id));
 
     // First Escape dismisses popup only and keeps focus in editor.
-    run_wide_frame(&ctx, key(egui::Key::Escape), &mut draw);
+    run_wide_frame(&ctx, key(egui::Key::Escape), |ui| draw(ui, &mut query, &mut esc_owned, &mut dialog_saw_esc));
     assert!(esc_owned, "open popup must own first Escape");
     assert!(!dialog_saw_esc, "Escape must be stripped before dialog cancel");
     assert!(!PopupList::is_open_for(&ctx, id), "popup must be closed after Escape");
     assert!(ctx.memory(|m| m.has_focus(id)), "editor must keep focus after popup Escape");
 
     // Second Escape (popup already closed) passes through to enclosing dialog.
-    run_wide_frame(&ctx, key(egui::Key::Escape), &mut draw);
+    run_wide_frame(&ctx, key(egui::Key::Escape), |ui| draw(ui, &mut query, &mut esc_owned, &mut dialog_saw_esc));
     assert!(!esc_owned, "dismissed popup must not steal second Escape");
     assert!(dialog_saw_esc, "second Escape reaches enclosing dialog");
 }
@@ -400,34 +378,32 @@ fn popup_list_dismiss_after_commit_stays_closed_until_reopened() {
     let popup_id = id.with("popup");
     let mut query = String::new();
 
-    let mut draw = |ui: &mut Ui| {
-        FilterSearchBar::new(id, "Search…")
-            .suggestions(SearchBarSuggestions::new(popup_id, &options))
-            .show(ui, &mut query);
+    let draw = |ui: &mut Ui, query: &mut String| {
+        FilterSearchBar::new(id, "Search…").suggestions(SearchBarSuggestions::new(popup_id, &options)).show(ui, query);
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query));
     ctx.memory_mut(|m| m.request_focus(id));
     for _ in 0..2 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query));
     }
     assert!(PopupList::is_open_for(&ctx, id));
 
     // Dismiss after commit (verifies no nested lock under egui lock_nesting_report).
     PopupList::dismiss_after_commit(&ctx, id, popup_id, &query);
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query));
     assert!(!PopupList::is_open_for(&ctx, id), "popup stays closed while focused with unchanged text");
 
     // ArrowDown reopens cleanly.
-    run_wide_frame(&ctx, key(egui::Key::ArrowDown), &mut draw);
+    run_wide_frame(&ctx, key(egui::Key::ArrowDown), |ui| draw(ui, &mut query));
     assert!(PopupList::is_open_for(&ctx, id), "ArrowDown reopens dismissed popup");
 
     // clear_dismissed also reopens cleanly.
     PopupList::dismiss_after_commit(&ctx, id, popup_id, &query);
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query));
     assert!(!PopupList::is_open_for(&ctx, id));
     PopupList::clear_dismissed(&ctx, id);
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query));
     assert!(PopupList::is_open_for(&ctx, id), "clear_dismissed reopens popup");
 }
 
@@ -443,17 +419,15 @@ fn popup_list_scrollbar_chrome_drag_preserves_focus() {
     let mut query = String::new();
     let mut picked = None;
 
-    let mut draw = |ui: &mut Ui| {
-        let out = FilterSearchBar::new(id, "Search…")
-            .suggestions(SearchBarSuggestions::new(popup_id, &options))
-            .show(ui, &mut query);
-        picked = out.suggestion_picked;
+    let draw = |ui: &mut Ui, query: &mut String, picked: &mut Option<usize>| {
+        let out = FilterSearchBar::new(id, "Search…").suggestions(SearchBarSuggestions::new(popup_id, &options)).show(ui, query);
+        *picked = out.suggestion_picked;
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut picked));
     ctx.memory_mut(|m| m.request_focus(id));
     for _ in 0..3 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut picked));
     }
     assert!(PopupList::is_open_for(&ctx, id));
     let area_rect = ctx.data(|d| d.get_temp::<Rect>(popup_id.with("area_rect"))).expect("per-popup area_rect stored");
@@ -464,16 +438,16 @@ fn popup_list_scrollbar_chrome_drag_preserves_focus() {
     let chrome_pos = pos2(area_rect.center().x, area_rect.bottom() - 4.0);
     assert!(area_rect.contains(chrome_pos) && !rows.iter().any(|r| r.contains(chrome_pos)));
 
-    run_wide_frame(&ctx, pointer(chrome_pos, true), &mut draw);
+    run_wide_frame(&ctx, pointer(chrome_pos, true), |ui| draw(ui, &mut query, &mut picked));
     assert_eq!(picked, None, "pressing popup chrome must not pick a row");
     assert!(ctx.memory(|m| m.has_focus(id)), "pressing popup chrome keeps editor focused");
     assert!(PopupList::is_open_for(&ctx, id), "popup stays open while holding chrome");
 
-    run_wide_frame(&ctx, vec![egui::Event::PointerMoved(chrome_pos + vec2(0.0, 2.0))], &mut draw);
+    run_wide_frame(&ctx, vec![egui::Event::PointerMoved(chrome_pos + vec2(0.0, 2.0))], |ui| draw(ui, &mut query, &mut picked));
     assert!(ctx.memory(|m| m.has_focus(id)));
     assert!(PopupList::is_open_for(&ctx, id));
 
-    run_wide_frame(&ctx, pointer(chrome_pos + vec2(0.0, 2.0), false), &mut draw);
+    run_wide_frame(&ctx, pointer(chrome_pos + vec2(0.0, 2.0), false), |ui| draw(ui, &mut query, &mut picked));
     assert!(ctx.memory(|m| m.has_focus(id)), "releasing popup chrome preserves editor focus");
     assert!(PopupList::is_open_for(&ctx, id), "popup stays open after chrome drag release");
 }
@@ -490,20 +464,16 @@ fn two_filter_search_bars_have_independent_popup_state() {
     let mut query_a = String::new();
     let mut query_b = String::new();
 
-    let mut draw = |ui: &mut Ui| {
-        FilterSearchBar::new(id_a, "Search A…")
-            .suggestions(SearchBarSuggestions::new(popup_a, &options))
-            .show(ui, &mut query_a);
+    let draw = |ui: &mut Ui, query_a: &mut String, query_b: &mut String| {
+        FilterSearchBar::new(id_a, "Search A…").suggestions(SearchBarSuggestions::new(popup_a, &options)).show(ui, query_a);
         ui.add_space(8.0);
-        FilterSearchBar::new(id_b, "Search B…")
-            .suggestions(SearchBarSuggestions::new(popup_b, &options))
-            .show(ui, &mut query_b);
+        FilterSearchBar::new(id_b, "Search B…").suggestions(SearchBarSuggestions::new(popup_b, &options)).show(ui, query_b);
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query_a, &mut query_b));
     ctx.memory_mut(|m| m.request_focus(id_a));
     for _ in 0..2 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query_a, &mut query_b));
     }
     assert!(PopupList::is_open_for(&ctx, id_a));
     assert!(!PopupList::is_open_for(&ctx, id_b));
@@ -512,7 +482,7 @@ fn two_filter_search_bars_have_independent_popup_state() {
     PopupList::dismiss_after_commit(&ctx, id_a, popup_a, &query_a);
     ctx.memory_mut(|m| m.request_focus(id_b));
     for _ in 0..2 {
-        run_wide_frame(&ctx, vec![], &mut draw);
+        run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query_a, &mut query_b));
     }
     assert!(!PopupList::is_open_for(&ctx, id_a));
     assert!(PopupList::is_open_for(&ctx, id_b));
@@ -536,7 +506,7 @@ fn filter_chip_strip_empty_zero_height_remove_toggle_clear_wrap_and_action_chip(
     let mut removed = None;
     let mut toggled = false;
     let mut cleared_all = false;
-    let mut draw = |ui: &mut Ui| {
+    let draw = |ui: &mut Ui, removed: &mut Option<usize>, toggled: &mut bool, cleared_all: &mut bool| {
         let chips = [
             FilterChipItem::new("Category: Audio").target("chip:0"),
             FilterChipItem::new("Tag: verified").target("chip:1"),
@@ -548,26 +518,26 @@ fn filter_chip_strip_empty_zero_height_remove_toggle_clear_wrap_and_action_chip(
             .clear_all_target("chip:clear")
             .show(ui);
         if out.removed.is_some() {
-            removed = out.removed;
+            *removed = out.removed;
         }
-        toggled |= out.toggled;
-        cleared_all |= out.cleared_all;
+        *toggled |= out.toggled;
+        *cleared_all |= out.cleared_all;
     };
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut removed, &mut toggled, &mut cleared_all));
 
     let chip1 = registry::rect_of("chip:1").unwrap().center();
-    run_wide_frame(&ctx, pointer(chip1, true), &mut draw);
-    run_wide_frame(&ctx, pointer(chip1, false), &mut draw);
+    run_wide_frame(&ctx, pointer(chip1, true), |ui| draw(ui, &mut removed, &mut toggled, &mut cleared_all));
+    run_wide_frame(&ctx, pointer(chip1, false), |ui| draw(ui, &mut removed, &mut toggled, &mut cleared_all));
     assert_eq!(removed, Some(1));
 
     let toggle_pos = registry::rect_of("chip:toggle").unwrap().center();
-    run_wide_frame(&ctx, pointer(toggle_pos, true), &mut draw);
-    run_wide_frame(&ctx, pointer(toggle_pos, false), &mut draw);
+    run_wide_frame(&ctx, pointer(toggle_pos, true), |ui| draw(ui, &mut removed, &mut toggled, &mut cleared_all));
+    run_wide_frame(&ctx, pointer(toggle_pos, false), |ui| draw(ui, &mut removed, &mut toggled, &mut cleared_all));
     assert!(toggled);
 
     let clear_pos = registry::rect_of("chip:clear").unwrap().center();
-    run_wide_frame(&ctx, pointer(clear_pos, true), &mut draw);
-    run_wide_frame(&ctx, pointer(clear_pos, false), &mut draw);
+    run_wide_frame(&ctx, pointer(clear_pos, true), |ui| draw(ui, &mut removed, &mut toggled, &mut cleared_all));
+    run_wide_frame(&ctx, pointer(clear_pos, false), |ui| draw(ui, &mut removed, &mut toggled, &mut cleared_all));
     assert!(cleared_all);
 
     // 3. Narrow width wrapping.
@@ -614,17 +584,15 @@ fn disabled_filter_search_bar_is_inert_and_hides_clear() {
     let mut query = "locked".to_owned();
     let mut clear_shown = true;
 
-    let mut draw = |ui: &mut Ui| {
+    let draw = |ui: &mut Ui, query: &mut String, clear_shown: &mut bool| {
         ui.add_enabled_ui(false, |ui| {
-            let out = FilterSearchBar::new(id, "Search…")
-                .scope(SearchBarScope::new("All", &items))
-                .show(ui, &mut query);
-            clear_shown = out.layout.clear_rect.is_some();
+            let out = FilterSearchBar::new(id, "Search…").scope(SearchBarScope::new("All", &items)).show(ui, query);
+            *clear_shown = out.layout.clear_rect.is_some();
         });
     };
 
-    run_wide_frame(&ctx, vec![], &mut draw);
+    run_wide_frame(&ctx, vec![], |ui| draw(ui, &mut query, &mut clear_shown));
     assert!(!clear_shown, "disabled search bar hides clear button");
-    run_wide_frame(&ctx, vec![egui::Event::Text("abc".into())], &mut draw);
+    run_wide_frame(&ctx, vec![egui::Event::Text("abc".into())], |ui| draw(ui, &mut query, &mut clear_shown));
     assert_eq!(query, "locked", "disabled search bar ignores input");
 }

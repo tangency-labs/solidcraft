@@ -1132,16 +1132,7 @@ pub struct PopupList<'a> {
 
 impl<'a> PopupList<'a> {
     pub fn new(popup_id: egui::Id, anchor: egui::Rect, current_text: &'a str, options: &'a [PopupOption<'a>]) -> Self {
-        Self {
-            popup_id,
-            anchor,
-            current_text,
-            options,
-            icons: &[],
-            hint: "",
-            start_armed: false,
-            editor_id: None,
-        }
+        Self { popup_id, anchor, current_text, options, icons: &[], hint: "", start_armed: false, editor_id: None }
     }
 
     /// Optional kit icon names aligned with `options`.
@@ -1208,9 +1199,8 @@ impl<'a> PopupList<'a> {
     fn dismiss_on_escape_for(ctx: &egui::Context, editor_id: egui::Id) -> bool {
         let frame = ctx.cumulative_frame_nr();
         let key = popup_store_id(ctx);
-        let live = ctx.data(|d| {
-            d.get_temp::<PopupListStore>(key).is_some_and(|store| store.get(&editor_id).is_some_and(|p| popup_state_is_live(p, frame)))
-        });
+        let live =
+            ctx.data(|d| d.get_temp::<PopupListStore>(key).is_some_and(|store| store.get(&editor_id).is_some_and(|p| popup_state_is_live(p, frame))));
         if !live {
             return false;
         }
@@ -1412,10 +1402,9 @@ impl<'a> PopupList<'a> {
             .filter(|p| p.popup == self.popup_id && popup_state_is_live(p, frame));
         let press_pos = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten());
         let pressed_row = press_pos.and_then(|pos| prev_visible.as_ref()?.rows.iter().position(|r| r.contains(pos)));
-        let pressed_in_popup_chrome = press_pos
-            .is_some_and(|pos| {
-                pressed_row.is_none() && prev_visible.as_ref().is_some_and(|p| p.area_rect.is_positive() && p.area_rect.contains(pos))
-            });
+        let pressed_in_popup_chrome = press_pos.is_some_and(|pos| {
+            pressed_row.is_none() && prev_visible.as_ref().is_some_and(|p| p.area_rect.is_positive() && p.area_rect.contains(pos))
+        });
         if pressed_in_popup_chrome {
             ctx.data_mut(|d| d.insert_temp(scrolling_chrome, true));
             response.request_focus();
@@ -1430,8 +1419,7 @@ impl<'a> PopupList<'a> {
             }
         }
 
-        let released_after_press =
-            ctx.data(|d| d.get_temp::<bool>(picked_by_press)).is_some() && ctx.input(|i| i.pointer.any_released());
+        let released_after_press = ctx.data(|d| d.get_temp::<bool>(picked_by_press)).is_some() && ctx.input(|i| i.pointer.any_released());
         if released_after_press {
             ctx.data_mut(|d| d.remove::<bool>(picked_by_press));
             response.request_focus();
@@ -1503,11 +1491,8 @@ impl<'a> PopupList<'a> {
         };
         state.accept = false;
 
-        let footer = if self.hint.is_empty() {
-            solidcraft_ui_text::tr_label("↑ ↓ choose · Enter / Tab complete · Esc dismiss")
-        } else {
-            self.hint
-        };
+        let footer =
+            if self.hint.is_empty() { solidcraft_ui_text::tr_label("↑ ↓ choose · Enter / Tab complete · Esc dismiss") } else { self.hint };
         if let Some(clicked_idx) =
             popup_list_with_icons(ctx, self.popup_id, self.anchor, state.armed.then_some(state.selected), self.options, footer, self.icons)
             && picked.is_none()

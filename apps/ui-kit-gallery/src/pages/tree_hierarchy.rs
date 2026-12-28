@@ -153,11 +153,8 @@ fn paint_row_label_and_meta(ui: &mut Ui, label: &str, meta: &str, dimmed: bool) 
     let t = Tokens::get();
     let full = ui.max_rect();
     let meta_font = egui::FontId::monospace(t.font_small);
-    let meta_w = if meta.is_empty() {
-        0.0
-    } else {
-        ui.painter().layout_no_wrap(meta.to_owned(), meta_font.clone(), t.form_dim).size().x.ceil() + t.space_12
-    };
+    let meta_w =
+        if meta.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(meta.to_owned(), meta_font.clone(), t.form_dim).size().x.ceil() + t.space_12 };
     let label_right = (full.right() - meta_w).max(full.left());
     let label_rect = Rect::from_min_max(full.min, pos2(label_right, full.bottom()));
     let ink = if !ui.is_enabled() || dimmed { t.form_dim } else { t.form_ink };
@@ -312,9 +309,7 @@ fn refined_spacing_card(ui: &mut Ui) {
             &mut open,
             |_| {},
         );
-        for (key, name, meta, last, has_child) in
-            [("r0", "config_timeout", "4000 ms", false, false), ("r1", "max_retries", "3", true, true)]
-        {
+        for (key, name, meta, last, has_child) in [("r0", "config_timeout", "4000 ms", false, false), ("r1", "max_retries", "3", true, true)] {
             let spec = ui_kit::TreeRowSpec { depth: 0, is_last_child: last, has_child_below: has_child, ..Default::default() };
             let mut gap_span = None;
             let resp = table.tree_item_row(ui, key, &spec, false, |ui, layout| {
@@ -877,10 +872,8 @@ fn section_draft_connectors(ui: &mut Ui, d: &mut Demo, st: &mut TreeGalleryState
                             let avail = ui.available_width();
                             let actions_w = 136.0;
                             let editor_w = (avail - actions_w - t.space_8).clamp(48.0, 220.0);
-                            let name_rect = Rect::from_min_size(
-                                pos2(layout.draft_editor_left, ui.max_rect().top()),
-                                vec2(editor_w, ui.max_rect().height()),
-                            );
+                            let name_rect =
+                                Rect::from_min_size(pos2(layout.draft_editor_left, ui.max_rect().top()), vec2(editor_w, ui.max_rect().height()));
                             ui.scope_builder(UiBuilder::new().max_rect(name_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
                                 ui.set_clip_rect(ui.clip_rect().intersect(name_rect));
                                 ui.spacing_mut().text_edit_width = name_rect.width();
@@ -1147,12 +1140,8 @@ fn section_row_states(ui: &mut Ui, d: &mut Demo, st: &mut TreeGalleryState) {
             for (idx, (name, meta)) in items.iter().enumerate() {
                 let selected = st.selected_rows[idx];
                 let pinned = st.pinned_rows[idx];
-                let spec = ui_kit::TreeRowSpec {
-                    depth: 0,
-                    is_last_child: idx + 1 == items.len(),
-                    leading_slot_width: Some(18.0),
-                    ..Default::default()
-                };
+                let spec =
+                    ui_kit::TreeRowSpec { depth: 0, is_last_child: idx + 1 == items.len(), leading_slot_width: Some(18.0), ..Default::default() };
                 let mut pin_clicked = false;
                 let resp = table.tree_item_row(ui, ("state_row", idx), &spec, selected, |ui, layout| {
                     if let Some(slot) = layout.leading_control_rect {
