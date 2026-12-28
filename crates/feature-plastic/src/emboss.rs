@@ -83,6 +83,25 @@ const REFUSED: &str = "emboss: ";
 fn refuse(s: &str) -> KernelError {
     KernelError::Invalid(format!("{REFUSED}{s}"))
 }
+/// The refusal of an emboss whose profiles `missed` (by index in `regions`) lie off the picked
+/// face. `place` says where they are, for the message; it may give nothing.
+fn not_fitting(missed: &[usize], regions: &[Region2], place: Place) -> KernelError {
+    let numbers: Vec<String> = missed.iter().map(|i| (i + 1).to_string()).collect();
+    let which = match numbers.split_last() {
+        Some((last, [])) => format!("profile {last} of {} lies", regions.len()),
+        Some((last, rest)) => format!("profiles {} and {last} of {} lie", rest.join(", "), regions.len()),
+        None => return refuse(NOT_FITTING),
+    };
+    let off: Vec<&Region2> = missed.iter().filter_map(|i| regions.get(*i)).collect();
+    let at = match place(&off) {
+        at if at.is_empty() => at,
+        at => format!(": {at}"),
+    };
+    refuse(&format!("{NOT_FITTING} ({which} off it{at})"))
+}
+/// Says where profiles of an emboss are, in words its user knows: the texts they belong to, or
+/// their places in the sketch.
+pub type Place<'a> = &'a dyn Fn(&[&Region2]) -> String;
 /// Whether `error`, an error's text, is an emboss refused by the face picked for it ([`refuse`]):
 /// the sketch is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
 /// A freeform face's pole and two-sides refusals count too.
@@ -225,8 +244,9 @@ pub fn emboss_anchor(body: &Body, face: usize, at: Vec3) -> Result<Vec3> {
 }
 
 /// Build the solid pieces that [`emboss_project_face`] joins to or cuts from `body`, without
-/// applying the final boolean so callers can track each boolean step's kernel lineage.
-pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Vec<Body>> {
+/// applying the final boolean so callers can track each boolean step's kernel lineage. `place`
+/// says in a refusal where the profiles off the face are.
+pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, place: Place) -> Result<Vec<Body>> {
     body.require_brep("emboss")?;
     if !depth.is_finite() || depth.abs() < 1e-6 || depth.abs() > 1e6 || regions.is_empty() || regions.len() > 4096 {
         return Err(refuse("needs finite nonzero depth and 1..4096 profiles"));
@@ -299,7 +319,10 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             let t = a.cross(radial0);
             let tangent0 = if t.dot(reading) >= 0.0 { t } else { -t };
             let (u0, z0) = ((plane.origin - o).dot(tangent0), (plane.origin - o).dot(a));
-            let angles: Vec<_> = wall.iter().map(|f| wall_angles(body, *f, o, a, radial0, tangent0)).collect();
+            let angles: Vec<_> = wall
+                .iter()
+                .map(|f| wall_angles(body, *f, o, a, radial0, tangent0).or_else(|| outline_angles(body, *f, o, a, radial0, tangent0, r, tol)))
+                .collect();
             let tau = std::f64::consts::TAU;
             // A sketch point's angle about the axis and height along it, as the wall lays it out.
             let (tx, ty) = (plane.x.dot(tangent0), plane.y.dot(tangent0));
@@ -309,15 +332,17 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 return Err(refuse(ACROSS_AXIS));
             }
             let eps = 1e-9 * (1.0 + body.size());
-            // On a face of the wall: within its angles and heights, where its edges give them.
+            // On a face of the wall: within its angles, whole turns aside, and heights, where its
+            // edges give them.
             let on_wall = |(theta, height): (f64, f64)| {
                 angles.iter().zip(&heights).any(|(turn, along)| {
-                    turn.is_none_or(|(alo, ahi)| [theta - tau, theta, theta + tau].iter().any(|t| (alo - eps..=ahi + eps).contains(t)))
+                    turn.is_none_or(|(alo, ahi)| (theta - (alo - eps)).rem_euclid(tau) <= ahi - alo + 2.0 * eps)
                         && along.is_none_or(|(zl, zh)| (zl - eps..=zh + eps).contains(&height))
                 })
             };
             let mut prisms = Vec::new();
-            for reg in regions {
+            let mut missed = Vec::new();
+            for (i, reg) in regions.iter().enumerate() {
                 let c = reg.centroid();
                 let (theta, height) = laid(c);
                 // The whole region must lie on the wall, not just its centre: the corners of its
@@ -342,7 +367,8 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                     if !too_wide && height_off_wall && cad_geom::cylinder::plane_is_transverse(plane.normal().into(), a.into()) {
                         return Err(refuse("the sketch plane must face the selected wall: parallel to the axis and outside it"));
                     }
-                    return Err(refuse(NOT_FITTING));
+                    missed.push(i);
+                    continue;
                 }
                 let radial = radial0 * theta.det_cos() + tangent0 * theta.det_sin();
                 let tangent = tangent0 * theta.det_cos() - radial0 * theta.det_sin();
@@ -356,14 +382,17 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 let pad = cad_geom::cylinder::ring_pad(r, r_in, w, d + overlap, overlap);
                 prisms.extend(solidcraft_kernel::extrude(&local, std::slice::from_ref(reg), -pad, pad)?);
             }
-            return fitted_pieces(body, face, at, plane, &prisms, None, &slab);
+            if !missed.is_empty() {
+                return Err(not_fitting(&missed, regions, place));
+            }
+            return fitted_pieces(body, face, at, plane, regions, &prisms, None, &slab, place);
         }
         // Any other face takes the profiles projected along the sketch normal.
         let projected = |slab: Body| {
             let (h0, h1) = span(slab.exact_bounds()?, plane.origin, plane.normal());
             let (start, end) = (h0 - d - 1.0, h1 + d + 1.0);
             let prisms = solidcraft_kernel::extrude(plane, regions, start, end)?;
-            fitted_pieces(body, face, at, plane, &prisms, Some((start, end)), &slab)
+            fitted_pieces(body, face, at, plane, regions, &prisms, Some((start, end)), &slab, place)
         };
         let whole = || {
             let sheet = solidcraft_kernel::surfaces::offset_faces(body, &[face], lo, (body.size() * 1e-7).max(1e-7))?;
@@ -396,24 +425,27 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
     })
 }
 
-/// The part of each of `prisms` that `slab`, between offsets of face `face`, keeps: every profile
-/// must reach the face. `prism_heights` are the ends along the sketch normal of prisms projected
+/// The part of each of `prisms`, one for each of `regions`, that `slab`, between offsets of face
+/// `face`, keeps: every profile must reach the face. `prism_heights` are the ends along the sketch normal of prisms projected
 /// onto the face; `None` for prisms laid on a cylinder.
+#[allow(clippy::too_many_arguments)]
 fn fitted_pieces(
     body: &Body,
     face: usize,
     at: Vec3,
     plane: &Plane,
+    regions: &[Region2],
     prisms: &[Body],
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
+    place: Place,
 ) -> Result<Vec<Body>> {
     // Every region must reach the face: one that misses it would leave its letter out.
     let mut pieces = Vec::new();
     let mut missed = Vec::new();
     for (i, prism) in prisms.iter().enumerate() {
         let Some(mut piece) = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Intersect)? else {
-            missed.push((i + 1).to_string());
+            missed.push(i);
             continue;
         };
         if let Some((start, end)) = prism_heights {
@@ -433,7 +465,7 @@ fn fitted_pieces(
                 let whole_slab_fits = solidcraft_kernel::boolean(prism, slab, solidcraft_kernel::BoolOp::Cut)
                     .map(|rest| rest.is_some_and(|rest| rest.lumps().is_ok_and(|parts| parts.len() == 2)))?;
                 if !whole_slab_fits {
-                    missed.push((i + 1).to_string());
+                    missed.push(i);
                     continue;
                 }
             }
@@ -441,12 +473,7 @@ fn fitted_pieces(
         pieces.push(piece);
     }
     if !missed.is_empty() {
-        let which = match missed.split_last() {
-            Some((last, [])) => format!("profile {last} of {} lies", prisms.len()),
-            Some((last, rest)) => format!("profiles {} and {last} of {} lie", rest.join(", "), prisms.len()),
-            None => String::new(),
-        };
-        return Err(refuse(&format!("{NOT_FITTING} ({which} off it)")));
+        return Err(not_fitting(&missed, regions, place));
     }
     if pieces.is_empty() {
         return Err(refuse("the profile does not meet the selected face"));
@@ -460,7 +487,7 @@ fn fitted_pieces(
 /// (either side) each region is laid on the wall at its centroid's arc length from the sketch;
 /// on any other face it is projected along the sketch normal.
 pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth)?;
+    let pieces = emboss_project_pieces(body, face, at, plane, regions, depth, &|_| String::new())?;
     guard("emboss", || apply_pieces(body, pieces, depth))
 }
 
@@ -1063,7 +1090,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // Curved and slanted edges, and their pcurves, are fitted within a quarter of the body's
         // tolerance each.
         let wall_form = label.as_ref().and_then(|f| OnForm::of(f, o, axis, radial, tangent));
-        let wall_form = wall_form.zip(selected.nurbs.as_ref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
+        let wall_form = wall_form.zip(selected.nurbs.as_deref()).zip(label.as_ref()).and_then(|((on, n), f)| on.on_face(n, f, o, axis));
         // A form on the face's own arcs takes the footprint's angles about its middle.
         let (x_lo, x_hi) = mapped
             .iter()
@@ -1174,7 +1201,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             // here (the cap's frame's quarter grid, as the pcurves are) over the region's box.
             let (nurbs, domain) = if reg.loops().flat_map(|l| &l.lp.segs).any(|seg| !wall.exact(seg)) {
                 let (n, d) = wall.cap_form_turned(&region, rr, cap_turn)?;
-                (Some(n), Some(d))
+                (Some(n.into()), Some(d))
             } else {
                 (None, None)
             };
@@ -1941,6 +1968,17 @@ fn wall_outline(
     Ok(out)
 }
 
+/// The angles a wall face of any shape spans about the axis, seen from `radial`: those of all the
+/// loops of its [`wall_outline`]. A curve the outline keeps as a box counts with its
+/// whole box, so the span is never too narrow. `None` where the outline cannot be read.
+#[allow(clippy::too_many_arguments)]
+fn outline_angles(body: &Body, face: usize, o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3, r: f64, tol: f64) -> Option<(f64, f64)> {
+    let loops = wall_outline(body, face, o, axis, radial, tangent, r, tol).ok()?;
+    let bounds = loops.iter().flat_map(|l| l.edges.iter().map(WallEdge::bounds));
+    let (lo, hi) = bounds.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (bl, bh)| (lo.min(bl.x), hi.max(bh.x)));
+    (lo <= hi).then_some((lo / r, hi / r))
+}
+
 /// [`cad_geom::cylinder::hull_round_axis`] on the kernel's points.
 fn hull_round_axis(points: &[Vec3], o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3, near: f64) -> Option<[f64; 4]> {
     let points: Vec<[f64; 3]> = points.iter().map(|&p| p.into()).collect();
@@ -2617,7 +2655,7 @@ impl Wrap {
     /// segment `seg`: its pcurves are fitted on that form.
     fn check_wall_form(&self, selected: &AFace, seg: Option<&Seg2>) -> Result<()> {
         let refuse = || fail("the wall's surface form is not one of equal circular arcs");
-        let (Some(on), Some(nurbs), Some(seg)) = (self.wall_form, selected.nurbs.as_ref(), seg) else { return Err(refuse()) };
+        let (Some(on), Some(nurbs), Some(seg)) = (self.wall_form, selected.nurbs.as_deref(), seg) else { return Err(refuse()) };
         let c = seg.start();
         let (mut u, v) = (on.u0 + on.k * on.param(on.delta + on.sigma * c.x / self.r), on.v0 + on.vk * c.y);
         // Onto the face's own turn of a form on the quarter grid (four quarters to a turn); a
@@ -2809,7 +2847,7 @@ impl Wrap {
             v_knots: vec![0.0, 0.0, 1.0, 1.0],
             points: lower.iter().zip(&upper).map(|(a, b)| vec![arr(*a), arr(*b)]).collect(),
         };
-        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] });
+        let line = |a: [f64; 2], b: [f64; 2]| Some(Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] }.into());
         let lp = vec![
             AUse { edge: eb, forward: true, given: line([0.0, 0.0], [1.0, 0.0]) },
             AUse { edge: rb, forward: true, given: line([1.0, 0.0], [1.0, 1.0]) },
@@ -2821,7 +2859,7 @@ impl Wrap {
         let below = self.pcurve(seg, q, on_wall, self.r)?;
         let cap_on_form = OnForm { delta: self.cap_form.delta - cap_turn, ..self.cap_form };
         let above = self.pcurve(seg, q, cap_on_form, rr)?;
-        Ok((AUse { edge: eb, forward: true, given: Some(below) }, AUse { edge: et, forward: true, given: Some(above) }, face))
+        Ok((AUse { edge: eb, forward: true, given: Some(below.into()) }, AUse { edge: et, forward: true, given: Some(above.into()) }, face))
     }
 }
 
@@ -4098,6 +4136,64 @@ mod tests {
         assert!(e.to_string().contains("not fitting the selected target face"), "{e}");
     }
 
+    /// #41427: on a radius-20 wall 30° wide that runs on into flats, a square past the wall's edge
+    /// is refused, also where a notch or an earlier emboss gives the wall more than four edges. It
+    /// used to be built inside the block, under the flat, in part or whole. One on the wall is
+    /// raised as before: the added section is that of the test below, 3 tall.
+    #[test]
+    fn a_projected_emboss_past_the_edge_of_a_notched_wall_is_refused() {
+        let end = |deg: f64, along: f64| {
+            let (s, c) = deg.to_radians().det_sin_cos();
+            Vec2::new(20. * c + along * s, 20. * s - along * c)
+        };
+        let (right, left) = (end(75., 0.), end(105., 0.));
+        let (far_right, far_left) = (end(75., 20.), end(105., -20.));
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let (low_left, low_right) = (Vec2::new(far_left.x, -10.), Vec2::new(far_right.x, -10.));
+        let outline = Loop2 {
+            segs: vec![
+                Seg2::Arc { center: Vec2::ZERO, radius: 20., start: 75f64.to_radians(), sweep: 30f64.to_radians() },
+                line(left, far_left),
+                line(far_left, low_left),
+                line(low_left, low_right),
+                line(low_right, far_right),
+                line(far_right, right),
+            ],
+        };
+        let ground = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let plain = solidcraft_kernel::extrude(&ground, &[Region2 { outer: outline, holes: vec![] }], 0., 12.).unwrap().remove(0);
+        let cutter = solidcraft_kernel::box_solid(Vec3::new(-2., 15., 10.), Vec3::new(2., 25., 14.)).unwrap();
+        let notched = solidcraft_kernel::boolean(&plain, &cutter, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        // The sketch stands 5 off the wall, so the squares are projected onto it, not wrapped.
+        let sketch = Plane::new(Vec3::new(0., 25., 6.), -Vec3::X, Vec3::Z).unwrap();
+        let at = Vec3::new(0., 20., 2.);
+        let wall_of = |b: &Body| face_where(b, |s| matches!(s, Surf::Cylinder { r, convex: true, .. } if (r - 20.).abs() < 1e-9));
+        let square_at = |x: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x - 1.5, -1.5), Vec2::new(x + 1.5, -1.5), Vec2::new(x + 1.5, 1.5), Vec2::new(x - 1.5, 1.5)]),
+            holes: vec![],
+        };
+        let labelled = emboss_project_face(&plain, wall_of(&plain), at, &sketch, &[square_at(0.)], 0.5).unwrap();
+        let quarter = |r: f64, y: f64| 0.5 * (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin());
+        let want = 3. * 2. * (quarter(20.5, 1.5) - quarter(20., 1.5));
+        for (name, body) in [("plain", &plain), ("notched", &notched), ("labelled", &labelled)] {
+            let wall = wall_of(body);
+            // The wall ends 20 · 15° = 5.236 round from its middle.
+            for depth in [0.5, -0.5] {
+                for x in [-8., 8., -4.5, 4.5, 4.5 + 2. * std::f64::consts::TAU * 20.] {
+                    let e = emboss_project_face(body, wall, at, &sketch, &[square_at(x)], depth).map(|b| volume(&b) - volume(body));
+                    let e = e.expect_err(&format!("{name}, square at {x}, depth {depth}: built")).to_string();
+                    assert!(e.contains("not fitting the selected target face"), "{name}, {x}, {depth}: {e}");
+                }
+            }
+            // Two whole turns round the axis lead to the same place.
+            for x in [-3.5, 3.5, 3.5 + 2. * std::f64::consts::TAU * 20.] {
+                let raised = emboss_project_face(body, wall, at, &sketch, &[square_at(x)], 0.5).unwrap();
+                let added = volume(&raised) - volume(body);
+                assert!((added - want).abs() < 1e-4 * want, "{name}, {x}: added {added}, want {want}");
+            }
+        }
+    }
+
     /// solidcore#3431: a rectangle `2 w` wide and 4 tall on a plane tangent to a radius-30 wall,
     /// embossed `d` deep, keeps its straight ends however far the wall falls from the plane at
     /// them (7.6 at w = 20). The added section is ∫ (√((30 + d)² − y²) − √(30² − y²)) dy over
@@ -4581,7 +4677,7 @@ mod tests {
         let wall = rec.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { radius, .. } if (radius - 10.).abs() < 1e-9)).unwrap();
         let Surface::Cylinder { frame, .. } = &rec.faces[wall].surface else { panic!("a cylinder") };
         let own = OnForm::of(frame, Vec3::ZERO, Vec3::Z, Vec3::X, Vec3::Y)
-            .and_then(|w| w.on_face(rec.faces[wall].nurbs.as_ref().unwrap(), frame, Vec3::ZERO, Vec3::Z))
+            .and_then(|w| w.on_face(rec.faces[wall].nurbs.as_deref().unwrap(), frame, Vec3::ZERO, Vec3::Z))
             .unwrap();
         assert!(own.phi < QUARTER - 0.1, "{own:?} {:?}", rec.faces[wall].nurbs);
         let under_flange =
