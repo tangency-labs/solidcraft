@@ -59,9 +59,10 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
+use crate::offset::boss_over_edge::shell_hollowing_bosses;
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{
-    inset_face_collapses, inset_face_folds, shell_brep_simple_reporting, ShellOptions,
+    inset_face_collapses, inset_face_folds, shell_brep_simple_reporting, ShellOptions, SimpleShell,
 };
 use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::create_sphere;
@@ -88,7 +89,7 @@ pub struct ShellNotes {
 }
 
 /// The most features one shell takes off.
-const MAX_FEATURES: usize = 16;
+pub(super) const MAX_FEATURES: usize = 16;
 
 /// The most directions [`thin_on_a_planar_foot`] tries a slab in.
 const MAX_DIRECTIONS: usize = 64;
@@ -371,7 +372,21 @@ fn crossing_bosses_of(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId,
 /// Face `f`'s cylinder, as its origin, unit axis and radius, where `f` lies on a cylinder with
 /// the material inside it (a boss's side: its outward normal points away from the axis);
 /// `None` for any other face, a hole's side among them.
-fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
+pub(super) fn boss_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(Point3, Vec3, f64)>> {
+    Ok(oriented_cylinder(k, b, f)?
+        .and_then(|(o, axis, r, outward)| outward.then_some((o, axis, r))))
+}
+
+/// Cylinder origin, unit axis, radius and whether the material is inside the cylinder.
+pub(super) fn oriented_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(Point3, Vec3, f64, bool)>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::nurbs::knots::Side;
     let Some(surface) = b.face(f)?.surface.as_ref() else {
@@ -404,19 +419,16 @@ fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3
     };
     let from_axis = at - origin;
     let radial = from_axis - axis * axis.dot(from_axis);
-    if normal.dot(radial) <= 0.0 {
-        return Ok(None);
-    }
-    Ok(Some((origin, axis, radius)))
+    Ok(Some((origin, axis, radius, normal.dot(radial) > 0.0)))
 }
 
 /// A set of faces reached across a feature's own edges ([`feature_from`]).
-struct Reached {
+pub(super) struct Reached {
     /// The faces, in id order.
-    faces: Vec<FaceId>,
+    pub(super) faces: Vec<FaceId>,
     /// Whether an edge the walk did not cross is tangent: the set runs on smoothly into a
     /// face beside it (a round), instead of standing on it at a crease.
-    tangent_rim: bool,
+    pub(super) tangent_rim: bool,
 }
 
 /// Whether one of `faces` lies on a plane.
@@ -434,7 +446,7 @@ fn on_a_plane(b: &Brep, faces: &[FaceId]) -> Result<bool> {
 /// `None` when that is every face of `b` (no feature: the seed's neighbours are the whole
 /// body). The face a feature stands on is a plane ([`take_off`] caps its footprint with
 /// one), and the edges between them are concave, so the walk never crosses into it.
-fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached>> {
+pub(super) fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached>> {
     let all = b.faces().ids().count();
     let mut found: BTreeSet<FaceId> = BTreeSet::from([seed]);
     let mut tangent_rim = false;
@@ -490,6 +502,16 @@ fn feature_from(k: &Kernel, b: &mut Brep, seed: FaceId) -> Result<Option<Reached
 /// feature's foot is a hole in that face). `None` when the edges reach two faces of the
 /// rest, any outer loop, or none at all.
 fn foot(b: &Brep, faces: &[FaceId]) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
+    footprint(b, faces, None)
+}
+
+/// On a periodic wall a closed footprint can interrupt the seam, making
+/// its edges part of the outer loop. The caller must check the rim closes.
+fn footprint(
+    b: &Brep,
+    faces: &[FaceId],
+    periodic: Option<FaceId>,
+) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
     let mut on = None;
     let mut edges = Vec::new();
     for &f in faces {
@@ -512,7 +534,7 @@ fn foot(b: &Brep, faces: &[FaceId]) -> Result<Option<(FaceId, Vec<EdgeId>)>> {
                 else {
                     return Ok(None);
                 };
-                if loopuse::is_outer_loop(b, l)? {
+                if periodic != Some(g) && loopuse::is_outer_loop(b, l)? {
                     return Ok(None);
                 }
                 if !edges.contains(&e) {
@@ -664,6 +686,26 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
     Ok(steps)
 }
 
+/// A cylinder consumed by the wall with a closed attachment on its side.
+/// The rim may be split at the seam. The two planes it crosses must extend to their shared
+/// edge. No single planar cap can fill that footprint.
+fn across_edge(k: &Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<bool> {
+    for &f in faces {
+        if !boss_cylinder(k, b, f)?.is_some_and(|(_, _, r)| r <= wall) {
+            continue;
+        }
+        let rest: Vec<_> = b.faces().ids().filter(|g| !faces.contains(g)).collect();
+        let Some((support, rim)) = footprint(b, &rest, Some(f))? else {
+            continue;
+        };
+        if support != f {
+            continue;
+        }
+        return Ok(super::shell_seams::rim_planes(b, f, rim)?.is_some());
+    }
+    Ok(false)
+}
+
 /// `b` with `faces` taken off as a feature: the base and the feature, each closed by a planar
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
@@ -679,15 +721,13 @@ fn take_off(
     wall: f64,
     void: bool,
 ) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
-    // the footprint capped with its plane (the module's claim holds over a planar one only):
-    // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
-    // hole's edges can lie too far off the face for the cap's rim to come out; over any other
-    // footprint there is no one face to take it from, and the plane is fitted
+    // Extend the supporting planes over a hole in a plane or a cylinder across
+    // an edge. A fitted cap can miss the plane or cut across the edge.
     let on_one_plane = match foot(b, faces)? {
         Some((on, _)) => plane(b, on)?.is_some(),
         None => false,
     };
-    let [for_base, for_feature] = if on_one_plane {
+    let [for_base, for_feature] = if on_one_plane || across_edge(k, b, faces, wall)? {
         [
             RebuildBrepType::ExtendSurface,
             RebuildBrepType::FromOtherBrep,
@@ -748,7 +788,12 @@ fn caps(b: &Brep, base: &Brep, faces: &[FaceId]) -> Vec<FaceId> {
 /// # Errors
 ///
 /// A cancellation, or an unported step, of the removal.
-fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) -> Result<()> {
+pub(super) fn remove_cap_rims(
+    k: &mut Kernel,
+    b: &Brep,
+    base: &mut Brep,
+    faces: &[FaceId],
+) -> Result<()> {
     let caps = caps(b, base, faces);
     let supports: Vec<FaceId> = base.faces().ids().filter(|f| !caps.contains(f)).collect();
     if caps.is_empty() {
@@ -767,7 +812,7 @@ fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) 
 /// Whether the feature `faces` of `b` has no part in the opening of a shell that leaves `open`
 /// open: none of its faces is open, and none of them shares an edge with an open face (module
 /// docs).
-fn clear_of(b: &Brep, faces: &[FaceId], open: &[FaceId]) -> Result<bool> {
+pub(super) fn clear_of(b: &Brep, faces: &[FaceId], open: &[FaceId]) -> Result<bool> {
     if open.is_empty() {
         return Ok(true);
     }
@@ -928,6 +973,15 @@ pub fn shell_brep(
     shell_brep_noted(k, b, options, open).map(|(made, _)| made)
 }
 
+/// The body of `made` and its notes: no wall of it is thicker than asked.
+fn only_sharp_corners(made: SimpleShell) -> (Brep, ShellNotes) {
+    let notes = ShellNotes {
+        sharp_inside: made.sharp_inside,
+        ..ShellNotes::default()
+    };
+    (made.shell, notes)
+}
+
 /// [`shell_brep`], with what it made otherwise than asked ([`ShellNotes`]).
 ///
 /// # Errors
@@ -974,13 +1028,21 @@ pub fn shell_brep_noted(
         }
         Err(e) => e,
         Ok(made) => {
-            let notes = ShellNotes {
-                sharp_inside: made.sharp_inside,
-                ..ShellNotes::default()
+            // (solidcraft#42125) one with a boss over an edge left solid
+            let whole = if inward {
+                shell_hollowing_bosses(k, b, options, open, Some(&made.shell))?
+            } else {
+                None
             };
-            return Ok((made.shell, notes));
+            return Ok(only_sharp_corners(whole.unwrap_or(made)));
         }
     };
+    // (solidcraft#42125) a boss over an edge whose hollow is a void of its own
+    if inward && !refused.is_unported_or_cancelled() {
+        if let Some(made) = shell_hollowing_bosses(k, b, options, open, None)? {
+            return Ok(only_sharp_corners(made));
+        }
+    }
     // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
     // that cause and the wall the shell must stay under, in place of what the unmated edge
     // left (a body that is not a manifold solid, or an unbridged gap); the shell is refused

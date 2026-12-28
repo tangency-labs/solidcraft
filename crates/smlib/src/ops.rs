@@ -323,8 +323,14 @@ impl Brep {
 
     /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
     /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
-    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
-        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]], reach: f64) -> Result<Option<[f64; 3]>> {
+        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points, reach)
+    }
+
+    /// Whether every one of `points` shows that `result` is `self` and `other` combined by `op` there,
+    /// as [`solidcore_ops::boolean::right_at_every_point`] tells it.
+    pub fn right_at_every_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<bool> {
+        core::boolean::right_at_every_point(self.core(), other.core(), op, result.map(Brep::core), points)
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
@@ -991,20 +997,17 @@ impl Brep {
     /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
     /// tori beside them that were extended and are on their own surface again.
     pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
-        self.offset_faces_keeping_rounds(faces, &[], distance)
-    }
-
-    /// [`Brep::offset_faces_by_index`], the faces at `rounds` being rounds made keeping the far
-    /// edges of the faces they are bigger than: one the move rolls again keeps them where it can.
-    pub fn offset_faces_keeping_rounds(
-        &self,
-        faces: &[usize],
-        rounds: &[usize],
-        distance: f64,
-    ) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, rounds, distance).map(|(b, kept)| (Brep::made_core(b), kept));
+        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(|(b, kept)| (Brep::made_core(b), kept));
         trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
+    }
+
+    /// The faces, by index in this body's face order, that look like a round resting on a sharp
+    /// edge and that a move of `faces` leaves behind; `motion` is [`Brep::transform_face`]'s
+    /// translation, origin, axis and angle, none for [`Brep::offset_faces`]. With each the moved
+    /// face that holds the edge, none where the wall the round is tangent to moves.
+    pub fn rounds_left_on_edges(&self, faces: &[usize], motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+        core::offset::rounds_left_on_edges(self.core(), faces, motion)
     }
 
     /// Rotate the selected support about `axis` through `origin`, then translate it. The
@@ -1046,6 +1049,14 @@ impl Brep {
     /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
     pub fn has_rim_joints(&self) -> Result<bool> {
         core::offset::has_rim_joints(self.core())
+    }
+
+    /// [`Self::thicken`] with the sheet's trims lifted onto its planes exactly, for a sheet that
+    /// is refused without it. The walls can come out in fewer faces.
+    pub fn thicken_lifting_exactly(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_lifting_exactly(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_lifting_exactly", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
     }
 
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
