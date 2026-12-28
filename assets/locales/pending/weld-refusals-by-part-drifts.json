@@ -1,0 +1,42 @@
+{
+  "ar": {
+    "ui.weld.notice.cmd_drifts_gap": "{part}: ينحرف أحد أوجهه عند الأخدود {drift} عرض الوصلة (فجوة الجذر من {from} إلى {to})، أكثر من {most} في AWS D1.1:2025 الشكل 7.3: يتبعه اللحام من طرف إلى آخر",
+    "ui.weld.notice.said_drifts": "{part}: ينحرف أحد أوجهه عند الأخدود {drift} عرض الوصلة، أكثر من {most} في AWS D1.1:2025 الشكل 7.3: يتبعه اللحام من طرف إلى آخر",
+    "ui.weld.notice.said_drifts_straight": "{part}: ينحرف أحد أوجهه عند الأخدود {drift} عرض الوصلة ويوضع اللحام مستقيمًا كما قُرئ في الوسط: حتى {off} بعيدًا عن ذلك الوجه عند طرفي الوصلة"
+  },
+  "de": {
+    "ui.weld.notice.cmd_drifts_gap": "{part}: eine seiner Flächen an der Fuge weicht quer zum Stoß um {drift} ab (Wurzelspalt {from} bis {to}), mehr als die {most} aus AWS D1.1:2025 Bild 7.3: die Naht folgt ihr von einem Ende zum anderen",
+    "ui.weld.notice.said_drifts": "{part}: eine seiner Flächen an der Fuge weicht quer zum Stoß um {drift} ab, mehr als die {most} aus AWS D1.1:2025 Bild 7.3: die Naht folgt ihr von einem Ende zum anderen",
+    "ui.weld.notice.said_drifts_straight": "{part}: eine seiner Flächen an der Fuge weicht quer zum Stoß um {drift} ab, und die Naht wird gerade gelegt, wie in der Mitte gelesen: an den Enden des Stoßes bis {off} neben dieser Fläche"
+  },
+  "en": {
+    "ui.weld.notice.cmd_drifts_gap": "{part}: one of its faces at the groove drifts {drift} across the joint (root gap {from} to {to}), past the {most} of AWS D1.1:2025 Figure 7.3: the weld follows it from end to end",
+    "ui.weld.notice.said_drifts": "{part}: one of its faces at the groove drifts {drift} across the joint, past the {most} of AWS D1.1:2025 Figure 7.3: the weld follows it from end to end",
+    "ui.weld.notice.said_drifts_straight": "{part}: one of its faces at the groove drifts {drift} across the joint and the weld is laid straight, as read in the middle: up to {off} off that face at the joint's ends"
+  },
+  "he": {
+    "ui.weld.notice.cmd_drifts_gap": "{part}: אחת הפאות שלו במדר סוטה {drift} לרוחב החיבור (מרווח שורש {from} עד {to}), מעבר ל-{most} של AWS D1.1:2025 איור 7.3: הריתוך עוקב אחריה מקצה לקצה",
+    "ui.weld.notice.said_drifts": "{part}: אחת הפאות שלו במדר סוטה {drift} לרוחב החיבור, מעבר ל-{most} של AWS D1.1:2025 איור 7.3: הריתוך עוקב אחריה מקצה לקצה",
+    "ui.weld.notice.said_drifts_straight": "{part}: אחת הפאות שלו במדר סוטה {drift} לרוחב החיבור, והריתוך מונח ישר לפי האמצע: עד {off} מהפאה הזו בקצות החיבור"
+  },
+  "ja": {
+    "ui.weld.notice.cmd_drifts_gap": "{part}: 開先にある面の 1 つが継手の幅方向に {drift} ずれ (ルート間隔 {from} ～ {to})、AWS D1.1:2025 図 7.3 の {most} を超えています。溶接は端から端までその面に沿います",
+    "ui.weld.notice.said_drifts": "{part}: 開先にある面の 1 つが継手の幅方向に {drift} ずれ、AWS D1.1:2025 図 7.3 の {most} を超えています。溶接は端から端までその面に沿います",
+    "ui.weld.notice.said_drifts_straight": "{part}: 開先にある面の 1 つが継手の幅方向に {drift} ずれていますが、溶接は中央で読み取った位置でまっすぐ置かれます。継手の両端ではその面から最大 {off} 離れます"
+  },
+  "ko": {
+    "ui.weld.notice.cmd_drifts_gap": "{part}: 그루브에 있는 면 하나가 이음의 폭 방향으로 {drift} 벗어나(루트 간격 {from} ~ {to}) AWS D1.1:2025 그림 7.3의 {most}을(를) 넘습니다. 용접은 끝에서 끝까지 그 면을 따릅니다",
+    "ui.weld.notice.said_drifts": "{part}: 그루브에 있는 면 하나가 이음의 폭 방향으로 {drift} 벗어나 AWS D1.1:2025 그림 7.3의 {most}을(를) 넘습니다. 용접은 끝에서 끝까지 그 면을 따릅니다",
+    "ui.weld.notice.said_drifts_straight": "{part}: 그루브에 있는 면 하나가 이음의 폭 방향으로 {drift} 벗어나지만 용접은 가운데에서 읽은 대로 곧게 놓입니다. 이음의 양 끝에서는 그 면에서 최대 {off} 떨어집니다"
+  },
+  "vi": {
+    "ui.weld.notice.cmd_drifts_gap": "{part}: một mặt của nó ở rãnh hàn lệch {drift} ngang liên kết (khe hở chân {from} đến {to}), quá {most} của AWS D1.1:2025 Hình 7.3: mối hàn đi theo nó từ đầu này đến đầu kia",
+    "ui.weld.notice.said_drifts": "{part}: một mặt của nó ở rãnh hàn lệch {drift} ngang liên kết, quá {most} của AWS D1.1:2025 Hình 7.3: mối hàn đi theo nó từ đầu này đến đầu kia",
+    "ui.weld.notice.said_drifts_straight": "{part}: một mặt của nó ở rãnh hàn lệch {drift} ngang liên kết, còn mối hàn được đặt thẳng theo vị trí đọc ở giữa: cách mặt đó tới {off} ở hai đầu liên kết"
+  },
+  "zh": {
+    "ui.weld.notice.cmd_drifts_gap": "{part}：其坡口处的一个面横向偏移接头 {drift}（根部间隙 {from} 至 {to}），超过 AWS D1.1:2025 图 7.3 的 {most}：焊缝从一端到另一端跟随该面",
+    "ui.weld.notice.said_drifts": "{part}：其坡口处的一个面横向偏移接头 {drift}，超过 AWS D1.1:2025 图 7.3 的 {most}：焊缝从一端到另一端跟随该面",
+    "ui.weld.notice.said_drifts_straight": "{part}：其坡口处的一个面横向偏移接头 {drift}，而焊缝按中部读取的位置笔直布置：在接头两端与该面相距最多 {off}"
+  }
+}

@@ -12,6 +12,9 @@ use solidcraft_engine::doc::weld_build::{Pressed, WeldEdit, WeldTask};
 use solidcraft_engine::doc::{ModelBody, ModelState};
 use std::sync::{Arc, Mutex, Weak};
 
+mod said;
+pub(crate) use said::{by_command, refused};
+
 #[derive(Clone, Debug, Default)]
 pub struct WeldDialog {
     pub panel: WeldPanelState,
@@ -46,9 +49,9 @@ pub struct WeldDialog {
     /// What the user is told about the bead the preview shows (a size made smaller to fit, a
     /// root bead left out), under the place of `why`.
     pub(crate) notes: Vec<String>,
-    /// The groove the plates of the last preview were read as (a butt weld), to see them read
-    /// as another.
-    read_groove: Option<&'static str>,
+    /// What those of them the panel words in the user's language tell, by the builder's words
+    /// ([`solidcraft_engine::doc::weld::WeldSettings::notices_told`]).
+    told: Vec<(String, Vec<solidcraft_engine::doc::weld_build::Told>)>,
     /// The welds placed with this panel while it is open (New weld bead), in order: listed in it,
     /// each one opened again by a click.
     made: Vec<u64>,
@@ -3023,7 +3026,8 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
         list_made(app, state);
         // why the weld cannot be placed yet, in red above the fields (never scrolls the panel)
         if let Some(why) = &state.why {
-            host.show([crate::tool_form::Field::warning("weld_why", why)]);
+            let why = said::told(why, solidcraft_ui_text::locale());
+            host.show([crate::tool_form::Field::warning("weld_why", &why)]);
         }
         // what the user is told about the bead drawn: a size made smaller to fit, say
         for (k, note) in notes(state).iter().enumerate() {
