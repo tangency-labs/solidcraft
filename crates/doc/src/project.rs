@@ -6505,15 +6505,19 @@ fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_f
     // there an arc's end joins only the curve end nearest it, when that is a line's, and not a
     // line of the outline beside it (a thin wall's other side). Two arcs that meet part by up to
     // twice that, and are stitched where they are each other's nearest.
-    if shaded_flat { stitch_ends(join_rounds_nearest(fitted, within), 3.0 * within) } else { join_rounds(fitted, size * 1e-5) }
+    if shaded_flat {
+        stitch_ends(join_rounds_nearest(fitted, within), 3.0 * within, |(_, p), (_, q)| p.lerp(q, 0.5))
+    } else {
+        join_rounds(fitted, size * 1e-5)
+    }
 }
 
 /// A fit puts each arc's ends on its own circle, so two pieces that met at one point of the
 /// section can end up to twice the fit's tolerance apart, and the outline does not close (a
-/// sketch joins ends only 1e-4 mm apart). Ends that are each other's nearest, within `tol`, move
-/// to their midpoint. A moved arc takes the centre nearest its own that lies as far from both its
+/// sketch joins ends only 1e-4 mm apart). Ends that are each other's nearest, within `tol`, move:
+/// each to the place `meet` gives for it, from its curve and place and the other's. A moved arc takes the centre nearest its own that lies as far from both its
 /// ends (keeping the radius instead moves the centre of a half circle far off).
-fn stitch_ends(mut v: Vec<LinkGeom>, tol: f64) -> Vec<LinkGeom> {
+fn stitch_ends(mut v: Vec<LinkGeom>, tol: f64, meet: impl Fn((&LinkGeom, Vec2), (&LinkGeom, Vec2)) -> Vec2) -> Vec<LinkGeom> {
     let ends: Vec<(usize, Vec2)> = v
         .iter()
         .enumerate()
@@ -6550,8 +6554,10 @@ fn stitch_ends(mut v: Vec<LinkGeom>, tol: f64) -> Vec<LinkGeom> {
     let mut moved: Vec<Vec2> = ends.iter().map(|(_, p)| *p).collect();
     for k in 0..ends.len() {
         let Some(m) = nearest(k).filter(|m| nearest(*m) == Some(k)) else { continue };
-        if let (Some(&(_, p)), Some(&(_, q)), Some(slot)) = (ends.get(k), ends.get(m), moved.get_mut(k)) {
-            *slot = p.lerp(q, 0.5);
+        if let (Some(&(i, p)), Some(&(j, q)), Some(slot)) = (ends.get(k), ends.get(m), moved.get_mut(k))
+            && let (Some(own), Some(other)) = (v.get(i), v.get(j))
+        {
+            *slot = meet((own, p), (other, q));
         }
     }
     let mut at = moved.into_iter();

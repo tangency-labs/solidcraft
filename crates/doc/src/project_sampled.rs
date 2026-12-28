@@ -5,13 +5,13 @@
 //! wall) was cut from the display mesh, and lines, arcs and circles were fitted to the cut. The same
 //! section is other curves now, a circle two splines, so offsets and profiles that name the old
 //! curves had nothing left to follow (#40999). A link made before goes on being read the way it was
-//! made ([`SectionReading::Sampled`]) and keeps its curves and their ids; only its open ends are
-//! joined ([`join_ends`]). One made since is exact.
+//! made ([`SectionReading::Sampled`]) and keeps its curves and their ids; only its arcs' open
+//! ends are joined ([`join_ends`]). One made since is exact.
 
 use super::{
     CacheKind, CacheLookup, CacheQueryRef, LinkGeom, LinkKind, LinkSource, ModelState, Plane, Resolved, SectionFaces, Sketch,
-    axial_pieces_to_link_geom, axial_section, cache_get, cache_insert, intersect_face_names, link_of_piece, meet_at_shared_ends, merge_split_circles,
-    outline_piece, plane_bits, revolved_section, section_with_faces,
+    axial_pieces_to_link_geom, axial_section, cache_get, cache_insert, intersect_face_names, link_of_piece, merge_split_circles, outline_piece,
+    plane_bits, revolved_section, section_with_faces, stitch_ends,
 };
 use solidcraft_geom::Vec2Geom;
 use solidcraft_sketch::{CurveKind, ENDPOINT_JOIN_TOL, Link, SectionReading};
@@ -201,47 +201,49 @@ fn face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Option<Vec
 }
 
 /// The widest gap [`join_ends`] closes, as a part of the section's size. The widest one seen in made-up
-/// sections is 0.010 mm, in one 40 mm wide.
+/// sections is 0.012 mm, in one 40 mm wide.
 const WIDEST_GAP: f64 = 5e-4;
 
-/// Joins the ends of the lines and arcs of the sampled section `link` that should meet and don't.
+/// Joins the open ends of the arcs in the sampled section `link`, each to the open end beside it.
 ///
 /// A section of exact lines and of arcs fitted to the display mesh can have ends 0.001 mm apart, more
 /// than a sketch joins ([`ENDPOINT_JOIN_TOL`]). Its outline then bounds no area, and an extrude round it
 /// fills the hole without a word (#42694). This is done once the curves are matched to the held ones, so
-/// each keeps the id it has without it. An arc's end moves onto the line's; a section without such a
-/// gap stays as it is.
+/// each keeps the id it has without it. An arc's end moves onto the line's, and two arcs meet halfway.
+/// Lines stay as they are, and so do ends that meet another one already, as those of a wall 0.05 mm
+/// thick. A moved arc takes a new centre, as the solver wants both its ends equally far from it; one
+/// that shares its centre point with another curve stays open.
 pub(super) fn join_ends(sk: &mut Sketch, link: &str) {
-    let mut curves: Vec<(usize, usize, LinkGeom)> = Vec::new();
-    for curve in sk.link_curves(link) {
-        let Some(geom) = sk.curve_link_geom(curve) else { continue };
-        if let Some(CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. }) = sk.curves.get(curve).map(|c| &c.kind) {
-            curves.push((*a, *b, geom));
-        }
-    }
-    // The first of two ends is the one that stays.
-    curves.sort_by_key(|(_, _, geom)| !matches!(geom, LinkGeom::Line(..)));
+    let curves = sk.link_curves(link);
+    let held: Vec<(usize, LinkGeom)> = curves.into_iter().filter_map(|curve| Some((curve, sk.curve_link_geom(curve)?))).collect();
     let ends = |geom: &LinkGeom| match geom {
         LinkGeom::Line(a, b) | LinkGeom::Arc { a, b, .. } => Some((*a, *b)),
         _ => None,
     };
-    let held: Vec<_> = curves.iter().filter_map(|(_, _, geom)| ends(geom)).collect();
-    let Some(&(first, _)) = held.first() else { return };
-    let size = held.iter().fold(0.0_f64, |size, (a, b)| size.max(first.dist(*a)).max(first.dist(*b)));
-    // No curve may shrink to a point.
-    let shortest = held.iter().fold(f64::INFINITY, |least, (a, b)| least.min(a.dist(*b)));
-    let gap = (size * WIDEST_GAP).min(shortest * 0.25);
-    if gap <= ENDPOINT_JOIN_TOL {
-        return;
-    }
-    let mut joined: Vec<LinkGeom> = curves.iter().map(|(_, _, geom)| geom.clone()).collect();
-    meet_at_shared_ends(&mut joined, gap);
-    let joined: Vec<_> = joined.iter().filter_map(ends).collect();
-    if joined.len() != held.len() || held.iter().zip(&joined).all(|(h, j)| h.0.dist(j.0).max(h.1.dist(j.1)) <= ENDPOINT_JOIN_TOL) {
-        return;
-    }
-    for ((a, b, _), (at_a, at_b)) in curves.iter().zip(joined) {
-        for (point, at) in [(*a, at_a), (*b, at_b)] {
+    let Some((first, _)) = held.iter().find_map(|(_, geom)| ends(geom)) else { return };
+    let size = held.iter().filter_map(|(_, geom)| ends(geom)).fold(0.0_f64, |size, (a, b)| size.max(first.dist(a)).max(first.dist(b)));
+    let is_line = |geom: &LinkGeom| matches!(geom, LinkGeom::Line(..));
+    let joined = stitch_ends(held.iter().map(|(_, geom)| geom.clone()).collect(), size * WIDEST_GAP, |(own, p), (other, q)| {
+        if is_line(own) || p.dist(q) <= ENDPOINT_JOIN_TOL {
+            p
+        } else if is_line(other) {
+            q
+        } else {
+            p.lerp(q, 0.5)
+        }
+    });
+    for ((curve, was), now) in held.into_iter().zip(joined) {
+        let (LinkGeom::Arc { a: was_a, b: was_b, .. }, LinkGeom::Arc { c: at_c, a: at_a, b: at_b }) = (was, now) else { continue };
+        let step = was_a.dist(at_a).max(was_b.dist(at_b));
+        // An arc hardly longer than the gap would turn, not only grow a hair.
+        if step <= 0.0 || was_a.dist(was_b) < 4.0 * step {
+            continue;
+        }
+        let Some(CurveKind::Arc { c, a, b }) = sk.curves.get(curve).map(|curve| curve.kind.clone()) else { continue };
+        if sk.curves.iter().enumerate().any(|(other, held)| other != curve && held.kind.point_ids().contains(&c)) {
+            continue;
+        }
+        for (point, at) in [(c, at_c), (a, at_a), (b, at_b)] {
             if let Some(point) = sk.points.get_mut(point) {
                 point.pos = at;
             }
@@ -278,41 +280,74 @@ fn body_section(body: &crate::ModelBody, plane: &Plane) -> Option<Vec<LinkGeom>>
 mod tests {
     use super::*;
     use cad_values::Vec2;
-    use solidcraft_sketch::find_profiles;
+    use solidcraft_sketch::{SolveStatus, find_profiles, solve};
 
-    /// A plate 10 by 10 with a half circle at one side, as a section link: three lines, and the arc
-    /// from `gap` below the first line's end.
-    fn plate(gap: f64) -> (Sketch, String) {
-        let at = |x: f64, y: f64| Vec2::new(x, y);
+    fn at(x: f64, y: f64) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
+    fn section(geom: &[LinkGeom]) -> (Sketch, String) {
         let mut sk = Sketch::default();
-        let geom = [
+        let id = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Rod".into() }, geom).unwrap();
+        (sk, id)
+    }
+
+    /// A plate 10 by 10 with a half circle at one side: three lines, and the arc from `gap` below the
+    /// first line's end.
+    fn plate(gap: f64) -> [LinkGeom; 4] {
+        [
             LinkGeom::Arc { c: at(10.0, 5.0 - gap / 2.0), a: at(10.0, -gap), b: at(10.0, 10.0) },
             LinkGeom::Line(at(0.0, 0.0), at(10.0, 0.0)),
             LinkGeom::Line(at(10.0, 10.0), at(0.0, 10.0)),
             LinkGeom::Line(at(0.0, 10.0), at(0.0, 0.0)),
-        ];
-        let id = sk.add_link(LinkKind::Intersect, LinkSource::Body { body: "Rod".into() }, &geom).unwrap();
-        (sk, id)
+        ]
     }
 
-    /// The arc's end moves onto the line's, every curve keeps its id and the outline is a profile. A
-    /// closed outline, and one with a gap too wide to be a fit's, stay as they are.
+    fn ids(sk: &Sketch) -> Vec<String> {
+        sk.curves.iter().map(|c| c.id.clone()).collect()
+    }
+
+    fn places(sk: &Sketch) -> Vec<Vec2> {
+        sk.points.iter().map(|p| p.pos).collect()
+    }
+
+    /// The arc's end moves onto the line's and the outline is a profile. Every curve keeps its id, and
+    /// the arc is a circle's still, or the sketch would not solve.
     #[test]
-    fn an_arc_s_end_beside_a_line_s_joins_it() {
-        let ids = |sk: &Sketch| sk.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
-        let places = |sk: &Sketch| sk.points.iter().map(|p| p.pos).collect::<Vec<_>>();
-        let (mut sk, link) = plate(2e-3);
+    fn an_arc_s_open_end_joins_the_line_beside_it() {
+        let (mut sk, link) = section(&plate(2e-3));
         let before = ids(&sk);
         assert_eq!(find_profiles(&sk).len(), 0);
         join_ends(&mut sk, &link);
         assert_eq!(ids(&sk), before);
         assert_eq!(find_profiles(&sk).len(), 1);
-        assert!(!places(&sk).contains(&Vec2::new(10.0, -2e-3)) && places(&sk).contains(&Vec2::new(10.0, 0.0)));
-        for gap in [0.0, 5e-5, 0.1] {
-            let (mut sk, link) = plate(gap);
+        assert!(!places(&sk).contains(&at(10.0, -2e-3)) && places(&sk).contains(&at(10.0, 0.0)));
+        assert_eq!(solve(&mut sk).status, SolveStatus::Solved);
+    }
+
+    /// Two arcs whose ends part by 0.002 meet halfway, and the sketch solves.
+    #[test]
+    fn two_arcs_open_ends_meet() {
+        let half = |c: Vec2, a: Vec2, b: Vec2| LinkGeom::Arc { c, a, b };
+        let (mut sk, link) = section(&[half(at(0.0, 0.0), at(5.0, 0.0), at(-5.0, 0.0)), half(at(1e-3, 0.0), at(-4.998, 0.0), at(5.0, 0.0))]);
+        join_ends(&mut sk, &link);
+        assert_eq!(places(&sk).iter().filter(|p| p.dist(at(-4.999, 0.0)) < 1e-9).count(), 2);
+        assert_eq!(find_profiles(&sk).len(), 1);
+        assert_eq!(solve(&mut sk).status, SolveStatus::Solved);
+    }
+
+    /// A closed outline, one with a gap too wide to be a fit's, and one with another outline 0.005 mm
+    /// below it, whose line ends beside the arc's end, stay as they are.
+    #[test]
+    fn ends_that_meet_or_lie_far_apart_stay() {
+        let p = [at(0.0, -10.0), at(10.0, -10.0), at(10.0, -5e-3), at(0.0, -5e-3)];
+        let below = [LinkGeom::Line(p[0], p[1]), LinkGeom::Line(p[1], p[2]), LinkGeom::Line(p[2], p[3]), LinkGeom::Line(p[3], p[0])];
+        let slit = [&plate(0.0)[..], &below].concat();
+        for geom in [&plate(0.0)[..], &plate(5e-5), &plate(0.1), &slit] {
+            let (mut sk, link) = section(geom);
             let before = places(&sk);
             join_ends(&mut sk, &link);
-            assert_eq!(places(&sk), before, "{gap}");
+            assert_eq!(places(&sk), before);
         }
     }
 }
