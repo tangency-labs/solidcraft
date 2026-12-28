@@ -477,6 +477,47 @@ fn a_face_beside_a_round_resting_on_a_slot_s_edge_is_refused_and_moves_before_th
     }
 }
 
+/// The same with Replace Face, which moves the wall onto a plane as Offset Face or Transform Face does.
+/// The wall on the other side still moves. A wall that lies on the plane already is not moved.
+#[test]
+fn a_wall_replaced_beside_a_round_on_an_edge_is_refused_and_replaced_before_the_round() {
+    for side in [1.0, -1.0] {
+        let part = RibBySlot { side };
+        let mut s = part.drawn(0.0, 0.0);
+        part.round(&mut s, 0.0);
+        let before = volume(&mut s);
+        let (wall, other) = ([side * 3.0, 7.0, 5.0], [-side * 3.0, 7.0, 5.0]);
+        let onto = |faces: &[[f64; 3]], x: f64, lean: f64| json!({"body": "P", "faces": faces, "target": {"origin": [side * x, 0, 0], "normal": [side, lean, 0]}});
+        for params in [onto(&[wall], 3.5, 0.0), onto(&[wall], 2.5, 0.0), onto(&[wall], 3.3, 0.05), onto(&[wall], 3.3, -0.05)] {
+            let e = s.execute("solid.replace_face", &params).unwrap_err().to_string();
+            assert!(e.contains("move the face first, then make the fillet"), "{params}: {e}");
+            assert!(rel(volume(&mut s), before) < 1e-12, "{params}: unchanged");
+        }
+        // picked with a wall that moves first
+        let x = if side > 0.0 { -3.0 } else { -2.5 };
+        run(&mut s, "solid.box", json!({"corner": [x, -1, 14], "length": 5.5, "width": 9, "height": 8, "operation": "join", "targets": ["P"]}));
+        let (more, first) = (volume(&mut s), [side * 2.5, 7.0, 18.0]);
+        let e = s.execute("solid.replace_face", &onto(&[first, wall], 3.5, 0.0)).unwrap_err().to_string();
+        assert!(e.contains("move the face first, then make the fillet"), "side {side}, second: {e}");
+        run(&mut s, "solid.replace_face", onto(&[first], 3.5, 0.0));
+        let got = volume(&mut s);
+        assert!(rel(got, more + 8.0 * 8.0) < 1e-9, "side {side}, the first wall alone: {got}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "solid.replace_face", onto(&[wall], 3.0, 0.0));
+        assert!(rel(volume(&mut s), before) < 1e-12, "side {side}: the wall lies there already");
+        run(&mut s, "solid.replace_face", onto(&[other], -3.5, 0.0));
+        let got = volume(&mut s);
+        assert!(rel(got, before + 0.5 * 8.0 * 10.0) < 1e-9, "side {side}, the other wall: {got}");
+
+        let mut s = part.drawn(0.0, 0.0);
+        run(&mut s, "solid.replace_face", onto(&[wall], 3.5, 0.0));
+        part.round(&mut s, 0.5);
+        let (got, want) = (volume(&mut s), RibBySlot::volume(0.5, 0.0));
+        assert!(rel(got, want) < 1e-9, "side {side}, replaced first: {got}, want {want}");
+    }
+}
+
 /// The same with a fillet that is stored as a spline, only close to a cylinder: with the rib's wall out
 /// by 0.429 the round stayed where it was, 38726.919 for 38736.498 mm³, with no message. The preview is
 /// refused with the same words.
