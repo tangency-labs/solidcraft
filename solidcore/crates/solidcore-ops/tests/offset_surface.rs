@@ -2955,8 +2955,7 @@ fn thicken_stitched_web_stepped_at_both_ends() {
 }
 
 /// A shallow crease between a flat wall and a circular wall, bent to either side.
-/// A single shell closes around the step even though the inward half stays open,
-/// while a kink to the opposite side stays refused instead of losing a wall.
+/// A single shell closes around the step even though the inward half stays open.
 #[test]
 fn thicken_a_gentle_step_keeps_both_offsets_of_each_face() {
     use solidcore_ops::history::recorded;
@@ -2967,14 +2966,7 @@ fn thicken_a_gentle_step_keeps_both_offsets_of_each_face() {
     let sweep = 0.39867461;
     let slab = 0.5 * (18.816 * 14.684 + radius * sweep * 11.732);
 
-    for (deg, expect_ok) in [
-        (0.8_f64, true),
-        (1.8_f64, true),
-        (45.0_f64, true),
-        (-0.8_f64, false),
-        (-1.8_f64, false),
-        (-45.0_f64, false),
-    ] {
+    for deg in [0.8_f64, 1.8, 45.0, -0.8, -1.8, -45.0] {
         let tall = vertical_sheet([0.; 3], [18.816, 0., 0.], 14.684);
         let turn = deg.to_radians();
         let start = -0.5 * PI - turn;
@@ -2999,13 +2991,6 @@ fn thicken_a_gentle_step_keeps_both_offsets_of_each_face() {
             .unwrap()
             .body;
         let (sheet, _) = Body::from_record(&sheet.to_record().unwrap().0, false).unwrap();
-        if !expect_ok {
-            assert!(
-                solidcore_ops::thicken(&sheet, 0.5, true).is_err(),
-                "expected refusal at {deg} deg"
-            );
-            continue;
-        }
         let plain = sheet.copy().unwrap();
         solidcore_ops::thicken(&plain, 0.5, true).unwrap();
         let (_, order) = sheet.to_record().unwrap();
