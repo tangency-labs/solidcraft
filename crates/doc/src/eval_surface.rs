@@ -176,18 +176,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let bodies: Vec<&kernel::Body> = std::iter::once(&b.body).chain(others).collect();
                     Ok(kernel::patch_edges_across(&bodies, &edges, &spec)?)
                 })?;
-                if let Some(past) = report.past {
-                    // Found to a thousandth of itself: three figures.
-                    let mm = |v: f64| show_mm(format!("{v:.2e}").parse().unwrap_or(v));
-                    append_warning(
-                        warning,
-                        format!(
-                            "the patch runs {} mm past its loop, which is {} mm high, as a smooth surface can where the loop is nearly straight from above and bends in height",
-                            mm(past.distance),
-                            mm(past.height)
-                        ),
-                    );
-                }
+                note_past_loop(warning, "patch", &report);
                 made.push(patch);
             }
             if made.is_empty() {

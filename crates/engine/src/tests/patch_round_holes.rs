@@ -13,11 +13,14 @@ fn lines_round(corners: &[[f64; 3]]) -> Vec<Vec<[f64; 3]>> {
     (0..corners.len()).map(|k| vec![corners[k], corners[(k + 1) % corners.len()]]).collect()
 }
 
-/// The loop of `sides` and its copy `up` higher drawn, a side of two points a line and one of more
-/// a spline through them, walls `W` lofted between them, and a patch `E` over the lower loop and
-/// `T` over the upper one, with `extra` parameters.
-fn walls_and_patches(s: &mut Session, sides: &[Vec<[f64; 3]>], up: f64, extra: &Value) {
-    let raised = |side: &[[f64; 3]], z: f64| -> Vec<[f64; 3]> { side.iter().map(|p| [p[0], p[1], p[2] + z]).collect() };
+/// The points `z` higher.
+fn raised(points: &[[f64; 3]], z: f64) -> Vec<[f64; 3]> {
+    points.iter().map(|p| [p[0], p[1], p[2] + z]).collect()
+}
+
+/// The loop of `sides` drawn as `P` and its copy `up` higher as `Q`, a side of two points a line and
+/// one of more a spline through them, and walls `W` lofted between them.
+fn walls_over(s: &mut Session, sides: &[Vec<[f64; 3]>], up: f64) {
     let curves: Vec<String> = (1..=sides.len()).map(|k| format!("w{k}")).collect();
     for (name, z) in [("P", 0.0), ("Q", up)] {
         run(s, "sketch.create3d", json!({"name": name}));
@@ -27,6 +30,12 @@ fn walls_and_patches(s: &mut Session, sides: &[Vec<[f64; 3]>], up: f64, extra: &
         run(s, "sketch.finish", json!({}));
     }
     run(s, "surface.loft", json!({"sections": [{"sketch": "P", "curves": curves}, {"sketch": "Q", "curves": curves}], "body_name": "W"}));
+}
+
+/// [`walls_over`], and a patch `E` over the lower loop and `T` over the upper one, with `extra`
+/// parameters.
+fn walls_and_patches(s: &mut Session, sides: &[Vec<[f64; 3]>], up: f64, extra: &Value) {
+    walls_over(s, sides, up);
     let middle = |side: &Vec<[f64; 3]>| match side[..] {
         [a, b] => [0, 1, 2].map(|d| 0.5 * (a[d] + b[d])),
         _ => side[side.len() / 2],
@@ -205,6 +214,103 @@ fn a_patch_whose_loop_the_general_fill_refuses_keeps_its_one_face_and_says_so() 
         let told = told_past(&s).expect(what);
         assert!(!told.contains("a point"), "{told}");
     }
+}
+
+/// Form Surface with one segment each way and no continuity over face `face` of `W`, not a flat one.
+fn form_over(s: &mut Session, face: usize) {
+    let body = s.world_state().unwrap().body("W").unwrap().body.clone();
+    assert!(face < body.face_count() && body.planar_face(face).is_none(), "face {face} is flat");
+    run(s, "form.surface", json!({"body": "W", "face": face, "segments": [1, 1], "continuity": 0}));
+    run(s, "form.prototype.commit", json!({"tolerance": 0.01}));
+}
+
+/// Walls 30 high over the four lines round `corners`, both ends closed by a boundary surface, which
+/// between four lines is the bilinear patch on their corners, and Form Surface over the lower end
+/// (face 4) or the upper one (face 5). The volume then, what was told, and the solid's heights.
+fn form_over_an_end(corners: &[[f64; 3]; 4], face: usize) -> (f64, Option<String>, [f64; 2]) {
+    let mut s = Session::default();
+    walls_over(&mut s, &lines_round(corners), 30.0);
+    for (sketch, name) in [("P", "E"), ("Q", "T")] {
+        let side = |k: usize| json!({"sketch": sketch, "curves": [format!("w{k}")]});
+        run(&mut s, "surface.boundary", json!({"u": [side(1), side(3)], "v": [side(2), side(4)], "body_name": name}));
+    }
+    run(&mut s, "surface.stitch", json!({"bodies": ["W", "E", "T"]}));
+    form_over(&mut s, face);
+    let (faces, heights) = faces_and_heights(&mut s, "W");
+    assert_eq!(faces, 6);
+    (volume(&mut s), told_past(&s), heights)
+}
+
+/// Form Surface with no guide point inside fills its loop as Patch does. Over a loop of four lines with
+/// one corner nearly straight from above, 0.75.0's one sheet went to z = -22.4 and the solid of 456000
+/// became one of 593555 at the lower end, 318445 at the upper. The least-bending patch on the loop's
+/// own corners is the bilinear one (its second derivatives along u and v are nought, and the mixed one
+/// is even), which is what closed the walls before: the volume stays plan area times height,
+/// `(200 * 150 / 2 + 200 * 2 / 2) * 30` = 456000.
+#[test]
+fn a_form_surface_over_a_corner_nearly_straight_from_above_stays_in_its_loops_heights() {
+    let corners = [[-100.0, 0.0, 0.0], [0.0, -2.0, 20.0], [100.0, 0.0, 0.0], [0.0, 150.0, 0.0]];
+    for face in [4, 5] {
+        let (volume, told, [low, high]) = form_over_an_end(&corners, face);
+        assert!(rel(volume, 456_000.0) < 1e-6, "face {face}: {volume}");
+        assert!(low > -0.02 && high < 50.02 && told.is_none(), "face {face}: {low}..{high}, {told:?}");
+    }
+}
+
+/// A Form Surface that stays by its loop is the one sheet it was. Over a square with corners 10 up and
+/// down in turn that sheet is as much over the middle plane as under it: `200^2 * 30` = 1200000. With
+/// the corner above 80 out instead of 2 the solid has 0.75.0's volume, 694212.690 (not by hand); the
+/// bilinear patch would leave it at the plan area times the height, `(15000 + 8000) * 30` = 690000.
+#[test]
+fn a_form_surface_that_stays_by_its_loop_keeps_its_one_sheet() {
+    let saddle = [[-100.0, -100.0, -10.0], [100.0, -100.0, 10.0], [100.0, 100.0, -10.0], [-100.0, 100.0, 10.0]];
+    let bow = [[-100.0, 0.0, 0.0], [0.0, -80.0, 20.0], [100.0, 0.0, 0.0], [0.0, 150.0, 0.0]];
+    for (what, corners, want) in [("saddle", saddle, 1_200_000.0), ("80 out", bow, 694_212.690)] {
+        let (volume, told, _) = form_over_an_end(&corners, 4);
+        assert!(rel(volume, want) < 1e-6 && told.is_none(), "{what}: {volume}, {told:?}");
+    }
+}
+
+/// A Form Surface that still runs out says so, as Patch does. The top of the solid falls towards one
+/// side, which has a step 2 wide in it, and the far side has four notches: 22 edges, more than the
+/// general fill takes, so the top becomes one sheet, 10 over a loop whose highest point is at 0.1.
+#[test]
+fn a_form_surface_that_still_leaves_its_loop_says_so() {
+    let mut s = Session::default();
+    let fall = [
+        [-104.0, -28.9],
+        [-100.0, -22.5],
+        [-90.0, -10.0],
+        [-80.0, -2.5],
+        [-70.0, 0.0],
+        [-60.0, 0.0],
+        [-40.0, 0.0],
+        [0.0, 0.0],
+        [50.0, 0.0],
+        [110.0, 0.0],
+    ];
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Side"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": fall}));
+    run(&mut s, "sketch.line", json!({"points": [[110, 0], [110, -60], [-104, -60], [-104, -28.9]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Side", "distance": 300, "direction": "symmetric", "body_name": "W", "operation": "new"}));
+    let mut plan = vec![[-100.0, -100.0], [0.0, -100.0], [0.0, -102.0], [100.0, -102.0]];
+    for k in 0..9 {
+        let y = if k % 2 == 0 { 100.0 } else { 90.0 };
+        plan.extend([[100.0 - 200.0 * f64::from(k) / 9.0, y], [100.0 - 200.0 * f64::from(k + 1) / 9.0, y]]);
+    }
+    assert_eq!(plan.len(), 22);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plan"}));
+    run(&mut s, "sketch.line", json!({"points": plan, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plan", "distance": 320, "direction": "symmetric", "operation": "intersect"}));
+    let (faces, [_, high]) = faces_and_heights(&mut s, "W");
+    assert!(faces == 24 && high < 0.2 && told_past(&s).is_none(), "{faces} faces up to {high}");
+    form_over(&mut s, 0);
+    let (faces, [_, high]) = faces_and_heights(&mut s, "W");
+    assert!(faces == 24 && high > 5.0, "{faces} faces up to {high}");
+    let told = told_past(&s).expect("a warning");
+    assert!(told.contains("the surface runs"), "{told}");
 }
 
 /// `patch-steep-corner-0.75.0.sc`, saved by SolidCraft 0.75.0: walls on the loop above and the patch
