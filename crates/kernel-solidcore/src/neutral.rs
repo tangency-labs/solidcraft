@@ -4,7 +4,8 @@
 //!
 //! What crosses exactly, both ways: planes, cylinders, cones, spheres, ring tori, NURBS and
 //! revolutions; lines, circles, ellipses, polylines and NURBS curves; solids with their voids,
-//! several solids, sheets; each vertex's and edge's tolerance, and a face's where its net stands
+//! several solids, sheets; wire edges, beside faces or in shells of their own, and free vertices;
+//! each vertex's and edge's tolerance, and a face's where its net stands
 //! farther off its definition than the body's tolerance. Pcurves cross where the model's chart is
 //! the record's own (u, v) up to an affine map: on planes and NURBS surfaces.
 //!
@@ -27,12 +28,16 @@
 //! and a round whose net is exactly a plane, cylinder, cone, sphere, torus or ball patch is that
 //! surface. They cross as what the record says they are.
 //!
-//! Wire edges, free vertices and wire bodies are refused by name: solidcore's assembly stage makes
-//! bodies of faces.
+//! Wire edges and free vertices in a solid's material cross with that solid; the others are written
+//! as a wire body and a general one. A free vertex has no id at this seam, which names faces and
+//! edges; it is in the model with its place and tolerance. A model with no face at all is refused:
+//! a [`Body`](crate::Body) has at least one (`solid_record`), though the record could hold it. So
+//! is a wire edge without its parameters on a curve that is not a line.
 //!
 //! [`HandedOver::not_kept`]: solidcraft_kernel_api::HandedOver::not_kept
 //! [`NeutralBody::not_kept`]: solidcraft_kernel_api::NeutralBody::not_kept
 
+mod loose;
 mod read;
 mod write;
 

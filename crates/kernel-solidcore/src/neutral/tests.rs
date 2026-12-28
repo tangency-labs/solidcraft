@@ -7,10 +7,11 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use std::mem::discriminant;
 
 use cad_geom::det::DetMath;
-use solidcore_record::brep::{Curve, Surface};
+use solidcore_record::brep::{Curve, Edge, Frame, Shell, Surface, Vertex};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral as model};
+use solidcraft_kernel_services::brep::form;
 
 use super::{from_neutral, to_neutral};
 use crate::{Body, BoolOp, boolean, box_solid, cylinder, measure_mass};
@@ -229,12 +230,164 @@ fn an_island_in_a_void_stays_material() {
 
 #[test]
 fn a_sheet_stays_a_sheet() {
+    let (given, _) = round_trip("a flat sheet", &flat_sheet(), None, Some(100.0));
+    assert!(given.model.bodies.iter().all(|b| b.kind == model::BodyKind::Sheet));
+}
+
+/// The places and tolerances of [`with_wires`]: the wire on the faces rises 3 from a corner of
+/// them; a quarter circle of radius 2 about (20, 0, 0), held to `HELD`, runs on into a line 7
+/// long; a point stands alone, held to `POINT_HELD`.
+const HELD: f64 = 1e-3;
+const POINT_HELD: f64 = 2e-4;
+const ALONE: [f64; 3] = [30.0, 1.0, 2.0];
+
+/// `body` with a wire edge on its first face shell, a wire shell of two edges and a free vertex,
+/// both in region `region`.
+fn with_wires(body: &Body, region: usize) -> Body {
+    let mut b = body.record().clone();
+    let line = |a: [f64; 3], c: [f64; 3], vertices, tolerance| Edge {
+        curve: Curve::Line { start: a, end: c },
+        nurbs: None,
+        interval: [0.0, 1.0],
+        vertices,
+        tolerance,
+        uses: Vec::new(),
+    };
+    let (t, corner) = (b.tolerance, b.vertices[0].point);
+    let up = [corner[0], corner[1], corner[2] + 3.0];
+    let n = b.vertices.len() as u32;
+    let places = [(up, t), ([22.0, 0.0, 0.0], HELD), ([20.0, 2.0, 0.0], HELD), ([20.0, 2.0, 7.0], t), (ALONE, POINT_HELD)];
+    b.vertices.extend(places.map(|(point, tolerance)| Vertex { point, tolerance }));
+    let frame = Frame { origin: [20.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+    let (curve, _, form) = form::edge(&Curve::Circle { frame, radius: 2.0 }, [0.0, FRAC_PI_2], std::iter::empty(), t).unwrap();
+    let (nurbs, interval) = form.expect("a circle's form");
+    let e = b.edges.len() as u32;
+    b.edges.push(line(corner, up, [0, n], t));
+    b.edges.push(Edge { curve, nurbs: Some(nurbs), interval, vertices: [n + 1, n + 2], tolerance: HELD, uses: Vec::new() });
+    b.edges.push(line([20.0, 2.0, 0.0], [20.0, 2.0, 7.0], [n + 2, n + 3], t));
+    let Some(Shell::Faces { wires, .. }) = b.shells.first_mut() else { panic!("a shell of faces") };
+    wires.push(e);
+    let s = b.shells.len() as u32;
+    b.shells.push(Shell::Wire { edges: vec![e + 1, e + 2] });
+    b.shells.push(Shell::Vertex { vertex: n + 4 });
+    b.regions[region].shells.extend([s, s + 1]);
+    Body::from_record(b.canonical().unwrap().brep).unwrap()
+}
+
+/// `back` holds what [`with_wires`] added to `body`, against its originals.
+fn wires_crossed(what: &str, body: &Body, back: &HandedOver<Body>) {
+    let (was, is) = (body.record(), back.body.record());
+    let [on_faces, arc, line]: [usize; 3] =
+        (0..was.edges.len()).filter(|&e| was.edges[e].uses.is_empty()).collect::<Vec<_>>().try_into().expect("three wire edges");
+    let to = |e: usize| back.edges.iter().find(|(from, _)| *from == e as u64).expect("the wire edge's own").1 as u32;
+    let (on_faces, arc, line) = (to(on_faces), to(arc), to(line));
+    let at = |v: u32| is.vertices[v as usize].point;
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= LINEAR);
+
+    let embedded: Vec<u32> = is.shells.iter().flat_map(|s| if let Shell::Faces { wires, .. } = s { wires.clone() } else { Vec::new() }).collect();
+    assert_eq!(embedded, [on_faces], "{what}: the wire on the faces");
+    let [foot, top] = is.edges[on_faces as usize].vertices;
+    assert!(is.edges.iter().any(|e| !e.uses.is_empty() && e.vertices.contains(&foot)), "{what}: it ends at a vertex of the faces");
+    assert!(near(at(top), [at(foot)[0], at(foot)[1], at(foot)[2] + 3.0]), "{what}: 3 up from it");
+
+    let alone: Vec<&Vec<u32>> = is.shells.iter().filter_map(|s| if let Shell::Wire { edges } = s { Some(edges) } else { None }).collect();
+    assert_eq!(alone, [&vec![arc, line]], "{what}: one wire shell");
+    let [from, joint] = is.edges[arc as usize].vertices;
+    assert!(near(at(from), [22.0, 0.0, 0.0]) && near(at(joint), [20.0, 2.0, 0.0]), "{what}: the arc's ends");
+    assert!(matches!(&is.edges[arc as usize].curve, Curve::Circle { radius, .. } if (radius - 2.0).abs() <= LINEAR), "{what}: a circle");
+    assert_eq!(is.edges[line as usize].vertices[0], joint, "{what}: the line starts where the arc ends");
+    assert!(near(at(is.edges[line as usize].vertices[1]), [20.0, 2.0, 7.0]), "{what}: the line's end");
+    assert_eq!(is.edges[arc as usize].tolerance, HELD, "{what}: the arc's tolerance");
+    assert!([from, joint].iter().all(|&v| is.vertices[v as usize].tolerance >= HELD), "{what}: its ends'");
+
+    let free: Vec<u32> = is.shells.iter().filter_map(|s| if let Shell::Vertex { vertex } = s { Some(*vertex) } else { None }).collect();
+    assert_eq!(free.len(), 1, "{what}: one free vertex");
+    assert!(near(at(free[0]), ALONE), "{what}: where it stands");
+    assert_eq!(is.vertices[free[0] as usize].tolerance, POINT_HELD, "{what}: its tolerance");
+}
+
+fn flat_sheet() -> Body {
     // The block's top moved up by 1: a square of 10.
     let b = block();
     let top = (0..b.face_count()).find(|&f| b.face_centroid(f).unwrap().is_some_and(|(_, c)| c.z > 3.9)).expect("a top face");
-    let sheet = crate::offset_surface(&b, &[top], 1.0, 1e-3).unwrap();
-    let (given, _) = round_trip("a flat sheet", &sheet, None, Some(100.0));
-    assert!(given.model.bodies.iter().all(|b| b.kind == model::BodyKind::Sheet));
+    crate::offset_surface(&b, &[top], 1.0, 1e-3).unwrap()
+}
+
+#[test]
+fn wires_and_a_free_vertex_beside_a_sheet_cross() {
+    let body = with_wires(&flat_sheet(), 0);
+    let (given, back) = round_trip("a sheet with wires", &body, None, Some(100.0));
+    let kinds: Vec<_> = given.model.bodies.iter().map(|b| b.kind).collect();
+    assert_eq!(kinds, [model::BodyKind::Sheet, model::BodyKind::Wire, model::BodyKind::General]);
+    wires_crossed("a sheet with wires", &body, &back);
+}
+
+#[test]
+fn wires_and_a_free_vertex_in_a_solid_stay_in_its_region() {
+    let body = with_wires(&block(), 1);
+    let (given, back) = round_trip("a solid with wires", &body, Some(400.0), Some(360.0));
+    assert_eq!(given.model.bodies.len(), 1);
+    wires_crossed("a solid with wires", &body, &back);
+    // Its outer shell, the wire's and the point's.
+    assert_eq!(back.body.record().regions[1].shells.len(), 3);
+}
+
+#[test]
+fn a_sheet_beside_a_solid_is_not_left_out() {
+    let parts = [block(), flat_sheet()].map(|b| {
+        let brep = b.record().clone();
+        let (faces, edges) = (vec![None; brep.faces.len()], vec![None; brep.edges.len()]);
+        super::read::Read { brep, faces, edges }
+    });
+    let both = Body::from_record(super::read::side_by_side(parts.into()).unwrap().brep).unwrap();
+    assert_eq!(both.face_count(), 7);
+    let (given, _) = round_trip("a block under a sheet", &both, None, Some(360.0 + 100.0));
+    let kinds: Vec<_> = given.model.bodies.iter().map(|b| b.kind).collect();
+    assert_eq!(kinds, [model::BodyKind::Solid, model::BodyKind::Sheet]);
+}
+
+#[test]
+fn wires_that_cannot_be_read_are_refused_by_name() {
+    let given = to_neutral(&with_wires(&flat_sheet(), 0)).unwrap();
+    let refusal = |what: &str, spoil: &dyn Fn(&mut model::Model), says: &str| {
+        let mut bad = given.clone();
+        spoil(&mut bad.model);
+        let e = from_neutral(&bad).map(|_| ()).expect_err(what).to_string();
+        assert!(e.contains(says), "{what}: {e}");
+    };
+    let faceless = |m: &mut model::Model, kind| {
+        m.bodies.retain(|b| b.kind == kind);
+        m.faces.clear();
+    };
+    refusal("edges alone", &|m| faceless(m, model::BodyKind::Wire), "a body of edges or points alone");
+    refusal("a point alone", &|m| faceless(m, model::BodyKind::General), "a body of edges or points alone");
+    // The wire shell is the second written, the free vertex's the third.
+    let twice = |m: &mut model::Model| {
+        let e = m.shells[1].wire_edges[0].clone();
+        m.shells[1].wire_edges.push(e);
+    };
+    refusal("a wire listed twice", &twice, "listed twice");
+    let arc_of = |m: &model::Model| {
+        let id = &m.shells[1].wire_edges[0];
+        m.edges.iter().position(|e| e.id == *id).unwrap()
+    };
+    let no_interval = |m: &mut model::Model| {
+        let e = arc_of(m);
+        let model::EdgeCarrier::Bounded { curve, .. } = m.edges[e].carrier.clone() else { panic!("a bounded edge") };
+        m.edges[e].carrier = model::EdgeCarrier::Curve(curve);
+    };
+    refusal("an arc without its parameters", &no_interval, "without its parameters");
+    let no_curve = |m: &mut model::Model| {
+        let e = arc_of(m);
+        m.edges[e].carrier = model::EdgeCarrier::Free;
+    };
+    refusal("an edge without a curve", &no_curve, "without a curve");
+    let far = |m: &mut model::Model| {
+        let v = m.edges[arc_of(m)].start.clone();
+        m.vertices.iter_mut().find(|x| x.id == v).unwrap().point[0] += 5.0;
+    };
+    refusal("a vertex far off its edge", &far, "off its end");
+    refusal("an empty shell", &|m| m.shells[2].free_vertices.clear(), "has nothing in it");
 }
 
 #[test]
@@ -495,9 +648,9 @@ fn what_cannot_be_read_is_refused_by_name() {
         let e = from_neutral(&bad).map(|_| ()).expect_err(what).to_string();
         assert!(e.contains(says), "{what}: {e}");
     };
-    refusal("a wire body", &|m| m.bodies[0].kind = model::BodyKind::Wire, "a wire body");
-    refusal("a wire edge", &|m| m.shells[0].wire_edges.push("e0".into()), "the wire edge e0");
-    refusal("a free vertex", &|m| m.shells[0].free_vertices.push("v0".into()), "the free vertex v0");
+    refusal("a wire body with faces", &|m| m.bodies[0].kind = model::BodyKind::Wire, "of a wire body has faces");
+    refusal("a wire edge on a face", &|m| m.shells[0].wire_edges.push("e0".into()), "it bounds a face (wire edge e0)");
+    refusal("a free vertex on a face", &|m| m.shells[0].free_vertices.push("v0".into()), "the free vertex v0 bounds an edge or a face");
     refusal("a kind of its own", &|m| m.surfaces[0].carrier = model::SurfaceCarrier::Other { kind: "helicoid".into() }, "a helicoid");
     refusal("a missing surface", &|m| m.faces[0].surface = "nowhere".into(), "no surface nowhere");
     refusal("two faces of one name", &|m| m.faces[1].id = m.faces[0].id.clone(), "are named f0");

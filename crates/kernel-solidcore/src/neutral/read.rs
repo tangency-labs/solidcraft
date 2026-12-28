@@ -3,7 +3,8 @@
 //! Each region of each model body is assembled on its own by solidcore's assembly stage
 //! ([`solidcore_step::assembly`]), the code every body read from a file goes through (seams,
 //! NURBS forms, tolerances measured on the geometry, the pcurves it lacks, the canonical order),
-//! and the regions are then one record side by side. Each record face and edge says which model
+//! and the regions are then one record side by side. Wire edges and free vertices, which that
+//! stage has no entry for, are added to the region's record after it ([`super::loose`]). Each record face and edge says which model
 //! face or edge it came from, so the giver's ids come back against the record's, and one that was
 //! split or made on the way is listed as such.
 //!
@@ -14,8 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use solidcore_record::brep::part::compound;
-use solidcore_record::brep::{Brep, Curve, Curve2, Frame, MAX_SHELLS, Surface};
+use solidcore_record::brep::{Brep, Curve, Curve2, Frame, Loop, MAX_SHELLS, Region, Shell, Surface, VERSION};
 use solidcore_step::assembly::{
     Assembly, Bound, Kind, Solid, SweptSurface, hyperbola_curve, parabola_curve, periodic_edge, spline_curve, spline_surface,
 };
@@ -23,6 +23,7 @@ use solidcore_step::topology::{MAX_BOUNDS, MAX_FACES, MAX_FIT_TOLERANCE, MAX_LOO
 use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason};
 
+use super::loose::{Loose, nothing};
 use super::{P3, along, cross, dot, unit};
 use crate::body::Body;
 use crate::placement::{Rigid, moved};
@@ -33,7 +34,7 @@ const MAX_PLACEMENTS: usize = 16;
 /// How far a pcurve's ends may be from its edge's, of the interval's size, and be the edge's own.
 const SAME_INTERVAL: f64 = 1e-9;
 
-fn refused(what: impl std::fmt::Display) -> KernelError {
+pub(super) fn refused(what: impl std::fmt::Display) -> KernelError {
     KernelError::Invalid(format!("reading the neutral model: {what}"))
 }
 
@@ -46,7 +47,7 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
     if let Some(f) = given.model.faces.iter().find(|f| !listed.contains(f.id.as_str())) {
         return Err(refused(format!("face {} is listed by no shell", f.id)));
     }
-    let mut parts: Vec<Solid> = Vec::new();
+    let mut parts = Vec::new();
     let mut used = Used::default();
     let mut extrusions = Vec::new();
     for b in &given.model.bodies {
@@ -56,7 +57,13 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
     if let Some(f) = given.model.faces.iter().find(|f| !used.faces.contains(f.id.as_str())) {
         return Err(refused(format!("face {} is in no body", f.id)));
     }
-    let (record, faces, edges) = joined(parts)?;
+    if parts.is_empty() {
+        return Err(refused("no body in it"));
+    }
+    let Read { brep: record, faces, edges } = side_by_side(parts)?;
+    if record.faces.is_empty() {
+        return Err(refused("a body of edges or points alone, and a body here has at least one face"));
+    }
     let of_faces = originals(&given.faces, &r.ids.faces, "face")?;
     let of_edges = originals(&given.edges, &r.ids.edges, "edge")?;
     let (faces, made_faces) = against(&faces, &of_faces);
@@ -81,38 +88,90 @@ fn in_body(id: &str, e: KernelError) -> KernelError {
     }
 }
 
-/// The parts' records side by side, with the model index each face and edge came from (`None`:
-/// the assembly made it).
-type Joined = (Brep, Vec<Option<usize>>, Vec<Option<usize>>);
+/// A record read, with the model index each of its faces and edges came from (`None`: the
+/// assembly made it).
+pub(super) struct Read {
+    pub(super) brep: Brep,
+    pub(super) faces: Vec<Option<usize>>,
+    pub(super) edges: Vec<Option<usize>>,
+}
 
-fn joined(parts: Vec<Solid>) -> Result<Joined> {
-    let mut faces = Vec::new();
-    let mut edges = Vec::new();
-    for p in &parts {
-        faces.extend(p.face_origin.iter().map(|&o| usize::try_from(o).ok()));
-        if p.edge_origin.len() == p.brep.edges.len() {
-            edges.extend(p.edge_origin.iter().map(|o| o.and_then(|o| usize::try_from(o).ok())));
-        } else {
-            // The assembly rebuilt the edges and does not say which each is.
-            edges.extend(std::iter::repeat_n(None, p.brep.edges.len()));
-        }
+impl Read {
+    fn of(p: Solid) -> Read {
         for note in &p.notes {
             log::debug!("a body read from the neutral model: {note}");
         }
+        let edges = if p.edge_origin.len() == p.brep.edges.len() {
+            p.edge_origin.iter().map(|o| o.and_then(|o| usize::try_from(o).ok())).collect()
+        } else {
+            // The assembly rebuilt the edges and does not say which each is.
+            vec![None; p.brep.edges.len()]
+        };
+        Read { faces: p.face_origin.iter().map(|&o| usize::try_from(o).ok()).collect(), edges, brep: p.brep }
     }
-    match parts.len() {
-        0 => Err(refused("no body in it")),
-        1 => {
-            let part = parts.into_iter().next().ok_or_else(|| refused("no body in it"))?;
-            Ok((part.brep, faces, edges))
-        }
-        _ => {
-            let part = compound(&parts.iter().map(|p| &p.brep).collect::<Vec<_>>()).map_err(|e| refused(format!("its bodies side by side: {e}")))?;
-            let pick = |of: &[u32], from: &[Option<usize>]| of.iter().map(|&i| from.get(i as usize).copied().flatten()).collect();
-            let (faces, edges) = (pick(&part.faces, &faces), pick(&part.edges, &edges));
-            Ok((part.brep, faces, edges))
-        }
+}
+
+/// The parts as one record, every shell of each kept. (`solidcore_record`'s `compound` keeps the
+/// material regions alone: a sheet, wire or point beside a solid is not in what it returns.)
+pub(super) fn side_by_side(mut parts: Vec<Read>) -> Result<Read> {
+    if parts.len() == 1
+        && let Some(part) = parts.pop()
+    {
+        return Ok(part);
     }
+    let mut all = Brep {
+        version: VERSION,
+        tolerance: parts.iter().map(|p| p.brep.tolerance).fold(0.0, f64::max),
+        regions: vec![Region { shells: Vec::new(), void: false }],
+        shells: Vec::new(),
+        faces: Vec::new(),
+        edges: Vec::new(),
+        vertices: Vec::new(),
+    };
+    let (mut faces, mut edges) = (Vec::new(), Vec::new());
+    for Read { brep, faces: from_faces, edges: from_edges } in parts {
+        let next = |n: usize| u32::try_from(n).map_err(|_| refused("more items than a record holds"));
+        let (s0, f0, e0, v0) = (next(all.shells.len())?, next(all.faces.len())?, next(all.edges.len())?, next(all.vertices.len())?);
+        for (r, mut region) in brep.regions.into_iter().enumerate() {
+            region.shells.iter_mut().for_each(|s| *s += s0);
+            if r > 0 {
+                all.regions.push(region);
+            } else if let Some(around) = all.regions.first_mut() {
+                around.shells.extend(region.shells);
+            }
+        }
+        for mut shell in brep.shells {
+            match &mut shell {
+                Shell::Faces { faces, wires } => {
+                    faces.iter_mut().for_each(|f| f.face += f0);
+                    wires.iter_mut().for_each(|e| *e += e0);
+                }
+                Shell::Wire { edges } => edges.iter_mut().for_each(|e| *e += e0),
+                Shell::Vertex { vertex } => *vertex += v0,
+            }
+            all.shells.push(shell);
+        }
+        for mut face in brep.faces {
+            for l in &mut face.loops {
+                match l {
+                    Loop::Edges { edges } => edges.iter_mut().for_each(|u| u.edge += e0),
+                    Loop::Vertex { vertex } => *vertex += v0,
+                }
+            }
+            all.faces.push(face);
+        }
+        for mut edge in brep.edges {
+            edge.vertices = edge.vertices.map(|v| v + v0);
+            edge.uses.iter_mut().for_each(|u| u.face += f0);
+            all.edges.push(edge);
+        }
+        all.vertices.extend(brep.vertices);
+        faces.extend(from_faces);
+        edges.extend(from_edges);
+    }
+    let part = all.canonical().map_err(|e| refused(format!("its bodies side by side: {e}")))?;
+    let of = |from: &[Option<usize>], now: &[u32]| now.iter().map(|&i| from.get(i as usize).copied().flatten()).collect();
+    Ok(Read { faces: of(&faces, &part.faces), edges: of(&edges, &part.edges), brep: part.brep })
 }
 
 /// The giver's id of each model item, by model index.
@@ -141,7 +200,7 @@ fn against(from: &[Option<usize>], originals: &HashMap<usize, u64>) -> (Vec<(u64
 }
 
 /// One kind of the model's things by id.
-struct Ids<'m> {
+pub(super) struct Ids<'m> {
     what: &'static str,
     at: HashMap<&'m str, usize>,
 }
@@ -157,36 +216,38 @@ impl<'m> Ids<'m> {
         Ok(Ids { what, at })
     }
 
-    fn get(&self, id: &str) -> Result<usize> {
+    pub(super) fn get(&self, id: &str) -> Result<usize> {
         self.at.get(id).copied().ok_or_else(|| refused(format!("no {} {id}", self.what)))
     }
 
-    fn of<'a, T>(&self, items: &'a [T], id: &str) -> Result<(usize, &'a T)> {
+    pub(super) fn of<'a, T>(&self, items: &'a [T], id: &str) -> Result<(usize, &'a T)> {
         let i = self.get(id)?;
         items.get(i).map(|x| (i, x)).ok_or_else(|| refused(format!("no {} {id}", self.what)))
     }
 }
 
-struct AllIds<'m> {
+pub(super) struct AllIds<'m> {
     regions: Ids<'m>,
     shells: Ids<'m>,
-    faces: Ids<'m>,
+    pub(super) faces: Ids<'m>,
     loops: Ids<'m>,
     coedges: Ids<'m>,
-    edges: Ids<'m>,
-    vertices: Ids<'m>,
+    pub(super) edges: Ids<'m>,
+    pub(super) vertices: Ids<'m>,
     curves: Ids<'m>,
     surfaces: Ids<'m>,
 }
 
 /// What has been listed so far: each thing has one owner, which lists it once.
 #[derive(Default)]
-struct Used<'m> {
+pub(super) struct Used<'m> {
     regions: HashSet<&'m str>,
     shells: HashSet<&'m str>,
     faces: HashSet<&'m str>,
     loops: HashSet<&'m str>,
     coedges: HashSet<&'m str>,
+    pub(super) wire_edges: HashSet<&'m str>,
+    pub(super) free_vertices: HashSet<&'m str>,
 }
 
 fn once<'m>(seen: &mut HashSet<&'m str>, what: &str, id: &'m str, owner: &str, lister: &str) -> Result<()> {
@@ -196,16 +257,16 @@ fn once<'m>(seen: &mut HashSet<&'m str>, what: &str, id: &'m str, owner: &str, l
     if seen.insert(id) { Ok(()) } else { Err(refused(format!("{what} {id} is listed twice"))) }
 }
 
-struct Reader<'m> {
-    m: &'m model::Model,
-    ids: AllIds<'m>,
+pub(super) struct Reader<'m> {
+    pub(super) m: &'m model::Model,
+    pub(super) ids: AllIds<'m>,
     /// One model unit in millimetres.
     mm: f64,
 }
 
 /// A curve as the record takes it, or a conic without end that needs its edge's interval.
 #[derive(Clone, Debug)]
-enum Carried {
+pub(super) enum Carried {
     Curve { curve: Curve, periodic: bool },
     Parabola { vertex: P3, axis: P3, x: P3, focal: f64 },
     Hyperbola { centre: P3, axis: P3, x: P3, radii: [f64; 2] },
@@ -235,7 +296,7 @@ enum EdgeIs {
 
 /// A parameter mapped: `scale t + shift`.
 #[derive(Clone, Copy, Debug)]
-struct Param {
+pub(super) struct Param {
     scale: f64,
     shift: f64,
 }
@@ -270,10 +331,7 @@ impl<'m> Reader<'m> {
     }
 
     /// Each region of `b`, read and placed.
-    fn body(&self, b: &'m model::Body, used: &mut Used<'m>, parts: &mut Vec<Solid>, extrusions: &mut Vec<usize>) -> Result<()> {
-        if b.kind == model::BodyKind::Wire {
-            return Err(refused("a wire body: solidcore's assembly makes bodies of faces, not of edges alone"));
-        }
+    fn body(&self, b: &'m model::Body, used: &mut Used<'m>, parts: &mut Vec<Read>, extrusions: &mut Vec<usize>) -> Result<()> {
         let place = b.placement.as_ref().map(|p| self.rigid(p, "the body's placement")).transpose()?;
         for id in &b.regions {
             let (_, region) = self.ids.regions.of(&self.m.regions, id)?;
@@ -301,7 +359,7 @@ impl<'m> Reader<'m> {
         Ok(t.max(MIN_TOLERANCE))
     }
 
-    fn region(&self, region: &'m model::Region, kind: model::BodyKind, used: &mut Used<'m>, extrusions: &mut Vec<usize>) -> Result<Solid> {
+    fn region(&self, region: &'m model::Region, kind: model::BodyKind, used: &mut Used<'m>, extrusions: &mut Vec<usize>) -> Result<Read> {
         if region.shells.len() > MAX_SHELLS {
             return Err(refused(format!("region {} has more than {MAX_SHELLS} shells", region.id)));
         }
@@ -309,31 +367,33 @@ impl<'m> Reader<'m> {
         for id in &region.shells {
             let (_, shell) = self.ids.shells.of(&self.m.shells, id)?;
             once(&mut used.shells, "shell", id, &shell.region, &region.id)?;
-            if let Some(e) = shell.wire_edges.first() {
-                return Err(refused(format!("shell {id} has the wire edge {e}: solidcore's assembly makes bodies of faces alone")));
+            if shell.faces.is_empty() && shell.wire_edges.is_empty() && shell.free_vertices.is_empty() {
+                return Err(refused(format!("shell {id} has nothing in it")));
             }
-            if let Some(v) = shell.free_vertices.first() {
-                return Err(refused(format!("shell {id} has the free vertex {v}: solidcore's assembly makes bodies of faces alone")));
-            }
-            if shell.faces.is_empty() {
-                return Err(refused(format!("shell {id} has no faces")));
+            if kind == model::BodyKind::Wire && !shell.faces.is_empty() {
+                return Err(refused(format!("shell {id} of a wire body has faces")));
             }
             if shell.faces.len() > MAX_FACES {
                 return Err(refused(format!("shell {id} has more than {MAX_FACES} faces")));
             }
             shells.push(shell);
         }
+        if kind == model::BodyKind::Solid && shells.first().is_none_or(|s| s.faces.is_empty()) {
+            return Err(refused(format!("region {} of a solid has no outer shell of faces", region.id)));
+        }
+        let loose = shells.iter().any(|s| !(s.wire_edges.is_empty() && s.free_vertices.is_empty()));
+        let tolerance = self.tolerance(&shells)?;
         let trims = solidcraft_smlib::pcurves::SmlibImportTrims;
         let mut b = Builder {
             r: self,
-            asm: Assembly::new(self.tolerance(&shells)?, Some(&trims)).cones_as_stored(),
+            asm: Assembly::new(tolerance, Some(&trims)).cones_as_stored(),
             vertices: HashMap::new(),
             one_with: HashMap::new(),
             edges: HashMap::new(),
         };
         b.join_collapsed(&shells)?;
         let mut made = Vec::with_capacity(shells.len());
-        for shell in &shells {
+        for shell in shells.iter().filter(|s| !s.faces.is_empty()) {
             let mut faces = Vec::with_capacity(shell.faces.len());
             for id in &shell.faces {
                 let (index, face) = self.ids.faces.of(&self.m.faces, id)?;
@@ -348,11 +408,20 @@ impl<'m> Reader<'m> {
             model::BodyKind::Sheet => Kind::Surface,
             model::BodyKind::General | model::BodyKind::Wire => Kind::General,
         };
-        b.asm.finish(0, String::new(), made, kind).map_err(refused)
+        // Every vertex joined to another, on that one itself.
+        for v in b.one_with.keys().copied().collect::<Vec<_>>() {
+            b.root(v);
+        }
+        let (one_with, vertices, edges) = (b.one_with, b.vertices, b.edges);
+        let read = if made.is_empty() { nothing(tolerance) } else { Read::of(b.asm.finish(0, String::new(), made, kind).map_err(refused)?) };
+        if !loose {
+            return Ok(read);
+        }
+        Loose::new(self, read, one_with, vertices.into_keys().collect(), edges.into_keys().collect())?.add(&shells, used)
     }
 
     /// A length of the model in millimetres: finite and not negative.
-    fn length(&self, x: f64, what: &str) -> Result<f64> {
+    pub(super) fn length(&self, x: f64, what: &str) -> Result<f64> {
         let l = x * self.mm;
         if l.is_finite() && l >= 0.0 { Ok(l) } else { Err(refused(format!("{what} is {x}"))) }
     }
@@ -363,7 +432,7 @@ impl<'m> Reader<'m> {
         if l > 0.0 { Ok(l) } else { Err(refused(format!("{what} is {x}"))) }
     }
 
-    fn point(&self, p: P3) -> Result<P3> {
+    pub(super) fn point(&self, p: P3) -> Result<P3> {
         let q = p.map(|x| x * self.mm);
         if q.iter().all(|x| x.is_finite()) { Ok(q) } else { Err(refused("a point that is not finite")) }
     }
@@ -388,7 +457,7 @@ impl<'m> Reader<'m> {
     }
 
     /// Curve `id`, or `None` for one of no length.
-    fn curve(&self, id: &str, depth: usize) -> Result<Option<Carried>> {
+    pub(super) fn curve(&self, id: &str, depth: usize) -> Result<Option<Carried>> {
         use model::CurveCarrier as From;
         let (_, c) = self.ids.curves.of(&self.m.curves, id)?;
         let whole = |curve| Some(Carried::Curve { curve, periodic: false });
@@ -441,6 +510,33 @@ impl<'m> Reader<'m> {
                 }
             }
             From::Other { kind } => return Err(refused(format!("curve {id} is a {kind}, which solidcore does not read"))),
+        })
+    }
+
+    /// A curve over an edge's `interval` on it as the record takes it, the interval there, and the
+    /// model's parameter as the record's (`None` where the record's edge is on another one).
+    pub(super) fn bounded(&self, carried: Carried, [a, b]: [f64; 2]) -> Result<(Curve, [f64; 2], Option<Param>)> {
+        if !(a.is_finite() && b.is_finite() && a < b) {
+            return Err(refused(format!("an edge from {a} to {b} on its curve")));
+        }
+        let (i, same) = ([a, b], Some(Param { scale: 1.0, shift: 0.0 }));
+        Ok(match carried {
+            // A line's parameter is its length in the model's unit; the record's runs 0 to 1.
+            Carried::Curve { curve: Curve::Line { start, end }, .. } => {
+                let d = super::sub(end, start);
+                let line = Curve::Line { start: along(start, d, a * self.mm), end: along(start, d, b * self.mm) };
+                (line, [0.0, 1.0], Some(Param { scale: 1.0 / (b - a), shift: -a / (b - a) }))
+            }
+            Carried::Curve { curve, periodic: true } => {
+                let (curve, i) = periodic_edge(curve, i).map_err(refused)?;
+                (curve, i, None)
+            }
+            Carried::Curve { curve, periodic: false } => {
+                let conic = matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. });
+                (curve, i, if conic { None } else { same })
+            }
+            Carried::Parabola { vertex, axis, x, focal } => (parabola_curve(vertex, axis, x, focal, i), i, same),
+            Carried::Hyperbola { centre, axis, x, radii } => (hyperbola_curve(centre, axis, x, radii, i), i, None),
         })
     }
 
@@ -527,7 +623,7 @@ impl<'m> Reader<'m> {
     }
 }
 
-fn named(what: &str, id: &str, e: KernelError) -> KernelError {
+pub(super) fn named(what: &str, id: &str, e: KernelError) -> KernelError {
     match e {
         KernelError::Invalid(m) => KernelError::Invalid(format!("{m} ({what} {id})")),
         other => other,
@@ -692,36 +788,15 @@ impl<'m> Builder<'_, 'm, '_> {
         interval: Option<[f64; 2]>,
         ends: [u32; 2],
     ) -> Result<(u32, bool, Option<(Param, [f64; 2])>)> {
-        if let Some([a, b]) = interval
-            && !(a.is_finite() && b.is_finite() && a < b)
-        {
-            return Err(refused(format!("an edge from {a} to {b} on its curve")));
-        }
-        let same = Param { scale: 1.0, shift: 0.0 };
-        let (curve, interval, param) = match (carried, interval) {
+        let Some(interval) = interval else {
             // Where the model gives no parameters, the vertices say where the edge is.
-            (Carried::Curve { curve, .. }, None) => {
-                let (e, along) = self.asm.add_edge_on(origin, curve, ends).map_err(refused)?;
-                return Ok((e, along, None));
-            }
-            (_, None) => return Err(refused("an edge on a parabola or hyperbola without its parameters")),
-            // A line's parameter is its length in the model's unit; the record's runs 0 to 1.
-            (Carried::Curve { curve: Curve::Line { start, end }, .. }, Some([a, b])) => {
-                let d = super::sub(end, start);
-                let line = Curve::Line { start: along(start, d, a * self.r.mm), end: along(start, d, b * self.r.mm) };
-                (line, [0.0, 1.0], Some(Param { scale: 1.0 / (b - a), shift: -a / (b - a) }))
-            }
-            (Carried::Curve { curve, periodic: true }, Some(i)) => {
-                let (curve, i) = periodic_edge(curve, i).map_err(refused)?;
-                (curve, i, None)
-            }
-            (Carried::Curve { curve, periodic: false }, Some(i)) => {
-                let conic = matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. });
-                (curve, i, (!conic).then_some(same))
-            }
-            (Carried::Parabola { vertex, axis, x, focal }, Some(i)) => (parabola_curve(vertex, axis, x, focal, i), i, Some(same)),
-            (Carried::Hyperbola { centre, axis, x, radii }, Some(i)) => (hyperbola_curve(centre, axis, x, radii, i), i, None),
+            let Carried::Curve { curve, .. } = carried else {
+                return Err(refused("an edge on a parabola or hyperbola without its parameters"));
+            };
+            let (e, along) = self.asm.add_edge_on(origin, curve, ends).map_err(refused)?;
+            return Ok((e, along, None));
         };
+        let (curve, interval, param) = self.r.bounded(carried, interval)?;
         let (e, along) = self.asm.add_edge(origin, curve, interval, ends).map_err(refused)?;
         Ok((e, along, param.map(|p| (p, interval))))
     }

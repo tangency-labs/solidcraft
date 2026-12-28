@@ -10,10 +10,14 @@
 //! with its carrier's normal, and its loops run counter-clockwise about it, so on the other side of
 //! the natural normal the record's loops are written reversed with each coedge's sense turned.
 
+use std::collections::{HashMap, HashSet};
+
 use solidcore_record::brep::blend::BlendDefinition;
-use solidcore_record::brep::{Brep, Curve, Edge, Face, Loop, Shell, Surface};
+use solidcore_record::brep::{Brep, Curve, Edge, Face, Loop, Region, Shell, Surface};
 use solidcore_step::geom;
-use solidcore_step::write::topology::{Map, as_form, curve as step_curve, layout, outer_loop, pcurve as step_pcurve, surface as step_surface};
+use solidcore_step::write::topology::{
+    Layout, Map, as_form, curve as step_curve, layout, outer_loop, pcurve as step_pcurve, surface as step_surface,
+};
 use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::{DefinitionKind, Item, NeutralBody, NotKept, NotKeptReason};
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
@@ -63,28 +67,39 @@ pub fn to_neutral(body: &Body) -> Result<NeutralBody> {
         faces: vec![false; b.faces.len()],
         not_kept: Vec::new(),
     };
-    for (s, shell) in b.shells.iter().enumerate() {
-        match shell {
-            Shell::Faces { wires, .. } if wires.is_empty() => {}
-            Shell::Faces { .. } => return Err(refused(format!("shell {s} has wire edges beside its faces"))),
-            Shell::Wire { .. } => return Err(refused(format!("shell {s} is of wire edges alone"))),
-            Shell::Vertex { .. } => return Err(refused(format!("shell {s} is a free vertex"))),
-        }
-    }
-    let layout = layout(b).map_err(plain)?;
+    let layout = faces_layout(b)?;
+    // A wire or point in a solid's material goes with the solid; any other is a body of its own.
+    let faceless = |s: &u32| matches!(b.shells.get(*s as usize), Some(Shell::Wire { .. } | Shell::Vertex { .. }));
+    let material: HashMap<u32, &Region> = b.regions.iter().skip(1).filter(|r| !r.void).filter_map(|r| Some((*r.shells.first()?, r))).collect();
+    let mut inside = HashSet::new();
     for solid in &layout.solids {
-        let shells: Vec<u32> = std::iter::once(solid.outer).chain(solid.voids.iter().copied()).collect();
+        let within: Vec<u32> = material.get(&solid.outer).into_iter().flat_map(|r| &r.shells).copied().filter(faceless).collect();
+        let shells: Vec<u32> = std::iter::once(solid.outer).chain(solid.voids.iter().copied()).chain(within.iter().copied()).collect();
+        inside.extend(within);
         w.body(model::BodyKind::Solid, &shells)?;
     }
     let sheets: Vec<u32> = layout.sheets.iter().chain(&layout.closed_sheets).copied().collect();
     if !sheets.is_empty() {
         w.body(model::BodyKind::Sheet, &sheets)?;
     }
+    let (mut wires, mut points) = (Vec::new(), Vec::new());
+    for (s, shell) in (0_u32..).zip(&b.shells).filter(|(s, _)| !inside.contains(s)) {
+        match shell {
+            Shell::Faces { .. } => {}
+            Shell::Wire { .. } => wires.push(s),
+            Shell::Vertex { .. } => points.push(s),
+        }
+    }
+    for (kind, shells) in [(model::BodyKind::Wire, wires), (model::BodyKind::General, points)] {
+        if !shells.is_empty() {
+            w.body(kind, &shells)?;
+        }
+    }
     if let Some(f) = w.faces.iter().position(|written| !written) {
         return Err(refused(format!("face {f} is in no solid and no sheet")));
     }
     if let Some(e) = w.edges.iter().position(Option::is_none) {
-        return Err(refused(format!("edge {e} bounds no face")));
+        return Err(refused(format!("edge {e} bounds no face and is in no shell")));
     }
     w.not_kept.sort_by_key(|n| n.item);
     Ok(NeutralBody {
@@ -93,6 +108,31 @@ pub fn to_neutral(body: &Body) -> Result<NeutralBody> {
         edges: (0..b.edges.len()).map(|e| (e as u64, edge_id(e))).collect(),
         not_kept: w.not_kept,
     })
+}
+
+/// The record's solids and sheets, by its own shell indices. The STEP writer's layout refuses a
+/// record with wire and vertex shells, so it is asked about the face shells alone.
+fn faces_layout(b: &Brep) -> Result<Layout> {
+    let kept: Vec<u32> = (0_u32..).zip(&b.shells).filter(|(_, s)| matches!(s, Shell::Faces { .. })).map(|(i, _)| i).collect();
+    if kept.len() == b.shells.len() {
+        return layout(b).map_err(plain);
+    }
+    let now: HashMap<u32, u32> = kept.iter().copied().zip(0..).collect();
+    let faces = Brep {
+        version: b.version,
+        tolerance: b.tolerance,
+        regions: b.regions.iter().map(|r| Region { shells: r.shells.iter().filter_map(|s| now.get(s).copied()).collect(), void: r.void }).collect(),
+        shells: kept.iter().filter_map(|&s| b.shells.get(s as usize).cloned()).collect(),
+        faces: Vec::new(),
+        edges: Vec::new(),
+        vertices: Vec::new(),
+    };
+    let mut layout = layout(&faces).map_err(plain)?;
+    let solids = layout.solids.iter_mut().flat_map(|s| std::iter::once(&mut s.outer).chain(&mut s.voids));
+    for s in solids.chain(&mut layout.sheets).chain(&mut layout.closed_sheets) {
+        *s = *slot(&kept, *s, "shell")?;
+    }
+    Ok(layout)
 }
 
 fn face_id(f: usize) -> String {
@@ -190,19 +230,25 @@ impl Writer<'_> {
 
     fn shell(&mut self, s: u32, region: &str) -> Result<()> {
         let b = self.b;
-        let Shell::Faces { faces, .. } = slot(&b.shells, s, "shell")? else {
-            return Err(refused(format!("shell {s} has no faces")));
+        let (faces, wires, free) = match slot(&b.shells, s, "shell")? {
+            Shell::Faces { faces, wires } => (faces.as_slice(), wires.as_slice(), None),
+            Shell::Wire { edges } => (&[][..], edges.as_slice(), None),
+            Shell::Vertex { vertex } => (&[][..], &[][..], Some(*vertex)),
         };
         let id = format!("sh{s}");
         for f in faces {
             self.face(f.face, f.forward, &id)?;
         }
+        for &e in wires {
+            self.edge(e)?;
+        }
+        let free_vertices = free.map(|v| self.vertex(v)).transpose()?.into_iter().collect();
         self.model.shells.push(model::Shell {
             id,
             region: region.to_owned(),
             faces: faces.iter().map(|f| face_id(f.face as usize)).collect(),
-            wire_edges: Vec::new(),
-            free_vertices: Vec::new(),
+            wire_edges: wires.iter().map(|&e| edge_id(e as usize)).collect(),
+            free_vertices,
         });
         Ok(())
     }

@@ -25,13 +25,14 @@ pub use scx_cadir_model as neutral;
 /// A body written in the neutral model ([`HeldBody::to_neutral`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NeutralBody {
-    /// The model: this body alone, a model body for each of its solids and one for its sheets.
+    /// The model: this body alone, a model body for each of its solids, one for its sheets, one for
+    /// its wire edges in no solid and one for its free vertices.
     pub model: neutral::Model,
     /// Each face of the body, by its id in [`HeldBody::topology`], with the id of the model face
     /// it is written as. One to one.
     pub faces: Vec<(u64, String)>,
-    /// Each edge of the body, by its id in [`HeldBody::topology`], with the id of the model edge
-    /// it is written as. One to one.
+    /// Each edge of the body, wire edges too, by its id in [`HeldBody::topology`], with the id of
+    /// the model edge it is written as. One to one.
     pub edges: Vec<(u64, String)>,
     /// What the model does not hold of the body, by the body's own ids.
     pub not_kept: Vec<NotKept>,
@@ -93,7 +94,8 @@ fn repeated(pairs: &[(u64, u64)]) -> Vec<u64> {
 
 /// A face or edge that did not cross whole: its geometry did, as a net or a curve within the
 /// tolerance the model states for it, or as itself on another parameter
-/// ([`NotKeptReason::FormParameters`]).
+/// ([`NotKeptReason::FormParameters`]). A wire edge is an edge here like any other. A free vertex
+/// is never listed: it is its point and tolerance, and both cross.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotKept {
     /// The face or edge, by its id in the original body.
