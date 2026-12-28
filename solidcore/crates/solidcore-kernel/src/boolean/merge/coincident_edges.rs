@@ -347,78 +347,6 @@ fn joins(e: Option<(VertexId, VertexId)>, (a, z): (VertexId, VertexId)) -> bool 
     e == Some((a, z)) || e == Some((z, a))
 }
 
-/// How far the convex hull of `hull` (each point with its coordinate error) reaches from the
-/// segment between two points (likewise), every rounding included; `None` for a segment of
-/// zero length and for numbers not finite. The distance to a segment is convex, so its largest
-/// value over the hull is at one of the points.
-fn hull_from_segment(hull: &[(Point3, f64)], segment: [(Point3, f64); 2]) -> Option<f64> {
-    let [(s0, e0), (s1, e1)] = segment;
-    let size = |p: Point3| p.x.abs().max(p.y.abs()).max(p.z.abs());
-    let e_seg = e0.max(e1);
-    let v = s1 - s0;
-    let vv = v.dot(v);
-    if vv.is_nan() || vv <= 0.0 || hull.is_empty() {
-        return None;
-    }
-    let mut d1 = 0.0_f64;
-    for &(h, e) in hull {
-        let t = ((h - s0).dot(v) / vv).clamp(0.0, 1.0);
-        let foot = s0 + v * t;
-        // the computed foot is a point of the true segment to within the segment's error and
-        // the rounding of its four operations on coordinates of size `m`
-        let m = size(s0).max(size(s1)).max(size(h));
-        let d = (h.distance(foot) + 2.0 * (e + e_seg) + 2.0 * gamma(8) * m) * (1.0 + gamma(4));
-        if !d.is_finite() {
-            return None;
-        }
-        d1 = d1.max(d);
-    }
-    Some(d1)
-}
-
-/// A bound on how far `a` over `ia` parts from `b` over `ib`, every rounding included: every point
-/// of the one that is not a line lies within it of the other. That bounds the line's points too
-/// only where the two stretches' ends lie by each other. `None` for a pair with no bound.
-///
-/// Two curves are bounded by [`coincidence_bound`] or through the chord of either, whichever is
-/// less: each point of the one is within `d1` of the other's chord, and each point of that chord
-/// within `d2` of the other, whose projection onto the chord runs from end to end, so `d1 + d2`
-/// bounds the pair. That is what a straight edge written as a spline needs.
-///
-/// [`coincidence_bound`]: crate::boolean::api_brep::coincidence_bound
-pub(crate) fn certified_parting(a: &Curve, ia: &Extent1d, b: &Curve, ib: &Extent1d) -> Option<f64> {
-    let whole = crate::boolean::api_brep::coincidence_bound;
-    let (ha, hb) = (a.piece_hull_points(ia), b.piece_hull_points(ib));
-    let through_chord = |curve: &[(Point3, f64)], other: &[(Point3, f64)]| {
-        let chord = [*other.first()?, *other.last()?];
-        let (d1, d2) = (
-            hull_from_segment(curve, chord)?,
-            hull_from_segment(other, chord)?,
-        );
-        Some((d1 + d2) * (1.0 + gamma(1)))
-    };
-    let lines = [a, b].map(|c| matches!(c.kind(), CurveKind::Line(_)));
-    match (lines, ha, hb) {
-        // (a line is its own chord)
-        ([true, _], Some(ha), Some(hb)) => {
-            hull_from_segment(&hb, <[(Point3, f64); 2]>::try_from(ha).ok()?)
-        }
-        ([_, true], Some(ha), Some(hb)) => {
-            hull_from_segment(&ha, <[(Point3, f64); 2]>::try_from(hb).ok()?)
-        }
-        ([false, false], Some(ha), Some(hb)) => [
-            whole(a, ia, b, ib),
-            through_chord(&ha, &hb),
-            through_chord(&hb, &ha),
-        ]
-        .into_iter()
-        .flatten()
-        .reduce(f64::min),
-        ([false, false], ..) => whole(a, ia, b, ib),
-        _ => None,
-    }
-}
-
 /// A bound `d` on the Hausdorff distance between `a` over `ia` and `b` over `ib`, every
 /// rounding included, when one of them is a line; `reversed` when `a`'s start meets `b`'s
 /// end. `None` when neither is a line, when the other has no certain hull
@@ -450,11 +378,29 @@ pub fn certified_line_gap(
     } else {
         return None;
     };
-    let segment = <[(Point3, f64); 2]>::try_from(line.piece_hull_points(il)?).ok()?;
-    let [(s0, e0), (s1, e1)] = segment;
+    let [(s0, e0), (s1, e1)] = <[(Point3, f64); 2]>::try_from(line.piece_hull_points(il)?).ok()?;
     let hull = curve.piece_hull_points(ic)?;
     let (first, last) = (hull.first()?, hull.last()?);
-    let d1 = hull_from_segment(&hull, segment)?;
+    let size = |p: Point3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+    let e_seg = e0.max(e1);
+    let v = s1 - s0;
+    let vv = v.dot(v);
+    if vv.is_nan() || vv <= 0.0 {
+        return None;
+    }
+    let mut d1 = 0.0_f64;
+    for &(h, e) in &hull {
+        let t = ((h - s0).dot(v) / vv).clamp(0.0, 1.0);
+        let foot = s0 + v * t;
+        // the computed foot is a point of the true segment to within the segment's error and
+        // the rounding of its four operations on coordinates of size `m`
+        let m = size(s0).max(size(s1)).max(size(h));
+        let d = (h.distance(foot) + 2.0 * (e + e_seg) + 2.0 * gamma(8) * m) * (1.0 + gamma(4));
+        if !d.is_finite() {
+            return None;
+        }
+        d1 = d1.max(d);
+    }
     // a line's own start meets the curve's start unless reversed (whichever of a, b it is)
     let (near0, near1) = if reversed {
         (last, first)
@@ -462,7 +408,7 @@ pub fn certified_line_gap(
         (first, last)
     };
     let gap = |p: &(Point3, f64), s: Point3, es: f64| {
-        let m = p.0.max_dimension().max(s.max_dimension());
+        let m = size(p.0).max(size(s));
         (p.0.distance(s) + 2.0 * (p.1 + es) + 2.0 * gamma(2) * m) * (1.0 + gamma(4))
     };
     let g = gap(near0, s0, e0).max(gap(near1, s1, e1));
