@@ -2343,16 +2343,21 @@ impl OriginFailures {
     }
 }
 
+/// What [`OriginFrames`] keeps for an origin: its frame, or the components of the bodies it was found on,
+/// for one found on another component's.
+type KeptFrame = std::result::Result<Mat, Vec<u64>>;
+
 /// The frames joint origins on a face, an edge or a round face resolved to, kept so that solving
 /// the joints again (a drive, a drag) does not search the bodies' triangles again for an origin
 /// whose bodies did not change. An entry is keyed by the origin's definition, its component and
 /// the identity ([`ModelBody::geometry_key`]), owner and offset of every body of the component, so
 /// a body that changed finds none, and copies of a state may share one. An origin whose face was
-/// looked for on every body of the model has no frame under that key (`None`): its frame is under
-/// the key of all the bodies.
+/// looked for on every body of the model has no frame under that key, but the components of the
+/// bodies it was found on (`Err`): its frame is under the key of all the bodies and where those
+/// components stand.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OriginFrames {
-    found: Arc<std::sync::Mutex<std::collections::HashMap<(String, u64, Vec<u64>), (Option<Mat>, Vec<Body>)>>>,
+    found: Arc<std::sync::Mutex<std::collections::HashMap<(String, u64, Vec<u64>), (KeptFrame, Vec<Body>)>>>,
     /// How many origins were resolved from the bodies (not found here).
     resolved: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -2361,14 +2366,14 @@ impl OriginFrames {
     /// Most frames kept; past it all are dropped, as the contact meshes' cache does.
     const MAX: usize = 1 << 14;
 
-    /// What was kept for `key` (`Some(None)`: the frame is under all the bodies), if the bodies it
+    /// What was kept for `key`, if the bodies it
     /// was found on are still the very same bodies as `bodies`: `ModelBody::body` is public, so a
     /// body replaced in place keeps its [`ModelBody::geometry_key`] and must not be answered from
     /// the old geometry.
-    pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), bodies: &[Body]) -> Option<Option<Mat>> {
+    pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), bodies: &[Body]) -> Option<KeptFrame> {
         let found = self.found.lock().ok()?;
         let (frame, kept) = found.get(key)?;
-        (kept.len() == bodies.len() && kept.iter().zip(bodies).all(|(a, b)| a.same(b))).then_some(*frame)
+        (kept.len() == bodies.len() && kept.iter().zip(bodies).all(|(a, b)| a.same(b))).then(|| frame.clone())
     }
 
     /// Count one origin resolved from the bodies, kept or not.
@@ -2376,7 +2381,7 @@ impl OriginFrames {
         self.resolved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    pub(crate) fn put(&self, key: (String, u64, Vec<u64>), frame: Option<Mat>, bodies: Vec<Body>) {
+    pub(crate) fn put(&self, key: (String, u64, Vec<u64>), frame: KeptFrame, bodies: Vec<Body>) {
         if let Ok(mut found) = self.found.lock() {
             if found.len() >= Self::MAX {
                 found.clear();
