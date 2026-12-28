@@ -77,12 +77,17 @@ fn a_round_along_an_ellipse_cut_plate_saved_by_0_71_0_rebuilds_with_the_right_vo
     let right = rounded_ellipse_plate(5.0, 1.0);
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
-    let saved = volume(&mut s);
+    let counts = |s: &mut Session| {
+        let total = run(s, "inspect.measure", json!({}))["total"].clone();
+        ["faces", "edges", "vertices"].map(|what| total[what].as_u64().unwrap())
+    };
+    let (saved, parts) = (volume(&mut s), counts(&mut s));
     assert!((saved - 742.8152).abs() < 1e-4, "shown as saved: {saved}");
     let said = s.settle_recheck(true);
     assert!(said.is_empty() && !s.is_dirty(), "the same body within its tolerance: {said:?}");
     let rebuilt = volume(&mut s);
     assert!(rel(rebuilt, right) < 2e-7, "{rebuilt} against {right}");
+    assert_eq!(counts(&mut s), parts, "the faces, edges and vertices it was saved with");
 }
 
 /// #39533: a thickened plate whose corner arcs run through points given to four decimals takes a
