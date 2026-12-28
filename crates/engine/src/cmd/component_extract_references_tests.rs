@@ -60,7 +60,7 @@ fn projected_where_it_was(b: &ModelBody, link: &solidcraft_sketch::Link, at: [f6
             kept.sort();
             assert_eq!((kept, 4), (round, link.curve_edges.len()), "{link:?}");
         }
-        (None, Some(edge), None) => assert_eq!([edge.clone()], edge_names_at(b, &[at])[..], "{link:?}"),
+        (None, Some(edge), None) => assert_eq!(std::slice::from_ref(edge), edge_names_at(b, &[at]), "{link:?}"),
         (None, None, Some(vertex)) => assert_eq!(*vertex, vertex_names(b)[vertex_index_at(b, at).unwrap()], "{link:?}"),
         _ => panic!("{link:?}"),
     }
@@ -279,7 +279,7 @@ fn what_is_kept_on_a_standard_parts_faces_follows_change_part_size() {
             let i = solidcraft_doc::appearance::face_index_at(b, Vec3::new(0.0, height * 0.6, height)).unwrap();
             face_names(b)[i].clone()
         };
-        assert_eq!(coloured(&s, "Body1"), [now.clone()], "{change}");
+        assert_eq!(coloured(&s, "Body1"), std::slice::from_ref(&now), "{change}");
         assert_ne!(before, [now], "{change}: the features were built again");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((read(&mut s), coloured(&s, "Body1")), (all_ok(4), before), "{change}: undone");
