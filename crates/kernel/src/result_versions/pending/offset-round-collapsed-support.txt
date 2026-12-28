@@ -1,1 +1,0 @@
-offset: an analytic round keeps its exact parallel surface when its rolling-ball support collapses, without a definition on the vanished support (#33240)

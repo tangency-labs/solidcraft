@@ -18,6 +18,78 @@ fn dropped_fields_are_named_and_put_back() {
     assert_eq!(said.notice(), "Saved by a newer App (format 9, this version reads up to 8). If something's missing, update.");
 }
 
+/// #38887: a section this build leaves out while it is empty, holding only fields it doesn't know,
+/// was kept whole. Written here since, it takes those fields in, at any depth.
+#[test]
+fn unknown_fields_go_into_a_section_written_since() {
+    let saved_after = |file: Value, mut written: Value| {
+        let mut said = NewerFile::new("App", &newer());
+        said.compare(&file, &json!({"name": "A"}), "placeholder", &[]);
+        let lost = said.restore_into(&mut written);
+        (written, lost)
+    };
+    let hidden = json!({"name": "A", "visibility": {"hidden_bodies": ["B"]}});
+    let routes = json!({"name": "A", "visibility": {"hidden_routes": [7]}});
+    assert_eq!(
+        saved_after(routes.clone(), hidden.clone()),
+        (json!({"name": "A", "visibility": {"hidden_bodies": ["B"], "hidden_routes": [7]}}), vec![])
+    );
+    // Nothing written since: the file's section goes back whole.
+    assert_eq!(saved_after(routes.clone(), json!({"name": "A"})), (routes, vec![]));
+    // A default the file writes out doesn't stand against what was edited here.
+    let spelled = json!({"name": "A", "visibility": {"hidden_bodies": [], "more": {"x": 1}}});
+    assert_eq!(
+        saved_after(spelled, json!({"name": "A", "visibility": {"hidden_bodies": ["B"], "more": {"y": 2}}})),
+        (json!({"name": "A", "visibility": {"hidden_bodies": ["B"], "more": {"x": 1, "y": 2}}}), vec![])
+    );
+}
+
+/// A record of another kind made here since is not mixed with the file's: what is written here
+/// stays as it is, and the file's is named as not kept.
+#[test]
+fn a_section_that_clashes_with_the_one_written_since_is_named() {
+    for (theirs, ours) in [(json!({"type": "new", "x": 1}), json!({"type": "old", "y": 2})), (json!({"x": 1}), json!(3))] {
+        let mut said = NewerFile::new("App", &newer());
+        said.compare(&json!({"name": "A", "part": theirs}), &json!({"name": "A"}), "placeholder", &[]);
+        let mut written = json!({"name": "A", "part": ours});
+        assert_eq!(said.restore_into(&mut written), ["field `part`"]);
+        assert_eq!(written, json!({"name": "A", "part": ours}));
+    }
+}
+
+/// Elements that repeat an id or a name share the first one as their partner. A design nobody edited
+/// gets the first element's fields back there and no later one's mixed in, and none is named as lost,
+/// whether the fields of the later ones go together with the first's or clash, one level down too.
+#[test]
+fn elements_that_repeat_an_id_are_not_mixed_into_the_first() {
+    let fields = [[json!({"a": 1}), json!({"b": 2}), json!({"c": 3})], [json!({"a": 1}), json!({"a": 2}), json!({"a": 2})]];
+    for (key, same) in [("id", json!(1)), ("name", json!("Bolt"))] {
+        for x in &fields {
+            for deep in [false, true] {
+                let element = |x: Option<&Value>| {
+                    let own = x.map_or_else(|| json!({}), |x| json!({ "x": x }));
+                    let mut element = if deep { json!({ "part": own }) } else { own };
+                    if deep && x.is_none() {
+                        element["part"]["y"] = json!(1);
+                    }
+                    element[key] = same.clone();
+                    element
+                };
+                let mut file: Vec<Value> = x.iter().map(|x| element(Some(x))).collect();
+                if deep {
+                    file.iter_mut().for_each(|element| element["part"]["y"] = json!(1));
+                }
+                let known = json!({"items": [element(None), element(None), element(None)]});
+                let mut said = NewerFile::new("App", &newer());
+                said.compare(&json!({ "items": file }), &known, "placeholder", &[]);
+                let mut saved = known.clone();
+                assert!(said.restore_into(&mut saved).is_empty(), "{key} {x:?} {deep}");
+                assert_eq!(saved, json!({"items": [file[0], element(None), element(None)]}), "{key} {x:?} {deep}");
+            }
+        }
+    }
+}
+
 /// A section that can't be read is left out, kept, and goes back while it is unchanged here.
 #[test]
 fn unreadable_sections_are_left_out_and_kept() {
@@ -55,6 +127,7 @@ fn first_match(list: &[Value], anchor: &Anchor) -> Option<usize> {
         Anchor::Id(id) => list.iter().position(|x| x.get("id").and_then(Value::as_u64) == Some(*id)),
         Anchor::Name(name) => list.iter().position(|x| x.get("name").and_then(Value::as_str) == Some(name.as_str())),
         Anchor::Index { at, of } => (list.len() == *of && *at < list.len()).then_some(*at),
+        Anchor::Curve(curve) => list.iter().position(|x| curve_of(x) == Some(curve.as_str())),
     }
 }
 
@@ -111,7 +184,7 @@ fn each_element_gets_the_partner_a_search_from_the_start_finds() {
                     (_, None) => 3,
                     (Anchor::Id(_), _) => 0,
                     (Anchor::Name(_), _) => 1,
-                    (Anchor::Index { .. }, _) => 2,
+                    (Anchor::Index { .. } | Anchor::Curve(_), _) => 2,
                 };
                 seen[kind] += 1;
             }
@@ -338,7 +411,7 @@ fn a_list_many_elements_share_is_indexed_once() {
     let Some(kept) = kept else { panic!("nothing kept") };
     let (mut written, mut expected, mut not_back) = (known.clone(), known.clone(), Vec::new());
     let mut put = Restore::default();
-    apply(&kept, &mut written, &TOP, &mut put);
+    apply(&kept, &mut written, &TOP, false, &mut put);
     assert_eq!(put.lists.indexed, 2);
     apply_before(&kept, &mut expected, "", &mut not_back, &mut 0);
     assert_eq!(written, expected);
@@ -386,7 +459,7 @@ fn only_long_lists_looked_in_by_id_or_name_are_indexed() {
     let Some(kept) = kept else { panic!("nothing kept") };
     let mut written = known.clone();
     let mut put = Restore::default();
-    apply(&kept, &mut written, &TOP, &mut put);
+    apply(&kept, &mut written, &TOP, false, &mut put);
     assert_eq!((put.lists.indexed, put.lists.partners.len()), (1, 1));
     assert_eq!(written, file);
 }
@@ -455,6 +528,21 @@ fn left_out_elements_go_back_as_a_search_of_the_list_did() {
     assert!(back > 0 && clashed > 0, "{back} {clashed}");
 }
 
+/// Records of a list told apart by id go back beside others of their name, and stay out, named,
+/// when their id is taken. Their places in the file say which records were read.
+#[test]
+fn left_out_records_go_back_by_their_id() {
+    let mut said = NewerFile::new("App", &newer());
+    said.keep_record("scans", 0, json!({"id": 1, "name": "Scan", "x": 1}), "scan 1".into());
+    said.keep_record("scans", 2, json!({"id": 3, "name": "Scan", "x": 3}), "scan 3".into());
+    assert_eq!(said.not_understood, ["scan 1", "scan 3"]);
+    assert_eq!(said.left_out("scans"), BTreeSet::from([0, 2]));
+    assert!(said.left_out("params").is_empty());
+    let mut saved = json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}]});
+    assert_eq!(said.restore_into(&mut saved), ["`scans` element Scan, replaced by what was made here"]);
+    assert_eq!(saved, json!({"scans": [{"id": 2, "name": "Scan"}, {"id": 3, "name": "New"}, {"id": 1, "name": "Scan", "x": 1}]}));
+}
+
 /// Each path is named whole, however long the names and keys in it, while the lines that name
 /// fields fit in [`NAMED_BYTES`] together. The rest are counted in one more line, when comparing
 /// and when saving, and so are elements that can't go back.
@@ -512,4 +600,11 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     assert!(expected.iter().map(String::len).sum::<usize>() + expected[1].len() > NAMED_BYTES);
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
+}
+
+#[test]
+fn an_equation_records_own_curve_comes_before_a_degrees_field() {
+    let flat = serde_json::json!({"curve": "w1", "degrees": {"curve": "w2"}});
+    assert_eq!(curve_of(&flat), Some("w1"));
+    assert_eq!(curve_of(&serde_json::json!({"degrees": {"curve": "w2"}})), Some("w2"));
 }

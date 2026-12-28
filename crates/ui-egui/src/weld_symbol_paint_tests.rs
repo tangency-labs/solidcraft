@@ -73,6 +73,8 @@ fn weld_symbol_paint_rotates_text_baseline_and_flattens_arcs_for_display() {
     let text = output.shapes.iter().find_map(|s| if let Shape::Text(text) = &s.shape { Some(text) } else { None }).expect("text");
     assert!((text.angle - std::f32::consts::FRAC_PI_2).abs() < 0.001);
     assert_eq!(text.galley.job.text, "135");
+    // laid out at the size it is shown (3 mm at 2 points a mm), not scaled up from a smaller one
+    assert_eq!(text.galley.job.sections[0].format.font_id.size, 6.0);
     let paths: Vec<_> = output.shapes.iter().filter_map(|s| if let Shape::Path(path) = &s.shape { Some(path) } else { None }).collect();
     assert_eq!(paths.len(), 2);
     let arc = paths[1];

@@ -1,1 +1,0 @@
-exchange: full-period angle mapping keeps both plane/cylinder intersection lines and the revolved-surface inversion near a full-turn seam, so a STEP import result that crosses the angular seam can change (#32985)

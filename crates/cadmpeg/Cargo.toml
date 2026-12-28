@@ -1,6 +1,6 @@
 [package]
 name = "solidcraft-cadmpeg"
-description = "SolidCraft's one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD and IGES files read into B-rep records and SolidCraft's own types, with no cadmpeg type in its API"
+description = "SolidCraft's one boundary to cadmpeg (RFC 0021): FreeCAD, Rhino, OpenUSD, IGES and Creo files read into B-rep records and SolidCraft's own types, with no cadmpeg type in its API"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -35,13 +35,14 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # cadmpeg (Apache-2.0, pure Rust; native and browser builds): the registry decodes and encodes the
 # files, the model is read into records through solidcore-cadir.
-# Pinned: its IR and codec APIs change between minor versions. Open formats only: no default
-# features, so cadmpeg's codecs for commercial formats (f3d, sldprt, inventor, catia, creo, nx)
-# and its ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
+# Pinned: its IR and codec APIs change between minor versions. No default features: the open
+# formats, and Creo. Creo codecs enabled by owner decision 2026-12-19 (`creo`: parts and
+# assemblies read). cadmpeg's other codecs for commercial formats (f3d, sldprt, inventor, catia,
+# nx, ...) and its ShapeManager/ACIS `sat` codec are not compiled in. `step` is the writer we restate through;
 # `iges` writes IGES when "Export STEP and IGES with cadmpeg" is on (no IGES import route).
-cadmpeg-core = "=0.7.3"
-cadmpeg-ir = "=0.7.3"
-cadmpeg-registry = { version = "=0.7.3", default-features = false, features = ["fcstd", "iges", "rhino", "step", "usd"] }
+cadmpeg-core = "=0.7.13"
+cadmpeg-ir = "=0.7.13"
+cadmpeg-registry = { version = "=0.7.13", default-features = false, features = ["creo", "fcstd", "iges", "rhino", "step", "usd"] }
 
 [dev-dependencies]
 png = { workspace = true }

@@ -1,1 +1,0 @@
-offset: a Surface Extend that runs back through the face it extends, where SMLib can neither imprint nor split the extension on the face, is read on a grid and refused instead of built with an unchecked note (#34728 follow-up)

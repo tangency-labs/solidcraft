@@ -114,7 +114,7 @@ check something, it says "we believe" or is left out.
 | Start-up probe child process | `apps/solidcraft/src/gpu_probe.rs` | in progress |
 | Software after one failed start | `startup::SafeGraphics`, `startup::begin` | on main |
 | Crash recording before graphics | `solidcraft_engine::crash`, `native_crash` | on main |
-| Our own window runner as the default | `apps/solidcraft/src/own_runner.rs`, `crates/window-gpu` | on main (R5; `SOLIDCRAFT_WINDOW_RUNNER=eframe` runs eframe's) |
+| Our own window runner, in every mode | `apps/solidcraft/src/own_runner.rs`, `crates/window-gpu` | on main (R5) |
 | Device recovery on our runner | `crates/window-gpu` | planned |
 | Watchdog restart after a hard crash | | in progress |
 | Targeted fixes behind detection | `crates/viewport-gpu` (`window_device_request`) | on main ([#23466](https://github.com/tangency-labs/solidcraft/pull/23466)) |
@@ -289,17 +289,18 @@ is cheaper and good enough.
   would move to the child.
 - The wasm build has no processes; it stays on the in-process path.
 
-### 5.2 R5: our runner as the default (on main)
+### 5.2 R5: our runner runs the window (on main)
 
-Our own runner runs the window by default (owner, 2026-11-28). eframe's still runs it when
-`SOLIDCRAFT_WINDOW_RUNNER=eframe` is set, and in safe graphics mode (asked for, or after a failed
-start), so a start our runner can't make still has a way in (`own_runner::chosen`); the software
-renderer's retry after a failed window runs eframe's too.
+Our own runner has run the window by default since 2026-11-28 (owner). For its first weeks eframe's
+stayed as the way back (`SOLIDCRAFT_WINDOW_RUNNER=eframe`, safe graphics mode, and the software
+renderer's retry after a failed window). It no longer runs the desktop window: safe graphics mode
+and that retry run on our runner with the software renderer (WARP, lavapipe, llvmpipe), which
+needs no graphics driver. The browser app still runs on eframe.
 
 - **Buys** device recovery in process (3.6), which stock eframe can't do, pop-out windows that
-  don't halve the main window's frame rate, and the blur through our own hook. It also lets the
-  last egui-wgpu patches (`winit.rs` clamp, acquire-first, frame compositor hooks;
-  `Callback::downcast_ref`) and eframe patches go once eframe's runner is no longer needed.
+  don't halve the main window's frame rate, and the blur through our own hook. It also let the
+  last egui-wgpu painter patches (`winit.rs` clamp, acquire-first, frame compositor hooks) and
+  eframe's native runner patches go.
 - **Checked before:** startup on Windows, macOS and Linux on both runners
   (`tools/windows-startup-smoke.ps1`, `tools/startup-smoke.py`), the window-handle uses
   ([#23748](https://github.com/tangency-labs/solidcraft/pull/23748)), the first window size

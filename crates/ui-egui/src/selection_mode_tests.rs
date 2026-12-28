@@ -122,7 +122,7 @@ fn the_filter_narrows_the_mode() {
     let top = face(&h, "Base", true);
     let edge = Hit::Edge { body: "Base".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO };
     let curve = Hit::SketchCurve { sketch: 1, id: "c1".into(), straight: true, point: Vec3::ZERO, ink_frame: None };
-    let allowed = |h: &Harness, hit: &Hit| crate::selection_mode::allowed(&h.app, hit);
+    let allowed = |h: &Harness, hit: &Hit| crate::pick_policy::idle_takes(&h.app, hit);
     h.app.ui.pick_off = vec!["faces".into()];
     set_mode(&mut h, PickMode::Faces);
     assert!(!allowed(&h, &top) && allowed(&h, &edge));
@@ -286,9 +286,15 @@ fn hovering_in_the_features_mode_does_not_name_a_body_nobody_named() {
         set_mode(&mut h, PickMode::Features);
         h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
         h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm"})).unwrap();
+        // Exact names of the cut can already be resolved when its evaluation is cached. An in-place
+        // Move keeps its naming history instead of detaching it for the cache, so the hover meets a
+        // genuinely unnamed body while the hole stays the wall's maker.
+        h.app.run("solid.move", json!({"bodies": ["Base"], "translate": [1, 0, 0]})).unwrap();
         let ids: Vec<u64> = h.app.session.doc.features.iter().map(|f| f.id).collect();
         crate::timeline::finish_naming();
-        (h, ids[0], ids[1])
+        // The body's own feature is the one that last changed it; the hole still made the wall.
+        let block = crate::open_meshing::session_world(&h.app.session).body("Base").unwrap().feature;
+        (h, block, ids[1])
     };
     // The hole's wall, found on another plate, so nobody asks these for their names.
     let (twin, _, made) = plate();
@@ -297,7 +303,7 @@ fn hovering_in_the_features_mode_does_not_name_a_body_nobody_named() {
         .iter()
         .position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(made))
         .expect("the hole's wall");
-    let wall = Hit::Face { body: "Base".into(), index, point: Vec3::new(34.0, 20.0, 5.0) };
+    let wall = Hit::Face { body: "Base".into(), index, point: Vec3::new(35.0, 20.0, 5.0) };
     let named = |h: &Harness| face_names_ready(crate::open_meshing::session_world(&h.app.session).body("Base").unwrap()).is_some();
 
     let (mut h, _, hole) = plate();
@@ -511,4 +517,33 @@ fn pick_only_in_this_sketch_takes_its_own_profile_under_a_smaller_one() {
     assert_eq!(profile(&h), Some(other), "off: the smaller profile of the other sketch");
     h.app.preferences.sketch_picks_inside_only = true;
     assert_eq!(profile(&h), Some(own), "on: the sketch's own profile");
+}
+
+/// A sketch tool that does nothing with a model face leaves the face under the pointer unlit; an
+/// edge, and a face under a tool that takes faces, light as before.
+#[test]
+fn a_face_is_lit_under_a_sketch_tool_only_when_the_tool_takes_faces() {
+    let mut h = Harness::new();
+    stacked(&mut h);
+    let top = face(&h, "Base", true);
+    let edge = Hit::Edge { body: "Base".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO };
+    let lights = |h: &Harness, hit: &Hit| crate::pick_policy::lights(&h.app, hit);
+    assert!(lights(&h, &top), "no tool");
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    assert!(lights(&h, &top), "a sketch with no tool");
+    for cmd in ["sketch.line", "sketch.trim", "sketch.dimension", "sketch.constraint.parallel"] {
+        h.app.start(cmd);
+        h.frames(1);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some(cmd));
+        assert!(!lights(&h, &top), "{cmd}");
+        assert!(lights(&h, &edge), "{cmd}");
+    }
+    // Project takes faces: its window's input decides the pick, and the face is lit.
+    h.app.start("sketch.project");
+    h.frames(1);
+    assert!(h.app.tool.is_some() || h.app.dialog.is_some(), "Project started");
+    assert!(lights(&h, &top) && lights(&h, &edge));
+    // The tools that click model geometry keep their faces; the ones that click the sketch don't.
+    assert!(crate::sketch_tools::picks_model("sketch.include_3d") && crate::sketch_tools::picks_model("sketch.project_to_surface"));
+    assert!(!crate::sketch_tools::picks_model("sketch.trim") && !crate::sketch_tools::picks_model("sketch.ellipse"));
 }

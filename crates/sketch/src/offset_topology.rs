@@ -637,7 +637,9 @@ impl Sketch {
             outputs: outputs.clone(),
             distance,
             closed: true,
+            free_ends: false,
             topology: Some(OffsetTopology { version: 1, id: association.clone(), roles }),
+            left_out: Vec::new(),
         });
         candidate.validate_offset_topologies()?;
         *self = candidate;

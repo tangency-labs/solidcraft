@@ -830,13 +830,26 @@ fn row_icon(app: &SolveApp, command: &CommandSpec) -> &'static str {
     crate::render_workspace::interactive_command_info(app, command).icon
 }
 
+/// A plugin's own ribbon buttons, as Customize Toolbar lists them on the Model tab: each command
+/// button the Plugins menu can pin or remove (#34988). A plugin's declared group button has no
+/// pin of its own and stays on the ribbon, so it has no row.
+fn plugin_rows(app: &SolveApp, tab: &str) -> Vec<crate::plugin_menu::RibbonButton> {
+    if tab != "MODEL" {
+        return Vec::new();
+    }
+    crate::plugin_menu::ribbon_buttons(app).into_iter().filter(|b| b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX)).collect()
+}
+
 /// Customize Toolbar: every command of the tab's panels with a check box (on the toolbar or
-/// not) and its ribbon icon, how to drag them, and Reset Toolbar.
+/// not) and its ribbon icon, then on the Model tab each plugin command's button
+/// ([`plugin_rows`]), how to drag them, and Reset Toolbar.
 pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.toolbar_custom.customizing {
         return;
     }
     let tab = app.ui.tab.clone();
+    let plugins = plugin_rows(app, &tab);
+    let mut plugin_pins: Vec<(String, bool)> = Vec::new();
     let mut changes: Vec<(&'static str, bool)> = Vec::new();
     let mut sizes: Vec<(&'static str, bool)> = Vec::new();
     let mut reset_tab = false;
@@ -891,6 +904,20 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                                     }
                                 });
                             }
+                            // The same pin as the Plugins menu's Remove from Toolbar.
+                            if !plugins.is_empty() {
+                                ui_kit::section(ui, "customize_plugins", tr!(app, "ui.plugins"), true, |ui| {
+                                    for b in &plugins {
+                                        let mut on = app.toolbar_custom.plugin_pinned(&b.id);
+                                        // Named as its ribbon button is, so the two can be matched.
+                                        let r = ui_kit::checkbox_icon(ui, &b.label, &b.icon, &mut on);
+                                        crate::scenario::publish_handle(&format!("customize:{}", b.id), r.rect.center());
+                                        if r.changed() {
+                                            plugin_pins.push((b.id.clone(), on));
+                                        }
+                                    }
+                                });
+                            }
                         });
                 },
                 |ui| {
@@ -913,6 +940,11 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
     }
     for (id, small) in sizes {
         set_small(app, &tab, id, small);
+    }
+    for (id, on) in plugin_pins {
+        if app.toolbar_custom.plugin_pinned(&id) != on {
+            app.toolbar_custom.toggle_plugin_pin(&id);
+        }
     }
     if reset_tab {
         reset(app, &tab);
@@ -1201,6 +1233,57 @@ mod plugin_pin_tests {
         assert_eq!(settings.plugin_unpinned.len(), 1);
         assert!(!settings.plugin_pinned("plugin_entry:workshop:run"));
         assert!(settings.plugin_pinned("solid.box"));
+    }
+
+    /// Customize Toolbar lists a plugin's command buttons on the Model tab (#34988): clearing a
+    /// row's check box takes that button off the ribbon, as the Plugins menu's pin does, and
+    /// ticking it puts the button back. Other tabs have no plugin buttons, so no rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn customize_toolbar_lists_plugin_buttons_and_removes_them_from_the_ribbon() {
+        use crate::scenario::{Harness, handle_at, rect_of};
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1800, "height": 1000}));
+        let root = h.dir.join("customize-plugin-buttons");
+        let package = root.join("toolbox");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        let manifest = json!({
+            "id":"toolbox", "name":"Toolbox", "version":"1.0", "capabilities":["commands@0.1"],
+            "runtime":{"module":"entry.wasm","commands":[],"entries":[{"name":"one","effect":"read"},{"name":"two","effect":"read"}]}
+        });
+        std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(root);
+        crate::plugin_menu::refresh(&mut h.app);
+        let one = "plugin_entry:toolbox:one";
+        let two = "plugin_entry:toolbox:two";
+        assert_eq!(plugin_rows(&h.app, "MODEL").iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), [one, two]);
+        assert!(plugin_rows(&h.app, "INSPECT").is_empty());
+
+        h.app.ui.tab = "MODEL".into();
+        h.app.toolbar_custom.customizing = true;
+        h.frames(3);
+        // The plugin rows come last: scroll the list to its end (scrolling past it does nothing).
+        let footer = rect_of("dialog:footer").unwrap();
+        let body = footer.center_top() - egui::vec2(0.0, 120.0);
+        for _ in 0..20 {
+            h.call("ui.scroll", json!({"x": body.x, "y": body.y, "delta": -1000}));
+            h.frames(3);
+        }
+        let row = handle_at(&format!("customize:{one}")).expect("the plugin's button has a row");
+        assert!(row.y < footer.top(), "the row is in view above the footer: {row:?} {footer:?}");
+        assert!(handle_at(&format!("customize:{two}")).is_some());
+
+        h.call("ui.click", json!({"x": row.x, "y": row.y}));
+        h.frames(2);
+        assert!(!h.app.toolbar_custom.plugin_pinned(one), "clearing the row takes the button off the ribbon");
+        assert!(h.app.toolbar_custom.plugin_pinned(two), "the other button stays");
+        assert!(h.app.toolbar_custom.customizing, "the window stays open");
+
+        let row = handle_at(&format!("customize:{one}")).unwrap();
+        h.call("ui.click", json!({"x": row.x, "y": row.y}));
+        h.frames(2);
+        assert!(h.app.toolbar_custom.plugin_pinned(one), "ticking the row puts the button back");
     }
 
     #[test]

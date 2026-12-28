@@ -590,3 +590,75 @@ fn a_section_held_by_position_refuses_a_leave_of_no_length_in_the_apps_words() {
         }
     }
 }
+
+/// A drawn curve known only by points turns at them where the curve does not, so those are no
+/// corners, and neither is the joint where it closes. That joint may have the gap any two curves
+/// of a 3D sketch may meet with. The corners between drawn lines stay corners.
+#[test]
+fn the_chords_of_one_drawn_curve_have_no_corners() {
+    use crate::surfaces::{space_loft_section_closed, space_loft_section_meets};
+    use solidcraft_kernel_api::PointPath;
+    let round = |i: u32| {
+        let a = f64::from(i) * 5f64.to_radians();
+        Vec3::new(20.0 * a.det_cos(), 20.0 * a.det_sin(), 30.0)
+    };
+    // 72 chords, 5 degrees apart, the last ending 5e-4 above the first point
+    let mut points: Vec<Vec3> = (0..72).map(round).collect();
+    points.push(round(0) + Vec3::new(0.0, 0.0, 5e-4));
+    let circle = SpaceLoftSection::Space(PointPath::polyline(points));
+    let at = |x: f64, y: f64| Vec3::new(x, y, 30.0);
+    let corners = [at(20.0, 20.0), at(-20.0, 20.0), at(-20.0, -20.0), at(20.0, -20.0), at(20.0, 20.0)];
+    let square = SpaceLoftSection::Space(PointPath { pieces: corners.windows(2).map(|w| PointPiece::Polyline(w.to_vec())).collect() });
+    let open = SpaceLoftSection::Space(PointPath::polyline(corners[..4].to_vec()));
+
+    // its ends meet as its curves do, though a loft of open sections takes it as open
+    assert!(!space_loft_section_closed(&circle) && space_loft_section_meets(&circle));
+    assert!(space_loft_section_meets(&square) && !space_loft_section_meets(&open));
+
+    let can = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0).unwrap();
+    let edges = [Vec3::new(0.0, -10.0, 10.0)];
+    for (section, turns) in [(&circle, false), (&square, true)] {
+        let sections = [ClosedLoftSection::Edges { body: &can, edges: &edges }, ClosedLoftSection::Curves { section, chords: &[] }];
+        let (_, corners) = closed_loft(&sections, [Continuity::G0, Continuity::G0], [0.0, 0.0], 41).unwrap();
+        assert_eq!(corners, turns);
+    }
+}
+
+/// The first kernel call of a process gives what the same call gives later. solidcore-ops was told
+/// which fixes to run with only as some call came through SolidCraft's own wrapper, so a blend made
+/// before any of those ran without them, and came out an ulp apart from the same blend made after
+/// (a surface loft through 3D sketch sections). The rest of the process's tests may have made calls
+/// already, so the test runs again in a process of its own.
+#[test]
+fn the_first_blend_of_a_process_is_the_one_made_later() {
+    const ALONE: &str = "SOLIDCRAFT_TEST_FIRST_KERNEL_CALL";
+    if std::env::var_os(ALONE).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "loft_blend::tests::the_first_blend_of_a_process_is_the_one_made_later", "--nocapture"])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let (out, err) = (String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        assert!(result.status.success() && out.contains("1 passed"), "{out}{err}");
+        return;
+    }
+    // An L of two 10 mm legs to the same L moved 10 along its first leg.
+    let stations = 41;
+    let section = |x: f64| -> Vec<Frame> {
+        solidcore_ops::sweep::railed::point_frames(&[[x, 0.0, 0.0], [x + 10.0, 0.0, 0.0], [x + 10.0, 10.0, 0.0]], [10.0, 0.0, 0.0], stations)
+            .unwrap()
+            .into_iter()
+            .map(|f| Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
+            .collect()
+    };
+    let sections = [section(0.0), section(10.0)];
+    let made = || {
+        let body = loft_blend(&sections, [Continuity::G0, Continuity::G0], [0.0, 0.0], stations).unwrap();
+        (body.record().clone(), solidcore_ops::session::fixes())
+    };
+    let first = made();
+    solidcraft_smlib::start();
+    let later = made();
+    assert_eq!(first.1, later.1, "the fixes the calls ran with");
+    assert_eq!(first.0, later.0, "the blends made");
+}

@@ -1,0 +1,106 @@
+{
+  "id": "material-soda-lime-glass",
+  "look": "appearance-glass-clear",
+  "card": {
+    "schema_version": 2,
+    "designation": "Soda-lime glass",
+    "family": "glass",
+    "description": "Pilkington's soda-lime silica float glass, from the maker's technical bulletin ATS-129 (\"Format Update; removal of Chemical Analysis section 04/29/2025\"). Only the bulletin's modulus of rupture table prints a basis (\"Typical Mean MOR (50% Probability of breakage)\"); the modulus of rupture, the Mohs hardness and the shear modulus have no card kind and are not on the card. Foot: the bulletin is no warranty, and performance in a given use may differ.",
+    "designations": [
+      "soda-lime silica float glass"
+    ],
+    "similar_to": [
+      "Glass"
+    ],
+    "sources": [
+      {
+        "id": "NEW-23",
+        "title": "Pilkington North America (NSG Group), Technical Bulletin ATS-129, \"PROPERTIES OF SODA-LIME SILICA FLOAT GLASS\", 04/2025",
+        "kind": "public_reference",
+        "license": "Facts cited from Pilkington North America (NSG Group)'s public page; the page is not copied or redistributed.",
+        "reference": "https://www.pilkington.com/-/media/pilkington/site-content/usa/window-manufacturers/technical-bulletins/ats-129---properties-of-soda-lime-silica-float-glass.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 2500
+        },
+        "source_id": "NEW-23",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; printed \"156 (2500)\" lb/ft³ (kg/m³)"
+        }
+      },
+      {
+        "data": {
+          "kind": "elasticity",
+          "model": {
+            "symmetry": "isotropic",
+            "young_modulus_pa": 72000000000,
+            "poisson_ratio": 0.22
+          }
+        },
+        "source_id": "NEW-23",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; no temperature printed; E printed \"10.4 x 10^6 (72)\" psi (GPa)"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.937,
+            0.937,
+            0.937
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-23",
+        "conditions": {
+          "temperature_k": 297.0388888888889,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 75°F; printed 0.937 W.m/m².°C (with 6.5 Btu.in/hr.°F.ft²)"
+        }
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 880
+        },
+        "source_id": "NEW-23",
+        "conditions": {
+          "temperature_k": 297.0388888888889,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; at 75° F; printed 0.88 kJ/kg.C (with 0.21 Btu/lbm.F)"
+        }
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            0.0000083,
+            0.0000083,
+            0.0000083
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-23",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "basis not stated on the page; 75-575°F; printed 8.3 x 10^-6 mm/mm.°C (with 4.6 x 10^-6 in/in.°F)"
+        }
+      }
+    ]
+  }
+}

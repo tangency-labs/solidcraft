@@ -66,7 +66,12 @@ arguments it prints the CLI's help. An MCP client takes it as command `uvx`, arg
 The package carries no binary. The client (the `solidcraft` command and `sc.session()` alike) runs,
 in this order:
 
-1. `SOLIDCRAFT_CLI`, when it is set;
+1. `SOLIDCRAFT_CLI`, when it is set. Setting `SOLIDCRAFT_CLI=package` (or `SOLIDCRAFT_CLI=pinned`)
+   skips `PATH` and installed apps and uses only this package's own bundled, cached, or downloaded
+   `solidcraft-cli` (pass a path with a separator such as `./package` to point to a file with that
+   name). When a `solidcraft-session serve` daemon is already running, `sc.session()` attaches to
+   that daemon, so set `SOLIDCRAFT_CLI=package` when starting the daemon or use
+   `sc.headless(cli="pinned")`;
 2. the `solidcraft-cli` it downloaded earlier for its own version;
 3. a `solidcraft-cli` on `PATH` (an installed SolidCraft), when it is the same minor version or newer;
 4. the installed app's `solidcraft-cli`, the launcher that runs the app itself as the CLI
@@ -123,7 +128,13 @@ d.call("myplugin.entry", width=3)                   # any command by its id
   `export`, ...). `d.tool(name, **args)` reaches plugin tools, which are only known at run time.
 - `d.changes()` and `d.mark()`: new, changed and removed bodies with volume, bounding box and faces.
 - `sc.headless(design=...)`, `sc.connect("127.0.0.1:PORT")` (the running app, so a person can
-  watch), and `sc.session()`.
+  watch), and `sc.session()`. Pass `cli="pinned"` (or `cli="package"`) to `sc.headless()` or
+  `sc.connect()` to always run this package's own `solidcraft-cli` version, ignoring `PATH`,
+  installed apps, and `SOLIDCRAFT_CLI`.
+- `sc.find_cli(pinned=False)`: returns the `solidcraft-cli` to run using the lookup order above
+  (downloading it once if needed). A bare `SOLIDCRAFT_CLI` command name is returned as set
+  (resolve it with `shutil.which()` before opening or statting it). Pass `pinned=True` to always
+  return the file path of this package's own version so external tools can run the same binary.
 - `solidcraft-session serve` keeps one design across scripts. An agent runs each script as its own
   process, so without it every script would start empty. A script attached to it prints the change
   report when it ends.
@@ -132,6 +143,13 @@ Arguments:
 - **A misspelt keyword fails in Python, where it was written.** Every command with a contract
   declares a closed set of parameters, so its method takes no other keywords. The 20 commands
   without an input schema take any keyword.
+- **To keep an existing setting, omit the keyword.** In both `d.call(...)` and `d.cmd` methods,
+  passing `None` sends JSON `null` when the argument's schema allows it.
+  For example, `d.cmd.drawing.sheet.set(sheet="Sheet 1", dpi=600)` keeps the sheet's scale,
+  while `d.call("drawing.sheet.set", sheet="Sheet 1", scale=None)` clears it. A required
+  argument can also accept `None`, as in `d.cmd.parameters.group.assign(name="width", group=None)`
+  to remove a parameter from its group. For arguments that exclude `null` or have no known
+  schema, the client still omits `None`. The same rules apply to tool arguments.
 - **NumPy arrays and scalars, pandas Series and tuples are sent as plain JSON values.** The client
   imports none of those libraries.
 - **NaN and infinities are refused before the request is sent,** naming the argument.
@@ -143,7 +161,7 @@ later.
 python/
   pyproject.toml, README.md
   src/solidcraft/
-    __init__.py      sc.session(), headless(), connect(), find(), Session, errors
+    __init__.py      sc.session(), headless(), connect(), find(), find_cli(), Session, errors
     __main__.py      solidcraft-session serve | stop | status
     _mcp.py          a minimal MCP client over stdio to `solidcraft-cli mcp --structured`
     _daemon.py       the session daemon: one MCP server shared by scripts over loopback, with a token
@@ -255,11 +273,12 @@ At 0.51.0 this gives 898 commands and 27 tools.
 
 ### Tests
 
-- `python/tests/`: seven pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
+- `python/tests/`: pytest tests against a real headless SolidCraft (`SOLIDCRAFT_CLI` names the
   build):
   - every MCP tool in `tools/list` has a method, so a tool added without regenerating fails here;
   - a volume matching its closed form exactly;
   - NumPy values sent as numbers;
+  - omitted arguments and explicit `None` in calls by id and typed methods;
   - mistakes failing where they were written;
   - the change report;
   - `find`;
