@@ -53,7 +53,8 @@ use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_faces::{
     may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
-    slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
+    slide_out_with_fillets, FollowedBlendMark, OffsetFacesExecutive, OffsetFacesRefusal,
+    MARK_FILLET,
 };
 use solidcore::offset::thin_features::shell_brep_with_walls;
 use solidcore::offset::wall_room::{
@@ -1041,12 +1042,37 @@ pub fn offset_faces_with(
     distance: f64,
     contract: Contract,
 ) -> Result<Vec<RoundAxis>> {
+    offset_faces_beside_fillets(body, order, faces, &[], distance, contract)
+}
+
+/// [`offset_faces_with`], the faces `fillets` (indices as `faces` are) being those the caller knows a
+/// fillet made. The shape does not tell a fillet's round from the same arc drawn in a profile, and
+/// the two part where the edge of a moved face passes them (solidcraft#39445): a rib drawn with a
+/// curved foot stays whole, while the filleted foot of a square boss is refused, as it would hang
+/// past the edge and thin to nothing. With none named every round is taken as drawn
+/// ([`MARK_FILLET`]).
+///
+/// # Errors
+/// Those of [`offset_faces_with`]; [`Error::Argument`] for `fillets` naming a face past the faces,
+/// twice, or one the body does not have.
+pub fn offset_faces_beside_fillets(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    fillets: &[usize],
+    distance: f64,
+    contract: Contract,
+) -> Result<Vec<RoundAxis>> {
     if !distance_ok(distance) || faces.is_empty() {
         return Err(Error::Argument);
     }
     let mut rounds_kept = Vec::new();
     with_body_proof("OffsetFaces", body, |k, b, proof, kept| {
         let picked = match faces_of(b, order, faces) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
+        let filleted = match faces_of(b, order, fillets) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
@@ -1145,6 +1171,10 @@ pub fn offset_faces_with(
             // (the general move leaves its B-rep unspecified where it fails: the retries below
             // start from this copy of the body as it was)
             let before = b.clone_standing_for_self()?;
+            // (marked after that copy, so the retries start from a body without marks)
+            for &f in &filleted {
+                FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_FILLET)?;
+            }
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
@@ -1199,6 +1229,9 @@ pub fn offset_faces_with(
                     .iter()
                     .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
             );
+            if !filleted.is_empty() {
+                FollowedBlendMark::remove_from_topology(b)?;
+            }
         }
         let moved = std::mem::take(b);
         match contract {

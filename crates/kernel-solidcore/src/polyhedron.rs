@@ -340,6 +340,7 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
+    let _named = crate::offset_backend::fillet_faces_on(&healed);
     let moved = crate::offset_backend::offset_faces(&healed, at, distance)?;
     Ok(offset_carried(b, &healed, moved, distance))
 }

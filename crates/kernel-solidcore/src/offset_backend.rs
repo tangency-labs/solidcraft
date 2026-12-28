@@ -729,6 +729,49 @@ fn shell_refusal_cause(failure: &SmError) -> String {
     }
 }
 
+thread_local! {
+    /// The faces a Fillet made.
+    static FILLET_FACES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The faces [`fillet_faces_scope`] named, until it is dropped, when those before it are back.
+#[must_use = "the faces are named only while the scope is kept"]
+#[derive(Debug)]
+pub struct FilletFaces {
+    before: Vec<usize>,
+}
+
+impl Drop for FilletFaces {
+    fn drop(&mut self) {
+        FILLET_FACES.with(|r| r.replace(std::mem::take(&mut self.before)));
+    }
+}
+
+/// Every Offset Face this thread makes until the returned scope is dropped is told that a Fillet
+/// made the faces `faces` of its body (in the body's face order): past the edge of a moved face such
+/// a round at a square boss's foot is refused, where the same arc drawn in a rib's profile stays
+/// whole (#39445). The caller knows how each round was made; the face does not say. With none held,
+/// every round counts as drawn. A number past the faces is passed over.
+pub fn fillet_faces_scope(faces: Vec<usize>) -> FilletFaces {
+    FilletFaces { before: FILLET_FACES.with(|r| r.replace(faces)) }
+}
+
+/// The faces [`fillet_faces_scope`] names on a body, named on `healed`, that body healed
+/// ([`crate::boolean_record::healed`]), until the returned scope is dropped: healing joins faces
+/// and numbers them again. A face joined from one that is named and one that is not is not named,
+/// nor is any where the healing has no history.
+pub(crate) fn fillet_faces_on(healed: &Body) -> FilletFaces {
+    let named = FILLET_FACES.with(|r| r.borrow().clone());
+    let on = match healed.history().filter(|_| !named.is_empty()) {
+        Some(h) => {
+            let one = |o: &FaceOrigin| matches!(o, FaceOrigin::Face { operand: 0, face } if named.contains(face));
+            h.faces.iter().enumerate().filter(|(_, f)| !f.origins.is_empty() && f.origins.iter().all(one)).map(|(i, _)| i).collect()
+        }
+        None => Vec::new(),
+    };
+    fillet_faces_scope(on)
+}
+
 /// Whether the kernel refused a move because an edge beside the face closes to nothing on the way or
 /// crosses another, or because the faces beside it came to no solid: what it says also where the
 /// face goes past one of them.
@@ -802,7 +845,19 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
         true => Ok(()),
         false => crate::swept_face::one_meant(NAME, b, &picked.input, at, [distance; 2], moved),
     };
-    let run = tagged.offset_faces_by_index(&picked.smlib, distance);
+    let mut fillets = FILLET_FACES.with(|r| r.borrow().clone());
+    fillets.retain(|&f| f < b.face_count());
+    let fillets = match order.as_ref() {
+        Some(order) => {
+            // A face without a number counts as drawn.
+            fillets.retain(|f| order.faces.is_empty() || order.faces.contains(f));
+            in_smlib_order(NAME, &fillets, order)?
+        }
+        // An import whose topology was shared again has no numbering to name them by: they count as
+        // drawn.
+        None => Vec::new(),
+    };
+    let run = tagged.offset_faces_beside_fillets(&picked.smlib, &fillets, distance);
     let past = run.as_ref().is_err_and(went_past);
     let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
@@ -817,7 +872,10 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
                 && past
                 && let &[face] = picked.input.as_slice()
                 && let Some(healed) = crate::swept_face::without_walls_taken_in(b, face, distance)?
-                && let Some((moved, _)) = crate::swept_face::unless_stopped(offset_faces(&healed, at, distance))?
+                && let Some((moved, _)) = crate::swept_face::unless_stopped({
+                    let _named = fillet_faces_on(&healed);
+                    offset_faces(&healed, at, distance)
+                })?
                 && crate::swept_face::corners_stay_on_faces(&healed, face, distance, &moved)?
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
