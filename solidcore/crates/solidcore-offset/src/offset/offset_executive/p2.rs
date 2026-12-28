@@ -6799,6 +6799,13 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
+        // (not upstream, solidcraft#18803) a notch whose moved floor runs out through the body's
+        // moved side
+        if let Some(cavity) =
+            super::floor_past_side::cavity(kernel, &attributed, faces, options, notifications)?
+        {
+            return Ok(cavity);
+        }
         // (not upstream, solidcraft#40880) an open rim that the wall covers: its two outlines pass
         // each other as they move
         if let Some(cavity) =

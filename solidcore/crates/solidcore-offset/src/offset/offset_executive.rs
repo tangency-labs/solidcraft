@@ -27,6 +27,7 @@ mod empty;
 mod empty_lens;
 mod extinct_branches;
 mod face;
+mod floor_past_side;
 mod isolated;
 mod left_recess;
 mod meeting_index;

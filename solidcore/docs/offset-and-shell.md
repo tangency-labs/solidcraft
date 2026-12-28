@@ -1295,6 +1295,24 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
+**A notch whose floor runs out through a side** (`offset_executive/floor_past_side.rs`). A blind
+bore cut into the body beside a side that leans out below has a whole disc as its floor. The inset
+by `t` moves the floor down by `t`, the bore's wall out by `t` and the side in, and from some wall
+on the rim of the moved floor lies past the moved side. The hollow then has an arc of the floor
+with the side, two faces that share no edge in the body, and the shell was refused. The event is
+decided in closed form before anything is offset, for a side that is a plane, a cone or cylinder
+about an axis along the bore's, or a sphere. The cavity is the union of two insets without it: that
+of the body with the bore made deeper, until its moved floor is clear of every moved side, and that
+of the body's part below the floor's plane, closed there. Both parts lie in the body, so no wall is
+thinner than asked. For a cone of 25 to 10 over 50 with a notch of radius 2, 10 deep, on its open
+rim that is from a wall of 0.573 on (`a_cone_with_a_notch_in_its_open_rim_is_shelled`,
+`solidcore-ops/tests/shell_narrow_faces.rs`). It declines where an open face is not flat or passes
+through the floor's plane, or where the deeper bore could meet another face; the ordinary offset
+then runs. The same part showed that of the two arcs of a closed curve between an edge's two trim
+points (`trim_extended_edge`, `offset_geometry_creation.rs`) the one nearer in its middle is not
+always the edge's: an arc that leaves the one end and reaches the other against the edge is not
+taken (from a wall of about 2.1 the bore's wall and the cone took the arc over the opening).
+
 **An opening the wall covers** (`offset_executive/covered_opening.rs`). An open face O on a
 plane P runs between a concave edge, with a face that stands on it, and a convex edge, with a
 face that falls away from it: a pocket's floor that is only a rim round a recess with shallow
