@@ -3228,7 +3228,10 @@ fn onto_panels(
             }
             let group = groups.concat();
             let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
-            let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag).map_err(|_| why)?;
+            let through = read_shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag).map_err(|e| match e {
+                Unread::Open(_) => why,
+                Unread::Refused(reason) => reason,
+            })?;
             read.push(crossed(group.clone(), &through)?);
             touched.extend(reach);
             crossing.extend(group.iter().copied());
