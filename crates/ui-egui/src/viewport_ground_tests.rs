@@ -341,3 +341,120 @@ fn far_origin_tool_preview_matches_origin_picture() {
     }
     assert!(diff_gt_8 == 0, "tool preview drifted far from origin: diff_gt_8={diff_gt_8}, max_diff={max_diff}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn extrude_preview_survives_render_origin_change_without_rebuilding() {
+    let offset = Vec3::new(200.0, 0.0, 0.0);
+    let mut session = solidcraft_engine_app::session();
+    session
+        .execute("solid.box", &json!({"length": 0.6, "width": 0.4, "height": 0.25, "corner": [offset.x, offset.y, offset.z], "body_name": "Block"}))
+        .unwrap();
+    let state = session.world_state().unwrap();
+    let face = state.body("Block").unwrap().body.faces(0.001).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.99)).unwrap();
+    session.selection = vec![Sel::Face { body: "Block".into(), index: face.index, point: face.centroid }];
+
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.set_origin_shown(false);
+    app.viewport.gpu =
+        Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+    app.start("solid.extrude");
+    if let crate::dialogs::Kind::Extrude { distance, operation, auto_op, .. } = &mut app.dialog.as_mut().unwrap().kind {
+        *distance = "0.2".into();
+        *operation = 0;
+        *auto_op = false;
+    }
+
+    // Start zoomed out enough that render_origin stays at the world origin (64 * 4.8 > 200.3).
+    app.cam = Camera { target: offset + Vec3::new(0.3, 0.2, 0.125), distance: 12.0, pitch: 0.7, yaw: -0.8, fov: 0.0, ..Default::default() };
+    let far_cam = app.cam;
+    sync_render_origin(&mut app, &far_cam);
+    assert_eq!(render_origin(&app), Vec3::ZERO);
+
+    let ctx = egui::Context::default();
+    crate::preview::update(&mut app, &ctx);
+    assert!(app.preview.active, "extrude preview should be active");
+    assert_eq!(app.preview.error, None);
+    assert!(!app.preview.is_running_for_tests());
+    assert_eq!(app.preview.shown_origin(), Vec3::ZERO);
+    let kept_key = app.preview.key;
+    let kept_shown_key = app.preview.shown_key_for_tests();
+    let kept_scene = app.preview.slot.lock().unwrap().clone().unwrap();
+
+    // Zoom in so render_origin moves to the target (64 * 0.64 < 200.3).
+    app.cam.distance = 1.6;
+    let close_cam = app.cam;
+    sync_render_origin(&mut app, &close_cam);
+    let new_origin = render_origin(&app);
+    assert_eq!(new_origin, close_cam.target);
+
+    // Updating the preview after the origin shift must not rebuild or restart the tool.
+    crate::preview::update(&mut app, &ctx);
+    assert_eq!(app.preview.key, kept_key, "zooming across a render_origin change must not rebuild the preview");
+    assert_eq!(app.preview.shown_key_for_tests(), kept_shown_key, "preview job key must ignore render_origin");
+    assert_eq!(app.preview.shown_origin(), Vec3::ZERO, "existing preview keeps the origin it was built with");
+    assert!(!app.preview.is_running_for_tests(), "zooming across a render_origin change must not start a preview worker");
+
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(256.0, 256.0));
+    app.viewport.rect = Some(rect);
+    let bounds = scene_bounds(&app);
+    let pv_offset = preview_offset(&app, new_origin);
+    assert_eq!(pv_offset, (Vec3::ZERO - new_origin).to_f32(), "preview built at old origin must offset into the new origin");
+
+    let render_cam = close_cam.shifted(new_origin);
+    let shifted = Aabb3 { min: bounds.min - new_origin, max: bounds.max - new_origin };
+    let vp = render_cam.view_proj_bounds(1.0, &solidcraft_engine::render::view_bounds(&shifted));
+    let eye = render_cam.eye().to_f32();
+    let model = build_scene(&app);
+    let Some(reused) = crate::gpu::render_offscreen_preview_offset(
+        model.clone(),
+        kept_scene,
+        pv_offset,
+        None,
+        vp.to_f32(),
+        render_cam.back().to_f32(),
+        [eye[0], eye[1], eye[2], 0.0],
+        256,
+    ) else {
+        return;
+    };
+
+    let cmds = crate::dialogs::apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    let fresh_scene = crate::extrude_preview::StraightPreview::default().compute(&app, &cmds, crate::preview::colors(&app)).unwrap().unwrap().scene;
+    assert_eq!(solidcraft_viewport_gpu::view::origin_bits(fresh_scene.origin), solidcraft_viewport_gpu::view::origin_bits(new_origin));
+    let rebuilt = crate::gpu::render_offscreen_preview_offset(
+        model.clone(),
+        fresh_scene,
+        [0.0; 3],
+        None,
+        vp.to_f32(),
+        render_cam.back().to_f32(),
+        [eye[0], eye[1], eye[2], 0.0],
+        256,
+    )
+    .unwrap();
+    let model_only = crate::gpu::render_offscreen(
+        model,
+        None,
+        vp.to_f32(),
+        render_cam.back().to_f32(),
+        [eye[0], eye[1], eye[2], 0.0],
+        256,
+        None,
+        [0.0; 8],
+        [0.0; 44],
+    )
+    .unwrap();
+    let preview_pixels = rebuilt.iter().zip(&model_only).filter(|(a, b)| a.abs_diff(**b) > 8).count();
+    assert!(preview_pixels > 50, "extrude preview should contribute visible pixels: {preview_pixels}");
+
+    let (mut max_diff, mut diff_gt_8) = (0u8, 0usize);
+    for (a, b) in reused.iter().zip(&rebuilt) {
+        let d = a.abs_diff(*b);
+        max_diff = max_diff.max(d);
+        if d > 8 {
+            diff_gt_8 += 1;
+        }
+    }
+    assert!(diff_gt_8 == 0, "kept preview drifted after render_origin changed: diff_gt_8={diff_gt_8}, max_diff={max_diff}");
+}

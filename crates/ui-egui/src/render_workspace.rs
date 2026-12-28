@@ -4023,6 +4023,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             pv_key: 0,
             pv_slot: slot,
             pv_hide: false,
+            pv_offset: [0.0; 3],
             preview_bounds: None,
             view_proj: product_projection(camera, radius, rect, image).to_f32(),
             turned_depth: None,

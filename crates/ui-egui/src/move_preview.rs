@@ -115,7 +115,7 @@ fn common(motions: &[Mat]) -> Option<Mat> {
 fn layer_key(serial: u64, colors: Colors, copy: bool, fits: &[bool]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (serial, format!("{colors:?}"), copy, fits).hash(&mut h);
+    (serial, format!("{:?}", crate::preview::key_colors(colors)), copy, fits).hash(&mut h);
     h.finish()
 }
 
@@ -754,6 +754,9 @@ mod tests {
         gpu.preview.show_layer_for_tests(first.key);
         let step = layer(&mut pv, &gpu, &at(30.0), c);
         assert!(step.key == first.key && step.scenes.is_none() && step.motion[3][0] == 30.0);
+        // A different render origin keeps the same layer key and scenes.
+        let shifted = layer(&mut pv, &gpu, &at(30.0), Colors { origin: Vec3::new(200.0, -50.0, 10.0), ..c });
+        assert!(shifted.key == first.key && shifted.scenes.is_none());
         // Other colours, a copy, other bodies: other scenes.
         let tinted = layer(&mut pv, &gpu, &at(30.0), Colors { tint_new: false, ..c });
         assert!(tinted.key != first.key && tinted.scenes.is_some());

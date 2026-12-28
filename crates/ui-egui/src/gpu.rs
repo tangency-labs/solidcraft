@@ -685,6 +685,7 @@ pub(crate) fn render_offscreen(
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
             preview: None,
+            pv_offset: [0.0; 3],
             moving: None,
         },
     )
@@ -719,6 +720,7 @@ pub(crate) fn render_product_offscreen(
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
             preview: None,
+            pv_offset: [0.0; 3],
             moving: None,
         },
     )
@@ -739,6 +741,8 @@ struct Offscreen<'a> {
     ao_samples: u32,
     /// The live preview's scene (`Frame::pv_slot`); `None`: no preview.
     preview: Option<GpuScene>,
+    /// Translation from `preview`'s render origin to `scene`'s (`Frame::pv_offset`).
+    pv_offset: [f32; 3],
     /// The frame's moving layer (`Frame::moving`): a scene and where it is drawn, column-major.
     moving: Option<(GpuScene, [[f32; 4]; 4])>,
 }
@@ -750,6 +754,23 @@ struct Offscreen<'a> {
 pub(crate) fn render_offscreen_preview(
     scene: GpuScene,
     preview: GpuScene,
+    moving: Option<(GpuScene, [[f32; 4]; 4])>,
+    view_proj: [[f32; 4]; 4],
+    back: [f32; 3],
+    eye: [f32; 4],
+    size: u32,
+) -> Option<Vec<u8>> {
+    render_offscreen_preview_offset(scene, preview, [0.0; 3], moving, view_proj, back, eye, size)
+}
+
+/// [`render_offscreen_preview`] with an origin offset for a preview built at a different render
+/// origin than `scene`.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_offscreen_preview_offset(
+    scene: GpuScene,
+    preview: GpuScene,
+    pv_offset: [f32; 3],
     moving: Option<(GpuScene, [[f32; 4]; 4])>,
     view_proj: [[f32; 4]; 4],
     back: [f32; 3],
@@ -774,6 +795,7 @@ pub(crate) fn render_offscreen_preview(
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
             preview: Some(preview),
+            pv_offset,
             moving,
         },
     )
@@ -807,6 +829,7 @@ pub(crate) fn render_ao_offscreen(
             ao_radius,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
             preview: None,
+            pv_offset: [0.0; 3],
             moving: None,
         },
     )
@@ -840,6 +863,7 @@ pub(crate) fn render_offscreen_ssaa(
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
             preview: None,
+            pv_offset: [0.0; 3],
             moving: None,
         },
     )
@@ -875,6 +899,7 @@ pub(crate) fn render_offscreen_ao(
             ao_radius,
             ao_samples,
             preview: None,
+            pv_offset: [0.0; 3],
             moving: None,
         },
     )
@@ -912,6 +937,7 @@ pub(crate) fn render_offscreen_layers(
             ao_radius: 0.0,
             ao_samples: solidcraft_viewport_gpu::view::AO_SAMPLES,
             preview: None,
+            pv_offset: [0.0; 3],
             moving: None,
         },
     )
@@ -944,7 +970,8 @@ fn offscreen_layers(
     size: u32,
     options: Offscreen<'_>,
 ) -> Option<Vec<u8>> {
-    let Offscreen { tess, product_lights, product, srgb, analysis, analysis_colors, ssaa, ao_radius, ao_samples, preview, moving } = options;
+    let Offscreen { tess, product_lights, product, srgb, analysis, analysis_colors, ssaa, ao_radius, ao_samples, preview, pv_offset, moving } =
+        options;
     let (adapter, device, queue) = offscreen_device()?;
     eprintln!("offscreen adapter: {:?}", adapter.get_info().backend);
     let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
@@ -971,6 +998,7 @@ fn offscreen_layers(
         pv_key: u64::from(preview.is_some()),
         pv_slot: Arc::new(Mutex::new(preview)),
         pv_hide: false,
+        pv_offset,
         preview_bounds: None,
         view_proj,
         turned_depth: None,

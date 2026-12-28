@@ -91,6 +91,8 @@ pub(super) struct Resources {
     pub bind: wgpu::BindGroup,
     mask_uniform: wgpu::Buffer,
     mask_uniform_bind: wgpu::BindGroup,
+    preview_uniform: wgpu::Buffer,
+    preview_uniform_bind: wgpu::BindGroup,
     moving_uniform: wgpu::Buffer,
     moving_uniform_bind: wgpu::BindGroup,
     directions: [wgpu::BindGroup; 2],
@@ -144,6 +146,7 @@ impl Resources {
             Some((buffer, bind))
         };
         let (mask_uniform, mask_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
+        let (preview_uniform, preview_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
         let (moving_uniform, moving_uniform_bind) = uniform(&[0; 112 + 16 * super::MAX_SECTION_PLANES])?;
         let [Some(across), Some(down)] = [[1.0f32 / SIZE as f32, 0.0, 0.0, 0.0], [0.0, 1.0 / SIZE as f32, 0.0, 0.0]]
             .map(|direction| uniform(&direction.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()).map(|(_, bind)| bind))
@@ -249,6 +252,8 @@ impl Resources {
             bind,
             mask_uniform,
             mask_uniform_bind,
+            preview_uniform,
+            preview_uniform_bind,
             moving_uniform,
             moving_uniform_bind,
             directions,
@@ -261,6 +266,7 @@ impl Resources {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -269,6 +275,7 @@ impl Resources {
         projection: &Projection,
         clip: [[f32; 4]; super::MAX_SECTION_PLANES],
         batches: [&Batches; 2],
+        preview_offset: [f32; 3],
         moving: Option<(&Batches, [[f32; 4]; 4])>,
         fallback_bind: &wgpu::BindGroup,
         motions: &super::Motions,
@@ -292,12 +299,15 @@ impl Resources {
                 .collect::<Vec<_>>()
         };
         queue.write_buffer(&self.mask_uniform, 0, &bytes(&identity));
+        let preview_model =
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [preview_offset[0], preview_offset[1], preview_offset[2], 1.0]];
+        queue.write_buffer(&self.preview_uniform, 0, &bytes(&preview_model));
         if let Some((_, transform)) = &moving {
             queue.write_buffer(&self.moving_uniform, 0, &bytes(transform));
         }
         let [model, preview] = batches;
         // Preview ghosts show removed material or a body's old position.
-        let batches: Vec<_> = [(model, &self.mask_uniform_bind, true), (preview, &self.mask_uniform_bind, false)]
+        let batches: Vec<_> = [(model, &self.mask_uniform_bind, true), (preview, &self.preview_uniform_bind, false)]
             .into_iter()
             .chain(moving.map(|(batch, _)| (batch, &self.moving_uniform_bind, true)))
             .collect();
@@ -540,6 +550,7 @@ mod tests {
             pv_key: 0,
             pv_slot: empty(),
             pv_hide: false,
+            pv_offset: [0.0; 3],
             preview_bounds: None,
             view_proj: Camera::default().view_proj(1.0, 10.0).to_f32(),
             turned_depth: None,

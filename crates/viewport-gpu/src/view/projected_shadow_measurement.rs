@@ -479,6 +479,7 @@ fn comparison_frame(scene: GpuScene, cam: &Camera, width: u32, height: u32, key:
         pv_key: 0,
         pv_slot: empty(),
         pv_hide: false,
+        pv_offset: [0.0; 3],
         preview_bounds: None,
         view_proj: cam.view_proj(f64::from(width) / f64::from(height), 200.0).to_f32(),
         turned_depth: None,

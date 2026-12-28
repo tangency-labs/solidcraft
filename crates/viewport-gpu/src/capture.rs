@@ -816,6 +816,7 @@ fn frame_with_slot_at(
         pv_key: 0,
         pv_slot: empty(),
         pv_hide: false,
+        pv_offset: [0.0; 3],
         preview_bounds: None,
         view_proj: vp.to_f32(),
         turned_depth: Some(vp.turned_depth_f32()),

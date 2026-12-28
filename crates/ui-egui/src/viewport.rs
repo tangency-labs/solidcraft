@@ -13968,6 +13968,15 @@ pub(crate) fn render_origin(app: &SolveApp) -> Vec3 {
     app.viewport.render_origin
 }
 
+/// Translation from the active preview scene's render origin to the current view's `origin`.
+pub(crate) fn preview_offset(app: &SolveApp, origin: Vec3) -> [f32; 3] {
+    if !app.preview.active || app.preview.rolled_back {
+        return [0.0; 3];
+    }
+    let diff = app.preview.shown_origin() - origin;
+    if diff.is_finite() { diff.to_f32() } else { [0.0; 3] }
+}
+
 fn sync_render_origin(app: &mut SolveApp, cam: &Camera) {
     let next = solidcraft_viewport::render_origin(app.viewport.render_origin, cam);
     if solidcraft_viewport_gpu::view::origin_bits(next) != solidcraft_viewport_gpu::view::origin_bits(app.viewport.render_origin) {
@@ -14432,6 +14441,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let ao_radius = if shades_contacts(app, ui.ctx(), occlusion, picture, dragged, crate::now_ms() / 1000.0) { ao_radius(app) } else { 0.0 };
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
+        let pv_offset = preview_offset(app, origin);
         let mut images = crate::ref_images::gpu_images(app);
         images.extend(crate::plugin_screens::gpu_images(app));
         let frame = Frame {
@@ -14458,6 +14468,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             pv_key: app.preview.key,
             pv_slot: app.preview.slot.clone(),
             pv_hide: app.preview.rolled_back,
+            pv_offset,
             preview_bounds: (app.preview.active && !app.preview.rolled_back).then_some(solidcraft_engine::render::view_bounds(&{
                 let b = app.preview.bounds;
                 if origin == Vec3::ZERO || b.is_empty() { b } else { solidcraft_engine::geom::Aabb3 { min: b.min - origin, max: b.max - origin } }
@@ -24189,6 +24200,7 @@ mod tests {
                     pv_key: 0,
                     pv_slot: none(),
                     pv_hide: false,
+                    pv_offset: [0.0; 3],
                     preview_bounds: None,
                     view_proj: proj.vp.to_f32(),
                     turned_depth: Some(proj.vp.turned_depth_f32()),

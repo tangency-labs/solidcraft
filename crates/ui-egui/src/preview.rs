@@ -656,22 +656,49 @@ impl PreviewState {
         self.layer.map(|(key, _)| key)
     }
 
+    /// Render origin that the shown preview scene (and any preview moving layer) was built with.
+    pub(crate) fn shown_origin(&self) -> Vec3 {
+        self.shown_origin
+    }
+
+    /// Record the render origin used when another module writes the preview slot directly.
+    pub(crate) fn set_shown_origin(&mut self, origin: Vec3) {
+        self.shown_origin = origin;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_key_for_tests(&self) -> Option<u64> {
+        self.shown_key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running_for_tests(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// Calls [`PreviewState::moving_layer_at`] at the world origin.
     #[cfg(test)]
     pub(crate) fn moving_layer(&mut self) -> Option<crate::gpu::MovingLayer> {
         self.moving_layer_at(Vec3::ZERO)
     }
 
-    /// The bodies the preview draws moved on the GPU, for this frame, in coordinates shifted by
-    /// `origin` in `f64`; none while the preview is hidden for a pick (`rolled_back`) or built at
-    /// a different origin, and the frame then draws no layer ([`PreviewState::layer_not_drawn`]).
+    /// The bodies the preview draws moved on the GPU, for this frame, shifted from the preview
+    /// scene's own [`PreviewState::shown_origin`] into the view's `origin` in `f64` so a camera
+    /// origin change or another tile's origin never drops or recomputes the layer; none while
+    /// hidden for a pick (`rolled_back`), and the frame then draws no layer
+    /// ([`PreviewState::layer_not_drawn`]).
     pub(crate) fn moving_layer_at(&mut self, origin: Vec3) -> Option<crate::gpu::MovingLayer> {
-        let same_origin = solidcraft_viewport_gpu::view::origin_bits(self.shown_origin) == solidcraft_viewport_gpu::view::origin_bits(origin);
-        let Some((_, motion)) = self.layer.filter(|_| self.active && !self.rolled_back && same_origin) else {
+        let Some((_, motion)) = self.layer.filter(|_| self.active && !self.rolled_back) else {
             self.layer_not_drawn();
             return None;
         };
-        let motion = solidcraft_viewport::shift_affine(motion, origin);
+        let mut motion = solidcraft_viewport::shift_affine(motion, self.shown_origin);
+        let diff = self.shown_origin - origin;
+        if diff.is_finite() {
+            motion[3][0] += diff.x;
+            motion[3][1] += diff.y;
+            motion[3][2] += diff.z;
+        }
         let transform = std::array::from_fn(|c| std::array::from_fn(|r| motion[c][r] as f32));
         Some(crate::gpu::MovingLayer { key: self.layer_serial, slot: self.layer_slot.clone(), transform })
     }
@@ -946,6 +973,7 @@ impl PreviewState {
                     // move, so nothing is drawn rather than another preview's scene moved.
                     Some(Layer { scenes: None, .. }) => {
                         self.drop_layer();
+                        self.shown_origin = Vec3::ZERO;
                         self.set_scene(GpuScene::default());
                     }
                     None => {
@@ -1192,7 +1220,7 @@ fn motion_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> Option
     let mut h = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_string(&setup).ok()?.hash(&mut h);
     revision.hash(&mut h);
-    format!("{colors:?}").hash(&mut h);
+    format!("{:?}", key_colors(colors)).hash(&mut h);
     Some(h.finish())
 }
 
@@ -1668,13 +1696,18 @@ fn lit_bodies(app: &SolveApp) -> Vec<String> {
     names
 }
 
+/// Colours without the render origin, so camera moves never invalidate preview keys.
+pub(crate) fn key_colors(colors: Colors) -> Colors {
+    Colors { origin: Vec3::ZERO, ..colors }
+}
+
 /// What tells one preview computation from another: its commands, the document revision they
-/// run on and the colours.
+/// run on and the colours (excluding the render origin, which the renderer applies when drawing).
 fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     serde_json::to_string(cmds).unwrap_or_default().hash(&mut h);
     revision.hash(&mut h);
-    format!("{colors:?}").hash(&mut h);
+    format!("{:?}", key_colors(colors)).hash(&mut h);
     h.finish()
 }
 
@@ -5324,6 +5357,53 @@ mod tests {
             let Ok(again) = &retried.job else { panic!("{:?}", retried.job.as_ref().err()) };
             assert_eq!(again.refused.as_deref(), Some(&*listed), "the same faces, listed again");
         });
+    }
+
+    #[test]
+    fn preview_keys_and_moving_layer_ignore_view_origin_changes() {
+        let base = colors();
+        let neg_zero = Colors { origin: Vec3::new(-0.0, 0.0, -0.0), ..base };
+        let far = Colors { origin: Vec3::new(100_000.0, -200_000.0, 50_000.0), ..base };
+
+        let extrude = vec![("solid.extrude".to_string(), json!({"distance": "5 mm"}))];
+        let drive = vec![("joint.drive".to_string(), json!({"joint": 1, "value": "10 deg"}))];
+        for c in [neg_zero, far] {
+            assert_eq!(job_key(&extrude, 7, base), job_key(&extrude, 7, c));
+            assert_eq!(stream_key(&extrude, 7, base), stream_key(&extrude, 7, c));
+            assert_eq!(motion_key(&drive, 7, base), motion_key(&drive, 7, c));
+            assert_eq!(stream_key(&drive, 7, base), stream_key(&drive, 7, c));
+        }
+
+        let mut pv = PreviewState::default();
+        let built_origin = Vec3::new(200.0, 0.0, 0.0);
+        // 90-degree rotation about Z so the shifted translation depends on the origin.
+        let mut motion = solidcraft_engine::doc::IDENTITY;
+        motion[0][0] = 0.0;
+        motion[0][1] = 1.0;
+        motion[1][0] = -1.0;
+        motion[1][1] = 0.0;
+        motion[3][0] = 10.0;
+        let still = GpuScene { origin: built_origin, ..Default::default() };
+        let moving = GpuScene { origin: built_origin, ..Default::default() };
+        let mut built = build(&ModelState::default(), &ModelState::default(), far);
+        built.layer = Some(Layer { key: 9, scenes: Some((still, moving)), motion });
+        pv.show(42, Ok(built));
+        assert!(pv.renderer_takes_layer_for_tests());
+
+        // Drawing from a different view origin must keep the layer alive and map its motion from
+        // the preview's shown_origin into the view's origin in f64.
+        let view_origin = Vec3::new(500.0, 0.0, 0.0);
+        let layer = pv.moving_layer_at(view_origin).expect("moving layer must stay alive across origin changes");
+        assert_eq!(pv.shown_key, Some(42));
+        assert_eq!(pv.layer_shown(), Some(9));
+        let mut expected = solidcraft_viewport::shift_affine(motion, built_origin);
+        let diff = built_origin - view_origin;
+        expected[3][0] += diff.x;
+        expected[3][1] += diff.y;
+        expected[3][2] += diff.z;
+        assert_eq!(layer.transform[3][0], expected[3][0] as f32);
+        assert_eq!(layer.transform[3][1], expected[3][1] as f32);
+        assert_ne!(layer.transform[3][0], motion[3][0] as f32);
     }
 }
 

@@ -346,6 +346,7 @@ pub(crate) fn view_frame(
         pv_key: 0,
         pv_slot: none(),
         pv_hide: false,
+        pv_offset: [0.0; 3],
         preview_bounds: None,
         view_proj: proj.vp.to_f32(),
         turned_depth: Some(proj.vp.turned_depth_f32()),

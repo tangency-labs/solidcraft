@@ -1710,7 +1710,6 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
         p.z.to_bits().hash(&mut hash);
     }
     let origin = crate::viewport::render_origin(app);
-    solidcraft_viewport_gpu::view::origin_bits(origin).hash(&mut hash);
     let key = hash.finish();
     if app.preview.key != key || !app.preview.active {
         let (scene, bounds) = {
@@ -1863,6 +1862,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
             *slot = Some(scene);
         }
         app.preview.key = key;
+        app.preview.set_shown_origin(origin);
         app.preview.active = true;
         app.preview.bounds = bounds;
         app.preview.replaced = replaced;
