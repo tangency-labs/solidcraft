@@ -1591,6 +1591,7 @@ fn finish_decode(
     normalise(&mut d, unit_words)?;
     d.recover_unit_word_params(recovered)?;
     warn_thousands_separators(&mut d);
+    d.validate_parameter_tags();
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
