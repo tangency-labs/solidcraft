@@ -16443,6 +16443,145 @@ fn a_tear_is_cut_only_where_material_lies_on_both_sides() {
     assert_cuts(&cuts, &[[90.0, 27.5, 90.0, 30.0], [110.0, 27.5, 110.0, 30.0]], "in a hole");
 }
 
+/// A tear beside a leg is cut on either face and at every bend position (#43001: only a sharp up to a
+/// thickness inside the edge got its cut). A plate 160 x 30 whose leg stands past the inside corner at
+/// (20, 30); T 1, R 1, K 0.44, the flange 15 high from its outer sharp. The bend starts `start` inside
+/// the edge, takes BA = 1.44 x its angle, and the flat wall is 15 - 2 tan(angle / 2) long, so the cut
+/// runs from 0.5 inside the bend's start to 30 - start + BA + wall. Between two legs both ends are
+/// cut, and beside the stem of a T the one that stands at the stem. A plate with no leg has no cut.
+#[test]
+fn a_tear_beside_a_leg_is_cut_on_either_face_and_at_every_position() {
+    let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
+    let half = |angle: f64| (angle.to_radians() / 2.0).det_tan();
+    let cut = |x: f64, angle: f64, start: f64| [x, 30.0 - start - 0.5, x, 30.0 - start + 1.44 * angle.to_radians() + 15.0 - 2.0 * half(angle)];
+    // Each angle and position, with how far inside the edge the bend starts.
+    let rows = [
+        (45.0, "inside", 2.0 * half(45.0)),
+        (90.0, "inside", 2.0),
+        (90.0, "tangent", 2.0),
+        (90.0, "middle", 1.0),
+        (90.0, "material_outside", 1.0),
+        (90.0, "outside", 0.0),
+        (120.0, "inside", 2.0 * half(120.0)),
+        (120.0, "middle", half(120.0)),
+        (120.0, "outside", 0.0),
+    ];
+    for z in [0, 1] {
+        for (angle, position, start) in rows {
+            let flange = json!({"edges": [[90, 30, z]], "height": 15, "angle": angle, "position": position});
+            let what = format!("face z {z}, {angle} deg, {position}");
+            assert_cuts(&torn_flat(&[&leg], flange)[0], &[cut(20.0, angle, start)], &what);
+        }
+        let on = |x: f64| json!({"edges": [[x, 30, z]], "height": 15});
+        let two_legs = [[0.0, 0.0], [160.0, 0.0], [160.0, 60.0], [140.0, 60.0], [140.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
+        assert_cuts(&torn_flat(&[&two_legs], on(90.0))[0], &[cut(20.0, 90.0, 2.0), cut(140.0, 90.0, 2.0)], &format!("two legs, z {z}"));
+        let stem = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [90.0, 30.0], [90.0, 60.0], [70.0, 60.0], [70.0, 30.0], [0.0, 30.0]];
+        assert_cuts(&torn_flat(&[&stem], on(120.0))[0], &[cut(90.0, 90.0, 2.0)], &format!("right of a stem, z {z}"));
+        assert_cuts(&torn_flat(&[&stem], on(30.0))[0], &[cut(70.0, 90.0, 2.0)], &format!("left of a stem, z {z}"));
+        let plate = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [0.0, 30.0]];
+        for position in ["inside", "middle", "outside"] {
+            let flange = json!({"edges": [[90, 30, z]], "height": 15, "position": position});
+            assert_cuts(&torn_flat(&[&plate], flange)[0], &[], &format!("no leg, z {z}, {position}"));
+        }
+    }
+}
+
+/// A set back flange whose bend starts nearer to the edge than its sharp steps the plate out to the
+/// sharp: beside the step the plate runs on past the bend's end, and the tear is cut from 0.5 inside
+/// the bend's start out to the plate's edge at y = 30. A bend that starts on the edge has no plate
+/// beside it.
+#[test]
+fn a_tear_beside_a_set_back_bend_is_cut_at_every_position() {
+    let plate = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [0.0, 30.0]];
+    let from = |y: f64| vec![[10.0, y, 10.0, 30.0], [150.0, y, 150.0, 30.0]];
+    for z in [0, 1] {
+        for (position, want) in [("inside", from(27.5)), ("middle", from(28.5)), ("material_outside", from(28.5)), ("outside", Vec::new())] {
+            let flange = json!({"edges": [[90, 30, z]], "height": 15, "position": position, "start_setback": 10, "end_setback": 10});
+            assert_cuts(&torn_flat(&[&plate], flange)[0], &want, &format!("face z {z}, {position}"));
+        }
+    }
+}
+
+/// The plate and leg of [`a_tear_beside_a_leg_is_cut_on_either_face_and_at_every_position`] with the
+/// tear rule and no flange yet.
+fn plate_with_a_leg_that_tears(s: &mut Session) {
+    run(
+        s,
+        "sheet.manage_rules",
+        json!({"name": "R", "thickness": "1 mm", "k_factor": 0.44, "bend_radius": "1 mm",
+        "relief_width": "1 mm", "relief_depth": "0.5 mm", "bend_relief_shape": "tear", "active": true}),
+    );
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [160, 0], [160, 30], [20, 30], [20, 60], [0, 60]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"type": "base", "sketch": "Base", "body_name": "Sheet"}));
+}
+
+/// A tear takes no metal, and a sheet with one beside a leg still splits into two sheets. The plate is
+/// 160 x 30 and its leg 20 x 30, 1 thick; a flange 15 high takes 2 of the plate and adds the bend,
+/// 0.75π for each mm, and 13 of wall. Cut at x = 90, the left piece keeps the leg, 70 of the flange and
+/// the tear; the right one is 70 wide and has none.
+#[test]
+fn a_sheet_torn_beside_a_leg_keeps_its_volume_and_splits_into_two_sheets() {
+    let across = 0.75 * PI + 13.0;
+    for z in [0, 1] {
+        let mut s = Session::default();
+        plate_with_a_leg_that_tears(&mut s);
+        run(&mut s, "sheet.flange", json!({"edges": [[90, 30, z]], "height": 15}));
+        let whole = 160.0 * 30.0 + 20.0 * 30.0 + 140.0 * (across - 2.0);
+        assert!((volume(&mut s) - whole).abs() < 1e-3, "z {z}: {} vs {whole}", volume(&mut s));
+        run(&mut s, "solid.split_body", json!({"body": "Sheet", "plane": {"origin": [90, 0, 0], "normal": [1, 0, 0]}}));
+        assert!(no_errors_or_warnings(&s), "z {z}: {:?}", s.model.results);
+        let mut flats: Vec<(f64, usize)> = Vec::new();
+        for body in ["Sheet", "Sheet (1)"] {
+            let f = run(&mut s, "sheet.flat_pattern", json!({"body": body}));
+            flats.push((flat_area(&f), f["slits"].as_array().map_or(0, Vec::len)));
+        }
+        flats.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The flat's bend takes 0.72π.
+        let right = 70.0 * (28.0 + 0.72 * PI + 13.0);
+        assert!((flats[0].0 - right).abs() < 1e-3 && flats[0].1 == 0, "z {z}: {flats:?} vs {right}");
+        assert!((flats[1].0 - right - 20.0 * 60.0).abs() < 1e-3 && flats[1].1 == 1, "z {z}: {flats:?}");
+    }
+}
+
+/// A profile flange whose sides lean in beside a leg builds with a tear on the lower face as it did
+/// before that end was found to be torn (#43001): the bend's end leans there and no straight cut parts
+/// it. The profile is 140 wide on the edge and 130 at 15, so 2/3 narrower for each mm up from the outer
+/// sharp: the wall from 2 to 15 holds 13 x 140 - (15² - 2²) / 3, and the bend, narrowed by 2/3 on
+/// average, 0.75π x (140 - 2/3).
+#[test]
+fn a_leaning_profile_flange_beside_a_leg_still_builds_with_a_tear() {
+    let mut s = Session::default();
+    plate_with_a_leg_that_tears(&mut s);
+    let plane = json!({"origin": [0, 30, 1], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]});
+    run(&mut s, "sketch.create", json!({"plane": plane, "name": "Shape"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [160, 0], [155, 15], [25, 15]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"edges": [[90, 30, 0]], "height": 1, "profile": "Shape"}));
+    assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+    let want = 160.0 * 28.0 + 20.0 * 32.0 + 13.0 * 140.0 - 221.0 / 3.0 + 0.75 * PI * (140.0 - 2.0 / 3.0);
+    assert!((volume(&mut s) - want).abs() < 1e-3, "{} vs {want}", volume(&mut s));
+}
+
+/// `sheet-tear-beside-a-leg-0.76.0.sc`, saved by the released SolidCraft 0.76.0, holds the plate and leg
+/// of [`a_tear_beside_a_leg_is_cut_on_either_face_and_at_every_position`] with the flange on the lower
+/// face, whose flat had no cut beside the leg. Opened, the flat has it, from y = 27.5 to
+/// 28 + 0.72π + 13, and the body is the same: nothing is said to have come out differently.
+#[test]
+fn a_flat_saved_by_0_76_0_without_its_tear_beside_a_leg_gets_it_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-tear-beside-a-leg-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    let whole = 160.0 * 30.0 + 20.0 * 30.0 + 140.0 * (0.75 * PI + 11.0);
+    assert!((volume(&mut s) - whole).abs() < 1e-3, "{} vs {whole}", volume(&mut s));
+    let slits: Vec<[[f64; 2]; 2]> = serde_json::from_value(flat(&mut s)["slits"].clone()).unwrap_or_default();
+    let cuts: Vec<[cad_values::Vec2; 2]> = slits.into_iter().map(|c| c.map(|p| cad_values::Vec2::new(p[0], p[1]))).collect();
+    assert_cuts(&cuts, &[[20.0, 27.5, 20.0, 41.0 + 0.72 * PI]], "saved by 0.76.0");
+}
+
 /// The cut between two segments of an edge that turn opposite ways, with no tear, leaves out the side
 /// of a hole that lies on it (#39416). A plate 60 x 40, T 1, R 1, K 0.44, its edge at x = 60 split at
 /// y = 20 into two walls 15 high: one up from z = 0 (y 0 … 20), one down from z = 1 (y 20 … 40). The
