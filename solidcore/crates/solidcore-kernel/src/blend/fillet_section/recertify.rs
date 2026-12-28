@@ -1269,6 +1269,19 @@ fn definition_stations(
     Ok(stations)
 }
 
+/// Whether a foot crosses a knot line of its face (`face_n`) between stations `a` and `b`.
+pub(crate) fn crosses_a_knot_line(face_n: [&Nurbs; 2], a: &GnStation, b: &GnStation) -> bool {
+    face_n.iter().enumerate().any(|(f, nf)| {
+        (0..2).any(|c| {
+            let q = 2 * f + c;
+            let (xa, xb) = (param(a, q, 0, 0), param(b, q, 0, 0));
+            inner_knots(nf, c)
+                .iter()
+                .any(|&dk| crosses_knot(xa, xb, dk))
+        })
+    })
+}
+
 /// Refuses a span between stations `a` and `b` over which a foot crosses a knot line of
 /// its face (`face_n`): the construction puts a station there.
 ///
@@ -1276,20 +1289,11 @@ fn definition_stations(
 ///
 /// `InvalidInput` naming the crossing.
 fn refuse_knot_crossing(face_n: [&Nurbs; 2], a: &GnStation, b: &GnStation) -> Result<()> {
-    for (f, nf) in face_n.iter().enumerate() {
-        for c in 0..2 {
-            let q = 2 * f + c;
-            let (xa, xb) = (param(a, q, 0, 0), param(b, q, 0, 0));
-            if inner_knots(nf, c)
-                .iter()
-                .any(|&dk| crosses_knot(xa, xb, dk))
-            {
-                return Err(SolidError::invalid_input(
-                    OP,
-                    "a foot crosses a face's knot line between two stations",
-                ));
-            }
-        }
+    if crosses_a_knot_line(face_n, a, b) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a foot crosses a face's knot line between two stations",
+        ));
     }
     Ok(())
 }

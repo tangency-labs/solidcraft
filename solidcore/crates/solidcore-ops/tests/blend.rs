@@ -7201,6 +7201,225 @@ fn a_record_a_kernel_wrote_is_read_back_without_certifying_its_blends_again() {
     }
 }
 
+/// A chamfer 1.142 wide, about the widest that fits, on the rim of a 9.38 high prism on a closed
+/// spline: its foot runs so unevenly over one knot line of the wall that the plain secant stops
+/// 7e-5 short of it. The body built is one a new kernel, which has none of the build's proofs,
+/// certifies from its record (tangency-labs/solidcraft#36674).
+#[test]
+fn a_chamfer_near_the_widest_that_fits_is_certified_by_a_new_kernel() {
+    all_fixes();
+    let points = vec![
+        [8.78, 0.0, 0.0, 1.0],
+        [9.65901030927835, 3.9417142857142857, 0.0, 1.0],
+        [10.5380206185567, 7.8834285714285715, 0.0, 1.0],
+        [9.093, 9.093, 0.0, 1.0],
+        [7.6479793814432995, 10.302571428571428, 0.0, 1.0],
+        [3.8789278350515466, 8.78, 0.0, 1.0],
+        [0.0, 8.78, 0.0, 1.0],
+        [-3.8789278350515466, 8.78, 0.0, 1.0],
+        [-7.867731958762887, 10.302571428571428, 0.0, 1.0],
+        [-9.093, 9.093, 0.0, 1.0],
+        [-10.318268041237113, 7.8834285714285715, 0.0, 1.0],
+        [-8.78, 3.9417142857142857, 0.0, 1.0],
+        [-8.78, 0.0, 0.0, 1.0],
+        [-8.78, -3.9417142857142857, 0.0, 1.0],
+        [-10.318268041237113, -7.883428571428572, 0.0, 1.0],
+        [-9.093, -9.093, 0.0, 1.0],
+        [-7.867731958762887, -10.30257142857143, 0.0, 1.0],
+        [-3.8789278350515466, -8.78, 0.0, 1.0],
+        [0.0, -8.78, 0.0, 1.0],
+        [3.8789278350515466, -8.78, 0.0, 1.0],
+        [7.647979381443299, -10.302571428571428, 0.0, 1.0],
+        [9.093, -9.093, 0.0, 1.0],
+        [10.5380206185567, -7.8834285714285715, 0.0, 1.0],
+        [9.65901030927835, -3.9417142857142857, 0.0, 1.0],
+        [8.78, 0.0, 0.0, 1.0],
+    ];
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..8).flat_map(|i| [f64::from(i); 3]));
+    knots.extend([8.0; 4]);
+    let body = extrude(
+        &[Curve::Nurbs {
+            degree: 3,
+            points,
+            knots,
+        }],
+        [0.0, 0.0, 1.0],
+        9.38,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let rim = edge_at(&body, [0.0, 8.78, 9.38]);
+    solidcore_ops::session::certifying(true, || {
+        blend(
+            &body,
+            Blend::Chamfer,
+            &[rim],
+            &[1.142],
+            &[],
+            Corners::Filled,
+        )
+    })
+    .unwrap();
+    let (record, _) = body.to_record().unwrap();
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        memoize_curve_caches: true,
+        ..Kernel::default()
+    };
+    solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+}
+
+/// A round of radius 3.8887 on the rim of an 8.61 high prism on a closed spline, a little over the
+/// 3.819 that fits. At the largest radius that fits a foot jumps over a knot line of the wall, so
+/// no station is on the line, and the search for one must not leave the certificate halving the
+/// spans beside the jump: the refusal takes 16 thousand units of work, and took 92 thousand
+/// (tangency-labs/solidcraft#36674).
+#[test]
+fn a_radius_a_little_too_large_is_refused_without_halving_beside_a_jump() {
+    all_fixes();
+    let points = [
+        [11.188, 0.167],
+        [9.108262695358881, 3.0720030206916],
+        [7.028525390717763, 5.977006041383199],
+        [3.453, 7.6],
+        [-1.1261969029299181, 9.678578137933483],
+        [-8.158797266941358, 9.654394862462432],
+        [-10.23, 6.363],
+        [-11.78592386246699, 3.890446383897005],
+        [-10.541993006873117, -0.4258856303877523],
+        [-8.018, -3.718],
+        [-4.579465298084548, -8.202976571551691],
+        [1.2348240390954044, -10.787037773940508],
+        [4.955, -9.14],
+        [7.918701964747962, -7.827876826811534],
+        [9.553350982373981, -3.830438413405767],
+        [11.188, 0.167],
+    ]
+    .map(|[x, y]| [x, y, 0.0, 1.0])
+    .to_vec();
+    let mut knots = vec![0.0; 4];
+    knots.extend(
+        [
+            1.0,
+            2.280706022901623,
+            3.2427948759300973,
+            4.553486267885586,
+        ]
+        .iter()
+        .flat_map(|&k| [k; 3]),
+    );
+    knots.extend([5.597656945385521; 4]);
+    let body = extrude(
+        &[Curve::Nurbs {
+            degree: 3,
+            points,
+            knots,
+        }],
+        [0.0, 0.0, 1.0],
+        8.61,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let rim = edge_at(&body, [-10.23, 6.363, 0.0]);
+    let (refused, work) = solidcore_ops::fuel::counting(|| {
+        solidcore_ops::session::certifying(true, || {
+            blend(&body, Blend::Round, &[rim], &[3.8887], &[], Corners::Filled)
+        })
+    });
+    assert!(
+        matches!(refused, Err(Error::TooLarge { .. })),
+        "{refused:?}"
+    );
+    assert!(work < 30_000, "{work} units of work");
+}
+
+/// A round of radius 7 to 4.2 along an edge on a spline: run on past the edge's end, its foot
+/// crosses a knot line where the radius law's own rounding moves it 1e-8 from station to station,
+/// so no station is on the line. The face does not reach there: the round builds, at three sizes
+/// that met it, and a new kernel certifies it from its record (tangency-labs/solidcraft#36674).
+#[test]
+fn a_variable_round_whose_run_on_crosses_a_knot_line_builds() {
+    all_fixes();
+    let points = [
+        [30.834, 0.556],
+        [26.757190944892304, -0.44382721203333475],
+        [22.68038188978461, -1.4436544240666693],
+        [18.588, -1.391],
+        [15.087575593882816, -1.3459619668797056],
+        [11.575757697873932, -0.5309010618233951],
+        [8.049, -0.199],
+        [5.3717396254571455, 0.0529553757901054],
+        [2.6858698127285727, 0.026477687895052684],
+        [0.0, 0.0],
+    ]
+    .map(|[x, y]| [x, y, 0.0, 1.0])
+    .to_vec();
+    let mut knots = vec![0.0; 4];
+    knots.extend([1.0; 3]);
+    knots.extend([1.855351357813144; 3]);
+    knots.extend([2.5046724886538185; 4]);
+    let line = |start, end| Curve::Line { start, end };
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [0.0, -10.601, 0.0],
+        [30.834, -10.601, 0.0],
+        [30.834, 0.556, 0.0],
+    ];
+    let profile = [
+        Curve::Nurbs {
+            degree: 3,
+            points,
+            knots,
+        },
+        line(corners[0], corners[1]),
+        line(corners[1], corners[2]),
+        line(corners[2], corners[3]),
+    ];
+    let bar = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        6.11,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    // (the volumes are those the same bars have with "Certify geometry" off)
+    for r in [6.36, 6.68, 7.0] {
+        let rounded = |certify| {
+            let body = bar.copy().unwrap();
+            let edge = edge_at(&body, [8.049, -0.199, 0.0]);
+            solidcore_ops::session::certifying(certify, || {
+                fillet_variable_from(
+                    &body,
+                    edge,
+                    [0.0; 3],
+                    1,
+                    &[0.0, 0.0, 1.0, 1.0],
+                    &[r, 0.6 * r],
+                )
+            })
+            .unwrap();
+            body
+        };
+        let body = rounded(true);
+        let off = volume(&body) - volume(&rounded(false));
+        assert!(off.abs() < 1e-3, "radius {r}: {off}");
+        let (record, _) = body.to_record().unwrap();
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+    }
+}
+
 /// A record's blend face keeps the UV trims the record gives its uses: the blend is its net with
 /// the definition over it, on the net's parameters, so the trims the record holds on the net (the
 /// blend's own, as written) are its trims still. Giving the face its definition back on read
