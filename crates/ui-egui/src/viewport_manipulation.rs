@@ -196,8 +196,8 @@ impl Index {
     pub fn surface(&mut self, key: &Key, scene: Arc<Scene>) -> Result<(), String> {
         let target = self.targets.iter_mut().find(|t| t.key == *key).ok_or("missing target")?;
         let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
-        let Motion::Surface(surface) = &op.motion else { return Err("expected surface") };
-        let Candidate::Surface(initial) = &target.initial else { return Err("missing location") };
+        let Motion::Surface(surface) = &op.motion else { return Err("expected surface".into()) };
+        let Candidate::Surface(initial) = &target.initial else { return Err("missing location".into()) };
         let current = scene.location(surface, Sample::Point(initial.point_mm), Some(initial.support)).map_err(|e| e.to_string())?;
         if current.support != initial.support || !surface.accepts(&current) {
             return Err("invalid current support".into());
