@@ -3963,7 +3963,7 @@ fn rail_within_face(
         if rail_clear_of_within(k, target, other, bound_box.as_ref(), &pieces, gap)? {
             continue;
         }
-        if rail_clear_of_shared_edges(target, face, other, &curve, gap)? {
+        if rail_clear_of_shared_edges(k, target, face, other, &curve, &pieces, gap)? {
             continue;
         }
         if !rail_clear_with_end_touches(k, target, pseudo, &ctx, other)? {
@@ -4780,15 +4780,22 @@ fn rail_clear_of_within(
 /// # Errors
 /// Those of the topology lookups.
 fn rail_clear_of_shared_edges(
+    k: &Kernel,
     target: &Brep,
     face: FaceId,
     other: FaceId,
     curve: &Curve,
+    pieces: &[RailPiece],
     gap: f64,
 ) -> Result<bool> {
     if !gap.is_finite() || gap < 0.0 {
         return Ok(false);
     }
+    let same_plane = matches!(
+        (support_of(target, face)?, support_of(target, other)?),
+        (Some(a @ Support::Plane { .. }), Some(b @ Support::Plane { .. }))
+            if same_analytic_support(a, b, target.tolerance())
+    );
     let mut found = false;
     for e in face_p4::edges(target, face, None, false, None)? {
         if !edge::faces(target, e, None)?.contains(&other) {
@@ -4798,14 +4805,114 @@ fn rail_clear_of_shared_edges(
         let Some(edge_curve) = edge::curve(target, e)? else {
             return Ok(false);
         };
-        let Some(lower) = coaxial_ellipse_distance_lower_bound(curve, edge_curve) else {
-            return Ok(false);
-        };
-        if lower.is_nan() || lower <= gap {
-            return Ok(false);
+        if let Some(lower) = coaxial_ellipse_distance_lower_bound(curve, edge_curve) {
+            if !lower.is_nan() && lower > gap {
+                continue;
+            }
         }
+        if same_plane {
+            if let Some(lower) = pieces_clear_of_straight_edge_lower_bound(k, target, e, pieces)? {
+                if !lower.is_nan() && lower > gap {
+                    continue;
+                }
+            }
+        }
+        return Ok(false);
     }
     Ok(found)
+}
+
+/// Certified lower bound on the Euclidean distance between every point of the rational Bézier
+/// `pieces` and a straight coplanar split edge `e`: projects every control point onto a unit
+/// vector `u` orthogonal to the edge's line and checks that the whole convex hull lies strictly
+/// on one side of that line. Proves clearance in O(control points) even when a long rail runs
+/// parallel to a coplanar split edge closer than [`RAIL_PIECES`] ball subdivision can resolve.
+///
+/// # Errors
+/// Those of the edge geometry queries.
+fn pieces_clear_of_straight_edge_lower_bound(
+    k: &Kernel,
+    target: &Brep,
+    e: EdgeId,
+    pieces: &[RailPiece],
+) -> Result<Option<f64>> {
+    use crate::nurbs::math::gamma;
+    let Some(edge_curve) = edge::curve(target, e)? else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(target, e)?;
+    let (t0, t1) = (ivl.min(), ivl.max());
+    if !t0.is_finite() || !t1.is_finite() || t0 >= t1 {
+        return Ok(None);
+    }
+    let Some(lin) = probe(edge_curve.is_linear(k, CURVE_TOL, false))? else {
+        return Ok(None);
+    };
+    if !lin.linear {
+        return Ok(None);
+    }
+    let p0 = edge_curve.evaluate_point(k, t0)?;
+    let p1 = edge_curve.evaluate_point(k, t1)?;
+    let span = p1 - p0;
+    let seg_len = span.length();
+    if !seg_len.is_finite() || seg_len <= EFF_ZERO {
+        return Ok(None);
+    }
+    let dir = span * (1.0 / seg_len);
+    let Some(first_c) = pieces.first().and_then(|p| p.h.first()) else {
+        return Ok(None);
+    };
+    if !first_c[3].is_finite() || first_c[3] <= 0.0 {
+        return Ok(None);
+    }
+    let witness = Point3::new(
+        first_c[0] / first_c[3],
+        first_c[1] / first_c[3],
+        first_c[2] / first_c[3],
+    );
+    let w_rel = witness - p0;
+    let perp = w_rel - dir * w_rel.dot(dir);
+    let perp_len = perp.length();
+    if !perp_len.is_finite() || perp_len <= EFF_ZERO {
+        return Ok(None);
+    }
+    // Scale `u` down slightly by `1 / (1 + gamma(4))` so `|u| <= 1` is certified.
+    let u = perp * (1.0 / (perp_len * (1.0 + gamma(4))));
+    let orth_err = u.dot(dir).abs();
+    if !orth_err.is_finite() {
+        return Ok(None);
+    }
+    let line_leak = seg_len * orth_err * (1.0 + gamma(4)) + CURVE_TOL;
+
+    let mut min_signed = f64::INFINITY;
+    for piece in pieces {
+        if !piece.err.is_finite() || !piece.h.iter().flatten().all(|v| v.is_finite()) {
+            return Ok(None);
+        }
+        let w_min = piece.h.iter().map(|c| c[3]).fold(f64::INFINITY, f64::min);
+        if !crate::geom::certified::above(w_min - piece.err, 0.0) {
+            return Ok(None);
+        }
+        let mut size = 0.0_f64;
+        for c in &piece.h {
+            size = size
+                .max((c[0] / c[3]).abs())
+                .max((c[1] / c[3]).abs())
+                .max((c[2] / c[3]).abs());
+        }
+        let widen = piece.err * (1.0 + size) / (w_min - piece.err) + gamma(2) * size;
+        let p_scale = size.max(p0.x.abs()).max(p0.y.abs()).max(p0.z.abs());
+        let dot_err = gamma(6) * (p_scale + 1.0);
+        for c in &piece.h {
+            let pt = Point3::new(c[0] / c[3], c[1] / c[3], c[2] / c[3]);
+            let d = (pt - p0).dot(u) - widen - dot_err - line_leak;
+            if !d.is_finite() {
+                return Ok(None);
+            }
+            min_signed = min_signed.min(d);
+        }
+    }
+    Ok((min_signed > 0.0).then_some(min_signed))
 }
 
 /// A 3D ellipse's certified geometric frame for [`coaxial_ellipse_distance_lower_bound`].
