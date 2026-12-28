@@ -7809,7 +7809,8 @@ struct Corner {
 /// ([`net::Net::row_meets`]), the nearest where they share more rows. Two offsets by one distance
 /// share the row their bases do, moved: each one's own crossing is bounded and the farther counts,
 /// since the new edge is mated from the two moved rows, which lie apart by the angle between the
-/// walls there. Only a row that passes `p` counts, before any offset
+/// walls there. As each crossing is proved on its own row, the two rows need only be the same up to
+/// rounding ([`net::Net::rounded_row_pairs`]). Only a row that passes `p` counts, before any offset
 /// ([`net::Net::base_row_passes`]): another shared row can cross `x` nearer to `p` and would
 /// bound a corner that is not there. `None` for nets that share no row through `p`, offsets by
 /// two distances, or where no crossing is proved. Pinned by
@@ -7829,32 +7830,25 @@ fn shared_row_corner(
 ) -> Result<Option<f64>> {
     let mut nearest: Option<f64> = None;
     let mut take = |reach: f64| nearest = Some(nearest.map_or(reach, |d: f64| d.min(reach)));
-    match (m.offset_distance(), n.offset_distance()) {
-        (None, None) => {
-            for side in m.shared_rows(n, tolerance) {
-                if !m.base_row_passes(side, p, tolerance)? {
-                    continue;
-                }
-                if let Some(reach) = m.row_meets(side, x.point, x.raw, p)? {
-                    take(reach);
-                }
-            }
+    let together = match (m.offset_distance(), n.offset_distance()) {
+        (None, None) => true,
+        (Some(d), Some(e)) => d == e,
+        _ => false,
+    };
+    if !together {
+        return Ok(None);
+    }
+    for (side, other, _) in m.rounded_row_pairs(n) {
+        if !m.base_row_passes(side, p, tolerance)? {
+            continue;
         }
-        (Some(d), Some(e)) if d == e => {
-            for (side, other, _) in m.shared_row_pairs(n) {
-                if !m.base_row_passes(side, p, tolerance)? {
-                    continue;
-                }
-                let (Some(a), Some(b)) = (
-                    m.row_meets(side, x.point, x.raw, p)?,
-                    n.row_meets(other, x.point, x.raw, p)?,
-                ) else {
-                    continue;
-                };
-                take(a.max(b));
-            }
-        }
-        _ => {}
+        let (Some(a), Some(b)) = (
+            m.row_meets(side, x.point, x.raw, p)?,
+            n.row_meets(other, x.point, x.raw, p)?,
+        ) else {
+            continue;
+        };
+        take(a.max(b));
     }
     Ok(nearest)
 }
@@ -11783,6 +11777,15 @@ mod tests {
         assert_eq!(corner(&wall(-0.5)), None);
         let on_row = corner(&wall(0.0));
         assert!(on_row.is_some_and(|r| (r - 0.5).abs() < 1e-6), "{on_row:?}");
+        // The same row worked out twice, its last bits different: a hexagon lofted to a circle has
+        // such rulings, and its shells to both sides were refused for them. A row a nanometre away
+        // is another one.
+        let rounded = corner(&wall(4e-16));
+        assert!(
+            rounded.is_some_and(|r| (r - 0.5).abs() < 1e-6),
+            "{rounded:?}"
+        );
+        assert_eq!(corner(&wall(1e-6)), None);
     }
 
     /// (#35649 review) A plane at z = 1e12 moved down by 0.12501 mm is 1e-5 mm off a point at

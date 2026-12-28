@@ -3760,6 +3760,20 @@ impl Net {
     /// each other) whose stored definitions are identical ([`same_row`]), offsets or not: the
     /// one rule [`Net::shared_rows`] and [`nets_tangent_along_shared_row`] take.
     pub(super) fn shared_row_pairs(&self, other: &Self) -> Vec<(usize, usize, bool)> {
+        self.row_pairs(other, same_row)
+    }
+
+    /// The pairs of [`Net::shared_row_pairs`] and those whose control points are the same up to
+    /// rounding ([`rounded_row`]): the wall pieces of a loft each work out the ruling between them
+    /// for themselves, and the two can differ in the last bits. Such rows are close where they are
+    /// stored and nothing is known of them beyond, so a caller takes only what it proves on each
+    /// of the two rows by itself.
+    pub(super) fn rounded_row_pairs(&self, other: &Self) -> Vec<(usize, usize, bool)> {
+        self.row_pairs(other, rounded_row)
+    }
+
+    /// The pairs of boundary rows of one degree and size that `same` takes.
+    fn row_pairs(&self, other: &Self, same: RowRule) -> Vec<(usize, usize, bool)> {
         let mut out = Vec::new();
         for a in 0..4 {
             let Some((da, ka, pa)) = self.row_polygon(a) else {
@@ -3773,7 +3787,7 @@ impl Net {
                     continue;
                 }
                 for reversed in [false, true] {
-                    if same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed) {
+                    if same((ka, pa.as_slice()), (kb, pb.as_slice()), reversed) {
                         out.push((a, b, reversed));
                     }
                 }
@@ -3942,18 +3956,38 @@ impl Net {
     }
 }
 
+/// A boundary row: its knots and its homogeneous control points.
+type Row<'a> = (&'a [f64], &'a [[f64; 4]]);
+
+/// Whether two rows, the second taken reversed or not, count as one.
+type RowRule = fn(Row<'_>, Row<'_>, bool) -> bool;
+
 /// Whether the rows `(knots, homogeneous points)` are identically one curve, the
 /// second taken `reversed` or not ([`Net::shared_rows`]).
 // Identity is required here, including on the polynomial continuation beyond the
 // stored knot interval. A tolerance-sized gap on that interval need not stay small
 // at a cap crossing. Identical homogeneous coefficients prove zero spatial gap
 // without subtracting or rounding Euclidean points.
-#[allow(clippy::float_cmp)] // equality of the stored definition, not proximity
-fn same_row(
-    (ka, pa): (&[f64], &[[f64; 4]]),
-    (kb, pb): (&[f64], &[[f64; 4]]),
-    reversed: bool,
-) -> bool {
+fn same_row(a: Row<'_>, b: Row<'_>, reversed: bool) -> bool {
+    row_agrees(a, b, reversed, 0.0)
+}
+
+/// [`same_row`] with control points that may differ by a few units in the last place of the
+/// largest coordinate, which is what working out one curve twice leaves (#35649: a hexagon lofted
+/// to a circle).
+fn rounded_row(a: Row<'_>, b: Row<'_>, reversed: bool) -> bool {
+    let largest =
+        a.1.iter()
+            .chain(b.1)
+            .flatten()
+            .fold(0.0_f64, |m, x| m.max(x.abs()));
+    row_agrees(a, b, reversed, 64.0 * f64::EPSILON * largest)
+}
+
+/// Whether the rows have the same knots and control points no more than `off` apart in any
+/// coordinate; 0 asks for the identical definition.
+#[allow(clippy::float_cmp)] // the knots: equality of the stored definition, not proximity
+fn row_agrees((ka, pa): Row<'_>, (kb, pb): Row<'_>, reversed: bool, off: f64) -> bool {
     if ka.len() != kb.len() || pa.len() != pb.len() || pa.is_empty() {
         return false;
     }
@@ -3977,7 +4011,11 @@ fn same_row(
             } else {
                 pb.get(i)
             };
-            a[3] > 0.0 && a.iter().all(|x| x.is_finite()) && b == Some(a)
+            a[3] > 0.0
+                && a.iter().all(|x| x.is_finite())
+                && b.is_some_and(|b| {
+                    b[3] > 0.0 && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= off)
+                })
         })
 }
 
