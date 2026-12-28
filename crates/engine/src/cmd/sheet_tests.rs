@@ -17601,6 +17601,110 @@ fn designs_saved_after_a_step_on_a_sheet_kept_as_saved_open_as_saved() {
     }
 }
 
+/// A plate 1 thick with its corners rounded (`rounds`: the line that ends at the corner, and the
+/// radius) and one flange 15 high, bent at R 1, K 0.44: its volume, its flat pattern's area and its
+/// bend's length.
+fn flange_between_rounds(outline: &[[f64; 2]], rounds: &[(&str, f64)], edge: [f64; 3], position: &str) -> [f64; 3] {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "R", "thickness": "1 mm", "k_factor": 0.44, "bend_radius": "1 mm",
+        "relief_width": "1 mm", "relief_depth": "0.5 mm", "bend_relief_shape": "tear", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    for (point, radius) in rounds {
+        run(&mut s, "sketch.fillet", json!({"point": point, "radius": radius}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"edges": [edge], "height": 15, "position": position}));
+    assert!(no_errors_or_warnings(&s), "{outline:?}, {rounds:?}, {edge:?}, {position}: {:?}", s.model.results);
+    let f = flat(&mut s);
+    assert_eq!(f["bends"].as_array().map(Vec::len), Some(1), "{f}");
+    [volume(&mut s), flat_area(&f), f["bends"][0]["length"].as_f64().unwrap_or(f64::NAN)]
+}
+
+/// An edge that ends at a rounded inside corner takes a flange as long as the edge (#43317: it ran on
+/// under the leg beside it to the plate's far side). The plate is 160 x 30 with a leg 20 x 30 at its
+/// left end, a leg at either end, or a stem in the middle, its inside corners rounded by r, which adds
+/// r² (1 - π/4) each. A flange `w` long starts `start` inside the edge: it takes that much of the
+/// plate and adds 13 of wall and the bend, 0.75π folded and 0.72π in the flat. The flat's arcs are
+/// read as short lines, off by under 0.02 here.
+#[test]
+fn a_flange_beside_a_rounded_inside_corner_is_as_long_as_its_edge() {
+    let check = |got: [f64; 3], area: f64, w: f64, start: f64, what: &str| {
+        let want = [area + w * (13.0 - start + 0.75 * PI), area + w * (13.0 - start + 0.72 * PI), w];
+        let near = (got[0] - want[0]).abs() < 1e-3 && (got[1] - want[1]).abs() < 0.02 && (got[2] - want[2]).abs() < 1e-6;
+        assert!(near, "{what}: volume, flat area and bend length {got:?}, not {want:?}");
+    };
+    let round = |r: f64| r * r * (1.0 - PI / 4.0);
+    let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
+    let legs = [[0.0, 0.0], [160.0, 0.0], [160.0, 60.0], [140.0, 60.0], [140.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
+    let stem = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [90.0, 30.0], [90.0, 60.0], [70.0, 60.0], [70.0, 30.0], [0.0, 30.0]];
+    for z in [0.0, 1.0] {
+        for r in [0.1, 3.0, 10.0] {
+            for (position, start) in [("inside", 2.0), ("middle", 1.0), ("outside", 0.0)] {
+                let got = flange_between_rounds(&leg, &[("l3.end", r)], [90.0, 30.0, z], position);
+                check(got, 5400.0 + round(r), 140.0 - r, start, &format!("a leg, face z {z}, r {r}, {position}"));
+            }
+        }
+        let got = flange_between_rounds(&legs, &[("l4.end", 3.0), ("l5.end", 3.0)], [90.0, 30.0, z], "inside");
+        check(got, 6000.0 + 2.0 * round(3.0), 114.0, 2.0, &format!("two legs, face z {z}"));
+        let got = flange_between_rounds(&stem, &[("l3.end", 3.0)], [120.0, 30.0, z], "inside");
+        check(got, 5400.0 + round(3.0), 67.0, 2.0, &format!("beside a stem, face z {z}"));
+    }
+}
+
+/// A flange on the edge of a tab with rounded corners, the tab standing out by less than the bend
+/// takes, is as wide as the tab: past the round the outline turns along the plate's shoulder, and
+/// following that took the bend to the plate's far ends (#43317). The plate is 160 x 29 with a tab
+/// 80 x 1, its corners rounded by 0.5: the bend takes 2 of the tab and what lies under it, rounds and
+/// all, but for slivers of the rounds under 0.1.
+#[test]
+fn a_flange_on_a_short_rounded_tab_is_as_wide_as_the_tab() {
+    let tab = [[0.0, 0.0], [160.0, 0.0], [160.0, 29.0], [120.0, 29.0], [120.0, 30.0], [40.0, 30.0], [40.0, 29.0], [0.0, 29.0]];
+    let want = 160.0 * 29.0 + 80.0 * (1.0 - 2.0 + 13.0 + 0.75 * PI);
+    for z in [0.0, 1.0] {
+        let [volume, _, length] = flange_between_rounds(&tab, &[("l4.end", 0.5), ("l5.end", 0.5)], [80.0, 30.0, z], "inside");
+        assert!((volume - want).abs() < 0.1 && (length - 80.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
+    }
+}
+
+/// Between rounded outside corners a flange is as wide as the plate is where the bend starts, as
+/// before #43317. The corner at (160, 30) is rounded by 5: 2 inside the edge the plate reaches
+/// x = 155 + √(5² - 3²) = 159, so the bend is 139 long, and below that line the round leaves out
+/// 15 - 6 - 12.5 asin 0.6 of the plate.
+#[test]
+fn a_flange_beside_a_rounded_outside_corner_is_as_wide_as_the_plate_at_the_bend() {
+    let leg = [[0.0, 0.0], [160.0, 0.0], [160.0, 30.0], [20.0, 30.0], [20.0, 60.0], [0.0, 60.0]];
+    let want = 5120.0 - (9.0 - 12.5 * 0.6_f64.det_asin()) + 139.0 * (13.0 + 0.75 * PI);
+    for z in [0.0, 1.0] {
+        let [volume, _, length] = flange_between_rounds(&leg, &[("l2.end", 5.0)], [90.0, 30.0, z], "inside");
+        assert!((volume - want).abs() < 1e-3 && (length - 139.0).abs() < 1e-6, "face z {z}: {volume} vs {want}, {length} long");
+    }
+}
+
+/// `flange-past-a-rounded-inside-corner-0.76.0.sc`, saved by the released SolidCraft 0.76.0, holds the
+/// plate and leg of [`a_flange_beside_a_rounded_inside_corner_is_as_long_as_its_edge`], rounded by 3,
+/// with the flange on its lower face and 160 long. It opens as saved, says that it came out differently,
+/// and Undo shows the flange 137 long.
+#[test]
+fn a_flange_0_76_0_ran_past_a_rounded_inside_corner_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flange-past-a-rounded-inside-corner-0.76.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 7_517.471_3;
+    assert!((exact_volume(&s) - saved).abs() < 1e-3, "opened as saved: {}", exact_volume(&s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!((exact_volume(&s) - saved).abs() < 1e-3, "kept as saved: {}", exact_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    let right = 5400.0 + 9.0 * (1.0 - PI / 4.0) + 137.0 * (11.0 + 0.75 * PI);
+    assert!((exact_volume(&s) - right).abs() < 1e-3, "rebuilt: {} against {right}", exact_volume(&s));
+}
+
 /// `sheet-converted-keys-0.66.0.sc`, saved by 0.66.0, rebuilds to the same body, so nothing is
 /// kept as saved: its flat pattern, DXF and bend table work as it opens, once the rebuild ends,
 /// and after a save and an open, without Use Rebuilt Body.

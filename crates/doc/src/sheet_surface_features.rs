@@ -1308,9 +1308,11 @@ impl SurfaceSheet {
     /// corner, first crosses the line `start` mm inside the edge, where the edge's bend starts:
     /// a bend set in from an edge between rounded corners starts as wide as the plate is there,
     /// the rounds the blank's outline down to it, and its sides carry on square from there. On a
-    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). `None` at an end beside a
-    /// straight edge, where the bend starts on the edge, or where the outline turns on past the
-    /// line without crossing it on lines and arcs.
+    /// hole's edge, the hole's loop is followed (see [`edge_loop`]). The outline is followed only
+    /// while it runs into the panel: where it turns along the edge or back out before the line, the
+    /// end is as far along as it got, which at an inside corner is the edge's own end (#43317).
+    /// `None` at an end beside a straight edge, where the bend starts on the edge, or where the
+    /// outline doesn't cross the line on lines and arcs.
     fn round_ends(&self, i: usize, (a, b, d): (Vec2, Vec2, Vec2), start: f64) -> (Option<f64>, Option<f64>) {
         let Some(panel) = self.sheet.panels.get(i) else { return (None, None) };
         let segs = &edge_loop(&panel.region, a, b).segs;
@@ -1357,15 +1359,30 @@ impl SurfaceSheet {
             if matches!(at(1)?, Seg2::Line { .. }) {
                 return None;
             }
+            let mut deepest = end;
             for m in 1..n {
                 let s = at(m)?;
                 if !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }) {
                     return None;
                 }
+                // Past an inside corner the panel runs on beside the edge, and the outline would be
+                // followed round all of it to the line on its far side.
+                let to = s.point_at(if back { 0.0 } else { 1.0 });
+                let turns = match s {
+                    Seg2::Line { a, b } => (depth(to) - depth(deepest)) <= 0.1 * a.dist(*b),
+                    _ => depth(s.point_at(0.5)) < -1e-9,
+                };
+                if turns {
+                    return Some((deepest - end).dot(d));
+                }
                 let hit = meets(s).into_iter().min_by(|x, y| if back { y.0.total_cmp(&x.0) } else { x.0.total_cmp(&y.0) });
                 if let Some((_, p)) = hit {
                     return Some((p - end).dot(d));
                 }
+                if depth(to) <= depth(deepest) + 1e-9 {
+                    return Some((deepest - end).dot(d));
+                }
+                deepest = to;
             }
             None
         };
