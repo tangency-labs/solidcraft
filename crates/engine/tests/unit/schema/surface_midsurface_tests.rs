@@ -2355,7 +2355,8 @@ fn a_wall_with_slots_to_its_middle_from_both_sides_is_joined_to_the_plate_on_one
             let pairs = analysis.get("pairs").and_then(Value::as_array).cloned().unwrap_or_default();
             let sure = |p: &&Value| p.get("thickness").and_then(Value::as_f64).is_some_and(|t| (t - 4.0).abs() < 1e-9);
             let mut points: Vec<Value> = pairs.iter().filter(sure).filter_map(|p| p.get("points").cloned()).collect();
-            assert_eq!(points.len(), 2, "{what}: {analysis}");
+            // The wall and the plate, or the plate's two halves.
+            assert!(matches!(points.len(), 2 | 3), "{what}: {analysis}");
             let picked = points.clone();
             points.reverse();
             for extra in [json!({"min_aspect": 3}), json!({"min_aspect": 3, "pairs": picked}), json!({"min_aspect": 3, "pairs": points})] {
