@@ -6,10 +6,12 @@ mod buttons;
 mod chrome;
 pub(crate) mod described;
 mod feedback;
+mod filter_bar;
 mod inputs;
 mod layout;
 mod menus;
 mod tables;
+mod tree_hierarchy;
 
 use crate::Demo;
 
@@ -81,6 +83,7 @@ pub static PAGES: &[Page] = &[
     inputs::DROPDOWN,
     inputs::COLOR,
     inputs::SEARCH_FIELD,
+    filter_bar::FILTER_BAR,
     inputs::CHIPS,
     inputs::ROWS,
     buttons::BUTTON,
@@ -92,6 +95,7 @@ pub static PAGES: &[Page] = &[
     tables::GRID,
     tables::NAME_LIST,
     tables::TREE,
+    tree_hierarchy::TREE_HIERARCHY,
     tables::LIST_PICKER,
     tables::REPORTS,
     menus::MENU,
