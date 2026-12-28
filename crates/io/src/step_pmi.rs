@@ -94,7 +94,10 @@ fn face_of(bodies: &[&ModelBody], face: &ModelFace) -> Result<PmiFace, String> {
         .ok_or_else(|| format!("body `{}` is not in the export", face.body))?;
     let (found, exact) = annotated_face_match(b, &face.name).ok_or_else(|| format!("face `{}` is not found as one face", face.name))?;
     if !exact {
-        return Err(format!("face `{}` is not found by exact history and may be another face. Pick the face again", face.name));
+        if !solidcraft_doc::naming::face_name_exact(b, found) {
+            return Err(format!("exact history is unavailable for face `{}`. Its geometry alone cannot confirm the match", face.name));
+        }
+        return Err(format!("exact history no longer matches the saved name `{}`. Pick the intended face again", face.name));
     }
     Ok(PmiFace { body: index, face: found })
 }
