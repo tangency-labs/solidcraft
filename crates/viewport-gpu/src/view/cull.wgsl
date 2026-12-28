@@ -66,7 +66,7 @@ fn motion_slot(at: u32) -> u32 {
     var s = scene[at + 15u];
     if s == 0u {
         let c = scene[at + 12u] & 0x7fffffffu;
-        s = textureLoad(pal, vec2<i32>(i32(c & 2047u), i32(c >> 11u)), 0).y >> 8u;
+        s = (textureLoad(pal, vec2<i32>(i32(c & 2047u), i32(c >> 11u)), 0).y >> 8u) & 0xffffu;
     }
     if s < view.motion.x || s >= view.motion.y {
         return 0u;
