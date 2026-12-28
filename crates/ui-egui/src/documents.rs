@@ -1252,7 +1252,7 @@ struct ViewMotion {
     nav_toggle: Option<crate::viewport::NavMode>,
     nav_toggle_at: Option<egui::Pos2>,
     button_nav: Option<crate::viewport::ButtonNav>,
-    catia_entered: bool,
+    orbit_circle_entered: bool,
     chord_latched: bool,
     chord_press: bool,
     chord_origin: Option<egui::Pos2>,
@@ -1296,7 +1296,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.nav_toggle, &mut app.viewport.nav_toggle);
         std::mem::swap(&mut self.nav_toggle_at, &mut app.viewport.nav_toggle_at);
         std::mem::swap(&mut self.button_nav, &mut app.viewport.button_nav);
-        std::mem::swap(&mut self.catia_entered, &mut app.viewport.catia_entered);
+        std::mem::swap(&mut self.orbit_circle_entered, &mut app.viewport.orbit_circle_entered);
         std::mem::swap(&mut self.chord_latched, &mut app.viewport.chord_latched);
         std::mem::swap(&mut self.chord_press, &mut app.viewport.chord_press);
         std::mem::swap(&mut self.chord_origin, &mut app.viewport.chord_origin);
@@ -2485,6 +2485,15 @@ pub(crate) fn strip_document_param(method: &str, params: &mut Value) {
     }
 }
 
+/// [`strip_document_param`] of a request for the design `session`: one that named it keeps its id, for
+/// when it has to wait. By then another design may be in front, or have the title or path it gave.
+pub(crate) fn keep_named_design(session: &Session, req: &mut crate::control::ControlRequest) {
+    if req.params.get("document").is_some_and(|d| !d.is_null()) {
+        req.design = Some(session.document_id.clone());
+    }
+    strip_document_param(&req.method, &mut req.params);
+}
+
 fn is_global_control_command(req: &crate::control::ControlRequest) -> Option<&'static str> {
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
@@ -2535,7 +2544,9 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
 /// Resolve optional `document` selector (`document_id`, `tab_id`, file path, or title) on `req`
 /// within the caller's path scope, without switching the active tab.
 pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlRequest) -> Result<RequestTab, String> {
-    let Some(selector) = req.params.get("document").filter(|v| !v.is_null()) else {
+    // The id kept for a request that waited is only ever an id, not another design's title.
+    let kept = req.design.as_ref().map(|id| Value::String(id.clone()));
+    let Some(selector) = req.params.get("document").filter(|v| !v.is_null()).or(kept.as_ref()) else {
         return Ok(RequestTab::Active);
     };
     if let Some(cmd) = is_global_control_command(req)
@@ -2557,7 +2568,9 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
         let tab_of = |i: usize| -> u64 {
             if i == app.docs.active { app.docs.current_tab() } else { app.docs.slots.get(i).and_then(Option::as_ref).map_or(0, |slot| slot.tab) }
         };
-        let matched = if let Some(key) = id_or_title {
+        let matched = if let Some(id) = req.design.as_deref().filter(|_| kept.as_ref() == Some(selector)) {
+            sessions.iter().position(|s| s.document_id == id)
+        } else if let Some(key) = id_or_title {
             sessions
                 .iter()
                 .position(|s| s.document_id == key)
@@ -2583,6 +2596,12 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
             return Err(format!("`document` \"{key}\" matches more than one open tab; pass document_id or file path"));
         }
         let Some(index) = matched else {
+            if let Some(id) = req.design.as_deref().filter(|_| kept.as_ref() == Some(selector)) {
+                return Err(format!(
+                    "no open design matches `document`: {id} was closed or replaced while the request waited; nothing was applied (document.list \
+                     names the open designs)"
+                ));
+            }
             return Err("no open design matches `document` (document.list names the open designs)".into());
         };
         if let Some(path) = sessions[index].path.as_deref()
@@ -4083,7 +4102,7 @@ pub(crate) fn tab_name(app: &SolveApp, session: &Session) -> String {
 pub(crate) fn tab_index_and_name(app: &SolveApp, tab: u64) -> Option<(usize, String)> {
     let index = app.docs.tab_index(tab)?;
     let raw = if index == app.docs.active { tab_name(app, &app.session) } else { tab_name(app, &app.docs.slot(index)?.session) };
-    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&raw);
+    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&raw);
     Some((index, name))
 }
 
@@ -4137,7 +4156,7 @@ impl WindowTitle {
         };
         Some(match name {
             Some(name) => {
-                let name = solidcraft_ui_text::Locale::for_language(language).given_name(name);
+                let name = solidcraft_ui_text::Locale::for_language(language).design_name(name);
                 format!("{name}{} — {app}", if dirty { " *" } else { "" })
             }
             None => app,
@@ -4161,7 +4180,7 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             locale.given_name(&app.docs.views.active().name)
         };
-        format!("{} · {window}", locale.given_name(&app.session.doc.name))
+        format!("{} · {window}", locale.design_name(&app.session.doc.name))
     });
     let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
     let kernel = solidcraft_engine::kernel::held_kernel::first();
@@ -4651,7 +4670,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
     let paths = if child { vec![app.session.path.clone()] } else { tab_paths(app) };
     let n = info.len();
     let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    let names: Vec<String> = info.iter().map(|(name, _)| locale.given_name(name)).collect();
+    let names: Vec<String> = info.iter().map(|(name, _)| locale.design_name(name)).collect();
     let security = if child { vec![None] } else { tab_security(app) };
     let badges = if child { vec![None] } else { tab_badges(app) };
     // What each design's Assistant is doing; a pop-out window's single tab shows none.
@@ -5134,7 +5153,7 @@ fn renaming_tab_state(rename: Option<&crate::context_menu::Rename>) -> bool {
 
 /// Starts editing the selected design's name in its tab, with the name as shown selected.
 fn start_tab_rename(app: &mut SolveApp, name: &str, tab: Rect) {
-    let text = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(name);
+    let text = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(name);
     app.menu.rename = Some(crate::context_menu::Rename {
         what: crate::context_menu::RenameWhat::Component(0),
         text,
@@ -5207,7 +5226,7 @@ fn revert_prompt(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let name = tabs_info(app).get(app.docs.active).map(|x| x.0.clone()).unwrap_or_default();
-    let question = tr!("document.revert_changes", name = &crate::i18n::tr_name(&name));
+    let question = tr!("document.revert_changes", name = &crate::i18n::tr_design_name(&name));
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_revert_prompt"), "status_warning", tr!("ui.revert_question"))
         .tone(ui_kit::Tone::Warning)
         .actions(tr!("ui.revert"), tr!("ui.cancel"), None)
@@ -5233,7 +5252,7 @@ fn busy_close_prompt(app: &mut SolveApp, ctx: &egui::Context) -> bool {
         return false;
     }
     let name = tabs_info(app).get(i).map(|x| x.0.clone()).unwrap_or_default();
-    let name_display = crate::i18n::tr_name(&name);
+    let name_display = crate::i18n::tr_design_name(&name);
     let body = tr!("document.assistant_busy_detail", name = &name_display);
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_close_busy_prompt"), "status_warning", tr!("document.assistant_busy_title"))
         .tone(ui_kit::Tone::Warning)
@@ -5277,7 +5296,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let Some(i) = app.docs.closing else { return };
     let name = tabs_info(app).get(i).map(|x| x.0.clone()).unwrap_or_default();
-    let name_display = crate::i18n::tr_name(&name);
+    let name_display = crate::i18n::tr_design_name(&name);
     let mut answer: Option<Answer> = None;
     // The original single-design prompt keeps its arrow-key choice. The grouped prompt
     // always gives Save Selected on Enter.
@@ -5371,7 +5390,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                                     egui::Role::CheckBox,
                                                     ui.is_enabled(),
                                                     *checked,
-                                                    crate::i18n::tr_name(&session.doc.name),
+                                                    crate::i18n::tr_design_name(&session.doc.name),
                                                 )
                                             });
                                             crate::scenario::publish_target(&format!("save_many:tick:{index}"), tick.rect);
@@ -5386,7 +5405,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 0.0;
                                                 ui.spacing_mut().button_padding.x = 0.0;
-                                                let name = ui_kit::button(ui, crate::i18n::tr_name(&session.doc.name), ui_kit::Button::Ghost);
+                                                let name = ui_kit::button(ui, crate::i18n::tr_design_name(&session.doc.name), ui_kit::Button::Ghost);
                                                 crate::scenario::publish_target(&format!("save_many:name:{index}"), name.rect);
                                                 if name.clicked() {
                                                     show_tab = Some(*index);
@@ -6113,12 +6132,16 @@ mod tests {
 
     #[test]
     fn window_title_formats_dirty_state_and_suppresses_unchanged_titles() {
+        crate::i18n::install();
         let mut title = WindowTitle::default();
         assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
         assert!(title.update(Some("Plate"), false, "en", None).is_none());
         assert_eq!(title.update(Some("Plate"), true, "en", None).as_deref(), Some("Plate * — SolidCraft"));
         assert_eq!(title.update(None, true, "en", None).as_deref(), Some("SolidCraft"));
         assert!(title.update(None, false, "fr", None).is_none());
+        // A design named like a feature keeps its name; one never named is translated (#42127).
+        assert_eq!(title.update(Some("Wedge2"), false, "de", None).as_deref(), Some("Wedge2 — SolidCraft"));
+        assert_eq!(title.update(Some("Untitled"), false, "de", None).as_deref(), Some("Ohne Titel — SolidCraft"));
         // The kernel the designs are built on, when it is not solidcore, and back.
         assert_eq!(title.update(Some("Plate"), false, "en", Some("other")).as_deref(), Some("Plate — SolidCraft (other)"));
         assert!(title.update(Some("Plate"), false, "en", Some("other")).is_none());
