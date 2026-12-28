@@ -3113,6 +3113,9 @@ impl Assembly<'_> {
                 _ => return Ok(false),
             };
             let Some(degree) = knots.len().checked_sub(homogeneous.len() + 1) else { return Ok(false) };
+            let (Some(&k0), Some(&k1)) = (knots.get(degree), knots.get(homogeneous.len())) else { return Ok(false) };
+            // The part within the knots: its computed end can be a rounding past them.
+            let (a, b) = (a.min(b).max(k0), a.max(b).min(k1));
             let Ok((_, points)) = solidcore::eval::pcurve::segment(degree, &knots, &homogeneous, a, b) else { return Ok(false) };
             if points.is_empty()
                 || !points.iter().all(|h| {

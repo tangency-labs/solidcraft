@@ -2385,6 +2385,24 @@ fn a_sphere_face_with_its_seam_and_one_more_bound_keeps_its_axis() {
 #[test]
 fn a_separate_pole_to_pole_seam_recovers_its_safe_frame_and_outer_mark() {
     use std::f64::consts::FRAC_PI_2;
+    let circle = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 0.0, 1.0] }, radius: 5.0 };
+    check_separate_seam(circle, [-FRAC_PI_2, FRAC_PI_2]);
+}
+
+/// The same half circle as a rational spline of two quarters, on knots from 0.3 to 0.9. The end
+/// of its last part comes out one rounding past the last knot, and the seam still counts.
+#[test]
+fn a_separate_spline_seam_whose_last_part_rounds_past_its_knots_recovers_its_frame() {
+    let [lo, hi] = [0.3, 0.9];
+    assert!(lo + (hi - lo) > hi, "the case needs the rounding");
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let homogeneous =
+        vec![[0.0, 0.0, -5.0, 1.0], [5.0 * h, 0.0, -5.0 * h, h], [5.0, 0.0, 0.0, 1.0], [5.0 * h, 0.0, 5.0 * h, h], [0.0, 0.0, 5.0, 1.0]];
+    check_separate_seam(BCurve::RationalSpline { knots: vec![lo, lo, lo, 0.6, 0.6, hi, hi, hi], homogeneous }, [lo, hi]);
+}
+
+/// The ball of the two tests above, its seam along `meridian` from -z to +z through +x.
+fn check_separate_seam(meridian: BCurve, interval: [f64; 2]) {
     let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
     let mut asm = sphere_between_rims(&[
         ([-1.0, 0.0, 0.0], 24.0_f64.sqrt(), true),
@@ -2392,8 +2410,7 @@ fn a_separate_pole_to_pole_seam_recovers_its_safe_frame_and_outer_mark() {
         ([0.0, 1.0, 0.0], 24.0_f64.sqrt(), true),
     ]);
     let (south, north) = (asm.add_vertex([0.0, 0.0, -5.0]).unwrap(), asm.add_vertex([0.0, 0.0, 5.0]).unwrap());
-    let meridian = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: z }, radius: 5.0 };
-    let (e, way) = asm.add_edge(10, meridian, [-FRAC_PI_2, FRAC_PI_2], [south, north]).unwrap();
+    let (e, way) = asm.add_edge(10, meridian, interval, [south, north]).unwrap();
     let seam = Bound::Edges(vec![(e, way), (e, !way)]);
     let before: Vec<Bound> = std::iter::once(seam).chain(asm.faces[0].loops.clone()).collect();
     asm.faces[0].loops = before.clone();
