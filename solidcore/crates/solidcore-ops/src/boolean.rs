@@ -1335,7 +1335,7 @@ fn finish_or_refute_empty(
             }
             Ok(match witnesses.piece_lost(k, &b)? {
                 Some(at) => Done::Refused(Error::PieceLost { at }),
-                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward)),
+                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward))?,
             })
         }
         Err((Error::Empty, _)) => {
@@ -1552,9 +1552,12 @@ impl Witnesses {
     /// with another volume than the operand's it whole ([`hold_the_same`]): the kernel can read a
     /// point behind a wall of a very small body as outside it, and a right answer there keeps
     /// that point (a cube held against a tiny tube's chamfer).
-    fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
+    ///
+    /// # Errors
+    /// A cancellation while the volumes are measured.
+    fn refute_whole(&self, k: &Kernel, done: Done) -> KernelResult<Done> {
         let Done::Body(result, outward) = done else {
-            return done;
+            return Ok(done);
         };
         let of_result = counts(&result);
         for (n, check) in self.0.iter().enumerate().filter(|(_, c)| {
@@ -1562,6 +1565,15 @@ impl Witnesses {
                 && c.shells == result.shells().ids().count()
                 && c.counts.iter().zip(of_result).all(|(&of, r)| r >= of)
         }) {
+            // (the operand itself is what the other check is held against. Its volume is asked first:
+            // of a right answer it nearly always differs, and reading points against a body can take
+            // a ray along the whole of a long wall)
+            let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
+            if let Some((_, c)) = operand {
+                if !hold_the_same(k, &result, &c.against)? {
+                    continue;
+                }
+            }
             // Well outside only: an operand that comes out by about its tolerance can be within
             // that of the right result.
             let wide: Vec<([f64; 3], f64)> = check
@@ -1588,19 +1600,14 @@ impl Witnesses {
             // edges and vertices as the operand (a ring round a chamfered end), and none of the
             // operand's points outside the other. A read that fails is no evidence.
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
-                // (the operand itself is what the other check is held against)
-                let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
-                if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
-                    continue;
-                }
                 if let Some((at, _)) = outside.get(i) {
-                    return Done::Refused(Error::IntersectionKeptOutside {
+                    return Ok(Done::Refused(Error::IntersectionKeptOutside {
                         at: [at.x, at.y, at.z],
-                    });
+                    }));
                 }
             }
         }
-        Done::Body(result, outward)
+        Ok(Done::Body(result, outward))
     }
 }
 
@@ -2119,15 +2126,23 @@ fn boolean2d_as_given(a: Body, b: Body, op: BooleanOp) -> Result<Option<Body>> {
 
 /// Not upstream (#37969): whether `a` and `b` hold the same volume ([`same_volume`]). `true`
 /// where that cannot be told.
-fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> bool {
+///
+/// # Errors
+/// A cancellation.
+fn hold_the_same(k: &Kernel, a: &Brep, b: &Brep) -> KernelResult<bool> {
     let of = |b: &Brep| {
-        let mut b = b.clone_for_trial_keeping_definitions()?;
-        brep_volume_default(k, &mut b, 1e-6)
+        let volume = b
+            .clone_for_trial_keeping_definitions()
+            .and_then(|mut b| brep_volume_default(k, &mut b, 1e-6));
+        match volume {
+            Err(stop) if stop.is_cancelled() => Err(stop),
+            volume => Ok(volume.ok()),
+        }
     };
-    match (of(a), of(b)) {
-        (Ok(a), Ok(b)) => same_volume(a, b),
-        _ => true,
-    }
+    let (Some(a), Some(b)) = (of(a)?, of(b)?) else {
+        return Ok(true);
+    };
+    Ok(same_volume(a, b))
 }
 
 /// The topology counts an imprint can change: faces, edges, vertices.
