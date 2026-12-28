@@ -15437,7 +15437,7 @@ fn every_mix_a_saved_model_is_named_by_is_written_and_read_back() {
         let dir = std::env::temp_dir().join(format!("solidcraft-mix-{}-{mix}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("mix.sc");
-        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(&path, &elsewhere).unwrap();
         let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": path}));
         let said = opened.settle_recheck(true).join(" ");
