@@ -38,6 +38,7 @@ mod component_start;
 pub mod config;
 pub mod construct;
 pub mod csv;
+mod cut_later;
 pub mod design_notes;
 pub mod display_opacity;
 pub mod display_quality;

@@ -1486,6 +1486,15 @@ pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam:
     unanswered("cylinder_start_at", None)
 }
 
+/// The rounds resting on an edge that a move of the faces at `_at` leaves behind: none, as this
+/// build moves no face.
+///
+/// # Errors
+/// Never.
+pub fn rounds_left_on_edges(_b: &Body, _at: &[Vec3], _motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+    Ok(Vec::new())
+}
+
 /// How many faces of `b` its record holds by their definition as a sweep: none, as the solidcore
 /// build answers for every body another kernel holds.
 #[must_use]
