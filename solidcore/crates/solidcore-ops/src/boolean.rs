@@ -682,12 +682,13 @@ fn union_copies_as_one(a: &Body, b: &Body) -> Result<Option<Body>> {
 }
 
 /// The union of copies of two bodies whose [`boolean`] was refused for leaving one of the solids
-/// open to the outside ([`BooleanFailure::SolidLeaks`]). Where that placed a face by a rule only
-/// [`boolean`] has (`by_rule`), first the union without the rule, taken where it gives a body: else
-/// that is what [`boolean`] just tried, in as much time again. Then the union in reverse order:
-/// `None` unless the operands are solids and it gives a proved solid that holds their whole
-/// boundaries. No more than these two, where [`union_copies`] goes on to rebuilt operands: a join
-/// refused at once is not to be refused after ten times as long (tangency-labs/solidcraft#42255).
+/// open to the outside ([`BooleanFailure::SolidLeaks`]), then in reverse order: `None` unless the
+/// operands are solids and that gives a proved solid that holds their whole boundaries. The union
+/// in the order given is what [`boolean`] just tried, in as much time again, so it is made only
+/// where that placed a face by a rule only [`boolean`] has (`by_rule`). Where it then fails in the
+/// radial search at a shared edge, the reverse is judged as in [`union_copies`], and tried by the
+/// rule too. Never with rebuilt operands, as there: a join refused at once is not to be refused
+/// after ten times as long (tangency-labs/solidcraft#42255).
 ///
 /// # Errors
 /// The cancellation, the session running out of fuel, and those of copying the bodies.
@@ -704,11 +705,13 @@ pub fn union_after_leak(a: &Body, b: &Body, by_rule: bool) -> Result<Option<Body
         let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
         let expect = expect_of(k, &mut operands, Contract::Closed)?;
         let [(mut ca, _), (mut cb, _)] = operands;
+        let mut radial = false;
         if by_rule {
             match union_pair(k, ca, cb, expect, Contract::Closed) {
                 done @ (Ok(Done::Body(..))
                 | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => return done,
-                Ok(Done::Empty | Done::Refused(_)) | Err(_) => {}
+                Ok(Done::Empty | Done::Refused(_)) => {}
+                Err(e) => radial = radial_sector_failure(&e),
             }
             ca = read_locked(a, |a| brep_copy(k, a))?;
             cb = read_locked(b, |b| brep_copy(k, b))?;
@@ -716,7 +719,19 @@ pub fn union_after_leak(a: &Body, b: &Body, by_rule: bool) -> Result<Option<Body
         if !expect.solid() {
             return Ok(Done::Empty);
         }
-        Ok(union_other_way_round(k, cb, ca, expect, true)?.unwrap_or(Done::Empty))
+        if let Some(done) = union_other_way_round(k, cb, ca, expect, !radial)? {
+            return Ok(done);
+        }
+        if !radial {
+            return Ok(Done::Empty);
+        }
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        match union_pair_constrained(k, cb, ca, expect, Contract::Proved) {
+            done @ (Ok(Done::Body(..))
+            | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
+            Ok(Done::Empty | Done::Refused(_)) | Err(_) => Ok(Done::Empty),
+        }
     })?;
     result(d, Ok(None))
 }
