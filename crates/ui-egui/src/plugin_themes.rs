@@ -86,7 +86,7 @@ fn read(folder: &str, source: &str) -> Result<String, String> {
 pub(crate) fn name(folder: &str, source: &str, id: &str) -> String {
     read(folder, source)
         .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok())
         .and_then(|value| value.get("name").and_then(serde_json::Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned))
         .unwrap_or_else(|| id.to_owned())
 }

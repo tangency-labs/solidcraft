@@ -844,6 +844,30 @@ mod tests {
         }
     }
 
+    /// An opposite-hand part is a mirrored copy of its source's bodies, so it keeps their print faces.
+    #[test]
+    fn an_opposite_hand_component_keeps_the_mirrored_print_face() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Arm"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [10, 0, 0], "body_name": "ArmBody"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "body.print_face", json!({"body": "ArmBody", "point": [30, 5, 2.5]}));
+        run(&mut s, "component.mirror", json!({"components": ["Arm"], "plane": "YZ", "as": "opposite_hand"}));
+        assert_eq!(s.doc.print_faces.len(), 2, "{:?}", s.doc.print_faces.keys().collect::<Vec<_>>());
+        let copy = s.doc.print_faces.keys().find(|k| *k != "ArmBody").expect("the copy's print face").clone();
+        let world = s.world_state().unwrap();
+        let body = world.bodies.iter().find(|b| b.definition_name() == copy).expect("copy");
+        let face = s.doc.print_face(&world, body).expect("marked").expect("found");
+        assert!(near(face.point.x, -30.) && near(face.normal.x, -1.), "{face:?}");
+        let laid = all_laid(&s);
+        assert_eq!(laid.len(), 2, "{laid:?}");
+        for (name, bbox, _) in &laid {
+            assert!(near(bbox.min.z, 0.) && near(bbox.max.z, 20.), "{name}: {bbox:?}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.print_faces.keys().collect::<Vec<_>>(), ["ArmBody"]);
+    }
+
     #[test]
     fn a_copy_of_a_body_without_a_print_face_gets_none() {
         let mut s = block();
