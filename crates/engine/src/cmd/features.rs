@@ -163,6 +163,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "centerline?: {sketch, curves: [ids in order]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
+            "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
             "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
@@ -2021,6 +2022,8 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
         .collect();
     carry_looks(s, &pieces);
+    let taken_in = taken_in_by_join(s, id, before, &removed);
+    carry_painted_faces(s, before, &pieces, &taken_in)?;
     let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     // A warning (a reference found again elsewhere, a reduced radius) is part of
@@ -2277,6 +2280,163 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             doc.appearances.bodies.insert(piece.clone(), look);
         }
     }
+}
+
+/// The bodies whose material feature `id`, a join, took into another: those `removed` by it, and a
+/// Combine's tools, which it may keep. Empty for any other feature.
+fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[&str]) -> Vec<String> {
+    let Some(f) = s.doc.feature(id) else { return Vec::new() };
+    let tools = match &f.kind {
+        FeatureKind::Combine { operation: solidcraft_doc::Operation::Join, tools, tool_features, .. } => {
+            let mut all = solidcraft_doc::plain(tools);
+            all.extend(tool_features.iter().flat_map(|f| before.feature_body_names(f.0)).map(str::to_string));
+            all
+        }
+        _ if solidcraft_doc::feature_operation(f) == Some(solidcraft_doc::Operation::Join) => Vec::new(),
+        _ => return Vec::new(),
+    };
+    removed.iter().map(|n| n.to_string()).chain(tools).collect()
+}
+
+/// A painted face stays painted on the body that now has it: a piece split off its body (`pieces`,
+/// `(piece, body)`), the body itself where only the other side of the face was picked, or the body
+/// a join took a painted body into (`taken_in`). Faces are matched by name with the painted ones of
+/// the bodies `before` the change.
+fn carry_painted_faces(s: &mut Session, before: &solidcraft_doc::ModelState, pieces: &[(String, String)], taken_in: &[String]) -> Result<()> {
+    if s.doc.appearances.faces.is_empty() {
+        return Ok(());
+    }
+    let painted_bodies: std::collections::HashSet<String> = s.doc.appearances.faces.iter().map(|f| f.body.clone()).collect();
+    let state = s.model.state();
+    // A piece of a face that Split Face cut is named by its own name; any other face by its name
+    // without the qualifier that tells apart the parts a later step cut it into.
+    let key = |name: &str| {
+        if solidcraft_doc::naming::names_split_piece(name) { name.to_string() } else { solidcraft_doc::naming::strip_piece(name).to_string() }
+    };
+    // The faces that bound a piece, from its name: a later cut of the piece adds to them.
+    let bounds = |name: &str| -> std::collections::HashSet<String> {
+        name.split_once("#[").map(|(_, within)| within.trim_end_matches(']').split(',').map(str::to_string).collect()).unwrap_or_default()
+    };
+    let mut faces = Vec::new();
+    for source in before.bodies.iter().filter(|b| painted_bodies.contains(b.definition_name())) {
+        let split = pieces.iter().any(|(_, from)| *from == source.name);
+        if !split && !taken_in.contains(&source.name) {
+            continue;
+        }
+        // A name stands for a colour only where every face that has it shows that colour: two caps
+        // of one extrude share a name, and painting one says nothing of the other.
+        let source_names = solidcraft_doc::naming::face_names(source);
+        let shown: std::collections::HashMap<usize, _> = s.doc.authored_face_colors(source).into_iter().collect();
+        let mut by_name = std::collections::HashMap::new();
+        let mut by_key = std::collections::HashMap::new();
+        let mut parts = Vec::new();
+        for (index, name) in source_names.iter().enumerate().filter(|(index, _)| solidcraft_doc::naming::face_name_exact(source, *index)) {
+            let look = shown.get(&index);
+            let drop_other = |held: &mut Option<&solidcraft_doc::appearance::Look>| *held = held.filter(|h| Some(*h) == look);
+            by_name.entry(name.as_str()).and_modify(drop_other).or_insert(look);
+            by_key.entry(key(name)).and_modify(drop_other).or_insert(look);
+            parts.push((key(name), bounds(name), look));
+        }
+        // The colour of a face named `name`: that of the face of the same name; else of the faces
+        // it is a piece of, those whose bounds it has; else of every face of its key. None where
+        // they differ.
+        let colour_of = |name: &str| {
+            if let Some(held) = by_name.get(name) {
+                return *held;
+            }
+            let (face, within) = (key(name), bounds(name));
+            let mut of = parts.iter().filter(|(k, b, _)| *k == face && b.is_subset(&within)).map(|(_, _, look)| *look);
+            match of.next() {
+                Some(first) => first.filter(|look| of.all(|other| other == Some(*look))),
+                None => by_key.get(&face).copied().flatten(),
+            }
+        };
+        let on = |body: &solidcraft_doc::ModelBody, at: Vec3| {
+            solidcraft_doc::appearance::face_index_at(body, solidcraft_doc::apply_point(&body.source_transform, at))
+        };
+        // The faces picked on this body, each with its name: the point tells which face was meant
+        // where two share one.
+        let picked: Vec<_> = s
+            .doc
+            .appearances
+            .faces
+            .iter()
+            .filter(|f| f.body == source.definition_name() && !f.strict_name)
+            .filter_map(|f| source_names.get(on(source, f.point)?).map(|name| (f.clone(), key(name))))
+            .collect();
+        // A pick whose point went to a piece stays on this body too, so that suppressing, deleting
+        // or rolling back the split gives the colour back. Where its name would now colour a face
+        // here that did not show that colour, it goes with the piece.
+        if let Some(left) = state.body(&source.name).filter(|_| split) {
+            let gone: Vec<_> = picked
+                .iter()
+                .map(|(f, _)| f)
+                .filter(|f| on(left, f.point).is_none())
+                .filter(|f| state.bodies.iter().any(|b| pieces.iter().any(|(piece, _)| *piece == b.name) && on(b, f.point).is_some()))
+                .collect();
+            if !gone.is_empty() {
+                let left_names = solidcraft_doc::naming::face_names(left);
+                let harmful: Vec<_> = s
+                    .doc
+                    .appearances
+                    .faces
+                    .iter()
+                    .zip(s.doc.face_look_pieces(left))
+                    .filter(|(f, shown)| {
+                        gone.contains(f) && shown.iter().any(|(index, _)| left_names.get(*index).and_then(|name| colour_of(name)) != Some(&f.look))
+                    })
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                if !harmful.is_empty() {
+                    s.doc_mut().appearances.faces.retain(|f| !harmful.contains(f));
+                }
+            }
+        }
+        let targets = state.bodies.iter().filter(|b| {
+            if split {
+                b.name == source.name || pieces.iter().any(|(piece, from)| *from == source.name && *piece == b.name)
+            } else {
+                b.name != source.name && before.body(&b.name).is_none_or(|old| !old.body.same(&b.body))
+            }
+        });
+        for target in targets {
+            let mut painted: std::collections::HashSet<usize> = s.doc.authored_face_colors(target).into_iter().map(|(index, _)| index).collect();
+            let target_names = solidcraft_doc::naming::face_names(target);
+            for (f, held) in picked.iter().filter(|_| target.name != source.name) {
+                let Some(index) = on(target, f.point) else { continue };
+                if target_names.get(index).is_some_and(|name| key(name) == *held) && painted.insert(index) {
+                    faces.push(solidcraft_doc::appearance::FaceLook { body: target.definition_name().to_string(), ..f.clone() });
+                }
+            }
+            for (index, name) in target_names.iter().enumerate() {
+                let Some(look) = colour_of(name) else {
+                    continue;
+                };
+                if painted.contains(&index) || !solidcraft_doc::naming::face_name_exact(target, index) {
+                    continue;
+                }
+                if s.doc.appearances.faces.len().saturating_add(faces.len()) >= 100_000 {
+                    return Err(EngineError::Other("too many face appearances".into()));
+                }
+                let point = solidcraft_kernel::guard("face appearance", || {
+                    solidcraft_kernel::point_closest(Vec3::ZERO, &target.body, solidcraft_kernel::Members::Faces(&[index]))
+                })?;
+                let Some(point) = point else { continue };
+                faces.push(solidcraft_doc::appearance::FaceLook {
+                    body: target.definition_name().to_string(),
+                    point: point.to,
+                    look: look.clone(),
+                    name: Some(name.clone()),
+                    strict_name: false,
+                    certificate: None,
+                });
+            }
+        }
+    }
+    if !faces.is_empty() {
+        s.doc_mut().appearances.faces.extend(faces);
+    }
+    Ok(())
 }
 
 fn extrude(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5213,7 +5373,7 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().new_object_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
     }
     Ok((target, tools, done))
 }
@@ -8478,6 +8638,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
 /// material and appearance, as the pieces a cut leaves do (#30359).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
+    let before = s.model.state();
     let reply = split_body_feature(s, p)?;
     if let Some(body) = str_(p, "body") {
         let pieces: Vec<(String, String)> = reply
@@ -8490,6 +8651,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|piece| (piece.to_string(), body.to_string()))
             .collect();
         carry_looks(s, &pieces);
+        carry_painted_faces(s, &before, &pieces, &[])?;
     }
     Ok(reply)
 }
@@ -10763,6 +10925,10 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     }
     let (connectors, leave) = loft_shape_params(p, cmd, sections.len())?;
     let continuity = loft_continuity_param(p, cmd)?;
+    let keep_circle_starts = match p.get("keep_circle_starts") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`keep_circle_starts` must be true or false"))?,
+    };
     Ok(FeatureKind::Loft {
         sections,
         operation,
@@ -10774,6 +10940,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         connectors,
         leave,
         continuity,
+        keep_circle_starts,
         rails_leaning: false,
         measured_spacing: true,
         measured_ends: true,
@@ -11086,7 +11253,8 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         target_bodies,
         single_face_selection,
     };
-    let v = add_feature(s, p, kind)?;
+    let mut v = add_feature(s, p, kind)?;
+    append_thread_advice(s, &mut v);
     let st = s.model.state();
     let feature = v.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no id".into()))?;
     let name = v.get("name").and_then(Value::as_str).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no name".into()))?;
@@ -11101,6 +11269,38 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+/// A thread's `length` past the end of its shaft's face is cut to the face, which the reply says for
+/// a new thread and a redefined one (#9088), as a tapped hole's `thread_depth` does. It is advice for
+/// the call, not a warning the feature keeps, and a hole's thread gets none: a length longer than a
+/// wall the drill goes right through is nothing wrong (#34136).
+pub(super) fn append_thread_advice(s: &Session, reply: &mut Value) {
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    let FeatureKind::Thread { length: Some(length), offset, .. } = &feature.kind else { return };
+    let vals = s.doc.evaluation_values();
+    let read = |e: &Expr| solidcraft_doc::Document::eval_as_features(&vals, e, Kind::Length).ok();
+    let Some(length) = read(length) else { return };
+    let offset = offset.as_ref().and_then(read).unwrap_or(0.0);
+    // The state right after the thread: a later cut can leave a shorter piece of it.
+    let Some(st) = s.model.result(feature.id).map(|result| &result.state) else { return };
+    let cosmetic = st.threads.iter().filter(|t| t.feature == feature.id);
+    let threads: Vec<_> = cosmetic.chain(st.modelled_threads.get(&feature.id).into_iter().flatten()).filter(|t| !t.internal).collect();
+    // A length within a thousandth of a pitch of the face's is the face's, as the thread takes it.
+    let short: Vec<f64> = threads.iter().filter(|t| length > t.end - t.start + t.pitch * 1e-3).map(|t| t.end - t.start).collect();
+    let Some(shortest) = short.iter().copied().reduce(f64::min) else { return };
+    let show = |v: f64| (v * 1e6).round() / 1e6;
+    let (length, face) = (show(length), show(shortest));
+    let past = if offset > 0.0 { " left past its offset" } else { "" };
+    let note = if threads.len() > 1 {
+        let (some, all) = (short.len(), threads.len());
+        format!(
+            "thread length {length} mm is longer than {some} of its {all} faces, the shortest {face} mm{past}; threaded along the whole face there"
+        )
+    } else {
+        format!("thread length {length} mm is longer than the {face} mm face{past}; threaded along the whole face")
+    };
+    append_reply_warning(reply, &note);
 }
 
 fn pipe(s: &mut Session, p: &Value) -> Result<Value> {
