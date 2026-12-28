@@ -754,3 +754,43 @@ fn a_top_moves_with_its_round_under_a_rib_that_hangs_over_it() {
         }
     }
 }
+
+/// A side leans in by 10 degrees under a boss near the rounded rim of a block's top, and the boss has a hole
+/// down into the block (10 deep there). The boss came off with its hole and the block, closed over
+/// the foot, filled the lower part of it: 31.416 mm^3 too much, without a word. Such a draft may be
+/// refused, and then the part stays as it was, but it does not fill the hole.
+///
+/// By hand, without the hole: the section is 40 x 20 less the wedge 20^2 tan(10) / 2 and the round's
+/// corner, whose flats meet at 100 degrees, 3^2 (cot(50) - 40 pi / 180), over 60 mm; the boss adds
+/// pi 4^2 8.
+#[test]
+fn a_draft_under_a_bored_boss_does_not_fill_the_hole() {
+    let deg = PI / 180.0;
+    let tan = |a: f64| (a * deg).det_sin() / (a * deg).det_cos();
+    let drafted = 60.0 * (800.0 - 200.0 * tan(10.0) - 9.0 * (1.0 / tan(50.0) - 40.0 * deg)) + 128.0 * PI;
+    let before = 48_000.0 - (1.0 - PI / 4.0) * 9.0 * 60.0 + 128.0 * PI;
+    // (without a hole, with one that ends in the boss, and with one that goes on into the block)
+    for (floor, may_refuse) in [(28.0, false), (25.0, false), (10.0, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[30, 0, 20]], "radius": 3}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [30, 9, 20], "axis": [0, 0, 1], "radius": 4, "height": 8, "operation": "join", "targets": ["B"]}),
+        );
+        if floor < 28.0 {
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"base": [30, 9, floor], "axis": [0, 0, 1], "radius": 1, "height": 40, "operation": "cut", "targets": ["B"]}),
+            );
+        }
+        let hole = PI * (28.0 - floor);
+        let made = s.execute("solid.draft", &json!({"body": "B", "faces": [[30, 0, 8]], "angle": 10, "neutral": "XY"}));
+        assert!(made.is_ok() || may_refuse, "floor {floor}: {made:?}");
+        let want = if made.is_ok() { drafted } else { before } - hole;
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "floor {floor}: {got} against {want}; {made:?}");
+    }
+}
