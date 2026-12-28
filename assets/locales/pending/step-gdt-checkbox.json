@@ -16,9 +16,18 @@
   },
   "de": {
     "Include GD&T and dimensions": "Form- und Lagetoleranzen und Maße einschließen",
+    "import_options.pmi_help": "Übernimmt die Bezüge und die Form- und Lagetoleranzen der Datei als Anmerkungen am Modell. SolidCraft liest sie selbst ein. Maße können noch nicht eingelesen werden: Jedes ausgelassene Maß steht unter „Meldungen“.",
+    "import_options.pmi_split": "Nicht verfügbar mit „Als separate Dateien speichern“.",
     "step_export.pmi": "Form- und Lagetoleranzen und Maße einschließen",
+    "step_export.pmi_help": "Schreibt die Bezüge, Form- und Lagetoleranzen und Maße am Modell als AP242-Daten an ihre Flächen und Kanten. SolidCraft schreibt die Datei dabei selbst. Was ausgelassen wird, steht unter „Meldungen“.",
+    "step_export.pmi_components": "Dieses Design enthält Komponenten: In der Datei liegen alle platzierten Körper nebeneinander, ohne den Komponentenbaum. Form- und Lagetoleranzen und Maße an Teilen, die in einer Baugruppe platziert sind, werden ausgelassen und stehen unter „Meldungen“.",
     "step_export.pmi_none": "Dieses Design hat keine Form- und Lagetoleranzen oder Maße am Modell.",
-    "ui.exported_without_pmi": "Ohne Form- und Lagetoleranzen und Maße: einschließen lassen sie sich unter „STEP-Optionen…“."
+    "ui.exported_pmi": "Form- und Lagetoleranzen geschrieben: Bezüge {datums}, Toleranzen {tolerances}, Maße {dimensions}.",
+    "ui.exported_without_pmi": "Ohne Form- und Lagetoleranzen und Maße: einschließen lassen sie sich unter „STEP-Optionen…“.",
+    "ui.imported_pmi": "Form- und Lagetoleranzen eingelesen: Bezüge {datums}, Toleranzen {tolerances}.",
+    "ui.pmi_left_out": "Ausgelassen: {count}, siehe „Meldungen“.",
+    "ui.pmi_not_read": "Beim STEP-Import nicht eingelesen: {item}",
+    "ui.pmi_not_written": "Beim STEP-Export nicht geschrieben: {item}"
   },
   "ar": {
     "Include GD&T and dimensions": "تضمين GD&T والأبعاد",

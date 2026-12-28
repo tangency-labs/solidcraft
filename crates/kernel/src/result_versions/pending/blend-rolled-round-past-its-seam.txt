@@ -1,0 +1,1 @@
+blend: a round that rolls over a smooth rim onto the rim's own round is built where its contact crosses that round's seam, or where the seam of one of its own faces splits its edge there; it was refused as larger than the faces allow (#41240)

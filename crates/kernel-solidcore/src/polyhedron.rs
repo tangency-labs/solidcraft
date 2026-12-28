@@ -85,7 +85,20 @@ pub fn convex_polyhedron(hs: &[HalfSpace]) -> Result<Body> {
 /// by face in the body's face order: a half-space that bounds no face of it has none.
 pub(crate) fn convex_polyhedron_sides(hs: &[HalfSpace]) -> Result<(Body, Vec<usize>)> {
     let (verts, faces) = combinatorics(hs)?;
-    let body = crate::smlib_sweeps::body_from_record(&polyhedron_record(hs, &verts, &faces)?, "polyhedron")?;
+    polyhedron_body(hs, &verts, faces)
+}
+
+/// [`convex_polyhedron_sides`] of half-spaces given about `origin` (`n · (x − origin) <= d`), so that a
+/// polyhedron far from the world's origin is told by its own size.
+pub(crate) fn convex_polyhedron_sides_about(origin: Vec3, hs: &[HalfSpace]) -> Result<(Body, Vec<usize>)> {
+    let (verts, faces) = combinatorics(hs)?;
+    let verts: Vec<Vec3> = verts.into_iter().map(|v| origin + v).collect();
+    polyhedron_body(hs, &verts, faces)
+}
+
+/// The body of the polyhedron [`combinatorics`] found, and the half-space each of its faces lies on.
+fn polyhedron_body(hs: &[HalfSpace], verts: &[Vec3], faces: Vec<(usize, Vec<usize>)>) -> Result<(Body, Vec<usize>)> {
+    let body = crate::smlib_sweeps::body_from_record(&polyhedron_record(hs, verts, &faces)?, "polyhedron")?;
     if body.record().faces.len() != faces.len() {
         return Err(KernelError::Failed("polyhedron: the solid made has other faces than its planes".into()));
     }
@@ -145,7 +158,7 @@ fn polyhedron_record(hs: &[HalfSpace], verts: &[Vec3], faces: &[(usize, Vec<usiz
                 }
             }
             // The line in the plane's parameters, on the edge's interval in its direction.
-            edges.push(OrientedEdge { edge: e, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![ps, pt] } });
+            edges.push(OrientedEdge { edge: e, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![ps, pt] }.into() });
         }
         let w = |x: Vec3| [x.x, x.y, x.z];
         out.push(rec::Face {
@@ -306,6 +319,27 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &solidcore_record::Plane,
     crate::offset_backend::draft(b, crate::offset_backend::Draft::Numbered(faces), neutral, pull, angle)
 }
 
+/// [`offset_faces`] of the faces given by their numbers in `b`'s face order, for a body of several
+/// solids that touch: where two of its faces lie on each other, a point names either. `None` where
+/// the kernel's order of the body's faces is not known.
+///
+/// # Errors
+/// A face number past the body's faces; those of [`offset_faces`].
+pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result<Option<Body>> {
+    use crate::history::FaceOrigin;
+    let _span = solidcraft_profile::span("kernel", "offset_faces");
+    b.require_brep("offset faces")?;
+    if !(distance.is_finite() && distance.abs() <= 1e6) {
+        return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
+    }
+    let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
+    let Some(made) = healed.history() else { return Ok(None) };
+    let wanted = |origins: &[FaceOrigin]| origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if faces.contains(face)));
+    let numbers: Vec<usize> = made.faces.iter().enumerate().filter(|(_, f)| wanted(&f.origins)).map(|(i, _)| i).collect();
+    let Some(moved) = crate::offset_backend::offset_faces_numbered(&healed, &numbers, distance)? else { return Ok(None) };
+    Ok(Some(offset_carried(b, &healed, moved, distance)))
+}
+
 /// Move the faces at the given points along their outward normals by `distance` (negative: into
 /// the body), SMLib's offset of faces: the faces around them are extended or trimmed to meet them.
 /// The lines `b`'s faces were split along on purpose stay on the result, as a shell's do.
@@ -319,7 +353,13 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return Err(KernelError::Invalid("the offset distance must be at most 1000000 mm either way".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
-    let (moved, picked) = crate::offset_backend::offset_faces(&healed, at, distance)?;
+    let moved = crate::offset_backend::offset_faces(&healed, at, distance)?;
+    Ok(offset_carried(b, &healed, moved, distance))
+}
+
+/// `moved`, made from `healed`, `b` healed, by moving its faces `picked` by `distance`, with what `b`
+/// holds: its history over `b`, `b`'s split lines and the rounds extended before.
+fn offset_carried(b: &Body, healed: &Body, (moved, picked): (Body, Vec<usize>), distance: f64) -> Body {
     let landed: Vec<_> = picked
         .iter()
         .filter_map(|&face| healed.planar_face(face))
@@ -331,7 +371,7 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         (before, now) => now.clone().or_else(|| before.clone()),
     };
     let mut moved =
-        crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]).with_unmoved_planar_sources(b, &landed);
+        crate::record::after(moved, healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]).with_unmoved_planar_sources(b, &landed);
     moved.rounds_extended = extended;
-    Ok(moved)
+    moved
 }

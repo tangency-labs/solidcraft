@@ -166,7 +166,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("dimensions?: [x,y,z] mm; segments?: [x,y,z]; radii?: [major,minor] or [outer,inner]; path?: [[x,y,z]] mm. Dimension changes preserve sculpted controls and target exact local CAD extents; tolerance?: fitting/qualification mm (Finish tolerance by default). Topology changes currently require an unedited primitive."),
     CommandSpec::new("form.prototype.topology", "Edit Form Topology", crate::checked!("form.prototype.topology", topology)).icon("edit")
         .noundo().doc_only().contract(&TOPOLOGY).output(output_schema_for::<params::Reply>)
-        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices on a base cage without local refinement or dissolved seams: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Weld joins the picked vertices into one; with within?: mm on a base cage it joins every two points on open rims at most that far apart instead (only the picked vertices when there are any), chains of such points as one, at their centroid, never a point inside the surface nor two points of one face; refused when nothing is that close, when a point would land where another point of one of its faces lies, or when the result is not a valid cage, and the reply's weld: {points, into} tells what joined. Weld with within needs symmetry off. With symmetry on, bridge and weld (points of a base cage) take the copies of their picks along: two boundaries on one side of the mirror plane are bridged with their mirror images, a boundary and its mirror image point to partner, and two boundaries that are their own copies with the shortest symmetric bridge; the copies get the rings at the mirrored or turned places, and an offset that leaves a bridge between boundaries that are their own or each other's copies without the symmetry is refused with the offsets that keep it; welded points that meet their own copies become one point on the plane or axis. Picks on both sides of the mirror plane that are not partners are refused. Atomic validated topology edit."),
+        .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|add_face|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. On a refined Form without dissolved seams it takes only seams that refinement or Insert Edge added inside a face, not edges of the base cage or between extruded faces; the merged faces must make one rectangle, the surface keeps its shape, and a selected point must be left a corner of no face. Add Face takes vertices only: 3 or 4 existing points in order around the new face, on a base cage. The face must share an edge with the Form and runs the way its neighbours do; it may not have its points on one line, give an edge a third face, lie on or fold back over an existing face, or touch the Form only at a point. With symmetry its mirror image or turned copies are added too. Bridge takes free edges of two openings, or one vertex on each, segments?: 1..64 rows of faces (1), offset?: whole points by which the pairing is turned (0) and blend?: 0..1, how far the rings between the rows follow the faces' direction at both openings (1; 0 is straight); the openings may differ in point count when both counts are even or both odd. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Weld joins the picked vertices into one; with within?: mm on a base cage it joins every two points on open rims at most that far apart instead (only the picked vertices when there are any), chains of such points as one, at their centroid, never a point inside the surface nor two points of one face; refused when nothing is that close, when a point would land where another point of one of its faces lies, or when the result is not a valid cage, and the reply's weld: {points, into} tells what joined. Weld with within needs symmetry off. With symmetry on, bridge and weld (points of a base cage) take the copies of their picks along: two boundaries on one side of the mirror plane are bridged with their mirror images, a boundary and its mirror image point to partner, and two boundaries that are their own copies with the shortest symmetric bridge; the copies get the rings at the mirrored or turned places, and an offset that leaves a bridge between boundaries that are their own or each other's copies without the symmetry is refused with the offsets that keep it; welded points that meet their own copies become one point on the plane or axis. Picks on both sides of the mirror plane that are not partners are refused. Atomic validated topology edit."),
     CommandSpec::new("form.prototype.commit","Finish Form",crate::checked!("form.prototype.commit",commit)).icon("finish").contract(&COMMIT).output(output_schema_for::<Value>)
         .params("tolerance?: mm (default: the staged Finish tolerance, else the saved one, else 0.05 mm as the app uses); operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
@@ -1189,15 +1189,14 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("Form Surface keeps its fixed source boundary and guide grid".into()));
     }
     if args.tool == "delete_edges" {
-        if form.hierarchy.is_some() {
-            return Err(EngineError::Other("Delete Edges requires a base cage without local refinement or dissolved seams".into()));
-        }
         if !args.faces.is_empty() {
             return Err(EngineError::Other("Delete Edges takes edges and points; delete faces with Delete Faces".into()));
         }
         // The edges between the picked points go too. They are taken before mirroring, so a loop and
-        // its mirror image stay apart even where they are neighbours.
-        args.edges = form.cage.with_edges_between(&args.edges, &args.vertices).map_err(|e| EngineError::Other(e.to_string()))?;
+        // its mirror image stay apart even where they are neighbours. On a refined Form they are the
+        // visible edges, not those of the finest cage.
+        let cage = if form.hierarchy.is_some() { &form.logical } else { &form.cage };
+        args.edges = cage.with_edges_between(&args.edges, &args.vertices);
     }
     if args.tool == "add_face" {
         if form.hierarchy.is_some() {
@@ -1336,6 +1335,10 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         edit_with_derived_fit(form, derived_edit_tolerance, |form| form.delete_logical_faces(&args.faces))?;
         return Ok(form.inspect());
     }
+    if args.tool == "delete_edges" && form.hierarchy.is_some() {
+        edit_with_derived_fit(form, derived_edit_tolerance, |form| form.delete_logical_edges(&args.edges, &args.vertices))?;
+        return Ok(form.inspect());
+    }
     if args.tool == "dissolve" {
         edit_with_derived_fit(form, derived_edit_tolerance, |form| form.dissolve_logical_edges(&args.edges))?;
         return Ok(form.inspect());
@@ -1389,7 +1392,16 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         "erase_and_fill" => c.erase_and_fill_with_map(&args.faces).map(renumbered),
         "weld" => c.weld_with_map(&args.vertices).map(renumbered),
         "unweld" => c.unweld_with_map(&args.faces).map(renumbered),
-        "thicken" => c.thicken(args.distance, args.sharp).map(unchanged),
+        // The copy is solved for: back on its partners' images, so that symmetry is found again.
+        "thicken" => c
+            .thicken(args.distance, args.sharp)
+            .and_then(|mut thick| {
+                if let Some(symmetry) = &form.symmetry {
+                    symmetry.align_copy(&mut thick, c.points.len())?;
+                }
+                Ok(thick)
+            })
+            .map(unchanged),
         "subdivide" => c.refined(1).map(unchanged),
         "crease" => c.with_creases(&args.edges, &args.vertices, args.distance).map(unchanged),
         "uncrease" => c.with_creases(&args.edges, &args.vertices, 0.0).map(unchanged),
@@ -5572,6 +5584,75 @@ mod tests {
         assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), original);
         assert!(s.doc.features.is_empty());
     }
+    /// A mirrored sheet symmetric only to rounding, 6 x 4 faces 2 mm wide with each coordinate up
+    /// to 5e-7 mm off: Thicken solves for the copy, which can land farther from its partner's
+    /// image than symmetry tolerates; the Form takes it with its symmetry kept.
+    #[test]
+    fn thickening_a_sheet_symmetric_to_rounding_keeps_its_symmetry() {
+        let mut seed = 7_u64;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64 / (1_u64 << 53) as f64 - 0.5) * 1e-6
+        };
+        for case in 0..40 {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[12,8,1],"segments":[6,4,1],"levels":1})).unwrap();
+            s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+            let form = s.forms_prototype.as_mut().unwrap();
+            let mut cage = form.cage.clone();
+            for p in &mut cage.points {
+                let z = if case % 2 == 0 { 0.02 * (p.x * p.x + p.y * p.y) } else { 0.8 * (1.5 * p.x).det_cos() * (1.25 * p.y).det_cos() };
+                *p = solidcraft_kernel::api::Vec3::new(p.x + jitter(), p.y + jitter(), z + jitter());
+            }
+            form.replace_cage(cage, None).unwrap();
+            s.execute("form.prototype.topology", &json!({"tool":"thicken","distance":2.0,"sharp":true}))
+                .unwrap_or_else(|error| panic!("case {case}: {error}"));
+            let f = s.forms_prototype.as_ref().unwrap();
+            assert_eq!(f.cage.points.len(), 70);
+            f.symmetry.as_ref().unwrap().validate_reflection(&f.cage).unwrap();
+        }
+    }
+    /// A wavy sheet of 4 x 2 faces, 54 x 35 mm, thickened by -1 mm (#40710). At point 4 its rim
+    /// bends by 22°, and that point is a corner of both skins: a crease ends there and the rim is
+    /// sharp, by Sharp rims or by its own creases, or the point is sharp itself. Left smooth, the
+    /// wall's edge there bowed along itself until the walls beside it folded and Finish refused
+    /// them. That edge is now as sharp as the corner, and the body closes.
+    #[test]
+    fn a_thickened_sheet_with_a_crease_to_its_rim_finishes() {
+        let positions = [
+            [-27.3454, -18.0461, 0.6843],
+            [-12.9397, -17.3319, 4.4173],
+            [-13.0516, -0.1371, -4.9088],
+            [-26.9521, -0.2922, -0.7605],
+            [-0.1731, -17.3149, -2.2211],
+            [0.3246, 0.4046, 2.4683],
+            [13.5414, -18.2668, -3.6445],
+            [13.6234, 0.2969, 4.0501],
+            [26.5529, -17.0196, 3.4891],
+            [27.2308, 0.4121, -3.8774],
+            [-13.0243, 18.1248, 4.4173],
+            [-26.4899, 17.4612, 0.6843],
+            [-0.486, 18.087, -2.2211],
+            [13.4973, 17.3993, -3.6445],
+            [26.9207, 17.2215, 3.4891],
+        ];
+        for (mut crease, sharp) in [
+            (json!({"edges": [[4, 5]]}), true),
+            (json!({"edges": [[4, 5], [1, 4], [4, 6]]}), false),
+            (json!({"vertices": [4]}), true),
+            (json!({"vertices": [4]}), false),
+        ] {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[53.63,35.26,1],"segments":[4,2,1],"levels":1})).unwrap();
+            s.execute("form.prototype.set_vertices", &json!({"vertices":(0..15).collect::<Vec<_>>(),"positions":positions})).unwrap();
+            crease["tool"] = json!("crease");
+            crease["distance"] = json!(10);
+            s.execute("form.prototype.topology", &crease).unwrap();
+            s.execute("form.prototype.topology", &json!({"tool":"thicken","distance":-1,"sharp":sharp})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+            assert_eq!(s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["closed"], true, "{crease}");
+        }
+    }
     #[test]
     fn computed_form_actions_adopt_the_edit_and_cannot_overwrite_a_newer_form() {
         let mut s = Session::default();
@@ -7649,9 +7730,187 @@ mod tests {
         let mut refined = Session::default();
         refined.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,20,20],"segments":[4,1,1],"levels":0})).unwrap();
         refined.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
-        check(&mut refined, json!({"tool":"delete_edges","edges":loop10}));
-        let base = "Delete Edges requires a base cage without local refinement or dissolved seams";
-        assert_eq!(refused, ["Delete Edges takes edges and points; delete faces with Delete Faces", base, base]);
+        check(&mut refined, json!({"tool":"delete_edges","edges":[loop10[0]]}));
+        // On the refined middle face of a plane: the middle point alone keeps its four edges; two seams at a
+        // right angle would join three quarters, three seams would leave the fourth inside; an edge on a side
+        // of the base face, and one on the plane's rim, have no face of the same base face beyond them.
+        let (mut plane, middle, [bottom, right, top, left]) = refined_middle();
+        let f = plane.forms_prototype.as_ref().unwrap();
+        let quarter = f.logical.faces.iter().find(|face| face.contains(&middle) && face.contains(&bottom) && face.contains(&left)).unwrap();
+        let corner = *quarter.iter().find(|v| ![middle, bottom, left].contains(v)).unwrap();
+        let rim = [0, 1];
+        assert_eq!(f.logical.faces.iter().filter(|face| face.contains(&0) && face.contains(&1)).count(), 1);
+        check(&mut plane, json!({"tool":"delete_edges","vertices":[middle]}));
+        check(&mut plane, json!({"tool":"delete_edges","edges":[[middle,bottom],[middle,right]]}));
+        check(&mut plane, json!({"tool":"delete_edges","edges":[[middle,bottom],[middle,right],[top,middle]]}));
+        check(&mut plane, json!({"tool":"delete_edges","edges":[[corner,left]]}));
+        check(&mut plane, json!({"tool":"delete_edges","edges":[rim]}));
+        // A quarter extruded: its walls each have their own chart, so the edge between two walls is refused
+        // like an edge of the base cage.
+        let mut extruded = plane.scratch();
+        let quarter = extruded
+            .forms_prototype
+            .as_ref()
+            .unwrap()
+            .logical
+            .faces
+            .iter()
+            .position(|face| face.contains(&middle) && face.contains(&bottom) && face.contains(&left))
+            .unwrap();
+        extruded.execute("form.prototype.topology", &json!({"tool":"extrude_faces","faces":[quarter],"displacement":[0,0,3]})).unwrap();
+        let f = extruded.forms_prototype.as_ref().unwrap();
+        let leaves = &f.hierarchy.as_ref().unwrap().leaves;
+        // The four walls come last; the first one shares an edge with two of the others.
+        let wall = |id: usize| f.logical.faces[id].iter().copied().collect::<std::collections::BTreeSet<_>>();
+        let first = wall(leaves.len() - 4);
+        let wall_edge: Vec<usize> = (leaves.len() - 3..leaves.len())
+            .map(|id| first.intersection(&wall(id)).copied().collect::<Vec<_>>())
+            .find(|shared| shared.len() == 2)
+            .unwrap();
+        check(&mut extruded, json!({"tool":"delete_edges","edges":[wall_edge]}));
+        // A quad cap keeps its rim by the faces beside it.
+        let mut capped = Session::default();
+        capped
+            .execute("form.prototype.create", &json!({"primitive":"face","dimensions":[8,8,1],"segments":[4,4,1],"levels":0,"result":"solid"}))
+            .unwrap();
+        let opening: [usize; 2] = capped.forms_prototype.as_ref().unwrap().logical.faces[10][..2].try_into().unwrap();
+        capped.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[10]})).unwrap();
+        capped.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        capped.execute("form.prototype.topology", &json!({"tool":"fill_hole","edges":[opening],"fill_mode":"new_cap","tolerance":0.05})).unwrap();
+        let f = capped.forms_prototype.as_ref().unwrap();
+        let cap = &f.logical.faces[f.hierarchy.as_ref().unwrap().quad_cap_face().unwrap()];
+        let first_rim = cap.iter().zip(cap.iter().cycle().skip(1)).map(|(&a, &b)| (a.min(b), a.max(b))).min().unwrap();
+        check(&mut capped, json!({"tool":"delete_edges","edges":[opening]}));
+        let seam = [middle.min(left), middle.max(left)];
+        let side = [corner.min(left), corner.max(left)];
+        let wall = [wall_edge[0].min(wall_edge[1]), wall_edge[0].max(wall_edge[1])];
+        let not_one_face = |a: usize, b: usize| {
+            format!(
+                "the faces beside edge {a}-{b} are not parts of one face; on a refined Form Delete Edges takes out only seams that refinement or Insert Edge added inside a face, not edges of the base cage or between extruded faces"
+            )
+        };
+        // The Form's own refusals carry the prefix of the subdivision errors, as on a base cage.
+        let refused: Vec<_> = refused.iter().map(|e| e.strip_prefix("subdivision: ").unwrap_or(e).to_owned()).collect();
+        assert_eq!(
+            refused,
+            [
+                "Delete Edges takes edges and points; delete faces with Delete Faces".to_owned(),
+                "Delete Edges needs a Form without dissolved seams".to_owned(),
+                not_one_face(loop10[0][0].min(loop10[0][1]), loop10[0][0].max(loop10[0][1])),
+                format!("point {middle} would keep 4 of its edges; on a refined Form a point goes only when no face keeps it as a corner"),
+                "the faces joined across these edges would not make one four-sided face; delete other edges, or fewer".to_owned(),
+                format!("edge {}-{} would be left inside the merged face; delete it as well, or fewer edges", seam[0], seam[1]),
+                not_one_face(side[0], side[1]),
+                "edge 0-1 is on the Form's open boundary and has no second face to merge with; delete its face with Delete Faces".to_owned(),
+                not_one_face(wall[0], wall[1]),
+                format!("edge {}-{} is on the rim of a cap; delete the cap with Delete Faces first", first_rim.0, first_rim.1),
+            ]
+        );
+    }
+
+    /// A 3 x 3 plane whose middle face is refined into four: the session, the point where the four
+    /// faces meet, and the points halfway along the middle face's sides, at the bottom, right, top and left.
+    fn refined_middle() -> (Session, usize, [usize; 4]) {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[9,9,1],"segments":[3,3,1],"levels":0})).unwrap();
+        s.execute("form.prototype.refine", &json!({"faces":[4],"counts":[2,2]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let h = f.hierarchy.as_ref().unwrap();
+        let ([bottom, top], [left, right]) = (h.seam_endpoints(4, 0).unwrap(), h.seam_endpoints(4, 1).unwrap());
+        // The quarter at the bottom left and the one at the top right have only the middle point in common.
+        let quarter = |a: usize, b: usize| f.logical.faces.iter().find(|face| face.contains(&a) && face.contains(&b)).unwrap();
+        let (low, high) = (quarter(bottom, left), quarter(top, right));
+        let middle = *low.iter().find(|v| high.contains(v)).unwrap();
+        (s, middle, [bottom, right, top, left])
+    }
+    /// The visible faces of the active Form, each as its set of points.
+    fn visible_faces(s: &Session) -> std::collections::BTreeSet<std::collections::BTreeSet<usize>> {
+        s.forms_prototype.as_ref().unwrap().logical.faces.iter().filter(|face| !face.is_empty()).map(|face| face.iter().copied().collect()).collect()
+    }
+    #[test]
+    fn refined_delete_edges_and_points_merge_faces_back_keep_the_surface_and_survive_fill_finish_and_reopen() {
+        let (mut s, middle, [bottom, right, top, left]) = refined_middle();
+        let plain = {
+            let mut plain = Session::default();
+            plain.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[9,9,1],"segments":[3,3,1],"levels":0})).unwrap();
+            visible_faces(&plain)
+        };
+        // The middle point is lifted: deleting the seams through it must not move the surface.
+        let lifted = s.forms_prototype.as_ref().unwrap().cage.points[middle] + solidcraft_kernel::api::Vec3::new(0.0, 0.0, 1.0);
+        s.execute("form.prototype.set_vertices", &json!({"vertices":[middle],"positions":[[lifted.x,lifted.y,lifted.z]]})).unwrap();
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        let undo = s.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        assert_eq!(visible_faces(&s).len(), 12);
+        // One seam: the two quarters beside it make the bottom half. Its end on the side goes; the middle
+        // point stays, where the two quarters above meet the half.
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":[[bottom,middle]]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(f.cage, source.cage, "the surface keeps its shape");
+        let h = f.hierarchy.as_ref().unwrap();
+        assert!(!h.controls.contains_key(&bottom) && h.controls.contains_key(&middle));
+        let faces = visible_faces(&s);
+        assert_eq!(faces.len(), 11);
+        let half = faces.iter().find(|face| face.contains(&left) && face.contains(&right)).unwrap();
+        assert_eq!(half.len(), 5, "four corners, and the middle point on the top side");
+        assert!(half.contains(&middle) && !half.contains(&bottom));
+        assert_eq!(f.inspect()["undo"], undo + 1);
+        let once = f.definition();
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), source);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), once);
+        // Delete Points on the middle and top points takes the seam between them: both quarters above
+        // merge, and both points go.
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","vertices":[middle,top]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let h = f.hierarchy.as_ref().unwrap();
+        assert!(!h.controls.contains_key(&middle) && !h.controls.contains_key(&top));
+        assert_eq!(visible_faces(&s).len(), 10);
+        assert_eq!(f.cage, source.cage);
+        // The seam across, now one edge from the left to the right, gives back the plane's middle face.
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":[[left,right]]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        assert_eq!(visible_faces(&s), plain);
+        assert_eq!(f.cage, source.cage);
+        assert_eq!(f.inspect()["undo"], undo + 3);
+        let after = f.definition();
+        let merged = after.hierarchy.as_ref().unwrap().leaves.len() - 1;
+        // Refining the merged face the same way again gives the lifted middle point back where it is.
+        let mut again = s.scratch();
+        again.execute("form.prototype.refine", &json!({"faces":[merged],"counts":[2,2]})).unwrap();
+        let f = again.forms_prototype.as_ref().unwrap();
+        assert!(f.hierarchy.as_ref().unwrap().controls.contains_key(&middle));
+        assert_eq!(f.cage, source.cage);
+        assert_eq!(f.cage.points[middle], lifted);
+        assert_eq!(visible_faces(&again).len(), 12);
+        // The merged face deleted and filled again: refined Fill Hole finds it in the retained history.
+        let ring = s.forms_prototype.as_ref().unwrap().logical.faces[merged].clone();
+        assert_eq!(ring.len(), 4);
+        s.execute("form.prototype.topology", &json!({"tool":"delete_faces","faces":[merged]})).unwrap();
+        assert_eq!(visible_faces(&s).len(), 8);
+        s.execute("form.prototype.topology", &json!({"tool":"fill_hole","edges":[[ring[0],ring[1]]]})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), after);
+        let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id).unwrap().error);
+        let reopened = solidcraft_io::read_design(&solidcraft_io::write_design(s.doc.as_ref()).unwrap()).unwrap();
+        let mut s = Session::new(reopened);
+        s.execute("form.edit", &json!({"feature":id})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), after);
+        assert_eq!(visible_faces(&s), plain);
+    }
+    #[test]
+    fn refined_delete_edges_takes_the_mirrored_seam_too() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[20,10,1],"segments":[2,1,1],"levels":0})).unwrap();
+        s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        let plain = visible_faces(&s);
+        s.execute("form.prototype.insert_edge", &json!({"face":0,"axis":0})).unwrap();
+        assert_eq!(visible_faces(&s).len(), 4, "the mirrored face takes the seam too");
+        let source = s.forms_prototype.as_ref().unwrap().definition();
+        let seam = source.hierarchy.as_ref().unwrap().seam_endpoints(0, 0).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"delete_edges","edges":[seam]})).unwrap();
+        assert_eq!(visible_faces(&s), plain);
+        assert_eq!(s.forms_prototype.as_ref().unwrap().cage, source.cage);
     }
 
     /// The faces of the active Form as point positions, each turned to start at its smallest point, then sorted.
