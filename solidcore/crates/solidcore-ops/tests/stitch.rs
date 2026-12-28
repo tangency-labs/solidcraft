@@ -771,9 +771,10 @@ fn floors_beside_a_hollow_box_of_sheets_keep_its_cavity() {
     assert!(check.is_valid(), "{check}");
 }
 
-/// Picked A, W1, W2, B, the floors' seam joins A to W2 and leaves B separate. B given down is
-/// turned over whole: all three old joins stay, with both floors up. The separate box adds
-/// six faces and twelve edges: 10 faces, 25 edges, 10 open, and one material space of 20³ = 8000.
+/// Picked W1, B, A, W2, so with B before A and W2, the floors' seam joins A to W2 and leaves B
+/// separate. B given down is turned over whole, and A, on the first sheet picked, keeps its side:
+/// all three joins stay, with both floors up. The separate box adds six faces and twelve edges:
+/// 10 faces, 25 edges, 10 open, and one material space of 20³ = 8000.
 #[test]
 fn a_separate_floor_is_turned_over_with_a_solid_beside_it() {
     all_fixes();
@@ -781,7 +782,7 @@ fn a_separate_floor_is_turned_over_with_a_solid_beside_it() {
     b.turn_over_listed(&[0]).unwrap();
     let sheets = floors_and_walls(b);
     let solid = box_beside();
-    let mut picked: Vec<&Body> = [0, 2, 3, 1].map(|i| &sheets[i].1).into();
+    let mut picked: Vec<&Body> = [2, 1, 0, 3].map(|i| &sheets[i].1).into();
     picked.push(&solid);
     let (plain, _) = stitch(gather(&picked).unwrap(), 1e-6).unwrap();
     let was = sewing_beside_boxes(&plain);
