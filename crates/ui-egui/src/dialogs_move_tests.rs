@@ -4594,6 +4594,81 @@ fn move_slider_recovers_from_the_preview_stop_on_the_first_inward_step() {
 }
 
 #[test]
+fn move_plane_and_dial_keep_the_last_value_past_the_perspective_horizon() {
+    use crate::{input_sources::PointerFrame, move_session};
+    use egui::{Event, Modifiers, PointerButton, pos2};
+
+    for mode in [TRANSLATE, ROTATE] {
+        let mut h = translated_box();
+        let mut d = h.app.dialog.take().unwrap();
+        if mode == ROTATE {
+            switch_type(&h.app, &mut d, ROTATE);
+            d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+        }
+        let centre = if mode == ROTATE { rotation_axis(&h.app, &d).unwrap().0 } else { triad(&h.app, &d).unwrap().center };
+        h.app.dialog = Some(d);
+        h.app.ui.perspective = true;
+        h.app.cam = h.app.cam.looking_from(Vec3::new(0.0, -1.0, 0.3));
+        h.app.cam.target = centre;
+        h.app.cam.distance = 180.0;
+        h.app.cam.fov = 1.0;
+        h.frames(5);
+        let fields = |h: &crate::scenario::Harness| {
+            let Kind::Move { x, y, angle, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Move") };
+            (x.clone(), y.clone(), angle.clone())
+        };
+        let initial = fields(&h);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let horizon = pos2(proj.rect.center().x, proj.rect.top() + 8.0);
+        let (eye, ray) = proj.ray(horizon);
+        assert!(eye.z > centre.z && ray.z > 0.0);
+        let point = |distance| {
+            if mode == ROTATE {
+                let e1 = Vec3::Z.any_perp();
+                let e2 = Vec3::Z.cross(e1);
+                let angle = distance * std::f64::consts::FRAC_PI_4;
+                let radius = gizmo::ring_radius(&proj, centre).unwrap();
+                proj.to_screen(centre + (e1 * angle.det_cos() + e2 * angle.det_sin()) * radius).unwrap()
+            } else {
+                let grab = gizmo::handle_point("xy", Vec3::ZERO, 0.0).unwrap();
+                proj.to_screen(grab + Vec3::new(10.0, 5.0, 0.0) * distance).unwrap()
+            }
+        };
+        let [first, second] = [point(1.0), point(2.0)];
+        let name = if mode == ROTATE { "move_rotate" } else { "move_xy" };
+        let start = crate::scenario::handle_at(name).unwrap();
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        h.frame_with(vec![Event::PointerMoved(start)]);
+        h.frame_with(vec![button(start, true)]);
+        h.frame_with(vec![Event::PointerMoved(first)]);
+        let live = fields(&h);
+        assert_ne!(live, initial);
+        assert!(move_session::progress(&h.app).is_some());
+
+        h.frame_with(vec![Event::PointerMoved(horizon)]);
+        assert_eq!(fields(&h), live);
+        assert!(move_session::progress(&h.app).is_some());
+        h.frame_with(vec![Event::PointerMoved(second)]);
+        let resumed = fields(&h);
+        assert_ne!(resumed, live);
+        h.frame_with(vec![button(horizon, false), Event::PointerMoved(first)]);
+        assert_eq!(fields(&h), resumed);
+        assert!(move_session::progress(&h.app).is_none());
+
+        h.frames(2);
+        let start = crate::scenario::handle_at(name).unwrap();
+        let next = start + (first - second);
+        h.frame_with(vec![Event::PointerMoved(start)]);
+        h.frame_with(vec![button(start, true)]);
+        h.frame_with(vec![Event::PointerMoved(next)]);
+        assert!(move_session::progress(&h.app).is_some());
+        h.frame_with_input(vec![button(horizon, false)], PointerFrame { lost: true, ..Default::default() });
+        assert_eq!(fields(&h), resumed);
+        assert!(move_session::progress(&h.app).is_none());
+    }
+}
+
+#[test]
 fn move_dial_restores_off_grid_expression_when_released_at_the_grab() {
     use crate::move_session as edit;
     use solidcraft_manipulation::{Resolver, Sample, Snap};

@@ -69,6 +69,12 @@ pub(crate) struct Contact {
     id: i64,
 }
 
+impl Contact {
+    pub(crate) fn owns(self, event: &crate::input_sources::PointerEvent) -> bool {
+        event.source == self.source && event.id == self.id
+    }
+}
+
 fn contact(pointers: &crate::input_sources::Pointers) -> Option<Contact> {
     let pen = pointers.pen_down();
     pointers
@@ -124,7 +130,7 @@ fn moves(ctx: &egui::Context, pointers: &crate::input_sources::Pointers, contact
     if let Some(c) = contact {
         let mut moved = false;
         let events = &pointers.frame().events;
-        let own = |e: &crate::input_sources::PointerEvent| e.source == c.source && e.id == c.id;
+        let own = |e: &crate::input_sources::PointerEvent| c.owns(e);
         let start = events
             .iter()
             .enumerate()
