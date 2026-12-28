@@ -15644,6 +15644,114 @@ mod tests {
         }
     }
 
+    /// #37028: [`run_on_difference`] far past a knot, up to a whole span, where every part of it
+    /// counts. Each net below has two spans, 1 and 2 long, and is off by more than the bound would
+    /// be without one part: the step in slope (`crease`), the bend of the two patches (`smooth`, one
+    /// slope across the knot), the weights' step (`weights`, whose homogeneous points have one slope
+    /// and only the weights a step), the division by the weight (`light`, the crease with every
+    /// weight 0.1), or the growth of a cubic's bend past its own span (`cubic`, whose second
+    /// differences change sign, with a straight next patch). From any reference point it holds, and
+    /// 100 m from the origin, with the reference there too, it is the same.
+    #[test]
+    fn every_part_of_a_patchs_run_on_past_a_knot_counts() {
+        let crease = vec![
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [2.0, 0.5, 1.0],
+            [2.5, 2.0, 1.0],
+            [5.0, 1.0, 1.0],
+        ];
+        // (the point past the knot at one slope: twice the step before it, the span twice as long)
+        let mut smooth = crease.clone();
+        smooth[3] = [4.0, -0.5, 1.0];
+        let light = crease.iter().map(|p| p.map(|x| 0.1 * x)).collect();
+        // (homogeneous: `x w` and `z w` go on at one slope, `w` drops from 1 to a half)
+        let weights = vec![
+            [8.0, 3.0, 1.0],
+            [9.0, 3.5, 1.0],
+            [10.0, 4.0, 1.0],
+            [12.0, 5.0, 0.5],
+            [5.6, 2.4, 0.4],
+        ];
+        let cubic = vec![
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [2.0, 1.0, 1.0],
+            [3.0, 2.0, 1.0],
+            [5.0, 4.0, 1.0],
+            [7.0, 6.0, 1.0],
+            [9.0, 8.0, 1.0],
+        ];
+        for (name, points, p, over) in [
+            ("crease", crease, 2, 0.2),
+            ("smooth", smooth, 2, 0.2),
+            ("light", light, 2, 0.2),
+            ("weights", weights, 2, 0.1),
+            ("cubic", cubic, 3, 1.8),
+        ] {
+            let made = |away: f64| {
+                let mut u = vec![0.0; p + 1];
+                u.extend(vec![1.0; p]);
+                u.extend(vec![3.0; p + 1]);
+                let row = |y: f64| {
+                    move |&[x, z, w]: &[f64; 3]| [x + away * w, (y + away) * w, z + away * w, w]
+                };
+                let net = Nurbs {
+                    p,
+                    q: 1,
+                    nu: points.len(),
+                    nv: 2,
+                    u,
+                    v: vec![0.0, 0.0, 1.0, 1.0],
+                    pw: points
+                        .iter()
+                        .flat_map(|h| [row(0.0)(h), row(3.0)(h)])
+                        .flatten()
+                        .collect(),
+                };
+                let knots = [distinct_knots(&net.u), distinct_knots(&net.v)];
+                (net, knots)
+            };
+            let (net, knots) = made(0.0);
+            // (a patch's polynomial at `u`, along the first line)
+            let on = |a: usize, u: f64| {
+                let points = net_patch(&net, &knots, a, 0).unwrap();
+                let t = (u - knots[0][a]) / (knots[0][a + 1] - knots[0][a]);
+                let mut h = [0.0; 4];
+                for i in 0..=p {
+                    let power = |x: f64, n: usize| (0..n).fold(1.0, |y, _| y * x);
+                    let b = binomial(p, i).unwrap() * power(t, i) * power(1.0 - t, p - i);
+                    for (h, x) in h.iter_mut().zip(points[2 * i]) {
+                        *h += b * x.mid();
+                    }
+                }
+                [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+            };
+            let mut most = 0.0_f64;
+            for i in 0..=40 {
+                let u = 1.0 + over * f64::from(i) / 40.0;
+                let (x, y) = (on(0, u), on(1, u));
+                let d: f64 = (0..3).map(|d| (x[d] - y[d]) * (x[d] - y[d])).sum();
+                most = most.max(d.sqrt());
+            }
+            assert!(most > 0.05, "{name}: {most:e}");
+            let bound = |away: f64, reference: [f64; 3]| {
+                let (net, knots) = made(away);
+                let reference = reference.map(|x| Ivl::from(x + away));
+                run_on_difference(&net, &knots, reference, [0, 0], (0, true), over).unwrap()
+            };
+            for reference in [[0.0; 3], [1.5, 1.0, -2.0]] {
+                let near = bound(0.0, reference);
+                assert!(near >= most, "{name}: {near:e} under {most:e}");
+                let far = bound(1e5, reference);
+                assert!(
+                    (far - near).abs() <= 1e-6 * near,
+                    "{name}: {far:e}, {near:e}"
+                );
+            }
+        }
+    }
+
     /// #37028: an edge whose trim crosses a knot of a large spline surface, its gap just under the
     /// cutoff, is bounded at most at the cutoff without bisecting it. The surface is cubic in `u`
     /// with one slope at its knot 1, about 2 m long, and straight in `v`; its rows are `10` apart,
