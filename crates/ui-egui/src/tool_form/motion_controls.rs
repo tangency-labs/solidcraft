@@ -6,7 +6,9 @@ use solidcraft_ui_intent::form::Transport;
 
 fn short(v: f64) -> String {
     let a = v.abs();
-    if a >= 1000.0 {
+    if a > 0.0 && a < 0.001 {
+        format!("{v:.2e}")
+    } else if a >= 1000.0 {
         format!("{v:.0}")
     } else if a >= 10.0 {
         format!("{v:.1}")
