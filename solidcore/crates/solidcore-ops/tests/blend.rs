@@ -18223,6 +18223,54 @@ fn edges_kept_counts_the_blends_that_keep_edges() {
     assert_eq!(rounded(&[front, back], BlendOptions::default()), 0);
 }
 
+/// [`solidcore_ops::rounds_rolled_past`] counts each lone round asked to keep edges that moves a
+/// far edge of its faces all the same (tangency-labs/solidcraft#41793). On an 80 long bar the
+/// round of radius 10 of an edge between two 5 wide faces is wider than both: no ball tangent to
+/// one reaches the other's far edge, so it rolls past both, leaving of the section `[0, 5]²` (from
+/// the rounded edge) what lies within 10 of (10, 10), `25 pi / 3 + 25 - 25 sqrt 3`. A round that
+/// fits (4 on that bar), one that ends on the far edge of its narrow face (6 between a 5 and a 10
+/// wide face), and one asked to roll past are not counted. The part is the one rolling past makes.
+#[test]
+fn rounds_rolled_past_counts_a_round_wider_than_both_its_faces() {
+    rig_fixes();
+    let rounded = |width: f64, r: f64, edge_overflow: EdgeOverflow| {
+        let b = make_box([0.0; 3], [80.0, width, 5.0]).unwrap();
+        let e = edge_at(&b, [40.0, 0.0, 5.0]);
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let before = solidcore_ops::rounds_rolled_past();
+        blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, options)
+            .unwrap_or_else(|e| panic!("{width} wide, round {r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        (solidcore_ops::rounds_rolled_past() - before, volume(&b))
+    };
+    let want = 80.0 * (25.0 * PI / 3.0 + 25.0 - 25.0 * 3.0_f64.sqrt());
+    for (overflow, counted) in [(EdgeOverflow::KeepEdges, 1), (EdgeOverflow::RollPast, 0)] {
+        let (count, v) = rounded(5.0, 10.0, overflow);
+        assert_eq!(count, counted, "{overflow:?}");
+        assert!(rel(v, want) < 1e-9, "{overflow:?}: {v} vs {want}");
+    }
+    assert_eq!(rounded(5.0, 4.0, EdgeOverflow::KeepEdges).0, 0);
+    assert_eq!(rounded(10.0, 6.0, EdgeOverflow::KeepEdges).0, 0);
+    // the bar's corner drilled away, so that the round's end is cut by a curved face
+    let b = make_box([0.0; 3], [80.0, 5.0, 5.0]).unwrap();
+    let drill = make_cylinder([0.0, 0.0, -1.0], 0.5, 9.0).unwrap();
+    let b = solidcore_ops::boolean::boolean(b, drill, solidcore_ops::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    for (r, counted) in [(4.0, 0), (10.0, 1)] {
+        let b = b.copy().unwrap();
+        let e = edge_at(&b, [40.0, 0.0, 5.0]);
+        let before = solidcore_ops::rounds_rolled_past();
+        let keeping = BlendOptions::default();
+        blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, keeping)
+            .unwrap_or_else(|e| panic!("drilled, round {r}: {e:?}"));
+        assert_eq!(solidcore_ops::rounds_rolled_past() - before, counted, "{r}");
+    }
+}
+
 /// A [`Turn::MitreFirst`] round refused where no session came to a Turn corner is not built again
 /// with Auto's turns: the sessions read the turns at a Turn corner only, so Auto's would be the
 /// mitre's again, refused the same way. The block's front top edge alone at r 100, where
