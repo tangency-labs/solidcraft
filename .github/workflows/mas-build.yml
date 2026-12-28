@@ -80,6 +80,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: mas-${{ matrix.arch }}
+      - name: Licence list of this commit's Cargo.lock (the committed one is rewritten once a night)
+        run: cargo xtask licences
       - name: Version
         run: |
           . packaging/env.sh
@@ -97,6 +99,14 @@ jobs:
             target/${{ matrix.target }}/release/solidcraft-cli-bundle
             target/${{ matrix.target }}/release/solidcraft-thumbnail-extension
             target/${{ matrix.target }}/release/solidcraft-preview-extension
+          if-no-files-found: error
+      # The list both halves embed (it covers every platform, so it is the same on each), for the
+      # copy in the app's Resources.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.arch == 'aarch64'
+        with:
+          name: mas-licences
+          path: THIRD-PARTY-LICENSES.txt
           if-no-files-found: error
 
   mas:
@@ -117,6 +127,13 @@ jobs:
         with:
           name: mas-bin-x86_64
           path: target/x86_64-apple-darwin/release
+      # Made by mas-build: this job holds the store certificates, so it runs no cargo build of its own.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mas-licences
+          path: target/licences
+      - name: This release's licence list
+        run: cp target/licences/THIRD-PARTY-LICENSES.txt THIRD-PARTY-LICENSES.txt
       - name: Version
         run: |
           . packaging/env.sh

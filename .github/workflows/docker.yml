@@ -155,6 +155,8 @@ jobs:
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$RUNNER_TEMP/trunk.tar.gz" "https://github.com/trunk-rs/trunk/releases/download/${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz"
           tar -xzf "$RUNNER_TEMP/trunk.tar.gz" -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Licence list of this commit's Cargo.lock (the committed one is rewritten once a night)
+        run: cargo xtask licences
       - name: Build the web app
         working-directory: apps/solidcraft-web
         run: trunk build --release
