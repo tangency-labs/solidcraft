@@ -322,6 +322,49 @@ pub(crate) fn stays_on_line(
     Ok(true)
 }
 
+/// Whether `curve` runs along the straight line between its ends at an even pace over its whole
+/// length, to `tol` (not upstream: tangency-labs/solidcraft#38068). [`BSplineCurve::is_line`]
+/// asks that at a few points, which a curve that is uneven only between two of them passes. A
+/// caller that puts the line in the curve's place at the same parameter needs this too.
+///
+/// The even line's own control points are its points at the Greville abscissae, the means of
+/// `degree` neighbouring knots, and the basis functions are positive and sum to one, so the
+/// curve is nowhere farther from the line than one of its control points is from the line's.
+/// `tol` is taken as no less than [`LINE_ROUNDING_STEPS`] of the largest coordinate, as
+/// [`stays_on_line`] takes it. A curve with weights that differ is not shown even: `false`.
+///
+/// # Errors
+///
+/// `SM_ERR` without a NURB.
+pub(crate) fn runs_evenly(curve: &BSplineCurve, tol: f64) -> Result<bool> {
+    if !curve.is_polynomial()? {
+        return Ok(false);
+    }
+    let nurb = curve.nurb_ref()?;
+    let (degree, knots) = (nurb.degree(), nurb.knots());
+    let interval = curve.natural_interval();
+    let ends = curve.ends()?;
+    let base = ends.end - ends.start;
+    let points: Vec<Vec3> = nurb.cpts().iter().map(|&c| to_euclid(c)).collect();
+    let largest = points
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let tol = tol.max(LINE_ROUNDING_STEPS * f64::EPSILON * largest);
+    Ok(points.iter().enumerate().all(|(i, &p)| {
+        let Some(inner) = i
+            .checked_add(1)
+            .and_then(|from| knots.get(from..from.checked_add(degree)?))
+        else {
+            return false;
+        };
+        let greville = inner.iter().sum::<f64>() / degree as f64;
+        let along = (greville - interval.min()) / interval.length();
+        // (a distance that is not a number shows nothing)
+        (p - (ends.start + base * along)).length() <= tol
+    }))
+}
+
 /// `SmCurve::IsDegenerate` of `curve` over `interval`.
 fn curve_is_degenerate(
     k: &Kernel,
@@ -1120,7 +1163,22 @@ impl BSplineCurve {
     /// different dimension or degree; `SM_ERR` without a NURB, for a zero end weight or
     /// when degree elevation or the canonical construction fails.
     pub fn create_by_joining(segments: &mut [Self], senses: Option<&[bool]>) -> Result<Self> {
-        Self::join(segments, senses, None)
+        Self::join(segments, senses, None, false)
+    }
+
+    /// [`BSplineCurve::create_by_joining`] for a path to sweep along: a straight segment whose
+    /// start is moved onto the end of the one before it stays straight (not upstream,
+    /// tangency-labs/solidcraft#36175). The plain join moves the start point alone, which bends
+    /// the segment by about the gap, and a sweep then takes it for part of the bend beside it.
+    ///
+    /// Only for such a path. Rounds, shells and booleans join their edges too, and moved by less
+    /// than a tolerance they still end elsewhere: a shell that 0.71.0 builds was refused.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`BSplineCurve::create_by_joining`].
+    pub fn create_path_by_joining(segments: &mut [Self]) -> Result<Self> {
+        Self::join(segments, None, None, true)
     }
 
     /// [`BSplineCurve::create_by_joining`], also returning where each segment lies in
@@ -1138,7 +1196,7 @@ impl BSplineCurve {
         senses: Option<&[bool]>,
     ) -> Result<(Self, Vec<f64>)> {
         let mut breaks = Vec::new();
-        let joined = Self::join(segments, senses, Some(&mut breaks))?;
+        let joined = Self::join(segments, senses, Some(&mut breaks), false)?;
         Ok((joined, breaks))
     }
 
@@ -1152,11 +1210,13 @@ impl BSplineCurve {
         last.distance(first) <= scaled_zero
     }
 
-    /// `CreateByJoining`, recording the segments' breaks in `breaks` when asked.
+    /// `CreateByJoining`, recording the segments' breaks in `breaks` when asked, and keeping
+    /// straight segments straight with `keep_straight` ([`BSplineCurve::create_path_by_joining`]).
     fn join(
         segments: &mut [Self],
         senses: Option<&[bool]>,
         mut breaks: Option<&mut Vec<f64>>,
+        keep_straight: bool,
     ) -> Result<Self> {
         let mut ctrl_pts: Vec<Point3> = Vec::new();
         let mut weights: Vec<f64> = Vec::new();
@@ -1330,7 +1390,7 @@ impl BSplineCurve {
             // the unshifted line and introduces a spurious bend (tangency-labs/solidcraft#36175).
             // Checking the control polygon geometrically keeps repeated joins on the
             // same in-place-elevated segments identical.
-            if ii > 0 && !orig_rational && seg_deg > 1 {
+            if keep_straight && ii > 0 && !orig_rational && seg_deg > 1 {
                 let delta = last_point - first_pt;
                 if delta.length() > 0.0
                     && seg_pts.len() > seg_deg
@@ -2661,7 +2721,12 @@ mod tests {
         .unwrap();
         let straight = line(Point3::new(3.8, 0.0, 0.0), Point3::new(3.8, 30.0, 0.0));
         let mut segs = vec![arc, straight];
-        let joined = BSplineCurve::create_by_joining(&mut segs, None).unwrap();
+        // The plain join moves the start point alone: half way along, an eighth of the gap.
+        let plain = BSplineCurve::create_by_joining(&mut segs.clone(), None).unwrap();
+        let mid = plain.evaluate_point(1.5).unwrap();
+        assert!((mid.x - (3.8 - 0.125 * eps)).abs() < 1e-12, "{mid:?}");
+        assert!((mid.y - 15.0).abs() < 1e-12, "{mid:?}");
+        let joined = BSplineCurve::create_path_by_joining(&mut segs).unwrap();
         let nl = joined.gw_nurb().unwrap();
         let lsegs = nl.linear_segs(1e-7).unwrap();
         assert_eq!(lsegs.len(), 2, "straight span must stay linear: {lsegs:?}");
@@ -2671,10 +2736,10 @@ mod tests {
         assert!((mid.x - (3.8 - 0.5 * eps)).abs() < 1e-12, "{mid:?}");
         assert!((mid.y - 15.0).abs() < 1e-12, "{mid:?}");
 
-        // Calling `create_by_joining` a second time on the same segments (now already
+        // Calling `create_path_by_joining` a second time on the same segments (now already
         // degree-elevated in place) must preserve the exact same straight geometry.
         assert_eq!(segs[1].degree().unwrap(), 3);
-        let joined_again = BSplineCurve::create_by_joining(&mut segs, None).unwrap();
+        let joined_again = BSplineCurve::create_path_by_joining(&mut segs).unwrap();
         let nl_again = joined_again.gw_nurb().unwrap();
         let lsegs_again = nl_again.linear_segs(1e-7).unwrap();
         assert_eq!(lsegs_again.len(), 2);
