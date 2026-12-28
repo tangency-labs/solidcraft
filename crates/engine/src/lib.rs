@@ -9311,6 +9311,13 @@ impl Session {
         Preview::visible_world(self, &after, replies)
     }
 
+    /// The id the next command gives the first item it makes: past the design's counter and past
+    /// every id this session gave out, which after an undo is further on. For a preview that names
+    /// an item before the command that makes it has run.
+    pub fn next_item_id(&self) -> Result<u64> {
+        Ok(self.doc.next_item_id()?.max(self.issued_ids))
+    }
+
     /// The scratch copy a live preview runs on (T-4536), so each pick and typed value shows the
     /// feature's own kernel work and nothing more:
     /// - The bodies it builds are not checked ([`solidcraft_kernel::Validation::Off`]): the check

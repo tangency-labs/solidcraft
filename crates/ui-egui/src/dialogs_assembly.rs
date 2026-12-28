@@ -4430,7 +4430,7 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
                 None
             }
             // As-built joints start at zero: drive the new one after it is made.
-            None => app.session.doc.next_item_id().ok(),
+            None => app.session.next_item_id().ok(),
         },
     };
     if let Some(id) = drive {
