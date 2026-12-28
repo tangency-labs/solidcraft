@@ -933,6 +933,70 @@ fn a_pipe_that_ends_in_its_bend_keeps_its_size() {
     assert!((pipe - true_volume).abs() < 0.07 * true_volume, "{pipe} against {true_volume}");
 }
 
+/// #41386: three circles on planes square to a quarter arc of radius `r`, each `r / 5` across and
+/// touching the arc from the inside, at 0°, `at` and 90° along it, `off` further in the middle, and
+/// `Bent` lofted through them along the arc.
+fn bent_along_a_quarter_arc(r: f64, at: f64, off: f64) -> (Session, Result<Value, String>) {
+    let mut s = crate::session();
+    let half = r * 0.5_f64.sqrt();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Rail"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [r, 0], "through": [half, half], "end": [0, r], "id": "arc"}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, degrees, off) in [("S0", 0.0, 0.0), ("S1", at, off), ("S2", 90.0, 0.0)] {
+        let (sin, cos) = f64::to_radians(degrees).det_sin_cos();
+        let plane = json!({"origin": [r * cos, 0, r * sin], "x_dir": [-cos, 0, -sin], "y_dir": [0, 1, 0]});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [r / 10.0 + off, 0], "radius": r / 10.0}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let loft = json!({
+        "sections": [{"sketch": "S0"}, {"sketch": "S1"}, {"sketch": "S2"}],
+        "rails": [{"sketch": "Rail", "curves": ["arc"]}],
+        "operation": "new", "body_name": "Bent"
+    });
+    let made = s.execute("solid.loft", &loft).map_err(|e| e.to_string());
+    (s, made)
+}
+
+/// #41386: a loft along an arc every section touches exactly builds at any size. At 20 mm it was
+/// refused with the middle circle at 5° to 75°, as 0.006 to 0.010 mm off the arc.
+///
+/// The volume, worked out beside the program for an arc of radius 1. The middles C(v) and the
+/// touching points P(v) of the circles run on parabolas through those of the three sections, v
+/// going as the straight way between the sections' first points. The circle at v is moved along
+/// the way C'(v) and sized across it, so that P(v) lands where the arc crosses the plane through
+/// P(v) whose normal turns evenly from one section's to the next's; it is then an ellipse with
+/// half axes a(v) in the arc's plane and b(v) across it, and the volume is the integral of
+/// pi b |a x dC|. That gives 0.0704403 with the middle circle at 5°, 0.0652653 at 10° and
+/// 0.0493252 at 45°, times r^3. The loft follows the arc by chords up to 0.01 mm inside it, so its
+/// volume lies between that and the same integral along an arc 0.01 mm smaller, the second number.
+#[test]
+fn a_small_loft_along_an_arc_every_section_touches_builds() {
+    for (r, at, on_the_arc, inside) in [
+        (20.0, 5.0, 0.0704403, 0.0698790),
+        (20.0, 10.0, 0.0652653, 0.0647252),
+        (20.0, 45.0, 0.0493252, 0.0488550),
+        (100.0, 5.0, 0.0704403, 0.0703279),
+        (400.0, 5.0, 0.0704403, 0.0704122),
+    ] {
+        let (s, made) = bent_along_a_quarter_arc(r, at, 0.0);
+        made.unwrap_or_else(|e| panic!("{r} mm, {at}°: {e}"));
+        let world = s.world_state().unwrap();
+        let body = &world.body("Bent").unwrap().body;
+        assert_eq!(solidcraft_kernel::failing_check(body).unwrap(), solidcraft_kernel::Checked::Passed, "{r} mm, {at}°");
+        let volume = measure(&s, "Bent").volume / (r * r * r);
+        assert!((inside..=on_the_arc).contains(&volume), "{r} mm, {at}°: {volume}");
+    }
+    // the seventeen places of the report
+    for at in (5..=85).step_by(5) {
+        let (_, made) = bent_along_a_quarter_arc(20.0, f64::from(at), 0.0);
+        assert!(made.is_ok(), "{at}°: {made:?}");
+    }
+    // a circle that is off the arc is still refused
+    let (_, made) = bent_along_a_quarter_arc(20.0, 5.0, 0.1);
+    assert!(made.as_ref().is_err_and(|e| e.contains("crosses section 2's plane")), "{made:?}");
+}
+
 /// Issue #35852: a spline guide rail whose second section meets it between fit points (via a
 /// `sketch.intersect` link onto the rail) must build instead of being refused for chord sagitta
 /// of the rail's coarse polyline; and when a rail truly misses a section while the other end of
