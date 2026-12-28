@@ -493,6 +493,8 @@ fn move_features_keeps_edit_face_geometry_in_the_bodys_frame() {
 /// and its tool picks deliberately use different frames and must not follow that turn.
 #[test]
 fn move_features_keeps_draft_and_split_planes_with_their_owners() {
+    use solidcraft_geom::{PlaneGeom as _, Vec3Geom as _};
+
     let plane = serde_json::json!({"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "5 mm"});
     let trim = serde_json::json!({"type": "placed", "origin": ["1", "2", "3"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
     let cases = [
