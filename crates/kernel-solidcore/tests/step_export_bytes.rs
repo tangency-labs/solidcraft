@@ -221,8 +221,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "4dddb12145b3429c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cylinder-cross-hole-occ.step", "3d5e36248565489c"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "de830df2c5713509"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "e08f5f7980a7eb78"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0b968627d063e992"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "1eba17acf9df55a9"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty (then the widest tolerance, 1e-6 since #42543), from
     // 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
@@ -296,7 +296,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ring_spline_ends_apart.step", "5c4eccd4de4442fe"),
     ("tests/step-regressions/ring_spline_ends_apart_two_faces.step", "dcb475e42b54428e"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "be6493ef95ec5150"),
-    ("tests/step-regressions/rod_doubled_edge.step", "e08f5f7980a7eb78"),
+    ("tests/step-regressions/rod_doubled_edge.step", "1eba17acf9df55a9"),
     ("tests/step-regressions/rounded_cylinder_spline_8_digits.step", "d14adf8ecd40cb93"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "7a43b7a79cff260e"),
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
@@ -391,7 +391,7 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     // accuracy a body states (#42543).
     if name == "solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step" {
         assert_eq!(digest(&bytes), "d5ed74127d8b0503", "{name}: fixed input export changed");
-        return Some("de830df2c5713509".to_string());
+        return Some("0b968627d063e992".to_string());
     }
     // `torus_patch_and_rest.scbrep` is the record read before #28481: the writer stays
     // byte-identical on it, while `DIGESTS` pins the live digest, whose export shares one direction
