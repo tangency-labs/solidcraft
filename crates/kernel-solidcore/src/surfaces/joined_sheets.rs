@@ -284,7 +284,8 @@ impl Aside {
 /// `body` as an operation on its edges `picked` takes it: of the sheets that a shared corner alone
 /// holds to another, those with a picked edge are on corners of their own, and the others are set
 /// aside. With no edge named, or none of a sheet, none is set aside. `None` where no sheet is held
-/// so. The faces, edges and points are the body's.
+/// so. The faces, edges and points are the body's. A body to be taken apart that also holds an edge
+/// or a point of no face is refused ([`holds_loose_parts`]).
 pub(crate) fn apart(body: &Body, picked: &[usize]) -> Result<Option<(Rebuilt, Option<Aside>)>> {
     let r = body.kernel_record();
     if !has_open_edge(r) {
@@ -294,6 +295,13 @@ pub(crate) fn apart(body: &Body, picked: &[usize]) -> Result<Option<(Rebuilt, Op
     let (sheets, shells) = (parts.sheets()?, parts.shells()?);
     if shells.len() == sheets.len() {
         return Ok(None);
+    }
+    if holds_loose_parts(r) {
+        return Err(KernelError::Invalid(
+            "not supported yet: a round or a chamfer of sheets that meet at a corner alone, in a body that also holds an edge or a point \
+             that belongs to no face (the change would lose it): take that edge or point out of the body first"
+                .into(),
+        ));
     }
     let taken = |sheet: &&Vec<usize>| {
         sheet.iter().filter_map(|f| parts.faces.get(*f)).any(|(face, _)| Parts::uses_of(face).any(|e| picked.contains(&(e as usize))))
@@ -314,6 +322,17 @@ pub(crate) fn apart(body: &Body, picked: &[usize]) -> Result<Option<(Rebuilt, Op
     let sheets = of(&away)?.canonical()?;
     let faces = named(&sheets.faces, &away, "a face")?;
     Ok(Some((rebuilt, Some(Aside { sheets, faces }))))
+}
+
+/// Whether `r` holds an edge or a point that belongs to no face: a shell of edges alone, a shell
+/// that is a point, or edges listed with a shell's faces. [`Parts`] are faces with the edges and
+/// vertices they use, so a body made from them would be without it. The kernel's import of a body
+/// refuses the same ones ([`solidcraft_smlib::import`]).
+fn holds_loose_parts(r: &Brep) -> bool {
+    r.shells.iter().any(|shell| match shell {
+        b::Shell::Faces { wires, .. } => !wires.is_empty(),
+        b::Shell::Wire { .. } | b::Shell::Vertex { .. } => true,
+    })
 }
 
 /// Gives each sheet of `parts` that a shared corner alone holds to another corners of its own.
@@ -814,6 +833,62 @@ mod tests {
         for (what, body) in [("a box", cube), ("an open box", open), ("two walls", star(&[0, 1])), ("two squares", two)] {
             assert!(held_corners(body.record()).is_empty(), "{what}");
             assert!(apart(&body, &[]).unwrap().is_none() && apart(&body, &[0]).unwrap().is_none(), "{what}");
+        }
+    }
+
+    /// Three walls on a line, with something no face uses beside them in the same body: an edge of
+    /// its own, a point, or an edge that starts at a wall's corner. The walls are one shell of 3
+    /// faces, 3 * 4 - 1 = 11 edges and 8 vertices. The edge is a shell, an edge and two vertices
+    /// more, the point a shell and a vertex, and the edge at the corner an edge and a vertex. A
+    /// blend's body is made from faces, and came back without any of them and with no word of it:
+    /// taking the walls apart is refused, and so are the round and the chamfer.
+    #[test]
+    fn an_edge_or_a_point_of_no_face_is_not_lost() {
+        let s = star(&[0, 1, 2]);
+        let size = |b: &Body| {
+            let r = b.record();
+            (r.shells.len(), r.faces.len(), r.edges.len(), r.vertices.len())
+        };
+        assert_eq!(size(&s), (1, 3, 11, 8));
+        let shared = shared_at(&s, on_the_line());
+        let vertex = |point: [f64; 3]| b::Vertex { point, tolerance: 1e-7 };
+        let line = |start: [f64; 3], end: [f64; 3], vertices: [u32; 2]| b::Edge {
+            nurbs: None,
+            curve: b::Curve::Line { start, end },
+            interval: [0.0, 1.0],
+            vertices,
+            tolerance: 1e-7,
+            uses: Vec::new(),
+        };
+        let (from, to) = ([60.0, 0.0, 0.0], [60.0, 0.0, 20.0]);
+        let mut wire = Brep::clone(s.record());
+        wire.vertices.extend([vertex(from), vertex(to)]);
+        wire.edges.push(line(from, to, [8, 9]));
+        wire.shells.push(b::Shell::Wire { edges: vec![11] });
+        wire.regions[0].shells.push(1);
+        let mut dot = Brep::clone(s.record());
+        dot.vertices.push(vertex(from));
+        dot.shells.push(b::Shell::Vertex { vertex: 8 });
+        dot.regions[0].shells.push(1);
+        let mut spur = Brep::clone(s.record());
+        spur.vertices.push(vertex(from));
+        spur.edges.push(line(spur.vertices[0].point, from, [0, 8]));
+        let b::Shell::Faces { wires, .. } = &mut spur.shells[0] else { panic!("the walls are faces") };
+        wires.push(11);
+        for (what, r, want) in [("an edge", wire, (2, 3, 12, 10)), ("a point", dot, (2, 3, 11, 9)), ("an edge at a corner", spur, (1, 3, 12, 9))] {
+            let body = Body::from_record(r).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(size(&body), want, "{what}");
+            assert_eq!(shared_at(&body, on_the_line()), shared, "{what}");
+            for (op, said) in [
+                ("apart", apart(&body, &[]).err()),
+                ("apart, an edge named", apart(&body, &[shared]).err()),
+                ("fillet", crate::fillet(&body, &[on_the_line()], 2.0).err()),
+                ("chamfer", crate::chamfer(&body, &[on_the_line()], 2.0).err()),
+            ] {
+                let said = said.unwrap_or_else(|| panic!("{what}, {op}: built without it")).to_string();
+                assert!(said.contains("belongs to no face"), "{what}, {op}: {said}");
+            }
+            assert_eq!(size(&body), want, "{what}: after");
         }
     }
 

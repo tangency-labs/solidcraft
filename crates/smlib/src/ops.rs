@@ -926,6 +926,10 @@ impl Brep {
     /// Round edges with a tangent conic between two face setbacks: the edges `known`, by index in
     /// SMLib's edge order, or without them the ones nearest `edges`.
     pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, known: Option<&[usize]>, distances: [f64; 2], flip: bool) -> Result<Brep> {
+        let count = known.map_or(edges.len(), <[usize]>::len);
+        if count == 0 || count > MAX_POINTS {
+            return Err(Error::Argument);
+        }
         let picked = known.map_or(core::blend::Edges::Nearest { points: edges, tolerance }, core::blend::Edges::Native);
         let r = core::blend::fillet_two_distances(self.core(), picked, distances, flip).map(Brep::made_core);
         trace::made("fillet_two_distances", &[self], &r, || {

@@ -101,7 +101,7 @@ use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::surface_trim::TrimKeep;
-use crate::surfaces::{Followed, Held, Parts, nearest_rim_edge, sewn_following, sheet_held, sheet_of_following};
+use crate::surfaces::{Followed, Held, Parts, join, nearest_rim_edge, root, sewn_following, sheet_held, sheet_of_following};
 use crate::{KernelError, Result, SplitTool, record};
 
 /// Most edge picks.
@@ -1154,20 +1154,33 @@ fn sewn_along(body: &Body, out: &Body, along: &[Along], grow: &BTreeMap<usize, B
 
 /// The faces of `r` in the groups that shared edges connect, each in face order.
 pub(crate) fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
-    let mut group: Vec<usize> = (0..r.faces.len()).collect();
-    for e in &r.edges {
-        let mut uses = e.uses.iter().map(|u| u.face as usize);
-        let Some(first) = uses.next() else { continue };
-        for other in uses {
-            let (Some(&keep), Some(&gone)) = (group.get(first), group.get(other)) else { continue };
-            for g in group.iter_mut().filter(|g| **g == gone) {
-                *g = keep;
+    connected(r.faces.len(), r.edges.iter().map(|e| e.uses.iter().map(|u| u.face as usize)))
+}
+
+/// `0..n` in the groups that `sets` connect, the members of a set being in one group. Each group is
+/// in order and has the name of one member: joining two keeps the name of the group the set's first
+/// member is in. The groups come in the order of their names, which the pieces of an extension, and
+/// so the faces of its result, are numbered by.
+fn connected(n: usize, sets: impl Iterator<Item = impl Iterator<Item = usize>>) -> Vec<Vec<usize>> {
+    let mut up: Vec<usize> = (0..n).collect();
+    // The name of each group, at its root.
+    let mut name = up.clone();
+    for mut set in sets {
+        let Some(first) = set.next() else { continue };
+        for other in set {
+            let (a, b) = (root(&mut up, first), root(&mut up, other));
+            let (Some(&kept), true) = (name.get(a), a != b && b < n) else { continue };
+            join(&mut up, a, b);
+            if let Some(slot) = name.get_mut(a.min(b)) {
+                *slot = kept;
             }
         }
     }
     let mut out: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (f, g) in group.into_iter().enumerate() {
-        out.entry(g).or_default().push(f);
+    for f in 0..n {
+        if let Some(g) = name.get(root(&mut up, f)) {
+            out.entry(*g).or_default().push(f);
+        }
     }
     out.into_values().collect()
 }
@@ -3735,6 +3748,19 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
+
+    /// The groups that sets of members make, in the order of their names: a group keeps the name of
+    /// the set's first member when two join. {2, 0} is named 2 and {1, 3} is named 1, so the second
+    /// comes first; {0, 3} joins the two under 2, after which 4, alone, is still last, and a name past
+    /// the end joins nothing.
+    #[test]
+    fn groups_come_in_the_order_of_their_names() {
+        let groups = |n: usize, sets: &[&[usize]]| connected(n, sets.iter().map(|s| s.iter().copied()));
+        assert_eq!(groups(4, &[&[2, 0], &[1, 3]]), [vec![1, 3], vec![0, 2]]);
+        assert_eq!(groups(5, &[&[2, 0], &[1, 3], &[0, 3]]), [vec![0, 1, 2, 3], vec![4]]);
+        assert_eq!(groups(5, &[&[4, 0], &[0, 1, 1], &[2]]), [vec![2], vec![3], vec![0, 1, 4]]);
+        assert_eq!(groups(2, &[&[0, 7], &[7, 1], &[]]), [vec![0], vec![1]]);
+    }
 
     /// Both rims of a tube of radius 5 and height 10 extended by 2 at once, picked away from its seam:
     /// each rim is a closed edge, still there once the other is extended. 14 high, 2π·5 round.
