@@ -9865,7 +9865,8 @@ pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Ma
 /// A new dialog starts from what the last one of its command applied. Picks and context-dependent
 /// values come from the newly constructed dialog instead.
 fn recall(app: &SolveApp, dialog: &mut Dialog) {
-    if !app.preferences.remember_dialog_values {
+    // A dialog filled from a feature shows that feature's options, not the ones last applied.
+    if !app.preferences.remember_dialog_values || REFILL.with(std::cell::Cell::get) {
         return;
     }
     let Some(last) = app.remembered_commands.iter().find(|entry| same_command(&entry.kind, &dialog.kind)) else { return };
