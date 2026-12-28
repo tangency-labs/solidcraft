@@ -3110,6 +3110,16 @@ mod tests {
     }
 
     #[test]
+    fn the_modifier_keys_heading_reads_in_the_users_language() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "de".into();
+        crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_SHORTCUTS);
+        h.frames(4);
+        let drawn = |text: &str| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == text));
+        assert!(drawn("Modifikatortasten") && !drawn("Modifier Keys"), "the heading is translated");
+    }
+
+    #[test]
     fn preview_modifier_picker_changes_resets_and_cancels() {
         use crate::tool_modifiers::PreviewModifier;
         let mut harness = crate::scenario::Harness::new();
