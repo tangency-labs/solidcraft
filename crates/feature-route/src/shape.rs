@@ -2704,8 +2704,7 @@ mod tests {
         let leaned = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap();
         let touch = leaned.contact.expect("the cable leans on the wall");
         // Every held node of the run rests on the wall's surface.
-        for k in touch.first..=touch.last {
-            let at = leaned.shape.spans[touch.span].points[k];
+        for &at in &leaned.shape.spans[touch.span].points[touch.first..=touch.last] {
             assert!(wall.clearance(at).abs() < 1e-6, "{at:?}");
         }
         // No node is under the plane: the lean holds the whole cable off the wall.
@@ -2801,8 +2800,7 @@ mod tests {
         assert!((-0.1..-0.02).contains(&deepest), "the free arc dips: {deepest}");
         let leaned = shape_with_wall(&anchors, &lengths, None, &wall, options).unwrap();
         let touch = leaned.contact.expect("the cable leans on the rounded wall");
-        for k in touch.first..=touch.last {
-            let at = leaned.shape.spans[touch.span].points[k];
+        for &at in &leaned.shape.spans[touch.span].points[touch.first..=touch.last] {
             assert!(wall.clearance(at).abs() < 1e-6, "{at:?}");
         }
         for h in heights(&leaned.shape, &wall) {
@@ -3058,8 +3056,7 @@ mod tests {
         let held = shape_along_guide(&eyes, &lengths, None, g, opts).unwrap();
         let c = held.contact.unwrap();
         assert_eq!(c.span, 1);
-        for k in c.first..=c.last {
-            let at = held.shape.spans[1].points[k];
+        for (k, &at) in (c.first..).zip(&held.shape.spans[1].points[c.first..=c.last]) {
             assert!(g.clearance(at).abs() < 1e-3, "node {k} off the guide");
         }
         // The taut landing lies on the flat, unreported.
@@ -3337,8 +3334,7 @@ mod tests {
         let wall = chord_wall(3.0);
         let leaned = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap();
         let touch = leaned.contact.unwrap();
-        for k in touch.first..=touch.last {
-            let at = leaned.shape.spans[touch.span].points[k];
+        for (k, &at) in (touch.first..).zip(&leaned.shape.spans[touch.span].points[touch.first..=touch.last]) {
             assert!(wall.clearance(at).abs() < 0.05, "node {k} off the wall");
         }
     }
@@ -3364,8 +3360,7 @@ mod tests {
         let spanned = (*ends.1 - *ends.0).len();
         assert!(spanned > 5.0, "the stretch spans the dip: {spanned} mm, {}..{}", touch.first, touch.last);
         // The stretch's own nodes rest on the wall - the lean's hold, read node by node.
-        for k in touch.first..=touch.last {
-            let at = leaned.shape.spans[touch.span].points[k];
+        for (k, &at) in (touch.first..).zip(&leaned.shape.spans[touch.span].points[touch.first..=touch.last]) {
             assert!(wall.clearance(at).abs() < 1e-3, "node {k} rests on the wall: {}", wall.clearance(at));
         }
         // No node is under the plane: the lean holds the whole cable off the wall.
