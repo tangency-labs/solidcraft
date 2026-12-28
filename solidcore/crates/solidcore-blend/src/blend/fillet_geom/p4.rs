@@ -140,6 +140,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::surface::plane::Plane;
+use crate::surface::surface::assert_valid::patch_folds;
 use crate::surface::surface::p1::map_to_2d_dir;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p7::{
@@ -3491,6 +3492,7 @@ impl FilletBrep {
             approx_tol_3d,
             tangency_tol_radians,
             false,
+            patch_folds,
         )?;
         let first = surfaces
             .into_iter()

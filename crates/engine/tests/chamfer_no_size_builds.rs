@@ -30,3 +30,19 @@ fn a_chamfer_no_size_of_which_builds_says_why_not_too_large() {
     assert!(e.contains("no distance tried builds ("), "{e}");
     assert!(e.contains("(status 1001)"), "{e}");
 }
+
+/// The same where the refusal comes at once and the search runs beside the design.
+#[test]
+fn a_search_that_finds_no_size_says_so_in_document_inspect() {
+    let mut s = cube_with_a_rounded_corner();
+    s.set_answers_sizes(true);
+    s.execute("solid.chamfer", &json!({"edges": [[20, 0, 10]], "distance": 4})).expect_err("built");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while s.tick_blend_sizes(Some(std::time::Duration::ZERO)) {
+        assert!(std::time::Instant::now() < until, "the search never ended");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let refused = s.execute("document.inspect", &json!({})).expect("inspected")["refused"]["error"].to_string();
+    assert!(refused.contains("no distance tried builds ("), "{refused}");
+    assert!(!refused.contains("larger than the faces"), "{refused}");
+}

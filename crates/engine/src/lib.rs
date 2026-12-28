@@ -6627,6 +6627,7 @@ impl Session {
         if outermost {
             frames::reset_inner_undoable();
             self.numbered_views.clear();
+            self.blend_sizes.command_begins(&self.doc, matches!(spec.id, "edit.undo" | "edit.restore_checkpoint"));
         }
         if outermost && live.is_none() {
             self.watch_kept_bodies(false);

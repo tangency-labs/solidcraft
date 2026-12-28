@@ -1842,8 +1842,9 @@ fn pass_on_laid_edges(
 enum EdgesLaid {
     /// Outside [`or_on_the_edges_as_they_are`]: none does.
     Outside,
-    /// Its first run: they do where it is needed; `Taken` once one has.
+    /// Its first run: the first pass that needs it does.
     Try,
+    /// Its first run from then on: the passes after that one run on the edges as they are.
     Taken,
     /// Its second run: none does.
     Off,
@@ -6006,6 +6007,14 @@ fn point_runs_joined() -> bool {
     )
 }
 
+/// Whether this try runs ahead of the first one, which has the stations left.
+fn point_runs_ahead() -> bool {
+    matches!(
+        POINT_RUNS.try_with(std::cell::Cell::get),
+        Ok(PointRuns::Ahead | PointRuns::AheadJoined(_))
+    )
+}
+
 /// Notes that a round of this try had such stations, where it is the first or ahead of it;
 /// `kept`: a rail of the pass keeps some.
 fn note_point_run(kept: bool) {
@@ -6039,7 +6048,7 @@ thread_local! {
 fn as_this_try_asks<T>(k: &mut Kernel, run: impl FnOnce(&mut Kernel) -> T) -> T {
     let ((made, point_run), left_short) = k
         .with_trace_ends_closed(trace_try() == TraceTry::Closed, |k| {
-            k.with_point_runs_joined(point_runs_joined(), run)
+            k.with_point_runs_joined(point_runs_joined(), point_runs_ahead(), run)
         });
     if point_run.any {
         note_point_run(point_run.kept);
@@ -14850,7 +14859,8 @@ fn chamfer_sides_impl_in(
 /// loft from a circle to a polygon, solidcraft#38005).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused; but one of a distance and an angle is refused where that is more than a tenth off
-/// the size asked anywhere (the kernel's `BlendRefusal::ChamferAngleNotHeld`). A cancellation, a
+/// the size asked anywhere (the kernel's `BlendRefusal::ChamferAngleNotHeld`), as the first
+/// `attempt` was. A cancellation, a
 /// fuel limit or a body changed meanwhile ends it at once.
 ///
 /// Before that, where it left a seam to clear ([`noting_seams_to_clear`]), `attempt` runs once
@@ -14932,7 +14942,19 @@ fn held_or_one_offset<T>(
             }
             Err(_) => Err(refused),
         },
-        _ => again(),
+        _ => {
+            let (note, code) = (crate::session::note(), crate::session::code_now());
+            match again() {
+                // one offset is no answer at this size: the held chamfer's failure is, which a
+                // caller looks for the largest size that fits after
+                Err(Error::Unsupported(CHAMFER_ANGLE_NOT_HELD)) => {
+                    crate::session::note_back(note);
+                    crate::session::code_back(code);
+                    Err(refused)
+                }
+                made => made,
+            }
+        }
     }
 }
 

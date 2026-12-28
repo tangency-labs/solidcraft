@@ -5802,6 +5802,12 @@ impl FilletBrep {
                     .ok_or_else(|| defect(OP, SHORT_EVALUATION))?;
             }
 
+            // Not the fork's: a chord round no section of which is solved yet has no radius, and
+            // from feet at the vertex itself, no chord apart, its section's solve has no slope to
+            // follow. They start as far off as the ball's would between square faces, the solve's
+            // own first guess (`ConstantDistanceFs::load_initial_values`)
+            let chord = solvers.solver_ops_mut(sid)?.constant_distance().ok();
+
             // the ball's feet at the vertex, on each of the blend's faces
             let mut uvs = [Point2::new(0.0, 0.0); 2];
             // (#21940) the solver's rail on the face whose seam ends inside the band
@@ -5811,7 +5817,12 @@ impl FilletBrep {
                 let side_eu = solver_edgeuse(fs, ii, OP)?;
                 let on_seam_face = seam_face.is_some() && eu1::face(target, side_eu)? == seam_face;
                 let offset = solver_surface(fs, ii, OP)?;
-                let distance = offset.offset_distance().abs();
+                let distance = match (offset.offset_distance().abs(), chord) {
+                    (solved, Some(chord)) if solved == 0.0 && fs.chamfer.is_none() => {
+                        chord * std::f64::consts::FRAC_1_SQRT_2
+                    }
+                    (solved, _) => solved,
+                };
                 let base = offset.base_surface().clone();
                 let b = evaluate_binormal(
                     k,

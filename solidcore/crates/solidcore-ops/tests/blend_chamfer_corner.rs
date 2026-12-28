@@ -3519,6 +3519,7 @@ fn a_distance_and_angle_chamfer_round_a_slanted_pocket_s_mouth_keeps_its_size_on
             assert!(apart.abs() < 1e-5, "{what}: tried, {apart} off");
             if q > 0.7 {
                 let (_, proving) = fuel::counting(made);
+                assert_ne!(sampling, proving, "{what}: a size only tried is proved");
                 assert!(
                     sampling < proving + proving / 4 && proving < 2 * sampling,
                     "{what}: {sampling} vs {proving}"

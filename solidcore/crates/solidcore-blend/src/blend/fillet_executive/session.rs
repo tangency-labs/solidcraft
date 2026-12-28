@@ -73,7 +73,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_geom::p3::SplitCorners;
 use crate::blend::fillet_geom::p4::rail_crossing_nearest;
 use crate::blend::fillet_geom::p5::FilletEdgeContext;
-use crate::blend::fillet_section::section::OperationScope;
+use crate::blend::fillet_section::section::{note_rail_keeping_a_run, OperationScope};
 use crate::blend::fillet_solver::curve_blend_sih::MakeCurveBlendSih;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGenerator, MakeSurfaceBlendSih,
@@ -1001,20 +1001,26 @@ impl SessionObjects<'_> {
         Ok(contact.overlapping)
     }
     /// Every round, and every corner with a patch across a step, fitted within `cap`, what the
-    /// shortest such step leaves ([`Self::faces_bevel_gap_tolerance_cap`]).
-    fn fit_within_gap_steps(&mut self, cap: f64) {
+    /// shortest such step leaves ([`Self::faces_bevel_gap_tolerance_cap`]); whether that made any
+    /// tolerance finer.
+    fn fit_within_gap_steps(&mut self, cap: f64) -> bool {
         // no finer than the round's edge is known, a quarter of its tolerance (`TOL_FACTOR`):
         // the ends the corners already placed at the old tolerance stay within the reach (10
         // times the tolerance and more) the traces look for them in
-        let tightened = |tol: f64| tol.min(cap.max(0.25 * tol));
+        let mut lowered = false;
+        let mut tighten = |tol: &mut f64| {
+            let finer = tol.min(cap.max(0.25 * *tol));
+            lowered |= finer < *tol;
+            *tol = finer;
+        };
         for solver in self.solvers.iter_mut().flatten() {
-            let base = ball_regular::ops_of(solver).solver_mut();
-            base.approx_tol_3d = tightened(base.approx_tol_3d);
+            tighten(&mut ball_regular::ops_of(solver).solver_mut().approx_tol_3d);
         }
         // the other corners keep the tolerance they judged their rails to meet at
         for corner in self.corners.iter_mut().filter(|c| c.bevel_gap_patch) {
-            corner.approx_tol_3d = tightened(corner.approx_tol_3d);
+            tighten(&mut corner.approx_tol_3d);
         }
+        lowered
     }
 
     /// `pFilletSolver->CalcFilletGeom()`; the solver's `RecordFilletError` notes are
@@ -6824,8 +6830,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
     ) -> Result<()> {
         let cap = self.faces_bevel_gap_tolerance_cap(k, corners)?;
         if let Some(cap) = cap {
-            super::p2::note_tolerances_lowered();
-            self.fit_within_gap_steps(cap.max(self.target.tolerance()));
+            if self.fit_within_gap_steps(cap.max(self.target.tolerance())) {
+                super::p2::note_tolerances_lowered();
+            }
         }
         Ok(())
     }
@@ -8602,7 +8609,7 @@ impl RailTrimAccess<FilletObject> for SessionObjects<'_> {
                 let geom = pseudo.geom(geom)?;
                 for rail in [geom.rail(0), geom.rail(1)].into_iter().flatten() {
                     if let Some(curve) = crate::topology::edge::curve(pseudo.brep(), rail)? {
-                        k.note_rail_keeping_a_run(curve, zone_tol)?;
+                        note_rail_keeping_a_run(k, curve, zone_tol)?;
                     }
                 }
             }

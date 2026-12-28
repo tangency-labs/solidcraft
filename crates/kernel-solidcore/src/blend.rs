@@ -1694,7 +1694,7 @@ fn leaves_a_sliver(body: &Body, rounded: &Body) -> Result<bool> {
         kept.or_else(|| rough_volume(b))
     };
     if let Some([least, _]) = rough(rounded).filter(|[least, _]| *least > 0.0) {
-        let boxed = body.exact_bounds().ok().map(|b| (b.max.x - b.min.x) * (b.max.y - b.min.y) * (b.max.z - b.min.z));
+        let boxed = body.exact_bounds().ok().map(|b| b.volume());
         if boxed.is_some_and(|most| least >= SLIVER * most) || rough(body).is_some_and(|[_, most]| least >= SLIVER * most) {
             return Ok(false);
         }

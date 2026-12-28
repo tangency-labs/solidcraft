@@ -1749,9 +1749,9 @@ pub(crate) fn judged_between_calls(body: Body, judge: FinishJudge) -> Result<Opt
     Ok(verdict)
 }
 
-/// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel, the
-/// `fixes` and "Certify geometry" `certify`, and what it left ([`leave_judged`]). `None` where it
-/// cannot say or its thread panicked.
+/// `judge` on `copy` on a thread of its own, its calls under `stop`, this thread's fuel and share
+/// of the cores, the `fixes` and "Certify geometry" `certify`, and what it left
+/// ([`leave_judged`]). `None` where it cannot say or its thread panicked.
 fn judged_apart(
     copy: Body,
     judge: FinishJudge,
@@ -1761,6 +1761,7 @@ fn judged_apart(
 ) -> (Option<bool>, Option<Left>) {
     JUDGED.with(|n| n.set(n.get().wrapping_add(1)));
     let fuel = crate::fuel::current();
+    let shared = solidcore::shared_by();
     std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
@@ -1769,7 +1770,9 @@ fn judged_apart(
                 let run = || {
                     crate::session::with_thread_fixes(fixes, || {
                         crate::session::certifying(certify, || {
-                            crate::fuel::within(fuel, || (judge.0)(copy))
+                            crate::fuel::within(fuel, || {
+                                solidcore::among(shared, || (judge.0)(copy))
+                            })
                         })
                     })
                 };

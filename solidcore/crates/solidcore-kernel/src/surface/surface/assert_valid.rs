@@ -927,6 +927,16 @@ pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
     net_doubles_back(k, s, &part, tol)
 }
 
+/// (not upstream) [`fails_net_fold_test`] of a surface on the net `patch`: the
+/// [`FoldTest`](crate::nurbs::b_spline_surface_n_lib::p2::FoldTest) of a corner's patches.
+///
+/// # Errors
+///
+/// Those of [`fails_net_fold_test`].
+pub fn patch_folds(k: &Kernel, patch: &BSplineSurface) -> Result<bool> {
+    fails_net_fold_test(k, &Surface::from(patch.clone()))
+}
+
 /// With positive weights a control line whose successive points advance along
 /// its chord has a monotone projection. Require a margin for the Euclidean
 /// conversion, the two differences and their dot product.

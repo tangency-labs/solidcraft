@@ -2351,21 +2351,10 @@ const CONTENT_TREE_NODES: usize = 1 << 15;
 /// a build makes, whoever filled it. Emptied when it is full; a tree larger than all of it is
 /// not kept.
 #[derive(Default)]
-pub(crate) struct ContentBaseTrees {
+struct ContentBaseTrees {
     trees: std::collections::HashMap<ContentId, std::sync::Arc<BaseTreeParts>>,
     /// The nodes of all of `trees`.
     nodes: usize,
-}
-
-impl core::fmt::Debug for ContentBaseTrees {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "ContentBaseTrees({} trees, {} nodes)",
-            self.trees.len(),
-            self.nodes
-        )
-    }
 }
 
 impl ContentBaseTrees {
@@ -2388,12 +2377,19 @@ impl ContentBaseTrees {
     }
 }
 
-/// The kernel's [`ContentBaseTrees`].
-fn content_trees(k: &Kernel) -> std::sync::MutexGuard<'_, ContentBaseTrees> {
-    k.caches
+/// `f` on the kernel's [`ContentBaseTrees`], made empty where the kernel holds none yet: the
+/// kernel's layer cannot name them, as those of [`crate::kernel::Caches::layer_memo`].
+fn with_content_trees<R>(k: &Kernel, f: impl FnOnce(&mut ContentBaseTrees) -> R) -> R {
+    let mut slot = k
+        .caches
         .base_trees
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let kept = slot.get_or_insert_with(|| Box::new(ContentBaseTrees::default()));
+    let mut fresh = ContentBaseTrees::default();
+    f(kept
+        .downcast_mut::<ContentBaseTrees>()
+        .unwrap_or(&mut fresh))
 }
 
 /// Whether `surface`'s polar box is kept in its [`PolarMemo`]: B-spline, plane, cone,
@@ -2775,7 +2771,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         let mut content = None;
         if !matches!(kept, Some(BaseTreeKept::Parts(_))) {
             content = self.content_tree_id(k);
-            if let Some(parts) = content.and_then(|id| content_trees(k).get(id)) {
+            if let Some(parts) = content.and_then(|id| with_content_trees(k, |t| t.get(id))) {
                 // (kept on the surface too, whose next cache then needs no digest)
                 let parts = BaseTreeKept::Parts(parts);
                 self.surface.base_tree_memo().put(&key, parts.clone());
@@ -2797,7 +2793,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             None
         };
         if let (Some(id), Some(parts)) = (content, &parts) {
-            content_trees(k).put(id, std::sync::Arc::clone(parts));
+            with_content_trees(k, |t| t.put(id, std::sync::Arc::clone(parts)));
         }
         self.surface
             .base_tree_memo()

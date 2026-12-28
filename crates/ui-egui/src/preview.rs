@@ -1133,6 +1133,8 @@ impl PreviewState {
     /// Takes what the search for the size that fits inputs `key` found, in place of the refusal
     /// shown without it. One for other inputs is asked to stop, and its answer dropped.
     fn poll_sizing(&mut self, key: u64) {
+        // The size found went with the refusal it completed: back at those inputs it is asked again.
+        self.sized.take_if(|k| *k != key);
         let Some((k, rx, progress)) = &self.size_search else { return };
         let current = *k == key && !progress.is_cancelled();
         if !current {

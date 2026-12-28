@@ -4905,7 +4905,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         }
         // Not upstream: the blend is built with stations that are one point made one ahead of
         // the blend with them left, and they are trimmed off: that one may build, and goes first
-        if k.joined_runs_cut_off() {
+        if k.stops_where_cut_off() {
             return Err(SolidError::Cancelled { operation: OP });
         }
         Ok(())

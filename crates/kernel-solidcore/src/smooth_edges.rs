@@ -159,8 +159,8 @@ fn across(record: &Brep, sides: &[Option<bool>], e: usize, part: f64) -> Option<
         Some((normal, eval.side, used.forward))
     };
     let ((na, ..), (nb, side, forward)) = (at(a)?, at(b)?);
-    let along = ExactCurve::read(edge.parameters()).ok()?.derivs(t)?.1.normalized()?;
-    Some(([na, nb], (nb * side).cross(if forward { along } else { along * -1.0 })))
+    let along = ExactCurve::read(edge.parameters()).ok()?.derivs(t)?.1;
+    Some(([na, nb], cad_geom::facing::into_face(nb * side, along, forward)?))
 }
 
 /// Whether each of `edges` is a crease its faces' normals show, and so not smooth to the kernel: they
@@ -176,7 +176,7 @@ pub(crate) fn surely_creased(body: &Body, edges: &[usize]) -> Vec<bool> {
     let sides = sides(&record);
     let creased = |e: usize, part: f64| {
         across(&record, &sides, e, part)
-            .is_some_and(|([a, b], _)| (SURELY..std::f64::consts::PI - SURELY).contains(&a.cross(b).len().det_atan2(a.dot(b))))
+            .is_some_and(|([a, b], _)| (SURELY..std::f64::consts::PI - SURELY).contains(&cad_geom::facing::radians_apart(a, b)))
     };
     edges.iter().map(|&e| creased(e, 0.34) && creased(e, 0.66)).collect()
 }
@@ -189,7 +189,7 @@ pub(crate) fn surely_convex(body: &Body, e: usize) -> bool {
         return false;
     }
     let Ok(record) = crate::native::shared_brep_record(body) else { return false };
-    across(&record, &sides(&record), e, 6.0 / 11.0).is_some_and(|([a, _], into)| into.dot(a) < -SURELY)
+    across(&record, &sides(&record), e, 6.0 / 11.0).is_some_and(|([a, _], into)| cad_geom::facing::falls_behind(into, a, SURELY))
 }
 
 /// A face at a station: its point, outward unit normal, first and second derivatives, and a

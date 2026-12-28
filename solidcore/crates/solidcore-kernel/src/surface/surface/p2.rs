@@ -6136,8 +6136,7 @@ impl SurfaceEvaluate for Surface {
         guess: Option<Point2>,
     ) -> Result<Option<(Point2, f64)>> {
         // (not upstream: a procedural blend's drop is searched on its net, as the edge/face gaps')
-        if let Some((found, uv, gap)) = crate::heal::gap::blend_drop(k, self, point, domain, guess)?
-        {
+        if let Some((found, uv, gap)) = super::p7::blend_drop(k, self, point, domain, guess)? {
             return Ok(found.then_some((uv, gap)));
         }
         let opts = super::p5::DropPointOptions {

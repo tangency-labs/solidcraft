@@ -2882,6 +2882,9 @@ impl VariableRadiusFs {
         step: f64,
     ) -> Result<Option<f64>> {
         const OP: &str = OP_VR_INIT;
+        if self.curve_based.solver.searches_sections {
+            return Ok(None);
+        }
         let Some(&t) = current.user_doubles.first() else {
             return Ok(None);
         };

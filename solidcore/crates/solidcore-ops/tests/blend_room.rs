@@ -74,7 +74,7 @@ fn grooved_shaft() -> Body {
 }
 
 /// On [`grooved_shaft`]: a round and a chamfer of 10.02 of the end's rim, wider than the shaft, are
-/// refused with the shaft's radius as the bound, the body untouched. Chamfers of 5.01 on every rim
+/// refused for the ball that does not fit it, the body untouched. Chamfers of 5.01 on every rim
 /// are refused for the ball too wide for the shaft, and rounds of 5.01, wider than the lands, too.
 /// The chamfer 10.02 along the shaft at 30 degrees runs across four grooves into the fifth and ends
 /// on its near side: the part loses what lies outside that cone up to there.

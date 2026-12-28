@@ -1362,3 +1362,36 @@ crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) /
 crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1
 crates/solidcore-kernel/src/eval/agreement.rs	walk	with_capacity	1	proven	Vec::with_capacity(brep.edges.len())	the length of a collection already in memory
+crates/solidcore-blend/src/blend/contact_crossings.rs	crossings_ahead	chunks	1	proven	chunks(edges.len().div_ceil(count))	count < 2 returned just above and count <= edges.len(), so the size is at least 1
+crates/solidcore-blend/src/blend/contact_crossings.rs	crossings_ahead	int-div	1	proven	edges.len() / count	count < 2 is the first operand of the same ||, so count is at least 2 here
+crates/solidcore-blend/src/blend/contact_crossings.rs	crossings_ahead	int-div	2	proven	div_ceil(count)	count < 2 returned just above, so count is at least 2
+crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionObjects::edges_calculate	split_at	1	proven	split_at_mut(before)	before is min(.., corners.len()) just above
+crates/solidcore-blend/src/blend/fillet_executive/session.rs	SessionObjects::make_setback_corner_topology	split_at	1	proven	split_at_mut(before)	before is min(.., corners.len()) just above
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	balls_ahead	int-div	1	proven	apart.len() / count	apart.len() < 2 returned just above and MOST_SHARES is 8, so count = min of the two is at least 2
+crates/solidcore-blend/src/blend/fillet_executive/session/ball_regular.rs	balls_ahead	int-rem	1	proven	at % count	apart.len() < 2 returned above and MOST_SHARES is 8, so count = min of the two is at least 2
+crates/solidcore-blend/src/blend/fillet_executive/session/band_cuts.rs	BandCutCache::middles_ahead	int-div	2	proven	middles.len() / count	count < 2 is the first operand of the same ||, so count is at least 2 here
+crates/solidcore-blend/src/blend/fillet_executive/session/band_cuts.rs	BandCutCache::middles_ahead	step_by	1	proven	step_by(copies.len())	copies.get(i) is Some just above, so copies.len() is at least 1
+crates/solidcore-blend/src/blend/fillet_executive/session/fit_size.rs	bounds_ahead	int-div	1	proven	solvers.len() / count	count < 2 is the first operand of the same ||, so count is at least 2 here
+crates/solidcore-blend/src/blend/fillet_executive/session/fit_size.rs	bounds_ahead	int-rem	1	proven	at % count	count < 2 returned just above, so count is at least 2
+crates/solidcore-blend/src/blend/fillet_executive/session/touching_mitre.rs	split	with_capacity	1	proven	Vec::with_capacity(2 * stations.len())	at most MOST (256) stations: march stops there and split returns None past it
+crates/solidcore-blend/src/blend/fillet_executive/session/touching_mitre.rs	split	with_capacity	2	proven	Vec::with_capacity(2 * stations.len())	at most MOST (256) stations: march stops there and split returns None past it
+crates/solidcore-blend/src/blend/fillet_executive/session/traces_ahead.rs	SessionObjects::shares	Ord::clamp	1	proven	clamp(1, MOST_SHARES)	MOST_SHARES is the constant 16, so min <= max
+crates/solidcore-blend/src/blend/fillet_executive/session/traces_ahead.rs	SessionObjects::shares	int-rem	1	proven	i % count	count is clamped to 1..=MOST_SHARES (16) just above
+crates/solidcore-blend/src/blend/fillet_intersector/skin_bound.rs	BallFamily::rate_cells	with_capacity	1	proven	Vec::with_capacity(F2_CELLS)	F2_CELLS is the constant 8
+crates/solidcore-blend/src/blend/fillet_intersector/skin_bound.rs	span_bound	Vec::swap_remove	1	proven	swap_remove(at)	at is picked from 0..over.len() just above and over is unchanged since
+crates/solidcore-blend/src/blend/loose_edge.rs	laid	with_capacity	1	proven	Vec::with_capacity(SPANS + 1)	SPANS is the constant 16
+crates/solidcore-kernel/src/blend/blend_setback/equal.rs	CornerShape::of	int-rem	1	proven	(i + 1) % n	n = faces.len() and faces.first()? returned None just above for no faces, so n is at least 1
+crates/solidcore-kernel/src/blend/fillet_section/turned_section.rs	Turned::rows	with_capacity	1	proven	Vec::with_capacity(points.len())	points is an in-memory slice of Hpt (four f64), each larger than the Vec header reserved for it
+crates/solidcore-kernel/src/heal/stitch/known_gap.rs	near_only_at_its_ends	windows	1	proven	windows(degree + 1)	points.len() <= degree returned above, so degree + 1 <= points.len() cannot wrap and is at least 1
+crates/solidcore-kernel/src/intersect/surface_intersector/tangent_tracer.rs	TangentTracer::probe_beside	int-div	1	proven	div_ceil(PROBE_SHARE)	PROBE_SHARE is the constant 3
+crates/solidcore-kernel/src/intersect/surface_intersector/tangent_tracer.rs	TangentTracer::probe_beside	with_capacity	1	proven	Vec::with_capacity(PROBE_DIRS as usize)	PROBE_DIRS is the constant 24
+crates/solidcore-kernel/src/nurbs/b_spline_surface_n_lib/p2.rs	corner_blend_n	with_capacity	2	proven	Vec::with_capacity(2 * cnt)	cnt = boundaries.len(), an existing Vec of BSplineCurve, each larger than the two f64 reserved for it
+crates/solidcore-kernel/src/query/tangent_edge.rs	proof_says	int-div	1	proven	ALIKE_POINTS / pieces(&pair.breaks).len().max(1)	the divisor is at least 1
+crates/solidcore-kernel/src/surface/distance_bound.rs	FaceHull::of_form	with_capacity	1	proven	Vec::with_capacity(pieces.len())	at most one piece a Bezier patch, and more than MOST_RECTANGLES (16384) knot rectangles returned above
+crates/solidcore-kernel/src/surface/offset_surface.rs	OffsetSurface::evaluate_upper_into	chunks	1	proven	chunks(order + 1)	evaluate_flat just above refuses an order over MAX_DERIVS (3), so order + 1 is 1 to 4
+crates/solidcore-kernel/src/surface/plane/p1.rs	without_outside_end_span	Vec::remove	1	proven	remove(1)	the slice pattern above matched knots with at least 3 entries
+crates/solidcore-kernel/src/surface/plane/p1.rs	without_outside_end_span	Vec::remove	2	proven	remove(1)	the slice pattern above matched mults with at least 3 entries
+crates/solidcore-kernel/src/topology/brep/validation/assert_valid.rs	drop_wide_edges_ahead	step_by	1	proven	step_by(parts)	uses.len() < 2 returned just above and MOST_WIDE_PARTS is 32, so parts = min of the two is at least 2
+crates/solidcore-kernel/src/topology/brep/validation/assert_valid/parts.rs	plan	Ord::clamp	1	proven	clamp(2, MOST_PARTS)	MOST_PARTS is the constant 32, so min <= max
+crates/solidcore-kernel/src/topology/brep/validation/assert_valid/parts.rs	plan	int-div	3	proven	div_ceil(2)	constant non-zero divisor
+crates/solidcore-kernel/src/topology/edgeuse/p3.rs	farthest_sample	chunks	1	proven	chunks(SAMPLES_TOGETHER)	SAMPLES_TOGETHER is the constant 32

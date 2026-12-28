@@ -110,6 +110,20 @@ impl BlendSizes {
         }
     }
 
+    /// A command begins on `doc`: what was refused on another design than that is answered no more.
+    /// Asked before the command's own copy of the design, which may only raise its id counter. A
+    /// command that puts an earlier design back (`puts_back`) leaves the answer: a batch sent step by
+    /// step is put back so after the step that was refused, and its answer promised the size.
+    pub(crate) fn command_begins(&mut self, doc: &Arc<Document>, puts_back: bool) {
+        self.refused.take_if(|r| r.of.as_ref().is_some_and(|of| !std::ptr::eq(of.as_ptr(), Arc::as_ptr(doc))));
+        if puts_back && let Some(refused) = &mut self.refused {
+            refused.of = None;
+            if let Some(search) = self.search.as_mut().filter(|s| s.wanted.is_empty()) {
+                search.of = None;
+            }
+        }
+    }
+
     /// The last command refused for its size, for `document.inspect`.
     pub(crate) fn refused(&self) -> Option<RefusedBlend> {
         self.refused
@@ -117,10 +131,11 @@ impl BlendSizes {
             .map(|r| RefusedBlend { command: r.command.clone(), error: if r.sought { format!("{}; {SOUGHT}", r.error) } else { r.error.clone() } })
     }
 
-    /// Take what `ended` found. Only a refusal for the size counts: not that it was stopped.
+    /// Take what `ended` found. Only a refusal for the size counts, or that no size tried builds: not
+    /// that it was stopped.
     fn take(&mut self, ended: Search) {
         let found = ended.thread.join().ok().flatten().unwrap_or_default();
-        let mut found = found.into_iter().map(|why| why.filter(|why| blend_too_large(why)));
+        let mut found = found.into_iter().map(|why| why.filter(|why| blend_too_large(why) || why.contains("tried builds (")));
         if ended.wanted.is_empty() {
             if let Some(refused) = &mut self.refused {
                 refused.sought = false;
@@ -168,6 +183,17 @@ impl Session {
     /// answer. Nothing on the web.
     pub fn set_answers_sizes(&mut self, on: bool) {
         self.blend_sizes.answers = on && BESIDE;
+        if !on {
+            // The request has ended: what it was refused is for the design it leaves, whatever the
+            // next one does before a tick.
+            let doc = Arc::downgrade(&self.doc);
+            if let Some(refused) = &mut self.blend_sizes.refused {
+                stays(&mut refused.of, &doc);
+            }
+            if let Some(search) = &mut self.blend_sizes.search {
+                stays(&mut search.of, &doc);
+            }
+        }
     }
 
     /// One step of the search for the sizes of failing fillets and chamfers and of a refused
@@ -228,16 +254,18 @@ impl Session {
     /// The failing fillets and chamfers refused for their size with none named, by their place in
     /// the model's results.
     fn refusals_without_size(&self) -> Vec<(usize, Refusal)> {
-        let of = |(index, r): (usize, &FeatureResult)| {
-            let error = r.error.as_deref().filter(|_| !r.skipped)?;
-            let chamfer = match self.doc.feature(r.id)?.kind {
-                FeatureKind::Fillet { .. } => false,
-                FeatureKind::Chamfer { .. } => true,
-                _ => return None,
-            };
-            refused_without_size(chamfer, error).then(|| (index, refusal(&self.doc, r)))
+        self.model.results.iter().enumerate().filter_map(|(index, r)| Some((index, self.refusal_without_size(r)?))).collect()
+    }
+
+    /// `r`'s refusal, where it is a fillet or chamfer refused for its size with none named.
+    fn refusal_without_size(&self, r: &FeatureResult) -> Option<Refusal> {
+        let error = r.error.as_deref().filter(|_| !r.skipped)?;
+        let chamfer = match self.doc.feature(r.id)?.kind {
+            FeatureKind::Fillet { .. } => false,
+            FeatureKind::Chamfer { .. } => true,
+            _ => return None,
         };
-        self.model.results.iter().enumerate().filter_map(of).collect()
+        refused_without_size(chamfer, error).then(|| refusal(&self.doc, r))
     }
 
     /// Whether the largest size that fits failing feature `id` is being looked for, or about to be.
@@ -245,7 +273,7 @@ impl Session {
         let sizes = &self.blend_sizes;
         sizes.looks
             && sizes.copied.as_ref().is_none_or(|of| std::ptr::eq(of.as_ptr(), Arc::as_ptr(&self.doc)))
-            && self.refusals_without_size().iter().any(|(_, at)| at.0 == id && !sizes.known.contains_key(at))
+            && self.model.result(id).and_then(|r| self.refusal_without_size(r)).is_some_and(|at| !sizes.known.contains_key(&at))
     }
 
     /// Why feature `id` fails, for a reply: a refusal for its size says while that is looked for.

@@ -1853,8 +1853,21 @@ impl Plane {
                 if let Some((kept, by)) =
                     without_outside_end_span(self, uv_domain, &c, at_start, approx_tol)
                 {
-                    c = kept;
-                    moved += by;
+                    // (left in where the clamp of the end point and `by` are past the tolerance
+                    // together: the curve as it came may still drop within it)
+                    let end = if at_start {
+                        kept.control_points.first()
+                    } else {
+                        kept.control_points.last()
+                    };
+                    let clamp = end.map_or(0.0, |&end| {
+                        let uv = uv_domain.clamp_point(self.project_point_to_uv_domain(end));
+                        self.evaluate_point_fast(uv).distance(end)
+                    });
+                    if keep_all || clamp + by <= approx_tol {
+                        c = kept;
+                        moved += by;
+                    }
                 }
             }
             let mut ctrl_pts = c.control_points.clone();
@@ -1945,7 +1958,9 @@ impl Plane {
                 // set output
                 out.uv_curves.push(Curve::from(uv_curve));
                 out.max_drop_to_surf = sqrt(max_drop_sq);
-                out.max_approx_dev = 0.0; // ControlPt projection produces an exact UVDropCurve
+                // ControlPt projection produces an exact UVDropCurve, but for a left-out end
+                // span, which the drop above counts
+                out.max_approx_dev = 0.0;
             }
 
             // all done

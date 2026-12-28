@@ -1188,7 +1188,7 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     if agent_background_checks() {
         app.session.settle_feature_checks(false);
         let out = in_chat_turn(app, req, run);
-        app.session.set_answers_sizes(false);
+        stop_answering_sizes(app);
         return out;
     }
     // An agent's request reads and answers with every feature checked, as a script's does: the
@@ -1211,8 +1211,17 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     }
     app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
-    app.session.set_answers_sizes(false);
+    stop_answering_sizes(app);
     out
+}
+
+/// The end of an agent's request for [`solidcraft_engine::Session::set_answers_sizes`]: in every
+/// tab, as the request may have shown another design than the one it began on.
+fn stop_answering_sizes(app: &mut SolveApp) {
+    app.session.set_answers_sizes(false);
+    for slot in app.docs.background_mut() {
+        slot.session.set_answers_sizes(false);
+    }
 }
 
 /// Run `run` within the chat turn `req` came from, if any.

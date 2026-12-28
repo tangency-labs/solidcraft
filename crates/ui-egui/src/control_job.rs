@@ -3345,6 +3345,8 @@ fn answer_on_a_copy_for(
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
     let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
+    // No frame ticks a tab in the background, and the copy cannot take a size found for it.
+    slot.session.tick_blend_sizes(Some(std::time::Duration::ZERO));
     let mut copy = copy_session_for_read(&slot.session, id);
     if let Some(level) = level {
         copy.param_check = level;

@@ -74,6 +74,13 @@ pub fn among<R>(callers: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// How many callers share the threads this one may start: what a thread it starts itself runs its
+/// work [`among`].
+#[must_use]
+pub fn shared_by() -> usize {
+    SHARED_BY.with(Cell::get)
+}
+
 /// How many copies of a call's work [`run`] runs at once from the current thread: the installed
 /// pool's, else the cores on the desktop, else 1 (a browser build without threads); its share of
 /// them [`among`] others.

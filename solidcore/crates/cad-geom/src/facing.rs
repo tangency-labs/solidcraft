@@ -80,6 +80,38 @@ pub fn opposed(a: Vec3, b: Vec3) -> bool {
     a.dot(b) < 0.0
 }
 
+/// Whether the unit direction `d` falls behind a plane with the unit normal `normal`: the sine of
+/// its angle below the plane is over `least_sin`.
+#[must_use]
+pub fn falls_behind(d: Vec3, normal: Vec3, least_sin: f64) -> bool {
+    d.dot(normal) < -least_sin
+}
+
+/// The angle between `a` and `b` in radians, 0 to pi: the arctangent of the sine over the cosine,
+/// exact for tiny angles.
+#[must_use]
+pub fn radians_apart(a: Vec3, b: Vec3) -> f64 {
+    crate::det::atan2(a.cross(b).len(), a.dot(b))
+}
+
+/// The angle between `a` and `b` in degrees, 0 to 180, by the arc cosine of their units. `None`
+/// for one of no length.
+#[must_use]
+pub fn degrees_apart(a: Vec3, b: Vec3) -> Option<f64> {
+    let cos = a.normalized()?.dot(b.normalized()?);
+    Some(crate::det::acos(cos.clamp(-1.0, 1.0)).to_degrees())
+}
+
+/// The direction from an edge into a face, square to both the edge and the face's `normal`. The
+/// face lies left of its boundary seen from the side `normal` points to; the boundary runs the
+/// way of `along`, any length but zero, or against it where not `forward`. `None` for an `along`
+/// of no length.
+#[must_use]
+pub fn into_face(normal: Vec3, along: Vec3, forward: bool) -> Option<Vec3> {
+    let along = along.normalized()?;
+    Some(normal.cross(if forward { along } else { along * -1.0 }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,6 +125,23 @@ mod tests {
         let x = v(1.0, 0.0, 0.0);
         assert!(opposed(x, v(-1.0, 0.0, 0.0)) && opposed(x, v(-0.1, 5.0, 0.0)));
         assert!(!opposed(x, x) && !opposed(x, v(0.0, 1.0, 0.0)) && !opposed(x, v(0.1, 5.0, 0.0)));
+    }
+
+    #[test]
+    fn a_square_edge_turns_a_quarter_and_falls_behind() {
+        let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+        assert_eq!(radians_apart(x, z), std::f64::consts::FRAC_PI_2);
+        assert_eq!(radians_apart(x, v(-1.0, 0.0, 0.0)), std::f64::consts::PI);
+        assert_eq!(degrees_apart(x, z * 2.0), Some(90.0));
+        assert_eq!(degrees_apart(x, v(0.0, 0.0, 0.0)), None);
+        // A box's top (normal z) and its side (normal x), their edge along y: the side's boundary
+        // runs against y there, and the side goes down from the edge.
+        let into = into_face(x, y * 3.0, false).unwrap();
+        assert_eq!(into, v(0.0, 0.0, -1.0));
+        assert_eq!(into_face(x, y, true), Some(z));
+        assert_eq!(into_face(x, v(0.0, 0.0, 0.0), true), None);
+        assert!(falls_behind(into, z, 0.5) && !falls_behind(into, z, 1.0));
+        assert!(!falls_behind(z, z, 0.5));
     }
 
     #[test]

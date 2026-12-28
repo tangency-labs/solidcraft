@@ -1344,7 +1344,8 @@ fn curvature_curves(
             _ => (0..count)
                 .map(|i| {
                     let sum: f64 = knots.iter().skip(i + 1).take(degree).sum();
-                    let t = (sum / degree as f64).clamp(first, last);
+                    #[allow(clippy::manual_clamp)] // `f64::clamp` is a tracked panic site
+                    let t = (sum / degree as f64).max(first).min(last);
                     let [u, v] = pcurve.eval(t)?;
                     Some(CPoint::new(u, v, NOZ, NOW))
                 })

@@ -274,7 +274,7 @@ fn general_fill(
         match beside.get(k) {
             None => Err("no such edge".into()),
             Some(None) => Ok(vec![None; ts.len()]),
-            Some(Some(side)) => ts.iter().map(|t| side.across(record, *t).map_err(|e| e.to_string())).collect(),
+            Some(Some(side)) => ts.iter().map(|t| side.with_jet(record, *t).map_err(|e| e.to_string())).collect(),
         }
     };
     let spec =
@@ -369,7 +369,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
             .map(|&t| {
                 let p = side.point(t).ok_or("an edge has no point there")?;
                 // (the height field reads the tangent plane and the bend, never the jet)
-                let (across, _) = face.bent(&record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
+                let (across, _) = face.across(&record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
                 let at_corner = t == 0.0 && corner.get(k).copied().unwrap_or(false);
                 Ok(Station { p, up: across.normal, across: Some(across), corner: at_corner, clash: false })
             })
@@ -382,9 +382,9 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
         let normal = |k: usize, t: f64| {
             let face = beside.get(k)?;
             let [a, z] = record.edges.get(face.edge)?.interval;
-            face.bent(&record, a + (z - a) * t).ok()??.0.normal.normalized()
+            Some(face.across(&record, a + (z - a) * t).ok()??.0.normal)
         };
-        let turn = |k: usize| Some(normal((k + n - 1) % n, 1.0)?.dot(normal(k, 0.0)?).clamp(-1.0, 1.0).det_acos().to_degrees());
+        let turn = |k: usize| cad_geom::facing::degrees_apart(normal((k + n - 1) % n, 1.0)?, normal(k, 0.0)?);
         (0..n).filter_map(turn).fold(0.0, f64::max)
     };
     let fill = solidcraft_geom::fill_matched::fill_matched_like(n, &mut stations, &spec, like).map_err(|e| match spline_error(e) {
@@ -605,8 +605,8 @@ impl Beside {
     /// curvature vector along that direction and its jet to the order asked
     /// (`solidcraft_geom::linkage::surface_jet`, on the frame of the boundary and the leave
     /// direction). `None` where the edge has no tangent there.
-    fn across(&self, record: &b::Brep, t: f64) -> Result<Option<Across>> {
-        let Some((bent, uv)) = self.bent(record, t)? else { return Ok(None) };
+    fn with_jet(&self, record: &b::Brep, t: f64) -> Result<Option<Across>> {
+        let Some((bent, uv)) = self.across(record, t)? else { return Ok(None) };
         let order = continuity_order(self.order);
         if order < 2 {
             return Ok(Some(bent));
@@ -618,8 +618,8 @@ impl Beside {
         Ok(Some(Across { jet: Some(jet), ..bent }))
     }
 
-    /// [`Beside::across`] without the jet, and the face's parameters there.
-    fn bent(&self, record: &b::Brep, t: f64) -> Result<Option<(Across, [f64; 2])>> {
+    /// [`Beside::with_jet`] without the jet, and the face's parameters there.
+    fn across(&self, record: &b::Brep, t: f64) -> Result<Option<(Across, [f64; 2])>> {
         let edge = record.edges.get(self.edge).ok_or_else(|| KernelError::Failed("patch: edge reference".into()))?;
         let [a, z] = edge.interval;
         let tau = if self.forward { t } else { a + z - t };
@@ -1968,7 +1968,7 @@ mod tests {
                     let [a, z] = r.edges[*e].interval;
                     let t = a + (z - a) * k as f64 / 16.0;
                     let fresh = super::Beside::new(r, *e, *forward, super::Continuity::G2, *size).unwrap();
-                    let (got, want) = (beside.across(r, t).unwrap(), fresh.across(r, t).unwrap());
+                    let (got, want) = (beside.with_jet(r, t).unwrap(), fresh.with_jet(r, t).unwrap());
                     assert_eq!(format!("{got:?}"), format!("{want:?}"), "edge {e} forward {forward} at {t}");
                     read += usize::from(got.is_some_and(|x| x.jet.is_some()));
                 }

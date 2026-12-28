@@ -470,21 +470,62 @@ impl FilletSolver {
             solvers,
             error_info,
         };
+        // Not upstream: a variable radius's trace starts each section from its neighbour and
+        // takes its tangents in closed form (`VariableRadiusFs::law_parameter_after`). What that
+        // refuses is traced once more from the untouched solver, every section searched for and
+        // every tangent stepped for as upstream does, under the same checks: the two walk the
+        // edge's curve and its run-on differently, and a round either makes stands.
+        let untouched = ops.variable_radius_mut().cloned();
+        let noted = cx.error_info.as_deref().cloned();
+        let refusal = match Self::calc_fillet_geom_once(ops, &mut cx) {
+            Err(e) if !e.is_unported_or_cancelled() => e,
+            made => return made,
+        };
+        let Some(mut searched) = untouched else {
+            return Err(refusal);
+        };
+        // (a geometry split off already is not taken back, and on a closed edge the points no
+        // longer tell which of them the second trace misses)
+        let edge = match ops.solver().edgeuse(0)? {
+            Some(first) => eu::edge(cx.target, first)?,
+            None => None,
+        };
+        let closed = match edge {
+            Some(edge) => crate::topology::edge::is_closed(cx.target, edge)?,
+            None => true,
+        };
+        if closed || searched.curve_based.solver.fillet_geoms != ops.solver().fillet_geoms {
+            return Err(refusal);
+        }
+        searched.curve_based.solver.searches_sections = true;
+        if let Some(law) = ops.variable_radius_mut() {
+            *law = searched;
+        }
+        if let (Some(record), Some(noted)) = (cx.error_info.as_deref_mut(), noted) {
+            *record = noted;
+        }
+        match Self::calc_fillet_geom_once(ops, &mut cx) {
+            Err(e) if !e.is_unported_or_cancelled() => Err(refusal),
+            made => made,
+        }
+    }
 
+    /// One run of [`Self::calc_fillet_geom`].
+    fn calc_fillet_geom_once(ops: &mut dyn FilletSolverOps, cx: &mut Cx<'_>) -> Result<()> {
         // :1495-1553 SetExtensionFlags, edge, curve end points, surfaces, geometry 0
-        let mut st = c1_setup(ops, &mut cx)?;
+        let mut st = c1_setup(ops, cx)?;
 
         // :1582-1867 build the ordered sTsectPnts on one of the two edge uses
         for which_surf in 0..2 {
             st.tsect_pnts.clear();
             // :1587-1752 trim curve, closed test, split parameter, G1 points, rail ends
-            let Some(pass) = c1_collect_points(ops, &mut cx, &mut st, which_surf)? else {
+            let Some(pass) = c1_collect_points(ops, cx, &mut st, which_surf)? else {
                 // closed UV trim curve on the first edge use: try the other one
                 continue;
             };
             if st.do_sorting {
                 // :1754-1858 drop to the trim curve and insertion-sort
-                c2_sort_points(ops, &mut cx, &mut st, which_surf, &pass)?;
+                c2_sort_points(ops, cx, &mut st, which_surf, &pass)?;
                 if st.tsect_pnts.len() > 1 {
                     break;
                 }
@@ -496,10 +537,10 @@ impl FilletSolver {
 
         // From smlib#82 (WR-697): at an end its corner does not blend, a trace that stops
         // short of the edge's end runs on to it first
-        c2_trace_to_edge_ends(ops, &mut cx, &mut st)?;
+        c2_trace_to_edge_ends(ops, cx, &mut st)?;
 
         // :1872-1920 no points; drop near-duplicate end points
-        c2_clean_ends(ops, &mut cx, &mut st)?;
+        c2_clean_ends(ops, cx, &mut st)?;
 
         // :1955-2011 analytic fillet (WR-669, opt-in: the round's exact class instead)
         let conic = matches!(
@@ -507,27 +548,27 @@ impl FilletSolver {
             Some(super::p1::FilletSurfaceGenerator::Conic)
         );
         let exact = if conic || cx.k.fixes.fillet_exact_round_classes {
-            c3_exact_by_class(ops, &mut cx, &mut st)?
+            c3_exact_by_class(ops, cx, &mut st)?
         } else {
-            c3_try_analytic(ops, &mut cx, &mut st)?
+            c3_try_analytic(ops, cx, &mut st)?
         };
         if exact {
             return Ok(());
         }
 
         // :2028-2034 domains (and the intersector's surfaces)
-        let surfaces = c3_trace_setup(ops, &mut cx, &mut st)?;
+        let surfaces = c3_trace_setup(ops, cx, &mut st)?;
         {
             // :2037-2052 SmFilletIntersector sFI(..), extension distance
             let mut fi = c3_make_intersector(ops, cx.k, &st, &surfaces)?;
             // :2054-2090 trace locals, reversal at a tangent last point
-            c3_trace_start(ops, &mut cx, &mut st)?;
+            c3_trace_start(ops, cx, &mut st)?;
             // :2093-2467 while (!bFoundAllPoints)
-            c4_trace(ops, &mut cx, &mut st, &mut fi)?;
+            c4_trace(ops, cx, &mut st, &mut fi)?;
         }
 
         // :2470-2671 split, self-intersection patches, undo the reversal
-        c5_post_process(ops, &mut cx, &mut st)
+        c5_post_process(ops, cx, &mut st)
     }
 
     /// `ComputePointValues(aUVValues, crUVDomain1, crUVDomain2, dCurveTraceDirection,

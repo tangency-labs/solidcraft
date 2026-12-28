@@ -205,6 +205,15 @@ pub fn noting_knot_stops<T>(f: impl FnOnce() -> T) -> (T, bool) {
     (out, stops == KnotStops::Made(true))
 }
 
+/// [`noting_knot_stops`] of work done ahead, which the caller drops where a trace stopped: such a
+/// stop is not one of the run around it, whichever thread did the work.
+pub fn knot_stops_apart<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    let before = KNOT_STOPS.with(core::cell::Cell::get);
+    let made = noting_knot_stops(f);
+    KNOT_STOPS.with(|c| c.set(before));
+    made
+}
+
 /// `f`, with the traces on this thread running on over `C0` knot lines: for a curve that was not
 /// found with the stops there (#37198). Beside a rail a round and the face it touches are almost
 /// tangent, and the step after a stop can end on the round's boundary, short of the curve's end.
@@ -6456,6 +6465,8 @@ mod tests {
         let (over, stopped) = noting_knot_stops(|| without_knot_stops(run));
         assert!(!stopped);
         assert_eq!(over.curves_3d.len(), 1);
+        // done ahead, a stop is told and not left for the run around it
+        assert_eq!(noting_knot_stops(|| knot_stops_apart(run).1), (true, false));
         assert!(noting_knot_stops(run).1, "the stops are back");
 
         // Case 2: C1 double knot at v = 1 (y_mid = 6 -> constant speed 6 on both sides).

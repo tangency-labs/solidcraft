@@ -1143,6 +1143,48 @@ fn spans_left_out(stations: &[GnStation], joined: &[GnStation]) -> Vec<PointSpan
     out
 }
 
+/// Notes whether `rail`, a round's rail as trimmed, keeps a span between two stations that
+/// were made one. With those stations left the rail has that span, its control points one
+/// point to `SmBSplineCurve::Test #15`, and so has the edge made of it. A span nearer an end
+/// of the rail than `zone_tol`, by which a trim may move that end onto a knot, and the pole
+/// tolerance of that test together does not count.
+///
+/// # Errors
+///
+/// Those of the rail's points.
+pub fn note_rail_keeping_a_run(
+    k: &Kernel,
+    rail: &crate::curve::curve::Curve,
+    zone_tol: f64,
+) -> Result<()> {
+    let pole_tol = ZONE_TOL_3D / 10.0;
+    let within = rail.natural_interval();
+    let [first, last] = [
+        rail.evaluate_point(k, within.min())?,
+        rail.evaluate_point(k, within.max())?,
+    ];
+    for span in k.joined_runs() {
+        let [from, to] = span.at;
+        if !(within.min() < from && from < to && to < within.max()) {
+            continue;
+        }
+        let [a, b] = [rail.evaluate_point(k, from)?, rail.evaluate_point(k, to)?];
+        let [at_a, at_b] = span.feet;
+        let is_this_rail = at_a
+            .iter()
+            .zip(&at_b)
+            .any(|(p, q)| p.closer_than(pole_tol, a) && q.closer_than(pole_tol, b));
+        if is_this_rail
+            && a.distance(first) > zone_tol + pole_tol
+            && b.distance(last) > zone_tol + pole_tol
+        {
+            k.note_run_kept();
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 /// The factor a span's sampled error is taken at as its bound with "Certify geometry" off
 /// ([`sampled_span_error`]). A cubic Hermite span's error is at most `h^4 / 384` times its
 /// largest fourth derivative, reached at its middle where that derivative is constant, and the
@@ -4079,7 +4121,7 @@ mod tests {
         assert_eq!(left_out[0].at, [xs[2], xs[3]]);
         for (cut, keeps) in [(xs[7], true), (xs[3], false), (xs[2], false)] {
             let mut k = Kernel::default();
-            let ((), found) = k.with_point_runs_joined(true, |k| {
+            let ((), found) = k.with_point_runs_joined(true, true, |k| {
                 k.note_joined_runs(left_out.clone());
                 assert!(k.joined_runs_cut_off());
                 let rail = BSplineCurve::create_canonical(&CanonicalData {
@@ -4095,12 +4137,21 @@ mod tests {
                 })
                 .unwrap();
                 let rail = crate::curve::curve::Curve::from(rail);
-                k.note_rail_keeping_a_run(&rail, 5e-7).unwrap();
+                note_rail_keeping_a_run(k, &rail, 5e-7).unwrap();
                 assert_eq!(k.joined_runs_cut_off(), !keeps);
+                assert_eq!(k.stops_where_cut_off(), !keeps);
             });
             assert!(found.any);
             assert_eq!(found.kept, keeps, "cut at {cut}");
         }
+        // a run that no other follows goes on without them
+        let mut k = Kernel::default();
+        let (stops, _) = k.with_point_runs_joined(true, false, |k| {
+            k.note_joined_runs(left_out.clone());
+            assert!(k.joined_runs_cut_off());
+            k.stops_where_cut_off()
+        });
+        assert!(!stops);
     }
 
     /// A curved patch: one bicubic span over [0, 1] x [0, 1].

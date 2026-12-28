@@ -802,6 +802,50 @@ mod tests {
         let k = crate::fillet(&b, &[Vec3::new(10.0, 10.0, 30.0)], 4.0 / 2f64.sqrt()).unwrap();
         assert!(rel(measure(&f).unwrap().volume, measure(&k).unwrap().volume) < 1e-9);
     }
+
+    /// Chord rounds of rims that end on themselves, or that a seam cuts in pieces, the pieces picked
+    /// together: a cone's rim (radius 5, walls at 45 degrees), the rim of a bore of radius 8.863
+    /// through a ball of radius 12.5, and the rim of a flat 0.481 from a unit ball's centre. The volume taken off is the section between the walls and the rolling ball's
+    /// circle, turned about the axis.
+    #[test]
+    fn a_chord_round_of_a_rim_cut_by_a_seam_builds() {
+        let axis = Vec3::new(-0.958_137_284_261_248_6, 0.166_690_572_043_214_55, -0.232_781_437_619_895_42);
+        let cone = |p: Vec3| (p.z - 2.0).abs() < 1e-6 && ((p.x * p.x + p.y * p.y).sqrt() - 5.0).abs() < 1e-6;
+        let ball = |p: Vec3| (p.len() - 12.5).abs() < 1e-6 && (p.dot(axis) - 8.814_394_146).abs() < 1e-3;
+        let across = Vec3::new(0.273_047_444_023_604_7, -0.961_416_522_214_504_6, -0.033_516_624_608_449_355);
+        let flat = |p: Vec3| (p.len() - 1.0).abs() < 1e-6 && (p.dot(across) + 0.481).abs() < 1e-6;
+        let parts: [(&str, &dyn Fn(Vec3) -> bool, f64, f64); 3] = [
+            (include_str!("../../../tests/step-regressions/cone_band_split_rim_same_winding.step"), &cone, 0.2, 0.444_400_704_731),
+            (include_str!("../../../tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step"), &ball, 0.367, 2.889_471_475),
+            (include_str!("../../../tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step"), &flat, 0.038, 0.000_442_648_863),
+        ];
+        for (text, on_rim, chord, removed) in parts {
+            let body = crate::step_import(text).unwrap().bodies.remove(0).body;
+            let rim: Vec<Vec3> =
+                (0..body.edge_count()).filter_map(|e| crate::curvature_comb::edge_middle(&body, e).ok().flatten()).filter(|&p| on_rim(p)).collect();
+            assert!(!rim.is_empty());
+            let round = fillet_chord(&body, &rim, chord).unwrap();
+            let took = measure(&body).unwrap().volume - measure(&round).unwrap().volume;
+            assert!((took - removed).abs() < 1e-6 * removed.max(0.01), "{took} taken off, want {removed}");
+        }
+    }
+
+    /// A small round of growing radius along the rim of a flat on a ball: it takes off more than
+    /// the round of its least radius and less than that of its largest.
+    #[test]
+    fn a_small_variable_round_on_a_ball_s_flat_builds() {
+        let text = include_str!("../../../tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step");
+        let body = crate::step_import(text).unwrap().bodies.remove(0).body;
+        let at = crate::curvature_comb::edge_middle(&body, 0).unwrap().unwrap();
+        let before = measure(&body).unwrap().volume;
+        let took = |b: Body| {
+            assert!(crate::validity(&b).record.is_ok());
+            before - measure(&b).unwrap().volume
+        };
+        let [least, most] = [0.0185, 0.037].map(|r| took(crate::fillet(&body, &[at], r).unwrap()));
+        let growing = took(fillet_variable(&body, at, at, 0.0185, 0.037).unwrap());
+        assert!(least < growing && growing < most, "{least} {growing} {most}");
+    }
 }
 
 #[cfg(test)]

@@ -3831,14 +3831,19 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     } else {
         let rounds = rounds_of(&surfaces, &sides);
         // the degree an equal corner's fill is certified at, alone; where it gives none, the search
-        let known = equal_fill_degree(corner, earlier).and_then(|degree| {
+        let mut known = None;
+        if let Some(degree) = equal_fill_degree(corner, earlier) {
             let mut probe = Probe {
                 fill: true,
                 degree: Some(degree),
                 ..Probe::default()
             };
-            fill_hole_probe(k, &planes.planes, &rounds, tol, &mut probe, &mut stats).ok()
-        });
+            known = match fill_hole_probe(k, &planes.planes, &rounds, tol, &mut probe, &mut stats) {
+                Ok(fill) => Some(fill),
+                Err(refusal) if refusal.error.is_cancelled() => return Err(refusal.error),
+                Err(_) => None,
+            };
+        }
         match known {
             Some(fill) => Ok(fill),
             None => fill_hole_counted(k, &planes.planes, &rounds, order, tol, !open, &mut stats),

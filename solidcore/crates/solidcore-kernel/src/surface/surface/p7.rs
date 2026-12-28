@@ -4310,6 +4310,92 @@ fn cs_normalize_local_solve_status(
     Ok((solution.found, solution.x))
 }
 
+/// `pSurface->DropPoint(pt, domain, pOptGuess, bSuccess, uv, dist, bIsMulti)`: success,
+/// the drop parameters and distance; the status is ignored as upstream does.
+pub(crate) fn surface_drop(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point3,
+    domain: &Extent2d,
+    guess: Option<Point2>,
+) -> Result<(bool, Point2, f64)> {
+    let opts = super::p5::DropPointOptions {
+        guess_uv: guess,
+        ..Default::default()
+    };
+    // Upstream ignores the DropPoint status (no `SER`) and reads `bSuccess`/`dDist`
+    // either way; on failure they keep their initial values (`FALSE`, the guess, `BIG_DOUBLE`).
+    Ok(
+        match ignored(surface.drop_point::<super::p4::NoObject>(k, point, domain, &opts))? {
+            Some(d) => (d.success, d.result_uv, d.gap),
+            None => (false, guess.unwrap_or(Point2::UNDEF), BIG_DOUBLE),
+        },
+    )
+}
+
+/// Not upstream: the drop of `point` onto `surface` where it is a procedural blend whose net
+/// does not answer the [`NetScope`] around the call ([`ProceduralBlend::net_answers`]), as
+/// [`surface_drop`] answers it; `None` for any other surface, and where this finds no foot
+/// (the caller then drops as upstream does).
+///
+/// Every point a drop evaluates on the definition is a station solve of its own. Upstream's
+/// drop solves locally from `guess` (the previous sample's foot), and its global solve runs
+/// after any local answer that moved from its guess without converging tightly, which is
+/// every foot on the boundary of the blend's domain: a rail of the blend lies on that
+/// boundary, so the edge/face gaps of its rails took a global solve on the definition per
+/// sample. Here the drop is made on the net first, with the same guess and the same local
+/// and global solves ([`surface_drop`] inside [`NetScope::with_net`]); its foot is within the
+/// net's bound of the definition's. The definition's foot is then the local solve on the
+/// definition from there, kept as [`drop_result_verdict`] keeps a local foot, and also where
+/// it moved from the net's foot (upstream's global solve would look for a nearer foot: the
+/// net's drop already did, and the two feet are within its bound). The answer is the
+/// definition's own closest point, as before; only the search for where to start it runs
+/// on the net.
+///
+/// [`ProceduralBlend::net_answers`]: crate::surface::procedural_blend::ProceduralBlend::net_answers
+///
+/// # Errors
+///
+/// The unported and cancelled errors of the drops and of the definition's evaluation.
+pub(crate) fn blend_drop(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point3,
+    domain: &Extent2d,
+    guess: Option<Point2>,
+) -> Result<Option<(bool, Point2, f64)>> {
+    let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+        return Ok(None);
+    };
+    if pb.net_answers(k) {
+        return Ok(None);
+    }
+    let (found, start, _) =
+        NetScope::with_net(k, || surface_drop(k, surface, point, domain, guess))?;
+    if !found || start == Point2::UNDEF || !start.x.is_finite() || !start.y.is_finite() {
+        return Ok(None);
+    }
+    let Some(solve) = ignored(surface.local_point_solve::<super::p4::NoObject>(
+        k,
+        domain,
+        SolverOperation::Minimize,
+        point,
+        start,
+    ))?
+    else {
+        return Ok(None);
+    };
+    if !solve.found {
+        return Ok(None);
+    }
+    let end = &solve.solution.start;
+    if drop_result_verdict(k, surface, domain, point, start, end)? == DropVerdict::Refused {
+        return Ok(None);
+    }
+    let uv = Point2::new(end.param(0)?, end.param(1)?);
+    Ok(Some((true, uv, end.solution_value)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

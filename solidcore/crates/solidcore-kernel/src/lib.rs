@@ -80,6 +80,7 @@ pub use math::Point3;
 pub use math::Transform;
 pub use math::Vec2;
 pub use math::Vec3;
+pub use solidcore_par::{among, shared_by};
 pub use topology::Brep;
 pub use topology::BrepId;
 pub use topology::EdgeId;

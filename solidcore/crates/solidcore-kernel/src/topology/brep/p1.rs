@@ -144,6 +144,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
 use crate::nurbs::knots::Side;
 use crate::query::brep::BrepFaceServices;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
+use crate::surface::surface::assert_valid::patch_folds;
 use crate::surface::surface::p2::{BlendEndType, CurvatureType, DerivSurfDefinition};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
@@ -3489,6 +3490,7 @@ pub fn create_corner_blend(
         tangency_tol_radians,
         false,
         Some((&mut services, &handles)),
+        patch_folds,
     )
 }
 

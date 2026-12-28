@@ -482,6 +482,12 @@ fn system(grid: &Grid, rows: &[Row], bias: f64) -> SplineResult<(Band, Vec<f64>)
     Ok((band, rhs))
 }
 
+/// The heights of one grid's fit of the rows ([`system`]).
+fn solve(grid: &Grid, rows: &[Row], bias: f64) -> SplineResult<Vec<f64>> {
+    let (band, rhs) = system(grid, rows, bias)?;
+    band.solve(rhs).map_err(Into::into)
+}
+
 /// The equations of [`system`]: each entry of the matrix added by `enter`, row, column and value,
 /// both halves of it. Gives the right-hand side.
 fn equations(grid: &Grid, rows: &[Row], bias: f64, enter: &mut dyn FnMut(usize, usize, f64)) -> SplineResult<Vec<f64>> {
@@ -700,8 +706,7 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, bias: f6
             return Ok(Round::Denser(best, level));
         }
         let grid = Grid::new(spans, on.lo, on.hi);
-        let (band, rhs) = system(&grid, &on.rows, bias)?;
-        let heights = band.solve(rhs)?;
+        let heights = solve(&grid, &on.rows, bias)?;
         let got = achieved(&grid, &heights, &on.rows, &on.frame)?;
         let [deviation, angle, _, curvature, _] = got;
         best = best.min(Shortfall { deviation, angle, curvature });

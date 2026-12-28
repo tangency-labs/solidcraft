@@ -322,10 +322,12 @@ pub(crate) struct TraceEnds {
     left_short: Arc<AtomicBool>,
     /// Stations of a round that are one point are made one; else they stay, and are noted.
     join_points: bool,
+    /// The blend runs ahead of one with them left ([`Kernel::stops_where_cut_off`]).
+    ahead: bool,
     point_run: Arc<AtomicBool>,
     /// The spans the stations made one leave out ([`Kernel::note_joined_runs`]).
     joined: Arc<Mutex<Vec<PointSpan>>>,
-    /// Whether a trimmed rail keeps one of them ([`Kernel::note_rail_keeping_a_run`]).
+    /// Whether a trimmed rail keeps one of them ([`Kernel::note_run_kept`]).
     run_kept: Arc<AtomicBool>,
 }
 
@@ -817,10 +819,11 @@ pub struct Caches {
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
     /// Not upstream: the search trees of B-spline faces' surfaces, by content
-    /// (`surface::surface_cache::p1::ContentBaseTrees`), so a copy of a body does not build
-    /// them again. Shared as [`Self::uv_drop_memo`] is. Off when
-    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result, only speed.
-    pub(crate) base_trees: Arc<Mutex<crate::surface::surface_cache::p1::ContentBaseTrees>>,
+    /// (`surface::surface_cache::p1::ContentBaseTrees`, typed by that layer as
+    /// [`Self::layer_memo`] is by its own), so a copy of a body does not build them again.
+    /// Shared as [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false;
+    /// clearing it changes no result, only speed.
+    pub(crate) base_trees: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
     /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
@@ -3700,7 +3703,7 @@ pub struct SharedMemos {
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
-    base_trees: Arc<Mutex<crate::surface::surface_cache::p1::ContentBaseTrees>>,
+    base_trees: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
 }
 
 impl Clone for SharedMemos {
@@ -4172,14 +4175,17 @@ impl Kernel {
     /// Runs `f` with the stations of a round that are one point of both its faces made one
     /// (`on`) or left as they are, and gives with its result whether there were such; then
     /// restores the previous mode. Left, they give its rails spans the body check refuses, unless
-    /// those are trimmed off.
+    /// those are trimmed off. `ahead`: a run with them left follows where `f` stops
+    /// ([`Self::stops_where_cut_off`]).
     pub fn with_point_runs_joined<T>(
         &mut self,
         on: bool,
+        ahead: bool,
         f: impl FnOnce(&mut Kernel) -> T,
     ) -> (T, PointRunsFound) {
         let ends = TraceEnds {
             join_points: on,
+            ahead,
             point_run: Arc::default(),
             joined: Arc::default(),
             run_kept: Arc::default(),
@@ -4217,55 +4223,29 @@ impl Kernel {
             && !ends.run_kept.load(Ordering::Relaxed)
     }
 
-    /// Notes whether `rail`, a round's rail as trimmed, keeps a span between two stations that
-    /// were made one. With those stations left the rail has that span, its control points one
-    /// point to `SmBSplineCurve::Test #15`, and so has the edge made of it. A span nearer an end
-    /// of the rail than `zone_tol`, by which a trim may move that end onto a knot, and the pole
-    /// tolerance of that test together does not count.
-    ///
-    /// # Errors
-    ///
-    /// Those of the rail's points.
-    pub fn note_rail_keeping_a_run(
-        &self,
-        rail: &crate::curve::curve::Curve,
-        zone_tol: f64,
-    ) -> Result<(), SolidError> {
-        let ends = &self.caches.trace_ends;
-        let spans = ends
+    /// Whether a blend stops where [`Self::joined_runs_cut_off`] holds: one ahead of the blend with
+    /// the stations left, which goes first then.
+    #[must_use]
+    pub fn stops_where_cut_off(&self) -> bool {
+        self.caches.trace_ends.ahead && self.joined_runs_cut_off()
+    }
+
+    /// The spans noted by [`Self::note_joined_runs`].
+    pub(crate) fn joined_runs(&self) -> Vec<PointSpan> {
+        self.caches
+            .trace_ends
             .joined
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
-        let within = rail.natural_interval();
-        let [first, last] = [
-            rail.evaluate_point(self, within.min())?,
-            rail.evaluate_point(self, within.max())?,
-        ];
-        for span in spans {
-            let [from, to] = span.at;
-            if !(within.min() < from && from < to && to < within.max()) {
-                continue;
-            }
-            let [a, b] = [
-                rail.evaluate_point(self, from)?,
-                rail.evaluate_point(self, to)?,
-            ];
-            let [at_a, at_b] = span.feet;
-            let is_this_rail = at_a
-                .iter()
-                .zip(&at_b)
-                .any(|(p, q)| p.closer_than(pole_tol, a) && q.closer_than(pole_tol, b));
-            if is_this_rail
-                && a.distance(first) > zone_tol + pole_tol
-                && b.distance(last) > zone_tol + pole_tol
-            {
-                ends.run_kept.store(true, Ordering::Relaxed);
-                return Ok(());
-            }
-        }
-        Ok(())
+            .clone()
+    }
+
+    /// Notes that a trimmed rail keeps one of [`Self::joined_runs`].
+    pub(crate) fn note_run_kept(&self) {
+        self.caches
+            .trace_ends
+            .run_kept
+            .store(true, Ordering::Relaxed);
     }
 
     /// Whether such stations are made one ([`Self::with_point_runs_joined`]).

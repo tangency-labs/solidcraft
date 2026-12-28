@@ -1701,9 +1701,10 @@ fn refused_at_once(kind: &FeatureKind) -> bool {
     matches!(kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. })
 }
 
-/// Whether `error`, the result `f` has, is such a refusal: one that names no size that fits.
+/// Whether `error`, the result `f` has, is such a refusal: one that names no size that fits, nor
+/// says that a search tried some and none built.
 fn names_no_fit(f: &Feature, error: Option<&str>) -> bool {
-    refused_at_once(&f.kind) && error.is_some_and(|e| kernel::named_blend_fit(e).is_none())
+    refused_at_once(&f.kind) && error.is_some_and(|e| kernel::named_blend_fit(e).is_none() && !e.contains("tried builds ("))
 }
 
 /// Whether a chamfer refused now is refused without a search for the size that fits: a live

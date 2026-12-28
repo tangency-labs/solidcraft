@@ -195,7 +195,8 @@ fn the_sizes_ahead_of_a_search_are_the_search_s_own() {
         (&|d| d < 1.1205, None, None),
         (&|d| d < 1.1205, Some(1.1107), None),
         (&|d| d < 1.1205, None, Some(1.1235)),
-        (&|d| (0.30..0.31).contains(&d) || d < 0.01, None, None),
+        // refused at 1.0, the first size asked for, and built at 1.414, the second
+        (&|d| (1.40..1.45).contains(&d) || d < 0.01, None, None),
         (&|_| false, None, Some(1.5)),
     ];
     for (builds, names, near) in cases {

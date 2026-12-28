@@ -470,7 +470,8 @@ impl FilletLaw {
     /// interval (from the law's start) it is a piecewise quintic: on each piece between the
     /// map's nodes (the curve's knots among them), the Hermite quintic of its value and first
     /// two derivatives at the piece's ends (each from inside the piece), a piece halved until it
-    /// is within `1e-12` of the radius of the law at three points inside it (`None`, the law
+    /// is within `1e-12` of the radius of the law at three points inside it, and within twice that at
+    /// the law's own knots there (`None`, the law
     /// left on the edge's parameter, where a piece is not after [`MAX_HALVINGS`]). The pieces join
     /// with the law's value and slope, so this law has no corners. Its edge
     /// map is `[0, 1]`, and its curve runs on past the edge's ends, `run_on` of the interval
@@ -553,6 +554,15 @@ impl FilletLaw {
         cuts.retain(|x| x.is_finite() && (lo..=hi).contains(x));
         cuts.sort_by(f64::total_cmp);
         cuts.dedup_by(|x, y| (*x - *y).abs() <= 1.0e-13);
+        // the shares of the law's own knots, between which it can peak
+        let mut law_knots = Vec::new();
+        if let Some(curve) = self.law_curve() {
+            for x in curve.knots(None)?.0 {
+                let along = (x - self.edge_map.min()) / self.edge_map.length() * length;
+                let u = if reverse { t1 - along } else { t0 + along };
+                law_knots.push(share_of(map.inverse(u)));
+            }
+        }
         let mut law = self.clone();
         // the law's value and derivatives by T at the share T, from the left of T or its right
         let mut at = |share: f64, from_left: bool| -> Result<Node> {
@@ -581,7 +591,7 @@ impl FilletLaw {
             };
             let start = at(a, false)?;
             let end = at(b, true)?;
-            if !fit_piece(&mut at, start, end, 0, &mut pieces, &mut knots)? {
+            if !fit_piece(&mut at, &law_knots, start, end, 0, &mut pieces, &mut knots)? {
                 return Ok(None);
             }
         }
@@ -637,8 +647,10 @@ impl FilletLaw {
 /// Hermite's Bezier points pushed to `pieces` and `end`'s share to `knots`, or the piece
 /// halved where the quintic is more than [`LAW_FIT`] of the radius off the law inside it;
 /// `false` (nothing to push for the law) where a piece is still off after [`MAX_HALVINGS`].
+/// `law_knots`: the shares of the law's own knots.
 fn fit_piece(
     at: &mut dyn FnMut(f64, bool) -> Result<Node>,
+    law_knots: &[f64],
     start: Node,
     end: Node,
     halvings: u32,
@@ -653,6 +665,12 @@ fn fit_piece(
         let (fitted, _, _) = hermite(start, end, share);
         worst = worst.max((fitted - at(share, false)?.s).abs());
     }
+    // and at the law's knots inside, for a peak the three points miss; to twice the tolerance, as a
+    // jump of the third derivative at a knot shows up to 1.5 times as much there as at the three
+    for &share in law_knots.iter().filter(|&&x| x > start.t && x < end.t) {
+        let (fitted, _, _) = hermite(start, end, share);
+        worst = worst.max(0.5 * (fitted - at(share, false)?.s).abs());
+    }
     // (a NaN is not within it either)
     if worst.is_nan() || worst > tol {
         if halvings >= MAX_HALVINGS {
@@ -661,10 +679,10 @@ fn fit_piece(
         }
         let mid = start.t + 0.5 * h;
         let (left, right) = (at(mid, true)?, at(mid, false)?);
-        if !fit_piece(at, start, left, halvings + 1, pieces, knots)? {
+        if !fit_piece(at, law_knots, start, left, halvings + 1, pieces, knots)? {
             return Ok(false);
         }
-        return fit_piece(at, right, end, halvings + 1, pieces, knots);
+        return fit_piece(at, law_knots, right, end, halvings + 1, pieces, knots);
     }
     let (p0, m0, a0) = (start.s, start.right.ds * h, start.right.dds * h * h);
     let (p1, m1, a1) = (end.s, end.left.ds * h, end.left.dds * h * h);
@@ -1054,6 +1072,42 @@ mod tests {
         assert!(from(PIECES_PER_SPAN[0]).is_none());
         let along = smooth.along_arc_length(&k, &curve, &ivl, false, 0.5);
         assert!(along.unwrap().is_some());
+    }
+
+    /// A law level at 1 but for a narrow peak of 2 between the points a quarter of the edge is
+    /// checked at keeps that peak, or is not made.
+    #[test]
+    fn a_narrow_peak_of_the_law_is_not_lost() {
+        let k = Kernel::default();
+        let points = [(0.0, 0.0), (10.0, 0.05), (20.001, 0.05), (30.0, 0.0)];
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &points.map(|(x, y)| Point3::new(x, y, 0.0)),
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let ivl = curve.natural_interval();
+        let map = ArcLengthMap::for_edge(&k, &curve, &ivl, 0.5, PIECES_PER_SPAN[0]).unwrap();
+        assert!(map.is_some());
+        let knots = [
+            0.0, 0.0, 0.0, 0.0, 0.13, 0.145, 0.158, 0.17, 0.185, 1.0, 1.0, 1.0, 1.0,
+        ];
+        let radii = [1.0, 1.0, 1.0, 1.0, 2.5, 1.0, 1.0, 1.0, 1.0];
+        let mut law = FilletLaw::of_radii(3, &knots, &radii, false).unwrap();
+        let peak = |law: &mut FilletLaw| law.fillet_radius(0.158, &ivl, false).unwrap();
+        assert!((peak(&mut law) - 2.03).abs() < 0.01);
+        let along = law.along_arc_length(&k, &curve, &ivl, false, 0.5).unwrap();
+        if let Some(mut along) = along {
+            assert!((peak(&mut along) - 2.03).abs() < 0.01);
+        }
     }
 
     #[test]

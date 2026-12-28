@@ -770,6 +770,10 @@ pub struct FilletSolver {
     /// ([`VariableRadiusFs::law_parameter_after`]). The solve takes it, found or not; a start
     /// only, checked by nothing but the solve's own equations.
     pub(crate) section_start: Option<([Point2; 2], f64)>,
+    /// Not upstream: a variable radius's sections are searched and its tangents stepped for as
+    /// upstream does, never started from a neighbour nor taken in closed form: the second trace
+    /// of a round the first refused ([`FilletSolver::calc_fillet_geom`]).
+    pub(crate) searches_sections: bool,
     /// The fork's `m_vLawCornerPieces` (7babe17; `AddLawCornerPieces`): the rounds this
     /// solver skinned piece by piece between their radius law's corners, as their exact
     /// pieces ([`crate::blend::law_corners::LawCornerPieces`]).
@@ -1000,6 +1004,7 @@ impl FilletSolver {
             station_rates: None,
             first_offset_read: None,
             section_start: None,
+            searches_sections: false,
             law_corner_pieces: Vec::new(),
         }
     }

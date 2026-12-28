@@ -38,6 +38,7 @@ use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore::nurbs::srf_basic::Surface;
 use solidcore::surface::cone::Cone;
 use solidcore::surface::sphere::Sphere;
+use solidcore::surface::surface::assert_valid::patch_folds;
 use solidcore::surface::surface::Surface as SmSurface;
 use solidcore::surface::torus::{Torus, TorusOptions};
 use solidcore::SolidError;
@@ -651,13 +652,23 @@ fn rust(k: &Kernel, i: &Inputs) -> Result<Output, HarnessError> {
                     .iter()
                     .map(|s| s.as_ref().map(|surface| BlendNeighbour { surface }))
                     .collect();
-                BSplineSurface::create_corner_blend(k, &c3, &ors, &uv, &sr, *tol, *ang, *bilinear)
-                    .map(|patches| {
-                        o.push(patches.len() as f64);
-                        for p in &patches {
-                            dump_state(&mut o, p);
-                        }
-                    })
+                BSplineSurface::create_corner_blend(
+                    k,
+                    &c3,
+                    &ors,
+                    &uv,
+                    &sr,
+                    *tol,
+                    *ang,
+                    *bilinear,
+                    patch_folds,
+                )
+                .map(|patches| {
+                    o.push(patches.len() as f64);
+                    for p in &patches {
+                        dump_state(&mut o, p);
+                    }
+                })
             })
         }
         _ => return Err(harness("op and `this` do not match")),

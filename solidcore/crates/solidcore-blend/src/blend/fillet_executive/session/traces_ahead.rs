@@ -25,7 +25,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::blend::fillet_solver::p2::SolverErrorObject;
 use crate::error::Result;
-use crate::intersect::surface_intersector::p3::noting_knot_stops;
+use crate::intersect::surface_intersector::p3::knot_stops_apart;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::surface::surface::SurfaceKind;
@@ -392,7 +392,7 @@ impl SessionObjects<'_> {
             solidcore_kernel::work_out_beside(k, shares.len(), |wk, i| {
                 let share = shares.get(i)?.lock().ok()?.take()?;
                 let (traced, stopped) =
-                    noting_knot_stops(|| share.trace(wk, solvers, pseudo, executive));
+                    knot_stops_apart(|| share.trace(wk, solvers, pseudo, executive));
                 traced.filter(|_| !stopped)
             })
         });

@@ -60,7 +60,8 @@ impl How {
         How {
             turn,
             overflow: solidcraft_smlib::overflow(),
-            rigor: crate::rigor::rigor(),
+            // (only compared: the work itself notes where it asks, and so does an answer kept)
+            rigor: crate::rigor::rigor_to_hand_on(),
             switches: [
                 session::certifies(),
                 crate::rigor::retry_follows(),
@@ -175,6 +176,8 @@ pub(crate) fn fillet(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
     }
     let key = Key::new(body, edges, radius, turn);
     if let Some((outcome, worded, [kept, left])) = found(&key, body) {
+        // (the fillet not built again may have asked for the rigor)
+        solidcore_ops::session::note_proofs_asked();
         solidcore_ops::blend::count_again(kept, left);
         crate::rigor::carries(&key.of.unchecked);
         if worded {
@@ -278,6 +281,10 @@ pub(crate) fn naming<T>(body: &Body, edges: &[Vec3], turn: FilletTurn, make: imp
         named.iter().find(|n| n.voids == voids && n.key.is(&key, body)).map(|n| n.sizes.clone()).unwrap_or_default()
     };
     let before = known.len();
+    if before > 0 {
+        // (as may the sizes not built again)
+        solidcore_ops::session::note_proofs_asked();
+    }
     let ((made, sizes), worded) = crate::rigor::within_retry(crate::rigor::retry_follows(), || solidcore_ops::blend::with_sizes_tried(known, make));
     #[cfg(test)]
     BUILT.with(|n| n.set(n.get() + 1 + sizes.len() - before));
@@ -307,6 +314,7 @@ pub(crate) fn limit(body: &Body, edges: &[Vec3], radius: f64, ask: impl FnOnce()
     let key = Key::new(body, edges, radius, FilletTurn::Mitre);
     let kept = LIMITED.lock().unwrap_or_else(PoisonError::into_inner).as_ref().filter(|(k, _)| k.is(&key, body)).map(|(_, limit)| *limit);
     if let Some(limit) = kept {
+        solidcore_ops::session::note_proofs_asked();
         return limit;
     }
     let limit = ask();

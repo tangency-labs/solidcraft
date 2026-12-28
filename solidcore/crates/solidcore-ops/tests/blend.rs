@@ -38352,6 +38352,8 @@ fn the_rails_of_every_kind_of_seam_are_joined_by_their_trims() {
             .lines()
             .filter(|l| l.contains("heal.stitch.one_curve"))
             .collect();
+        // (a variable round's face has no definition: its rails go by one drop instead)
+        assert!(kind.is_none() || !pairs.is_empty(), "{kind:?}: {log}");
         let left: Vec<_> = pairs.iter().filter(|l| !l.contains("\"built\"")).collect();
         assert!(left.is_empty(), "{kind:?}: {left:?}");
         assert!(part.check(CheckLevel::All).unwrap().is_valid(), "{kind:?}");

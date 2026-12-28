@@ -110,6 +110,7 @@ use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
+use crate::surface::surface::assert_valid::patch_folds;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
@@ -2032,6 +2033,7 @@ impl FilletCorner {
                 self.tangency_tol_radians,
                 !self.extended_surface_patch,
                 face_sides,
+                patch_folds,
             )?;
 
             // store New FilletSurface in m_vSurfaces

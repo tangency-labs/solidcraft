@@ -251,6 +251,7 @@ enum Kind {
 }
 
 mod imp {
+    use solidcraft_geom::Aabb3;
     use solidcraft_geom::prelude::*;
     use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -366,16 +367,16 @@ mod imp {
     }
 
     /// A box that holds the curve edge `i` is measured on ([`edge_curve`]). `None` for a curve no such box is known of.
-    fn curve_box(e: &solidcore_record::brep::Edge) -> Option<LineBox> {
+    fn curve_box(e: &solidcore_record::brep::Edge) -> Option<Aabb3> {
         use solidcore_record::brep::Curve;
         let conic = |frame: &solidcore_record::brep::Frame, [a, b]: [f64; 2]| {
-            let mut held = LineBox(frame.origin, frame.origin);
-            for (((lo, hi), x), y) in held.0.iter_mut().zip(held.1.iter_mut()).zip(frame.x_axis).zip(frame.y_axis) {
+            let (mut min, mut max) = (frame.origin, frame.origin);
+            for (((lo, hi), x), y) in min.iter_mut().zip(max.iter_mut()).zip(frame.x_axis).zip(frame.y_axis) {
                 let out = (a * x * a * x + b * y * b * y).sqrt();
                 *lo -= out;
                 *hi += out;
             }
-            held
+            Aabb3 { min: min.into(), max: max.into() }
         };
         let curve = e.parameters();
         let held = match curve {
@@ -385,12 +386,12 @@ mod imp {
             Curve::RationalSpline { homogeneous, .. } if !homogeneous.iter().all(|h| h[3] > 0.0) => return None,
             Curve::SurfaceIntersection { .. } => return None,
             _ => {
-                let mut hull = solidcraft_geom::Aabb3::EMPTY;
+                let mut hull = Aabb3::EMPTY;
                 crate::body::curve_hull(curve, e.interval, &mut hull);
-                LineBox([hull.min.x, hull.min.y, hull.min.z], [hull.max.x, hull.max.y, hull.max.z])
+                hull
             }
         };
-        held.0.iter().zip(&held.1).all(|(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi).then_some(held)
+        (held.min.is_finite() && held.max.is_finite() && !held.is_empty()).then_some(held)
     }
 
     /// [`resolve_afresh`] without a mesh: each pick's nearest edge by the curves alone, the
@@ -400,9 +401,9 @@ mod imp {
     /// is near none.
     fn nearest_on_curves(body: &Body, picks: &[Vec3]) -> Option<Picked> {
         let (reach, tie) = (pick_tolerance(body), pick_tie(body));
-        let boxes: Vec<LineBox> = body.kernel_record().edges.iter().map(curve_box).collect::<Option<_>>()?;
+        let boxes: Vec<Aabb3> = body.kernel_record().edges.iter().map(curve_box).collect::<Option<_>>()?;
         let one = |p: &Vec3| -> Option<(usize, Vec3)> {
-            let far: Vec<f64> = boxes.iter().map(|b| b.distance(*p)).collect();
+            let far: Vec<f64> = boxes.iter().map(|b| b.distance_to(*p)).collect();
             let (first, _) = far.iter().enumerate().min_by(|(_, a), (_, b)| a.total_cmp(b))?;
             let mut best = (exact_distance(body, first, *p)?, first);
             // The next nearest edge: no nearer than its curve, or its box where that is not measured.
@@ -473,14 +474,14 @@ mod imp {
             chain: OnceLock::new(),
             asked: std::sync::atomic::AtomicBool::new(false),
         };
-        let boxes: Vec<LineBox> = if picks.is_empty() { Vec::new() } else { mesh.edges.iter().map(|line| LineBox::of(line)).collect() };
+        let boxes: Vec<Aabb3> = if picks.is_empty() { Vec::new() } else { mesh.edges.iter().map(|line| line.iter().copied().collect()).collect() };
         // How far a pick is from each edge's polyline, and from the nearest. A polyline is up to
         // `chord` off its edge, which may be more than the edges are apart: those that close are
         // measured on their curves. An edge whose box is clearly past those is left at an infinite
         // distance, unless `all`.
         let near_polylines = |p: Vec3, all: bool| {
             let polyline = |i: usize| mesh.edges.get(i).map_or(f64::INFINITY, |line| along(line, p));
-            let far: Vec<f64> = boxes.iter().map(|b| b.distance(p)).collect();
+            let far: Vec<f64> = boxes.iter().map(|b| b.distance_to(p)).collect();
             let mut nearest = far.iter().enumerate().min_by(|(_, a), (_, b)| a.total_cmp(b)).map_or(f64::INFINITY, |(i, _)| polyline(i));
             let mut near = Vec::with_capacity(far.len());
             for (i, far) in far.iter().enumerate() {
@@ -592,28 +593,6 @@ mod imp {
 
     /// The most edges whose points [`resolve_afresh`] keeps at once, some 12 kB each.
     const MOST_SAMPLED: usize = 2048;
-
-    /// The box of a polyline's points, least and greatest coordinates.
-    struct LineBox([f64; 3], [f64; 3]);
-
-    impl LineBox {
-        fn of(line: &[Vec3]) -> Self {
-            let mut b = Self([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            for p in line {
-                for ((lo, hi), x) in b.0.iter_mut().zip(b.1.iter_mut()).zip([p.x, p.y, p.z]) {
-                    *lo = lo.min(x);
-                    *hi = hi.max(x);
-                }
-            }
-            b
-        }
-
-        /// How far `p` is from the box: no point of the polyline is nearer. Infinite for no points.
-        fn distance(&self, p: Vec3) -> f64 {
-            let off = self.0.iter().zip(&self.1).zip([p.x, p.y, p.z]).map(|((lo, hi), x)| (lo - x).max(x - hi).max(0.0));
-            off.map(|d| d * d).sum::<f64>().sqrt()
-        }
-    }
 
     /// The point of edge `i` halfway through its parameter interval, on its curve: the point
     /// SMLib picks the edge by (its nearest edge). The middle of the edge's polyline in a mesh

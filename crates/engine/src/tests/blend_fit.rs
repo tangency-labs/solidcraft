@@ -318,6 +318,28 @@ fn a_refused_command_s_size_follows_in_document_inspect_until_the_design_changes
     s.tick_blend_sizes(Some(std::time::Duration::ZERO));
     assert_eq!(run(&mut s, "document.inspect", json!({}))["refused"]["command"], "solid.fillet");
     run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "operation": "new"}));
+    // (at once, as a script asks before the host's next tick)
+    assert!(run(&mut s, "document.inspect", json!({}))["refused"].is_null());
+    assert!(!s.tick_blend_sizes(Some(std::time::Duration::ZERO)), "the search is dropped");
+    assert!(run(&mut s, "document.inspect", json!({}))["refused"].is_null());
+
+    // another bar, and a batch sent step by step is put back after the refused step
+    let mut s = bar_with_uprights().0;
+    s.set_answers_sizes(true);
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "operation": "new"}));
+    s.execute("solid.fillet", &round).unwrap_err();
+    s.tick_blend_sizes(Some(std::time::Duration::ZERO));
+    run(&mut s, "edit.undo", json!({}));
+    s.tick_blend_sizes(Some(std::time::Duration::ZERO));
+    assert_eq!(run(&mut s, "document.inspect", json!({}))["refused"]["command"], "solid.fillet");
+
+    // another bar, and a second request changes the design before any tick
+    let mut s = bar_with_uprights().0;
+    s.set_answers_sizes(true);
+    s.execute("solid.fillet", &round).unwrap_err();
+    s.set_answers_sizes(false);
+    assert_eq!(run(&mut s, "document.inspect", json!({}))["refused"]["command"], "solid.fillet");
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0], "operation": "new"}));
     assert!(!s.tick_blend_sizes(Some(std::time::Duration::ZERO)), "the search is dropped");
     assert!(run(&mut s, "document.inspect", json!({}))["refused"].is_null());
 }
@@ -3620,25 +3642,29 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
 
 /// `chamfer-slanted-hole-mouth-0.69.0.sc` was saved by the 0.69.0 release: a 40 x 40 x 20 block
 /// with a radius 6 hole through it, tilted 30 degrees, and a 0.5 mm, 45 degree chamfer round the
-/// hole's oval mouth. No wall there is a plane, so the angle is measured where the wall is
-/// narrowest, wherever the oval's vertices lie (#25530), and is not held along the edge as
-/// beside flat walls (#29740): the design rebuilds as it was saved.
+/// hole's oval mouth. The angle between the faces runs from 60 to 120 degrees round the mouth, and
+/// the release measured it at one place only (#25530): its chamfer takes off 2.301 mm³. Held at
+/// every place it takes 6.330: at each place of the oval the triangle between 0.5 mm down the wall and
+/// its other foot, `0.5 sin 45 / sin(w + 45)` out on the bottom, carried along the path of its centroid.
+/// The walls' own curvature within the triangle is left out, which 1% allows for. So the design comes
+/// out differently, as it says.
 #[cfg(feature = "solidcore")]
 #[test]
-fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_as_saved() {
+fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_at_the_size_asked() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-hole-mouth-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    let saved = volume(&mut opened);
     let said = opened.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
-    // The same mouth chamfered afresh, so the comparison does not rest on the saved result.
+    assert!(said.contains("came out differently"), "{said}");
+    // The rebuilt design, and the same mouth chamfered afresh.
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
     run(&mut opened, "timeline.delete", json!({"feature": "Chamfer1"}));
     let point = [3.0, 6.0, 0.0];
     let reply = run(&mut opened, "solid.chamfer", json!({"edges": [point], "distance": 0.5, "angle": "45 deg", "body": "Block"}));
     assert!(reply["warning"].is_null(), "{reply}");
-    let fresh = volume(&mut opened);
-    assert!((fresh - saved).abs() <= saved * 1e-9, "{fresh} vs {saved}");
+    let took = 32000.0 - 36.0 * std::f64::consts::PI * 20.0 / 0.75_f64.sqrt() - volume(&mut opened);
+    assert!((took - 6.330).abs() < 0.0633, "{took} taken off");
 }
 
 /// A radius 10 ball cut flat at z = 6, its rim (radius 8) chamfered 8 mm at 70 degrees: the chamfer

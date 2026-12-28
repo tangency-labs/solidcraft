@@ -124,7 +124,7 @@ fn a_curvature_round_between_mirrored_sheets_builds_sampled() {
         fillet_sheets(&sheet(20.0), &sheet(-20.0), &how)
     })
     .unwrap();
-    assert_eq!(f.fillet.to_record().unwrap().0.faces.len(), 1);
+    holds(&f, 2);
 }
 
 #[test]

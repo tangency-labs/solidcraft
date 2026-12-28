@@ -32,7 +32,9 @@ fn contact_shift(
 }
 
 /// Match the old edge to the original contact and allow only an axial translation
-/// of that circle. The two trim images are certified separately on the moved faces.
+/// of that circle. The two trim images are certified separately on the moved faces. The axes are
+/// read off the rounds' nets, so they are parallel to rounding only: the circle may lean by them as
+/// far as it may be off in any other way.
 fn axial_shift(
     arc: &Ellipse,
     (center, axis, radius): (Vec3, Vec3, f64),
@@ -42,8 +44,9 @@ fn axial_shift(
     let arc = arc.canonical();
     let shift = moved - center;
     let zone = tolerance / 128.0;
-    (axis.cross(moved_axis) == Vec3::ZERO
-        && arc.position.z_axis().cross(axis) == Vec3::ZERO
+    let parallel = |a: Vec3, b: Vec3| a.cross(b).length() * radius <= zone;
+    (parallel(axis, moved_axis)
+        && parallel(arc.position.z_axis(), axis)
         && arc.position.origin().distance(center) <= zone
         && (arc.radius_x - radius).abs() <= zone
         && (arc.radius_y - radius).abs() <= zone
@@ -203,6 +206,12 @@ mod tests {
             }
             assert!(axial_shift(&arc, start, (shift, Vec3::Z, 2.7), tolerance).is_none());
             assert!(axial_shift(&arc, start, (shift, Vec3::X, 3.0), tolerance).is_none());
+            // an axis read off a net, parallel to rounding, and one that leans the rim past the zone
+            let leaning = |by: f64| (Vec3::ZERO, Vec3::new(by, 0.0, 1.0), 3.0);
+            assert!(
+                axial_shift(&arc, leaning(2.5e-16), (shift, Vec3::Z, 3.0), tolerance).is_some()
+            );
+            assert!(axial_shift(&arc, leaning(zone), (shift, Vec3::Z, 3.0), tolerance).is_none());
         }
     }
 }

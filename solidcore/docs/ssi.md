@@ -672,7 +672,9 @@ Other exact pcurves (sphere, cone, torus sections) are open work.
 | the curve between its points | five interior samples per span (`test_span_accuracy`) | `solidcore-ssi` measures the deviation at its points and three interior points a span; "not yet a proved bound" (its README) |
 
 So both implementations prove where the curve is (the points) and `ssi` proves the topology, but
-neither proves the B-spline between its points. The certificate the one rule asks for is the one the
+neither proves the B-spline between its points. Nor is the mitre of two rounds marched from their
+touch proved there (`blend::fillet_executive::session::touching_mitre`): each span is held to a tenth
+of the tolerance at its quarters, as `surface_plane_curve` holds its spans. That bound is open work. The certificate the one rule asks for is the one the
 blend's net carries ([generic-blend.md](generic-blend.md) §2.4,
 [definitions-and-certificates.md](definitions-and-certificates.md)): the curve's error against the
 intersection, known at the span's grid points to machine precision and bounded between them by the

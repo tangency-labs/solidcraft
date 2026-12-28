@@ -27,7 +27,7 @@ use super::p2::{self, SrfSrfOptions};
 use super::p4::{srf_srf_intersection, SrfSrfCurves};
 use crate::curve::curve::Curve;
 use crate::error::Result;
-use crate::intersect::surface_intersector::p3::noting_knot_stops;
+use crate::intersect::surface_intersector::p3::knot_stops_apart;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::topology::edgeuse::p1 as eu1;
@@ -115,7 +115,7 @@ impl FilletBrep {
         let (made, noted) = k.noting_apart(|k| {
             work_out_beside(k, jobs.len(), |wk, i| {
                 let job = jobs.get(i)?;
-                let (curves, stopped) = noting_knot_stops(|| pseudo.crossing(wk, job));
+                let (curves, stopped) = knot_stops_apart(|| pseudo.crossing(wk, job));
                 curves.ok().flatten().filter(|_| !stopped)
             })
         });

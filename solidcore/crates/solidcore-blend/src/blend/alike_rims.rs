@@ -348,7 +348,8 @@ impl Turned {
             };
             let (a, c) = (self.along(p), self.along(q));
             let cut = |from: f64| {
-                let to = from.clamp(low, high);
+                #[allow(clippy::manual_clamp)] // `f64::clamp` is a tracked panic site
+                let to = from.max(low).min(high);
                 p + (q - p) * ((to - a) / (c - a))
             };
             vec![cut(a), cut(c)]

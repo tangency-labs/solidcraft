@@ -120,7 +120,6 @@ use crate::nurbs::srf_adv::p5::{
 };
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::p1::extract_patch;
-use crate::surface::surface::assert_valid::fails_net_fold_test;
 use crate::surface::surface::Surface as SmSurface;
 
 use super::p1::{
@@ -751,6 +750,10 @@ fn unique_knots(curve: &BSplineCurve) -> Vec<f64> {
     curve.knots(None).map(|k| k.0).unwrap_or_default()
 }
 
+/// Whether a patch folds as the body's check reads it, given by the caller: the check is of a
+/// higher layer (`surface::surface::assert_valid::patch_folds`).
+pub type FoldTest = fn(&crate::kernel::Kernel, &BSplineSurface) -> Result<bool>;
+
 impl BSplineSurface {
     // ---- CreateCornerBlend ----------------------------------------------------------
 
@@ -769,7 +772,7 @@ impl BSplineSurface {
     /// `uv_curves` within `tangency_tol_radians` (one degenerate curve without surface
     /// gives a triangular patch). More curves give an n-sided patch
     /// ([`BSplineSurface::create_n_sided_patch`]) matching the neighbours' cross
-    /// tangents. Not upstream: where one of those patches folds, they are made once more with
+    /// tangents. Not upstream: where one of those patches `folds`, they are made once more with
     /// the tangents of the two curves that meet at each corner, not a mean that slants between
     /// them.
     ///
@@ -790,6 +793,7 @@ impl BSplineSurface {
         approx_tol: f64,
         tangency_tol_radians: f64,
         create_bilinear_patch: bool,
+        folds: FoldTest,
     ) -> Result<Vec<Self>> {
         Self::create_corner_blend_on_faces(
             k,
@@ -801,6 +805,7 @@ impl BSplineSurface {
             tangency_tol_radians,
             create_bilinear_patch,
             0,
+            folds,
         )
     }
 
@@ -823,6 +828,7 @@ impl BSplineSurface {
         tangency_tol_radians: f64,
         create_bilinear_patch: bool,
         face_sides: u32,
+        folds: FoldTest,
     ) -> Result<Vec<Self>> {
         let refs: Vec<Option<&BSplineCurve>> = curves_3d.iter().map(Some).collect();
         Self::create_corner_blend_in::<crate::surface::surface::p4::NoObject>(
@@ -836,6 +842,7 @@ impl BSplineSurface {
             create_bilinear_patch,
             None,
             face_sides,
+            folds,
         )
     }
 
@@ -862,6 +869,7 @@ impl BSplineSurface {
             &mut dyn crate::surface::surface::p1::SurfaceSolveContext<O>,
             &[Option<O>],
         )>,
+        folds: FoldTest,
     ) -> Result<Vec<Self>> {
         let refs: Vec<Option<&BSplineCurve>> = curves_3d
             .iter()
@@ -885,6 +893,7 @@ impl BSplineSurface {
             create_bilinear_patch,
             context,
             0,
+            folds,
         )
     }
 
@@ -903,6 +912,7 @@ impl BSplineSurface {
             &[Option<O>],
         )>,
         face_sides: u32,
+        folds: FoldTest,
     ) -> Result<Vec<Self>> {
         const OP: &str = OP_CORNER;
 
@@ -1023,7 +1033,7 @@ impl BSplineSurface {
         // Not upstream: a folded patch fails the body's check. Only then the other directions, so
         // that every corner that builds keeps its patches.
         for patch in &patches {
-            if fails_net_fold_test(k, &SmSurface::from(patch.clone()))? {
+            if folds(k, patch)? {
                 return blend(true);
             }
         }
@@ -4094,7 +4104,7 @@ fn corner_blend_n(
     let mut tan_curves: Vec<BSplineCurve> = Vec::with_capacity(cnt);
     // of every boundary, at its start and end: upstream's tangent field ends, the tangents of the
     // boundaries before and after it, its UV points
-    let mut field_ends: Vec<([Vec3; 2], [Vec3; 2], [Point2; 2])> = Vec::with_capacity(cnt);
+    let mut field_ends: Vec<([Vec3; 2], [Vec3; 2], [Point2; 2])> = Vec::new();
     // at the same places, how far the neighbour points out of this boundary (a sine, all of one
     // sign where the corners all turn one way)
     let mut turns: Vec<f64> = Vec::with_capacity(2 * cnt);
@@ -4586,7 +4596,10 @@ mod tests {
     #[test]
     fn corner_blend_needs_four_curves() {
         let k = &crate::Kernel::default();
-        let r = BSplineSurface::create_corner_blend(k, &[], &[], &[], &[], 1e-3, 0.1, true);
+        let r =
+            BSplineSurface::create_corner_blend(k, &[], &[], &[], &[], 1e-3, 0.1, true, |_, _| {
+                Ok(false)
+            });
         assert_b_spline(
             &r.unwrap_err(),
             BSplineFailure::TooFewBoundaryCurves { given: 0 },
