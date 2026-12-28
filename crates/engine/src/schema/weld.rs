@@ -1259,6 +1259,14 @@ mod tests {
         assert_eq!(back.welds, s.doc.welds);
         let mut opened = Session::new(back);
         assert_eq!(opened.execute("weld.status", &json!({})).unwrap()["welds"][last]["status"], "built");
+        // a new colour alone builds nothing, so it is taken; another size is refused
+        opened.weld_beads();
+        let mut edit = serde_json::to_value(&opened.doc.welds[last].settings).unwrap();
+        (edit["replace"], edit["bead_colour"]) = (json!(opened.doc.welds[last].id), json!([200, 10, 10]));
+        opened.execute("weld.create", &edit).unwrap();
+        assert_eq!(opened.doc.welds[last].settings.bead_colour, Some([200, 10, 10]));
+        edit["size"]["t"] = json!(10);
+        assert!(opened.execute("weld.create", &edit).unwrap_err().to_string().contains(one_side));
     }
 
     /// A seam clicked at the ends of a guide sketch's line follows the line, and so is one weld along

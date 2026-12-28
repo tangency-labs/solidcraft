@@ -210,7 +210,11 @@ fn other_side_dropped(settings: &WeldSettings) -> Option<String> {
     }
     if floats && !double && (own || settings.both_sides) {
         let key = if own { "other_side" } else { "both_sides" };
-        let same = if kind == "butt" { ", or take groove x, k, uu or jj for the same shape on both sides" } else { "" };
+        let same = match kind {
+            "butt" if own => ", or take groove x, k, uu or jj, without `other_side`, for the same shape on both sides",
+            "butt" => ", or take groove x, k, uu or jj for the same shape on both sides",
+            _ => "",
+        };
         return Some(format!("`{key}`: a weld along a sketch is built on one side only: add the other side's weld as a weld of its own{same}"));
     }
     if own && !settings.both_sides {
@@ -381,9 +385,6 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     solidcraft_doc::weld_path::chain_edge_picks(settings, &state);
     // a seam clicked at the ends of a guide sketch's curves follows them (SE16)
     solidcraft_doc::weld_path::seam_clicks_on_sketch(settings, &state);
-    if let Some(why) = other_side_dropped(settings) {
-        return Err(bad(cmd, why));
-    }
     // an edited weld whose look alone changed keeps its beads and all else as saved: nothing is
     // built or measured (W120). Asked with every edge its chain brings: with the chain just turned
     // on it is another weld.
@@ -391,6 +392,9 @@ fn built_to_place(s: &mut Session, cmd: &str, settings: &mut WeldSettings, repla
     if let Some(saved) = stands.and_then(|old| s.doc.welds.iter().find(|w| w.id == old)) {
         *settings = crate::weld_beads::look_of(&saved.settings, settings);
         return Ok((BuiltToPlace::Stands, notes));
+    }
+    if let Some(why) = other_side_dropped(settings) {
+        return Err(bad(cmd, why));
     }
     // the bead the weld tool previewed for exactly this weld on this model is placed as it
     // is: building it again here would hold the window for as long as the preview took
