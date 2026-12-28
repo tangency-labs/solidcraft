@@ -420,6 +420,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "bf16.ai", base_url: "https://api.bf16.ai/v1" },
     ApiPreset { name: "Cheaper Inference", base_url: "https://api.cheaperinference.com/v1" },
     ApiPreset { name: "DeepSeek", base_url: "https://api.deepseek.com" },
+    ApiPreset { name: "Flatkey", base_url: "https://router.flatkey.ai/v1" },
     ApiPreset { name: "Google Gemini", base_url: "https://generativelanguage.googleapis.com/v1beta/openai" },
     ApiPreset { name: "Hopscotch", base_url: "https://api.hopscotchlabs.ai/v1" },
     ApiPreset { name: "LLMTR", base_url: "https://llmtr.com/v1" },
@@ -646,6 +647,9 @@ mod tests {
         );
         assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "Verda"));
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "AIGROW" && p.base_url == "https://aigrow.gg/v1" && key_safe_for(p.base_url)));
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "Flatkey" && p.base_url == "https://router.flatkey.ai/v1" && key_safe_for(p.base_url))
+        );
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
