@@ -890,6 +890,129 @@ pub(crate) fn inset_face_folds(
     Ok(matches!(found, Regularity::Folds { .. }))
 }
 
+/// Not upstream (#42739): refuses the offset of `face`, through its use `faceuse`, by the
+/// unsigned `distance` within `approx_tol_3d` (the distance signed and the tolerance as
+/// [`crate::offset::offset_geometry_creation::OffsetGeometryCreation`] offsets the face's
+/// surface), where the face is a surface of revolution whose offset generator keeps a stretch
+/// past the axis ([`SurfOfRevolution::offset_past_axis`]) inside the face's own stretch of the
+/// generator: the offset face would pass through the axis, a surface of revolution with a
+/// negative radius. The face's own stretch is the generator's span of the boxes holding its
+/// loops' trims ([`crate::query::r#loop::trim_boxes`]), or the whole surface where they cannot
+/// be bounded. A face trimmed clear of that stretch is offset as before, and so is any face
+/// whose generator the offset cuts at the axis (an apex, a pole, a profile from the axis to the
+/// axis). The refusal is [`OffsetFailure::Folds`], naming the least radius of curvature on the
+/// displaced side over the face's parameter box
+/// ([`crate::offset::construction::sheets::least_wall_at`], sampled) as the largest wall that
+/// works; [`OffsetFailure::NotCertified`] where that search names none under the distance.
+///
+/// [`SurfOfRevolution::offset_past_axis`]: crate::surface::surf_of_revolution::SurfOfRevolution::offset_past_axis
+///
+/// # Errors
+///
+/// The refusal; those of the offset generator, the face's trims and the parameter conversion.
+pub(crate) fn refuse_offset_past_axis(
+    kernel: &Kernel,
+    original: &Brep,
+    face: FaceId,
+    faceuse: FaceuseId,
+    distance: f64,
+    approx_tol_3d: f64,
+    operation: &'static str,
+) -> Result<()> {
+    use crate::offset::construction::sheets::least_wall_at;
+    use crate::surface::surface::SurfaceKind;
+    let Some(surface) = original.face(face)?.surface.as_ref() else {
+        return Ok(());
+    };
+    let SurfaceKind::SurfOfRevolution(rev) = surface.kind() else {
+        return Ok(());
+    };
+    let sense = if eu::faceuse_orientation(original, faceuse)? == OrientType::Opposite {
+        -1.0
+    } else {
+        1.0
+    };
+    let signed = sense * distance;
+    let past = rev.offset_past_axis(kernel, signed, approx_tol_3d)?;
+    if past.is_empty() {
+        return Ok(());
+    }
+    let domain = crate::topology::face::p2::uv_domain(original, face)?;
+    let whole = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
+    let size = (whole[1] - whole[0]).abs().max((whole[3] - whole[2]).abs());
+    // the box of the face's own trims, or the surface's where they cannot be bounded
+    let mut own = [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let mut bounded = size.is_finite() && size > 0.0;
+    if bounded {
+        for l in crate::topology::face::p2::loops(original, face, false, None)? {
+            match crate::query::r#loop::trim_boxes(kernel, original, l, size / 512.0)? {
+                Some(boxes) => {
+                    for [u0, u1, v0, v1] in boxes {
+                        own = [
+                            own[0].min(u0),
+                            own[1].max(u1),
+                            own[2].min(v0),
+                            own[3].max(v1),
+                        ];
+                    }
+                }
+                None => bounded = false,
+            }
+        }
+    }
+    if !bounded || !own.iter().all(|x| x.is_finite()) {
+        own = whole;
+    }
+    // the face's stretch of the generator: its box's corners in STEP parameters, clamped to the
+    // surface's domain
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (u, v) in [
+        (own[0], own[2]),
+        (own[0], own[3]),
+        (own[1], own[2]),
+        (own[1], own[3]),
+    ] {
+        let at = crate::math::Point2::new(u.clamp(whole[0], whole[1]), v.clamp(whole[2], whole[3]));
+        let step = rev.convert_uv_from_nurbs_to_step(kernel, at)?;
+        lo = lo.min(step.y);
+        hi = hi.max(step.y);
+    }
+    if !past.iter().any(|p| p.min().max(lo) < p.max().min(hi)) {
+        return Ok(());
+    }
+    let least = match crate::topology::brep::p3::with_nurb(kernel, surface)? {
+        Some(nurb) => match nurb.gw_nurb() {
+            Some(base) => least_wall_at(kernel, base, signed, Some(whole))?,
+            None => None,
+        },
+        None => None,
+    };
+    let reason = match least.filter(|l| l.radius.is_finite() && l.radius < distance) {
+        Some(l) => {
+            let at = surface
+                .evaluate_point(kernel, crate::math::Point2::new(l.at[0], l.at[1]))
+                .ok()
+                .map(|p| [p.x, p.y, p.z]);
+            OffsetFailure::Folds {
+                face,
+                distance: signed,
+                largest: l.radius,
+                at,
+            }
+        }
+        None => OffsetFailure::NotCertified {
+            face,
+            distance: signed,
+        },
+    };
+    Err(Failure::new(operation, reason).into_error())
+}
+
 /// A face's fold ([`face_fold`]): the largest wall that works on it and the point where it folds.
 type FaceFold = Option<(f64, Option<[f64; 3]>)>;
 
@@ -4884,6 +5007,19 @@ impl OffsetExecutive {
             if let Some(moved) = self.part_cone_past_its_apex(kernel, original, id, new)? {
                 surface = Some(moved);
             }
+        }
+        // Not upstream (#42739): a revolved face whose offset keeps a stretch past the axis
+        // inside the face's own stretch is refused, never built through the axis
+        if self.local_faces.is_empty() && surface.is_some() {
+            refuse_offset_past_axis(
+                kernel,
+                original,
+                id,
+                faceuse,
+                self.offset_distance(),
+                self.approximation_tol_3d() / 10.0,
+                operation,
+            )?;
         }
         // Not upstream (#2350): a face whose offset provably collapses (a round offset by
         // its radius) is refused, never built into an unsound body; one whose offset folds

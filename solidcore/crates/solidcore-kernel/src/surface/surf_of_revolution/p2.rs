@@ -170,6 +170,42 @@ fn generatrix_side_between_crossings<O>(
     x_axis: crate::geom::vector3d::Vec3,
     tol: f64,
 ) -> Result<Option<Extent1d>> {
+    let Some(bounds) = stretch_bounds(k, curve, domain, crossings, tol)? else {
+        return Ok(None);
+    };
+    let mut kept = None;
+    for (&lo, &hi) in bounds.iter().zip(bounds.iter().skip(1)) {
+        let middle = curve.evaluate_point(k, 0.5 * (lo + hi))?;
+        if (middle - origin).dot(x_axis) > 0.0 {
+            if kept.is_some() {
+                return Ok(None);
+            }
+            kept = Some((lo, hi));
+        }
+    }
+    let Some((min, max)) = kept else {
+        return Ok(None);
+    };
+    let mut stretch = *domain;
+    stretch.set_min_max(min, max)?;
+    Ok(Some(stretch))
+}
+
+/// The bounds of the stretches the crossings `crossings` of the axis cut the offset generator
+/// `curve` over `domain` into, as [`generatrix_side_between_crossings`] reads them: the
+/// domain's ends and the crossings inside it, sorted, but for those within `tol` of an end of
+/// the curve. `None` where nothing is cut: no crossing inside, or one that runs along the axis.
+///
+/// # Errors
+///
+/// Those of the curve's evaluations and of the solutions' parameters.
+fn stretch_bounds<O>(
+    k: &Kernel,
+    curve: &Curve,
+    domain: &Extent1d,
+    crossings: &[Solution<O>],
+    tol: f64,
+) -> Result<Option<Vec<f64>>> {
     let ends = [
         curve.evaluate_point(k, domain.min())?,
         curve.evaluate_point(k, domain.max())?,
@@ -197,22 +233,87 @@ fn generatrix_side_between_crossings<O>(
     let mut bounds = vec![domain.min()];
     bounds.extend(cuts);
     bounds.push(domain.max());
-    let mut kept = None;
-    for (&lo, &hi) in bounds.iter().zip(bounds.iter().skip(1)) {
-        let middle = curve.evaluate_point(k, 0.5 * (lo + hi))?;
-        if (middle - origin).dot(x_axis) > 0.0 {
-            if kept.is_some() {
-                return Ok(None);
-            }
-            kept = Some((lo, hi));
+    Ok(Some(bounds))
+}
+
+/// Not upstream (#42739): the parameter of `curve`'s point nearest `point`: the nearest of
+/// [`NEAREST_SAMPLES`] points spread evenly over its natural interval, then a golden-section
+/// search of the distance over the samples' interval on either side of it, to a millionth of
+/// the interval. Its use, a point at the offset distance from the curve (an offset generator's
+/// end of a stretch), has one nearest point, near which the distance has its one minimum.
+///
+/// # Errors
+///
+/// Those of the curve's evaluations.
+fn nearest_parameter(k: &Kernel, curve: &Curve, point: Point3) -> Result<f64> {
+    let ivl = curve.natural_interval();
+    let (t0, t1) = (ivl.min(), ivl.max());
+    let span = t1 - t0;
+    let at = |i: usize| t0 + span * i as f64 / NEAREST_SAMPLES as f64;
+    let mut best = (0, f64::INFINITY);
+    for i in 0..=NEAREST_SAMPLES {
+        let d = curve.evaluate_point(k, at(i))?.distance(point);
+        if d < best.1 {
+            best = (i, d);
         }
     }
-    let Some((min, max)) = kept else {
-        return Ok(None);
+    let (mut a, mut b) = (
+        at(best.0.saturating_sub(1)),
+        at((best.0 + 1).min(NEAREST_SAMPLES)),
+    );
+    let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = b - ratio * (b - a);
+    let mut d = a + ratio * (b - a);
+    let mut fc = curve.evaluate_point(k, c)?.distance(point);
+    let mut fd = curve.evaluate_point(k, d)?.distance(point);
+    while b - a > 1e-6 * span {
+        if fc < fd {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - ratio * (b - a);
+            fc = curve.evaluate_point(k, c)?.distance(point);
+        } else {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + ratio * (b - a);
+            fd = curve.evaluate_point(k, d)?.distance(point);
+        }
+    }
+    Ok(0.5 * (a + b))
+}
+
+/// The samples [`nearest_parameter`] starts from.
+const NEAREST_SAMPLES: usize = 64;
+
+/// Not upstream (#42739): the stretches between the crossings of the offset generator `curve`
+/// over `domain` (as [`stretch_bounds`] cuts it) that lie on the far side of the axis from the
+/// generatrix, read at their middles along `x_axis` from `origin`; empty where nothing is cut.
+///
+/// # Errors
+///
+/// Those of the curve's evaluations and of the solutions' parameters.
+fn stretches_past_axis<O>(
+    k: &Kernel,
+    curve: &Curve,
+    domain: &Extent1d,
+    crossings: &[Solution<O>],
+    origin: Point3,
+    x_axis: crate::geom::vector3d::Vec3,
+    tol: f64,
+) -> Result<Vec<(f64, f64)>> {
+    let Some(bounds) = stretch_bounds(k, curve, domain, crossings, tol)? else {
+        return Ok(Vec::new());
     };
-    let mut stretch = *domain;
-    stretch.set_min_max(min, max)?;
-    Ok(Some(stretch))
+    let mut past = Vec::new();
+    for (&lo, &hi) in bounds.iter().zip(bounds.iter().skip(1)) {
+        let middle = curve.evaluate_point(k, 0.5 * (lo + hi))?;
+        if (middle - origin).dot(x_axis) < 0.0 {
+            past.push((lo, hi));
+        }
+    }
+    Ok(past)
 }
 
 impl SurfOfRevolution {
@@ -921,6 +1022,74 @@ impl SurfOfRevolution {
             }
         }
 
+        let (off_curve, _) = self.offset_generator(k, signed_offset_distance, approx_tol_3d)?;
+
+        // The offset surface's V interval is the offset curve's STEP interval.
+        let mut offset_surf_domain = self.anal_uv_domain;
+        offset_surf_domain.set_v_interval(&gen_step_interval(&off_curve)?);
+
+        // create the new offset surface of revolution
+        let mut off_surf = Self::new(
+            k,
+            off_curve,
+            self.position.origin(),
+            self.position.x_axis(),
+            self.position.y_axis(),
+            offset_surf_domain,
+            self.swap_uv,
+        )?;
+
+        // rebuild the underlying Nurb Surface - with current parameterization
+        off_surf.make_nurb_with_sweep_params(k, sweep_curve.as_ref())?;
+        Ok(off_surf)
+    }
+
+    /// Not upstream (#42739): the stretches of this surface's generator, in its own (STEP)
+    /// parameters, whose offset by `signed_offset_distance` within `approx_tol_3d`
+    /// [`Self::create_offset_surface`] keeps on the far side of the axis, at a negative radius.
+    /// Empty where it cuts the offset at the axis or the offset does not cross it. Where the
+    /// offset crosses more than once and no stretch between the crossings, or two or more, lie
+    /// on the generatrix's side, nothing is cut and the stretches on the other side are kept:
+    /// one surface of revolution cannot hold two stretches apart. A face of this surface whose
+    /// own stretch of the generator reaches one of these has an offset that passes through
+    /// the axis, which the caller refuses. Each stretch's ends are the generator's points
+    /// nearest the offset's ends of it ([`nearest_parameter`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create_offset_surface`]'s generator offset and crossings, and of the
+    /// inversion onto the generator.
+    pub fn offset_past_axis(
+        &self,
+        k: &Kernel,
+        signed_offset_distance: f64,
+        approx_tol_3d: f64,
+    ) -> Result<Vec<Extent1d>> {
+        let (off_curve, past) = self.offset_generator(k, signed_offset_distance, approx_tol_3d)?;
+        let gen = self.gen()?;
+        let mut stretches = Vec::with_capacity(past.len());
+        for (lo, hi) in past {
+            let a = nearest_parameter(k, gen, off_curve.evaluate_point(k, lo)?)?;
+            let b = nearest_parameter(k, gen, off_curve.evaluate_point(k, hi)?)?;
+            stretches.push(Extent1d::from_min_max(a.min(b), a.max(b)));
+        }
+        Ok(stretches)
+    }
+
+    /// [`Self::create_offset_surface`]'s offset generator, trimmed where it cuts at the axis,
+    /// with the stretches of it (its own parameters) kept on the far side of the axis
+    /// ([`Self::offset_past_axis`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create_offset_surface`] before the sweep.
+    fn offset_generator(
+        &self,
+        k: &Kernel,
+        signed_offset_distance: f64,
+        approx_tol_3d: f64,
+    ) -> Result<(Curve, Vec<(f64, f64)>)> {
+        let mut past = Vec::new();
         // Offset the genCurve.
 
         // Get the offset normal vector.
@@ -1047,27 +1216,22 @@ impl SurfOfRevolution {
                 // pole end and crosses it once more before the other; it is cut there too
                 domain = kept;
                 ignore_status(off_curve.trim(k, &mut domain, TrimMode::Notify))?;
+            } else {
+                // (not upstream, #42739) nothing is cut: no stretch, or two or more, lies
+                // on the generatrix's side; the stretches on the other side stay
+                past = stretches_past_axis(
+                    k,
+                    &off_curve,
+                    &domain,
+                    sols.as_slice(),
+                    origin,
+                    x_axis,
+                    approx_tol_3d,
+                )?;
             }
         }
 
-        // The offset surface's V interval is the offset curve's STEP interval.
-        let mut offset_surf_domain = self.anal_uv_domain;
-        offset_surf_domain.set_v_interval(&gen_step_interval(&off_curve)?);
-
-        // create the new offset surface of revolution
-        let mut off_surf = Self::new(
-            k,
-            off_curve,
-            self.position.origin(),
-            self.position.x_axis(),
-            self.position.y_axis(),
-            offset_surf_domain,
-            self.swap_uv,
-        )?;
-
-        // rebuild the underlying Nurb Surface - with current parameterization
-        off_surf.make_nurb_with_sweep_params(k, sweep_curve.as_ref())?;
-        Ok(off_surf)
+        Ok((off_curve, past))
     }
 
     // ---- intersections --------------------------------------------------------------
@@ -1656,6 +1820,80 @@ mod tests {
                 ends.iter().any(|e| e.distance(w) <= 1e-6),
                 "{w:?} is no end of {ends:?}"
             );
+        }
+        // cut at its one crossing besides the end's: nothing is left past the axis
+        for d in [1.0, -1.0] {
+            assert!(surface.offset_past_axis(&k, d, 1e-6).unwrap().is_empty());
+        }
+    }
+
+    /// solidcraft#42739: an hourglass, the cubic Bézier x = (1, c, c, 1), z = (0, 4/3, 8/3, 4)
+    /// in the x-z plane about +z, with c = (0.0035 - 1/4) / (3/4) so that its neck at t = 1/2
+    /// is 0.0035 from the axis. Offset by 0.1 towards the axis (-0.1: +0.1 moves it away, as
+    /// in the test above), it crosses the axis twice, above and below the neck, and the
+    /// stretch between the crossings lies past the axis with one stretch on the generator's
+    /// side on each end of it. One surface cannot hold those two apart, so nothing is cut,
+    /// and the stretch past the axis is reported: on the generator, between the parameters
+    /// where c(t) - 0.1 z'(t) / |c'(t)| = 0 (the offset's radius), found by bisection on
+    /// [0, 1/2] and [1/2, 1], 0.34791... and 0.65209... (symmetric about 1/2). Offset away
+    /// from the axis it never reaches the axis, and nothing is reported.
+    #[test]
+    fn issue_42739_offset_past_axis_between_two_crossings() {
+        let c = (0.0035 - 0.25) / 0.75;
+        let gen = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(
+                vec![
+                    CPoint::new(1.0, 0.0, 0.0, NOW),
+                    CPoint::new(c, 0.0, 4.0 / 3.0, NOW),
+                    CPoint::new(c, 0.0, 8.0 / 3.0, NOW),
+                    CPoint::new(1.0, 0.0, 4.0, NOW),
+                ],
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        ));
+        let k = Kernel::default();
+        let mut surface = SurfOfRevolution::new(
+            &k,
+            gen,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0),
+            false,
+        )
+        .unwrap();
+        surface.make_nurb(&k).unwrap();
+        // the offset's radius at t: x(t) - 0.1 z'(t) / |c'(t)|
+        let radius = |t: f64| {
+            let u = 1.0 - t;
+            let x = u * u * u + 3.0 * c * t * u + t * t * t;
+            let dx = 3.0 * (c - 1.0) * (u * u - t * t);
+            let dz = 4.0;
+            x - 0.1 * dz / (dx * dx + dz * dz).sqrt()
+        };
+        let root = |mut out: f64, mut past: f64| {
+            for _ in 0..200 {
+                let mid = 0.5 * (out + past);
+                if radius(mid) > 0.0 {
+                    out = mid;
+                } else {
+                    past = mid;
+                }
+            }
+            0.5 * (out + past)
+        };
+        let want = [root(0.0, 0.5), root(1.0, 0.5)];
+        assert!(radius(0.5) < 0.0 && (want[0] - 0.34791).abs() < 1e-5);
+        assert!(surface.offset_past_axis(&k, 0.1, 1e-6).unwrap().is_empty());
+        let past = surface.offset_past_axis(&k, -0.1, 1e-6).unwrap();
+        assert_eq!(past.len(), 1, "{past:?}");
+        let got = [past[0].min(), past[0].max()];
+        for (g, w) in got.into_iter().zip(want) {
+            assert!((g - w).abs() <= 1e-5, "{got:?} against {want:?}");
         }
     }
 

@@ -2843,3 +2843,100 @@ fn a_thickened_sheet_s_round_hole_is_a_cylinder() {
         }
     }
 }
+
+/// solidcraft#42739: a revolved hourglass, the cubic Bézier x = (1, c, c, 1), z = 4t about +z,
+/// with c from the neck radius r (x(1/2) = 1/4 + 3c/4 = r). With r = 0.0035 its wall's offset
+/// by 0.1 towards the axis crosses the axis twice, above and below the neck, and the stretch
+/// between lies past it: that offset passes through the axis, so the offset of the wall, the
+/// shell and the thickened sheet are refused as a wall thicker than the face curves (largest
+/// 0.0035, the neck's distance from the axis, no thicker wall stays this side of it). Built
+/// where the offset stays this side of the axis: the hourglass sheet thickened away from the
+/// axis, and the body with a neck of 0.5 offset, shelled and its sheet thickened towards it.
+/// The volumes by quadrature of the exact integrands, the midpoint rule on 400 000 steps of
+/// t: pi int max(q_x, 0)^2 dz along the offset q = c + 0.1 n for the moved wall (q_x past the
+/// axis counts nothing), and 2 pi int x dA over the strip c + s n, s in [0, 0.1], for a
+/// thickened sheet (20 000 steps of t).
+#[test]
+fn issue_42739_offset_through_the_axis_between_two_crossings_is_refused() {
+    use solidcore_ops::sweep::{revolve, Curve as Path};
+    use solidcore_ops::CheckLevel;
+    all_fixes();
+    let wall = |r: f64| {
+        let c = (r - 0.25) / 0.75;
+        let points = [1.0, c, c, 1.0]
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| [x, 0.0, 4.0 * i as f64 / 3.0, 1.0])
+            .collect();
+        Path::Nurbs {
+            degree: 3,
+            points,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        }
+    };
+    let solid = |r: f64| {
+        let line = |start: [f64; 3], end: [f64; 3]| Path::Line { start, end };
+        let profile = [
+            wall(r),
+            line([1.0, 0.0, 4.0], [0.0, 0.0, 4.0]),
+            line([0.0, 0.0, 4.0], [0.0; 3]),
+            line([0.0; 3], [1.0, 0.0, 0.0]),
+        ];
+        revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+    };
+    let sheet = |r: f64| revolve(&[wall(r)], [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).unwrap();
+    // the revolved wall, the one face that is not a plane
+    let side = |b: &Body| {
+        let (rec, o) = b.to_record().unwrap();
+        let f = rec
+            .faces
+            .iter()
+            .position(|f| !matches!(f.surface, Surface::Plane { .. }))
+            .unwrap();
+        (o, f)
+    };
+    let folds = |what: &str, made: solidcore_ops::Result<()>| {
+        let Err(solidcore_ops::Error::WallFolds {
+            largest: Some(largest),
+            ..
+        }) = made
+        else {
+            panic!("{what}: the offset passes through the axis: {made:?}");
+        };
+        assert!(rel(largest, 0.0035) < 1e-6, "{what}: {largest}");
+    };
+    let neck = 0.0035;
+    let b = solid(neck);
+    let (o, f) = side(&b);
+    folds(
+        "offset",
+        solidcore_ops::offset::offset_faces(&b, &o, &[f], -0.1),
+    );
+    let b = solid(neck);
+    let (_, o) = b.to_record().unwrap();
+    folds("shell", solidcore_ops::offset::shell(&b, &o, &[], -0.1));
+    folds(
+        "thicken",
+        solidcore_ops::offset::thicken(&sheet(neck), -0.1, false),
+    );
+    let built = |what: &str, b: &Body, want: f64, within: f64| {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let v = b.volume(1e-9).unwrap();
+        assert!(rel(v, want) < within, "{what}: {v} against {want}");
+    };
+    let s = sheet(neck);
+    solidcore_ops::offset::thicken(&s, 0.1, false).unwrap();
+    built("hourglass thickened away", &s, 1.170134870, 1e-5);
+    let b = solid(0.5);
+    let (o, f) = side(&b);
+    solidcore_ops::offset::offset_faces(&b, &o, &[f], -0.1).unwrap();
+    built("neck 0.5 offset", &b, 4.245774533, 1e-5);
+    let b = solid(0.5);
+    let (_, o) = b.to_record().unwrap();
+    solidcore_ops::offset::shell(&b, &o, &[], -0.1).unwrap();
+    // the body less the offset of its wall between the planes moved in, z in [0.1, 3.9]
+    built("neck 0.5 shell", &b, 5.864306287 - 3.776203299, 1e-4);
+    let s = sheet(0.5);
+    solidcore_ops::offset::thicken(&s, -0.1, false).unwrap();
+    built("neck 0.5 thickened towards", &s, 1.647801957, 1e-5);
+}

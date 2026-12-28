@@ -4690,6 +4690,13 @@ fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Resul
 const BLUNT_EDGE_DEG: f64 = 30.0;
 
 impl OffsetGeometryCreation {
+    /// The tolerance a face's surface is offset within (`m_dThisApproxTol3d / 10`, as
+    /// [`Self::faceuse_offset_with_backend`] offsets it): not upstream (#42739), for
+    /// [`crate::offset::offset_executive::p2::refuse_offset_past_axis`].
+    pub(crate) fn surface_offset_tol(&self) -> f64 {
+        self.this_approx_tol_3d / 10.0
+    }
+
     /// `SmOffsetGeometryCreation(dOffsetDistance, dThisApproxTol3d)`: tangency
     /// tolerance 2 degrees, analytics made.
     #[must_use]

@@ -2110,6 +2110,19 @@ fn ordinary_face_offset(
     };
     let (surface, _) =
         make.faceuse_offset_with_backend(k, &mut adapter, MoveHandle::Faceuse(fu), true)?;
+    // Not upstream (#42739): a revolved face whose offset keeps a stretch past the axis inside
+    // the face's own stretch passes through the axis; it is refused, never moved there
+    if surface.is_some() {
+        crate::offset::offset_executive::p2::refuse_offset_past_axis(
+            k,
+            b,
+            f,
+            fu,
+            distance.abs(),
+            make.surface_offset_tol(),
+            OP,
+        )?;
+    }
     // A face whose offset collapses onto its spine has no surface to move to (and
     // since 758829c no other face's offset is missing without failing).
     let Some(MoveHandle::NewSurface(i)) = surface else {
