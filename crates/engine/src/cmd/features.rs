@@ -7793,26 +7793,27 @@ impl Session {
                 world
             }
         };
-        let mut contact = MirrorContact::Apart;
+        // Once one copy touches, a later body we cannot check must not undo Join.
+        let mut contact = None;
         for (k, name) in resolved.bodies.iter().enumerate() {
             let (b, mut body_world) = match resolved.placements.get(k) {
                 Some(path) => {
-                    let Some((comp, m)) = placed_doc.path_placement(path) else { return Ok(None) };
+                    let Some((comp, m)) = placed_doc.path_placement(path) else { return Ok(contact) };
                     let Some(b) =
                         state.bodies.iter().find(|b| b.name == *name && self.doc.model_body_component(b) == comp).or_else(|| state.body(name))
                     else {
-                        return Ok(None);
+                        return Ok(contact);
                     };
                     (b, m)
                 }
                 None => {
-                    let Some(b) = state.body(name) else { return Ok(None) };
+                    let Some(b) = state.body(name) else { return Ok(contact) };
                     let m = placed_doc.component_transform(self.doc.model_body_component(b));
                     (b, m)
                 }
             };
             if b.body.is_mesh() {
-                return Ok(None);
+                return Ok(contact);
             }
             if let Some(offset) = self.doc.model_body_offset(b) {
                 body_world = solidcraft_doc::mat_mul(&body_world, offset);
@@ -7820,11 +7821,11 @@ impl Session {
             let pl = if solidcraft_doc::is_identity(&body_world) {
                 pl_world
             } else {
-                let Some(inv) = solidcraft_doc::mat_inverse(&body_world) else { return Ok(None) };
-                let Some(local) = solidcraft_doc::map_plane(&inv, &pl_world) else { return Ok(None) };
+                let Some(inv) = solidcraft_doc::mat_inverse(&body_world) else { return Ok(contact) };
+                let Some(local) = solidcraft_doc::map_plane(&inv, &pl_world) else { return Ok(contact) };
                 local
             };
-            let Some(n) = pl.normal().normalized() else { return Ok(None) };
+            let Some(n) = pl.normal().normalized() else { return Ok(contact) };
             let level = pl.origin.dot(n);
             // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
             let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
@@ -7841,7 +7842,7 @@ impl Session {
                 None => {
                     // Otherwise a turn taking the normal to z, with two directions square to it.
                     let side = if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-                    let Some(u) = side.cross(n).normalized() else { return Ok(None) };
+                    let Some(u) = side.cross(n).normalized() else { return Ok(contact) };
                     let v = n.cross(u);
                     let onto = [[u.x, v.x, n.x, 0.0], [u.y, v.y, n.y, 0.0], [u.z, v.z, n.z, 0.0], [0.0, 0.0, 0.0, 1.0]];
                     let bb = solidcraft_kernel::transform_matrix(&b.body, onto)?.exact_bounds()?;
@@ -7853,10 +7854,10 @@ impl Session {
                 return Ok(Some(MirrorContact::Crossing));
             }
             if low <= level + tol && high >= level - tol {
-                contact = MirrorContact::Touching;
+                contact = Some(MirrorContact::Touching);
             }
         }
-        Ok(Some(contact))
+        Ok(Some(contact.unwrap_or(MirrorContact::Apart)))
     }
 }
 

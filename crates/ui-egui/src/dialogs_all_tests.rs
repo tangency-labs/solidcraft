@@ -1449,6 +1449,9 @@ fn mirror_cut_keeps_the_draft_plane_and_picked_body() {
     let solid = &after.body("Plate").unwrap().body;
     for x in [-45.0, 45.0] {
         assert_eq!(solid.classify_point(Vec3::new(x, 10.0, 5.0)).unwrap(), solidcraft_engine::kernel::PointClass::Outside);
+        // The drafted wall recedes between these two heights on both sides.
+        assert_eq!(solid.classify_point(Vec3::new(x, -3.0, 2.0)).unwrap(), solidcraft_engine::kernel::PointClass::Inside);
+        assert_eq!(solid.classify_point(Vec3::new(x, -3.0, 8.0)).unwrap(), solidcraft_engine::kernel::PointClass::Outside);
     }
 }
 
