@@ -614,3 +614,58 @@ fn a_small_edit_on_a_large_sketch_still_solves() {
         }
     }
 }
+
+/// A line from `a`, whose place two dimensions set, through the fixed point (150, 40) to the fixed
+/// upright line x = 170, solved with `a` at (`x`, 120); its midpoint too. The line is upright at
+/// x = 150, where its end leaves through infinity (#29608).
+fn held_through_a_point(x: f64) -> Sketch {
+    let mut sk = Sketch::new();
+    let fixed = [(0.0, 0.0), (150.0, 40.0), (170.0, 0.0), (170.0, 50.0)].map(|(x, y)| {
+        let p = sk.add_point(Vec2::new(x, y), None).unwrap();
+        sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+        p
+    });
+    let upright = sk.add_line_pts(fixed[2], fixed[3], None).unwrap();
+    let a = Vec2::new(x, 120.0);
+    let e = Vec2::new(170.0, far_end(x));
+    let (pa, pe) = (sk.add_point(a, None).unwrap(), sk.add_point(e, None).unwrap());
+    let line = sk.add_line_pts(pa, pe, None).unwrap();
+    let middle = sk.add_point((a + e) * 0.5, None).unwrap();
+    for k in [
+        ConstraintKind::DistanceY { p: fixed[0], q: pa, value: 120.0 },
+        ConstraintKind::DistanceX { p: fixed[0], q: pa, value: x },
+        ConstraintKind::PointOnCurve { p: fixed[1], c: line },
+        ConstraintKind::PointOnCurve { p: pe, c: upright },
+        ConstraintKind::Midpoint { p: middle, l: line },
+    ] {
+        sk.add_constraint(k, None).unwrap();
+    }
+    sk
+}
+
+/// Where that line meets x = 170: (150, 40) and (`x`, 120) are on it.
+fn far_end(x: f64) -> f64 {
+    40.0 + 80.0 * 20.0 / (x - 150.0)
+}
+
+#[test]
+fn a_line_end_far_away_comes_back() {
+    // From ends up to 160 m away, on either side of where the lines are parallel, to values on
+    // both sides, a small step and a large one.
+    for from in [130.0, 149.0, 149.99, 150.01, 151.0, 190.0] {
+        for to in [100.0, 130.0, 148.0, 152.0, 175.0, 230.0] {
+            let mut sk = held_through_a_point(from);
+            assert!(solve(&mut sk).ok(), "{from}");
+            let old = sk.driving_values();
+            for c in &mut sk.constraints {
+                if matches!(c.kind, ConstraintKind::DistanceX { .. }) {
+                    c.kind.set_value(to);
+                }
+            }
+            let report = solve_after_value_edit(&mut sk, &old);
+            assert!(report.keeps_orientation(), "{from} to {to}: {report:?}");
+            let end = sk.points.iter().map(|p| p.pos).find(|p| (p.x - 170.0).abs() < 1e-6 && (p.y - far_end(to)).abs() < 1e-6);
+            assert!(end.is_some(), "{from} to {to}: the end is not at {}: {:?}", far_end(to), sk.points);
+        }
+    }
+}
