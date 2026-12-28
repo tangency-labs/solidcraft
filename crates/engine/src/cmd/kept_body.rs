@@ -554,7 +554,7 @@ fn remove_rebuilt(doc: &mut Document, base: u64, name: &str) {
     let called = format!("Remove {name}");
     let called = if taken(&called) { solidcraft_doc::copy_name(&called, taken) } else { called };
     doc.marker = Some(at);
-    let added = doc.add_feature(FeatureKind::Remove { bodies: vec![BodyName(name.to_string())], body_features: Vec::new() }, Some(&called));
+    let added = doc.add_remove_for_open(vec![BodyName(name.to_string())], &called);
     doc.marker = marker.map(|m| if added.is_ok() && m > at { m + 1 } else { m });
     if let Some(f) = added.ok().and_then(|id| doc.feature_mut(id)) {
         f.component = component;

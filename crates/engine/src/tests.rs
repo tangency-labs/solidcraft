@@ -1667,6 +1667,185 @@ fn pieces_cut_off_a_body_keep_its_material_and_appearance() {
     assert!(pieces.iter().filter(|p| *p != "Bar").all(|p| !s.doc.materials.contains_key(p) && !s.doc.appearances.bodies.contains_key(p)));
 }
 
+/// The colour of its own the face of `body` through `at` is shown in.
+fn painted(s: &Session, body: &str, at: [f64; 3]) -> Option<String> {
+    let st = s.model.state();
+    let b = st.body(body).unwrap_or_else(|| panic!("no body {body}"));
+    let face = solidcraft_doc::appearance::face_index_at(b, cad_values::Vec3::new(at[0], at[1], at[2]))
+        .unwrap_or_else(|| panic!("no face of {body} at {at:?}"));
+    s.doc.face_colors(b).into_iter().find(|(i, _)| *i == face).map(|(_, look)| look.hex())
+}
+
+/// A painted face keeps its colour on whichever body has it after Split Body or a cut splits its
+/// body: both pieces of a top face, and an end face on the piece that was split off. Before, the
+/// split-off piece had none of them, and a top face picked on its side lost the colour on both.
+#[test]
+fn painted_faces_stay_painted_on_the_pieces_of_a_split_body() {
+    for cut in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+        // Both picks are on the side that becomes the second piece.
+        run(&mut s, "appearance.assign", json!({"faces": [[-10, 0, 10]], "color": "#ff0000"}));
+        run(&mut s, "appearance.assign", json!({"faces": [[-20, 0, 5]], "color": "#0000ff"}));
+        if cut {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-1, -15, -10], "length": 2, "width": 30, "height": 30, "operation": "cut", "targets": ["blk"]}),
+            );
+        } else {
+            run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "YZ"}));
+        }
+        let check = |s: &Session, when: &str| {
+            let st = s.model.state();
+            assert_eq!(st.bodies.len(), 2, "cut {cut} {when}");
+            let at = |x: f64, z: f64| {
+                let p = cad_values::Vec3::new(x, 0.0, z);
+                let body = st.bodies.iter().find(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some());
+                painted(s, &body.unwrap_or_else(|| panic!("no body at {x}, {z}")).name, [x, 0.0, z])
+            };
+            assert_eq!(at(-10.0, 10.0).as_deref(), Some("#ff0000"), "cut {cut} {when}: top of the -x piece");
+            assert_eq!(at(10.0, 10.0).as_deref(), Some("#ff0000"), "cut {cut} {when}: top of the +x piece");
+            assert_eq!(at(-20.0, 5.0).as_deref(), Some("#0000ff"), "cut {cut} {when}: the -x end");
+            assert_eq!(at(20.0, 5.0), None, "cut {cut} {when}: the +x end was never painted");
+        };
+        check(&s, "split");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.appearances.faces.len(), 2, "cut {cut}: undone, the pieces' entries go");
+        run(&mut s, "edit.redo", json!({}));
+        check(&s, "redone");
+        let path = std::env::temp_dir().join(format!("solidcraft-painted-pieces-{}-{cut}.scraft", std::process::id()));
+        run(&mut s, "file.save_as", json!({"path": path}));
+        run(&mut s, "doc.open", json!({"path": path}));
+        let _ = std::fs::remove_file(&path);
+        check(&s, "reopened");
+    }
+}
+
+/// The two caps one extrude makes from two profiles share one name. Painting one and splitting the
+/// body between them leaves the painted cap painted and the other one plain.
+#[test]
+fn splitting_between_two_caps_of_one_name_paints_no_cap_that_was_not_painted() {
+    for x in [-25, 25] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-50, -20, 0], "length": 100, "width": 40, "height": 10, "body_name": "Base"}));
+        let top = {
+            let world = s.world_state().unwrap();
+            let face = world.body("Base").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| (f.centroid.z - 10.0).abs() < 1e-6).unwrap();
+            json!({"body": "Base", "index": face.index, "face": [face.centroid.x, face.centroid.y, face.centroid.z]})
+        };
+        run(&mut s, "sketch.create", json!({"plane": top}));
+        for (p0, p1) in [([-30, -5], [-20, 5]), ([20, -5], [30, 5])] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "join"}));
+        run(&mut s, "appearance.assign", json!({"faces": [[x, 0, 15]], "color": "#ff0000"}));
+        run(&mut s, "solid.split_body", json!({"body": "Base", "plane": "YZ"}));
+        let st = s.model.state();
+        assert_eq!(st.bodies.len(), 2, "painted {x}");
+        for cap in [-25.0, 25.0] {
+            let p = cad_values::Vec3::new(cap, 0.0, 15.0);
+            let body = st.bodies.iter().find(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some());
+            let shown = painted(&s, &body.unwrap_or_else(|| panic!("no cap at {cap}")).name, [cap, 0.0, 15.0]);
+            assert_eq!(shown.as_deref(), (cap == f64::from(x)).then_some("#ff0000"), "painted {x}: the cap at {cap}");
+        }
+    }
+}
+
+/// A top cut in two by a groove, with only the left part painted: a split and a join paint the
+/// pieces of the left part and nothing of the right one.
+#[test]
+fn a_divided_face_with_one_part_painted_paints_no_other_part() {
+    for how in ["split", "cut", "combine"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+        run(&mut s, "solid.box", json!({"corner": [19, -15, 8], "length": 2, "width": 30, "height": 5, "operation": "cut", "targets": ["blk"]}));
+        run(&mut s, "appearance.assign", json!({"faces": [[10, 5, 10]], "color": "#ff0000"}));
+        match how {
+            "split" => {
+                run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "XZ"}));
+            }
+            "cut" => {
+                let slot = json!({"corner": [-5, -1, -5], "length": 50, "width": 2, "height": 20, "operation": "cut", "targets": ["blk"]});
+                run(&mut s, "solid.box", slot);
+            }
+            _ => {
+                run(&mut s, "solid.box", json!({"corner": [-30, -10, -5], "length": 35, "width": 20, "height": 10, "body_name": "tgt"}));
+                run(&mut s, "solid.combine", json!({"target": "tgt", "tools": ["blk"], "operation": "join"}));
+            }
+        }
+        let st = s.model.state();
+        let ys: &[f64] = if how == "combine" { &[5.0] } else { &[5.0, -5.0] };
+        for &y in ys {
+            for (x, colour) in [(10.0, Some("#ff0000")), (30.0, None)] {
+                let p = cad_values::Vec3::new(x, y, 10.0);
+                let body = st.bodies.iter().find(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some());
+                let shown = painted(&s, &body.unwrap_or_else(|| panic!("{how}: no face at {x},{y}")).name, [x, y, 10.0]);
+                assert_eq!(shown.as_deref(), colour, "{how}: the face at {x},{y}");
+            }
+        }
+    }
+}
+
+/// A painted block is split or cut in two, and the split goes away again: suppressed, rolled back
+/// past or deleted, the block shows the colours it was given.
+#[test]
+fn a_painted_block_keeps_its_colours_when_the_split_goes_away_again() {
+    let paint = [([0.0, 0.0, 5.0], "#0000ff"), ([40.0, 0.0, 5.0], "#00ff00"), ([10.0, 0.0, 10.0], "#ff0000")];
+    for how in ["split", "cut"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "blk"}));
+        for (at, colour) in paint {
+            run(&mut s, "appearance.assign", json!({"faces": [at], "color": colour}));
+        }
+        let before = s.doc.features.len();
+        if how == "split" {
+            run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 20, "name": "Middle"}));
+            run(&mut s, "solid.split_body", json!({"body": "blk", "plane": "Middle", "name": "Divide"}));
+        } else {
+            let slot =
+                json!({"corner": [19, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["blk"], "name": "Divide"});
+            run(&mut s, "solid.box", slot);
+        }
+        let check = |s: &Session, when: &str| {
+            for (at, colour) in paint {
+                assert_eq!(painted(s, "blk", at).as_deref(), Some(colour), "{how}, {when}: the face at {at:?}");
+            }
+        };
+        run(&mut s, "timeline.suppress", json!({"feature": "Divide", "suppressed": true}));
+        check(&s, "suppressed");
+        run(&mut s, "timeline.suppress", json!({"feature": "Divide", "suppressed": false}));
+        run(&mut s, "timeline.roll_to", json!({"position": before}));
+        check(&s, "rolled back");
+        run(&mut s, "timeline.roll_to", json!({}));
+        run(&mut s, "timeline.delete", json!({"feature": "Divide"}));
+        check(&s, "deleted");
+    }
+}
+
+/// A tool's painted face keeps its colour on the body a Combine join takes it into, whether the
+/// tool is kept or not. Before, the colour stayed with the tool's name and the joined face showed
+/// none.
+#[test]
+fn a_painted_face_of_a_tool_stays_painted_on_the_joined_body() {
+    for (keep, by_feature) in [(false, false), (true, false), (true, true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -10, 0], "length": 40, "width": 20, "height": 10, "body_name": "tool", "name": "Tool"}));
+        run(&mut s, "appearance.assign", json!({"faces": [[20, 0, 5]], "color": "#ff0000"}));
+        run(&mut s, "solid.box", json!({"corner": [-60, -10, -5], "length": 40, "width": 20, "height": 20, "body_name": "tgt"}));
+        let mut params = json!({"target": "tgt", "operation": "join", "keep_tools": keep});
+        let key = if by_feature { "tool_features" } else { "tools" };
+        params[key] = json!([if by_feature { "Tool" } else { "tool" }]);
+        run(&mut s, "solid.combine", params);
+        assert_eq!(painted(&s, "tgt", [20.0, 0.0, 5.0]).as_deref(), Some("#ff0000"), "keep {keep} by feature {by_feature}");
+        assert_eq!(painted(&s, "tgt", [-60.0, 0.0, 5.0]), None, "keep {keep}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.appearances.faces.len(), 1, "keep {keep}: undone, the joined body's entry goes");
+        assert_eq!(painted(&s, "tool", [20.0, 0.0, 5.0]).as_deref(), Some("#ff0000"), "keep {keep}");
+    }
+}
+
 /// #30359: Split Body's pieces are made of what the body was, as a cut's are: the second piece,
 /// `blk (1)`, takes the body's physical material and appearance too. Before, it came out in the
 /// default colour.
@@ -2847,6 +3026,7 @@ mod combine_pattern_saved;
 mod component_frames;
 mod cone_past_apex_import_saved;
 mod cone_section_region_saved;
+mod conic_profile_member_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_feature_materials;
 mod copied_hole_wall_piece_saved;
@@ -2902,6 +3082,7 @@ mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
 mod join_copies_saved;
 mod join_cylinder_sliver_saved;
+mod join_pieces_copied;
 mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
 mod joined_body_made_a_part;
@@ -3006,6 +3187,7 @@ mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
 mod short_pin_under_a_blend;
+mod short_trim_saved;
 mod sketch_line_beside_a_projected_edge;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
