@@ -234,6 +234,8 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
                 app.set_status(reason, true);
                 had_run_error = true;
             }
+        } else {
+            had_run_error = true;
         }
         if had_run_error {
             app.plugin_menu.panel_runs_settled = app.plugin_menu.panel_runs_settled.wrapping_add(1);
@@ -509,7 +511,10 @@ impl PanelController for PluginController {
         });
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
-            draw_with_images(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0);
+            draw_above(ui, &panel, images.as_ref(), panel.panel.layout.root, &mut events, units, 0, 0.0);
+            if !context.preview_geometry {
+                flush_hidden_commit_drafts(ui, &panel, &mut events);
+            }
         });
         if !context.preview_geometry {
             let mut snapshot = self.state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel actions borrowed"))?;
@@ -721,8 +726,9 @@ impl<T: Clone + PartialEq + Send + Sync + 'static> Draft<T> {
         } else if settled_by_run {
             draft.submitted.clear();
             draft.submitted_at_settled = None;
-            if !draft.dirty {
+            if !draft.dirty && draft.value != source {
                 draft.value.clone_from(&source);
+                draft.clean_host_updated = true;
             }
         }
         draft
@@ -812,6 +818,7 @@ pub(super) fn draw(ui: &mut egui::Ui, panel: &PanelSnapshot, index: u32, actions
     draw_with_images(ui, panel, None, index, actions, units, depth);
 }
 
+#[cfg(test)]
 pub(crate) fn draw_with_images(
     ui: &mut egui::Ui,
     panel: &PanelSnapshot,
