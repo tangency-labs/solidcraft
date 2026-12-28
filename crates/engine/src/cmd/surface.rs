@@ -7752,23 +7752,43 @@ mod tests {
         }
     }
 
-    /// #38412: `stitched-floors-fillet-0.70.0.sc`, the same four sheets picked A, W1, W2, B and the
-    /// foot of W2, on the floors' seam, filleted by 2, saved by SolidCraft 0.70.0. There the seam's
-    /// edge is B's and W2's. Its area is the floor's 50 x 50 less a strip 2 wide, and a quarter
-    /// round: 2500 - 100 + 50 pi. It opens with nothing said, and an edit rebuilds the fillet too.
+    /// #38412, #40113: `stitched-floors-fillet-0.70.0.sc`, the same four sheets picked A, W1, W2, B
+    /// and the foot of W2, on the floors' seam, filleted by 2, saved by SolidCraft 0.70.0. There the
+    /// seam's edge is B's and W2's, so the round lies between those two and leaves
+    /// 7000 - 2 * 2 * 50 + 50 pi mm² of the 7000. That release kept 2400 + 50 pi: B less its strip
+    /// and the round, with W2, A and W1 gone. It opens as saved and the note names the fillet. The
+    /// rebuild, and an edit, find the edge and refuse for the trim, with the four sheets whole.
     #[test]
-    fn a_fillet_on_stitched_floors_saved_by_0_70_is_still_there_after_an_edit() {
+    fn a_fillet_that_lost_stitched_sheets_in_0_70_is_kept_as_saved_and_refused_when_rebuilt() {
+        let pi = std::f64::consts::PI;
         let mut s = opened_0_62_0("stitched-floors-fillet-0.70.0.sc");
-        let expected = 2400.0 + 50.0 * std::f64::consts::PI;
-        assert!((area(&s, "A") - expected).abs() < 1e-6, "saved: {}", area(&s, "A"));
+        let saved = 2400.0 + 50.0 * pi;
+        assert!((area(&s, "A") - saved).abs() < 1e-6, "saved: {}", area(&s, "A"));
         let said = s.settle_recheck(true).join(" ");
-        assert!(!said.contains("came out differently"), "{said}");
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        assert!(said.contains("Fillet1 can't be rebuilt") && said.contains("A came out differently"), "{said}");
+        assert!((area(&s, "A") - saved).abs() < 1e-6, "kept: {}", area(&s, "A"));
+
+        let refused_whole = |s: &Session, when: &str| {
+            let errors: Vec<&str> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+            assert!(errors.len() == 1 && errors[0].contains("(the trim leaks)"), "{when}: {errors:?}");
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 4, "{when}");
+            assert!((area(s, "A") - 7000.0).abs() < 1e-6, "{when}: {}", area(s, "A"));
+        };
+        run(&mut s, "edit.undo", json!({}));
+        refused_whole(&s, "rebuilt");
         let step = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Stitch { .. })).unwrap().name.clone();
         let params = json!({"bodies": ["A", "W1", "W2", "B"]});
         run(&mut s, "timeline.redefine", json!({"feature": step, "command": "surface.stitch", "params": params}));
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-        assert!((area(&s, "A") - expected).abs() < 1e-6, "rebuilt: {}", area(&s, "A"));
+        refused_whole(&s, "edited");
+
+        // The way round: B and W2 are filleted before the other two are stitched to them.
+        let mut s = Session::default();
+        flat_sheets(&mut s, &FLOORS_AND_WALLS);
+        run(&mut s, "surface.stitch", json!({"bodies": ["B", "W2"]}));
+        run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[0, -25, 0]], "radius": 2}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["B", "A", "W1"], "allow_open": true}));
+        let made = area(&s, "B");
+        assert!((made - (6800.0 + 50.0 * pi)).abs() < 1e-6, "{made}");
     }
 
     /// `stitched-floors-thickened-0.74.0.sc`: three 100 mm floors, two of them at z = 0, and five
@@ -8420,6 +8440,24 @@ mod tests {
         assert!((area(&s, "Tube") - saved).abs() < 1e-9 * whole, "kept as saved");
         run(&mut s, "edit.undo", json!({}));
         let got = area(&s, "Tube");
+        assert!((got - whole).abs() < 2e-3 * whole, "{got} vs {whole}");
+    }
+
+    /// #37535: `surface-sweep-crossing-0.71.0.sc`, a circle of radius 1 swept by SolidCraft 0.71.0
+    /// along 20 up y, a sharp corner, 5 along x, three quarters of a turn of radius 3 and 13 up,
+    /// crossing itself 2 from the corner, lost walls to that corner's mitre. It opens showing what
+    /// it saved; the rebuild has every wall, says so, and Undo shows it: 2π × (20 + 5 + 4.5π + 13).
+    #[test]
+    fn a_surface_sweep_crossing_itself_saved_by_0_71_without_walls_rebuilds_once() {
+        let mut s = opened_0_62_0("surface-sweep-crossing-0.71.0.sc");
+        let saved = area(&s, "T");
+        let whole = std::f64::consts::TAU * (38.0 + 4.5 * std::f64::consts::PI);
+        assert!(saved < 0.9 * whole, "shown as saved: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("T came out differently"), "{said}");
+        assert!((area(&s, "T") - saved).abs() < 1e-9 * whole, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        let got = area(&s, "T");
         assert!((got - whole).abs() < 2e-3 * whole, "{got} vs {whole}");
     }
 
@@ -20007,5 +20045,53 @@ mod tests {
         run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
         let made = run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[5, 5, 0]]}))["feature"].clone();
         run(&mut s, "timeline.redefine", json!({"feature": made, "command": "surface.unstitch", "params": {"body": "A", "faces": [[0, 5, 5]]}}));
+    }
+
+    /// #40113: Fillet and Chamfer on a stitched surface body where three sheets meet at a line
+    /// must not silently delete unrelated sheets when one rail's trim leaks past the other rail's
+    /// kept face; both refuse with a reason and leave the 5-face body intact. An ordinary corner
+    /// of two walls and one floor still fillets cleanly to 4 faces (`3116 + 21 * pi mm^2`).
+    #[test]
+    fn fillet_and_chamfer_on_three_sheet_surface_refuse_instead_of_dropping_sheets() {
+        let build = |include_extra: bool| {
+            let mut s = Session::default();
+            let mut specs: Vec<(&str, &str, [f64; 3], [f64; 3], [[f64; 2]; 4])> = vec![
+                ("SA", "A", [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]),
+                ("SB", "B", [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]),
+                ("SD", "D", [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [[0.0, 0.0], [40.0, 0.0], [40.0, 40.0], [0.0, 40.0]]),
+            ];
+            if include_extra {
+                specs.insert(2, ("SC", "C", [-0.6, -0.8, 0.0], [0.0, 0.0, 1.0], [[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]));
+                specs.push(("SE", "E", [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [[0.0, 0.0], [40.0, 0.0], [40.0, -20.0], [0.0, -20.0]]));
+            }
+            for (sk, bn, xd, yd, pts) in specs {
+                run(&mut s, "sketch.create", json!({"name": sk, "plane": {"origin": [0, 0, 0], "x_dir": xd, "y_dir": yd}}));
+                run(&mut s, "sketch.line", json!({"points": pts, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": sk, "body_name": bn}));
+            }
+            let bodies = if include_extra { json!(["A", "B", "C", "D", "E"]) } else { json!(["A", "B", "D"]) };
+            run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            s
+        };
+
+        for (cmd, params) in
+            [("solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 2})), ("solid.chamfer", json!({"edges": [[0, 0, 10]], "distance": 2}))]
+        {
+            let mut s = build(true);
+            let err = s.execute(cmd, &params).unwrap_err().to_string();
+            assert!(err.contains("trim_leaks") || err.contains("reach past its rails"), "{cmd}: expected trim-leak refusal, got {err}");
+            let st = s.world_state().unwrap();
+            assert_eq!(st.body("A").unwrap().body.face_count(), 5, "{cmd}: body must keep all 5 faces on refusal");
+            assert!((area(&s, "A") - 4800.0).abs() < 1e-4, "{cmd}: area must stay 4800 mm^2");
+        }
+
+        let mut s = build(false);
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10]], "radius": 2}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 4);
+        let want = 3116.0 + 21.0 * std::f64::consts::PI;
+        let got = area(&s, "A");
+        assert!((got - want).abs() < 1e-2, "got={got}, want={want}");
     }
 }

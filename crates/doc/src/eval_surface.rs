@@ -3703,6 +3703,9 @@ const MAX_CHAIN_CURVES: usize = 1000;
 /// stations, and a section with more corners than stations loses detail.
 const BLEND_STATIONS: usize = 41;
 
+/// All of a chain, as the shares of its length a part lies between.
+const WHOLE: [f64; 2] = [0.0, 1.0];
+
 /// The sketch curves `ids` (free-form ones exactly where they can be) grouped into chains of segments that meet end to end, each oriented
 /// to run one way. Curves are joined greedily at their free ends: where three meet, one of them
 /// starts a chain of its own.
@@ -3989,7 +3992,7 @@ fn loft_blend(
     /// space, or a body's edge chain.
     enum Piece {
         Points(Vec<cad_values::Vec3>),
-        Body(String, Vec<cad_values::Vec3>),
+        Body(Box<kernel::Body>, Vec<cad_values::Vec3>),
     }
     let mut pieces = Vec::with_capacity(sections.len());
     let mut centres = Vec::with_capacity(sections.len());
@@ -4000,7 +4003,11 @@ fn loft_blend(
             }
             let n = sec.edges.len() as f64;
             centres.push(sec.edges.iter().fold(cad_values::Vec3::ZERO, |a, p| a + **p) * (1.0 / n));
-            pieces.push(Piece::Body(name.to_string(), crate::plain(&sec.edges)));
+            // The edges are taken where their body is shown, as a sweep's path edges are: the
+            // model as seen from this feature's component (a body is kept in its own frame).
+            let shown = crate::eval::state_in_frame(doc, st, f.component)?;
+            let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
+            pieces.push(Piece::Body(Box::new(b), crate::plain(&sec.edges)));
             continue;
         }
         let raw = loft_section_sketch(doc, st, sec)?;
@@ -4026,37 +4033,38 @@ fn loft_blend(
     // Each section leaves towards the one after it; the last one leaves back into the blend.
     let stations = BLEND_STATIONS;
     let last = pieces.len().saturating_sub(1);
-    let mut frames: Vec<Vec<kernel::Frame>> = Vec::with_capacity(pieces.len());
-    for (i, piece) in pieces.iter().enumerate() {
+    // Only an end held past G0 leaves through a body's face; the others are held by position alone.
+    let held = |i: usize| {
+        let end = if i == 0 { continuity.first() } else { continuity.last().filter(|_| i == last) };
+        end.is_some_and(|g| *g != kernel::Continuity::G0)
+    };
+    // The frames of section `i` on each of the parts of it, a part running between two shares of
+    // its length.
+    let section = |i: usize, centres: &[Vec3], through_face: bool, parts: &[[f64; 2]]| -> Result<Vec<Vec<kernel::Frame>>> {
         let (from, to) = if i < last { (i, i + 1) } else { (last, last.saturating_sub(1)) };
         let leave = match (centres.get(from), centres.get(to)) {
             (Some(a), Some(b)) => *b - *a,
             _ => cad_values::Vec3::ZERO,
         };
-        match piece {
-            Piece::Body(name, edges) => {
-                // The edges are taken where their body is shown, as a sweep's path edges are: the
-                // model as seen from this feature's component (a body is kept in its own frame).
-                let shown = crate::eval::state_in_frame(doc, st, f.component)?;
-                let b = shown.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?.body.clone();
-                // Only an end held past G0 leaves through the body's face; the others are held by
-                // position alone.
-                let end = if i == 0 {
-                    continuity.first()
-                } else if i == last {
-                    continuity.last()
-                } else {
-                    None
-                };
-                frames.push(if end.is_some_and(|g| *g != kernel::Continuity::G0) {
-                    kernel::loft_blend::section_frames(&b, edges, leave, stations)?
-                } else {
-                    kernel::loft_blend::section_positions(&b, edges, leave, stations)?
-                });
-            }
-            Piece::Points(pts) => frames.push(point_frames(pts, leave, stations)?),
+        Ok(match pieces.get(i) {
+            Some(Piece::Body(b, edges)) if through_face => kernel::loft_blend::section_frames_in_parts(b, edges, leave, stations, parts)?,
+            Some(Piece::Body(b, edges)) => kernel::loft_blend::section_positions_in_parts(b, edges, leave, stations, parts)?,
+            Some(Piece::Points(pts)) => parts.iter().map(|part| point_frames(pts, leave, stations, *part)).collect::<Result<_>>()?,
+            None => Vec::new(),
+        })
+    };
+    // Where the chain of an end held past G0 passes from one of its body's faces to the next: the
+    // loft is made in strips there, one along each face (#41717).
+    let breaks = |i: usize| -> Result<Vec<f64>> {
+        match pieces.get(i) {
+            Some(Piece::Body(b, edges)) if held(i) => Ok(kernel::loft_blend::face_breaks(b, edges)?),
+            _ => Ok(Vec::new()),
         }
-    }
+    };
+    let (first_breaks, last_breaks) = (breaks(0)?, breaks(last)?);
+    let in_strips = !(first_breaks.is_empty() && last_breaks.is_empty());
+    let mut frames: Vec<Vec<kernel::Frame>> =
+        (0..pieces.len()).map(|i| Ok(section(i, &centres, held(i) && !in_strips, &[WHOLE])?.pop().unwrap_or_default())).collect::<Result<_>>()?;
     // A body's edge chain and a 3D sketch chain run the way their edges or curves are listed
     // and joined, not the way a planar section is drawn, so each open section is turned to run
     // the way the section before it does, as the plain loft turns its open sections. A closed
@@ -4073,12 +4081,33 @@ fn loft_blend(
         }
         Err(e) => return Err(DocError::Invalid(e.to_string())),
     };
-    for (these, turn) in frames.iter_mut().zip(turns) {
-        if turn {
-            these.reverse();
+    let body = if in_strips {
+        // The way from one section to the next, between the middles of their evenly spaced
+        // stations: the middle of a section's picks or of a curve's points lies towards where there
+        // are more of them, and a loft straight on from the faces would leave at a slant.
+        let centres: Vec<Vec3> = frames.iter().map(|s| cad_geom::vector::mean_point(s.iter().map(|f| f.p.into())).into()).collect();
+        let turned: Vec<bool> = (0..pieces.len()).map(|i| turns.get(i).copied().unwrap_or(false)).collect();
+        let mut strips: Vec<Vec<Vec<kernel::Frame>>> = Vec::new();
+        for (i, (parts, turn)) in kernel::loft_blend::strip_parts([&first_breaks, &last_breaks], &turned).iter().zip(&turned).enumerate() {
+            for (j, mut part) in section(i, &centres, held(i), parts)?.into_iter().enumerate() {
+                if *turn {
+                    part.reverse();
+                }
+                match strips.get_mut(j) {
+                    Some(strip) => strip.push(part),
+                    None => strips.push(vec![part]),
+                }
+            }
         }
-    }
-    let body = kernel::loft_blend(&frames, continuity, crown, stations)?;
+        kernel::loft_blend_strips(&strips, continuity, crown, stations)?
+    } else {
+        for (these, turn) in frames.iter_mut().zip(turns) {
+            if turn {
+                these.reverse();
+            }
+        }
+        kernel::loft_blend(&frames, continuity, crown, stations)?
+    };
     let name = new_name(st, f, 0);
     st.bodies.push(ModelBody::new(name, body, f.id));
     Ok(())
@@ -4304,11 +4333,11 @@ fn space_connector_points(
 }
 
 /// The frames of a chain given by its points in space, at `stations` stations of even arc
-/// length (solidcore's `point_frames`): a sketch has no face behind it, so the surface leaves
+/// length on the part of it `between` two shares of its length (solidcore's `point_frames`): a sketch has no face behind it, so the surface leaves
 /// along the run with no curvature to repeat there.
-fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel::Frame>> {
+fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize, between: [f64; 2]) -> Result<Vec<kernel::Frame>> {
     let pts: Vec<[f64; 3]> = pts.iter().map(|&p| p.into()).collect();
-    let frames = solidcraft_kernel::sections::point_frames(&pts, leave.into(), stations).map_err(|e| DocError::Invalid(e.to_string()))?;
+    let frames = solidcraft_kernel::sections::point_frames(&pts, leave.into(), stations, between).map_err(|e| DocError::Invalid(e.to_string()))?;
     Ok(frames
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
