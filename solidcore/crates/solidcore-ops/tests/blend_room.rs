@@ -6599,6 +6599,111 @@ fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
         }
     }
 }
+/// A block 40 x 20 x 25 whose side at x = 0 is 4 wide and runs on, 2 back over 16, to the far side
+/// y = 20. Below z = 20 both of these faces lean in by 1 in 10, so its edge at the front leans too.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn block_with_a_narrow_side_over_a_leaning_one() -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let outline = [
+        (0.0, 0.0),
+        (40.0, 0.0),
+        (40.0, 20.0),
+        (2.0, 20.0),
+        (0.0, 4.0),
+    ];
+    let mut b = prism(&outline, 25.0);
+    // what lies outside the leaning faces, past the block's bottom, front and far side
+    let wedge = |y: f64, along: [f64; 3], length: f64| {
+        let corners = [
+            [0.0, y, 20.0],
+            [2.2, y, -2.0],
+            [-3.0, y, -2.0],
+            [-3.0, y, 20.0],
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        extrude(&sides, along, length, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let back = 1.0 / 65.0_f64.sqrt();
+    b = with_tool(b, wedge(-1.0, [0.0, 1.0, 0.0], 5.0), BooleanOp::Subtract);
+    let slope = wedge(4.0, [back, 8.0 * back, 0.0], 18.0);
+    with_tool(b, slope, BooleanOp::Subtract)
+}
+
+/// The volume of [`block_with_a_narrow_side_over_a_leaning_one`] with both front edges rounded
+/// `r > 4`. The balls pass the faces 4 wide and touch the faces beyond, `x = y/8 - 1/2` and, below,
+/// `x = 3/2 + y/8 - z/10`. Both also touch `y = 0`, so their axes lie in `y = r`. In the slice at
+/// `y` each round is then a straight line `h = sqrt(r^2 - (r - y)^2)` from its axis, square to it:
+///
+/// ```text
+/// upper: x = r/8 - 1/2 + r n - h,                       n = sqrt(1 + 1/64)
+/// lower: x = 3/2 + r/8 + r m - h sqrt(1.01) - z/10,     m = sqrt(1 + 1/64 + 1/100)
+/// ```
+///
+/// up to the contacts `y = r + r / (8 n)` and `r + r / (8 m)`, and the faces beyond after them. The
+/// part is convex there, so the slice is what both leave: with `up` and `low - z/10` the two lines,
+/// they cross at `z = c = 10 (low - up)`, and it holds `1000 - up (25 - c) - low c + c^2 / 20`. The
+/// slices are summed over `y = a + (b - a) (1 - cos t) / 2`, which takes the roots at the ends out.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn rounded_past_the_narrow_side(r: f64) -> f64 {
+    use std::f64::consts::PI;
+    let (n, m) = ((65.0_f64 / 64.0).sqrt(), (65.0_f64 / 64.0 + 0.01).sqrt());
+    let ends = [0.0, r + r / (8.0 * m), r + r / (8.0 * n), 20.0];
+    let slice = |y: f64| {
+        let h = (r * r - (r - y) * (r - y)).max(0.0).sqrt();
+        let up = if y < ends[2] {
+            r / 8.0 - 0.5 + r * n - h
+        } else {
+            y / 8.0 - 0.5
+        };
+        let low = if y < ends[1] {
+            1.5 + r / 8.0 + r * m - h * 1.01_f64.sqrt()
+        } else {
+            1.5 + y / 8.0
+        };
+        let c = 10.0 * (low - up);
+        1000.0 - up * (25.0 - c) - low * c + c * c / 20.0
+    };
+    let steps = 400;
+    let mut volume = 0.0;
+    for w in ends.windows(2) {
+        let half = 0.5 * (w[1] - w[0]);
+        for i in 0..=steps {
+            let t = PI * f64::from(i) / f64::from(steps);
+            // Simpson's weights
+            let weight = match i {
+                _ if i == 0 || i == steps => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let y = w[0] + half * (1.0 - det::cos(t));
+            volume += weight * slice(y) * det::sin(t) * half * PI / f64::from(3 * steps);
+        }
+    }
+    volume
+}
+
+/// Two edges that run on into each other, each beside a face 4 wide, are rounded wider than that
+/// face: the balls roll past both narrow faces on to the two beyond. The volume is
+/// [`rounded_past_the_narrow_side`]'s. 0.73.0 refused every one of these sizes.
+#[test]
+fn a_chain_rounded_wider_than_the_narrow_faces_beside_it_rolls_past_them() {
+    all_fixes();
+    for r in [4.01, 4.5, 5.0, 6.0, 8.0] {
+        let b = block_with_a_narrow_side_over_a_leaning_one();
+        let edges = [edge_at(&b, [0.0, 0.0, 22.5]), edge_at(&b, [1.0, 0.0, 10.0])];
+        blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{r}: {report}");
+        let (got, want) = (b.volume(1e-12).unwrap(), rounded_past_the_narrow_side(r));
+        assert!((got - want).abs() < 1e-9 * want, "{r}: {got} vs {want}");
+    }
+}
 
 /// A slab leaning back 45 degrees stands on a base, one of its upright corners rounded 12, so its
 /// foot is a straight run and a piece of an ellipse; the ellipse leaves the base's top at its
