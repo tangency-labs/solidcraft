@@ -730,7 +730,7 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
                 continue;
             };
             for u in edges {
-                let points = match &u.pcurve {
+                let points = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.len(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous.len(),
                 };
@@ -743,7 +743,7 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
                 let helix = matches!(
                     record.edges[u.edge as usize]
                         .nurbs
-                        .as_ref()
+                        .as_deref()
                         .unwrap_or(&record.edges[u.edge as usize].curve),
                     solidcore_record::brep::Curve::RationalSpline { .. }
                 );
@@ -6116,7 +6116,7 @@ fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
             assert_eq!(record.shells.len(), 1, "{case}");
             let exact = theta / 2.0 * (25.0 - 4.0);
             let mut rings = 0;
-            for f in 0..record.faces.len() {
+            for (f, face) in record.faces.iter().enumerate() {
                 let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
                     continue;
                 };
@@ -6125,12 +6125,12 @@ fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
                     continue; // an end cap
                 }
                 rings += 1;
-                for ring in &record.faces[f].loops {
+                for ring in &face.loops {
                     let Loop::Edges { edges } = ring else {
                         panic!("{case}, face {f}: a vertex loop");
                     };
                     for e in edges {
-                        let (exact_drop, what) = match &e.pcurve {
+                        let (exact_drop, what) = match &*e.pcurve {
                             Curve2::Spline { knots, points } => {
                                 (knots.len() == points.len() + 2, "spline")
                             }
