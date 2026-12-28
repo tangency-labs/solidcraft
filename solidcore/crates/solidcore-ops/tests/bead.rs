@@ -660,7 +660,7 @@ fn a_corner_piece_not_built_is_refused_by_its_reason() {
 
 /// All round a block's foot on a plate with one corner picked to mitre (pg2 W2): that corner
 /// mitred (`L^3 / 3`), the other three wrapped (the section turned a quarter, Pappus), and the
-/// four corners read back, each one where a mitre builds.
+/// four corners read back, each one where a mitre builds; every toe is proved on its face.
 #[test]
 fn single_outside_corners_meet_as_asked_and_read_back() {
     use solidcore_ops::bead::{weld_body_within, OutsideCorners};
@@ -688,7 +688,7 @@ fn single_outside_corners_meet_as_asked_and_read_back() {
         at: vec![(picked, OutsideCorner::Mitre)],
         read: true,
     };
-    let (bead, reads) = weld_body_within(
+    let (bead, reads, toes) = weld_body_within(
         &part,
         &order,
         &runs,
@@ -704,6 +704,7 @@ fn single_outside_corners_meet_as_asked_and_read_back() {
     let want = 4.0 * LEG * LEG / 2.0 * 20.0 + 3.0 * wrap + LEG * LEG * LEG / 3.0;
     let v = bead.volume(1e-12).unwrap();
     assert!(close(v, want), "{v} {want}");
+    assert!(toes.is_empty(), "{toes:?}");
     assert_eq!(reads.len(), 4, "{reads:?}");
     assert!(reads.iter().all(|r| r.mitre_builds), "{reads:?}");
     let mitred: Vec<_> = reads.iter().filter(|r| r.mitred).collect();
@@ -711,6 +712,92 @@ fn single_outside_corners_meet_as_asked_and_read_back() {
         mitred.len() == 1 && mitred[0].at.iter().zip(picked).all(|(a, b)| close(*a, b)),
         "{reads:?}"
     );
+}
+
+/// A wall 10 thick on a base of one part, welded on both sides: legs of 5 on the one, legs of 35
+/// on the other, whose toe on the base runs over a notch 1 mm wide 30 mm from the joint, between
+/// the stations the toes are read at (every 3.125 mm along the 100 mm joint). Both beads are built
+/// whole, (5 x 5 + 35 x 35) / 2 along 100 mm = 62500 mm3, and the second joint asked is told with a
+/// point of the notch, by [`weld_body_within`] and by [`weld_among_within`] alike; the first is
+/// not.
+#[test]
+fn a_toe_not_proved_on_its_face_is_built_and_told_by_its_joint() {
+    use solidcore_ops::bead::weld_body_within;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let base = make_box([-50.0, 0.0, 0.0], [110.0, LENGTH, 10.0]).unwrap();
+    let wall = make_box([0.0, 0.0, 10.0], [10.0, LENGTH, 40.0]).unwrap();
+    let notch = make_box([40.0, 51.0, -1.0], [21.0, 1.0, 12.0]).unwrap();
+    let part = union_all(vec![base, wall]).unwrap();
+    let part = boolean(part, notch, BooleanOp::Subtract).unwrap().unwrap();
+    let order = record_edge_at(&part, [0.0, 50.0, 10.0]).1;
+    let run = |x: f64, leg: f64| Run {
+        edge: record_edge_at(&part, [x, 50.0, 10.0]).0,
+        faces: None,
+        size: Size::Legs([leg; 2]),
+    };
+    let runs = [run(0.0, 5.0), run(10.0, 35.0)];
+    let (ends, wrap) = ([End::Square; 2], OutsideCorner::Wrap);
+    let (one, _, of_one) =
+        weld_body_within(&part, &order, &runs, 0.0, &[], &[], ends, wrap).unwrap();
+    let placed = runs.map(|run| Placed::Run { part: 0, run });
+    let (among, .., of_among) =
+        weld_among_within(&[(&part, &order)], &placed, 0.0, &[], ends, &[], wrap).unwrap();
+    for (bead, toes) in [(one, of_one), (among, of_among)] {
+        let v = bead.volume(1e-9).unwrap();
+        assert!((v - 62_500.0).abs() <= 1e-5 * 62_500.0, "{v}");
+        assert_eq!(toes.len(), 1, "{toes:?}");
+        let ([x, y, z], tol) = (toes[0].at.unwrap(), 1e-6);
+        assert_eq!(toes[0].joint, 1, "{toes:?}");
+        assert!(
+            (40.0 - tol..=45.0).contains(&x)
+                && (51.0 - tol..=52.0 + tol).contains(&y)
+                && (z - 10.0).abs() < tol,
+            "{toes:?}"
+        );
+    }
+}
+
+/// A bead's toe over a notch on a body read from a record, as every body of the app is: its lines are
+/// unbounded there, and the toe's proof stopped at its limit beside the notch. The wall's left foot at
+/// x = 45, a notch 1 mm wide from the base's edge to x = 15, 30 mm from the joint, legs of 35: the toe
+/// lies at x = 10, over the notch. Once the notch lies between two of the stations the toe is read at
+/// (every 3.125 mm along the 100 mm joint: 50 and 53.125), once over the one at 50. The bead is built
+/// whole, 35 x 35 / 2 along 100 mm = 61250 mm3, and told once, with a point of the notch's rim.
+#[test]
+fn a_toe_over_a_notch_of_a_body_from_a_record_is_told_once_with_its_place() {
+    use solidcore_ops::bead::weld_body_within;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    for from in [51.0, 49.5] {
+        let base = make_box([0.0, 0.0, 0.0], [100.0, LENGTH, 10.0]).unwrap();
+        let wall = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+        let notch = make_box([-1.0, from, -1.0], [16.0, 1.0, 12.0]).unwrap();
+        let made = union_all(vec![base, wall]).unwrap();
+        let made = boolean(made, notch, BooleanOp::Subtract).unwrap().unwrap();
+        let (record, _) = made.to_record().unwrap();
+        let (part, _) = Body::from_record(&record, true).unwrap();
+        let (edge, order) = record_edge_at(&part, [45.0, 60.0, 10.0]);
+        let run = Run {
+            edge,
+            faces: None,
+            size: Size::Legs([35.0; 2]),
+        };
+        let (ends, wrap) = ([End::Square; 2], OutsideCorner::Wrap);
+        let (bead, _, toes) =
+            weld_body_within(&part, &order, &[run], 0.0, &[], &[], ends, wrap).unwrap();
+        let v = bead.volume(1e-9).unwrap();
+        assert!(
+            (v - 61_250.0).abs() <= 1e-5 * 61_250.0,
+            "a notch at {from}: {v}"
+        );
+        assert_eq!(toes.len(), 1, "a notch at {from}: {toes:?}");
+        let ([x, y, z], tol) = (toes[0].at.unwrap(), 1e-6);
+        assert!(
+            (10.0..=15.0 + tol).contains(&x)
+                && (from - tol..=from + 1.0 + tol).contains(&y)
+                && (z - 10.0).abs() < tol,
+            "a notch at {from}: {toes:?}"
+        );
+    }
 }
 
 #[test]

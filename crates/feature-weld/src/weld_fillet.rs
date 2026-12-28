@@ -1882,6 +1882,14 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                 // Meet takes a stretch
                 let reach = profiles::zone_tolerance()?;
                 let picked = if weld.row.is_some() && read.joints > 1 { nearest_straight(&read.each, [p, q], reach) } else { None };
+                // a round foot cut once lies in two pieces that meet at its seam: one stretch, whose ends
+                // face no other
+                if let [cut, _, ..] = read.cut_short.as_slice() {
+                    let (count, length) = bead::stretches(&read.each, reach);
+                    if count == 1 && read.cut_short.iter().all(|c| c.ends == c.gaps) {
+                        cut_ends.push(([true; 2], FilletNotice::StopsAtPartEnd { joint, length, edge_length: cut.edge_length }));
+                    }
+                }
                 // an end at a gap in the joint is told as the gap, not as the part's end
                 for cut in read.cut_short.iter().filter(|c| picked.is_none_or(|one| (c.length - one.length).abs() <= reach)) {
                     let ends = [0, 1].map(|i| cut.ends[i] && !cut.gaps[i]);
@@ -2458,6 +2466,48 @@ mod tests {
         }
     }
 
+    /// The slot of [`a_fillet_weld_over_a_gap_in_the_joint_says_it_stops_there`] only 1 wide, y from
+    /// 31.4 to 32.4, between two of the places the joint is read at (31.25 and 32.8125): the bead
+    /// stops at it and goes on past it, the triangle of legs 6 (18 mm2) along 31.4 and 67.6, 99 in all
+    /// (1782 mm3), and says so.
+    #[test]
+    fn a_fillet_weld_stops_at_a_slot_narrower_than_the_joint_is_read() {
+        let web = box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let slot = box_solid(Vec3::new(40.0, 31.4, -1.0), Vec3::new(60.0, 32.4, 11.0)).unwrap();
+        let base = solidcraft_kernel::boolean(&base, &slot, BoolOp::Cut).unwrap().unwrap();
+        let picks = vec![FilletPick::Faces([[45.0, 10.0, 30.0], [30.0, 10.0, 10.0]])];
+        let mut two = weld(&web, picks, FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        two.others = vec![&base];
+        let got = fillet_weld(&two).unwrap();
+        let v = got.body.volume_at(1e-9).unwrap();
+        assert!((v - 18.0 * 99.0).abs() <= 1e-2, "{v}");
+        assert!(
+            matches!(got.notices.as_slice(), [FilletNotice::StopsAtGap { joint: 1, stretches: 2, length }] if (length - 99.0).abs() <= 1e-3),
+            "{:?}",
+            got.notices
+        );
+    }
+
+    /// The slot of [`a_fillet_weld_stops_at_a_slot_narrower_than_the_joint_is_read`] moved under the
+    /// web, x from 45, level with the face welded: the base is whole under the bead, so it is one
+    /// bead, the triangle of legs 6 (18 mm2) along all 100 (1800 mm3), and nothing says it stops.
+    #[test]
+    fn a_fillet_weld_goes_on_past_a_slot_under_the_web() {
+        let web = box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let slot = box_solid(Vec3::new(45.0, 31.4, -1.0), Vec3::new(55.0, 32.4, 11.0)).unwrap();
+        let base = solidcraft_kernel::boolean(&base, &slot, BoolOp::Cut).unwrap().unwrap();
+        let picks = vec![FilletPick::Faces([[45.0, 10.0, 30.0], [30.0, 10.0, 10.0]])];
+        let mut two = weld(&web, picks, FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        two.others = vec![&base];
+        let got = fillet_weld(&two).unwrap();
+        let v = got.body.volume_at(1e-9).unwrap();
+        assert!((v - 18.0 * 100.0).abs() <= 1e-2, "{v}");
+        let stops = |n: &FilletNotice| matches!(n, FilletNotice::StopsAtGap { .. } | FilletNotice::StopsAtPartEnd { .. });
+        assert!(!got.notices.iter().any(stops), "{:?}", got.notices);
+    }
+
     /// A hole under the bead's toe (#24180 W19 item 2): a web on a base with a hole through the base
     /// under its leg (x from 40 to 44, y from 41 to 49), the web's side and the base's top picked,
     /// legs 6. The hole doesn't cross the joint: the bead is built over it (the triangle along 100)
@@ -2675,6 +2725,28 @@ mod tests {
             assert!((b.min.x - x_min).abs() <= 1e-6 && (b.max.z - z_max).abs() <= 1e-6, "{faces:?}: {b:?}");
             assert!(b.min.y <= 1e-6 && b.max.y >= 100.0 - 1e-6, "{faces:?}: {b:?}");
         }
+    }
+
+    /// A rod of radius 10 on a plate with a slot 4 wide under one side of its foot: the bead goes
+    /// round all but the slot, 20 (pi - asin 0.2) = 58.805 long and 18 mm2 at radius 12, 1270 mm3 (up
+    /// to 15 more where its ends follow the slot's sides), and the length left is told.
+    #[test]
+    fn a_fillet_weld_round_a_rod_over_a_slot_stops_at_it_and_says_so() {
+        let rod = solidcraft_kernel::cylinder(Vec3::new(50.0, 50.0, 10.0), Vec3::new(0.0, 0.0, 1.0), 10.0, 50.0).unwrap();
+        let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let slot = box_solid(Vec3::new(25.0, 48.0, -1.0), Vec3::new(45.0, 52.0, 11.0)).unwrap();
+        let plate = solidcraft_kernel::boolean(&plate, &slot, BoolOp::Cut).unwrap().unwrap();
+        let picks = vec![FilletPick::Faces([[60.0, 50.0, 35.0], [30.0, 20.0, 10.0]])];
+        let mut w = weld(&rod, picks, FilletSize::Legs([6.0, 6.0]), FilletFace::Flat);
+        w.others = vec![&plate];
+        let got = fillet_weld(&w).unwrap();
+        let v = got.body.volume_at(1e-9).unwrap();
+        assert!((1269.0..=1286.0).contains(&v), "{v}");
+        let told = |n: &FilletNotice| match n {
+            FilletNotice::StopsAtPartEnd { length, .. } | FilletNotice::StopsAtGap { length, .. } => (length - 58.805).abs() <= 1e-2,
+            _ => false,
+        };
+        assert_eq!(got.notices.iter().filter(|n| told(n)).count(), 1, "{:?}", got.notices);
     }
 
     /// A fillet weld round a rod standing on a plate, two separate parts (T289): the rod's side and

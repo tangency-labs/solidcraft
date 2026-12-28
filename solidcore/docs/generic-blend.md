@@ -414,6 +414,23 @@ rolling-ball blend, which it leaves unchanged.
   raises them), so no station's leg is below the bead's own and the check stays ahead of the
   sagitta; a station whose leg is below the smallest the body builds is passed over (its toe is at
   the root). The leg a refusal names is searched the same way, each leg tried with its own zones.
+  On one part the toes are read at those stations only. Between them the strip from the root to each
+  toe, under the law in a zone, is asked for its proof once the bead is built
+  (`FootBlend::strip_unproved_on`); where it is not proved on its face the bead stays and
+  `BeadNotice::ToeNotProved` names its joint and each place, or no place where the proof stopped at
+  its limit of pairs (`STRIP_PAIRS`). A bead cut at a wall is asked too, but for the part the cut takes
+  away, and one carried on to a mitre along its own joint.
+  An opening under a toe (a notch, short or long, or the face's end over a part of the weld) keeps
+  the legs asked, on one part and between two, and its place is told the same way, under a tapered or
+  rounded end's toe too: a bead is refused with the leg that fits along all of the weld only where the
+  toe is off its face all along (at the whole legs in the tapers too), or runs
+  past an outer edge that lies at a slant to the joint and is on the face only inside that edge, which the
+  face's boundary crossing the toe's line decides and not the stations, where what lies in the strip
+  is not proved to fall away (a wall, a boss, a round the toe is carried over), and where the opening
+  cuts the joint itself, a cut-out flush with the web's side among them, closed (a hole) or not.
+  Where one part crosses a flat side of the other at an angle, the bead between the two with square
+  ends is cut along that side: carried on past the joint where it would stop short of it, and
+  taken off where it would hang over it (`side_cut`).
 - **Body.** The bead is a body of its own: per span the section face, a strip on each support
   between the root and its foot, and square end caps in the stations' planes (a shaped end has
   none: its faces close on the tip's point), stitched and oriented. A closed joint is built in four segments, so no face runs a full turn; of a stitch

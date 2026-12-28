@@ -123,7 +123,7 @@ pub fn weld(
 ) -> Result<(Body, Vec<CornerRead>)> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    let (bead, reads) =
+    let (bead, reads, _) =
         guard(WHAT, || solidcore_ops::bead::weld_body_within(ops, order, runs, face, spans, within, ends, corner.clone()).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Ok((Body::from_record(record)?, reads))
@@ -157,7 +157,7 @@ pub fn weld_among(
 ) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
-    let (bead, stopped, reads) =
+    let (bead, stopped, reads, _) =
         guard(WHAT, || solidcore_ops::bead::weld_among_along(&pairs, joints, face, spans, ends, stops, along, corner.clone()).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Ok((Body::from_record(record)?, stopped, reads))
