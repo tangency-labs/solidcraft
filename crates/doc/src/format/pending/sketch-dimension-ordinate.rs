@@ -4,4 +4,7 @@
 //! hand. An older design has none and needs no step: its dimensions keep the normal style and save
 //! the same bytes. The last release opens a design with one with the newer-file warning and shows
 //! the dimension in the normal style, because its typed reading leaves the field out; the value and
-//! the geometry are the same. Saving there keeps the field, as `newer_file` does.
+//! the geometry are the same. Saving there puts the field back by the constraint's place in the
+//! sketch's list, so only while the sketch has as many constraints as it had: after one was added
+//! or removed the style is lost and the dimension is a normal one. Only the look is lost, and a
+//! style put back on a constraint that can't be ordinate shows nothing.

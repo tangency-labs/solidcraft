@@ -158,11 +158,16 @@ fn random_places_get_the_least_squares_fit() {
 
 /// Sizes as on a screen where one pixel is `px` long.
 fn sizes(px: f64) -> Sizes {
-    Sizes {
-        gap: 3.0 * px,
+    let row = RowSizes {
+        gap: v(3.0 * px, 3.0 * px),
         jog: 8.0 * px,
         same: 0.05 * px,
         zero: v(6.0 * px, 7.0 * px),
+    };
+    Sizes {
+        same_place: 1e-6,
+        level: row,
+        upright: row,
     }
 }
 
@@ -220,9 +225,9 @@ fn check(numbers: &[Number], drawing: &Drawing, sizes: &Sizes, what: &str) {
         .iter()
         .zip(numbers)
         .map(|(p, n)| (&p.drawn, n.half))
-        .chain(drawing.zeros.iter().map(|z| (z, sizes.zero)))
+        .chain(drawing.zeros.iter().map(|z| (z, sizes.level.zero)))
         .collect();
-    let slack = sizes.same;
+    let slack = sizes.level.same;
     for (i, (a, half)) in all.iter().enumerate() {
         for (b, other) in all.iter().skip(i + 1) {
             assert!(
@@ -450,6 +455,58 @@ fn each_start_has_its_own_zero() {
     check(&numbers, &drawing, &sizes(0.05), "two starts");
 }
 
+/// Which place is the zero, and so which end each number measures to, is the points' to say: two
+/// starts a hair apart stay two however far out the view is.
+#[test]
+fn zooming_never_changes_what_a_number_measures_to() {
+    let ends = |px: f64| {
+        let numbers = [
+            number(v(0.0, 0.0), v(10.0, 4.0), false, px),
+            number(v(0.01, 0.0), v(10.0, 4.0), false, px),
+        ];
+        let drawing = lay_out(&numbers, &[], &sizes(px));
+        let zeros: Vec<f64> = drawing.zeros.iter().map(|z| z.line[0].x).collect();
+        (
+            drawing.numbers.iter().map(|n| n.point).collect::<Vec<_>>(),
+            zeros,
+        )
+    };
+    let near = ends(0.001);
+    for px in [0.01, 0.1, 1.0, 10.0] {
+        assert_eq!(ends(px), near, "{px} a pixel");
+    }
+}
+
+/// A row in its automatic place keeps clear of a number of the other direction put by hand,
+/// wherever that is.
+#[test]
+fn a_row_steps_clear_of_a_number_put_by_hand_across_it() {
+    let half = v(2.8, 0.7);
+    let s = sizes(0.1);
+    let of = |to: Vec2, upright: bool, placed: Option<Vec2>| Number {
+        ends: [Vec2::ZERO, to],
+        upright,
+        placed,
+        half,
+    };
+    let across = [
+        of(v(15.0, -14.0), false, Some(v(-12.0, -1.0))),
+        of(v(-9.0, 2.0), true, None),
+    ];
+    let flip = |p: Vec2| v(p.y, p.x);
+    let up = across.map(|n| Number {
+        ends: n.ends.map(flip),
+        upright: !n.upright,
+        placed: n.placed.map(flip),
+        half,
+    });
+    for (numbers, what) in [(across, "level put by hand"), (up, "upright put by hand")] {
+        let drawing = lay_out(&numbers, &[], &s);
+        let [a, b] = [0, 1].map(|i| covers(&drawing.numbers[i].drawn, half));
+        assert!(!overlap(&a, &b, 0.0), "{what}: {a:?} {b:?}");
+    }
+}
+
 /// Whatever the numbers and sizes, a layout comes back, as long as what was asked.
 #[test]
 fn hostile_numbers_never_panic() {
@@ -462,11 +519,16 @@ fn hostile_numbers_never_panic() {
                 placed: Some(v(b, a)),
                 half: v(a, b),
             };
-            let s = Sizes {
-                gap: a,
+            let row = RowSizes {
+                gap: v(a, b),
                 jog: b,
                 same: a,
                 zero: v(b, b),
+            };
+            let s = Sizes {
+                same_place: a,
+                level: row,
+                upright: row,
             };
             assert_eq!(lay_out(&[n, n], &[Aabb2::EMPTY], &s).numbers.len(), 2);
         }

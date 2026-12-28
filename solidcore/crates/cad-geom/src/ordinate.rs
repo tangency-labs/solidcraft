@@ -188,20 +188,40 @@ pub struct Number {
     pub upright: bool,
     /// Where its middle was put by hand.
     pub placed: Option<Vec2>,
-    /// Half its length and half its height.
+    /// Half its length, across its row, and half its height, along it.
     pub half: Vec2,
 }
 
-/// The sizes ordinate numbers are laid out with, in the units of their points.
+/// The sizes ordinate numbers are laid out with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sizes {
-    /// Between a point and its line, a line and its number, and two numbers.
-    pub gap: f64,
-    /// The shortest bend.
+    /// Points this close along the measured direction are at one place, whatever size they are
+    /// drawn at.
+    pub same_place: f64,
+    /// The sizes of the numbers that measure left and right.
+    pub level: RowSizes,
+    /// The sizes of those that measure up and down.
+    pub upright: RowSizes,
+}
+
+impl Sizes {
+    fn of(&self, upright: bool) -> &RowSizes {
+        if upright { &self.upright } else { &self.level }
+    }
+}
+
+/// The sizes of one direction's numbers, in the units of their points. Seen at a slant, one length
+/// on screen is another along the row than across it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowSizes {
+    /// One gap on screen, along the row (between two numbers) and across it (between a point and
+    /// its line, and a line and its number).
+    pub gap: Vec2,
+    /// The shortest bend, across the row.
     pub jog: f64,
-    /// A number moved no farther than this keeps its line straight.
+    /// A number moved no farther than this along the row keeps its line straight.
     pub same: f64,
-    /// Half the length and half the height of a zero.
+    /// Half the length of a zero, across the row, and half its height, along it.
     pub zero: Vec2,
 }
 
@@ -307,13 +327,13 @@ impl Item {
 
 /// Which of its two points each number measures to, 0 or 1: the one that is not at the zero. The
 /// zero is at whichever end more of the numbers that measure the same way share, places within
-/// `same` being one.
+/// `same_place` being one.
 #[must_use]
-pub fn measured_ends(numbers: &[Number], same: f64) -> Vec<usize> {
+pub fn measured_ends(numbers: &[Number], same_place: f64) -> Vec<usize> {
     let mut ends = vec![1; numbers.len()];
     let sets = [false, true]
         .into_iter()
-        .flat_map(|upright| sets(numbers, upright, same));
+        .flat_map(|upright| sets(numbers, upright, same_place));
     for member in sets.flat_map(|s| s.members) {
         if let Some(end) = ends.get_mut(member.number) {
             *end = member.end;
@@ -328,14 +348,15 @@ pub fn measured_ends(numbers: &[Number], same: f64) -> Vec<usize> {
 /// stand in a row past the outline, on the side where the fewest lines cross and then where the
 /// lines are shortest; a direction's second set takes the other side, so each row reads from one
 /// zero. Numbers that would touch move apart along the row no more than they must, those put by
-/// hand least, and keep the order of their points, so lines of a row don't cross.
+/// hand least, and keep the order of their points, so lines of a row don't cross. A row also moves
+/// out past a number of the other direction it would run into.
 ///
 /// Every length the points don't decide is one of `sizes` or a number's own, so the rows look alike
 /// at every scale and change without a jump as it changes.
 #[must_use]
 pub fn lay_out(numbers: &[Number], outline: &[Aabb2], sizes: &Sizes) -> Drawing {
-    let level = sets(numbers, false, sizes.same);
-    let upright = sets(numbers, true, sizes.same);
+    let level = sets(numbers, false, sizes.same_place);
+    let upright = sets(numbers, true, sizes.same_place);
     let sides = choose_sides(&level, &upright, outline, sizes);
     let mut out = Rows {
         numbers,
@@ -344,13 +365,21 @@ pub fn lay_out(numbers: &[Number], outline: &[Aabb2], sizes: &Sizes) -> Drawing 
         drawn: vec![None; numbers.len()],
         zeros: Vec::new(),
         level: Vec::new(),
+        taken: numbers
+            .iter()
+            .filter(|n| n.upright)
+            .filter_map(|n| Some(box_round(n.placed?, n.half, true)))
+            .collect(),
     };
     for (sets, upright, first) in [(&level, false, sides[0]), (&upright, true, sides[1])] {
+        let mut boxes = Vec::new();
         for side in [-1.0, 1.0] {
-            out.lay_row(sets, upright, first, side);
+            boxes.extend(out.lay_row(sets, upright, first, side));
         }
+        // What the next direction's rows stand clear of.
+        out.taken = boxes;
     }
-    let ends = measured_ends(numbers, sizes.same);
+    let ends = measured_ends(numbers, sizes.same_place);
     let points = numbers
         .iter()
         .zip(ends)
@@ -373,7 +402,7 @@ pub fn lay_out(numbers: &[Number], outline: &[Aabb2], sizes: &Sizes) -> Drawing 
 
 /// The numbers that measure `upright` or level, by where they start, the most numbers first. A
 /// number starts at whichever of its ends more of them share.
-fn sets(numbers: &[Number], upright: bool, same: f64) -> Vec<Set> {
+fn sets(numbers: &[Number], upright: bool, same_place: f64) -> Vec<Set> {
     let ours: Vec<(usize, [Vec2; 2])> = numbers
         .iter()
         .enumerate()
@@ -385,7 +414,7 @@ fn sets(numbers: &[Number], upright: bool, same: f64) -> Vec<Set> {
         .flat_map(|(_, ends)| ends.map(|p| p.x))
         .collect();
     places.sort_by(f64::total_cmp);
-    places.dedup_by(|b, a| *b - *a <= same);
+    places.dedup_by(|b, a| *b - *a <= same_place);
     let place = |p: Vec2| places.partition_point(|x| *x <= p.x).saturating_sub(1);
     // How many numbers have an end there, and how many have their first.
     let mut shared = vec![(0_usize, 0_usize); places.len()];
@@ -465,8 +494,8 @@ fn choose_sides(level: &[Set], upright: &[Set], outline: &[Aabb2], sizes: &Sizes
     let (ups, acrosses) = (points(level, false), points(upright, true));
     let crossings = |first: f64, second: f64| {
         let crosses = |(k, p): &(usize, Vec2), (j, q): &(usize, Vec2)| {
-            side_of_set(first, *k) * (q.y - p.y) > sizes.same
-                && side_of_set(second, *j) * (p.x - q.x) > sizes.same
+            side_of_set(first, *k) * (q.y - p.y) > sizes.same_place
+                && side_of_set(second, *j) * (p.x - q.x) > sizes.same_place
         };
         ups.iter()
             .map(|p| acrosses.iter().filter(|q| crosses(p, q)).count())
@@ -499,11 +528,17 @@ fn choose_sides(level: &[Set], upright: &[Set], outline: &[Aabb2], sizes: &Sizes
             crossings(sides[0], sides[1]),
             length(level, false, sides[0]) + length(upright, true, sides[1]),
         );
-        if score.0 < best.1.0 || (score.0 == best.1.0 && score.1 < best.1.1 - sizes.same) {
+        if score.0 < best.1.0 || (score.0 == best.1.0 && score.1 < best.1.1 - sizes.same_place) {
             best = (sides, score);
         }
     }
     best.0
+}
+
+/// The box of a number of half size `half` about `centre`.
+fn box_round(centre: Vec2, half: Vec2, upright: bool) -> Aabb2 {
+    let half = turned(Vec2::new(half.y, half.x), upright);
+    [centre - half, centre + half].into_iter().collect()
 }
 
 /// The rows being laid out.
@@ -516,12 +551,14 @@ struct Rows<'a> {
     /// How far each row of level numbers reaches along, least and most: the upright rows stand
     /// past them, so the two never meet at a corner.
     level: Vec<(f64, f64)>,
+    /// The boxes of the other direction's numbers whose places are known.
+    taken: Vec<Aabb2>,
 }
 
 impl Rows<'_> {
     /// What stands in the row on `side`, in the order of the points.
     fn items(&self, sets: &[Set], upright: bool, first: f64, side: f64) -> Vec<Item> {
-        let Sizes { gap, zero, .. } = *self.sizes;
+        let RowSizes { gap, zero, .. } = *self.sizes.of(upright);
         let mut items = Vec::new();
         for (k, set) in sets.iter().enumerate() {
             let mut placed = Vec::new();
@@ -539,7 +576,7 @@ impl Rows<'_> {
                         if at.y < point.y { -1.0 } else { 1.0 }
                     },
                 );
-                let tip = put.map(|at| at.y - on * (gap + number.half.x));
+                let tip = put.map(|at| at.y - on * (gap.y + number.half.x));
                 placed.extend(tip.map(|tip| (on, tip)));
                 if on == side {
                     let ideal = put.map_or(point.x, |at| at.x);
@@ -595,13 +632,59 @@ impl Rows<'_> {
         items
     }
 
-    fn lay_row(&mut self, sets: &[Set], upright: bool, first: f64, side: f64) {
+    /// Where the lines of a row that would end at `end` end instead, so that none of its numbers,
+    /// at `got`, runs into one of the other direction.
+    fn clear_of_taken(
+        &self,
+        items: &[Item],
+        got: &[f64],
+        upright: bool,
+        side: f64,
+        end: f64,
+    ) -> f64 {
+        let gap = self.sizes.of(upright).gap;
+        // For each box, the ends that put a number of the row on it: measured out from the points,
+        // from the first to the last.
+        let mut barred: Vec<(f64, f64)> = Vec::new();
+        for b in &self.taken {
+            let (low, high) = (turned(b.min, upright), turned(b.max, upright));
+            let meets = |(item, at): &(&Item, &f64)| {
+                let reach = item.half.y + gap.x;
+                item.tip.is_none() && *at + reach > low.x && *at - reach < high.x
+            };
+            let longest = items
+                .iter()
+                .zip(got)
+                .filter(meets)
+                .map(|(i, _)| i.half.x)
+                .reduce(f64::max);
+            if let Some(half) = longest {
+                let (near, far) = if side > 0.0 {
+                    (low.y, high.y)
+                } else {
+                    (-high.y, -low.y)
+                };
+                barred.push((near - 2.0 * (gap.y + half), far + gap.y));
+            }
+        }
+        barred.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let clear = barred.into_iter().fold(
+            side * end,
+            |end, (from, to)| {
+                if end > from { end.max(to) } else { end }
+            },
+        );
+        side * clear
+    }
+
+    /// Lays out the row on `side`, and gives the boxes of its numbers and zeros.
+    fn lay_row(&mut self, sets: &[Set], upright: bool, first: f64, side: f64) -> Vec<Aabb2> {
         let items = self.items(sets, upright, first, side);
         if items.is_empty() {
-            return;
+            return Vec::new();
         }
-        let Sizes { gap, jog, same, .. } = *self.sizes;
-        let pitch = items.iter().map(|i| i.half.y * 2.0).fold(0.0, f64::max) + gap;
+        let RowSizes { gap, jog, same, .. } = *self.sizes.of(upright);
+        let pitch = items.iter().map(|i| i.half.y * 2.0).fold(0.0, f64::max) + gap.x;
         let held = items
             .iter()
             .map(|i| (i.ideal, if i.by_hand() { PLACED_HOLD } else { 1.0 }));
@@ -632,16 +715,20 @@ impl Rows<'_> {
             .filter(|(i, _)| !i.by_hand())
             .map(|(i, got)| (got - i.ideal).abs())
             .fold(0.0, f64::max);
-        let jog = jog.max(moved * FAN);
+        // `gap` is one length both ways, so its ratio makes the slant look the same at any angle.
+        let jog = jog.max(moved * FAN * gap.y / gap.x);
+        let end = outer + side * (gap.y * 2.0 + jog);
         let row = Row {
             side,
-            end: outer + side * (gap * 2.0 + jog),
+            end: self.clear_of_taken(&items, &got, upright, side, end),
             jog,
-            gap,
+            gap: gap.y,
             same,
         };
+        let mut boxes = Vec::with_capacity(items.len());
         for (item, got) in items.iter().zip(got) {
             let drawn = draw(&row, item, got, upright);
+            boxes.push(box_round(drawn.centre, item.half, upright));
             match item.number {
                 Some(i) => {
                     if let Some(place) = self.drawn.get_mut(i) {
@@ -651,6 +738,7 @@ impl Rows<'_> {
                 None => self.zeros.push(drawn),
             }
         }
+        boxes
     }
 }
 

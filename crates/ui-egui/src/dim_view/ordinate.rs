@@ -9,7 +9,7 @@ use std::sync::Arc;
 use cad_geom::ordinate::{Drawing, Drawn, Placed, Straight};
 use cad_values::Vec2;
 use egui::{Color32, Galley, Pos2, Rect, Shape, Stroke, vec2};
-use solidcraft_engine::sketch::{Constraint, Sketch, ordinate_layout, ordinate_number};
+use solidcraft_engine::sketch::{Constraint, RowScale, Sketch, ordinate_layout, ordinate_number};
 
 use super::{gap, mm_per_pixel};
 
@@ -19,13 +19,31 @@ pub(crate) const ZERO: &str = "0";
 /// How near straight over its point a dragged number snaps there (screen points).
 const SNAP_PX: f64 = 6.0;
 
+/// The shortest a direction of the sketch is taken to look beside the longer one, and the flattest
+/// the two are taken to cross. Nearly edge-on, sizes that followed the view to the end would grow
+/// without limit, and lines run across the window (#14826).
+const LEAST: f64 = 0.25;
+
+/// How long a pixel is at the sketch point `at` for the level values and for the upright ones.
+fn row_scales(to: impl Fn(Vec2) -> Option<Pos2>, at: Vec2) -> Option<[RowScale; 2]> {
+    let px = mm_per_pixel(&to, at)?;
+    let origin = to(at)?;
+    let [x, y] = [Vec2::X, Vec2::Y].map(|d| to(at + d).map_or(egui::Vec2::ZERO, |p| p - origin));
+    let [level, upright] = [x, y].map(|d| (f64::from(d.length()) * px).clamp(LEAST, 1.0));
+    let square = f64::from(x.length() * y.length());
+    let sine = if square > 0.0 { (f64::from(x.x * y.y - x.y * y.x).abs() / square).clamp(LEAST, 1.0) } else { 1.0 };
+    let lean = (1.0 - sine * sine).sqrt() / sine;
+    let scale = |along: f64, across: f64| RowScale { along: px / (along * sine).max(LEAST), across: px / across, lean };
+    Some([scale(level, upright), scale(upright, level)])
+}
+
 /// The ordinate dimensions of a sketch as laid out for one view.
 #[derive(Default)]
 pub(crate) struct Laid {
     numbers: HashMap<String, Placed>,
     pub zeros: Vec<Drawn>,
-    /// Millimetres a pixel.
-    px: f64,
+    /// How long a pixel is for the level values and for the upright ones.
+    scales: Option<[RowScale; 2]>,
 }
 
 impl Laid {
@@ -40,13 +58,15 @@ impl Laid {
     ) -> Self {
         let sized = members.filter_map(|(sk, c, size)| Some((c.id.clone(), ordinate_number(sk, c, Vec2::ZERO)?, size)));
         let sized: Vec<_> = sized.collect();
-        // One scale for all of them: their rows are shared.
-        let Some(px) = sized.iter().filter_map(|(_, n, _)| mm_per_pixel(&to, n.ends[1])).reduce(f64::max) else { return Self::default() };
-        let half = |size: egui::Vec2| Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
+        // One scale for all of a direction: they share its rows.
+        let larger = |a: RowScale, b: RowScale| RowScale { along: a.along.max(b.along), across: a.across.max(b.across), lean: a.lean.max(b.lean) };
+        let scales = sized.iter().filter_map(|(_, n, _)| row_scales(&to, n.ends[1])).reduce(|[a, b], [c, d]| [larger(a, c), larger(b, d)]);
+        let Some([level, upright]) = scales else { return Self::default() };
+        let half = |size: egui::Vec2| Vec2::new(f64::from(size.x), f64::from(size.y)) * 0.5;
         let (ids, numbers): (Vec<_>, Vec<_>) =
             sized.into_iter().map(|(id, n, size)| (id, cad_geom::ordinate::Number { half: half(size), ..n })).unzip();
-        let Drawing { numbers, zeros } = ordinate_layout(sk, &numbers, half(zero), px);
-        Self { numbers: ids.into_iter().zip(numbers).collect(), zeros, px }
+        let Drawing { numbers, zeros } = ordinate_layout(sk, &numbers, half(zero), level, upright);
+        Self { numbers: ids.into_iter().zip(numbers).collect(), zeros, scales }
     }
 
     pub(crate) fn number(&self, id: &str) -> Option<&Placed> {
@@ -55,7 +75,12 @@ impl Laid {
 
     /// Where a drag of `number` snaps to a straight line.
     pub(super) fn straight(&self, number: &Placed) -> Straight {
-        number.straight(SNAP_PX * self.px)
+        number.straight(SNAP_PX * self.scale(&number.drawn).map_or(0.0, |s| s.along))
+    }
+
+    /// How long a pixel is for `drawn`: a level number reads along the sketch's Y.
+    fn scale(&self, drawn: &Drawn) -> Option<RowScale> {
+        self.scales.map(|[level, upright]| if drawn.reads == Vec2::Y { level } else { upright })
     }
 
     /// Paints `drawn` with its value `galley`, and gives the value's box and the line, on screen.
@@ -74,9 +99,15 @@ impl Laid {
             }
             painter.add(Shape::line(run, Stroke::new(1.0, ink.colour)));
         }
-        let (centre, ahead) = (to(drawn.centre)?, to(drawn.centre + drawn.reads * (20.0 * self.px))?);
-        let text = paint_turned(painter, centre, upright_angle((ahead - centre).angle()), galley, ink);
+        let (centre, angle) = self.stands(drawn, to)?;
+        let text = paint_turned(painter, centre, angle, galley, ink);
         Some((text, line))
+    }
+
+    /// The middle of `drawn`'s value and the angle it reads at, on screen.
+    fn stands(&self, drawn: &Drawn, to: impl Fn(Vec2) -> Option<Pos2>) -> Option<(Pos2, f32)> {
+        let (centre, ahead) = (to(drawn.centre)?, to(drawn.centre + drawn.reads * (20.0 * self.scale(drawn)?.across))?);
+        Some((centre, upright_angle((ahead - centre).angle())))
     }
 }
 
@@ -108,13 +139,19 @@ fn upright_angle(angle: f32) -> f32 {
     }
 }
 
+/// The corners of a box of half size `h` turned by `angle` about its middle `centre`.
+fn turned_box(centre: Pos2, angle: f32, h: egui::Vec2) -> [Pos2; 4] {
+    let turn = egui::emath::Rot2::from_angle(angle);
+    [vec2(-h.x, -h.y), vec2(h.x, -h.y), h, vec2(-h.x, h.y)].map(|v| centre + turn * v)
+}
+
 /// Paints a value turned by `angle` about its middle `centre`, and gives the box round it.
 pub(crate) fn paint_turned(painter: &egui::Painter, centre: Pos2, angle: f32, galley: Arc<Galley>, ink: &Ink<'_>) -> Rect {
     let turn = egui::emath::Rot2::from_angle(angle);
     let h = galley.size() * 0.5 + ink.pad;
-    let corners: Vec<Pos2> = [vec2(-h.x, -h.y), vec2(h.x, -h.y), h, vec2(-h.x, h.y)].into_iter().map(|v| centre + turn * v).collect();
+    let corners = turned_box(centre, angle, h);
     let r = Rect::from_points(&corners);
-    painter.add(Shape::convex_polygon(corners, ink.back, ink.outline));
+    painter.add(Shape::convex_polygon(corners.to_vec(), ink.back, ink.outline));
     let mut text = egui::epaint::TextShape::new(centre + turn * (ink.pad - h), galley, ink.colour);
     text.angle = angle;
     painter.add(text);
@@ -124,6 +161,7 @@ pub(crate) fn paint_turned(painter: &egui::Painter, centre: Pos2, angle: f32, ga
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     /// Text up the screen reads from below whichever way its line runs, without flipping when the
@@ -195,6 +233,46 @@ mod tests {
             }
             seen.push((zoom, rects));
         }
+    }
+
+    /// Whether two turned boxes overlap: no side of either has them wholly on its two sides.
+    fn boxes_touch(a: &[Pos2; 4], b: &[Pos2; 4]) -> bool {
+        let apart = |side: egui::Vec2| {
+            let reach = |c: &[Pos2; 4]| c.map(|p| p.to_vec2().dot(side)).into_iter().fold((f32::MAX, f32::MIN), |(l, h), x| (l.min(x), h.max(x)));
+            let ((a0, a1), (b0, b1)) = (reach(a), reach(b));
+            a1 <= b0 + 0.05 || b1 <= a0 + 0.05
+        };
+        ![a, b].iter().any(|c| apart((c[1] - c[0]).normalized()) || apart((c[3] - c[0]).normalized()))
+    }
+
+    /// Seen at a slant, one direction of the sketch is shorter on screen than the other and the two
+    /// are no longer square, while the values keep their size: none touches another.
+    #[test]
+    fn values_stay_apart_seen_at_a_slant() {
+        let (h, ids) = curved_edge(14);
+        let sk = &h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let size = egui::vec2(38.0, 14.0);
+        let mut touching = Vec::new();
+        for (yaw, pitch) in [(0.0, 90.0), (0.0, 60.0), (0.0, 35.0), (0.0, 20.0), (40.0, 45.0), (-60.0, 30.0), (45.0, 35.0)] {
+            for px in [0.02, 0.1, 0.4] {
+                let ((s, c), up) = (f64::to_radians(yaw).det_sin_cos(), f64::to_radians(pitch).det_sin());
+                let to = |p: Vec2| Some(Pos2::new(((p.x * c - p.y * s) / px) as f32, (-(p.x * s + p.y * c) * up / px) as f32));
+                let laid = Laid::new(sk, sk.constraints.iter().filter(|c| c.ordinate.is_some()).map(|c| (*sk, c, size)), egui::vec2(12.0, 14.0), to);
+                assert_eq!(laid.numbers.len(), ids.concat().len());
+                let numbers = laid.numbers.values().map(|n| (&n.drawn, size)).chain(laid.zeros.iter().map(|z| (z, egui::vec2(12.0, 14.0))));
+                let boxes: Vec<[Pos2; 4]> = numbers
+                    .map(|(drawn, size)| {
+                        let (centre, angle) = laid.stands(drawn, to).unwrap();
+                        turned_box(centre, angle, size * 0.5)
+                    })
+                    .collect();
+                let pairs = boxes.iter().enumerate().map(|(i, a)| boxes[i + 1..].iter().filter(|b| boxes_touch(a, b)).count()).sum::<usize>();
+                if pairs > 0 {
+                    touching.push(format!("yaw {yaw}, pitch {pitch}, {px} mm a pixel: {pairs} pairs"));
+                }
+            }
+        }
+        assert!(touching.is_empty(), "{touching:#?}");
     }
 
     /// A drag moves one value where it goes, in one undo step, and one let go near straight over

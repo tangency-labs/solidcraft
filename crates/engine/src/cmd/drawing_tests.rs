@@ -4142,6 +4142,11 @@ fn sheet_reviewer_reference_dimension_measures_paper_mm_and_tracks_drawing_undo(
     assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch, with_text);
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(reopened.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch, with_text);
+    run(&mut s, "sketch.dimension_style", json!({"dimensions": [dimension_id], "style": "ordinate"}));
+    assert!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.constraints.last().unwrap().ordinate.is_some());
+    assert_eq!((s.undo.len(), s.undo.last().unwrap().part), (steps + 3, Some(drawing)), "the style is the drawing's step too");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch, with_text);
     assert_eq!((&s.doc.params, &s.doc.features), (&source.params, &source.features));
     assert!(Arc::ptr_eq(&s.model.state(), &model));
     assert_eq!(s.evaluations, evaluations);

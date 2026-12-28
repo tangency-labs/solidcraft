@@ -484,11 +484,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionTextResult>)
         .params(concat!("dimension: constraint id or parameter name; at: [x,y] text centre (sketch coordinates) | reset: true (default place)", sketch_target_doc!())),
     CommandSpec::new("sketch.dimension_style", "Dimension Style", crate::checked!("sketch.dimension_style", dimension_style))
+        .in_sketch_part()
         .icon("edit")
         .doc_only()
         .contract(&DIMENSION_STYLE_CONTRACT)
         .output(output_schema_for::<DimensionStyleResult>)
-        .params("sketch?: id|name (default active); dimensions: [constraint id or parameter name, ...]; style: ordinate (the value at the end of one line from the measured point, one 0 for all that start at one place, the lines bent where the values are crowded) | normal → dimensions (ids), style, changed. Shows only; the values stay. Only a horizontal or vertical distance can be ordinate; when one can't, none changes. sketch.dimension_text moves an ordinate value too. One undo step"),
+        .params(concat!("dimensions: [constraint id or parameter name, ...]; style: ordinate (the value at the end of one line from the measured point, one 0 for all that start at one place, the lines bent where the values are crowded) | normal → dimensions (ids), style, changed. Shows only; the values stay. Only a horizontal or vertical distance can be ordinate; when one can't, none changes. sketch.dimension_text moves an ordinate value too. One undo step", sketch_target_doc!())),
     CommandSpec::new("sketch.dimension_tolerance", "Dimension Tolerance", crate::checked!("sketch.dimension_tolerance", dimension_tolerance))
         .icon("edit")
         .doc_only()
