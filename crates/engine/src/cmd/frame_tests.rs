@@ -13636,8 +13636,12 @@ fn end_plate_split_carries_what_is_set_on_the_plates() {
             assert!(s.model.state().body(body).is_some(), "{when}: {body}");
             assert_eq!(s.doc.body_material(body), material, "{when}: {body}");
         }
-        assert_eq!(s.doc.appearances.bodies.keys().collect::<Vec<_>>(), [plate], "{when}");
-        assert_eq!(s.doc.body_masses.keys().collect::<Vec<_>>(), [&fp], "{when}");
+        assert_eq!(
+            s.doc.appearances.bodies.iter().map(|(body, look)| (body.as_str(), look.hex())).collect::<Vec<_>>(),
+            [(plate, "#112233".to_string())],
+            "{when}"
+        );
+        assert_eq!(s.doc.body_masses.iter().map(|(body, mass)| (body.as_str(), *mass)).collect::<Vec<_>>(), [(fp.as_str(), 2.5)], "{when}");
         assert_eq!(s.visibility.hidden_bodies, [plate], "{when}");
         let state = s.model.state();
         let painted = s.doc.face_colors(state.body(plate).unwrap());
@@ -13663,6 +13667,36 @@ fn end_plate_split_carries_what_is_set_on_the_plates() {
     check(&mut s, "EP-1.3", "undone");
     run(&mut s, "edit.redo", json!({}));
     check(&mut s, "EP-2.3", "redone");
+}
+
+/// An end is skipped when an unrelated body made before has the name its plate would get. What is set on that body stays
+/// its own; the moved plate that is built takes its settings along.
+#[test]
+fn end_plate_split_leaves_a_body_that_has_a_new_plates_name_alone() {
+    let mut s = two_posts(tube());
+    run(&mut s, "solid.box", json!({"corner": [600, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "EP-2.3"}));
+    let top = face_pick(&s, "Post", [18.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    let bottom = face_pick(&s, "Post", [18.5, 0.0, 0.0], [0.0, 0.0, -1.0]);
+    let top2 = face_pick(&s, "Post2", [218.5, 0.0, 300.0], [0.0, 0.0, 1.0]);
+    run(&mut s, "frame.end_plate", json!({"faces": [top, bottom, top2], "name": "Plates", "plate": end_plate_80(12.0)}));
+    for (body, material) in [("EP-2.3", "Brass"), ("EP-1.3", "Steel"), ("EP-1.2", "Copper")] {
+        run(&mut s, "material.assign", json!({"bodies": [body], "material": material}));
+    }
+    run(&mut s, "appearance.assign", json!({"bodies": ["EP-2.3"], "color": "#112233"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["EP-1.3"], "color": "#445566"}));
+    run(&mut s, "body.mass", json!({"body": "EP-2.3", "mass": 1.5}));
+    run(&mut s, "body.mass", json!({"body": "EP-1.3", "mass": 2.5}));
+    let r = run(&mut s, "frame.end_plate.split", json!({"feature": "Plates", "ends": [2, 3]}));
+    assert_eq!(r["mark"], "EP-2", "{r}");
+    let state = s.model.state();
+    let named: Vec<_> = state.bodies.iter().filter(|b| b.name == "EP-2.3").collect();
+    assert_eq!(named.len(), 1);
+    assert_ne!(Some(named[0].feature), r["feature"].as_u64(), "the box, not a plate");
+    assert_eq!(s.doc.body_material("EP-2.3"), "Brass");
+    assert_eq!(s.doc.appearances.bodies["EP-2.3"].hex(), "#112233");
+    assert_eq!(s.doc.body_masses["EP-2.3"], 1.5);
+    assert!(state.body("EP-2.2").is_some());
+    assert_eq!(s.doc.body_material("EP-2.2"), "Copper");
 }
 
 #[test]

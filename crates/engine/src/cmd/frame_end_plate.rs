@@ -770,8 +770,10 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(e) = error(s, id).filter(|e| was_failing.as_ref() != Some(e)).or_else(|| error(s, new).filter(|_| was_failing.is_none())) {
         return Err(bad(cmd, e));
     }
-    // Each moved plate's name before and now; one that isn't built has the name it will get.
+    // Each moved plate's name before and now; one that isn't built has the name it will get, unless another
+    // body has that name (the end is skipped for it then): what is set on that body stays its own.
     let built = s.doc.feature(new).map(|f| plates_built(s, f)).unwrap_or_default();
+    let state = s.model.state();
     let (before_names, own_names) = (slots(&f.body_names, true, false), slots(&f.body_names, true, true));
     let plates: BTreeMap<String, String> = before_names
         .into_iter()
@@ -783,6 +785,7 @@ fn split(s: &mut Session, p: &Value) -> Result<Value> {
             let now = built.get(&slot).cloned().unwrap_or_else(|| if own.is_empty() { marked() } else { own });
             (name, now)
         })
+        .filter(|(_, now)| state.body(now).is_none_or(|body| body.feature == new))
         .collect();
     carry_plate_settings(s, (id, new), &plates);
     // The rebuild let go of the plates selected under their old names.
