@@ -1429,7 +1429,21 @@ pub struct BrowserOpacityParams {
     pub paths: Option<PlacementPaths>,
 }
 
-/// What `browser.opacity` returns.
+/// Draw bodies and placements see-through, or as opaque as their appearances say once all of them
+/// are see-through: the ones given, or the selection. The percentages are `browser.opacity`'s.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserSeeThroughParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OpacityBodies")]
+    pub bodies: Option<OpacityBodies>,
+    /// Exact placements, each by its occurrence ids: each with everything in it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PlacementPaths")]
+    pub paths: Option<PlacementPaths>,
+}
+
+/// What `browser.opacity` and `browser.see_through` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserOpacityResult {
     /// What was asked for.

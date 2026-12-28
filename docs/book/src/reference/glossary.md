@@ -445,7 +445,8 @@ How opaque a body or component is drawn in the modelling view, in percent of wha
 says. It changes no appearance, and renders and exports do not use it. Compare *appearance*, whose
 own opacity is part of how the body looks everywhere.
 
-- **In SolidCraft:** **Opacity** in the menus of bodies and components; `browser.opacity`.
+- **In SolidCraft:** **Opacity** in the menus of bodies and components, **Toggle See-Through**; `browser.opacity`,
+  `browser.see_through`.
 - **Don't use:** transparency (the opposite scale), visibility (that is Show/Hide).
 - **Elsewhere:** opacity.
 - **For translators:** in the menus the word is only *Opacity*.

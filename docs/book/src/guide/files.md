@@ -1031,7 +1031,9 @@ its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is loc
 and choose **Unlock**.
 
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
-open **Opacity** and choose a percentage.
+open **Opacity** and choose a percentage. To do it with one key, give the command **Toggle
+See-Through** a key in Preferences → Keyboard Shortcuts: it draws the selected bodies and components
+at 40%, and the next press makes them opaque again.
 
 To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
 enter the real distance between them and click **Calibrate**.

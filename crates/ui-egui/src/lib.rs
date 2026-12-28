@@ -3809,6 +3809,10 @@ impl SolveApp {
             opacity_menu::ask_for_selection(self);
             return;
         }
+        if id == "browser.see_through" {
+            opacity_menu::toggle_see_through(self);
+            return;
+        }
         // Swap Shown and Hidden judges the Origin by what the view shows, which the Origin
         // preference decides while the design keeps no choice of its own.
         if id == "browser.swap_visibility" {

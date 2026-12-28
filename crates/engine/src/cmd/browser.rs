@@ -46,6 +46,7 @@ const ORDER_CONTRACT: TypedContract<BrowserOrderParams> = TypedContract::new();
 const VISIBILITY_CONTRACT: TypedContract<BrowserVisibilityParams> = TypedContract::new();
 const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract::new();
 const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
+const SEE_THROUGH_CONTRACT: TypedContract<crate::schema::browser::BrowserSeeThroughParams> = TypedContract::new();
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
 const ISOLATE_CONTRACT: TypedContract<crate::schema::browser::BrowserIsolateParams> = TypedContract::new();
 const SWAP_CONTRACT: TypedContract<crate::schema::browser::BrowserSwapParams> = TypedContract::new();
@@ -219,6 +220,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         "percent: 0..100 (a whole number; 0 is not drawn, 100 is as the appearance says); bodies?: [body names] and/or paths?: [[occurrence ids]] (exact placements, \
          each with everything in it). How opaque they are drawn in the modelling view: their appearances stay as they are, and renders and exports don't use it. \
          A body's percentage, those of the placements above it and its appearance's opacity multiply. Saved with the design and undone like browser.visibility",
+    ),
+    CommandSpec::new("browser.see_through", "Toggle See-Through", crate::checked!("browser.see_through", see_through))
+        .icon("style_translucent")
+        .contract(&SEE_THROUGH_CONTRACT)
+        .output(output_schema_for::<BrowserOpacityResult>)
+        .params(
+        "bodies?: [body names] and/or paths?: [[occurrence ids]]; without either, the selection: the selected components' placements and the selected \
+         bodies, also those of the selected faces, edges and vertices (nothing selected is an error). Draws what is opaque of them at 40%, as \
+         browser.opacity does; when all of them are see-through already, puts them back to 100%, with the placements above that made them so. \
+         → percent: what was set, 40 or 100; changed: how many bodies and placements it was set for",
     ),
     CommandSpec::new("occurrence.enable", "Enable/Disable", crate::checked!("occurrence.enable", enable_occurrences))
         .icon("eye")
@@ -2003,14 +2014,11 @@ fn folder_scope(s: &Session, scope: &str) -> Option<(u64, Vec<u64>)> {
     (spelt == scope).then(|| s.occurrence_placement(&path).ok().map(|p| (p.component, path))).flatten()
 }
 
-/// `browser.opacity`: how opaque bodies and placements are drawn, apart from their appearances.
-fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "browser.opacity";
-    let percent = p
-        .get("percent")
-        .and_then(crate::schema::browser::opacity_percent)
-        .ok_or_else(|| bad(cmd, "`percent` must be a whole number from 0 to 100"))?;
-    // Every target is found before anything changes.
+/// The percentage `browser.see_through` gives what is opaque.
+const SEE_THROUGH: u8 = 40;
+
+/// The `bodies` and `paths` a display opacity command names, each of which must exist.
+fn opacity_targets(s: &mut Session, p: &Value, cmd: &str) -> Result<(Vec<String>, Vec<Vec<u64>>)> {
     let bodies = match p.get("bodies") {
         None => Vec::new(),
         Some(list) => crate::schema::browser::opacity_bodies(list).ok_or_else(|| bad(cmd, "`bodies` must list 1..10000 body names"))?,
@@ -2019,9 +2027,6 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
         Some(list) => placement_paths(s, list, cmd)?,
     };
-    if bodies.is_empty() && paths.is_empty() {
-        return Err(bad(cmd, "give `bodies`, `paths` or both"));
-    }
     if !bodies.is_empty() {
         let world = s.world_state()?;
         let known: HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
@@ -2029,11 +2034,16 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("no body `{unknown}`")));
         }
     }
+    Ok((bodies, paths))
+}
+
+/// Draw `bodies` and `paths` at `percent`, and answer for `cmd`.
+fn set_opacity(s: &mut Session, cmd: &str, percent: u8, bodies: &[String], paths: &[Vec<u64>]) -> Result<Value> {
     let mut next = (*s.visibility.opacity).clone();
-    for body in &bodies {
+    for body in bodies {
         next.set_body(body, percent);
     }
-    for path in &paths {
+    for path in paths {
         next.set_placement(path, percent);
     }
     if next.len() > solidcraft_doc::MAX_PLACEMENTS {
@@ -2046,6 +2056,61 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let opacity = OpacityState::from(&*s.visibility.opacity);
     reply(cmd, BrowserOpacityResult { percent, changed: bodies.len().saturating_add(paths.len()), opacity, param_warnings: Vec::new() })
+}
+
+/// `browser.see_through`: the targets, or the selection, see-through, or opaque again once all of
+/// them are see-through (#42624).
+fn see_through(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.see_through";
+    let (mut bodies, mut paths) = opacity_targets(s, p, cmd)?;
+    if bodies.is_empty() && paths.is_empty() {
+        // Select All's whole-body scope counts as its bodies.
+        for item in s.selected_items()?.iter() {
+            if let crate::Sel::Occurrence { path } = item {
+                paths.push(path.clone());
+            } else if let Some(name) = item.body_name().filter(|name| !bodies.iter().any(|b| b == name)) {
+                bodies.push(name.to_owned());
+            }
+        }
+        // A selected placement stands for the bodies in it.
+        for path in &paths {
+            let held = s.occurrence_bodies_shared(path, true)?;
+            bodies.retain(|b| !held.contains(b));
+        }
+    }
+    if bodies.is_empty() && paths.is_empty() {
+        return Err(bad(cmd, "select a body or component to make see-through"));
+    }
+    let (clear_bodies, opaque_bodies): (Vec<_>, Vec<_>) = bodies.into_iter().partition(|b| s.display_opacity(b) < 1.0);
+    let (clear_paths, opaque_paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| s.visibility.opacity.placement_factor(p) < 1.0);
+    if !opaque_bodies.is_empty() || !opaque_paths.is_empty() {
+        return set_opacity(s, cmd, SEE_THROUGH, &opaque_bodies, &opaque_paths);
+    }
+    // What makes a target see-through can be a placement above it.
+    let mut placements = Vec::new();
+    for set in s.visibility.opacity.placements() {
+        let above = clear_paths.iter().any(|p| p.starts_with(&set.path));
+        if above || (!clear_bodies.is_empty() && s.occurrence_bodies_shared(&set.path, true)?.iter().any(|b| clear_bodies.contains(b))) {
+            placements.push(set.path);
+        }
+    }
+    let own: Vec<String> = clear_bodies.into_iter().filter(|b| s.visibility.opacity.body(b) < solidcraft_doc::display_opacity::OPAQUE).collect();
+    set_opacity(s, cmd, solidcraft_doc::display_opacity::OPAQUE, &own, &placements)
+}
+
+/// `browser.opacity`: how opaque bodies and placements are drawn, apart from their appearances.
+fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.opacity";
+    let percent = p
+        .get("percent")
+        .and_then(crate::schema::browser::opacity_percent)
+        .ok_or_else(|| bad(cmd, "`percent` must be a whole number from 0 to 100"))?;
+    // Every target is found before anything changes.
+    let (bodies, paths) = opacity_targets(s, p, cmd)?;
+    if bodies.is_empty() && paths.is_empty() {
+        return Err(bad(cmd, "give `bodies`, `paths` or both"));
+    }
+    set_opacity(s, cmd, percent, &bodies, &paths)
 }
 
 /// The placements a `paths` parameter lists, each of which must exist.
@@ -9769,6 +9834,40 @@ mod tests {
         // Show All is about what is hidden.
         run(&mut s, "browser.visibility", json!({"folder": "all", "visible": true}));
         assert_eq!(opacity_of(&s, "Root"), 0.0);
+    }
+
+    /// #42624: the key makes what is opaque of the selection see-through, and all of it opaque again
+    /// once all of it is see-through.
+    #[test]
+    fn see_through_goes_on_and_off_for_the_selection() {
+        let (mut s, first, second) = placed_twice();
+        let body = |name: &str| crate::Sel::Face { body: name.into(), index: 0, point: Default::default() };
+        s.clear_selection();
+        assert!(s.execute("browser.see_through", &json!({})).is_err(), "nothing selected");
+        let steps = s.undo.len();
+        s.selection = vec![crate::Sel::Occurrence { path: second.clone() }, body("Root"), body(COPY)];
+        let reply = run(&mut s, "browser.see_through", json!({}));
+        assert_eq!((reply["percent"].clone(), reply["changed"].clone()), (json!(40), json!(2)), "{reply}");
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [1.0, 0.4, 0.4]);
+        assert_eq!(s.undo.len(), steps + 1);
+        // One that is opaque joins the others, which stay as they are.
+        run(&mut s, "browser.opacity", json!({"percent": 70, "bodies": ["Root"]}));
+        s.selection = vec![crate::Sel::Occurrence { path: first }, body("Root")];
+        run(&mut s, "browser.see_through", json!({}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.4, 0.4, 0.7]);
+        let reply = run(&mut s, "browser.see_through", json!({}));
+        assert_eq!((reply["percent"].clone(), reply["changed"].clone()), (json!(100), json!(2)), "{reply}");
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [1.0, 0.4, 1.0]);
+        // A body that is see-through through its component comes back with it, not fainter still.
+        s.selection = vec![body(COPY)];
+        run(&mut s, "browser.see_through", json!({}));
+        assert!(s.visibility.opacity.is_empty());
+        // The targets can be named, whatever is selected; so can a component around them.
+        run(&mut s, "browser.see_through", json!({"paths": [[second[0]]]}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.4, 0.4, 1.0]);
+        run(&mut s, "browser.see_through", json!({"paths": [second]}));
+        assert!(s.visibility.opacity.is_empty());
+        assert!(s.execute("browser.see_through", &json!({"bodies": ["Nope"]})).is_err());
     }
 
     #[test]
