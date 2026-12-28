@@ -4536,15 +4536,15 @@ fn wire_lengths(s: &Session) -> Vec<f64> {
 /// face's edge, the circle's start and the bore's seam cut the projection into pieces, and each was
 /// judged by its middle: the ones that lie behind the outer wall there were left out without a word.
 /// The first is the issue's, 6.84 of 45.21 mm; its mirror image, which starts at the other end, kept
-/// 34.80. Each lands whole, as one curve and with nothing reported.
+/// 21.04. Each lands whole, as one curve and with nothing reported.
 #[test]
 fn project_to_surface_keeps_a_curve_whole_that_a_wall_hides_in_part() {
-    let issue = [22.396, 5.306, 6.241];
-    let mirrored = [-22.396, 5.306, 6.241];
+    let issue = [-22.396, 5.306, 6.241];
+    let mirrored = [22.396, 5.306, 6.241];
     for (tube, circle, y) in [
         ([37.283, 29.283], issue, 29.3),
         ([37.283, 29.283], mirrored, 29.3),
-        ([37.283, 29.283], issue, 31.0),
+        ([37.283, 29.283], mirrored, 31.0),
         // cut off by the top edge, on either side
         ([37.0, 30.0], [-22.0, 47.0, 6.0], 30.5),
         ([37.0, 30.0], [22.0, 47.0, 6.0], 30.5),
