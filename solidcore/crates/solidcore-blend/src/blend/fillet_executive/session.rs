@@ -633,6 +633,9 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::set_roll_over_pass`]), and its vertices V, the corners where the
     /// concave chain meets the cliff (empty: not the second pass).
     roll_over_ends: Vec<VertexId>,
+    /// Not upstream (#36542): what the rails' classifications read of the target's faces, kept
+    /// from one rail to the next while the target is not written.
+    rail_faces: crate::query::face::p2::FaceClassifyCaches,
     /// Not upstream (T-4583): the rounds of several whose rail rolls over onto a face that no
     /// face at an open end of their edge meets, each with the largest radius that rolls no rail
     /// (`tangent_rollover::rolled_end_unbuilt`); refused by
@@ -2472,6 +2475,7 @@ impl<'target> FilletSession<'target> {
                 past_walls: PastWalls::Allowed,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
+                rail_faces: crate::query::face::p2::FaceClassifyCaches::default(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 narrowing_walls_gap: None,
@@ -8156,6 +8160,8 @@ impl SessionObjects<'_> {
 /// them.
 struct SessionRollOver<'a> {
     corners: &'a mut [FilletCorner],
+    /// What the rails' classifications keep of the target's faces ([`classification::classify_rail`]).
+    faces: &'a mut crate::query::face::p2::FaceClassifyCaches,
     executive: &'a FilletExecutive<FilletObject>,
     /// Not upstream (#29742): the session's extended surfaces of the original faces, for the
     /// corners the rollover's recovery reads (an End's rail end found again on its end
@@ -8192,8 +8198,7 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
             crate::blend::fillet_classification::FilletClassObject,
         >,
     ) -> Result<()> {
-        self.classification()
-            .classify(k, target, pseudo, face, class)
+        classification::classify_rail(k, target, pseudo, face, class, self.faces)
     }
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
@@ -8309,6 +8314,7 @@ impl RailClassificationAccess<FilletObject> for SessionObjects<'_> {
         });
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: extended.as_ref(),
         };
@@ -8592,6 +8598,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -8622,6 +8629,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -8685,6 +8693,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -13953,6 +13962,7 @@ mod rails_fit_seam_tests {
             let tolerance = live_solver_ops(live).solver().approx_tol_3d;
             let mut context = SessionRollOver {
                 corners: &mut objects.corners,
+                faces: &mut objects.rail_faces,
                 executive: &s.executive,
                 extended: None,
             };
