@@ -787,13 +787,31 @@ fn a_tongue_bent_up_from_an_opening_is_recognized() {
     assert!(rel(volume(&mut s) / 2.0, area) < 1e-9, "flat {} vs {area}", volume(&mut s) / 2.0);
 }
 
+/// The tongue of `a_tongue_bent_up_from_an_opening_is_recognized`, recognized and saved by 0.75.0
+/// with two reliefs, 2 x 1 x T each, beside its bend: it opens as saved, says that it came out
+/// differently, and Undo shows it without them.
+#[test]
+fn a_recognized_tongue_saved_with_reliefs_opens_as_saved_and_says_it_changed() {
+    let solid = 100.0 * 60.0 * 2.0 - 27.0 * 24.0 * 2.0 + std::f64::consts::PI / 4.0 * (4.0 * 4.0 - 2.0 * 2.0) * 20.0 + 2.0 * 20.0 * 20.0;
+    let saved = solid - 2.0 * 2.0 * 1.0 * 2.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-recognized-tongue-relief-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "opened as saved: {} vs {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {} vs {saved}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), solid) < 1e-9, "rebuilt: {} vs {solid}", volume(&mut s));
+}
+
 /// A tongue with a rounded end, bent up from the edge of an opening (#11903): a 70 x 110 plate 2
 /// thick with a 40 x 55 opening, and a tongue 36 wide bent up 90° (R 2) from the opening's edge,
 /// 40 high, its top corners rounded R 13. Under a rule of its own T 2 and R 2 (K 0.44, reliefs
 /// 2 x 1) it folds back up where the body has it, as the same tongue with square corners does: the
 /// solid is kept as it is (the opening's edge runs along the start of the bend, so no relief is
-/// cut), one bend, 90°, 36 long, standing 40 high, and the flat is the plate, 70 x 110, with one cut-out, the opening less the tongue laid
-/// flat in it, 36 x (36 + BA) less its rounded corners. The rounds put the tongue's face before
+/// cut), one bend, 90°, 36 long, standing 40 high, and the flat is the plate, 70 x 110, with one
+/// cut-out, the opening less the tongue laid flat in it, 36 x (36 + BA) less its rounded corners. The rounds put the tongue's face before
 /// the plate's in the body's faces, so the tongue is the bend's `a` panel; read off it by how far
 /// the plate reaches (on past the tongue's face both ways round the opening, furthest beyond it),
 /// the bend turned away from the material, and Recognize refused: "the sheet folds face 1
