@@ -53,7 +53,7 @@ use crate::blend::fillet_solver::p1::{
     FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
-use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
+use crate::blend::fillet_tangent_rollover::{planar_section, tangent_rollover_supports, Rollover};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
@@ -4788,14 +4788,7 @@ fn crossed_contacts(
     ) else {
         return Ok(None);
     };
-    let Some(section) = crate::blend::fillet_tangent_rollover::planar_section(
-        k,
-        b,
-        link.edge,
-        link.faces,
-        link.offsets,
-    )?
-    else {
+    let Some(section) = planar_section(k, b, link.edge, link.faces, link.offsets)? else {
         return Ok(None);
     };
     let mut plan = [None, None];
