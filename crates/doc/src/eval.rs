@@ -20166,9 +20166,7 @@ pub fn edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Ve
 /// As [`edge_names_for`], retaining a surviving edge's own source faces across face merges.
 /// Fillet, Chamfer and Dogbone capture these names; surface references keep the result's faces.
 pub fn blend_edge_names_for(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<String> {
-    picked_edge_names(st, body, pts, |b, all, edge| {
-        all.before_merge(b).get(edge).and_then(Option::as_ref).or_else(|| all.names.get(edge)).cloned()
-    })
+    picked_edge_names(st, body, pts, |b, all, edge| all.before_merge(b).get(edge).and_then(Option::as_ref).or_else(|| all.names.get(edge)).cloned())
 }
 
 fn picked_edge_names(
