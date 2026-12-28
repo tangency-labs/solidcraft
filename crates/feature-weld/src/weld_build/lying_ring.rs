@@ -324,7 +324,8 @@ fn bead(s: &WeldSettings, parts: &[(&str, &Body)], ring: &Lying, side: f64, seco
         None => vec![ring.carried(&section, [0.0, 1.0]).ok_or_else(failed)?],
         Some(row) => {
             let mut told = Vec::new();
-            let laid = row_spans(&row, length, 1, &mut told)?;
+            let mut laid = row_round(&row, length, true, 1, &mut told)?;
+            crate::weld_fillet::on_over_start(&row, length, 1, &mut laid, &mut told);
             if s.extent.is_some() {
                 let points = (0..=36).map(|k| length * f64::from(k) / 36.0).map(|run| (run, at(run))).collect();
                 notices.push(WeldNotice::PathCourse { points });

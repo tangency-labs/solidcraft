@@ -199,6 +199,8 @@ mod tests {
                 "filler",
                 "finishing",
                 "flip_up",
+                "from",
+                "fuse",
                 "fusion_depth",
                 "fusion_shape",
                 "groove",
@@ -250,6 +252,7 @@ mod tests {
                 "tail_text",
                 "tangent_chain",
                 "three_sides",
+                "to",
                 "tolerances",
                 "treatment",
                 "weld_code",
@@ -1577,6 +1580,14 @@ pub struct WeldCreateParams {
     /// welds along one run. Omitted: the whole path.
     #[serde(default)]
     pub extent: Option<[LengthExpr; 2]>,
+    /// What the weld runs from: a face, a corner of a part or a plane, which it follows. It takes the place
+    /// of extent's start. On its own, with no extent, the weld runs on to its path's end.
+    #[serde(default)]
+    pub from: Option<WeldLimitParams>,
+    /// What the weld runs to, alike: it takes the place of extent's length. With from, the weld lies between
+    /// the two in either order; round a closed path it runs from the first on to the second.
+    #[serde(default)]
+    pub to: Option<WeldLimitParams>,
     /// Lengths of the intermittent row (spans) set on their own or left out, each by its number
     /// in the row (1 the first from the weld's start). Omitted: the row as laid.
     #[serde(default)]
@@ -1943,6 +1954,37 @@ pub struct WeldSectionParams {
     pub skip: Option<bool>,
 }
 
+/// What a weld runs from or to: one of a face (with body and index), a point (a corner of a part) and a
+/// plane. A flat face limits by its whole plane, a curved one where the path meets it, a corner at the
+/// place of the path nearest it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldLimitParams {
+    /// Point on the face in mm; requires body and index. Of several places the path crosses the face, the
+    /// one nearest this point is meant.
+    #[serde(default)]
+    pub face: Option<Point3>,
+    /// A corner of a part in mm; body names the part where several meet there.
+    #[serde(default)]
+    pub point: Option<Point3>,
+    /// The part's name.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Zero-based exact face index.
+    #[serde(default)]
+    pub index: Option<usize>,
+    /// XY, XZ, YZ or a construction plane, by name.
+    #[serde(default)]
+    pub plane: Option<String>,
+    /// The construction plane's feature id, where several have its name.
+    #[serde(default)]
+    pub feature: Option<u64>,
+    /// How much is left unwelded between the limit and the weld, along the path; below 0 the weld goes past
+    /// it (Extrude's To offset is the other way round). Default: 0.
+    #[serde(default)]
+    pub offset: Option<LengthExpr>,
+}
+
 /// One corner of the weld's path turned on its own, against `corners` (clicked in the Weld
 /// panel's preview).
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2161,6 +2203,20 @@ pub struct WeldCreated {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Save a new weld on another joint with the settings of an existing one.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldLikeParams {
+    /// The weld whose settings are taken.
+    pub id: u64,
+    /// The new weld's joint, as weld.create's picks.
+    #[serde(default)]
+    pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
+    /// The new floating weld's path, as weld.create's.
+    #[serde(default)]
+    pub path: Option<WeldPathParams>,
+}
 /// Remove one saved weld graphic.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2199,6 +2255,10 @@ pub struct WeldEditParams {
     #[serde(default)]
     #[schemars(length(max = 7))]
     pub clear: Vec<String>,
+    /// Each weld takes over the size that fits, where it is drawn smaller than asked, has joints left out for its size or
+    /// its face laid lower (weld.status says so in `notices`). The others keep theirs, and so does a weld that does not build.
+    #[serde(default)]
+    pub fit: bool,
 }
 /// The welds edited.
 #[derive(Debug, Serialize, JsonSchema)]

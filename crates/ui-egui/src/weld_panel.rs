@@ -5,6 +5,8 @@ use cad_geom::det::DetMath;
 use egui::{Rect, Ui};
 use solidcraft_theme::Tokens;
 
+#[path = "weld_panel/limits.rs"]
+pub(crate) mod limits;
 #[path = "weld_panel_sections.rs"]
 mod sections;
 #[path = "weld_panel/symbol.rs"]
@@ -316,6 +318,8 @@ pub struct WeldPanelState {
     pub extent: bool,
     pub extent_start: String,
     pub extent_length: String,
+    /// What it runs from and to (W32), each in place of the number typed there.
+    pub limits: limits::LimitPicks,
     /// The length of the weld's path (mm), as its preview's builder tells it; none before a
     /// preview, or where the builder does not tell it.
     pub path_length: Option<f64>,
@@ -654,6 +658,7 @@ impl Default for WeldPanelState {
             extent: false,
             extent_start: "0".into(),
             extent_length: "100".into(),
+            limits: Default::default(),
             path_length: None,
             path_closes: false,
             fit_when_told: false,
@@ -1372,7 +1377,8 @@ impl WeldPanelState {
     /// Tangent Chain brought were built, it kept the first edge's length (B9-U3).
     pub fn path_told(&mut self, path: Option<f64>) {
         let whole = |old: f64| self.extent && self.extent_from() <= 0.0 && self.extent_length == self.shown(old);
-        let follows = self.path_length.is_some_and(whole);
+        // (between limits the preview's own numbers are filled in: `limits_told`)
+        let follows = !self.limits.any() && self.path_length.is_some_and(whole);
         self.path_length = path;
         if let Some(path) = path.filter(|_| follows) {
             self.cover_length(path, path);

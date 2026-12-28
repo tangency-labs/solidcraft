@@ -83,7 +83,16 @@ fn runs_along(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
 /// `s` without its From/To and intermittent lengths: the weld whole. Its start is kept where its
 /// two ends differ: it says which is which.
 pub(super) fn whole_of(s: &WeldSettings) -> WeldSettings {
-    let mut whole = WeldSettings { extent: None, spans: None, staggered: false, sections: Vec::new(), near_way: None, near_ways: None, ..s.clone() };
+    let mut whole = WeldSettings {
+        extent: None,
+        other_extent: None,
+        spans: None,
+        staggered: false,
+        sections: Vec::new(),
+        near_way: None,
+        near_ways: None,
+        ..s.clone()
+    };
     let [first, last] = super::end_shapes(s);
     if first == last {
         whole.picks.remove("start");
@@ -421,7 +430,13 @@ fn cut(s: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curved: bool)
         _ => None,
     });
     // (an edge weld has one row of lengths for both its sides, told once)
-    let mut far = one(&side("other"), shift, !cap, from);
+    let mut behind = WeldSettings { near_way: super::other_side::way_round(&near.notices), ..side("other") };
+    behind.near_ways = super::other_side::ways_round(&near.notices).or_else(|| course_ways(&side("arrow"), parts, task, curved, &near.notices));
+    let mut far = one(&behind, shift, !cap, from);
+    // (a From/To typed for both: beside each other round a ring too)
+    if let Some(turned) = far.as_ref().ok().and_then(|far| super::limits::turned_behind(&behind, &near.notices, &far.notices)) {
+        far = one(&turned, shift, !cap, from);
+    }
     // (its lengths do not come clear of a tight bend: both sides smaller and told, not this one alone)
     if matches!(&far, Err(why) if not_cut(why)) && super::tight_bends::cut_from_whole(s, parts) {
         return Err(NOT_CUT);
@@ -1122,6 +1137,15 @@ pub struct SideLengths {
 /// spot, a plug, a relief filled), nor where what is laid cannot be told apart: a wrong length in
 /// the list is worse than none.
 pub fn side_lengths(s: &WeldSettings, parts: &[(&str, &Body)], built: &BuiltWeld) -> SideLengths {
+    // (between limits, the From/To they measured)
+    let (extent, other_extent) = (super::laid_extent(s, &built.notices), super::behind_measured(&built.notices));
+    let s = &WeldSettings { extent, other_extent, ..s.clone() };
+    // (the arrow side not laid: the other one is the weld's only side)
+    if built.notices.iter().any(super::other_side::arrow_lost)
+        && let Some((_, other)) = halves(s, parts).or_else(|| s.sides_alone())
+    {
+        return side_lengths(&other, parts, built);
+    }
     // (a surfacing layer lies along no joint: the length told is one of its rows')
     if s.weld_type == "surfacing" {
         return SideLengths { joint: [None; 2], deposited: [None; 2] };
@@ -1448,7 +1472,7 @@ fn rows_deposited(s: &WeldSettings, built: &BuiltWeld, joint: [Option<f64>; 2]) 
             _ => false,
         })
     };
-    joint.map(|joint| {
+    [(joint[0], [start, length]), (joint[1], s.other_extent.unwrap_or([start, length]))].map(|(joint, [start, length])| {
         let joint = joint.filter(|&j| one_path(j))?;
         Some(if stops { length.min(joint - start).max(0.0) } else { length.min(joint) })
     })
@@ -1504,6 +1528,35 @@ fn read_along(path: &Path, bodies: &[Body]) -> f64 {
     // (each lump: one body may lie on both sides of an opening)
     let lumps: Vec<Body> = bodies.iter().flat_map(|b| b.lumps().ok().filter(|l| !l.is_empty()).unwrap_or_else(|| vec![b.clone()])).collect();
     merged(lumps.iter().filter_map(stretch).collect()).iter().map(|[lo, hi]| hi - lo).sum()
+}
+
+/// The ends of the courses the weld `s`, built whole as `built`, runs along; a closed one has none.
+pub(super) fn ends(s: &WeldSettings, parts: &[(&str, &Body)], built: &BuiltWeld) -> Vec<[f64; 3]> {
+    let paths = paths(s, parts, &WeldEdit::default().next_task(), false, built);
+    // (and where it stops at a hole or a notch)
+    let stops = paths.iter().flat_map(|p| p.open.iter().flatten().map(|&s| p.at(s)));
+    paths.iter().filter(|p| !p.closed).flat_map(|p| [p.at(0.0), p.at(p.length())]).chain(stops).collect()
+}
+
+/// The runs apart the weld `s`, laid whole as `built`, has, each from the end its From/To starts at: the one nearest `first`,
+/// where the first one's does. `None` where one of them bends, or they are not the ones its builder told of.
+pub(super) fn straight_runs(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    built: &BuiltWeld,
+    first: [f64; 3],
+) -> Option<Vec<Vec<cad_geom::places::Along>>> {
+    let told: &Vec<f64> = built.notices.iter().find_map(|n| if let WeldNotice::JointPaths { lengths, .. } = n { Some(lengths) } else { None })?;
+    let runs = paths(s, parts, &WeldEdit::default().next_task(), false, built);
+    let long: f64 = runs.iter().map(Path::length).sum();
+    if runs.len() != told.len() || (long - told.iter().sum::<f64>()).abs() > TOUCH {
+        return None;
+    }
+    let run = |path: &Path| {
+        let path = path.started_at(None, Some(first));
+        (!path.closed && path.open.is_empty() && path.straight()).then(|| vec![(0.0, path.at(0.0)), (path.length(), path.at(path.length()))])
+    };
+    runs.iter().map(run).collect()
 }
 
 /// The courses the weld `s`, built whole as `built`, runs along, as the Weld panel is told them: for a builder that
@@ -2234,6 +2287,92 @@ fn shares(along: &[(usize, [f64; 2], bool)], path: &Path, k: usize, [from, to]: 
     out
 }
 
+/// The lengths of a fillet across a gap ([`on_joints`]).
+pub(super) struct OnJoints {
+    /// Each length: the stretches it takes, in order along it (a stretch's place among all the joints', and from
+    /// where to where on it as fractions, the way the length runs), and its end shapes. None for a weld built whole.
+    pub(super) lengths: Vec<(Vec<(usize, [f64; 2])>, [End; 2])>,
+    /// What the Weld panel is told of the path and its lengths.
+    pub(super) notices: Vec<WeldNotice>,
+    /// The start chosen afresh, for the weld to save.
+    pub(super) start: Option<WeldPick>,
+}
+
+/// The lengths of the fillet `s` across a gap between the two parts `order` names, along the joints `joints`, each its stretches
+/// with an opening between each two, whose faces' planes meet along `roots`. Its builder makes each length of its own stretches, as it
+/// makes the whole bead: a corner is wrapped only where a length runs round it (W511). `shift` and `second` as
+/// [`row_of`]'s.
+///
+/// # Errors
+/// [`NO_COURSE`] for joints of no length, [`row_round`]'s, and the refusal of lengths that all lie over an opening.
+pub(super) fn on_joints(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    order: &[usize],
+    joints: &[Vec<FoundJoint>],
+    roots: &[Vec<[[f64; 3]; 2]>],
+    shift: f64,
+    second: bool,
+) -> Result<OnJoints> {
+    // (a notch that cuts a joint in two, faces and all, is no end of the path either: a lap's edge, W677)
+    let over = |(own, joint): (&Vec<[[f64; 3]; 2]>, &Vec<FoundJoint>)| {
+        let (part, edge) = joint.first()?.edge;
+        Some(Piece(Piece::line(own.first()?[0], own.last()?[1])?.0, order.get(part).map(|&part| (part, edge))))
+    };
+    let paths = over_notches(roots.iter().zip(joints).filter_map(over).collect(), Some(parts));
+    if row_of(s, shift, second).is_none() {
+        let mut notices = lengths_told(&paths);
+        notices.extend(paths.iter().map(|path| WeldNotice::PathCourse { points: path.points.clone() }));
+        return Ok(OnJoints { lengths: Vec::new(), notices, start: None });
+    }
+    let main = paths.first().ok_or(NO_COURSE)?;
+    let ends = [main.at(0.0), main.at(main.length())];
+    // (the path runs a gap off the part's own edge: the end of that edge says which face a start is on)
+    let foot = |p: [f64; 3]| {
+        let ends = roots.iter().flatten().zip(joints.iter().flatten()).flat_map(|(root, joint)| [0, 1].map(|i| (far(root[i], p), joint.path[i])));
+        ends.min_by(|a, b| a.0.total_cmp(&b.0)).map_or(p, |end| end.1)
+    };
+    let chosen = if s.picks.contains_key("start") { None } else { start_between(s, parts, main.closed, ends.map(foot)) };
+    let mut start = picked(&starting_at(s, chosen.as_ref()), "start", parts)?.into_iter().next();
+    if let Some(p) = &mut start
+        && !p.edge
+        && !main.closed
+        && let Some((_, body)) = parts.get(p.part)
+    {
+        let index = p.index;
+        match ends.map(|end| body.point_lies_on_face(index, foot(end).into(), TOUCH).ok().flatten().is_some()) {
+            [true, false] => p.at = Some(ends[0]),
+            [false, true] => p.at = Some(ends[1]),
+            _ => {}
+        }
+    }
+    let start = start.as_ref().and_then(|p| Some((parts.get(p.part)?.1, p)));
+    let laid = placement(s, &paths, start, first_pick(s, parts), shift, second)?;
+
+    let read = |root: &[[f64; 3]; 2]| lying_on(&laid.paths, [root[0], openings::between(*root, 0.5), root[1]]);
+    let along = roots.iter().flatten().map(read).collect::<Option<Vec<_>>>().ok_or(NO_COURSE)?;
+    let (mut lengths, mut asked, mut metal) = (Vec::new(), 0.0, Vec::new());
+    for (&(k, span), &ends) in laid.spans.iter().zip(&laid.ends) {
+        let Some(path) = laid.paths.get(k) else { continue };
+        asked += span[1] - span[0];
+        // (all the way round: the joints whole, not one of them in two at the start)
+        let round = path.closed && span[1] - span[0] >= path.length() - 1e-6;
+        let whole = |(joint, &(_, [a, b], _)): (usize, &(usize, [f64; 2], bool))| Share { place: a, long: b - a, joint, on: [0.0, 1.0] };
+        let mut own: Vec<Share> =
+            if round { along.iter().enumerate().filter(|(_, at)| at.0 == k).map(whole).collect() } else { shares(&along, path, k, span) };
+        own.sort_by(|a, b| a.place.total_cmp(&b.place));
+        metal.extend(own.iter().map(|one| JointRead { ends: [path.at(one.place), path.at(one.place + one.long)], length: one.long }));
+        // (all of it over an opening: told below)
+        if !own.is_empty() {
+            lengths.push((own.iter().map(|one| (one.joint, one.on)).collect(), ends));
+        }
+    }
+    let stops = openings::told(1, asked, &metal)?;
+    let mut notices = path_told(s, &laid.paths, laid.sections, laid.told, second);
+    notices.extend(stops.map(WeldNotice::Fillet));
+    Ok(OnJoints { lengths, notices, start: chosen })
+}
+
 /// The lengths `spans` of a fillet round a bend tighter than its leg, each of its own stretches of the beads
 /// of `joints`: cut out of the whole bead, a length that ends just before such a bend is cut lengthwise through
 /// the next wall's bead, and keeps a strip of it (W507). `None` where the joints are not the whole of `paths`.
@@ -2327,7 +2466,13 @@ fn placement(
             && let [one] = &mut laid[..]
         {
             one.span = [row.offset / length, (row.offset + row.length.min(length)) / length];
-            said.clear();
+            // (one typed longer than once round stays told)
+            if row.length <= length + 1e-5 {
+                said.clear();
+            }
+        }
+        if path.closed && s.spans.is_some() {
+            crate::weld_fillet::row_over_start(&own, length, k + 1, &mut laid, &mut said);
         }
         if s.spans.is_some() {
             told.extend(said.into_iter().map(WeldNotice::Fillet));

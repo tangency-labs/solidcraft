@@ -596,6 +596,7 @@ impl WeldSettings {
         {
             other.penetration = "partial".to_owned();
         }
+        s.extent = crate::weld_build::laid_extent(self, notices);
         self.tacks_counted(&mut s, notices);
         self.spots_there(&mut s, notices);
         // (spots along a seam that stand apart, but in no one row its sign could count: said in the tail)
@@ -748,6 +749,15 @@ impl WeldSettings {
             && let (Some(side), Some(sized)) = (symbol.other_side.as_mut(), sized.other_side)
         {
             side.size = sized.size;
+        }
+        // (limits end each side where they meet its own path: another length there, W32)
+        if let Some([_, laid]) = crate::weld_build::behind_measured(notices)
+            && self.spans.is_none()
+            && self.other_row().is_none()
+            && let Some(other) = symbol.other_side.as_mut()
+        {
+            let whole = crate::weld_build::side_paths(notices).get(1).is_some_and(|path| laid >= path - TOUCH);
+            other.length_mm = (!whole).then_some(laid);
         }
         if let Some([_, (_, all)]) = self.uneven_rows(notices)
             && self.both_sides

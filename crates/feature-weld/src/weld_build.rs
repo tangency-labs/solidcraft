@@ -93,7 +93,20 @@ mod gapped;
 mod heels;
 mod hem;
 mod interface;
-mod gapped;
+mod lap;
+mod leaning;
+mod lengths;
+mod limits;
+mod lying;
+mod lying_ring;
+mod on_round;
+mod one_by_one;
+mod one_face;
+mod one_foot;
+mod other_side;
+mod over_corner;
+mod over_round;
+mod partly_off;
 mod pieces;
 pub(crate) mod plate_edge;
 mod relief;
@@ -455,6 +468,23 @@ pub enum WeldNotice {
     /// A length asked to end inside a corner of the weld's path, nearer it than the bead is wide,
     /// ends at the corner, in the mitre there (W126).
     LengthToCorner,
+    /// The From/To the weld's limits measured along its path (W32, [`crate::weld_limits`]): for the weld to
+    /// save and the Weld panel to show, so it has no text of its own. `other`: the other side's, the same one
+    /// where it has none of its own.
+    Limited {
+        extent: [f64; 2],
+        other: [f64; 2],
+    },
+    /// A face, corner or plane the weld runs from or to is gone (`why`): the weld stays as long as it was
+    /// last measured (W32).
+    LimitLost {
+        /// The To limit; else From.
+        to: bool,
+        why: String,
+    },
+    /// The weld runs along several paths apart, or along none its builder tells, so its From and To limits
+    /// have no one place on it: it is built whole (W32).
+    LimitsNotLaid,
     /// The weld fills one place (a box corner's relief) and runs along no path: From/To and lengths
     /// mean nothing on it. For the Weld panel, which then does not show them, so it has no text.
     NoPath,
@@ -875,6 +905,12 @@ impl WeldNotice {
             }
             Self::LengthToCorner => {
                 Some("A length that would end inside a corner of the weld's path ends at the corner.".to_owned())
+            }
+            Self::LimitLost { why, .. } => {
+                Some(format!("What this weld runs from or to is gone ({why}): the weld stays as long as it was last measured. Pick another."))
+            }
+            Self::LimitsNotLaid => {
+                Some("The From and To picks could not be measured along this weld: they need one path without a break. It is built whole.".to_owned())
             }
             Self::ExtentPastEnd { length } => {
                 Some(format!("From/To runs past the end of the weld's path ({length:.1} mm long): the weld ends there."))
@@ -1359,6 +1395,8 @@ impl WeldNotice {
                 words: Vec::new(),
             }),
             WeldNotice::ExtentPastEnd { length } => Some(Told { code: "extent_past_end", values: vec![("length", *length)], words: Vec::new() }),
+            WeldNotice::LimitLost { why, .. } => Some(Told { code: "limit_lost", values: Vec::new(), words: vec![("why", why.clone())] }),
+            WeldNotice::LimitsNotLaid => Some(Told { code: "limits_not_laid", values: Vec::new(), words: Vec::new() }),
             WeldNotice::AroundEndsFlush => Some(Told { code: "around_ends_flush", values: Vec::new(), words: Vec::new() }),
             WeldNotice::AroundSidesFlush { sides } => {
                 Some(Told { code: "around_sides_flush", values: vec![("sides", *sides as f64)], words: Vec::new() })
@@ -1369,6 +1407,115 @@ impl WeldNotice {
             }
             _ => None,
         }
+    }
+}
+
+impl WeldNotice {
+    /// This notice as the panel tells it under the preview, for the ones it words there: [`Self::told`]'s that have a text, and
+    /// more which are told there alone. Its values are all in `words`, written as in [`Self::text`], a length with its " mm".
+    /// `None`: told in the builder's own words.
+    pub(crate) fn told_in_preview(&self) -> Option<Told> {
+        use crate::weld_fillet_apart::FilletNotice as Apart;
+        let mm = |v: f64| format!("{v:.2} mm");
+        let place = |[x, y, z]: &[f64; 3]| format!("[{x:.1}, {y:.1}, {z:.1}]");
+        let (code, words) = match self {
+            Self::AroundEndsFlush => ("around_ends_flush", Vec::new()),
+            Self::AroundSidesFlush { sides } => ("around_sides_flush", vec![("sides", sides.to_string())]),
+            Self::AroundNotBuilt { why } => ("around_not_built", vec![("why", why.to_string())]),
+            Self::JointsLost { count: 1, why } => ("joints_lost_one", vec![("why", why.clone())]),
+            Self::JointsLost { count, why } => ("joints_lost", vec![("count", count.to_string()), ("why", why.clone())]),
+            Self::ClickCutOff { count } => ("click_cut_off", vec![("count", count.to_string())]),
+            Self::LimitLost { why, .. } => ("limit_lost", vec![("why", why.clone())]),
+            Self::LimitsNotLaid => ("limits_not_laid", Vec::new()),
+            Self::ExtentPastEnd { length } => ("extent_past_end", vec![("length", format!("{length:.1}"))]),
+            Self::SizeReduced { share } => ("size_reduced", vec![("share", format!("{:.0} %", share * 100.0))]),
+            Self::RootBead { height: Some(height) } => ("root_bead_lower", vec![("height", format!("{height:.1} mm"))]),
+            Self::RootBead { height: None } => ("root_bead_none", Vec::new()),
+            Self::PenetrationNotDrawn => ("penetration_not_drawn", Vec::new()),
+            Self::PenetrationNotAtCorners => ("penetration_not_at_corners", Vec::new()),
+            Self::PenetrationTooSmall { throat } => ("penetration_too_small", vec![("throat", format!("{throat:.1} mm"))]),
+            Self::PicksSkipped { count: 1 } => ("picks_skipped_one", Vec::new()),
+            Self::PicksSkipped { count } => ("picks_skipped", vec![("count", count.to_string())]),
+            Self::JointsTooNarrow { count, fits: Some(fits) } => match (*count == 1, *fits <= 0.0) {
+                (true, true) => ("joints_no_room_one", Vec::new()),
+                (false, true) => ("joints_no_room", vec![("count", count.to_string())]),
+                (true, false) => ("joints_too_narrow_one", vec![("fits", mm(*fits))]),
+                (false, false) => ("joints_too_narrow", vec![("count", count.to_string()), ("fits", mm(*fits))]),
+            },
+            Self::FaceHeightReduced { asked, height } => ("face_height_reduced", vec![("asked", mm(*asked)), ("height", mm(*height))]),
+            Self::FaceDepthReduced { asked, depth } if *depth > 0.0 => ("face_depth_reduced", vec![("asked", mm(*asked)), ("depth", mm(*depth))]),
+            Self::FaceDepthReduced { asked, .. } => ("face_depth_none", vec![("asked", mm(*asked))]),
+            Self::CornerFaceFlush => ("corner_face_flush", Vec::new()),
+            Self::LegCapped { part, rising, asked, legs } => {
+                let words = vec![("part", part.to_string()), ("asked", mm(*asked)), ("legs", mm(*legs)), ("short", mm(asked - legs))];
+                (if *rising { "leg_capped_up" } else { "leg_capped_along" }, words)
+            }
+            Self::LargerThanParts { legs, thinner } => ("larger_than_parts", vec![("legs", mm(*legs)), ("thinner", mm(*thinner))]),
+            Self::PassesNotShown => ("passes_not_shown", Vec::new()),
+            Self::PassesByThemselves { passes, limit, table } => {
+                ("passes_by_themselves", vec![("passes", passes.to_string()), ("limit", format!("{limit:.0} mm")), ("table", table.to_string())])
+            }
+            Self::OtherSidePasses { layout, limit: Some((limit, table)) } => {
+                let passes = layout.iter().sum::<u32>().to_string();
+                ("other_side_passes", vec![("passes", passes), ("limit", format!("{limit:.0} mm")), ("table", table.to_string())])
+            }
+            Self::OtherSidePasses { layout, limit: None } if layout[..] == [1] => ("other_side_one_pass", Vec::new()),
+            Self::AllAround => ("all_around", Vec::new()),
+            Self::OtherSideNotBuilt { why } if why == ONE_BEAD => ("other_side_is_the_same", Vec::new()),
+            Self::OtherSideNotBuilt { why } => ("other_side_not_built", vec![("why", why.to_string())]),
+            Self::ArrowSideNotBuilt { why } => ("arrow_side_not_built", vec![("why", why.to_string())]),
+            Self::SpansNotShown => ("spans_not_shown", Vec::new()),
+            Self::ExtentNotShown => ("extent_not_shown", Vec::new()),
+            Self::LengthEndsSquare => ("length_ends_square", Vec::new()),
+            Self::LengthToCorner => ("length_to_corner", Vec::new()),
+            Self::SheetNotWelded { part } => ("sheet_not_welded", vec![("part", part.to_string())]),
+            Self::PlugShut => ("plug_shut", vec![("reach", format!("{NEIGHBOUR_REACH:.0} mm"))]),
+            Self::PlugGap { gap } => ("plug_gap", vec![("gap", mm(*gap))]),
+            Self::Fillet(FilletNotice::SectionsJoined { numbers: [a, b] }) => ("sections_joined", vec![("a", a.to_string()), ("b", b.to_string())]),
+            Self::FilletApart(Apart::Gap { smallest, largest, band, standard, asked, legs }) => (
+                "legs_grow_by_gap",
+                // (each with its unit, which the builder writes once for two)
+                vec![
+                    ("smallest", mm(*smallest)),
+                    ("largest", mm(*largest)),
+                    ("band", mm(*band)),
+                    ("standard", standard.to_string()),
+                    ("asked", mm(*asked)),
+                    ("legs", mm(*legs)),
+                ],
+            ),
+            Self::FilletApart(Apart::Overlap { by }) => ("parts_overlap", vec![("by", mm(*by))]),
+            Self::FilletApart(Apart::CutAway { cut, kept }) => {
+                ("part_cut_away", vec![("cut", format!("{cut:.1} mm")), ("kept", format!("{kept:.1} mm"))])
+            }
+            Self::FilletApart(Apart::StopsAtLimit { bare, length, gap, limit, standard, kept }) => (
+                if *kept { "stops_at_gap_limit_kept" } else { "stops_at_gap_limit" },
+                vec![
+                    ("bare", format!("{bare:.0} mm")),
+                    ("length", format!("{length:.0} mm")),
+                    ("gap", mm(*gap)),
+                    ("limit", mm(*limit)),
+                    ("standard", standard.to_string()),
+                ],
+            ),
+            Self::Fillet(FilletNotice::ToeAngleUnderStandard { degrees, least, source, .. }) => {
+                ("toe_angle_under", vec![("degrees", format!("{degrees:.1}°")), ("least", format!("{least:.0}°")), ("source", source.to_string())])
+            }
+            Self::Fillet(FilletNotice::ThroatThinner { throat, asked, at, .. }) => {
+                ("throat_thinner", vec![("throat", mm(*throat)), ("at", place(at)), ("asked", mm(*asked))])
+            }
+            Self::Fillet(FilletNotice::ThroatAcrossGap { throat, asked, gap, at, .. }) => {
+                ("throat_across_gap", vec![("throat", mm(*throat)), ("at", place(at)), ("asked", mm(*asked)), ("gap", mm(*gap))])
+            }
+            Self::Fillet(FilletNotice::SectionNotInRow { number }) => ("section_not_in_row", vec![("number", number.to_string())]),
+            Self::SpotJoinsNothing { count } => ("spots_join_nothing", vec![("count", count.to_string()), ("reach", format!("{STACK_REACH:.0} mm"))]),
+            Self::Float(crate::weld_float::FloatNote::UTurn { .. }) => ("path_doubles_back", Vec::new()),
+            Self::Float(crate::weld_float::FloatNote::CornerOutOfPlane { angle, .. }) => {
+                ("path_turns_out", vec![("degrees", format!("{:.0}°", angle.to_degrees()))])
+            }
+            _ => return None,
+        };
+        Some(Told { code, values: Vec::new(), words })
     }
 }
 
@@ -1574,6 +1721,12 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     // a surface body is read as a thin solid behind the bead (FO55)
     if let Some(built) = surfaces::fillet(settings, parts, task, curved) {
         return built;
+    }
+    // between limits: they are measured along its path first, and it is laid with the From/To they give (W32).
+    // Before the split faces below are one again: a limit names a face of the parts as they are
+    if let Some(limits) = &settings.limits {
+        let _asking = Asking::start(parts);
+        return limits::laid(settings, limits, parts, |s| build_with(s, parts, task, curved));
     }
     // a picked face or edge a later feature split, no metal taken, is one again (w535)
     if let Some(whole) = whole_faces::whole(settings, parts) {
@@ -1949,7 +2102,13 @@ fn build_any(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&Wel
         let other = WeldSettings { near_way, near_ways, ..other };
         // (the root of a single V is this weld's backing run: not refused as a weld on the other
         // side alone is, [`other_side_closed`])
-        let far = lengths::build(&other, parts, None, false).map(|(far, _)| far);
+        let mut far = lengths::build(&other, parts, None, false).map(|(far, _)| far);
+        // (a From/To typed for both: beside each other round a ring too; limits have measured each side's)
+        if s.other_extent.is_none()
+            && let Some(turned) = far.as_ref().ok().and_then(|far| limits::turned_behind(&other, &built.notices, &far.notices))
+        {
+            far = lengths::build(&turned, parts, None, false).map(|(far, _)| far);
+        }
         let far = one_foot::freed(&other, parts, far.map(|far| (far, None))).and_then(|(mut far, _)| {
             // (whole beside lengths on the arrow side: those run on past a notch, this one stays on the foot clicked;
             // elsewhere both sides are cut to it together, [`build_with`])
@@ -4258,7 +4417,9 @@ fn span_ends(path: &[PathSeg], span: [f64; 2]) -> Result<[[f64; 3]; 2]> {
 /// side, half a pitch on; `second`: the row of a fillet's other side, which has its own sections.
 fn row_of(s: &WeldSettings, shift: f64, second: bool) -> Option<LengthRow> {
     let own = |name: Option<&str>| name.map(end_shape);
-    match (s.spans.as_ref(), s.extent) {
+    // (the other side's own From/To, where its limits measured one there)
+    let behind = s.other_extent.filter(|_| second || (s.side == "other" && !s.both_sides));
+    match (s.spans.as_ref(), behind.or(s.extent)) {
         (Some(r), extent) => Some(LengthRow {
             count: r.count,
             length: r.length_mm,
@@ -5795,8 +5956,18 @@ fn fillet_of_sides(s: &WeldSettings, parts: &[(&str, &Body)], level: Level, clos
                 None
             } else if has_inside(&joints, parts) {
                 let start = built.iter().flatten().find_map(|(_, start)| start.as_ref());
-                let behind = starting_at(s, start);
-                Some(fillet_side(&behind, parts, level, true, around, shift, true))
+                let mut behind = starting_at(s, start);
+                behind.near_way = built.iter().flatten().find_map(|(got, _)| other_side::way_round(&got.notices));
+                let near = built.iter().flatten().next().map(|(got, _)| got.notices.as_slice()).unwrap_or_default();
+                behind.near_ways = other_side::ways_round(near).or_else(|| ways_from_to(&behind, parts, level, around.clone(), near));
+                let inside = |s: &WeldSettings| fillet_side(s, parts, level, true, around.clone(), shift, true);
+                let far = inside(&behind);
+                // (a From/To typed for both: beside each other, though the inner ring may run the other way)
+                let turned = match (&built, &far) {
+                    (Some(Ok((near, _))), Ok((far, _))) => limits::turned_behind(&behind, &near.notices, &far.notices),
+                    _ => None,
+                };
+                Some(turned.map_or(far, |turned| inside(&turned)))
             } else {
                 Some(Err(if hollow_foot(&joints, parts) { INSIDE_NOT_BUILT } else { WeldBuildRefusal::Picks(NO_INSIDE) }))
             };

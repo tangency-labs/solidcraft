@@ -83,6 +83,14 @@ fn shape_of(settings: &WeldSettings) -> WeldSettings {
     }
 }
 
+/// The From/To the limits of `weld` measured on each side when its beads were last built (W32): newer than the
+/// one saved, which only making or editing the weld writes, and what the weld keeps once a limit is gone.
+fn last_measured(held: &WeldBeads, weld: &solidcraft_doc::weld::WeldRecord) -> Option<[[f64; 2]; 2]> {
+    weld.settings.limits.as_ref()?;
+    let kept = held.built.get(&weld.id).filter(|b| shape_of(&b.settings) == shape_of(&weld.settings))?;
+    solidcraft_doc::weld_build::sides_measured(&kept.notices)
+}
+
 /// `settings` as the metal they deposit: a fillet or an edge weld without its penetration (`s`), on either side.
 /// What is fused past the corner, or under the plates' ends, is the parts' own metal, not the weld's, and drawn as
 /// one with the bead it leaves the bead no edge at the corner to read its length by.
@@ -120,6 +128,7 @@ fn same_weld(saved: &WeldSettings, asked: &WeldSettings) -> bool {
         for pick in s.picks.values_mut().flatten() {
             (pick.name, pick.from_edges, pick.source) = (None, None, None);
         }
+        s.limits = s.limits.map(|limits| limits.unnamed());
         s.corners_from.clear();
         serde_json::to_value(s).ok()
     };
@@ -911,6 +920,11 @@ fn region(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<ModelB
             (None, None) => return None,
         }
     }
+    // the parts it runs from and to (W32); one that is gone may come back anywhere
+    let anywhere = Aabb3 { min: Vec3::new(-1e9, -1e9, -1e9), max: Vec3::new(1e9, 1e9, 1e9) };
+    for name in settings.limits.iter().flat_map(|limits| limits.bodies()) {
+        region.push(model.body(name).map_or(Some(anywhere), |b| bounds(&b.body))?);
+    }
     for bead in beads.iter().flatten() {
         region.push(bounds(&bead.body)?);
     }
@@ -1053,7 +1067,7 @@ fn build(settings: &WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Arc<
     use solidcraft_doc::weld_follow::{WeldStatus, follow_weld, on_sketches};
     let settings = &*on_sketches(settings, world);
     let parts: Vec<&ModelBody> = world.bodies.iter().collect();
-    let followed = follow_weld(settings, &parts);
+    let followed = follow_weld(&solidcraft_doc::weld_follow::with_planes(settings, world), &parts);
     match (followed.status, followed.built) {
         (WeldStatus::Built, Some(built)) => Ok((built.bodies, built.notices.into())),
         (WeldStatus::Lost(why) | WeldStatus::Failed(why) | WeldStatus::Suppressed(why), _) => Err(why),
@@ -1078,7 +1092,10 @@ fn built(settings: &WeldSettings, world: &ModelState) -> Result<BuiltWeld, WeldB
         return solidcraft_doc::weld_path::build_floating(settings, world);
     }
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::build_weld(settings, &parts)
+    if settings.limits.is_none() {
+        return solidcraft_doc::weld_build::build_weld(settings, &parts);
+    }
+    solidcraft_doc::weld_follow::with_limits(&mut settings.clone(), world, |s| solidcraft_doc::weld_build::build_weld(s, &parts))
 }
 
 /// The beads of `settings` on the model `world` (the slow half of [`Session::weld_preview`], which
@@ -1176,7 +1193,7 @@ pub fn build_weld_preview_for(
         return build_weld_preview_adding(settings, world, last);
     }
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    let built = task.build_saving_start(settings, &parts);
+    let built = solidcraft_doc::weld_follow::with_limits(settings, world, |s| task.build_saving_start(s, &parts));
     preview_of(built.map(drawn_ahead), settings, world).map(|shown| shown_at_steps(shown, settings, world))
 }
 
@@ -1373,7 +1390,7 @@ fn built_saving_start(settings: &mut WeldSettings, world: &ModelState) -> Result
         return solidcraft_doc::weld_path::build_floating(settings, world);
     }
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    solidcraft_doc::weld_build::build_saving_start(settings, &parts)
+    solidcraft_doc::weld_follow::with_limits(settings, world, |s| solidcraft_doc::weld_build::build_saving_start(s, &parts))
 }
 
 /// The shape of the groove a butt weld of `settings` lies in, as the two plates are cut on the
@@ -1792,6 +1809,12 @@ fn look_elsewhere(shared: &Arc<Mutex<WeldBeads>>, left_out: &LeftOut) {
 }
 
 impl Session {
+    /// What the limits of `weld` measured last ([`last_measured`]), else what it was saved with.
+    pub(crate) fn last_measured(&self, weld: &solidcraft_doc::weld::WeldRecord) -> Option<[[f64; 2]; 2]> {
+        let last = self.weld_beads.lock().ok().and_then(|held| last_measured(&held, weld));
+        last.or(weld.settings.extent.map(|extent| [extent; 2]))
+    }
+
     /// Keep `beads`, built on `world` as weld `id` was placed, as its beads in the view: they are
     /// drawn as they are, and stay when a later rebuild on the view's model fails (weld playground:
     /// the bead seen at OK is the bead drawn).

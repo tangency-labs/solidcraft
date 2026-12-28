@@ -258,8 +258,10 @@ impl Tie {
     /// it lies on one already, and where none is told along its run.
     pub fn on_beads(self, settings: &WeldSettings, told: &[WeldNotice]) -> Self {
         let mut beads: Vec<[[f64; 3]; 2]> = Vec::new();
+        // (between limits, where they lie now)
+        let extent = crate::weld_build::laid_extent(settings, told);
         for notice in told {
-            match (notice, settings.extent) {
+            match (notice, extent) {
                 (WeldNotice::Sections { sections, .. }, _) => beads.extend(sections.iter().filter(|s| !s.skip).map(|s| s.ends)),
                 (WeldNotice::PathCourse { points }, Some([from, long])) if settings.spans.is_none() => {
                     beads.extend(points.windows(2).filter_map(|w| {

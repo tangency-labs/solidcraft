@@ -316,13 +316,13 @@ const ON_CURVE_END: f64 = 0.5;
 
 /// Whether the floating weld `s` has the same path on `was` as on `now`, so beads built on `was`
 /// still hold: its parts are none, so a sketch edit changes only this. True for a weld picked on
-/// parts.
+/// parts, where the planes it runs from and to (W32) are where they were.
 pub fn same_float_path(s: &WeldSettings, was: &ModelState, now: &ModelState) -> bool {
     // (nor has a point it was put at moved in its sketch, on parts or not: W89)
     if on_sketches(s, was).picks != on_sketches(s, now).picks {
         return false;
     }
-    s.path.is_none() || float_path(s, was).map(Result::ok) == float_path(s, now).map(Result::ok)
+    crate::weld_follow::same_planes(s, was, now) && (s.path.is_none() || float_path(s, was).map(Result::ok) == float_path(s, now).map(Result::ok))
 }
 
 /// Builds the floating weld `s` along its sketch path on `state`
@@ -332,6 +332,12 @@ pub fn same_float_path(s: &WeldSettings, was: &ModelState, now: &ModelState) -> 
 /// [`WeldBuildRefusal::Picks`] for a weld with no path, [`WeldBuildRefusal::Path`] for a path or such a face not
 /// in the model, and the builder's.
 pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
+    // between limits: measured along the path, then laid with the From/To they give (W32)
+    if s.limits.is_some() {
+        let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let build = |now: &mut WeldSettings| crate::weld_build::floating_between_limits(now, &parts, |one| build_floating(one, state));
+        return crate::weld_follow::with_limits(&mut s.clone(), state, build);
+    }
     let s = &*on_sketches(s, state);
     let path = float_path(s, state).ok_or(WeldBuildRefusal::Picks("a floating weld needs a path"))??;
     // a seam along a sketch curve on the top sheet (SE16): on the parts it lies on

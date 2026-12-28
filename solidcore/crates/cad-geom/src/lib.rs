@@ -71,6 +71,7 @@ pub mod over_face;
 pub mod path;
 pub mod placed_copy;
 pub mod placement3;
+pub mod places;
 pub mod planar;
 pub mod planar_shapes;
 pub mod plane_geom;

@@ -12,6 +12,10 @@ use solidcraft_engine::doc::weld_build::{Pressed, WeldEdit, WeldTask};
 use solidcraft_engine::doc::{ModelBody, ModelState};
 use std::sync::{Arc, Mutex, Weak};
 
+mod limits;
+
+mod members;
+
 mod said;
 pub(crate) use said::{by_command, refused};
 
@@ -956,6 +960,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.depth_may_change = built.notices.contains(&solidcraft_engine::doc::weld_build::WeldNotice::DepthMayChange);
             state.panel.keep_what_a_fill_has();
             state.panel.built = built.notices;
+            state.panel.limits_told();
             state.panel.layers_told();
             state.panel.path_run = built.path_run;
             state.panel.fit_typed_count();
@@ -2025,7 +2030,14 @@ fn collect_for_type(d: &mut Dialog) {
         let from = state.size_from.is_some() && state.panel.angle_from_offered();
         let accept = if from { accept | crate::selection::PLANES | crate::selection::AXES } else { accept };
         // Size up to armed: the weld may reach an edge, a face or a corner
-        if state.size_from.is_some() { accept | EDGES | FACES | VERTICES | POINTS } else { accept }
+        // (From or To armed: a face, a corner or a plane, W32)
+        if state.panel.limits.active.is_some() {
+            accept | FACES | VERTICES | crate::selection::PLANES
+        } else if state.size_from.is_some() {
+            accept | EDGES | FACES | VERTICES | POINTS
+        } else {
+            accept
+        }
     };
     let Some(input) = d.inputs.first_mut() else { return };
     let feet = state.panel.weld_type == WeldType::Fillet && !input.places;
@@ -2329,11 +2341,10 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "sheet_picked":p.sheet_picked,
         "tangent_chain":p.tangent_chain,
         "spans":spans,
-        // From/To: on the types that build it, with a length typed (an empty start is 0)
-        "extent":(p.extent && p.extent_built() &&!p.extent_length.trim().is_empty()).then(|| {
-            let start = if p.extent_start.trim().is_empty() { "0" } else { p.extent_start.as_str() };
-            json!([start, p.extent_length])
-        }),
+        // From/To: on the types that build it, and what it runs from and to (W32)
+        "extent":p.extent_sent(),
+        "from":p.limit_sent(false),
+        "to":p.limit_sent(true),
         // the row's lengths set on their own (6d), with the row they belong to; the tacks or
         // spots left out (pg2-4)
         "sections":((p.in_rows(false) || p.in_rows(true) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p)),
@@ -3029,6 +3040,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     if let Some([from, length]) = s.extent {
         (p.extent_start, p.extent_length) = (p.shown(from), p.shown(length));
     }
+    limits::load(app, p, s);
     lengths_from(p, s.spans.as_ref());
     if let Some(other) = p.other.as_deref_mut() {
         lengths_from(other, s.spans_of(true));
@@ -3926,12 +3938,15 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
         };
         state.panel.rows_on_flat = input.items.iter().any(flat);
     }
+    // From's or To's box clicked, or the pick made since (W32)
+    limits::follow(app, d);
     // Size up to's box armed: only a fillet has it, surfacing rows their edge's and a floating weld its angle's; a pick made
     // since is what the weld reaches
     if let Kind::Weld(state) = &mut d.kind
         && state.panel.side_edited().weld_type != WeldType::Fillet
         && !(state.panel.rows_separate() && state.panel.rows_on_flat)
         && !state.panel.angle_from_offered()
+        && state.panel.limits.active.is_none()
     {
         state.size_from = None;
         state.panel.size_target_active = false;
@@ -4226,6 +4241,15 @@ fn builder_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> {
                     let joint = format!("{:.0}", value("joint")?);
                     let text = tr!(app, "ui.weld.notice.row_past_joint", built = &built, saved = &saved, joint = &joint, length = &length);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.row_past_joint", text: Some(text), action: None })
+                }
+                "limit_lost" => {
+                    let why = told.words.iter().find(|(n, _)| *n == "why").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.limit_lost", why = why);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.limit_lost", text: Some(text), action: None })
+                }
+                "limits_not_laid" => {
+                    let text = tr!(app, "ui.weld.notice.limits_not_laid").to_owned();
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.limits_not_laid", text: Some(text), action: None })
                 }
                 "extent_past_end" => {
                     let length = format!("{:.1}", value("length")?);

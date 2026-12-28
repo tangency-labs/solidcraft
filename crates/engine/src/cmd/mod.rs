@@ -488,6 +488,7 @@ pub(crate) mod weld;
 pub(crate) mod weld_along;
 mod weld_export;
 mod weld_import;
+mod weld_limits;
 mod where_used;
 
 use serde::Serialize;

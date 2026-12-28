@@ -21,9 +21,10 @@ mod limits;
 mod on_sketch;
 mod pieces;
 
+pub use limits::{same_planes, take_limits, with_limits, with_planes};
+
 pub use halves::halves;
 pub use kept::tie_points;
-pub use limits::{same_planes, take_limits, with_limits, with_planes};
 pub(crate) use on_sketch::point_of;
 pub use on_sketch::{on_sketches, sketch_point_went, tie_sketch_points};
 
@@ -98,8 +99,9 @@ pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWel
 fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Option<Box<WeldPick>>) {
     let (mut now, lost, cut) = match follow_picks_dropping(settings, parts, true) {
         Ok(now) => now,
-        Err((status, pick)) => return (FollowedWeld { settings: settings.clone(), status, built: None }, Some(pick)),
+        Err((status, pick)) => return (FollowedWeld { settings: limits::settled(settings.clone()), status, built: None }, Some(pick)),
     };
+    limits::follow_limits(&mut now, parts);
     sides_of_pieces(settings, &mut now);
     let named: Vec<_> = parts.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     // a start its intermittent lengths chose afresh is saved with the picks (T345), named against
@@ -108,12 +110,13 @@ fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Optio
     name_new_picks(&mut now, parts);
     now.halves.clear();
     // joints left out with their part keep their picks, so they come back with it (WW1)
-    let saved = if lost.is_empty() { now } else { settings.clone() };
+    let mut saved = limits::settled(if lost.is_empty() { now } else { settings.clone() });
     let followed = match result {
         Ok(mut built) => {
             if let Some(why) = lost.first() {
                 built.notices.push(WeldNotice::JointsLost { count: lost.len(), why: why.clone() });
             }
+            crate::weld_build::keep_laid(&mut saved, &built.notices);
             if cut > 0 {
                 built.notices.push(WeldNotice::ClickCutOff { count: cut });
             }
@@ -191,7 +194,7 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
         // a part unfolded flat: hidden, never followed onto the flat (its picks stay for the refold)
         match hidden_in_flat(&record.settings, &flat, state) {
             Some(why) => Err(WeldStatus::Suppressed(why)),
-            None => Ok(follow(&record.settings, &parts)),
+            None => Ok(follow(&limits::with_planes(&record.settings, state), &parts)),
         }
     });
     let mut followed = Vec::with_capacity(doc.welds.len());
@@ -704,6 +707,7 @@ pub fn picks_to_edit(settings: &WeldSettings, parts: &[&ModelBody]) -> (WeldSett
     sides_of_pieces(settings, &mut now);
     (now, gone)
 }
+
 /// [`picks_to_edit`], the sides of its corners as they were saved.
 fn picks_now(settings: &WeldSettings, parts: &[&ModelBody]) -> (WeldSettings, Vec<WeldPick>) {
     let mut now = settings.clone();
@@ -734,6 +738,7 @@ fn picks_now(settings: &WeldSettings, parts: &[&ModelBody]) -> (WeldSettings, Ve
     limits::follow_limits(&mut now, parts);
     (limits::settled(now), gone)
 }
+
 /// An edge pick's point moved onto its edge where it stands off it: the lookup by name keeps a point
 /// within a reach that grows with the part (0.2 mm on a 100 mm part), weld.create takes [`TOUCH`].
 fn pull_onto_edge(pick: &mut WeldPick, parts: &[&ModelBody]) {
@@ -746,6 +751,7 @@ fn pull_onto_edge(pick: &mut WeldPick, parts: &[&ModelBody]) {
         pick.edge = Some([near.to.x, near.to.y, near.to.z]);
     }
 }
+
 /// One pick found again (see [`follow_picks`]). A place (`place`: a spot's, a seam corner's) kept
 /// by two edges of its face ([`WeldPick::from_edges`]) goes where they put it. Else a face pick's
 /// point is kept where the builder takes it as on its face (within [`TOUCH`]); else a place
@@ -981,9 +987,10 @@ pub fn saved_point_on(part: &ModelBody, pick: &WeldPick, index: usize) -> bool {
 /// Each point of `settings`' picks within the display mesh's chord of its edge or face (where a
 /// click on the drawn edge or faces lands, up to that far off a curved one, F11) moved onto the
 /// exact edge or face, so [`saved_point_on`] takes it as on it; one farther off is left as it is,
-/// for weld.create to refuse.
+/// for weld.create to refuse. The faces its limits are on alike.
 pub fn snap_picks(settings: &mut WeldSettings, state: &ModelState) {
-    for pick in settings.picks.values_mut().flatten() {
+    let limits = settings.limits.iter_mut().flat_map(crate::weld_limits::WeldLimits::faces_mut);
+    for pick in settings.picks.values_mut().flatten().chain(limits) {
         let (Some(name), Some(index)) = (pick.body.as_deref(), pick.index) else { continue };
         let Some(part) = state.body(name).filter(|b| !b.body.is_mesh()) else { continue };
         let (reach, one) = (part.display_tol() + TOUCH, [index]);

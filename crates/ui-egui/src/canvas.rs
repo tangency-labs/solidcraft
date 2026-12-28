@@ -3091,7 +3091,10 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     // an empty start is the run's end, as the panel saves it
     let length_of =
         |v: &str| crate::length_input::eval(doc, if v.trim().is_empty() { "0" } else { v }, ValueKind::Length).ok().filter(|v| v.is_finite());
-    if let Some(start) = length_of(&p.extent_start) {
+    // (an end between limits has no arrow: what was picked there gives it, W32)
+    if p.limits.from.picked.is_none()
+        && let Some(start) = length_of(&p.extent_start)
+    {
         let id = egui::Id::unique("sc_weld_extent_start");
         drag_arrow_looked(
             doc,
@@ -3111,7 +3114,9 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         }
     }
     let base = a + n * length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
-    if let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base)) {
+    if p.limits.to.picked.is_none()
+        && let (Some(length), Some(ls)) = (length_of(&p.extent_length), proj.to_screen(base))
+    {
         let line = ArrowLine {
             base,
             bs: ls,
@@ -3260,14 +3265,16 @@ fn weld_extent_on_path(
     };
     let worded = |v: f64, free: bool| if free { format_len(doc, v) } else { format_len_drag(doc, v, step, decimals) };
     let t = Tokens::get();
-    if let Some(start) = length_of(&p.extent_start)
+    if p.limits.from.picked.is_none()
+        && let Some(start) = length_of(&p.extent_start)
         && let Some((to, free)) = arrow("sc_weld_extent_start", start, [t.manipulator, t.accent])
     {
         // something of the path is left to weld
         p.extent_start = worded(to.min(total - step).max(0.0), free);
     }
     let start = length_of(&p.extent_start).unwrap_or(0.0).max(0.0);
-    if let Some(length) = length_of(&p.extent_length)
+    if p.limits.to.picked.is_none()
+        && let Some(length) = length_of(&p.extent_length)
         && let Some((to, free)) = arrow("sc_weld_extent_length", start + length, second_inks())
     {
         p.extent_length = worded((to - start).max(if free { 1e-3 } else { step }), free);

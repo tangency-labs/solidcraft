@@ -733,8 +733,12 @@ pub struct WeldSettings {
     /// Left out of the file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits: Option<crate::weld_limits::WeldLimits>,
-    /// Lengths of the intermittent row (`spans`) set on their own or left out (6d). Left out of
-    /// the file when empty.
+    /// The other side's From/To, where the limits measured another one there than `extent`: given for one
+    /// build, never saved.
+    #[serde(skip)]
+    pub other_extent: Option<[f64; 2]>,
+    /// Lengths of the intermittent row (`spans`) set on their own or left out (6d); without a row, the
+    /// pieces of the path left out ([`WeldSettings::pieces_left_out`]). Left out of the file when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<WeldSection>,
     /// The depths of a partial penetration butt weld between plates at places along its joint, in order from
@@ -870,6 +874,7 @@ impl Default for WeldSettings {
             near_way: None,
             near_ways: None,
             limits: None,
+            other_extent: None,
             over: Vec::new(),
             halves: Vec::new(),
             cut_off: None,
@@ -904,6 +909,8 @@ impl WeldSettings {
             both_sides: false,
             side: "other".into(),
             other_side: None,
+            extent: self.other_extent.or(self.extent),
+            other_extent: None,
             ..self.clone()
         };
         for (from, to) in [("line", "groove"), ("groove", "line")] {
@@ -956,7 +963,7 @@ impl WeldSettings {
             return None;
         }
         let mut other = self.other_settings()?;
-        let mut arrow = WeldSettings { both_sides: false, side: "arrow".into(), other_side: None, ..self.clone() };
+        let mut arrow = WeldSettings { both_sides: false, side: "arrow".into(), other_side: None, other_extent: None, ..self.clone() };
         arrow.sections.retain(|section| !section.other_side);
         arrow.staggered = false;
         // (each side is welded: the other one's weld takes the place of a root bead, as on a weld alike on both)
@@ -1147,8 +1154,13 @@ impl WeldSettings {
         if self.weld_type == "tack" {
             // ISO 2553:2019 4.2: the basic welding symbol (no elementary symbol) marks tack welds;
             // "tack" goes in the tail after the process
-            let symbol =
-                Weld { arrow_side: None, other_side: None, all_round: self.all_around, field: self.field_weld, tail: self.symbol_tail(Some(self.tack_note(mm_per_unit))) };
+            let symbol = Weld {
+                arrow_side: None,
+                other_side: None,
+                all_round: self.all_around,
+                field: self.field_weld,
+                tail: self.symbol_tail(Some(self.tack_note(mm_per_unit))),
+            };
             symbol.validate()?;
             return Ok(symbol);
         }
@@ -1573,7 +1585,12 @@ impl WeldSettings {
         for (name, value) in [("joint_standard", &self.joint_standard), ("weld_code", &self.weld_code)] {
             plain(name, value.as_deref(), MAX_JOINT_TEXT_BYTES)?;
         }
-        for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128), ("root insert note", &self.root_insert_note, 128)] {
+        for (name, value, max) in [
+            ("wps", &self.wps, 64),
+            ("tail_text", &self.tail_text, 256),
+            ("filler", &self.filler, 128),
+            ("root insert note", &self.root_insert_note, 128),
+        ] {
             plain(name, value.as_deref(), max)?;
         }
         if let Some(t) = &self.treatment {
@@ -1612,6 +1629,12 @@ impl WeldSettings {
         }
         if self.seam_pitch.is_some_and(|p| self.weld_type != "seam" || !(p.is_finite() && p > 0. && p <= MAX_DIMENSION_MM)) {
             return Err("a spot pitch along a seam is a seam weld's, over 0".into());
+        }
+        if let Some(limits) = &self.limits {
+            limits.validate()?;
+            if !matches!(self.weld_type.as_str(), "fillet" | "butt" | "edge" | "seam") {
+                return Err("from and to limits belong to a fillet, butt, edge or seam weld".into());
+            }
         }
         if self.extent.is_some_and(|[from, length]| !(from.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&from) && dimension(length))) {
             return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
@@ -1908,6 +1931,8 @@ pub fn places_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Vec
     // between their middles, start + length / 2, a and b their half lengths). By a millionth of a mm, as
     // finely as lengths are written: where two only meet, c comes out a rounding to either side of zero
     let overlap = |w: &WeldSettings| match (w.extent, settings.extent) {
+        // (what limits measured moves with them: only the beads as laid tell, which weld.create compares)
+        _ if w.limits.is_some() || settings.limits.is_some() => false,
         (Some(p), Some(q)) => {
             let (d, a, b) = (((p[0] + p[1] / 2.0) - (q[0] + q[1] / 2.0)).abs(), p[1].abs() / 2.0, q[1].abs() / 2.0);
             w.picks.get("start") == settings.picks.get("start") && d - (a + b) < -1e-6

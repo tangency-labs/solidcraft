@@ -1291,7 +1291,17 @@ fn row_one(
     let paths: Vec<Vec<[f64; 3]>> = each.iter().map(|(.., p)| p.clone()).collect();
     let reach = profiles::zone_tolerance()?;
     let chain = bead::chain(&ends, &lengths, reach).ok_or(FilletRefusal::RowNotOnePath { joints: each.len() })?;
-    let laid = laid_on(row, chain.length, joint, notices)?;
+    let laid = match row {
+        Some(row) => {
+            let closed = closes(chain.ends, reach);
+            let mut laid = row_round(row, chain.length, closed, joint, notices)?;
+            if closed {
+                on_over_start(row, chain.length, joint, &mut laid, notices);
+            }
+            laid
+        }
+        None => laid_on(None, chain.length, joint, notices)?,
+    };
     let [first, last] = chain.ends.map(Vec3::from);
     // a closed path has no end to start from: the row starts at the saved start's point, else
     // at the path's start, saved (Weld Bead Geometry p60); one length may then run over the
@@ -1330,12 +1340,13 @@ fn row_one(
         (laid, start, from, turned, 0.0)
     };
     // fractions of the row to fractions of the path from its start
-    let shift = |t: f64| if t + phase > 1.0 { t + phase - 1.0 } else { t + phase };
+    let shift = |t: f64| if t + phase > 1.0 { t + phase - ((t + phase).ceil() - 1.0) } else { t + phase };
     let over = |spans: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
         let mut out = Vec::new();
         for [a, b] in spans {
-            match (a + phase, b + phase) {
-                (a, b) if a >= 1.0 => out.push([a - 1.0, b - 1.0]),
+            // (a From/To that runs on over the row's start may start past the path's as well)
+            let on = if a + phase >= 1.0 { phase - 1.0 } else { phase };
+            match (a + on, b + on) {
                 (a, b) if b > 1.0 => out.extend([[a, 1.0], [0.0, b - 1.0]]),
                 (a, b) => out.push([a, b]),
             }
@@ -1348,8 +1359,10 @@ fn row_one(
     let mut groups: Vec<([End; 2], Stretches)> = Vec::new();
     for l in laid.iter().filter(|l| !l.skip) {
         let own = [l.ends[0].unwrap_or(shapes[0]), l.ends[1].unwrap_or(shapes[1])];
-        let spans = over(vec![l.span]);
-        let made = if round && l.span[1] - l.span[0] >= 1.0 {
+        // (all the way round, wherever it starts: one piece)
+        let whole = round && l.span[1] - l.span[0] >= 1.0 - 1e-9;
+        let spans = if whole { vec![[0.0, 1.0]] } else { over(vec![l.span]) };
+        let made = if whole {
             // (all round: no end to shape)
             vec![(own, bead::chain_stretches(&chain, &lengths, &spans))]
         } else {

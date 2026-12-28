@@ -178,6 +178,14 @@ built weld, while `d` and `w` are the width on the face; `reference_plane` is `s
 `field_weld` and `all_around` remain saved settings for the future symbol editor
 and closed-path detection; they have no panel controls. Tack is a type.
 
+`from` and `to` are what a weld runs from and to: `{face: [x,y,z], body, index}`, `{point: [x,y,z]}`
+(a corner of a part) or `{plane: "XZ"}` (or a construction plane's name), each with an `offset`,
+the length left unwelded at it. The weld follows them: they are saved as `limits`, and `extent`
+is what they last measured, and a length typed with `from` alone, kept as typed where the path is
+too short for it. A flat face counts with its whole plane. Each side of a weld on both sides ends
+at them along its own path. When one is gone, the weld stays as long as it was last measured and
+says so.
+
 `density` (kg/m³) and `overlap` (mm) are optional and empty by default. Empty
 density means no mass. `overlap` is how far neighbouring rows of a surfacing layer lap (0: they only
 touch; empty: half a row), or how far blended toes run out over the parts (empty: 2). Optional `smooth_edges` is how

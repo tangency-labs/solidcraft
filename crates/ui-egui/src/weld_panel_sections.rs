@@ -913,10 +913,13 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             // and the whole path again it is none
             let covered = state.covered_length(path);
             let mut length = covered / k;
-            render(
-                sink,
-                [Field::numeric("path_length", Numeric::Number("Path length", &mut length, path.min(0.1) / k..=path / k, 1.0 / k.max(1.0), &suffix))],
-            );
+            if state.limits.to.picked.is_some() {
+                // (To gives it)
+                render(sink, [Field::value("path_length_measured", "Path length", &format!("{}{suffix}", state.shown(covered)))]);
+            } else {
+                let (range, step) = (path.min(0.1) / k..=path / k, 1.0 / k.max(1.0));
+                render(sink, [Field::numeric("path_length", Numeric::Number("Path length", &mut length, range, step, &suffix))]);
+            }
             if (length * k - covered).abs() > 1e-9 {
                 state.cover_length(path, length * k);
             }
@@ -937,19 +940,9 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             state.cover_length(path, path);
         }
         if state.extent {
-            let (start_label, length_label) = (format!("Start, {unit} after the path's start"), format!("Length, {unit}"));
-            let length_hint = state.shown(100.0);
-            render(
-                sink,
-                [
-                    Field::text("extent_start", &start_label, &mut state.extent_start, "0"),
-                    Field::text("extent_length", &length_label, &mut state.extent_length, &length_hint),
-                    Field::hint(
-                        "extent_hint",
-                        "The path starts at the joint's end the weld keeps as its start. A length past the path's end stops there.",
-                    ),
-                ],
-            );
+            // (no label here is wider than "Weld process", which every type has: a wider one takes the room
+            // of every box in the panel, and then widens the panel)
+            limits::ends(sink, state);
         }
         intermittent(sink, state);
         let in_rows = state.in_rows(false) || state.in_rows(true);

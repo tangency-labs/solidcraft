@@ -5,7 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::weld::{WeldPick, WeldSettings};
+use crate::symbol_drawing::MAX_DIMENSION_MM;
+use crate::weld::{MAX_NAME_LEN, WeldPick, WeldSettings};
+
+/// Every origin plane a limit can be, by name.
+pub const ORIGIN_PLANES: [&str; 3] = ["XY", "XZ", "YZ"];
 
 /// The From and To limits of a weld. An end without one keeps the number typed for it: From's the
 /// start, To's the length.
@@ -78,6 +82,11 @@ impl WeldLimits {
         self.from.iter_mut().chain(&mut self.to)
     }
 
+    /// The faces among them, as they were picked.
+    pub fn faces_mut(&mut self) -> impl Iterator<Item = &mut WeldPick> {
+        self.each_mut().filter_map(|limit| if let LimitAt::Face(pick) = &mut limit.at { Some(&mut **pick) } else { None })
+    }
+
     /// The parts its limits are on.
     pub fn bodies(&self) -> impl Iterator<Item = &str> {
         self.each().filter_map(|limit| match &limit.at {
@@ -118,6 +127,40 @@ impl WeldLimits {
         plain
     }
 
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.each().next().is_none() {
+            return Err("a weld's limits need a from or a to".into());
+        }
+        if self.to_end && (self.from.is_none() || self.to.is_some()) {
+            return Err("a weld runs to its path's end from a from limit alone".into());
+        }
+        self.each().try_for_each(WeldLimit::validate)
+    }
+}
+
+impl WeldLimit {
+    fn validate(&self) -> Result<(), String> {
+        if !(self.offset.is_finite() && self.offset.abs() <= MAX_DIMENSION_MM) {
+            return Err("a limit's offset must be finite, at most 100000 mm either way".into());
+        }
+        match &self.at {
+            LimitAt::Face(pick) => {
+                pick.validate()?;
+                if pick.face.is_none() {
+                    return Err("a limit on a part is a face or a corner of it".into());
+                }
+            }
+            LimitAt::Vertex { point, body, name } => {
+                let text = |t: &str, most: usize| !t.is_empty() && t.len() <= most;
+                if !point.iter().all(|v| v.is_finite() && v.abs() < 1e9) || !text(body, 1024) || !text(name, MAX_NAME_LEN) {
+                    return Err("a limit's corner needs a finite point, its part and its name".into());
+                }
+            }
+            LimitAt::Origin(name) if !ORIGIN_PLANES.contains(&name.as_str()) => return Err("an origin plane is XY, XZ or YZ".into()),
+            LimitAt::Origin(_) | LimitAt::Plane(_) => {}
+        }
+        Ok(())
+    }
 }
 
 impl WeldSettings {
@@ -135,10 +178,8 @@ impl WeldSettings {
         let (Some(limits), Some([[start, length], _])) = (&mut self.limits, last) else { return };
         limits.last = last;
         let typed = self.extent.unwrap_or([0.0, length]);
-        self.extent = Some([
-            if limits.from.is_some() { start } else { typed[0] },
-            if limits.to.is_some() || limits.to_end { length } else { typed[1] },
-        ]);
+        self.extent =
+            Some([if limits.from.is_some() { start } else { typed[0] }, if limits.to.is_some() || limits.to_end { length } else { typed[1] }]);
     }
 }
 
@@ -146,7 +187,38 @@ impl WeldSettings {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
+    /// Limits are saved with what was picked and the offset alone, and read back the same; a weld
+    /// without them saves nothing of them. What cannot be a limit is refused.
+    #[test]
+    fn limits_are_saved_and_read_back() {
+        let from = json!({"at":{"face":{"face":[1.0,2.0,3.0],"body":"Rib","index":4,"name":"F3:+x"}},"offset":10.0});
+        let limits = json!({"from":from,"to":{"at":{"plane":12}}});
+        let mut weld = serde_json::to_value(WeldSettings::default()).unwrap();
+        assert!(weld.get("limits").is_none());
+        weld["limits"] = limits.clone();
+        let mut read: WeldSettings = serde_json::from_value(weld.clone()).unwrap();
+        read.validate().unwrap();
+        assert_eq!(read.limits.as_ref().unwrap().bodies().collect::<Vec<_>>(), ["Rib"]);
+        read.limits.as_mut().unwrap().each_mut().for_each(|limit| limit.now = Some(LimitNow::Lost("gone".into())));
+        assert_eq!(serde_json::to_value(&read).unwrap()["limits"], limits);
+
+        read.weld_type = "tack".into();
+        read.size = [("l".to_owned(), 5.0), ("e".to_owned(), 40.0)].into();
+        assert!(read.validate().is_err(), "a tack weld has no From/To");
+        for wrong in [
+            json!({}),
+            json!({"to":{"at":{"plane":12}},"to_end":true}),
+            json!({"to":{"at":{"origin":"ZX"}}}),
+            json!({"to":{"at":{"face":{"point":[1.0,2.0,3.0]}}}}),
+            json!({"to":{"at":{"origin":"XY"},"offset":1e6}}),
+        ] {
+            weld["limits"] = wrong.clone();
+            let read: WeldSettings = serde_json::from_value(weld.clone()).unwrap();
+            assert!(read.validate().is_err(), "{wrong}");
+        }
+    }
 
     /// The numbers a limit measures count as 0, the ones typed as typed.
     #[test]

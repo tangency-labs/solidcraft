@@ -3036,6 +3036,10 @@ impl Dialog {
         if let Some(edges) = self.path_chain_edges(s) {
             items.extend(edges.iter().cloned());
         }
+        // (what a weld runs from and to is no pick of its joint)
+        if let Kind::Weld(state) = &self.kind {
+            items.extend(state.panel.limits_lit().cloned());
+        }
         items
     }
 
