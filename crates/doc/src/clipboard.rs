@@ -22,30 +22,51 @@ pub fn copied_topology(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<S
     (!left.get()).then_some(mapped)
 }
 
-/// Whether `name`, a face or edge name a feature holds, names faces of bodies that the features in
-/// `copied` made on their own, in `state`, the model just before that feature: every body with a
-/// face made by a feature `name` names was made by one of them, and every name its faces have or
-/// answer to names them alone. Copies of those features make such a body again, with the same
-/// faces under the names [`copied_topology`] gives. A name of no feature (a body face's) looks at
-/// every body. False when no body has such a face.
-pub fn named_on_copied_bodies(state: &crate::ModelState, name: &str, copied: &BTreeSet<u64>) -> bool {
-    let bare = crate::naming::legacy_name(name).unwrap_or(name);
-    let named: BTreeSet<u64> =
-        EdgeName::parse(bare).map(|edge| edge.faces.iter().flat_map(FaceName::features).map(|id| id.0).collect()).unwrap_or_default();
+/// The names among `names`, the face and edge names a feature holds, of faces of bodies that the
+/// features in `copied` made on their own, in `state`, the model just before that feature. Each body
+/// with a face made by a feature such a name names, or numbered on the body it names
+/// (`Part:face:3`), was made by one of them, and every name its faces have or answer to names them
+/// alone. Copies of those features make such a body again, with the same faces under the names
+/// [`copied_topology`] gives. A name of neither kind looks at every body. A name no body has a face
+/// of is left out.
+pub fn named_on_copied_bodies<'a>(state: &crate::ModelState, names: &'a [String], copied: &BTreeSet<u64>) -> Vec<&'a String> {
     let ids: BTreeMap<u64, u64> = copied.iter().map(|id| (*id, *id)).collect();
     let made = state.bodies.iter().filter(|b| copied.contains(&b.feature));
     let bodies: BTreeMap<String, String> = made.map(|b| (b.name.clone(), b.name.clone())).collect();
-    let mut on = state
-        .bodies
-        .iter()
-        .map(|b| (b, crate::naming::names(b)))
-        .filter(|(_, names)| named.is_empty() || named.iter().any(|id| names.answers_to(*id)))
-        .peekable();
-    on.peek().is_some()
-        && on.all(|(b, names)| {
-            let all = names.faces.iter().chain(names.info.iter().flat_map(|i| i.aliases.iter().chain(&i.synonyms)));
-            copied.contains(&b.feature) && all.filter(|n| !n.is_empty()).all(|n| copied_topology(n, &ids, &bodies).is_some())
-        })
+    let mut all: Vec<_> = state.bodies.iter().map(|b| (b, crate::naming::names(b), None)).collect();
+    let mut kept = Vec::new();
+    for name in names {
+        let bare = crate::naming::legacy_name(name).unwrap_or(name);
+        let faces = EdgeName::parse(bare).map(|edge| edge.faces).unwrap_or_default();
+        let named: BTreeSet<u64> = faces.iter().flat_map(FaceName::features).map(|id| id.0).collect();
+        let numbered: Vec<String> = faces
+            .iter()
+            .filter_map(|face| match &face.base {
+                Base::BodyFace { body, index } => Some(format!("{body}:face:{index}")),
+                _ => None,
+            })
+            .collect();
+        let mut found = false;
+        let mut on_copies = true;
+        for (b, names, closed) in &mut all {
+            let holds = (named.is_empty() && numbered.is_empty())
+                || named.iter().any(|id| names.answers_to(*id))
+                || numbered.iter().any(|number| crate::naming::is_own_number(b, number));
+            if !holds {
+                continue;
+            }
+            found = true;
+            // Whether the body was made by the copied features alone, worked out once.
+            on_copies &= *closed.get_or_insert_with(|| {
+                let every = names.faces.iter().chain(names.info.iter().flat_map(|i| i.aliases.iter().chain(&i.synonyms)));
+                copied.contains(&b.feature) && every.filter(|n| !n.is_empty()).all(|n| copied_topology(n, &ids, &bodies).is_some())
+            });
+        }
+        if found && on_copies {
+            kept.push(name);
+        }
+    }
+    kept
 }
 
 /// [`remap_topology`], setting `left` when it leaves a feature or body of `name` as it is.
@@ -57,6 +78,11 @@ fn remap_noting_left(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<Str
     // Imported names belong to the complete canonical body prefix, even when that prefix
     // happens to contain text resembling a feature token.
     let body_face = name.rsplit_once(":face:").and_then(|(body, suffix)| Some((bodies.get(body)?, body, suffix)));
+    let mut feature = |id: FeatureId, _: Place| {
+        let new = ids.get(&id.0).map(|n| FeatureId(*n));
+        left.set(left.get() || new.is_none());
+        Some(new.unwrap_or(id))
+    };
     // An edge name (`A|B`) is remapped one face at a time, so a body face on one side doesn't
     // stop the other side's feature or body from being remapped (#13097). A body whose own
     // name holds a `|` is a single face, not an edge.
@@ -71,15 +97,19 @@ fn remap_noting_left(name: &str, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<Str
         return format!("{}{tie}", faces.join("|"));
     }
     if let Some((new, _, suffix)) = body_face {
+        // What follows the face's number (a copy's `@F9.2`, a piece's `#[…]`) names features too: it
+        // is read after a stand-in for the body, whose own name may hold anything.
+        if let Ok(face) = FaceName::parse(&format!("B:face:{suffix}"))
+            && matches!(face.base, Base::BodyFace { .. })
+            && let Some(mapped) = face.map(&mut feature, &mut |_| Some(new.clone()))
+        {
+            return mapped.to_string();
+        }
+        left.set(true);
         return format!("{new}:face:{suffix}");
     }
     // A name that reads is remapped by its structure: every feature it names, and a body
     // face's body. Text of no known form is remapped token by token below.
-    let mut feature = |id: FeatureId, _: Place| {
-        let new = ids.get(&id.0).map(|n| FeatureId(*n));
-        left.set(left.get() || new.is_none());
-        Some(new.unwrap_or(id))
-    };
     let mut body = |b: &str| {
         let new = bodies.get(b).cloned();
         left.set(left.get() || new.is_none());
@@ -1412,11 +1442,14 @@ mod clone_tests {
     /// counts as much as the one that made the face.
     #[test]
     fn a_name_is_the_copies_only_where_everything_it_names_was_copied() {
-        let ids = BTreeMap::from([(2, 20), (3, 30), (12, 13), (15, 16)]);
+        let ids = BTreeMap::from([(2, 20), (3, 30), (9, 90), (12, 13), (15, 16)]);
         let bodies = BTreeMap::from([("Plate".to_string(), "Plate (2)".to_string())]);
         let copied = |name: &str| copied_topology(name, &ids, &bodies);
         for (name, copy) in [
             ("F3:+x", "F30:+x"),
+            // What follows a body face's number is remapped too.
+            ("Plate:face:3@F9.2", "Plate (2):face:3@F90.2"),
+            ("Plate:face:3#[F2:top]", "Plate (2):face:3#[F20:top]"),
             ("F3:+x|F2:+z", "F20:+z|F30:+x"),
             ("F3:+x#[F2:top]", "F30:+x#[F20:top]"),
             ("F2:face:3", "F20:face:3"),
@@ -1431,17 +1464,21 @@ mod clone_tests {
         for name in [
             "F3:+x|F1:+z",
             "F3:+x#[F1:top]",
-            "F3:+x@F9.2",
+            "F3:+x@F8.2",
             "F8:blend(F2:top|F3:+x)",
             "F3:inner(F1:top)",
             "Other:face:3",
             "Plate:face:3|F1:top",
+            "Plate:face:3@F8.2",
             "?F1:+x",
             "F15.F11.base.l2.far",
             "UserF1:label",
         ] {
             assert_eq!(copied(name), None, "{name}");
         }
+        // The same name, its Mirror or Pattern not copied.
+        let without_9: BTreeMap<u64, u64> = ids.iter().filter(|(id, _)| **id != 9).map(|(id, copy)| (*id, *copy)).collect();
+        assert_eq!(copied_topology("Plate:face:3@F9.2", &without_9, &bodies), None);
     }
     #[test]
     fn an_edge_name_with_a_body_face_maps_every_face() {

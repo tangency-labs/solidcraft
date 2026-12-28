@@ -190,8 +190,8 @@ fn names_on_copied_bodies(s: &Session, copied: &[solidcraft_doc::Feature]) -> BT
     let s = built.as_ref().unwrap_or(s);
     let ids: std::collections::BTreeSet<u64> = copied.iter().map(|f| f.id).collect();
     let on_copies = |f: &solidcraft_doc::Feature| -> std::collections::BTreeSet<String> {
-        let before = s.model.state_before(f.id);
-        names(f).into_iter().filter(|n| solidcraft_doc::named_on_copied_bodies(&before, n, &ids)).collect()
+        let held = names(f);
+        solidcraft_doc::named_on_copied_bodies(&s.model.state_before(f.id), &held, &ids).into_iter().cloned().collect()
     };
     copied.iter().filter(|f| !names(f).is_empty()).map(|f| (f.id, on_copies(f))).collect()
 }
@@ -1718,6 +1718,33 @@ mod tests {
 
     const LIFTED: [[f64; 3]; 3] = [[0.0, 0.0, 20.0], [30.0, 0.0, 50.0], [60.0, 0.0, 0.0]];
 
+    /// An imported plate 20 x 10 x 4, joined with its mirror image across YZ into a block 40 long,
+    /// and a 1 mm round of the mirrored half's top end edge, copied together and pasted 50 along y:
+    /// the copy rounds its own mirrored half's edge, named after the copied Import and Mirror
+    /// (`F3:face:0|F3:face:4@F4.1`). It found it by its point alone, and found no edge there. Each
+    /// block, by hand: 40 · 10 · 4 − (1 − π/4) · 1² · 10 = 1600 − 2.146018366 = 1597.853981634.
+    #[test]
+    fn a_round_on_the_mirror_image_of_an_import_is_pasted_with_them() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-paste-mirrored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Plate.step");
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 20, "width": 10, "height": 4, "body_name": "Plate"}));
+        run(&mut source, "file.export", json!({"path": path.to_string_lossy()}));
+        let mut s = Session::default();
+        let import = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}))["feature"].clone();
+        run(&mut s, "component.activate", json!({"component": "Plate"}));
+        run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ", "combine": true, "name": "Mirror"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[-20, 5, 4]], "radius": 1, "name": "Round"}));
+        run(&mut s, "timeline.copy", json!({"features": [import, "Mirror", "Round"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        for body in ["Plate", "Plate (2)"] {
+            let got = measures(&mut s, body)["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+            assert!((got - 1_597.853_981_634).abs() < 1e-6, "{body}: {got}, not 1597.853981634");
+        }
+    }
+
     /// A control: three solids with labels of their own. The pasted features act on the pasted bodies.
     #[test]
     fn pasting_an_import_moves_the_copies_of_the_bodies_its_features_named() {
@@ -1870,23 +1897,23 @@ mod tests {
     /// point alone, and took whichever face was there then: the second rib's. The x of the centres
     /// of mass by hand, from the plate's 1000 mm³ at x 25 and each rib's 500 at its middle:
     /// - Offset Face of the first rib's side by 2 makes it 7 thick: (25000 + 700 (p + 3.5) +
-    ///   500 (p + 12.5)) / 2200, 26.2273 at p = 20 and 20.7727 at p = 10 (21.6818 with the second
-    ///   rib thickened instead);
+    ///   500 (p + 12.5)) / 2200, 57700 / 2200 = 26.227272727 at p = 20 and 45700 / 2200 =
+    ///   20.772727273 at p = 10 (21.6818 with the second rib thickened instead);
     /// - a 2 mm round of the first rib's top outer edge takes (1 − π/4) · 2² · 10 = 8.5841 mm³ off,
     ///   whose middle is 2 (5/6 − π/4) / (1 − π/4) = 0.4467 inside the edge along x: (25000 +
-    ///   500 (p + 2.5) + 500 (p + 12.5) − 8.5841 (p + 5 − 0.4467)) / 1991.4159, 26.2573 at p = 20
-    ///   and 21.2789 at p = 10 (21.2358 with the second rib rounded instead).
+    ///   500 (p + 2.5) + 500 (p + 12.5) − 8.5841 (p + 5 − 0.4467)) / 1991.4159, 26.257313844 at
+    ///   p = 20 and 21.278866533 at p = 10 (21.2358 with the second rib rounded instead).
     #[test]
     fn features_pasted_with_their_body_follow_its_faces_when_a_parameter_moves_them() {
-        let quarter = std::f64::consts::FRAC_PI_4;
-        let (taken, inside) = ((1.0 - quarter) * 4.0 * 10.0, 2.0 * (5.0 / 6.0 - quarter) / (1.0 - quarter));
-        let offset = |p: f64| (25000.0 + 700.0 * (p + 3.5) + 500.0 * (p + 12.5)) / 2200.0;
-        let round = |p: f64| (25000.0 + 500.0 * (p + 2.5) + 500.0 * (p + 12.5) - taken * (p + 5.0 - inside)) / (2000.0 - taken);
-        let changes: [(Value, &dyn Fn(f64) -> f64); 2] = [
-            (json!({"command": "solid.offset_face", "params": {"faces": [[25, 5, 8]], "distance": 2, "name": "Change"}}), &offset),
-            (json!({"command": "solid.fillet", "params": {"edges": [[25, 5, 12]], "radius": 2, "name": "Change"}}), &round),
+        // The x of the centres of mass at p = 20 and at p = 10, from the closed forms above.
+        let changes: [(Value, [f64; 2]); 2] = [
+            (
+                json!({"command": "solid.offset_face", "params": {"faces": [[25, 5, 8]], "distance": 2, "name": "Change"}}),
+                [26.227_272_727, 20.772_727_273],
+            ),
+            (json!({"command": "solid.fillet", "params": {"edges": [[25, 5, 12]], "radius": 2, "name": "Change"}}), [26.257_313_844, 21.278_866_533]),
         ];
-        for (change, x) in changes {
+        for (change, [at_20, at_10]) in changes {
             for before in [false, true] {
                 let what = format!("{}, p changed before the copy: {before}", change["command"]);
                 let mut s = ribbed_plate(&change);
@@ -1898,28 +1925,67 @@ mod tests {
                 assert_eq!(r["errors"], json!([]), "{what}: {r}");
                 if !before {
                     let got = mass_x(&mut s, "Part (2)");
-                    assert!((got - x(20.0)).abs() < 1e-6, "{what}: {got}, not {}", x(20.0));
+                    assert!((got - at_20).abs() < 1e-6, "{what}: {got}, not {at_20}");
                     run(&mut s, "parameters.change", json!({"name": "p", "expression": "10 mm"}));
                 }
                 let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
                 for (when, s) in [("pasted", &mut s), ("saved and opened again", &mut reopened)] {
                     for body in ["Part", "Part (2)"] {
                         let got = mass_x(s, body);
-                        assert!((got - x(10.0)).abs() < 1e-6, "{what}, {when}: {body} at {got}, not {}", x(10.0));
+                        assert!((got - at_10).abs() < 1e-6, "{what}, {when}: {body} at {got}, not {at_10}");
                     }
                 }
             }
         }
     }
 
+    /// Past the naming limit, 400 bodies deep, the faces of a body whose last feature gives no
+    /// history are named by their numbers (`Part:face:6`). Pasted with the features that made the
+    /// body, a pick of such a face follows the copy's face, as one named by history does (#43004).
+    /// 400 small boxes, then the part, a 4 x 4 x 0.5 badge embossed on the plate at x 46 (an Emboss
+    /// gives no history) and the Offset Face of the first rib's side. At p = 10, by hand:
+    /// (25000 + 700 · 13.5 + 500 · 22.5 + 8 · 46) / 2208 = 46068 / 2208 = 20.864130435
+    /// (48068 / 2208 = 21.769927536 with the second rib thickened instead).
+    #[test]
+    fn a_face_picked_by_its_number_follows_the_pasted_body() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "p", "expression": "20 mm"}));
+        for i in 0..400 {
+            let fill = json!({"length": 1, "width": 1, "height": 1, "corner": [1000 + 3 * i, 0, 0], "body_name": format!("Fill{i}")});
+            run(&mut s, "solid.box", fill);
+        }
+        run(&mut s, "solid.box", json!({"length": 50, "width": 10, "height": 2, "name": "Plate", "body_name": "Part"}));
+        for (name, x) in [("Rib1", "p"), ("Rib2", "p + 10 mm")] {
+            let rib = json!({"length": 5, "width": 10, "height": 10, "corner": [x, 0, 2], "operation": "join", "targets": ["Part"], "name": name});
+            run(&mut s, "solid.box", rib);
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Mark"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [44, 3], "p1": [48, 7]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.emboss", json!({"sketch": "Mark", "face": [46, 5, 2], "depth": 0.5, "targets": ["Part"], "name": "Badge"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[25, 5, 8]], "distance": 2, "name": "Change"}));
+        let picked = s.doc.find_feature("Change").unwrap().face_names.clone();
+        assert!(!picked.is_empty() && picked.iter().all(|n| n.starts_with("Part:face:")), "{picked:?}");
+        run(&mut s, "timeline.copy", json!({"features": ["Plate", "Rib1", "Rib2", "Mark", "Badge", "Change"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 50, 0]}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        let copy = s.doc.find_feature(r["pasted"][5]["name"].as_str().unwrap()).unwrap();
+        assert!(!copy.face_names.is_empty() && copy.face_names.iter().all(|n| n.starts_with("Part (2):face:")), "{:?}", copy.face_names);
+        run(&mut s, "parameters.change", json!({"name": "p", "expression": "10 mm"}));
+        for body in ["Part", "Part (2)"] {
+            let got = mass_x(&mut s, body);
+            assert!((got - 20.864_130_435).abs() < 1e-6, "{body} at {got}, not 20.864130435");
+        }
+    }
+
     /// A feature pasted with no body, or with a body something it leaves behind made or changed,
     /// keeps no face or edge names: the copy picks where the paste puts its points, as before #43004.
     /// An Offset Face of the first rib's side pasted alone 10 along x offsets the second rib's side,
-    /// which makes both ribs 7 thick: (25000 + 700 · 23.5 + 700 · 33.5) / 2400 = 27.0417. A round of
-    /// the first rib's top outer edge pasted with the ribs but not the plate, 12 lower, rounds the
-    /// edge where the moved pick lands: where the lower first rib meets the plate's underside,
-    /// which it fills as much as the other round takes off, 2000 + 1000 mm³ in all. The top edge's
-    /// name finds no edge on the lower rib, whose top is against the plate.
+    /// which makes both ribs 7 thick: (25000 + 700 · 23.5 + 700 · 33.5) / 2400 = 64900 / 2400 =
+    /// 27.041666667. A round of the first rib's top outer edge pasted with the ribs but not the
+    /// plate, 12 lower, rounds the edge where the moved pick lands: where the lower first rib meets
+    /// the plate's underside, which it fills as much as the other round takes off, 2000 + 1000 mm³
+    /// in all. The top edge's name finds no edge on the lower rib, whose top is against the plate.
     #[test]
     fn a_feature_pasted_without_the_body_it_picks_finds_its_picks_by_their_points() {
         let offset = json!({"command": "solid.offset_face", "params": {"faces": [[25, 5, 8]], "distance": 2, "name": "Change"}});
@@ -1930,7 +1996,7 @@ mod tests {
         let copy = s.doc.find_feature(r["pasted"][0]["name"].as_str().unwrap()).unwrap();
         assert!(copy.face_names.is_empty(), "{:?}", copy.face_names);
         let got = mass_x(&mut s, "Part");
-        assert!((got - (25000.0 + 700.0 * 23.5 + 700.0 * 33.5) / 2400.0).abs() < 1e-6, "{got}");
+        assert!((got - 27.041_666_667).abs() < 1e-6, "{got}");
 
         let round = json!({"command": "solid.fillet", "params": {"edges": [[25, 5, 12]], "radius": 2, "name": "Change"}});
         let mut s = ribbed_plate(&round);
