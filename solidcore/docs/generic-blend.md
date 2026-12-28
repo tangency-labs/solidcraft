@@ -729,6 +729,14 @@ a smooth edge that ends on the round's own edge, at the end's vertex, where the 
 no edge with the end face. Tests: `solidcore-ops/tests/tangent_rollover.rs`, module
 `seam_beside_a_slanted_end`.
 
+**An End at the sharp closing corner of a wall.** The trace runs on past both ends of its edge. Along
+the rim of one wall that closes on itself in a sharp corner it runs round again, so the round and
+its rail pass that corner twice, a whole turn apart and equally near it. An end there is not
+found by its point alone: the rail's two ends are the pair whose section runs beside the edge
+(`rail_ends_on_one_pass`), and the two ends of the end rib lie on one pass of the round
+(`ends_on_one_pass`). Test:
+`a_rim_round_to_a_sharp_corner_of_a_closed_wall_builds_wherever_the_part_stands`.
+
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
 *Figure 6. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the
@@ -1241,6 +1249,9 @@ each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner t
 (#41649). Tests: `tangent_rollover.rs`
 `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
 `a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
+do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
+face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
 A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
 the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
 beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
@@ -1324,11 +1335,13 @@ body, at such an end is refused naming a size that stays on the face. Tests: `ta
 `a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`.
 
 A cylindrical or conical wall the blend ends on is continued the same way, along its axis: a round
-ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. The
-wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
+ending on a notch shallower than its radius follows the notch's round wall below the notch's floor. A
+cone is continued as deep as the blend's corners lie, not only to their feet on it, which lie nearer its
+wide end; a cone that closes to its apex before that depth is continued to the feet only. The wall is one at the blended edge's end, and the blend must cross it from one of its faces to the other: a
 blend wider than the notch comes back to the face it left, and is not ended on the wall this way. Nor is
 any end of a blend that would run on past such a notch, along an edge nobody picked: it ends flat at both.
 Tests: `blend_room.rs` `a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor`,
+`a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor`,
 `a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
