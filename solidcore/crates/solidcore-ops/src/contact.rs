@@ -11,12 +11,14 @@ use solidcore::query::contact::{self as c, Contact, Prepared};
 pub use solidcore::query::contact::{GapPlacement, PlacedGap};
 use solidcore::query::flush_contact;
 use solidcore::query::line_contact;
+use solidcore::query::touching_faces::touching_faces;
 use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::Brep;
 use solidcore::Point3;
 
 use crate::body::Body;
-use crate::session::{run_on, Answer};
+use crate::order::Order;
+use crate::session::{run_on, with_body, Answer};
 use crate::{Error, Result};
 
 impl Answer for Contact {}
@@ -282,6 +284,42 @@ pub fn flush_contact_points(target: &Body, tool: &Body) -> Result<Vec<[f64; 3]>>
         },
     )?;
     Ok(points.into_iter().map(array).collect())
+}
+
+/// A face of a body of several solids, against the faces of its other solids
+/// ([`Body::touching_faces`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TouchingFace {
+    /// A point inside the face where no face of another solid lies. `None` where one lies at every
+    /// point tried.
+    pub free: Option<[f64; 3]>,
+    /// A point inside the face: `free`, or else one where another solid's face lies.
+    pub point: Option<[f64; 3]>,
+    /// Whether a face of another solid lies on part of it or all of it.
+    pub touched: bool,
+}
+
+impl Body {
+    /// Each face of this body, in the record's order, against the faces of its other solids
+    /// ([`solidcore::query::touching_faces`]): two solids of one body that touch have faces that
+    /// lie on each other, where a point names either. `None` where a face lies between two solids
+    /// or bounds none. The body doesn't change.
+    ///
+    /// # Errors
+    /// Those of [`with_body`].
+    pub fn touching_faces(&self, order: &Order) -> Result<Option<Vec<TouchingFace>>> {
+        let found = with_body("touching_faces", self, |k, b| {
+            touching_faces(k, b, &order.faces)
+        })?;
+        Ok(found.map(|faces| {
+            let face = |t: solidcore::query::touching_faces::TouchingFace| TouchingFace {
+                free: t.free.map(array),
+                point: t.point.map(array),
+                touched: t.touched,
+            };
+            faces.into_iter().map(face).collect()
+        }))
+    }
 }
 
 /// Whether `a` and `b` have a pair of analytic faces (parallel cylinders, or a cylinder and a

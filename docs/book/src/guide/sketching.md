@@ -323,6 +323,11 @@ keeps the original text. Position and height use the document's units. The four 
 expressions: one that names a parameter (`plate_width / 2`) stays an expression, is shown as typed
 when the dialog is opened again, and keeps the text following the parameter.
 
+The **Text** tool starts each new text with the font and height of the one placed before it, until
+SolidCraft closes. To place several, choose **Apply** instead of **Done**: the text is kept, the dialog
+stays open with its settings, and the next click in the sketch places another text with the words
+selected, ready to be typed over. **Esc** ends the run and keeps the texts already applied.
+
 To work on the letters' shapes themselves, right-click the text and choose **Explode Text**
 (`sketch.break_link` with the text's `link`). Its outlines stay where they are as ordinary
 lines, arcs and curves that can be picked, trimmed, dimensioned and extruded one by one; the
@@ -489,9 +494,14 @@ without changing their saved geometry or IDs.
 This transition requires a closed convex boundary with tangent junctions and a certified
 nonempty region. An extinguished arc referenced individually by a constraint or another
 offset cannot retire. Creating another offset from an already sharp retired boundary also
-requires breaking its association first. Open, nonconvex and mixed free-form chains keep
-their existing behavior. Break Offset Association freezes the current boundary, including
+requires breaking its association first. Mixed free-form chains keep their existing
+behavior. Break Offset Association freezes the current boundary, including
 private arc centres and construction flags, for independent editing.
+
+Other chains of lines and arcs, such as an L with a small fillet in its inside corner or an
+open chain, get a sharp corner too where the offset uses up a fillet. There the arc is left
+out for good: the corner follows a new distance, but a distance that would leave the arc
+room again is refused, and the offset has to be deleted and made again.
 
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one

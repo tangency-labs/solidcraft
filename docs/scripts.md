@@ -98,6 +98,10 @@ Press-in hardware in a sheet metal body that came out the same has a line of its
 changed, such as a stud's or a standoff's. That line gives both lengths instead of volumes, and ends with
 "it is shown as rebuilt".
 
+A body the saved model does not have, which this build makes from the same steps, has a line too: its
+volume, and that it is used. (Opened in the app, or by a `doc.open` step, it is left out where its step
+built when the design was saved, and the app says how to bring it in.)
+
 A sketch the rebuild has somewhere else, or no longer solves, has a line too, with how far its points or
 radii moved at most. It ends the same way. A design with no body keeps no model: there only sketches with
 a line or circle tangent to a spline, conic or ellipse are compared, with the design an older version

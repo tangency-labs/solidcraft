@@ -1839,6 +1839,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
         app.preview.active = true;
         app.preview.bounds = bounds;
         app.preview.replaced = replaced;
+        app.preview.casts = None;
     }
     if !combining {
         extrusion::scene_submitted(app, proj);
@@ -1927,7 +1928,7 @@ mod tests {
     #[test]
     fn forms_viewport_axis_click_switches_to_top() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.app.home.open = false;
         h.frames(3);
         assert!(!h.app.shell.cards.is_empty());

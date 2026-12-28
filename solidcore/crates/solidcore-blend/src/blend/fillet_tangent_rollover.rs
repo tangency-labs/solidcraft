@@ -29,17 +29,22 @@
 //! | [`tangent_rollover_supports`] | none (solidcore-native) |
 //! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
 //! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `RolledBand` (private) | none (solidcore-native) |
-//! | [`rolled_edge_point`] | none (solidcore-native) |
+//! | [`rolled_edge_point`], [`rolled_chord_radius`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
-//! | `planar_section`, `PlanarSection` (crate) | none (solidcore-native) |
+//! | `planar_section`, `planar_section_of_stretch`, `PlanarSection` (crate) | none (solidcore-native) |
+//! | `straight_stretch`, `section_along` (private) | none (solidcore-native) |
 //!
 //! Deviations: none of upstream's; there is no recursion.
 //!
 //! [`FilletSolver::process_full_roll_over`]: crate::blend::fillet_solver::p1::FilletSolver::process_full_roll_over
 
+use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSolver};
+use crate::blend::fillet_solver::p5::is_concave_edge;
+use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -47,6 +52,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
@@ -254,14 +260,78 @@ pub(crate) fn planar_section(
     faces: [FaceId; 2],
     offsets: [f64; 2],
 ) -> Result<Option<PlanarSection>> {
-    let tol = target.tolerance();
     let Some(curve) = edge::curve(target, filleted)?.cloned() else {
         return Ok(None);
     };
-    let Some((_, vector)) = curve.is_line(k, 3, CURVE_TOL)? else {
+    match curve.is_line(k, 3, CURVE_TOL)? {
+        Some((_, along)) => section_along(k, target, filleted, &curve, along, faces, offsets),
+        None => Ok(None),
+    }
+}
+
+/// [`planar_section`] of an edge that is a straight stretch of a curve that is no line. A round
+/// of a bent wall's upright leaves the wall's foot on one curve (a line, an arc and a line), and
+/// each edge of the foot is its own stretch of it: straight within the body's tolerance, which
+/// holds the rounding of a part far from the origin too, though the curve is not. `None` also
+/// where the whole curve is a line, whose section [`planar_section`] gives.
+///
+/// # Errors
+///
+/// Those of [`planar_section`].
+pub(crate) fn planar_section_of_stretch(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+) -> Result<Option<PlanarSection>> {
+    let Some(curve) = edge::curve(target, filleted)?.cloned() else {
         return Ok(None);
     };
-    let Ok(d) = vector.unitize() else {
+    if curve.is_line(k, 3, CURVE_TOL)?.is_some() {
+        return Ok(None);
+    }
+    match straight_stretch(
+        &curve,
+        &edge::interval(target, filleted)?,
+        target.tolerance(),
+    ) {
+        Some(along) => section_along(k, target, filleted, &curve, along, faces, offsets),
+        None => Ok(None),
+    }
+}
+
+/// The vector between the ends of `curve`'s stretch over `interval` where the whole stretch is
+/// proved to lie within `tol` of the line through them: every point of a hull that holds it
+/// does, with that point's own error ([`Curve::piece_hull_points`]). `None` where it does not,
+/// where the ends are no farther apart than `tol`, and for a curve without such a hull.
+fn straight_stretch(curve: &Curve, interval: &Extent1d, tol: f64) -> Option<Vec3> {
+    let hull = curve.piece_hull_points(interval)?;
+    let (&(first, _), &(last, _)) = (hull.first()?, hull.last()?);
+    let along = last - first;
+    let length = along.length();
+    if length.is_nan() || length <= tol {
+        return None;
+    }
+    let u = along / length;
+    hull.iter()
+        .all(|&(p, error)| (p - first).cross(u).length() + error <= tol)
+        .then_some(along)
+}
+
+/// [`planar_section`] across the middle of the edge `filleted`, on `curve` and straight along
+/// `along`.
+fn section_along(
+    k: &Kernel,
+    target: &Brep,
+    filleted: EdgeId,
+    curve: &Curve,
+    along: Vec3,
+    faces: [FaceId; 2],
+    offsets: [f64; 2],
+) -> Result<Option<PlanarSection>> {
+    let tol = target.tolerance();
+    let Ok(d) = along.unitize() else {
         return Ok(None);
     };
     let ivl = edge::interval(target, filleted)?;
@@ -1416,6 +1486,143 @@ pub fn rolled_edge_point(
         }
     }
     Ok(best.map(|(p, _)| p))
+}
+
+/// How many times [`rolled_chord_radius`] may double the radius to pass the one it looks for, and
+/// halve what is left between the two: past a double's 52 bits nothing is left to halve.
+const CHORD_STEPS: u32 = 64;
+
+/// The radius of the round `chord` wide from contact to contact along the straight concave edge
+/// `filleted` between two planes, where its ball rolls over a smooth far edge of one of them, or of
+/// both, onto a plane or a circular cylinder parallel to the edge ([`tangent_rollover_supports`]).
+/// Between the planes themselves the contacts lie `r |n0 - n1|` apart (the outward unit normals);
+/// past the far edge they draw nearer, so the ball is larger, and as the section is the same all
+/// along the edge, so is its radius: the round is one of constant radius. It is halved down to
+/// between the radius on the planes and one whose contacts lie further apart, or that no longer
+/// fits. `None` for any other edge, where no side rolls over at the radius on the planes, and where
+/// the ball found rolls onto other faces than at that radius.
+///
+/// # Errors
+///
+/// Those of the topology queries, the evaluations and [`tangent_rollover_supports`].
+pub fn rolled_chord_radius(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeId,
+    chord: f64,
+    tangency_tol_rad: f64,
+) -> Result<Option<f64>> {
+    if !(chord.is_finite() && chord > 0.0) {
+        return Ok(None);
+    }
+    let Some(u0) = edge::blend_edgeuse(k, target, filleted)? else {
+        return Ok(None);
+    };
+    let Some(u1) = eu1::radial(target, u0)? else {
+        return Ok(None);
+    };
+    if !is_concave_edge(k, target, filleted)? {
+        return Ok(None);
+    }
+    let t = edge::interval(target, filleted)?.evaluate(0.5);
+    let sides = [outward(k, target, u0, t)?, outward(k, target, u1, t)?];
+    let faces = sides.map(|(face, _)| face);
+    let Some(section) = planar_section(k, target, filleted, faces, [1.0, 1.0])? else {
+        return Ok(None);
+    };
+    let PlanarSection { d, m, x, y, n2, .. } = section;
+    // the ball lies outside the body: its offset from each surface, along the surface's own normal
+    let mut signs = [1.0; 2];
+    for ((sign, &(a, b)), (_, out)) in signs.iter_mut().zip(&n2).zip(&sides) {
+        *sign = if (x * a + y * b).dot(*out) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+    }
+    let [s0, s1] = signs;
+    let [(a0, b0), (a1, b1)] = n2;
+    let flat = det::hypot(s0 * a0 - s1 * a1, s0 * b0 - s1 * b1);
+    let least = chord / flat;
+    if !least.is_finite() {
+        return Ok(None);
+    }
+    let rolls = |k: &Kernel, target: &mut Brep, r: f64| {
+        let offsets = [s0 * r, s1 * r];
+        tangent_rollover_supports(k, target, filleted, faces, offsets, tangency_tol_rad)
+    };
+    let Some(over) = rolls(k, target, least)? else {
+        return Ok(None);
+    };
+    if over.iter().flatten().any(|r| !r.prismatic_beyond) {
+        return Ok(None);
+    }
+    // the section's origin on a rolled-over edge, as in [`contact_beside_rolled_rail`]
+    let mut points = [None; 2];
+    for ((point, rolled), &face) in points.iter_mut().zip(&over).zip(&faces) {
+        if let Some(rolled) = rolled {
+            *point = rolled_edge_point(k, target, face, rolled.face, m, tangency_tol_rad)?;
+            if point.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+    let Some(origin) = points.iter().flatten().next().copied() else {
+        return Ok(None);
+    };
+    let tol = target.tolerance();
+    let mut profiles = Vec::with_capacity(2);
+    for (((rolled, point), &face), sign) in over.iter().zip(&points).zip(&faces).zip(&mut signs) {
+        let (on, at) = match (rolled, point) {
+            (Some(rolled), Some(point)) => {
+                if rolled.opposite_normals {
+                    *sign = -*sign;
+                }
+                (rolled.face, *point)
+            }
+            _ => (face, m),
+        };
+        let Some(profile) = prismatic_profile(k, target, on, at, origin, [d, x, y], tol)? else {
+            return Ok(None);
+        };
+        profiles.push(profile);
+    }
+    let Ok([p0, p1]) = <[Profile; 2]>::try_from(profiles) else {
+        return Ok(None);
+    };
+    let [s0, s1] = signs;
+    // how far apart the contacts of the ball of radius `r` lie, where it fits
+    let width = |r: f64| {
+        let (o0, o1) = (s0 * r, s1 * r);
+        let (c, _) = offset_lines_meet(p0.offset(o0), p1.offset(o1))
+            .or_else(|| offset_meet([p0, p1], [o0, o1], tol))?;
+        let (a, b) = (p0.contact(o0, c)?, p1.contact(o1, c)?);
+        Some(det::hypot(a.0 - b.0, a.1 - b.1))
+    };
+    let short = |r: f64| width(r).is_some_and(|w| w < chord);
+    if !short(least) {
+        return Ok(None);
+    }
+    let (mut low, mut high) = (least, 2.0 * least);
+    for _ in 0..CHORD_STEPS {
+        if !short(high) {
+            break;
+        }
+        (low, high) = (high, 2.0 * high);
+    }
+    for _ in 0..CHORD_STEPS {
+        let middle = 0.5 * (low + high);
+        if short(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    // where no ball so wide fits, the last that does is still short of it
+    if width(low).is_none_or(|w| (w - chord).abs() > tol) {
+        return Ok(None);
+    }
+    Ok((rolls(k, target, low)? == Some(over)).then_some(low))
 }
 
 /// A guess of a rolling ball's section: the point dropped onto a face's surface for it, and
