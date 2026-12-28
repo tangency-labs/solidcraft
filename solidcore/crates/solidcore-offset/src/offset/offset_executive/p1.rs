@@ -145,7 +145,7 @@ use crate::topology::edge::{self, NotificationStores, NotifyEnv, NotifyState};
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face, p3 as face3};
 use crate::topology::topology;
-use crate::topology::topology_traverser::face_edges;
+use crate::topology::topology_traverser::{face_edges, has_lamina_edge};
 use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
@@ -2145,6 +2145,13 @@ impl OffsetExecutive {
         }
         if at_joins.is_empty() {
             return Ok(());
+        }
+        // (solidcraft#43041) a face here with an edge no other face has: the inset is open
+        for &f in &at_joins {
+            if has_lamina_edge(result, f)? {
+                kernel.open_insets.note();
+                break;
+            }
         }
         let wall = self.offset_distance.abs();
         let tol = result.tolerance().max(original.tolerance());
