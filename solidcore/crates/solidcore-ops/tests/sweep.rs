@@ -3557,7 +3557,7 @@ fn parallel_half_disc_sections_keep_the_same_solid_record() {
                 end[1] += 10.0;
             }
             Curve::Arc { center, .. } => center[1] += 10.0,
-            _ => panic!("the synthetic section has only lines and an arc"),
+            Curve::Nurbs { .. } => panic!("the synthetic section has only lines and an arc"),
         }
     }
     let sections = [lower, upper];
