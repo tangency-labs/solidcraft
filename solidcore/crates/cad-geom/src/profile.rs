@@ -114,6 +114,15 @@ pub fn cut_distance(parameter_gap: f64, scale: f64) -> f64 {
     parameter_gap.abs() * scale
 }
 
+/// Map a local parameter to the original curve. A split cubic uses its
+/// actual interval. Otherwise the curve has `count` equal spans (count > 0).
+pub fn curve_parameter(index: usize, count: usize, split_range: Option<[f64; 2]>, u: f64) -> f64 {
+    match split_range {
+        Some([lo, hi]) => lo + (hi - lo) * u,
+        None => (index as f64 + u) / count as f64,
+    }
+}
+
 /// Split a cubic at both visits to an interior double point. Two arcs
 /// represent the loop so that each span has distinct endpoints. Nearest
 /// point queries on a single span can then distinguish the two branches.
@@ -2939,6 +2948,17 @@ pub fn boundary_area_and_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_split_cubic_keeps_its_interval_instead_of_an_equal_span() {
+        for u in [0., 0.5, 1.] {
+            assert_eq!(curve_parameter(1, 4, None, u), 0.25 + 0.25 * u);
+            assert_eq!(
+                curve_parameter(1, 4, Some([0.125, 0.625]), u),
+                0.125 + 0.5 * u
+            );
+        }
+    }
 
     #[test]
     fn a_rotated_fan_only_needs_the_pair_that_can_cross() {

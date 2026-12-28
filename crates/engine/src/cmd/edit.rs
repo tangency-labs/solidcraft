@@ -6911,9 +6911,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let recovered_profiles = if let Some((sketch, profiles)) = original
         && params.get("face").is_none()
-        && params.get("sketch").and_then(Value::as_u64) == Some(sketch.0)
         && super::features::exact_regions(&params)
         && let Some(sent) = params.get("profiles").filter(|p| p.is_object())
+        && params.get("sketch").is_some()
+        && super::features::feature_sketch(&trial, &params, cid)? == sketch.0
         && *sent == serde_json::to_value(profiles).map_err(|e| EngineError::Other(e.to_string()))?
         && let Some(ss) = model_before.sketch(sketch.0)
         && let Ok((indices, true)) = solidcraft_doc::profile_selection_for_edit(ss, profiles)

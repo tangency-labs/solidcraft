@@ -14,7 +14,7 @@ use crate::drawn_twice::{Drawings, LeaveOut};
 use cad_geom::det::DetMath;
 use cad_geom::profile::{
     CubicCrossings, circle_crossings_on_cubic, clockwise_turn, close_cubic_part, cubic_crossing_candidate, cubic_crossings, cubic_on_chord,
-    cubic_on_line, has_span,
+    cubic_on_line, curve_parameter, has_span,
 };
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -1055,15 +1055,6 @@ fn restore_exact(
     let corners = without.iter().filter_map(|a| ends_at.get(*a).copied().flatten()).filter(|n| !by_chords.contains(n)).collect();
     runs.into_iter().for_each(|r| r.push_into(true, cubic_nodes, &mut segs, &mut sources));
     (segs, sources, corners)
-}
-
-/// Splitting a single cubic at a crossing creates unequal parts, not new spline spans.
-/// Keep the original curve parameters for both sampled chords and restored segments.
-fn curve_parameter(index: usize, count: usize, split_range: Option<[f64; 2]>, u: f64) -> f64 {
-    match split_range {
-        Some([lo, hi]) => lo + (hi - lo) * u,
-        None => (index as f64 + u) / count as f64,
-    }
 }
 
 /// Source identity of an exact free-form span carried through [`restore_exact`].
@@ -5768,9 +5759,8 @@ fn seg_params(sk: &Sketch, seg: &Seg2, src: &LoopSegSource) -> Option<[f64; 2]> 
                 if seg_count == 0 {
                     return None;
                 }
-                let denom = seg_count as f64;
-                let t0 = ((seg_index as f64) + u0) / denom;
-                let t1 = ((seg_index as f64) + u1) / denom;
+                let t0 = curve_parameter(seg_index, seg_count, None, u0);
+                let t1 = curve_parameter(seg_index, seg_count, None, u1);
                 (t0.is_finite() && t1.is_finite()).then_some([t0, t1])
             }
         };
