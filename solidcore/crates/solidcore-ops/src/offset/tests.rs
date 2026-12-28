@@ -30051,22 +30051,29 @@ fn turned_arc(a: f64, b: f64, z0: f64, z1: f64) -> f64 {
 /// them: the hollow was 4 high, with no word, since the opening counted as an outside of the wall
 /// and lies nearer to that floor than 8. Such a shell is refused, or right.
 ///
+/// So is one of radius 32, 30 high, its top edge rounded 22 over a side 8 high, shelled by 16: right,
+/// its hollow is the circle of radius 10 over the floor's wall, 14 high. The false floor at 8 + 16
+/// lies within the wall of the round's rim, 11.7 from it, but the place just past the wall does not:
+/// at height 16 it is 17.2 from the rim.
+///
 /// A plate with a thin pin under it, its open top nearer to the pin's foot than the wall is
 /// thick on the way to it, still builds with the pin solid.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_shell_leaves_no_straight_side_solid_under_an_opening_near_by() {
     all_fixes();
-    let b = make_cylinder([0.0; 3], 30.0, 15.0).unwrap();
-    let rim = edge_at(&b, [0.0, 30.0, 15.0]);
-    blend(&b, Blend::Round, &[rim], &[12.0], &[], Corners::Filled).unwrap();
-    let whole = 2700.0 * PI + turned_arc(18.0, 12.0, 0.0, 12.0);
-    assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
-    let o = order(&b);
-    let open = through(&b, &o, [3.0, 4.0, 15.0]);
-    if shell(&b, &o, &[open], -8.0).is_ok() {
-        let want = whole - 324.0 * 7.0 * PI;
-        assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    for (r, height, round, wall) in [(30.0, 15.0, 12.0, 8.0), (32.0, 30.0, 22.0, 16.0)] {
+        let b = make_cylinder([0.0; 3], r, height).unwrap();
+        let rim = edge_at(&b, [0.0, r, height]);
+        blend(&b, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+        let whole = PI * r * r * (height - round) + turned_arc(r - round, round, 0.0, round);
+        assert!(rel(volume(&b), whole) < 1e-9, "{} {whole}", volume(&b));
+        let o = order(&b);
+        let open = through(&b, &o, [3.0, 4.0, height]);
+        if shell(&b, &o, &[open], -wall).is_ok() {
+            let want = whole - PI * (r - round) * (r - round) * (height - wall);
+            assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+        }
     }
 
     for (height, wall) in [(6.0, 3.5), (20.0, 3.5)] {

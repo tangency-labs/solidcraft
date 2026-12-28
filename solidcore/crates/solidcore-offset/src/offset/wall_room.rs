@@ -1142,6 +1142,10 @@ pub struct ThickWall {
 /// opening's nearest point is asked instead: `base` leaves it solid, as it is nearer to the cap than
 /// the wall.
 ///
+/// A second point is asked on the way there: the first one past the wall from the feature's own
+/// faces. `base` leaves it solid too, and a round's rim can be near the point `wall` under the cap
+/// but not near this one.
+///
 /// A search, not a proof: `None` is no claim, and the wall can be thicker
 /// still elsewhere.
 ///
@@ -1204,19 +1208,26 @@ pub(crate) fn thicker_under_a_cap(
         let mut stride = 0.9;
         for _ in 0..STEPS {
             if d >= past {
-                let under = match openings.nearest(k, &objects, at)? {
+                let opening = openings.nearest(k, &objects, at)?;
+                let under = match opening {
                     (away, Some(on_opening)) if away < wall => on_opening,
                     _ => at + inward * wall,
                 };
-                let (up, outside) = own.nearest(k, &objects, under)?;
-                let thickness = up.min(rest.nearest(k, &objects, under)?.0);
-                let thickest = found.map_or(past, |w| w.thickness);
-                if let Some(outside) = outside.filter(|_| thickness >= thickest) {
-                    found = Some(ThickWall {
-                        at: under,
-                        outside,
-                        thickness,
-                    });
+                // (and the first place past the wall, by its margin again)
+                let first = 2.0 * past - wall - own.nearest(k, &objects, at)?.0;
+                let near =
+                    (first > 0.0 && first < wall.min(opening.0)).then(|| at + inward * first);
+                for place in [Some(under), near].into_iter().flatten() {
+                    let (up, outside) = own.nearest(k, &objects, place)?;
+                    let thickness = up.min(rest.nearest(k, &objects, place)?.0);
+                    let thickest = found.map_or(past, |w| w.thickness);
+                    if let Some(outside) = outside.filter(|_| thickness >= thickest) {
+                        found = Some(ThickWall {
+                            at: place,
+                            outside,
+                            thickness,
+                        });
+                    }
                 }
             }
             let Some(from) = rim.filter(|_| d.is_finite()) else {
