@@ -7390,11 +7390,7 @@ fn a_symmetric_cut_through_a_half_pipe_is_the_same_for_every_length_past_it() {
         let report = cut.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "h {h}: {}", report.text);
         assert_eq!(cut.solid_count().unwrap(), 1, "h {h}");
-        // Each bottom half-disc cylinder (centre (±24, -0.005), radius 1.0000125) bulges
-        // 1.25e-5 (> body tolerance 1e-5) past y = ±25 over z in [-0.01, 0], x in [-16, 16],
-        // so the ring's y = ±25 walls cut two flat 0.01 x 32 mm strips off the pipe: 10 + 2 = 12
-        // faces, 28 + 2 = 30 edges, 20 vertices across every h.
-        assert_eq!(cut.counts().unwrap(), [12, 30, 20], "h {h}");
+        assert_eq!(cut.counts().unwrap(), [10, 28, 20], "h {h}");
         assert!(
             near(volume(&cut), 10_015.883_451_427),
             "h {h}: {}",
