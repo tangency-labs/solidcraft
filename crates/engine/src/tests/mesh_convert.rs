@@ -1832,6 +1832,33 @@ fn a_part_renamed_while_suppressed_takes_and_leaves_no_looks() {
     assert_eq!(of(&s, "C"), (None, None), "D was never of the mesh");
 }
 
+/// #38132 review: one edit that mends a conversion that failed and gives its parts new names leaves
+/// each part what it had under its old name, and a name given up keeps nothing.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn the_parts_renamed_by_the_edit_that_mends_the_conversion_keep_their_looks() {
+    let mut s = mesh_of_blocks(3);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"body_names":["A","B","E"]}}));
+    for (part, material, color, name) in [("A", "Steel", "#ffffff", "white"), ("B", "Aluminum", "#ff0000", "red")] {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+        run(&mut s, "appearance.assign", json!({"bodies":[part],"color":color,"name":name}));
+    }
+    let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+    let before = ["A", "B", "E"].map(|part| of(&s, part));
+    assert!(before[0] != before[1] && before[1] != before[2]);
+    let Some(solidcraft_doc::FeatureKind::MeshConvert { tolerance, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) else { panic!() };
+    *tolerance = "0 mm".into();
+    s.refresh();
+    assert!(s.model.result(id).unwrap().error.is_some(), "no tolerance, no conversion");
+    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tolerance":"0.01 mm","body_names":["C","D","E"]}}));
+    assert_no_errors(&s);
+    assert_eq!(body_names(&s), ["C", "D", "E"]);
+    assert_eq!(["C", "D", "E"].map(|part| of(&s, part)), before);
+    assert_eq!((of(&s, "A"), of(&s, "B")), ((None, None), (None, None)));
+}
+
 /// #38132 review: an edit that gives the parts other names moves nothing between them: each keeps
 /// the material and appearance it had under the name before.
 #[test]

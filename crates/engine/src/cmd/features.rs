@@ -8424,7 +8424,7 @@ pub(super) fn carry_looks_to_new_parts(s: &mut Session, id: u64, before: &[Strin
         .enumerate()
         .filter(|(i, part)| !before.contains(part) && (*i > 0 || **part != mesh))
         .map(|(i, part)| {
-            let replaced = before.get(i).filter(|_| renamed);
+            let replaced = before.get(i).filter(|old| renamed && !old.is_empty());
             (part.clone(), replaced.unwrap_or(if i == 0 { &mesh } else { first }).clone())
         })
         .collect();
@@ -8523,8 +8523,9 @@ fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String], m
     }
 }
 
-/// An edit gave the mesh conversion `id`, which makes no bodies now, names for its parts in place of
-/// `before`. A part it had no name for was never made, so its name takes the mesh's material and
+/// An edit gave the mesh conversion `id`, which made no bodies until now, names for its parts in place
+/// of `before`. Where the same edit mends it, its parts are there under the new names, and each takes
+/// what was kept under its old one, but for a name another body has by now. Else a part it had no name for was never made, so its name takes the mesh's material and
 /// appearance now: once it is built, a kept name says it was made before ([`carry_looks_to_built`]).
 /// A new name in place of another takes that one's, and the name given up keeps nothing: a body that
 /// gets it later is not of the mesh. A name another body has is left alone, and nothing is taken from
@@ -8532,6 +8533,14 @@ fn carry_exchanged_looks(s: &mut Session, before: &[String], after: &[String], m
 pub(super) fn carry_looks_to_named_parts(s: &mut Session, id: u64, before: &[String]) {
     let Some(f) = s.doc.feature(id) else { return };
     let FeatureKind::MeshConvert { body, .. } = &f.kind else { return };
+    if !converted_parts(s, id).is_empty() {
+        let others = |name: &String| {
+            s.model.state().bodies.iter().any(|b| b.feature != id && b.name == *name)
+                || s.doc.features.iter().any(|f| f.id != id && f.body_names.contains(name))
+        };
+        let own: Vec<String> = before.iter().map(|name| if others(name) { String::new() } else { name.clone() }).collect();
+        return carry_looks_to_new_parts(s, id, &own, true);
+    }
     let elsewhere = |name: &String| named_elsewhere(s, id, &body.0, name);
     let new: Vec<(String, String)> = f
         .body_names
