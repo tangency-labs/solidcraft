@@ -150,7 +150,7 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 }
 
 /// Translate's Direction choices: along the world's X, Y and Z, or along a picked direction.
-const DIRECTIONS: [&str; 2] = ["move.direction_world", "move.direction_picked"];
+const DIRECTIONS: [&str; 2] = ["move.translate_direction_world", "move.translate_direction_picked"];
 
 /// Whether a Translate goes along a picked direction: it then has a direction input, and X holds the
 /// one signed distance along it (Y and Z stay zero).
@@ -166,7 +166,7 @@ pub(crate) fn direction_row(app: &SolveApp, d: &mut Dialog, host: &mut impl Tool
     let enabled = matches!(constraint(app, d), MoveConstraint::Free);
     let current = usize::from(along_picked(&d.kind, &d.inputs));
     let mut choice = current;
-    let help = solidcraft_ui_text::tr_by_id("move.direction_help");
+    let help = solidcraft_ui_text::tr_by_id("move.translate_direction_help");
     render(host, [Field::choice("move_direction", "Direction", &mut choice, &DIRECTIONS).enabled(enabled).with_help(help)]);
     if enabled && choice != current {
         switch_direction(app, d, choice == 1);
@@ -178,7 +178,7 @@ pub(crate) fn direction_row(app: &SolveApp, d: &mut Dialog, host: &mut impl Tool
 fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
     switch_type(app, d, TRANSLATE);
     if picked {
-        d.inputs.push(SelInput::direction("move.direction_along").tip("move.direction_needed"));
+        d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
         d.active = usize::from(!bodies_empty(d));
         d.awaiting_pick = true;
     }
@@ -2022,7 +2022,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     match *mode {
         TRANSLATE if along_picked(&d.kind, &d.inputs) => {
             let Some(direction) = picked_direction(app, d) else {
-                return Ok(Step::Needs(solidcraft_ui_text::tr_by_id("move.direction_needed").to_owned()));
+                return Ok(Step::Needs(solidcraft_ui_text::tr_by_id("move.translate_direction_needed").to_owned()));
             };
             p["translate"] = along(app, direction, x)?;
         }
