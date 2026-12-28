@@ -5767,12 +5767,12 @@ fn a_bead_told_clear_of_a_part_is_not_cut_there_again_w205() {
         super::keep_clear(std::slice::from_ref(&bead), &parts, &[true, false]);
         assert!(super::known_clear(&bead, &web) && !super::known_clear(&bead, &wall) && !super::known_clear(&web, &wall));
         // the wall takes the last millimetre: 9 x 2 x 2
-        let left = volumes(&super::out_of_parts(vec![bead.clone()], &parts));
+        let left = volumes(&super::out_of_parts(vec![bead.clone()], &parts).0);
         assert!(left.len() == 1 && (left[0] - 36.0).abs() < 1e-6, "{left:?}");
     });
     assert!(!super::known_clear(&bead, &web), "nothing kept after it");
     // told nothing: 4 x 2 x 2 and 3 x 2 x 2 are left
-    let mut left = volumes(&super::out_of_parts(vec![bead.clone()], &parts));
+    let mut left = volumes(&super::out_of_parts(vec![bead.clone()], &parts).0);
     left.sort_by(f64::total_cmp);
     assert!(left.len() == 2 && (left[0] - 12.0).abs() < 1e-6 && (left[1] - 16.0).abs() < 1e-6, "{left:?}");
 }

@@ -817,7 +817,7 @@ impl std::fmt::Display for WeldNotice {
 }
 
 /// Which distance of a row of spots ([`WeldNotice::SpotRow`]) is under ISO 14373's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SpotRowRule {
     /// An end spot to the end of its edge, against 1.25 d (clause 11).
     EndGap,
