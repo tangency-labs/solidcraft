@@ -776,7 +776,9 @@ fn a_surface_loft_of_the_issue_circles_is_refused() {
 /// A loft `main` refuses for a guide rail turning back, from the review of #40168: a rail
 /// of radius 77.6 over 115.99 degrees, with circles touching it from the inside at 0,
 /// 45.71, 100.12 and 115.99 degrees, of diameters 54.5, 30.34, 8.89 and 61.18. Spaced by
-/// the middles it builds. The volume is filled in after the loft is measured on this head.
+/// the middles it builds, sound. The review measured about 89,771 mm³. That figure is not
+/// the expected volume here: the same loft measures 89,813.66 mm³, and an expected volume
+/// is not taken from this run.
 #[test]
 fn a_loft_main_refuses_builds_when_spaced_by_the_middles() {
     let end = 115.99 * PI / 180.0;
@@ -784,7 +786,6 @@ fn a_loft_main_refuses_builds_when_spaced_by_the_middles() {
     let sections = [on_rail(77.6, 0.0, 54.5), on_rail(77.6, 45.71, 30.34), on_rail(77.6, 100.12, 8.89), on_rail(77.6, 115.99, 61.18)];
     let b = loft_with_rails(&sections, std::slice::from_ref(&rail), RailFit::Scale).unwrap_or_else(|e| panic!("the loft builds: {e}"));
     let v = measure(&b).unwrap().volume;
-    println!("MEASURED_VOLUME {v}");
     assert!(v > 0.0, "volume {v}");
     assert!(!b.is_inside_out(), "the loft is inside out");
     assert!(matches!(crate::validity::crossing(&b), Ok(None)), "an edge runs through a face");
