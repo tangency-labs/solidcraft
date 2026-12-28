@@ -85,6 +85,32 @@ draw; a plug's depth of filling, a surfacing layer's thickness and a fillet's pe
 | `Iso2553_2019B` | Below the single line | Above the single line | Same ISO size and spacing meanings |
 | `AwsA2_4_2020` | Below the single line | Above the single line | Fillet leg without prefix; length or uncounted intermittent `length-pitch` |
 
+Unequal legs are `z₁6 z₂8` in ISO and `6 × 8` in AWS (ISO 2553:2019 5.5.1; A2.4:2012 8.2.2). A plug gives its
+hole where the parts meet, `d20` or a slot's `c12`, in AWS `Ø 20` and `12`, with the depth of filling inside its
+sign (5.6, 5.7; 9.2, 9.4, 10.2) and a single slot's length, end to end, to its right (5.3.1; 10.3). Spots, studs and round plugs in a row are `n (e)`, `e` centre to centre (5.6,
+5.8, 5.11); AWS writes the pitch of studs and plugs beside the sign and their number, as a seam's or a slot's,
+in brackets outside it (9.5, 9.6, 12.5, 14.3, 14.4). An edge weld gives its thickness, never its width (5.10; 13.2).
+
+### GOST 2.312-72: a text on the shelf
+
+`Gost2_312_72` has another layout (`Layout::Text`): no sign per weld kind, no dashed line and no tail, but one line of
+text on the shelf of the leader, in the order of its Fig. 5: `ГОСТ 14806-80-Т3-РИНп-◺6-50Z100`. The
+number of the joint's standard and the weld's code are typed (`joint_standard`, `weld_code`; the process code goes after the
+code). `WeldSettings::written`, asked between `shown` and `draw` whatever the standard is, puts them in and is an error
+that names what is missing: a GOST shelf left bare means another kind of weld (2.3), so nothing is drawn without them.
+The model adds a fillet's leg (a throat is written as its leg), a spot's diameter, a resistance seam's width, the
+lengths of an intermittent weld and the pitch, in mm in an inch design too. The document does not say what its pitch is
+measured from; here it is centre to centre, which is told. A size worked out is rounded to a tenth of a mm in an inch design
+too. All else about a weld is in its code and is not written; the sizes left out are named in the notes.
+
+The text stands above the shelf for the arrow side and below it for the other side (2.4), once for a weld on both sides.
+The knee has the circle (3 to 5 mm; on intermittent welds too) and the site sign; behind the text stand "reinforcement
+taken off" (a flat face with `finishing` set, on grooves and spots only: a flat face alone is no order, ISO 2553:2019 Table
+3, note b) and "smooth transition" (toes blended), on each side its own. The
+leader ends in half an arrowhead (1.1). A weld marked as on three sides of a part has the sign of an open line, a bracket
+behind the text (p. 8). Two fillets that differ from side to side, unequal legs, stud, surfacing and tack welds, plugs in
+a row and a hole welded shut have no form there and are errors.
+
 ISO A's two reference lines have equal extents. Identical double-sided welds omit the dashed
 line and put the symbols opposite one another on the continuous line. Tail-only ISO A notes
 also omit the dashed line. Asymmetric side meaning follows line identity even when the dashed

@@ -45,6 +45,7 @@ pub mod weld_symbol;
 mod weld_symbol_built;
 pub mod weld_symbol_by_hand;
 pub mod weld_symbol_place;
+mod weld_symbol_text;
 pub mod weld_tab_slot;
 pub mod weld_tack;
 pub mod weld_tolerance;

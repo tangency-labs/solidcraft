@@ -107,6 +107,8 @@ pub fn deserialize_execution_class<'de, D: serde::Deserializer<'de>>(d: D) -> Re
 pub const NDT_METHODS: &[&str] = &["VT", "PT", "MT", "UT", "RT"];
 /// A label shown in place of W<n>.
 pub const MAX_LABEL_BYTES: usize = 16;
+/// The longest joint standard's number and the longest weld code, each.
+pub const MAX_JOINT_TEXT_BYTES: usize = 64;
 const MAX_NUMBER: u32 = 1_000_000;
 /// Size names belonging to the chosen type.
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
@@ -644,6 +646,13 @@ pub struct WeldSettings {
     pub wps: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ndt: Option<WeldNdt>,
+    /// The number of the standard the joint is made to, and the weld's code in it, as the user typed them: the head of
+    /// the symbol where the standard writes it as text ([`Self::written`]), which has none without both. Left
+    /// out of the file while empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joint_standard: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weld_code: Option<String>,
     /// Free text for the symbol's tail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tail_text: Option<String>,
@@ -702,6 +711,11 @@ pub struct WeldSettings {
     /// file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extent: Option<[f64; 2]>,
+    /// What the weld runs from and to (W32): faces, corners and planes it follows. `extent` is then what
+    /// they last measured, and the number typed at an end without one. Fillet, butt, edge and seam welds.
+    /// Left out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<crate::weld_limits::WeldLimits>,
     /// Lengths of the intermittent row (`spans`) set on their own or left out (6d). Left out of
     /// the file when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -808,6 +822,8 @@ impl Default for WeldSettings {
             quality: None,
             wps: None,
             ndt: None,
+            joint_standard: None,
+            weld_code: None,
             tail_text: None,
             finishing: None,
             filler: None,
@@ -1213,7 +1229,9 @@ impl WeldSettings {
             && standard.lengths.spots.is_some()
             && let Some((count, pitch_mm)) = self.spot_row()
         {
-            side.intermittent = Some(Intermittent { count: Some(count), pitch_mm });
+            // (measured between the picks: 30 and not 29.999993)
+            let pitch_mm = crate::symbol_drawing::to_step(pitch_mm, standard.size_step(mm_per_unit) / 10.0);
+            side.intermittent = Some(Intermittent { count: Some(count), pitch_mm, staggered: false });
         }
         // a groove welded from one side: its backing run or strip is drawn on the side away
         let backing = (butt && !double && !self.both_sides)
@@ -1479,6 +1497,9 @@ impl WeldSettings {
             .is_some_and(|q| !q.rsplit_once('-').is_some_and(|(std, level)| QUALITY_STANDARDS.contains(&std) && ["B", "C", "D"].contains(&level)))
         {
             return Err("quality must be a known standard and level, e.g. ISO 5817-C".into());
+        }
+        for (name, value) in [("joint_standard", &self.joint_standard), ("weld_code", &self.weld_code)] {
+            plain(name, value.as_deref(), MAX_JOINT_TEXT_BYTES)?;
         }
         for (name, value, max) in [("wps", &self.wps, 64), ("tail_text", &self.tail_text, 256), ("filler", &self.filler, 128), ("root insert note", &self.root_insert_note, 128)] {
             plain(name, value.as_deref(), max)?;

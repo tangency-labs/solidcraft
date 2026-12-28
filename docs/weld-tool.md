@@ -86,8 +86,8 @@ penetration, face, blended toes and sizes; ISO 2553:2019 4.4.3 and 5.4.2): each 
 where the parts cannot take the other side the arrow side is built with a notice saying why.
 
 **Preferences → Design → Weld symbol standard** selects `iso2553_2019_a`
-(default), `iso2553_2019_b` or `aws_a2_4_2020`. JIS, GB and GOST are listed
-as unavailable. Each new graphic saves `symbol_standard`, so changing the
+(default), `iso2553_2019_b`, `aws_a2_4_2020`, `jis_z_3021_2016`, `gb_t_324_2008` or
+`gost_2_312_72`. Each new graphic saves `symbol_standard`, so changing the
 preference does not reinterpret existing graphics. The panel uses the same
 convention: ISO A puts the identification line above for arrow side and below
 for other side. All conventions keep the arrow leader. The symbol and shared
@@ -184,7 +184,8 @@ main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
 (`methods`: `VT`, `PT`, `MT`, `UT`, `RT` to an extent in per cent above 0 and at
 most 100, plus a `note`), `tail_text`, `filler` (designation) and `treatment`
 (`preheat`, `pwht` for post-weld heat treatment, both in your own words, and
-`low_hydrogen: true`; at least one of them). Texts are one plain line (WPS and
+`low_hydrogen: true`; at least one of them), `joint_standard` and `weld_code` (what a symbol to `gost_2_312_72` starts
+with, 64 bytes each). Texts are one plain line (WPS and
 pre-heat 64, filler and post-weld heat treatment 128, tail text and NDT note 256
 bytes).
 

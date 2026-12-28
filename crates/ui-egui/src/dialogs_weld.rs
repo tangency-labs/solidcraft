@@ -1003,6 +1003,11 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             if !matches!(&d.kind, Kind::Weld(state) if builds(state)) {
                 fields.remove("groove");
             }
+            // (nor how its face is finished, a letter on the symbol)
+            fields.remove("finishing");
+            // (nor the texts its symbol starts with)
+            fields.remove("joint_standard");
+            fields.remove("weld_code");
             // (nor its colour or texture: the beads previewed take those as they are; nor what only
             // the symbol, its tail or the lists say, W120)
             for look in ["symbol", "bead_colour", "plain_texture", "symbol_look", "field_weld", "tail_text", "wps", "filler", "ndt", "density"] {
@@ -1852,6 +1857,11 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             }
         }
         // the testing methods of a saved weld are kept as they are; the panel edits the note
+        for (key, text) in [("joint_standard", &p.joint_standard), ("weld_code", &p.weld_code)] {
+            if let Some(text) = line(text) {
+                object.insert(key.into(), json!(text));
+            }
+        }
         let note = line(&p.ndt_note);
         if !p.ndt_methods.is_empty() || note.is_some() {
             object.insert("ndt".into(), json!({"methods":p.ndt_methods,"note":note}));
@@ -2270,6 +2280,8 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.filler = s.filler.clone().unwrap_or_default();
     p.wps = s.wps.clone().unwrap_or_default();
     p.tail_text = s.tail_text.clone().unwrap_or_default();
+    p.joint_standard = s.joint_standard.clone().unwrap_or_default();
+    p.weld_code = s.weld_code.clone().unwrap_or_default();
     if let Some(ndt) = &s.ndt {
         p.ndt_note = ndt.note.clone().unwrap_or_default();
         p.ndt_methods = ndt.methods.clone();

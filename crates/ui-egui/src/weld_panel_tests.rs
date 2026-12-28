@@ -1101,6 +1101,132 @@ fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
     }
 }
 
+/// A method of finishing is offered where the standard has a letter for it and the weld a contour sign to
+/// put it by (JIS Z 3021:2016 4.5.1.A, Table 3 No. 14 to 17). One set stays with the weld in a standard
+/// without letters, which is told, and goes with a type that takes no contour.
+#[test]
+fn a_finishing_is_offered_by_a_contour_where_the_standard_has_letters() {
+    let mut state = WeldPanelState { face: Face::Concave, finishing: "chipping".into(), ..WeldPanelState::default() };
+    for (name, offered) in [("iso2553_2019_a", 0), ("iso2553_2019_b", 0), ("aws_a2_4_2020", 0), ("jis_z_3021_2016", 4)] {
+        state.symbol_standard = name.into();
+        assert_eq!(symbol::finishings(&state).len(), offered, "{name}");
+        assert_eq!(symbol::standard_told(&state).iter().any(|told| told.contains("no letter")), offered == 0, "{name}");
+    }
+    let (defined, ..) = symbol_frame(&state, false);
+    assert!(defined);
+    state.face = Face::Standard;
+    assert!(symbol::finishings(&state).is_empty());
+    assert!(symbol::standard_told(&state).iter().any(|told| told.contains("choose a contour")));
+    state.weld_type = WeldType::Spot;
+    assert_eq!(symbol::finishing(&state), None);
+}
+
+/// "On three sides" is offered where the standard has a sign for it, on a weld along a joint that does not go all
+/// round, and stays to be taken off in a standard without one, which is told (GB/T 324-2008 T3 No. 7). A stud has
+/// no sign in GB/T: nothing is drawn for it and the panel says so.
+#[test]
+fn three_sides_is_offered_in_gb_and_a_stud_is_told_to_have_no_sign_there() {
+    let mut state = WeldPanelState::default();
+    for (name, offered) in [("iso2553_2019_a", false), ("aws_a2_4_2020", false), ("jis_z_3021_2016", false), ("gb_t_324_2008", true)] {
+        state.symbol_standard = name.into();
+        assert_eq!(symbol::three_sides_offered(&state), offered, "{name}");
+    }
+    let lines = |state: &WeldPanelState| symbol_frame(state, false).2.len();
+    let without = lines(&state);
+    state.three_sides = true;
+    assert!(symbol_frame(&state, false).0 && lines(&state) > without, "the bracket is drawn");
+    assert!(symbol::standard_told(&state).is_empty());
+    state.symbol_standard = "iso2553_2019_a".into();
+    assert!(symbol::three_sides_offered(&state));
+    assert!(symbol::standard_told(&state).iter().any(|told| told.contains("three sides")));
+
+    let mut stud = WeldPanelState { symbol_standard: "gb_t_324_2008".into(), ..WeldPanelState::default() };
+    stud.pick_type(WeldType::Stud);
+    assert!(!symbol::three_sides_offered(&stud));
+    let drawn = symbol::drawn(&stud).unwrap();
+    let style = solidcraft_feature_weld::symbol_drawing::Style::default();
+    assert!(drawn.draw(symbol::convention(&stud).unwrap(), style, |v| Ok((v.to_string(), v)), |_, h| h).is_err());
+    assert!(symbol::standard_told(&stud).iter().any(|told| told.contains("stud weld")));
+}
+
+/// GOST 2.312-72: the two boxes are there only while it is chosen. While one is empty the panel says which and has no symbol;
+/// with both the symbol is the text, its leader's head on one side of the line (three corners, one on the line).
+#[test]
+fn the_joint_s_two_texts_are_asked_where_the_standard_writes_them_and_named_while_empty() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::{Element, Field};
+    /// The text boxes there are, and what is typed in the last two of them.
+    struct Host(Vec<String>, [&'static str; 2]);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            for field in fields {
+                if let Element::Text { value, .. } = field.element {
+                    if let Some(typed) = self.1.get(self.0.len()) {
+                        *value = (*typed).to_owned();
+                    }
+                    self.0.push(field.id.to_string());
+                }
+            }
+        }
+    }
+    crate::i18n::install();
+    let mut state = WeldPanelState { size_by_leg: true, ..Default::default() };
+    state.size.z = "5".into();
+    let top = |state: &mut WeldPanelState, typed| {
+        let mut host = Host(Vec::new(), typed);
+        super::sections::symbol_form::top(&mut host, state);
+        host.0
+    };
+    assert!(top(&mut state, ["", ""]).is_empty() && symbol::standard_told(&state).is_empty(), "ISO asks for neither");
+    state.symbol_standard = "gost_2_312_72".into();
+    for (typed, named) in [(["", ""], "number and the weld code are not"), (["", "Т1"], "number is not"), (["5264-80", ""], "code is not")] {
+        assert_eq!(top(&mut state, typed), ["symbol_joint_standard", "symbol_weld_code"]);
+        assert!(matches!(symbol::standard_told(&state).as_slice(), [told] if told.contains(named)), "{typed:?}");
+        let shown = symbol::drawn(&state).unwrap().shown(symbol::convention(&state).unwrap(), 1.0);
+        assert!(symbol::written(&state, shown).is_err());
+    }
+    // (a line break typed or pasted is a space)
+    top(&mut state, ["5264-80", "Т1\n"]);
+    assert!(state.weld_code == "Т1 " && symbol::standard_told(&state).is_empty(), "{:?}", state.weld_code);
+    let (defined, _, shapes, labels) = symbol_frame(&state, false);
+    assert!(defined);
+    assert_eq!(labels, ["ГОСТ 5264-80-Т1-", "5"]);
+    let heads: Vec<_> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Path(path) if path.fill != egui::Color32::TRANSPARENT => Some(path.points.clone()),
+            _ => None,
+        })
+        .collect();
+    let [head] = heads.as_slice() else { panic!("one arrowhead and no flag: {heads:?}") };
+    let [tip, side, base] = head.as_slice() else { panic!("a triangle: {head:?}") };
+    let right_angle = (*side - *base).normalized().dot((*tip - *base).normalized());
+    assert!(right_angle.abs() < 1e-3, "its back is square to the line, so it lies on one side of it: {head:?}");
+}
+
+/// GOST's sign "take the reinforcement off" needs a method of finishing: one is offered, by its name alone, on a groove's
+/// flat face and nowhere else, and the sign is on the symbol only once it is chosen.
+#[test]
+fn a_finishing_is_offered_in_gost_on_a_groove_s_flat_face_and_brings_its_sign() {
+    use solidcraft_feature_weld::symbol_drawing::Contour;
+    let mut state = WeldPanelState { weld_type: WeldType::Butt, face: Face::Flat, symbol_standard: "gost_2_312_72".into(), ..Default::default() };
+    (state.joint_standard, state.weld_code) = ("5264-80".into(), "С2".into());
+    let contour = |state: &WeldPanelState| {
+        let shown = symbol::drawn(state).unwrap().shown(symbol::convention(state).unwrap(), 1.0);
+        symbol::written(state, shown).unwrap().arrow_side.unwrap().contour
+    };
+    let offered = symbol::finishings(&state);
+    assert!(offered.len() == 4 && offered.iter().all(|(_, letter)| letter.is_empty()), "{offered:?}");
+    assert_eq!(contour(&state), None);
+    state.finishing = "grinding".into();
+    assert_eq!(contour(&state), Some(Contour::Flush));
+    state.face = Face::Convex;
+    assert!(symbol::finishings(&state).is_empty());
+    (state.weld_type, state.face) = (WeldType::Fillet, Face::Flat);
+    assert!(symbol::finishings(&state).is_empty());
+}
+
 #[test]
 fn weld_symbol_iso_a_side_shows_by_the_line_the_symbol_sits_on() {
     use solidcraft_engine::geom::paper::Item;

@@ -1002,7 +1002,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             if glow {
                 let blue = t.sel_edge.gamma_multiply(GLOW_OPACITY);
                 let line = (width * GLOW_WIDTH) as f32 * pixels_per_mm;
-                leader(painter, elbow, arrow, head + line, Stroke::new(line, blue));
+                leader(painter, elbow, bend, arrow, head + line, half, Stroke::new(line, blue));
                 let wider = line - width as f32 * pixels_per_mm;
                 crate::weld_symbol_paint::paint_glow(&drawing, to_screen, pixels_per_mm, blue, wider, &family, painter);
             }
@@ -1094,9 +1094,10 @@ fn leader(painter: &egui::Painter, elbow: Pos2, bend: Option<Pos2>, arrow: Pos2,
     }
     let direction = along / length;
     let back = arrow - direction * head;
-    let half = direction.rot90() * head * 15f32.to_radians().det_tan();
+    let out = direction.rot90() * head * 15f32.to_radians().det_tan();
     painter.line_segment([elbow, back], stroke);
-    painter.add(Shape::convex_polygon(vec![arrow, back + half, back - half], stroke.color, Stroke::NONE));
+    let behind = if half { egui::Vec2::ZERO } else { out };
+    painter.add(Shape::convex_polygon(vec![arrow, back + out, back - behind], stroke.color, Stroke::NONE));
 }
 
 /// How many symbols weld `id` drew last (one per spot, or one).

@@ -66,6 +66,9 @@ fn shape_of(settings: &WeldSettings) -> WeldSettings {
         plain_texture: false,
         symbol_look: None,
         field_weld: false,
+        three_sides: false,
+        joint_standard: None,
+        weld_code: None,
         tail_text: None,
         wps: None,
         finishing: None,
@@ -1331,7 +1334,97 @@ impl Session {
         let held = self.weld_beads.lock().ok()?;
         let built = held.built.get(&id).filter(|b| b.beads.is_ok() && shape_of(&b.settings) == shape_of(&weld.settings))?;
         // a weld placed before its beads were worked out tells nothing until they are
-        (!held.early.contains(&id)).then(|| built.notices.clone())
+        if held.early.contains(&id) {
+            return None;
+        }
+        Some(match held.aside(id).filter(|_| built.partly()) {
+            Some(why) => {
+                let beads: Vec<&Body> = built.beads.iter().flatten().map(|b| &b.body).collect();
+                spots_left_out(&beads, &built.notices, why).into()
+            }
+            // (where it could not be cut at an earlier weld it meets, [`shared`])
+            // (or turns a corner to one of another size)
+            None => match held.shared.told(id, built.beads.as_deref().unwrap_or_default()) {
+                more if more.is_empty() => built.notices.clone(),
+                more => built.notices.iter().cloned().chain(more).collect(),
+            },
+        })
+    }
+
+    /// The symbol standard weld `id` names where this version does not know it, as it is shown
+    /// ([`WeldSettings::unknown_standard`]): the weld has no symbol and is held to ISO limits.
+    pub fn weld_standard_unknown(&self, id: u64) -> Option<String> {
+        self.doc.welds.iter().find(|w| w.id == id)?.settings.unknown_standard()
+    }
+
+    /// Where weld `id`'s symbol says something else than the weld as it is built, by the values set on
+    /// the symbol alone ([`WeldSettings::symbol_told`]): "arrow side size a5 (the weld: a3.8)". None
+    /// where it says what is built, or has no symbol.
+    pub fn weld_symbol_told(&self, id: u64) -> Option<String> {
+        self.doc.welds.iter().find(|w| w.id == id)?.settings.symbol_by_hand.as_ref()?;
+        let (s, built, unit) = self.weld_symbol_built(id)?;
+        s.symbol_told(&built, unit)
+    }
+
+    /// What the standard of weld `id`'s symbol has no sign for, or asks beside it
+    /// ([`WeldSettings::standard_told`]); nothing where it has no symbol.
+    pub fn weld_standard_told(&self, id: u64) -> Vec<String> {
+        if !self.doc.welds.iter().any(|w| w.id == id && w.settings.standard_tells()) {
+            return Vec::new();
+        }
+        let Some((s, built, unit)) = self.weld_symbol_built(id) else { return Vec::new() };
+        let symbol = s.symbol_set_by_hand(built);
+        s.standard_told(&symbol, unit)
+    }
+
+    /// The text weld `id`'s symbol is written as, in plain characters, where its standard writes one
+    /// ([`solidcraft_feature_weld::symbol_standard::Layout::Text`]): the same as the view draws. None where its standard
+    /// draws signs, and for a weld with no symbol: [`Self::weld_standard_told`] says why it has none.
+    pub fn weld_symbol_text(&self, id: u64) -> Option<String> {
+        use solidcraft_doc::display_units::{NumberFormat, format_number};
+        use solidcraft_feature_weld::symbol_drawing::Invalid;
+        let convention = self.doc.welds.iter().find(|w| w.id == id)?.settings.convention().ok()?;
+        if !convention.standard().layout.writes_text() {
+            return None;
+        }
+        let (s, built, unit) = self.weld_symbol_built(id)?;
+        let told = self.weld_notices(id);
+        let number = |v: f64| {
+            let format = NumberFormat { trailing_zeros: false, ..Default::default() };
+            let shown = format_number(v, 6, &format).map_err(|_| Invalid("invalid dimension"))?;
+            Ok::<_, Invalid>((shown.text, shown.value))
+        };
+        let shown = s.symbol_set_by_hand(built).shown(convention, unit);
+        s.written(shown, told.as_deref().unwrap_or_default(), unit).ok()?.shelf_text(convention, number).ok()
+    }
+
+    /// Weld `id`'s settings, what is set on its symbol by hand read in its corners; its symbol as the view
+    /// draws it before that; and the design's length unit in mm. None where it has no symbol.
+    fn weld_symbol_built(&self, id: u64) -> Option<(WeldSettings, solidcraft_feature_weld::symbol_drawing::Weld, f64)> {
+        use solidcraft_doc::weld_build::{fillet_legs_per_throat, hole_shut, plug_hole, plug_parts, seam_is_stake, stake_size};
+        let weld = self.doc.welds.iter().find(|w| w.id == id && !w.suppressed && !w.symbol_deleted)?;
+        let told = self.weld_notices(id);
+        // (the parts, and the picks on them, where they are now: as the view draws the symbol)
+        let world = if self.shown_apart() { None } else { self.world_state().ok() };
+        let state = world.unwrap_or_else(|| self.model.state());
+        let on_sketches = solidcraft_doc::weld_follow::on_sketches(&weld.settings, &state);
+        let (s, _) = solidcraft_doc::weld_follow::picks_to_edit(&on_sketches, &state.bodies.iter().collect::<Vec<_>>());
+        let s = &s;
+        let parts: Vec<(&str, &Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let unit = solidcraft_doc::expr::unit_info(solidcraft_doc::expr::length_unit_or_mm(&self.doc.units)).map_or(1.0, |(_, mm)| mm);
+        // the symbol as the view draws it, before what is set by hand
+        let mut built = s.symbol_in_view(None, told.as_deref().unwrap_or_default(), || fillet_legs_per_throat(s, &parts), unit)?;
+        if seam_is_stake(s, &parts) {
+            built = built.as_stake(stake_size(s, &parts), unit);
+        }
+        if s.weld_type == "plug" {
+            let parts = plug_parts(s, &parts, |name| self.weld_copied_in(name).is_some());
+            built = built.with_hole(plug_hole(s, &parts), unit);
+            if hole_shut(s, &parts) {
+                built = built.as_hole_shut();
+            }
+        }
+        Some((s.by_hand_in_corners(|| fillet_legs_per_throat(s, &parts), unit), built, unit))
     }
 
     /// What weld `id`'s builder told of it, where this session holds beads that built from its

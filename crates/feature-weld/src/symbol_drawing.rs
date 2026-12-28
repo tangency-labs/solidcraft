@@ -16,6 +16,12 @@ use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 use solidcraft_geom::paper::{Dashes, Item};
 
+use crate::symbol_standard::{Layout, Staggered, Strip};
+
+mod shelf;
+pub use shelf::LEG_SIGN;
+pub(crate) use shelf::reinforcement_off;
+
 /// Engineering dimensions accepted by this record, in mm (not drawing scale).
 pub const MIN_DIMENSION_MM: f64 = 1e-6;
 pub const MAX_DIMENSION_MM: f64 = 100_000.0;
@@ -533,10 +539,19 @@ impl Weld {
     /// Check after deserializing and before accepting an edit. Encoded-input boundaries must
     /// additionally cap bytes/nesting before parsing. Text and geometry also call this check.
     pub fn validate(&self) -> Result<()> {
+        self.valid(false)
+    }
+
+    /// [`Self::validate`]; with `round_in_lengths` ([`Layout::round_in_lengths`]) a weld laid in lengths may go
+    /// all round.
+    pub(crate) fn valid(&self, round_in_lengths: bool) -> Result<()> {
         require(self.arrow_side.is_some() || self.other_side.is_some() || self.tail.is_some(), "a note needs a weld kind or a tail")?;
         for side in [&self.arrow_side, &self.other_side].into_iter().flatten() {
             side.validate()?;
-            require(!(self.all_round && side.intermittent.is_some()), "all-round and intermittent are not combined in this subset")?;
+            require(
+                round_in_lengths || !(self.all_round && side.intermittent.is_some()),
+                "all-round and intermittent are not combined in this subset",
+            )?;
         }
         if let Some(tail) = &self.tail {
             require(tail.len() <= MAX_TAIL_BYTES && !tail.trim().is_empty(), "tail must contain text and be at most 512 bytes")?;
@@ -745,7 +760,7 @@ impl Weld {
         format_number: impl Fn(f64) -> Result<(String, f64)>,
         mut measure: impl FnMut(&str, f64) -> f64,
     ) -> Result<Drawing> {
-        self.validate()?;
+        self.valid(convention.standard().layout.round_in_lengths())?;
         let Style { height_mm: h, width_mm: d } = style;
         require(h.is_finite() && (1.0..=20.0).contains(&h), "paper height must be 1 to 20 mm")?;
         require(d.is_finite() && d >= 0.01 && d <= h / 4.0, "line width must be 0.01 mm to one quarter of height")?;

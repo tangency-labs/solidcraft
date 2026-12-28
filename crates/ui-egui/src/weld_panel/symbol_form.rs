@@ -36,6 +36,25 @@ fn standard(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     }
 }
 
+/// The joint standard's number and the weld's code, where the standard chosen writes them on the symbol; no other
+/// asks for them.
+fn joint_texts(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    use solidcraft_engine::doc::weld::MAX_JOINT_TEXT_BYTES;
+    if !symbol::layout(state).writes_text() {
+        return;
+    }
+    render(
+        sink,
+        [
+            Field::text("symbol_joint_standard", tr!("ui.weld.joint_standard"), &mut state.joint_standard, ""),
+            Field::text("symbol_weld_code", tr!("ui.weld.weld_code"), &mut state.weld_code, ""),
+            Field::hint("symbol_joint_texts", tr!("ui.weld.joint_texts.hint")),
+        ],
+    );
+    one_line(&mut state.joint_standard, MAX_JOINT_TEXT_BYTES);
+    one_line(&mut state.weld_code, MAX_JOINT_TEXT_BYTES);
+}
+
 /// The weld is on the arrow side, and on the other side, as the record keeps them: one side, or
 /// the arrow side with `both_sides`.
 fn sides_on(state: &WeldPanelState) -> (bool, bool) {
@@ -287,9 +306,11 @@ pub(super) fn reference_line(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) {
     painter.line_segment([egui::pos2(left, y), tip], stroke);
     let back = egui::vec2(left - tip.x, y - tip.y).normalized() * t.space_8;
     let across = egui::vec2(-back.y, back.x) * 0.4;
-    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - across], t.form_ink, egui::Stroke::NONE));
-    // the tail
-    for up in [-1.0, 1.0] {
+    let layout = symbol::layout(state);
+    let behind = if layout.half_arrow() { egui::Vec2::ZERO } else { across };
+    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - behind], t.form_ink, egui::Stroke::NONE));
+    // the tail, where the standard has one
+    for up in [-1.0, 1.0].into_iter().filter(|_| !layout.writes_text()) {
         painter.line_segment([egui::pos2(right, y), egui::pos2(right + t.space_12, y + up * t.space_8)], stroke);
     }
     if let Some(identification) = symbol::convention(state).ok().and_then(weld::Convention::identification) {
@@ -405,10 +426,11 @@ pub(in crate::weld_panel) fn tail_block(host: &mut impl ToolBody, state: &mut We
 }
 
 /// The top of the editor: the convention the symbol is drawn in.
-pub(super) fn top(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+pub(in crate::weld_panel) fn top(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let title = format!("{} · {}", state.number, tr(state.weld_type.info().label));
     group_titled(host, "symbol", &title, |sink| {
         standard(sink, state);
+        joint_texts(sink, state);
         render(
             sink,
             [Field::hint(

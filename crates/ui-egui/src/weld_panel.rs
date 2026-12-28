@@ -508,6 +508,11 @@ pub struct WeldPanelState {
     pub wps: String,
     /// Free text for the symbol's tail; empty: none.
     pub tail_text: String,
+    /// The joint standard's number and the weld's code in it, for a symbol written as text; empty: not given.
+    pub joint_standard: String,
+    pub weld_code: String,
+    /// How the face is finished after welding, by its saved name (`WeldSettings::finishing`); empty: none.
+    pub finishing: String,
     /// The testing note; empty: none.
     pub ndt_note: String,
     /// A saved weld's testing methods with their extents, kept as they are when it is edited.
@@ -695,6 +700,9 @@ impl Default for WeldPanelState {
             filler: String::new(),
             wps: String::new(),
             tail_text: String::new(),
+            joint_standard: String::new(),
+            weld_code: String::new(),
+            finishing: String::new(),
             ndt_note: String::new(),
             ndt_methods: std::collections::BTreeMap::new(),
             made: Vec::new(),

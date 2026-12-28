@@ -2,6 +2,8 @@
 use super::*;
 use egui::{FontId, vec2};
 use solidcraft_feature_weld::symbol_drawing as weld;
+use solidcraft_feature_weld::symbol_standard::Layout;
+use solidcraft_feature_weld::weld_symbol_by_hand::SymbolByHand;
 
 /// The weld's settings as the symbol needs them. With `sized` off the sizes are left out (a
 /// placeholder where one is required), for the symbol's bare shape while a size box holds no
@@ -166,6 +168,9 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         filler: kept(&state.filler),
         wps: kept(&state.wps),
         tail_text: kept(&state.tail_text),
+        joint_standard: kept(&state.joint_standard),
+        weld_code: kept(&state.weld_code),
+        finishing: finishing(state).map(str::to_owned),
         projection: state.projection_form(),
         ..Default::default()
     })
@@ -174,7 +179,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
 pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     let record = settings(state, true)?.symbol()?;
     // a seam read as a stake weld from the parts: its own symbol, sized at the faying surface
-    Ok(if state.stake { record.as_stake(state.stake_size) } else { record })
+    Ok(if state.stake { record.as_stake(state.stake_size, state.unit.1) } else { record })
 }
 
 /// [`record`] as it is drawn: with the size and the lengths the preview was built with, where they
@@ -201,9 +206,13 @@ fn on_other_side(state: &WeldPanelState) -> bool {
 
 /// The symbol's shape alone (no size, contour or length), drawn while a size box holds no number.
 fn basic(state: &WeldPanelState) -> Option<weld::Weld> {
+    if layout(state).writes_text() {
+        // (a text with its sizes left out says something else)
+        return None;
+    }
     let mut record = settings(state, false).ok()?.symbol().ok()?;
     if state.stake {
-        record = record.as_stake(None);
+        record = record.as_stake(None, state.unit.1);
     }
     for side in [&mut record.arrow_side, &mut record.other_side].into_iter().flatten() {
         side.size = None;
@@ -333,7 +342,10 @@ fn add_arrow(drawing: &mut weld::Drawing, h: f64, width: f64) {
     let side = Vec2::new(-along.y, along.x);
     let base = Vec2::new(tip.x - along.x * 1.1 * h, tip.y - along.y * 1.1 * h);
     let left = Vec2::new(base.x + side.x * 0.3 * h, base.y + side.y * 0.3 * h);
-    let right = Vec2::new(base.x - side.x * 0.3 * h, base.y - side.y * 0.3 * h);
+    let mut right = Vec2::new(base.x - side.x * 0.3 * h, base.y - side.y * 0.3 * h);
+    if drawing.convention.standard().layout.half_arrow() {
+        right = base;
+    }
     drawing.items.push(Item::Stroke { path: vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: base }], closed: false, width_mm: width, pattern: None });
     drawing.items.push(Item::Fill {
         region: Region2 {

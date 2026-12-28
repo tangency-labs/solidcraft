@@ -178,6 +178,7 @@ mod tests {
                 "fusion_depth",
                 "fusion_shape",
                 "groove",
+                "joint_standard",
                 "last_end",
                 "merge_crossing",
                 "ndt",
@@ -227,6 +228,7 @@ mod tests {
                 "three_sides",
                 "tolerances",
                 "treatment",
+                "weld_code",
                 "weld_type",
                 "wps",
                 "wrap_corners",
@@ -1592,6 +1594,14 @@ pub struct WeldCreateParams {
     /// Non-destructive testing: methods VT, PT, MT, UT, RT with their extent in per cent, and a note.
     #[serde(default)]
     pub ndt: Option<WeldNdtParams>,
+    /// For symbol_standard gost_2_312_72: the number of the standard the joint is made to, "ГОСТ 5264-80" or
+    /// "5264-80", one line of at most 64 bytes. There is no symbol without it and weld_code; the reply's notes say so.
+    #[serde(default)]
+    pub joint_standard: Option<String>,
+    /// With joint_standard: the weld's code in that standard, the process code after it if wanted ("Т3-РИНп"), one line
+    /// of at most 64 bytes. Not checked against the weld.
+    #[serde(default)]
+    pub weld_code: Option<String>,
     /// Free text for the symbol's tail, one line of at most 256 bytes.
     #[serde(default)]
     pub tail_text: Option<String>,
