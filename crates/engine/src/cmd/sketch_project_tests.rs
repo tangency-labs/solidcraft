@@ -1909,6 +1909,186 @@ fn a_reference_whose_body_is_gone_fails_its_sketch_naming_the_lost_projection() 
     assert!(!error.contains(&name), "{error}");
 }
 
+/// A disc of radius 50 and height 20 with an oval pocket 10 deep that is wider than the disc: the
+/// disc's top is two pieces with the same neighbours, told apart by a number, and its rim two arcs.
+/// `Rim` projects the arc on the +Y side, picked at (14, 48, 20): 14² + 48² = 50². `notched` cuts a
+/// notch 10 wide through the rim at each end of the X axis.
+fn disc_with_a_pocket_over_its_rim(notched: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 50}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "body_name": "Disc"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [60, 0], "minor_radius": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": -10, "operation": "cut", "name": "Pocket"}));
+    for x in [40, -60].into_iter().filter(|_| notched) {
+        run(&mut s, "solid.box", json!({"corner": [x, -5, 5], "length": 20, "width": 10, "height": 30, "operation": "cut"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [14, 48, 20], "body": "Disc"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The one link of the sketch `Rim`, as the design saves it.
+fn rim_link(s: &Session) -> solidcraft_sketch::Link {
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let [link] = s.doc.sketch(id).unwrap().links.as_slice() else { panic!("one link") };
+    link.clone()
+}
+
+/// The one curve of the sketch `Rim`, as the design builds it.
+fn rim_curve(s: &Session) -> solidcraft_sketch::LinkGeom {
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let result = s.model.result(id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let state = s.model.state();
+    let sketch = &state.sketch(id).unwrap().sketch;
+    let [curve] = sketch.link_curves(&sketch.links[0].id)[..] else { panic!("one curve") };
+    sketch.curve_link_geom(curve).unwrap()
+}
+
+/// Checks that the curve of `Rim` is the arc of the circle of radius 50 from (x, y) to (-x, y).
+fn rim_is_the_arc_to(s: &Session, x: f64, y: f64) {
+    let curve = rim_curve(s);
+    let solidcraft_sketch::LinkGeom::Arc { c, a, b } = curve else { panic!("an arc, not {curve:?}") };
+    let near = |p: cad_values::Vec2, x: f64, y: f64| (p.x - x).abs() < 1e-7 && (p.y - y).abs() < 1e-7;
+    assert!(near(c, 0.0, 0.0) && near(a, x, y) && near(b, -x, y), "{c:?} {a:?} {b:?}, not ({x}, {y})");
+}
+
+/// Edits the sketch `Rim` without touching its projection, which saves the link as it was last read.
+fn edit_rim(s: &mut Session) {
+    run(s, "sketch.edit", json!({"sketch": "Rim"}));
+    run(s, "sketch.point", json!({"point": [1, 1]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// #41339: the point a projected edge is saved with was the nearest point of the edge's display
+/// polyline: 0.056 mm inside this rim. It is on the circle, when the edge is projected and when the
+/// sketch is saved again after its body changed.
+#[test]
+fn a_projected_rim_is_saved_with_a_point_on_its_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 2, "body_name": "Disc", "name": "Disc"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [30, 40, 2], "body": "Disc"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let on_circle = |s: &Session, want: cad_values::Vec3| {
+        let solidcraft_sketch::LinkSource::Edge { at, .. } = rim_link(s).source else { panic!("an edge") };
+        assert!(at.dist(want) < 1e-9, "{at:?}, not {want:?}");
+    };
+    // 30² + 40² = 50²: the picked point is on the rim, and stays where it is.
+    on_circle(&s, cad_values::Vec3::new(30.0, 40.0, 2.0));
+    // The nearest point of a circle of radius 60 about the same axis is straight out: (36, 48).
+    run(&mut s, "timeline.edit", json!({"feature": "Disc", "set": {"radius": "60"}}));
+    edit_rim(&mut s);
+    on_circle(&s, cad_values::Vec3::new(36.0, 48.0, 2.0));
+}
+
+/// #41339: once the pocket is gone, the disc's side and its whole top meet along two arcs, one each
+/// side of the notches, and the saved point tells which one was projected. It has to be on that arc
+/// within the body's tolerance; a point on the display polyline is not, and the sketch failed with
+/// "projected edge of Disc is lost".
+#[test]
+fn a_projected_arc_is_found_again_when_the_pocket_that_split_its_face_goes() {
+    let mut s = disc_with_a_pocket_over_its_rim(true);
+    edit_rim(&mut s);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    // The notches end the arc at Y = 5: X = ±√(50² − 5²).
+    rim_is_the_arc_to(&s, 2475f64.sqrt(), 5.0);
+}
+
+/// `projected-arc-over-pocket-0.73.0.sc` was saved by SolidCraft 0.73.0: the notched disc of
+/// [`disc_with_a_pocket_over_its_rim`] with its arc projected, saved with a point 0.03 mm inside
+/// the rim, and a pipe of 4 mm along the whole bottom rim, included in a sketch 5 mm below it.
+/// It opens as saved, and once `Rim` is saved again its arc is found without the pocket too.
+#[test]
+fn a_projected_arc_saved_by_0_73_0_opens_as_saved_and_is_found_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-arc-over-pocket-0.73.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.compute_all", json!({}));
+    // The pipe is a torus of radii 50 and 2.
+    let pipe = |s: &mut Session| {
+        let measured = run(s, "inspect.measure", json!({}));
+        let volume = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Pipe").unwrap()["volume_mm3"].as_f64().unwrap();
+        let torus = 2.0 * std::f64::consts::PI * std::f64::consts::PI * 50.0 * 4.0;
+        assert!((volume - torus).abs() < 1e-6 * torus, "{volume} mm³, not {torus}");
+    };
+    pipe(&mut s);
+    // x² + y² = 50² meets the oval x²/60² + y²/30² = 1 at x² = 6400/3 and y² = 1100/3.
+    let (x, y) = ((6400f64 / 3.0).sqrt(), (1100f64 / 3.0).sqrt());
+    rim_is_the_arc_to(&s, x, y);
+    edit_rim(&mut s);
+    rim_is_the_arc_to(&s, x, y);
+    run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+    rim_is_the_arc_to(&s, 2475f64.sqrt(), 5.0);
+    pipe(&mut s);
+}
+
+/// An S-shaped edge whose ends and middle lie in the sketch plane, its end tangents alike, is still
+/// a 3D curve when it is included: z = 30 t (1 − t) (1 − 2t), which is 5 √3 / 3 = 2.88675 at most.
+#[test]
+fn an_included_s_shaped_edge_keeps_its_height_over_the_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [10, 10], [20, -10], [30, 0]]}));
+    run(&mut s, "sketch.line", json!({"infer": false, "points": [[30, 0], [30, -30], [0, -30], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Wave"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"edge": [0, 15, 0], "body": "Wave"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    edit_rim(&mut s);
+    let id = s.doc.find_feature("Rim").unwrap().id;
+    let state = s.model.state();
+    let [wire] = state.sketch(id).unwrap().sketch.wires.as_slice() else { panic!("one 3D curve") };
+    let top = wire.pts.iter().map(|p| p.z).fold(f64::MIN, f64::max);
+    let height = 5.0 * 3f64.sqrt() / 3.0;
+    // The chords stand off the curve by the display tolerance at most: a thousandth of the size.
+    let sag = state.body("Wave").unwrap().display_tol();
+    assert!((height - sag..=height + 1e-9).contains(&top), "{top}, not {height}, sag {sag}");
+}
+
+/// The rim is one whole circle once the pocket is gone, and its projection becomes that circle. An
+/// older design can hold an arc under a numbered name although its rim was whole all along, and
+/// keeps it (`numbered_arc_projections_keep_the_pieces_that_an_offset_uses`); this arc was a piece,
+/// which its link says: from the start, and in an older design, whose link did not say it or had no
+/// name yet, from when its sketch is saved again.
+#[test]
+fn a_projected_arc_becomes_the_whole_rim_when_the_pocket_over_it_goes() {
+    for (left_out, edited) in [(&[][..], false), (&[][..], true), (&["numbered_piece"][..], true), (&["numbered_piece", "edge_name"][..], true)] {
+        let made = disc_with_a_pocket_over_its_rim(false);
+        assert!(rim_link(&made).numbered_piece);
+        let mut saved: Value = serde_json::from_str(&made.doc.to_json()).unwrap();
+        let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+        let link = rim.pointer_mut("/sketch/links/0").and_then(Value::as_object_mut).unwrap();
+        link.retain(|key, _| !left_out.contains(&key.as_str()));
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        assert_eq!(rim_link(&s).numbered_piece, left_out.is_empty());
+        if edited {
+            edit_rim(&mut s);
+        }
+        let link = rim_link(&s);
+        assert!(link.numbered_piece && link.edge_name.is_some_and(|name| name.contains("top#")), "{left_out:?}");
+        let whole = |s: &Session| {
+            let curve = rim_curve(s);
+            let solidcraft_sketch::LinkGeom::Circle(c, r) = curve else { panic!("the whole rim, {left_out:?} {edited}: {curve:?}") };
+            assert!(c.len() < 1e-7 && (r - 50.0).abs() < 1e-7, "{c:?} {r}");
+        };
+        let (x, y) = ((6400f64 / 3.0).sqrt(), (1100f64 / 3.0).sqrt());
+        rim_is_the_arc_to(&s, x, y);
+        run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": true}));
+        whole(&s);
+        run(&mut s, "edit.undo", json!({}));
+        rim_is_the_arc_to(&s, x, y);
+        run(&mut s, "edit.redo", json!({}));
+        whole(&s);
+    }
+}
+
 /// #25835: a design saved when a join took a sweep's two collinear walls into the face beside
 /// them named the projected edge past them by that face. A sweep saved before `whole_curves`
 /// sweeps a wall per profile segment, and its join leaves the outer one, a strip, a face of its
@@ -9918,4 +10098,170 @@ fn a_chain_offset_saved_on_the_wrong_side_by_0_72_0_is_said_and_undo_shows_it_as
         run(&mut s, "edit.undo", json!({}));
         assert!((volume(&mut s) - drawn).abs() < 1e-3, "{} for {drawn}", volume(&mut s));
     }
+}
+
+/// #41738: projecting a closed control-point spline onto another sketch plane preserves its closed
+/// mode so the target sketch has a closed profile that extrudes to the same volume.
+#[test]
+fn projected_closed_control_point_spline_stays_closed_and_extrudes() {
+    let mut s = Session::default();
+    let source = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}))["sketch"].as_u64().unwrap();
+    let curve =
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[20, 0], [14, 9], [-3, 12], [-20, 0], [-14, -9], [3, -12]], "periodic": true}))
+            ["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "body_name": "Direct"}));
+
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T", "offset": 10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 5, "body_name": "Projected"}));
+
+    let st = s.model.state();
+    let sk = &st.sketch(target).unwrap().sketch;
+    assert_eq!(sk.curves.len(), 1);
+    assert!(sk.links[0].closed_control_spline, "new projection of closed control spline must save closed_control_spline");
+    assert!(matches!(sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
+    let projected_id = sk.curves[0].id.clone();
+    let v = run(&mut s, "inspect.measure", json!({"bodies": ["Direct", "Projected"]}));
+    let bodies = v["bodies"].as_array().unwrap();
+    let direct_vol = bodies.iter().find(|b| b["name"] == "Direct").unwrap()["volume_mm3"].as_f64().unwrap();
+    let proj_vol = bodies.iter().find(|b| b["name"] == "Projected").unwrap()["volume_mm3"].as_f64().unwrap();
+    assert!((direct_vol - 2571.04).abs() < 0.1, "unexpected direct volume {direct_vol}");
+    assert!((proj_vol - direct_vol).abs() < 1e-6 * direct_vol, "projected volume {proj_vol} != direct {direct_vol}");
+
+    // Moving a source control point updates the projection in place and keeps it closed.
+    run(&mut s, "sketch.edit", json!({"sketch": source}));
+    let first_pt = s.model.state().sketch(source).unwrap().sketch.points[1].id.clone();
+    run(&mut s, "sketch.move_point", json!({"point": first_pt, "to": [24, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let st = s.model.state();
+    let sk = &st.sketch(target).unwrap().sketch;
+    assert_eq!(sk.curves[0].id, projected_id, "projected curve keeps its id on source edit");
+    assert!(matches!(sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
+    let v2 = run(&mut s, "inspect.measure", json!({"bodies": ["Direct", "Projected"]}));
+    let bodies2 = v2["bodies"].as_array().unwrap();
+    let direct_vol2 = bodies2.iter().find(|b| b["name"] == "Direct").unwrap()["volume_mm3"].as_f64().unwrap();
+    let proj_vol2 = bodies2.iter().find(|b| b["name"] == "Projected").unwrap()["volume_mm3"].as_f64().unwrap();
+    assert!(direct_vol2 > direct_vol, "widening control point increases volume: {direct_vol} -> {direct_vol2}");
+    assert!((proj_vol2 - direct_vol2).abs() < 1e-6 * direct_vol2, "updated projected volume {proj_vol2} != direct {direct_vol2}");
+}
+
+/// #41738: a design saved before `closed_control_spline` (0.75.0) holds a projected closed
+/// control-point spline as an open curve (and its old edge-on line on XZ). Opening it here must
+/// keep both the sketch and the extruded body unchanged with no message, and the body must keep
+/// following edits to the source spline.
+#[test]
+fn a_saved_0_75_projected_closed_control_spline_keeps_its_open_reading_and_follows_edits() {
+    let mut s = Session::default();
+    let source = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}))["sketch"].as_u64().unwrap();
+    let curve =
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[20, 0], [14, 9], [-3, 12], [-20, 0], [-14, -9], [3, -12]], "periodic": true}))
+            ["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Parallel projection on XY + 10 mm, then downgrade the link to the 0.75.0 reading (no flag).
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T", "offset": 10}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let before = s.model.state_before(target);
+        let plane = cad_values::Plane { origin: cad_values::Vec3::new(0., 0., 10.), ..cad_values::Plane::XY };
+        let doc_snap = s.doc.clone();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().feature_mut(target).unwrap().kind else {
+            panic!("expected sketch");
+        };
+        assert!(sketch.links[0].closed_control_spline);
+        sketch.links[0].closed_control_spline = false;
+        solidcraft_doc::project::refresh_links(&doc_snap, &std::collections::BTreeMap::new(), &before, &plane, sketch).unwrap();
+        assert!(matches!(sketch.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: false, .. }));
+    }
+    run(&mut s, "timeline.compute_all", json!({}));
+
+    // Close the open curve with a line from its last point to its first and extrude 5 mm.
+    run(&mut s, "sketch.edit", json!({"sketch": target}));
+    let proj_curve = s.model.state().sketch(target).unwrap().sketch.curves[0].id.clone();
+    run(&mut s, "sketch.line", json!({"points": [format!("{proj_curve}.end"), format!("{proj_curve}.start")]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": 5, "body_name": "Pad"}));
+
+    // Edge-on projection on XZ, also downgraded to the 0.75.0 reading.
+    let edge_on = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "EdgeOn"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    {
+        let before = s.model.state_before(edge_on);
+        let plane = cad_values::Plane::XZ;
+        let doc_snap = s.doc.clone();
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut s.doc_mut().feature_mut(edge_on).unwrap().kind else {
+            panic!("expected sketch");
+        };
+        assert!(sketch.links[0].closed_control_spline);
+        sketch.links[0].closed_control_spline = false;
+        solidcraft_doc::project::refresh_links(&doc_snap, &std::collections::BTreeMap::new(), &before, &plane, sketch).unwrap();
+    }
+    run(&mut s, "timeline.compute_all", json!({}));
+
+    let pad_volume = |s: &mut Session| {
+        let v = run(s, "inspect.measure", json!({"bodies": ["Pad"]}));
+        v["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+    let edge_on_x_range = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(edge_on).unwrap().sketch;
+        let ci = sk.link_curves(&sk.links[0].id)[0];
+        let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[ci].kind else {
+            panic!("expected line on XZ, got {:?}", sk.curves[ci].kind);
+        };
+        let (ax, bx) = (sk.point(a).unwrap().x, sk.point(b).unwrap().x);
+        (ax.min(bx), ax.max(bx))
+    };
+
+    let saved_vol = pad_volume(&mut s);
+    assert!((saved_vol - 2616.016).abs() < 0.05, "0.75.0 extruded volume {saved_vol}");
+    let (lo, hi) = edge_on_x_range(&s);
+    assert!((lo - (-15.946)).abs() < 0.01 && (hi - 20.0).abs() < 0.01, "0.75.0 XZ line range {lo}..{hi}");
+    assert!(!s.doc.to_json().contains("closed_control_spline"), "0.75.0-style saved design must omit closed_control_spline");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("closed-control-spline-0.75.0.sc");
+    run(&mut s, "file.save", json!({"path": path}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "reopening 0.75.0 design must produce no message: {said:?}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    let opened_st = opened.model.state();
+    let opened_sk = &opened_st.sketch(target).unwrap().sketch;
+    assert!(matches!(opened_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: false, .. }));
+    drop(opened_st);
+    assert!((pad_volume(&mut opened) - saved_vol).abs() < 1e-3, "reopened body volume changed");
+    let (lo2, hi2) = edge_on_x_range(&opened);
+    assert!((lo2 - lo).abs() < 1e-6 && (hi2 - hi).abs() < 1e-6, "reopened XZ line changed: {lo2}..{hi2} vs {lo}..{hi}");
+
+    // Moving a source control point must still update the body and the edge-on line.
+    run(&mut opened, "sketch.edit", json!({"sketch": source}));
+    let first_pt = opened.model.state().sketch(source).unwrap().sketch.points[1].id.clone();
+    run(&mut opened, "sketch.move_point", json!({"point": first_pt, "to": [24, 0]}));
+    run(&mut opened, "sketch.finish", json!({}));
+    let moved_vol = pad_volume(&mut opened);
+    assert!(moved_vol > saved_vol + 50.0, "body must follow source edit: {saved_vol} -> {moved_vol}");
+    let (_, hi3) = edge_on_x_range(&opened);
+    assert!((hi3 - 24.0).abs() < 0.01, "XZ line must follow source edit: hi = {hi3}");
+
+    // Projecting the curve again in the reopened design produces the new closed projection.
+    let fresh = run(&mut opened, "sketch.create", json!({"plane": "XY", "name": "Fresh", "offset": 20}))["sketch"].as_u64().unwrap();
+    run(&mut opened, "sketch.project", json!({"refs": [{"sketch": "S", "curve": curve}]}));
+    run(&mut opened, "sketch.finish", json!({}));
+    let fresh_st = opened.model.state();
+    let fresh_sk = &fresh_st.sketch(fresh).unwrap().sketch;
+    assert!(fresh_sk.links[0].closed_control_spline);
+    assert!(matches!(fresh_sk.curves[0].kind, solidcraft_sketch::CurveKind::Spline { control: true, periodic: true, .. }));
 }
