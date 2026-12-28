@@ -33,7 +33,7 @@ const SPANS: [usize; 3] = [32, 128, 512];
 /// place of their crossing across the edge is only as certain as their own points over the small
 /// angle between them (at 0.002 it was 8e-5 mm to the side and 2e-7 off either), and any place
 /// there is as good.
-const ALONG: f64 = 1000.0;
+pub(super) const ALONG: f64 = 1000.0;
 
 /// A surface's point, partial derivatives and unit normal at one parameter pair.
 struct Frame {

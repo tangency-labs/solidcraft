@@ -569,7 +569,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   Where the faces are tangent at both of the edge's ends and only part between (a loft's faces
   between two sections), the two offsets' intersection has a node at each end, and the marched
   curve can be a scrap at one end or run off on the other branch. If the two offsets meet at both
-  ends and no curve found runs between them, the mitre is solved from the edge instead
+  ends and no curve found runs between them (it may end a little off an end, where the edge's two
+  offsets still lie on each other), the mitre is solved from the edge instead
   (`offset_geometry_creation/mitre.rs`): at each station, the point both offsets share next to
   the edge's own two offset points. Where the faces turn from meeting outward to meeting inward
   inside the edge, their offsets are nearly tangent there too, and across the edge that point is

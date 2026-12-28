@@ -11146,7 +11146,8 @@ impl OffsetGeometryCreation {
                     && !Self::runs_between_offset_ends(
                         k,
                         brep,
-                        (edgeuse, &s1),
+                        [edgeuse, other_edgeuse],
+                        [&s1, other],
                         (*c3, &trim_ivl),
                         tol,
                     )?
@@ -11277,31 +11278,56 @@ impl OffsetGeometryCreation {
         Ok(())
     }
 
-    /// Not upstream (solidcraft#36147): whether `curve` over its interval ends, within `tol`, at
-    /// the two ends of the offset of `edgeuse`'s edge on its face's extended offset `surface`.
+    /// Not upstream (solidcraft#36147): whether `curve` over its interval runs between the two ends
+    /// of the edge of `uses`, offset on their faces' extended offset `surfaces`. It ends at one
+    /// within `tol` of it, or as far from it as the edge's two offsets stay within `tol` of each
+    /// other, up to [`mitre::ALONG`] tolerances: where the faces are tangent at the edge's end, the
+    /// place of the offsets' crossing along the edge is no more certain than that, and the curves
+    /// of the edges beside it end at the same place as `curve`.
     fn runs_between_offset_ends<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &impl OffsetBrep<O>,
-        (edgeuse, surface): (O, &Surface),
+        uses: [O; 2],
+        surfaces: [&Surface; 2],
         (curve, over): (O, &Extent1d),
         tol: f64,
     ) -> Result<bool> {
-        let Some(uv) = brep.edgeuse_uv_trim_curve(edgeuse)? else {
+        let (Some(uv1), Some(uv2)) = (
+            brep.edgeuse_uv_trim_curve(uses[0])?,
+            brep.edgeuse_uv_trim_curve(uses[1])?,
+        ) else {
             return Ok(true);
         };
-        let (uv, curve) = (curve_of(brep, uv)?, curve_of(brep, curve)?);
-        let uv_over = uv.natural_interval();
-        let image = |t: f64| -> Result<Point3> {
-            let p = uv.evaluate_point(k, t)?;
+        let (uv1, uv2) = (curve_of(brep, uv1)?, curve_of(brep, uv2)?);
+        let image = |surface: &Surface, uv: &Curve, f: f64| -> Result<Point3> {
+            let p = uv.evaluate_point(k, uv.natural_interval().evaluate(f))?;
             surface.evaluate_point(k, Point2::new(p.x, p.y))
         };
-        let (a, b) = (image(uv_over.min())?, image(uv_over.max())?);
+        let first = |f: f64| image(surfaces[0], uv1, f);
+        let second = |f: f64| image(surfaces[1], uv2, f);
+        let (a, b) = (first(0.0)?, first(1.0)?);
+        // the second face's UV curve may run the other way
+        let reversed = distance(a, second(1.0)?) < distance(a, second(0.0)?);
+        let length = distance(a, b);
+        let ends_at = |p: Point3, end: Point3, from: f64| -> Result<bool> {
+            let off = distance(p, end);
+            if off <= tol {
+                return Ok(true);
+            }
+            if off > mitre::ALONG * tol || 2.0 * off >= length {
+                return Ok(false);
+            }
+            let f = (from - off / length).abs();
+            let beside = second(if reversed { 1.0 - f } else { f })?;
+            Ok(distance(first(f)?, beside) <= tol)
+        };
+        let curve = curve_of(brep, curve)?;
         let (c, d) = (
             curve.evaluate_point(k, over.min())?,
             curve.evaluate_point(k, over.max())?,
         );
-        let within = |p: Point3, q: Point3| distance(p, q) <= tol;
-        Ok((within(a, c) && within(b, d)) || (within(a, d) && within(b, c)))
+        Ok((ends_at(c, a, 0.0)? && ends_at(d, b, 1.0)?)
+            || (ends_at(d, a, 0.0)? && ends_at(c, b, 1.0)?))
     }
 
     /// Not upstream (solidcraft#36147): the edge of `uses` mated along the mitre of its two
