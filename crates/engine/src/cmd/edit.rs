@@ -6266,6 +6266,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("faces_one_way").or_insert_with(|| json!(faces_one_way));
     }
+    if let FeatureKind::SurfaceMidsurface { straight_on, .. } = &old.kind
+        && cid == "surface.midsurface"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("straight_on").or_insert_with(|| json!(straight_on));
+    }
     // Nor `stays_surface`: a redefine keeps a closed result the surface body it was.
     if let FeatureKind::Stitch { stays_surface: true, .. } = &old.kind
         && cid == "surface.stitch"

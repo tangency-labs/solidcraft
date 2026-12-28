@@ -1787,6 +1787,7 @@ pub(super) fn eval(
             remove_original,
             tolerance,
             faces_one_way,
+            straight_on,
         } => {
             use crate::midsurface as mid;
             let max = val(vals, max_thickness, Kind::Length)?;
@@ -1834,7 +1835,13 @@ pub(super) fn eval(
             let analysis = mid::analyze(&mb.body, &opts)?;
             let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
             let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch, *faces_one_way)?;
+            let sew = match (*stitch, *faces_one_way, *straight_on) {
+                (false, ..) => None,
+                (true, false, _) => Some(mid::Sew::InOrder),
+                (true, true, false) => Some(mid::Sew::OneWay),
+                (true, true, true) => Some(mid::Sew::StraightOn),
+            };
+            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, sew)?;
             let notes = mid::report_chosen(&analysis, &chosen, &sheets);
             mid::something_built(&sheets, &notes)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body

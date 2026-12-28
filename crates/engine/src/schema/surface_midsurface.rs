@@ -98,6 +98,11 @@ pub struct MidsurfaceParams {
     /// as features saved before it keep.
     #[serde(default)]
     pub faces_one_way: Option<bool>,
+    /// Where more than two sheets end on one seam, join the two that run straightest on into each
+    /// other, whatever order the part was built in (default as `faces_one_way`). `false` joins them
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub straight_on: Option<bool>,
     /// How far the sheet of a freeform wall may lie from the wall's true mid-surface (the centres
     /// of the balls that touch both faces). A freeform wall is two faces, at least one neither a
     /// plane nor a cylinder (a sphere, cone, torus or spline), one the other's offset: its sheet is

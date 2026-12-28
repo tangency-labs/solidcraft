@@ -4641,6 +4641,12 @@ pub enum FeatureKind {
         /// so that what a later feature picked on them is still there.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         faces_one_way: bool,
+        /// With `faces_one_way`: at every seam more than two sheets end on, the two that run
+        /// straightest on into each other are joined, whatever order the part was built in
+        /// (#43010). Written for every Midsurface made since. Missing in older designs, whose
+        /// sheets are joined as they were, so that what a later feature picked on them is still there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        straight_on: bool,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the

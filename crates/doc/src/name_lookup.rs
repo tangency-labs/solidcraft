@@ -5549,6 +5549,7 @@ mod tests {
             suppress_holes_below: None,
             stitch: true,
             faces_one_way: false,
+            straight_on: false,
             remove_original: false,
             tolerance: None,
         };
