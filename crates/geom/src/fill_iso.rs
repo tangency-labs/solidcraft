@@ -1645,7 +1645,7 @@ fn corner_orders(
             let agreed = corner_agreement(&x, &y, [d0, d1], size, angle_tol);
             *slot = agreed;
             if agreed >= 1 {
-                *leave = (x.leave + y.leave).normalized();
+                *leave = cad_geom::vector::unit((x.leave + y.leave).into()).map(Vec3::from);
             }
         }
     }
