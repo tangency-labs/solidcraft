@@ -2672,7 +2672,7 @@ fn mate_exact_pieces(
     // Joined first as the pieces are. Of a piece marched twice, the trace that is left may be the
     // one that is not found to continue the next piece, while the other one is: with the repeats
     // dropped before any join, an edge of a loft's 0.77 mm wall stayed in two at
-    // the tangent point and laid on the other branch (#34749, pinned by the engine's
+    // the tangent point and was laid on the other branch (#34749, pinned by the engine's
     // `shell_keeps_to_the_seam_of_two_loft_sides`). A repeat that keeps a join from being made is
     // dropped then, and the rest is joined once more.
     join_through_tangent_points(k, ssi, surfaces, tol, tangency_tol_radians)?;
