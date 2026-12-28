@@ -93,16 +93,22 @@ fn each_part_gets_one_file_in_its_own_coordinates() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Whichever of the rib's two placements is turned, the first or the last, the file has the rib as
+/// it was modelled.
 #[test]
 fn a_part_file_does_not_depend_on_how_the_part_is_placed() {
-    let dir = folder("turned");
-    let mut s = base_and_ribs();
-    let first = s.doc.occurrences.iter().find(|o| o.name.starts_with("Rib")).unwrap().id;
-    run(&mut s, "occurrence.move", json!({"occurrence": first, "axis": [0, 0, 1], "angle": "90 deg"}));
-    run(&mut s, "file.export_parts", json!({"folder": dir.to_string_lossy(), "components": ["Rib"]}));
-    assert_eq!(files(&dir), ["P-102_revC.step"], "only the part asked for");
-    assert_eq!(bounds(&dir.join("P-102_revC.step")), [0, 0, 0, 40_000, 20_000, 5_000]);
-    let _ = std::fs::remove_dir_all(&dir);
+    for turned in [0, 1] {
+        let dir = folder(&format!("turned-{turned}"));
+        let mut s = base_and_ribs();
+        let ribs: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.name.starts_with("Rib")).map(|o| o.id).collect();
+        assert_eq!(ribs.len(), 2);
+        run(&mut s, "occurrence.move", json!({"occurrence": ribs[turned], "axis": [0, 0, 1], "angle": "90 deg"}));
+        let done = run(&mut s, "file.export_parts", json!({"folder": dir.to_string_lossy(), "components": ["Rib"]}));
+        assert_eq!(done["files"][0]["quantity"], json!(2), "{done}");
+        assert_eq!(files(&dir), ["P-102_revC.step"], "only the part asked for");
+        assert_eq!(bounds(&dir.join("P-102_revC.step")), [0, 0, 0, 40_000, 20_000, 5_000]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

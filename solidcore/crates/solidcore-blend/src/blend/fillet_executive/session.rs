@@ -129,9 +129,22 @@ pub(in crate::blend) use trim_at_creases::straight_seam;
 mod two_offsets;
 pub(in crate::blend) use two_offsets::edge_section;
 
+/// How far the traces of a ball along an edge go past the edge's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EdgeTraces {
+    /// As far as their surfaces let them.
+    RunOn,
+    /// So too, watched by [`watching_traces_past_the_edge`]; `true` once one was led astray.
+    Watching(bool),
+    /// No further than the edge's end ([`with_traces_ending_at_the_edge`]).
+    EndAtTheEdge,
+}
+
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How far this thread's traces go past the edge's end.
+    static EDGE_TRACES: std::cell::Cell<EdgeTraces> = const { std::cell::Cell::new(EdgeTraces::RunOn) };
     /// How many chains (or single edges) this thread has chamfered station by station that
     /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -236,6 +249,62 @@ pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
 /// Whether [`with_open_chains_one_offset`] is running on this thread.
 fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
+}
+
+/// `f`, with each ball's trace that runs on past its edge's end stopped at its first step past the
+/// last point it is led through (the rails' ends), not at the end of the faces' extension. That
+/// extension can reach where the ball's centre comes onto a cylinder's axis: the trace has no one
+/// way on there, and whether it ends well is down to the last bits (tangency-labs/solidcraft#41907).
+/// A lone edge's rails then end on its own edge's ball, never on another edge's of the same two faces
+/// (`FilletBrep::calc_rail_int_edgeuse`).
+pub fn with_traces_ending_at_the_edge<T>(f: impl FnOnce() -> T) -> T {
+    tracing_edges(EdgeTraces::EndAtTheEdge, f).0
+}
+
+/// `f`, and whether a trace of a blend it makes on this thread was led astray past the edge's end:
+/// it failed or could not go on while it ran on there, or a rail's end was found on the ball of
+/// another edge that the same two faces meet along. Nothing is built differently. Where neither
+/// happened, [`with_traces_ending_at_the_edge`] has nothing to mend. Within that nothing is noted.
+pub fn watching_traces_past_the_edge<T>(f: impl FnOnce() -> T) -> (T, bool) {
+    if traces_end_at_the_edge() {
+        return (f(), false);
+    }
+    tracing_edges(EdgeTraces::Watching(false), f)
+}
+
+/// `f` with [`EDGE_TRACES`] at `state`, and whether a trace led astray was noted meanwhile. What
+/// `f` noted is noted for a watch this runs within too.
+fn tracing_edges<T>(state: EdgeTraces, f: impl FnOnce() -> T) -> (T, bool) {
+    struct Restore(EdgeTraces);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            if EDGE_TRACES.with(|c| c.replace(before)) == EdgeTraces::Watching(true) {
+                note_trace_past_the_edge();
+            }
+        }
+    }
+    let _restore = Restore(EDGE_TRACES.with(|c| c.replace(state)));
+    let made = f();
+    let noted = EDGE_TRACES.with(std::cell::Cell::get) == EdgeTraces::Watching(true);
+    (made, noted)
+}
+
+/// Whether [`with_traces_ending_at_the_edge`] is running on this thread.
+pub(crate) fn traces_end_at_the_edge() -> bool {
+    EDGE_TRACES.with(std::cell::Cell::get) == EdgeTraces::EndAtTheEdge
+}
+
+/// Whether [`watching_traces_past_the_edge`] is running on this thread and has noted none yet.
+pub(crate) fn traces_watched() -> bool {
+    EDGE_TRACES.with(std::cell::Cell::get) == EdgeTraces::Watching(false)
+}
+
+/// Notes for [`watching_traces_past_the_edge`] a trace led astray past the edge's end.
+pub(crate) fn note_trace_past_the_edge() {
+    if traces_watched() {
+        EDGE_TRACES.with(|c| c.set(EdgeTraces::Watching(true)));
+    }
 }
 
 /// Count one chain taken station by station ([`open_chains_held_stationwise`]).
@@ -633,6 +702,9 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::set_roll_over_pass`]), and its vertices V, the corners where the
     /// concave chain meets the cliff (empty: not the second pass).
     roll_over_ends: Vec<VertexId>,
+    /// Not upstream (#36542): what the rails' classifications read of the target's faces, kept
+    /// from one rail to the next while the target is not written.
+    rail_faces: crate::query::face::p2::FaceClassifyCaches,
     /// Not upstream (T-4583): the rounds of several whose rail rolls over onto a face that no
     /// face at an open end of their edge meets, each with the largest radius that rolls no rail
     /// (`tangent_rollover::rolled_end_unbuilt`); refused by
@@ -2472,6 +2544,7 @@ impl<'target> FilletSession<'target> {
                 past_walls: PastWalls::Allowed,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
+                rail_faces: crate::query::face::p2::FaceClassifyCaches::default(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 narrowing_walls_gap: None,
@@ -8156,6 +8229,8 @@ impl SessionObjects<'_> {
 /// them.
 struct SessionRollOver<'a> {
     corners: &'a mut [FilletCorner],
+    /// What the rails' classifications keep of the target's faces ([`classification::classify_rail`]).
+    faces: &'a mut crate::query::face::p2::FaceClassifyCaches,
     executive: &'a FilletExecutive<FilletObject>,
     /// Not upstream (#29742): the session's extended surfaces of the original faces, for the
     /// corners the rollover's recovery reads (an End's rail end found again on its end
@@ -8192,8 +8267,7 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
             crate::blend::fillet_classification::FilletClassObject,
         >,
     ) -> Result<()> {
-        self.classification()
-            .classify(k, target, pseudo, face, class)
+        classification::classify_rail(k, target, pseudo, face, class, self.faces)
     }
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
@@ -8309,6 +8383,7 @@ impl RailClassificationAccess<FilletObject> for SessionObjects<'_> {
         });
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: extended.as_ref(),
         };
@@ -8592,6 +8667,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -8622,6 +8698,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -8685,6 +8762,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -13953,6 +14031,7 @@ mod rails_fit_seam_tests {
             let tolerance = live_solver_ops(live).solver().approx_tol_3d;
             let mut context = SessionRollOver {
                 corners: &mut objects.corners,
+                faces: &mut objects.rail_faces,
                 executive: &s.executive,
                 extended: None,
             };

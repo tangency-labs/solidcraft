@@ -227,6 +227,11 @@ pub fn two_sided(direction: usize) -> bool {
     direction == TWO_SIDES || direction == TWO_SIDES_REVERSED
 }
 
+/// Help replaces the clipped label tooltip. Keep the full label available.
+fn extrude_tip(label: &str, help: &str) -> String {
+    format!("{}\n{help}", solidcraft_ui_text::tr_label(label))
+}
+
 /// Whether the Extrude window offers (and sends) a taper for `direction`: every direction but a
 /// thin wall on two sides or symmetric, or a symmetric extrude with Symmetric Offset
 /// (`symmetric_offset`), which the build does not draft yet.
@@ -2529,6 +2534,7 @@ impl Dialog {
                 *at = None;
             }
         }
+        crate::hole_refs::stand_on_round_edge(s, &mut d);
         // Ordinary Extrude cannot use open curves. Keep the opening selection for Thin when
         // it identifies one sketch and there is no explicit profile or face pick.
         if let Kind::Extrude { thin, smart, .. } = &mut d.kind
@@ -15918,6 +15924,12 @@ fn saved_path_pick(s: &Session, st: &solidcraft_engine::doc::ModelState, compone
     }
 }
 
+/// The saved edge of a path as its command reads it: its point where the feature's `component` is
+/// shown, and its name.
+fn saved_path(s: &Session, component: u64, at: Vec3, name: &Option<String>) -> Value {
+    json!({"type": "edge", "at": pt3(solidcraft_engine::doc::apply_point(&feature_frame(s, component), at)), "name": name})
+}
+
 /// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
 /// before the feature, so its references show on the geometry they refer to.
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
@@ -16549,6 +16561,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             allowance,
         } => {
             let mut d = start("solid.hole")?;
+            // A new window takes what is selected, and in the History that is often this very hole
+            // (#41634): an edit starts from the hole's saved picks alone.
+            d.inputs = single_hole_inputs();
+            d.other_hole_placement = None;
+            d.active = 0;
             let free_start = *from_position || *position_in_component;
             let frame = if *position_in_component { feature_frame(s, f.component) } else { solidcraft_engine::doc::IDENTITY };
             if free_start {
@@ -17509,7 +17526,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
-                    d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
+                    d.extra.insert("path".into(), saved_path(s, f.component, *at, name));
                     (saved_path_pick(s, &st, f.component, *at, name), None)
                 }
                 _ => return None,
@@ -17529,7 +17546,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
                 solidcraft_engine::doc::construct::GeoRef::Edge { at, name } => {
                     // Preserve the saved named reference until a replacement is picked.
-                    d.extra.insert("path".into(), json!({"type":"edge","at":pt3(*at),"name":name}));
+                    d.extra.insert("path".into(), saved_path(s, f.component, *at, name));
                     saved_path_pick(s, &st, f.component, *at, name)
                 }
                 _ => return None,
@@ -18064,7 +18081,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .or_else(|| crate::dialogs_frame::trim_for_feature(app, other))
                 .or_else(|| crate::dialogs_gusset::for_feature(app, other, f.component, &feature_frame(s, f.component)))
                 .or_else(|| crate::dialogs_frame_plate::for_feature(app, other, f.component, &feature_frame(s, f.component)))
-                .or_else(|| crate::dialogs_surface::for_feature(app, other, &feature_frame(s, f.component), &f.face_names))?;
+                .or_else(|| {
+                    let kind = crate::dialogs_surface::with_picks_now(s, other, &f.edge_names);
+                    crate::dialogs_surface::for_feature(app, &kind, &feature_frame(s, f.component), &f.face_names)
+                })?;
             let mut d = Dialog::new(kind, inputs);
             d.extra = extra;
             // A path along a body's edges shows the edges the feature's stored names find (#35212).
@@ -19555,6 +19575,39 @@ mod refused_ok_tests {
         assert!(h.app.dialog.is_none());
         assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
         assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back") && !has_bore(&h, "Third"));
+    }
+
+    /// #41634: Edit Hole starts from the saved hole, whatever is selected. A hole clicked in the
+    /// History went into its own Target Bodies, which left its edit no body to cut.
+    #[test]
+    fn edit_hole_starts_from_the_saved_hole_whatever_is_selected() {
+        for selected in ["Bore", "Plate", "body", "edge", "sketch point"] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "name": "Plate"})).unwrap();
+            h.app.run("solid.hole", json!({"position": [20, 20, 10], "direction": [0, 0, -1], "diameter": 6, "name": "Bore"})).unwrap();
+            let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Points"})).unwrap()["sketch"].as_u64().unwrap();
+            h.app.run("sketch.point", json!({"point": [5, 5], "id": "p1"})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            let bore = h.app.session.doc.find_feature("Bore").unwrap().id;
+            let feature = |name: &str| Sel::Feature { id: h.app.session.doc.find_feature(name).unwrap().id };
+            let selection = match selected {
+                "body" => Sel::Body { name: "Body1".into() },
+                "edge" => Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::new(20.0, 0.0, 10.0) },
+                "sketch point" => Sel::ExternalSketchPoint { sketch, id: "p1".into() },
+                name => feature(name),
+            };
+            h.app.session.selection = vec![selection];
+            h.app.edit_feature(bore);
+            h.frames(2);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.inputs.first().map(|i| i.label), Some("Face"), "{selected} selected");
+            assert_eq!(d.inputs[0].items.len(), 1, "{selected} selected: the hole's own face");
+            assert!(d.inputs[1..].iter().all(|i| i.items.is_empty()), "{selected} selected: nothing else was picked for the hole");
+            h.step(&json!({"widget": "OK"})).unwrap();
+            assert!(h.app.dialog.is_none(), "{selected} selected: OK takes the unchanged hole: {:?}", h.app.session.log);
+            assert!(h.app.session.doc.feature(bore).unwrap().participant_features.is_empty(), "{selected} selected");
+        }
     }
 
     #[test]
