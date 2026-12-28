@@ -692,6 +692,18 @@ pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result
     }
 }
 
+/// The faces of `b` that look like a round resting on a sharp edge and that a move of the faces at
+/// `at` leaves behind (#42589); `motion` is [`transform_face`]'s translation, origin, axis and
+/// angle, none for [`offset_faces`]. An arc somebody drew can look the same. A body another
+/// kernel holds has none. With each the moved face that holds the edge, none where the wall the
+/// round is tangent to moves: a round that a later cut ended at that face looks the same.
+///
+/// # Errors
+/// A point on no face; the kernel's failure.
+pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+    solidcraft_kernel_solidcore::rounds_left_on_edges(b, at, motion)
+}
+
 /// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
 /// it. The neighbouring faces extend or trim to meet it.
 ///

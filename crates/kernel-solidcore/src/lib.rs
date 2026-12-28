@@ -75,6 +75,7 @@ pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
 pub use swept_volume::{swept_parts, swept_volume, swept_volume_along, swept_volume_direct};
+pub use thicken_taper::thicken_tapered;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -260,6 +261,8 @@ mod step_out;
 mod stitch_split;
 mod surface_extend;
 mod surface_extend_beside;
+#[cfg(test)]
+mod surface_extend_ends_tests;
 mod surface_kind;
 mod surface_offset;
 mod surface_replace;
@@ -277,6 +280,7 @@ mod swept_face;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
 mod text;
+mod thicken_taper;
 #[cfg(test)]
 mod thin_face_tests;
 #[cfg(test)]
@@ -721,6 +725,7 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use extend_crossing::extension_crossings;
 pub use kernel_case::traced_case;
+pub use offset_backend::rounds_left_on_edges;
 pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;

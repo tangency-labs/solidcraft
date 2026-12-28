@@ -82,9 +82,10 @@ use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
 use crate::blend::fillet_overflow::{
-    continued_cone_covering, creases, creases_with_surface, distance_to_surface, edge_curve,
-    edge_on_continued_wall, edge_on_surface, extend, in_material, make_extension_face, plane_of,
-    shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension, Rail,
+    cone_at_heights_of, continued_cone_covering, creases, creases_with_surface,
+    distance_to_surface, edge_curve, edge_on_continued_wall, edge_on_surface, extend, in_material,
+    make_extension_face, plane_of, shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension,
+    Rail,
 };
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -2827,13 +2828,15 @@ impl SessionObjects<'_> {
                         } else {
                             // not the fork's: an end face that is not planar but continues as
                             // itself (a cylinder, cone, sphere or torus) cuts the fillet by its
-                            // surface continued past the fillet's corners
+                            // surface continued past the fillet's corners, a cone as deep as
+                            // they lie
                             let mut corners = Vec::new();
                             for &f in &sheet_faces {
                                 for v in face::p4::vertices(&sheet, f, None, false, None)? {
                                     corners.push(vertex::point(&sheet, v)?);
                                 }
                             }
+                            corners.extend(cone_at_heights_of(k, target, end_face, &corners)?);
                             let surface =
                                 continued_surface(k, target, end_face, &corners, solver_tol)?;
                             continued = surface.exact;
