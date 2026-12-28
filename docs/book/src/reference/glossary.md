@@ -262,7 +262,8 @@ Two crossing patterned lines that show the centre of a circular feature in a dra
 
 A manual mark follows a named model edge. Its extension beyond the circle is measured in paper
 millimetres, so changing the view scale does not change that extension. Its lines run along the
-sheet's axes, or along a straight edge it is aligned to, turning with that edge.
+sheet's axes, or along a straight edge it is aligned to, turning with that edge. A mark on a whole
+slot is halfway between the slot's two round ends and lies along the slot.
 
 - **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`,
   `drawing.center_mark.align`, and the drawing's `centre_marks` records.

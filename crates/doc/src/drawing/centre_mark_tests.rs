@@ -36,6 +36,7 @@ fn marked() -> (Drawing, u64) {
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
         along: None,
+        slot: None,
     })]);
     (d, id)
 }
@@ -593,6 +594,35 @@ fn an_aligned_mark_round_trips_and_unaligned_saves_as_before() {
 
     Arc::make_mut(&mut d.centre_marks[0]).along = None;
     assert_eq!(d.to_json().unwrap(), before, "back on the sheet's axes: saved as before");
+}
+
+/// A mark on a whole slot (#38838) saves the name of the slot's other round end and reads it back.
+/// Without a slot the mark saves as before. An unnamed end, the same end twice, and a slot's mark
+/// that also lies along an edge are refused.
+#[test]
+fn a_whole_slots_mark_round_trips_and_one_circles_saves_as_before() {
+    let (mut d, id) = marked();
+    let before = d.to_json().unwrap();
+    let saved = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["centre_marks"][0].clone();
+    assert!(saved(&before).get("slot").is_none(), "{before}");
+    let with = |d: &Drawing, slot: &str| {
+        let mut d = d.clone();
+        Arc::make_mut(&mut d.centre_marks[0]).slot = Some(slot.into());
+        d
+    };
+    let slotted = with(&d, "far end");
+    slotted.validate().unwrap();
+    let text = slotted.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&text).unwrap(), slotted);
+    assert_eq!(saved(&text)["slot"], "far end", "{text}");
+    for wrong in ["", "rim"] {
+        assert!(with(&d, wrong).validate().is_err(), "{wrong:?}");
+    }
+    let mut both = slotted.clone();
+    Arc::make_mut(&mut both.centre_marks[0]).along = Some(ModelEdge { name: "slope".into(), ..both.centre_mark(id).unwrap().edge.clone() });
+    assert!(both.validate().is_err(), "along its slot and along another edge");
+    Arc::make_mut(&mut d.centre_marks[0]).slot = None;
+    assert_eq!(d.to_json().unwrap(), before);
 }
 
 /// The centre style's break at dimensions (#32487): 1 mm by default, today's break each side of a

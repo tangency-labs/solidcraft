@@ -2519,7 +2519,7 @@ pub fn traced_edge(s: &Session, view: u64, body: &str, face: usize, path: &[u64]
             Err(_) => {
                 let Ok(edge) = s.doc.edge_reference(&s.model, &pick, path) else { continue };
                 let mut probe = (**d).clone();
-                probe.add_centre_marks([Arc::new(CentreMark { id, view, edge, overshoot_mm: 0.0, end_overshoot_mm: None, along: None })]);
+                probe.add_centre_marks([Arc::new(CentreMark { id, view, edge, overshoot_mm: 0.0, end_overshoot_mm: None, along: None, slot: None })]);
                 let Ok(resolved) = s.doc.resolve_centre_marks(&s.model, &probe, &[id]) else { continue };
                 let Some(resolved) = resolved.first() else { continue };
                 let (Status::Ok, Some(centre), Some(radius)) = (&resolved.status, resolved.centre, resolved.radius_mm) else { continue };

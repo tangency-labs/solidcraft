@@ -1413,10 +1413,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
         }
     }
     // Selected centre marks turn to lie along a straight edge picked next, or go back on the
-    // sheet's axes (#32487).
+    // sheet's axes (#32487). A slot's mark lies along its slot already (#38838).
     if let Some(drawing) = drawing
         && !chosen.is_empty()
-        && chosen.iter().all(|id| drawing.centre_mark(*id).is_some())
+        && chosen.iter().all(|id| drawing.centre_mark(*id).is_some_and(|mark| mark.slot.is_none()))
     {
         let marks: Vec<String> = chosen.iter().map(|id| encode(*id)).collect();
         v.push(act(ALIGN_MARKS, tr!(app, "ui.drawing_centre_mark_tool.align_to_edge"), "drawing_centre_mark").with(json!({"marks": marks})));

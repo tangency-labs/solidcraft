@@ -1421,6 +1421,22 @@ impl Document {
         Ok(ModelEdge { body, origin_feature, name: names.remove(0), path: path.to_vec() })
     }
 
+    /// The round end of a slot that `pick` names, as [`Document::edge_reference`] names an edge, and the
+    /// name of the slot's other end (#38838): what a centre mark on the whole slot saves. Refused where
+    /// the edge is no slot's end, and where the ends are no half circles: the slot's sides are then
+    /// nearer its middle than its ends' radius, so a mark's arms wouldn't stop at its sides.
+    pub fn slot_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<(ModelEdge, String)> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, edge) = picker.edge(pick)?;
+        let other = picker.other_slot_end(body, edge)?;
+        let half_circle = |arc: EdgeCircle| (arc.angle - std::f64::consts::PI).abs() <= 1e-6;
+        let round = picker.state.bodies.get(body).and_then(|b| edge_circle(&b.body, edge)).is_some_and(half_circle);
+        require(round, || format!("edge {edge} isn't a half circle, so the slot has no centre mark"))?;
+        let (body, origin_feature, names) = picker.names(body, &[edge, other])?;
+        let [name, other]: [String; 2] = names.try_into().map_err(|_| DocError::Invalid("the slot's two round ends have no names".into()))?;
+        Ok((ModelEdge { body, origin_feature, name, path: path.to_vec() }, other))
+    }
+
     /// How a command picks edge `edge` on `model` (this design's) now, by its body and index, the
     /// way back from [`Document::edge_reference`]: what a tool that holds an edge only by its name
     /// sends, such as the rim of an automatic centre mark (#32487). None while it isn't found as one
@@ -2457,10 +2473,7 @@ impl Document {
             }
             CornerPick::SlotCentre(pick) => {
                 let (body, edge) = picker.edge(pick)?;
-                let other = picker.state.bodies.get(body).and_then(|b| slot_of(b, edge)).map(|(other, _)| other);
-                let other = other.ok_or_else(|| {
-                    DocError::Invalid(format!("edge {edge} isn't a round end of a slot: two equal arcs joined by two straight edges on one face"))
-                })?;
+                let other = picker.other_slot_end(body, edge)?;
                 (body, vec![edge, other])
             }
             CornerPick::Intersection { .. } => return Err(DocError::Invalid("unexpected intersection pick".into())),
@@ -3564,7 +3577,10 @@ impl<'a> Lookup<'a> {
         Ok(match end {
             CentreEnd::Mark(id) => {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| no_longer("centre mark", *id))?;
-                let (_, [centre, ..], exact) = self.whole_arc(&mark.edge, basis)?;
+                let (centre, exact) = match mark.slot_point() {
+                    Some(point) => self.corner(&point)?,
+                    None => self.whole_arc(&mark.edge, basis).map(|(_, [centre, ..], exact)| (centre, exact))?,
+                };
                 Ended::At { at: centre, in_3d: true, exact }
             }
             CentreEnd::LineEnd { line: id, end } => {
@@ -3599,8 +3615,8 @@ impl<'a> Lookup<'a> {
     /// its extension line, square to the measuring direction (`across`, on the view's axes): a mark's
     /// arm there (its circle's radius and the arm's overshoots), a centre line's overshoot past its own
     /// end, or a centre line's whole drawn length. None for a model point or edge, a pitch circle,
-    /// and a mark whose arms are off the view's axes (along an edge, or on a turned view). Overshoots
-    /// are paper millimetres, read in model millimetres through the view's scale.
+    /// and a mark whose arms are off the view's axes (along an edge or a slot, or on a turned view).
+    /// Overshoots are paper millimetres, read in model millimetres through the view's scale.
     fn centre_reach(&mut self, drawing: &Drawing, view: u64, end: &CentreEnd, at: Vec3, across: Option<Vec2>, basis: &Plane) -> Option<[Vec3; 2]> {
         let factor = drawing.resolve_view(view).ok()?.scale.value.factor();
         let model = |paper: f64| (factor > 0.0).then(|| paper / factor);
@@ -3609,7 +3625,7 @@ impl<'a> Lookup<'a> {
                 let mark = drawing.centre_mark(*id)?;
                 let turned = drawing.view(view).is_some_and(|v| v.rotation != 0.0);
                 let across = across?;
-                if mark.along.is_some() || turned {
+                if mark.along.is_some() || mark.slot.is_some() || turned {
                     return None;
                 }
                 let [plus_x, plus_y, minus_x, minus_y] = mark.ends();
@@ -5479,6 +5495,13 @@ impl<'a> Picker<'a> {
             ))),
             None => Ok(None),
         }
+    }
+
+    /// The other round end of the slot that edge `edge` of body `body` is one end of ([`slot_of`]).
+    fn other_slot_end(&self, body: usize, edge: usize) -> Result<usize> {
+        self.state.bodies.get(body).and_then(|b| slot_of(b, edge)).map(|(other, _)| other).ok_or_else(|| {
+            DocError::Invalid(format!("edge {edge} isn't a round end of a slot: two equal arcs joined by two straight edges on one face"))
+        })
     }
 
     /// Body `body`'s edge `edge` is a circle or an arc: read from the exact curve ([`edge_circle`])

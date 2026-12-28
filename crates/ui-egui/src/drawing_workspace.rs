@@ -83,6 +83,8 @@ pub struct State {
     /// The centre marks the Center Mark tool turns to lie along the next straight edge clicked
     /// (Align to Edge, #32487); none while it adds marks.
     centre_align: Option<Vec<u64>>,
+    /// The Center Mark tool marks a whole slot when one of its round ends is clicked (#38838).
+    pub(crate) centre_mark_slots: bool,
     parts_list: Option<parts_list::Draft>,
     /// The object whose options the panel shows because it was selected (it alone), and the one
     /// thing selected when that was last looked at: see [`follow_selection`].
@@ -168,6 +170,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.dimension_edit = None;
         app.drawing_workspace.centre_line = None;
         app.drawing_workspace.centre_align = None;
+        app.drawing_workspace.centre_mark_slots = false;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
         app.drawing_workspace.image = None;
@@ -605,6 +608,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.dimension_edit = None;
     app.drawing_workspace.centre_line = None;
     app.drawing_workspace.centre_align = None;
+    app.drawing_workspace.centre_mark_slots = false;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;
     app.drawing_workspace.image = None;

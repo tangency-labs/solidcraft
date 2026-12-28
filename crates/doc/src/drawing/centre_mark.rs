@@ -3,14 +3,14 @@
 
 use std::sync::Arc;
 
-use cad_geom::circle_points::{cross_turn, turned_plane};
+use cad_geom::circle_points::{cross_turn, slot_reach, turned_plane};
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 
 use super::by_id::Record;
-use super::dimension::{Lookup, ModelEdge, Status, check_edge};
+use super::dimension::{BodyPoint, EdgeEnd, Lookup, ModelEdge, Status, check_edge};
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -36,12 +36,18 @@ pub struct CentreMark {
     /// on the sheet's axes. Saved only when set, so a mark on the axes saves as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub along: Option<ModelEdge>,
+    /// For a mark on a whole slot (#38838), the edge name of its other round end, on the same body as
+    /// `edge`: the mark is halfway between the two ends, lies along the slot and reaches its outline.
+    /// None for a mark on one circle or arc, which saves as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 /// A centre mark's arms, as [`CentreMark::end_overshoot_mm`] orders them: out from the centre along
 /// the mark's own +x, +y, -x and -y, as the mark is drawn. The mark's axes are the sheet's, or for a
-/// mark that lies along an edge ([`CentreMark::along`]) that edge's way nearest the sheet's +x and
-/// the way square to it. They are also the names the edit command takes.
+/// mark that lies along an edge ([`CentreMark::along`]) or a slot ([`CentreMark::slot`]) that one's
+/// way nearest the sheet's +x and the way square to it. They are also the names the edit command
+/// takes.
 pub const ARMS: [&str; 4] = ["+x", "+y", "-x", "-y"];
 
 /// How a drawing draws its centre marks and centre lines ([`Drawing::centre_style`]). Each length is
@@ -113,6 +119,27 @@ impl CentreMark {
     pub fn set_end(&mut self, arm: usize, value: f64) {
         (self.overshoot_mm, self.end_overshoot_mm) = set_end(self.overshoot_mm, self.end_overshoot_mm, arm, value);
     }
+
+    /// The other round end of the slot it marks ([`Self::slot`]), as an edge of its own.
+    fn other_end(&self) -> Option<ModelEdge> {
+        self.slot.as_ref().map(|name| ModelEdge { name: name.clone(), ..self.edge.clone() })
+    }
+
+    /// The centre of the slot it marks, as a dimension names one; none for a mark on one circle.
+    pub(super) fn slot_point(&self) -> Option<BodyPoint> {
+        let other = self.slot.clone()?;
+        let ModelEdge { body, origin_feature, name, path } = self.edge.clone();
+        Some(BodyPoint {
+            body,
+            origin_feature,
+            edges: vec![name, other],
+            centre: false,
+            end_of_first: Some(EdgeEnd::SlotCentre),
+            extreme: None,
+            extreme_along: None,
+            path,
+        })
+    }
 }
 
 /// End `end` of `N` set to `value`, from a record's shared overshoot and its ends' own, as the
@@ -162,7 +189,8 @@ pub struct Resolved {
     pub exact: bool,
     /// The straight edge the mark lies along ([`CentreMark::along`]) as its two ends in the design
     /// frame, or why the mark lies on the sheet's axes instead: the edge is lost, isn't straight, or
-    /// is seen end on in the view. None for a mark on the sheet's axes by choice.
+    /// is seen end on in the view. A slot's mark ([`CentreMark::slot`]) lies along the line between the
+    /// centres of its two ends. None for a mark on the sheet's axes by choice.
     pub along: Option<std::result::Result<[Vec3; 2], Status>>,
 }
 
@@ -176,23 +204,30 @@ impl Document {
             .map(|id| {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| DocError::Unknown(format!("centre mark {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(mark.view)?.drawn();
+                let found = |mark: MarkCircle, along| Resolved {
+                    status: Status::Ok,
+                    centre: Some(mark.centre),
+                    radius_mm: Some(mark.radius),
+                    projected_radii_mm: Some(mark.projected_radii),
+                    exact: mark.exact,
+                    along,
+                };
+                let lost = |status, along| Resolved { status, centre: None, radius_mm: None, projected_radii_mm: None, exact: false, along };
+                if let (Some(point), Some(other)) = (mark.slot_point(), mark.other_end()) {
+                    return Ok(match slot_in_view(&mut lookup, &point, [&mark.edge, &other], &basis) {
+                        Ok((slot, ends)) => found(slot, Some(Ok(ends))),
+                        Err(status) => lost(status, None),
+                    });
+                }
                 let along = mark.along.as_ref().map(|edge| along_in_view(&mut lookup, edge, &basis));
                 // A mark turned to lie along an edge reaches an oblique rim along its own arms.
                 let arms = match &along {
                     Some(Ok(ends)) => turned_plane(&basis, *ends),
                     _ => basis,
                 };
-                let found = lookup.mark_circle(&mark.edge, &arms);
-                Ok(match found {
-                    Ok(mark) => Resolved {
-                        status: Status::Ok,
-                        centre: Some(mark.centre),
-                        radius_mm: Some(mark.radius),
-                        projected_radii_mm: Some(mark.projected_radii),
-                        exact: mark.exact,
-                        along,
-                    },
-                    Err(status) => Resolved { status, centre: None, radius_mm: None, projected_radii_mm: None, exact: false, along },
+                Ok(match lookup.mark_circle(&mark.edge, &arms) {
+                    Ok(circle) => found(circle, along),
+                    Err(status) => lost(status, along),
                 })
             })
             .collect()
@@ -208,6 +243,23 @@ fn along_in_view(lookup: &mut Lookup<'_>, edge: &ModelEdge, basis: &Plane) -> st
         Some(_) => Ok(ends),
         None => Err(Status::Unmeasurable(format!("edge `{}` is seen end on", edge.name))),
     }
+}
+
+/// The slot whose centre `point` names and whose round ends are `first` and `other`, in the view through `basis`:
+/// its centre with how far each arm of a mark along it reaches, and the centres of its ends. Lost
+/// when the two edges are no longer the ends of one slot, as a dimension to its centre is.
+fn slot_in_view(
+    lookup: &mut Lookup<'_>,
+    point: &BodyPoint,
+    [first, other]: [&ModelEdge; 2],
+    basis: &Plane,
+) -> std::result::Result<(MarkCircle, [Vec3; 2]), Status> {
+    let (centre, exact) = lookup.corner(point)?;
+    let ends = [lookup.mark_circle(first, basis)?.centre, lookup.mark_circle(other, basis)?.centre];
+    let arms = turned_plane(basis, ends);
+    let round = lookup.mark_circle(first, &arms)?;
+    let projected_radii = slot_reach(ends.map(|p| arms.to_local(p)), round.projected_radii);
+    Ok((MarkCircle { centre, radius: round.radius, projected_radii, exact: exact && round.exact }, ends))
 }
 
 impl Drawing {
@@ -249,6 +301,11 @@ impl Drawing {
         check_edge(&mark.edge)?;
         if let Some(along) = &mark.along {
             check_edge(along)?;
+        }
+        if let Some(other) = mark.other_end() {
+            check_edge(&other)?;
+            require(other.name != mark.edge.name, || "the two round ends of its slot are different edges".into())?;
+            require(mark.along.is_none(), || "a slot's mark lies along its slot, not along another edge".into())?;
         }
         require(mark.overshoot_mm.is_finite() && (0.0..=MAX_SIDE_MM).contains(&mark.overshoot_mm), || {
             format!("its paper overshoot is 0 to {MAX_SIDE_MM} mm")

@@ -12196,6 +12196,42 @@ fn dimension_tool_measures_from_a_slots_centre_when_asked() {
     assert!(!set_slot_centres(&mut h.app, true), "no slot is picked");
 }
 
+/// #38838: the Center Mark tool's card has an option to mark whole slots. Off, as it starts, a click on
+/// a slot's round end marks that end's centre; on, it marks the slot, and a click on a hole still marks
+/// the hole. Leaving the tool puts the option off again.
+#[test]
+fn center_mark_tool_marks_a_whole_slot_when_asked() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.slot.center_to_center", json!({"p0": [20, 30], "p1": [40, 30], "width": 8})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [70, 30], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 5, "operation": "cut"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 180]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_mark"));
+    h.frames(4);
+    assert!(!h.app.drawing_workspace.centre_mark_slots, "off to start with");
+    // The view's middle, (50, 30) of the plate, is at (200, 180) on paper.
+    let (one_end, other_end, hole) = ((166.0, 180.0), (194.0, 180.0), (215.0, 180.0));
+    // How many marks there are after each click, and how many of them are on a whole slot.
+    for (whole, (x, y), want) in [(false, one_end, (1, 0)), (true, other_end, (2, 1)), (true, hole, (3, 1))] {
+        h.app.drawing_workspace.centre_mark_slots = whole;
+        h.frames(2);
+        click_paper(&mut h, x, y);
+        let marks = &h.app.session.drawing("drawing.inspect").unwrap().centre_marks;
+        let made = (marks.len(), marks.iter().filter(|mark| mark.slot.is_some()).count());
+        assert_eq!(made, want, "at {x}: {:?}", status(&h));
+    }
+    finish_leaves(&mut h, crate::drawing_workspace::placing_centre_mark);
+    assert!(!h.app.drawing_workspace.centre_mark_slots, "off again");
+}
+
 /// A circle or an arc picked with a straight edge is measured from its centre, or from the far side
 /// by the panel's choice (#35223). A doorstop 40 wide, 30 high and round above that with radius 20:
 /// from the bottom edge the centre reads 30 and the far side 50. The near side, the circle's lowest

@@ -257,6 +257,16 @@ pub fn turned_plane(basis: &Plane, ends: [Vec3; 2]) -> Plane {
     }
 }
 
+/// How far each arm of a centre mark at the middle of a slot has to run to reach the slot's outline:
+/// `ends` are the centres of its two round ends on the mark's own axes ([`turned_plane`]) and `reach`
+/// is how far one end's rim is from its own centre along each of them. The mark lies along the slot,
+/// so one arm runs half the way between the ends further and the other reaches the slot's side.
+#[must_use]
+pub fn slot_reach([a, b]: [Vec2; 2], [rx, ry]: [f64; 2]) -> [f64; 2] {
+    let half = (b - a) * 0.5;
+    [half.x.abs() + rx, half.y.abs() + ry]
+}
+
 /// `p` turned about `centre` by the turn that takes the plane's +x to the unit `x`: a centre mark
 /// laid out on the sheet's axes, turned to lie along its edge ([`cross_turn`]).
 #[must_use]
@@ -541,6 +551,15 @@ mod tests {
             .iter()
             .map(|d| centre + Vec2::from_angle(d.to_radians()) * radius)
             .collect()
+    }
+
+    #[test]
+    fn a_slots_mark_reaches_its_ends_and_its_sides() {
+        let up = [Vec2::new(30.0, 40.0), Vec2::new(30.0, 20.0)];
+        assert_eq!(slot_reach(up, [4.0, 4.0]), [4.0, 14.0]);
+        // Whichever end is first; an oblique view's rims reach less one way.
+        let across = [Vec2::new(-5.0, 1.0), Vec2::new(7.0, 1.0)];
+        assert_eq!(slot_reach(across, [2.0, 3.0]), [8.0, 3.0]);
     }
 
     #[test]

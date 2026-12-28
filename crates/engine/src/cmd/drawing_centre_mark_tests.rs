@@ -1877,3 +1877,106 @@ fn center_style_set_takes_the_breaks_choice() {
     refused_without_change(&mut s, STYLE, json!({"breaks": "lines"}), "breaks");
     refused_without_change(&mut s, STYLE, json!({"break_at_text": "yes"}), "break_at_text");
 }
+
+/// #38838: a centre mark on a whole slot sits halfway between its round ends, lies along the slot and
+/// runs 2 mm past its outline. The plate's slot is 8 wide between centres (30, 20) and (30, `top`),
+/// `top` = 40, so its mark is at (30, 30), 20 + 8 + 2 x 2 long up the sheet and 8 + 2 x 2 across.
+/// The second slot, between (60, 20) and (80, 35), leans 3 up for each 4 across: 25 + 6 + 4 along
+/// it. When the first slot grows to 46 its mark follows. A dimension to the mark reads to the slot's
+/// centre. An edge that ends no slot is refused, as is turning a slot's mark along another edge, and
+/// without `slot` the mark is at the one end's own centre, as before.
+#[test]
+fn a_mark_on_a_whole_slot_sits_at_its_centre_and_follows_it() {
+    use solidcraft_geom::paper::Item;
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "top", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 5, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [30, 20], "p1": [30, "top"], "width": 8}));
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0": [60, 20], "p1": [80, 35], "width": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "operation": "cut"}));
+    run(&mut s, "drawing.create", json!({}));
+    let view =
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}))["view"].clone();
+    // The two strokes of mark `mark` on paper, from its -x arm's end to its +x arm's end and the same up.
+    let strokes = |s: &mut Session, mark: &Value| -> [Vec2; 2] {
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        crate::drawing_scene::extract(s, sheet).unwrap();
+        let drawing = s.drawing("test").unwrap().clone();
+        crate::drawing_scene::settle(s, &drawing);
+        let scene = crate::drawing_scene::extract(s, sheet).unwrap();
+        let id = ids::decode(mark.as_str().unwrap()).unwrap();
+        let group = scene.scene.groups.iter().find(|g| g.object == id).unwrap_or_else(|| panic!("not drawn: {:?}", scene.annotation_failures));
+        let runs: Vec<Vec2> = group
+            .items
+            .iter()
+            .map(|item| match item {
+                Item::Stroke { path, .. } => match path.as_slice() {
+                    [Seg2::Line { a, b }] => *b - *a,
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        runs.try_into().unwrap_or_else(|runs| panic!("two strokes: {runs:?}"))
+    };
+    let near = |got: Vec2, x: f64, y: f64| (got.x - x).abs() < 1e-3 && (got.y - y).abs() < 1e-3;
+    let at = |reply: &Value, x: f64, y: f64| {
+        let centre: [f64; 3] = serde_json::from_value(reply["centre"].clone()).unwrap();
+        assert!((centre[0] - x).abs() < 1e-4 && (centre[1] - y).abs() < 1e-4, "at {x}, {y}: {reply}");
+    };
+    let steps = s.undo.len();
+    let upright = run(&mut s, ADD, json!({"view": view, "edge": [30, 44, 5], "overshoot_mm": 2.0, "slot": true}));
+    assert_eq!(s.undo.len(), steps + 1);
+    at(&upright, 30.0, 30.0);
+    assert!((upright["radius_mm"].as_f64().unwrap() - 4.0).abs() < 1e-9, "{upright}");
+    let [across, up] = strokes(&mut s, &upright["mark"]);
+    assert!(near(across, 12.0, 0.0) && near(up, 0.0, 32.0), "{across:?} {up:?}");
+
+    // (80, 35) and 3 further along (0.8, 0.6): the slot's upper end.
+    let leaning = run(&mut s, ADD, json!({"view": view, "edge": [82.4, 36.8, 5], "overshoot_mm": 2.0, "slot": true}));
+    at(&leaning, 70.0, 27.5);
+    let [along, square] = strokes(&mut s, &leaning["mark"]);
+    assert!(near(along, 35.0 * 0.8, 35.0 * 0.6) && near(square, -10.0 * 0.6, 10.0 * 0.8), "{along:?} {square:?}");
+
+    let one_end = run(&mut s, ADD, json!({"view": view, "edge": [30, 44, 5], "overshoot_mm": 2.0}));
+    at(&one_end, 30.0, 40.0);
+    assert!(one_end["record"].get("slot").is_none(), "{one_end}");
+
+    for (edge, why) in [([26, 30, 5], "isn't a round end of a slot"), ([50, 0, 5], "isn't a round end of a slot")] {
+        refused_without_change(&mut s, ADD, json!({"view": view, "edge": edge, "overshoot_mm": 2.0, "slot": true}), why);
+    }
+    refused_without_change(&mut s, ALIGN, json!({"marks": [one_end["mark"], upright["mark"]], "edge": [50, 0, 5]}), "marks a whole slot");
+
+    let kind = json!({"centres": {"a": {"mark": upright["mark"]}, "b": {"mark": leaning["mark"]}, "direction": "horizontal"}});
+    let apart = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind}));
+    assert!((apart["value"].as_f64().unwrap() - 40.0).abs() < 1e-4, "{apart}");
+
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "top", "expression": "46 mm"}));
+    run(&mut s, "drawing.open", json!({"drawing": drawing}));
+    // The sketch solver grows the slot to within its own tolerance, and its width a little with it: the
+    // mark fits the slot as it is.
+    let state = s.model.state();
+    let centres: Vec<Vec2> = state
+        .sketches
+        .iter()
+        .flat_map(|solved| solved.sketch.curves.iter().map(move |curve| (solved, curve)))
+        .filter_map(|(solved, curve)| match curve.kind {
+            solidcraft_sketch::CurveKind::Arc { c, .. } => solved.sketch.point(c),
+            _ => None,
+        })
+        .filter(|centre| (centre.x - 30.0).abs() < 1.0)
+        .collect();
+    let [one, other] = centres[..] else { panic!("the slot's two arcs: {centres:?}") };
+    let (middle, between) = ((one + other) * 0.5, (other - one).len());
+    assert!((middle.y - 33.0).abs() < 0.01 && (between - 26.0).abs() < 0.01, "the slot grew: {centres:?}");
+    let grown = run(&mut s, INSPECT, json!({"mark": upright["mark"]}));
+    at(&grown, middle.x, middle.y);
+    let width = 2.0 * grown["radius_mm"].as_f64().unwrap();
+    let [across, up] = strokes(&mut s, &upright["mark"]);
+    let fits = (across.len() - width - 4.0).abs() < 1e-3 && (up.len() - between - width - 4.0).abs() < 1e-3;
+    assert!(fits, "it grows with the slot, {width} wide: {across:?} {up:?}");
+}

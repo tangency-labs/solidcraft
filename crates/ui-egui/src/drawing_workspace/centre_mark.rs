@@ -2,27 +2,44 @@
 //! its centre with `drawing.center_mark.add`, one undo step, running the drawing's centre style's
 //! extension past it, as automatic marks do ([`centre_style`]). It picks with the drawing tools'
 //! shared pick ([`edge_pick`]) and shades a round edge or an open model arc seen obliquely, never an
-//! outline. The tool stays in hand for the next hole; Esc leaves it. Opened by the sheet menu's
+//! outline. With the card's option on, a click on a slot's round end marks the whole slot
+//! (#38838). The tool stays in hand for the next hole; Esc leaves it. Opened by the sheet menu's
 //! Align to Edge (#32487), it picks a straight edge for the selected marks instead.
 use serde_json::json;
 use solidcraft_engine::doc::drawing::centre_mark::CentreStyle;
+use solidcraft_engine::doc::drawing::dimension::EdgePick;
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene::{self, SheetObject};
 use solidcraft_engine::geom::paper::ObjectKind;
 use solidcraft_engine::render::VisualStyle;
 use solidcraft_kernel::api::record::Vec2;
+use solidcraft_ui_text::tr_by_id;
 
 use super::close_panel;
 use super::edge_pick::{self, Of, Picked, Shape, Want};
-use crate::{SolveApp, drawing_sheet_page::OnScreen};
+use crate::dialogs::tool_body::ToolBody;
+use crate::tool_form::Field;
+use crate::{SolveApp, drawing_sheet_page::OnScreen, drawing_tool_panel};
 
 /// The tool's card, as Detail View's (@Nathan-Dane on #25430 and #25431): one line on what a click
-/// does, then Finish (D08), which leaves the tool and keeps the marks it made. While it aligns
-/// marks, the line asks for a straight edge.
+/// does and whether a slot is marked whole (#38838), then Finish (D08), which leaves the tool and
+/// keeps the marks it made. While it aligns marks, the line asks for a straight edge.
 pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     let title = tr!("ui.drawing_panel.center_mark");
-    let step = if app.drawing_workspace.centre_align.is_some() { ALIGN_PICK } else { "ui.drawing_centre_mark_tool.pick" };
-    if crate::drawing_tool_panel::hint(app, ctx, "drawing:centre_mark", "drawing.centre_mark", title, step).is_some() {
+    let (key, command) = ("drawing:centre_mark", "drawing.centre_mark");
+    let answer = if app.drawing_workspace.centre_align.is_some() {
+        drawing_tool_panel::hint(app, ctx, key, command, title, ALIGN_PICK)
+    } else {
+        drawing_tool_panel::placing(app, ctx, key, command, title, None, |app, body| {
+            let step = "ui.drawing_centre_mark_tool.pick";
+            let slots = tr_by_id("ui.drawing_centre_mark_tool.slots");
+            body.fields(vec![
+                Field::hint(step, tr_by_id(step)),
+                Field::toggle("centre_mark_slots", slots, &mut app.drawing_workspace.centre_mark_slots),
+            ]);
+        })
+    };
+    if answer.is_some() {
         close_panel(app);
     }
 }
@@ -145,10 +162,21 @@ fn rim_of_outline(app: &SolveApp, view: u64, outline: &Picked, point: Vec2) -> O
     Some(Picked { of: Of::Edge(index), ..outline.clone() })
 }
 
+/// Whether `edge` is a round end of a slot that a mark can be on.
+fn slot_end(app: &SolveApp, edge: &Picked) -> bool {
+    let Of::Edge(index) = edge.of else { return false };
+    let pick = EdgePick::Index { body: edge.body.clone(), index };
+    app.session.doc.slot_reference(&app.session.model, &pick, &edge.path).is_ok()
+}
+
 /// Marks the centre of `edge` in view `view`, one undo step. A refusal (a part the view leaves
-/// out, an exploded view) goes on the status line in the engine's words.
+/// out, an exploded view) goes on the status line in the engine's words. With the card's option on, a
+/// slot's round end marks the whole slot (#38838); any other round edge is marked as without it.
 fn mark(app: &mut SolveApp, view: u64, edge: &Picked) {
-    let params = json!({"view": ids::encode(view), "edge": edge.edge(), "overshoot_mm": centre_style(app).extension_mm});
+    let mut params = json!({"view": ids::encode(view), "edge": edge.edge(), "overshoot_mm": centre_style(app).extension_mm});
+    if app.drawing_workspace.centre_mark_slots && slot_end(app, edge) {
+        params["slot"] = json!(true);
+    }
     if let Err(error) = app.run("drawing.center_mark.add", params) {
         app.set_status(error, true);
     }
