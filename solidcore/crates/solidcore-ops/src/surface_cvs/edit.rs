@@ -1,8 +1,11 @@
 //! [`edit_faces`]: B-spline faces of a body refitted in place to new degrees and spans, each kept
 //! only within a certified bound of how far it moved, and the body's edges kept shut.
 //! [`edit_faces_with`] runs the same pipeline with each face's new surface made as its [`Make`]
-//! says: refitted, or its knots inserted or removed by the kernel's knot tools, made when the face
-//! is read so their knots are known before any edge is decided. Everything below holds for all.
+//! says: refitted, or its knots inserted or removed by the kernel's knot tools. The knots a knot
+//! edit leaves are worked out from the request when the face is read, before any edge is decided;
+//! its surface is made where a refit is fitted, after the budgets. Only a removal of every
+//! removable knot is made when the face is read: which knots go is known no other way, and it
+//! never makes the net larger. Everything below holds for all.
 //!
 //! Each picked face is refitted on its own parameter box by the kernel
 //! ([`solidcore::nurbs::srf_rebuild::refit`]), so the kernel's certified bound
@@ -433,7 +436,7 @@ pub fn edit_faces(
 
 /// [`edit_faces`] with each face's new surface made as its [`Make`] says: refitted, or its knots
 /// inserted or removed. One pipeline for all: the knots each new surface will have are known
-/// before any edge is decided (a knot edit's are its own, made when the face is read), so an
+/// before any edge is decided (a knot edit's are its own, worked out when the face is read), so an
 /// insertion holds every edge exactly (the refined space holds each old boundary row), and a
 /// removal follows the edges along the knots it took out.
 ///
@@ -587,12 +590,14 @@ pub fn edit_faces_with(
     for asked in edits {
         let p = picked.get_mut(&asked.face).ok_or(Error::Argument)?;
         let original = &p.original;
-        // a knot edit's surface was made when the face was read; only a refit is fitted here
-        let mut fit = match asked.make {
+        let mut fit = match &asked.make {
             Make::Refit { degree, spans } => run(CALL, |k| {
-                refit(k, original, degree, spans, REBUILD_MAX_SAMPLES).map(Ok::<_, Error>)
+                refit(k, original, *degree, *spans, REBUILD_MAX_SAMPLES).map(Ok::<_, Error>)
             })??,
-            Make::InsertKnots(_) | Make::RemoveKnots(_) => p.fit.clone(),
+            Make::InsertKnots(knots) => inserted(original, knots)?,
+            Make::RemoveKnots(Some(knots)) => removed(original, knots)?,
+            // made when the face was read
+            Make::RemoveKnots(None) => p.fit.clone(),
         };
         let [u, v] = &p.knots;
         set_knots(&mut fit, side_along(0), u).map_err(status)?;
@@ -884,12 +889,18 @@ fn knots_asked(knots: &[KnotTimes]) -> Result<(), EditRefusal> {
     Ok(())
 }
 
-/// The degree and knot vector of `s` along `direction` (u or v).
-fn along(s: &NurbSurface, direction: Direction) -> (usize, &[f64]) {
+/// The degree of `s` along `direction` (u or v), and which of `knots` (its u and v knot vectors)
+/// runs that way.
+fn along<'k>(
+    s: &NurbSurface,
+    knots: &'k mut [Vec<f64>; 2],
+    direction: Direction,
+) -> (usize, &'k mut Vec<f64>) {
+    let [u, v] = knots;
     if direction == Direction::U {
-        (s.p(), s.u_knots())
+        (s.p(), u)
     } else {
-        (s.q(), s.v_knots())
+        (s.q(), v)
     }
 }
 
@@ -909,17 +920,17 @@ fn inner_multiplicity(face: usize, knots: &[f64], asked: KnotTimes) -> Result<us
     Ok(knots.iter().filter(|&&k| k == asked.value).count())
 }
 
-/// `original` with `knots` inserted in order (the kernel's [`insert_knot`]), each strictly inside
-/// its knot vector and in it at most its degree often after, the net at most
-/// [`KNOT_MAX_POINTS`] each way.
-fn inserted(
+/// The u and v knots of `original`, face `face`'s surface, once `knots` are inserted in order,
+/// without its net: each strictly inside its knot vector and in it at most its degree often after,
+/// the net at most [`KNOT_MAX_POINTS`] each way. [`inserted`] makes the surface on them.
+fn knots_inserted(
     face: usize,
     original: &NurbSurface,
     knots: &[KnotTimes],
-) -> Result<NurbSurface, EditRefusal> {
-    let mut s = original.clone();
+) -> Result<[Vec<f64>; 2], EditRefusal> {
+    let mut after = [original.u_knots().to_vec(), original.v_knots().to_vec()];
     for k in knots {
-        let (degree, vector) = along(&s, k.direction);
+        let (degree, vector) = along(original, &mut after, k.direction);
         let have = inner_multiplicity(face, vector, *k)?;
         if have.saturating_add(k.times) > degree {
             return Err(EditRefusal::Argument(
@@ -935,34 +946,35 @@ fn inserted(
                 "a knot insertion past 4096 control points",
             ));
         }
+        vector.extend(std::iter::repeat_n(k.value, k.times));
+        vector.sort_by(f64::total_cmp);
+    }
+    Ok(after)
+}
+
+/// `original` with `knots` inserted in order (the kernel's [`insert_knot`]), as
+/// [`knots_inserted`] allowed them.
+fn inserted(original: &NurbSurface, knots: &[KnotTimes]) -> Result<NurbSurface, EditRefusal> {
+    let mut s = original.clone();
+    for k in knots {
+        #[cfg(test)]
+        tests::NETS_MADE.with(|made| made.set(made.get().saturating_add(1)));
         s = insert_knot(&s, k.value, k.times, k.direction).map_err(status)?;
     }
     Ok(s)
 }
 
-/// `original` with knots removed: every knot the kernel removes within `tol` ([`remove_all_knots`])
-/// for `None`, refused when none is ([`EditRefusal::NoneRemovable`]); else `knots` in order, each
-/// as often as asked, whatever it moves ([`remove_knot_conditional`] with an infinite tolerance:
-/// the certified bound judges the result after).
-fn removed(
+/// The u and v knots of `original`, face `face`'s surface, once `knots` are removed in order,
+/// without its net: each a knot strictly inside its knot vector, in it as often as asked at least.
+/// [`removed`] makes the surface on them.
+fn knots_removed(
     face: usize,
-    net: NetShape,
     original: &NurbSurface,
-    knots: Option<&[KnotTimes]>,
-    tol: f64,
-) -> Result<NurbSurface, EditRefusal> {
-    let Some(knots) = knots else {
-        let s = run(CALL, |_| {
-            remove_all_knots(original, tol, Direction::UV).map(Ok::<_, Error>)
-        })??;
-        if s.n() == original.n() && s.m() == original.m() {
-            return Err(EditRefusal::NoneRemovable { face, net });
-        }
-        return Ok(s);
-    };
-    let mut s = original.clone();
+    knots: &[KnotTimes],
+) -> Result<[Vec<f64>; 2], EditRefusal> {
+    let mut after = [original.u_knots().to_vec(), original.v_knots().to_vec()];
     for k in knots {
-        let (_, vector) = along(&s, k.direction);
+        let (_, vector) = along(original, &mut after, k.direction);
         let have = inner_multiplicity(face, vector, *k)?;
         if have == 0 {
             return Err(EditRefusal::NotAKnot {
@@ -976,6 +988,26 @@ fn removed(
                 "a knot removed more often than it is in its knot vector",
             ));
         }
+        let mut left = k.times;
+        vector.retain(|&x| {
+            let goes = left > 0 && x == k.value;
+            if goes {
+                left = left.saturating_sub(1);
+            }
+            !goes
+        });
+    }
+    Ok(after)
+}
+
+/// `original` with `knots` removed in order, as [`knots_removed`] allowed them: each as often as
+/// asked, whatever it moves ([`remove_knot_conditional`] with an infinite tolerance: the certified
+/// bound judges the result after).
+fn removed(original: &NurbSurface, knots: &[KnotTimes]) -> Result<NurbSurface, EditRefusal> {
+    let mut s = original.clone();
+    for k in knots {
+        #[cfg(test)]
+        tests::NETS_MADE.with(|made| made.set(made.get().saturating_add(1)));
         let r = run(CALL, |_| {
             remove_knot_conditional(&s, k.value, k.times, f64::INFINITY, k.direction)
                 .map(Ok::<_, Error>)
@@ -990,9 +1022,27 @@ fn removed(
     Ok(s)
 }
 
+/// `original`, face `face`'s surface of net `net`, with every knot removed that the kernel removes
+/// within `tol` ([`remove_all_knots`]), refused when none is ([`EditRefusal::NoneRemovable`]).
+fn all_removed(
+    face: usize,
+    net: NetShape,
+    original: &NurbSurface,
+    tol: f64,
+) -> Result<NurbSurface, EditRefusal> {
+    let s = run(CALL, |_| {
+        remove_all_knots(original, tol, Direction::UV).map(Ok::<_, Error>)
+    })??;
+    if s.n() == original.n() && s.m() == original.m() {
+        return Err(EditRefusal::NoneRemovable { face, net });
+    }
+    Ok(s)
+}
+
 /// Face `face` of `body` read ([`face_spline`]: a B-spline face of its own, untrimmed, clamped,
-/// polynomial or rational, a knot edit polynomial only), its fit for now the surface itself (a
-/// knot edit's: the surface it makes, on the knots it will have).
+/// polynomial or rational, a knot edit polynomial only) with the knots its new surface will have,
+/// its fit for now the surface itself (a removal of every removable knot's: the surface it makes,
+/// whose knots are known only from it).
 fn read(body: &Brep, asked: &FaceMake, tol: f64) -> Result<Picked, EditRefusal> {
     let face = asked.face;
     let (read, original) = face_spline(body, face, REBUILD_MAX_SAMPLES)
@@ -1022,8 +1072,21 @@ fn read(body: &Brep, asked: &FaceMake, tol: f64) -> Result<Picked, EditRefusal> 
         Make::InsertKnots(_) | Make::RemoveKnots(_) if original.is_rational() => {
             return Err(EditRefusal::RationalKnots { face });
         }
-        Make::InsertKnots(knots) => made(inserted(face, &original, knots)?),
-        Make::RemoveKnots(knots) => made(removed(face, before, &original, knots.as_deref(), tol)?),
+        Make::InsertKnots(knots) => (
+            [original.p(), original.q()],
+            knots_inserted(face, &original, knots)?,
+            original.clone(),
+        ),
+        Make::RemoveKnots(Some(knots)) => (
+            [original.p(), original.q()],
+            knots_removed(face, &original, knots)?,
+            original.clone(),
+        ),
+        Make::RemoveKnots(None) => {
+            let s = all_removed(face, before, &original, tol)?;
+            let knots = [s.u_knots().to_vec(), s.v_knots().to_vec()];
+            ([s.p(), s.q()], knots, s)
+        }
     };
     Ok(Picked {
         before,
@@ -1035,16 +1098,6 @@ fn read(body: &Brep, asked: &FaceMake, tol: f64) -> Result<Picked, EditRefusal> 
         own_knots: !matches!(asked.make, Make::Refit { .. }),
         bound: 0.0,
     })
-}
-
-/// A knot edit's surface as [`read`] plans it: its degrees, its knots (its own: a refined space
-/// holds every old boundary row, a reduced one only those its removed knots leave) and itself.
-fn made(s: NurbSurface) -> ([usize; 2], [Vec<f64>; 2], NurbSurface) {
-    (
-        [s.p(), s.q()],
-        [s.u_knots().to_vec(), s.v_knots().to_vec()],
-        s,
-    )
 }
 
 /// How edge `edge` of `body` meets face `face`: one use, both uses on one face, or another face.
@@ -1599,3 +1652,7 @@ fn seam_orders(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "edit_tests.rs"]
+mod tests;
