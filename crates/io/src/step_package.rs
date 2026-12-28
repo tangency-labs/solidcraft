@@ -173,14 +173,14 @@ pub fn unpacked_name(path: &str) -> &str {
     path.get(..path.len().saturating_sub(packing)).unwrap_or(path)
 }
 
-/// Why SolidCraft does not read the STEP package or STEP XML file named `path`, by its extension;
-/// `None` for any other file.
+/// Why SolidCraft does not read the STEP package or packed STEP XML file named `path`, by its
+/// extension; `None` for any other file.
 pub fn unread_kind(path: &str) -> Option<&'static str> {
     match crate::cad_extension(path)?.as_str() {
         "stpa" => Some(
             "a .stpA archive holds several STEP files that belong together, and SolidCraft does not read it yet; unpack it and open the STEP file you need",
         ),
-        "stpx" | "stpxz" => Some("a .stpx or .stpxZ file holds STEP data as XML, and SolidCraft does not read it yet; ask for a .step or .stp file"),
+        "stpxz" => Some("a .stpxZ file holds STEP data as XML, packed, and SolidCraft does not read it yet; unpack it and open the .stpx file in it"),
         _ => None,
     }
 }
@@ -310,6 +310,6 @@ mod tests {
             assert_eq!(unpacked_name(path), name);
         }
         assert!(unread_kind("a.stpA").is_some_and(|why| why.contains(".stpA")));
-        assert!(unread_kind("a.stpx").is_some() && unread_kind("a.STPXZ").is_some() && unread_kind("a.stpZ").is_none());
+        assert!(unread_kind("a.STPXZ").is_some() && unread_kind("a.stpx").is_none() && unread_kind("a.stpZ").is_none());
     }
 }
