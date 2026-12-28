@@ -286,7 +286,8 @@ fn strip_move(
             if fits {
                 return Ok(None);
             }
-            // every other way to read those corners; one that cannot be made says nothing
+            // every other way to read those corners: one with something in the strip's way is none,
+            // one whose outline is not found says nothing
             for way in 1..1_usize << two_ways.len() {
                 let turn_over = |across: &mut Vec<Across>| {
                     for (bit, &i) in two_ways.iter().enumerate() {
@@ -299,8 +300,9 @@ fn strip_move(
                 let other = strip_to(k, b, f, &wall, &outlines, &across, distance)?;
                 turn_over(&mut across);
                 match other {
+                    Tried::Blocked => {}
                     Tried::Made(_, taken) if !same(made, after(taken)) => {}
-                    _ => return Ok(None),
+                    Tried::Made(..) | Tried::Unknown => return Ok(None),
                 }
             }
         }
