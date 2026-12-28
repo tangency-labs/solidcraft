@@ -1,0 +1,1 @@
+offset: a low-wall round rolls over the top when a boss seals a leaning bore whose other mouth cuts the wall's top edge (#42476)
