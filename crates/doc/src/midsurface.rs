@@ -265,6 +265,14 @@ impl Pair {
         self.faces.iter().chain(self.stepped.also.iter().flatten()).copied()
     }
 
+    /// Its faces across the wall from `face`, one of its own: the other of its two, with those that
+    /// carry it on at a step.
+    fn across_from(&self, face: usize) -> Vec<usize> {
+        let sides = || self.faces.iter().zip(&self.stepped.also);
+        let holds = |(f, also): (&usize, &Vec<usize>)| *f == face || also.contains(&face);
+        sides().filter(|side| !holds(*side)).flat_map(|(f, also)| std::iter::once(*f).chain(also.iter().copied())).collect()
+    }
+
     /// Whether the wall is round (two coaxial cylinders).
     pub fn is_round(&self) -> bool {
         self.round.is_some() && self.free.is_none()
@@ -4849,9 +4857,9 @@ fn join_flat(
         // including across a single unpaired face (an internal round or chamfer) that borders
         // both inside faces and neither outside face `fa` nor `fb`. Only drop a candidate when
         // one of its pairs already has an inside-face mate across this edge.
-        let inside = |i: usize, face: &usize| pairs.get(i).filter(|p| p.is_flat())?.faces.into_iter().find(|f| f != face);
-        let meet_inside = |(a, b)| {
-            let (Some(x), Some(y)) = (inside(a, fa), inside(b, fb)) else { return false };
+        // A sheet that runs on through a step has several inside faces, one at each thickness.
+        let inside = |i: usize, face: &usize| pairs.get(i).filter(|p| p.is_flat()).map_or_else(Vec::new, |p| p.across_from(*face));
+        let faces_meet = |x: usize, y: usize| {
             let Some(neighbours) = borders.get(x) else { return false };
             if neighbours.contains(&y) {
                 return true;
@@ -4862,6 +4870,10 @@ fn join_flat(
                     && pairs_of.get(bridge).is_some_and(Vec::is_empty)
                     && borders.get(bridge).is_some_and(|nb| nb.contains(&y) && !nb.contains(fa) && !nb.contains(fb))
             })
+        };
+        let meet_inside = |(a, b): (usize, usize)| {
+            let ys = inside(b, fb);
+            inside(a, fa).into_iter().any(|x| ys.iter().any(|y| faces_meet(x, *y)))
         };
         let candidates = side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib)));
         let by_inside = on_edge.is_empty() && (side_a.len() > 1 || side_b.len() > 1);
@@ -5980,6 +5992,17 @@ mod tests {
         assert!(!plate.collapsed, "{plate:?}");
         let total: f64 = surface_bodies(&s, false).unwrap().iter().map(|b| solidcraft_kernel::measure(b).unwrap().area).sum();
         assert!((total - 400_001.0).abs() < 1e-6, "{total}");
+    }
+
+    #[test]
+    fn the_faces_across_a_stepped_wall_are_those_of_every_thickness() {
+        // As a sheet on one level has them: the second face carried on by two others at steps.
+        let mut p = analyze(&l_bracket(), &opts(5.0)).unwrap().pairs.remove(0);
+        let [a, b] = p.faces;
+        assert_eq!((p.across_from(a), p.across_from(b)), (vec![b], vec![a]));
+        p.stepped.also = [Vec::new(), vec![101, 102]];
+        assert_eq!(p.across_from(a), [b, 101, 102]);
+        assert_eq!((p.across_from(b), p.across_from(101), p.across_from(102)), (vec![a], vec![a], vec![a]));
     }
 
     #[test]
