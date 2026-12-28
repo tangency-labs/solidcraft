@@ -11318,6 +11318,43 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
     }
 }
 
+/// A Surface Extend's distance that varies along an edge (#34041) is between places on the sheet's
+/// edge, kept where its picks are (on the sheet, since #32918): moved into another component, the
+/// sheet's own move takes every place as it takes the picks, and a feature whose sheet stays keeps
+/// them all as they are.
+#[test]
+fn an_extension_s_varying_distance_moves_with_its_sheet() {
+    let points = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(20.0, 5.0, 0.0)];
+    let kind = |[edge, at, next, last]: [Vec3; 4]| FeatureKind::SurfaceExtend {
+        body: BodyName("Sheet".into()),
+        edges: vec![Position(edge)],
+        distance: "0".into(),
+        edge_distances: Vec::new(),
+        varying: vec![VaryingDistance {
+            edge: 0,
+            places: SizePlaces {
+                at: Position(at),
+                then: vec![SizePlace { at: Position(next), size: "10".into() }, SizePlace { at: Position(last), size: "4".into() }],
+            },
+        }],
+        distances_saved_with: None,
+        mode: ExtendMode::Natural,
+        angle: None,
+        up_to: None,
+        neighbours: true,
+        stays_surface: true,
+        extend_target: false,
+        picks_on_bodies: true,
+    };
+    let d = translation(Vec3::new(3.0, 4.0, 5.0));
+    let mut moved = kind(points);
+    moved.transform_geometry_with_bodies(&crate::IDENTITY, &|name: &str| (name == "Sheet").then_some(d));
+    assert_eq!(moved, kind(points.map(|p| apply_point(&d, p))));
+    let mut kept = kind(points);
+    kept.transform_geometry_with_bodies(&d, &|_: &str| None);
+    assert_eq!(kept, kind(points));
+}
+
 /// Point At Center on a flat face (#36683): a face whose whole outer edge is one circle gives the
 /// circle's centre, with a hole off its middle, with the circle drawn as two arcs and with the rim
 /// split into several edges as well. A square face with a round hole, a half-disc and a cylinder's

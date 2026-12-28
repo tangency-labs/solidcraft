@@ -85,6 +85,9 @@ pub struct PlaneTrim {
     pub keep_piece: Option<PlaneTrimPiece>,
 }
 
+/// Where the two places a thickness is built between go, for a message ([`crate::SizePlaces`]).
+pub const VARYING_THICKNESS_PLACES: &str = "between which the thickness changes";
+
 /// A piece of a body trim, independent of the order in which the preview lists the pieces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct PlaneTrimPiece {
@@ -4241,6 +4244,20 @@ pub enum FeatureKind {
         body_features: Vec<FeatureId>,
         #[walk(length = "Thickness")]
         thickness: Expr,
+        /// A thickness that varies across the sheet (#34045): `thickness` at its first place,
+        /// changing at a constant rate along the line to the next, and on at that rate past them,
+        /// measured along the sheet's normal. All its places are in the own frame of one sheet, the
+        /// first ([`crate::sheet_of_places`]), so they go with it when its part moves. None:
+        /// `thickness` everywhere, as features saved before it (`format/pending/thicken-varying.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        varying: Option<crate::SizePlaces>,
+        /// The sheet whose frame the places of `varying` are in, where `bodies` names none (they
+        /// are all another feature's). None: the first of `bodies`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        places_on: Option<BodyName>,
+        /// What that goes with, in the file only ([`crate::SavedWith`]): `None` in an open design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distances_saved_with: Option<crate::SavedWith>,
         #[serde(default)]
         symmetric: bool,
         /// Construction chosen at authoring, in source body order. A true slot
@@ -4642,8 +4659,13 @@ pub enum FeatureKind {
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
+        /// The first picked edge's distance (with `edge_distances` empty, every edge's).
         #[walk(length = "Distance")]
         distance: Expr,
+        /// What those distances go with, in the file only ([`crate::SavedWith`]): `None` in an open
+        /// design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distances_saved_with: Option<crate::SavedWith>,
         #[serde(default, skip_serializing_if = "ExtendMode::is_natural")]
         mode: ExtendMode,
         /// The law extension's angle to the surface at the edge (0: tangent), law mode only.
@@ -4654,6 +4676,18 @@ pub enum FeatureKind {
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up_to: Option<ExtendTo>,
+        /// The distances of the picked edges after the first (#34041), one per point of `edges`
+        /// past the first, in its order. Empty, every edge moves by `distance`, as features saved
+        /// before it do (`format/pending/surface-extend-edge-distances.rs`).
+        ///
+        /// These and `varying` are the feature's last inputs, after `angle` and `up_to`: an older build,
+        /// which doesn't read them, saves the names of the inputs before them, by their place.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Edge distance")]
+        edge_distances: Vec<Expr>,
+        /// Picked edges whose distance varies along them (#34041), each between places on it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        varying: Vec<VaryingDistance>,
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         neighbours: bool,
         /// A result whose shells close stays a surface body (#21969). New features save it;
@@ -5727,6 +5761,20 @@ impl SplitSheet {
 pub struct FaceAt {
     pub body: BodyName,
     pub point: Position,
+}
+
+/// A Surface Extend edge whose distance varies along it (#34041): pick `edge` (an index into the
+/// feature's `edges`) moves by its own distance at `places.at` and by the others at theirs,
+/// changing evenly along the edge between them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct VaryingDistance {
+    pub edge: usize,
+    pub places: crate::SizePlaces,
+}
+
+impl VaryingDistance {
+    /// Where the two places a distance is built between go, for a message.
+    pub const PLACES: &str = "one at each end of the edge";
 }
 
 /// One end of a blend: a body and the points that pick the edges of its boundary chain. With two
@@ -8635,6 +8683,7 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
 
 /// The document.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")] // the derived fns are its own, called by the impls after it
 pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
@@ -9409,6 +9458,19 @@ fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>
 
 fn default_units() -> String {
     "mm".into()
+}
+
+/// As its file holds it ([`crate::pick_distances::in_file`]).
+impl Serialize for Document {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Document::serialize(&crate::pick_distances::in_file(self), serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Document {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Document::deserialize(deserializer)
+    }
 }
 
 impl Default for Document {

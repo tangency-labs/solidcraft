@@ -1703,6 +1703,11 @@ surface.edit_face .moves<EditMoves>[].by<PointExpr3>.y LengthExpr
 surface.edit_face .moves<EditMoves>[].by<PointExpr3>.z LengthExpr
 surface.edit_face .moves<EditMoves>[].by<PointExpr3>[] LengthExpr
 surface.extend .distance LengthExpr
+surface.extend .distance.sizes[].at Point3
+surface.extend .distance.sizes[].size LengthExpr
+surface.extend .distance[] LengthExpr
+surface.extend .distance[].sizes[].at Point3
+surface.extend .distance[].sizes[].size LengthExpr
 surface.extend .edges[] Point3
 surface.extend .up_to.point Point3
 surface.extend .up_to<Plane>.origin PointExpr3
@@ -1770,6 +1775,8 @@ surface.stitch .tolerance LengthExpr
 surface.sweep .path_edges<PathEdgePoints>[] Point3
 surface.sweep .profiles<Profiles>[].point Point2
 surface.thicken .thickness LengthExpr
+surface.thicken .thickness.sizes[].at Point3
+surface.thicken .thickness.sizes[].size LengthExpr
 surface.trim .keep Point3
 surface.trim .keep[] Point3
 surface.trim .keep_with Point3

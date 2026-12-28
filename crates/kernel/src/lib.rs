@@ -140,7 +140,7 @@ pub use unrouted::{
     loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface,
     mesh_body, offset_loop, offset_on_face, offset_surface, offset_surface_with, offset_tool, patch_region, planar_regions_boolean_with_history,
     reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts,
-    stitch_split, stop_at_bodies, thicken_opposite_sides, touch_on_plane, trim_sheet_keep, untrim,
+    stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_sheet_keep, untrim,
 };
 
 pub mod affine;
@@ -266,12 +266,13 @@ pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BoundaryNote, BridgedWalls, ChannelFill, ClosedLoftSection, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal,
-    CornerReport, CurveCuspHeal, EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions,
-    FillRefusal, FillSide, Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown,
-    LoopHeal, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode,
-    MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace,
-    RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SidePart, SpaceLoftPoint,
-    SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
+    CornerReport, CurveCuspHeal, EdgeReach, EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote,
+    FillOptions, FillRefusal, FillSide, Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape,
+    LoftShown, LoopHeal, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge,
+    MorphMapMode, MorphOptions, MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline,
+    RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SidePart,
+    SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles,
+    UntrimOuter,
 };
 /// Which side of a curve an offset on a face goes to.
 pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
@@ -484,9 +485,9 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, extension_crossings,
-    fill_closed_shells, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance,
-    stitch_order, stitch_ranked, unstitch, unstitch_edges,
+    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_each, extend_surface_growing_target, extend_surface_noted,
+    extension_crossings, fill_closed_shells, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch,
+    stitch_at_requested_tolerance, stitch_order, stitch_ranked, unstitch, unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;

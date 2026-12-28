@@ -271,6 +271,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             bodies,
             body_features,
             thickness,
+            varying,
+            places_on: _,
+            distances_saved_with: _,
             symmetric,
             form_half_walls,
             form_planar_walls,
@@ -279,12 +282,31 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             target_features,
         } => {
             let t = val(vals, thickness, Kind::Length)?;
+            // A thickness that varies across the sheet (#34045): `t` at `from`, the next one at `to`.
+            let varying = match varying {
+                Some(places) => {
+                    let ([from, to], next) = places.two(crate::VARYING_THICKNESS_PLACES).map_err(|e| DocError::Invalid(format!("Thicken: {e}")))?;
+                    Some((from, to, val(vals, next, Kind::Length)?))
+                }
+                None => None,
+            };
             if form_half_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len() || !*symmetric)
                 || form_planar_walls.as_ref().is_some_and(|saved| saved.len() != bodies.len())
             {
                 return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
             }
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
+            // The places are kept on one sheet: from there they go where it is shown from the
+            // feature's component, which is where the slab is made below. Other sheets may be left
+            // when a feature that makes some is suppressed, but the places are nowhere without theirs.
+            let placed = match crate::sheet_of_places(&f.kind) {
+                Some(sheet) => Some(source_shown(doc, st, f, sheet).map_err(|why| match why {
+                    DocError::Unknown(_) if !body_features.is_empty() => DocError::Invalid(crate::sheet_of_places_gone(sheet)),
+                    why => why,
+                })?),
+                None => None,
+            };
+            let varying = varying.map(|(from, to, next)| (where_shown(placed.as_ref(), from), where_shown(placed.as_ref(), to), next));
             let resolved_targets = if *operation == Operation::NewBody {
                 crate::plain(targets)
             } else {
@@ -328,7 +350,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let source = b.traced();
                 let planar = saved_for(form_planar_walls, n, index);
                 let halves = saved_for(form_half_walls, n, index);
-                let traced = if planar {
+                let traced = if let Some((from, to, next)) = varying {
+                    if form.is_some() {
+                        return Err(DocError::Invalid("not supported yet: a thickness that varies across a Form surface; give one thickness".into()));
+                    }
+                    Traced::step(kernel::thicken_tapered(&source.body, from, t, to, next, *symmetric)?, &[&source])
+                } else if planar {
                     if halves || form.is_none() {
                         return Err(DocError::Invalid("Thicken has invalid saved source constructions".into()));
                     }
@@ -625,7 +652,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
+        FeatureKind::SurfaceExtend {
+            body,
+            edges,
+            distance,
+            edge_distances,
+            varying,
+            distances_saved_with: _,
+            mode,
+            angle,
+            up_to,
+            neighbours,
+            stays_surface,
+            extend_target,
+            picks_on_bodies,
+        } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -640,6 +681,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => 0.0,
             };
             let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
+            if up_to.is_some() && !(edge_distances.is_empty() && varying.is_empty()) {
+                return Err(DocError::Invalid("a distance of each edge's own is for an extension by a distance, not up to a target".into()));
+            }
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
                 return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
             }
@@ -667,9 +711,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Saved before #32918, every point is kept in the frame of the feature's component.
             let saved_in = |b: &ModelBody| -> Result<Option<crate::Mat>> { if *picks_on_bodies { Ok(None) } else { from_feature(b) } };
             let into_sheet = saved_in(&mb)?;
+            let in_sheet = |p: Vec3| match into_sheet {
+                Some(m) => crate::apply_point(&m, p),
+                None => p,
+            };
             // The picks where their edges are now (#37145).
             let edges: Vec<Vec3> = match into_sheet {
-                Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
+                Some(_) => edges.iter().map(|p| in_sheet(p.0)).collect(),
                 None => followed(&[&mb], &f.edge_names, edges),
             };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
@@ -684,11 +732,18 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (out, notes) = match up_to {
                 None => {
                     let d = val(vals, distance, Kind::Length)?;
-                    let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
+                    let reaches = edge_reaches(vals, d, edge_distances, varying, edges.len(), &in_sheet)?;
+                    let (out, notes) = match &reaches {
+                        None => {
+                            let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
+                            (out, notes.into_iter().map(|n| (n, d)).collect::<Vec<_>>())
+                        }
+                        Some(reaches) => kernel::extend_surface_each(sheet, &edges, reaches, &at(kernel::ExtendLimit::Distance(d)))?,
+                    };
                     // Never silent: an edge whose distance is met at its side's middle only, an
                     // extension that could not be checked for running back through its face.
-                    say_distance_notes(&notes, d, &f.name, warning);
-                    (out, notes)
+                    say_distance_notes(&notes, &f.name, warning);
+                    (out, notes.into_iter().map(|(n, _)| n).collect::<Vec<_>>())
                 }
                 Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
                 Some(crate::ExtendTo::EachOther) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?, Vec::new()),
@@ -2243,7 +2298,7 @@ fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
 /// change before the feature has moved it: the pick itself while it still lies on the edge, else
 /// the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
 /// point it was, and the edge nearest that, as before names were kept.
-fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
+pub fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
     let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::naming::find_edge(b, name, at).ok());
     picks.iter().enumerate().map(|(i, p)| names.get(i).filter(|n| !n.is_empty()).and_then(|n| now(n, p.0)).unwrap_or(p.0)).collect()
 }
@@ -4204,6 +4259,46 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .collect())
 }
 
+/// A Surface Extend's distance of each picked edge's own (#34041): the first edge's `d`, the
+/// others' `edge_distances` (one per pick after the first), and the `varying` ones, each between
+/// two places on its edge (read into the sheet's frame by `in_sheet`); more are refused by name.
+/// `None` where every edge takes `d` all along it, as features saved before them do.
+fn edge_reaches(
+    vals: &BTreeMap<String, Value>,
+    d: f64,
+    edge_distances: &[crate::Expr],
+    varying: &[crate::VaryingDistance],
+    picks: usize,
+    in_sheet: &dyn Fn(Vec3) -> Vec3,
+) -> Result<Option<Vec<kernel::EdgeReach>>> {
+    if edge_distances.is_empty() && varying.is_empty() {
+        return Ok(None);
+    }
+    let mut reaches = vec![kernel::EdgeReach::constant(d)];
+    if edge_distances.is_empty() {
+        reaches.resize(picks, kernel::EdgeReach::constant(d));
+    } else if edge_distances.len() + 1 != picks {
+        return Err(DocError::Invalid(format!(
+            "Extend: {} distances for {picks} picked edges: give one per edge, in the order of the edges",
+            edge_distances.len() + 1
+        )));
+    } else {
+        for e in edge_distances {
+            reaches.push(kernel::EdgeReach::constant(val(vals, e, Kind::Length)?));
+        }
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for v in varying {
+        let r = reaches.get_mut(v.edge).filter(|_| seen.insert(v.edge)).ok_or_else(|| {
+            DocError::Invalid(format!("Extend: a varying distance names edge {} of {picks}, or names it twice", v.edge.saturating_add(1)))
+        })?;
+        let ([at, next], size) = v.places.two(crate::VaryingDistance::PLACES).map_err(|e| DocError::Invalid(format!("Extend: {e}")))?;
+        r.end = val(vals, size, Kind::Length)?;
+        r.between = Some([in_sheet(at), in_sheet(next)]);
+    }
+    Ok(Some(reaches))
+}
+
 /// The other sheets kept in the frame of the sheet `of` (in its component, moved as it is), which
 /// a side of it may lie on: they are read as they are. The feature's placement key reads the same
 /// ones ([`crate::eval`], `placement_digest`), for each extension of a walk that evaluates none, so
@@ -4295,17 +4390,18 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
-/// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,
-/// say: each edge met at its side's middle only ([`middle_only`]), and once, however many faces
-/// it was missed on, that the self-crossing check could not be made ([`self_crossing_unchecked`]).
+/// Adds to `warning` what the notes of the Surface Extend `feature` say, each with the distance of
+/// its extension: each edge met at its side's middle only ([`middle_only`]), and once, however many
+/// faces it was missed on, that the self-crossing check could not be made
+/// ([`self_crossing_unchecked`]).
 /// The kernel's reason for each check not made goes to the log, under the feature's name.
-fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warning: &mut Option<String>) {
+fn say_distance_notes(notes: &[(kernel::ExtendNote, f64)], feature: &str, warning: &mut Option<String>) {
     let mut unchecked_said = false;
-    for n in notes {
+    for (n, d) in notes {
         if let kernel::ExtendNote::SelfCrossingUnchecked { why } = n {
             log::warn!("Surface Extend `{feature}`: the check for running back through the extended face could not be made: {why}");
         }
-        let said = match middle_only(n, d) {
+        let said = match middle_only(n, *d) {
             Some(said) => Some(said),
             None if unchecked_said => None,
             None => self_crossing_unchecked(n).inspect(|_| unchecked_said = true),
@@ -4329,7 +4425,7 @@ mod tests {
         let why = "SMLib split face: SMLib's check refuses the result: 2 failed tests: SmTrimmingTools::Test #1 UVEdge/UVEdge Gap";
         let n = kernel::ExtendNote::SelfCrossingUnchecked { why: why.into() };
         let mut warning = Some("earlier".to_string());
-        say_distance_notes(&[n.clone(), n.clone()], 20.0, "Extend1", &mut warning);
+        say_distance_notes(&[(n.clone(), 20.0), (n.clone(), 20.0)], "Extend1", &mut warning);
         let said = warning.unwrap_or_default();
         assert!(!said.contains("SmTrimmingTools") && !said.contains("SMLib"), "the kernel's reason is shown: {said}");
         let sentence = "the extension was not checked for running back through the face it extends (the check could not be made on this surface): \
@@ -4340,8 +4436,12 @@ mod tests {
         let other = kernel::ExtendNote::MiddleOnly { at: Vec3::new(0.0, 0.0, 0.0), uniform_up_to: None, why: String::new() };
         assert_eq!(self_crossing_unchecked(&other), None);
         let mut alone = None;
-        say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
+        say_distance_notes(&[(other.clone(), 20.0), (n, 20.0)], "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+        // each at the distance of its own extension
+        let mut two = None;
+        say_distance_notes(&[(other.clone(), 5.0), (other.clone(), 8.0)], "Extend1", &mut two);
+        assert_eq!(two, Some(format!("{}; {}", middle_only(&other, 5.0).unwrap_or_default(), middle_only(&other, 8.0).unwrap_or_default())));
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.

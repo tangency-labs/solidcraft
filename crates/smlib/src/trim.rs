@@ -206,6 +206,14 @@ impl Brep {
         core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)
     }
 
+    /// The edge [`Brep::extend_sheet_measured`] extends at each of `points` (within `tolerance`), as
+    /// a number that two points on one edge share: for a caller that extends each edge once,
+    /// however many points it was picked by. Bad picks are [`crate::Error::NoMatch`] or
+    /// [`crate::Error::Argument`].
+    pub fn extend_sheet_edges(&self, points: &[[f64; 3]], tolerance: f64) -> Result<Vec<usize>> {
+        core::trim::extend_sheet_edges(self.core(), points, tolerance)
+    }
+
     /// How far the edges of `self` nearest `points` (within `tolerance`) may be extended together
     /// naturally before the sheet meets itself again round the cylinder their faces lie on, read
     /// off the sheet's own boundary (solidcore's `trim_extend::turn`): the point whose edge has

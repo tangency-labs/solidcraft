@@ -400,6 +400,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("patch", json!({"type": "patch"})),
         ("stitch", json!({"type": "stitch", "bodies": ["B"], "tolerance": "stitch.tolerance"})),
         ("thicken", json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken.thickness", "operation": "new_body"})),
+        (
+            "thicken_varying",
+            json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken_varying.thickness", "operation": "new_body",
+                "varying": {"at": [1, 1.5, 1.25], "then": [{"at": [2, 2.5, 2.25], "size": "thicken_varying.next"}]}, "places_on": "B"}),
+        ),
         ("surface_extrude", json!({"type": "surface_extrude", "sketch": 1, "extent": extent("surface_extrude")})),
         (
             "surface_revolve",
@@ -472,6 +477,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("reverse_normal", json!({"type": "reverse_normal", "body": "B"})),
         ("surface_untrim", json!({"type": "surface_untrim", "face": {"body": "B", "point": o}, "holes": [o], "outer": true})),
         ("surface_extend", json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance"})),
+        (
+            "surface_extend_each",
+            json!({"type": "surface_extend", "body": "B", "edges": [o, o], "distance": "extend.distance", "edge_distances": ["extend.d2"],
+                   "varying": [{"edge": 1, "places": {"at": o, "then": [{"at": o, "size": "extend.next"}]}}]}),
+        ),
         (
             "surface_extend_to_plane",
             json!({"type": "surface_extend", "body": "B", "edges": [o], "distance": "extend.distance", "mode": "curvature", "up_to": {"plane": plane("extend")}}),

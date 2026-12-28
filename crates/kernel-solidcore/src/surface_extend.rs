@@ -94,7 +94,7 @@ use solidcore_record::brep::{self};
 use solidcraft_smlib::trim::{Continuation, Measure};
 
 use crate::body::Body;
-use crate::history::{Change, FaceOrigin, FaceProv};
+use crate::history::{Change, EdgeOrigin, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::surface_trim::TrimKeep;
 use crate::surfaces::{Parts, nearest_rim_edge};
@@ -129,7 +129,8 @@ pub type ExtendLimit<'a> = solidcraft_kernel_api::op_values::ExtendLimit<'a, Bod
 pub type ExtendOptions<'a> = solidcraft_kernel_api::op_values::ExtendOptions<'a, Body>;
 /// The boundary edges of `body` picked by points on them, extended as `opts` says. The result is
 /// a surface body whose history is over `[body]`: an extended face is the face it was (bounded
-/// differently) and its edges the edges they continue.
+/// differently) and its edges the edges they continue. Points on one edge pick it once, however many
+/// there are.
 pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<Body> {
     extend_meeting(body, at, opts, &mut Vec::new()).map(|(out, _)| out)
 }
@@ -150,6 +151,230 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> R
 }
 
 pub use solidcraft_kernel_api::op_values::TANGENT_FOLLOWS_THE_SURFACE;
+
+pub use solidcraft_kernel_api::op_values::EdgeReach;
+
+/// What a distance that varies along an edge is built on, said where it is refused elsewhere.
+const VARYING_SUPPORTED: &str = "not supported yet: a distance that varies along an edge, but on a flat sheet of one face whose edges are straight, \
+     extended naturally with its neighbours lengthened (give the edge one distance)";
+
+/// [`extend_surface_noted`] by a distance of each picked edge's own (tangency-labs/solidcraft#34041),
+/// `reaches` one per point of `at`, in its order; `opts.limit` must be a distance (its value is not
+/// read). With every reach the same constant it is [`extend_surface_noted`] by that distance, the
+/// same call. Otherwise:
+/// - a flat sheet of one face with straight edges, extended naturally with its neighbours
+///   lengthened (the exact planar extension [`extend_surface`] takes for it): every edge moved at
+///   once by its own reach, one that varies along its edge included
+///   ([`crate::surfaces::extend_each`]);
+/// - any other sheet or mode: the picks with one distance extended together, as one extension by
+///   that distance, group after group in the order each distance first appears; the result's
+///   history is over `[body]`. Two points on one edge with one distance are one pick, as they are
+///   in [`extend_surface_noted`]. Refused at two distances: two picks of one edge, two edges that are
+///   extended together ([`one_distance_together`]), and in an Angle extension two edges that meet at
+///   a vertex (one strip mitres a corner at one length only: not supported yet). A reach that
+///   varies along its edge is not supported yet there.
+///
+/// A constant reach must be positive and at most a kilometre, as one distance must; one that
+/// varies runs from `start` to `end`, neither negative, not both zero, between the edge's two
+/// ends ([`crate::surfaces::reach_at_ends`]). Places given for a reach that comes out constant
+/// are held to the same, so that a parameter's value never hides one that is off the ends.
+///
+/// Each note comes with the distance of the extension it is said of.
+pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts: &ExtendOptions) -> Result<(Body, Vec<(ExtendNote, f64)>)> {
+    let ExtendLimit::Distance(_) = opts.limit else {
+        return Err(KernelError::Invalid("a distance of each edge's own is for an extension by a distance".into()));
+    };
+    if reaches.len() != at.len() {
+        return Err(KernelError::Invalid(format!("{} distances for {} picked edges: give one per edge", reaches.len(), at.len())));
+    }
+    for r in reaches {
+        let ends = [r.start, r.end];
+        if r.is_constant() {
+            if !(r.start.is_finite() && r.start > 0.0) {
+                return Err(KernelError::Invalid("the extension distance must be positive".into()));
+            }
+        } else if !ends.iter().all(|d| d.is_finite() && *d >= 0.0) || ends.iter().all(|d| *d == 0.0) {
+            return Err(KernelError::Invalid("a distance that varies along an edge must not be negative at either end, nor zero at both".into()));
+        } else if r.between.is_none() {
+            return Err(KernelError::Invalid("a distance that varies along an edge needs a place at each end of the edge".into()));
+        }
+        if r.between.is_some_and(|places| places.iter().any(|p| !p.is_finite())) {
+            return Err(KernelError::Invalid("a place of a distance that varies is not finite".into()));
+        }
+        if ends.iter().any(|d| *d > MAX_DISTANCE) {
+            return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm")));
+        }
+    }
+    // One constant for every edge: main's extension, the same call.
+    let one = match reaches {
+        [first, rest @ ..] if first.is_constant() && rest.iter().all(|r| r.is_constant() && r.start == first.start) => Some(first.start),
+        _ => None,
+    };
+    let by_one = |d: f64| {
+        extend_surface_noted(body, at, &ExtendOptions { limit: ExtendLimit::Distance(d), ..*opts })
+            .map(|(out, notes)| (out, notes.into_iter().map(|n| (n, d)).collect()))
+    };
+    if let Some(d) = one
+        && reaches.iter().all(|r| r.between.is_none())
+    {
+        return by_one(d);
+    }
+    body.require_brep("extend")?;
+    if at.is_empty() {
+        return Err(KernelError::Invalid("pick the edges to extend".into()));
+    }
+    if at.len() > MAX_PICKS {
+        return Err(KernelError::Invalid("too many edges picked".into()));
+    }
+    if at.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid("an edge point is not finite".into()));
+    }
+    let record = crate::native::brep_record(body)?;
+    let at = &off_seams(&record, body.size(), at)?;
+    let flat = opts.mode == ExtendMode::Natural && opts.neighbours && plain_planar(&record);
+    if !flat && reaches.iter().any(|r| !r.is_constant()) {
+        return Err(KernelError::Invalid(VARYING_SUPPORTED.into()));
+    }
+    let picked = picked_edges(&record, body.size(), at)?;
+    for ((p, r), (e, _)) in at.iter().zip(reaches).zip(&picked) {
+        if r.between.is_some() {
+            crate::surfaces::reach_at_ends(body, *p, r, edge_ends(&record, *e, *p)?)?;
+        }
+    }
+    if let Some(d) = one {
+        return by_one(d);
+    }
+    if flat {
+        return crate::surfaces::extend_each(body, at, reaches).map(|out| (out, Vec::new()));
+    }
+    // The picks by distance, each distance in the order it first appears.
+    let mut groups: Vec<ByDistance> = Vec::new();
+    for ((p, r), edge) in at.iter().zip(reaches).zip(&picked) {
+        match groups.iter_mut().find(|(d, _, _)| *d == r.start) {
+            // two points on one edge are one pick of it
+            Some((_, _, edges)) if edges.contains(edge) => {}
+            Some((_, points, edges)) => {
+                points.push(*p);
+                edges.push(*edge);
+            }
+            None => groups.push((r.start, vec![*p], vec![*edge])),
+        }
+    }
+    for (i, (_, _, edges)) in groups.iter().enumerate() {
+        for (_, points, others) in groups.iter().skip(i + 1) {
+            for (e, _) in edges {
+                if let Some(p) = others.iter().zip(points).find_map(|((f, _), p)| (f == e).then_some(p)) {
+                    return Err(KernelError::Invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
+                }
+                if opts.mode == ExtendMode::Law {
+                    for (f, _) in others {
+                        if shared_end(&record, *e, *f)?.is_some() {
+                            return Err(KernelError::Invalid(
+                                "not supported yet: an Angle extension of two edges that meet at a corner, at different distances (give them one distance, or extend them one at a time)"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if opts.mode != ExtendMode::Law && body.face_count() > 1 {
+        one_distance_together(body, &groups)?;
+    }
+    // Group after group, each the extension by its distance of the body the one before made, its
+    // history carried back onto `body`. An edge is found there by its middle in `body` and picked at
+    // the middle it has there: the point given may lie off it, nearer an edge that a step before
+    // made.
+    let counts = record::counts(&[body]);
+    let mut out = crate::boolean_record::operand(body, 0, &counts);
+    let mut notes = Vec::new();
+    for (d, given, edges) in &groups {
+        let was = edges.iter().map(|(e, _)| edge_middle(&record, *e)).collect::<Result<Vec<_>>>()?;
+        let now = edges_through(&out, &was)?;
+        let step = crate::native::brep_record(&out)?;
+        let points = now.iter().map(|e| edge_middle(&step, *e)).collect::<Result<Vec<_>>>()?;
+        let (next, said) = extend_surface_noted(&out, &points, &ExtendOptions { limit: ExtendLimit::Distance(*d), ..*opts })?;
+        notes.extend(said.into_iter().map(|mut n| {
+            // an edge named by the point it was picked at here is named by the one given
+            if let ExtendNote::MiddleOnly { at, .. } = &mut n
+                && let Some(p) = points.iter().zip(given).find_map(|(middle, p)| (*middle == *at).then_some(p))
+            {
+                *at = *p;
+            }
+            (n, *d)
+        }));
+        out = record::after(next, &with_edges_from(out, &now, edges, &counts), &counts);
+    }
+    Ok((out, notes))
+}
+
+/// The edge of `out`, a step of [`extend_surface_each`], through each of `points`, the middles its
+/// edges had in the body extended. Measured to the whole of each edge, not to samples along it: a
+/// step before may have lengthened the edge many times over, and its old middle then lies nearest
+/// the sample at a corner, which is on the next edge too.
+fn edges_through(out: &Body, points: &[Vec3]) -> Result<Vec<usize>> {
+    let edges = out.edge_polylines(out.size() * 1e-6 + 1e-9)?;
+    let reach = out.size() * 1e-3 + 1e-6;
+    let away =
+        |p: Vec3, line: &[Vec3]| line.windows(2).filter_map(|w| Some(p.dist_to_segment(*w.first()?, *w.get(1)?))).fold(f64::INFINITY, f64::min);
+    points
+        .iter()
+        .map(|p| {
+            let nearest = edges.iter().map(|line| away(*p, line)).enumerate().min_by(|(_, a), (_, b)| a.total_cmp(b));
+            nearest
+                .and_then(|(e, d)| (d <= reach).then_some(e))
+                .ok_or_else(|| KernelError::Failed(format!("extend: the edge at {p} is gone after the distance before it")))
+        })
+        .collect()
+}
+
+/// `out`, a step of [`extend_surface_each`], with its history saying of each of its edges `now`
+/// that it is the edge of `was` it was in the body extended (its operand), where it doesn't yet: a
+/// strip sewn to a sheet leaves the sheet's other edges without an origin
+/// ([`crate::surfaces::sheet_of`]). The next step may make a strip of such an edge, and what a face
+/// was made from can't be carried back through an edge that came from nothing.
+fn with_edges_from(out: Body, now: &[usize], was: &[(usize, usize)], counts: &[(usize, usize)]) -> Body {
+    let Some(mut history) = out.history().cloned() else { return out };
+    for (now, (was, _)) in now.iter().zip(was) {
+        if let Some(edge) = history.edges.get_mut(*now)
+            && edge.origins.is_empty()
+        {
+            edge.origins.push(EdgeOrigin::Edge { operand: 0, edge: *was });
+        }
+    }
+    out.with_checked_history(Some(history), counts)
+}
+
+/// The picks of [`extend_surface_each`] with one distance: it, their points, and their edges, each
+/// with its face.
+type ByDistance = (f64, Vec<Vec3>, Vec<(usize, usize)>);
+
+/// Refuses two distances on edges of `body` that are extended together: an edge that runs on
+/// smoothly into the picked one on the next face, which grows with it ([`grown`]), so that the
+/// two distances would add up on both; and one across a crease, which has to grow as far, or whose
+/// line the extension takes. What [`grown`] refuses is left to the extension, which says why.
+fn one_distance_together(body: &Body, groups: &[ByDistance]) -> Result<()> {
+    let picked: BTreeMap<usize, (usize, Vec3)> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(group, (_, points, edges))| edges.iter().zip(points).map(move |((e, _), p)| (*e, (group, *p))))
+        .collect();
+    for (group, (_, points, edges)) in groups.iter().enumerate() {
+        let Ok(run) = grown(body, body.record(), edges) else { continue };
+        let moved = run.faces.values().flatten().copied().chain(run.along.iter().map(|a| a.cont)).chain(run.crease.map(|c| c.cont));
+        for e in moved {
+            if let (Some((other, q)), Some(p)) = (picked.get(&e), points.first())
+                && *other != group
+            {
+                return Err(KernelError::Invalid(format!(
+                    "not supported yet: two distances on edges that are extended together, their faces joined beside them (picked at {p} and {q}): give them one distance"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// [`extend_surface`] up to a whole body (`opts.limit` [`ExtendLimit::UpToBody`]), with the target
 /// body's faces grown to meet it: where the target is smaller than the extension, so that the
@@ -373,6 +598,21 @@ fn plain_planar(record: &brep::Brep) -> bool {
         && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
 }
 
+/// The points of the two ends of record edge `edge`, picked at `pick`; one that closes on itself has
+/// none, and is refused.
+fn edge_ends(record: &brep::Brep, edge: usize, pick: Vec3) -> Result<[Vec3; 2]> {
+    let point = |v: u32| record.vertices.get(v as usize).map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
+    match record.edges.get(edge).map(|e| e.vertices) {
+        Some([a, z]) if a == z => {
+            Err(KernelError::Invalid(format!("the edge picked at {pick} goes all the way round, so it has no ends for a distance to vary between")))
+        }
+        Some([a, z]) => {
+            point(a).zip(point(z)).map(<[Vec3; 2]>::from).ok_or_else(|| KernelError::Failed("extend: an edge without its vertices".into()))
+        }
+        None => Err(KernelError::Failed("extend: an edge reference".into())),
+    }
+}
+
 /// Each record edge's curve.
 fn edge_curves(record: &brep::Brep) -> Result<Vec<ExactCurve>> {
     record
@@ -520,13 +760,14 @@ fn continued(
     exact: bool,
 ) -> Attempted<(Body, Vec<usize>, BTreeSet<usize>, Vec<ExtendNote>, Vec<Grew>)> {
     if body.face_count() == 1 {
+        let (at, moved) = one_pick_per_edge(body, at)?;
         if mode == ExtendMode::Natural {
-            within_a_turn(body, at, distance)?;
+            within_a_turn(body, &at, distance)?;
         }
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
         let measure = if exact { Measure::AllAlong } else { Measure::AtMiddle };
-        let (out, notes) = one_face(body, &past_seams(body, at)?, distance, mode, measure, false)?;
+        let (out, notes) = one_face(body, &moved, distance, mode, measure, false)?;
         return Ok((out, vec![0], BTreeSet::new(), notes, Vec::new()));
     }
     let r = body.record();
@@ -702,11 +943,33 @@ fn keeps_corner(r: &brep::Brep, at: u32, longer: &Body, alone: &Body) -> Result<
     Ok(longer.record().vertices.iter().any(|v| v.point.iter().zip(p).all(|(a, b)| (a - b).abs() <= tol)))
 }
 
+/// The picks `at` on a one-face `body`, one for each edge they pick, the first on it, as they were
+/// given and as [`past_seams`] moves them for [`one_face`]. That extends its picks one after the
+/// other, each off the sheet the one before made: a second point on one edge would extend it
+/// again, or be refused where the edge had moved too far off (#41871). Which edge a point picks is
+/// asked of the picker [`one_face`] goes by, on the sheet as it is.
+fn one_pick_per_edge(body: &Body, at: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec3>)> {
+    let moved = past_seams(body, at)?;
+    if at.len() < 2 {
+        return Ok((at.to_vec(), moved));
+    }
+    let points: Vec<[f64; 3]> = moved.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let (sheet, _) = smlib_body_ordered(body)?;
+    let edges = sheet.extend_sheet_edges(&points, body.size() * 0.05 + 1e-6).map_err(|e| match e {
+        solidcraft_smlib::Error::NoMatch { point } => {
+            KernelError::Invalid(at.get(point).map_or_else(|| "no edge at a point picked".into(), |p| format!("no edge at {p}")))
+        }
+        e => failed("extend", e),
+    })?;
+    let mut seen = BTreeSet::new();
+    Ok(edges.iter().zip(at.iter().zip(moved)).filter(|(e, _)| seen.insert(**e)).map(|(_, (given, moved))| (*given, moved)).unzip())
+}
+
 /// Refuses `distance` where the edges of `body` nearest `at`, continued naturally, would wrap
 /// round their cylinder past a full turn onto the sheet itself: solidcore's room to a turn, read
 /// off the sheet's own boundary before anything is built (#38414). `at` names every edge that
-/// grows, as the extension picks it: for one face the picks themselves, which [`one_face`] hands
-/// to the same picker; for several the middles of the edges [`grown`] finds
+/// grows, as the extension picks it: for one face the picks themselves, one for each edge, which
+/// [`one_face`] hands to the same picker; for several the middles of the edges [`grown`] finds
 /// ([`grown_middles`]). The refusal names the distance that fits where all of them build at it. A
 /// face that is all of a surface less than a turn round is refused by that surface's own limit as
 /// it is extended; a flat run-off leaves the cylinder and has none, so only a natural extension
@@ -6802,6 +7065,331 @@ mod tests {
         assert!(rel(area(&up), 3500.0) < 1e-9, "{}", area(&up));
         let bb = measure(&up).unwrap().bbox;
         assert!((bb.max.x - 25.0).abs() < 1e-9, "{bb:?}");
+    }
+
+    /// #34041, each distance's edges extended after the one before (here Angle strips at 0°, off
+    /// the 20 × 20 square's opposite edges x = 0 by 3 and x = 20 by 5): 400 + 3 · 20 + 5 · 20 =
+    /// 560, the history of the two steps composed onto the square (its one face kept, each
+    /// strip's face new), the same as one strip after the other. Every reach one constant is the
+    /// extension by that distance; a reach that varies along an edge needs its places, and is not
+    /// supported off a flat sheet's straight edges extended naturally.
+    #[test]
+    fn extend_each_edge_by_its_own_distance() {
+        let s = square20();
+        let at = [Vec3::new(0.0, 10.0, 0.0), Vec3::new(20.0, 10.0, 0.0)];
+        let reaches = [EdgeReach::constant(3.0), EdgeReach::constant(5.0)];
+        let (out, notes) = extend_surface_each(&s, &at, &reaches, &law(0.0, ExtendLimit::Distance(1.0))).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(rel(area(&out), 560.0) < 1e-9, "{}", area(&out));
+        let h = out.history().expect("the steps' history, composed over the square");
+        assert_eq!(h.operands, 1);
+        // the square's face is the face it was; each strip's face is new, made from its edge
+        let square = FaceOrigin::Face { operand: 0, face: 0 };
+        assert_eq!(h.faces.iter().filter(|f| f.origins.contains(&square)).count(), 1, "{h:?}");
+        assert_eq!(h.faces.len(), 3);
+        assert_eq!(strips_from(&out), made_from(&s, &at));
+        let one = extend_surface(&s, &at[..1], &law(0.0, ExtendLimit::Distance(3.0))).unwrap();
+        let two = extend_surface(&one, &at[1..], &law(0.0, ExtendLimit::Distance(5.0))).unwrap();
+        assert_eq!((out.face_count(), out.edge_count()), (two.face_count(), two.edge_count()));
+        let same = [EdgeReach::constant(4.0); 2];
+        let (each, _) = extend_surface_each(&s, &at, &same, &natural(1.0)).unwrap();
+        let one = extend_surface(&s, &at, &natural(4.0)).unwrap();
+        assert_eq!(format!("{:?}", each.record()), format!("{:?}", one.record()), "one constant is the extension by it");
+        let ends = Some([Vec3::ZERO, Vec3::new(0.0, 20.0, 0.0)]);
+        for bad in [EdgeReach { start: -1.0, end: 2.0, between: ends }, EdgeReach { start: 0.0, end: 0.0, between: ends }] {
+            let e = extend_surface_each(&s, &at, &[bad, EdgeReach::constant(1.0)], &natural(1.0)).unwrap_err();
+            assert!(e.to_string().contains("must"), "{bad:?}: {e}");
+        }
+        let varying = [EdgeReach { start: 1.0, end: 2.0, between: None }, EdgeReach::constant(1.0)];
+        let e = extend_surface_each(&s, &at, &varying, &natural(1.0)).unwrap_err();
+        assert!(e.to_string().contains("needs a place at each end"), "{e}");
+        let varying = [EdgeReach { start: 1.0, end: 2.0, between: ends }, EdgeReach::constant(1.0)];
+        let e = extend_surface_each(&s, &at, &varying, &law(0.0, ExtendLimit::Distance(1.0))).unwrap_err();
+        assert!(e.to_string().contains("not supported yet: a distance that varies along an edge"), "{e}");
+    }
+
+    /// What each new face of `out` was made from, ascending (`out`'s history is over the one body
+    /// extended).
+    fn strips_from(out: &Body) -> Vec<FaceOrigin> {
+        let h = out.history().expect("the steps' history, composed over the body extended");
+        assert_eq!(h.operands, 1);
+        let mut made: Vec<FaceOrigin> = h.faces.iter().filter(|f| f.change == Change::Generated).flat_map(|f| f.origins.clone()).collect();
+        made.sort_unstable();
+        made
+    }
+
+    /// The edges of `body` at `at` as the origins of faces made from them, ascending.
+    fn made_from(body: &Body, at: &[Vec3]) -> Vec<FaceOrigin> {
+        let picked = picked_edges(&crate::native::brep_record(body).unwrap(), body.size(), at).unwrap();
+        let mut from: Vec<FaceOrigin> = picked.iter().map(|(edge, _)| FaceOrigin::Edge { operand: 0, edge: *edge }).collect();
+        from.sort_unstable();
+        from
+    }
+
+    /// #34041, a pick off its edge, nearer a strip an earlier distance made: the U-shaped sheet
+    /// 24 x 20 less its notch x 10…14, y 8…20 (480 - 48 = 432), its size 31.2, so that a pick may
+    /// lie 1.56 off its edge. The notch's side x = 10 goes 3 into the notch, to x = 13, and its side
+    /// x = 14, picked at x = 13.2 (0.8 off it, 0.2 off the new edge), by 0.5 to x = 13.5: 432 +
+    /// 3 · 12 + 0.5 · 12 = 474, open between x = 13 and 13.5. Taken at the point given, the second
+    /// distance would move the first strip's edge on to x = 13.5, 474 too. Each strip is made from
+    /// the edge it was picked for.
+    #[test]
+    fn extend_each_keeps_to_the_edges_picked_on_the_body_given() {
+        let outline = [[0.0, 0.0], [24.0, 0.0], [24.0, 20.0], [14.0, 20.0], [14.0, 8.0], [10.0, 8.0], [10.0, 20.0], [0.0, 20.0]];
+        let u = floor(&outline);
+        let at = [Vec3::new(10.0, 14.0, 0.0), Vec3::new(13.2, 14.0, 0.0)];
+        let reaches = [3.0, 0.5].map(EdgeReach::constant);
+        let (out, _) = extend_surface_each(&u, &at, &reaches, &law(0.0, ExtendLimit::Distance(1.0))).unwrap();
+        assert!(rel(area(&out), 474.0) < 1e-9, "{}", area(&out));
+        let covered = |x: f64| out.face_at(Vec3::new(x, 14.0, 0.0), 1e-6).is_some();
+        assert!(covered(12.75) && !covered(13.25) && covered(13.75));
+        assert_eq!(strips_from(&out), made_from(&u, &[at[0], Vec3::new(14.0, 14.0, 0.0)]));
+    }
+
+    /// #34041, an edge an earlier distance made 41 times as long. The line (0, 0) to (20, 0) and the
+    /// quarter circle of radius 10 on from it to (30, 10), 1 tall: two faces, 20 + 5π = 35.708
+    /// along. Its top goes up by 40, both faces, so the end edge at (30, 10), 1 long, is 41 long, its
+    /// old middle z = 0.5 nearer its corner than any other of the 33 samples along it (41 / 32 =
+    /// 1.28 apart), where the bottom edge has a sample too. The end by 3 runs on round the circle:
+    /// 41 · (20 + 5π + 3) = 1587.03, still from z = 0 to z = 41. The bottom edges by 3 would make
+    /// 44 · 35.708 = 1571.15, down to z = -3. The same with the two distances the other way round.
+    #[test]
+    fn extend_each_finds_an_edge_an_earlier_distance_lengthened_many_times_over() {
+        let v = Vec2::new;
+        let path = vec![
+            Seg2::Line { a: v(0.0, 0.0), b: v(20.0, 0.0) },
+            Seg2::Arc { center: v(20.0, 10.0), radius: 10.0, start: -FRAC_PI_2, sweep: FRAC_PI_2 },
+        ];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[path], 0.0, 1.0).unwrap();
+        assert_eq!(sheet.face_count(), 2);
+        let (top, end) = ((Vec3::new(10.0, 0.0, 1.0), 40.0), (Vec3::new(30.0, 10.0, 0.5), 3.0));
+        for picks in [[top, end], [end, top]] {
+            let reaches = picks.map(|(_, d)| EdgeReach::constant(d));
+            let (out, _) = extend_surface_each(&sheet, &picks.map(|(p, _)| p), &reaches, &natural(1.0)).unwrap();
+            let right = 41.0 * (23.0 + 5.0 * PI);
+            assert!(rel(area(&out), right) < 1e-5, "{} vs {right}", area(&out)); // (measured on meshes)
+            let bb = measure(&out).unwrap().bbox;
+            assert!(bb.min.z.abs() < 1e-6 && (bb.max.z - 41.0).abs() < 1e-6, "{bb:?}");
+        }
+    }
+
+    /// #34041, a tangent extension that runs off flat (strips at 0° off edges trimmed within a
+    /// curved surface, [`tangent_runs_off_flat_where_the_surface_bends_only_past_the_edge`]) keeps
+    /// what its strips were made from at two distances too. The S-shaped cubic of that test, 10
+    /// deep, cut at x = 0 and x = 5 and by the plane y + 0.2x = 10: the edge x = 0 is 10 long and the
+    /// edge x = 5 is 9, straight along y. By 2 and 3 they add 2 · 10 + 3 · 9 = 47, in two flat
+    /// strips, each made from its edge.
+    #[test]
+    fn extend_each_keeps_what_flat_tangent_strips_were_made_from() {
+        let v = Vec2::new;
+        let s_curve = vec![Seg2::Cubic { p0: v(-10.0, 5.0), p1: v(-10.0 / 3.0, 0.0), p2: v(10.0 / 3.0, 0.0), p3: v(10.0, -5.0) }];
+        let on = |x: f64, y: f64| {
+            let s = x / 20.0;
+            Vec3::new(x, y, 5.0 * (2.0 * s * s * s + 1.5 * s))
+        };
+        let mut cut = crate::extrude_sheet(&Plane::XZ, &[s_curve], 0.0, 10.0).unwrap();
+        for (origin, normal) in [(Vec3::ZERO, Vec3::X), (Vec3::new(5.0, 0.0, 0.0), Vec3::X), (Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.2, 1.0, 0.0))] {
+            let tool = SplitTool::Plane(Plane::from_normal(origin, normal).unwrap());
+            cut = crate::trim(&cut, &tool, on(2.0, 2.0)).unwrap();
+        }
+        let at = [on(0.0, 5.0), on(5.0, 4.5)];
+        let reaches = [2.0, 3.0].map(EdgeReach::constant);
+        let (out, notes) = extend_surface_each(&cut, &at, &reaches, &with(ExtendMode::Tangent, ExtendLimit::Distance(1.0), true)).unwrap();
+        assert!(notes.is_empty(), "the flat strips were built: {notes:?}");
+        assert_eq!(out.face_count(), 3);
+        assert!(rel(area(&out), area(&cut) + 47.0) < 1e-4, "{} vs {} + 47", area(&out), area(&cut)); // (measured on meshes)
+        assert_eq!(strips_from(&out), made_from(&cut, &at));
+    }
+
+    /// #34041, edges that are extended together take one distance. The top edges of the three
+    /// spline spans ([`spline_spans`]) run on into each other, so extending one moves all: 0.69.2,
+    /// asked for 1 on one and then 1.5 on the next, moves both by 2.5. So 1 and 1.5 on two of them
+    /// are refused, in every mode that grows the faces, whichever comes first and with the span
+    /// between them not picked, naming a pick of each; so are the L's two top edges at 1 and 1.5,
+    /// across its crease ([`a_crease_grows_only_when_both_edges_are_picked`]). One distance on both
+    /// builds, 22 tall by 2; so do a span's top by 2 and the sheet's end by 3, which don't go
+    /// together: 22 tall and 3 longer along the end's tangent, x.
+    #[test]
+    fn edges_extended_together_take_one_distance() {
+        let s = spline_spans();
+        let top = |x: f64, y: f64| Vec3::new(x, y, 20.0);
+        let (first, middle, last) = (top(7.5, 2.5), top(22.5, 2.5), top(37.5, 2.5));
+        let by = |s: &Body, at: [Vec3; 2], d: [f64; 2], mode: ExtendMode| {
+            let opts = with(mode, ExtendLimit::Distance(1.0), true);
+            extend_surface_each(s, &at, &d.map(EdgeReach::constant), &opts).map(|(out, _)| out).map_err(|e| e.to_string())
+        };
+        let l =
+            vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }, Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) }];
+        let l = crate::extrude_sheet(&Plane::XY, &[l], 0.0, 20.0).unwrap();
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            for (body, at) in [(&s, [middle, first]), (&s, [first, middle]), (&s, [first, last]), (&l, [top(5.0, 0.0), top(10.0, 5.0)])] {
+                let e = by(body, at, [1.0, 1.5], mode).unwrap_err();
+                assert!(e.contains("two distances on edges that are extended together"), "{mode:?} {at:?}: {e}");
+                assert!(at.iter().all(|p| e.contains(&p.to_string())), "{mode:?} {at:?}: {e}");
+            }
+            let one = by(&s, [middle, first], [2.0, 2.0], mode).unwrap();
+            assert!((measure(&one).unwrap().bbox.max.z - 22.0).abs() < 1e-6, "{mode:?}");
+        }
+        let apart = by(&s, [middle, Vec3::new(45.0, 5.0, 10.0)], [2.0, 3.0], ExtendMode::Tangent).unwrap();
+        let bb = measure(&apart).unwrap().bbox;
+        assert!((bb.max.z - 22.0).abs() < 1e-6 && (bb.max.x - 48.0).abs() < 1e-6, "{bb:?}");
+    }
+
+    /// #34041, the places of a distance that varies are the edge's two ends, each as near as a
+    /// vertex is picked, a thousandth of the 20 × 20 square's diagonal, 0.0283: the edge y = 0 from
+    /// 1 at (0, 0) to 2 at (20, 0) is 400 + (1 + 2) / 2 · 20 = 430, given at the ends or 0.02 off
+    /// them. A place 0.05 off its end, the middle, a corner of another edge, and both at one end
+    /// are refused, and the message says where the ends are; so they are where the two distances
+    /// come out the same (3 and 3), which between the ends is 3 all along (20 × 23 = 460).
+    #[test]
+    fn extend_each_takes_a_varying_distance_at_the_edges_two_ends_alone() {
+        let s = square20();
+        let at = [Vec3::new(10.0, 0.0, 0.0)];
+        let by = |start: f64, end: f64, a: [f64; 3], z: [f64; 3]| {
+            let between = Some([Vec3::from(a), Vec3::from(z)]);
+            extend_surface_each(&s, &at, &[EdgeReach { start, end, between }], &natural(1.0)).map(|(out, _)| area(&out)).map_err(|e| e.to_string())
+        };
+        let (left, right) = ([0.0, 0.0, 0.0], [20.0, 0.0, 0.0]);
+        for (a, z) in [(left, right), ([0.02, 0.0, 0.0], [20.0, 0.0, 0.02])] {
+            let got = by(1.0, 2.0, a, z).unwrap();
+            assert!(rel(got, 430.0) < 1e-9, "{a:?} to {z:?}: {got}");
+        }
+        assert!(rel(by(3.0, 3.0, left, right).unwrap(), 460.0) < 1e-9);
+        for (start, end) in [(1.0, 2.0), (3.0, 3.0)] {
+            for (a, z, says) in [
+                (left, [19.95, 0.0, 0.0], "the size at [19.95, 0, 0] is at neither end of the edge picked at [10, 0, 0]"),
+                (left, [10.0, 0.0, 0.0], "the size at [10, 0, 0] is at neither end"),
+                ([0.0, 20.0, 0.0], right, "the size at [0, 20, 0] is at neither end"),
+                (left, [0.01, 0.0, 0.0], "both at one end"),
+            ] {
+                let e = by(start, end, a, z).unwrap_err();
+                assert!(e.contains(says) && e.contains("[0, 0, 0]") && e.contains("[20, 0, 0]"), "{a:?} to {z:?}: {e}");
+            }
+        }
+    }
+
+    /// #34041, one edge picked twice with a distance that varies along it: the 20 × 20 square's
+    /// edge y = 0 moved from 1 at (0, 0) to 2 at (20, 0), between its neighbours x = 0 and
+    /// x = 20: 400 + (1 + 2) / 2 · 20 = 430, down to y = −2. The two picks are one distance
+    /// where they set the same one at each end: with the same places, or the same line given
+    /// from the other end (2 at (20, 0), 1 at (0, 0)). Refused: the line sloping the other way
+    /// (1 at (20, 0), 2 at (0, 0)).
+    #[test]
+    fn extend_each_takes_one_varying_distance_given_twice() {
+        let s = square20();
+        let at = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
+        let (origin, other) = (Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0));
+        let varying = |start: f64, end: f64, from: Vec3, to: Vec3| EdgeReach { start, end, between: Some([from, to]) };
+        let first = varying(1.0, 2.0, origin, other);
+        for again in [first, varying(2.0, 1.0, other, origin)] {
+            let (out, _) = extend_surface_each(&s, &at, &[first, again], &natural(1.0)).unwrap();
+            assert!(rel(area(&out), 430.0) < 1e-9, "{again:?}: {}", area(&out));
+            let bb = measure(&out).unwrap().bbox;
+            assert!((bb.min.y + 2.0).abs() < 1e-9, "{again:?}: {bb:?}");
+        }
+        let e = extend_surface_each(&s, &at, &[first, varying(1.0, 2.0, other, origin)], &natural(1.0)).unwrap_err();
+        assert!(e.to_string().contains("picked twice with two different distances"), "{e}");
+    }
+
+    /// The sheets of #41871, each with points on one of its edges, and by hand its area with that
+    /// edge moved by 2: the 40 × 20 rectangle's top (40 · 22 = 880), picked at two points, at one
+    /// twice, at three, and a thousandth of a millimetre from its corner; the disc of radius 20's
+    /// rim (22² π = 1520.531); and the quarter cylinder's, radius 10 and 20 tall, its top arc
+    /// (5π · 22) and its straight side ((5π + 2) · 20), at three points each.
+    fn picked_more_than_once() -> Vec<(Body, Vec<Vec3>, f64)> {
+        let v = Vec3::new;
+        let flat = || floor(&[[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [0.0, 20.0]]);
+        let disc = patch_region(&Plane::XY, &Region2 { outer: Loop2::circle(Vec2::ZERO, 20.0), holes: vec![] }).unwrap();
+        let arc = |turn: f64| v(10.0 * turn.det_cos(), 10.0 * turn.det_sin(), 20.0);
+        let (top, side) = (vec![arc(0.8), arc(0.3), arc(1.2)], [10.0, 5.0, 15.0].map(|z| v(0.0, 10.0, z)).to_vec());
+        vec![
+            (flat(), vec![v(10.0, 20.0, 0.0), v(30.0, 20.0, 0.0)], 880.0),
+            (flat(), vec![v(10.0, 20.0, 0.0); 2], 880.0),
+            (flat(), vec![v(10.0, 20.0, 0.0), v(20.0, 20.0, 0.0), v(30.0, 20.0, 0.0)], 880.0),
+            (flat(), vec![v(20.0, 20.0, 0.0), v(39.999, 20.0, 0.0)], 880.0),
+            (disc, vec![v(20.0, 0.0, 0.0), v(0.0, 20.0, 0.0)], 484.0 * PI),
+            (cylinder_strip(FRAC_PI_2), top, 110.0 * PI),
+            (cylinder_strip(FRAC_PI_2), side, 100.0 * PI + 40.0),
+        ]
+    }
+
+    /// Issue #41871: points on one edge are one pick of it, in every mode. 0.74.0 extended the edge
+    /// once for each of them in Tangent and Curvature, and on a sheet with curved edges in Natural
+    /// too (the rectangle by 2 came out 40 · 24 = 960, the disc 24² π), or refused the next
+    /// point where the edge had moved too far from it; the point beside the corner took the side
+    /// x = 40 once the top had moved off (42 · 22 = 924). The sheet is the very one the first point
+    /// alone makes. So it is with a distance for each point, the same for all of them.
+    #[test]
+    fn points_on_one_edge_are_one_pick() {
+        for (sheet, at, want) in picked_more_than_once() {
+            for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature, ExtendMode::Law] {
+                let opts = with(mode, ExtendLimit::Distance(2.0), true);
+                let (once, said) = extend_surface_noted(&sheet, &at[..1], &opts).unwrap();
+                let (all, notes) = extend_surface_noted(&sheet, &at, &opts).unwrap_or_else(|e| panic!("{mode:?} {at:?}: {e}"));
+                let each = vec![EdgeReach::constant(2.0); at.len()];
+                let (by_each, _) = extend_surface_each(&sheet, &at, &each, &opts).unwrap();
+                assert_eq!(format!("{notes:?}"), format!("{said:?}"), "{mode:?} {at:?}");
+                for out in [&all, &by_each] {
+                    assert!(rel(area(out), want) < 1e-3, "{mode:?} {at:?}: {} vs {want}", area(out)); // (measured on meshes)
+                    assert_eq!(format!("{:?}", out.record()), format!("{:?}", once.record()), "{mode:?} {at:?}");
+                }
+            }
+        }
+    }
+
+    /// Issue #41871 with a target: the 40 × 20 rectangle's top picked at two points goes up to the
+    /// plane y = 25 once, 40 · 25 = 1000. And in one extension with another edge the two points are
+    /// still one pick: the top by 2 and the side x = 40 with it, 42 · 22 = 924, whichever of the
+    /// three points comes first.
+    #[test]
+    fn points_on_one_edge_are_one_pick_up_to_a_plane_and_beside_another_edge() {
+        let (sheet, at, _) = picked_more_than_once().swap_remove(0);
+        let (a, b, side) = (at[0], at[1], Vec3::new(40.0, 10.0, 0.0));
+        let plane = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 25.0, 0.0), Vec3::Y).unwrap());
+        for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
+            let out = extend_surface(&sheet, &at, &with(mode, ExtendLimit::UpTo(&plane), true)).unwrap();
+            assert!(rel(area(&out), 1000.0) < 1e-6, "{mode:?}: {}", area(&out));
+            for picks in [[a, b, side], [a, side, b], [side, a, b]] {
+                let out = extend_surface(&sheet, &picks, &with(mode, ExtendLimit::Distance(2.0), true)).unwrap();
+                assert!(rel(area(&out), 924.0) < 1e-6, "{mode:?} {picks:?}: {}", area(&out));
+            }
+        }
+    }
+
+    /// #34041, points on one edge beside an edge with another distance. The 40 × 20 rectangle's top
+    /// by 2, picked at two points, and its side x = 40 by 3: 43 · 22 = 946, whatever the order. The
+    /// quarter cylinder's top arc by 2, at three points, and its straight side by 3:
+    /// (5π + 3) · 22. One edge at two distances is refused in every mode, naming the point.
+    #[test]
+    fn extend_each_takes_points_on_one_edge_as_one_pick() {
+        let sheets = picked_more_than_once();
+        let modes = [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature];
+        let by = |sheet: &Body, picks: &[(Vec3, f64)], mode: ExtendMode| {
+            let (at, reaches): (Vec<Vec3>, Vec<EdgeReach>) = picks.iter().map(|(p, d)| (*p, EdgeReach::constant(*d))).unzip();
+            extend_surface_each(sheet, &at, &reaches, &with(mode, ExtendLimit::Distance(1.0), true))
+                .map(|(out, _)| area(&out))
+                .map_err(|e| e.to_string())
+        };
+        let (flat, at, _) = &sheets[0];
+        let (a, b, side) = ((at[0], 2.0), (at[1], 2.0), (Vec3::new(40.0, 10.0, 0.0), 3.0));
+        let (strip, arc, _) = &sheets[5];
+        let straight = (Vec3::new(0.0, 10.0, 10.0), 3.0);
+        for mode in modes {
+            for picks in [[a, b, side], [a, side, b], [side, a, b]] {
+                let got = by(flat, &picks, mode).unwrap();
+                assert!(rel(got, 946.0) < 1e-6, "{mode:?} {picks:?}: {got}");
+            }
+            let got = by(strip, &[(arc[0], 2.0), (arc[1], 2.0), straight, (arc[2], 2.0)], mode).unwrap();
+            let want = (5.0 * PI + 3.0) * 22.0;
+            assert!(rel(got, want) < 1e-3, "{mode:?}: {got} vs {want}"); // (measured on meshes)
+        }
+        for (sheet, at, _) in &sheets {
+            for mode in modes.into_iter().chain([ExtendMode::Law]) {
+                let e = by(sheet, &[(at[0], 2.0), (at[1], 3.0)], mode).unwrap_err();
+                let named = format!("the edge at {} is picked twice with two different distances", at[1]);
+                assert!(e.contains(&named), "{mode:?} {at:?}: {e}");
+            }
+        }
     }
 
     /// Issue #34349: an imported STEP full-turn cylinder wall whose opposite rim vertex lies at a

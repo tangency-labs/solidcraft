@@ -670,6 +670,11 @@ thicken
   inputs:
     Thickness = thicken.thickness (Length)
   expressions: thicken.thickness
+thicken_varying
+  inputs:
+    Thickness = thicken_varying.thickness (Length)
+    Size at next place = thicken_varying.next (Length)
+  expressions: thicken_varying.thickness, thicken_varying.next
 surface_extrude
   inputs:
     Distance = surface_extrude.distance (Length)
@@ -745,6 +750,12 @@ surface_extend
   inputs:
     Distance = extend.distance (Length)
   expressions: extend.distance
+surface_extend_each
+  inputs:
+    Distance = extend.distance (Length)
+    Edge distance = extend.d2 (Length)
+    Size at next place = extend.next (Length)
+  expressions: extend.distance, extend.d2, extend.next
 surface_extend_to_plane
   inputs:
     Distance = extend.distance (Length)

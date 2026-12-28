@@ -1836,6 +1836,14 @@ pub fn thicken_opposite_sides(_body: &Body, _thickness: f64) -> Result<(Body, Hi
     refused("thicken opposite sides")
 }
 
+/// A sheet thickened by a thickness that changes at a constant rate from `from` to `to`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn thicken_tapered(_body: &Body, _from: Vec3, _from_thickness: f64, _to: Vec3, _to_thickness: f64, _symmetric: bool) -> Result<Body> {
+    refused("thicken with a varying thickness")
+}
+
 /// Per edge (in `Body::edges` order): is it a seam of a curved surface, between two pieces of it
 /// or where one face of it meets itself (a whole turn of a cylinder, its seam used twice)?
 /// `mesh` is the body's tessellation, whose edges are the record's.
@@ -1957,6 +1965,19 @@ pub fn extend_surface(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Resu
 /// # Errors
 /// Always, in the stub build.
 pub fn extend_surface_noted(_body: &Body, _at: &[Vec3], _opts: &ExtendOptions) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    refused("extend surface")
+}
+
+/// [`extend_surface_noted`] by a distance of each picked edge's own, each note with its distance.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extend_surface_each(
+    _body: &Body,
+    _at: &[Vec3],
+    _reaches: &[crate::EdgeReach],
+    _opts: &ExtendOptions,
+) -> Result<(Body, Vec<(crate::ExtendNote, f64)>)> {
     refused("extend surface")
 }
 

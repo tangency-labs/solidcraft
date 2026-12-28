@@ -1,0 +1,1 @@
+offset: Surface Extend moves an edge once however many of its points were picked, not once for each (#41871)

@@ -16,6 +16,7 @@
 //! offset face carries the tag of the face it was made from through SMLib.
 
 use cad_geom::det::DetMath;
+use cad_geom::outline_move::{self, MoveRefused, OutlineMove, PlaceMissed, SideDistance};
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
@@ -23,6 +24,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel_api::op_values::EdgeReach;
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
 use crate::body::Body;
@@ -2218,6 +2220,12 @@ pub(crate) fn stitch_no_worse(bodies: &[&Body], tol: f64, repair_gap: f64, exemp
 /// ([`crate::offset_backend::thicken`]). A closed single-shell sheet becomes a hollow two-shell
 /// solid.
 pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    thicken_walls(body, thickness, symmetric, false)
+}
+
+/// [`thicken`]; with `every_wall`, a wall that stands on several of the sheet's edges is recorded
+/// as made in place of each of them ([`crate::offset_backend::thicken_walls`]).
+pub(crate) fn thicken_walls(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
     body.require_brep("thicken")?;
     // SMLib's import gives each face its record's side in its surface, which SMLib thickens along;
     // its thicken grows a sheet one way, so a sheet whose faces face apart is refused by name.
@@ -2246,21 +2254,21 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
             return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
         }
         if sheets.count > 1 {
-            let walls = thicken_sheet_by_sheet(body, &sheets, thickness, symmetric)?;
+            let walls = thicken_sheet_by_sheet(body, &sheets, thickness, symmetric, every_wall)?;
             // Only a centred wall can recover a mitre across an open seam. Keep
             // junctions (#37023) and walls that stayed apart sheet by sheet.
             if !symmetric || !meetings.is_empty() || walls.material_region_count() >= sheets.count {
                 return Ok(walls);
             }
-            return match mitred_walls(body, thickness, &walls) {
+            return match mitred_walls(body, thickness, &walls, every_wall) {
                 Ok(Some(whole)) => Ok(whole),
                 Err(e @ KernelError::Stopped(_)) => Err(e),
                 Ok(None) | Err(_) => Ok(walls),
             };
         }
     }
-    let whole = |wall: Body| with_every_face(body, thickness, symmetric, wall);
-    imp::thicken(body, thickness, symmetric).and_then(whole).or_else(|refused| {
+    let whole = |wall: Body| with_every_face(body, &|_| thickness, symmetric, wall);
+    imp::thicken(body, thickness, symmetric, every_wall).and_then(whole).or_else(|refused| {
         // SMLib may still build with the proofs what it refused without them (a symmetric wall
         // of 0.005 mm): the certified run that follows tries that first, and only what it refuses
         // too is built face by face. Its answer isn't this refusal, so this one isn't final.
@@ -2281,15 +2289,16 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
 const ASKED_A_FACE: usize = 8;
 const ASKED_A_SHEET: usize = 2048;
 
-/// `wall`, thickened from `sheet` by `thickness` (half each way where `symmetric`), or its refusal
-/// where part of the sheet is left out of it (#41938: a floor beside one with walls went missing
+/// `wall`, thickened from `sheet` by `thickness` at each of its points (half each way where
+/// `symmetric`; [`crate::thicken_tapered`]'s changes from place to place), or its refusal where
+/// part of the sheet is left out of it (#41938: a floor beside one with walls went missing
 /// from a valid solid). To one side the sheet is the wall's own skin, half each way it runs through
 /// the middle, so no point of it is ever outside a whole wall, however short a face or sharp a
 /// fold. Points spread over every face are asked, larger faces more of them, off its rim. One that
 /// reads as outside is no proof: on a curved wall the kernel can misread every point of a patch.
 /// So the wall's skins are looked for there too, and the part is missing only where they aren't on
 /// both sides of it ([`skins_at`]). A wall that can't be asked passes: nothing shows it is wrong.
-fn with_every_face(sheet: &Body, thickness: f64, symmetric: bool, wall: Body) -> Result<Body> {
+pub(crate) fn with_every_face(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, wall: Body) -> Result<Body> {
     match missing_part(sheet, thickness, symmetric, &wall) {
         Ok(None) => Ok(wall),
         Ok(Some(at)) => {
@@ -2307,7 +2316,7 @@ fn with_every_face(sheet: &Body, thickness: f64, symmetric: bool, wall: Body) ->
 }
 
 /// A point of `sheet` whose part of it `wall` leaves out, as [`with_every_face`] asks for it.
-fn missing_part(sheet: &Body, thickness: f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
+fn missing_part(sheet: &Body, thickness: &dyn Fn(Vec3) -> f64, symmetric: bool, wall: &Body) -> Result<Option<Vec3>> {
     let most = sheet.face_count().saturating_mul(ASKED_A_FACE).min(ASKED_A_SHEET);
     // (a spacing this small is coarsened to give the most points allowed)
     let asked: Vec<(usize, Vec3)> =
@@ -2321,6 +2330,7 @@ fn missing_part(sheet: &Body, thickness: f64, symmetric: bool, wall: &Body) -> R
             Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
             Ok(None) | Err(_) => continue,
         };
+        let thickness = thickness(at);
         let near = wall.closest_to_points(&skin, &skins_at(at, normal, thickness, symmetric))?;
         if !near.iter().all(|near| near.is_some_and(|near| near.distance <= 0.1 * thickness.abs())) {
             return Ok(Some(at));
@@ -2339,7 +2349,8 @@ fn skins_at(at: Vec3, normal: Vec3, thickness: f64, symmetric: bool) -> [[f64; 3
 /// [`thicken`] of a sheet of flat faces SMLib refuses, built face by face as
 /// [`cad_geom::sheet_walls::thickened_sheet`] works it out (#38581: where a crease leans against
 /// the rims, SMLib leaves the two rim walls open there). `None` for any other sheet, and where the
-/// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it.
+/// faces don't sew into one solid. Its history is over `[body]`, as [`wall_history`] has it: each rim
+/// edge has a wall of its own, so `every_wall` ([`thicken_walls`]) asks for nothing more here.
 fn flat_walls(body: &Body, thickness: f64, symmetric: bool) -> Option<Body> {
     use cad_geom::sheet_walls::{SheetFace, runs_along_segment, thickened_sheet};
     use solidcraft_kernel_api::profiles::{ProfileCurve, Profiles as _};
@@ -2597,9 +2608,10 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
 
 /// Thickening together can fill the notches left by the union, but also lose a wall
 /// (#40614) or fill a cavity. Preserve the union's separate solids and cavities, and
-/// require both skins of every face, even when the total volume looks right.
-fn mitred_walls(body: &Body, thickness: f64, walls: &Body) -> Result<Option<Body>> {
-    let whole = imp::thicken(body, thickness, true)?;
+/// require both skins of every face, even when the total volume looks right. `every_wall` as
+/// [`thicken_walls`] has it.
+fn mitred_walls(body: &Body, thickness: f64, walls: &Body, every_wall: bool) -> Result<Option<Body>> {
+    let whole = imp::thicken(body, thickness, true, every_wall)?;
     if whole.is_surface() || whole.material_region_count() != walls.material_region_count() || whole.shell_count() != walls.shell_count() {
         return Ok(None);
     }
@@ -2620,8 +2632,9 @@ fn mitred_walls(body: &Body, thickness: f64, walls: &Body) -> Result<Option<Body
 
 /// A sheet continues across an edge shared by two faces. Stitch can put several sheets in
 /// one shell at a shared vertex. Thickening them together can turn one wall inside out, so
-/// thicken each sheet on its own and unite the walls where they overlap.
-fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool) -> Result<Body> {
+/// thicken each sheet on its own and unite the walls where they overlap. `every_wall` as
+/// [`thicken_walls`] has it.
+fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
     let r = body.record();
     let mut groups = vec![Vec::new(); sheets.count];
     for (f, piece) in sheets.piece.iter().enumerate() {
@@ -2631,7 +2644,7 @@ fn thicken_sheet_by_sheet(body: &Body, sheets: &Pieces, thickness: f64, symmetri
     let mut made: Option<Body> = None;
     for picked in &groups {
         let part = taken(body, r, picked)?;
-        let wall = thicken(&part, thickness, symmetric)?;
+        let wall = thicken_walls(&part, thickness, symmetric, every_wall)?;
         // The wall's history over `body`, through the sheet taken from it.
         let history = wall.history().cloned().zip(part.history()).and_then(|(mut h, inner)| h.substitute(0, inner).ok().map(|()| h));
         let wall = wall.with_checked_history(history, &record::counts(&[body]));
@@ -3133,15 +3146,10 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     body.require_brep("extend")?;
     crate::checks::extend(distance)?;
     let r = body.record();
-    let [face] = r.faces.as_slice() else { return Err(invalid("not supported yet: extending a surface of more than one face")) };
-    let (origin, du, dv) = match face.surface {
-        b::Surface::Plane { origin, u_axis, v_axis } => (v3(origin), v3(u_axis), v3(v_axis)),
-        b::Surface::PlaneThrough { origin, u_point, v_point } => (v3(origin), v3(u_point) - v3(origin), v3(v_point) - v3(origin)),
-        _ => return Err(invalid("not supported yet: extending a surface that is not planar")),
-    };
+    let (plane, rim) = flat_outline(r)?;
+    let [_, du, dv] = plane;
     // The outer loop runs counter-clockwise about the surface's natural normal.
     let n = du.cross(dv).normalized().ok_or_else(|| invalid("a planar face with no normal"))?;
-    let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(invalid("not supported yet: extending a surface with holes")) };
     let chosen: Vec<usize> = at.iter().map(|p| edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))).collect::<Result<_>>()?;
     let m = rim.len();
     // Each edge as a line (point, direction along the loop), moved outward when chosen.
@@ -3162,11 +3170,35 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         let cc = c.dot(c);
         (cc >= 1e-24).then(|| p + d * ((q - p).cross(e).dot(c) / cc))
     };
-    let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
+    let mut corners = Vec::with_capacity(m);
     for i in 0..m {
         let (Some(prev), Some(cur)) = (lines.get((i + m - 1) % m), lines.get(i)) else { continue };
-        parts.vertices.push(b::Vertex { point: a3(meet(*prev, *cur).unwrap_or(cur.0)), tolerance: r.tolerance });
+        corners.push(a3(meet(*prev, *cur).unwrap_or(cur.0)));
     }
+    with_outline(body, plane, rim, corners)
+}
+
+/// The plane (origin and axes, whose cross is the normal the outline runs counter-clockwise
+/// about) and the outline of a flat sheet of one face without holes, for [`extend`] and
+/// [`extend_each`]; another sheet is refused.
+fn flat_outline(r: &Brep) -> Result<([Vec3; 3], &[b::OrientedEdge])> {
+    let [face] = r.faces.as_slice() else { return Err(invalid("not supported yet: extending a surface of more than one face")) };
+    let plane = match face.surface {
+        b::Surface::Plane { origin, u_axis, v_axis } => [v3(origin), v3(u_axis), v3(v_axis)],
+        b::Surface::PlaneThrough { origin, u_point, v_point } => [v3(origin), v3(u_point) - v3(origin), v3(v_point) - v3(origin)],
+        _ => return Err(invalid("not supported yet: extending a surface that is not planar")),
+    };
+    let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(invalid("not supported yet: extending a surface with holes")) };
+    Ok((plane, rim.as_slice()))
+}
+
+/// The flat sheet `body` (its plane and outline `rim`: [`flat_outline`]) with its outline's
+/// corners at `corners`, in the outline's order: its one face, whose edges are the old ones.
+fn with_outline(body: &Body, [origin, du, dv]: [Vec3; 3], rim: &[b::OrientedEdge], corners: Vec<[f64; 3]>) -> Result<Body> {
+    let r = body.record();
+    let m = corners.len();
+    let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
+    parts.vertices.extend(corners.into_iter().map(|point| b::Vertex { point, tolerance: r.tolerance }));
     for i in 0..m {
         let (Some(a), Some(z)) = (parts.vertices.get(i), parts.vertices.get((i + 1) % m)) else { continue };
         let curve = b::Curve::Line { start: a.point, end: z.point };
@@ -3212,6 +3244,93 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     });
     let (result, same) = record_body(&c.brep)?;
     with_history(result, same, h, &record::counts(&[body]))
+}
+
+/// The distance of `reach` at the ends `a` and `z` of the edge picked at `pick`. Each place of one
+/// that varies is at the end it picks, as near it as a vertex is picked
+/// ([`crate::vertex_chamfer::pick_reach`]); a place at neither end, and two at one, are refused.
+pub(crate) fn reach_at_ends(body: &Body, pick: Vec3, reach: &EdgeReach, [a, z]: [Vec3; 2]) -> Result<[f64; 2]> {
+    let Some([at, next]) = reach.between else {
+        // one distance all along the edge needs no places
+        return if reach.is_constant() {
+            Ok([reach.start, reach.end])
+        } else {
+            Err(invalid(format!("the distance along the edge at {pick} varies, so it needs a place at each end of the edge")))
+        };
+    };
+    let given = SideDistance { places: [(at, reach.start), (next, reach.end)] };
+    given.at_ends(a, z, crate::vertex_chamfer::pick_reach(body.size())).map_err(|missed| {
+        let wrong = match missed {
+            PlaceMissed::NotAnEnd(0) => format!("the size at {at} is at neither end"),
+            PlaceMissed::NotAnEnd(_) => format!("the size at {next} is at neither end"),
+            PlaceMissed::OneEnd => format!("the sizes at {at} and {next} are both at one end"),
+        };
+        invalid(format!("{wrong} of the edge picked at {pick}, which runs from {a} to {z}: give one place at each of those ends"))
+    })
+}
+
+/// [`extend`] with each picked edge moved by its own reach (tangency-labs/solidcraft#34041), one
+/// per point of `at`: a reach the same all along its edge moves the edge's line outward by it;
+/// one that varies moves the line through the edge's two ends, each moved square to the edge by
+/// its own ([`reach_at_ends`]). The corners are where neighbouring lines meet. Every reach the same
+/// constant is [`extend`] by it. Two picks of one edge that move it differently are refused, and
+/// so are reaches that leave no outline ([`outline_move::OutlineMove`], which computes the move).
+pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Body> {
+    body.require_brep("extend")?;
+    if reaches.len() != at.len() {
+        return Err(invalid("one reach per picked edge"));
+    }
+    if let [first, rest @ ..] = reaches
+        && reaches.iter().all(|r| r.between.is_none() && r.is_constant())
+        && rest.iter().all(|r| r.start == first.start)
+    {
+        return extend(body, at, first.start);
+    }
+    let r = body.record();
+    let (plane, rim) = flat_outline(r)?;
+    let [_, du, dv] = plane;
+    // Side `i` of the outline is `rim`'s edge `i`, from corner `i` to the one after it.
+    let corners: Vec<Vec3> = rim
+        .iter()
+        .map(|u| {
+            let e = r.edges.get(u.edge as usize).ok_or_else(|| invalid("an edge reference"))?;
+            let b::Curve::Line { .. } = e.curve else { return Err(invalid("not supported yet: extending a surface with curved edges")) };
+            let [first, last] = e.vertices;
+            let at = if u.forward { first } else { last };
+            r.vertices.get(at as usize).map(|v| v3(v.point)).ok_or_else(|| invalid("a vertex reference"))
+        })
+        .collect::<Result<_>>()?;
+    let mut moves: Vec<Option<[f64; 2]>> = vec![None; rim.len()];
+    for (p, reach) in at.iter().zip(reaches) {
+        let edge = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+        let side = rim.iter().position(|u| u.edge as usize == edge).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+        let (Some(a), Some(z)) = (corners.get(side), corners.get(side + 1).or(corners.first())) else { return Err(invalid("an edge reference")) };
+        let ends = reach_at_ends(body, *p, reach, [*a, *z])?;
+        // one edge picked twice takes one reach
+        match moves.get_mut(side) {
+            Some(slot @ None) => *slot = Some(ends),
+            Some(Some(given)) if *given != ends => {
+                return Err(invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
+            }
+            _ => {}
+        }
+    }
+    let moved = outline_move::move_sides(&corners, [du, dv], &moves, r.tolerance, &crate::watch::cancelled).map_err(|e| match e {
+        MoveRefused::Cancelled => crate::watch::cancelled_error("extend"),
+        e => invalid(format!("extend: {e}")),
+    })?;
+    let refused = match moved {
+        OutlineMove::Moved(corners) => return with_outline(body, plane, rim, corners.into_iter().map(a3).collect()),
+        OutlineMove::Parallel { .. } => {
+            "those distances leave an extended edge parallel to the edge beside it, so the two never meet: give other distances"
+        }
+        OutlineMove::Folds { .. } => {
+            "those distances turn the sheet's outline over itself (an edge would run backwards or shrink to nothing): give shorter or closer distances"
+        }
+        OutlineMove::Meets { .. } => "those distances take an extended edge onto or across another edge of the sheet: give shorter distances",
+        OutlineMove::Collapsed { .. } => "a zero-length edge",
+    };
+    Err(invalid(refused))
 }
 
 // ---- Sheets swept from sketch curves ------------------------------------------------------
@@ -5775,8 +5894,8 @@ mod imp {
         Ok((part.brep, unchecked, History { operands: h.operands, faces: kept, edges }))
     }
 
-    pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
-        crate::offset_backend::thicken(body, thickness, symmetric)
+    pub(super) fn thicken(body: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
+        crate::offset_backend::thicken_walls(body, thickness, symmetric, every_wall)
     }
 
     /// SMLib's refusal of a face's offset by `d`, in the feature's words where the kernel says why
@@ -8926,6 +9045,27 @@ mod tests {
         let apart = open_rectangle(y * g, y, z, 25.0, 18.5);
         check_open_walls(&stitch(&[&a, &b], 1e-5).unwrap(), 1.0, true, (legs + 2.0 * g) * 18.5, (8, 1, 1));
         check_open_walls(&stitch(&[&a, &apart], 1e-5).unwrap(), 1.0, true, (legs - (0.5 - g) * (0.5 - g)) * 18.5, (10, 1, 1));
+    }
+
+    /// The first fold of `thicken_across_an_open_fold_keeps_both_walls`, thickened half each way and
+    /// mitred across its open seam: its top and its foot are one L each, on an edge of either leg.
+    /// [`thicken`] leaves the two without an origin, as saved designs have them; [`thicken_walls`]
+    /// asked for every wall records them as made in place of both edges, on the same wall.
+    #[test]
+    fn a_wall_mitred_across_an_open_fold_names_every_edge_it_stands_on() {
+        let g = 0.0001;
+        let a = open_rectangle(Vec3::X * g, Vec3::X, Vec3::Z, 31.0, 18.5);
+        let b = open_rectangle(Vec3::Y * g, Vec3::Z, Vec3::Y, 18.5, 25.0);
+        let sheet = stitch(&[&a, &b], 1e-5).unwrap();
+        for (every_wall, unnamed, on_two_edges) in [(false, 2, 0), (true, 0, 2)] {
+            let wall = thicken_walls(&sheet, 1.0, true, every_wall).unwrap();
+            let volume = measure(&wall).unwrap().volume;
+            assert!(rel(volume, (31.0 + 25.0 + 2.0 * g) * 18.5) < 1e-9, "every wall {every_wall}: {volume}");
+            let faces = &wall.history().expect("a history").faces;
+            let on_edges = |f: &&FaceProv| f.origins.len() == 2 && f.origins.iter().all(|o| matches!(o, FaceOrigin::Edge { operand: 0, .. }));
+            let counts = (faces.iter().filter(|f| f.origins.is_empty()).count(), faces.iter().filter(on_edges).count());
+            assert_eq!((faces.len(), counts), (8, (unnamed, on_two_edges)), "every wall {every_wall}: {faces:?}");
+        }
     }
 
     /// Opposite L sections, each 20 high. Their four legs total 105. Each inside mitre

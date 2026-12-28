@@ -258,6 +258,18 @@ fn nearest_edges(
     Ok(edges)
 }
 
+/// The edge of `sheet` that [`extend_sheet_measured`] extends at each of `points`, by its index in
+/// the body's own order; a point near no edge is [`Error::NoMatch`] (its index).
+pub(crate) fn extend_sheet_edges(sheet: &Body, points: &[[f64; 3]], tol: f64) -> Result<Vec<usize>> {
+    const CALL: &str = "smlib_extend_sheet_edges";
+    if !points.iter().flatten().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    let candidates = candidates(CALL, sheet, &order, corner_error)?;
+    nearest_edges(CALL, sheet, &order, &candidates, points, tol)
+}
+
 /// [`solidcore_ops::extend::extend_room_to_a_turn`] of the edges of `sheet` nearest `points`, each
 /// the edge [`extend_sheet_measured`] picks at that point.
 pub(crate) fn extend_room_to_a_turn(sheet: &Body, points: &[[f64; 3]], tol: f64) -> Result<Option<TurnRoom>> {
