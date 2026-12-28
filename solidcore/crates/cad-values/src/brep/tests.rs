@@ -91,7 +91,7 @@ fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>) ->
                 loop_.push(OrientedEdge {
                     edge,
                     forward,
-                    pcurve: segment(0., 1.),
+                    pcurve: segment(0., 1.).into(),
                 });
             }
             uses.push(OrientedFace {
@@ -943,7 +943,7 @@ fn degenerate_cone_and_torus_labels_are_valid_only_with_their_form() {
     for label in labels {
         let mut b = sheet();
         b.faces[0].surface = label.clone();
-        b.faces[0].nurbs = Some(form.clone());
+        b.faces[0].nurbs = Some(form.clone().into());
         b.validate()
             .unwrap_or_else(|e| panic!("{label:?} with its form: {e:?}"));
         let mut bare = b.clone();
@@ -1037,7 +1037,7 @@ fn a_blend_face_is_its_definition_on_its_net() {
     };
     let mut b = sheet();
     b.faces[0].surface = blend_label(3);
-    b.faces[0].nurbs = Some(form);
+    b.faces[0].nurbs = Some(form.into());
     b.validate().unwrap_or_else(|e| panic!("{e}"));
     let text = serde_json::to_string(&b).unwrap();
     assert!(text.contains(r#""kind":"blend""#), "{text}");
@@ -1203,7 +1203,7 @@ fn a_sweep_face_is_its_definition_on_its_net() {
     b.faces[0].surface = Surface::Sweep {
         definition: Box::new(a_sweep()),
     };
-    b.faces[0].nurbs = Some(form);
+    b.faces[0].nurbs = Some(form.into());
     b.validate().unwrap_or_else(|e| panic!("{e}"));
     let text = serde_json::to_string(&b).unwrap();
     assert!(text.contains(r#""kind":"sweep""#), "{text}");
@@ -1315,14 +1315,17 @@ fn offset_sheet(offset: blend::OffsetDefinitionRecord) -> Brep {
     b.faces[0].surface = Surface::Blend {
         definition: Box::new(blend::BlendDefinition::Offset(Box::new(offset))),
     };
-    b.faces[0].nurbs = Some(Surface::Spline {
-        u_knots: vec![-10., -10., 10., 10.],
-        v_knots: vec![-10., -10., 10., 10.],
-        points: vec![
-            vec![[-10., -10., 0.], [-10., 10., 0.]],
-            vec![[10., -10., 0.], [10., 10., 0.]],
-        ],
-    });
+    b.faces[0].nurbs = Some(
+        (Surface::Spline {
+            u_knots: vec![-10., -10., 10., 10.],
+            v_knots: vec![-10., -10., 10., 10.],
+            points: vec![
+                vec![[-10., -10., 0.], [-10., 10., 0.]],
+                vec![[10., -10., 0.], [10., 10., 0.]],
+            ],
+        })
+        .into(),
+    );
     b
 }
 
@@ -1352,14 +1355,17 @@ fn blend_offset_sheet(offset: blend::BlendOffsetRecord) -> Brep {
     b.faces[0].surface = Surface::Blend {
         definition: Box::new(blend::BlendDefinition::BlendOffset(Box::new(offset))),
     };
-    b.faces[0].nurbs = Some(Surface::Spline {
-        u_knots: vec![-10., -10., 10., 10.],
-        v_knots: vec![-10., -10., 10., 10.],
-        points: vec![
-            vec![[-10., -10., 0.], [-10., 10., 0.]],
-            vec![[10., -10., 0.], [10., 10., 0.]],
-        ],
-    });
+    b.faces[0].nurbs = Some(
+        (Surface::Spline {
+            u_knots: vec![-10., -10., 10., 10.],
+            v_knots: vec![-10., -10., 10., 10.],
+            points: vec![
+                vec![[-10., -10., 0.], [-10., 10., 0.]],
+                vec![[10., -10., 0.], [10., 10., 0.]],
+            ],
+        })
+        .into(),
+    );
     b
 }
 
