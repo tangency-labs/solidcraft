@@ -171,6 +171,7 @@ fn project<'a>(
     let mut bindings: Vec<Binding> = Vec::new();
     let mut operations = Vec::new();
     let mut children = Vec::new();
+    let mut projected_taper = None;
     for slot in Slot::ALL {
         let Some((raw, mut value)) = source(slot) else { continue };
         let field = slot.field(surface)?;
@@ -179,9 +180,8 @@ fn project<'a>(
         let linked = slot == Slot::Taper2 && raw.trim().is_empty();
         let (route, availability) = if linked {
             let driver = Slot::Taper.field(false)?;
-            if !bindings.iter().any(|b| b.field == driver) {
-                continue;
-            }
+            let Some(recovery) = projected_taper else { continue };
+            value = recovery;
             binding.authority = Authority::Linked { driver };
             (Route::Derived(field.clone()), Availability::Disabled(Text::User(solidcraft_ui_text::tr_by_id("ui.extrude_inherited_taper").to_owned())))
         } else {
@@ -201,6 +201,9 @@ fn project<'a>(
             }
             if !binding.accepts(value) {
                 continue;
+            }
+            if slot == Slot::Taper {
+                projected_taper = Some(value);
             }
             let motion = if angle {
                 Motion::Turn { angle: field.clone(), axis, domain: TurnDomain::Sweep }

@@ -326,11 +326,11 @@ pub(crate) fn active(app: &SolveApp) -> bool {
     app.viewport.joint_handles.as_ref().is_some_and(|m| m.drag.is_some())
 }
 
-/// Replacing the tool or disabling handles aborts an unfinished gesture.
+/// Replacing the tool or disabling handles finishes motion at the last reached pose.
 pub(crate) fn close(app: &mut SolveApp) {
     app.menu.joint_move_warning = None;
     if active(app) {
-        cancel(app);
+        end_drag(app);
     }
     app.viewport.joint_handles = None;
 }
@@ -694,12 +694,12 @@ pub(crate) fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
     app.viewport.joint_handles = Some(mode);
 }
 
-/// Only a real release in the capturing viewport can finish a drive.
-/// In particular, platforms may synthesize a button-up on focus loss.
+/// Only sample a release that belongs to the capturing viewport. An interruption
+/// keeps the pose already reached, even if the platform synthesizes a button-up.
 pub(crate) fn update_drag(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, proj: &Proj) {
     let Some(view) = app.viewport.joint_handles.as_ref().and_then(|mode| mode.drag.as_ref()).map(|d| d.view) else { return };
     if view != crate::view_windows::focused_view(app) || !visible(app) {
-        cancel(app);
+        end_drag(app);
         return;
     }
     if view != app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id) {
@@ -717,15 +717,13 @@ pub(crate) fn update_drag(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Respon
     });
     let owned = if released.is_some() { resp.drag_stopped_by(primary) } else { down && resp.dragged_by(primary) };
     if lost || !focused || !owned {
-        cancel(app);
+        end_drag(app);
         return;
     }
-    let Some(p) = released.or(point).filter(|p| p.is_finite()) else {
-        cancel(app);
-        return;
-    };
-    to(app, proj, p);
-    crate::viewport::joint_motions::follow(app);
+    if let Some(p) = released.or(point).filter(|p| p.is_finite()) {
+        to(app, proj, p);
+        crate::viewport::joint_motions::follow(app);
+    }
     if released.is_some() {
         end_drag(app);
     }
@@ -1070,31 +1068,37 @@ mod tests {
     }
 
     #[test]
-    fn hinge_offsets_drag_cancels_the_draft_without_driving_the_joint() {
-        let (mut h, id) = assembly("revolute", Vec3::Z, false);
-        h.app.run("joint.edit", json!({"joint":id,"offset_x":"5 mm","angle":"35 deg"})).unwrap();
-        h.app.dialog = crate::dialogs_assembly::edit_joint(&h.app, id);
-        h.frames(5);
-        let text = |h: &Harness| {
-            let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &h.app.dialog.as_ref().unwrap().kind else {
-                panic!("joint dialog")
+    fn hinge_offset_interruption_restores_the_typed_draft() {
+        for lose_focus in [false, true] {
+            let (mut h, id) = assembly("revolute", Vec3::Z, false);
+            h.app.run("joint.edit", json!({"joint":id,"offset_x":"5 mm","angle":"35 deg"})).unwrap();
+            h.app.dialog = crate::dialogs_assembly::edit_joint(&h.app, id);
+            h.frames(5);
+            let text = |h: &Harness| {
+                let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &h.app.dialog.as_ref().unwrap().kind else {
+                    panic!("joint dialog")
+                };
+                form.offset[0].clone()
             };
-            form.offset[0].clone()
-        };
-        let before = text(&h);
-        let undo = h.app.session.undo.len();
-        let joint = h.app.session.doc.assembly.joints[0].clone();
-        let grip = crate::scenario::handle_at("tool/rest_x").unwrap();
-        let to = grip + vec2(60., 0.);
-        pointer(&mut h, grip, true);
-        move_to(&mut h, to);
-        assert_ne!(before, text(&h));
-        assert!(offsets::cancel(&mut h.app));
-        pointer(&mut h, to, false);
-        h.frames(2);
-        assert_eq!(before, text(&h));
-        assert_eq!(h.app.session.doc.assembly.joints[0], joint);
-        assert_eq!(h.app.session.undo.len(), undo);
+            let before = text(&h);
+            let undo = h.app.session.undo.len();
+            let joint = h.app.session.doc.assembly.joints[0].clone();
+            let grip = crate::scenario::handle_at("tool/rest_x").unwrap();
+            let to = grip + vec2(60., 0.);
+            pointer(&mut h, grip, true);
+            move_to(&mut h, to);
+            assert_ne!(before, text(&h));
+            if lose_focus {
+                h.window_unfocused = true;
+            } else {
+                assert!(offsets::cancel(&mut h.app));
+            }
+            pointer(&mut h, to, false);
+            h.frames(2);
+            assert_eq!(before, text(&h));
+            assert_eq!(h.app.session.doc.assembly.joints[0], joint);
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
     }
 
     #[test]
@@ -1506,38 +1510,99 @@ mod tests {
     }
 
     #[test]
-    fn hinge_drive_lost_capture_or_tool_replacement_discards_preview() {
-        for replace_tool in [false, true] {
-            let (mut h, _) = assembly("revolute", Vec3::Z, false);
+    fn interrupted_hinge_drive_keeps_position_and_one_undo() {
+        for interruption in ["focus", "dropped", "replacement"] {
+            let (mut h, joint) = assembly("revolute", Vec3::Z, false);
             h.app.start("occurrence.move");
             h.frames(3);
             let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
             let r = radius(&projection(&h), &axis).unwrap();
             let from = angle_point(&h, &axis, r, 180.);
-            let to = angle_point(&h, &axis, r, 210.);
+            let first = angle_point(&h, &axis, r, 210.);
+            let last = angle_point(&h, &axis, r, 225.);
+            let synthetic_release = angle_point(&h, &axis, r, 250.);
             let before = h.app.session.doc.to_json();
             let undo = h.app.session.undo.len();
             pointer(&mut h, from, true);
-            move_to(&mut h, to);
+            move_to(&mut h, first);
+            move_to(&mut h, last);
             assert!(h.app.session.drag_preview.is_some());
-            if replace_tool {
+            let reached = drag_data(&h).actual;
+            assert!(reached.abs() > 0.1);
+            if interruption == "replacement" {
                 h.app.start("inspect.measure");
             } else {
-                let lost = crate::input_sources::PointerFrame { lost: true, ..Default::default() };
-                h.frame_with_input(
-                    vec![egui::Event::PointerButton {
-                        pos: to,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    }],
-                    lost,
-                );
+                let events = vec![egui::Event::PointerButton {
+                    pos: synthetic_release,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }];
+                let mut frame = crate::input_sources::PointerFrame::default();
+                if interruption == "focus" {
+                    h.window_unfocused = true;
+                } else {
+                    frame.dropped = 1;
+                }
+                h.frame_with_input(events, frame);
             }
             assert!(!active(&h.app));
             assert!(h.app.session.drag_preview.is_none());
+            let values = joints::joint_values(&h.app.session.doc.active_assembly().assembly);
+            assert!((values[&joint][axis.index] - reached / axis.scale).abs() < 1e-6, "{interruption}");
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            h.app.run("edit.undo", json!({})).unwrap();
             assert_eq!(h.app.session.doc.to_json(), before);
             assert_eq!(h.app.session.undo.len(), undo);
+        }
+    }
+
+    #[test]
+    fn joint_drive_resumes_after_an_unavailable_sample_and_releases_at_last_pose() {
+        for kind in ["slider", "revolute"] {
+            let (mut h, joint) = assembly(kind, Vec3::Z, false);
+            if kind == "slider" {
+                // The center ray is parallel to the slide. Offset the camera so the
+                // slide projects beside it and remains pickable in perspective.
+                h.app.cam.fov = 40f64.to_radians();
+                h.app.cam.target = Vec3::new(65., 0., 5.);
+            }
+            h.app.start("occurrence.move");
+            h.frames(3);
+            let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+            let proj = projection(&h);
+            let r = radius(&proj, &axis).unwrap();
+            let (from, first, last, unavailable) = if axis.angular {
+                (
+                    angle_point(&h, &axis, r, 180.),
+                    angle_point(&h, &axis, r, 210.),
+                    angle_point(&h, &axis, r, 225.),
+                    proj.to_screen(axis.origin).unwrap(),
+                )
+            } else {
+                let at = |travel| proj.to_screen(axis.origin + axis.axis * travel).unwrap();
+                let grab = r * 0.7;
+                (at(grab), at(grab + 20.), at(grab + 40.), proj.rect.center())
+            };
+            let before = h.app.session.doc.to_json();
+            let undo = h.app.session.undo.len();
+            pointer(&mut h, from, true);
+            move_to(&mut h, first);
+            let first = drag_data(&h).actual;
+            assert!(first.abs() > 0.1, "{kind}");
+            assert!(drag_data(&h).clone().amount(unavailable, 5., 0.1).is_none(), "{kind}");
+            move_to(&mut h, unavailable);
+            assert_eq!(drag_data(&h).actual, first, "{kind}");
+            move_to(&mut h, last);
+            let reached = drag_data(&h).actual;
+            assert!((reached - first).abs() > 0.1, "{kind}");
+            pointer(&mut h, unavailable, false);
+            assert!(!active(&h.app));
+            let values = joints::joint_values(&h.app.session.doc.active_assembly().assembly);
+            assert!((values[&joint][axis.index] - reached / axis.scale).abs() < 1e-6, "{kind}");
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.to_json(), before);
         }
     }
 
