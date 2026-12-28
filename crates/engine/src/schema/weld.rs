@@ -1220,17 +1220,19 @@ mod tests {
         s.execute("sketch.finish", &json!({})).unwrap();
         let path = json!({"sketch":sketch,"curves":line["curves"]});
         let vee = json!({"weld_type":"butt","groove":"v"});
-        for (weld, key) in [
-            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`"),
-            (json!({"weld_type":"butt","groove":"x","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`"),
-            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true}), "`both_sides`"),
-            (json!({"weld_type":"fillet","size":{"z":5},"both_sides":true}), "`both_sides`"),
+        let one_side = "a weld along a sketch is built on one side only";
+        for (weld, key, why) in [
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`", one_side),
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"other_side":vee}), "`other_side`", one_side),
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true}), "`both_sides`", one_side),
+            (json!({"weld_type":"fillet","size":{"z":5},"both_sides":true}), "`both_sides`", one_side),
+            (json!({"weld_type":"butt","groove":"x","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`", "a groove x along a sketch"),
         ] {
             let mut weld = weld;
             weld["path"] = path.clone();
             let before = s.doc.clone();
             let error = s.execute("weld.create", &weld).err().unwrap_or_else(|| panic!("taken: {weld}")).to_string();
-            assert!(error.contains(key) && error.contains("built on one side only"), "{weld}: {error}");
+            assert!(error.contains(&format!("{key}: {why}")), "{weld}: {error}");
             assert_eq!(s.doc, before, "{weld}");
         }
         for weld in [
