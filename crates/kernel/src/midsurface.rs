@@ -4,7 +4,8 @@
 //! [`material_toward_axis`], [`round_directions`], [`wall_steps`], [`axial_range_in`]), the joints
 //! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
 //! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`without_slits`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
-//! [`onto_cylinder`], [`join_on_circles`]) and the
+//! [`onto_cylinder`], [`join_on_circles`]), the exact round edges of a drafted wall's sheet
+//! ([`sides_of`], [`exact_outline`]) and the
 //! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`corners_area`], [`onto_plane`],
 //! [`in_frame`], [`from_frame`]).
 //!
@@ -18,13 +19,13 @@
 use std::fmt;
 
 use solidcraft_kernel_api::OpKind;
-use solidcraft_kernel_api::record::{Region2, Vec2};
+use solidcraft_kernel_api::record::{Loop2, Region2, Vec2};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::NO_KERNEL;
 use crate::{Which, which};
 #[cfg(feature = "solidcore")]
-use solidcraft_kernel_solidcore::services::{self, face_pair as fp, mid_joint as mj, mid_sheet as msh};
+use solidcraft_kernel_solidcore::services::{self, face_pair as fp, mid_joint as mj, mid_outline as mo, mid_sheet as msh};
 
 /// A midsurface call refused, in the kernel's words.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +328,53 @@ pub enum Along {
     Segment([[f64; 3]; 2]),
     /// A whole line: a side lies on it, anywhere.
     Line(Line),
+}
+
+/// A straight piece of a face's edge as a sheet's polygon was read from it, in the sheet's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimPiece {
+    /// Where the piece starts.
+    pub from: [f64; 2],
+    /// Where it ends.
+    pub to: [f64; 2],
+    /// The closing wall across the edge (an index).
+    pub wall: usize,
+}
+
+/// A wall that closes a sheet: a face that runs from one of the wall's two faces to the other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClosingWall {
+    /// A plane.
+    Flat,
+    /// A cylinder.
+    Round {
+        /// A point on the axis.
+        axis_point: [f64; 3],
+        /// The axis.
+        axis: [f64; 3],
+        /// The radius.
+        radius: f64,
+    },
+}
+
+/// A straight edge two closing walls share, from one face of the wall to the other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SharedEdge {
+    /// The two walls (indices).
+    pub walls: [usize; 2],
+    /// The edge's two ends.
+    pub ends: [[f64; 3]; 2],
+}
+
+/// A sheet's outline as a polygon ([`exact_outline`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SheetOutline<'a> {
+    /// The polygon's corners in order, in the sheet's frame.
+    pub corners: &'a [[f64; 2]],
+    /// The closing wall each side comes from ([`sides_of`]).
+    pub sides: &'a [Option<usize>],
+    /// Whether joints have placed the straight sides, so they stand where they are.
+    pub placed: bool,
 }
 
 /// The stub build's refusal of `call`.
@@ -757,6 +805,51 @@ pub fn join_on_circles(shared: &[Region2], filled: &[Region2], filled_over: f64,
     }
 }
 
+/// Which closing wall each side of the polygon `corners` comes from, by its first corner's index:
+/// the wall of the nearest of `rims` the whole side lies on within `slack`; `None` for a side on
+/// none.
+///
+/// # Errors
+/// [`MidRefused`]: values the kernel refuses; always in the stub build.
+pub fn sides_of(corners: &[[f64; 2]], rims: &[RimPiece], slack: f64) -> Result<Vec<Option<usize>>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let rims: Vec<mo::RimPiece> = rims.iter().map(|r| mo::RimPiece { from: r.from, to: r.to, wall: r.wall }).collect();
+            mo::sides_of(corners, &rims, slack).map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("sides_of"),
+    }
+}
+
+/// The exact loop of `outline` in the plane of `f`: every stretch of it that comes from a cylinder
+/// of `walls` is that cylinder's section, a circular arc or an ellipse's exact arcs, ending where
+/// the edges in `edges` cross the plane or on the straight side beside it. `None` when no stretch
+/// is replaced, so the polygon is all that is known.
+///
+/// # Errors
+/// [`MidRefused`]: values the kernel refuses; always in the stub build.
+pub fn exact_outline(f: &Frame, walls: &[ClosingWall], edges: &[SharedEdge], outline: &SheetOutline) -> Result<Option<Loop2>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let walls: Vec<mo::ClosingWall> = walls
+                .iter()
+                .map(|w| match *w {
+                    ClosingWall::Flat => mo::ClosingWall::Flat,
+                    ClosingWall::Round { axis_point, axis, radius } => mo::ClosingWall::Round { axis_point, axis, radius },
+                })
+                .collect();
+            let edges: Vec<mo::SharedEdge> = edges.iter().map(|e| mo::SharedEdge { walls: e.walls, ends: e.ends }).collect();
+            let outline = mo::SheetOutline { corners: outline.corners, sides: outline.sides, placed: outline.placed };
+            mo::exact_outline(&frame(f), &walls, &edges, &outline).map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("exact_outline"),
+    }
+}
+
 /// Whether every one of `points` lies within `wall`, give or take `slack`.
 ///
 /// # Errors
@@ -950,6 +1043,8 @@ mod tests {
         assert!(said(along_axis_to_plane(&p, X, Z).map(drop)));
         assert!(said(onto_cylinder(X, Z, 1.0, X).map(drop)));
         assert!(said(join_on_circles(&[], &[], 0.0, &[], 1e-6).map(drop)));
+        assert!(said(sides_of(&[], &[], 1e-6).map(drop)));
+        assert!(said(exact_outline(&f, &[], &[], &SheetOutline { corners: &[], sides: &[], placed: false }).map(drop)));
         assert!(said(wall_holds(&Wall::Flat { face: p, thickness: 1.0 }, &[], 0.0).map(drop)));
         assert!(said(eroded(&[], 1.0, 1e-6).map(drop)));
         assert!(said(corners_area(&[]).map(drop)));
