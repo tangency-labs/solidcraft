@@ -5763,8 +5763,9 @@ fn a_round_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
 /// the wall x = 20 keeps to x <= 20, the other begins at x = 20 + post.
 ///
 /// Counts against the plate's: twice the lone blend's two faces, five edges and three vertices.
-/// The faces made are the two blends (planes for a chamfer, the kernel's rounds for a round) and
-/// the two flat ends, each through its vertex and the two contact points level with it.
+/// The faces made are the two blends (planes for a chamfer; for a round between two planes,
+/// cylinders of its radius) and the two flat ends, each through its vertex and the two contact
+/// points level with it.
 fn both_inside_edges_end_at_the_post(kind: Blend, post: f64, size: f64, share: f64) {
     use solidcore::topology::{face::p2 as face, vertex};
     use solidcore_ops::PointClass::{Inside, Outside};
@@ -5794,17 +5795,25 @@ fn both_inside_edges_end_at_the_post(kind: Blend, post: f64, size: f64, share: f
     assert_eq!(b.solid_count().unwrap(), 1, "{label}");
     assert_eq!(made.made.len(), 4, "{label}: made {:?}", made.made);
     let (_, brep) = kernel_copy(&b);
-    let (mut planes, mut rounds) = (0, 0);
+    let (mut planes, mut cylinders) = (0, 0);
     for &i in &made.made {
         let surface = face::surface(&brep, brep.face_list()[i]).unwrap().unwrap();
-        if surface.procedural_blend().is_some() {
-            rounds += 1;
-        } else if matches!(surface.kind(), SurfaceKind::Plane(_)) {
-            planes += 1;
+        match surface.kind() {
+            SurfaceKind::Plane(_) => planes += 1,
+            SurfaceKind::Cone(c) if c.is_cylinder() => {
+                let radius = c.radius(0.0);
+                assert!((radius - size).abs() < 1e-9, "{label}: radius {radius}");
+                cylinders += 1;
+            }
+            _ => panic!("{label}: made a {}", surface_kind_name(surface)),
         }
     }
     let kinds = if kind == Blend::Round { (2, 2) } else { (4, 0) };
-    assert_eq!((planes, rounds), kinds, "{label}: planes and rounds made");
+    assert_eq!(
+        (planes, cylinders),
+        kinds,
+        "{label}: planes, cylinders made"
+    );
     // each end's corners, in the plane of its vertex: the vertex itself stays where it was
     let end = 20.0 + post;
     for [x, y, z] in [
