@@ -15,12 +15,14 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use serde::Deserialize;
 
 mod model;
+#[path = "../../format/src/zip_list.rs"]
+mod zip_list;
 
 pub use model::{Grab, Matrices, Model, Orbit, Pan, Vertex, model};
 
@@ -30,10 +32,7 @@ const CONTAINERS: &[&str] = &["solidcraft-container/1", "solvecraft-container/1"
 /// The largest design file looked at, as the app's own cap on a design (`io::max_design`).
 const MAX_FILE: u64 = 2 << 30;
 /// More entries than any design the app writes (docs/design-container.md, "Bounds").
-const MAX_ENTRIES: u16 = 65_534;
-/// The largest list of entries (the ZIP's central directory): 256 bytes for each of them, where a
-/// design's take about 100.
-const MAX_LIST: u32 = 16 << 20;
+const MAX_ENTRIES: usize = 65_534;
 const MAX_CONTAINER_JSON: u64 = 4 << 10;
 /// The saved picture's own bound is 256 KiB; a later, larger picture still fits.
 const MAX_PICTURE: u64 = 8 << 20;
@@ -91,45 +90,15 @@ fn open(path: &Path) -> Option<zip::ZipArchive<File>> {
     container(file)
 }
 
-/// The container `source` holds. How many entries it lists, and how long that list is, is checked
-/// before the list is read: reading one of millions takes seconds and most of a gigabyte.
+/// The container `source` holds. Its list of entries is checked before it is read, by the same rule
+/// as when the app opens the design.
 fn container<R: Read + Seek>(mut source: R) -> Option<zip::ZipArchive<R>> {
-    list_fits(&mut source)?;
+    zip_list::listed(&mut source, MAX_ENTRIES).ok()?;
     // A container is a ZIP with nothing in front of it, so there is no prefix to search for.
     let config = zip::read::Config { archive_offset: zip::read::ArchiveOffset::Known(0) };
     let mut archive = zip::ZipArchive::with_config(config, source).ok()?;
     let container: Container = serde_json::from_slice(&part(&mut archive, "container.json", MAX_CONTAINER_JSON)?).ok()?;
     CONTAINERS.contains(&container.format.as_str()).then_some(archive)
-}
-
-/// Whether the ZIP's end record tells of a list within the bounds, that ends where the record
-/// starts. As for the app's own reader (docs/design-container.md, "Bounds"), a ZIP64 list or one on
-/// several disks is not a design's. The list has to be where the record says: `zip` would go on to
-/// an earlier record otherwise, which nothing here has checked.
-fn list_fits<R: Read + Seek>(source: &mut R) -> Option<()> {
-    const RECORD: usize = 22;
-    let length = source.seek(SeekFrom::End(0)).ok()?;
-    // The record is followed only by the file's comment.
-    let tail_length = length.min(RECORD as u64 + u64::from(u16::MAX));
-    source.seek(SeekFrom::Start(length - tail_length)).ok()?;
-    let mut tail = Vec::new();
-    source.by_ref().take(tail_length).read_to_end(&mut tail).ok()?;
-    let record = tail.get(tail.windows(4).rposition(|v| v == b"PK\x05\x06")?..)?;
-    let u16_at = |at: usize| record.get(at..at + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
-    let u32_at = |at: usize| record.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
-    let (entries, size, start) = (u16_at(10)?, u32_at(12)?, u32_at(16)?);
-    let one_disk = u16_at(4)? == 0 && u16_at(6)? == 0 && u16_at(8)? == entries;
-    let whole = record.len() == RECORD + usize::from(u16_at(20)?);
-    // A ZIP64 file says so with the largest number a field holds. That is past both limits, and a
-    // list can't start there in a file of at most `MAX_FILE`.
-    let abuts = u64::from(start) + u64::from(size) == length - record.len() as u64;
-    if !one_disk || !whole || !abuts || entries > MAX_ENTRIES || size > MAX_LIST {
-        return None;
-    }
-    let mut first = [0; 4];
-    source.seek(SeekFrom::Start(u64::from(start))).ok()?;
-    source.read_exact(&mut first).ok()?;
-    (&first == b"PK\x01\x02").then_some(())
 }
 
 /// One entry's bytes, read in full only when its declared and actual sizes are within `limit`.

@@ -287,3 +287,21 @@ fn a_cancelled_part_deflated_by_the_caller_is_not_written() {
     }
     assert_eq!(written(3), (Ok(()), 1, true));
 }
+
+/// A container whose end record says its list of entries is elsewhere is refused for that, before
+/// the list is read. One that another program wrote again, with something after the list, opens.
+#[test]
+fn a_damaged_list_of_entries_is_refused_at_once() {
+    let mut writer = Writer::new(LIMITS);
+    writer.part("document.json", b"{}", false).unwrap();
+    writer.part("a.json", b"1", false).unwrap();
+    let bytes = writer.finish().unwrap();
+    let end = bytes.len() - 22;
+    let mut damaged = bytes.clone();
+    damaged[end + 16] ^= 1;
+    let refused = Reader::new(Cursor::new(damaged), LIMITS).err().unwrap();
+    assert_eq!(refused, FormatError::Invalid("damaged ZIP directory".into()));
+    let (body, record) = bytes.split_at(end);
+    let written_again = [body, &[0; 40], record].concat();
+    assert_eq!(&*Reader::new(Cursor::new(written_again), LIMITS).unwrap().document(64).unwrap(), b"{}");
+}
