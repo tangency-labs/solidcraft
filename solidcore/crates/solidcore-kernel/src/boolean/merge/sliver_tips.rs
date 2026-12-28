@@ -32,7 +32,11 @@
 //! - each of the two edges bounds one other face, not the same one;
 //! - their curves are proved within the sum of their tolerances over their whole length;
 //! - the face lies between the two, read at three points of one of them. Where it lies round them
-//!   instead, they are the sides of a crack in the face, which bounds something else.
+//!   instead, they are the sides of a crack in the face, which bounds something else;
+//! - the edge that stays does not run on past the vertex as a common edge with it. Where it does, the
+//!   other operand lies along that whole side of the wedge and does not cut across it: the flood stops at
+//!   the side, and the wall on the tip's other side, a hair off, is a part of the result (the narrow wall
+//!   between the two places of a round side that a solid is turned from and to).
 //!
 //! | Rust | Upstream |
 //! |---|---|
@@ -311,6 +315,17 @@ fn judge(
         (first, _) => first,
     };
     let (keep, gone) = if first { (e1, e2) } else { (e2, e1) };
+    // the loop's edge on the same side of the wedge, before the vertex or after it
+    let beside = if first {
+        eu1::cw_edgeuse(b, out)?
+    } else {
+        eu1::ccw_edgeuse(b, back)?
+    };
+    if let (true, Some(beside)) = (common.contains(&keep), beside) {
+        if eu1::edge(b, beside)?.is_some_and(|e| common.contains(&e)) {
+            return Ok(None);
+        }
+    }
     let (Some(keeps), Some(goes)) = (
         other_face_edge_uses(b, keep, face)?,
         other_face_edge_uses(b, gone, face)?,
