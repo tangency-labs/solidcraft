@@ -693,6 +693,7 @@ pub fn read(s: &str) -> Result<Document> {
         let mut d = typed(s)?;
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
@@ -711,6 +712,7 @@ pub fn read(s: &str) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
+    d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
@@ -1202,6 +1204,10 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
         d.pieces_never_asked = !before(PIECES_STORED);
     }
 }
+
+/// The change since which a line or circle tangent to a free-form curve touches the exact curve: see
+/// [`Document::tangents_estimated`].
+pub(crate) const TANGENTS_EXACT: &str = "tangent-to-exact-freeform-curve";
 
 /// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
 /// through each other in Convert Mesh (#37394). That changed no format of its own: a design without

@@ -874,8 +874,23 @@ impl ModelBody {
     }
 
     /// [`kernel::measure`] of the body (volume, area, centre of mass, box and topology), worked
-    /// out once: snapshots and passed-through copies of this geometry share it.
+    /// out once: snapshots and passed-through copies of this geometry share it. A closed surface
+    /// body whose record holds material the kernel refuses to weigh, as one turned inside out by
+    /// Reverse Normal, is measured as the surface it is: its area, and no volume (#40402).
     pub fn measure(&self) -> kernel::Result<kernel::BodyMeasure> {
+        self.measure_record().or_else(|refused| {
+            if !self.is_closed_sheet() || self.body.is_surface() {
+                return Err(refused);
+            }
+            let surface = self.exchange_body()?;
+            let m = kernel::measure(&surface)?;
+            let _ = self.measured.set((self.body.clone(), m.clone()));
+            Ok(m)
+        })
+    }
+
+    /// [`ModelBody::measure`] of the body's record as it stands.
+    fn measure_record(&self) -> kernel::Result<kernel::BodyMeasure> {
         if let Some((body, m)) = self.measured.get()
             && body.same(&self.body)
         {
@@ -6170,6 +6185,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && hardware.length.as_ref().is_some_and(|e| !expr::is_literal(e))
     {
         "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
+    }
+    // A line, circle or arc tangent to a free-form curve touched it only as nearly as samples of the
+    // curve tell, before #39671: a saved sketch with such a tangent is solved once more, so an older
+    // design shows its saved model first and says what came out differently.
+    if let FeatureKind::Sketch { sketch, .. } = &f.kind
+        && solidcraft_sketch::tangent_read_from_gap(sketch)
+    {
+        "tangent-to-exact-freeform-curve-39671".hash(&mut h);
     }
     // Reference-edge distances, reference-circle offsets (Hole, Cylinder, Cone) and `Hole.at`
     // coordinates written as non-literal expressions (`3/8`, `1 - w`) read bare numbers in the
@@ -16289,8 +16312,8 @@ fn loft_sections_to_point(
         return Err(DocError::Invalid("a loft's point section must be its first or last section, and only one".into()));
     }
     // the profiles from the one farthest from the point on, then the point
-    let ordered: Vec<&crate::LoftSection> =
-        if sections.first().is_some_and(|s| s.point.is_some()) { sections.iter().rev().collect() } else { sections.iter().collect() };
+    let point_first = sections.first().is_some_and(|s| s.point.is_some());
+    let ordered: Vec<&crate::LoftSection> = if point_first { sections.iter().rev().collect() } else { sections.iter().collect() };
     let Some((pt, profiles)) = ordered.split_last() else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
     if pt.tip == crate::LoftTip::Tangent {
         return Err(DocError::Invalid("not supported yet: a tangent tip on a loft of three or more sections".into()));
@@ -16323,7 +16346,7 @@ fn loft_sections_to_point(
     let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
     let planes: Vec<_> = secs.iter().map(|(p, _)| rail_plane(p)).collect();
     let body = along_rails(doc, st, rails, f.component, start, &planes, |rails| {
-        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?)
+        Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit), point_first)?)
     })?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
