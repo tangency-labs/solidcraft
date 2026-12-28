@@ -70,8 +70,8 @@
 //! (+1 or -1 throughout), so each face's sum enters by its magnitude. The area of a face on a
 //! plane is that inside its edges: how far the area inside its trims, which the cells sum, can
 //! be from it is bounded ([`flat_edges`]) and enters as a fixed term, as a volume's caps do. On
-//! any other surface, and where an edge's curve has no NURBS form, the area is that inside the
-//! trims, and the gaps to the edges do not enter.
+//! any other surface, and where an edge's curve has no NURBS data, the area is that inside the
+//! trims, and the gaps to the edges do not enter ([`EnclosureCounts::over_trims`]).
 //!
 //! References: [1] G. F. Corliss, L. B. Rall, Adaptive, self-validating numerical
 //! quadrature, *SIAM J. Sci. Stat. Comput.* 8(5) (1987); [2] K. Makino, M. Berz, Taylor
@@ -227,6 +227,9 @@ pub struct EnclosureCounts {
     /// Rounds read on their nets, as every face is on main, because their definitions were
     /// not enclosed where a point or a trim must be proved ([`DEFINITION_REFUSALS`]).
     pub on_net: usize,
+    /// Faces of an area enclosed inside their trims, not up to their edges: those whose net is
+    /// not a plane's, and flat ones with an edge that cannot be read ([`Quantity::Area`]).
+    pub over_trims: usize,
 }
 
 /// Why refinement ended.
@@ -415,8 +418,9 @@ pub enum Quantity {
         /// The power of `Z`.
         z: u8,
     },
-    /// The total area of the body's faces: of one on a plane the area inside its edges, of any
-    /// other the area inside its trims.
+    /// The total area of the body's faces: of one whose net is a plane's (bilinear) the area
+    /// inside its edges, of any other, or with an edge whose curve has no NURBS data, the area
+    /// inside its trims ([`EnclosureCounts::over_trims`] counts these).
     Area,
 }
 
@@ -467,8 +471,9 @@ pub fn enclose_quantity(
 /// The area of a face on a plane is that inside its edges. Its trims run beside them within the
 /// edges' tolerances, so the enclosure is never narrower than twice the bound on the area
 /// between the two ([`VolumeEnclosure::least`]): a width below it is not reached
-/// ([`EnclosureStop::Floor`]). A face on any other surface, or with an edge whose curve has no
-/// NURBS form, is measured inside its trims.
+/// ([`EnclosureStop::Floor`]). A face on any other surface, one on a net that is not
+/// bilinear and one with an edge whose curve has no NURBS data are measured inside their trims,
+/// and counted ([`EnclosureCounts::over_trims`]).
 ///
 /// # Errors
 ///
@@ -3993,8 +3998,9 @@ impl<'a> Work<'a> {
             // an area is the faces' alone: no strips or caps close a surface, but a flat
             // face's edges are where it ends, and its trims run beside them
             for face in &w.faces {
-                if let Some(gap) = flat_edges::area_gap(k, b, face.id, &face.cn)? {
-                    w.fixed = w.fixed + Ivl::new(-gap, gap);
+                match flat_edges::area_gap(k, b, face.id, &face.cn)? {
+                    Some(gap) => w.fixed = w.fixed + Ivl::new(-gap, gap),
+                    None => w.counts.over_trims += 1,
                 }
             }
             w.budget = w.refinement_budget();
