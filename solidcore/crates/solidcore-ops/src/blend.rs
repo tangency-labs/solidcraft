@@ -12588,8 +12588,14 @@ pub struct FillPastRim {
     /// The profile's plane, square to the direction (`x` × `y` is the direction).
     pub plane: solidcore_record::Plane,
     /// The floor's outline seen along the direction: the outer loop first (counter-clockwise),
-    /// then the holes (clockwise).
+    /// then the holes (clockwise). A pinched boundary keeps its holes in `openings`
+    /// instead and uses its simple outside for construction.
     pub profile: solidcore_record::Region2,
+    /// Holes of a pinched floor, closed during construction and reopened after joining
+    /// the fill, so no intermediate solid needs touching boundary loops.
+    pub openings: Vec<solidcore_record::Region2>,
+    /// Alternative keep regions for the added material, each an intersection of bounds.
+    pub keeps: Vec<Vec<RimBound>>,
     /// The column's extent along the direction from the plane.
     pub levels: [f64; 2],
     /// The box's two corners, least and greatest.
@@ -12712,6 +12718,21 @@ pub fn fill_past_rim_ordered(
                 y: r(y),
             },
             profile,
+            openings: p
+                .openings
+                .iter()
+                .map(|pieces| Region2 {
+                    outer: Loop2 {
+                        segs: pieces.iter().map(seg).collect(),
+                    },
+                    holes: Vec::new(),
+                })
+                .collect(),
+            keeps: p
+                .keeps
+                .into_iter()
+                .map(|limits| limits.into_iter().map(bound).collect())
+                .collect(),
             levels: p.levels,
             bounds: [a(p.bounds[0]), a(p.bounds[1])],
             inside: bound(p.inside),

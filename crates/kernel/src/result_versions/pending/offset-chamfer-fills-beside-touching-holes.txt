@@ -1,0 +1,1 @@
+offset: fill an inside corner by a chamfer beside holes that touch the wall, which was refused (#42189)
