@@ -838,6 +838,26 @@ impl PathScope {
         self
     }
 
+    /// The same scope with `folders`, named by a person as in [`PathScope::of_agent`], to read but
+    /// never to write. Each is looked up once, so the folder let in is the one held read-only: looked
+    /// up a second time for the mark, a share that changed or did not answer would leave the folder in
+    /// the scope without it. One that is a folder of this scope already stays as it is there.
+    pub fn and_read_only(mut self, folders: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        let named = PathScope::of_agent([], folders);
+        for root in named.roots {
+            if !self.roots.contains(&root) {
+                self.read_only.push(root.clone());
+                self.roots.push(root);
+            }
+        }
+        for rejected in named.rejected {
+            if !self.rejected.contains(&rejected) {
+                self.rejected.push(rejected);
+            }
+        }
+        self
+    }
+
     /// The folders of the scope that may be read but not written.
     pub fn read_only(&self) -> &[std::path::PathBuf] {
         &self.read_only
@@ -3443,6 +3463,24 @@ mod tests {
                 assert!(super::scoped(Some(swapped), || super::read(&shot, 16)).is_err());
             }
         }
+    }
+
+    /// A folder named for reading is let in and held read-only from one look at it (#42449 review), and
+    /// one that is also named for writing stays writable.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn every_folder_let_in_for_reading_is_held_read_only() {
+        let base = super::temp_dir().join(format!("sc-read-only-once-{}", std::process::id()));
+        let (rw, ro) = (base.join("rw"), base.join("ro"));
+        for folder in [&rw, &ro] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let scope = super::PathScope::of_agent([], [rw.clone()]).and_read_only([ro.clone(), rw.clone(), base.join("missing")]);
+        let (rw, ro) = (super::canonical(&rw).unwrap(), super::canonical(&ro).unwrap());
+        assert_eq!(scope.roots, [rw, ro.clone()]);
+        assert_eq!(scope.read_only, [ro], "the folder also granted for writing stays writable");
+        assert_eq!(scope.rejected.len(), 1, "{:?}", scope.rejected);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A folder granted for reading only (a plugin's) is read, but nothing in it is written,

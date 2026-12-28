@@ -336,7 +336,8 @@ opened, so a network path to any other share, or by another name of the same ser
 before anything connects. A path on a mapped drive names no server: the drive is resolved first, which can
 make Windows connect to its server, and the path is refused after that when it leads outside your
 folders. A folder the server itself links elsewhere (a junction on the NAS) can't be told
-from an ordinary one, so name only folders whose contents you trust. A folder on a local drive that
+from an ordinary one, so name only folders whose contents you trust. A path elsewhere on a named share is
+looked up on that server before it is refused, so a link there can take Windows to another server. A folder on a local drive that
 is a link to a share doesn't open the share, and neither does a folder on one share that is a link
 to another: name the network folder itself. SolidCraft's own folders (recovery, scratch and the Assistant's working folder) open no
 share either, and stay out of reach there when another folder on the share is named: to use one, name the folder above it. `file.locks` and `where_used`
