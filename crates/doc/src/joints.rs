@@ -3210,16 +3210,19 @@ impl LoopWork {
         self.limit.set(self.limit.get().max(MAX_LOOP_WORK.saturating_mul(units)));
     }
 
-    /// Run `look`, a search a stuck solve ends with, on work of its own: what it spends is not
-    /// taken off the solve's, so a solve does not run out where it did not before.
+    /// Run `look`, a search a stuck solve ends with, on work of its own: what it spends, and
+    /// whether it runs out, is not the solve's, so neither this path nor a later group of loops
+    /// runs out where it did not before.
     fn beside_the_budget<T>(&self, look: impl FnOnce() -> Option<T>) -> Option<T> {
         if !self.left() {
             return None;
         }
-        let (limit, spent) = (self.limit.get(), self.spent.get());
-        self.limit.set(limit.saturating_add(MAX_LOOP_WORK));
+        let (limit, spent, ran_out) = (self.limit.get(), self.spent.get(), self.ran_out.get());
+        self.limit.set(spent.saturating_add(MAX_LOOP_WORK));
         let found = look();
-        self.limit.set(limit.saturating_add(self.spent.get().saturating_sub(spent)));
+        self.limit.set(limit);
+        self.spent.set(spent);
+        self.ran_out.set(ran_out);
         found
     }
 }
@@ -6357,6 +6360,26 @@ mod tests {
     use crate::FeatureKind;
     use crate::construct::DatumItem;
     use std::cell::Cell;
+
+    /// A search a stuck solve ends with leaves the solve's own work as it was (#40913), also for a
+    /// later group of loops that raises what the solve may spend.
+    #[test]
+    fn a_search_beside_the_budget_costs_the_solve_nothing() {
+        let left = |search: usize| {
+            let work = LoopWork::new();
+            work.allow_travel(TRAVEL_STEPS_PER_WORK);
+            assert!((0..10_000).all(|_| work.spend()));
+            let _ = work.beside_the_budget(|| (0..search).try_for_each(|_| work.spend().then_some(())));
+            assert!(!work.ran_out.get() && work.left());
+            work.allow_travel(2.0 * TRAVEL_STEPS_PER_WORK);
+            (0..).take_while(|_| work.spend()).count()
+        };
+        // Three times `MAX_LOOP_WORK`, less what the solve spent itself.
+        assert_eq!(left(0), 3 * MAX_LOOP_WORK - 10_000);
+        assert_eq!(left(100_000), left(0));
+        // The search runs out of its own work.
+        assert_eq!(left(MAX_LOOP_WORK + 5), left(0));
+    }
 
     /// A closing revolute joint that is off along its pin axis, or by a half turn, says so instead
     /// of only the gap the loop solver left (#31965).
