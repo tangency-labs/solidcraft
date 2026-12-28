@@ -2164,7 +2164,14 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         }
 
         // set next SmTsectPt parameter values = lastParameter + dStepSize
-        next_tsp.curve_parameter = tsect.curve_parameter + step_size;
+        // Not upstream (solidcraft#42199): a clipped step that ends far short of its size, as the
+        // last one to a face's edge can, advances by the distance it went. A span whose tangents
+        // are unit vectors turns back on itself once its ends lie under a third of its parameter
+        // apart, and no proof holds there. The same half as for an unclipped step above.
+        let moved = tsect.crv_pos().distance(next_tsp.crv_pos());
+        let falls_short = step.clipped && moved > 0.0 && moved < 0.5 * step_size;
+        let advance = if falls_short { moved } else { step_size };
+        next_tsp.curve_parameter = tsect.curve_parameter + advance;
 
         // But first - set deriviatves with finite differences
         //   when m_bClippedByThroughPoint == TRUE
