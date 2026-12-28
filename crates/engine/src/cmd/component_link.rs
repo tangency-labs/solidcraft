@@ -13852,6 +13852,8 @@ mod tests {
 
     #[test]
     fn unchanged_read_separates_step_naming_policies_and_flat_modes() {
+        // The reads below rest on this test's READS cache entries, which other tests clear (#37675).
+        let _reads_guard = READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("solidcraft-link-read-policy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -14597,6 +14599,7 @@ mod tests {
                     method: Default::default(),
                     repair: false,
                     keep_mesh: false,
+                    named_by_inputs: false,
                     parts_apart: false,
                 },
                 None,
