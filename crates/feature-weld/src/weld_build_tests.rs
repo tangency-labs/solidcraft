@@ -8010,7 +8010,8 @@ fn near2(got: [f64; 2], want: [f64; 2]) -> bool {
 /// 6a: a fillet's From/To is one length from the end its saved start touches: 20 from 5 along the
 /// web's 40 foot (y -20 to 20) covers y -15 to 5 from the end at y = -20 and -5 to 15 from the end
 /// at y = 20, 20 of its triangle of 12.5 (legs 5). Running past the far end it stops there, with a
-/// notice; starting past it, it is refused. The run it tells for the drag arrows starts at that
+/// notice that names the joint's 40 mm (a From/To's own, not the one for a row of lengths);
+/// starting past it, it is refused. The run it tells for the drag arrows starts at that
 /// end.
 #[test]
 fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
@@ -8042,10 +8043,10 @@ fn a_fillet_s_from_to_covers_its_stretch_from_the_saved_start() {
         matches!(
             past.notices.as_slice(),
             [
-                WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { built: 1, saved: 1, .. }),
+                WeldNotice::ExtentPastEnd { length },
                 WeldNotice::PathLength { .. },
                 WeldNotice::PathRun { .. }
-            ]
+            ] if (length - 40.0).abs() < 1e-6
         ),
         "{:?}",
         past.notices
