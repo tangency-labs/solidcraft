@@ -203,8 +203,8 @@ pub enum SectionMatch {
     #[default]
     Unmatched,
     /// Matched, and kept where a section's plane turns from the one before without facing back
-    /// from it. Full circles, which have no corner to pair, and every other section are started
-    /// as [`SectionMatch::Unmatched`] ones are.
+    /// from it. A full circle has no corner to pair: it, the loop after it, and every other
+    /// section are started as [`SectionMatch::Unmatched`] ones are.
     Turns,
     /// Matched: every start and every winding is kept as given, circles included.
     All,

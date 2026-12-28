@@ -2683,8 +2683,9 @@ pub struct LoftOptions {
     pub homogeneous_spacing: bool,
     /// The sections come matched ([`match_loft_section_runs`]), and one whose plane turns from the
     /// one before keeps its start as given. `false` (the default and [`loft`]'s) compares its
-    /// starts with the section before, laid over it. Full circles and sections on parallel planes
-    /// are started alike either way (the kernel's `sweep::skin_ends::SectionMatch::Turns`).
+    /// starts with the section before, laid over it. Full circles, the sections after them, and
+    /// sections on parallel planes are started alike either way (the kernel's
+    /// `sweep::skin_ends::SectionMatch::Turns`).
     pub turns_matched: bool,
     /// What becomes of a loft whose wall runs through itself: made again by default.
     pub walls: LoftWalls,
@@ -3085,6 +3086,25 @@ pub fn loft_section_faces_back(
         v3(normal),
         v3(middle),
     )
+}
+
+/// `directions`, taken in the plane of a loft section with the unit normal `from`, as they lie in
+/// the plane of the next one with the unit normal `to`: turned by the least rotation between the
+/// two, as sections are compared when they are matched
+/// ([`solidcore::geom::plane_height::turned_between`]).
+#[must_use]
+pub fn loft_directions_turned(
+    directions: &[[f64; 3]],
+    from: [f64; 3],
+    to: [f64; 3],
+) -> Vec<[f64; 3]> {
+    directions
+        .iter()
+        .map(|&d| {
+            let d = solidcore::geom::plane_height::turned_between(v3(d), v3(from), v3(to));
+            [d.x, d.y, d.z]
+        })
+        .collect()
 }
 
 /// Where the polyline `points` leaves the plane through `origin` with unit normal `normal`

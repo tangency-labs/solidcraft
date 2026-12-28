@@ -1262,14 +1262,14 @@ impl PrimitiveCreation {
             let mut current_circles = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
                 let circle = loop_circle_centre(&composite);
-                let circles = circle.is_some()
-                    && previous_circles
+                let round = circle.is_some()
+                    || previous_circles
                         .get(j)
                         .is_some_and(|before| before.is_some());
                 // Matched sections are wound and started as the match pairs them: kept.
                 let kept = match starts.matched {
                     SectionMatch::Unmatched => false,
-                    SectionMatch::Turns => alignment_planes.is_some() && !reverse && !circles,
+                    SectionMatch::Turns => alignment_planes.is_some() && !reverse && !round,
                     SectionMatch::All => true,
                 };
                 if align && !kept {
