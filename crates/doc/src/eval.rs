@@ -2877,6 +2877,21 @@ impl ModelState {
         let feature = f.id;
         let depth = crate::naming::depth_after(before);
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
+        // A jointed member's stock is a second result of the trim. Resolve its lineage
+        // against this input before another trim or a saved model reuses it by face index.
+        if matches!(f.kind, FeatureKind::FrameTrim { .. }) {
+            for stock in self.frame_members.iter_mut().filter_map(|m| m.joint_stock.as_mut()) {
+                if let Some(lineage) = stock.lineage() {
+                    let stock = Arc::make_mut(stock);
+                    stock.names = crate::naming::NameCell::traced(Some(origin.clone()), Some(lineage));
+                    stock.made = crate::lineage::Made::Before;
+                    stock.bytes = stock.body.retained_bytes();
+                    if let Some(cell) = crate::naming::try_detach_for_cache(stock) {
+                        stock.names = cell;
+                    }
+                }
+            }
+        }
         // An explicitly named split piece already owns the original body slot. Other cuts
         // order their pieces by face names or, in older designs, the saved shell order.
         let mut kept_by = None;
@@ -4515,11 +4530,11 @@ fn detach_state_for_cache(state: &Arc<ModelState>) -> Arc<ModelState> {
 #[cfg(test)]
 fn pinned_ancestor_bytes(state: &ModelState) -> usize {
     let mut seen_states = std::collections::HashSet::new();
-    let mut seen_solids: std::collections::HashSet<usize> = state.bodies.iter().map(|b| b.body.solid_id()).collect();
+    let mut seen_solids: std::collections::HashSet<usize> = state.retained_bodies().map(|b| b.body.solid_id()).collect();
     let mut pending_states: Vec<Arc<ModelState>> = Vec::new();
     let mut pending_copies: Vec<Arc<ModelBody>> = Vec::new();
     let mut bytes = 0usize;
-    for b in &state.bodies {
+    for b in state.retained_bodies() {
         if let Some(o) = &b.names.origin {
             pending_states.push(o.before.clone());
         }
@@ -4543,7 +4558,7 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
             if !seen_states.insert(Arc::as_ptr(&ancestor) as usize) {
                 continue;
             }
-            for b in &ancestor.bodies {
+            for b in ancestor.retained_bodies() {
                 if seen_solids.insert(b.body.solid_id()) {
                     bytes = bytes.saturating_add(if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() });
                 }
@@ -4808,11 +4823,16 @@ impl ModelState {
             .saturating_add(self.net_sheets_bytes())
     }
 
+    /// The state's visible bodies and the uncut stock kept to replay fitted ends.
+    fn retained_bodies(&self) -> impl Iterator<Item = &ModelBody> {
+        self.bodies.iter().chain(self.frame_members.iter().filter_map(|m| m.joint_stock.as_deref()))
+    }
+
     /// Rough heap footprint, for the evaluation cache's byte budget. The bodies' B-rep
     /// topology is what makes a kept timeline snapshot expensive, so it dominates; sketches
     /// and the rest are counted from their entity counts.
     pub fn retained_bytes(&self) -> usize {
-        let bodies: usize = self.bodies.iter().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+        let bodies: usize = self.retained_bodies().map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let sketches: usize = self.sketches.iter().map(|s| s.retained_bytes()).sum();
         bodies
             + sketches
@@ -4867,9 +4887,9 @@ impl ModelState {
         // `before`'s bodies by shape keys, and its sketches by address: looked up per body and
         // sketch, not searched (every feature's result is charged, so searching was bodies² per
         // feature). Bodies sharing a key are still told apart by `same_shape` (the mesh as well).
-        let solids = ShapeIndex::new(&before.bodies);
+        let solids = ShapeIndex::new(before.retained_bodies());
         let bodies: usize =
-            self.bodies.iter().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+            self.retained_bodies().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // Its sheets made from surfaces are shared as its sketches are: those `before` holds are
@@ -5412,10 +5432,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     rolled_back.hash(&mut h);
     vals.get(DESIGN_LEN).map(|v| v.v.to_bits()).hash(&mut h);
     let cached = hash_feature_json(f, steps, &mut h);
-    // Older multi-target trims could save a successful cut against just
-    // one rail of a corner. The choice of tools changed, not the kernel.
+    // Rebuild older corner trims that could miss a rail, leave disconnected
+    // pieces or save the stock without its own face identities.
     if matches!(&f.kind, FeatureKind::FrameTrim { to, .. } if to.len() > 1) {
-        "frame-trim-explicit-stops-and-pipe-seats".hash(&mut h);
+        "frame-trim-connected-seats-and-named-stock".hash(&mut h);
     }
     if f.touching == crate::Touching::Separate && feature_operation(f).unwrap_or_else(|| feature_op(f).0) == Operation::Join {
         // The evaluator now finds unrecorded contacts on exact faces, including a spoke's
@@ -7992,8 +8012,9 @@ pub(super) struct ShapeIndex<'a> {
 }
 
 impl<'a> ShapeIndex<'a> {
-    pub(super) fn new(bodies: &'a [ModelBody]) -> Self {
-        let mut by_ready: std::collections::HashMap<usize, Vec<&'a Body>> = std::collections::HashMap::with_capacity(bodies.len());
+    pub(super) fn new(bodies: impl IntoIterator<Item = &'a ModelBody>) -> Self {
+        let bodies = bodies.into_iter();
+        let mut by_ready: std::collections::HashMap<usize, Vec<&'a Body>> = std::collections::HashMap::with_capacity(bodies.size_hint().0);
         let mut by_moved: std::collections::HashMap<u64, Vec<&'a Body>> = std::collections::HashMap::new();
         for b in bodies {
             let (ready, moved) = b.body.shape_keys();

@@ -721,6 +721,9 @@ fn cut_planes(member: Traced, faces: &[Plane], ridge: bool, name: &str) -> Resul
     if cut.lineage.is_none() {
         return Err(DocError::Invalid("the trimmed member's face identities could not be preserved".into()));
     }
+    if cut.body.lumps()?.len() != 1 {
+        return Err(no_seat());
+    }
     Ok(cut)
 }
 
@@ -843,19 +846,19 @@ fn corner_stops(
     let mut continuous = BTreeSet::new();
     // A branch sharing either piece must be considered with both.
     let local: Vec<_> = pairs.iter().filter(|pair| pair.iter().all(|k| candidates.contains_key(k))).collect();
+    let mut neighbours = BTreeMap::<usize, BTreeSet<usize>>::new();
     for &&[i, j] in &local {
-        let branches: BTreeSet<_> = local
-            .iter()
-            .filter(|pair| pair.contains(&i) || pair.contains(&j))
-            .flat_map(|pair| pair.iter().copied())
-            .filter(|&k| k != i && k != j)
-            .collect();
+        neighbours.entry(i).or_default().insert(j);
+        neighbours.entry(j).or_default().insert(i);
+    }
+    for &&[i, j] in &local {
         let rail = |k| -> Option<_> {
             let Tool::Member { at, .. } = tools.get(k)? else { return None };
             Some((at, at.laid(st, layouts).ok()?, st.body(&at.name)?))
         };
         let (Some((one, a, left)), Some((two, b, right))) = (rail(i), rail(j)) else { continue };
-        let pipes = branches.is_empty() && left.round_member().is_ok() && right.round_member().is_ok();
+        let (Some(of_i), Some(of_j)) = (neighbours.get(&i), neighbours.get(&j)) else { continue };
+        let pipes = of_i.len() == 1 && of_j.len() == 1 && left.round_member().is_ok() && right.round_member().is_ok();
         if pipes && continuous_pipe_seat {
             let post = st.body(name).ok_or_else(no_seat)?;
             if let Some(stop) = split_pipe(laid, current, end, gap, [(i, a, &left.body), (j, b, &right.body)], &post.body)? {
@@ -893,7 +896,7 @@ fn corner_stops(
         let stop = CornerStop { which, end: plane, targets: vec![i, j], cut: CornerCut::Flat };
         // A step or branch can project above the plane but miss the
         // finite brace altogether. Check the retained solid in that case.
-        let mut check = branches;
+        let mut check: BTreeSet<_> = of_i.union(of_j).copied().filter(|&k| k != i && k != j).collect();
         let mut stepped = false;
         for (k, rail) in [(i, &left.body), (j, &right.body)] {
             let low = kernel::levels_along(rail, &plane)?[0];
@@ -1485,7 +1488,8 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             let mut stock_ends = stock_ends;
             let live = st.body(&rec.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", rec.body)))?;
-            let mut body = rec.joint_stock.as_deref().unwrap_or(live).traced();
+            // The fitted body can have a different face order under the same name.
+            let mut body = rec.joint_stock.as_deref().map_or_else(|| live.traced(), ModelBody::historical_operand);
             for (k, (moved, end)) in moved.iter().zip(ends).enumerate() {
                 if let (true, Some(end)) = (moved, end) {
                     body = recut(laid, &stock_ends, end, k, body, (rec.feature, kernel_order), &m.name)?;

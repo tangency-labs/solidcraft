@@ -8468,6 +8468,17 @@ fn corner_trim_at_a_steep_butt_stops_above_the_leg() {
 }
 
 #[test]
+fn corner_trim_refuses_a_short_post_split_by_the_ridge() {
+    let mut s = Session::default();
+    let rails = trim_stock(&mut s, "Rail", trim_tube(50), "mitre", &[&[[-200, 0, -150], [0, 0, 0], [200, 0, -150]]]);
+    let post = trim_stock(&mut s, "Post", trim_tube(50), "none", &[&[[0, 0, 0], [0, 0, 20]]])[0].clone();
+    // The seat rises from 12.5 at either side to 31.25 at the centre, above the top of the post.
+    let err = s.execute("frame.trim", &json!({"members": [post], "to": rails, "end": "start"})).unwrap_err().to_string();
+    assert!(err.contains("whole end"), "{err}");
+    check_flat_post(&mut s, &post, 50.0, 0.0, 20.0);
+}
+
+#[test]
 fn corner_trim_short_post_uses_only_the_exposed_part_of_the_ridge() {
     let mut s = Session::default();
     let rails = trim_stock(&mut s, "Rail", trim_tube(50), "mitre", &[&[[0, 0, 0], [300, 0, 0], [500, 0, -150]]]);
@@ -8526,6 +8537,27 @@ fn corner_trim_replaces_a_portal_foot_without_changing_its_mitre() {
             }
         }
     }
+}
+
+#[test]
+fn corner_trim_keeps_jointed_stock_face_names_after_cached_reopen() {
+    let mut s = Session::default();
+    let rails = trim_stock(&mut s, "Rail", trim_tube(50), "mitre", &[&[[0, 0, 0], [300, 0, 0], [500, 0, -150]]]);
+    let post = trim_stock(&mut s, "Post", trim_tube(50), "mitre", &[&[[310, 0, 300], [310, 0, 500], [310, 400, 500]]])[0].clone();
+    let sides = |s: &Session| {
+        let names = solidcraft_doc::naming::face_names(s.model.state().body(&post).unwrap());
+        [([335.0, 0.0, 400.0], [1.0, 0.0, 0.0]), ([285.0, 0.0, 400.0], [-1.0, 0.0, 0.0])].map(|(point, normal)| {
+            let pick = face_pick(s, &post, point, normal);
+            names[pick["index"].as_u64().unwrap() as usize].clone()
+        })
+    };
+    let original = sides(&s);
+    run(&mut s, "frame.trim", json!({"members": [post], "to": rails, "end": "start"}));
+    let saved = s.model.saved(&s.doc).unwrap();
+    s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+    assert_eq!(s.model.last_recomputed, 0);
+    trim_post_to_level(&mut s, &post, "start", 40);
+    assert_eq!(sides(&s), original);
 }
 
 #[test]
