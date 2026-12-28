@@ -66,13 +66,13 @@ fn strip() -> (f64, f64) {
         }
         let [x, y, z]: [f64; 3] = std::array::from_fn(|k| d[3][k] - CENTRE[k]);
         let along = x * ALONG[0] + y * ALONG[1];
-        (along, z, (1.0 - (along / AXES[0]).hypot(z / AXES[1])) * AXES[1])
+        (along, z, (1.0 - (along / AXES[0]).det_hypot(z / AXES[1])) * AXES[1])
     };
     let steps = 400;
     let points: Vec<_> = (0..=steps).map(|i| at(KNOTS[8] * f64::from(i) / f64::from(steps))).collect();
     points.windows(2).fold((0.0, 0.0), |(area, length), w| {
         let (a, b) = (w[0], w[1]);
-        let step = (b.0 - a.0).hypot(b.1 - a.1);
+        let step = (b.0 - a.0).det_hypot(b.1 - a.1);
         (area + step * (a.2 + b.2) / 2.0, length + step)
     })
 }
