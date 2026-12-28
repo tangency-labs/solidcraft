@@ -919,8 +919,9 @@ pub(crate) fn request_scope_for_request(
         None => false,
         Some(v) => v.as_bool().ok_or_else(|| "`allow_open_design` must be a boolean".to_string())?,
     };
-    // Plus the app's own recovery folder.
-    let scope = vfs::PathScope::of_request(solidcraft_engine::recovery::default_dir(), roots);
+    // Plus the app's own recovery folder. The Assistant's working folder is the app's own as well.
+    let (work, named) = solidcraft_engine::recovery::own_and_named(roots);
+    let scope = vfs::PathScope::of_request(solidcraft_engine::recovery::default_dir().into_iter().chain(work), named);
     let scope = designs.iter().fold(scope, |s, d| s.with_design_folder(d));
     // The in-app Assistant's user adds folders in Preferences, not with `--allow-path` (#34299).
     let scope = if in_chat_turn { scope.for_assistant() } else { scope };

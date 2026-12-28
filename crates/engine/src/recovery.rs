@@ -20,6 +20,25 @@ use solidcraft_io::design_lock::FileStamp;
 use crate::forms_prototype::draft::{self, Draft};
 use crate::{EngineError, Result, Session};
 
+/// The working folder of the app's Assistant: an empty folder of SolidCraft's own, so an agent's
+/// own file tools (where it has them) see nothing of the user's.
+pub fn assistant_dir() -> PathBuf {
+    data_dir().map(|d| d.join("agent-chat").join("work")).unwrap_or_else(|| std::env::temp_dir().join("solidcraft-agent-chat"))
+}
+
+/// The folders an agent was given, those the app adds itself first ([`assistant_dir`], given with
+/// every message of the Assistant) and those a person named second: only a named one opens the network
+/// share it is on (`vfs::PathScope::of_agent`).
+pub fn own_and_named(given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    own_apart(&assistant_dir(), given)
+}
+
+fn own_apart(own: &Path, given: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    // A bridge sends it resolved.
+    let resolved = std::fs::canonicalize(own).ok();
+    given.into_iter().partition(|p| p == own || resolved.is_some() && std::fs::canonicalize(p).ok() == resolved)
+}
+
 /// The recovery folder: `SOLIDCRAFT_RECOVERY_DIR`, else the platform's per-user data folder.
 /// Spelled with long names (`vfs::long_names`): an agent's commands reach it by this path, and
 /// short (8.3) names are refused there.
@@ -969,6 +988,25 @@ mod tests {
     }
 
     /// New autosaves are written as `<id>.sc`.
+    /// The Assistant's working folder comes with every message of the chat, and the bridge gives it
+    /// back resolved: it is the app's own either way, and only what a person named is named.
+    #[test]
+    fn the_assistants_working_folder_is_the_apps_own() {
+        let d = dir("assistant-own");
+        let (work, jobs) = (d.join("work"), d.join("jobs"));
+        for folder in [&work, &jobs] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let resolved = fs::canonicalize(&work).unwrap();
+        let missing = d.join("not there");
+        let (own, named) = own_apart(&work, [jobs.clone(), work.clone(), resolved.clone(), missing.clone()]);
+        assert_eq!((own, named), (vec![work.clone(), resolved], vec![jobs, missing.clone()]));
+        // One that is not there yet is told by its name, and is not any other that is missing.
+        let (own, named) = own_apart(&d.join("later"), [missing.clone(), d.join("later")]);
+        assert_eq!((own, named), (vec![d.join("later")], vec![missing]));
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn autosaves_are_written_as_sc() {
         let d = dir("sc-ext");

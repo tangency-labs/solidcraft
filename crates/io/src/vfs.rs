@@ -953,11 +953,12 @@ impl PathScope {
         &self.roots
     }
 
-    /// The folders to send another program as named ones: all but the program's own on a share
-    /// nobody named a folder on, which would open it there.
+    /// The folders to send another program as named ones: all but the program's own on a network
+    /// share, which would open it there. Also not where a named folder opens the share here: the other
+    /// program may find that one gone, and would be left with a share nobody named.
     pub fn roots_to_send(&self) -> impl Iterator<Item = &std::path::PathBuf> {
-        let closed = |r: &std::path::PathBuf| r.to_str().and_then(share_of).is_some_and(|(s, h, _)| !self.opens_share(&s, &h));
-        self.roots.iter().filter(move |r| !(self.own_roots.contains(r) && closed(r)))
+        let on_share = |r: &std::path::PathBuf| cfg!(windows) && r.to_str().and_then(share_of).is_some();
+        self.roots.iter().filter(move |r| !(self.own_roots.contains(r) && on_share(r)))
     }
 
     /// The folders whose descendants must have visible names.
@@ -2444,9 +2445,13 @@ mod tests {
         let (own, file) = (r"\\?\UNC\nas\home\recovery", r"\\nas\home\recovery\a.sc");
         let agent = on(own).and_named(on(r"\\?\C:\work"));
         assert!(agent.text_refusal(file).is_some() && agent.text_refusal(r"C:\work\a.sc").is_none());
-        assert_eq!(agent.roots_to_send().collect::<Vec<_>>(), [&std::path::PathBuf::from(r"\\?\C:\work")]);
         let named = on(own).and_named(on(r"\\?\UNC\nas\home\jobs"));
-        assert!(named.text_refusal(file).is_none() && named.roots_to_send().count() == 2);
+        assert!(named.text_refusal(file).is_none());
+        // Off Windows `//nas/home` is a folder like any other, and is sent.
+        let sent = |scope: &super::PathScope| scope.roots_to_send().map(|r| r.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let own_too = if cfg!(windows) { vec![] } else { vec![own] };
+        assert_eq!(sent(&agent), [&own_too[..], &[r"\\?\C:\work"]].concat());
+        assert_eq!(sent(&named), [&own_too[..], &[r"\\?\UNC\nas\home\jobs"]].concat());
         // Named and the program's own at once: named.
         assert!(on(own).and_named(on(own)).text_refusal(file).is_none());
         // It stays closed where it meets a scope that opens the share. (Windows tells a path's

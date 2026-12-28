@@ -99,8 +99,9 @@ pub fn agent_scope_with(recovery: Option<PathBuf>, allowed: impl IntoIterator<It
     // Only a server started without any explicit `--allow-path` follows whichever design is open
     // in a bridged desktop app; naming `--allow-path` confines the session to those folders (#26031).
     let follow_open_design = allowed.is_empty();
-    let own = recovery.filter(|d| std::fs::create_dir_all(d).is_ok()).into_iter().chain(scratch_dir());
-    PathScope::of_agent(own, allowed).with_follow_open_design(follow_open_design)
+    let (work, named) = solidcraft_engine::recovery::own_and_named(allowed);
+    let own = recovery.filter(|d| std::fs::create_dir_all(d).is_ok()).into_iter().chain(scratch_dir()).chain(work);
+    PathScope::of_agent(own, named).with_follow_open_design(follow_open_design)
 }
 
 static SCRATCH_DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
