@@ -7020,11 +7020,17 @@ mod tests {
         let c = cylinder_strip(PI);
         let e = extend_surface(&c, &[Vec3::new(0.0, 10.0, 20.0)], &law_along(Vec3::new(-1.0, 1.0, 0.0), ExtendLimit::Distance(5.0))).unwrap_err();
         assert!(e.to_string().contains("fold back over itself"), "{e}");
-        // A quarter of the rim only ends along the direction: it covers 5 times its rise of 10.
-        let c = cylinder_strip(PI / 2.0);
-        let rim = [Vec3::new(50f64.sqrt(), 50f64.sqrt(), 20.0)];
-        let out = extend_surface(&c, &rim, &law_along(Vec3::X, ExtendLimit::Distance(5.0))).unwrap();
-        assert!(rel(area(&out), 100.0 * PI + 50.0) < 1e-3, "{}", area(&out)); // (measured on meshes)
+        // A quarter of the rim ends along the direction, where a ruling would run along the rim:
+        // refused, as Ruled Surface refuses it.
+        let along_x = law_along(Vec3::X, ExtendLimit::Distance(5.0));
+        let rim = |sweep: f64| [Vec3::new(10.0 * (sweep / 2.0).det_cos(), 10.0 * (sweep / 2.0).det_sin(), 20.0)];
+        let e = extend_surface(&cylinder_strip(PI / 2.0), &rim(PI / 2.0), &along_x).unwrap_err();
+        assert!(e.to_string().contains("run along an edge"), "{e}");
+        // 80° of it stops short of that: the strip covers 5 times its rise of 10 sin 80°.
+        let sweep = 80f64.to_radians();
+        let out = extend_surface(&cylinder_strip(sweep), &rim(sweep), &along_x).unwrap();
+        let want = 200.0 * sweep + 50.0 * sweep.det_sin();
+        assert!(rel(area(&out), want) < 1e-3, "{} not {want}", area(&out)); // (measured on meshes)
         // The strips meet at every corner along a direction: nothing to round.
         let e =
             extend_surface(&square20(), &OPPOSITE, &ExtendOptions { corners: RuledCorners::Round, ..law_along(Vec3::Z, ExtendLimit::Distance(5.0)) })
