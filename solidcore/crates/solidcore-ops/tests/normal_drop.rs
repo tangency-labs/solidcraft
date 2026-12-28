@@ -682,6 +682,85 @@ fn a_line_that_all_but_meets_an_axis_drops_no_further_than_its_feet() {
     }
 }
 
+/// Lines that pass an axis by 0.005 to 0.1 mm, where the feet run fastest. Their curves were 0.2 to
+/// 2.4 mm too long. Those that `builds` says have to be built; the others may be refused. (They come
+/// from cylinders whose seam is 0.613 radians round from the x axis, so they are turned back by it.)
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own lines, not ops computing geometry
+fn a_line_beside_an_axis_drops_no_further_than_its_feet_at_any_size() {
+    let (sin, cos) = det::sin_cos(0.613);
+    for (r, height, builds, line) in [
+        (
+            20.0,
+            100.0,
+            true,
+            [
+                [-49.71559401414461, 16.83178622297311, 47.54160550621766],
+                [65.1701720719822, -22.050841173646933, 47.54160550621766],
+            ],
+        ),
+        (
+            37.5,
+            187.5,
+            false,
+            [
+                [88.56767934948927, -6.35054841031889, 81.10123689737343],
+                [-501.2126315701215, 36.00509911381672, 81.10123689737343],
+            ],
+        ),
+        (
+            60.0,
+            300.0,
+            false,
+            [
+                [164.0729578329693, 75.05160318244882, 146.28113183051408],
+                [-221.7285233944199, -101.3990300105892, 146.28113183051408],
+            ],
+        ),
+        (
+            60.0,
+            300.0,
+            true,
+            [
+                [29.264090322780465, -37.76029603189816, 157.0142222733079],
+                [-33.97219422887158, 44.18901088618297, 157.0142222733079],
+            ],
+        ),
+    ] {
+        let can = make_cylinder([0.0; 3], r, height).unwrap();
+        let on_can = |p: [f64; 3]| {
+            let out = r / apart([p[0], p[1], 0.0], [0.0; 3]);
+            [p[0] * out, p[1] * out, p[2]]
+        };
+        let line = line.map(|p: [f64; 3]| [p[0] * cos + p[1] * sin, p[1] * cos - p[0] * sin, p[2]]);
+        // a millionth of the body's size
+        let tolerance = 1e-6 * apart([2.0 * r, 2.0 * r, height], [0.0; 3]);
+        let way = way_of_feet(on_can, line[0], line[1]);
+        match dropped_length(&can, line, on_can, tolerance) {
+            Some(length) => assert!((length - way).abs() < 0.05, "{r}: {length} against {way}"),
+            None => assert!(!builds, "{r}: {line:?} is refused"),
+        }
+    }
+}
+
+/// A line 0.001 mm beside the middle of a torus's tube: a drop within the tolerance is 4e-4 mm off
+/// the tube right at the seam, where the curve is cut, so it has to be dropped finer.
+#[test]
+fn a_line_beside_the_middle_of_a_tube_drops_onto_it_at_the_seam_too() {
+    let ring = make_torus([0.0; 3], 10.0, 3.0).unwrap();
+    let on_ring = |p: [f64; 3]| foot_on_torus(p, 10.0, 3.0);
+    let line = [
+        [12.675558813782192, 0.5208161199651764, -2.4663560653083785],
+        [7.80614203971768, -0.4268782351379933, 2.024734366942383],
+    ];
+    let way = way_of_feet(on_ring, line[0], line[1]);
+    let length = dropped_length(&ring, line, on_ring, 3.7e-5).expect("the torus's is refused");
+    assert!(
+        (length - way).abs() < 0.02,
+        "the torus: {length} against {way}"
+    );
+}
+
 /// A line many times longer than the wall is round: its feet go half round it between two of the
 /// places looked at along the line, which move further than they do. Through the axis they are 15 mm
 /// of upright line on two sides; beside it each curve is as long as the way of its feet, or refused.
