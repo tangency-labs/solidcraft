@@ -2152,6 +2152,12 @@ fn build_to(
                             notices.push(format!("{} retains external surface link", feature.name));
                         }
                     }
+                    L::OnPlane { sketch, plane, .. } => {
+                        if !features.contains_key(sketch) {
+                            notices.push(format!("{} retains external linked sketch {sketch}", feature.name));
+                        }
+                        pending.push(plane);
+                    }
                     L::Intersection { a, b } => {
                         pending.push(a);
                         pending.push(b);

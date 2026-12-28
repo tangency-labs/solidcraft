@@ -89,6 +89,10 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
             let edge = tr!(app, "ui.sketch_link_source.edge", body = &name(source_body));
             tr!(app, "ui.sketch_link_source.on_surface", curve = &edge)
         }
+        LinkSource::OnPlane { curve, plane, .. } => {
+            let plane = source_label(app, plane);
+            tr!(app, "sketch.surface.on_plane", curve = curve, plane = &plane)
+        }
         LinkSource::Intersection { a, b } => {
             let a = source_label(app, a);
             let b = source_label(app, b);

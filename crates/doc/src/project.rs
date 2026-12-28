@@ -70,7 +70,8 @@ pub fn source_sketches(source: &LinkSource) -> Result<std::collections::BTreeSet
             LinkSource::SketchCurve { sketch, .. }
             | LinkSource::SketchPoint { sketch, .. }
             | LinkSource::OnSurface { sketch, .. }
-            | LinkSource::ProfileOnSurface { sketch, .. } => {
+            | LinkSource::ProfileOnSurface { sketch, .. }
+            | LinkSource::OnPlane { sketch, .. } => {
                 sketches.insert(*sketch);
             }
             LinkSource::Intersection { a, b } => pending.extend([(a.as_ref(), depth + 1), (b.as_ref(), depth + 1)]),
@@ -1405,6 +1406,20 @@ fn resolve_uncached(
             }
             Vec::new()
         }
+        LinkSource::OnPlane { sketch, curve, plane: target, direction } => {
+            let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
+            let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
+            let (pr, label) = link_plane(doc, target).ok_or_else(|| lost("the plane"))?;
+            let onto = doc.resolve_plane_in(vals, &pr, 0, 0, Some(st)).map_err(|_| lost(&format!("plane {label}")))?;
+            let onto = plane_in_sketch_frame(doc, &pr, onto, st, frame)?;
+            let along = if *direction == SurfaceDirection::Sketch { plane.normal() } else { ss.plane.normal() };
+            let (points, curves) = curve_onto_plane(ss, ci, &onto, along).ok_or_else(|| {
+                DocError::Invalid(format!("{curve} or plane {label} is edge-on to the projection: choose a plane that faces the curve"))
+            })?;
+            wires.push(points);
+            exact.push(curves);
+            Vec::new()
+        }
         LinkSource::Helix { .. } => {
             let (found, size, _, made) = helix_on_face(st, src)?;
             source = found;
@@ -2451,7 +2466,9 @@ pub fn turn_offset_sides(doc: &mut Document, sketch: u64, curve: &str) {
             let crate::FeatureKind::Sketch { sketch: reader, .. } = &feature.kind else { continue };
             for link in &reader.links {
                 let follows = match &link.source {
-                    LinkSource::SketchCurve { sketch, curve } | LinkSource::OnSurface { sketch, curve, .. } => is_source(*sketch, curve),
+                    LinkSource::SketchCurve { sketch, curve }
+                    | LinkSource::OnSurface { sketch, curve, .. }
+                    | LinkSource::OnPlane { sketch, curve, .. } => is_source(*sketch, curve),
                     LinkSource::FaceOffset { from, .. } => {
                         let from_it = matches!(from.as_ref(), LinkSource::SketchCurve { sketch, curve } if is_source(*sketch, curve));
                         if from_it {
@@ -2565,6 +2582,48 @@ pub(crate) fn sketch_curves(ss: &crate::eval::SolvedSketch, ci: usize) -> Vec<Wi
         .map(|s| crate::kernel::sketch_record_curve(&ss.plane, s).map(|(curve, interval)| WireCurve { curve, interval }))
         .collect::<Option<_>>()
         .unwrap_or_default()
+}
+
+/// Curve `ci` of `ss` moved along `along` onto the plane `onto`: its points (for display) and its
+/// exact curves, as [`sketch_curves`] gives them. An arc is taken in its rational form, which the
+/// move turns into the exact ellipse it makes. `None` where the plane is edge-on to `along`, or
+/// where the curve is seen edge-on and would fold onto a line or a point.
+fn curve_onto_plane(ss: &crate::eval::SolvedSketch, ci: usize, onto: &Plane, along: Vec3) -> Option<(Vec<Vec3>, Vec<WireCurve>)> {
+    use cad_geom::space_section::onto_plane_along;
+    use solidcraft_kernel::api::record::brep::Curve;
+    // The curve's own plane must face the projection as well.
+    if !onto_plane_along(&mut [], &ss.plane, along) {
+        return None;
+    }
+    let place = |points: Vec<[f64; 3]>| -> Option<Vec<[f64; 3]>> {
+        let mut ctrl: Vec<[f64; 4]> = points.into_iter().map(|[x, y, z]| [x, y, z, 1.0]).collect();
+        onto_plane_along(&mut ctrl, onto, along).then(|| ctrl.into_iter().map(|[x, y, z, _]| [x, y, z]).collect())
+    };
+    let drawn = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p).into()).collect();
+    let points = place(drawn)?.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect();
+    let mut exact = Vec::new();
+    for WireCurve { curve, interval } in sketch_curves(ss, ci) {
+        let (curve, interval) = match curve {
+            Curve::Circle { .. } | Curve::Ellipse { .. } => solidcraft_kernel::api::forms::curve(&curve, interval)?,
+            curve => (curve, interval),
+        };
+        let curve = match curve {
+            Curve::Line { start, end } => match place(vec![start, end])?.as_slice() {
+                [start, end] => Curve::Line { start: *start, end: *end },
+                _ => return None,
+            },
+            Curve::Spline { knots, points } => Curve::Spline { knots, points: place(points)? },
+            Curve::RationalSpline { knots, mut homogeneous } => {
+                if !onto_plane_along(&mut homogeneous, onto, along) {
+                    return None;
+                }
+                Curve::RationalSpline { knots, homogeneous }
+            }
+            _ => return None,
+        };
+        exact.push(WireCurve { curve, interval });
+    }
+    Some((points, exact))
 }
 
 /// The exact record curves of a 3D sketch wire, in order, where the wire has an exact form:

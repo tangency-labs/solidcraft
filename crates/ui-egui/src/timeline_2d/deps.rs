@@ -797,6 +797,10 @@ fn collect_link_source_prereqs(
                 prereqs.insert(id);
             }
         }
+        LinkSource::OnPlane { sketch, plane, .. } => {
+            prereqs.insert(*sketch);
+            collect_link_source_prereqs(plane, prereqs, name_to_id, body_producers);
+        }
         LinkSource::Intersection { a, b } => {
             collect_link_source_prereqs(a, prereqs, name_to_id, body_producers);
             collect_link_source_prereqs(b, prereqs, name_to_id, body_producers);

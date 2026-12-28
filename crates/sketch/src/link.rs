@@ -247,6 +247,15 @@ pub enum LinkSource {
     /// A named edge of a model body projected onto the target face along the receiving
     /// sketch's normal. The link's face name follows the target when the body changes.
     EdgeOnSurface { source_body: String, edge: String, body: String, at: Vec3 },
+    /// A curve of another sketch projected onto a plane: `plane` is a [`LinkSource::Plane`] or a
+    /// [`LinkSource::ConstructionPlane`]. A 3D curve, as on a face, but never cut: a plane has no edge.
+    OnPlane {
+        sketch: u64,
+        curve: String,
+        plane: Box<LinkSource>,
+        #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
+        direction: SurfaceDirection,
+    },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },
     /// An isoparametric curve of the face through `at`: `dir` is `u` (around a curved face),
@@ -385,6 +394,7 @@ impl LinkSource {
             LinkSource::OnSurface { curve, .. } => format!("{curve} on a face"),
             LinkSource::ProfileOnSurface { sketch, .. } => format!("profile of {} on a face", feature(*sketch)),
             LinkSource::EdgeOnSurface { source_body, body, .. } => format!("edge of {source_body} on a face of {body}"),
+            LinkSource::OnPlane { curve, plane, .. } => format!("{curve} on the {}", plane.describe_with(feature)),
             LinkSource::Intersection { a, b } => format!("intersection of {} and {}", a.describe_with(feature), b.describe_with(feature)),
             LinkSource::Spun { body, .. } => of_body("spun profile", body),
             LinkSource::Iso { body, .. } => of_body("isoparametric curve", body),
@@ -428,6 +438,7 @@ impl LinkSource {
             | LinkSource::SketchAxis { .. }
             | LinkSource::Plane { .. }
             | LinkSource::ConstructionPlane { .. }
+            | LinkSource::OnPlane { .. }
             | LinkSource::Text { .. } => Vec::new(),
         }
     }

@@ -44,7 +44,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ProjectParams>(), &["construction", "projection_link", "ref", "refs", "sketch", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<IntersectParams>(), &["construction", "projection_link", "ref", "refs", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<Include3dParams>(), &["construction", "ref", "refs", "strict_occurrence_references"]);
-    assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "direction", "face", "faces", "past_edge", "sources"]);
+    assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "direction", "face", "faces", "past_edge", "planes", "sources"]);
     assert_keys(input_schema_for::<IntersectionCurveParams>(), &["a", "b"]);
     assert_keys(input_schema_for::<SpunProfileParams>(), &["axis", "body"]);
     assert_keys(input_schema_for::<IsoCurveParams>(), &["body", "direction", "face"]);
@@ -72,6 +72,8 @@ fn project_to_surface_selections_match_the_schema_and_the_handler() {
         (json!({"curves":[curve],"faces":[target]}), 1),
         (json!({"sources":[curve],"faces":[target,{"body":"Block","face":[15,15,10]}]}), 1),
         (json!({"sources":[curve],"faces":[target],"past_edge":true}), 1),
+        (json!({"sources":[curve],"planes":["XY"]}), 1),
+        (json!({"sources":[curve],"faces":[target],"planes":["XY"]}), 2),
     ] {
         assert!(conforms(&schema, &schema, &p), "{p}");
         let off = scene(ParamCheck::Off).execute(cmd, &p).unwrap();
@@ -101,6 +103,9 @@ fn project_to_surface_selections_match_the_schema_and_the_handler() {
         json!({"sources":[curve],"faces":[{"face":[10,10,10]}]}),
         json!({"sources":[curve],"faces":[{"body":"Block","face":[10,10]}]}),
         json!({"sources":[curve],"faces":[target],"past_edge":"yes"}),
+        json!({"sources":[curve],"planes":[]}),
+        json!({"sources":[curve],"planes":[" "]}),
+        json!({"sources":[curve],"planes":"XY"}),
     ] {
         assert!(!conforms(&schema, &schema, &p), "{p}");
         assert!(!issues(cmd, &p).is_empty(), "{p}");

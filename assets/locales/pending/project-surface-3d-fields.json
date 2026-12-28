@@ -1,0 +1,74 @@
+{
+  "en": {
+    "sketch.surface.features": "Sketch features",
+    "sketch.surface.features_tip": "The curves of other sketches to project",
+    "sketch.surface.on_plane": "{curve} on {plane}",
+    "sketch.surface.pick_features_3d": "Click curves of other sketches, then the face to project them to. For a plane, click the Face or plane field first.",
+    "sketch.surface.pick_target_3d": "Click the faces or planes to project to, then click Apply. Click one again to remove it.",
+    "sketch.surface.target_3d": "Face or plane",
+    "sketch.surface.target_3d_tip": "The faces and planes to project the sketch features to"
+  },
+  "ar": {
+    "sketch.surface.features": "عناصر الرسم",
+    "sketch.surface.features_tip": "منحنيات الرسومات الأخرى المراد إسقاطها",
+    "sketch.surface.on_plane": "{curve} على {plane}",
+    "sketch.surface.pick_features_3d": "انقر على منحنيات من رسومات أخرى، ثم على الوجه المراد إسقاطها عليه. لاختيار مستوى، انقر أولًا على حقل «وجه أو مستوى».",
+    "sketch.surface.pick_target_3d": "انقر على الأوجه أو المستويات المراد الإسقاط عليها، ثم انقر على تطبيق. انقر على العنصر مجددًا لإزالته.",
+    "sketch.surface.target_3d": "وجه أو مستوى",
+    "sketch.surface.target_3d_tip": "الأوجه والمستويات التي تُسقط عليها عناصر الرسم"
+  },
+  "de": {
+    "sketch.surface.features": "Skizzenelemente",
+    "sketch.surface.features_tip": "Die zu projizierenden Kurven anderer Skizzen",
+    "sketch.surface.on_plane": "{curve} auf {plane}",
+    "sketch.surface.pick_features_3d": "Kurven anderer Skizzen anklicken, dann die Fläche, auf die sie projiziert werden. Für eine Ebene zuerst das Feld „Fläche oder Ebene“ anklicken.",
+    "sketch.surface.pick_target_3d": "Flächen oder Ebenen als Ziel anklicken, dann auf Anwenden klicken. Erneut anklicken, um sie abzuwählen.",
+    "sketch.surface.target_3d": "Fläche oder Ebene",
+    "sketch.surface.target_3d_tip": "Die Flächen und Ebenen, auf die die Skizzenelemente projiziert werden"
+  },
+  "he": {
+    "sketch.surface.features": "רכיבי סקיצה",
+    "sketch.surface.features_tip": "העקומות של סקיצות אחרות שיוטלו",
+    "sketch.surface.on_plane": "{curve} על {plane}",
+    "sketch.surface.pick_features_3d": "לחצו על עקומות של סקיצות אחרות ואז על הפאה שעליה יוטלו. לבחירת מישור, לחצו קודם על השדה „פאה או מישור”.",
+    "sketch.surface.pick_target_3d": "לחצו על הפאות או המישורים שעליהם יש להטיל, ואז על החל. לחצו שוב על פריט כדי להסיר אותו.",
+    "sketch.surface.target_3d": "פאה או מישור",
+    "sketch.surface.target_3d_tip": "הפאות והמישורים שעליהם יוטלו רכיבי הסקיצה"
+  },
+  "ja": {
+    "sketch.surface.features": "スケッチ要素",
+    "sketch.surface.features_tip": "投影する他のスケッチの曲線",
+    "sketch.surface.on_plane": "{plane}上の{curve}",
+    "sketch.surface.pick_features_3d": "他のスケッチの曲線をクリックし、次に投影先の面をクリックします。平面を選ぶ場合は、先に「面または平面」欄をクリックします。",
+    "sketch.surface.pick_target_3d": "投影先の面または平面をクリックし、「適用」をクリックします。再度クリックすると選択を解除できます。",
+    "sketch.surface.target_3d": "面または平面",
+    "sketch.surface.target_3d_tip": "スケッチ要素の投影先となる面と平面"
+  },
+  "ko": {
+    "sketch.surface.features": "스케치 요소",
+    "sketch.surface.features_tip": "투영할 다른 스케치의 곡선",
+    "sketch.surface.on_plane": "{plane} 위의 {curve}",
+    "sketch.surface.pick_features_3d": "다른 스케치의 곡선을 클릭한 다음 투영할 면을 클릭하세요. 평면을 선택하려면 먼저 '면 또는 평면' 칸을 클릭하세요.",
+    "sketch.surface.pick_target_3d": "투영할 면이나 평면을 클릭한 다음 적용을 클릭하세요. 다시 클릭하면 선택이 해제됩니다.",
+    "sketch.surface.target_3d": "면 또는 평면",
+    "sketch.surface.target_3d_tip": "스케치 요소를 투영할 면과 평면"
+  },
+  "vi": {
+    "sketch.surface.features": "Đối tượng phác thảo",
+    "sketch.surface.features_tip": "Các đường cong của bản phác thảo khác cần chiếu",
+    "sketch.surface.on_plane": "{curve} trên {plane}",
+    "sketch.surface.pick_features_3d": "Nhấp vào đường cong của bản phác thảo khác, rồi nhấp vào mặt để chiếu lên. Để chọn mặt phẳng, trước tiên hãy nhấp vào ô Mặt hoặc mặt phẳng.",
+    "sketch.surface.pick_target_3d": "Nhấp vào các mặt hoặc mặt phẳng để chiếu lên, rồi nhấp Áp dụng. Nhấp lại để bỏ chọn.",
+    "sketch.surface.target_3d": "Mặt hoặc mặt phẳng",
+    "sketch.surface.target_3d_tip": "Các mặt và mặt phẳng để chiếu đối tượng phác thảo lên"
+  },
+  "zh": {
+    "sketch.surface.features": "草图要素",
+    "sketch.surface.features_tip": "要投影的其他草图的曲线",
+    "sketch.surface.on_plane": "{plane}上的{curve}",
+    "sketch.surface.pick_features_3d": "单击其他草图的曲线，然后单击要投影到的面。要选择平面，请先单击“面或平面”栏。",
+    "sketch.surface.pick_target_3d": "单击要投影到的面或平面，然后单击“应用”。再次单击可取消选择。",
+    "sketch.surface.target_3d": "面或平面",
+    "sketch.surface.target_3d_tip": "草图要素要投影到的面和平面"
+  }
+}

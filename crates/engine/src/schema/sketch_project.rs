@@ -456,7 +456,12 @@ pub struct SurfaceTarget {
     pub face: Point3,
 }
 
-/// Project onto the selected model faces as linked 3D curves in one undo step.
+/// An origin plane (`XY`, `XZ`, `YZ`), or a construction plane by its name or id.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct PlaneName(#[schemars(regex(pattern = r"\S"))] pub String);
+
+/// Project onto the selected model faces and planes as linked 3D curves in one undo step.
 /// At most 500 pairs of source curves and target faces after expanding selections.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = surface_required)]
@@ -478,6 +483,12 @@ pub struct ProjectToSurfaceParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TargetFacePoint")]
     pub face: Option<TargetFacePoint>,
+    /// Target planes, with or without faces: `XY`, `XZ`, `YZ`, or the name or id of a construction
+    /// plane. Takes whole sketch curves only, not model edges, model faces or a profile cut by
+    /// crossing curves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<PlaneName>", length(min = 1, max = 500))]
+    pub planes: Option<Vec<PlaneName>>,
     /// The face's body. Default: any body the point is on. Text only; anything else is read as
     /// left out.
     #[serde(default)]
@@ -490,7 +501,7 @@ pub struct ProjectToSurfaceParams {
     /// A curve that runs past the face's edge goes on along the face's surface continued (the
     /// cylinder, cone, sphere, plane or spline surface the face lies on) until the curve ends,
     /// instead of stopping at the edge. Default: false. Works with one target face and whole sketch
-    /// curves: refused with several faces, model edges, model faces or a profile cut by crossing
+    /// curves: refused with several faces, planes, model edges, model faces or a profile cut by crossing
     /// curves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub past_edge: Option<bool>,
@@ -536,10 +547,25 @@ fn surface_list<T: serde::de::DeserializeOwned>(p: &Value, key: &str, expected: 
     Ok(Some(picks))
 }
 
+impl ProjectToSurfaceParams {
+    /// The target planes, for the handler and the contract alike.
+    pub(crate) fn target_planes(p: &Value) -> Result<Option<Vec<PlaneName>>, String> {
+        let Some(value) = p.get("planes") else { return Ok(None) };
+        let list = value.as_array().filter(|a| (1..=500).contains(&a.len())).ok_or("`planes` must list 1…500 planes")?;
+        let name = |v: &Value| v.as_str().filter(|name| !name.trim().is_empty()).map(|name| PlaneName(name.to_string()));
+        list.iter()
+            .enumerate()
+            .map(|(i, v)| name(v).ok_or_else(|| format!("`planes[{i}]` must be XY, XZ, YZ or a construction plane")))
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+}
+
 impl<'de> Deserialize<'de> for ProjectToSurfaceParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let p = Value::deserialize(d)?;
         let (sources, faces) = Self::selections(&p).map_err(|why| D::Error::custom(whole(why)))?;
+        let planes = Self::target_planes(&p).map_err(|why| D::Error::custom(whole(why)))?;
         let face = p.get("face").map(TargetFacePoint::deserialize).transpose().map_err(D::Error::custom)?;
         let curves = p.get("curves").map(SurfaceCurves::deserialize).transpose().map_err(D::Error::custom)?;
         let direction = p.get("direction").map(SurfaceDirectionParam::deserialize).transpose().map_err(D::Error::custom)?;
@@ -551,7 +577,7 @@ impl<'de> Deserialize<'de> for ProjectToSurfaceParams {
             .map(bool::deserialize)
             .transpose()
             .map_err(|_| D::Error::custom(whole("`past_edge` must be true or false")))?;
-        Ok(Self { sources, curves, faces, face, body, direction, past_edge })
+        Ok(Self { sources, curves, faces, face, planes, body, direction, past_edge })
     }
 }
 
@@ -588,7 +614,7 @@ fn surface_required(schema: &mut Schema) {
         "allOf".into(),
         json!([
             {"anyOf": [{"required": ["sources"]}, {"required": ["curves"]}]},
-            {"anyOf": [{"required": ["faces"]}, {"required": ["face"]}]},
+            {"anyOf": [{"required": ["faces"]}, {"required": ["face"]}, {"required": ["planes"]}]},
             {"not": {"required": ["sources", "curves"]}},
             {"not": {"required": ["faces", "face"]}},
             {"not": {"required": ["faces", "body"]}}

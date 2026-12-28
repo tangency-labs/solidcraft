@@ -5605,6 +5605,7 @@ impl SolveApp {
     pub fn picking_plane(&self) -> bool {
         self.picking_sketch_plane()
             || self.tree.redefine.is_some()
+            || self.tool.as_ref().is_some_and(|t| sketch_tools::picking_surface_plane(self, t))
             || self.dialog.as_ref().is_some_and(|d| d.inputs.get(d.active).is_some_and(|i| i.accept & selection::PLANES != 0))
     }
 

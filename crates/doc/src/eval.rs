@@ -8584,6 +8584,16 @@ impl PlacementReads {
                 }
                 self.body(doc, st, body);
             }
+            L::OnPlane { sketch, plane, .. } => {
+                if pinned_sketches.contains(sketch) {
+                    if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
+                        self.components.insert(0);
+                    }
+                } else {
+                    self.sketch(doc, *sketch);
+                }
+                self.link_with_pins(doc, st, plane, pinned_sketches);
+            }
             L::Intersection { a, b } => {
                 self.link_with_pins(doc, st, a, pinned_sketches);
                 self.link_with_pins(doc, st, b, pinned_sketches);
@@ -9187,6 +9197,10 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         L::OnSurface { sketch, body: b, .. } | L::ProfileOnSurface { sketch, body: b, .. } => {
             read.sketches.push(*sketch);
             body(b, read)
+        }
+        L::OnPlane { sketch, plane, .. } => {
+            read.sketches.push(*sketch);
+            link_reads(st, plane, read)
         }
         L::Intersection { a, b } => {
             link_reads(st, a, read)?;

@@ -17,7 +17,26 @@ enum Input {
     Edge(String, String),
 }
 
+/// What the sources land on.
+enum Target {
+    Face(String, Vec3),
+    /// An origin or construction plane, as a link names it.
+    Plane(LinkSource),
+}
+
 impl Input {
+    fn on(&self, target: &Target, direction: SurfaceDirection, past_edge: bool) -> Result<LinkSource> {
+        match (target, self) {
+            (Target::Face(body, at), _) => Ok(self.on_face(body.clone(), *at, direction, past_edge)),
+            (Target::Plane(plane), Self::Curve(sketch, curve)) => {
+                Ok(LinkSource::OnPlane { sketch: *sketch, curve: curve.clone(), plane: Box::new(plane.clone()), direction })
+            }
+            (Target::Plane(_), _) => {
+                Err(bad(CMD, "a plane takes whole sketch curves only, not model edges, model faces or a profile cut by crossing curves"))
+            }
+        }
+    }
+
     fn on_face(&self, body: String, at: Vec3, direction: SurfaceDirection, past_edge: bool) -> LinkSource {
         match self {
             Self::Curve(sketch, curve) => {
@@ -59,6 +78,20 @@ fn targets(st: &ModelState, faces: Vec<SurfaceTarget>) -> Result<Vec<(String, Ve
         }
     }
     Ok(targets)
+}
+
+fn target_planes(s: &Session, p: &Value) -> Result<Vec<Target>> {
+    let mut planes: Vec<LinkSource> = Vec::new();
+    for name in ProjectToSurfaceParams::target_planes(p).map_err(|why| bad(CMD, why))?.unwrap_or_default() {
+        let plane = plane_source(s, &name.0, CMD)?;
+        if matches!(&plane, LinkSource::Plane { name } if cad_values::Plane::named(name).is_none()) {
+            return Err(bad(CMD, format!("unknown plane `{}`: XY, XZ, YZ or a construction plane", name.0)));
+        }
+        if !planes.contains(&plane) {
+            planes.push(plane);
+        }
+    }
+    Ok(planes.into_iter().map(Target::Plane).collect())
 }
 
 fn inputs(s: &Session, st: &ModelState, picks: Vec<SurfaceSource>, target_count: usize) -> Result<Vec<Input>> {
@@ -162,8 +195,8 @@ fn individual_curves(s: &Session, p: &Value) -> Result<Vec<Input>> {
 /// A curve goes on past the edge of one face, on that face's surface. On several faces the
 /// continuations could overlap on a neighbour, and only whole sketch curves are continued: a
 /// profile's trimmed spans and model edges are not.
-fn check_past_edge(sources: &[Input], targets: usize) -> Result<()> {
-    if targets > 1 {
+fn check_past_edge(sources: &[Input], targets: &[Target]) -> Result<()> {
+    if !matches!(targets, [Target::Face(..)]) {
         return Err(bad(CMD, "`past_edge` works with one target face; choose one face or leave `past_edge` out"));
     }
     if sources.iter().any(|i| !matches!(i, Input::Curve(..))) {
@@ -207,8 +240,11 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     bodies.extend(faces.iter().flatten().map(|t| t.body.as_str()));
     let doc = placed_candidate(s, &s.doc);
     let state = state_for_sketch(s, &doc, id, &before, &bodies)?;
-    let targets = if let Some(faces) = faces {
+    let planes = target_planes(s, p)?;
+    let faces = if let Some(faces) = faces {
         targets(&state, faces)?
+    } else if p.get("face").is_none() && !planes.is_empty() {
+        Vec::new()
     } else {
         let at = p.get("face").and_then(vec3).ok_or_else(|| bad(CMD, "`face` must be a point [x,y,z] on the target face"))?;
         let body = str_(p, "body").unwrap_or("");
@@ -217,6 +253,7 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         }
         vec![(body.to_string(), at)]
     };
+    let targets: Vec<Target> = faces.into_iter().map(|(body, at)| Target::Face(body, at)).chain(planes).collect();
     let direction = match p.get("direction") {
         None => SurfaceDirection::Sketch,
         Some(Value::String(d)) if d.eq_ignore_ascii_case("sketch") => SurfaceDirection::Sketch,
@@ -236,7 +273,7 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "select at most 500 combinations of source curves and target faces"));
     }
     if past_edge {
-        check_past_edge(&sources, targets.len())?;
+        check_past_edge(&sources, &targets)?;
     }
     let count = sources.len();
     let result = sketch_store::update(s, id, |s, doc, sk| {
@@ -248,8 +285,8 @@ pub(super) fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
         for input in sources {
             let start = links.len();
             let mut miss = None;
-            for (body, at) in &targets {
-                let src = input.on_face(body.clone(), *at, direction, past_edge);
+            for target in &targets {
+                let src = input.on(target, direction, past_edge)?;
                 check_link_source(s, id, &src, CMD)?;
                 match add_reported_link(s, doc, id, sk, CMD, LinkKind::Project, src) {
                     Ok((made, cut)) => {

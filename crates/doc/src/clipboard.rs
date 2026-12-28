@@ -606,6 +606,12 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
             }
             mapped_name(body, bodies);
         }
+        LinkSource::OnPlane { sketch, plane, .. } => {
+            if let Some(new) = ids.get(sketch) {
+                *sketch = *new;
+            }
+            remap_link(plane, ids, bodies, depth + 1);
+        }
         LinkSource::Intersection { a, b } => {
             remap_link(a, ids, bodies, depth + 1);
             remap_link(b, ids, bodies, depth + 1);
@@ -1239,6 +1245,7 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
             checked_link(b, depth + 1)?;
         }
         solidcraft_sketch::LinkSource::FaceOffset { from, .. } => checked_link(from, depth + 1)?,
+        solidcraft_sketch::LinkSource::OnPlane { plane, .. } => checked_link(plane, depth + 1)?,
         _ => {}
     }
     Ok(())

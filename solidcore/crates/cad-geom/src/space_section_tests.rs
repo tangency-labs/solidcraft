@@ -11,8 +11,9 @@ use crate::profile::Seg2Geom;
 use crate::sketch::plane_normal;
 use crate::space_section::{
     FrameRefusal, close_joints, farthest_off, frame_section, frame_spans, has_rational,
-    one_curve_runs, onto_plane, points_on_one_line, section_frame, section_in_frame, short_segment,
-    span_beziers, span_in_frame, span_part, span_parts, vector_area, vector_area_and_rounding,
+    one_curve_runs, onto_plane, onto_plane_along, points_on_one_line, section_frame,
+    section_in_frame, short_segment, span_beziers, span_in_frame, span_part, span_parts,
+    vector_area, vector_area_and_rounding,
 };
 use crate::vec_geom::{Vec2Geom as _, Vec3Geom as _};
 
@@ -1549,4 +1550,34 @@ fn a_short_line_a_joint_draws_to_nothing_is_found() {
     let mut kept = ring(1e-3);
     assert!(close_joints(&mut kept, 2e-5));
     assert_eq!(short_segment(&kept), None);
+}
+
+/// A quarter circle of radius 1 on XY, moved along Z onto the plane z = x + 3: every point keeps its
+/// x and y and lands at x + 3, with its weight. Along a direction in the plane nothing moves.
+#[test]
+fn a_rational_curve_moves_along_a_direction_onto_a_leaning_plane() {
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 3.0),
+        x: Vec3::new(half, 0.0, half),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let quarter = [
+        [1.0, 0.0, 0.0, 1.0],
+        [half, half, 0.0, half],
+        [0.0, 1.0, 0.0, 1.0],
+    ];
+    let mut moved = quarter;
+    assert!(onto_plane_along(
+        &mut moved,
+        &plane,
+        Vec3::new(0.0, 0.0, 2.0)
+    ));
+    for ([x, y, z, w], [x0, y0, _, w0]) in moved.into_iter().zip(quarter) {
+        assert!((x - x0).abs() < 1e-15 && (y - y0).abs() < 1e-15 && w == w0);
+        assert!((z / w - (x / w + 3.0)).abs() < 1e-14, "{z}");
+    }
+    let mut kept = quarter;
+    assert!(!onto_plane_along(&mut kept, &plane, plane.x));
+    assert_eq!(kept, quarter);
 }

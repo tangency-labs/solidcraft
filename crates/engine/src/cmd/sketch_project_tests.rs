@@ -10840,6 +10840,38 @@ fn project_to_surface_ray_checks_only_the_selected_half_of_a_circular_edge() {
     assert!(distance < 1e-5 && (point.y - 10.).abs() < 1e-5, "{point:?}");
 }
 
+/// A circle of radius 5 about (20, 0) on XY goes straight up to a construction plane 30 above, as
+/// one exact curve, and is there again when the design is saved and opened. A plane edge-on to the projection is refused, saying so.
+#[test]
+fn project_to_surface_lands_on_a_plane_and_reopens() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Src"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[20,0],"radius":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":30,"name":"Up"}));
+    let id = run(&mut s, "sketch.create3d", json!({}))["sketch"].as_u64().unwrap();
+    let cmd = "sketch.project_to_surface";
+    let sources = json!([{"sketch":"Src"}]);
+    let refused = s.execute(cmd, &json!({"sources":sources,"planes":["XZ"],"direction":"curve"})).unwrap_err().to_string();
+    assert!(refused.contains("edge-on"), "{refused}");
+    let unknown = s.execute(cmd, &json!({"sources":sources,"planes":["Nowhere"]})).unwrap_err().to_string();
+    assert!(unknown.contains("unknown plane"), "{unknown}");
+    let made = run(&mut s, cmd, json!({"sources":sources,"planes":["Up","Up"],"direction":"curve"}));
+    assert_eq!(made["links"].as_array().unwrap().len(), 1, "{made}");
+    run(&mut s, "sketch.finish", json!({}));
+    let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for model in [&s, &opened] {
+        let state = model.model.state();
+        let sketch = &state.sketch(id).unwrap().sketch;
+        assert!(!sketch.links[0].lost);
+        let [wire] = sketch.wires.as_slice() else { panic!("one closed curve") };
+        assert!(!wire.exact.is_empty());
+        for p in &wire.pts {
+            assert!((p.z - 30.0).abs() < 1e-9 && ((p.x - 20.0).det_hypot(p.y) - 5.0).abs() < 1e-9, "{p:?}");
+        }
+    }
+}
+
 #[test]
 fn project_to_surface_uses_a_model_edge_and_all_rims_of_a_face() {
     let mut s = Session::default();
