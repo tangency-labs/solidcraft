@@ -8050,7 +8050,7 @@ fn a_rod_through_a_ring_of_its_own_radius_builds_beside_the_seams() {
         let want = match op {
             Union => ring + PI * r * r * long - crescent,
             Subtract => ring - crescent,
-            _ => crescent,
+            BooleanOp::Intersect => crescent,
         };
         let got = body.map(|b| b.map(|b| (volume(&b), valid(&b))));
         let right = matches!(&got, Ok(Some((v, true))) if (v - want).abs() <= 1e-6 * crescent);
