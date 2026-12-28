@@ -547,6 +547,7 @@ pub mod timeline_2d;
 mod timeline_fold;
 mod timeline_folders;
 pub mod timeline_left;
+mod timeline_repair;
 mod timeline_scope;
 pub mod titlebar;
 pub mod tool_cursor;
@@ -1276,6 +1277,7 @@ pub struct SolveApp {
     /// that starts nothing (refused with a parameter or status error) puts it back (#10540).
     pub(crate) command_tab_before_start: Option<String>,
     pub(crate) timeline_playback: Option<timeline::Playback>,
+    pub(crate) timeline_repair: Option<timeline_repair::Editor>,
     /// A delete's check of what it takes with it or breaks, computing off the window thread
     /// ([`deferred::DeleteCheck`], #2678).
     pub delete_check: Option<deferred::DeleteCheck>,
@@ -1838,6 +1840,7 @@ impl SolveApp {
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
+            timeline_repair: None,
             delete_check: None,
             apply_off_thread: None,
             read_answers: None,
@@ -7427,6 +7430,7 @@ impl SolveApp {
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
+        timeline_repair::show(self, ui.ctx());
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());

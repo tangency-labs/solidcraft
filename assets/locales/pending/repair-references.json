@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.timeline.replace_reference": "Replace Reference",
+    "ui.reference.checking": "Checking references…",
+    "ui.reference.clear": "Clear replacement",
+    "ui.reference.help": "Select an input, pick a face or edge in the view and choose Use selection. Check the features to change, then preview.",
+    "ui.reference.interrupted": "The reference check stopped. Try again.",
+    "ui.reference.pick": "Pick one matching face or edge in the view.",
+    "ui.reference.use": "Use selection"
+  },
+  "ar": {
+    "cmd.timeline.replace_reference": "استبدال المرجع",
+    "ui.reference.checking": "جارٍ فحص المراجع…",
+    "ui.reference.clear": "مسح البديل",
+    "ui.reference.help": "حدّد مُدخلاً، ثم اختر وجهًا أو حافة في العرض واضغط على «استخدام التحديد». حدّد الميزات المراد تغييرها ثم عاين النتيجة.",
+    "ui.reference.interrupted": "توقف فحص المراجع. حاول مرة أخرى.",
+    "ui.reference.pick": "اختر وجهًا أو حافة واحدة مطابقة في العرض.",
+    "ui.reference.use": "استخدام التحديد"
+  },
+  "de": {
+    "cmd.timeline.replace_reference": "Referenz ersetzen",
+    "ui.reference.checking": "Referenzen werden geprüft…",
+    "ui.reference.clear": "Ersatz entfernen",
+    "ui.reference.help": "Wähle einen Eintrag und dann eine Fläche oder Kante in der Ansicht. Klicke auf „Auswahl übernehmen“, markiere die zu ändernden Elemente und öffne die Vorschau.",
+    "ui.reference.interrupted": "Die Prüfung wurde unterbrochen. Versuche es erneut.",
+    "ui.reference.pick": "Wähle genau eine passende Fläche oder Kante in der Ansicht.",
+    "ui.reference.use": "Auswahl übernehmen"
+  },
+  "he": {
+    "cmd.timeline.replace_reference": "החלפת הפניה",
+    "ui.reference.checking": "בדיקת הפניות…",
+    "ui.reference.clear": "ניקוי ההחלפה",
+    "ui.reference.help": "יש לבחור קלט, לבחור פאה או קצה בתצוגה וללחוץ על ״שימוש בבחירה״. יש לסמן את התכונות לשינוי ולעבור לתצוגה המקדימה.",
+    "ui.reference.interrupted": "בדיקת ההפניות נעצרה. יש לנסות שוב.",
+    "ui.reference.pick": "יש לבחור בתצוגה פאה או קצה מתאימים אחד בלבד.",
+    "ui.reference.use": "שימוש בבחירה"
+  },
+  "ja": {
+    "cmd.timeline.replace_reference": "参照を置換",
+    "ui.reference.checking": "参照を確認中…",
+    "ui.reference.clear": "置換先をクリア",
+    "ui.reference.help": "入力を選び、ビューで面またはエッジを選んで「選択を使用」を押します。変更するフィーチャーをチェックし、プレビューします。",
+    "ui.reference.interrupted": "参照の確認が中断されました。もう一度お試しください。",
+    "ui.reference.pick": "ビューで対応する面またはエッジを 1 つ選択してください。",
+    "ui.reference.use": "選択を使用"
+  },
+  "ko": {
+    "cmd.timeline.replace_reference": "참조 교체",
+    "ui.reference.checking": "참조 확인 중…",
+    "ui.reference.clear": "교체 대상 지우기",
+    "ui.reference.help": "입력을 선택하고 뷰에서 면이나 모서리를 고른 다음 ‘선택 항목 사용’을 누르세요. 변경할 피처를 체크하고 미리 보세요.",
+    "ui.reference.interrupted": "참조 확인이 중단되었습니다. 다시 시도하세요.",
+    "ui.reference.pick": "뷰에서 일치하는 면이나 모서리를 하나만 선택하세요.",
+    "ui.reference.use": "선택 항목 사용"
+  },
+  "vi": {
+    "cmd.timeline.replace_reference": "Thay thế tham chiếu",
+    "ui.reference.checking": "Đang kiểm tra tham chiếu…",
+    "ui.reference.clear": "Xóa lựa chọn thay thế",
+    "ui.reference.help": "Chọn một đầu vào, chọn mặt hoặc cạnh trong khung nhìn rồi nhấn Dùng lựa chọn. Đánh dấu các tính năng cần đổi rồi xem trước.",
+    "ui.reference.interrupted": "Quá trình kiểm tra tham chiếu đã dừng. Hãy thử lại.",
+    "ui.reference.pick": "Chọn một mặt hoặc cạnh phù hợp trong khung nhìn.",
+    "ui.reference.use": "Dùng lựa chọn"
+  },
+  "zh": {
+    "cmd.timeline.replace_reference": "替换引用",
+    "ui.reference.checking": "正在检查引用…",
+    "ui.reference.clear": "清除替换项",
+    "ui.reference.help": "选择一个输入，在视图中拾取一个面或一条边，然后点击“使用所选项”。勾选要更改的特征，然后预览。",
+    "ui.reference.interrupted": "引用检查已中断。请重试。",
+    "ui.reference.pick": "请在视图中拾取一个匹配的面或一条匹配的边。",
+    "ui.reference.use": "使用所选项"
+  }
+}

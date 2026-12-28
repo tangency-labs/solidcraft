@@ -339,6 +339,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.dialog = Some(d);
             }
         }
+        "ui.replaceReference" => {
+            if let Some(id) = id_of(p, "feature") {
+                crate::timeline_repair::open(app, id);
+            }
+        }
         "ui.editFeature" => {
             // `at`: the point of a fillet's or chamfer's face right-clicked in the view, which the
             // arrow and value box open beside (#32697).

@@ -21307,6 +21307,38 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     Ok(resolve_saved_picks(doc, st, f, edges, body)?.0)
 }
 
+/// The face slots a failed blend, shell or draft can no longer resolve in its input model.
+/// Keep the same name context and body scope as evaluation, but visit every slot, even after
+/// the first failure. A temporarily suppressed source can return with its original identity.
+pub fn lost_face_picks(doc: &Document, st: &ModelState, f: &Feature) -> Vec<usize> {
+    let faces = match &f.kind {
+        FeatureKind::Fillet { faces, .. } | FeatureKind::Shell { faces, .. } | FeatureKind::Draft { faces, .. } => faces,
+        _ => return Vec::new(),
+    };
+    let body = f.kind.face_body();
+    if body.is_some_and(|b| st.body(b).is_none() && suppressed_body_maker(doc, f, b).is_some()) {
+        return Vec::new();
+    }
+    let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    let _old = crate::old_cap_names::reading(&f.old_cap_names);
+    let mut lost = Vec::new();
+    for (i, pick) in faces.iter().enumerate() {
+        let found = match f.face_names.get(i).filter(|n| !n.is_empty()) {
+            Some(name) => {
+                crate::name_lookup::locate_face_on_body(st, body, name, pick.0).is_some()
+                    || !suppressed_edge_makers(doc, f, name).is_empty()
+            }
+            None => st.bodies.iter().any(|b| {
+                body.is_none_or(|n| b.name == n) && !b.body.is_mesh() && b.body.face_at_point(pick.0).ok().flatten().is_some()
+            }),
+        };
+        if !found {
+            lost.push(i);
+        }
+    }
+    lost
+}
+
 /// Where each corner setback of the fillet `f` is on the bodies in `st`, the model as it was
 /// before `f`, as its evaluation finds it: the vertex where the picked edges that met there meet
 /// now. `None` where they do not say, and the saved point stands. The Fillet editor shows and

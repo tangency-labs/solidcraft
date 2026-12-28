@@ -6940,7 +6940,9 @@ impl Session {
             }
         }
         // Before the first edit, while the model still is the one the design was saved with.
-        if spec.undoable {
+        // Reference repair settles legacy sections on the trial copy. A preview or a refused
+        // replacement must leave even a design with unsettled sections unchanged.
+        if spec.undoable && spec.id != "timeline.replace_reference" {
             cmd::old_sections::settle(self);
         }
         // Bodies are made with their names trimmed, so a command given one with its spaces finds it.

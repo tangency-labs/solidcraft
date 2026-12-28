@@ -1,5 +1,7 @@
 //! Undo/redo, the timeline, deletion and selection.
 
+mod repair;
+
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -271,6 +273,15 @@ pub static COMMANDS: &[CommandSpec] = &[
              failing?: converts a Fillet to a Chamfer or a Chamfer to a Fillet in place on the timeline, keeping its position, id, name, edges, \
              body, tangent_chain and size expression(s); refuses features that do not map one-to-one",
         ),
+    CommandSpec::new("timeline.replace_reference", "Replace Reference", crate::checked!("timeline.replace_reference", repair::replace))
+        .icon("edit")
+        .contract(&REPLACE_REFERENCE_CONTRACT)
+        .output(output_schema_for::<crate::schema::edit::ReplaceReferenceResult>)
+        .params(
+            "from: {feature: id|name, input: edges|faces|base, index: zero-based, name?: saved name}, to?: {body, face|edge: [x,y,z] mm, name?}, \
+             features?: [id|name], also?: [{from,to,features?}], dry_run?: bool. Omit to on a dry run to list uses. \
+             Fillet, Chamfer, Shell, Draft and face-based offset planes. Checks all selected uses before one edit. → uses, needs_pick, applied",
+        ),
     CommandSpec::new("timeline.inspect", "Inspect Feature", crate::checked!("timeline.inspect", inspect_feature))
         .icon("inspect")
         .noundo().read_only()
@@ -279,6 +290,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
          a fillet's and a chamfer's always give tangent_chain), position_now?: [x,y,z] (a hole placed by expressions or at one sketch point: where they place it now; definition's position keeps the point it was made at), \
+         lost_references?: [{input, index, kind, point, name, origin, body, component}] (failed blends, shells and drafts, zero-based), \
          pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
@@ -401,6 +413,7 @@ const DEPENDENTS_CONTRACT: TypedContract<TimelineDependentsParams> = TypedContra
 const SUPPRESS_CONTRACT: TypedContract<TimelineSuppressParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<TimelineEditParams> = TypedContract::new();
 const CONVERT_BLEND_CONTRACT: TypedContract<ConvertBlendParams> = TypedContract::new();
+const REPLACE_REFERENCE_CONTRACT: TypedContract<crate::schema::edit::ReplaceReferenceParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<TimelineInspectParams> = TypedContract::new();
 const GROUP_CONTRACT: TypedContract<TimelineGroupParams> = TypedContract::new();
 const UNGROUP_CONTRACT: TypedContract<TimelineUngroupParams> = TypedContract::new();
@@ -2693,6 +2706,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         definition: def,
         position_now,
         pick_names: has_pick_names.then_some(pick_names),
+        lost_references: if !rolled_back && !f.suppressed && r.is_some_and(|r| r.error.is_some()) { repair::lost(s, f) } else { None },
         omitted,
         inputs,
         error: r.and_then(|r| r.error.clone()),

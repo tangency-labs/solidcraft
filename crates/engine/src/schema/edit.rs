@@ -1114,6 +1114,85 @@ pub struct ListedFeature {
     pub component: u64,
 }
 
+/// A stored selection. Its index is zero based in the original input, including valid picks.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReferencePick {
+    pub input: String,
+    pub index: usize,
+    pub kind: String,
+    pub point: [f64; 3],
+    pub name: String,
+    pub origin: String,
+    pub body: Option<String>,
+    pub component: u64,
+}
+
+/// Select a saved reference by one of its uses. A supplied name guards against a stale slot.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceSource {
+    pub feature: FeatureRef,
+    pub input: String,
+    pub index: usize,
+    #[serde(default, deserialize_with = "present")]
+    pub name: Option<String>,
+}
+
+/// An explicit pick in mm. The kind and body must agree with the geometry in each input model.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceTarget {
+    pub body: String,
+    #[serde(default, deserialize_with = "present")]
+    pub face: Option<[f64; 3]>,
+    #[serde(default, deserialize_with = "present")]
+    pub edge: Option<[f64; 3]>,
+    #[serde(default, deserialize_with = "present")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReferenceChange {
+    pub from: ReferenceSource,
+    pub to: ReferenceTarget,
+    #[serde(default, deserialize_with = "present")]
+    pub features: Option<Vec<FeatureRef>>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceReferenceParams {
+    pub from: ReferenceSource,
+    /// Omit only on a dry run to list uses that need a pick.
+    #[serde(default, deserialize_with = "present")]
+    pub to: Option<ReferenceTarget>,
+    /// Explicit subset of the uses. Omit for all users of the same reference.
+    #[serde(default, deserialize_with = "present")]
+    pub features: Option<Vec<FeatureRef>>,
+    /// Further picks needed to repair several lost inputs together.
+    #[serde(default)]
+    pub also: Vec<ReferenceChange>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReferenceUse {
+    pub feature: u64,
+    pub name: String,
+    pub from: ReferencePick,
+    pub to: Option<ReferencePick>,
+    pub selected: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReplaceReferenceResult {
+    pub uses: Vec<ReferenceUse>,
+    pub needs_pick: bool,
+    pub applied: bool,
+}
+
 /// A feature as `timeline.inspect` describes it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FeatureInfo {
@@ -1140,6 +1219,9 @@ pub struct FeatureInfo {
     /// The names the feature follows its picked edges and faces by; left out when it stores none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pick_names: Option<PickNames>,
+    /// Every lost edge or face in input order for a failed fillet, chamfer, shell or draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost_references: Option<Vec<ReferencePick>>,
     /// Fields left out of `definition` for their size, with what each holds.
     pub omitted: Vec<OmittedField>,
     /// The named inputs `parameters.change` can also set.
@@ -2143,6 +2225,7 @@ mod tests {
         assert_keys(input_schema_for::<RedoParams>(), &[]);
         assert_keys(input_schema_for::<CheckpointParams>(), &["held", "internal"]);
         assert_keys(input_schema_for::<RestoreCheckpointParams>(), &["checkpoint", "expected_revision", "forget", "keep"]);
+        assert_keys(input_schema_for::<super::ReplaceReferenceParams>(), &["also", "dry_run", "features", "from", "to"]);
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
@@ -2417,6 +2500,26 @@ mod tests {
 
     fn issues(id: &str, p: Value) -> Vec<String> {
         crate::schema::issues(id, &p).into_iter().map(|i| i.message).collect()
+    }
+
+    #[test]
+    fn replace_reference_describes_its_dry_run_and_rejects_malformed_subsets() {
+        let id = "timeline.replace_reference";
+        let mut session = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        session.execute("solid.box", &json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        session.execute("solid.chamfer", &json!({"edges":[[20,0,10]],"body":"Block","distance":1,"name":"Bevel"})).unwrap();
+        let from = json!({"feature":"Bevel","input":"edges","index":0});
+        let query = json!({"from":from,"dry_run":true});
+        let reply = session.execute(id, &query).unwrap();
+        matches(output_schema_for::<super::ReplaceReferenceResult>(), id, &reply);
+        assert!(issues(id, query).is_empty());
+        for malformed in [
+            json!({"from":from,"features":null}),
+            json!({"from":from,"to":{"body":"Block","edge":[10,0]}}),
+            json!({"from":from,"also":[{"from":from}]}),
+        ] {
+            assert!(!issues(id, malformed).is_empty());
+        }
     }
 
     /// Every form of every command, run for real in Warn: each reply matches its output schema and

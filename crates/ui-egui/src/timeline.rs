@@ -896,6 +896,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if !refined_weld {
         let (edit, icon) = edit_label(TimelineKind::of(&feature.kind));
         v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
+        v.extend(crate::timeline_repair::menu(app, id).map(|item| rule.one(item)));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
         // Reuse the sketch menu's in-place edit, plane and colour entries with their selection rules.
@@ -6137,5 +6138,64 @@ mod tests {
         let disabled = entries.iter().find(|item| item.id == "solid.convert_blend").expect("disabled Convert to Fillet item");
         assert!(!disabled.enabled);
         assert!(disabled.tip.as_deref().is_some_and(|tip| tip.contains("distance-and-angle")));
+    }
+
+    #[test]
+    fn replace_reference_opens_from_history_and_the_browser_without_editing_the_design() {
+        use crate::context_menu::{Target, items, run_item};
+
+        let mut h = Harness::new();
+        let _lang = solidcraft_ui_text::scope("en");
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        let box_id = h.app.session.doc.features[0].id;
+        assert!(items(&h.app, &Target::Timeline { feature: box_id }).iter().all(|i| i.id != "ui.replaceReference"));
+        h.app.run("solid.fillet", json!({"edges":[[20,0,10]],"radius":1,"body":"Block"})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let before = h.app.session.doc.to_json();
+        for target in [Target::Timeline { feature: id }, Target::Feature { id }] {
+            let item = items(&h.app, &target).into_iter().find(|i| i.id == "ui.replaceReference").unwrap();
+            assert!(item.enabled);
+            assert_eq!(item.label, "Replace Reference");
+            run_item(&mut h.app, &item, egui::pos2(0.0, 0.0));
+            assert!(h.app.timeline_repair.take().is_some());
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+
+    #[test]
+    fn a_plane_replacement_previews_before_ok_and_cancel_keeps_the_old_pick() {
+        use crate::test_support::click;
+        use solidcraft_engine::{Sel, doc::naming};
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"First"})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":16,"corner":[60,0,0],"body_name":"Second"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":{"face":[20,15,10]},"offset":2,"name":"Seat"})).unwrap();
+        h.settle();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        let before = h.app.session.doc.to_json();
+        let state = h.app.session.model.state();
+        let index = naming::face_names(state.body("Second").unwrap()).iter().position(|name| name == "F2:+z").unwrap();
+        for action in ["dialog:cancel", "dialog:ok"] {
+            crate::timeline_repair::open(&mut h.app, id);
+            h.app.session.selection = vec![Sel::Face { body: "Second".into(), index, point: cad_values::Vec3::new(80.0, 15.0, 16.0) }];
+            h.frames(3);
+            click(&mut h, "reference:use_selection");
+            h.frames(2);
+            click(&mut h, "dialog:ok");
+            h.frames(3);
+            assert_eq!(h.app.session.doc.to_json(), before);
+            click(&mut h, action);
+            h.settle();
+            assert!(h.app.timeline_repair.is_none());
+            if action == "dialog:cancel" {
+                assert_eq!(h.app.session.doc.to_json(), before);
+            }
+        }
+        assert_eq!(h.app.session.reference_inputs(id)[0].name, "F2:+z");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), before);
     }
 }

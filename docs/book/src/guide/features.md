@@ -1017,6 +1017,47 @@ after a parameter or the sketch changed.
 `missing` lists the ids that name no feature. The list takes ids only, not names, because a name
 is looked up in the active component.
 
+**Replace Reference** changes a picked face or edge. Right-click a fillet, chamfer, shell,
+draft or face-based offset plane in the history or Browser. Select the input to change, pick
+a replacement in the view and choose **Use selection**. The checkboxes choose which features
+will follow it. Repeat for other missing picks, then choose **Preview**. Check the old and new
+references for each feature before pressing **OK**. **Cancel** leaves the design alone.
+One **Undo** takes back the whole edit.
+
+A failed Fillet, Chamfer, Shell or Draft reports `lost_references` in `timeline.inspect`.
+Each entry gives the input (`edges` or `faces`), its zero-based index in that input, the kind,
+last point in mm, saved name, origin, body when recorded and component. A temporarily
+suppressed source does not count as lost. A failure unrelated to missing picks can give
+an empty list.
+
+For example, Seat, Gage and Control are offset planes on the same top face. To change only
+Seat and Gage to a top face on a second box, first check the uses and then preview the edit.
+
+```json
+[
+  {"command":"timeline.replace_reference","params":{
+    "from":{"feature":"Seat","input":"base","index":0},"dry_run":true}},
+  {"command":"timeline.replace_reference","params":{
+    "from":{"feature":"Seat","input":"base","index":0},
+    "to":{"body":"Second","face":[80,15,16]},"features":["Seat","Gage"],"dry_run":true}}
+]
+```
+
+With no `to`, a dry run reports `needs_pick` and lists the uses without choosing a target.
+With a target it checks the rebuild. Repeat the second call without `dry_run` to apply it.
+Omit `features` to change every supported use of the same reference. Each entry in `uses`
+shows the feature, whether it was selected, the original pick and any proposed pick.
+For an edge, give `edge` instead of `face`. An optional `name` on either end requires that exact
+saved or picked name. To repair several inputs together, put the additional changes in
+`also`, each with its own `from`, `to` and optional `features`. If a selected feature refuses a
+change, the command names it and commits none of the changes.
+
+Pick a point inside a single face or edge on the body before the feature. Blends, shells and
+drafts keep the original body. An offset plane can move to another planar face in the same
+definition. Work at the end of the history in the owning definition, outside a sketch and
+without an active occurrence. This edit does not replace a whole body, sheet, sketch,
+construction plane or sketch curve, or compare earlier checkpoints.
+
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of
 `sheet.convert`), a script can give the face's name instead, as `model.faces` lists it:
