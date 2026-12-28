@@ -1,1 +1,0 @@
-boolean: a wall within the tolerance band beside a face's seam is one line with the seam, in either operand (#41283)
