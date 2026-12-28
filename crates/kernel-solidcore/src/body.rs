@@ -677,6 +677,14 @@ impl<T> Default for Remembered<T> {
     }
 }
 
+impl<T> Remembered<T> {
+    /// What is kept now, in a list of its own: the same allocations, not copies.
+    fn share(&self) -> Self {
+        let made = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Remembered { made: std::sync::Mutex::new(made), making: std::sync::Mutex::new(Vec::new()) }
+    }
+}
+
 impl<T> std::ops::Deref for Remembered<T> {
     type Target = std::sync::Mutex<Vec<((u64, u64), std::sync::Arc<T>)>>;
     fn deref(&self) -> &Self::Target {
@@ -726,6 +734,20 @@ fn remembered<T>(kept: &Remembered<T>, t: &MeshTolerance, make: impl FnOnce() ->
     Ok(m)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// Plans solidcore made on this thread, not those found kept ([`plans_made`]).
+    static PLANS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Run `f`; its answer and how many times it had a body planned on this thread.
+#[cfg(test)]
+pub(crate) fn plans_made<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = PLANS_MADE.with(std::cell::Cell::get);
+    let answer = f();
+    (answer, PLANS_MADE.with(std::cell::Cell::get) - before)
+}
+
 /// The display mesh of a body that several placed copies show (see `Body::display_of`): the
 /// body, and its mesh and plan once made.
 #[derive(Debug)]
@@ -736,8 +758,11 @@ pub(crate) struct SharedDisplay {
 }
 
 impl SharedDisplay {
+    /// The display of `original`, starting from the plans it keeps ([`Body::keeping_plans`]): an
+    /// imported part placed many times is drawn from the plan its import's check made.
     pub(crate) fn new(original: Body) -> Self {
-        SharedDisplay { original: Body { display_of: None, meshes: None, ..original }, meshes: Remembered::default(), plans: Remembered::default() }
+        let plans = original.memo().and_then(|memo| memo.plans.as_ref()).map(Remembered::share).unwrap_or_default();
+        SharedDisplay { original: Body { display_of: None, meshes: None, ..original }, meshes: Remembered::default(), plans }
     }
 
     /// The original's mesh at `t`. When its plan at `t` is made already (the viewport asks for
@@ -1302,6 +1327,20 @@ impl Body {
         Ok(Body::made(Body::bare(solid_record(record)?, None).with_unchecked_faces(fast)))
     }
 
+    /// This body, just made from `operands`, holding the geometry it kept from them once with
+    /// them ([`Brep::share_geometry_with`]): each step of a feature chain then costs what it
+    /// changed, not the whole body again. Only ready records are read, so none is made for this.
+    pub(crate) fn sharing_geometry_with(mut self, operands: &[&Body]) -> Body {
+        if let RecordCell::Ready(record) = &mut self.record
+            && let Some(record) = std::sync::Arc::get_mut(record)
+        {
+            let ready = |b: &&Body| matches!(b.record, RecordCell::Ready(_));
+            let sources: Vec<&Brep> = operands.iter().copied().filter(ready).map(|b| &**b.kernel_record()).collect();
+            record.share_geometry_with(&sources);
+        }
+        self
+    }
+
     /// A body solidcore made, as the build keeps it: itself, or held by the loopback kernel
     /// when a build with it asks for it ([`crate::loopback`]).
     #[cfg(feature = "backend-loopback")]
@@ -1653,7 +1692,11 @@ impl Body {
             .map(|l| match l {
                 Loop::Edges { edges } => edges
                     .iter()
-                    .map(|e| solidcraft_kernel_api::body_values::UsePcurve { edge: e.edge, forward: e.forward, pcurve: e.pcurve.clone() })
+                    .map(|e| solidcraft_kernel_api::body_values::UsePcurve {
+                        edge: e.edge,
+                        forward: e.forward,
+                        pcurve: e.pcurve.clone().into_inner(),
+                    })
                     .collect(),
                 Loop::Vertex { .. } => Vec::new(),
             })
@@ -1700,7 +1743,11 @@ impl Body {
         match self.held_item_answer("face exact", face, crate::topology::Numbering::face_id, |b, id| b.face_exact(id)) {
             Err(()) => None,
             Ok(Some(exact)) => Some(exact),
-            Ok(None) => self.record().faces.get(face).map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.clone() }),
+            Ok(None) => self
+                .record()
+                .faces
+                .get(face)
+                .map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.as_deref().cloned() }),
         }
     }
 
@@ -1808,7 +1855,7 @@ impl Body {
             regions: Vec::new(),
             shells: Vec::new(),
             faces,
-            edges: vec![brep::Edge { curve, nurbs: form, interval, vertices: ends, tolerance, uses }],
+            edges: vec![brep::Edge { curve, nurbs: form.map(Into::into), interval, vertices: ends, tolerance, uses }],
             vertices,
         })
     }
@@ -4273,6 +4320,8 @@ impl Body {
         {
             return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t).map(MadePlan::new))?.plan.transformed(m));
         }
+        #[cfg(test)]
+        PLANS_MADE.with(|n| n.set(n.get() + 1));
         let size = self.size();
         let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
         // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
@@ -4637,6 +4686,16 @@ impl Body {
     /// that read only the points (picking an edge, its ends), which run on every pick.
     pub fn edge_polylines(&self, tol: f64) -> Result<Vec<Vec<Vec3>>> {
         self.each_edge(tol, |_, _, points| points)
+    }
+
+    /// Edge `edge` (its index in the record) as the polyline the mesher draws it by at `t`, without
+    /// sampling the body's other edges: its own curve's points, its ends at its vertices. A face
+    /// too crowded for `t` can have it drawn by fewer points in the mesh.
+    #[track_caller]
+    pub fn edge_polyline(&self, edge: usize, t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        self.require_brep("an edge's polyline")?;
+        let points = solidcore_tess::edge_curve_points(self.record(), edge, *t, self.size()).map_err(crate::tess_error)?;
+        Ok(points.into_iter().map(Into::into).collect())
     }
 
     /// Each edge's two ends, in record order: the first and last points of its
@@ -6929,6 +6988,12 @@ enum EdgeCurveForm {
 }
 
 impl EdgeCurve {
+    /// Wrap a `HeldCurve` directly for unit tests.
+    #[cfg(test)]
+    pub(crate) fn from_held(curve: Box<dyn solidcraft_kernel_api::HeldCurve>) -> Self {
+        Self(EdgeCurveForm::Held(curve))
+    }
+
     /// The edge's parameter range, from its start vertex to its end vertex.
     pub fn interval(&self) -> [f64; 2] {
         match &self.0 {
@@ -7020,13 +7085,13 @@ impl EdgeCurve {
 
 /// Record edge `e`'s curve exactly, in the exchange form.
 fn edge_exact_of(e: &brep::Edge) -> solidcraft_kernel_api::EdgeExact {
-    solidcraft_kernel_api::EdgeExact { curve: e.curve.clone(), form: e.nurbs.clone(), interval: e.interval }
+    solidcraft_kernel_api::EdgeExact { curve: e.curve.clone(), form: e.nurbs.as_deref().cloned(), interval: e.interval }
 }
 
 /// An edge on `exact`'s curve alone (no vertices, no uses), for reading points along it.
 fn edge_of_exact(exact: solidcraft_kernel_api::EdgeExact) -> brep::Edge {
     let solidcraft_kernel_api::EdgeExact { curve, form, interval } = exact;
-    brep::Edge { curve, nurbs: form, interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
+    brep::Edge { curve, nurbs: form.map(Into::into), interval, vertices: [0, 0], tolerance: 0.0, uses: Vec::new() }
 }
 
 /// The kind of record edge `e`, by its curve's label ([`EdgeCurveKind`]).
