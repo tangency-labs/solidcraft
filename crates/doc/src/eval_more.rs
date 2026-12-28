@@ -118,13 +118,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                             solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed, &|off| {
                                 profiles_named(ss, &drawn, &regions, off)
                             })?;
-                        // Each piece is what the slab between the face's offsets kept of a
-                        // prism: its faces from the slab (operand 1) are its floor.
-                        let floors: Option<Vec<Vec<bool>>> = if *deboss {
-                            pieces.iter().map(|p| tool_faces(p, |o| matches!(o, FaceOrigin::Face { operand: 1, .. }))).collect()
-                        } else {
-                            None
-                        };
+                        // A piece's faces from the slab between the face's offsets are its floor.
+                        let (pieces, floors): (Vec<Body>, Vec<_>) = pieces.into_iter().map(|p| (p.body, p.from_slab)).unzip();
+                        let floors: Option<Vec<Vec<bool>>> = if *deboss { floors.into_iter().collect() } else { None };
                         let (cut, floors) = apply_emboss_pieces(mb.traced(), pieces, signed, floors)?;
                         if floors.is_some_and(|floors| floor_left(&[cut.lineage.as_ref()], &floors) == Some(false)) {
                             append_warning(warning, deboss_through_note(&mb.name, d));

@@ -8490,6 +8490,47 @@ fn a_deboss_that_goes_right_through_the_body_says_so() {
     }
 }
 
+/// A profile projected onto a ball, a cone or a torus meets the face twice, front and back, and the
+/// nearer piece alone is sunk. The recess it leaves is no opening, at any depth (#42753); through the
+/// wall of a hollow ball it is one, and says so.
+#[test]
+fn a_deboss_on_a_face_the_profile_meets_twice_says_it_goes_through_only_when_it_does() {
+    let ball = json!({"diameter": 50, "body_name": "Part"});
+    let cone = json!({"diameter": 60, "top_diameter": 30, "height": 40, "body_name": "Part"});
+    let torus = json!({"major": 35, "minor": 12, "body_name": "Part"});
+    for (command, params, hollow, at, depth, through) in [
+        ("solid.sphere", &ball, false, [25.0, 0.0, 0.0], 0.5, false),
+        ("solid.sphere", &ball, false, [25.0, 0.0, 0.0], 2.0, false),
+        ("solid.cone", &cone, false, [22.5, 0.0, 20.0], 2.0, false),
+        ("solid.torus", &torus, false, [47.0, 0.0, 0.0], 2.0, false),
+        ("solid.sphere", &ball, true, [25.0, 0.0, 0.0], 2.0, false),
+        ("solid.sphere", &ball, true, [25.0, 0.0, 0.0], 6.0, true),
+    ] {
+        for profiles in [1, 2] {
+            let mut s = Session::default();
+            run(&mut s, command, params.clone());
+            if hollow {
+                run(&mut s, "solid.sphere", json!({"diameter": 42, "operation": "cut"}));
+            }
+            run(&mut s, "construct.plane.tangent", json!({"face": {"face": at}, "name": "Touching"}));
+            run(&mut s, "sketch.create", json!({"plane": "Touching", "name": "Logo"}));
+            for k in 0..profiles {
+                let x = 5.0 * k as f64;
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x - 2.0, -2], "p1": [x + 1.0, 2]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let before = volume(&mut s);
+            let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": depth, "mode": "deboss", "face": at}));
+            let what = format!("{command} hollow={hollow} depth={depth} profiles={profiles}: {reply}");
+            assert_eq!(reply["warning"].as_str().is_some_and(|w| w.contains("the deboss cuts through `Part`")), through, "{what}");
+            assert!(through || reply["warning"].is_null(), "{what}");
+            // 12 mm2 a profile, straight down through the 4 mm wall or to the floor, to a tenth.
+            let sunk = before - volume(&mut s);
+            assert!(rel(sunk, 12.0 * f64::from(profiles) * f64::min(depth, 4.0)) < 0.1, "{sunk} mm3, {what}");
+        }
+    }
+}
+
 /// #23375, #34357: an Emboss whose raised piece stands apart from the body it joins (the Emboss
 /// window sends the shown body A when B, under the profile, is hidden) would leave A in two
 /// pieces, so it is refused, saying so; A is unchanged. A Deboss there keeps its own "changed
