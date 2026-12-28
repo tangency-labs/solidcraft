@@ -29391,6 +29391,165 @@ fn a_shell_with_thin_hollows_or_none_is_not_taken_for_one_that_lost_its_own() {
     shelled(&b, hollow - PI * 9.0 * 8.0, "a boss that stays solid");
 }
 
+/// A cone about z from the origin, less a hole along x through it.
+struct HoledCone {
+    /// The radius at the bottom, the radius at the top, and the height.
+    cone: [f64; 3],
+    /// The hole's axis, as its y and z, and its radius.
+    hole: [f64; 3],
+}
+
+impl HoledCone {
+    fn body(&self) -> Body {
+        let [low, high, h] = self.cone;
+        let [y, z, r] = self.hole;
+        let cone = crate::make_cone([0.0; 3], low, high, h).unwrap();
+        let drill = make_cylinder([0.0; 3], r, 4.0 * low).unwrap();
+        // the drill's axis turned from z to x
+        drill
+            .transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-2.0 * low, y, z, 1.0],
+            ])
+            .unwrap();
+        crate::boolean::boolean(cone, drill, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The volume between the heights `from` and `to` of what lies `t` or more inside the cone's
+    /// side and `t` or more outside the hole: at each height a disc less a strip across it. Every
+    /// stretch between two heights where a slice starts or ends is summed by midpoints over
+    /// `z = middle - half cos u`, which is smooth where a chord grows from nothing.
+    #[allow(clippy::disallowed_methods)] // closed-form oracle
+    fn inside(&self, t: f64, from: f64, to: f64) -> f64 {
+        let [low, high, h] = self.cone;
+        let [y, z, r] = self.hole;
+        let slope = (low - high) / h;
+        let in_from_side = t * (1.0 + slope * slope).sqrt();
+        let slice = |at: f64| {
+            let disc = low - slope * at - in_from_side;
+            if disc <= 0.0 {
+                return 0.0;
+            }
+            let half = ((r + t).powi(2) - (at - z).powi(2)).max(0.0).sqrt();
+            // twice the area of the disc below `x`, less the half below its middle
+            let below = |x: f64| {
+                let x = x.clamp(-disc, disc);
+                x * (disc * disc - x * x).max(0.0).sqrt() + disc * disc * det::asin(x / disc)
+            };
+            PI * disc * disc - (below(y + half) - below(y - half))
+        };
+        let mut ends = vec![from, to, z - r - t, z + r + t, (low - in_from_side) / slope];
+        ends.iter_mut().for_each(|e| *e = e.clamp(from, to));
+        ends.sort_by(f64::total_cmp);
+        let steps = 4000_u32;
+        ends.windows(2)
+            .map(|e| {
+                let (middle, half) = (0.5 * (e[0] + e[1]), 0.5 * (e[1] - e[0]));
+                let sum: f64 = (0..steps)
+                    .map(|i| {
+                        let (sin, cos) = det::sin_cos((f64::from(i) + 0.5) * PI / f64::from(steps));
+                        slice(middle - half * cos) * sin
+                    })
+                    .sum();
+                sum * half * PI / f64::from(steps)
+            })
+            .sum()
+    }
+}
+
+/// solidcraft#43193: a cone with a hole across it, shelled inward. The wall round the hole parts the
+/// hollow, and where one of its pockets did not close, the shell came out wrong and sound:
+///
+/// - without that pocket, as the closed cone here with one of its two pockets of 8.888;
+/// - or, open at the top, with the part of the cone's own hollow that lies inside the hole's wall in
+///   its place. The cone of 14 and 6 with a wall of 7 lost 78.426 where 0.005 is right.
+///
+/// Such a shell is right or refused; the others of these cones are built. What is right is a sum
+/// over thin slices.
+#[test]
+fn a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused() {
+    all_fixes();
+    let small = HoledCone {
+        cone: [14.0, 6.0, 18.0],
+        hole: [-3.0, 7.0, 0.6],
+    };
+    let large = HoledCone {
+        cone: [20.0, 9.0, 26.0],
+        hole: [-4.5, 10.0, 1.0],
+    };
+    let part = |cone, hole| HoledCone { cone, hole };
+    let shells: [(&HoledCone, bool, &[f64], bool); 9] = [
+        (&small, true, &[1.0, 2.0], true),
+        (&small, true, &[7.0, 7.05], false),
+        (&large, true, &[10.4], false),
+        // the region inside the hole's wall in place of the hollow above it
+        (
+            &part([41.1, 23.4, 48.6], [0.0, 15.8, 3.1]),
+            true,
+            &[21.0],
+            false,
+        ),
+        (
+            &part([35.5, 17.2, 40.2], [-5.6, 15.7, 5.4]),
+            true,
+            &[15.6],
+            false,
+        ),
+        // one of two pockets beside the hole
+        (
+            &part([47.3, 34.1, 90.3], [0.0, 28.4, 3.1]),
+            false,
+            &[29.6],
+            false,
+        ),
+        (
+            &part([35.6, 16.9, 40.5], [-9.2, 19.5, 4.1]),
+            true,
+            &[15.5],
+            false,
+        ),
+        // a small pocket beside a large one
+        (
+            &part([178.5, 74.4, 265.8], [-11.6, 150.8, 22.0]),
+            true,
+            &[73.4],
+            false,
+        ),
+        (
+            &part([37.7, 13.4, 42.5], [-1.8, 25.0, 3.2]),
+            true,
+            &[11.7],
+            false,
+        ),
+    ];
+    for (holed, open, walls, built) in shells {
+        for &t in walls {
+            let what = format!("cone {:?}, hole {:?}, wall {t}", holed.cone, holed.hole);
+            let b = holed.body();
+            let h = holed.cone[2];
+            let solid = holed.inside(0.0, 0.0, h);
+            assert!(rel(volume(&b), solid) < 1e-6, "{what}: {solid}");
+            let o = order(&b);
+            let top = face(&b, &o, |x| (x.min.z - h).abs() < 1e-6);
+            let picked = if open { vec![top] } else { Vec::new() };
+            if let Err(e) = shell(&b, &o, &picked, -t) {
+                assert!(!built, "{what}: {e}");
+                continue;
+            }
+            let hollow = holed.inside(t, t, if open { h } else { h - t });
+            let got = volume(&b);
+            assert!(
+                rel(got, solid - hollow) < 1e-6,
+                "{what}: {got}, hollow {hollow}"
+            );
+        }
+    }
+}
+
 /// solidcraft#41765: the fillet at a boss's foot comes along whole where a slot from its side cuts
 /// it, whatever the slot's width. The boss's seam parts the fillet, and at a half width from 2.3 to
 /// 2.9 the slot cut one of the two pieces off the boss: a scrap beside the flat, which was read as

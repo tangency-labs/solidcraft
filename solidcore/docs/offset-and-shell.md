@@ -765,6 +765,16 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   are asked only until one lies in the hollow), and one so narrow beside the wall that some wall
   run on holds every point in it
   (`a_shell_never_comes_out_without_its_main_hollow`, `solidcore-ops/src/offset/tests.rs`).
+  A hole across a part does both: its wall cuts the hollow into pockets, and where one of them does
+  not close, a pocket beside it or the region on the wrong side of the hole's inset is kept
+  (solidcraft#43193). So two more questions follow. The pieces the merge dropped are looked behind
+  (`cavity::hollow_lost_behind_a_piece`), a hundredth and three thousandths of the wall further in,
+  under the same rule as beside the walls. And the hollow of a shell with an open face may not run
+  into a wall (`cavity::reaches_into_a_wall`): a point inside each of its faces is a tenth of the
+  wall or less short of it. Only an open shell can keep such a region, as `remove_excess_faces`
+  passes it by
+  (`a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused`,
+  `solidcore-ops/src/offset/tests.rs`).
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex

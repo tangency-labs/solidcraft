@@ -31,7 +31,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{
-    closest_to_members, closest_to_points, face_classify_uv, face_normal_at_uv,
+    closest_to_members, closest_to_points, face_bounding_box, face_classify_uv, face_normal_at_uv,
     face_parameters_at_point, Probe,
 };
 use crate::query::brep::{evaluate_surface_normal, BrepClassifier};
@@ -374,6 +374,181 @@ pub(super) fn hollow_lost_beside_a_wall(
         if solid.len() >= SAMPLED_WALLS || i + 1 == walls.len() {
             let tried = std::mem::take(&mut solid);
             if !clear_of_walls(kernel, &mut read, &walls, &[], tried, clear, margin)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// (not upstream, solidcraft#43193) How far, in walls, [`hollow_lost_behind_a_piece`] steps off a
+/// dropped piece into the hollow it bounded: a pocket too narrow for the first can hold the second.
+const BEHIND_A_PIECE: [f64; 2] = [1e-2, 3.0 * LEAST_HOLLOW];
+
+/// (not upstream, solidcraft#43193) How much of the wall a point of a hollow must lack for
+/// [`reaches_into_a_wall`]. A hollow made loosely lacks a few tolerances, one that ran into a wall
+/// a good part of it.
+const INTO_THE_WALL: f64 = 0.1;
+
+/// (not upstream, solidcraft#43193) Whether the inset of `body` by `wall` that keeps the regions
+/// `cavity` left solid what lies behind one of the `dropped` points, those of the pieces the merge
+/// made and did not keep ([`crate::offset::wall_room::piece_points`]).
+///
+/// The wall round a hole across a part can cut the hollow into pockets. Where one of them does not
+/// close, its pieces are dropped, and another region that closed hides the loss.
+/// [`hollow_lost_beside_a_wall`] asks the walls' own points only until one lies in some hollow, and
+/// [`solid_where_hollow`] lets every point pass that lies near an opening behind a wall leaning over
+/// it. Here the points are where the loss is: a dropped piece the wall behind one of the walls, a
+/// step further in. They count under the first one's rule: no wall holds them, however far it runs
+/// on ([`past_whole_walls`]). A pocket thinner than [`BEHIND_A_PIECE`] can still pass.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`].
+pub(super) fn hollow_lost_behind_a_piece(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    cavity: &Brep,
+    dropped: &[Point3],
+) -> Result<bool> {
+    if dropped.is_empty() || !(wall.is_finite() && wall > 0.0) {
+        return Ok(false);
+    }
+    let least = CLEAR
+        * fit
+            .max(largest_tolerance(body)?)
+            .max(largest_tolerance(cavity)?);
+    let mut walls = bp1::faces(body, None)?;
+    walls.retain(|f| !open.contains(f));
+    let Some(whole) = whole_walls(kernel, body, &walls)? else {
+        return Ok(false);
+    };
+    let mut read = body.clone_standing_for_self()?;
+    let cavity_zone = brep_zone_tol_3d(kernel, cavity, SmallTopoType::NormalSize);
+    let body_zone = brep_zone_tol_3d(kernel, body, SmallTopoType::NormalSize);
+    let mut in_cavity = BrepClassifier::of_brep(cavity);
+    let mut in_body = BrepClassifier::of_brep(body);
+    for part in BEHIND_A_PIECE {
+        let step = part * wall;
+        let margin = 0.5 * step;
+        if !least.is_finite() || margin < least {
+            break;
+        }
+        let mut solid = Vec::new();
+        for &on_piece in dropped {
+            kernel.check_cancelled(OP_SOLID)?;
+            for (on, out) in &whole {
+                if (out * on.signed_distance(on_piece) + wall).abs() > least {
+                    continue;
+                }
+                let Ok(outward) = (growth(on, on_piece) * *out).unitize() else {
+                    continue;
+                };
+                let p = on_piece - outward * step;
+                if past_whole_walls(&whole, p, wall + margin, margin)
+                    && material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
+                    && solid_beside(kernel, &mut in_cavity, cavity_zone, p, margin)?
+                    && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
+                {
+                    solid.push(p);
+                }
+            }
+        }
+        let clear = wall + margin;
+        if !clear_of_walls(kernel, &mut read, &walls, &[], solid, clear, margin)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// (not upstream, solidcraft#43193) Whether the hollow `cavity` of an inward shell of `body` by
+/// `wall`, the faces `open` left open, runs into the wall: a point inside one of its faces lies
+/// nearer to a wall than [`INTO_THE_WALL`] allows.
+///
+/// The offsets of the walls part the inside of the body into regions, and the hollow is the one
+/// they all lie in front of. Where a pocket of it does not close, the region on the wrong side of a
+/// hole's offset can be the only one that did, and it is kept: the hollow then runs up to the hole,
+/// or through it. A closed shell loses such faces before
+/// (`OffsetExecutive::remove_excess_faces`), one with an open face does not.
+///
+/// The whole surfaces of the walls, then the boxes of their faces, leave few to be measured. A body
+/// with a wall on a surface other than those of [`whole_walls`] is not judged, nor is a point whose
+/// nearest one is on an edge the wall shares with an open face: past a wall that runs smoothly into
+/// an opening the hollow ends square to it, and may be nearer.
+///
+/// # Errors
+///
+/// Those of the copies, the topology queries and the cancel token.
+pub(super) fn reaches_into_a_wall(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    cavity: &Brep,
+) -> Result<bool> {
+    if open.is_empty() || !(wall.is_finite() && wall > 0.0) {
+        return Ok(false);
+    }
+    let mut walls = bp1::faces(body, None)?;
+    walls.retain(|f| !open.contains(f));
+    let Some(whole) = whole_walls(kernel, body, &walls)? else {
+        return Ok(false);
+    };
+    let near = wall * (1.0 - INTO_THE_WALL);
+    let margin = CLEAR * largest_tolerance(body)?.max(largest_tolerance(cavity)?);
+    let mut boxes = Vec::new();
+    for &g in &walls {
+        boxes.push(ignored(face_bounding_box(kernel, body, g, false))?);
+    }
+    let rims = open_rims(body, &walls, open)?;
+    let mut read = body.clone_standing_for_self()?;
+    let mut hollow = cavity.clone_standing_for_self()?;
+    for f in bp1::faces(cavity, None)? {
+        kernel.check_cancelled(OP_SOLID)?;
+        let Some(p) = ignored(face::calculate_an_internal_point(kernel, &mut hollow, f))? else {
+            continue;
+        };
+        for ((&g, (on, out)), bx) in walls.iter().zip(&whole).zip(&boxes) {
+            // (as far in front of the surface as behind it: a face cannot be nearer than that)
+            if (out * on.signed_distance(p)).abs() >= near {
+                continue;
+            }
+            let Some(bx) = bx else {
+                continue;
+            };
+            let (lo, hi) = (bx.min(), bx.max());
+            let nearest_there = Point3::new(
+                p.x.max(lo.x).min(hi.x),
+                p.y.max(lo.y).min(hi.y),
+                p.z.max(lo.z).min(hi.z),
+            );
+            if p.distance(nearest_there) >= near {
+                continue;
+            }
+            let Some((distance, foot)) = nearest(kernel, &mut read, g, p)? else {
+                continue;
+            };
+            if distance >= near {
+                continue;
+            }
+            let shared: Vec<EdgeId> = rims.iter().filter(|r| r.0 == g).map(|r| r.1).collect();
+            let at_rim = !shared.is_empty() && {
+                let (id, probe) = (BrepId::from_index(0), Probe::Point(foot));
+                ignored(closest_to_members(
+                    kernel,
+                    &mut read,
+                    id,
+                    &[],
+                    &shared,
+                    probe,
+                ))?
+                .is_none_or(|rim| rim.distance <= margin)
+            };
+            if !at_rim {
                 return Ok(true);
             }
         }
