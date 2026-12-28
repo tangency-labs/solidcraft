@@ -4272,6 +4272,69 @@ fn a_cancelled_paste_new_changes_nothing() {
     assert_eq!(h.app.session.doc.features.len(), 2 * doc.features.len(), "{:?}", status(&h));
 }
 
+/// One of two copies cancelled by its own row is not said to be pasted: only the other one is.
+#[test]
+fn a_paste_new_says_only_the_copies_that_landed() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h);
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let left = format!("history:{}", h.app.deferred.as_ref().unwrap().serial);
+    crate::operations::cancel(&mut h.app, &left).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before.len() + 1, "{:?}", status(&h));
+    assert_eq!(status(&h), Some(("Pasted a new copy of Right:1".into(), false)));
+    assert_eq!((h.app.session.selection.len(), h.app.pastes.len()), (1, 0));
+}
+
+/// An empty design that a paste is computing for, and the paste of the body Alpha into it, held
+/// until the returned sender goes.
+fn paste_on_its_way_into_an_empty_design() -> (Harness, std::sync::mpsc::Sender<()>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 5, "height": 6, "body_name": "Alpha"})).unwrap();
+    let copy = std::sync::Arc::new(solidcraft_engine::ForeignCopy::of(&other, vec!["Alpha".into()], Vec::new()).unwrap());
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let release = hold_work(&mut h);
+    let params = json!({"component": 0, "component_path": [], "placement": "world"});
+    assert!(crate::paste_job::foreign(&mut h.app, copy, params, Vec::new()));
+    (h, release)
+}
+
+/// A design opened while a paste computes for the empty one gets a tab of its own: in the empty
+/// one's place it would take the bodies that were asked for there.
+#[test]
+fn a_design_opened_during_a_paste_does_not_take_its_bodies() {
+    let (mut h, release) = paste_on_its_way_into_an_empty_design();
+    let mut opened = solidcraft_engine_app::session();
+    opened.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "body_name": "Opened"})).unwrap();
+    let tabs = h.app.docs.count();
+    assert!(crate::documents::adopt(&mut h.app, opened));
+    assert_eq!(h.app.docs.count(), tabs + 1);
+    drop(release);
+    h.frames(5);
+    let bodies = |h: &Harness| -> Vec<String> { h.app.session.model.state().bodies.iter().map(|b| b.name.to_string()).collect() };
+    assert_eq!(bodies(&h), ["Opened"]);
+    crate::documents::switch(&mut h.app, 0);
+    until_settled(&mut h);
+    assert_eq!(bodies(&h), ["Alpha"], "{:?}", status(&h));
+}
+
+/// Bodies pasted into a browser group that went meanwhile are in, and the message says that they
+/// are not in the group.
+#[test]
+fn a_paste_into_a_group_that_went_says_so() {
+    let (mut h, release) = paste_on_its_way_into_an_empty_design();
+    assert!(crate::paste_job::then_group(&mut h.app, None, json!({"component": 0, "folder": "bodies", "group": 987_654})));
+    drop(release);
+    until_settled(&mut h);
+    let said = status(&h).expect("a message");
+    assert!(said.0.starts_with("Pasted Alpha as imported bodies") && said.0.contains("but not into the group") && said.1, "{said:?}");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
 /// Bodies copied in another design come in beside the window too, are selected, and go into the
 /// browser group whose menu pasted them. Copying something else meanwhile changes nothing.
 #[test]

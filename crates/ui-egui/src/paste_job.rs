@@ -36,8 +36,9 @@ pub(crate) struct Paste {
 }
 
 enum What {
-    /// The components of these names, in this design.
-    Here(Vec<String>),
+    /// Components of this design: the name of each still to come, with its operation, and the names
+    /// of those pasted. One that is cancelled alone goes from the first without coming to the second.
+    Here { coming: Vec<(u64, String)>, pasted: Vec<String> },
     /// What another design copied: its own copy of it, as another may be copied meanwhile.
     Foreign(Arc<ForeignCopy>),
 }
@@ -50,18 +51,19 @@ pub(crate) fn runs(id: &str) -> bool {
 /// Paste independent copies of components of this design: `asked`, the parameters of each
 /// `component.paste_new`, into the placement `into`. False when the first of them failed at once.
 pub(crate) fn components(app: &mut SolveApp, asked: Vec<Value>, names: Vec<String>, into: Vec<u64>) -> bool {
-    start(app, HERE, asked, What::Here(names), into)
+    let asked: Vec<(u64, Value)> = asked.into_iter().map(|params| (crate::operations::serial(), params)).collect();
+    let coming = asked.iter().map(|(serial, _)| *serial).zip(names).collect();
+    start(app, HERE, asked, What::Here { coming, pasted: Vec::new() }, into)
 }
 
 /// Paste what another design copied with the parameters `params`, into the placement `into`.
 /// False when it failed at once.
 pub(crate) fn foreign(app: &mut SolveApp, copy: Arc<ForeignCopy>, params: Value, into: Vec<u64>) -> bool {
-    start(app, FROM_DESIGN, vec![params], What::Foreign(copy), into)
+    start(app, FROM_DESIGN, vec![(crate::operations::serial(), params)], What::Foreign(copy), into)
 }
 
-fn start(app: &mut SolveApp, id: &str, asked: Vec<Value>, what: What, into: Vec<u64>) -> bool {
+fn start(app: &mut SolveApp, id: &str, asked: Vec<(u64, Value)>, what: What, into: Vec<u64>) -> bool {
     forget_dropped(app);
-    let asked: Vec<(u64, Value)> = asked.into_iter().map(|params| (crate::operations::serial(), params)).collect();
     let waiting = asked.iter().map(|(serial, _)| *serial).collect();
     app.pastes.push(Paste { waiting, what, into, made: Vec::new(), notices: Vec::new(), group: None });
     for (serial, params) in asked {
@@ -116,6 +118,9 @@ pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, S
         return;
     };
     paste.waiting.retain(|waiting| *waiting != serial);
+    if let What::Here { coming, pasted } = &mut paste.what {
+        pasted.extend(coming.extract_if(.., |(of, _)| *of == serial).map(|(_, name)| name));
+    }
     paste.take(app, out);
     if paste.waiting.is_empty() {
         paste.report(app);
@@ -162,7 +167,7 @@ impl Paste {
     fn report(self, app: &mut SolveApp) {
         let bodies: Vec<&str> = self.made.iter().filter_map(|made| if let Sel::Body { name } = made { Some(name.as_str()) } else { None }).collect();
         let done = match &self.what {
-            What::Here(names) => format!("Pasted a new copy of {}", names.join(", ")),
+            What::Here { pasted, .. } => format!("Pasted a new copy of {}", pasted.join(", ")),
             What::Foreign(copy) if bodies.is_empty() => format!("Pasted independent copies of the components copied in {}", copy.design),
             What::Foreign(_) => format!("Pasted {} as imported bodies (without their history)", bodies.join(", ")),
         };
@@ -171,7 +176,11 @@ impl Paste {
         }
         if let Some(mut group) = self.group.filter(|_| !bodies.is_empty()) {
             group["items"] = json!(bodies);
-            let _ = app.run("browser.move", group);
+            if let Err(why) = app.run("browser.move", group) {
+                // The group went while the paste computed: the bodies are in, outside it.
+                app.set_status(format!("{done}, but not into the group: {}", crate::friendly_error("browser.move", &why)), true);
+                return;
+            }
         }
         app.set_status(if self.notices.is_empty() { done } else { format!("{done}. {}", self.notices.join("; ")) }, false);
     }

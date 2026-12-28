@@ -2896,8 +2896,12 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 }
 
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
-/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
+/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab, and so
+/// does a command still computing for that design: a paste into it would land in the other one.
 pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
+    if app.deferred.is_some() || !app.deferred_queue.is_empty() {
+        return false;
+    }
     if !active_is_blank(app) || crate::plugin_menu::form_waits_with_file(app) {
         return false;
     }
