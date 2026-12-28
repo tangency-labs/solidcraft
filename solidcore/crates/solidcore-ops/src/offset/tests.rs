@@ -28256,20 +28256,26 @@ fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
                 })
             })
             .collect();
-        let radii = |b: &Body| {
+        // the radii of a body's cylinders (the record may hold one as a cone of half angle 0),
+        // and how many faces are planes and how many are neither
+        let read = |b: &Body| {
             let (record, _) = b.to_record().unwrap();
-            let mut others = 0;
-            let mut radii: Vec<f64> = Vec::new();
+            let (mut radii, mut planes, mut others) = (Vec::new(), 0, 0);
             for f in &record.faces {
                 match &f.surface {
                     Surface::Cylinder { radius, .. } => radii.push(*radius),
-                    Surface::Plane { .. } => {}
+                    Surface::Cone {
+                        radius_at_origin,
+                        half_angle,
+                        ..
+                    } if *half_angle == 0.0 => radii.push(*radius_at_origin),
+                    Surface::Plane { .. } => planes += 1,
                     _ => others += 1,
                 }
             }
-            (radii, others)
+            (radii, planes, others)
         };
-        let (solid, (before, flanks)) = (volume(&b), radii(&b));
+        let (solid, counts, before) = (volume(&b), b.counts().unwrap(), read(&b));
         shell(&b, &o, &open, -wall).unwrap_or_else(|e| panic!("{what}: {e}"));
         let report = b.check(crate::CheckLevel::All).unwrap();
         assert_eq!(report.failures, 0, "{what}: {}", report.text);
@@ -28282,11 +28288,20 @@ fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
             (removed - want).abs() < 1e-6 * solid,
             "{what}: {removed}, {want}"
         );
-        let (after, left) = radii(&b);
-        assert_eq!(left, flanks + 2, "{what}: two flanks more");
-        let near = |r: f64| after.iter().filter(|x| (*x - r).abs() < 1e-6).count();
-        assert!(near(inner) > 0, "{what}: the root's inset");
-        assert_eq!(near(inner) + before.len(), after.len(), "{what}: no crest");
+        let after = read(&b);
+        assert_eq!(after.2, before.2 + 2, "{what}: a flank on each side");
+        // an opened cap's face is the shell's rim, so it brings no plane of its own
+        let caps = if open.is_empty() { 2 } else { 1 };
+        assert_eq!(after.1, before.1 + caps, "{what}: the caps");
+        let near = after.0.iter().filter(|r| (*r - inner).abs() < 1e-9).count();
+        assert!(near > 0, "{what}: the root's inset");
+        assert_eq!(near + before.0.len(), after.0.len(), "{what}: no crest");
+        if open.is_empty() {
+            // the cavity's boundary is a sphere's: Euler's V - E + F = 2
+            let added = b.counts().unwrap();
+            let [f, e, v] = [0, 1, 2].map(|i| added[i] as i64 - counts[i] as i64);
+            assert_eq!(v - e + f, 2, "{what}: {f} faces, {e} edges, {v} vertices");
+        }
     }
 }
 
