@@ -1583,6 +1583,7 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
 /// block's side (#27209) and a box whose side stops 3e-7 inside a bore (#41541). Its answer is the
 /// test's: which try it was, told from the readings.
 #[test]
+#[allow(clippy::disallowed_methods)] // places the test's own tube, not ops geometry
 fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
     use crate::boolean::boolean;
     use crate::prism::extrude_planar_regions;
