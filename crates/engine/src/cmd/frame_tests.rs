@@ -3207,6 +3207,16 @@ fn a_point_its_cut_tubes_spoil_is_built_all_the_same() {
         assert_eq!(bodies(&mut s).len(), 4, "{}", case[0]);
         let over = overlap_all(&mut s);
         assert!(over.abs() < 1e-3, "{}: overlap {over}", case[0]);
+        if case[1] == "auto" {
+            // A later frame fitted to it meets the same corner.
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "G"}));
+            run(&mut s, "sketch.line", json!({"points": [corner, [400, -300]], "ids": ["b"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let profile = json!({"kind": "rect_tube", "width": 25, "height": 25, "wall": 3, "outer_radius": 0});
+            run(&mut s, "frame.member", json!({"sketch": "G", "profile": profile, "corner": "auto", "fit_ends": true, "names": {"b": "b"}}));
+            let over = overlap_all(&mut s);
+            assert!(over.abs() < 1e-3, "a later frame: overlap {over}");
+        }
     }
 }
 

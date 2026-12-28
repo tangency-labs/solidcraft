@@ -57,7 +57,13 @@ const MIN_LENGTH: f64 = 1e-6;
 pub(super) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
     let emitted_from = st.bodies.len();
     let path_route = paths::uses(st, &f.kind)?;
-    evaluate_members(doc, vals, f, st)?;
+    SHORTENED.set(false);
+    evaluate_members(doc, vals, f, st).or_else(|e| {
+        // Where an end stops at the very corner of an offset tube, this frame's or an earlier one's, the kernel may refuse
+        // a cut there: one refused with such an end is built once more with those ends taken out through the tube.
+        // ponytail: every such end, not only the one refused; name the point in the error if it shows.
+        if SHORTENED.get() { built_through(|| evaluate_members(doc, vals, f, st)).map_err(|_| e) } else { Err(e) }
+    })?;
     // Use the final naming/identity pass: Auto frames may split, notch or drop members.
     // Metadata must not change whether the frame itself can build.
     let names: Vec<String> = st.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.to_string()).collect();
@@ -71,6 +77,25 @@ pub(super) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     }
     certify_stock(doc, vals, f, st, emitted_from, path_route);
     Ok(())
+}
+
+thread_local! {
+    /// Whether [`fit_reach`] takes every tube an end meets to pass it whole ([`built_through`]).
+    static BUILT_THROUGH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`fit_reach`] built an end out less since a tube passes it in part, or not at all.
+    static SHORTENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` with each fitted end built out through every offset tube it meets, however little of that it runs into.
+fn built_through<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUILT_THROUGH.set(self.0);
+        }
+    }
+    let _reset = Reset(BUILT_THROUGH.replace(true));
+    f()
 }
 
 // Preserve main's complete flat/grouped evaluation before adding optional provenance.
@@ -288,9 +313,10 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     } else {
         let tie = (planes.as_slice(), sketch_x, drawn.as_slice());
         let overrides = (corners.as_slice(), overlap_overrides.as_slice());
-        let ((mut ends, copes), fits) = corner_ends(&segments, &regions, &placed, (*corner, *flip, gap), overrides, tie, crossing.as_ref(), coped)?;
-        let placing: Placing = (&placed, &|_, _| None);
-        let (cut, dropped) = cut_and_fitted(&segments, &regions, placing, (&mut ends, copes, &fits), &crossed, (coped, Faces::of(f)), gap)?;
+        let ((ends, copes), fits) = corner_ends(&segments, &regions, &placed, (*corner, *flip, gap), overrides, tie, crossing.as_ref(), coped)?;
+        let mut cut = cut_members(&segments, &regions, (&placed, &|_, _| None), &ends, copes, Faces::of(f))?;
+        let mut dropped = vec![false; segments.len()];
+        fit_members(&segments, &regions, &placed, &ends, &fits, (&mut cut, &crossed, &mut dropped), (coped, gap))?;
         (cut, dropped, ends)
     };
     // Each member's body; `None` for a piece left wholly inside the tubes it is fitted to.
@@ -1833,13 +1859,14 @@ fn along(plane: Plane, regions: &[Region2], d: Vec3) -> (Plane, Cow<'_, [Region2
 /// fit fills its whole side, so their ends (and their faces' names) stay as they were, built to the line's end, unless
 /// the middle of a member they fit against is offset past it (#42185): then out to its far side too, or where it covers
 /// only part of theirs, or they pass its end in part, to its near side, as a butt ends; not at all where they miss it.
-/// `ends`: how far the others are built past their lines so far; `None` takes each to pass its end whole.
+/// `ends`: how far the others are built past their lines so far. Under [`built_through`] each is taken to pass its end
+/// whole.
 fn fit_reach(
     segments: &[(String, Vec3, Vec3)],
     regions: &[Region2],
     placed: &dyn Fn(usize, Vec3) -> Plane,
     f: &Fit,
-    ends: Option<&[[Option<CutEnd>; 2]]>,
+    ends: &[[Option<CutEnd>; 2]],
 ) -> f64 {
     let open = frame_multi_trim::is_open(regions);
     let Some((_, a, b)) = segments.get(f.member) else { return 0.0 };
@@ -1870,13 +1897,12 @@ fn fit_reach(
                     // From its line, or from its own middle, which may be offset from that.
                     let middle = sections.first().map_or(end, |s| (s[0] + s[2]) * 0.5);
                     let past = [end, middle].iter().any(|&p| out(p, toward).zip(out(p, -toward)).is_some_and(|(on, back)| on - back > tol));
-                    let met = match ends {
-                        Some(ends) => {
-                            let built = |k: usize| ends.get(t).and_then(|e| e.get(k)).copied().flatten().map_or(0.0, |e| e.1);
-                            cad_geom::passing::runs_into((sections.as_flattened(), toward), (*c, *d), &r, (built(0), built(1)), tol)
-                        }
-                        None => Some(true),
-                    };
+                    let built = |k: usize| ends.get(t).and_then(|e| e.get(k)).copied().flatten().map_or(0.0, |e| e.1);
+                    let met = cad_geom::passing::runs_into((sections.as_flattened(), toward), (*c, *d), &r, (built(0), built(1)), tol);
+                    if !open && past && met != Some(true) {
+                        SHORTENED.set(true);
+                    }
+                    let met = if BUILT_THROUGH.get() { Some(true) } else { met };
                     if !open && (!past || met.is_none()) {
                         return None;
                     }
@@ -1889,9 +1915,9 @@ fn fit_reach(
                 .reduce(f64::max)
         })
         .fold(0.0, f64::max);
-    // Never more than the member's own length, or how far a member it fits against stands off its line, for a closed
-    // one how far its own section stands off too, at any slant down to about 20 degrees: a far side farther off, on a member all but in line with this one, is
-    // no joint this end makes.
+    // Never more than the member's own length, or how far a member it fits against stands off its line. A closed one's
+    // own offset counts too, and any slant down to about 20 degrees. A far side farther off, on a member all but in line
+    // with this one, is no joint this end makes.
     let off = |k: &usize| {
         let (_, c, d) = segments.get(*k)?;
         let plane = placed(*k, *c);
@@ -1915,7 +1941,7 @@ fn build_fitted_ends(
     let mut set = vec![false; fits.len()];
     for _ in 0..2 {
         for (f, set) in fits.iter().zip(&mut set) {
-            let reach = fit_reach(segments, regions, placed, f, Some(&*ends));
+            let reach = fit_reach(segments, regions, placed, f, ends);
             let Some(e) = ends.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start))) else { continue };
             if e.is_none() || (*set && e.is_some_and(|e| reach > e.1)) {
                 *e = Some((None, reach, false, true));
@@ -2049,46 +2075,11 @@ pub(crate) fn auto_members(
     gap: f64,
 ) -> Result<AutoBuilt> {
     let crossed = cut_pieces(&plan);
-    let ((mut ends, copes), fits) = auto_ends(segments, regions, placed, plan, tie, coped, gap)?;
-    let placing = (placed, unreversed);
-    let (out, dropped) = cut_and_fitted(segments, regions, placing, (&mut ends, copes, &fits), &crossed, (coped, faces), gap)?;
+    let mut dropped = vec![false; segments.len()];
+    let ((ends, copes), fits) = auto_ends(segments, regions, placed, plan, tie, coped, gap)?;
+    let mut out = cut_members(segments, regions, (placed, unreversed), &ends, copes, faces)?;
+    fit_members(segments, regions, placed, &ends, &fits, (&mut out, &crossed, &mut dropped), (coped, gap))?;
     Ok((out, dropped, ends))
-}
-
-/// Each member cut at its corners ([`cut_members`]), then fitted ([`fit_members`]), and whether each was dropped. A frame
-/// refused that way is built once more with its fitted ends taken out through every tube they meet, however little of
-/// it they run into (`ends` then says so): where an end stops at the very corner of an offset tube the kernel may
-/// refuse the cut.
-// ponytail: the whole frame's fitted ends, not only those at the point refused; name the point in the error if it shows.
-fn cut_and_fitted(
-    segments: &[(String, Vec3, Vec3)],
-    regions: &[Region2],
-    (placed, unreversed): Placing,
-    (ends, copes, fits): (&mut Vec<[Option<CutEnd>; 2]>, Vec<(usize, usize, Vec3, Vec3, f64)>, &[Fit]),
-    crossed: &[bool],
-    (coped, faces): (bool, Faces),
-    gap: f64,
-) -> Result<(Vec<Option<Traced>>, Vec<bool>)> {
-    let build = |ends: &[[Option<CutEnd>; 2]]| {
-        let mut dropped = vec![false; segments.len()];
-        let mut out = cut_members(segments, regions, (placed, unreversed), ends, copes.clone(), faces)?;
-        fit_members(segments, regions, placed, ends, fits, (&mut out, crossed, &mut dropped), (coped, gap))?;
-        Ok((out, dropped))
-    };
-    build(ends).or_else(|e| {
-        let mut through = ends.clone();
-        for f in fits {
-            if let Some(Some((None, reach, _, true))) = through.get_mut(f.member).and_then(|e| e.get_mut(usize::from(!f.at_start))) {
-                *reach = fit_reach(segments, regions, placed, f, None);
-            }
-        }
-        if through == *ends {
-            return Err(e);
-        }
-        let built = build(&through).map_err(|_| e)?;
-        *ends = through;
-        Ok(built)
-    })
 }
 
 /// [`auto_members`]' members as built (`None`: no body), whether each was dropped, and each one's cut ends.
