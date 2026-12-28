@@ -114,7 +114,15 @@ fn active_placement_of(app: &SolveApp, body: &str) -> Result<(Vec<u64>, Vec<Vec<
     let (found, group) = outermost_free(app, &path, active.len())?;
     // Joints can carry along parts outside the active component, or that component itself: those
     // stay, so what hangs on them does.
-    if let Some(outside) = group.iter().find(|g| g.len() <= active.len() || !g.starts_with(&active)) {
+    // By component, not by path: a group names its other members by their first placement, which is
+    // in another copy when a later copy of the active component is the active one.
+    let doc = &app.session.doc;
+    let component = app.session.active_component;
+    let is_inside = |member: &[u64]| {
+        let placed = member.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id));
+        component == 0 || placed.is_some_and(|o| doc.inside_component(o.parent, component))
+    };
+    if let Some(outside) = group.iter().find(|g| !is_inside(g)) {
         let name = app.session.occurrence_placement(outside).map_or_else(|_| body.to_string(), |placement| placement.name);
         return Err(Stuck::JoinedOutside(name));
     }

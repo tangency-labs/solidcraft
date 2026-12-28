@@ -469,6 +469,40 @@ fn on_active_component_a_part_joined_to_one_outside_stays() {
     assert!(status(&h).contains("joints would carry Base:1 along"), "{}", status(&h));
 }
 
+/// With Drag set to Active component's parts and the second placement of a component active, two
+/// free parts a joint ties together inside it move as one, whichever placement names the other
+/// part (#30824).
+#[test]
+fn on_active_component_joined_parts_move_together_in_a_second_copy() {
+    let (mut h, _, holder) = two_parts();
+    let mut parts = Vec::new();
+    for (name, corner) in [("Left", [40, 0, 0]), ("Right", [55, 0, 0])] {
+        run(&mut h, "component.activate", json!({"component": "Free"}));
+        parts.push(run(&mut h, "component.create", json!({ "name": name }))["occurrence"].as_u64().expect("occurrence"));
+        run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+    }
+    let at = |o: u64| json!({"occurrence": o, "point": [52, 5, 10], "z": [0, 0, 1]});
+    run(&mut h, "joint.create", json!({"type": "revolute", "a": at(parts[0]), "b": at(parts[1]), "flip": true, "name": "Hinge"}));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut h, "occurrence.copy", json!({"component": "Free", "translate": [0, -40, 0]}))["occurrence"].as_u64().expect("occurrence");
+    let component = h.app.session.doc.occurrences.iter().find(|o| o.id == copy).map_or(0, |o| o.component);
+    run(&mut h, "component.activate", json!({"component": component, "occurrence": copy, "path": [copy]}));
+    run(&mut h, "assembly.drag_scope", json!({"scope": "active"}));
+    h.frames(3);
+    let stays = [world(&h, &[holder]), world(&h, &[copy])];
+    let before = parts.iter().map(|p| origin(&h, &[copy, *p])).collect::<Vec<_>>();
+    // On Left in the second placement: x 40 to 50, y -40 to -30.
+    let (a, b) = (screen(&mut h, Vec3::new(43.0, -37.0, 10.0)), screen(&mut h, Vec3::new(43.0, -17.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(!status(&h).contains("not inside the active component"), "{}", status(&h));
+    for (part, was) in parts.iter().zip(before) {
+        let by = origin(&h, &[copy, *part]) - was;
+        assert!(by.dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5, "{part}: {by:?}");
+    }
+    assert_eq!([world(&h, &[holder]), world(&h, &[copy])], stays, "both placements stay");
+}
+
 /// Align follows the Drag choice as a drag does: on Subassembly, aligning a face of a free part
 /// inside a free subassembly to the base's top moves the part, flush, and leaves the
 /// subassembly's placement exactly where it is.
