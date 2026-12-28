@@ -22,15 +22,14 @@ impl FacePicks for Solidcore {
     }
 
     fn flat_hole_support(&self, body: &Body, face: usize, near: Vec3) -> Option<solidcraft_kernel_api::picks::FlatHoleSupport> {
-        use solidcore::query::circle_edge::{SupportSurface, flat_support};
-        let point = |p: Vec3| solidcore::Point3::new(p.x, p.y, p.z);
-        let vector = |p: Vec3| solidcore::Vec3::new(p.x, p.y, p.z);
-        let value = |p: solidcore::Vec3| Vec3::new(p.x, p.y, p.z);
+        use solidcore_ops::hole_support::{HoleSide, flat_support, whole_rim};
+        let array = |p: Vec3| [p.x, p.y, p.z];
+        let value = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
         let topology = body.topology();
         let tolerance = body.tolerance().max(1e-6);
         let support = flat_support(
             face,
-            point(near),
+            array(near),
             tolerance,
             |f| {
                 crate::surface_kind::face_edge_indices(body, f)
@@ -38,27 +37,27 @@ impl FacePicks for Solidcore {
                     .filter_map(|edge| {
                         let c = crate::surface_kind::edge_circle(body, edge)?;
                         // Read only whole circular boundary edges.
-                        solidcore::query::circle_edge::whole_support_rim(edge, point(c.start), point(c.end), point(c.center), c.radius, tolerance)
+                        whole_rim(edge, [array(c.start), array(c.end)], array(c.center), c.radius, tolerance)
                     })
                     .collect()
             },
             |edge, f| topology.edge_uses(edge)?.map(|u| u.face as usize).find(|&g| g != f),
             |f| {
                 if let Some((cone, _)) = crate::topo::cone_face(body, f).filter(|(c, _)| c.internal) {
-                    return Some(SupportSurface::WideningCone(vector(*cone.axis)));
+                    return Some(HoleSide::WideningCone(array(*cone.axis)));
                 }
                 match crate::surface_kind::face_surface(body, f)? {
-                    solidcraft_kernel_api::face_surface::FaceSurface::Plane { normal, .. } => Some(SupportSurface::Plane(vector(*normal))),
+                    solidcraft_kernel_api::face_surface::FaceSurface::Plane { normal, .. } => Some(HoleSide::Plane(array(*normal))),
                     _ => None,
                 }
             },
         )?;
         Some(solidcraft_kernel_api::picks::FlatHoleSupport {
             face: support.face,
-            point: value(support.rim.point),
-            centre: value(support.rim.center),
+            point: value(support.point),
+            centre: value(support.center),
             outward: value(support.outward),
-            radius: support.rim.radius,
+            radius: support.radius,
             widened: support.widened,
         })
     }
