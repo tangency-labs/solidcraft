@@ -28262,8 +28262,9 @@ fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
                 })
             })
             .collect();
-        // the radii of a body's cylinders (the record may hold one as a cone of half angle 0),
-        // how many faces are planes, and how many are swept by a screw
+        // the radii of a body's cylinders (the record may hold one as a cone of half angle 0, or
+        // a trimmed piece as the exact rational patch, its corners on the radius), how many
+        // faces are planes, and how many are swept by a screw
         let read = |b: &Body| {
             let (record, _) = b.to_record().unwrap();
             let (mut radii, mut planes, mut swept) = (Vec::new(), 0, 0);
@@ -28275,6 +28276,18 @@ fn a_threaded_rods_shell_keeps_the_ridge_its_wall_leaves() {
                         half_angle,
                         ..
                     } if *half_angle == 0.0 => radii.push(*radius_at_origin),
+                    Surface::RationalSpline { homogeneous, .. } => {
+                        let corner = |row: &Vec<[f64; 4]>, end: usize| {
+                            let [x, y, _, w] = row[end * (row.len() - 1)];
+                            det::sqrt(x * x + y * y) / w
+                        };
+                        let (first, last) = (&homogeneous[0], homogeneous.last().unwrap());
+                        let radius = corner(first, 0);
+                        for r in [corner(first, 1), corner(last, 0), corner(last, 1)] {
+                            assert!((r - radius).abs() < 1e-9, "{what}: {r}, {radius}");
+                        }
+                        radii.push(radius);
+                    }
                     Surface::Plane { .. } | Surface::PlaneThrough { .. } => planes += 1,
                     Surface::Sweep { .. } => swept += 1,
                     other => panic!("{what}: {}", format!("{other:?}").get(..60).unwrap_or("")),
