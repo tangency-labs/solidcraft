@@ -199,6 +199,14 @@ def test_changes_are_relative_to_the_mark(d):
     assert d.changes().startswith("~ A: vol 1000 -> 1500"), d.changes()
 
 
+def test_changes_reports_a_hole_moved_inside_a_body(d):
+    d.cmd.solid.box(length=40, width=30, height=10, corner=[0, 0, 0], body_name="Plate")
+    d.cmd.solid.hole(position=[10, 10, 10], diameter=5, depth=10, name="H")
+    d.mark()
+    d.cmd.timeline.edit(feature="H", set={"position": [30, 10, 10]})
+    assert "~ Plate" in d.changes() and "centre of mass" in d.changes(), d.changes()
+
+
 def test_find_lists_ids_with_their_parameters():
     found = sc.find("solid.box")
     assert found.splitlines()[0].startswith("solid.box (Box): length, width, height")

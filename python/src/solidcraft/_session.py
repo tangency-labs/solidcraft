@@ -84,7 +84,7 @@ class Session(Tools):
 
     def _snapshot(self) -> dict[str, dict]:
         try:
-            m = self.tool_call("measure", {"summary": True}, {})
+            m = self.tool_call("measure", {}, {})
         except SolidCraftError:
             return {}
         parts: dict[str, str] = {}
@@ -100,6 +100,7 @@ class Session(Tools):
                 "volume": _num(b.get("volume_mm3")),
                 "bbox": [_num(bb.get("min")), _num(bb.get("max"))] if bb else None,
                 "faces": b.get("faces"),
+                "com": _num(b.get("center_of_mass")),
                 "part": parts.get(b["name"]),
             }
         return out
@@ -170,7 +171,11 @@ def _summary(before: dict, after: dict) -> str:
     for n, a in after.items():
         b = before.get(n)
         if b is not None and b != a:
-            lines.append(f"~ {n}: vol {b['volume']} -> " + _line(n, a).split(": vol ", 1)[1])
+            line = f"~ {n}: vol {b['volume']} -> " + _line(n, a).split(": vol ", 1)[1]
+            # A hole or boss moved inside a body changes nothing else.
+            if b.get("com") != a.get("com"):
+                line += f"  centre of mass {b.get('com')} -> {a.get('com')}"
+            lines.append(line)
     gone = [n for n in before if n not in after]
     lines += [f"- {n} (gone)" for n in gone] if len(gone) <= 4 else [f"- {len(gone)} bodies gone: {', '.join(gone)}"]
     total = round(sum(a["volume"] or 0 for a in after.values()), 3)

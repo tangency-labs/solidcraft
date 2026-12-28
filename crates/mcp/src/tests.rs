@@ -2967,6 +2967,19 @@ fn execute_delta_reports_what_each_step_did() {
     assert!(changed.get("bbox").is_none(), "the box is where it was: {d}");
     assert!(rel(d["total"]["volume_mm3"].as_f64().unwrap(), 12000.0 - hole) < 1e-6, "{d}");
 
+    // Moving the hole keeps the volume, area, box and counts: only the centre of mass says so.
+    let r = tool(
+        &mut s,
+        "execute",
+        json!({"command": "timeline.edit", "params": {"feature": "Hole1", "set": {"position": [30, 10, 10]}}, "delta": true}),
+    );
+    let d = &r["delta"];
+    let changed = &d["bodies"]["changed"][0];
+    assert_eq!(changed["name"], "Body1", "{d}");
+    assert!(changed.get("volume_change_mm3").is_none() && changed.get("bbox").is_none(), "{d}");
+    let x = (12000.0 * 20.0 - hole * 30.0) / (12000.0 - hole);
+    assert!((changed["center_of_mass"][0].as_f64().unwrap() - x).abs() < 1e-4, "{d}");
+
     let r = tool(&mut s, "execute", json!({"command": "inspect.measure", "params": {}, "delta": true}));
     assert!(r.get("delta").is_none(), "a read keeps no undo step and gets no delta: {r}");
 
