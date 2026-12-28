@@ -1029,16 +1029,16 @@ fn ring_in_a_bore() -> Session {
 /// gaps.
 ///
 /// Test change (r46): scx proves the ring's gap in its bore, 12.4 - 10 - 2 = 0.4 mm, at every place, so that
-/// pair is never given up on. The pair here is a shaft of radius 14.9 in a bore of 15, a gap of 0.1 mm, which is
-/// searched too long from where the shaft's end is flush with the tube's (at 35 mm).
+/// pair is never given up on. Nor is a shaft of radius 14.9 in a bore of 15, a gap of 0.1 mm, since r49: scx decides
+/// it also where the shaft's end is flush with the tube's (at 35 mm).
 #[test]
 fn a_sweep_gives_up_the_solid_search_of_a_pair_once() {
     use crate::cmd::motion::contact_sweep::counts;
-    for (mut s, to, gap, given_up) in [(ring_in_a_bore(), 5, 0.4, 0), (shaft_in_tube(15.0, 14.9), 40, 0.1, 1)] {
+    for (mut s, to, gap) in [(ring_in_a_bore(), 5, 0.4), (shaft_in_tube(15.0, 14.9), 40, 0.1)] {
         counts::take_solid_run_outs();
         let r = run(&mut s, "joint.sweep", json!({"joint": "Clearance", "from": 0, "to": to, "step": 1, "report_gaps": true}));
-        assert_eq!(counts::take_solid_run_outs(), given_up, "{r}");
-        assert!(r["stopped_by"].is_null() && r["gap_method"] == if given_up == 0 { "brep" } else { "mesh" }, "{r}");
+        assert_eq!(counts::take_solid_run_outs(), 0, "{r}");
+        assert!(r["stopped_by"].is_null() && r["gap_method"] == "brep", "{r}");
         let samples = r["samples"].as_array().unwrap();
         assert_eq!(samples.len(), to + 1, "{r}");
         let error = num(&r["gap_tolerance_mm"]);
