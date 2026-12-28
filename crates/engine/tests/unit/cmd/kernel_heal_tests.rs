@@ -61,7 +61,8 @@ fn offset_cone_and_sphere_faces() {
 #[test]
 fn a_symmetric_wall_past_its_bend_saved_by_0_75_0_is_said_and_made_again() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/symmetric-bend-thicker-than-radius-0.75.0.sc");
-    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..crate::session() };
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({"path": path}));
     let saved = volume(&mut opened);
     assert!((saved - 6_400.0).abs() < 1e-3, "shown as 0.75.0 saved it: {saved}");
