@@ -2159,7 +2159,7 @@ fn the_other_readings_of_a_ball_do_not_try_its_loose_edges_again() {
             settling_splits(
                 || {
                     *runs.borrow_mut().last_mut().unwrap() += 1;
-                    crate::smlib_boolean::boolean_as_read(&block, &ball, BoolOp::Intersect).is_ok()
+                    crate::smlib_boolean::boolean_as_read(&block, &ball, BoolOp::Intersect, None).is_ok()
                 },
                 |_| false,
                 |_| true,

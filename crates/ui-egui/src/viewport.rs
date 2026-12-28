@@ -13303,6 +13303,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     }
+    // Render does not draw the Form.
+    if !product {
+        crate::forms_prototype::light_faces(app, &mut feedback);
+    }
     feedback.hover_instanced = hover_instances.finish();
     feedback.hover_face_instanced = hover_face_instances.finish();
     feedback.selected_face_instanced = selected_face_instances.finish();

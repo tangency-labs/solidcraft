@@ -1,0 +1,1 @@
+blend: a round that crosses the old border of an extended curved wall, as inside a shelled boundary surface, builds at every size that fits instead of being refused at some by rounding (#41389)
