@@ -11119,17 +11119,18 @@ impl Document {
     }
     /// `cuts_off_curve` off for the splits by a sketch's planar curves: the format step sets it by the
     /// split alone, and sees no sketch. Kept, it would let the split take a 3D curve later that a
-    /// new split refuses.
+    /// new split refuses. A split whose sketch isn't here keeps it: a step of an exported script is
+    /// read as a design with that one feature.
     fn clear_planar_cuts_off_curve(&mut self) {
-        let by_wires: std::collections::HashSet<u64> = self
+        let planar: std::collections::HashSet<u64> = self
             .features
             .iter()
-            .filter(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if sketch.splits_with_wires()))
+            .filter(|f| matches!(&f.kind, FeatureKind::Sketch { sketch, .. } if !sketch.splits_with_wires()))
             .map(|f| f.id)
             .collect();
         for f in &mut self.features {
             if let FeatureKind::SplitFace { sketch: Some(sketch), wires, cuts_off_curve, .. } = &mut f.kind {
-                *cuts_off_curve &= !wires.is_empty() || by_wires.contains(&sketch.0);
+                *cuts_off_curve &= !(wires.is_empty() && planar.contains(&sketch.0));
             }
         }
     }

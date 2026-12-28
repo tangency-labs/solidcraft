@@ -3198,6 +3198,50 @@ impl Body {
         })?
     }
 
+    /// [`Body::point_on_face`] for each of `points` on each of `faces`, under one lock and one
+    /// rollback snapshot of the body: a list a point, with each face it is on and its nearest point
+    /// there, in the order of `faces`. A point the kernel can't place on a face is taken not to be
+    /// on it, and the others are still answered.
+    ///
+    /// # Errors
+    /// Those of [`Body::point_on_face`] for its arguments; a cancel, or the work budget spent (the
+    /// body is rolled back).
+    pub fn points_on_faces(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        points: &[[f64; 3]],
+        tolerance: f64,
+    ) -> Result<Vec<Vec<(usize, [f64; 3])>>> {
+        let faces = faces
+            .iter()
+            .map(|&face| Ok((face, order::face(order, face)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|&p| point(p))
+            .collect::<Result<Vec<_>>>()?;
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(Error::Argument);
+        }
+        with_body("points_on_faces", self, |k, b| {
+            let mut out = Vec::with_capacity(points.len());
+            for &p in &points {
+                k.check_cancelled("points_on_faces")?;
+                let mut on = Vec::new();
+                for &(face, f) in &faces {
+                    match face_p1::point_on_face(k, b, f, p, tolerance) {
+                        Ok(n) => on.extend(n.map(|n| (face, [n.x, n.y, n.z]))),
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                out.push(on);
+            }
+            Ok(Ok(out))
+        })?
+    }
+
     /// The point of record face `face`'s surface nearest `p`, when `p` lies within `tolerance` of
     /// that surface inside the face's outer boundary or on it, else `None`: [`Body::point_on_face`]
     /// against the outer trim loop alone (`query::face::p1::point_within_face_outline`), so a point

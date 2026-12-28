@@ -149,13 +149,14 @@ impl Body {
         if near <= 0.0 {
             return Ok(None);
         }
-        let mut feet = Vec::new();
-        for (i, p) in points.iter().enumerate() {
-            for f in faces {
-                let foot = unless_stopped(self.point_on_face(order, *f, arr(*p), near))?;
-                feet.extend(foot.flatten().map(|at| (i, *f, at)));
-            }
-        }
+        let at: Vec<[f64; 3]> = points.iter().copied().map(arr).collect();
+        let feet = unless_stopped(self.points_on_faces(order, faces, &at, near))?;
+        let feet: Vec<(usize, usize, [f64; 3])> = feet
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, on)| on.into_iter().map(move |(f, at)| (i, f, at)))
+            .collect();
         let asked: Vec<(usize, [f64; 3])> = feet.iter().map(|(_, f, at)| (*f, *at)).collect();
         let normals = unless_stopped(self.face_normals_at_points(order, &asked))?;
         let mut normals = normals.unwrap_or_default().into_iter();

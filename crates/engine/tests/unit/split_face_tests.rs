@@ -1477,6 +1477,41 @@ fn a_loop_too_far_round_saved_by_a_release_keeps_its_pieces() {
     }
 }
 
+/// The same saved split, exported as a script and replayed: each step is read as a design with that
+/// one feature, and the split keeps its four pieces and the warning. So does a script the 0.76.0
+/// release exported, whose steps don't have the mark and whose `about` names that release's format.
+#[test]
+fn a_loop_too_far_round_replayed_from_a_script_keeps_its_pieces() {
+    let mut opened = crate::session();
+    let file = "src/tests/fixtures/split-face-loop-past-a-quarter-turn-0.76.0.sc";
+    run(&mut opened, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)}));
+    let saved = wall_pieces(&mut opened);
+    assert_eq!(saved.len(), 4, "{saved:?}");
+    let exported = run(&mut opened, "timeline.export_script", json!({}))["script"].clone();
+    let mut released = exported.clone();
+    released["about"]["format"] = json!("solidcraft/105");
+    released["about"].as_object_mut().unwrap().remove("format_pending");
+    let mut unmarked = 0;
+    for step in released["commands"].as_array_mut().unwrap() {
+        let mark = step["params"]["feature"].as_object_mut().and_then(|f| f.remove("cuts_off_curve"));
+        unmarked += usize::from(mark == Some(Value::Bool(true)));
+    }
+    assert_eq!(unmarked, 1, "the exported split has the mark");
+    for (from, script) in [("this build", exported), ("0.76.0", released)] {
+        let mut s = crate::session();
+        for step in script["commands"].as_array().unwrap() {
+            let params = solidcraft_engine::script_step_params(&script, step).unwrap();
+            let r = run(&mut s, step["command"].as_str().unwrap(), params);
+            assert!(r["error"].is_null(), "{from}: {r}");
+        }
+        let pieces = wall_pieces(&mut s);
+        assert!(pieces.len() == 4 && pieces.iter().zip(&saved).all(|(a, b)| (a - b).abs() < 0.01), "{from}: {pieces:?}");
+        let id = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let warning = s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        assert!(warning.contains("too far round the faces"), "{from}: {warning}");
+    }
+}
+
 /// A point on the side of [`split_twice`]'s cylinder, `degrees` round it, on the copy mirrored
 /// over YZ where `x` is negative.
 fn on_side(x: f64, degrees: f64) -> [f64; 3] {
