@@ -846,3 +846,72 @@ fn support_station_does_not_permanently_shrink_walk_step() {
     assert!(interior.bend_change.is_finite() && (interior.bend_change - Vec3::new(0.0, -0.01, 0.0)).len() < 1e-4, "{:?}", interior.bend_change);
     assert_eq!(walk.step, initial_step);
 }
+
+/// A flat ring from radius 25 to 40, and 20 above it a flat sheet whose rim is the closed cubic
+/// through `through`: the two bodies, and a pick on each edge of the spline's rim.
+fn ring_and_spline(through: &[[f64; 2]]) -> (Body, Body, Vec<Vec3>) {
+    use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2};
+    let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 40.0), holes: vec![Loop2::circle(Vec2::ZERO, 25.0)] };
+    let ring = crate::patch_region(&Plane::XY, &ring).unwrap();
+    let points: Vec<_> = through.iter().chain(&through[..1]).map(|p| scx_num::vector2d::Point2::new(p[0], p[1])).collect();
+    let v = |p: scx_num::vector2d::Point2| Vec2::new(p.x, p.y);
+    let pieces = scx_planar::spline::fit_beziers(&points, scx_planar::spline::Closure::Closed).unwrap();
+    let segs: Vec<Seg2> = pieces.iter().map(|&[a, b, c, d]| Seg2::Cubic { p0: v(a), p1: v(b), p2: v(c), p3: v(d) }).collect();
+    let above = Plane { origin: Vec3::new(0.0, 0.0, 20.0), ..Plane::XY };
+    let sheet = crate::patch_region(&above, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
+    let picks = (0..sheet.edge_count()).map(|e| crate::curvature_comb::edge_middle(&sheet, e).unwrap().unwrap()).collect();
+    (ring, sheet, picks)
+}
+
+/// The least distance of a bridge's face from the z axis, and the range of its normal's z along its
+/// first boundary.
+fn inside_and_lean(made: &Body) -> (f64, [f64; 2]) {
+    let least = sample_grid(made, 361, 97).unwrap().iter().flatten().map(|p| p.x.det_hypot(p.y)).fold(f64::INFINITY, f64::min);
+    let (surf, [[u0, u1], [v0, _]]) = the_face(made).unwrap();
+    let lean = (0..360).map(|i| {
+        let (_, su, sv) = surf.derivs(u0 + (u1 - u0) * f64::from(i) / 360.0, v0).unwrap();
+        su.cross(sv).normalized().unwrap().z
+    });
+    (least, lean.fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], z| [lo.min(z), hi.max(z)]))
+}
+
+/// A blend from a flat ring's outer edge to a closed spline round it and above it carries the ring on
+/// past that edge all the way round, whichever way the spline's middle lies from the ring's.
+///
+/// Truth: the spline stands outside radius 40 everywhere, so a face that leaves the ring's edge
+/// outward runs outward all along each station, and no point of it is inside that edge. A cubic
+/// through 41 even stations of the edge strays from it by `40 (2 pi / 40)^4 / 384`, 6.4e-5. The
+/// face lies in the ring's plane along the edge, on one side of it: its normal is one of `±z` all round.
+#[test]
+fn a_blend_from_a_flat_ring_s_edge_leaves_it_outward_all_round() {
+    let mut wrong = Vec::new();
+    for (what, through) in [
+        ("5 aside", [[65.0, 5.0], [15.0, 65.0], [-55.0, 5.0], [10.0, -60.0]]),
+        ("10 aside", [[70.0, 10.0], [20.0, 65.0], [-50.0, 5.0], [10.0, -55.0]]),
+        ("in line", [[0.0, 60.0], [65.0, 5.0], [5.0, -70.0], [-60.0, -5.0]]),
+    ] {
+        let (ring, sheet, picks) = ring_and_spline(&through);
+        for g in [Continuity::G1, Continuity::G2] {
+            for ring_first in [true, false] {
+                let edge = [Vec3::new(0.0, -40.0, 0.0)];
+                let made = if ring_first {
+                    blend_between(&ring, &edge, &sheet, &picks, [g, Continuity::G0], [0.0; 2], None, None, 41, false)
+                } else {
+                    blend_between(&sheet, &picks, &ring, &edge, [Continuity::G0, g], [0.0; 2], None, None, 41, false)
+                };
+                let case = format!("{what}, {g:?}, ring first {ring_first}");
+                match made {
+                    Err(e) => wrong.push(format!("{case}: {e}")),
+                    Ok((made, gap)) => {
+                        let (least, [lo, hi]) = inside_and_lean(&made);
+                        let lean = if ring_first { lo.abs().min(hi.abs()) < 1.0 - 1e-6 || lo * hi < 0.0 } else { false };
+                        if least < 40.0 - 6.5e-5 || lean {
+                            wrong.push(format!("{case}: least radius {least}, normal z {lo} to {hi}, gap {gap}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
