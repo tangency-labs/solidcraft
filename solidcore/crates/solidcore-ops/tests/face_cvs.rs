@@ -2913,7 +2913,8 @@ fn one_face(
                             pcurve: Curve2::Spline {
                                 knots: vec![a, a, b, b],
                                 points: ends.to_vec(),
-                            },
+                            }
+                            .into(),
                         }
                     })
                     .collect(),
