@@ -8382,11 +8382,10 @@ impl OffsetGeometryCreation {
         let scaled_zero = EFF_ZERO * (1.0 + trim_ivl.max_dimension());
         let short = trim_ivl.length() <= scaled_zero;
         // Not upstream (tangency-labs/solidcore#3411): two ends given by neighbours' offsets,
-        // one of them a mated neighbour's own, no farther apart than the gap a loop is left with
-        // for the merge to close (ten times its edges' tolerance, `close_loop_gaps`): the edge
-        // closes there
+        // one of them a mated neighbour's own, no farther apart than the gap the edges beside it
+        // may leave in both its loops for the merge to close: the edge closes there
         if cuts == [true, true] && from_corner != [false, false] {
-            let same_tol = 10.0 * max2(brep.edge_tolerance(base_edge)?, self.this_approx_tol_3d);
+            let same_tol = self.gap_without(brep, [Some(base_edgeuse), other_base_edgeuse])?;
             let curve = curve_of(brep, curve_3d)?;
             if short || curve.is_degenerate(k, same_tol, Some(&trim_ivl))? {
                 let point = curve.evaluate_point(k, trim_ivl.min())?;
@@ -8413,6 +8412,35 @@ impl OffsetGeometryCreation {
         } else {
             Ok(None)
         }
+    }
+
+    /// Not upstream (tangency-labs/solidcore#3411): the widest gap that taking out the edge of
+    /// `uses`, its use on each of its faces, may leave in every loop it is in: ten times the
+    /// larger tolerance of the two edges beside it there, the gap `close_loop_gaps` leaves for
+    /// the merge to close. Its own tolerance says nothing of that gap: an edge that joins two
+    /// pieces of a round loosely can have one as large as the edge is long.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a dangling edge use.
+    fn gap_without<O: ClassObject + SolutionObject>(
+        &self,
+        brep: &impl OffsetBrep<O>,
+        uses: [Option<O>; 2],
+    ) -> Result<f64> {
+        let mut gap = BIG_DOUBLE;
+        for eu in uses.into_iter().flatten() {
+            let mut tolerance = self.this_approx_tol_3d;
+            for beside in [brep.edgeuse_cw(eu)?, brep.edgeuse_ccw(eu)?] {
+                let beside = beside.ok_or(dangling("edge use without neighbour"))?;
+                let edge = brep
+                    .edgeuse_edge(beside)?
+                    .ok_or(dangling("edge use without edge"))?;
+                tolerance = max2(tolerance, brep.edge_tolerance(edge)?);
+            }
+            gap = min2(gap, 10.0 * tolerance);
+        }
+        Ok(gap)
     }
 
     /// Not upstream (tangency-labs/solidcore#3411): whether the mated offset of edge use
