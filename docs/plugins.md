@@ -1958,8 +1958,9 @@ beside the built-in tools, so an agent can find and use what a plugin offers wit
   and `{plugin, entry, refused_command}` for a read entry.
 - **An approved folder the agent can't reach is refused as that.** A run started by an agent or over
   MCP uses the plugin's approved folders only where the caller may go too (its `--allow-path` folders,
-  or **Preferences > Assistant > Allowed folders**). Outside them the error says that the approval is
-  there and how to allow the folder; approving the plugin again changes nothing.
+  or **Preferences > Assistant > Allowed folders**). Outside them a plugin tool's error says that the
+  approval is there and how to allow the folder; approving the plugin again changes nothing. A direct
+  `plugin.run` call (without `named`) is refused as well, but gives the plugin runtime's own error text.
 - **Marked as plugin tools.** Each definition has a `plugin` field
   (`{id, name, version, entry, kind, effect}`), and its description starts "Plugin tool" and puts
   the plugin's own description between `<plugin-text>` and `</plugin-text>`, as text to read, not
