@@ -1158,8 +1158,8 @@ impl<'a> Table<'a> {
         job.wrap.max_rows = 1;
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let label_width = galley.size().x;
-        let rise = egui::galley_cap_ink_rise(&painter, &galley);
-        let label_y = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+        let label_top = crate::text::centred_in(&painter, &galley, egui::pos2(left, rect.center().y)).y;
+        let label_y = (label_top * ppp).round() / ppp;
         painter.galley(egui::pos2(left, label_y), galley, t.form_ink);
         if let Some(count_galley) = count_galley {
             let count_width = count_galley.size().x + t.space_12;
