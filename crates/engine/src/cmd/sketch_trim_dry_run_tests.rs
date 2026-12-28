@@ -80,7 +80,17 @@ fn old_trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         Ok((trimmed, removed, skipped))
     })?;
     let released_patterns = super::released_patterns(s, p, cmd, &patterns)?;
-    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, released_patterns, dry_run: None, created: None, param_warnings: Vec::new() })
+    Ok(TrimPathResult {
+        trimmed,
+        removed,
+        skipped,
+        sketch: info,
+        released_patterns,
+        warnings: Vec::new(),
+        dry_run: None,
+        created: None,
+        param_warnings: Vec::new(),
+    })
 }
 
 /// The work one call did, as the thread's counters saw it.

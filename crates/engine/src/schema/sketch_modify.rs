@@ -1695,6 +1695,11 @@ pub struct TrimResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1718,6 +1723,11 @@ pub struct TrimPathResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// `true` for a `dry_run`, which changed nothing; left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
@@ -1740,6 +1750,11 @@ pub struct BreakResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,

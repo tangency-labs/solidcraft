@@ -511,6 +511,7 @@ mod sketch_constraints;
 mod sketch_construction;
 mod sketch_corner_freeform;
 mod sketch_create;
+mod sketch_cut_notes;
 mod sketch_group;
 mod sketch_helix;
 #[doc(hidden)]
