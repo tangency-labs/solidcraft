@@ -757,11 +757,7 @@ fn are_connected_vertex_edge<O: Copy + PartialEq>(
     }
 
     let vtx = topology.edge_other_vertex(edge, vtx)?;
-    if vtx == Some(vertex) {
-        return Ok(true);
-    }
-
-    Ok(false)
+    Ok(vtx == Some(vertex))
 }
 
 /// Whether two topology objects are neighbours in their B-rep
