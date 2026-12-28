@@ -4,7 +4,7 @@ use crate::ui_kit::{Status, StatusTip};
 use egui::{Rect, pos2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{
-    FeatureKind, FeatureResult, PlaneRef, SketchId,
+    FeatureKind, FeatureResult, PlaneRef, SketchId, SketchPoints,
     construct::{AxisDef, PointDef},
     kernel::{ImportReport, IssueKind},
 };
@@ -498,6 +498,8 @@ impl TimelineKind {
             // An edge flange made from a profile sketch (#3516): the sketch is where its outline
             // is edited, so its menus offer Edit Profile Sketch as an extrude's do.
             FeatureKind::SheetFlange { profile: Some(sketch), .. } => Self::Profile(*sketch),
+            // A Hole at sketch points: the sketch is where its positions are edited (#43037).
+            FeatureKind::Hole { points: Some(SketchPoints { sketch, .. }), .. } => Self::Profile(*sketch),
             _ => Self::Other,
         }
     }
