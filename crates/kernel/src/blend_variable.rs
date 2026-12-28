@@ -763,6 +763,9 @@ mod tests {
     }
 
     /// A radius through a middle point, smooth: the removed volume is the balls' union.
+    ///
+    /// Test change: a middle radius of 40 on faces 10 and 30 wide was asserted refused. scx runs the round on
+    /// over both faces, and what it takes is the balls' union as anywhere else.
     #[test]
     fn variable_radius_through_a_middle_point() {
         let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
@@ -777,8 +780,15 @@ mod tests {
         // Unsorted, from the other end: the same.
         let r = fillet_variable_points(&b, at, Vec3::new(10.0, 20.0, 30.0), &[(1.0, 2.0), (0.0, 2.0), (0.5, 4.0)], true).unwrap();
         assert!(rel(measure(&r).unwrap().volume, v) < 1e-9);
-        // A middle radius too big for the faces, missing ends, bad positions: refused.
-        assert!(fillet_variable_points(&b, at, start, &[(0.0, 2.0), (0.5, 40.0), (1.0, 2.0)], false).is_err());
+        // A middle radius wider than both faces runs on over them: the balls' union within the box.
+        let wide = [(0.0, 2.0), (0.5, 40.0), (1.0, 2.0)];
+        let s = fillet_variable_points(&b, at, start, &wide, false).unwrap();
+        let room = |_: f64, t: f64| (10.0 / t.det_cos()).min(30.0 / t.det_sin());
+        let removed = removed_by_balls(20.0, &|u| 40.0 - 76.0 * (u - 0.5).abs(), &room, &[0.5]);
+        let v = measure(&s).unwrap().volume;
+        assert!(rel(6000.0 - v, removed) < 1e-4, "{} removed vs {removed}", 6000.0 - v);
+        // The same radii on a smooth law, whose balls fold over one another, missing ends, bad positions: refused.
+        assert!(fillet_variable_points(&b, at, start, &wide, true).is_err());
         assert!(fillet_variable_points(&b, at, start, &[(0.0, 2.0), (0.5, 4.0)], false).is_err());
         assert!(fillet_variable_points(&b, at, start, &[(0.0, 2.0), (f64::NAN, 4.0), (1.0, 2.0)], false).is_err());
         assert!(fillet_variable_points(&b, at, start, &[(0.0, 2.0), (1.0, -1.0)], false).is_err());

@@ -137,7 +137,7 @@ crates/engine/src/cmd/frame_tests.rs::a_tube_square_to_an_earlier_i_beam_is_fitt
 crates/engine/src/cmd/frame_tests.rs::assert_box_tube_fit_as_on_main unknown main named the box tube's near side (y 12.5) by solidcore's face number for it, 4
 crates/engine/src/cmd/motion_analysis_tests.rs::interference_is_deepest_where_the_parts_share_the_most_volume D91 the depth was a certified lower bound, at most the true 5 mm
 crates/engine/src/cmd/motion_collide_tests.rs::degenerate_and_non_finite_bodies_are_checked_or_named D92 a body in an overlapping pair whose depth is not resolved against the tolerance is named DepthUnresolved...
-crates/engine/src/cmd/motion_sweep_tests.rs::a_sweep_gives_up_the_solid_search_of_a_pair_once unknown scx proves the ring's gap in its bore, so the pair given up on is a shaft whose end is flush with its tube's
+crates/engine/src/cmd/motion_sweep_tests.rs::a_sweep_gives_up_the_solid_search_of_a_pair_once unknown scx proves the ring's gap in its bore and the shaft's in its tube, and gives up on neither pair
 crates/engine/src/cmd/motion_sweep_tests.rs::find_limits_gives_up_the_solid_search_of_a_pair_once unknown scx decides the ring in its bore both ways and gives up on no pair
 crates/engine/src/cmd/motion_tests.rs::contact_check_decides_a_spline_shell_by_its_shared_volume unknown main asserts the shell holds a face solidcore keeps as an offset blend record (Surface::Blend with...
 crates/engine/src/cmd/net_edits_tests.rs::a_rebuild_keeps_the_face_s_directions_so_an_earlier_one_can_be_suppressed D210 scx's sheet loft has u along the drawn curves, solidcore's across the sections: the net's own order is read first
@@ -437,6 +437,7 @@ crates/kernel/src/blend.rs::wall_blends_run_on_past_the_tops_end PF1798 every co
 crates/kernel/src/blend_corner.rs::corners_refuse_what_they_cannot_build D18 b's pick is carried, not dropped, so its R2 round is cut too where it lies inside what R25 leaves
 crates/kernel/src/blend_variable.rs::fine_volume D30+PF3378 this was the volume of a 5e-4 mm chord mesh, from when measure took a coarser mesh at a blend closed to a...
 crates/kernel/src/blend_variable.rs::taper_follows_the_room_along_the_edge D49+PF5378+PF5401 the ledge's R3 was asserted refused as too large, the case the taper was written for (#293, #749)
+crates/kernel/src/blend_variable.rs::variable_radius_through_a_middle_point unknown a middle radius wider than both faces was asserted refused; scx runs the round on over them, checked by the balls' union
 crates/kernel/src/body_lump_tests.rs::a_face_pick_on_a_body_without_exact_faces_says_why unknown a mesh body is one face here, so its face count is not asked; it is refused all the same
 crates/kernel/src/chamfer_sides_curved_tests.rs::a_chamfer_built_on_its_straight_section_warns_with_the_sizes_built_and_asked D99+PF5783 the built distance is named along the sphere, not as its chord; r46: 0.3 at 5 and 1 at 15 degrees fit, are built as asked and say nothing
 crates/kernel/src/chamfer_sides_curved_tests.rs::a_chamfer_of_a_ball_pocket_open_at_a_plate_s_side_builds_at_every_size D99+PF5783 the foot on the ball was the chord d, not d along its meridian
