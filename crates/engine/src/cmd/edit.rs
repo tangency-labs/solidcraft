@@ -2884,6 +2884,14 @@ fn box_center_field(mut set: Value, kind: &FeatureKind, cmd: &str) -> Result<Val
     Ok(set)
 }
 
+/// A contour flange saved with its metal on the side its curves were picked for keeps that side
+/// through an edit that leaves its curves as they are (#42731). Picked anew, it runs as a new one does.
+pub(super) fn keep_contour_side(old: &FeatureKind, new: &mut FeatureKind) {
+    if let FeatureKind::SheetContour { sketch, curves, as_picked, .. } = new {
+        *as_picked = matches!(old, FeatureKind::SheetContour { sketch: from, curves: was, as_picked: true, .. } if from == sketch && was == curves);
+    }
+}
+
 /// An edit (`timeline.edit` or `timeline.redefine`) keeps what a feature was made from: a Rotate
 /// step changes its angle, never which member it turns, and an Import keeps the STEP body it
 /// selected.
@@ -3153,6 +3161,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *follows_bodies = None;
     }
+
+    keep_contour_side(&f.kind, &mut nf.kind);
 
     // A removed pair's id is never given again: `next_pair` can't go down, and every pair's id is
     // a `pair<N>` below it, given once.
@@ -7254,6 +7264,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let (FeatureKind::Extrude { extent: before, .. }, FeatureKind::Extrude { extent: after, .. }) = (&old.kind, &mut new.kind) {
         after.through_all_by_direction = before.through_all_by_direction && after.through_all && after.to.is_none();
     }
+    keep_contour_side(&old.kind, &mut new.kind);
     let given = match &new.kind {
         FeatureKind::Extrude { extent, .. } => [extent.to_ref.is_some(), extent.from_ref.is_some(), extent.to2_ref.is_some()],
         // A revolve's reference that is gone (its construction plane was deleted) is not brought

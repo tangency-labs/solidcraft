@@ -3649,12 +3649,14 @@ pub(super) fn sheet_eval(
             }
             Ok(())
         }
-        FeatureKind::SheetContour { sketch, curves, distance, radius, rule, orientation, symmetric, flip, reverse } => {
+        FeatureKind::SheetContour { sketch, curves, distance, radius, rule, orientation, symmetric, flip, reverse, as_picked } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
             // The profile as the sketch draws it, exactly, end to end, and the sketch curve each
             // of its pieces was drawn on with the piece's key, the curves put in chain order first
-            // (main's #15364), one order however they were picked: the metal's side follows it.
-            let (segs, drawn) = contour_profile(&ss, &ss.chain_as_drawn(curves)?)?;
+            // (main's #15364), one order however they were picked: the metal's side follows it. A
+            // flange saved before that runs as it was picked, on the side it was saved with (#42731).
+            let order = if *as_picked { ss.chain_order(curves)? } else { ss.chain_as_drawn(curves)? };
+            let (segs, drawn) = contour_profile(&ss, &order)?;
             let w = val(vals, distance, Kind::Length)?;
             if !(w > 0.0) {
                 return Err(DocError::Invalid("the contour flange distance must be positive".into()));

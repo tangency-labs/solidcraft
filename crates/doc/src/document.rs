@@ -3697,6 +3697,11 @@ pub enum FeatureKind {
         /// Width the other way along the sketch normal.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reverse: bool,
+        /// The chain runs from the first of `curves` with a free end, which decides the material's
+        /// side: a flange made before the chain ran from the end drawn first keeps its side so
+        /// (#42731). Never set on a new flange, and gone once its curves are picked anew.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        as_picked: bool,
     },
     /// Edge flanges on sheet edges (points on the top or bottom edges). `height` and `angle`
     /// hold for every edge that doesn't carry its own (see [`FlangeEdge`]).
