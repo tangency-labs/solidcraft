@@ -60,6 +60,7 @@ use crate::error::{Reason, Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::boss_over_edge::shell_hollowing_bosses;
+use crate::offset::broken_pocket::shell_growing_pockets;
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{
     inset_face_collapses, inset_face_folds, shell_brep_simple, ShellOptions,
@@ -1014,6 +1015,10 @@ pub fn shell_brep_with_walls(
     // (solidcraft#42125) a boss over an edge whose hollow is a void of its own
     if inward && !refused.is_unported_or_cancelled() {
         if let Some(made) = shell_hollowing_bosses(k, b, options, open, None)? {
+            return Ok((made, Vec::new()));
+        }
+        // (solidcraft#22792) a round pocket that the wall breaks out through the outside
+        if let Some(made) = shell_growing_pockets(k, b, options, open)? {
             return Ok((made, Vec::new()));
         }
     }

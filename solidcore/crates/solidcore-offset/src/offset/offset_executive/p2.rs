@@ -6836,14 +6836,14 @@ fn run_shell_offset_closing(
         {
             return Ok(cavity);
         }
-        // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
-        // cavity is its core's
-        let clipped =
-            match crate::offset::screw_reach::thread_core::rod_core(kernel, &attributed, faces, t)?
-            {
-                Some(core) => Some(core),
-                None => super::consumed::regularize(kernel, &attributed, faces, t)?,
-            };
+        // (not upstream, solidcraft#29672) a modelled thread that the wall consumes: the cavity
+        // is that of the body with the thread's core in its place
+        let cored =
+            crate::offset::screw_reach::thread_core::thread_cores(kernel, &attributed, faces, t)?;
+        let (from, kept) = cored
+            .as_ref()
+            .map_or((&attributed, faces), |(b, open)| (b, open.as_slice()));
+        let clipped = super::consumed::regularize(kernel, from, kept, t)?.or(cored);
         let was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
