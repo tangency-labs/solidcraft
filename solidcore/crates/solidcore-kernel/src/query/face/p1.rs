@@ -2724,7 +2724,7 @@ mod tests {
             "the ray box holds the bulge at z = 1: {ray:?}"
         );
         // k360: a point under the bulge, over the loose box, is not clear of the body
-        let query = crate::query::brep::BrepQuery::of_brep(&b);
+        let query = BrepQuery::of_brep(&b);
         for (z, clear) in [(0.5, false), (3.0, true)] {
             let at = Point3::new(0.5, 0.5, z);
             assert_eq!(
