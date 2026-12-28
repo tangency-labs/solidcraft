@@ -1474,6 +1474,26 @@ impl ClosedLedges {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#43041): whether the merge of a closed shell's inset left
+/// it open: a face at an edge of more than two faces with an edge of its own that no other face
+/// has. A shell made of such an inset can still close, and be refused by the body check only.
+#[derive(Debug, Default)]
+pub struct OpenInsets {
+    met: Cell<bool>,
+}
+
+impl OpenInsets {
+    /// Notes that one was left open.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Whether one was left open since this was last called.
+    pub fn take(&self) -> bool {
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#37182): when a shell refused because a merged vertex
 /// reaches another one closes the narrow gaps in its offset faces' loops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -4225,6 +4245,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
     /// that is as wide as its wall is thick.
     pub closed_ledges: ClosedLedges,
+    /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
+    /// open.
+    pub open_insets: OpenInsets,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -4465,6 +4488,7 @@ impl Kernel {
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            open_insets: OpenInsets::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -4672,6 +4696,7 @@ impl Kernel {
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            open_insets: OpenInsets::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
