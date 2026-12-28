@@ -3282,13 +3282,8 @@ fn a_round_wall_seen_along_its_axis_keeps_its_link() {
             assert!(!sk.link(&link).unwrap().lost, "{name}, {step}");
             assert_eq!(ids(&sk), before, "{name}, {step}");
         }
-        let radius = |sk: &Sketch| sk.link_curves(&link).iter().map(|c| sk.curve_link_geom(*c).unwrap()).collect::<Vec<_>>();
-        for g in radius(&sk) {
-            let r = match g {
-                LinkGeom::Circle(_, r) => r,
-                LinkGeom::Arc { c, a, .. } => c.dist(a),
-                other => panic!("{name}: {other:?}"),
-            };
+        for curve in sk.link_curves(&link) {
+            let r = sk.radius(curve).unwrap();
             assert!((r - 4.3).abs() < 1e-9, "{name}: {r}");
         }
         assert_eq!(crate::find_profiles(&sk).len(), 1, "{name}");
