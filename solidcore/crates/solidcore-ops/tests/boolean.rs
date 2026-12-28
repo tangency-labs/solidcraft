@@ -63,6 +63,137 @@ fn two_overlapping_boxes() {
     assert!(near(volume(&i), 1.0), "{}", volume(&i));
 }
 
+/// Two slots through a 24 × 8 × 12 block, with widths 3.25 and 2.75 and floors
+/// at 8.1257 and 8.125. Their x intervals are disjoint, so the volume is
+/// 2304 - 3.25 * 8 * (12 - 8.1257) - 2.75 * 8 * (12 - 8.125)
+/// = 2304 - 100.7318 - 85.25 = 2118.0182 mm³. The section has twelve corners:
+/// its extrusion has 14 faces, 36 edges and 24 vertices. Reflection and swapping the
+/// disjoint union operands preserve all four quantities.
+///
+/// With zone 1e-5 the near top pair is 1.8e-5 apart, inside xs = 2e-5 and the
+/// chain cap 4e-5; the far pair is sqrt((1.8e-5)² + (7e-4)²) > 7e-4 apart,
+/// beyond that cap. Joining just the top would pinch two separate walls. Filling the
+/// web would remove another 1.8e-5 * 8 * 3.8743 = 0.0005578992 mm³, well above
+/// the volume bound. The wider neighbour's 1.2e-4 gap is beyond the cap at both ends.
+fn check_slots_with_separate_walls(extruded: bool, reflected: bool, swapped: bool, gap: f64) {
+    all_fixes();
+    let made = |[mut x, y, z]: [f64; 3], [dx, dy, dz]: [f64; 3]| {
+        if reflected {
+            x = -x - dx;
+        }
+        if extruded {
+            let a = [x, y, z];
+            let b = [x + dx, y, z];
+            let c = [x + dx, y + dy, z];
+            let d = [x, y + dy, z];
+            let profile =
+                [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| Curve::Line { start, end });
+            extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                dz,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap()
+        } else {
+            make_box([x, y, z], [dx, dy, dz]).unwrap()
+        }
+    };
+    let block = made([0.0, 0.0, 0.0], [24.0, 8.0, 12.0]);
+    let q = made([4.0, -2.0, 8.1257], [3.25, 12.0, 18.0]);
+    let s = made([7.25 + gap, -2.0, 8.125], [2.75, 12.0, 18.0]);
+    let (q, s) = if swapped { (s, q) } else { (q, s) };
+    let tools = boolean(q, s, BooleanOp::Union).unwrap().unwrap();
+    assert_eq!(tools.solid_count().unwrap(), 2);
+    assert_eq!(tools.counts().unwrap(), [12, 24, 16]);
+    // Export the joined tool as in the diagnostic control; also exercise the input
+    // records used by the application for the extruded construction.
+    let (tool_record, _) = tools.to_record().unwrap();
+    let (block, tools) = if extruded {
+        let (block_record, _) = block.to_record().unwrap();
+        (
+            Body::from_record(&block_record, true).unwrap().0,
+            Body::from_record(&tool_record, true).unwrap().0,
+        )
+    } else {
+        (block, tools)
+    };
+    let cut = boolean(block, tools, BooleanOp::Subtract).unwrap().unwrap();
+    assert_eq!(cut.counts().unwrap(), [14, 36, 24]);
+    let got = cut.volume(1e-8).unwrap();
+    assert!((got - 2118.0182).abs() <= 1e-7, "volume {got:.12}");
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (record, _) = cut.to_record().unwrap();
+    // The block's bottom corners are far from both slots: no corner may get a wider zone
+    // than the cut gives those.
+    let untouched = record
+        .vertices
+        .iter()
+        .filter(|v| v.point[2].abs() < 1e-9)
+        .map(|v| v.tolerance)
+        .fold(0.0, f64::max);
+    assert!(untouched > 0.0 && untouched < 1e-4, "{untouched}");
+    for v in &record.vertices {
+        assert!(v.tolerance <= untouched, "grown vertex zone: {v:?}");
+    }
+    // Both top corners and both floor corners at each end must remain distinct,
+    // at their original positions. A correct volume alone misses the pinched web.
+    for x in [7.25, 7.25 + gap] {
+        let floor = if x == 7.25 { 8.1257 } else { 8.125 };
+        let x = if reflected { -x } else { x };
+        for y in [0.0, 8.0] {
+            for z in [floor, 12.0] {
+                assert!(
+                    record.vertices.iter().any(|v| {
+                        (v.point[0] - x).abs() <= 1e-9
+                            && (v.point[1] - y).abs() <= 1e-9
+                            && (v.point[2] - z).abs() <= 1e-9
+                    }),
+                    "missing corner [{x}, {y}, {z}]"
+                );
+            }
+        }
+    }
+    let decoded = Body::from_record(&record, true).unwrap().0;
+    assert_eq!(decoded.counts().unwrap(), [14, 36, 24]);
+    let got = decoded.volume(1e-8).unwrap();
+    assert!((got - 2118.0182).abs() <= 1e-7, "decoded volume {got:.12}");
+    // A record's plane is only as wide as its face, and the surface check refuses a plane
+    // narrower than the tolerance ("partially coincident boundaries"), whatever cut made it.
+    if gap > 2e-5 {
+        let report = decoded.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{}", report.text);
+    }
+}
+
+/// A primitive control detects the lost two vertices even when the raw check accepts
+/// the pinched web.
+#[test]
+fn slots_with_separate_walls_keep_both_top_corners() {
+    check_slots_with_separate_walls(false, false, false, 1.8e-5);
+}
+
+/// The extrusion/record construction must keep the same twelve-corner section.
+#[test]
+fn slots_with_separate_walls_extruded_and_read_back() {
+    check_slots_with_separate_walls(true, false, false, 1.8e-5);
+}
+
+/// Reflecting the part and reversing the tool union cannot change the corner decision.
+#[test]
+fn slots_with_separate_walls_reflected_and_swapped() {
+    check_slots_with_separate_walls(true, true, true, 1.8e-5);
+}
+
+/// Preservation control: the existing wider web has the same section and removed volumes.
+#[test]
+fn slots_with_separate_walls_wider_neighbour_stays_separate() {
+    check_slots_with_separate_walls(true, false, false, 1.2e-4);
+}
+
 /// A pocket cut into a block's top that stops a wall `w` short of the block's side, the two
 /// boxes made as the app makes them (tangency-labs/solidcraft#27209): each a rectangle extruded
 /// up, the pocket from z = 0.17 by 0.25 - 0.17 (a rounding under 0.08), and every tolerance

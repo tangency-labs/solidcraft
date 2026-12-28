@@ -1,0 +1,1 @@
+exchange: corner gluing preserves separate walls whose far ends stay distinct (#39970)
