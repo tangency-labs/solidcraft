@@ -11037,8 +11037,10 @@ mod tests {
     #[test]
     fn outset_consumes_inside_round_at_and_past_its_radius() {
         use crate::primitive::api_primitives::create_box;
-        let mut k = Kernel::default();
-        k.fixes = crate::kernel::UpstreamFixes::all();
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
         let block = create_box(&mut k, Vec3::new(0.0, 0.0, 0.0), 60.0, 60.0, 30.0).unwrap();
         let notch = create_box(&mut k, Vec3::new(25.0, 25.0, -1.0), 40.0, 40.0, 32.0).unwrap();
         let mut part = crate::boolean::api_brep::boolean_difference(&mut k, block, notch).unwrap();
@@ -11070,8 +11072,10 @@ mod tests {
     /// hence 24 x 14 x 14 = 4704 at d = 3, with exactly a box's topology.
     #[test]
     fn inset_consumes_outside_round_without_changing_its_result() {
-        let mut k = Kernel::default();
-        k.fixes = crate::kernel::UpstreamFixes::all();
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
         let mut part = crate::primitive::api_primitives::create_box(
             &mut k,
             Vec3::new(0.0, 0.0, 0.0),
@@ -11108,8 +11112,10 @@ mod tests {
     #[test]
     fn outset_collapse_without_meeting_neighbours_is_refused() {
         use crate::error::Reason;
-        let mut k = Kernel::default();
-        k.fixes = crate::kernel::UpstreamFixes::all();
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
         for d in [1.5, 2.0] {
             let mut part = plate_with_hole_near_side(&mut k);
             let error = offset_brep_simple(
