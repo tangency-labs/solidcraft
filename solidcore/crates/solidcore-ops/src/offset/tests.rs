@@ -9859,7 +9859,7 @@ fn kept_crease_volume(distance: f64, floor: bool, roof: bool) -> f64 {
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn moving_a_pocket_wall_does_not_lose_a_kept_floor_or_roof_crease() {
     all_fixes();
-    assert!((kept_crease_volume(1.5, true, true) - 4_108_770.3227).abs() < 0.0001);
+    assert!((kept_crease_volume(1.5, true, true) - 4_108_770.322_7).abs() < 0.0001);
     // Continuing the old floor over the new negative-u triangle leaves 0.6 integral(-u).
     let q = 1.5 * 725.0_f64.sqrt() / 25.0;
     let (s, c) = det::sin_cos(PI / 18.0);
