@@ -1,0 +1,1 @@
+offset: a flat side moved by exactly the radius of a disc drawn in the same outline is refused, instead of a body without the disc (#39040)
