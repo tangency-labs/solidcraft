@@ -1173,9 +1173,22 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     keep_component_looks(&mut part, &removed_owners, &BTreeSet::from([comp]));
     part.appearances.components.retain(|c, _| sc.children.contains(c) || sc.along.contains(c));
     part.canvases.retain(|c| goes(&c.component));
+    let (values, _) = source.param_values();
+    let shown = s.model.state();
     for c in &mut part.canvases {
+        let mut plane = c.plane.clone();
+        rebase(&mut plane);
+        // The face, or the placement it was picked in, can stay outside: the picture then keeps its
+        // place on a fixed plane. So does one on a face of another placement of the component.
+        let own = |path: &[u64]| path.iter().rfind(|o| sc.own.contains(o)).copied();
+        let outside = crate::cmd::sketch::face::anchor(&c.plane).is_some_and(|a| !goes(&a.component) || own(&a.path) != own(&a.author_path))
+            || crate::cmd::sketch::face::anchor(&plane).is_some_and(|a| a.path.iter().chain(&a.author_path).any(|o| !sc.inner.contains(o)));
+        if !outside {
+            c.plane = plane;
+        } else if let Ok(plane) = source.canvas_plane_local(&values, c, &shown) {
+            c.plane = PlaneRef::Custom { plane };
+        }
         c.component = to_root(c.component);
-        rebase(&mut c.plane);
     }
     part.browser_groups.retain(|g| goes(&g.component));
     for g in &mut part.browser_groups {
@@ -4478,6 +4491,47 @@ mod tests {
         let plane = part.doc.canvas_plane_local(&BTreeMap::new(), canvas, &part.model.state()).unwrap();
         assert!((plane.origin.z - 50.0).abs() < 1e-6 && plane.normal().z > 0.999, "{plane:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture on a face that does not go with its component, one of another component or of
+    /// another placement of its own, keeps its place on a fixed plane.
+    #[test]
+    fn a_canvas_on_an_outside_face_keeps_its_place() {
+        let keeps = |mut s: Session, what: &str, occurrence: u64, top: f64| {
+            let dir = folder(&format!("canvas-on-{what}"));
+            let picture = dir.join("dot.png");
+            image::RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0])).save(&picture).unwrap();
+            let owner = s.active_component;
+            let face = json!({"face": [250.0, 0.0, top], "path": [occurrence]});
+            run(&mut s, "canvas.insert", json!({"path": picture, "plane": face, "width": 8}));
+            assert_eq!(s.doc.canvases[0].component, owner, "{what}");
+            let corners = |s: &Session| {
+                let canvas = &s.doc.canvases[0];
+                canvas.world_corners(&s.doc.canvas_plane_local(&s.doc.param_values().0, canvas, &s.model.state()).unwrap())
+            };
+            let before = corners(&s);
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let file = dir.join("part.solidcraft");
+            run(&mut s, "component.extract", json!({"component": owner, "path": file}));
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": file}));
+            assert_eq!(part.doc.canvases[0].component, 0, "{what}");
+            let after = corners(&part);
+            assert!(before.iter().zip(&after).all(|(a, b)| (*a - *b).length() < 1e-9), "{what}: {before:?} {after:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+        };
+        let mut s = tube_part();
+        let tube = s.doc.occurrences[0].id;
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let label = run(&mut s, "component.create", json!({"name": "Label"}))["component"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"corner": [0, 200, 0], "length": 10, "width": 10, "height": 10, "body_name": "Tag"}));
+        let placed = s.doc.occurrences.iter().find(|o| o.component == label).unwrap().id;
+        run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [0, 0, 100]}));
+        keeps(s, "another component", tube, 50.0);
+
+        let mut s = tube_part();
+        let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 0, 300]}))["occurrence"].as_u64().unwrap();
+        keeps(s, "another placement", second, 350.0);
     }
 
     /// An end plate on a tube that stays outside the extracted component is refused by name.
