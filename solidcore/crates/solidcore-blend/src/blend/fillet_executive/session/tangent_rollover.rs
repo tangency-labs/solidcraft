@@ -1457,8 +1457,7 @@ const LIMIT_BISECTIONS: usize = 40;
 /// ([`carried`]). The first such edge in the face's edge order is taken. Where both sides roll
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
 /// rolls, unless the one side was a ledge rolled off by a hair, or a sharp edge the ball hangs past
-/// by less than `inputs.tangency`: then the other rolls alone. A
-/// side whose rail comes onto its own face at one of `joints` (the vertices of the edge another
+/// by less than `inputs.tangency`: then the other rolls alone. A side whose rail comes onto its own face at one of `joints` (the vertices of the edge another
 /// round of the blend runs on from) does not roll over: its contact lies on its face past the
 /// edge's sections ([`rail_starts_at_a_joint`]); `kept` is set where a side stays so. The ball is
 /// solved only while a side with a tangent edge may still roll over (none where neither face has

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/fillet-post-on-rounded-rim-0.75.0.sc`, `crates/engine/src/tests/fixtures/fillet-post-foot-reduced-0.76.0.sc` | SolidCraft | a post on a disc, one with the numbers of issue #43150 and one with a fillet that Reduce made smaller, saved with SolidCraft 0.75.0 and 0.76.0 (#43150) | MIT OR Apache-2.0 |

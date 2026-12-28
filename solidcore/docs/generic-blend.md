@@ -1252,6 +1252,10 @@ each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner t
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
+Where that does not decide it, the ledge's rim rounded for one, a sharp edge the ball hangs past by
+less than the tangency tolerance (10 degrees) is let go, if only one side is on such an edge, and the
+other side rolls alone (#43150). Test:
+`a_foot_round_larger_than_its_post_is_high_rolls_onto_the_round_of_the_ledge_s_rim`.
 A concave round as wide as its floor along a straight wall touches the floor's rim there, and past
 the wall's end, along an arc, it runs over that rim: its rail is nowhere on the floor, and the wall
 beyond the rim it touches trims it (#41681). Test: `tangent_rollover.rs`
