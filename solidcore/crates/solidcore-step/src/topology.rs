@@ -353,7 +353,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, threads: usize, mut 
                 budget -= faces;
                 read
             }
-            _ => read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners),
+            _ => read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners, None),
         };
         match read {
             Ok(mut s) => {
@@ -434,7 +434,7 @@ fn read_ahead(
                 // (one more than it lists, so that only a count that fell short leaves none)
                 let given = faces.saturating_add(1);
                 let (context, mut left) = (*context, given);
-                let solid = read_with(ex, reader, item, context, &mut left, trims, &HashSet::new(), false, edge_partners);
+                let solid = read_with(ex, reader, item, context, &mut left, trims, &HashSet::new(), false, edge_partners, None);
                 // (a cancelled kernel call may have ended as another failure)
                 if left > 0 && !solidcore_ops::cancel::is_cancelled() {
                     made.push((item, (solid, given.saturating_sub(left))));
@@ -471,14 +471,39 @@ fn read_ahead(_: &Exchange, _: &[u64], _: &Index, _: Option<&dyn Trims>, _: &Edg
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(&IntersectionTrims), &HashSet::new(), false, &EdgePartners::new())
+    read_with(ex, &mut reader, item, context, &mut budget, Some(&IntersectionTrims), &HashSet::new(), false, &EdgePartners::new(), None)
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
 pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new())
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), None)
+}
+
+/// [`read_solid_with`], a solid read again at its features' tolerance read together with the
+/// read at the stated one, on the caller's `beside` ([`Beside`]): the same solid, in the time
+/// of the longer read rather than of both.
+pub fn read_solid_with_beside(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, beside: &dyn Beside) -> R<Solid> {
+    let mut reader = Reader::new(ex, context.units);
+    let mut budget = MAX_FILE_FACES;
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), Some(beside))
+}
+
+/// Work the caller of a read runs together with the read's own: this crate starts no threads
+/// (solidcore AGENTS.md §4c), so a read that has a second one to make ([`read_solid_with_beside`])
+/// hands it to its caller, which runs it on a thread it may start, under its own stop.
+pub trait Beside: Sync {
+    /// Runs `here` on the calling thread and `there` together with it, returning once both are
+    /// done (where `there` cannot be run together, after `here`).
+    fn join(&self, here: &mut dyn FnMut(), there: &mut (dyn FnMut() + Send));
+
+    /// Runs `work` for each of `0..count`, together where it can, returning once all are done.
+    fn each(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
+        for i in 0..count {
+            work(i);
+        }
+    }
 }
 
 /// [`read_solid_with`] with the faces `left_out` (file face entities: the ADVANCED_FACE or
@@ -488,7 +513,7 @@ pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims:
 pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, left_out: &HashSet<u64>) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new())
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new(), None)
 }
 
 /// [`read_solid_with`] as a surface model of open shells (`sheet`) with every face: what a solid
@@ -497,7 +522,7 @@ pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, tri
 pub fn read_solid_as_sheets(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true, &EdgePartners::new())
+    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true, &EdgePartners::new(), None)
 }
 
 /// The file face a refusal of the reader names first (its "face #id"), if it names one.
@@ -686,7 +711,7 @@ fn unfixable_edge_gap(brep: &Brep, shortest: f64) -> Option<(f64, f64)> {
         return None;
     }
     let edge = brep.edges.get(widest_idx)?;
-    let curve = edge.nurbs.as_ref().unwrap_or(&edge.curve);
+    let curve = edge.nurbs.as_deref().unwrap_or(&edge.curve);
     let ce = CurveEval::new(curve).ok()?;
     let [t0, t1] = edge.interval;
     let mut max_gap = 0.0f64;
@@ -717,10 +742,12 @@ fn read_with<'a>(
     left_out: &HashSet<u64>,
     sheets: bool,
     edge_partners: &EdgePartners,
+    beside: Option<&dyn Beside>,
 ) -> R<Solid> {
     let stated = tolerance(&context);
     let before = *budget;
-    let first = match read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners) {
+    let (first, ahead) = first_and_fine_ahead(ex, reader, item, stated, budget, trims, left_out, sheets, edge_partners, beside);
+    let first = match first {
         Ok(solid) => solid,
         Err(why) => {
             // The stated read makes no record to measure the part's features on, so the face it
@@ -783,7 +810,16 @@ fn read_with<'a>(
     // Read again at the tolerance its own features set; the faces count against the budget once.
     let after = *budget;
     *budget = before;
-    match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
+    // The read worked out ahead is this very read where it was made at this tolerance and came
+    // out whole; else it is made here.
+    let second = match ahead {
+        Some((at, Ok(solid), left)) if at.to_bits() == fine.to_bits() => {
+            *budget = left;
+            Ok(solid)
+        }
+        _ => read_at_joined(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners, None, beside),
+    };
+    match second {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
         Ok(solid) if !fine_read_holds(&solid.brep, smallest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
             *budget = after;
@@ -809,6 +845,77 @@ fn read_with<'a>(
             Ok(solid)
         }
     }
+}
+
+/// The read at the stated tolerance (`read_at`), and together with it, on the caller's
+/// [`Beside`], the read at the finer tolerance the solid's shortest edge sets
+/// (`feature_tolerance`), started as soon as the stated read has joined its vertices and so
+/// knows that edge: `(tolerance, read, budget left)`, from `budget` as it was before the stated
+/// read. [`read_with`] takes it only where the finer tolerance it then works out from the stated
+/// read is that very one (a strip narrower than the shortest edge, or anything the read after
+/// the joins changes, sets another) and the read came out whole; else it reads again as before.
+/// A read is a function of its inputs (a reader's memo of curves and surfaces and the file's edge
+/// partners hold what any reader reads), so the one taken is the one it would have made. `None`
+/// where there is no such read: none needed, or no `beside`.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn first_and_fine_ahead<'a>(
+    ex: &'a Exchange,
+    reader: &mut Reader<'a>,
+    item: u64,
+    stated: f64,
+    budget: &mut usize,
+    trims: Option<&dyn Trims>,
+    left_out: &HashSet<u64>,
+    sheets: bool,
+    edge_partners: &EdgePartners,
+    beside: Option<&dyn Beside>,
+) -> (R<Solid>, Option<(f64, R<Solid>, usize)>) {
+    let (Some(beside), Some(shared)) = (beside, trims) else {
+        return (read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners), None);
+    };
+    let before = *budget;
+    let units = reader.units();
+    let token = solidcore_ops::cancel::current();
+    let (tx, rx) = std::sync::mpsc::channel::<f64>();
+    let (mut tx, mut rx) = (Some(tx), Some(rx));
+    let (mut first, mut ahead) = (None, None);
+    let mut here = || {
+        // (the sender goes with the stated read: a read that fails before its joins sends
+        // nothing, and the read beside it then stops waiting)
+        let sender = tx.take();
+        let joined = |shortest: f64| {
+            if let Some(sender) = &sender {
+                let _ = sender.send(shortest);
+            }
+        };
+        first = Some(read_at_joined(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners, Some(&joined), Some(beside)));
+    };
+    let mut there = || {
+        let Some(shortest) = rx.take().and_then(|rx| rx.recv().ok()) else { return };
+        let Some(fine) = fine_for(shortest, stated) else { return };
+        let read = || {
+            let mut reader = Reader::new(ex, units);
+            let mut left = before;
+            let partners = EdgePartners::new();
+            let read = read_at_joined(ex, &mut reader, item, fine, stated, &mut left, Some(shared), left_out, sheets, &partners, None, Some(beside));
+            (fine, read, left)
+        };
+        ahead = Some(match &token {
+            Some(token) => solidcore_ops::cancel::within(token, read),
+            None => read(),
+        });
+    };
+    beside.join(&mut here, &mut there);
+    (first.unwrap_or_else(|| Err("the stated read did not run".into())), ahead)
+}
+
+/// [`feature_tolerance`] for a solid whose smallest feature is its shortest edge, `shortest`.
+fn fine_for(shortest: f64, stated: f64) -> Option<f64> {
+    if shortest >= 2.0 * stated * (1.0 - 1e-9) {
+        return None;
+    }
+    let fine = (FEATURE_MARGIN * shortest).max(MIN_TOLERANCE);
+    (fine < stated).then_some(fine)
 }
 
 /// The notes with the faces left out for one reason named together: a part with many narrow
@@ -853,14 +960,35 @@ fn read_at<'a>(
     sheets: bool,
     edge_partners: &EdgePartners,
 ) -> R<Solid> {
+    read_at_joined(ex, reader, item, tol, stated, budget, trims, left_out, sheets, edge_partners, None, None)
+}
+
+/// [`read_at`], telling `joined` the solid's shortest edge (as [`shortest_edge`] measures it)
+/// once its vertices are joined.
+#[allow(clippy::too_many_arguments)]
+fn read_at_joined<'a>(
+    ex: &'a Exchange,
+    reader: &mut Reader<'a>,
+    item: u64,
+    tol: f64,
+    stated: f64,
+    budget: &mut usize,
+    trims: Option<&dyn Trims>,
+    left_out: &HashSet<u64>,
+    sheets: bool,
+    edge_partners: &EdgePartners,
+    joined: Option<&dyn Fn(f64)>,
+    beside: Option<&dyn Beside>,
+) -> R<Solid> {
     let e = entity(ex, item)?;
     let name = e.params().first().and_then(Param::as_str).unwrap_or("").to_string();
     let mut b = Builder::new(ex, reader, tol, budget, trims, edge_partners);
     b.asm.stated = stated.max(tol);
+    b.asm.beside = beside;
     // The file's faces, edges, vertices and their geometry read into the builder.
     let (ids, kind) = item_shells(ex, item)?;
-    let mut shells = Vec::with_capacity(ids.len());
     let mut skipped = false;
+    let mut shells = Vec::new();
     let mut expected = Vec::new();
     for s in ids {
         let (faces, any) = b.shell(s, left_out)?;
@@ -872,8 +1000,9 @@ fn read_at<'a>(
     }
     // Check provenance after all cleanup, including faces deliberately left out by a
     // recovery read. A successful build must never hide a missing source face.
-    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }).map(
-        |mut solid| {
+    let solid = b
+        .finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }, joined)
+        .map(|mut solid| {
             let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
             for (listed, resolved) in expected {
                 let (source, reason) = match resolved {
@@ -895,8 +1024,7 @@ fn read_at<'a>(
             }
             solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
             solid
-        },
-    );
+        });
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
     }
@@ -1652,8 +1780,23 @@ impl<'b, 'a> Builder<'b, 'a> {
 
     /// The finished record ([`Assembly::finish`]), its edges and vertex loops first put on the
     /// roots of their vertices' joined sets ([`Builder::join_vertices`]).
-    fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
+    fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind, joined: Option<&dyn Fn(f64)>) -> R<Solid> {
         self.join_vertices()?;
+        if let Some(joined) = joined {
+            let mut shortest = f64::INFINITY;
+            for e in &self.asm.edges {
+                let [a, b] = e.vertices;
+                if a == b {
+                    continue;
+                }
+                let (Some(p), Some(q)) = (self.asm.vertices.get(a as usize), self.asm.vertices.get(b as usize)) else { continue };
+                let d = v3(p.point).dist(v3(q.point));
+                if d > 0.0 && d < shortest {
+                    shortest = d;
+                }
+            }
+            joined(shortest);
+        }
         self.asm.source_bytes = self.ex.source_bytes as u64;
         if kind == Kind::Voids
             && let Some(facets) = self.asm.exterior_void_facets(&shells)
