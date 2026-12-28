@@ -3948,7 +3948,9 @@ fn point_blend_gap_bound(
     let Some(to_net) = norm_upper(partials.at(0, 0)) else {
         return Ok(None);
     };
-    let gap = (Ivl::from(to_net) + Ivl::from(slack) + Ivl::from(bound)).hi;
+    // (what the net was let through at, where that is over the certificate's own bound)
+    let off = Ivl::from(bound.max(apart));
+    let gap = (Ivl::from(to_net) + Ivl::from(slack) + off).hi;
     Ok(gap.is_finite().then_some(gap))
 }
 
