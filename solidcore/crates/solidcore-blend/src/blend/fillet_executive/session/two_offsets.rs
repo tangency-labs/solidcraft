@@ -763,8 +763,13 @@ fn walls_meet_in_creases(
     Ok(creased)
 }
 
-/// A rim on one offset is noted where its setback falls under this part of the size asked.
+/// A rim or open chain on one offset is noted where its setback falls under this part of the
+/// size asked.
 const NARROW_RIM: f64 = 0.9;
+
+/// A rim or open chain on one offset is noted where its setback exceeds this part of the size
+/// asked.
+const WIDE_RIM: f64 = 1.1;
 
 /// How closely [`note_narrow_rim`] bounds a rim's least width, as a part of it.
 const NARROW_RIM_GAP: f64 = 1e-3;
@@ -825,6 +830,16 @@ fn note_narrow_rim(
         for (width, asked) in least.into_iter().zip(measured.setbacks()) {
             if width < NARROW_RIM * asked {
                 super::note_narrow_rim_chamfer(width, asked);
+            }
+        }
+        // where the faces close tighter than the measured wedge, one offset builds wider than asked
+        if let Some((narrow, _)) = narrowest_wedge(k, b, id, size)? {
+            if let Ok(most) = ChamferDefinition::of_offsets(offsets, narrow) {
+                for (width, asked) in most.setbacks().into_iter().zip(measured.setbacks()) {
+                    if width > WIDE_RIM * asked {
+                        super::note_wide_rim_chamfer(width, asked);
+                    }
+                }
             }
         }
     }
@@ -2486,13 +2501,11 @@ impl FilletSession<'_> {
                         .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
                 }
             }
-            // A closed rim the retry keeps on one offset, whichever of the two ways above would
-            // have held it (its edges' wedges differ, or agree and vary along each, as on a loft
-            // to a regular polygon over the circle's centre): how narrow that comes out, once
-            // for the rim.
-            if closed
-                && !conic
-                && equal_chamfer
+            // A rim or open chain the retry keeps on one offset, whichever of the ways above
+            // would have held it (its edges' wedges differ, or vary along an edge): how narrow
+            // or wide that comes out, once for the chain.
+            if !conic
+                && (equal_chamfer || matches!(size, ChamferSize::DistanceAngle { .. }))
                 && !varying_chain
                 && super::open_chains_one_offset()
                 && on_chain.first() == Some(&index)

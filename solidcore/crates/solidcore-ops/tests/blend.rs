@@ -37420,6 +37420,161 @@ fn a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing() {
     assert!(20.0 < removed && removed < 26.5, "{removed}");
 }
 
+/// #41351: with certifying off, a single open curved loft edge whose dihedral angle varies along
+/// it is sampled station by station (and marked uncertified) instead of running the full
+/// interval-arithmetic proof; when forced onto one offset, the setback drift is noted for the
+/// caller rather than returned silently.
+#[test]
+fn an_open_curved_loft_edge_chamfer_samples_uncertified_and_notes_one_offset() {
+    use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::blend::{take_narrow_rim_chamfer, take_wide_rim_chamfer};
+    use solidcore_ops::session;
+
+    all_fixes();
+    // Loft from a 20 x 20 square at z = 0 to a 20 x 20 square rotated by 60 degrees at z = 10,
+    // then chamfer one of the four longitudinal edges whose dihedral angle varies from the
+    // middle to the ends.
+    let poly = |pts: &[[f64; 2]], z: f64| -> Vec<Curve> {
+        (0..pts.len())
+            .map(|i| {
+                let [x0, y0] = pts[i];
+                let [x1, y1] = pts[(i + 1) % pts.len()];
+                Curve::Line {
+                    start: [x0, y0, z],
+                    end: [x1, y1, z],
+                }
+            })
+            .collect()
+    };
+    let bottom = [[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]];
+    let a = PI / 3.0;
+    let (s, c) = det::sin_cos(a);
+    let top: [[f64; 2]; 4] = bottom.map(|[x, y]| [x * c - y * s, x * s + y * c]);
+    let loft =
+        solidcore_ops::sweep::loft(&[poly(&bottom, 0.0), poly(&top, 10.0)], 1, true).unwrap();
+    let edge = nearest_edge(
+        &loft,
+        [
+            0.5 * (bottom[0][0] + top[0][0]),
+            0.5 * (bottom[0][1] + top[0][1]),
+            5.0,
+        ],
+    );
+
+    let _ = take_narrow_rim_chamfer();
+    let _ = take_wide_rim_chamfer();
+    let held = session::certifying(false, || chamfered_copy(&loft, &[edge], 1.0)).unwrap();
+    assert!(held.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(take_narrow_rim_chamfer(), None);
+    assert_eq!(take_wide_rim_chamfer(), None);
+    let has_uncertified = session::with_body("check uncertified", &held, |_, b| {
+        Ok(b.face_list().iter().any(|&f| {
+            b.face(f)
+                .ok()
+                .and_then(|face| face.surface.as_ref())
+                .is_some_and(
+                    |s| matches!(s.kind(), SurfaceKind::ProceduralBlend(pb) if pb.is_uncertified()),
+                )
+        }))
+    })
+    .unwrap();
+    assert!(
+        has_uncertified,
+        "with certifying off, the station-held chamfer should be sampled and marked uncertified"
+    );
+    // Measure both contact lines of the sampled chamfer against interior stations along the
+    // original edge and compare them with the certified build to verify sampling holds the same
+    // station-wise setbacks.
+    let stations: Vec<[f64; 3]> = session::with_body("orig stations", &loft, |k0, before| {
+        let orig_id = before.edge_list()[edge];
+        let orig_curve = edge::evaluation_curve(before, orig_id)?.unwrap();
+        let orig_ivl = before.edge(orig_id)?.interval;
+        let mut pts = Vec::new();
+        for i in 1..20 {
+            let p = orig_curve.evaluate_point(k0, orig_ivl.evaluate(f64::from(i) / 20.0))?;
+            pts.push([p.x, p.y, p.z]);
+        }
+        Ok(pts)
+    })
+    .unwrap();
+    let mid = Vec3::new(
+        stations[stations.len() / 2][0],
+        stations[stations.len() / 2][1],
+        stations[stations.len() / 2][2],
+    );
+    let contact_distances = |body: &Body| -> Vec<Vec<f64>> {
+        let order = body.own_order();
+        let long_edges: Vec<usize> = (0..order.edges.len())
+            .filter(|&ei| body.edge_length(&order, ei, 1e-6).unwrap_or(0.0) > 8.0)
+            .collect();
+        let mut per_edge = Vec::new();
+        for &ei in &long_edges {
+            let ds: Vec<f64> = session::with_body("measure contact", body, |k1, b| {
+                let id = b.edge_list()[ei];
+                if edge_closest_point(k1, b, id, mid)?.closest.distance >= 3.0 {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::with_capacity(stations.len());
+                for &[x, y, z] in &stations {
+                    out.push(
+                        edge_closest_point(k1, b, id, Vec3::new(x, y, z))?
+                            .closest
+                            .distance,
+                    );
+                }
+                Ok(out)
+            })
+            .unwrap();
+            if !ds.is_empty() {
+                per_edge.push(ds);
+            }
+        }
+        assert_eq!(
+            per_edge.len(),
+            2,
+            "expected two contact lines for the chamfer"
+        );
+        per_edge.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        per_edge
+    };
+    let held_ds = contact_distances(&held);
+    let proved = session::certifying(true, || chamfered_copy(&loft, &[edge], 1.0)).unwrap();
+    let proved_ds = contact_distances(&proved);
+    for (h_rail, p_rail) in held_ds.iter().zip(&proved_ds) {
+        for (&h, &p) in h_rail.iter().zip(p_rail) {
+            assert!(
+                (h - p).abs() < 1e-3,
+                "sampled setback {h:.6} differs from proved {p:.6}"
+            );
+            // The 60-degree twist over height 10 tilts the hyperbolic-paraboloid face normals
+            // across the 1 mm setback, so the Euclidean chord to the original edge runs ~3-12%
+            // above 1.0 mm while still staying tightly around the requested 1.0 mm.
+            assert!(
+                (0.95..=1.15).contains(&h),
+                "sampled contact distance {h:.4} is not near the requested 1.0 mm setback"
+            );
+        }
+    }
+
+    // Forced onto one offset, the setback drifts by more than 10% along the edge and is noted.
+    let _ = take_narrow_rim_chamfer();
+    let _ = take_wide_rim_chamfer();
+    let one = with_open_chains_one_offset(|| {
+        session::certifying(false, || chamfered_copy(&loft, &[edge], 1.0))
+    })
+    .unwrap();
+    assert!(one.check(CheckLevel::All).unwrap().is_valid());
+    let narrow = take_narrow_rim_chamfer();
+    let wide = take_wide_rim_chamfer();
+    assert!(
+        narrow.is_some() || wide.is_some(),
+        "expected one-offset drift on a varying open edge to be noted, got narrow={narrow:?} wide={wide:?}"
+    );
+    assert_eq!(take_narrow_rim_chamfer(), None);
+    assert_eq!(take_wide_rim_chamfer(), None);
+}
+
 /// #38005: the one-offset retry is for rims whose walls meet in creases. A ball cut into a
 /// rounded block runs from the flat top onto the rounds, which join it smoothly: 1.956 does
 /// not fit held at every station, and is refused as before, not built with one offset, about

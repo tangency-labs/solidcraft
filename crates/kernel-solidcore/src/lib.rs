@@ -679,6 +679,8 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::ChamfersAsBeforeScope;
 /// `[width, asked]` of a chamfer this thread built narrower than asked, forgetting it.
 pub use solidcore_ops::blend::take_narrow_rim_chamfer;
+/// `[width, asked]` of a chamfer this thread built wider than asked, forgetting it.
+pub use solidcore_ops::blend::take_wide_rim_chamfer;
 pub use solidcore_ops::boolean::trim_and_union;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};

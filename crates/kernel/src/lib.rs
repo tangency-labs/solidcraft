@@ -364,6 +364,12 @@ pub type ChamferCornerScope = solidcraft_kernel_solidcore::ChamferCornerScope;
 pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
     None
 }
+/// `[width, asked]` of a chamfer built wider than asked (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[must_use]
+pub fn take_wide_rim_chamfer() -> Option<[f64; 2]> {
+    None
+}
 
 /// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
 #[cfg(not(feature = "solidcore"))]

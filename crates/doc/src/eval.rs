@@ -1888,10 +1888,18 @@ struct SavedForBody<'a> {
     shapes: Option<Vec<(Vec3, crate::saved_radii::RoundedShape)>>,
 }
 
-/// The warning for a chamfer `width` mm wide at its narrowest where `asked` mm was asked. The
-/// width is cut to two places, not rounded up: it is a least width.
-fn narrow_chamfer_note(width: f64, asked: f64) -> String {
-    format!("the chamfer is {} mm at its narrowest, {} mm asked", show_mm((width * 100.0).floor() / 100.0), show_mm(asked))
+/// The warning for a chamfer estimated to narrow to `width` mm at its narrowest against an
+/// `expected` mm setback (approximate where a face bends across the edge). The width is cut to
+/// two places, not rounded up.
+fn narrow_chamfer_note(width: f64, expected: f64) -> String {
+    format!("the chamfer is about {} mm at its narrowest ({} mm expected)", show_mm((width * 100.0).floor() / 100.0), show_mm(expected))
+}
+
+/// The warning for a chamfer estimated to reach `width` mm at its widest against an `expected`
+/// mm setback (approximate where a face bends across the edge). The width is rounded up to two
+/// places.
+fn wide_chamfer_note(width: f64, expected: f64) -> String {
+    format!("the chamfer is about {} mm at its widest ({} mm expected)", show_mm((width * 100.0).ceil() / 100.0), show_mm(expected))
 }
 
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
@@ -22020,9 +22028,13 @@ fn blend_raw(
         FeatureKind::Chamfer { distance2, angle, flip, .. } => {
             // what an earlier chamfer on this thread noted is not this one's
             let _ = kernel::take_narrow_rim_chamfer();
+            let _ = kernel::take_wide_rim_chamfer();
             let b = chamfer_with(vals, &mb.body, edges, r, distance2, angle, *flip)?;
             if let Some([width, asked]) = kernel::take_narrow_rim_chamfer() {
                 append_warning(warning, narrow_chamfer_note(width, asked));
+            }
+            if let Some([width, asked]) = kernel::take_wide_rim_chamfer() {
+                append_warning(warning, wide_chamfer_note(width, asked));
             }
             (b, input)
         }
