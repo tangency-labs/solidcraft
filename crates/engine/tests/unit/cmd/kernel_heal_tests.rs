@@ -75,6 +75,28 @@ fn a_symmetric_wall_past_its_bend_saved_by_0_75_0_is_said_and_made_again() {
     assert!((rebuilt - want).abs() < 1e-3, "{rebuilt} against {want}");
 }
 
+/// `symmetric-wall-fold-on-ring-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`):
+/// half a flat ring of radii 30.685 and 9.942 with a wall 29.046 high folded from one straight end,
+/// thickened by 6.27 with Symmetric on. The release left a piece out at each end of the fold, 12,047.956 mm³.
+/// By hand the two sides are 6,242.944 and 5,834.655 mm³, together 12,077.599 (the derivation is at
+/// `symmetric_thicken_keeps_the_ends_of_a_fold_on_a_curved_rim` in solidcore-ops). It opens as saved, says
+/// that it came out differently, and Undo shows the whole wall.
+#[test]
+fn a_symmetric_wall_on_a_folded_ring_saved_by_0_75_0_is_said_and_made_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/symmetric-wall-fold-on-ring-0.75.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 12_047.956).abs() < 1e-2, "shown as 0.75.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("T came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.75.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 12_077.599).abs() < 0.5, "{rebuilt} against 12077.599");
+}
+
 /// Offset Face on a torus changes its tube radius and keeps the major radius.
 #[test]
 fn offset_torus_face() {

@@ -11066,6 +11066,102 @@ fn symmetric_thicken_keeps_the_outer_bend_when_the_inner_bend_collapses() {
     }
 }
 
+/// #42710: half a flat ring with a wall folded from one straight end, thickened both ways. The
+/// wall keeps its width R - r while the circles go on past the fold, so a wall begun from the
+/// sheet moved back had a short extra rim edge at each end of the fold and left a piece out
+/// there. The symmetric wall is the two one-sided walls on the same sheet, which share only the
+/// sheet: its volume is their sum. By hand each is |t| ((R² - r²) pi/2 + (R - r)(h + t/2)) plus
+/// the strip (S(R) - S(r))/2 for t > 0, less it for t < 0, with
+/// S(a) = a² |t| asin(|t|/a) - (a - q)² (2a + q)/3 and q = sqrt(a² - t²);
+/// on the inside of the fold the triangle that closes the short edge moves it by under 1e-4.
+#[test]
+#[allow(clippy::disallowed_methods)] // Test fixture coordinates and independent closed-form volume.
+fn symmetric_thicken_keeps_the_ends_of_a_fold_on_a_curved_rim() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    all_fixes();
+    for (inner, outer, height, thickness) in [
+        (9.942, 30.685, 29.046, 6.27),
+        (10.0, 30.0, 20.0, 4.0),
+        (10.0, 30.0, 20.0, -4.0),
+        (20.0, 40.0, 15.0, 2.0),
+    ] {
+        let half_ring = || {
+            let center = Vec2::new(0.0, 0.0);
+            let at = |x: f64| Vec2::new(x, 0.0);
+            let segs = vec![
+                Seg2::Arc {
+                    center,
+                    radius: outer,
+                    start: 0.0,
+                    sweep: PI,
+                },
+                Seg2::Line {
+                    a: at(-outer),
+                    b: at(-inner),
+                },
+                Seg2::Arc {
+                    center,
+                    radius: inner,
+                    start: PI,
+                    sweep: -PI,
+                },
+                Seg2::Line {
+                    a: at(inner),
+                    b: at(outer),
+                },
+            ];
+            let region = Region2 {
+                outer: Loop2 { segs },
+                holes: vec![],
+            };
+            let prism =
+                crate::prism::extrude_planar_regions(&Plane::XY, &[region], 0.0, height).unwrap();
+            let o = order(&prism);
+            let middle = f64::midpoint(inner, outer);
+            let drop = [
+                [0.0, middle, 0.0],
+                [0.0, inner, height / 2.0],
+                [0.0, outer, height / 2.0],
+                [middle, 0.0, height / 2.0],
+            ]
+            .map(|p| prism.face_at(&o, p, 1e-5).unwrap().unwrap());
+            crate::trim::remove_faces(&prism, &o, &drop).unwrap()
+        };
+        let case = format!("{inner}/{outer}, {height} high, {thickness} mm");
+        let one_side = |t: f64| {
+            let wall = half_ring();
+            thicken(&wall, t, false).unwrap_or_else(|e| panic!("{case}, one side {t}: {e:?}"));
+            volume(&wall)
+        };
+        let half = thickness / 2.0;
+        let sum = one_side(half) + one_side(-half);
+        let by_hand = |t: f64| {
+            let d = t.abs();
+            let strip = |a: f64| {
+                let q = det::sqrt(a * a - d * d);
+                a * a * d * det::asin(d / a) - (a - q) * (a - q) * (2.0 * a + q) / 3.0
+            };
+            let top = (outer * outer - inner * inner) * PI / 2.0;
+            d * (top + (outer - inner) * (height + t / 2.0))
+                + t.signum() * (strip(outer) - strip(inner)) / 2.0
+        };
+        let want = by_hand(half) + by_hand(-half);
+        assert!(rel(sum, want) < 1e-4, "{case}: one-sided {sum} vs {want}");
+
+        let sheet = half_ring();
+        thicken(&sheet, thickness, true).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert!(sheet.is_manifold_solid().unwrap(), "{case}");
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        let got = volume(&sheet);
+        assert!(
+            rel(got, sum) < 1e-8,
+            "{case}: {got} vs {sum}, by hand {want}"
+        );
+    }
+}
+
 /// A U channel: 30 mm uprights and a 32 mm floor, two R=2 quarter bends, W=20.
 /// With s=2.5 the straight strips have section 5*(30+32+30). Each bend adds
 /// pi*(2+2.5)^2/4 - (2.5-2)^2, as derived for the L above. Thus

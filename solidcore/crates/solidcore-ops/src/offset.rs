@@ -2030,7 +2030,17 @@ fn thicken_sheet(
                 }
             }
             match offset_brep_simple(k, b, offset_options(back)) {
-                Ok(moved) => given = Some(std::mem::replace(b, moved)),
+                Ok(moved) => {
+                    // (solidcraft#42710) a wall ruled from this sheet would stand on its extra
+                    // rim edges and leave out a piece at each; the halves stand on the rim given
+                    if rim_edge_count(&moved)? > rim_edge_count(b)? {
+                        if let Some(solid) = thicken_by_halves(k, Some(b), back, expect)? {
+                            *b = solid;
+                            return Ok(Ok(()));
+                        }
+                    }
+                    given = Some(std::mem::replace(b, moved));
+                }
                 Err(e) if e.is_cancelled() => return Err(e),
                 // the move itself can be refused where each half builds
                 Err(e) => {
@@ -2111,6 +2121,23 @@ fn thicken_sheet(
         return thicken_in_halves(body, thickness, by_joints, exact);
     }
     made
+}
+
+/// How many rim edges (one face only) `b` has. A sheet moved to one side has more than it was
+/// moved from where two faces no longer end at one point of the fold between them: a flat ring
+/// with a wall folded from its straight end keeps its circles, which at the moved fold are no
+/// longer where the wall's straight ends are, and a short new rim edge joins the two.
+///
+/// # Errors
+/// Those of the topology queries.
+fn rim_edge_count(b: &Brep) -> solidcore::Result<usize> {
+    let mut count = 0_usize;
+    for e in solidcore::topology::brep::p1::edges(b, None)? {
+        if solidcore::topology::edgeuse::p1::edge_is_lamina(b, e)? {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
 }
 
 /// Where a symmetric thicken begins.
