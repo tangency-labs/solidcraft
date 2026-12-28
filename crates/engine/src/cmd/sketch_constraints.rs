@@ -384,7 +384,7 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::active(s);
     let open = id.is_some_and(|id| sketch_store::read(&s.doc, id).is_ok_and(|sk| sk.open_group_now().is_some()));
     let mut r = auto(s, p, "sketch.finish_auto_constrain")?;
-    super::sketch_group::close_on_leaving(s);
+    super::sketch_group::close_on_leaving_checked(s, "sketch.finish_auto_constrain")?;
     // Closing the group it left open changes the freedom the reply reports.
     if open && let Some(id) = id {
         let mut sk = sketch_store::read(&s.doc, id)?.clone();

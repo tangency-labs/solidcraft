@@ -57,7 +57,7 @@ does the same.
 
 | Panel | Features |
 |---|---|
-| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points), thread, shaft spline, rectangular/circular/path patterns, mirror |
+| Create | extrude (one side, two sides, symmetric, taper, start offset, to a distance or through all; new body, join, cut, intersect; thin walls along curves), revolve, sweep, loft, box, cylinder, sphere, torus, coil, pipe, rib, web, emboss, hole (simple, counterbore, countersink, tapped; on faces, at distances from edges, or at sketch points; with a print allowance), thread, shaft spline, rectangular/circular/path patterns, mirror |
 | Modify | press pull, fillet, chamfer, shell, draft, parting draft, scale, combine, split body, offset face, replace face, move/copy, align, remove |
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
@@ -291,6 +291,14 @@ cross or meet (a ring and a cross, a honeycomb) become one piece. Every extent, 
 for walls of straight lines or of whole circles. A wall thicker than the
 radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
 within 0.0001 mm.
+
+**Sweep** mitres the sharp corners of its path. Where lines and arcs of one plane meet at a corner,
+the two neighbouring runs of a solid sweep are cut where their walls meet, if the profile is drawn
+square to the path. Beside a curve they are still cut on the plane that halves the corner, without
+a message, in these cases: an ellipse or a spline, a side whose lines and arcs join slightly out of
+tangent within the profile's reach of the corner, a twisted or scaled sweep, a sweep with guide
+rails, a surface sweep and a profile that reaches the centre of an arc. On the inside of the corner
+such a sweep can lose a little volume.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
@@ -671,6 +679,11 @@ or with a solid.
    a **Cut with** choice appears, and **Whole body** makes all of it cut.
 4. Press OK.
 
+The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
+name stays on that piece when a later change of size makes another piece larger, and in a copy of the
+split. When a whole solid cuts, the part inside the solid keeps the name instead, whatever its size.
+Pieces of an open surface have no volume, so there the side of the tool decides.
+
 A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
 surface cuts as it is, without being extended, so it must reach all the way through the body.
 To cut with several bodies at once, add the rest under **Other bodies**; each of them must cut
@@ -1035,6 +1048,12 @@ preview; **Esc** discards it.
 
 Press **Delete** on anything selected (bodies, faces, sketches, features, planes, components,
 canvases). It runs as one undoable step and lists the features that would go with it or fail.
+
+**Press Pull** (Q) on a flat face of a solid moves the whole face, as Offset Face does: the faces
+beside it follow, so a flat cut along a round pin stays on the round. To stand straight walls on the
+face's outline instead, use **Extrude** (E). A profile, a flat face of an open body, and flat faces of several bodies are extruded;
+a curved face is offset, an edge gets a fillet, and a fillet's or chamfer's face opens that
+feature. The script command `solid.press_pull` extrudes a flat face; `solid.offset_face` moves it.
 
 Face Extrude, face Revolve, and Press Pull retain linked generated profiles. When a modified planar face has no construction certificate, these internal profiles use the legacy named-face attachment and projection behavior so upstream edits still update the plane and outline. This compatibility path is private to those modeling tools: newly attached user sketches require a certified face or an explicitly fixed plane. Legacy internal attachments can follow the nearest matching face after topology changes; inspect their result after major upstream edits. Activate the intended occurrence before generating a face profile from a repeated component; capture a separately moved source position before creating a legacy profile across components.
 

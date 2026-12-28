@@ -46,6 +46,9 @@ assemble.finish                   Assemble mode: no geometry, tested in crates/e
 assembly.bom                      a bill of materials report
 assembly.bom.item.set             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 assembly.bom.renumber             the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
+assembly.clash_review.list        saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
+assembly.clash_review.save_check  saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
+assembly.clash_review.set         saved decisions on clashes and the comparison of two checks: no geometry of its own, tested in crates/engine/src/cmd/clearance_tests.rs
 assembly.constraint.create        assembly placement: tested in joints_relations_tests.rs
 assembly.constraint.edit          assembly placement: tested in joints_relations_tests.rs
 assembly.drag_scope               the window's choice of what a drag moves: no geometry, tested in crates/engine/src/cmd/drag_scope.rs and crates/ui-egui/src/joint_drag.rs
@@ -744,6 +747,7 @@ sketch.insert_dxf                 2D sketch only (the sketch solver and engine t
 sketch.insert_svg                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.inspect                    2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.line.midpoint              2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.line.segment_kind          2D sketch only (lines or arcs in the window's Line tool); no kernel operation
 sketch.link_visibility            projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.loose_ends                 2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.loose_ends.tie             2D sketch only (the sketch solver and engine tests); no kernel operation
