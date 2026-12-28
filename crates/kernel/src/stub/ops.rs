@@ -1625,6 +1625,29 @@ pub fn mutual_trim_noted(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimK
     refused("mutual trim")
 }
 
+/// One step of a trim of several surfaces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn mutual_trim_part(
+    _part: &Body,
+    _sheet: &Body,
+    _tool: &Body,
+    _keep: TrimKeep,
+    _keep_tool: TrimKeep,
+    _extend: bool,
+) -> Result<(Body, bool, [bool; 2])> {
+    refused("mutual trim")
+}
+
+/// Two surfaces, the one that stops short of the other extended to meet it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn extended_to_meet(_a: &Body, _b: &Body, _keep_a: TrimKeep, _keep_b: TrimKeep) -> Result<([Option<Body>; 2], [bool; 2])> {
+    refused("mutual trim")
+}
+
 /// Why Split Body by a face leaves the body whole where the face's surface can't be continued:
 /// never asked in the stub build.
 ///
@@ -1839,6 +1862,14 @@ pub fn rounded_parts(_body: &Body, _a: Vec3, _b: Vec3) -> Result<(Body, Vec<Body
 /// Always, in the stub build.
 pub fn thicken_opposite_sides(_body: &Body, _thickness: f64) -> Result<(Body, History)> {
     refused("thicken opposite sides")
+}
+
+/// A sheet thickened by a thickness that changes at a constant rate from `from` to `to`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn thicken_tapered(_body: &Body, _from: Vec3, _from_thickness: f64, _to: Vec3, _to_thickness: f64, _symmetric: bool) -> Result<Body> {
+    refused("thicken with a varying thickness")
 }
 
 /// Per edge (in `Body::edges` order): is it a seam of a curved surface, between two pieces of it
