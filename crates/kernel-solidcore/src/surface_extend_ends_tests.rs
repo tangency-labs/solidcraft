@@ -405,6 +405,27 @@ fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_of_several_faces() {
     }
 }
 
+/// The same L stitched to a 10 by 10 square that touches it only at its corner (0, 0): the vertex there
+/// holds the two in one shell, which the extension puts back together, and the moved side is still
+/// known as the one picked. Up to the lower line 831 + 100, one shell and one vertex at that corner, as
+/// many edges and vertices besides as the L alone has; up to the higher one refused. Whichever of the
+/// two comes first in the body.
+#[test]
+fn a_side_that_ends_on_its_neighbour_is_the_same_in_a_body_held_at_a_vertex() {
+    let ell = straight_ell(0.0, 25.0);
+    let square = outline(&[[-10.0, -10.0], [0.0, -10.0], [0.0, 0.0], [-10.0, 0.0]]);
+    let alone = extended(&ell, &[STEP], ExtendLimit::UpTo(&falling(22.0, 0.5))).unwrap();
+    for sheets in [[&ell, &square], [&square, &ell]] {
+        let held = crate::stitch(&sheets, 0.0).unwrap();
+        assert_eq!((held.face_count(), held.edge_count(), held.vertex_count(), held.shell_count()), (2, 10, 9, 1));
+        let out = extended(&held, &[STEP], ExtendLimit::UpTo(&falling(22.0, 0.5))).unwrap();
+        assert_flat_area(&out, 931.0);
+        assert_eq!((out.face_count(), out.shell_count()), (2, 1));
+        assert_eq!((out.edge_count(), out.vertex_count()), (alone.edge_count() + 4, alone.vertex_count() + 3));
+        assert!(extended(&held, &[STEP], ExtendLimit::UpTo(&falling(30.0, 0.5))).is_err());
+    }
+}
+
 /// The arc from `a` through `m` to `b`.
 fn arc_through(a: [f64; 2], m: [f64; 2], b: [f64; 2]) -> Seg2 {
     let sq = |p: [f64; 2]| p[0] * p[0] + p[1] * p[1];
