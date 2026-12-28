@@ -5667,3 +5667,91 @@ fn cut_with_nothing_selected_names_itself_and_points_to_trim() {
     let said = s.execute("sketch.cut", &json!({})).unwrap_err().to_string();
     assert!(said.starts_with("Cut: select") && said.contains("Trim") && !said.contains("sketch.copy"), "{said}");
 }
+
+#[test]
+fn tangent_on_line_ending_on_two_equal_circles_succeeds_for_vertical_horizontal_and_angled() {
+    // Vertical (exact #41510 repro), horizontal, and 30°-rotated cases.
+    for (angle, orient_cmd, orient_params, label) in [
+        (0.0_f64, "sketch.constraint.vertical", json!({"line": "l1"}), "vertical"),
+        (std::f64::consts::FRAC_PI_2, "sketch.constraint.horizontal", json!({"line": "l1"}), "horizontal"),
+        (30.0_f64.to_radians(), "sketch.dimension", json!({"entities": ["l1"], "type": "angle", "value": "-60 deg"}), "30deg"),
+    ] {
+        let rot = |x: f64, y: f64| -> [f64; 2] {
+            let (s, c) = cad_geom::det::sin_cos(angle);
+            [x * c - y * s, x * s + y * c]
+        };
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": rot(0.0, 0.0), "radius": 5, "id": "c1"}));
+        run(&mut s, "sketch.circle.center", json!({"center": rot(0.0, -20.0), "radius": 5, "id": "c2"}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1", "c2"]}));
+        run(&mut s, "sketch.line", json!({"points": [rot(-4.0, -3.0), rot(-4.0, -23.0)], "ids": ["l1"]}));
+        run(&mut s, orient_cmd, orient_params);
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "c1"}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "c2"}));
+        let tan = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+        assert_eq!(tan["sketch"]["solved"], true, "{label}: {tan}");
+        assert_eq!(tan["sketch"]["dof"], 0, "{label}: {tan}");
+        assert_ne!(tan["redundant"], json!(true), "{label}: {tan}");
+
+        let insp = run(&mut s, "sketch.inspect", json!({}));
+        let pts = insp["points"].as_array().unwrap();
+        let find_pt = |id: &str| pts.iter().find(|p| p["id"] == id).unwrap();
+        let p_start = find_pt("l1.start");
+        let p_end = find_pt("l1.end");
+        assert_eq!(p_start["fully_constrained"], true, "{label}: {p_start}");
+        assert_eq!(p_end["fully_constrained"], true, "{label}: {p_end}");
+        let exp_start = rot(-5.0, 0.0);
+        let exp_end = rot(-5.0, -20.0);
+        let got_start = p_start["at"].as_array().unwrap();
+        let got_end = p_end["at"].as_array().unwrap();
+        assert!(
+            (got_start[0].as_f64().unwrap() - exp_start[0]).abs() < 1e-6 && (got_start[1].as_f64().unwrap() - exp_start[1]).abs() < 1e-6,
+            "{label}: {got_start:?} vs {exp_start:?}"
+        );
+        assert!(
+            (got_end[0].as_f64().unwrap() - exp_end[0]).abs() < 1e-6 && (got_end[1].as_f64().unwrap() - exp_end[1]).abs() < 1e-6,
+            "{label}: {got_end:?} vs {exp_end:?}"
+        );
+
+        // Adding Tangent to the second circle afterwards is redundant (already tangent), with dof 0.
+        let tan2 = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c2"}));
+        assert_eq!(tan2["sketch"]["dof"], 0, "{label}: {tan2}");
+        assert_eq!(tan2["redundant"], json!(true), "{label}: {tan2}");
+    }
+
+    // Reverse order (Tangent before second Coincident) also succeeds with dof 0 and is not redundant.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, -20], "radius": 5, "id": "c2"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1", "c2"]}));
+    run(&mut s, "sketch.line", json!({"points": [[-4, -3], [-4, -25]], "ids": ["l1"]}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "c1"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c1"}));
+    let coinc2 = run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "c2"}));
+    assert_eq!(coinc2["sketch"]["solved"], true, "{coinc2}");
+    assert_eq!(coinc2["sketch"]["dof"], 0, "{coinc2}");
+    assert_ne!(coinc2["redundant"], json!(true), "{coinc2}");
+
+    // Genuinely impossible second circle (smaller radius r2 = 3) is still refused as over-constrained.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, -20], "radius": 3, "id": "c2"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1", "c2"]}));
+    run(&mut s, "sketch.line", json!({"points": [[-4, -3], [-4, -21]], "ids": ["l1"]}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "c1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "c2"}));
+    let err = s.execute("sketch.constraint.tangent", &json!({"a": "l1", "b": "c1"})).unwrap_err().to_string();
+    assert!(err.contains("conflicts with") || err.contains("over-constrain"), "{err}");
+
+    // DistanceX = 5 on a point already at (5, 0) on a fixed circle (0, 0) r=5 succeeds with dof 0.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.point", json!({"point": [5, 0], "id": "p1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "c1"}));
+    let dim = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p1"], "type": "distance_x", "value": 5}));
+    assert_eq!(dim["sketch"]["solved"], true, "{dim}");
+    assert_eq!(dim["sketch"]["dof"], 0, "{dim}");
+}

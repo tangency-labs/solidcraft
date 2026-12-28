@@ -393,6 +393,7 @@ fn face_unchecked(
                 orientation,
             })
             .collect(),
+        run_on: Vec::new(),
         tol: TOL,
     };
     let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
@@ -754,6 +755,9 @@ fn a_narrowing_half_cone_s_ruling_is_pulled_back_round_it() {
     assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
     // carried on to the top circle by one new edge; the bottom one crossed
     assert_eq!(out.added.len(), 1, "{:?}", out.added);
+    // that edge is the moved ruling's, not a neighbour's
+    let carried: Vec<_> = out.added.iter().map(|a| (e, *a)).collect();
+    assert_eq!(out.run_on, carried);
 }
 
 /// A stop during the search for the longest (the kernel's fuel run out after the first
@@ -981,6 +985,37 @@ fn a_side_pulled_back_into_and_past_a_split_round_is_cut() {
     }
 }
 
+/// The square with its two lower corners rounded by radius 3, 400 - 18 (1 - pi/4) = 382 + 4.5 pi.
+/// Its side y = 0 (x 3 to 17) grown 2 ends square to itself at the rounds, 14 by 2 = 28 more.
+/// Pulled back 2 again it passes those two square sides and meets each round where it starts: the
+/// sheet it was, six edges.
+#[test]
+fn a_side_between_rounds_grown_then_pulled_back_is_the_sheet_again() {
+    let mut k = Kernel::default();
+    let outline = [
+        flat([3.0, 0.0], [17.0, 0.0]),
+        arc(17.0, 3.0, 3.0, 270.0, 360.0),
+        flat([20.0, 3.0], [20.0, 20.0]),
+        flat([20.0, 20.0], [0.0, 20.0]),
+        flat([0.0, 20.0], [0.0, 3.0]),
+        arc(3.0, 3.0, 3.0, 180.0, 270.0),
+    ];
+    let (b, f) = sheet_of(&mut k, &outline);
+    let e = edge_at(&k, &b, [10.0, 0.0, 0.0]);
+    let mut out = extend_trim(&mut k, &b, f, e, 2.0).unwrap();
+    let whole = 382.0 + 4.5 * PI;
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - whole - 28.0).abs() < 1e-8, "{a}");
+    let moved = edge_at(&k, &out.brep, [10.0, -2.0, 0.0]);
+    let mut back = shrink_trim(&mut k, &out.brep, out.face, &[moved], 2.0).unwrap();
+    let a = area(&k, &mut back.brep, back.face);
+    assert!((a - whole).abs() < 1e-8, "{a} not {whole}");
+    let r = bounds(&back.brep);
+    assert!(near(r, [0.0, 0.0, 20.0, 20.0]), "{r:?}");
+    assert_eq!(back.brep.edge_list().len(), 6);
+    assert!(back.added.is_empty());
+}
+
 /// The edge y = 10 (x 20 to 10) runs smoothly into (10 - 10t, 10 - 2t^2 + 10t^3), which dips to
 /// 0.012 below y = 10 and then rises to (0, 18): 100 + 100 + 10 (10/4 - 2/3). Pulled back 0.01 it
 /// meets the dip at t = 0.1, (9, 9.99), and takes 0.1 + 10 (0.001 + 0.001/4 - 0.002/3) away;
@@ -1090,7 +1125,7 @@ fn a_slanted_end_of_a_tall_half_tube_is_pulled_back() {
         let whole = area(&k, &mut b, f);
         let e = edge_at(&k, &b, [0.0, r, 403.0 * s]);
         let mut out = shrink_trim(&mut k, &b, f, &[e], s).unwrap_or_else(|e| panic!("{s}: {e:?}"));
-        assert_eq!(out.added.len(), 2, "{s}");
+        assert_eq!((out.added.len(), out.run_on.len()), (2, 2), "{s}");
         let lost = (whole - area(&k, &mut out.brep, out.face)) / (s * s);
         // (0.0085 is what the two corrections come to; the edge is good to a tenth of the
         // tolerance, over the 0.3 it is long at 1/100 of the size)

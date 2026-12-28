@@ -253,9 +253,11 @@ fn all_edges(
     distance: f64,
     proof: Proof,
 ) -> Result<std::result::Result<TrimExtension, TooFar>> {
-    // each original edge and the edge it is now, and the edges added so far
+    // each original edge and the edge it is now, the edges added so far, and those of them that
+    // carry a moved edge on, each after the original one
     let mut now: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
     let mut added: Vec<EdgeId> = Vec::new();
+    let mut run_on: Vec<(EdgeId, EdgeId)> = Vec::new();
     let mut made: Option<TrimExtension> = None;
     for &e in edges {
         let (from, face, picked) = match &made {
@@ -284,8 +286,13 @@ fn all_edges(
                 .filter_map(|(o, c)| map.get(&c).map(|n| (o, *n)))
                 .collect();
             added = added.iter().filter_map(|c| map.get(c).copied()).collect();
+            run_on = run_on
+                .iter()
+                .filter_map(|(o, c)| map.get(c).map(|n| (*o, *n)))
+                .collect();
         }
         added.extend(step.added.iter().copied());
+        run_on.extend(step.run_on.iter().map(|(_, c)| (e, *c)));
         made = Some(step);
     }
     let Some(last) = made else {
@@ -296,6 +303,7 @@ fn all_edges(
         face: last.face,
         edges: now.into_iter().collect(),
         added,
+        run_on,
     }))
 }
 
@@ -1277,6 +1285,12 @@ fn once(
     let inner: Vec<&Use> = loops.iter().skip(1).flatten().collect();
     crosses_nothing(k, &new_loop, &inner, tol)?;
     let mut curves: Vec<NewCurve> = new_loop.curves.into_iter().map(|(c, _)| c).collect();
+    // every edge added carries the moved one on to a neighbour
+    let run_on: Vec<(EdgeId, usize)> = (0..)
+        .zip(&curves)
+        .filter(|(_, c)| c.from.is_none())
+        .map(|(at, _)| (e, at))
+        .collect();
     let mut counts = vec![curves.len()];
     // a point of each hole: one the new curves pass whole lies outside the face's new outer loop
     let holes = loops
@@ -1299,11 +1313,17 @@ fn once(
         domain: dom,
         counts,
         curves,
+        run_on,
         tol,
     };
     let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
     nb.set_tolerance(tol);
-    let Built { face, edges, added } = build_into(k, &mut nb, g)?;
+    let Built {
+        face,
+        edges,
+        added,
+        run_on,
+    } = build_into(k, &mut nb, g)?;
     // the new curves cross no hole (refused above), so a hole lies wholly inside the face's new
     // outer loop or wholly in the part pulled back past: there the pull-back reaches past the
     // face's far side, as where it crosses one
@@ -1327,6 +1347,7 @@ fn once(
         face,
         edges,
         added,
+        run_on,
     })
 }
 
