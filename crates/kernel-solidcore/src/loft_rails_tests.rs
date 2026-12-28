@@ -637,7 +637,7 @@ fn a_rail_up_a_notched_loft_whose_stations_are_a_hair_off_their_planes() {
     let sections = [(at(0.0), notched(190.0)), (turned_20(), notched(190.207))];
     let rail = bent_rail(Vec2::ZERO, Vec2::ZERO, Vec3::ZERO);
     let (b, v) = volume_along(&sections, &[rail]);
-    assert!(close(v, 5_516_018.7257, 1e-8), "volume {v}");
+    assert!(close(v, 5_516_018.725_7, 1e-8), "volume {v}");
     assert_eq!(b.face_count(), 7);
 }
 
