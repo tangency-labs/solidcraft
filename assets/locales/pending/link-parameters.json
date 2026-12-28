@@ -25,7 +25,9 @@
     "ui.link_parameters.update": "Take in the changes to the file too",
     "ui.link_parameters.update_tip": "The file changed since this design last read it: these are its parameters as they are now. Ticked, OK takes in the file with these values, as Update Links does. Unticked, OK is refused until Update Links has run.",
     "ui.link_parameters.gone": "No longer in the design, so OK drops what the link set: {names}",
-    "ui.link_parameters.inserting": "Insert Design is still inserting the last design: wait for it to finish."
+    "ui.link_parameters.inserting": "Insert Design is still inserting the last design: wait for it to finish.",
+    "insert_design.ask_parameters": "Ask for its parameters",
+    "insert_design.ask_parameters_help": "Before a design with user parameters comes in, list them so this design can set them. Off: it comes in at its saved sizes, as before."
   },
   "ar": {
     "cmd.component_design_parameters": "معاملات التصميم",
@@ -53,7 +55,9 @@
     "ui.link_parameters.update": "استيراد تغييرات الملف أيضًا",
     "ui.link_parameters.update_tip": "تغيّر الملف منذ أن قرأه هذا التصميم آخر مرة: هذه معاملاته كما هي الآن. عند التحديد، يستورد «موافق» الملف بهذه القيم كما يفعل «تحديث الروابط». وبدون تحديد، يُرفض «موافق» إلى أن يُشغَّل «تحديث الروابط».",
     "ui.link_parameters.gone": "لم يعد موجودًا في التصميم، لذا يزيل «موافق» ما عيّنه الرابط: {names}",
-    "ui.link_parameters.inserting": "لا يزال «إدراج تصميم» يدرج التصميم الأخير: انتظر حتى ينتهي."
+    "ui.link_parameters.inserting": "لا يزال «إدراج تصميم» يدرج التصميم الأخير: انتظر حتى ينتهي.",
+    "insert_design.ask_parameters": "السؤال عن معاملاته",
+    "insert_design.ask_parameters_help": "قبل إدراج تصميم له معاملات مستخدم، تُعرض هذه المعاملات ليتمكن هذا التصميم من تعيينها. عند الإيقاف: يُدرج بمقاساته المحفوظة كما في السابق."
   },
   "de": {
     "cmd.component_design_parameters": "Konstruktionsparameter",
@@ -81,7 +85,9 @@
     "ui.link_parameters.update": "Auch die Änderungen an der Datei übernehmen",
     "ui.link_parameters.update_tip": "Die Datei hat sich geändert, seit diese Konstruktion sie zuletzt gelesen hat: Dies sind ihre aktuellen Parameter. Angehakt übernimmt OK die Datei mit diesen Werten, wie „Verknüpfungen aktualisieren“. Nicht angehakt wird OK abgelehnt, bis „Verknüpfungen aktualisieren“ gelaufen ist.",
     "ui.link_parameters.gone": "Nicht mehr in der Konstruktion, daher entfernt OK, was die Verknüpfung gesetzt hat: {names}",
-    "ui.link_parameters.inserting": "„Konstruktion einfügen“ fügt die letzte Konstruktion noch ein: Warten Sie, bis das abgeschlossen ist."
+    "ui.link_parameters.inserting": "„Konstruktion einfügen“ fügt die letzte Konstruktion noch ein: Warten Sie, bis das abgeschlossen ist.",
+    "insert_design.ask_parameters": "Nach seinen Parametern fragen",
+    "insert_design.ask_parameters_help": "Bevor ein Design mit Benutzerparametern eingefügt wird, werden sie aufgelistet, damit dieses Design sie festlegen kann. Aus: Es wird wie bisher in seinen gespeicherten Größen eingefügt."
   },
   "he": {
     "cmd.component_design_parameters": "פרמטרי תכן",
@@ -109,7 +115,9 @@
     "ui.link_parameters.update": "לקלוט גם את השינויים בקובץ",
     "ui.link_parameters.update_tip": "הקובץ השתנה מאז שתכן זה קרא אותו לאחרונה: אלה הפרמטרים שלו כפי שהם עכשיו. כשהתיבה מסומנת, אישור קולט את הקובץ עם ערכים אלה, כמו „עדכון קישורים”. כשאינה מסומנת, אישור נדחה עד להרצת „עדכון קישורים”.",
     "ui.link_parameters.gone": "כבר אינו בתכן, ולכן אישור מסיר את מה שהקישור הגדיר: {names}",
-    "ui.link_parameters.inserting": "„הוספת תכן” עדיין מוסיפה את התכן האחרון: יש להמתין לסיום."
+    "ui.link_parameters.inserting": "„הוספת תכן” עדיין מוסיפה את התכן האחרון: יש להמתין לסיום.",
+    "insert_design.ask_parameters": "לשאול על הפרמטרים שלו",
+    "insert_design.ask_parameters_help": "לפני שעיצוב עם פרמטרים של משתמש נכנס, הם מוצגים כדי שהעיצוב הזה יוכל לקבוע אותם. כבוי: הוא נכנס במידות השמורות שלו, כמו קודם."
   },
   "ja": {
     "cmd.component_design_parameters": "デザインパラメータ",
@@ -137,7 +145,9 @@
     "ui.link_parameters.update": "ファイルの変更も取り込む",
     "ui.link_parameters.update_tip": "このデザインが最後に読み込んでからファイルが変更されています。表示されているのは現在のパラメータです。オンにすると、OK で「リンクを更新」と同じようにこれらの値でファイルを取り込みます。オフのままでは、「リンクを更新」を実行するまで OK は拒否されます。",
     "ui.link_parameters.gone": "デザインにもうないため、OK でリンクの設定を外します: {names}",
-    "ui.link_parameters.inserting": "「デザインを挿入」は前回のデザインをまだ挿入中です。完了するまでお待ちください。"
+    "ui.link_parameters.inserting": "「デザインを挿入」は前回のデザインをまだ挿入中です。完了するまでお待ちください。",
+    "insert_design.ask_parameters": "パラメーターを確認する",
+    "insert_design.ask_parameters_help": "ユーザーパラメーターを持つデザインを挿入する前に一覧を表示し、このデザインから値を設定できるようにします。オフ: これまでどおり保存されたサイズで挿入します。"
   },
   "ko": {
     "cmd.component_design_parameters": "설계 매개변수",
@@ -165,7 +175,9 @@
     "ui.link_parameters.update": "파일의 변경 사항도 가져오기",
     "ui.link_parameters.update_tip": "이 설계가 마지막으로 읽은 뒤 파일이 변경되었습니다. 표시된 것은 현재 매개변수입니다. 선택하면 확인이 '링크 업데이트'처럼 이 값으로 파일을 가져옵니다. 선택하지 않으면 '링크 업데이트'를 실행할 때까지 확인이 거부됩니다.",
     "ui.link_parameters.gone": "설계에 더 이상 없으므로 확인 시 링크가 설정한 값을 제거합니다: {names}",
-    "ui.link_parameters.inserting": "'설계 삽입'이 아직 마지막 설계를 삽입하고 있습니다. 끝날 때까지 기다리세요."
+    "ui.link_parameters.inserting": "'설계 삽입'이 아직 마지막 설계를 삽입하고 있습니다. 끝날 때까지 기다리세요.",
+    "insert_design.ask_parameters": "매개변수 묻기",
+    "insert_design.ask_parameters_help": "사용자 매개변수가 있는 디자인을 넣기 전에 목록을 보여 주어 이 디자인이 값을 정할 수 있게 합니다. 끄면: 이전처럼 저장된 크기로 들어옵니다."
   },
   "vi": {
     "cmd.component_design_parameters": "Tham số thiết kế",
@@ -193,7 +205,9 @@
     "ui.link_parameters.update": "Nhận cả các thay đổi của tệp",
     "ui.link_parameters.update_tip": "Tệp đã thay đổi kể từ lần cuối thiết kế này đọc nó: đây là các tham số hiện tại của tệp. Khi được chọn, OK nhận tệp với các giá trị này, như “Cập nhật liên kết”. Khi không chọn, OK bị từ chối cho đến khi chạy “Cập nhật liên kết”.",
     "ui.link_parameters.gone": "Không còn trong thiết kế, nên OK bỏ những gì liên kết đã đặt: {names}",
-    "ui.link_parameters.inserting": "“Chèn thiết kế vào cụm” vẫn đang chèn thiết kế trước: hãy đợi cho đến khi xong."
+    "ui.link_parameters.inserting": "“Chèn thiết kế vào cụm” vẫn đang chèn thiết kế trước: hãy đợi cho đến khi xong.",
+    "insert_design.ask_parameters": "Hỏi các tham số của nó",
+    "insert_design.ask_parameters_help": "Trước khi chèn một thiết kế có tham số người dùng, liệt kê chúng để thiết kế này có thể đặt giá trị. Tắt: thiết kế được chèn với kích thước đã lưu, như trước đây."
   },
   "zh": {
     "cmd.component_design_parameters": "设计参数",
@@ -221,6 +235,8 @@
     "ui.link_parameters.update": "同时引入文件的更改",
     "ui.link_parameters.update_tip": "自此设计上次读取以来，文件已更改：这里是它当前的参数。勾选后，确定会像“更新链接”一样以这些值引入文件。不勾选时，在运行“更新链接”之前确定会被拒绝。",
     "ui.link_parameters.gone": "设计中已不存在，确定将移除链接对其的设置：{names}",
-    "ui.link_parameters.inserting": "“插入设计”仍在插入上一个设计：请等待其完成。"
+    "ui.link_parameters.inserting": "“插入设计”仍在插入上一个设计：请等待其完成。",
+    "insert_design.ask_parameters": "询问其参数",
+    "insert_design.ask_parameters_help": "插入带有用户参数的设计前先列出这些参数，以便本设计设置它们。关闭时：按其保存的尺寸直接插入，与以前相同。"
   }
 }

@@ -1411,6 +1411,9 @@ pub struct SolveApp {
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
     /// a paste of a copied occurrence brings its design the same way. Off at start; not saved.
     pub(crate) insert_design_keeps_components: bool,
+    /// Ask for its parameters, as last chosen in Insert Design's panel (`dialogs_insert_design`):
+    /// on, a design with user parameters lists them before it comes in. On at start; not saved.
+    pub(crate) insert_design_asks_parameters: bool,
     /// The Plugins menu and the open plugin entry dialog (`plugin_menu`).
     pub(crate) plugin_menu: plugin_menu::State,
     /// Running live plugin screens (`screen@0.1`) and where their faces are.
@@ -1914,6 +1917,7 @@ impl SolveApp {
             open_picks: Vec::new(),
             insert_design_options: None,
             insert_design_keeps_components: false,
+            insert_design_asks_parameters: true,
             plugin_menu: Default::default(),
             plugin_screens: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]

@@ -628,6 +628,57 @@ fn a_design_open_in_another_tab_asks_too() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Insert Design's "Ask for its parameters" (on at first): off, a design with user parameters
+/// comes in at once at its saved sizes, as before the parameter dialog, and the choice is
+/// remembered for the next Insert Design; on again, the dialog asks first. With "Keep its
+/// components" it is greyed: such a link passes no values.
+#[test]
+fn ask_for_its_parameters_off_inserts_at_once_as_before() {
+    let dir = folder("ask-off");
+    let part = dir.join("block.sc");
+    save_block(&part);
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let path = part.to_string_lossy().to_string();
+    let panel = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| d.kind.clone()) {
+        Some(crate::dialogs::Kind::InsertDesign(f)) => Some(f),
+        _ => None,
+    };
+    let click = |h: &mut crate::scenario::Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.frames(2);
+    };
+    let open = |h: &mut crate::scenario::Harness| {
+        crate::dialogs_insert_design::open(&mut h.app, &path, None);
+        h.frames(2);
+    };
+
+    open(&mut h);
+    assert!(panel(&h).expect("the options panel").ask_parameters, "on at first");
+    click(&mut h, "dialog:insert_design:keep");
+    click(&mut h, "dialog:insert_design:ask_parameters");
+    assert!(panel(&h).unwrap().ask_parameters, "greyed while the components are kept");
+    click(&mut h, "dialog:insert_design:keep");
+    click(&mut h, "dialog:insert_design:ask_parameters");
+    assert!(!panel(&h).unwrap().ask_parameters);
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.link_parameters.is_none() && h.app.link_parameters_reading.is_none(), "no dialog");
+    let link = h.app.session.doc.links.values().next().expect("inserted at once").clone();
+    assert!(!link.parameters_by_name && link.parameter_expressions.is_empty(), "{link:?}");
+    assert!((volume(&h.app) - 10.0 * 20.0 * 5.0).abs() < 1e-6, "saved sizes: {}", volume(&h.app));
+    assert!(!h.app.insert_design_asks_parameters, "remembered");
+
+    open(&mut h);
+    assert!(!panel(&h).unwrap().ask_parameters, "as last left");
+    click(&mut h, "dialog:insert_design:ask_parameters");
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.link_parameters.is_some(), "on again, the dialog asks before inserting");
+    assert_eq!(h.app.session.doc.links.len(), 1, "nothing more inserted yet");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Link Parameters… on a link whose file changed since this design read it (a parameter renamed
 /// there): the dialog lists the file's parameters as they are now and offers to take the file in;
 /// OK without it is refused, with it the link takes the file and the new name in one step
