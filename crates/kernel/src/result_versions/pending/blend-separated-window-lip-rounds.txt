@@ -1,0 +1,1 @@
+blend: separated window lips round at the requested radius instead of reducing to the width of an unrelated strip

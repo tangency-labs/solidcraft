@@ -48487,3 +48487,94 @@ fn an_inside_edge_rounds_past_a_leftover_vertex_on_the_next_edge() {
         );
     }
 }
+
+/// The front of a 40 x 40 x 120 block stays flat to x = 25 after its upright
+/// corner is rounded R15. The window is [8,24] x [0,10] x [20,100]. At R3:
+/// * The left removal is 80 * 3^2 * (1 - pi/4), a quarter-square spandrel.
+/// * The right ball's centre C = (27,c), c = 15 - sqrt(140), is 12 from the
+///   old centre O = (25,15). Internal tangency puts the contact at
+///   O + (15/12)(C-O) = (27.5,15 - 1.25 sqrt(140)).
+///   F_R(u) = (u sqrt(R^2-u^2) + R^2 asin(u/R))/2 integrates a semicircle.
+///   Integrating the new lower arc above y=0 on [24,25], then above the old
+///   lower arc on [25,27.5], gives area
+///   3.5c - F_3(0.5) + F_3(-3) - 15*2.5 + F_15(2.5).
+/// The bands occupy [5,8] and [24,27.5], so their removals add. Reflection
+/// x -> 40-x preserves volume. Without R15, or below the 1 mm strip width,
+/// both sides remove ordinary quarter-square spandrels.
+#[test]
+fn separated_window_lips_round_together_across_a_tangent_seam() {
+    rig_fixes();
+    fn integral(r: f64, u: f64) -> f64 {
+        0.5 * (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r))
+    }
+    let left = 80.0 * 9.0 * (1.0 - PI / 4.0);
+    let c = 15.0 - 140.0_f64.sqrt();
+    let right =
+        80.0 * (3.5 * c - integral(3.0, 0.5) + integral(3.0, -3.0) - 37.5 + integral(15.0, 2.5));
+    for mirrored in [false, true] {
+        let x = |x: f64| if mirrored { 40.0 - x } else { x };
+        for (rounded, radius, groups, removed) in [
+            (true, 3.0, vec![vec![8.0, 24.0]], left + right),
+            (true, 3.0, vec![vec![24.0, 8.0]], left + right),
+            (true, 3.0, vec![vec![8.0], vec![24.0]], left + right),
+            (true, 3.0, vec![vec![24.0], vec![8.0]], left + right),
+            // Neighbours that already build: both singles, the pair short of the
+            // seam, and the same pair with no older round to roll onto.
+            (true, 3.0, vec![vec![8.0]], left),
+            (true, 3.0, vec![vec![24.0]], right),
+            (
+                true,
+                0.5,
+                vec![vec![8.0, 24.0]],
+                160.0 * 0.25 * (1.0 - PI / 4.0),
+            ),
+            (false, 3.0, vec![vec![8.0, 24.0]], 2.0 * left),
+        ] {
+            let body = make_box([0.0; 3], [40.0, 40.0, 120.0]).unwrap();
+            if rounded {
+                let edge = edge_at(&body, [x(40.0), 0.0, 60.0]);
+                blend(&body, Blend::Round, &[edge], &[15.0], &[], Corners::Filled).unwrap();
+            }
+            let window = make_box(
+                [if mirrored { 16.0 } else { 8.0 }, -10.0, 20.0],
+                [16.0, 20.0, 80.0],
+            )
+            .unwrap();
+            let body =
+                solidcore_ops::boolean::boolean(body, window, solidcore_ops::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            let before = volume(&body);
+            let original = 40.0 * 40.0 * 120.0
+                - 16.0 * 10.0 * 80.0
+                - if rounded {
+                    120.0 * 225.0 * (1.0 - PI / 4.0)
+                } else {
+                    0.0
+                };
+            assert!((before - original).abs() < 1e-4, "{before} vs {original}");
+            for points in &groups {
+                let edges: Vec<_> = points
+                    .iter()
+                    .map(|&p| edge_at(&body, [x(p), 0.0, 60.0]))
+                    .collect();
+                blend(&body, Blend::Round, &edges, &[radius], &[], Corners::Filled).unwrap_or_else(
+                    |e| {
+                        panic!(
+                            "mirrored={mirrored}, rounded={rounded}, r={radius}, {groups:?}: {e}"
+                        )
+                    },
+                );
+            }
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{report}");
+            assert!(body.is_manifold_solid().unwrap());
+            assert_eq!(body.solid_count().unwrap(), 1);
+            let got = before - volume(&body);
+            assert!(
+                (got - removed).abs() < 1e-3,
+                "mirrored={mirrored}, rounded={rounded}, r={radius}, {groups:?}: {got} vs {removed}"
+            );
+        }
+    }
+}

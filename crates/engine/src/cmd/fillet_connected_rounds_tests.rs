@@ -3379,3 +3379,72 @@ fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
         assert!((v - 13_968.616_885).abs() < 1e-4, "{v}");
     });
 }
+
+/// A window's two lips share the front face but remove material on opposite sides
+/// of its wall planes. The older R15 at x=40 leaves a 1 mm strip beside x=24.
+/// At R3 the left removes 80 * 9 * (1-pi/4) = 154.513322354 mm3. On the right,
+/// the new centre is (27, 15-sqrt(140)), internally tangent to the old circle
+/// (25,15), R15, at x=27.5. Integrating its lower arc above the old front gives
+/// 80 * [3.5(15-sqrt(140)) - F_3(0.5) + F_3(-3) - 37.5 + F_15(2.5)]
+/// = 188.119196220 mm3, where F_R(u)=(u sqrt(R^2-u^2)+R^2 asin(u/R))/2.
+/// Disjoint x intervals [5,8] and [24,27.5] let the removals add. The mirror
+/// has the same volume; without R15 both removals are quarter-square spandrels.
+#[test]
+fn fillet_rounds_both_window_lips_beside_an_older_round_in_one_command() {
+    let left = 154.513_322_354;
+    let right = 188.119_196_220;
+    for mirrored in [false, true] {
+        let x = |x: i32| if mirrored { 40 - x } else { x };
+        for (rounded, radius, groups, removed, fit) in [
+            (true, 3.0, vec![vec![8, 24]], left + right, "exact"),
+            (true, 3.0, vec![vec![24, 8]], left + right, "exact"),
+            (true, 3.0, vec![vec![8], vec![24]], left + right, "exact"),
+            (true, 3.0, vec![vec![24], vec![8]], left + right, "exact"),
+            // Reduce-to-fit also keeps the requested R3, rather than shrinking to R1.
+            (true, 3.0, vec![vec![8, 24]], left + right, "reduce"),
+            // Previously successful neighbours keep their volumes.
+            (true, 3.0, vec![vec![8]], left, "exact"),
+            (true, 3.0, vec![vec![24]], right, "exact"),
+            (true, 0.5, vec![vec![8, 24]], 40.0 * (1.0 - std::f64::consts::PI / 4.0), "exact"),
+            (false, 3.0, vec![vec![8, 24]], 2.0 * left, "exact"),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":40,"height":120,"operation":"new","body_name":"Block"}));
+            if rounded {
+                run(&mut s, "solid.fillet", json!({"edges":[[x(40),0,60]],"radius":15}));
+            }
+            let start = if mirrored { 16 } else { 8 };
+            run(&mut s, "solid.box", json!({"corner":[start,-10,20],"length":16,"width":20,"height":80,"operation":"cut","targets":["Block"]}));
+            let before = volume(&mut s);
+            for points in &groups {
+                let edges: Vec<_> = points.iter().map(|&p| [x(p), 0, 60]).collect();
+                let undo = s.undo.len();
+                run(&mut s, "solid.fillet", json!({"edges":edges,"radius":radius,"fit":fit}));
+                assert_eq!(s.undo.len(), undo + 1);
+            }
+            let got = before - volume(&mut s);
+            assert!((got - removed).abs() < 1e-3, "mirrored={mirrored}, rounded={rounded}, r={radius}, {groups:?}: {got} vs {removed}");
+        }
+    }
+}
+
+/// The part above with `fit: reduce`, saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`), which reduced
+/// both rounds to 1 mm. Each took 80 (1 - pi/4) mm³ from 192,000 - 12,800 - 27,000 (1 - pi/4), so 173,371.4141 mm³
+/// was left. The rebuild makes both at 3 mm and takes 342.632518574 mm³ instead: 173,063.1179 mm³.
+/// The part opens as saved, says that it came out differently, and Undo shows the rebuilt one.
+#[test]
+fn window_lips_reduced_by_0_75_0_open_as_saved_and_are_made_again_in_full() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/window-lips-reduced-0.75.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let spandrel = 1.0 - std::f64::consts::FRAC_PI_4;
+    let sharp = 192_000.0 - 12_800.0 - 27_000.0 * spandrel;
+    let saved = volume(&mut opened);
+    assert!((saved - (sharp - 160.0 * spandrel)).abs() < 1e-3, "shown as 0.75.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Block came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.75.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - (sharp - 342.632_518_574)).abs() < 1e-3, "{rebuilt}");
+}
