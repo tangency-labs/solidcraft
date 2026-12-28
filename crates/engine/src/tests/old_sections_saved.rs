@@ -126,9 +126,10 @@ fn a_hole_of_a_section_saved_by_0_52_0_stays() {
     run(&mut s, "doc.open", json!({"path": path}));
     run(&mut s, "timeline.compute_all", json!({}));
     is(&mut s, disc(3.0), "saved again");
-    // The same straight end of the rod, cut in its middle: closed already in 0.75.0.
+    // Cut in the middle of the same straight end, the old reading has two lines for each corner arc.
+    // They meet, so the hole stays as 0.75.0 makes it, of area 1081.247.
     run(&mut s, "timeline.edit", json!({"feature": plane, "set": {"plane.t": "0.5"}}));
-    is(&mut s, disc(3.0), "plane moved");
+    is(&mut s, 3.0 * (900.0 * std::f64::consts::PI - 1_081.247), "plane moved");
     run(&mut s, "timeline.edit", json!({"feature": plane, "set": {"plane.t": "0.3"}}));
     is(&mut s, disc(3.0), "plane moved back");
 }
