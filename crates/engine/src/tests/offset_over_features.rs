@@ -794,3 +794,29 @@ fn a_draft_under_a_bored_boss_does_not_fill_the_hole() {
         assert!((got - want).abs() < 1e-4, "floor {floor}: {got} against {want}; {made:?}");
     }
 }
+
+/// The first rib of [`a_top_moves_with_its_round_under_a_rib_that_hangs_over_it`] with a hole down
+/// into it. The hole's floor doesn't move with the top. Where it stays above the top the part is
+/// right: by hand as above, less the hole, 4 deep. Where the floor is at the top's height or
+/// lower, the block would fill the hole: the move is refused, and the part stays as it was.
+#[test]
+fn a_hole_in_a_rib_that_hangs_over_a_round_is_not_filled() {
+    let hole = PI * 2.25;
+    for (floor, d) in [(24.0, 2.0), (24.0, 5.0), (20.0, 2.0), (12.0, 2.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 20, "operation": "new", "body_name": "B"}));
+        run(&mut s, "solid.fillet", json!({"body": "B", "edges": [[30, 0, 20]], "radius": 3}));
+        run(&mut s, "solid.box", json!({"corner": [20, 1, 20], "length": 10, "width": 9, "height": 8, "operation": "join", "targets": ["B"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [25, 6, floor], "axis": [0, 0, 1], "radius": 1.5, "height": 20, "operation": "cut", "targets": ["B"]}),
+        );
+        let part = |top: f64| 2400.0 * top - (1.0 - PI / 4.0) * 9.0 * 60.0 + 90.0 * (28.0 - top) - hole * (28.0 - floor);
+        let moved = s.execute("solid.offset_face", &json!({"body": "B", "faces": [[5, 20, 20]], "distance": d}));
+        let want = if floor > 20.0 + d { part(20.0 + d) } else { part(20.0) };
+        assert_eq!(moved.is_ok(), floor > 20.0 + d, "floor {floor} by {d}: {moved:?}");
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "floor {floor} by {d}: {got} against {want}");
+    }
+}
