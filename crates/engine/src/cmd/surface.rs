@@ -909,20 +909,7 @@ fn keep_picks_on_source(s: &Session, kind: &mut FeatureKind) {
     use FeatureKind::{SurfaceOffset, SurfaceRuled, SurfaceUntrim};
     let state = s.model.state();
     let frames = s.body_frames();
-    if let SurfaceOffset { body: body @ None, faces, .. } = kind
-        && let Some(first) = faces.first()
-    {
-        let mut on = frames.iter().filter(|(world, own, m)| {
-            world == own
-                && state.body(own).is_some_and(|b| {
-                    let reach = solidcraft_doc::appearance::pick_tolerance(b);
-                    solidcraft_doc::mat_inverse(m).is_some_and(|into| b.body.face_at(solidcraft_doc::apply_point(&into, first.0), reach).is_some())
-                })
-        });
-        if let (Some((_, own, _)), None) = (on.next(), on.next()) {
-            *body = Some(BodyName(own.clone()));
-        }
-    }
+    name_picked_sheet(s, kind);
     let source = match &*kind {
         SurfaceOffset { body: Some(body), .. } | SurfaceRuled { body, .. } => body.clone(),
         SurfaceUntrim { face, in_place, .. } if !(*in_place && state.body(&face.body).is_some_and(|b| b.body.is_surface())) => face.body.clone(),
@@ -940,6 +927,25 @@ fn keep_picks_on_source(s: &Session, kind: &mut FeatureKind) {
     }
     if let SurfaceOffset { picks_on_bodies, .. } | SurfaceRuled { picks_on_bodies, .. } | SurfaceUntrim { picks_on_bodies, .. } = kind {
         *picks_on_bodies = true;
+    }
+}
+
+/// Gives an Offset Surface that names no body the one body its first pick, given where that is shown,
+/// lies on; it stays without one where there is no such body, or more than one.
+fn name_picked_sheet(s: &Session, kind: &mut FeatureKind) {
+    let FeatureKind::SurfaceOffset { body: body @ None, faces, .. } = kind else { return };
+    let Some(first) = faces.first() else { return };
+    let state = s.model.state();
+    let frames = s.body_frames();
+    let mut on = frames.iter().filter(|(world, own, m)| {
+        world == own
+            && state.body(own).is_some_and(|b| {
+                let reach = solidcraft_doc::appearance::pick_tolerance(b);
+                solidcraft_doc::mat_inverse(m).is_some_and(|into| b.body.face_at(solidcraft_doc::apply_point(&into, first.0), reach).is_some())
+            })
+    });
+    if let (Some((_, own, _)), None) = (on.next(), on.next()) {
+        *body = Some(BodyName(own.clone()));
     }
 }
 
@@ -983,7 +989,8 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(t) = &tolerance {
         check_expr(s, t, Kind::Length, cmd, "tolerance")?;
     }
-    let kind = FeatureKind::SurfaceOffset {
+    let own_distances = !face_distances.is_empty();
+    let mut kind = FeatureKind::SurfaceOffset {
         faces: faces.into_iter().map(FacePick).collect(),
         body: str_(p, "body").map(BodyName::from),
         distance,
@@ -996,6 +1003,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         shown_pick: false,
         picks_on_bodies: false,
     };
+    // Distances per face are for the faces of one sheet: saved by its name, so that a design changed
+    // before the offset by a build that doesn't read them can't bring them back on another (#34044).
+    if own_distances {
+        name_picked_sheet(s, &mut kind);
+    }
     add_feature(s, p, pick_frame(s, kind))
 }
 
@@ -12023,6 +12035,104 @@ mod tests {
         }
     }
 
+    /// `timeline.edit` too: the same points on `M`, which stands where `L` does, with a new list are new
+    /// picks (#34044), so the names of the distances on `L`'s faces go to none of `M`'s. On `L`, named again
+    /// or not, they stay. By 3 and 5 the corner of 20 and 20, 10 high, is 480 either way.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_field_edit_gives_no_names_to_the_faces_of_another_sheet() {
+        for (set, kept) in [
+            (json!({"face_distances": ["3", "5"]}), true),
+            (json!({"body": "L", "face_distances": ["3", "5"]}), true),
+            (json!({"body": "M", "face_distances": ["3", "5"]}), false),
+        ] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            for name in ["L", "M"] {
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": name}));
+            }
+            let faces = json!([[10, 0, 5], [20, 10, 5]]);
+            run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+            let own_names = |s: &Session| s.doc.find_feature("Off").unwrap().param_names[1..].to_vec();
+            let were = own_names(&s);
+            run(&mut s, "timeline.edit", json!({"feature": "Off", "set": set}));
+            assert!((area(&s, "O") - 480.0).abs() < 1e-9, "{set}: {}", area(&s, "O"));
+            let are = own_names(&s);
+            assert_eq!(are.len(), 2, "{set}: {are:?}");
+            assert!(if kept { are == were } else { are.iter().all(|name| !were.contains(name)) }, "{set}: {were:?}, {are:?}");
+        }
+    }
+
+    /// A pick's distance written with the feature's `Distance`, the first pick's, stays what it is when an
+    /// edit puts another pick first (#34044). `L` (20 along y = 0, 20 along x = 20, 10 high) by 2, named
+    /// `overall`, and by `overall * 2`: 10 · (40 + 2 + 4) = 460, face 2 out at x = 24. With the picks the
+    /// other way round face 2 comes first and still moves 4, and by 3 for face 1 afterwards it moves 6:
+    /// 10 · (40 + 3 + 6) = 490. With face 1's pick taken away, face 2 alone, 20 by 10, stays at 4.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_distance_that_reads_the_first_picks_follows_it_through_a_reorder() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        let (one, two) = (json!([10, 0, 5]), json!([20, 10, 5]));
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": [one, two], "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let names = |s: &Session| s.doc.find_feature("Off").unwrap().param_names.clone();
+        run(&mut s, "parameters.rename", json!({"name": names(&s)[0], "new_name": "overall"}));
+        let made = names(&s);
+        assert_eq!(made[0], "overall");
+        run(&mut s, "parameters.change", json!({"name": made[2], "expression": "overall * 2"}));
+        let at = |s: &Session, want: f64, x: f64, what: &str| {
+            let b = solidcraft_kernel::measure(&s.world_state().unwrap().body("O").unwrap().body).unwrap().bbox;
+            assert!((area(s, "O") - want).abs() < 1e-9 && (b.max.x - x).abs() < 1e-9, "{what}: {} and {b:?}", area(s, "O"));
+        };
+        at(&s, 460.0, 24.0, "made");
+        let redefine = |s: &mut Session, faces: Value| {
+            let params = json!({"body": "L", "faces": faces, "distance": "2", "body_name": "O"});
+            run(s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        };
+        redefine(&mut s, json!([two, one]));
+        at(&s, 460.0, 24.0, "the other way round");
+        assert_eq!(names(&s), [made[0].clone(), made[2].clone(), made[1].clone()], "each name goes with its face");
+        run(&mut s, "parameters.change", json!({"name": made[1], "expression": "3 mm"}));
+        at(&s, 490.0, 26.0, "face 1 by 3");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        at(&s, 460.0, 24.0, "undone");
+        redefine(&mut s, json!([two]));
+        at(&s, 200.0, 24.0, "face 2 alone");
+    }
+
+    /// Distances per face save the sheet they are for also where the command names none (#34044): the one
+    /// body the first pick lies on, so a design changed before the offset by a build that doesn't read
+    /// them is seen to have another sheet there. `M` stands clear of `L`. Two sheets in one place leave it
+    /// unnamed, as one distance does, with which nothing is brought back.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_distances_per_face_save_the_sheet_they_are_for() {
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        for (plane, distance, named) in [("XZ", json!([2, 4]), Some("L")), ("XY", json!([2, 4]), None), ("XZ", json!(2), None)] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "T"}));
+            let at = if plane == "XY" { json!([[0, 0], [20, 0], [20, 20]]) } else { json!([[100, 100], [120, 100], [120, 120]]) };
+            run(&mut s, "sketch.line", json!({"points": at}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "T", "curves": ["l1", "l2"], "distance": 10, "body_name": "M"}));
+            run(&mut s, "surface.offset", json!({"faces": faces, "distance": distance, "body_name": "O", "name": "Off"}));
+            let want = if distance.is_array() { 460.0 } else { 440.0 };
+            assert!((area(&s, "O") - want).abs() < 1e-9, "{plane} by {distance}: {}", area(&s, "O"));
+            let solidcraft_doc::FeatureKind::SurfaceOffset { body, .. } = &s.doc.find_feature("Off").unwrap().kind else { panic!("an offset") };
+            assert_eq!(body.as_ref().map(|b| b.0.as_str()), named, "{plane} by {distance}");
+        }
+    }
+
     /// An edit's picks are matched to the saved ones through the placement it picks on (#34044).
     /// `three_faces` in a part placed twice, the second 5 mm along x, faces 1 and 3 by 2 and 6 from
     /// (10, 0) and (10, 20). Edited with the root or the first placement active, that one's sheet is
@@ -12135,10 +12245,13 @@ mod tests {
     /// #40106 with a distance per face (#34044): a floor from x = -10 to 10 on y = 0 with a wall 45
     /// long at each end leaning 10° in, extruded 10. Moved in, the right wall by a and the left by b, the
     /// walls cross at x = (b - a) / (2 cos 10°), y = (20 cos 10° - a - b) / (2 sin 10°), and end at
-    /// y = 45 cos 10° less a or b times sin 10°. By 4 and 1 that is (-1.523, 42.316), short of the ends,
-    /// and the warning names both walls and their distances, also where the floor, whose distance is the
-    /// first, stays at 0. By 3 and 1 it would be at y = 45.2, past the ends: nothing is said of a crossing,
-    /// nor with corners apart.
+    /// y = 45 cos 10° less a or b times sin 10°. By 4 and 1 that is (-1.523, 42.316), short of the ends.
+    /// Where the floor, whose distance is the first, stays at 0, the walls are moved apart and uncut,
+    /// and the warning names both and their distances. With the floor by 2 the three are joined and the
+    /// walls trimmed where they cross (areas worked out at the kernel's
+    /// `walls_moved_by_their_own_distances_cross_where_those_say`), so nothing crosses and nothing is said.
+    /// By 3 and 1 they would cross at y = 45.2, past the ends: nothing is said of a crossing, nor with
+    /// corners apart.
     #[cfg(feature = "solidcore")]
     #[test]
     fn offset_surface_says_which_walls_cross_by_their_own_distances() {
@@ -12158,7 +12271,7 @@ mod tests {
         let (a, b) = (right.min(left), right.max(left));
         let picks = json!([[0, 0, 5], [(10.0 + x) / 2.0, y / 2.0, 5], [-(10.0 + x) / 2.0, y / 2.0, 5]]);
         for (i, (by, corners, crosses)) in
-            [([2, 4, 1], "extended", true), ([0, 4, 1], "extended", true), ([2, 3, 1], "extended", false), ([2, 4, 1], "apart", false)]
+            [([2, 4, 1], "extended", false), ([0, 4, 1], "extended", true), ([0, 3, 1], "extended", false), ([2, 4, 1], "apart", false)]
                 .into_iter()
                 .enumerate()
         {

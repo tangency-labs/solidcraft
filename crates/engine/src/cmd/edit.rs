@@ -3785,7 +3785,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A new list of distances per face goes with the picks it is given for; new picks alone
         // leave the distances, and so their names, in their places.
-        let kept = set.get("face_distances").and_then(|_| edited_offset_picks(&f.kind, &nf.kind));
+        let kept = set.get("face_distances").and_then(|_| edited_offset_picks(s, &f, &nf.kind));
         nf.param_names = matching_input_names(s, &f, &nf, kept.as_deref());
         if nf.param_names.iter().any(String::is_empty) {
             for (slot, fresh) in nf.param_names.iter_mut().filter(|name| name.is_empty()).zip(s.doc.free_d_names()) {
@@ -5641,9 +5641,21 @@ fn input_names_read_model(f: &Feature) -> bool {
 /// Starts the key of a Surface Offset's distance for one pick ([`key_offset_distances`]).
 const PICK_DISTANCE: &str = "surface.offset.pick";
 
-/// Which saved pick each pick of a Surface Offset is after an edit of its fields, both as saved.
-fn edited_offset_picks(old: &FeatureKind, new: &FeatureKind) -> Option<Vec<Option<usize>>> {
-    let (FeatureKind::SurfaceOffset { faces: was, .. }, FeatureKind::SurfaceOffset { faces: now, .. }) = (old, new) else { return None };
+/// Which saved pick each pick of the Surface Offset `old` is after an edit of its fields to `new`, both
+/// as saved. The faces of another sheet are new picks, also where they lie on those of the saved one.
+fn edited_offset_picks(s: &mut Session, old: &Feature, new: &FeatureKind) -> Option<Vec<Option<usize>>> {
+    let (FeatureKind::SurfaceOffset { faces: was, body: on, .. }, FeatureKind::SurfaceOffset { faces: now, body: to, .. }) = (&old.kind, new) else {
+        return None;
+    };
+    if let (Some(on), Some(to)) = (on, to)
+        && on != to
+    {
+        // an edit before this one in a batch may have made either sheet
+        s.flush_deferred_edits();
+        if picked_on_another_sheet(s, old, on, to) {
+            return Some(vec![None; now.len()]);
+        }
+    }
     let points = |faces: &[solidcraft_doc::FacePick]| faces.iter().map(|p| p.0).collect::<Vec<_>>();
     Some(crate::frames::match_saved_picks(&points(now), &points(was), &[solidcraft_doc::IDENTITY]).from)
 }
@@ -5666,6 +5678,26 @@ fn edited_placement(s: &Session, feature: &Feature, sheet: &str) -> Option<Strin
 fn picked_on_another_sheet(s: &Session, feature: &Feature, was: &str, now: &str) -> bool {
     let before = s.model.state_before(feature.id);
     was != now && before.body(was).is_some() && before.body(now).is_some_and(|body| body.split_from.as_deref() != Some(was))
+}
+
+/// A distance `own` that the Surface Offset `old` keeps for a pick, once another pick comes first. Its
+/// `Distance` is the first pick's, so that name goes to the new first pick's distance: `own` reading it
+/// would change, or read itself. It reads the pick that was first by that one's own name, or where that
+/// pick is taken away (not `first_left`), has the distance it had written out.
+fn read_of_first_pick(old: &Feature, own: &solidcraft_doc::Expr, first_left: bool) -> solidcraft_doc::Expr {
+    let FeatureKind::SurfaceOffset { distance, .. } = &old.kind else { return own.clone() };
+    let inputs = old.kind.inputs();
+    let name = |label: &str| {
+        let at = inputs.iter().position(|(l, _, _)| *l == label)?;
+        old.param_names.get(at).map(String::as_str).filter(|name| !name.is_empty())
+    };
+    let written = format!("({})", shown_length(distance));
+    let instead = name("Face distance").filter(|_| first_left).unwrap_or(&written);
+    let mut read = own.to_string();
+    for gone in [name("Distance"), name("Face distance").filter(|_| !first_left)].into_iter().flatten() {
+        read = solidcraft_doc::expr::rename_reference(&read, gone, instead);
+    }
+    read.into()
 }
 
 /// Key each "Face distance" of a Surface Offset by the pick it is set on, so that its name, and
@@ -6684,7 +6716,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         offset_list_given = parameters.get("distance").is_some_and(Value::is_array);
         // (an edit with no picks is `surface.offset`'s to refuse)
         if offset_box_kept && !given.is_empty() {
-            let own = |from: &Option<usize>| stored_length(from.and_then(|i| face_distances.get(i)).unwrap_or(distance));
+            let same_first = kept.from.first() == Some(&Some(0));
+            let first_left = kept.from.contains(&Some(0));
+            let own = |from: &Option<usize>| {
+                let kept = from.and_then(|i| face_distances.get(i)).unwrap_or(distance);
+                stored_length(&if same_first { kept.clone() } else { read_of_first_pick(&old, kept, first_left) })
+            };
             parameters.insert("distance".into(), Value::Array(kept.from.iter().map(own).collect()));
         }
         offset_picks = Some((given, kept));

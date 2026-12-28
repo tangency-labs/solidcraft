@@ -438,10 +438,16 @@ mod tests {
     /// -x c + y s = 10 c - b. Those two cross at x = (b - a) / (2 c), y = (20 c - a - b) / (2 s),
     /// and the walls end at y = 45 c - a s and 45 c - b s. By 4 and 1 they cross at (-1.523, 42.316), short
     /// of both ends (43.62 and 44.14), as by 1 and 4 on the other side; by 3 and 1 they would at
-    /// y = 45.20, past them: the ends stay 0.49 clear. With the floor by 2 all three are joined; the walls
-    /// begin on y = 2, so they are (45 c - a s - 2) / c and (45 c - b s - 2) / c long and the floor is
-    /// 20 - (a + b) / c - 4 s / c. With the floor by 0 they are moved apart, which is said, and cross all
-    /// the same.
+    /// y = 45.20, past them: the ends stay 0.49 clear.
+    ///
+    /// With the floor by 0 they are moved apart, which is said, uncut (20 + 45 + 45 long), and cross. With
+    /// the floor by 2 the three are joined: the walls begin on y = 2, the floor is 20 - (a + b) / c - 4 s / c
+    /// long, and no part of the joined sheet lies in what a face sweeps as it moves. Uncut the
+    /// walls would be (45 c - a s - 2) / c and (45 c - b s - 2) / c long. By 4 and 1 the wall by 4 stops at the
+    /// crossing, e = (45 c - 4 s - y) / c = 1.326 before its end, the rest being inside what the other
+    /// sweeps; the wall by 1 is left out over e / cos 20° = 1.411, until it is past the end of what
+    /// the first one sweeps, and its last 0.444 is a piece of its own. So 2.737 of 99.274 are left out, and
+    /// nothing crosses.
     #[test]
     fn walls_moved_by_their_own_distances_cross_where_those_say() {
         let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
@@ -450,22 +456,31 @@ mod tests {
         let middle = |side: f64| Vec3::new(side * (10.0 + x) / 2.0, y / 2.0, 5.0);
         let (right, left) = (middle(1.0), middle(-1.0));
         let faces = [Vec3::new(0.0, 0.0, 5.0), right, left].map(|p| face_at(&u, p));
-        for (floor, a, b, crosses) in
+        for (floor, a, b, meet) in
             [(2.0, 4.0, 1.0, true), (2.0, 1.0, 4.0, true), (0.0, 4.0, 1.0, true), (2.0, 3.0, 1.0, false), (0.0, 3.0, 1.0, false)]
         {
             let what = format!("by {floor}, {a}, {b}");
             let (out, notes) = offset_surface_each(&u, &faces, &[floor, a, b], 0.01, OffsetCorners::Extended).unwrap();
             let said: Vec<&str> = notes.iter().map(|n| n.defect.as_str()).collect();
-            assert_eq!(said, if floor == 0.0 { vec![OffsetKeptApart::SIDES_DIFFER] } else { vec![] }, "{what}");
-            let lengths =
-                if floor == 0.0 { 20.0 + 90.0 } else { (2.0 * y - (a + b) * s - 2.0 * floor) / c + 20.0 - (a + b) / c - 2.0 * floor * s / c };
+            let joined = floor != 0.0;
+            assert_eq!(said, if joined { vec![] } else { vec![OffsetKeptApart::SIDES_DIFFER] }, "{what}");
+            let at = ((b - a) / (2.0 * c), (20.0 * c - a - b) / (2.0 * s));
+            let lengths = if joined {
+                let uncut = (2.0 * y - (a + b) * s - 2.0 * floor) / c + 20.0 - (a + b) / c - 2.0 * floor * s / c;
+                let e = (y - a.max(b) * s - at.1) / c;
+                if meet { uncut - e * (1.0 + 1.0 / 20f64.to_radians().det_cos()) } else { uncut }
+            } else {
+                20.0 + 90.0
+            };
             let area = measure(&out).unwrap().area;
             assert!(rel(area, 40.0 * lengths) < 1e-9, "{what}: {area} for {}", 40.0 * lengths);
+            if joined {
+                assert_eq!(out.shell_count(), if meet { 2 } else { 1 }, "{what}");
+            }
             let cross = offsets_that_cross(&u, &out).unwrap();
-            assert_eq!(cross.is_some(), crosses, "{what}: {cross:?}");
+            assert_eq!(cross.is_some(), meet && !joined, "{what}: {cross:?}");
             if let Some(cross) = cross {
                 assert_eq!(cross.faces, faces_at(&u, right, left), "{what}");
-                let at = ((b - a) / (2.0 * c), (20.0 * c - a - b) / (2.0 * s));
                 assert!((cross.at.x - at.0).abs() < 1e-6 && (cross.at.y - at.1).abs() < 1e-6, "{what}: {cross:?} for {at:?}");
             }
         }
