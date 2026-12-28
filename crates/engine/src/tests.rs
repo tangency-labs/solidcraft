@@ -18151,8 +18151,9 @@ fn fillet_fit_reduce_keeps_the_radius_where_it_fits() {
 /// inner edge takes the ring's whole top off, and the edge at its end with it. With `fit: reduce` the
 /// fillet says so beside the note of the reduced radius: where one edge alone is reduced (the slanted
 /// edge at the far end, asked 6) and where all take one radius (with the lowest upright there,
-/// asked 9). The part is the same as without the end edge picked, where nothing is said of it. Asked 8
-/// on the top's two edges, both take less than 4: the end edge has its round, and nothing is said.
+/// asked 9). The part is the same as without the end edge picked, where nothing is said of it. The end
+/// edge and the slanted one, asked 6, are reduced too, but no round of theirs takes an edge away at any
+/// size that builds: only the reduced radius is said.
 #[test]
 fn a_reduced_fillet_names_the_edge_its_larger_round_removes() {
     let mut s = Session::default();
@@ -18177,7 +18178,7 @@ fn a_reduced_fillet_names_the_edge_its_larger_round_removes() {
         assert!(reduced.is_some_and(|note| note.starts_with("the radius is reduced to ")), "{said}");
         assert!(rel(v, without) < 1e-9, "{v}, without the end edge {without}");
     }
-    let (said, _) = round(&[top, end], 8.0);
+    let (said, _) = round(&[end, [-12.686, -4.617, 10.0]], 6.0);
     assert!(said.starts_with("the radius is reduced to ") && !said.contains("removed"), "{said}");
 }
 

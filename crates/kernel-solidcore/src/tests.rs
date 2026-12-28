@@ -791,8 +791,9 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
 /// inner edge takes the ring's whole top off, and the edge at its end with it: a reduced fillet gives
 /// that pick back, where one edge alone is reduced (the slanted edge at the far end, asked 6) and
 /// where all take one radius (with the lowest upright there, asked 9). The body is the same as
-/// without the end edge picked. Asked 8 on the top's two edges, both take less than 4: the end edge
-/// keeps its round, and none is given back.
+/// without the end edge picked. The end edge and the slanted one, asked 6, are reduced too, but no
+/// round of theirs takes an edge away at any size that builds: none is given back, whether the search
+/// starts from a size the refusal named or not.
 #[test]
 fn a_reduced_fillet_gives_back_the_edge_its_larger_round_removes() {
     let section = [(4.0, 0.0), (18.0, 0.0), (18.0, -6.0), (9.0, -14.0), (8.0, -22.0), (4.0, -22.0)];
@@ -802,11 +803,12 @@ fn a_reduced_fillet_gives_back_the_edge_its_larger_round_removes() {
     let at = |angle: f64, r: f64, z: f64| Vec3::new(r * angle.det_cos(), r * angle.det_sin(), z);
     let (top, end) = (at(turn / 2.0, 4.0, 22.0), at(0.0, 6.0, 22.0));
     let (slanted, upright) = (at(turn, 13.5, 10.0), at(turn, 18.0, 3.0));
-    let reduced = |picks: &[Vec3], radius: f64| {
-        let made = fillet_max_each_removing(&ring, picks, radius, FilletTurn::Mitre, None).unwrap();
+    let led = |picks: &[Vec3], radius: f64, hint: Option<f64>| {
+        let made = fillet_max_each_removing(&ring, picks, radius, FilletTurn::Mitre, hint).unwrap();
         let (radii, b, gone) = made.unwrap_or_else(|| panic!("{picks:?} at {radius}: nothing builds"));
         (radii, measure(&b).unwrap().volume, gone)
     };
+    let reduced = |picks: &[Vec3], radius: f64| led(picks, radius, None);
     for (far, radius, one_for_all) in [(slanted, 6.0, false), (upright, 9.0, true)] {
         let (without_radii, without, gone) = reduced(&[top, far], radius);
         assert_eq!(gone, vec![], "{without_radii:?}");
@@ -818,8 +820,10 @@ fn a_reduced_fillet_gives_back_the_edge_its_larger_round_removes() {
             assert!(rel(v, without) < 1e-9, "{v}, without the end edge {without}");
         }
     }
-    let (radii, _, gone) = reduced(&[top, end], 8.0);
-    assert!(radii.iter().all(|r| *r < 4.0) && gone.is_empty(), "{radii:?}, {gone:?}");
+    for hint in [None, Some(1.368)] {
+        let (radii, _, gone) = led(&[end, slanted], 6.0, hint);
+        assert!(radii.iter().any(|r| *r < 6.0) && gone.is_empty(), "{hint:?}: {radii:?}, {gone:?}");
+    }
 }
 
 /// R21 on an edge of a 20 mm cube overflows on its tangent sides, which a round may, taking all
