@@ -8724,19 +8724,19 @@ fn a_foot_with_a_refused_side_is_refused_alike_with_certify_geometry_on_and_off(
     };
     let refusal = || {
         let mut doc = Document::new("boss as wide as its flat");
-        block(&mut doc, "Part", Vec3::ZERO, [25.2, 55.6, 13.4]);
-        let sides = [Vec3::new(25.2, 27.8, 13.4), Vec3::new(0.0, 27.8, 13.4)];
-        doc.add_feature(round(&sides, "5", crate::FilletOverflow::RollPast), None).unwrap();
+        block(&mut doc, "Part", Vec3::ZERO, [57.0, 101.8, 14.5]);
+        let sides = [Vec3::new(57.0, 50.9, 14.5), Vec3::new(0.0, 50.9, 14.5)];
+        doc.add_feature(round(&sides, "5.3", crate::FilletOverflow::RollPast), None).unwrap();
         let boss = FeatureKind::Cylinder {
-            base: point_expr(Vec3::new(12.6, 27.8, 13.4)),
+            base: point_expr(Vec3::new(28.5, 50.9, 14.5)),
             axis: crate::dir_expr(Vec3::Z),
-            radius: "7.6".into(),
-            height: "18.6".into(),
+            radius: "23.2".into(),
+            height: "26.8".into(),
             operation: Operation::Join,
             references: Vec::new(),
         };
         doc.add_feature(boss, None).unwrap();
-        let foot = round(&[Vec3::new(12.6, 35.4, 13.4)], "4.14", crate::FilletOverflow::KeepEdges);
+        let foot = round(&[Vec3::new(28.5, 74.1, 14.5)], "6.17", crate::FilletOverflow::KeepEdges);
         let foot = doc.add_feature(foot, None).unwrap();
         let mut model = Model::new();
         model.evaluate(&doc);
