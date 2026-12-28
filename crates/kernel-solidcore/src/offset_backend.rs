@@ -413,7 +413,11 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
         done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
     };
-    let by = |t: f64, rules: ShellRules| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands);
+    // Closing the narrow gaps in the offset faces' loops is a whole shell more, so it comes after
+    // that (#37182).
+    let by = |t: f64, rules: ShellRules| {
+        solidcore_ops::session::settling_narrow_gaps(|| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands), stands)
+    };
     // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
     // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
     // that what builds without them keeps its body. A fast run leaves them to the certified run,
@@ -788,6 +792,7 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
                 && let &[face] = picked.input.as_slice()
                 && let Some(healed) = crate::swept_face::without_walls_taken_in(b, face, distance)?
                 && let Some((moved, _)) = crate::swept_face::unless_stopped(offset_faces(&healed, at, distance))?
+                && crate::swept_face::corners_stay_on_faces(&healed, face, distance, &moved)?
             {
                 return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
             }
@@ -852,6 +857,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
                 && let Some(along) = along
                 && let Some(healed) = crate::swept_face::without_walls_taken_in(b, chosen, along)?
                 && let Some(moved) = crate::swept_face::unless_stopped(transform_face(&healed, at, translate, origin, axis, angle))?
+                && crate::swept_face::corners_stay_on_faces(&healed, chosen, along, &moved)?
             {
                 let moved = record::after(moved, &healed, &record::counts(&[b]));
                 return Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));

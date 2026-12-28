@@ -331,8 +331,12 @@ fn reach_with(
     let stride_work = RefCell::new((vals.clone(), vals.clone()));
     let mut workspace = super::PlacementWorkspace::new(tree);
     let miss = |res: &[f64]| res.iter().take(mt).map(|v| v * v).sum::<f64>().sqrt();
-    let before = misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent, &[], None)
-        .map_or(f64::INFINITY, |r| miss(&r));
+    let initial = misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(&x, &balls), &mut work, &spent, &[], None);
+    let pin = initial
+        .as_ref()
+        .filter(|r| largest(r.get(mt..).unwrap_or_default()) > loose_gap(scale) * LOOP_WEIGHT)
+        .and_then(|_| super::closing_pin(tree, asm, &closers, &vars));
+    let before = initial.map_or(f64::INFINITY, |r| miss(&r));
     // The Jacobian's columns taken from the joints' motion: not a ball joint's turn (`balls`),
     // nor a value a motion link reads.
     let sloped_for = |balls: &[BallTurn]| {
@@ -363,6 +367,7 @@ fn reach_with(
             loose_gap(scale),
             effort,
             &mut damping,
+            pin,
         )
     }
     .ok_or("a closed loop on its chain is open and can't close (joint.list shows its conflict)")?;
@@ -394,6 +399,7 @@ fn reach_with(
                     loose_gap(scale),
                     effort,
                     &mut damping2,
+                    None,
                 )
             };
             if let Some(res2) = res2
@@ -478,7 +484,7 @@ fn reach_with(
             let (mut xo, bo, co) =
                 (start.get(..k).unwrap_or_default().to_vec(), raw_bounds.get(..k).unwrap_or_default(), cap.get(..k).unwrap_or_default());
             // The loops left open, nothing to pace.
-            if let Some(ro) = approach(&mut g, false, &|_, _| 0.0, mt, &mut xo, bo, co, tol, loose_gap(scale), THOROUGH, &mut { START_DAMPING })
+            if let Some(ro) = approach(&mut g, false, &|_, _| 0.0, mt, &mut xo, bo, co, tol, loose_gap(scale), THOROUGH, &mut { START_DAMPING }, None)
                 && miss(&ro) < miss(&res) - REACH_TOL.max(1e-9 * miss(&res))
             {
                 out.stopped_by_loop = Some(*first);
@@ -866,6 +872,7 @@ fn approach(
     loose: f64,
     effort: Effort,
     damping: &mut f64,
+    pin: Option<usize>,
 ) -> Option<Vec<f64>> {
     let n = x.len();
     let miss = |r: &[f64]| r.iter().take(mt).map(|v| v * v).sum::<f64>();
@@ -882,7 +889,8 @@ fn approach(
     };
     let mut loop_tol = tol * LOOP_WEIGHT;
     if loops {
-        loop_tol = close_within_by(&mut |y, jac| loop_rows(f, y, jac), x, bounds, loop_tol, loose * LOOP_WEIGHT, sloped)?;
+        let mut gaps = |y: &[f64], jac: Option<&mut [f64]>| loop_rows(f, y, jac);
+        loop_tol = super::close_at_start(&mut gaps, x, bounds, loop_tol, loose * LOOP_WEIGHT, sloped, pin)?;
     }
     let close = |f: &mut Sloped, x: &mut Vec<f64>| {
         close_within_by(&mut |y, jac| loop_rows(f, y, jac), x, bounds, loop_tol, loose * LOOP_WEIGHT, sloped).is_some()

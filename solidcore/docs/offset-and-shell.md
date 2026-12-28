@@ -762,8 +762,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   Where a sharp inward shell of a solid is then refused because a merged vertex reaches another
   one (`BooleanFailure::MergedVertexReaches`), it is offset once more with every gap past the
   edges' own tolerance closed (`LoopGaps::PastTolerance`, `run_shell_offset`); where that makes no
-  solid, the first refusal stands. Test: the engine's
-  `a_shell_beside_a_slight_turn_builds_at_every_wall`.
+  solid, the first refusal stands. The app makes the shell every other way first, with those gaps
+  left open (`session::settling_narrow_gaps`, `GapClosing`). Tests: the engine's
+  `a_shell_beside_a_slight_turn_builds_at_every_wall` and
+  `a_thin_shell_of_an_off_centre_reducer_builds`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
 with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
@@ -1422,6 +1424,17 @@ footprint touching the face's outer edge pinched the face, and the offset refuse
 With faces left open, only a feature clear of the opening comes off (`clear_of`): none of its faces
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
+
+**An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
+solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along
+their seam. Their offsets touch there, and two curves they share cross. The seam's offset comes out
+of the intersection in halves, which `join_through_tangent_points` joins where each has one way on.
+Where one half was traced twice, the other had two ways on and was joined to neither, and the edge
+ran on along the wrong curve: a wall up to 2 mm out of place, with no message. In this reading a
+piece that lies wholly on its rival is taken out first. And where a neighbour's offset cuts a rim
+more than once near a corner, the rim ends where the mated edge at that corner ends, not at the cut
+nearest the old vertex. SolidCraft's shell is made this way first (`settling_node_ends`). Where that
+made a difference and the shell is refused, it is made without, as before, so no shell is lost.
 
 **The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
 the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an
