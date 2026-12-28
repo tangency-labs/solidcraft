@@ -743,6 +743,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
     /// round's exact conic between faces that bend in the section is built only from those.
     pub chamfer_on_curves: bool,
+    /// Not upstream: whether the caller placed the first chamfer distance along the edge's
+    /// second support (`along == face_2`), so [`FilletSolver::chamfer`]'s setbacks are stored
+    /// in `[second, first]` order relative to the caller and
+    /// [`crate::blend::fillet_executive::session::FilletSession::chamfer_fit`] reads index 1.
+    pub chamfer_on_second: bool,
     /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
     /// where its chain's edges between planes have another. Where that face is flat under the
     /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
@@ -990,6 +995,7 @@ impl FilletSolver {
             end_plans: [None, None],
             chamfer: None,
             chamfer_on_curves: false,
+            chamfer_on_second: false,
             chamfer_keeps_own_offset: false,
             station_weights: [1.0, 1.0],
             station_rates: None,

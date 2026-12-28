@@ -864,3 +864,51 @@ fn opposing_chamfers_on_a_skewed_or_tapered_face_name_their_fit() {
         fit_tiny.size
     );
 }
+
+/// `FilletSession::chamfer_fit` must return the caller's first distance `d1 * lambda` even when
+/// `along` puts the first distance on the edge's second support (`on_second == true`), where
+/// `prepare_sized_offsets` swaps `Distances([d1, d2])` to `[d2, d1]` in the solver's support frame.
+#[test]
+fn chamfer_fit_names_the_caller_first_distance_when_along_is_second_support() {
+    for reverse in [false, true] {
+        let mut k = kernel();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 30.0, 2.0, 10.0).unwrap();
+        let mut edges = [
+            pick(&k, &b, [15.0, 0.0, 10.0]),
+            pick(&k, &b, [15.0, 2.0, 10.0]),
+        ];
+        if reverse {
+            edges.reverse();
+        }
+        let top = edge::faces(&b, edges[0], None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| edge::faces(&b, edges[1], None).unwrap().contains(&f))
+            .unwrap();
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        // Both edges have first distance 1.5 along `top` (width 2.0) and second distance 3.0 down
+        // the side walls (height 10.0). Sum along `top` is 3.0 > 2.0, so lambda ≈ 2/3 and the
+        // first distance that fits is `1.5 * lambda ≈ 1.0`, never `3.0 * lambda ≈ 2.0`.
+        s.prepare_chamfers_along(
+            &k,
+            &edges,
+            &[ChamferSize::Distances([1.5, 3.0]); 2],
+            &[top; 2],
+        )
+        .unwrap();
+        s.create_corners(&k, None).unwrap();
+        for corner in s.fillet_corners().unwrap() {
+            s.set_corner_bevel(corner, true).unwrap();
+        }
+        assert!(s.do_filleting(&mut k, None).is_err(), "should be refused");
+        let fit = s.fit_size().expect("fit size");
+        assert_eq!(fit.kind, FitKind::Scale);
+        let named = s.chamfer_fit(fit).expect("chamfer_fit");
+        let want = 1.5 * fit.size;
+        assert!(
+            (named - want).abs() <= 1e-9,
+            "reverse={reverse}: chamfer_fit returned {named}, want 1.5 * {} = {want}",
+            fit.size
+        );
+    }
+}
