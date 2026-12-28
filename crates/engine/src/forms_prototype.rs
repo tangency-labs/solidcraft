@@ -1051,6 +1051,11 @@ impl Form {
         let next = candidate.hierarchy.take().ok_or_else(|| error("missing uncapped Form source"))?;
         self.adopt_hierarchy(next, true)
     }
+    /// Delete Edges on a refined Form, with the rules of `Hierarchy::delete_edges`.
+    pub fn delete_logical_edges(&mut self, edges: &[[usize; 2]], points: &[usize]) -> Result<()> {
+        let h = self.hierarchy.as_ref().ok_or_else(|| error("missing refined Form"))?;
+        self.adopt_hierarchy(h.delete_edges(edges, points).map_err(error)?, true)
+    }
     pub fn dissolve_logical_edges(&mut self, edges: &[[usize; 2]]) -> Result<()> {
         let h = self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
         self.adopt_hierarchy(h.dissolve_edges(edges).map_err(error)?, true)
