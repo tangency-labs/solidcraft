@@ -1330,6 +1330,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         rounds_named_before: _,
         renamed_faces: _,
         pieces_never_asked: _,
+        tangents_estimated: _,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
@@ -1537,6 +1538,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         closed_surface_models,
         pattern_names_in_order,
         pattern_names_by_place,
+        inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
         link_faces,
         link_threads,

@@ -2767,7 +2767,7 @@ mod measure;
 mod sides;
 mod uniform;
 mod zone;
-pub use analytic::TorusForm;
+pub use analytic::{ConeForm, TorusForm};
 pub use sides::round_the_axis;
 pub use sides::{AxisRun, ExtendedSides, SideExtension};
 
