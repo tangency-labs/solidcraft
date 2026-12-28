@@ -5044,7 +5044,8 @@ pub(crate) fn leaving_bend(
     } else {
         interval.max()
     };
-    let derivatives = curve.evaluate(k, t, 2, !at_start, true)?;
+    // on the edge's own side of a knot at its end: from the start the span that begins there
+    let derivatives = curve.evaluate(k, t, 2, at_start, true)?;
     let (Some(&d1), Some(&d2)) = (derivatives.get(1), derivatives.get(2)) else {
         return Ok(None);
     };
@@ -5569,6 +5570,42 @@ mod tests {
         let mut invalid = w;
         invalid.start.x = f64::NAN;
         assert!(chamfer_sections_near(&w, &invalid, [0.5; 2], 1e-8).is_err());
+        Ok(())
+    }
+
+    /// An edge that ends at a knot of its curve, where the curve goes on with another curvature
+    /// (a parabola running tangent into a line), bends as its own span does, at either end.
+    #[test]
+    fn an_edges_bend_at_a_knot_is_its_own_spans() -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::geom::extent1d::Extent1d;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        // x = 2 t, and y = (1 - t)^2 up to the double knot t = 1, y = 0 past it
+        let controls = [(0.0, 1.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (4.0, 0.0)]
+            .into_iter()
+            .map(|(x, y)| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let spline = NurbCurve::new(controls, 2, knots).unwrap();
+        b.edge_mut(w.edge)?.curve = Some(Curve::from(BSplineCurve::from_nurb(spline, 3, false)));
+        let [start, end] = [
+            edge::start_vertex(&b, w.edge)?.unwrap(),
+            edge::end_vertex(&b, w.edge)?.unwrap(),
+        ];
+        // the curvature of the parabola at the knot, y'' / x'^2 = 2 / 4; the line has none
+        for (from, to, v, want) in [(0.0, 1.0, end, 0.5), (1.0, 2.0, start, 0.0)] {
+            let mut own = Extent1d::default();
+            own.set_min_max(from, to)?;
+            b.edge_mut(w.edge)?.interval = own;
+            let bend = leaving_bend(&k, &b, w.edge, v)?.unwrap();
+            let off = (bend - Vec3::new(0.0, want, 0.0)).length();
+            assert!(off < 1e-12, "{from} to {to}: {bend:?}");
+        }
         Ok(())
     }
 
