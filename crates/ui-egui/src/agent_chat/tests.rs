@@ -3023,7 +3023,7 @@ fn a_batch_approved_by_hand_names_a_preset_export_that_comes_late() {
     let batch = json!({"commands": steps});
     let question = gate::by_hand("batch: edit.undo".into(), "engine.batch", &batch, gate::Reach::OwnFiles, false);
     let export = "file.export_3mf: write /tmp/lid.3mf, with the print settings read from /tmp/petg.3mf";
-    assert_eq!(question, format!("batch: edit.undo; and the changes {}, {export} (+2)", ["solid.box"; 6].join(", ")));
+    assert_eq!(question, format!("batch: edit.undo; and the changes edit.undo, {}, {export} (+3)", ["solid.box"; 5].join(", ")));
 }
 
 /// A plan approved with "Yes, manually approve edits" makes each design change ask, even under
