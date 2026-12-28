@@ -683,12 +683,31 @@ impl Form {
         if !(2..=32).contains(&records.len()) {
             return Err(error(format!("Insert Point needs 2..32 edge positions, not {}", records.len())));
         }
-        let Some(symmetry) = &self.symmetry else { return self.insert_source_points(records, state, tolerance, false) };
-        // Settling a mirror pair averages its fractions, so a position on an edge's end is refused before that.
+        // Before a mirror pair averages its fractions, which could move a position off an edge's end.
         inside_edges(records)?;
+        // Around a corner of a face, one edge and the next share that corner.
+        let turns = records.windows(2).any(|pair| pair[0].0.iter().filter(|id| pair[1].0.contains(id)).count() == 1);
+        let Some(symmetry) = &self.symmetry else {
+            return if turns { self.cut_corners(records) } else { self.insert_source_points(records, state, tolerance, false) };
+        };
         // A chain that is its own mirror image names every face twice, which gives one seam.
         let [chain, mirrored] = topology::mirrored_chain(records, symmetry)?;
+        if turns {
+            return self.cut_corners(&[chain, mirrored].concat());
+        }
         self.insert_source_chains(&[&chain, &mirrored], state, tolerance, false)
+    }
+    /// Local refinement only halves faces and cannot turn a corner. So such a chain splits the cage itself,
+    /// which moves the surface slightly, as Insert Edge's whole loop does on an unrefined Form.
+    fn cut_corners(&mut self, records: &[InsertRecord]) -> Result<()> {
+        if self.hierarchy.is_some() {
+            return Err(error(
+                "Insert Point turns a corner only on a Form without local refinement or dissolved seams; here, pick opposite edges of each face",
+            ));
+        }
+        let cage = self.cage.cut_along(records, self.symmetry.as_ref()).map_err(error)?;
+        // A cut only adds points, so the others keep their numbers.
+        self.replace_cage(cage, None)
     }
 
     // Independent mirror chains share one topology and Match transaction. The
@@ -730,7 +749,6 @@ impl Form {
         if self.cage.faces.iter().any(|face| face.len() != 4) {
             return Err(error("Insert Point requires a quad source cage"));
         }
-        inside_edges(&records)?;
         let mut source = self.definition();
         let mut candidate = self.clone();
         if let Some(matching) = &source.matching {

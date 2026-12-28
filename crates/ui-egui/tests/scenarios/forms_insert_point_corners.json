@@ -1,0 +1,22 @@
+[
+  {"note": "Insert Point around the point in the middle of a flat sheet of 4 by 4 faces of 10 mm, 25 points. The chain turns a corner in each of the four faces there. The last click is on the first edge again, at another place, and closes the cut where it began. Enter applies it: each of the four faces becomes three, 24 in all, in one Undo step, and the Form is not refined locally. Undo gives the 16 faces back."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 720}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [40, 40, 1], "segments": [4, 4, 1], "levels": 1}}},
+  {"camera": {"yaw": 0, "pitch": 1.5707963267948966}},
+  {"click": {"handle": "forms_insert_points"}},
+  {"expect": {"shown_handles": ["forms_commit_chain"], "shown": "To cut around one place, turn corners and finish on the first edge."}},
+  {"click": {"world": [5, 0, 0]}},
+  {"click": {"world": [0, 5, 0]}},
+  {"click": {"world": [-5, 0, 0]}},
+  {"click": {"world": [0, -5, 0]}},
+  {"click": {"world": [7, 0, 0]}},
+  {"key": "Enter"},
+  {"until": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 1}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["hierarchy"], "value": null}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["faces", 5], "value": [12, 26, 29, 25]}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["faces", 23], "value": [18, 19, 24, 23]}}},
+  {"key": "Escape"},
+  {"key": "Z", "cmd": true},
+  {"until": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 0}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["faces", 16], "value": null}}}
+]

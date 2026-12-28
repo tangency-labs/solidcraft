@@ -11,6 +11,8 @@ use solidcraft_geom::prelude::*;
 mod blend;
 #[cfg(test)]
 mod cage_check_tests;
+#[cfg(test)]
+mod corner_tests;
 mod edit_curve;
 #[cfg(test)]
 mod edit_curve_tests;
@@ -142,7 +144,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("face: active logical ID; axis?: 0 (split U) or 1 (split V). Insert a local dyadic seam without changing the limit surface."),
     CommandSpec::new("form.prototype.insert_points", "Insert Form Points", crate::checked!("form.prototype.insert_points", insert_points)).icon("edit")
         .noundo().doc_only().contract(&INSERT_POINTS).output(output_schema_for::<params::Reply>)
-        .params("points: [{edge:[a,b],fraction:0..1}], ordered chain on opposite logical face sides. Fractions start at the lower vertex ID on exact fitted CAD source curves, not arc length. tolerance?: active/saved Finish tolerance (0.01 mm). With mirror symmetry the mirrored chain is inserted too; where both chains cut one edge the point goes midway between the two positions, on an edge across the mirror plane to its middle. One undoable topology edit."),
+        .params("points: [{edge:[a,b],fraction:0..1}], ordered chain of edges, each on one logical face with the edge before it. Between opposite sides the chain splits the face in two by local refinement. A chain that also turns corners, to the edge beside, splits the cage of an unrefined Form instead: a corner makes three faces with a new point inside, the surface moves slightly, and the chain has to run from open border to open border or close into a loop. Fractions start at the lower vertex ID on exact fitted CAD source curves, not arc length; for a chain with a corner they are shares of the cage edges. tolerance?: active/saved Finish tolerance (0.01 mm). With mirror symmetry the mirrored chain is inserted too; where both chains cut one edge the point goes midway between the two positions, on an edge across the mirror plane to its middle. One undoable topology edit."),
     CommandSpec::new("form.prototype.extrude_drag", "Extrude Form by Dragging", crate::checked!("form.prototype.extrude_drag", extrude_drag)).icon("edit")
         .noundo().doc_only().contract(&EXTRUDE_DRAG).output(output_schema_for::<params::Reply>)
         .params("faces? or boundary edges?; displacement:[x,y,z] mm; checkpoint?:true; surface?:false. Surface mode targets the original evaluated cap points plus displacement; the default moves raw cap controls. Later gesture frames use false and displacement from the original source. One undo step."),

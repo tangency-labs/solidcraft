@@ -615,14 +615,23 @@ impl Cage {
         if self.points.len() + directions.len() > super::MAX_POINTS || self.faces.len() + crossed.len() > super::MAX_FACES {
             return Err(bad("edge-ring insertion exceeds the editing budget"));
         }
+        self.cut_edges(&directions.into_iter().map(|(edge, direction)| (edge, (direction, fraction))).collect())
+    }
+
+    /// Cuts each edge at a share of the way from its first point to its second, and joins the cuts across
+    /// the faces: straight to the opposite edge, or around a corner to the edge beside it. A corner leaves
+    /// three faces with a new point inside. Also returns the new edges along the cut.
+    pub(super) fn cut_edges(&self, cuts: &BTreeMap<(usize, usize), ([usize; 2], f64)>) -> Result<(Self, Vec<[usize; 2]>)> {
         let mut out = self.clone();
         let mut inserted = BTreeMap::new();
         let corners: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
-        for (&edge, &[a, b]) in &directions {
+        for (&edge, &([a, b], fraction)) in cuts {
             let id = out.points.len();
             inserted.insert(edge, id);
             out.points.push(self.point(a)?.lerp(self.point(b)?, fraction));
             let sharpness = corners.get(&a).copied().unwrap_or(0.0) * (1.0 - fraction) + corners.get(&b).copied().unwrap_or(0.0) * fraction;
+            // Between two points of the highest sharpness the sum can round to just above it.
+            let sharpness = sharpness.min(10.0);
             if sharpness > 0.0 {
                 out.vertex_creases.push(super::VertexCrease { vertex: id, sharpness });
             }
@@ -630,20 +639,36 @@ impl Cage {
         out.faces.clear();
         let mut seams = Vec::new();
         for face in &self.faces {
-            let cuts: Vec<_> = (0..4).filter(|&k| inserted.contains_key(&key(face[k], face[(k + 1) % 4]))).collect();
-            if cuts.is_empty() {
-                out.faces.push(face.clone());
-                continue;
+            let sides = face.iter().zip(face.iter().cycle().skip(1));
+            let crossed: Vec<_> = sides.enumerate().filter_map(|(k, (&a, &b))| Some((k, *inserted.get(&key(a, b))?))).collect();
+            match crossed[..] {
+                [] => out.faces.push(face.clone()),
+                _ if face.len() != 4 => return Err(bad("the cut crosses a face that does not have four sides")),
+                [_] => {
+                    return Err(bad("a cut that turns a corner has to close into a loop or run from one open border to another, and each edge \
+                         must lie on one face with the edge before it: a face beside its end would get five sides"));
+                }
+                [(k, p), (l, q)] if l == k + 2 => {
+                    out.faces.push(vec![face[k], p, q, face[(k + 3) % 4]]);
+                    out.faces.push(vec![p, face[(k + 1) % 4], face[(k + 2) % 4], q]);
+                    seams.push([p.min(q), p.max(q)]);
+                }
+                [(k, p), (l, q)] => {
+                    // Around corner b, from p on the side before it to q on the side after it.
+                    let (at, p, q) = if l == k + 1 { (l, p, q) } else { (k, q, p) };
+                    let [b, c, d, a] = [0, 1, 2, 3].map(|i| face[(at + i) % 4]);
+                    let share = |to: usize| match cuts.get(&key(b, to)) {
+                        Some(&([from, _], fraction)) => Ok(if from == b { fraction } else { 1.0 - fraction }),
+                        None => Err(bad("missing cut beside a corner")),
+                    };
+                    let far = self.point(a)?.lerp(self.point(d)?, share(c)?);
+                    let middle = out.points.len();
+                    out.points.push(out.point(q)?.lerp(far, share(a)?));
+                    out.faces.extend([vec![b, q, middle, p], vec![q, c, d, middle], vec![p, middle, d, a]]);
+                    seams.extend([[p, middle], [q, middle]]);
+                }
+                _ => return Err(bad("the cut crosses one face more than once; with symmetry on, its mirror image counts too")),
             }
-            let k = *cuts.first().ok_or_else(|| bad("missing ring crossing"))?;
-            if cuts.len() != 2 || !cuts.contains(&((k + 2) % 4)) {
-                return Err(bad("the ring crosses one face more than once"));
-            }
-            let p = *inserted.get(&key(face[k], face[(k + 1) % 4])).ok_or_else(|| bad("missing inserted endpoint"))?;
-            let q = *inserted.get(&key(face[(k + 2) % 4], face[(k + 3) % 4])).ok_or_else(|| bad("missing opposite endpoint"))?;
-            out.faces.push(vec![face[k], p, q, face[(k + 3) % 4]]);
-            out.faces.push(vec![p, face[(k + 1) % 4], face[(k + 2) % 4], q]);
-            seams.push([p.min(q), p.max(q)]);
         }
         out.edge_creases.clear();
         for crease in &self.edge_creases {
@@ -694,14 +719,20 @@ impl Cage {
         seams.extend(mirrored);
         seams.sort_unstable();
         seams.dedup();
-        // A point's sharpness must equal its image's exactly, not up to the rounding of the two cuts.
-        let sharpness: BTreeMap<_, _> = out.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
-        for crease in &mut out.vertex_creases {
-            if let Some(&given) = sharpness.get(&image(crease.vertex)?.min(crease.vertex)) {
+        out.match_partner_creases(&partners)?;
+        Ok((out, seams))
+    }
+    /// Gives the points of each mirror pair one sharpness: it must be equal exactly, not up to the
+    /// rounding of the two cuts.
+    pub(super) fn match_partner_creases(&mut self, partners: &[usize]) -> Result<()> {
+        let sharpness: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
+        for crease in &mut self.vertex_creases {
+            let partner = *partners.get(crease.vertex).ok_or_else(|| bad("invalid mirror partner"))?;
+            if let Some(&given) = sharpness.get(&partner.min(crease.vertex)) {
                 crease.sharpness = given;
             }
         }
-        Ok((out, seams))
+        Ok(())
     }
 
     /// Join two openings with rows of quads. `vertices` names a point on each. The openings may have

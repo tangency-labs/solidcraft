@@ -22,7 +22,7 @@ pub(super) struct State {
     axis: usize,
     whole_loop: bool,
     counts: [usize; 2],
-    chain: Vec<([usize; 2], f64, Vec3)>,
+    chain: Vec<curve::Point>,
     preview: Option<(u64, usize, usize, bool, Vec<Vec<Vec3>>)>,
     /// Set when the ribbon starts a tool: its options (Whole edge loop, Position) are scrolled
     /// into view the next time the card draws them.
@@ -197,6 +197,11 @@ fn show_option_rows(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
             _ => "forms.prototype.insert_help",
         };
         ui.add(egui::Label::new(app.tr_by_id(help)).wrap());
+        if app.forms_prototype.tools.mode == Mode::Points
+            && app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_none() && form.matching.is_none())
+        {
+            ui.add(egui::Label::new(tr!(app, "forms.insert.corner_help")).wrap());
+        }
     }
 }
 fn show_refinement(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -289,19 +294,17 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     if app.forms_prototype.tools.mode == Mode::Points {
         let point = pos.and_then(|pos| curve::point(app, ui.ctx(), proj, pos, input.primary_pressed));
         let tokens = Tokens::get();
-        let mut points: Vec<_> = app.forms_prototype.tools.chain.iter().map(|p| p.2).collect();
-        if let Some((_, _, p)) = point {
-            points.push(p);
-        }
-        for &p in &points {
+        let mut points = app.forms_prototype.tools.chain.clone();
+        points.extend(point);
+        curve::show_landing(app, &mut points);
+        for &(_, _, p) in &points {
             if let Some(p) = proj.to_screen(p) {
                 ui.painter().circle_filled(p, 5.0, tokens.accent);
             }
         }
         for pair in points.windows(2) {
-            if let (Some(a), Some(b)) = (proj.to_screen(pair[0]), proj.to_screen(pair[1])) {
-                ui.painter().line_segment([a, b], Stroke::new(2.0, tokens.accent));
-            }
+            let line: Option<Vec<_>> = curve::between(app, pair[0], pair[1]).into_iter().map(|p| proj.to_screen(p)).collect();
+            ui.painter().line(line.unwrap_or_default(), Stroke::new(2.0, tokens.accent));
         }
         // Every click, including an already cached one, is consumed by the FIFO.
         if pos.is_some() && ui.input(|i| i.pointer.secondary_clicked()) {
@@ -1130,6 +1133,40 @@ mod tests {
         assert!(!crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "Enter is the tool's");
         h.app.forms_prototype.tools.mode = Mode::None;
         assert!(crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "and the row's without the tool");
+    }
+
+    /// The first edge picked again gives the first point back, and the preview goes around a corner through
+    /// the face. The whole loop with clicks is in the scenario `forms_insert_point_corners`.
+    #[test]
+    fn insert_point_closes_on_the_first_edge_and_shows_the_corner() {
+        let (mut app, curves, projection, first, _) = fixture();
+        let ctx = egui::Context::default();
+        app.forms_prototype.tools.mode = Mode::Points;
+        curve::point(&mut app, &ctx, &projection, first, true);
+        let start = app.forms_prototype.tools.chain[0];
+        let on = |curve: &solidcraft_engine::doc::forms::EdgeCurve, share| projection.to_screen(curve.at(share).unwrap()).unwrap();
+        let again = on(curves.iter().find(|curve| curve.edge == start.0).unwrap(), 0.6);
+        // One pick has nothing to close yet.
+        assert_ne!(curve::point(&mut app, &ctx, &projection, again, false).unwrap(), start);
+        let beside = curves.iter().find(|curve| curve.edge != start.0 && curve.edge.iter().any(|id| start.0.contains(id))).unwrap();
+        curve::point(&mut app, &ctx, &projection, on(beside, 0.5), true);
+        assert_eq!(curve::point(&mut app, &ctx, &projection, again, true).unwrap(), start);
+        assert_eq!(app.forms_prototype.tools.chain[2], start);
+        // The preview shows where the cut lands, nearer the middle of the edge than the pick at 30 %.
+        let mut shown = app.forms_prototype.tools.chain.clone();
+        curve::show_landing(&app, &mut shown);
+        let edge = curves.iter().find(|curve| curve.edge == start.0).unwrap();
+        assert!(shown[0].2.dist(edge.at(start.1 * 2.0 / 3.0 + 1.0 / 6.0).unwrap()) < 1e-9);
+        let mut straight = vec![start];
+        curve::show_landing(&app, &mut straight);
+        assert_eq!(straight, [start]);
+        let turn = curve::between(&app, start, app.forms_prototype.tools.chain[1]);
+        assert_eq!(turn.len(), 3);
+        // The picks, the shared corner and the turn are the corners of a parallelogram.
+        let corner = start.0.into_iter().find(|id| beside.edge.contains(id)).unwrap();
+        let corner = app.session.forms_prototype.as_ref().unwrap().surface.vertices[corner];
+        assert!(((turn[0] + turn[2]) * 0.5).dist((turn[1] + corner) * 0.5) < 1e-9);
+        assert_eq!(curve::between(&app, start, start).len(), 2);
     }
     #[test]
     fn undo_insert_points_removes_the_latest_pending_click_then_the_latest_ready_point() {

@@ -1,6 +1,8 @@
 //! Ordered transient Insert Point clicks consume the shared exact-curve cache.
 use super::*;
 use std::collections::VecDeque;
+/// A pick: the edge, the share of the way along it, and the place on the surface.
+pub(super) type Point = ([usize; 2], f64, Vec3);
 struct Click {
     source: curves::Key,
     projection: Proj,
@@ -17,7 +19,35 @@ fn fail(app: &mut SolveApp, message: String) {
     app.forms_prototype.tools.curve.commit = false;
     app.set_status(message, true);
 }
-pub(super) fn point(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, clicked: bool) -> Option<([usize; 2], f64, Vec3)> {
+/// The nearest edge under the cursor. The first edge of the chain, picked again, closes the cut where it began.
+fn pick(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Point> {
+    let point = curves::nearest(app, proj, pos)?;
+    let chain = &app.forms_prototype.tools.chain;
+    Some(chain.first().filter(|first| chain.len() > 1 && first.0 == point.0).copied().unwrap_or(point))
+}
+/// The point that two edges beside each other share.
+fn corner((from, ..): Point, (to, ..): Point) -> Option<usize> {
+    from.into_iter().find(|id| from != to && to.contains(id))
+}
+/// Moves the points of a chain with a corner to where its cut lands. The cut splits the cage edges, and the
+/// surface runs past the new points: on regular faces a third of the way towards the middle of the edge.
+pub(super) fn show_landing(app: &SolveApp, points: &mut [Point]) {
+    if points.windows(2).any(|pair| corner(pair[0], pair[1]).is_some()) {
+        for (edge, share, place) in points {
+            let landing = curves::get(app, *edge).and_then(|curve| curve.at((*share * 2.0 + 0.5) / 3.0).ok());
+            *place = landing.unwrap_or(*place);
+        }
+    }
+}
+/// The cut from one point to the next: straight, or around the corner that their edges share.
+pub(super) fn between(app: &SolveApp, from: Point, to: Point) -> Vec<Vec3> {
+    let (a, b) = (from.2, to.2);
+    match corner(from, to).and_then(|id| app.session.forms_prototype.as_ref()?.surface.vertices.get(id)) {
+        Some(&corner) => vec![a, a + b - corner, b],
+        None => vec![a, b],
+    }
+}
+pub(super) fn point(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: Pos2, clicked: bool) -> Option<Point> {
     if super::needs_symmetry_off(app) {
         if clicked {
             super::refuse_symmetry(app);
@@ -35,7 +65,7 @@ pub(super) fn point(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pos: P
         }
     }
     tick(app, ctx);
-    curves::nearest(app, proj, pos)
+    pick(app, proj, pos)
 }
 pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     curves::tick(app, ctx);
@@ -61,7 +91,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             }
             Some(Ok(_)) => {}
         }
-        let Some(point) = curves::nearest(app, &click.projection, click.position) else {
+        let Some(point) = pick(app, &click.projection, click.position) else {
             fail(app, tr!(app, "forms.prototype.insert_curve_miss").to_owned());
             break;
         };
