@@ -76,7 +76,8 @@
 //! surfaces, to half of that: a sphere's rim beside a bore's, 1.5e-5 from it, with the circle the
 //! two cross in 2e-5 above, bounds two such bands that share one circle and do not bulge past
 //! each other. The witness lies off the middle of `f`'s arc on the bisector, on the side away
-//! from `g`'s arc.
+//! from `g`'s arc. Its region is the one `g` bounds on that side, read from `g`'s own two sides
+//! ([`region_beside`]).
 //!
 //! A torus's own seam circle, its outer equator, splits a band there into two faces ([`bands`]).
 //! Two faces of one torus or sphere that share a circle are together such a band where the
@@ -113,7 +114,10 @@
 //! docs/booleans.md §5, and so are two whose gap changes by no more than the intersection
 //! tolerance across both faces' box (the sine of their angle times its diagonal): they part
 //! nowhere either face reaches (two ribs' sides drawn at one angle from rounded points, 1.3e-7
-//! rad apart, which taken for strips lost the ring's rib side from a union). And the two faces
+//! rad apart, which taken for strips lost the ring's rib side from a union). So are two that the
+//! radial sector reads as one surface and that cross at no line both bodies run on past
+//! ([`crosses_through`]): two walls sharing a corner, each one's end within the tolerance of the
+//! other's side at any height (#38927). And the two faces
 //! must bound their bodies on the same side (outward normals within a quarter turn): each body
 //! then runs on into the other
 //! past the strip, as the block's top runs into the box. Two faces facing each other are two
@@ -161,11 +165,18 @@ use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::nurbs::knots::Side;
+use crate::query::edge::PLANES_TOGETHER_ANGLE;
+use crate::query::face::p1::faces_on_other_surfaces;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::face::p2::face_side_regions;
 use crate::topology::face::{self, p4 as face4};
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, VertexId};
 
 const OP_CROSSED_CYLINDER: &str = "boolean::wall_strips::crossed_cylinder_lens_witness";
+const OP_LIES_ALONG: &str = "boolean::wall_strips::plane_lies_along_wall";
 
 /// The length of the cross product of two unit axes, or of a unit axis and a ruling's unit
 /// direction, within which they are parallel.
@@ -219,6 +230,24 @@ fn has_solid_region(b: &Brep) -> Result<bool> {
     b.any_region(|id, r| Some(id) != infinite && r.is_void() == 0)
 }
 
+/// What tells the class of a strip or band ([`strip_witness`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Witness {
+    /// The point whose class it takes.
+    pub(crate) point: Point3,
+    /// The region of the other operand that point is in, where that operand's own wall tells it.
+    pub(crate) region: Option<RegionId>,
+}
+
+impl From<Point3> for Witness {
+    fn from(point: Point3) -> Self {
+        Self {
+            point,
+            region: None,
+        }
+    }
+}
+
 /// Where face `f` of `source` is a strip of a wall of `opposite` (the module's proof): the
 /// point whose class it takes, a hundred intersection tolerances inside that wall from the
 /// strip's middle; `None` where it is not proved to be one or `opposite` is not a solid.
@@ -231,7 +260,7 @@ pub(crate) fn strip_witness(
     source: &Brep,
     f: FaceId,
     opposite: &Brep,
-) -> Result<Option<Point3>> {
+) -> Result<Option<Witness>> {
     if !has_solid_region(opposite)? {
         return Ok(None);
     }
@@ -239,7 +268,7 @@ pub(crate) fn strip_witness(
         return Ok(Some(witness));
     }
     if let Some(witness) = plane_strip_witness(k, source, f, opposite)? {
-        return Ok(Some(witness));
+        return Ok(Some(witness.into()));
     }
     let Some(own) = cylinder(source, f)? else {
         return Ok(None);
@@ -265,10 +294,10 @@ pub(crate) fn strip_witness(
         }
     }
     if walls.is_empty() {
-        return crossed_cylinder_lens_witness(k, source, f, &own, opposite);
+        return Ok(crossed_cylinder_lens_witness(k, source, f, &own, opposite)?.map(Witness::from));
     }
     let Some(boundary) = boundary(k, source, f, &own)? else {
-        return crossed_cylinder_lens_witness(k, source, f, &own, opposite);
+        return Ok(crossed_cylinder_lens_witness(k, source, f, &own, opposite)?.map(Witness::from));
     };
     for (g, wall, distance, overlap) in walls {
         let size = boundary
@@ -335,9 +364,9 @@ pub(crate) fn strip_witness(
         }
         let step = (WITNESS_STEP * reach).min(0.5 * wall.radius);
         let middle = own.origin + (0.5 * (lo + hi)) * own.axis;
-        return Ok(Some(middle + (own.radius + step) * towards));
+        return Ok(Some((middle + (own.radius + step) * towards).into()));
     }
-    crossed_cylinder_lens_witness(k, source, f, &own, opposite)
+    Ok(crossed_cylinder_lens_witness(k, source, f, &own, opposite)?.map(Witness::from))
 }
 
 /// Whether face `f` of `source` is a cylinder's wall ([`outside_sliver`]).
@@ -602,6 +631,95 @@ fn plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     Ok((length > 0.0).then(|| (plane.position().origin(), normal * (1.0 / length))))
 }
 
+/// How many pieces an edge is cut into for [`edges_within`]: a tube round an eighth of an arc is
+/// a sixty-fourth as thick as one round all of it.
+const EDGE_PIECES: u32 = 8;
+
+/// Whether every edge of a face is proved to lie where `within` holds. `within` is asked of the
+/// two ends and the radius of tubes that hold the edges ([`Curve::piece_tube`]): it is to say
+/// whether all of the tube is there. `false` where an edge has no such tube.
+fn edges_within(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    within: impl Fn([Point3; 2], f64) -> bool,
+) -> Result<bool> {
+    for e in face4::edges(b, f, None, false, None)? {
+        k.check_cancelled(OP_LIES_ALONG)?;
+        let edge = b.edge(e)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            return Ok(false);
+        };
+        let at = |i: u32| {
+            edge.interval
+                .evaluate(f64::from(i) / f64::from(EDGE_PIECES))
+        };
+        for i in 0..EDGE_PIECES {
+            let Some((ends, rho)) = curve.piece_tube(at(i), at(i + 1))? else {
+                return Ok(false);
+            };
+            if !within(ends, rho) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether one of two faces, a plane along a cylinder's axis and the cylinder, lies within `tol`
+/// of the other's surface all over (not upstream, tangency-labs/solidcraft#41541). `None` for any
+/// other two faces, and where the plane is farther than `tol` from the line of the cylinder
+/// nearest it.
+///
+/// A plane a hair inside a bore of radius `r` stays within `tol` of its wall over a strip some
+/// `sqrt(tol * r)` wide. The narrow piece of either face that the other cuts off there does lie
+/// along the other; the rest of the two walls leaves the strip, and does not.
+///
+/// Proved from the edges alone. The distance from the axis is convex on the plane, so it is
+/// largest at an edge, and it is nowhere less than the plane's own distance from the axis. How far
+/// a point of the cylinder is along the plane's normal is the same all along a ruling, and every
+/// ruling of the face meets an edge.
+pub(crate) fn plane_lies_along_wall(
+    k: &Kernel,
+    a: (&Brep, FaceId),
+    b: (&Brep, FaceId),
+    tol: f64,
+) -> Result<Option<bool>> {
+    for (flat, round) in [(a, b), (b, a)] {
+        let Some(wall) = cylinder(round.0, round.1)? else {
+            continue;
+        };
+        let Some((at, normal)) = outward_plane(flat.0, flat.1)? else {
+            continue;
+        };
+        if normal.dot(wall.axis).abs() > PARALLEL {
+            return Ok(None);
+        }
+        let height = normal.dot(at - wall.origin);
+        let (out, height) = if height < 0.0 {
+            (-normal, -height)
+        } else {
+            (normal, height)
+        };
+        if (wall.radius - height).abs() > tol {
+            return Ok(None);
+        }
+        let along_plane = |ends: [Point3; 2], rho: f64| {
+            ends.iter()
+                .all(|p| out.dot(*p - wall.origin) - rho >= height - tol)
+        };
+        let along_wall = |ends: [Point3; 2], rho: f64| {
+            ends.iter()
+                .all(|p| wall.off_axis(*p) + rho <= wall.radius + tol)
+        };
+        return Ok(Some(
+            edges_within(k, round.0, round.1, along_plane)?
+                || edges_within(k, flat.0, flat.1, along_wall)?,
+        ));
+    }
+    Ok(None)
+}
+
 /// A plane face's plane: a point of it and its unit normal out of the material (the face
 /// use's orientation applied); `None` for a face on another surface or without a face use.
 ///
@@ -619,6 +737,51 @@ fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
         b.faceuse(fu)?.orientation == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same;
     let sense = if same { 1.0 } else { -1.0 };
     Ok(Some((origin, normal * sense)))
+}
+
+/// Whether the line `crossing`, an edge of the plane face `f` of `a`, is an edge of the plane
+/// face `g` of `b` too (its ends within `reach`), and both faces' planes run on past it in
+/// another face of their body: the two faces' planes cross there inside a face each body had.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges and vertices.
+fn crosses_through(
+    a: &Brep,
+    f: FaceId,
+    b: &Brep,
+    g: FaceId,
+    crossing: (Point3, Point3),
+    reach: f64,
+) -> Result<bool> {
+    for (brep, face) in [(a, f), (b, g)] {
+        let Some((_, normal)) = outward_plane(brep, face)? else {
+            return Ok(false);
+        };
+        let mut runs_on = false;
+        for e in face4::edges(brep, face, None, false, None)? {
+            let (Some(s), Some(z)) = edge::start_end_vertices(brep, e)? else {
+                continue;
+            };
+            let (s, z) = (brep.vertex(s)?.point, brep.vertex(z)?.point);
+            let near = |p: Point3, q: Point3| p.distance(q) <= reach;
+            let (start, end) = crossing;
+            if !(near(s, start) && near(z, end) || near(s, end) && near(z, start)) {
+                continue;
+            }
+            for next in edge::faces(brep, e, None)? {
+                if next != face {
+                    runs_on |= outward_plane(brep, next)?.is_some_and(|(_, n)| {
+                        n.dot(normal) > 0.0 && n.cross(normal).length() <= PARALLEL
+                    });
+                }
+            }
+        }
+        if !runs_on {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Where face `f` of `source` is a plane strip along a plane face of `opposite` that it crosses
@@ -666,7 +829,7 @@ fn plane_strip_witness(
     let size = vertices
         .iter()
         .fold(0.0_f64, |m, p| m.max(p.max_dimension()));
-    let own_box = crate::query::api_queries::face_bounding_box(k, source, f, false)?;
+    let mut own_box = None;
     for &g in opposite.face_list() {
         // a parallel or a square plane, on whichever side its material is: told before the
         // sides are read, since most of the planes of two bodies are one of these
@@ -688,29 +851,16 @@ fn plane_strip_witness(
         if own.dot(normal) <= 0.0 {
             continue;
         }
-        // the planes part across the two faces by more than the intersection tolerance: two
-        // planes whose gap changes by less over both faces' box stand within the tolerance of
-        // each other everywhere either face reaches, the coincident case of §5, not a crossing
-        // (two ribs' sides drawn at the same angle from rounded points, 1.3e-7 rad apart over
-        // 80 mm, are 1e-5 apart at most: taken for a strip, the ring's rib side took the class
-        // of a point past the tube's and the union deleted it,
-        // `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`)
-        let bounds = crate::query::api_queries::face_bounding_box(k, opposite, g, false)?;
-        let gap = own.cross(normal).length() * bounds.union(&own_box).size().length();
-        // (a NaN gap is not proved to part)
-        if gap.is_nan() || gap <= reach {
-            continue;
-        }
         let size = size.max(origin.max_dimension());
         let offset = |p: &Point3| (*p - origin).dot(normal);
-        let offsets: Vec<f64> = vertices.iter().map(offset).collect();
         // every vertex within the intersection tolerance of the plane
-        if !offsets
+        if !vertices
             .iter()
-            .all(|d| within_contact_tol(d.abs(), reach, size))
+            .all(|p| within_contact_tol(offset(p).abs(), reach, size))
         {
             continue;
         }
+        let offsets: Vec<f64> = vertices.iter().map(offset).collect();
         // an edge on the plane: the crossing (the longest, where the face has more)
         let Some((crossing, &(start, end))) = lines
             .iter()
@@ -734,6 +884,26 @@ fn plane_strip_witness(
                 .iter()
                 .any(|d| d * far < 0.0 && !within_contact_tol(d.abs(), contact, size))
         {
+            continue;
+        }
+        // the planes part across the two faces by more than the intersection tolerance: two
+        // planes whose gap changes by less over both faces' box stand within the tolerance of
+        // each other everywhere either face reaches, the coincident case of §5, not a crossing
+        // (two ribs' sides drawn at the same angle from rounded points, 1.3e-7 rad apart over
+        // 80 mm, are 1e-5 apart at most: taken for a strip, the ring's rib side took the class
+        // of a point past the tube's and the union deleted it,
+        // `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`)
+        // (read only here: a box walks its whole face, and few faces have come this far)
+        let bounds = crate::query::api_queries::face_bounding_box(k, opposite, g, false)?;
+        let own_box = match own_box {
+            Some(own_box) => own_box,
+            None => *own_box.insert(crate::query::api_queries::face_bounding_box(
+                k, source, f, false,
+            )?),
+        };
+        let gap = own.cross(normal).length() * bounds.union(&own_box).size().length();
+        // (a NaN gap is not proved to part)
+        if gap.is_nan() || gap <= reach {
             continue;
         }
         // the strip lies along `g`: every vertex's foot within `g`'s box (the cheap test; the
@@ -782,6 +952,24 @@ fn plane_strip_witness(
         let foot = inside - offset(&inside) * normal;
         if !points_in_face(k, source, f, &[inside], contact)?
             || !points_in_face(k, opposite, g, &[foot], contact)?
+        {
+            continue;
+        }
+        // the radial sector reads both faces as one surface at the strip's edges (two planes
+        // this near parallel whose faces nowhere part by the coincidence tolerance): a strip
+        // only where the planes cross at a line both bodies run on past in the same plane, as at an
+        // edge the intersection made (a seam a body already had there passes too, and is taken
+        // as before). Where a body ends or turns at that line, the pair is coincident
+        // (docs/booleans.md §5), which the sector decides for both faces alike (two walls' ends
+        // 2.5e-6 off each other's sides, #38927). A face with corners past the plane on both
+        // sides has no crossing among its edges, and is classified as before.
+        let one_sided = !offsets
+            .iter()
+            .any(|d| d * far < 0.0 && !within_contact_tol(d.abs(), 0.0, size));
+        if one_sided
+            && own.cross(normal).length() < PLANES_TOGETHER_ANGLE
+            && !faces_on_other_surfaces(k, source, f, opposite, g)?
+            && !crosses_through(source, f, opposite, g, (start, end), reach)?
         {
             continue;
         }
@@ -970,13 +1158,14 @@ fn meridian(
 
 /// Where face `f` of `source` and a face of `opposite` are the two bands between the circles
 /// two coaxial surfaces of revolution cross in (the module's proof): the point whose class `f`
-/// takes, a hundred intersection tolerances off its middle, away from the other band; `None`
-/// where they are not proved to be.
+/// takes, a hundred intersection tolerances off its middle, away from the other band, with the
+/// region the other band's face bounds on that side ([`region_beside`]); `None` where they are
+/// not proved to be.
 ///
 /// # Errors
 ///
 /// Those of the queries of the faces, edges, vertices and curves.
-fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result<Option<Point3>> {
+fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result<Option<Witness>> {
     let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
     let contact = contact_tol_3d(k);
     let own_axis = meridian(source, f, None, reach)?;
@@ -1054,10 +1243,59 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
             if witness.0 <= 0.0 {
                 continue;
             }
-            return Ok(Some(at(witness)));
+            let along = step * (normal.0 * out + normal.1 * axis);
+            let beside = theirs
+                .faces
+                .iter()
+                .find_map(|(face, rings)| Some((*face, other.arc_middle(rings)?)));
+            let region = match beside {
+                Some((face, foot)) => region_beside(k, opposite, face, at(foot), along)?,
+                None => None,
+            };
+            return Ok(Some(Witness {
+                point: at(witness),
+                region,
+            }));
         }
     }
     Ok(None)
+}
+
+/// The region face `g` of `b` bounds on the side `along` points to, at `foot`, a point of its
+/// surface; `None` where the kernel gives no normal there. Read from the face's own two sides:
+/// a ray cast from a point a hair off a thin band can pass the band's edges within their
+/// tolerance and meet nothing, and took a point inside a ring for one outside it (#29892).
+///
+/// # Errors
+///
+/// Those of the queries of the face, its surface and its two sides.
+fn region_beside(
+    k: &Kernel,
+    b: &Brep,
+    g: FaceId,
+    foot: Point3,
+    along: Vec3,
+) -> Result<Option<RegionId>> {
+    let Some(surface) = b.face(g)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let normal = surface
+        .drop_point::<NoObject>(k, foot, &domain, &DropPointOptions::default())
+        .and_then(|at| surface.evaluate_normal(k, at.result_uv, Side::Left, Side::Left));
+    let towards = match normal {
+        Ok(normal) => normal.dot(along),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let [above, below] = face_side_regions(b, g)?;
+    Ok(if towards > 0.0 {
+        above
+    } else if towards < 0.0 {
+        below
+    } else {
+        None
+    })
 }
 
 /// Where `mine`, on the meridian `own`, and `theirs`, on `other`, are the two bands between one
