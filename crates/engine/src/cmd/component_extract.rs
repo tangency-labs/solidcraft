@@ -784,6 +784,8 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
             out.extend(anchor(plane))
         }
         FeatureKind::FrameEndCap { ends, .. } => out.extend(ends.iter().filter_map(|end| anchor(&end.plane))),
+        FeatureKind::FrameEndPlate { ends, .. } => out.extend(ends.iter().filter_map(|end| anchor(&end.plane))),
+        FeatureKind::FrameJointPlate { joints, .. } => out.extend(joints.iter().filter_map(|joint| anchor(&joint.plane))),
         FeatureKind::FrameGusset { supports, .. } => out.extend(supports.iter().filter_map(|support| anchor(&support.plane))),
         FeatureKind::FrameTrim { to, .. } => out.extend(to.iter().filter_map(|target| match target {
             solidcraft_doc::frame::TrimTarget::Plane { plane } => anchor(plane),
@@ -792,6 +794,25 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
         _ => {}
     }
     out
+}
+
+/// The planes [`face_anchors`] reads, to change.
+fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
+    match kind {
+        FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => vec![plane],
+        FeatureKind::FrameEndCap { ends, .. } => ends.iter_mut().map(|end| &mut end.plane).collect(),
+        FeatureKind::FrameEndPlate { ends, .. } => ends.iter_mut().map(|end| &mut end.plane).collect(),
+        FeatureKind::FrameJointPlate { joints, .. } => joints.iter_mut().map(|joint| &mut joint.plane).collect(),
+        FeatureKind::FrameGusset { supports, .. } => supports.iter_mut().map(|support| &mut support.plane).collect(),
+        FeatureKind::FrameTrim { to, .. } => to
+            .iter_mut()
+            .filter_map(|target| match target {
+                solidcraft_doc::frame::TrimTarget::Plane { plane } => Some(plane),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// The construction plane a plane is, or is derived from by moving or turning it.
@@ -1097,14 +1118,14 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 local_path(&mut face.path, &sc.own);
                 local_path(&mut face.author_path, &sc.own);
             }
-            FeatureKind::Sketch { plane, .. } | FeatureKind::FramePlate { plane, .. } => {
-                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
-                    anchor.component = to_root(anchor.component);
-                    local_path(&mut anchor.path, &sc.own);
-                    local_path(&mut anchor.author_path, &sc.own);
-                }
-            }
             _ => {}
+        }
+        for plane in attached_planes(&mut f.kind) {
+            if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+                anchor.component = to_root(anchor.component);
+                local_path(&mut anchor.path, &sc.own);
+                local_path(&mut anchor.author_path, &sc.own);
+            }
         }
     }
     // A body moved in from outside is already at the root
@@ -4341,6 +4362,89 @@ mod tests {
         run(&mut part, "solid.box", json!({"length": 1, "width": 1, "height": 1}));
         assert!(part.model.state().bodies.iter().all(|b| b.name != "Body2" || b.feature != part.doc.features.last().unwrap().id));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A planar face of `body` with outward normal `n`, as a command picks it.
+    fn end_pick(s: &Session, body: &str, at: [f64; 3], n: [f64; 3]) -> Value {
+        let state = s.model.state();
+        let b = state.body(body).unwrap();
+        let n = cad_values::Vec3::new(n[0], n[1], n[2]);
+        let at_v = cad_values::Vec3::new(at[0], at[1], at[2]);
+        let index = (0..b.body.face_count())
+            .find(|i| b.body.planar_face(*i).is_some_and(|p| p.normal().dot(n) > 0.999 && (p.origin - at_v).dot(n).abs() < 1e-6))
+            .unwrap();
+        json!({"body": body, "index": index, "face": at})
+    }
+
+    /// A component `Part` with a 500 mm tube `Tube` along x, active.
+    fn tube_part() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        tube_on(&mut s, "Tube", [[0, 0], [500, 0]]);
+        s
+    }
+
+    fn tube_on(s: &mut Session, name: &str, line: [[i32; 2]; 2]) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": format!("{name} path")}));
+        run(s, "sketch.line", json!({"points": line}));
+        run(s, "sketch.finish", json!({}));
+        let sketch = format!("{name} path");
+        run(s, "frame.member", json!({"sketch": sketch, "profile": {"size": "SHS 100x100x5"}, "body_name": name}));
+    }
+
+    /// Extract `Part` of `s`: its bodies are the same in the design it was in and in its own.
+    fn extracts_unchanged(mut s: Session, what: &str, bodies: usize) {
+        let dir = folder(&format!("frame-part-{}", what.replace(' ', "-")));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let before = volumes(&s);
+        assert_eq!(before.len(), bodies, "{what}: {before:?}");
+        let file = dir.join("part.solidcraft");
+        run(&mut s, "component.extract", json!({"component": "Part", "path": file}));
+        assert_eq!(volumes(&s), before, "{what}: linked");
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        assert!(part.model.results.iter().all(|r| r.error.is_none()), "{what}");
+        assert_eq!(volumes(&part), before, "{what}: extracted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An end plate or cap on a tube of the extracted component goes with it (#43330).
+    #[test]
+    fn end_plates_and_caps_go_with_their_component() {
+        for (command, extra) in [("frame.end_plate", json!({"direction": "outward"})), ("frame.end_cap", json!({"thickness": 6}))] {
+            let mut s = tube_part();
+            let mut p = extra;
+            p["faces"] = json!([end_pick(&s, "Tube", [0.0, 47.5, 0.0], [-1.0, 0.0, 0.0])]);
+            run(&mut s, command, p);
+            extracts_unchanged(s, command, 2);
+        }
+    }
+
+    /// So do the other frame parts attached to a face: a gusset, a joint plate, and a trim to one.
+    #[test]
+    fn gussets_joint_plates_and_trims_go_with_their_component() {
+        let post = json!({"corner": [200, -50, 50], "length": 40, "width": 100, "height": 200, "body_name": "Post"});
+        let mut s = tube_part();
+        run(&mut s, "solid.box", post);
+        let supports =
+            json!([end_pick(&s, "Post", [200.0, 0.0, 150.0], [-1.0, 0.0, 0.0]), end_pick(&s, "Tube", [150.0, 0.0, 50.0], [0.0, 0.0, 1.0])]);
+        run(&mut s, "frame.gusset", json!({"supports": supports, "leg1": 80, "leg2": 100, "thickness": 6}));
+        extracts_unchanged(s, "gusset", 3);
+
+        let mut s = tube_part();
+        tube_on(&mut s, "Web", [[250, 0], [250, 300]]);
+        let face = end_pick(&s, "Tube", [250.0, 0.0, 50.0], [0.0, 0.0, 1.0]);
+        let joints = json!([{"face": face, "members": [{"body": "Tube"}, {"body": "Web"}]}]);
+        run(&mut s, "frame.joint_plate", json!({"joints": joints, "reach": 150, "thickness": 10}));
+        let bodies = volumes(&s).len();
+        assert!(bodies > 2);
+        extracts_unchanged(s, "joint plate", bodies);
+
+        let mut s = tube_part();
+        run(&mut s, "solid.box", json!({"corner": [600, -50, -50], "length": 40, "width": 100, "height": 100, "body_name": "Wall"}));
+        let wall = end_pick(&s, "Wall", [600.0, 0.0, 0.0], [-1.0, 0.0, 0.0]);
+        run(&mut s, "frame.trim", json!({"members": ["Tube"], "to": {"plane": wall}, "end": "end"}));
+        extracts_unchanged(s, "trim", 2);
     }
 
     #[test]
