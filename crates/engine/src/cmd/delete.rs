@@ -481,7 +481,12 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let mut clouds: Vec<Value> = Vec::new();
     for k in asked(p, "point_clouds") {
         let at = super::point_cloud::index_of(s, &k, cmd)?;
-        clouds.push(at.and_then(|i| s.doc.point_clouds.get(i)).map_or(k, |c| json!(c.id)));
+        let cloud = at.and_then(|i| s.doc.point_clouds.get(i)).map_or(k, |c| json!(c.id));
+        // A cloud given twice goes once: after the first delete its id fits no cloud, and would
+        // then be read as the name of another.
+        if !clouds.contains(&cloud) {
+            clouds.push(cloud);
+        }
     }
     let before = s.model.clone();
     let before_doc = s.doc.clone();
@@ -823,9 +828,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.forget_removed_bodies(taken, &moved);
-    // Saved contacts and selections name bodies the same way. A body a Remove took out may come
+    // Saved contacts, clash reviews and selections use the same names. A body a Remove took out may come
     // back with its history, so only those of a deleted placement are marked gone.
-    let saved = !s.doc.assembly.intended_contacts.is_empty() || !s.doc.named_selections.is_empty();
+    let saved = !s.doc.assembly.intended_contacts.is_empty() || !s.doc.assembly.clash_review.is_empty() || !s.doc.named_selections.is_empty();
     if saved && !(unplaced.is_empty() && moved.is_empty()) {
         s.doc_mut().follow_placed_bodies(&unplaced, &moved);
     }

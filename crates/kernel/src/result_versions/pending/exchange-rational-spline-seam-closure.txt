@@ -1,0 +1,1 @@
+exchange: STEP import repairs rational spline seams and reports repairs beyond the file tolerance for previously accepted seams

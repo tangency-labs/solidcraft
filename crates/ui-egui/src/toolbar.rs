@@ -739,7 +739,8 @@ impl FileAction {
 fn new_drawing(app: &mut SolveApp) {
     let entered = !crate::drawing_workspace::active(app);
     let made = crate::workspace::enter(app, "drawing").and_then(|()| {
-        app.run("drawing.create", json!({})).map(drop).inspect_err(|_| {
+        let params = crate::prefs::drawing_started_in_app(app, json!({}));
+        app.run("drawing.create", params).map(drop).inspect_err(|_| {
             if entered {
                 let _ = crate::workspace::enter(app, "design");
             }
@@ -846,6 +847,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     // Keep STEP and its shortcut going straight to Save, even when the design has face groups or GD&T.
     cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", shown && FileAction::Export("step").enabled(app)));
     cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
+    cad.push(row("export_iges_options", tr!(app, "file_menu.iges_options"), "", "export", shown && FileAction::Export("igs").enabled(app)));
     cad.push(row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown));
     let mut exports = vec![
         visible_only,
@@ -1035,17 +1037,10 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             }
         }
         "export_step_options" => {
-            if !FileAction::Export("step").enabled(app) {
-                return;
-            }
-            if app.dialog.is_some() {
-                crate::dialogs::cancel(app);
-            }
-            app.dialog = Some(crate::dialogs::Dialog::new(
-                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app), edition: 0 },
-                Vec::new(),
-            ));
+            let pmi = step_pmi_default(app);
+            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, sketch_curves: false });
         }
+        "export_iges_options" => export_options(app, "igs", crate::dialogs::Kind::IgesExport { sketch_curves: false }),
         "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
@@ -1338,17 +1333,29 @@ pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
 /// Whether the shown design's STEP export starts with its GD&T and dimensions included.
 fn step_pmi_default(app: &SolveApp) -> bool {
-    STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
+    STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
 const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
 
-/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, and a later
-/// AP242 `edition` (an index into [`STEP_EDITIONS`]). Leave the user's usual writer and assembly
-/// structure alone when the options are as they start.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize) {
-    if !named_selections && !pmi && edition == 0 {
+/// Opens the options dialog `kind` of an export with extension `ext`, unless a file operation is in
+/// progress.
+fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::Kind) {
+    if !FileAction::Export(ext).enabled(app) {
+        return;
+    }
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
+    }
+    app.dialog = Some(crate::dialogs::Dialog::new(kind, Vec::new()));
+}
+
+/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, a later
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]) and the curves of sketches. Leave the user's
+/// usual writer and assembly structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) {
+    if !named_selections && !pmi && edition == 0 && !sketch_curves {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
@@ -1357,6 +1364,9 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
             let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
             if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
                 params["ap242_edition"] = json!(edition);
+            }
+            if sketch_curves {
+                params["sketch_curves"] = json!(true);
             }
             if named_selections {
                 params["named_selections"] = json!(true);
@@ -1379,8 +1389,30 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
     });
 }
 
+/// Export to an IGES file, with the curves of the visible sketches when `sketch_curves` is set:
+/// SolidCraft's own writer writes those, so the user's usual writer is left aside then.
+pub(crate) fn export_iges(app: &mut SolveApp, sketch_curves: bool) {
+    export_with(app, "igs", None, sketch_curves);
+}
+
+/// Export the curves of the sketch `id` alone, as STEP or IGES by the extension chosen.
+pub(crate) fn export_sketch(app: &mut SolveApp, id: u64) {
+    let name = app.session.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    app.pick_save(&format!("{name}.step"), &["step", "igs"], move |app, path| {
+        if let Some(path) = path {
+            let params = json!({"path": path, "sketch_curves": [id], "sketch_curves_only": true});
+            crate::file_load::export(app, &path, params, true);
+        }
+    });
+}
+
 /// Export to a file with extension `ext`, in `format` when the extension alone doesn't name it.
 fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
+    export_with(app, ext, format, false);
+}
+
+/// [`export_as`], with the curves of the visible sketches when `sketch_curves` is set.
+fn export_with(app: &mut SolveApp, ext: &str, format: Option<&str>, sketch_curves: bool) {
     let name = export_filename(app, ext);
     let format = format.map(str::to_string);
     // OpenUSD: the extension chosen picks binary (`.usd`, `.usdc`), text (`.usda`) or a package
@@ -1392,7 +1424,11 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         if let Some(format) = &format {
             params["format"] = json!(format);
         }
-        with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
+        if sketch_curves {
+            params["sketch_curves"] = json!(true);
+        } else {
+            with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
+        }
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
         // STEP only, and not read for the other formats (#31153).
@@ -1418,7 +1454,7 @@ fn takes_visible_only(name: &str) -> bool {
 /// the first warning its writer gave. Each warning is kept in Messages, so what the file leaves out
 /// stays readable after the chip fades. For an export of the design shown.
 pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool) {
-    let has_pmi = app.session.doc.annotations.has_pmi();
+    let has_pmi = app.session.doc.has_pmi();
     exported_design(app, path, result, visible_only, has_pmi);
 }
 
@@ -1866,8 +1902,9 @@ pub fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 /// The folded ribbon's tab, clicked: its panels open over the view, as the whole ribbon would
-/// show them, until a command starts (`SolveApp::start` closes it), the pointer leaves them,
-/// Escape is pressed or the open tab is clicked again (#10112).
+/// show them, until a command starts (`SolveApp::start` closes it), the pointer leaves them, a
+/// finger taps elsewhere (one lifted has not left them: [`pointer_or_last_touch`]), Escape is
+/// pressed or the open tab is clicked again (#10112).
 fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: Rect) {
     let t = Tokens::get();
     let layout = app.ui.layout;
@@ -1910,12 +1947,33 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
         || app.plugin_menu.open
         || app.viewport.context_menu.is_some()
         || ribbon::dragging(&ctx);
-    let left = ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| !r.expand(t.space_4).contains(p));
+    let left = pointer_or_last_touch(&ctx).is_none_or(|p| !r.expand(t.space_4).contains(p));
     let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if tab_click == Some(true) || (!busy && (left || escape)) {
         app.ui.ribbon_open = false;
         ctx.request_repaint();
     }
+}
+
+/// Where the pointer is, or where the last finger was lifted: a lifted finger leaves egui no pointer,
+/// as a mouse leaving the window does (#39090). Called on each frame the folded ribbon's panels are
+/// open, the one whose tap opened them included. `None` once a mouse has left the window.
+fn pointer_or_last_touch(ctx: &egui::Context) -> Option<egui::Pos2> {
+    let id = egui::Id::unique("sc_ribbon_last_touch");
+    let (pointer, touch) = ctx.input(|i| {
+        let touch = i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Touch { pos, .. } => Some(*pos),
+            _ => None,
+        });
+        (i.pointer.latest_pos(), touch)
+    });
+    if let Some(at) = touch {
+        ctx.data_mut(|d| d.insert_temp(id, at));
+    } else if pointer.is_some() && !ctx.input(|i| i.any_touches()) {
+        // A mouse has taken over from the finger.
+        ctx.data_mut(|d| d.remove::<egui::Pos2>(id));
+    }
+    pointer.or_else(|| ctx.data(|d| d.get_temp(id)))
 }
 
 /// One ribbon button as SolidCraft sees it: the command pinned there, the one a click runs (a
@@ -3588,8 +3646,12 @@ pub(crate) fn finish_tool(app: &mut SolveApp) {
 pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     let sketch = (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch)));
     let held = if !crate::workspace::tool_receives_input(app) { app.tool.take() } else { None };
+    // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
+    // closed the dialog.
+    let waiting = crate::sketch_text::waiting(app);
     shortcuts_focused(app, ctx);
     if let Some(tool) = held
+        && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
         && app.tool.is_none()
     {
@@ -3912,6 +3974,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         {
             continue;
         }
+        // Tab takes the model line under a centre annotation the Dimension tool shades, and back (#32487).
+        if drawing && k == Key::Tab && mods.is_none() && crate::drawing_workspace::dimension::cycle_pick(app) {
+            continue;
+        }
         // Delete and Backspace delete the selection through the model's own path.
         if drawing_history && matches!(k, Key::Delete | Key::Backspace) && !mods.command && !mods.alt {
             crate::viewport::delete_selection(app);
@@ -4169,6 +4235,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     || app.tree.selected_weld.is_some()
                     || !app.tree.picked_canvases.is_empty()
                     || !app.tree.picked_joints.is_empty()
+                    || app.tree.picked_section.is_some()
                     || app.session.active_sketch.is_none()
                 {
                     crate::edit_clipboard::drop_cut(app);
@@ -4777,6 +4844,78 @@ mod header_report_tests {
         for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    /// #40200: STEP options and IGES options › Sketch curves starts off, and the file is then the one
+    /// the plain row writes. Ticked, a design with nothing but a sketch exports its curves, with
+    /// the writer that has them also when exports go through cadmpeg.
+    #[test]
+    fn export_options_write_the_curves_of_sketches() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        h.app.run("sketch.create3d", json!({"name":"Rim line"})).unwrap();
+        h.app.run("sketch.line3d", json!({"points":[[1,2,3],[11,22,23]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let export = |h: &mut crate::scenario::Harness, row: &str, file: &str, tick: bool| {
+            let path = h.dir.join(file);
+            let _ = std::fs::remove_file(&path);
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, row);
+            h.frames(3);
+            // In a small window the tick is further down the card, which scrolls.
+            for _ in 0..if tick { 12 } else { 0 } {
+                if h.step(&json!({"click":{"handle":"dialog:export:sketch_curves"}})).is_ok() {
+                    break;
+                }
+                let card = crate::scenario::rect_of("dialog:card").unwrap().center();
+                h.call("ui.scroll", json!({"x":card.x,"y":card.y,"delta":-30}));
+                h.frames(3);
+            }
+            if row.ends_with("_options") {
+                h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+                h.frames(3);
+            }
+            h.settle();
+            std::fs::read_to_string(path).ok()
+        };
+        let status = |h: &crate::scenario::Harness| h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        let rows = [
+            ("file.export_step", "export_step_options", "rim.step", "GEOMETRIC_CURVE_SET('Rim line'"),
+            ("export_iges", "export_iges_options", "rim.igs", "8HRim line"),
+        ];
+        for (_, options, file, _) in rows {
+            assert_eq!(export(&mut h, options, file, false), None);
+            assert!(status(&h).contains("no bodies"), "{}", status(&h));
+        }
+        // The IGES window says which format it is for, not only the name of the command.
+        run_file_row(&mut h.app, "export_iges_options");
+        h.frames(3);
+        assert!(h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Export IGES")));
+        h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+        for (width, height, lang, cadmpeg) in [(1280, 720, "en", false), (640, 480, "de", true)] {
+            h.app.preferences.language = lang.into();
+            h.app.preferences.cadmpeg_export = cadmpeg;
+            h.call("ui.resize", json!({"width":width,"height":height}));
+            for (_, options, file, set) in rows {
+                let text = export(&mut h, options, file, true).unwrap_or_else(|| panic!("{file}: {}", status(&h)));
+                assert!(text.contains(set), "{text}");
+            }
+        }
+        h.app.preferences.cadmpeg_export = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        for (plain, options, file, set) in rows {
+            let before = export(&mut h, plain, file, false).unwrap();
+            assert!(!before.contains(set));
+            // But for the time in the header, which may be a second later.
+            let same = |text: &str| {
+                text.lines().filter(|l| !l.starts_with("FILE_NAME(") && l.as_bytes().get(72) != Some(&b'G')).collect::<Vec<_>>().join("\n")
+            };
+            assert_eq!(same(&export(&mut h, options, file, false).unwrap()), same(&before));
+            assert!(export(&mut h, options, file, true).unwrap().contains(set));
         }
     }
 
@@ -5581,6 +5720,17 @@ mod header_report_tests {
         let first = h.app.run("drawing.inspect", json!({})).unwrap()["sheets"][0]["id"].clone();
         assert!(first.is_string());
         assert_eq!(crate::drawing_sheet_page::inspect(&h.app)["sheet"], first, "the first sheet is shown");
+    }
+
+    /// With the app in French, File › New Drawing makes a French drawing (#19884).
+    #[test]
+    fn file_menu_new_drawing_in_french_is_a_french_drawing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        FileAction::NewDrawing.run(&mut h.app);
+        assert_eq!(h.app.session.drawing("drawing.inspect").ok().map(|d| d.language.as_str()), Some("fr"));
     }
 
     /// A New Drawing the command refuses (the preferred template is gone) leaves the user in Design
@@ -6404,12 +6554,17 @@ mod header_report_tests {
         quits_in_time(&mut h);
         assert!(first.exists() && second.exists(), "both are on disk before the app may close");
 
+        // The same quit again (the app that is closing takes no new export).
+        h.app.quit_requested = false;
         let (started_tx, started) = std::sync::mpsc::channel();
         let (release, release_rx) = std::sync::mpsc::channel();
         h.app.file_load.worker_gate = Some((started_tx, release_rx));
         export(&mut h.app, "step");
         held_export(&mut h, &started);
-        assert!(!h.app.ready_to_quit(), "the export is still to be written");
+        crate::documents::request_quit(&mut h.app);
+        h.frames(3);
+        crate::view_memory::wait_for_pending().unwrap();
+        assert!(h.app.quit_requested && !h.app.ready_to_quit(), "the export is still to be written");
         h.app.file_load.cancel();
         quits_in_time(&mut h);
         drop(release);
@@ -7930,6 +8085,56 @@ mod dropdown_toggle_tests {
             assert!(h.app.run("view.ribbon_tabs_only", json!({"on": true})).is_ok());
             assert!(h.app.preferences.ribbon_tabs_only, "{layout}: `on` sets it");
             assert!(h.app.session.undo.is_empty(), "{layout}: a window setting, not a design change");
+        }
+    }
+
+    /// #39090: a finger's tap on a folded ribbon's tab opens its panels, and they stay open once the
+    /// finger is lifted, until a tap elsewhere. A mouse that leaves the window still closes them.
+    #[test]
+    fn ribbon_tabs_only_stays_open_after_a_tap_until_a_tap_elsewhere() {
+        fn finger(at: egui::Pos2, down: bool) -> Vec<egui::Event> {
+            let phase = if down { egui::TouchPhase::Start } else { egui::TouchPhase::End };
+            let mut events = vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: at, force: None }];
+            events.extend(crate::test_support::pointer(at, down));
+            if !down {
+                events.push(egui::Event::PointerGone);
+            }
+            events
+        }
+        for layout in ["compact", "floating"] {
+            // The press and the lift in a frame each, or a tap so quick that one frame has both.
+            for quick in [false, true] {
+                let mut h = Harness::new();
+                h.app.home.open = false;
+                h.app.run("view.layout", json!({ "mode": layout })).unwrap();
+                h.app.start("view.ribbon_tabs_only");
+                h.frames(3);
+                let tap = |h: &mut Harness, at: egui::Pos2| {
+                    if quick {
+                        h.frame_with([finger(at, true), finger(at, false)].concat());
+                    } else {
+                        h.frame_with(finger(at, true));
+                        h.frame_with(finger(at, false));
+                    }
+                    h.frames(3);
+                };
+                let tab = rect_of("toolbar_tab:SURFACE").unwrap().center();
+                tap(&mut h, tab);
+                assert_eq!(h.app.ui.tab, "SURFACE");
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: the panels stay open once the finger is lifted");
+                assert!(rect_of("panel:SURFACE:CREATE").is_some(), "{layout}, quick: {quick}: the panels are drawn");
+
+                let away = h.app.viewport.rect.unwrap().center() + egui::vec2(0.0, 150.0);
+                tap(&mut h, away);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: a tap elsewhere closes the panels");
+
+                h.step(&json!({"click": [tab.x, tab.y]})).unwrap();
+                h.frames(2);
+                assert!(h.app.ui.ribbon_open, "{layout}, quick: {quick}: a mouse opens them after a finger");
+                h.frame_with(vec![egui::Event::PointerGone]);
+                h.frames(2);
+                assert!(!h.app.ui.ribbon_open, "{layout}, quick: {quick}: the mouse leaving the window closes the panels");
+            }
         }
     }
 
@@ -10465,6 +10670,41 @@ mod command_start_tab_tests {
         let (status, _, error) = h.app.status.clone().expect("the status line keeps a warning");
         assert!(status.contains("move on its own"), "the last warning stays on the status line: {status}");
         assert_ne!(status, tr!("ui.break_link_done", name = "hinge"));
+        assert!(!error);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #36025: a linked design's configuration table stays in its file when the assembly has one,
+    /// and the app says so, naming the rows, in Messages and on the status line. The reply's
+    /// notices were not shown in the window.
+    #[test]
+    fn ribbon_break_link_shows_the_configurations_it_leaves_behind() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-break-link-configurations-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = folder.join("plate.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("parameters.add", &json!({"name": "w", "expression": "20 mm"})).unwrap();
+        part.execute("solid.box", &json!({"length": 10, "width": "w", "height": 5})).unwrap();
+        part.execute("config.configure", &json!({"params": ["w"]})).unwrap();
+        part.execute("config.row", &json!({"name": "Narrow", "values": {"param:w": "10 mm"}})).unwrap();
+        part.execute("file.save", &json!({"path": source})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.add", json!({"name": "gap", "expression": "3 mm"})).unwrap();
+        h.app.run("config.configure", json!({"params": ["gap"]})).unwrap();
+        let inserted = h.app.run("component.insert_design", json!({"path": source})).unwrap();
+        let (component, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+        h.app.status = None;
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let names_the_row = |text: &str| text.contains("plate.sc") && text.contains("Narrow");
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(said.iter().any(|m| names_the_row(m)), "Messages name the row left behind: {said:?}");
+        let (status, _, error) = h.app.status.clone().expect("the status line keeps the notice");
+        assert!(names_the_row(&status), "the notice stays on the status line: {status}");
         assert!(!error);
         let _ = std::fs::remove_dir_all(folder);
     }
