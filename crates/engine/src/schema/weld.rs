@@ -1208,6 +1208,49 @@ mod tests {
         }
     }
 
+    /// A weld along a sketch is laid on one side: another weld, or the same one, asked for on its
+    /// other side is refused, naming the key, and nothing is saved. Each side as a weld of its own
+    /// builds, and so does a double groove, which is prepared from both faces. An older design that
+    /// saved such a weld still opens, and its arrow side still builds.
+    #[test]
+    fn weld_floating_refuses_the_other_side_it_does_not_build() {
+        let mut s = Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let line = s.execute("sketch.line", &json!({"points":[[0, 0], [100, 0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let path = json!({"sketch":sketch,"curves":line["curves"]});
+        let vee = json!({"weld_type":"butt","groove":"v"});
+        for (weld, key) in [
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`"),
+            (json!({"weld_type":"butt","groove":"x","size":{"t":12},"both_sides":true,"other_side":vee}), "`other_side`"),
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"other_side":vee}), "`other_side`"),
+            (json!({"weld_type":"butt","groove":"bevel","size":{"t":12},"both_sides":true}), "`both_sides`"),
+            (json!({"weld_type":"fillet","size":{"z":5},"both_sides":true}), "`both_sides`"),
+        ] {
+            let mut weld = weld;
+            weld["path"] = path.clone();
+            let before = s.doc.clone();
+            let error = s.execute("weld.create", &weld).err().unwrap_or_else(|| panic!("taken: {weld}")).to_string();
+            assert!(error.contains(key) && error.contains("built on one side only"), "{weld}: {error}");
+            assert_eq!(s.doc, before, "{weld}");
+        }
+        for weld in [
+            json!({"weld_type":"fillet","size":{"z":5},"path":path}),
+            json!({"weld_type":"fillet","size":{"z":5},"side":"other","path":path}),
+            json!({"weld_type":"butt","groove":"x","size":{"t":20},"both_sides":true,"path":path}),
+        ] {
+            s.execute("weld.create", &weld).unwrap_or_else(|e| panic!("{weld}: {e}"));
+        }
+        assert_eq!(s.weld_beads().len(), 4, "a fillet each side and the double V's two halves");
+        let other_side = Some(solidcraft_doc::weld::WeldOtherSide { weld_type: "butt".into(), ..Default::default() });
+        let first = &mut s.doc_mut().welds[0].settings;
+        (first.both_sides, first.other_side) = (true, other_side);
+        let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
+        assert_eq!(back.welds, s.doc.welds);
+        let mut opened = Session { doc: std::sync::Arc::new(back), ..Session::default() };
+        assert_eq!(opened.execute("weld.status", &json!({})).unwrap()["welds"][0]["status"], "built");
+    }
+
     /// FO44: Tangent Chain on an edge picked by command. A block 40 × 20 × 10 rounded 5 at its
     /// upright edge at (40, 0): the top's front edge brings the round's top arc and the right
     /// side's top edge (a square corner ends the chain), each once; again, nothing more; off,
@@ -1485,11 +1528,12 @@ pub struct WeldCreateParams {
     /// With path: the second leg, or the groove, below the sketch's plane. Default: false.
     #[serde(default)]
     pub flip_up: Option<bool>,
-    /// both sides. Default: false.
+    /// both sides. Refused with path, except for a groove x, k, uu or jj. Default: false.
     #[serde(default)]
     pub both_sides: Option<bool>,
     /// With both_sides: the other side's own weld where it differs from the arrow side's (its
-    /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides.
+    /// type, groove, penetration, face and sizes). Omitted: the same weld on both sides. Refused
+    /// with path.
     #[serde(default)]
     pub other_side: Option<WeldOtherSideParams>,
     /// staggered. Default: false.

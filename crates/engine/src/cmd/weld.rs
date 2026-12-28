@@ -186,6 +186,19 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     if settings.sharp_mitre && !matches!(kind, "fillet" | "edge") {
         return Some("`sharp_mitre`: corners are turned by fillet and edge welds".into());
     }
+    // along a sketch only the arrow side's weld is laid (a seam's sketch is a guide on its sheets);
+    // a double groove is prepared, and built, from both faces as it is
+    let asked = if settings.other_side.is_some() { Some("other_side") } else { settings.both_sides.then_some("both_sides") };
+    let double = kind == "butt" && matches!(settings.groove.as_str(), "x" | "k" | "uu" | "jj");
+    if let Some(key) = asked
+        && settings.path.is_some()
+        && kind != "seam"
+        && !(double && settings.other_side.is_none())
+    {
+        return Some(format!(
+            "`{key}`: a weld along a sketch is built on one side only; add the other side's weld as a weld of its own, or for a groove with the same shape on both sides use groove x, k, uu or jj"
+        ));
+    }
     None
 }
 
