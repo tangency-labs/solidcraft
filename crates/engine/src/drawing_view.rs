@@ -706,6 +706,22 @@ impl<'a> ViewSessions<'a> {
     }
 }
 
+/// The design a pick on view `view` of `d` names, when that isn't `s` itself: the view draws
+/// another configuration, or a study step that rebuilds the model, whose bodies can number their
+/// edges and faces otherwise. None for any other view, and for one whose copy can't be made.
+pub fn rebuilt_design(s: &Session, d: &Drawing, view: u64) -> Option<Session> {
+    let view = d.resolve_view(view).ok()?;
+    let choice = ViewSessions::new(s).choice(&view);
+    if !choice.evaluates() {
+        return None;
+    }
+    // Only what rebuilds the parts: a point is given where the design places them, and a name
+    // doesn't depend on where they stand.
+    let study = choice.study.filter(|_| choice.study_evaluates);
+    let choice = Choice { exploded: Exploded::Assembled, pose: Vec::new(), study, ..choice };
+    copy_for(s, &choice).ok().map(|copy| copy.session)
+}
+
 /// A copy of `placed` as a view drawing `choice` draws it: its configuration row put on it as
 /// `config.activate` puts one ([`crate::cmd::put_row`]: the row's values and rules, the design
 /// evaluated), then its position's joints driven to their values as `joint.drive` drives them (the

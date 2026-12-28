@@ -98,7 +98,7 @@ pub(super) struct CentreDraft {
 #[derive(Clone)]
 enum CentrePicked {
     Centre(CentreHit),
-    Model(Picked),
+    Model(Box<Picked>),
 }
 
 impl CentrePicked {
@@ -325,7 +325,7 @@ fn second_end(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draft: &Ce
     if let Some(hit) = centre_at(app, sheet, point, band, stroke).filter(|hit| hit.view == draft.view && Some(hit.object) != first) {
         return Some(CentrePicked::Centre(hit));
     }
-    let model = line.filter(|(view, _)| *view == draft.view).map(|(_, picked)| CentrePicked::Model(picked))?;
+    let model = line.filter(|(view, _)| *view == draft.view).map(|(_, picked)| CentrePicked::Model(Box::new(picked)))?;
     model.end(app, draft.view).is_some().then_some(model)
 }
 
@@ -475,7 +475,8 @@ impl Draft {
 /// The centre of the end and the slot's, in the design's frame, when `picked` is a slot's round end.
 fn slot_end(app: &SolveApp, picked: &Picked) -> Option<[Vec3; 2]> {
     let (Of::Edge(index), Shape::Round(_)) = (&picked.of, picked.shape) else { return None };
-    app.session.doc.slot_centre(&app.session.model, &EdgePick::Index { body: picked.body.clone(), index: *index }, &picked.path)
+    let on = picked.design(app);
+    on.doc.slot_centre(&on.model, &EdgePick::Index { body: picked.body.clone(), index: *index }, &picked.path)
 }
 
 /// Whether the open draft's picks can measure from a slot's centre ([`has_slot_centre`]).
@@ -1111,7 +1112,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         {
             let view = hit.view;
             let (first, second) = match first {
-                Some((_, line)) => (CentrePicked::Model(line), Some(CentrePicked::Centre(hit))),
+                Some((_, line)) => (CentrePicked::Model(Box::new(line)), Some(CentrePicked::Centre(hit))),
                 None => (CentrePicked::Centre(hit), None),
             };
             // A line with no one point or line to measure from (an outline) keeps its picks.
@@ -1374,6 +1375,7 @@ mod tests {
             round: None,
             ends: None,
             traced: None,
+            on: None,
         };
         add(&mut app, &view, json!({"length": {"edge": picked.edge()}})).unwrap();
     }
@@ -1397,6 +1399,7 @@ mod tests {
             round: None,
             ends: None,
             traced: None,
+            on: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
@@ -1441,6 +1444,7 @@ mod tests {
             round: None,
             ends: None,
             traced: None,
+            on: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
 
@@ -1494,6 +1498,7 @@ mod tests {
                 round: None,
                 ends: None,
                 traced: None,
+                on: None,
             },
             Picked {
                 body: "Board".into(),
@@ -1506,6 +1511,7 @@ mod tests {
                 round: None,
                 ends: None,
                 traced: None,
+                on: None,
             },
         ];
         let _ = occ1;
@@ -1550,6 +1556,7 @@ mod tests {
             round: None,
             ends: None,
             traced: None,
+            on: None,
         };
 
         let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);
@@ -1621,6 +1628,7 @@ mod tests {
             round: None,
             ends: None,
             traced: None,
+            on: None,
         };
         let picks = [picked(foot, Shape::Straight([Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)])), picked(rim, Shape::Round(Vec2::new(0.0, 15.0)))];
         let kind = kind_for(&app, view_id(&view), &picks, Vec2::new(20.0, 8.0))

@@ -106,10 +106,12 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let record = s.drawing(ADD)?.clone();
     let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
-    let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|why| bad(ADD, why.to_string()))?;
+    let rebuilt = crate::drawing_view::rebuilt_design(s, &record, view);
+    let on = rebuilt.as_ref().unwrap_or(s);
+    let edge = on.doc.edge_reference(&on.model, &request.edge.pick, &request.edge.path).map_err(|why| bad(ADD, why.to_string()))?;
     check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
+    let along = leader_along(on, &edge, &request.edge.pick, request.at_edge, ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let along = leader_along(s, &edge, &request.edge.pick, request.at_edge, ADD)?;
     let balloon = Balloon { id, view, edge, at: request.at, parts_list: request.parts_list.map(|list| list.0), along, tip: None };
     s.edit_drawing(ADD, |d| {
         d.balloons.add([Arc::new(balloon)]);
@@ -183,8 +185,9 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(REPAIR, e.to_string()))?;
     let now = read.into_iter().next().map(|r| r.status).ok_or_else(unknown)?;
     repair_reference(s, REPAIR, now, |s, copy| {
+        let rebuilt = crate::drawing_view::rebuilt_design(s, copy, view);
         let balloon = copy.balloons.index_of(id).and_then(|at| copy.balloons.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
-        Slot::Edge(&mut balloon.edge).take(s, REPAIR, &request.pick, None)
+        Slot::Edge(&mut balloon.edge).take(rebuilt.as_ref().unwrap_or(s), REPAIR, &request.pick, None)
     })?;
     answer(s, REPAIR, id)
 }

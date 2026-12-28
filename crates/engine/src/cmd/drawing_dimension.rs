@@ -263,8 +263,11 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         }
         _ => None,
     };
-    let names = Names { s, drawn: drawn.as_ref(), cmd: ADD, along };
-    let (doc, model) = (&s.doc, &s.model);
+    // Picks name the design the view draws, which can be another configuration's.
+    let rebuilt = crate::drawing_view::rebuilt_design(s, &record, view);
+    let on = rebuilt.as_ref().unwrap_or(s);
+    let names = Names { s: on, drawn: drawn.as_ref(), cmd: ADD, along };
+    let (doc, model) = (&on.doc, &on.model);
     let edge = |e: &EdgeParam| names.edge(e);
     let corner = |c: &CornerParam| names.corner(c);
     let face = |f: &FaceParam| names.face(f);
@@ -849,11 +852,13 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
     repair_reference(s, REPAIR, now, |s, copy| {
         let view = copy.dimension(id).map(|d| d.view).ok_or_else(unknown)?;
         let drawn = crate::drawing_view::drawn_view(s, copy, view).ok();
+        let rebuilt = crate::drawing_view::rebuilt_design(s, copy, view);
+        let on = rebuilt.as_ref().unwrap_or(s);
         let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
-        slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick, drawn.as_ref())?;
+        slot(&mut record.kind, request.slot)?.take(on, REPAIR, &request.pick, drawn.as_ref())?;
         // As add has it: two silhouettes of one cylinder are its diameter, a cylinder dimension.
         if let DimensionKind::Silhouettes { a, b, .. } = &record.kind
-            && let Ok(DimensionKind::Cylinder { .. }) = s.doc.silhouettes_kind(&s.model, a.clone(), b.clone(), None)
+            && let Ok(DimensionKind::Cylinder { .. }) = on.doc.silhouettes_kind(&on.model, a.clone(), b.clone(), None)
         {
             return Err(bad(REPAIR, "both silhouettes would be on one cylinder: its diameter is a dimension of its own (add one)"));
         }
@@ -1191,8 +1196,10 @@ fn attached(s: &mut Session, request: &AttachParams) -> Result<Value> {
     let dimension = copy.dimension(id).ok_or_else(unknown)?.clone();
     let kind = {
         let drawn = crate::drawing_view::drawn_view(s, &copy, dimension.view).ok();
-        let names = Names { s, drawn: drawn.as_ref(), cmd: ATTACH, along: None };
-        attached_kind(s, &copy, &dimension, request.slot, &request.pick, &names)?
+        let rebuilt = crate::drawing_view::rebuilt_design(s, &copy, dimension.view);
+        let on = rebuilt.as_ref().unwrap_or(s);
+        let names = Names { s: on, drawn: drawn.as_ref(), cmd: ATTACH, along: None };
+        attached_kind(on, &copy, &dimension, request.slot, &request.pick, &names)?
     };
     check_drawn(s, &copy, dimension.view, kind.references(), ATTACH)?;
     let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;

@@ -12239,3 +12239,51 @@ fn dimension_tool_measures_to_the_far_side_of_a_round_top() {
     }
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 2);
 }
+
+/// The holed plate with a configuration that suppresses its hole, the design in that one, and the
+/// front view of the drilled one. The Dimension tool picks what the view shows: the hole's circle,
+/// the plate's edges and the circle's centre are the drilled configuration's.
+#[test]
+fn dimension_tool_picks_on_a_view_of_another_configuration_read_what_it_shows() {
+    let drilled = || {
+        let (mut h, front) = holed_plate_dimensioning();
+        let hole = h.app.session.doc.features.last().unwrap().name.clone();
+        h.app.run("config.configure", json!({"features": [hole]})).unwrap();
+        h.app.run("config.row", json!({"name": "Plain", "values": {format!("suppress:{hole}"): true}})).unwrap();
+        h.app.run("config.activate", json!({"row": "Plain"})).unwrap();
+        h.app.run("drawing.view.edit", json!({"view": front, "set": {"configuration": "Default"}})).unwrap();
+        // The other configuration's view is drawn by a background job: wait until it shows the hole.
+        let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+        let shown = (0..5_000).any(|_| {
+            h.frame();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            let rim = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [143, 180], "band_mm": 0.5}));
+            rim.is_ok_and(|rim| rim["line"]["source"]["kind"] == "edge")
+        });
+        assert!(shown, "the view never drew the hole");
+        settle(&mut h);
+        assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+        h.frames(4);
+        h
+    };
+    let ids = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+    // The plate is 100 x 20 and the hole, of radius 6, stands at its middle; 1:2 at (140, 180).
+    let cases: [(&[(f32, f32)], (f32, f32), f64); 3] = [
+        (&[(125.0, 175.0)], (125.0, 160.0), 100.0),
+        (&[(143.0, 180.0)], (165.0, 200.0), 12.0),
+        (&[(125.0, 175.0), (143.0, 180.0)], (180.0, 178.0), 10.0),
+    ];
+    for (picks, place, expected) in cases {
+        let mut h = drilled();
+        let before = ids(&h);
+        for &(x, y) in picks {
+            click_paper(&mut h, x, y);
+        }
+        click_paper(&mut h, place.0, place.1);
+        let status = h.app.status.as_ref().map(|s| s.0.clone());
+        assert_eq!(ids(&h).len(), before.len() + 1, "{picks:?}: {status:?}");
+        let read = added_dimension(&mut h, &before);
+        let value = read["value"].as_f64().unwrap();
+        assert!((value - expected).abs() < 1e-6, "{picks:?}: expected {expected}: {read}");
+    }
+}
