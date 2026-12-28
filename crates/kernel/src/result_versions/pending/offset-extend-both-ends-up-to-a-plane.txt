@@ -1,1 +1,1 @@
-offset: a Surface Extend with both ends of a round sheet out up to one plane, a face or a body builds: the rim that runs from one new end to the other was taken for an end the target had missed (#41326)
+offset: a Surface Extend with both ends of a tall round sheet out up to one plane, a face or a body builds: the room left to the end grown last was taken for the longest both can go (#41326)
