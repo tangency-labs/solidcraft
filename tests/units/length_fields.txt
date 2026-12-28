@@ -1423,6 +1423,7 @@ solid.fillet .setbacks[]<SetbackParam>.vertex Point3
 solid.fillet .start Point3
 solid.finger_joint .clearance LengthExpr
 solid.finger_joint .edge_offset LengthExpr
+solid.hole .allowance LengthExpr
 solid.hole .bridge LengthExpr
 solid.hole .cb_depth LengthExpr
 solid.hole .cb_diameter LengthExpr
@@ -1694,6 +1695,7 @@ surface.chamfer .a<FilletFace>.point Point3
 surface.chamfer .b<FilletFace>.point Point3
 surface.chamfer .distance LengthExpr
 surface.chamfer .distance2 LengthExpr
+surface.convert_to_nurbs .faces<RebuildFaces>[] Point3
 surface.edit_face .face<EditFacePick> Point3
 surface.edit_face .moves<EditMoves>[].by PointExpr3
 surface.edit_face .moves<EditMoves>[].by<PointExpr3>.x LengthExpr
