@@ -49,6 +49,20 @@ class ResultsDiff(unittest.TestCase):
         self.assertTrue(r.refused({"ints": {"mass_status": [3]}}))
         self.assertFalse(r.refused({"ints": {"edgeuse.0.ids_statuses": [4, 0]}}), "sub-item statuses")
 
+    def test_a_record_that_turns_into_an_error_is_a_refusal(self):
+        def rec(v):
+            return {"values": {"rec": v}}
+        def long(top):
+            return rec({"n": 30, "m": [1.0, 1.0, 1.0, 1.0, 0.0, top]})
+        b, h = self.dirs(
+            {"a": rec([1.0, 2.0]), "b": long(7.0), "c": long(1001.0), "d": rec([-2.0]), "e": rec([3.0, -2.0])},
+            {"a": rec([-2.0]), "b": long(1001.0), "c": rec([1001.0, 1.0]), "d": rec([4.0]), "e": rec([3.0, -2.5])},
+        )
+        rep = r.compare(b, h)
+        self.assertEqual(rep.new_refusals, ["u.x/a", "u.x/b"])
+        self.assertEqual(rep.fixed, ["u.x/d"])
+        self.assertEqual(rep.moved, ["u.x/c", "u.x/e"], "an error before and after is only a move")
+
     def test_a_long_status_array_kept_as_measures(self):
         self.assertTrue(r.refused({"values": {"status": {"n": 40, "m": [-3.0, 3.0, 0, 0, -1, 0]}}}))
         self.assertFalse(r.refused({"values": {"status": {"n": 40, "m": [0.0, 0.0, 0, 0, 0, 0]}}}))
@@ -137,7 +151,10 @@ class ResultsDiff(unittest.TestCase):
         def says(body):
             return r.covers({"body": body}, "intersect.drop_p1/gen0011")
         self.assertTrue(says("Results change: yes, intersect.drop_p1/gen0011."))
-        self.assertTrue(says("**Results change:** only here\n\n`intersect.drop_p1` moves"))
+        self.assertTrue(says("**Results change:** only `intersect.drop_p1`\n"))
+        self.assertTrue(says("Saved results change: `intersect.drop_p1`"))
+        self.assertFalse(says("Results change: yes\n\nOne case moves, `trim0312` of `intersect.drop_p1`"),
+                         "one named case does not cover its unit")
         self.assertFalse(says("Results change: yes, `intersect.drop_p1/gen0012`"))
         self.assertFalse(says("Results change: yes, `gen0011` of another unit"))
         self.assertFalse(says("Results change: yes, `intersect.drop_p12`"))

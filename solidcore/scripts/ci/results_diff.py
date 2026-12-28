@@ -23,14 +23,14 @@ What counts, and why:
 * A result body that is not sound where it was, or a case that now builds into a body that is
   not sound: always a failure, whatever any PR says.
 * A case that built and is refused now (an operation error, a rejection, a deferral, or a
-  recorded `status` array that was all zero and no longer is): valid input never becomes a
-  refusal. A PR may make it on purpose, naming each case on its own body line
+  recorded `status` array that was all zero and no longer is, or an intersection record that
+  turned into an error): valid input never becomes a refusal. A PR may make it on purpose, naming each case on its own body line
   `New refusal: <unit>/<case>: <why>`.
 * Any other moved, added or removed case: expected when a PR declared it, otherwise a failure.
   One body (`--body`) declares its moves with the line `Results change: yes`. In the nightly a PR
   covers only what it names: the units of the family of a result note it adds
-  (`result_versions/pending/<family>-*.txt`), and with a `Results change:` line the units and
-  cases its body names. So nobody's note hides another PR's move.
+  (`result_versions/pending/<family>-*.txt`), the units named on its `Results change:` line, and
+  with such a line the cases its body names. So nobody's note hides another PR's move.
 * A case refused before that builds now is never a failure: it is listed as fixed.
 
 `--body FILE` reads one PR body. `--prs FILE` reads the day's merged pull requests that touched
@@ -110,6 +110,18 @@ def refused(row: dict) -> bool:
             if how is not None and _nonzero(v, how):
                 return True
     return False
+
+
+def record_error(row: dict) -> bool:
+    """Whether a flat record `rec` (the intersection units) holds an error: `[-2.0]` alone is
+    their REJECTED, 1001 the status of a kernel error. A long record is kept as measures, whose
+    last one is its largest value. Such a number can also be an input's, so only a move into or
+    out of it says something, never the row alone."""
+    rec = (row.get("values") or {}).get("rec")
+    if isinstance(rec, dict):
+        measures = rec.get("m")
+        return isinstance(measures, list) and len(measures) == 6 and measures[5] == 1001.0
+    return isinstance(rec, list) and (rec == [-2.0] or 1001.0 in rec)
 
 
 @dataclass
@@ -192,9 +204,9 @@ def compare(base_dir: str, head_dir: str) -> Report:
                 rep.added.append(name)
             elif h is None:
                 rep.removed.append(name)
-            elif not refused(b) and refused(h):
+            elif not refused(b) and (refused(h) or (record_error(h) and not record_error(b))):
                 rep.new_refusals.append(name)
-            elif refused(b) and not refused(h):
+            elif not refused(h) and (refused(b) or (record_error(b) and not record_error(h))):
                 rep.fixed.append(name)
             else:
                 rep.moved.append(name)
@@ -225,11 +237,19 @@ def covers(pr: dict, name: str) -> bool:
     if FAMILY.get(unit.split(".")[0]) in note_families(pr):
         return True
     body = pr.get("body") or ""
-    if not re.search(r"^\W*Results change:(?!\s*(?:no|none)\b)", body, re.MULTILINE | re.IGNORECASE):
+    lines = re.findall(r"^\W*(?:Saved )?results change:(?!\s*(?:no|none)\b).*", body, re.MULTILINE | re.IGNORECASE)
+    if not lines:
         return False
-    # `gen0012` and `mat0064` are names in many units: those count only with their unit.
-    words = [name, unit] + ([] if re.fullmatch(r"[a-z]+\d+", case) else [case])
-    return any(re.search(rf"(?<![\w.]){re.escape(w)}(?![\w/]|\.\w)", body) for w in words)
+
+    def says(word: str, text: str) -> bool:
+        return re.search(rf"(?<![\w.]){re.escape(word)}(?![\w/]|\.\w)", text) is not None
+
+    # A whole unit only on the line itself: a test report further down that names one moved case
+    # of a unit would else cover them all. `gen0012` and `mat0064` are names in many units, so
+    # they count only with their unit.
+    if any(says(unit, line) for line in lines) or says(name, body):
+        return True
+    return not re.fullmatch(r"[a-z]+\d+", case) and says(case, body)
 
 
 def run(base_dir: str, head_dir: str, body: str | None, prs: list[dict] | None = None) -> tuple[bool, list[str]]:
