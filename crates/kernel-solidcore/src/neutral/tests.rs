@@ -37,13 +37,35 @@ fn crossed(what: &str, body: &Body) -> (NeutralBody, HandedOver<Body>) {
     (given, back)
 }
 
+/// `body` without its wire edges and free vertices, which the kernel cannot measure a body with.
+/// They have no area and enclose nothing; [`wires_crossed`] checks them on their own.
+fn faces_alone(body: &Body) -> Body {
+    let mut b = body.record().clone();
+    let loose = |s: &Shell| !matches!(s, Shell::Faces { wires, .. } if wires.is_empty());
+    if !b.shells.iter().any(loose) {
+        return body.clone();
+    }
+    for region in &mut b.regions {
+        region.shells.retain(|&s| matches!(b.shells[s as usize], Shell::Faces { .. }));
+    }
+    for shell in &mut b.shells {
+        if let Shell::Faces { wires, .. } = shell {
+            wires.clear();
+        }
+    }
+    let part = b.canonical().unwrap();
+    assert_eq!(part.faces, (0..b.faces.len() as u32).collect::<Vec<_>>(), "the faces keep their places");
+    Body::from_record(part.brep).unwrap()
+}
+
 /// `body` through the model and back, with everything the module docs promise checked. `volume`
 /// and `area` are the ones its dimensions give, where there is a closed form.
 fn round_trip(what: &str, body: &Body, volume: Option<f64>, area: Option<f64>) -> (NeutralBody, HandedOver<Body>) {
     let (given, back) = crossed(what, body);
     assert_eq!(body.is_surface(), back.body.is_surface(), "{what}: solid or sheet");
+    let (original, read) = (faces_alone(body), faces_alone(&back.body));
     if !body.is_surface() {
-        assert!(back.body.validity().is_empty(), "{what}: {:?}", back.body.validity());
+        assert!(read.validity().is_empty(), "{what}: {:?}", read.validity());
     }
     let (was, is) = (body.record(), back.body.record());
     for (kind, pairs, n, m) in [("faces", &back.faces, was.faces.len(), is.faces.len()), ("edges", &back.edges, was.edges.len(), is.edges.len())] {
@@ -63,7 +85,7 @@ fn round_trip(what: &str, body: &Body, volume: Option<f64>, area: Option<f64>) -
             assert_eq!(discriminant(&a.surface), discriminant(&b.surface), "{what}: face {from}: {:?} back as {:?}", a.surface, b.surface);
         }
         // The same piece of it: its area.
-        let (x, y) = (body.face_area(from as usize).unwrap().unwrap(), back.body.face_area(to as usize).unwrap().unwrap());
+        let (x, y) = (original.face_area(from as usize).unwrap().unwrap(), read.face_area(to as usize).unwrap().unwrap());
         close(&format!("{what}: face {from}'s area"), y, x, 1.0 + x);
     }
     for &(from, to) in &back.edges {
@@ -76,7 +98,7 @@ fn round_trip(what: &str, body: &Body, volume: Option<f64>, area: Option<f64>) -
         }
         assert!(b.tolerance >= a.tolerance, "{what}: edge {from} held to {} came back held to {}", a.tolerance, b.tolerance);
     }
-    let (a, b) = (measure_mass(body).unwrap(), measure_mass(&back.body).unwrap());
+    let (a, b) = (measure_mass(&original).unwrap(), measure_mass(&read).unwrap());
     let reach = 1.0 + a.area;
     close(&format!("{what}: area as it was"), b.area, a.area, reach);
     if let Some(want) = area {
