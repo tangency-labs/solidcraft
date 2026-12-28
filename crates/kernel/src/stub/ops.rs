@@ -1486,6 +1486,15 @@ pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam:
     unanswered("cylinder_start_at", None)
 }
 
+/// The rounds resting on an edge that a move of the faces at `_at` leaves behind: none, as this
+/// build moves no face.
+///
+/// # Errors
+/// Never.
+pub fn rounds_left_on_edges(_b: &Body, _at: &[Vec3], _motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+    Ok(Vec::new())
+}
+
 /// How many faces of `b` its record holds by their definition as a sweep: none, as the solidcore
 /// build answers for every body another kernel holds.
 #[must_use]
@@ -2926,6 +2935,19 @@ pub fn extrude_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result
     refused("the extrude To Next")
 }
 
+/// A straight wall run To Next: the solid between the planes of `wall`, its long sides leaning by
+/// `draft`, cut where each part of it first meets the material of `bodies`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn wall_to_next(
+    _wall: &cad_geom::plane_geom::WallPlanes,
+    _draft: Option<(&Plane, Vec3, f64)>,
+    _bodies: &[&Body],
+) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
+    refused("the wall To Next")
+}
+
 /// A chamfer of a turned part's end: the revolved section cut from the body.
 ///
 /// # Errors
@@ -2988,6 +3010,21 @@ pub fn sewn_along_whole_edges(_sewn: &Body) -> Result<bool> {
 /// Always, in the stub build.
 pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, _extend: bool) -> Result<Option<Body>> {
     refused("the faces a seam crosses")
+}
+
+/// The first edge of `sewn` where one of the bodies sewn meets another along an edge that already
+/// joins two faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sewn_beside_shared_edge(_sewn: &Body, _tol: f64) -> Result<Option<usize>> {
+    refused("an edge beside a shared one")
+}
+
+/// The distance a stitch asked for `tol` pairs edges at: `tol` itself, as the stub build sews none.
+#[must_use]
+pub fn stitch_distance(_bodies: &[&Body], tol: f64) -> f64 {
+    tol
 }
 
 /// The seams two surface bodies were sewn along in `sewn`, each as its edges.
