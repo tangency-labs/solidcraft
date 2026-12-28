@@ -47357,7 +47357,14 @@ fn an_equal_chamfer_past_the_room_of_a_slope_end_is_refused_for_room_at_once() {
             Corners::Filled,
         );
         assert!(
-            matches!(refused, Err(Error::NoRoom)),
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    kind: FitKind::Distance,
+                    why: solidcore_ops::RoomReason::OffsetFolds,
+                    ..
+                })
+            ),
             "{past} times the room: {refused:?}"
         );
         assert_eq!(volume(&body).to_bits(), part.to_bits(), "{past}");
