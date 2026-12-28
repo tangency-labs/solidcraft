@@ -54,7 +54,7 @@ const SIMILAR: f64 = 1e-9;
 /// between the poles.
 const MERIDIAN_SAMPLES: usize = 8;
 
-fn unsupported(what: impl std::fmt::Display) -> String {
+pub(super) fn unsupported(what: impl std::fmt::Display) -> String {
     format!("not supported yet: STEP export of {what}")
 }
 
@@ -109,7 +109,7 @@ fn knots_of(full: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (knots, mults)
 }
 
-fn degree(knots: &[f64], count: usize) -> R<usize> {
+pub(super) fn degree(knots: &[f64], count: usize) -> R<usize> {
     knots.len().checked_sub(count + 1).filter(|d| *d >= 1).ok_or_else(|| "a B-spline whose knots do not fit its points".to_string())
 }
 
@@ -145,7 +145,7 @@ fn rational(h: &[f64; 4]) -> R<(P3, f64)> {
 /// A record curve as the STEP curve, and the parameter shift `t_step - t_record` (non-zero only
 /// for an ellipse with `radii[0] < radii[1]`, which is turned a quarter turn about its normal so
 /// `semi_axis_1 >= semi_axis_2` while keeping its 3D points and direction).
-fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
+pub(super) fn curve_with_shift(c: &BCurve, tolerance: f64) -> R<(Curve, f64)> {
     Ok(match c {
         BCurve::Line { start, end } => {
             let d = sub(*end, *start);
@@ -548,7 +548,7 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
     let mut out = b.clone();
     for face in out.faces.iter_mut().filter(|f| candidate(f)) {
         let invalid = |e: solidcore_record::brep::Invalid| format!("a round's analytic surface: {}", e.0);
-        let form = face.nurbs.as_ref().unwrap_or(&face.surface);
+        let form = face.nurbs.as_deref().unwrap_or(&face.surface);
         let net = solidcore_convert::surface(form).map_err(invalid)?;
         let proof = |e: solidcore::error::SolidError| format!("a round's analytic surface: {e}");
         let label = match analytic_label(&k, &net, face.domain).map_err(proof)? {
@@ -564,7 +564,7 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
             if singular_torus(&label, b.tolerance) {
                 continue;
             }
-            let form = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
+            let form = face.nurbs.take().unwrap_or_else(|| face.surface.clone().into());
             face.surface = label;
             face.nurbs = Some(form);
         }
@@ -606,7 +606,7 @@ fn named_brep(
     let mut record = analytic_rounds(b)?;
     if record.faces.iter().any(|face| use_form(&face.surface)) {
         for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
-            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?;
+            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?.into_inner();
         }
     }
     let b = record.as_ref();
@@ -738,7 +738,7 @@ impl BrepWriter<'_, '_, '_> {
         let (s, map) = surface(&face.surface, self.b.tolerance).map_err(|m| format!("face {f}: {m}"))?;
         // A face on its NURBS form is written as the analytic surface it is, with no pcurves
         // (STEP's are in the angle); only which way its normal points carries over.
-        let map = match &face.nurbs {
+        let map = match face.nurbs.as_deref() {
             Some(n) => form_map(&face.surface, n, face.domain, map).ok_or_else(|| format!("face {f}: its NURBS form has no normal"))?,
             // STEP's torus has no tube start: its pcurves would be off by it.
             None if matches!(face.surface, BSurface::Torus { tube_start, .. } if tube_start != 0.0) => {
@@ -826,7 +826,7 @@ impl BrepWriter<'_, '_, '_> {
             let surface = self.surface_id(*f)?;
             associated.push(r(self.g.pcurve(surface, in_uv)));
         }
-        Ok(self.g.surface_curve(kind, curve_3d, associated, PreferredRep::Curve3d))
+        Ok(self.g.surface_curve("", kind, curve_3d, associated, PreferredRep::Curve3d))
     }
 
     /// The vertex at a pole of the sphere `surface` when `loops`, all the loops of a face on it,

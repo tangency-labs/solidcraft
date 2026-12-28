@@ -171,6 +171,7 @@ use crate::topology::face::{self, p4 as face4};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, RegionId, VertexId};
 
 const OP_CROSSED_CYLINDER: &str = "boolean::wall_strips::crossed_cylinder_lens_witness";
+const OP_LIES_ALONG: &str = "boolean::wall_strips::plane_lies_along_wall";
 
 /// The length of the cross product of two unit axes, or of a unit axis and a ruling's unit
 /// direction, within which they are parallel.
@@ -623,6 +624,95 @@ fn plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     let length = normal.length();
     // (a NaN length is no direction)
     Ok((length > 0.0).then(|| (plane.position().origin(), normal * (1.0 / length))))
+}
+
+/// How many pieces an edge is cut into for [`edges_within`]: a tube round an eighth of an arc is
+/// a sixty-fourth as thick as one round all of it.
+const EDGE_PIECES: u32 = 8;
+
+/// Whether every edge of a face is proved to lie where `within` holds. `within` is asked of the
+/// two ends and the radius of tubes that hold the edges ([`Curve::piece_tube`]): it is to say
+/// whether all of the tube is there. `false` where an edge has no such tube.
+fn edges_within(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    within: impl Fn([Point3; 2], f64) -> bool,
+) -> Result<bool> {
+    for e in face4::edges(b, f, None, false, None)? {
+        k.check_cancelled(OP_LIES_ALONG)?;
+        let edge = b.edge(e)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            return Ok(false);
+        };
+        let at = |i: u32| {
+            edge.interval
+                .evaluate(f64::from(i) / f64::from(EDGE_PIECES))
+        };
+        for i in 0..EDGE_PIECES {
+            let Some((ends, rho)) = curve.piece_tube(at(i), at(i + 1))? else {
+                return Ok(false);
+            };
+            if !within(ends, rho) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether one of two faces, a plane along a cylinder's axis and the cylinder, lies within `tol`
+/// of the other's surface all over (not upstream, tangency-labs/solidcraft#41541). `None` for any
+/// other two faces, and where the plane is farther than `tol` from the line of the cylinder
+/// nearest it.
+///
+/// A plane a hair inside a bore of radius `r` stays within `tol` of its wall over a strip some
+/// `sqrt(tol * r)` wide. The narrow piece of either face that the other cuts off there does lie
+/// along the other; the rest of the two walls leaves the strip, and does not.
+///
+/// Proved from the edges alone. The distance from the axis is convex on the plane, so it is
+/// largest at an edge, and it is nowhere less than the plane's own distance from the axis. How far
+/// a point of the cylinder is along the plane's normal is the same all along a ruling, and every
+/// ruling of the face meets an edge.
+pub(crate) fn plane_lies_along_wall(
+    k: &Kernel,
+    a: (&Brep, FaceId),
+    b: (&Brep, FaceId),
+    tol: f64,
+) -> Result<Option<bool>> {
+    for (flat, round) in [(a, b), (b, a)] {
+        let Some(wall) = cylinder(round.0, round.1)? else {
+            continue;
+        };
+        let Some((at, normal)) = outward_plane(flat.0, flat.1)? else {
+            continue;
+        };
+        if normal.dot(wall.axis).abs() > PARALLEL {
+            return Ok(None);
+        }
+        let height = normal.dot(at - wall.origin);
+        let (out, height) = if height < 0.0 {
+            (-normal, -height)
+        } else {
+            (normal, height)
+        };
+        if (wall.radius - height).abs() > tol {
+            return Ok(None);
+        }
+        let along_plane = |ends: [Point3; 2], rho: f64| {
+            ends.iter()
+                .all(|p| out.dot(*p - wall.origin) - rho >= height - tol)
+        };
+        let along_wall = |ends: [Point3; 2], rho: f64| {
+            ends.iter()
+                .all(|p| wall.off_axis(*p) + rho <= wall.radius + tol)
+        };
+        return Ok(Some(
+            edges_within(k, round.0, round.1, along_plane)?
+                || edges_within(k, flat.0, flat.1, along_wall)?,
+        ));
+    }
+    Ok(None)
 }
 
 /// A plane face's plane: a point of it and its unit normal out of the material (the face
