@@ -525,6 +525,12 @@ const PULLED_BOX: &str = include_str!("../../examples/acceptance/forms_pulled_bo
 // to make supersession deterministic without depending on the time spent fitting.
 const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     const app = window.solidcraft;
+    // In place of the design shown, by its id: the linked part of the test before is still open in
+    // another tab, so a `file.new` that names no design is not run over unsaved changes.
+    const newDesign = async () => {
+        const {document_id} = await app.request('document.revision');
+        await app.request('engine.execute', {command: 'file.new', document: document_id});
+    };
     const Worker = window.Worker;
     let hold = false;
     let withheld;
@@ -584,7 +590,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         const before = body(measured);
         const kept = await app.request('document.export');
         check((await app.request('document.saved', {revision:kept.revision})).dirty === false, 'exported revision was not acknowledged');
-        await app.execute('file.new');
+        await newDesign();
         check((await app.inspect()).bodies.length === 0, 'new document must be empty');
         check((await app.request('document.import', {text:kept.text})).errors === 0, 'reopened document has feature errors');
         const reopened = await app.inspect();
@@ -606,10 +612,10 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     };
     try {
         await app.request('ui.prefs', {forms_cad_tolerance:0.05});
-        await app.execute('file.new');
+        await newDesign();
         await roundTrip();
         if (roundTripOnly) return 'sculpted box cage and measured solid survived save/reopen and a real worker CAD check';
-        await app.execute('file.new');
+        await newDesign();
         completed = 0;
         await create();
         const source = JSON.stringify(await app.execute('form.prototype.inspect'));
@@ -626,7 +632,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         await openCheck();
         await wait(async () => { await inspect(); return withheld; }, Boolean, 'expected a withheld worker reply');
         if (!(await inspect()).pending) throw new Error('withheld check is not pending');
-        await app.execute('file.new');
+        await newDesign();
         await create(); // same parameters, new document and draft identities
         await inspect();
         hold = false;
@@ -641,7 +647,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         return 'Sculpted Form save/reopen, refined Form CAD worker result, read-only source and stale-reply drain passed';
     } finally {
         window.Worker = Worker;
-        await app.execute('file.new');
+        await newDesign();
     }
 })"#;
 

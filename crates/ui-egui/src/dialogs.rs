@@ -1572,7 +1572,7 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::ExternalSketchCurve { .. } => a & selection::SKETCH_LINES != 0,
         Sel::Vertex { .. } => a & selection::VERTICES != 0,
         Sel::PointCloudPoint { .. } => a & selection::CLOUD_POINTS != 0,
-        Sel::CutFace { .. } => a & selection::CUT_FACES != 0,
+        Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => a & selection::CUT_FACES != 0,
         Sel::Feature { .. } => a & selection::FEATURES != 0,
         // Sketch points go into a sketch command's own inputs (Entities, a base point), so a
         // box selection and a pre-selection reach them the way a click already does.
@@ -5647,6 +5647,8 @@ fn repeatable(d: &Dialog) -> bool {
         Kind::Section { add, .. } => *add,
         // A text just placed: Apply keeps it, and the next click places another (#36875).
         Kind::Text(k) => k.placed(),
+        // One pair of parts after another (#42511).
+        Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) => f.editing.is_none(),
         _ => false,
     }
 }
@@ -6329,6 +6331,8 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         Sel::Face { body, index, point } if inp.places => format!("{body} · face {index} · {}", crate::snap_wake::label(*point)),
         Sel::Face { body, index, .. } => format!("{body} · face {index}"),
         Sel::CutFace { body, .. } => tr!("cut_face.of_body", body = body),
+        Sel::CutEdge { body, .. } => tr!("cut_edge.of_body", body = body),
+        Sel::CutVertex { body, .. } => tr!("cut_vertex.of_body", body = body),
         Sel::Edge { body, index, .. } if matches!(d.kind, Kind::Section { .. }) => {
             let kind = if axis { tr!("section.refs_rim") } else { tr!("Edge") };
             format!("{body} · {kind} {}", index.saturating_add(1))
@@ -9309,9 +9313,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::scenario::publish_rect("dialog:outer", r);
         crate::scenario::publish_target("dialog:card", r);
     }
-    // Endplate Connector's Edit Plate window, beside the dialog.
+    // Companion 2D canvas windows beside Weldments dialogs (Endplate Connector and Frame Member).
     let plate_window = |d: &Dialog| match &d.kind {
         Kind::EndPlate(k) => k.canvas.window_rect,
+        Kind::Frame(m) => m.picker.window_rect,
         _ => None,
     };
     let was = (placed_around, plate_window(&d));
@@ -9322,6 +9327,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             ok = true;
             apply_again = false;
         }
+    }
+    if let Kind::Frame(m) = &mut d.kind {
+        crate::frame_section_picker::show_window(app, ctx, m, &mut d.inputs);
     }
     // The OK and Cancel pair in the view's corner was placed this frame around where the dialog
     // and the window stood last frame: once they move, it takes its place on the next.
@@ -9604,6 +9612,12 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
         }
         if let Kind::Text(k) = &mut d.kind {
             crate::sketch_text::place_next(app, k);
+        }
+        if let Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) = &mut d.kind {
+            f.start_next(&app.session.doc);
+            // The window keeps its last pose while a pick is missing: that of the joint just made
+            // is no preview of the next one.
+            app.preview.clear();
         }
         for input in &mut d.inputs {
             input.items.clear();
@@ -14882,7 +14896,7 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
             solidcraft_engine::doc::profile_selection_indices_lenient(ss, sel).map(|(found, _)| found).unwrap_or_default()
         }
-        ProfileSel::Curves { loops, sides, holes } => loops
+        ProfileSel::Curves { loops, sides, holes, beside } => loops
             .iter()
             .enumerate()
             .flat_map(|(k, l)| {
@@ -14892,7 +14906,8 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
                 let holes = if holes.len() == loops.len() { holes.get(k).cloned().into_iter().collect() } else { Vec::new() };
                 // A loop no region has exactly any more shows what the feature builds from it (#29098),
                 // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides, holes }) {
+                let pick = ProfileSel::Curves { loops: vec![l.clone()], sides, holes, beside: beside.clone() };
+                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &pick) {
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }

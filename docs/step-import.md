@@ -152,6 +152,20 @@ An AP242 Domain Model XML file (`.stpx`, ISO/TS 10303-4442) holds an assembly wi
 
 `flatten`, `body_index`, `split_to_files` and `pmi` don't apply to a STEP XML file. The import keeps no link to the file, and reopening it reads the files again.
 
+### Inspection readings in STEP XML
+
+When an E3 assembly contains inspection evaluations, the import warning identifies the readings left out of the design. For example, `e1` uses `m2` (8.006 mm). A broken link leaves the assembly available and gives a reason in the warning.
+
+The I/O library's `step_xml::read_inspections` also works on a single member without geometry. Its two tables map evaluation UIDs to measurement UIDs and measurement UIDs to numerical lengths in the supplier's unit. Read each member separately. A shared measurement has one entry, even with several evaluations.
+
+| AP242 | Domain Model namespace segment | Supported reading |
+| --- | --- | --- |
+| E2 | `-ed-1` | `ActualCharacteristic` embeds the measurement. The supported projection has one `PropertyValueAssignment` with an inline numerical `PropertyValue` under `MeasuredCharacteristics`. Multiple assignments give an error naming the measurement. |
+| E3 | `ed-3` | `ActualCharacteristic` points by `uidRef` to a `MeasuredCharacteristic` in the data container. Its `MeasuredCharacteristics` is a numerical value. |
+| E4 | `ed-5` | The same reference form as E3. The `ed-4` draft is excluded. |
+
+This read-only profile uses a prefixed `Uos`, unqualified local fields, a single AP242 data container and an explicit local length unit. It checks up to 250,000 elements per member. Duplicate identifiers and missing or external targets fail the inspection read. It does not validate the whole schema, infer inspected items or plans, store inspection data in a design or write XML. Assembly opening remains E3 only.
+
 ## IGES
 
 IGES 5.3 files (`.igs`/`.iges`) open, insert and drop the same way: `crates/kernel-solidcore/src/iges_in.rs` (written from the published specification) restates the file as STEP and the STEP reader reads it, so the feature holds STEP text (unless cadmpeg's IGES decoder is chosen, below). Read: manifold solid B-reps (186) with their shells, faces, loops, edge and vertex lists; trimmed (144) and bounded (143) surfaces, and bare B-spline patches, sewn within their owning group into a solid by their shared edges (an open body when they do not close); groups (402 forms 1, 7, 14 and 15), subfigure definitions (308) and instances (408), retaining names, nesting and placements; lines, circular arcs, ellipses, composite curves, rational B-spline curves; planes (108, 190), cylinders, cones, spheres, tori, rational B-spline surfaces, surfaces of revolution and tabulated cylinders; transformation matrices; units; colours (314 and the predefined numbers); body names (name properties, else labels). Not read yet: ruled and offset surfaces, curves on surfaces given only in parameter space. Export (`file.export` to `.igs`) writes each body as a manifold solid B-rep on the same surfaces a STEP export uses, with its name and colour.
