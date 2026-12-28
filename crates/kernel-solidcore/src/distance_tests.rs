@@ -357,6 +357,59 @@ fn the_pieces_of_a_stitched_hollow_solid_keep_their_voids() {
     }
 }
 
+/// The faces of two solids sewn loose, in several orders. Closed so that they cross they overlap,
+/// though the sewing takes one for a void of the other in some orders: a bar 10 into a block, 25 into
+/// it or through its side at x 0, and a rod through it. A box inside the block is its void, and one
+/// clear of it is a solid beside it, whose volumes are 6000 - 600 and 6000 + 1800 mm³.
+#[test]
+fn loose_faces_that_close_so_that_they_cross_overlap_in_every_order() {
+    let block = |x: f64, long: f64| box_solid(v(x, 5.0, 2.0), v(x + long, 15.0, 8.0)).unwrap();
+    let a = box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, 10.0)).unwrap();
+    let rod = cylinder(v(15.0, 10.0, -5.0), v(0.0, 0.0, 1.0), 4.0, 20.0).unwrap();
+    let faces = |body: &Body| -> Vec<Body> { (0..body.face_count()).map(|f| crate::surfaces::face_sheet(body, f).unwrap()).collect() };
+    for (what, b, volume) in [
+        ("a bar 10 into it", block(20.0, 30.0), None),
+        ("a bar 25 into it", block(5.0, 30.0), None),
+        ("a bar out of its other side", block(-10.0, 30.0), None),
+        ("a rod through it", rod, None),
+        ("a box inside", block(10.0, 10.0), Some(5400.0)),
+        ("a bar clear of it", block(40.0, 30.0), Some(7800.0)),
+    ] {
+        let (of_a, of_b) = (faces(&a), faces(&b));
+        let first_a: Vec<&Body> = of_a.iter().chain(&of_b).collect();
+        let first_b: Vec<&Body> = of_b.iter().chain(&of_a).collect();
+        let back: Vec<&Body> = first_a.iter().rev().copied().collect();
+        // Every fifth face round the list, which takes them all: 12, or 9 with the rod's 3.
+        let mixed: Vec<&Body> = (0..first_a.len()).map(|i| first_a[i * 5 % first_a.len()]).collect();
+        for (order, sheets) in [("the block first", first_a), ("the block last", first_b), ("backwards", back), ("mixed", mixed)] {
+            // As in a feature, whose end checks the body.
+            let sewn = crate::validating(crate::Validation::EachFeature, || crate::stitch(&sheets, 0.0)).0.unwrap();
+            assert_eq!(crate::surfaces::closed_shells(&sewn).unwrap().len(), 2, "{what}, {order}");
+            assert_eq!(pieces_overlap(&sewn, 0.0).unwrap(), volume.is_none(), "{what}, {order}");
+            if let Some(want) = volume {
+                let got = crate::measure_mass(&sewn).unwrap().volume;
+                assert!((got - want).abs() < 1e-6, "{what}, {order}: {got}");
+            }
+        }
+    }
+}
+
+/// A solid is nested in another when it lies in it, on its skin too, or sticks out by a hair: 1e-4
+/// of its end of 60 mm², 0.006 mm³, of 6600 in all. One that sticks out by 0.01, 0.6 mm³, is not,
+/// nor is one of the same size in the same place.
+#[test]
+fn a_solid_is_nested_in_one_it_sticks_out_of_by_a_hair() {
+    let block = box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, 10.0)).unwrap();
+    for (what, x, want) in
+        [("inside", 10.0, true), ("on its skin", 20.0, true), ("a hair out", 20.0001, true), ("0.01 out", 20.01, false), ("beside it", 40.0, false)]
+    {
+        let inner = box_solid(v(x, 5.0, 2.0), v(x + 10.0, 15.0, 8.0)).unwrap();
+        assert_eq!(nested(&block, &inner).unwrap(), want, "{what}");
+        assert_eq!(nested(&inner, &block).unwrap(), want, "{what}, swapped");
+    }
+    assert!(!nested(&block, &block).unwrap());
+}
+
 /// A boolean that misreads solids that only touch hands back one of them whole (#21553). Such a part
 /// is not taken for one the two share: outside where their boxes meet for a block on another's
 /// side, and for a pin in its bore, whose box lies in the plate's, by points of the pin. What the

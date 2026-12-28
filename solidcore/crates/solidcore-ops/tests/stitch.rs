@@ -1215,8 +1215,7 @@ fn floors_on_both_sides_of_a_wall_face_one_way_in_every_order() {
         assert_eq!(sewing(&asked), now, "{names:?}");
         // and without joining them it sews as `stitch` does
         let gathered = gather(&picked).unwrap();
-        let (asked, _) =
-            solidcore_ops::stitch::stitch_at_requested_tolerance(gathered, 1e-6).unwrap();
+        let (asked, _) = stitch_at_requested_tolerance(gathered, 1e-6).unwrap();
         assert_eq!(sewing(&asked), was, "{names:?}");
     }
     assert_eq!((apart, on_a), (8, 8));
@@ -1420,9 +1419,7 @@ fn tube(angle: f64, z: f64, sense: f64) -> Body {
 // Both ends on z = 0 pick out the rim, excluding the longitudinal seam of each wall.
 // Each arc must belong to both faces and together they must cover one circumference.
 fn check_rim(a: &Body, b: &Body, free_rims: usize, angle: f64) {
-    let (body, closed) =
-        solidcore_ops::stitch::stitch_at_requested_tolerance(gather(&[a, b]).unwrap(), 1e-5)
-            .unwrap();
+    let (body, closed) = stitch_at_requested_tolerance(gather(&[a, b]).unwrap(), 1e-5).unwrap();
     assert!(!closed);
     let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{angle}: {check}");

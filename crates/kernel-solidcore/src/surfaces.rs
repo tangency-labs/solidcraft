@@ -615,6 +615,17 @@ pub(crate) fn taken(body: &Body, r: &Brep, picked: &[(usize, bool)]) -> Result<B
     kept_body(body, &Parts::of_body(body, r, picked)?, &faces, Some)
 }
 
+/// The faces of each closed shell of `body`: faces joined by edges ([`Parts::shells`]) none of which
+/// is free.
+pub(crate) fn closed_shells(body: &Body) -> Result<Vec<Vec<usize>>> {
+    let r = body.record();
+    let picked: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, false)).collect();
+    let free: BTreeSet<usize> = r.edges.iter().filter(|e| e.uses.len() == 1).flat_map(|e| e.uses.iter().map(|u| u.face as usize)).collect();
+    let mut shells = Parts::of(r, &picked)?.shells()?;
+    shells.retain(|faces| !faces.iter().any(|f| free.contains(f)));
+    Ok(shells)
+}
+
 /// `parts` as one body made from `body`: part face i is `body`'s face `faces[i]` (Kept), and each
 /// part edge the edge of `body` that `edge` gives (none: an edge with no origin). Its unproved
 /// faces ([`Parts::unchecked`]) are unproved in the body too.

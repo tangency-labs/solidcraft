@@ -8838,14 +8838,14 @@ mod tests {
     /// floor holds the pieces together, and they could face opposite ways. Picked in any order, with
     /// any of the sheets given turned over, both face one way: offset by 1 they lie in one plane. So
     /// too with a second wall on the floor's side x = 0, up to the first, which ties that one to the
-    /// piece it stands on. A Stitch told not to turn any leaves some of these facing opposite ways.
+    /// piece it stands on. The two pieces have the floor's one side and come one after the other, so a
+    /// Stitch told not to turn any leaves them facing one way too, which isn't asked of it.
     ///
     /// Of the 3 sheets' 12 edges, or the 4 sheets' 16, 1 or 3 are joined, which leaves 11 or 13, 10 of
     /// them free. Vertices are the floor's 6 and the walls' upper 2 or 3. The Stitch says once what it
     /// divided and once that it is open, and nothing of the line, whose ends all the sheets share.
     #[test]
     fn a_floor_divided_right_across_faces_one_way_whatever_the_order() {
-        let mut apart = 0;
         for (names, counts, mm2) in [(vec!["Floor", "Wall"], [3, 11, 8, 1, 10], 8700.0), (vec!["Floor", "Wall", "Side"], [4, 13, 9, 1, 10], 9600.0)] {
             for turn in 0..1_usize << names.len() {
                 let mut s = Session::default();
@@ -8887,10 +8887,53 @@ mod tests {
                         let bb = bbox(&s, "Up");
                         let flat = (bb.max.z - bb.min.z).abs() < 1e-9 && (bb.min.z.abs() - 1.0).abs() < 1e-9;
                         assert!(flat || !one_way, "{what}: {bb:?}");
-                        apart += usize::from(!flat);
                         run(&mut s, "edit.undo", json!({}));
                         run(&mut s, "edit.undo", json!({}));
                     }
+                }
+            }
+        }
+    }
+
+    /// The two halves of a floor 100 x 60 as sheets of their own, `Low` below the line y 30 and `High`
+    /// above it, a wall on the line and a side wall that ties it to `Low`: 3 x 3000 + 900 mm².
+    /// Nothing is left to divide. In every order, `High` given either way up, all are one shell and
+    /// the halves face one way, so 1 off them is one plane; sewn as they come, told not to turn
+    /// any, some orders leave them facing opposite ways, 1 above and 1 below.
+    #[test]
+    fn halves_of_a_floor_given_apart_face_one_way_with_divide_faces() {
+        let mut apart = 0;
+        for over in [false, true] {
+            let mut s = Session::default();
+            rectangle(&mut s, "Low", [[0.0; 3], X, Y], 100.0, 30.0);
+            rectangle(&mut s, "High", [[0.0, 30.0, 0.0], X, Y], 100.0, 30.0);
+            standing(&mut s, "Wall", [0.0, 30.0, 0.0], X, 100.0);
+            standing(&mut s, "Side", [0.0; 3], Y, 30.0);
+            if over {
+                run(&mut s, "surface.reverse_normal", json!({"body": "High"}));
+            }
+            let names = ["Low", "High", "Wall", "Side"];
+            for code in 0..256_usize {
+                let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+                if (0..4).any(|i| !order.contains(&i)) {
+                    continue;
+                }
+                let picked = order.map(|i| names[i]);
+                for one_way in [true, false] {
+                    let what = format!("{picked:?}, over {over}, one way {one_way}");
+                    let reply = run(&mut s, "surface.stitch", json!({"bodies": picked, "divide_faces": true, "faces_one_way": one_way}));
+                    let said = reply["warning"].as_str().unwrap_or_default();
+                    assert!(said.contains("(boundary edges: 10)") && !said.contains("divided 1 face"), "{what}: {said}");
+                    assert_eq!(topology(&s, picked[0]), [4, 13, 9, 1, 10], "{what}");
+                    assert!((area(&s, picked[0]) - 9900.0).abs() < 1e-6, "{what}: {}", area(&s, picked[0]));
+                    let up = json!({"body": picked[0], "faces": [[50, 15, 0], [50, 45, 0]], "distance": 1, "body_name": "Up"});
+                    run(&mut s, "surface.offset", up);
+                    let bb = bbox(&s, "Up");
+                    let flat = (bb.max.z - bb.min.z).abs() < 1e-9 && (bb.min.z.abs() - 1.0).abs() < 1e-9;
+                    assert!(flat || !one_way, "{what}: {bb:?}");
+                    apart += usize::from(!flat);
+                    run(&mut s, "edit.undo", json!({}));
+                    run(&mut s, "edit.undo", json!({}));
                 }
             }
         }
@@ -9661,6 +9704,51 @@ mod tests {
                     let got = volume(&s, "Sewn");
                     assert!((got - want).abs() < 1e-6 * want, "{what}: {got} against {want}");
                 }
+            }
+        }
+    }
+
+    /// The faces of the block and of the bar 10 into it, 25 into it or out of its side at x 0,
+    /// both taken apart or one of them, close into solids that cross. Which face comes first decides
+    /// whether the sewing takes one for a void of the other, and up to 0.75.0 it was then sewn without
+    /// a word, a body whose volume can't be measured. Refused in every order, whichever way it is sewn.
+    #[test]
+    fn stitch_refuses_loose_faces_of_solids_that_cross_whatever_the_order() {
+        let crossing = |x: f64, loose: &[&str]| {
+            let mut s = Session::default();
+            for (command, params) in [block_a(), block("B", [x, 5.0, 2.0], [30.0, 10.0, 6.0])] {
+                run(&mut s, command, params);
+            }
+            for name in loose {
+                run(&mut s, "surface.unstitch", json!({"body": name}));
+            }
+            let names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            (s, names)
+        };
+        let refused = |s: &mut Session, names: &[String], how: &Value| {
+            let mut params = json!({"bodies": names, "body_name": "Sewn"});
+            params.as_object_mut().unwrap().extend(how.as_object().unwrap().clone());
+            let before = s.doc.to_json();
+            let e = s.execute("surface.stitch", &params).err().unwrap_or_else(|| panic!("sewn: {params}")).to_string();
+            assert!(e.contains("solids that overlap"), "{params}: {e}");
+            assert_eq!(s.doc.to_json(), before, "left as it was");
+        };
+        for loose in [&["A", "B"][..], &["A"], &["B"]] {
+            let (mut s, names) = crossing(20.0, loose);
+            for divide in [false, true] {
+                for one_way in [true, false] {
+                    refused(&mut s, &names, &json!({"divide_faces": divide, "faces_one_way": one_way}));
+                }
+            }
+            refused(&mut s, &names, &json!({"tolerance": 0.001}));
+        }
+        for x in [20.0, 5.0, -10.0] {
+            let (mut s, names) = crossing(x, &["A", "B"]);
+            assert_eq!(names.len(), 12);
+            // In steps of 5 and 7 round the 12, the faces of the two alternate.
+            for (first, step) in [(0, 11), (6, 1), (0, 5), (3, 7)] {
+                let order: Vec<String> = (0..12).map(|i| names[(first + i * step) % 12].clone()).collect();
+                refused(&mut s, &order, &json!({}));
             }
         }
     }

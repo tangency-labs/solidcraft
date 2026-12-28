@@ -918,22 +918,88 @@ pub fn first_overlap(bodies: &[&Body], tol: f64) -> Result<Option<[usize; 2]>> {
 }
 
 /// Whether two pieces of `body` share material: a solid closed inside another's by a stitch of
-/// loose faces at `tol`. `false` too where they only touch or it could not be worked out, as for
-/// [`first_overlap`].
+/// loose faces at `tol`, or two closed so that they cross ([`shells_cross`]). `false` too where they
+/// only touch or it could not be worked out, as for [`first_overlap`].
 ///
 /// # Errors
 ///
 /// The watch's or the caller's stop.
 pub fn pieces_overlap(body: &Body, tol: f64) -> Result<bool> {
-    let Some(pieces) = solid_pieces(body)? else { return Ok(false) };
-    for [i, j] in crate::ops::overlapping_piece_pairs(&pieces) {
-        if let (Some(a), Some(b)) = (pieces.get(i), pieces.get(j))
+    let pieces = solid_pieces(body)?;
+    let solids = pieces.as_deref().unwrap_or_default();
+    for [i, j] in crate::ops::overlapping_piece_pairs(solids) {
+        if let (Some(a), Some(b)) = (solids.get(i), solids.get(j))
             && share_material(a, b, tol)?
         {
             return Ok(true);
         }
     }
+    decided(shells_cross(body, solids.len(), tol), "a body's closed shells could not be compared")
+}
+
+/// Whether two closed shells of `body` cross, each holding material the other does not. `compared`
+/// is the number of solids it was cut into and those compared: with a shell each there is no more
+/// to find.
+///
+/// The stitch tells by one point of a shell whether it is a void, so of two loose shells that cross
+/// it takes one for the other's void where that point is inside it, which depends on the order of
+/// the faces. The pieces then are one solid, or can't be told. So each shell is taken as a solid of
+/// its own here. One inside the other, if a hair of it is not ([`TOUCH_SHARE`]), is a void.
+fn shells_cross(body: &Body, compared: usize, tol: f64) -> Result<bool> {
+    let shells = crate::surfaces::closed_shells(body)?;
+    if shells.len() < 2 || shells.len() == compared {
+        return Ok(false);
+    }
+    let r = body.record();
+    let mut solids = Vec::with_capacity(shells.len());
+    for faces in &shells {
+        let picked: Vec<(usize, bool)> = faces.iter().map(|f| (*f, false)).collect();
+        // Closed, the faces are a solid, facing inward where they were a void's.
+        let solid = crate::surfaces::taken(body, r, &picked)
+            .and_then(|solid| if signed_volume(&solid)? < 0.0 { crate::repair::turned_over(&solid) } else { Ok(solid) });
+        match solid {
+            Err(e) if stop(&e) => return Err(e),
+            Err(e) => log::debug!("overlap: a closed shell could not be made a solid: {e}"),
+            Ok(solid) => solids.push(solid),
+        }
+    }
+    for [i, j] in crate::ops::overlapping_piece_pairs(&solids) {
+        let (Some(a), Some(b)) = (solids.get(i), solids.get(j)) else { continue };
+        if decided(nested(a, b).map(|nested| !nested), "whether a shell is inside another could not be told")? && share_material(a, b, tol)? {
+            return Ok(true);
+        }
+    }
     Ok(false)
+}
+
+/// Whether one of two solids lies in the other, or all but a hair of it does ([`TOUCH_SHARE`]).
+/// Two of one size are not in each other.
+fn nested(a: &Body, b: &Body) -> Result<bool> {
+    let volume = |of: &Body| crate::measure_mass(of).map(|m| m.volume.abs());
+    let (va, vb) = (volume(a)?, volume(b)?);
+    let (inner, outer, less) = if va < vb { (a, b, va) } else { (b, a, vb) };
+    let hair = TOUCH_SHARE * (va + vb);
+    if (va - vb).abs() <= hair {
+        return Ok(false);
+    }
+    let points = skin_points(inner)?;
+    if surrounds(outer, inner, &points)? {
+        return Ok(true);
+    }
+    let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(inner, outer, crate::BoolOp::Intersect)).0?;
+    Ok(shared.map(|shared| volume(&shared)).transpose()?.is_some_and(|shared| shared >= less - hair))
+}
+
+/// What `found` tells, `false` where it could not be worked out (`what`, logged). Errors only on a
+/// stop.
+fn decided(found: Result<bool>, what: &str) -> Result<bool> {
+    match found {
+        Err(e) if !stop(&e) => {
+            log::debug!("overlap: {what}: {e}");
+            Ok(false)
+        }
+        found => found,
+    }
 }
 
 /// The solids `body` is made of, each with its voids, or `None` where they can't be told. Errors
@@ -974,7 +1040,7 @@ fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
     solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
     let mut groups: Vec<Vec<usize>> = solids.iter().map(|&(k, _)| vec![k]).collect();
     for (k, (_, void)) in voids {
-        let points: Vec<Vec3> = void.area_samples(void.size().max(1e-6) / 4.0, 64)?.points.iter().map(|p| Vec3::from(p.point)).collect();
+        let points = skin_points(void)?;
         let mut around = None;
         for (group, (_, (_, solid))) in groups.iter_mut().zip(&solids) {
             if surrounds(solid, void, &points)? {
@@ -995,6 +1061,11 @@ fn signed_volume(piece: &Body) -> Result<f64> {
         Err(e) if !stop(&e) => Ok(-crate::repair::turned_over(piece)?.validated_volume()?),
         volume => volume,
     }
+}
+
+/// Points taken on the faces of `shell`, for [`surrounds`].
+fn skin_points(shell: &Body) -> Result<Vec<Vec3>> {
+    Ok(shell.area_samples(shell.size().max(1e-6) / 4.0, 64)?.points.iter().map(|p| Vec3::from(p.point)).collect())
 }
 
 /// Whether the shell of `void`, on which `points` lie, is in the material of `solid`: it may touch
