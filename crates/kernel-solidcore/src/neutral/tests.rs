@@ -614,6 +614,10 @@ fn wires_that_cannot_be_read_are_refused_by_name() {
     };
     refusal("edges alone", &|m| faceless(m, model::BodyKind::Wire), "a body of edges or points alone");
     refusal("a point alone", &|m| faceless(m, model::BodyKind::General), "a body of edges or points alone");
+    // Its body gone, the region of the wire or of the point is listed by none.
+    refusal("a wire in no body", &|m| m.bodies.retain(|b| b.kind != model::BodyKind::Wire), "is in no body");
+    refusal("a wire in no body, by its name", &|m| m.bodies.retain(|b| b.kind != model::BodyKind::Wire), "wire edge ");
+    refusal("a point in no body", &|m| m.bodies.retain(|b| b.kind != model::BodyKind::General), "free vertex ");
     // The wire shell is the second written, the free vertex's the third.
     let twice = |m: &mut model::Model| {
         let e = m.shells[1].wire_edges[0].clone();

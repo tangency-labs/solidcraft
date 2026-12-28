@@ -73,6 +73,14 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
     if record.faces.is_empty() {
         return Err(refused("a body of edges or points alone, and a body here has at least one face"));
     }
+    for s in &given.model.shells {
+        if let Some(e) = s.wire_edges.iter().find(|e| !used.wire_edges.contains(e.as_str())) {
+            return Err(refused(format!("wire edge {e} is in no body")));
+        }
+        if let Some(v) = s.free_vertices.iter().find(|v| !used.free_vertices.contains(v.as_str())) {
+            return Err(refused(format!("free vertex {v} is in no body")));
+        }
+    }
     let of_faces = originals(&given.faces, &r.ids.faces, "face")?;
     let of_edges = originals(&given.edges, &r.ids.edges, "edge")?;
     let from = faces;
