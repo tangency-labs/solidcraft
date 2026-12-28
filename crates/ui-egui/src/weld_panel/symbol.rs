@@ -36,7 +36,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
             }
             WeldType::Butt => {
                 if state.partial_penetration {
-                    size.insert("s".into(), number(&state.size.s, "penetration is not a number")?);
+                    size.insert("s".into(), number(state.depth_text(), "penetration is not a number")?);
                 }
             }
             // a hole not filled full: its depth of filling, an empty box the basic one it is built with
@@ -129,6 +129,17 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         face2: Some(face_name(state.face2).into()),
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
+        // (that there are several depths goes in the tail)
+        depths: state
+            .depths
+            .iter()
+            .filter(|_| state.depths_shown())
+            .filter_map(|[at, depth]| {
+                // (an empty place is the weld's start, as it is sent)
+                let at = if at.trim().is_empty() { Some(0.0) } else { state.mm(at) };
+                Some(solidcraft_engine::doc::weld::DepthAt { at: at?, depth: state.mm(depth)? })
+            })
+            .collect(),
         // a From/To short of the whole path: it takes the all-around circle off
         extent: state
             .mm(&state.extent_length)

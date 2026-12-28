@@ -27,8 +27,8 @@
 //!
 //! # Not covered
 //!
-//! A section that changes along the joint is refused naming the toe edge where it changes (Q217
-//! builds some with a notice later). A toe that closes on itself (a box section's) is built by
+//! A section that changes along the joint is refused here, naming the toe edge where it changes; on a flange
+//! [`bent_groove_by_faces`] builds it (W25), round a bend nothing does. A toe that closes on itself (a box section's) is built by
 //! [`hollow_groove_weld`] only, a round tube's by [`crate::weld_groove_revolved`]; a toe edge that is
 //! no line or arc (a free curve, Q200) is not built yet. A J or U face on a flange (a cylinder
 //! along the line) gives no section here. A curved T joint takes the stem first (the plate first
@@ -47,6 +47,11 @@ use crate::weld_groove::{
     ALLOWANCE, GrooveRefusal, JointPart, MARK_HEIGHT, Seam, WeldNote, apart, ends, lowest, near, reversed, same_walls, weld_note, zone_tolerance,
 };
 use crate::weld_groove_revolved::seg;
+
+mod by_faces;
+mod free_curve;
+
+pub(crate) use by_faces::bent_groove_by_faces;
 
 /// One part's side of a joint of lines and arcs.
 #[derive(Debug, Clone, Copy)]
@@ -299,6 +304,11 @@ pub(crate) fn bent_back_run(picks: [&BentPick<'_>; 2]) -> Result<Option<Option<B
 /// The section across the toe of the joint of `picks`, the same all along it ([`bent_groove_weld`]);
 /// `hollow`: across the walls of a hollow section's end ([`hollow_section`]).
 fn toe_section(picks: [&BentPick<'_>; 2], hollow: bool) -> Result<ToeSection> {
+    toe_section_on(picks, hollow, None)
+}
+
+/// [`toe_section`] on the toe edges `on` only, where given: groove faces beside other edges are then let be.
+fn toe_section_on(picks: [&BentPick<'_>; 2], hollow: bool, on: Option<Vec<Toe>>) -> Result<ToeSection> {
     let parts = [JointPart::Left, JointPart::Right];
     if through(picks[0]) {
         return Err(GrooveRefusal::Invalid("a curved T joint takes the stem first and the through part second").into());
@@ -400,7 +410,7 @@ fn toe_section(picks: [&BentPick<'_>; 2], hollow: bool) -> Result<ToeSection> {
     }
     // every groove face gives a wall somewhere
     for ((pick, part), i) in picks.into_iter().zip(parts).zip(0..) {
-        if let Some(&face) = pick.faces.iter().find(|f| !sections.iter().any(|s| s.faces[i].contains(f))) {
+        if let Some(&face) = pick.faces.iter().find(|f| whole_toe && !sections.iter().any(|s| s.faces[i].contains(f))) {
             return Err(GrooveRefusal::PicksNotOneChain { part, face }.into());
         }
     }

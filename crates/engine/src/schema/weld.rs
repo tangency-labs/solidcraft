@@ -99,6 +99,16 @@ mod tests {
             assert!(saved(json!({"weld_type":"fillet","spans":row,"sections":sections})).is_err(), "{sections}");
         }
         assert!(saved(json!({"weld_type":"fillet","sections":[{"number":1,"skip":true}]})).is_err());
+        // a partial butt weld's depths along the joint (W25): the first is its size s, over four times each change
+        let deep = |s: &str, end: &str| {
+            let depths = json!([{"at":0,"depth":"8 mm"},{"at":end,"depth":4}]);
+            saved(json!({"weld_type":"butt","penetration":"partial","size":{"s":s},"depths":depths}))
+        };
+        let depths = deep("8", "1.6 cm").unwrap().depths;
+        assert_eq!(depths.iter().map(|d| (d.at, d.depth)).collect::<Vec<_>>(), [(0., 8.), (16., 4.)]);
+        assert!(deep("8", "10 mm").is_err_and(|e| e.to_string().contains("needs 16.00 mm")));
+        assert!(deep("6", "20 mm").is_err());
+        assert!(saved(json!({"weld_type":"fillet","depths":[{"at":0,"depth":3},{"at":50,"depth":4}]})).is_err());
     }
     /// A fillet weld's face set on each half (#24180 W23): `face2` and size `h2` are saved.
     #[test]
@@ -145,6 +155,7 @@ mod tests {
                 "corners",
                 "corners_at",
                 "density",
+                "depths",
                 "different_halves",
                 "ends",
                 "extent",
@@ -1590,6 +1601,15 @@ pub struct WeldSpansParams {
     pub pitch_mm: LengthExpr,
 }
 
+/// The depth of a partial penetration butt weld at one place along its joint.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldDepthParams {
+    /// Where, from the weld's start (length expression).
+    pub at: LengthExpr,
+    /// How deep the weld is there (length expression).
+    pub depth: LengthExpr,
+}
 /// One length of an intermittent row set on its own; start and length accept length expressions
 /// in mm, the start from the path's start.
 #[derive(Debug, Deserialize, JsonSchema)]

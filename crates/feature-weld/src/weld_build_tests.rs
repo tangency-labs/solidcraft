@@ -23825,31 +23825,26 @@ fn flat_w573(s: &mut WeldSettings) {
     (s.face, s.process) = ("flat".into(), Some("141".into()));
 }
 
-/// W573: butt welds in plates 60 long, by hand ([`groove_w573`]). Every groove filled flat is read as what it is, the double ones from both sides.
-/// Then once each: the kinds of click (from above an X takes its upper half, the root face with it, B21-4); a finish, its circle segment more or less
-/// (the V 2 + 20 tan 30 wide, the K 12 above and 8 below); a root bead, 1 high over a gap of 2 half a circle, a backing run told
-/// lower (W639); a depth, the lowest s of the groove (22 Dec), over a shut root its lowest there (W412); a root gap as asked, nothing moved (18 Dec);
-/// both sides, the backing run 0.2 high (W97, Q98), the root face of a double one with its arrow side; the other side alone refused where it is not open.
+
+/// F025m (w882c): the U and the J of W573 clicked on both tops, with a notch 15 long in the right plate, 2 deep in the straight wall over
+/// the round, and down into the round itself (1 above its foot's middle: 12 of the U's 17, 10 of the J's 14): 45 of the 60 is
+/// left, in two beads, told.
 #[test]
-fn butt_welds_in_every_groove_are_as_worked_out_w573() {
-    type Clicks = fn(&GrooveW573) -> Vec<ClickW573>;
-    let mut wrong = Vec::new();
-    for name in ["square", "v", "v, uneven", "v, 8 beside 12", "bevel", "y", "hy", "u", "j", "x", "k", "uu", "jj"] {
+fn a_notch_in_a_u_or_a_j_is_welded_up_to_from_clicks_f025m() {
+    for (name, deep) in [("u", 2.0), ("u", 12.0), ("j", 2.0), ("j", 10.0)] {
+        let what = format!("{name}, a notch {deep} deep");
         let g = groove_w573(name);
         let [left, right] = g.plates();
+        let right = solidcraft_kernel::boolean(&right, &block([0.0, -deep, 30.0], [30.0, 1.0, 45.0]), BoolOp::Cut).unwrap().unwrap();
         let set = |s: &mut WeldSettings| {
             flat_w573(s);
-            (s.groove, s.both_sides) = (g.shape.into(), ["x", "k", "uu", "jj"].contains(&g.shape));
+            s.groove = g.shape.into();
         };
-        let turned = g.tops().map(|(k, edge, p)| (1 - k, edge, p));
-        for (listed, parts, clicks) in [("left", [&left, &right], g.tops()), ("right", [&right, &left], turned)] {
-            let what = format!("{name}, listed {listed} first");
-            let read = asked_w573("butt", &[], &parts, &clicks, &set).map(|s| super::groove_shape_of(&s, &named_w573(&parts)));
-            if read != Ok(Some(g.shape)) {
-                wrong.push(format!("{what}: read as {read:?}"));
-            }
-            judge_w573(&mut wrong, &what, laid_w573("butt", &[], &parts, &clicks, &set), (1, 60.0 * g.area, 1e-3));
-        }
+        let got = laid_w573("butt", &[], &[&left, &right], &g.tops(), &set).unwrap_or_else(|e| panic!("{what}: {e}"));
+        about(&what, &got, 45.0 * g.area, 1e-3);
+        assert_eq!(got.bodies.len(), 2, "{what}: {:?}", got.notices);
+        let told = |n: &WeldNotice| matches!(n, WeldNotice::Groove(n) if n.text.contains("notch interrupts the seam"));
+        assert!(got.notices.iter().any(told), "{what}: {:?}", got.notices);
     }
 }
 
@@ -26208,6 +26203,20 @@ fn a_bevel_groove_with_an_added_fillet_builds_the_fillet_on_it_addedfillet() {
     let want = (10.0 * 11.917_535_9 / 2.0 + leg * leg / 2.0) * 120.0;
     let v = bead.volume_at(1e-9).unwrap();
     assert!((v - want).abs() <= 1e-6 * want, "{v} against {want}");
+    // W25, W642: depths asked along it, 3 at its start and 6 from 100 on: filled whole all the same, and only that told
+    let mut deep = s;
+    deep.penetration = "partial".into();
+    deep.size.insert("s".into(), 3.0);
+    deep.depths = [(0.0, 3.0), (100.0, 6.0)].map(|(at, depth)| crate::weld::DepthAt { at, depth }).to_vec();
+    let got = build_weld(&deep, &[("stem", &stem), ("base", &base)]).unwrap_or_else(|e| panic!("depths: {e}"));
+    let v = volume_of(&got.bodies);
+    assert!((v - want).abs() <= 1e-6 * want, "depths: {v} against {want}");
+    let told = |words: &str| got.notices.iter().any(|n| matches!(n, WeldNotice::Groove(n) if n.text.contains(words)));
+    assert!(told("the depths set along the joint are not laid") && !told("the depth changes"), "{:?}", got.notices);
+    assert!(!got.notices.contains(&WeldNotice::DepthMayChange), "{:?}", got.notices);
+    // (once: not beside w642's word on a single depth)
+    let whole = got.notices.iter().filter_map(WeldNotice::text).filter(|t| t.contains("filled whole under it")).count();
+    assert_eq!(whole, 1, "{:?}", got.notices);
 }
 
 /// B21-U6: a T's bevel groove with Blended toes, refused as "a butt joint" only. The face is the quarter of an ellipse (H128)

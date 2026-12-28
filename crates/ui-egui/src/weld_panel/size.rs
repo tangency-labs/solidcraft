@@ -226,9 +226,19 @@ fn penetration(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     let options = [tr!("ui.weld.penetration.full"), tr!("ui.weld.penetration.partial")];
     render(
         sink,
-        [Field::segments("penetration", if state.weld_type == WeldType::Plug { "Depth" } else { "Penetration" }, &mut selected, &options, &[])],
+        [
+            Field::action("depths_more", tr!("ui.weld.depths.more"), true, &mut more),
+            Field::action("depths_fewer", tr!("ui.weld.depths.fewer"), last > 1, &mut fewer),
+            Field::hint("depths_hint", tr!("ui.weld.depths.hint")),
+        ],
     );
-    state.partial_penetration = selected == 1;
+    if more && let [.., [from, depth], [to, _]] = state.depths.as_slice() {
+        let half = state.mm(from).zip(state.mm(to)).map(|(from, to)| state.shown((from + to) / 2.0));
+        let place = [half.unwrap_or_else(|| from.clone()), depth.clone()];
+        state.depths.insert(last, place);
+    } else if fewer && last > 1 {
+        state.depths.remove(last - 1);
+    }
 }
 
 /// A surfacing layer is one smooth layer, or rows laid side by side.
@@ -402,6 +412,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 }
             }
             WeldType::Butt => {
+                depths(sink, state);
                 render(
                     sink,
                     [Field::hint("groove_from_parts", "The bead fills the groove as the plates are modelled: bevel the plates to change its shape.")],

@@ -241,6 +241,11 @@ pub struct WeldPanelState {
     pub symbol_standard: String,
     pub groove: usize,
     pub partial_penetration: bool,
+    /// The depths of a partial butt weld at places along its joint, each its place and its depth as typed
+    /// (W25). Empty: one depth, the size `s`.
+    pub depths: Vec<[String; 2]>,
+    /// The weld previewed may have such depths, as its builder tells it.
+    pub depth_may_change: bool,
     pub root: usize,
     pub root_gap: String,
     pub add_fillet: bool,
@@ -519,6 +524,8 @@ impl Default for WeldPanelState {
             symbol_standard: "iso2553_2019_a".into(),
             groove: 1,
             partial_penetration: false,
+            depths: Vec::new(),
+            depth_may_change: false,
             root: 0,
             root_gap: String::new(),
             add_fillet: false,
@@ -1185,7 +1192,10 @@ impl WeldPanelState {
                     letters.push("o");
                 }
                 if self.partial_penetration {
-                    letters.push("s");
+                    // (with depths along the joint each has a box of its own)
+                    if !self.depths_shown() || self.depths.is_empty() {
+                        letters.push("s");
+                    }
                 } else if self.floating {
                     // a floating groove has no plates: their thickness is its depth
                     letters.push("t");

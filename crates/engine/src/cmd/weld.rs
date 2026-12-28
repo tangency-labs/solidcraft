@@ -772,6 +772,14 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
             }
         }
     }
+    if let Some(depths) = raw.get_mut("depths").and_then(Value::as_array_mut) {
+        for place in depths {
+            for key in ["at", "depth"] {
+                let value = length(s, cmd, &req_expr(cmd, place, key)?)?;
+                place[key] = serde_json::json!(value);
+            }
+        }
+    }
     if raw.contains_key("density") {
         let expr = req_expr(cmd, p, "density")?;
         let value = s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?;

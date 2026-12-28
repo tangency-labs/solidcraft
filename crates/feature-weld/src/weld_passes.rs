@@ -30,6 +30,11 @@
 //! the kernel's boolean cannot cut a pass to, each pass shrinks to the root along the end as the weld
 //! itself does ([`sweep_smooth`]).
 //!
+//! A groove whose walls drift along the joint, by more than the 0.1 mm a bead is built to (up to there its passes
+//! are straight, in the section half way), is laid out at the places its bead is lofted through, in the
+//! layout its widest and thickest place asks for, and each pass goes straight from its section at one to its
+//! section at the next (`drifting`).
+//!
 //! # Passes by themselves
 //!
 //! A weld taller than one pass can lay is laid in passes without being asked (12 Dec):
@@ -285,8 +290,8 @@ impl Section {
     /// # Errors
     /// [`PassRefusal::Placement`] for a frame the kernel cannot place; [`PassRefusal::Invalid`]
     /// for a weld with no extent, or one whose section is not the same all along (its volume is
-    /// not the section's area times its length: it does not run straight along the frame); the
-    /// kernel's errors otherwise.
+    /// not the section's area times its length, or its section a quarter of the way in from an end is
+    /// another one: it does not run straight along the frame); the kernel's errors otherwise.
     pub fn straight(weld: &Body, frame: &Plane) -> Result<Self> {
         let w = in_frame(weld, frame)?;
         let bb = w.exact_bounds()?;
@@ -307,7 +312,10 @@ impl Section {
         // (a bead the kernel fits is held to the weld's fit tolerance: 2e-5 of it measured on a
         // ring round a stud; tapered or rounded ends take a far larger share)
         let fit = 1e-4 * volume.abs().max(1e-9);
-        if (area * (z1 - z0) - volume).abs() <= fit {
+        // the middle's section a quarter of the way in from each end too: a bead that widens evenly from end
+        // to end has the volume of its middle section as well (W25)
+        let same_along = || [0.25, 0.75].iter().all(|k| section.same_at(weld, (z0 + (z1 - z0) * k) - mid, area));
+        if (area * (z1 - z0) - volume).abs() <= fit && same_along() {
             return Ok(section);
         }
         if let Some(run) = section.rounded_run(weld, area, volume) {
@@ -317,10 +325,7 @@ impl Section {
         // tapered or rounded ends: less than the middle's section all along, and that section
         // the same a quarter of the way in from each end; each pass is then cut to the weld
         // (not a bead that turns a corner at its end: cut to this section, what runs on there would be lost, W964)
-        if volume < area * (z1 - z0) - fit
-            && [0.25, 0.75].iter().all(|k| section.same_at(weld, (z0 + (z1 - z0) * k) - mid, area))
-            && section.keeps(weld)
-        {
+        if volume < area * (z1 - z0) - fit && same_along() && section.keeps(weld) {
             section.run = Run::Straight { from: z0 - mid, to: z1 - mid, trim: Some(Box::new(weld.clone())) };
             return Ok(section);
         }

@@ -549,6 +549,7 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.steps = built.steps.iter().map(|one| worded(&one.size)).collect();
             state.panel.path_told(built.path_length);
             state.panel.no_path = !built.beads.is_empty() && built.path_length.is_none();
+            state.panel.depth_may_change = built.notices.contains(&solidcraft_engine::doc::weld_build::WeldNotice::DepthMayChange);
             state.panel.keep_what_a_fill_has();
             state.panel.path_run = built.path_run;
             state.panel.fit_typed_count();
@@ -1586,7 +1587,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         ("z1", &p.size.z1),
         ("z2", &p.size.z2),
         ("h", &p.size.h),
-        ("s", &p.size.s),
+        ("s", p.depth_text()),
         ("d", &p.size.d),
         ("n", &p.size.n),
         ("l", &p.size.l),
@@ -2132,6 +2133,7 @@ fn opened_on(app: &SolveApp, id: u64) -> Option<Dialog> {
     p.ends = ["square", "tapered", "rounded"].iter().position(|e| *e == s.ends).unwrap_or(p.ends);
     p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
     p.sections = s.sections.clone();
+    p.depths = s.depths.iter().map(|d| [d.at, d.depth].map(|mm| p.shown(mm))).collect();
     if let Some(process) = &s.process {
         p.process = process.clone();
     }

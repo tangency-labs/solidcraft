@@ -129,6 +129,42 @@ pub struct WeldSpans {
     pub length_mm: f64,
     pub pitch_mm: f64,
 }
+/// The depth a partial penetration butt weld has at one place along its joint (W25).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepthAt {
+    /// Where, in millimetres from the weld's start, as From/To's start.
+    pub at: f64,
+    /// How deep the weld is there (mm), as the size `s`.
+    pub depth: f64,
+}
+/// How much longer the run between two depths is than the change between them, at least: AWS D1.1:2025 4.9.2,
+/// a groove weld's transition in depth to zero over a distance not less than four times its depth. Taken for
+/// any change of depth, and for ISO documents too, which give none.
+const DEPTH_RUN: f64 = 4.0;
+/// Whether `depths` run from place to place along a weld whose size `s` is `first`, none of them too steeply
+/// ([`DEPTH_RUN`]).
+fn depths_valid(depths: &[DepthAt], first: Option<f64>) -> Result<(), String> {
+    let within = |d: &DepthAt| d.at.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&d.at) && dimension(d.depth);
+    if depths.len() < 2 || !depths.iter().all(within) || depths.windows(2).any(|pair| matches!(pair, [a, b] if b.at <= a.at)) {
+        return Err("depths along a weld are at two places or more, each farther from its start than the one before, and over 0".into());
+    }
+    if depths.first().map(|d| d.depth) != first {
+        return Err("the size s of a weld with depths along it is the first one".into());
+    }
+    for pair in depths.windows(2) {
+        let [a, b] = pair else { continue };
+        let (change, run) = ((a.depth - b.depth).abs(), b.at - a.at);
+        // (rounded lengths from a design in inches meet the limit)
+        if DEPTH_RUN * change > run + 1e-6 {
+            let needed = DEPTH_RUN * change;
+            return Err(format!(
+                "the depth changes by {change:.2} mm in {run:.2} mm: it needs {needed:.2} mm, four times the change (AWS D1.1:2025 4.9.2)"
+            ));
+        }
+    }
+    Ok(())
+}
 impl WeldSpans {
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=10000).contains(&self.count) || ![self.length_mm, self.pitch_mm].into_iter().all(|v| v.is_finite() && v > 0.) {
@@ -613,6 +649,11 @@ pub struct WeldSettings {
     /// the file when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<WeldSection>,
+    /// The depths of a partial penetration butt weld between plates at places along its joint, in order from
+    /// the weld's start, straight from one to the next (W25): the first is the size `s` too, and it stays the
+    /// same before the first place and after the last. Left out of the file when empty: one depth, `s`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depths: Vec<DepthAt>,
     /// A floating weld's path (T79): sketch curves in place of picks on parts. Left out of the
     /// file when none.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -717,6 +758,7 @@ impl Default for WeldSettings {
             other_side: None,
             extent: None,
             sections: Vec::new(),
+            depths: Vec::new(),
             path: None,
             angle: None,
             root_face: None,
@@ -743,9 +785,17 @@ impl WeldSettings {
             face: o.face.clone(),
             size_by_leg: o.size_by_leg,
             size: o.size.clone(),
-            // a face set on each half (W23) is the arrow side's own
-            face2: None,
-            different_halves: false,
+            blend_toes: o.blend_toes,
+            spans: o.spans.clone().unwrap_or_else(|| self.spans.clone()),
+            // (only the same weld on both sides is staggered)
+            staggered: false,
+            // the row's lengths set or left out on this side (a one-sided weld's row is its own)
+            sections: self.sections.iter().filter(|e| e.other_side).map(|e| WeldSection { other_side: false, ..e.clone() }).collect(),
+            // (its one depth is its own size `s`)
+            depths: Vec::new(),
+            // a face set on each half (W23) is each side's own
+            face2: o.face2.clone(),
+            different_halves: o.face2.is_some(),
             both_sides: false,
             side: "other".into(),
             other_side: None,
@@ -807,6 +857,8 @@ impl WeldSettings {
             self.position.as_deref(),
             self.filler.as_deref(),
             wps.as_deref(),
+            // (the symbol has the first depth: AWS A2.4:2012 6.11.4 sends the rest to a detail)
+            (!self.depths.is_empty()).then_some("see detail"),
             self.tail_text.as_deref(),
         ]
         .into_iter()
@@ -1177,6 +1229,12 @@ impl WeldSettings {
         }
         if self.weld_type == "butt" && (self.penetration == "partial") != self.size.contains_key("s") {
             return Err("partial penetration requires s; full penetration omits s".into());
+        }
+        if !self.depths.is_empty() {
+            if self.weld_type != "butt" || self.penetration != "partial" || self.path.is_some() {
+                return Err("depths along the joint belong to a partial penetration butt weld between two parts".into());
+            }
+            depths_valid(&self.depths, self.size.get("s").copied())?;
         }
         if self.weld_type == "plug" && self.penetration == "partial" && !self.size.contains_key("s") {
             return Err("a partly filled plug requires s, its depth of filling".into());

@@ -2053,6 +2053,13 @@ fn weld_tack_modes_and_butt_choices_save_only_applicable_dimensions() {
     assert!(params(&dialog).unwrap()["size"].get("s").is_none());
     dialog.panel.partial_penetration = true;
     assert_eq!(params(&dialog).unwrap()["size"]["s"], "2");
+    // depths along the joint (W25): sent as typed, the first as size s, whose own box goes
+    assert!(params(&dialog).unwrap().get("depths").is_none());
+    dialog.panel.depths = vec![["".into(), "6".into()], ["60".into(), "3".into()]];
+    let p = params(&dialog).unwrap();
+    assert_eq!((&p["depths"], &p["size"]["s"]), (&json!([{"at":"0","depth":"6"},{"at":"60","depth":"3"}]), &json!("6")));
+    assert!(!dialog.panel.size_letters().contains(&"s"));
+    dialog.panel.depths.clear();
     for (groove, supported) in (0..9).map(|i| (i, true)) {
         dialog.panel.groove = groove;
         let p = params(&dialog).unwrap();

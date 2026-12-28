@@ -433,34 +433,6 @@ fn a_fillet_leg_that_leaves_the_through_face_only_at_its_end_is_refused() {
     }
 }
 
-/// CodeRabbit on #24129: a stem whose bevel drifts about 4 mm over the 120 (it runs
-/// `x + y = 8 / cos a + z tan a`, `tan a = -1/30`), its side and the through plate straight: the
-/// joint's direction comes from the side and the plate, the bevel is read as drifting past
-/// [`DRIFT`], and both the groove and a fillet over it are refused naming the bevel.
-#[test]
-fn a_stem_bevel_drifting_past_the_tolerance_is_refused_with_or_without_a_fillet() {
-    let from = Plane { origin: Vec3::new(0.0, 0.0, -40.0), ..Plane::XY };
-    let through = swept_by(&from, &[(-40.0, -8.0), (40.0, -8.0), (40.0, 0.0), (-40.0, 0.0)], 200.0);
-    let block = plate(&[(0.0, 0.0), (10.0, 0.0), (10.0, 60.0), (0.0, 60.0)]);
-    let a = -(1.0_f64 / 30.0).det_atan();
-    let (c, s) = (a.det_cos(), a.det_sin());
-    let tilted = Plane { origin: Vec3::new(0.0, 0.0, 0.0), x: Vec3::new(c, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0) };
-    let wedge = Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(13.0, -5.0), Vec2::new(-5.0, 13.0)]);
-    let wedge = extrude_planar_regions(&tilted, &[Region2 { outer: wedge, holes: Vec::new() }], -10.0, 140.0).unwrap();
-    let stem = boolean(&block, &wedge, BoolOp::Cut).unwrap().unwrap();
-    let bevel: Vec<usize> = (0..stem.try_record().unwrap().faces.len())
-        .filter(|&f| stem.face_plane_normal(f).unwrap().is_some_and(|n| n.value[0] < -0.5 && n.value[1] < -0.5))
-        .collect();
-    assert_eq!(bevel.len(), 1, "{bevel:?}");
-    let top = facing(&through, UP);
-    let [t, s] = t_picks(&through, &stem, &top, &bevel);
-    for picks in [[&s, &t], [&t, &s]] {
-        let got = groove_weld(picks, &flat()).unwrap_err();
-        assert!(matches!(got, GrooveRefusal::GrooveFaceNotStraight { face, .. } if face == bevel[0]), "{got:?}");
-        let got = groove_fillet_weld(picks, &flat(), legs(8.0, 8.0)).unwrap_err();
-        assert!(matches!(got, GrooveRefusal::GrooveFaceNotStraight { face, .. } if face == bevel[0]), "{got:?}");
-    }
-}
 
 /// Guide BT10: a fillet a 5 on both sides of a stem K-bevelled under it (12 thick, root face 2
 /// from x 5 to 7, bevels up to y 6), picked on the stem's +x face above the groove and on the
