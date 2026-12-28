@@ -23,7 +23,7 @@ use crate::{EngineError, Result, Session};
 /// The working folder of the app's Assistant: an empty folder of SolidCraft's own, so an agent's
 /// own file tools (where it has them) see nothing of the user's.
 pub fn assistant_dir() -> PathBuf {
-    data_dir().map(|d| d.join("agent-chat").join("work")).unwrap_or_else(|| std::env::temp_dir().join("solidcraft-agent-chat"))
+    data_dir().map(|d| d.join("agent-chat").join("work")).unwrap_or_else(|| solidcraft_io::vfs::temp_dir().join("solidcraft-agent-chat"))
 }
 
 /// The folders an agent was given, those the program adds itself first ([`assistant_dir`], given with

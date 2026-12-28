@@ -1434,7 +1434,8 @@ impl PluginHost for SolidCraftHost {
                 // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
                 // write, new folder and removal there is refused by the scope itself.
                 let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
-                let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
+                // A person picked these folders: one that a link has taken to a network share since is left out.
+                let own = solidcraft_io::vfs::PathScope::of_agent([], folders.iter().cloned()).without_hidden().with_read_only(read_only);
                 let scope = match solidcraft_io::vfs::current_scope() {
                     Some(caller) => own.intersect(&caller),
                     None => own,

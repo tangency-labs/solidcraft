@@ -337,7 +337,8 @@ before anything connects. A path on a mapped drive names no server: the drive is
 make Windows connect to its server, and the path is refused after that when it leads outside your
 folders. A folder the server itself links elsewhere (a junction on the NAS) can't be told
 from an ordinary one, so name only folders whose contents you trust. A folder on a local drive that
-is a link to a share doesn't open the share: name the network folder itself. SolidCraft's own folders (recovery, scratch and the Assistant's working folder) open no
+is a link to a share doesn't open the share, and neither does a folder on one share that is a link
+to another: name the network folder itself. SolidCraft's own folders (recovery, scratch and the Assistant's working folder) open no
 share either: to use one, name the folder above it. `file.locks` and `where_used`
 keep to the network rule for files that a design names as well: with a `\\server\share` path they also
 need that server allowed under Preferences › General › Network locations, or the mapped drive's spelling.
@@ -349,7 +350,8 @@ a new file must go into a folder that exists (a missing folder inside an allowed
 `//server/share`, `\\?\UNC\…`, `\??\…`, `\\.\…`), drive-relative paths (`C:file`), a `:` in a
 file name (alternate data streams), reserved device names with any extension (`NUL`, `CON`,
 `COM1.txt`, …) and short 8.3 names (`PROGRA~1`) are refused before any file system call, and the
-resolved path is checked again, so a link or junction that leads to a share is refused too, unless it ends in a folder you named there. This
+resolved path is checked again, so a link or junction that leads to a share is refused too, unless it ends in a folder you named there. Finding out
+where a link leads can make Windows connect to that server before the path is refused. This
 includes a `sketch.text` font given as a file path and the font file a design's text names when
 the design is opened, and a font with a `\\server\share` path also needs that server allowed under
 Preferences › General › Network locations; installed fonts named by family still work. Font reads, and only those,

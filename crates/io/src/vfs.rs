@@ -487,13 +487,18 @@ fn leads_elsewhere(given: &std::path::Path, now: &std::path::Path) -> bool {
     given.to_str().is_some_and(|g| g.starts_with(r"\\?\")) && (on_share(given) || on_share(now)) && one_share_spelling(given.to_path_buf()) != now
 }
 
-/// Whether `given`, a folder as it was typed or picked, leads by a link to `now` on a network share,
-/// `root` being where the drive `given` starts at resolves to. A mapped drive is on its share itself,
-/// so a folder on it leads there as it should; a link on another drive says nothing of a share.
+/// Whether `given`, a folder as it was typed or picked, leads by a link to `now` on a network share it
+/// does not say, `root` being where the drive `given` starts at resolves to. A mapped drive is on its
+/// share itself, so a folder on it leads there as it should; a link on another drive says nothing of a
+/// share. A folder named by its share stays on that one: a link on the share is its server's to make,
+/// and leads to another share, or to a local drive, against what the person wrote.
 fn links_to_a_share(given: &std::path::Path, root: Option<&std::path::Path>, now: &std::path::Path) -> bool {
     let share = |p: &std::path::Path| p.to_str().and_then(share_of).map(|(server, share, _)| (folded(&server), folded(&share)));
     let there = share(now);
-    there.is_some() && share(given).is_none() && root.and_then(share) != there
+    match share(given) {
+        Some(named) => there != Some(named),
+        None => there.is_some() && root.and_then(share) != there,
+    }
 }
 
 /// The name of a server or a share with its letters' case taken off, as Windows compares such names:
@@ -731,9 +736,9 @@ impl PathScope {
 
     /// Confine file access to `roots` (resolved now). A folder that can't be resolved is left out
     /// but remembered ([`PathScope::rejected`]), so a refusal under it names it. Callers that
-    /// take folders from a person or an agent's configuration use [`PathScope::new_reporting`] and
-    /// tell them; this form is for folders the program itself chose, where an empty scope
-    /// refusing everything is the right answer.
+    /// take folders from a person or an agent's configuration use [`PathScope::of_agent`] (or
+    /// [`PathScope::new_reporting`] and tell them); this form is for folders the program itself chose,
+    /// where an empty scope refusing everything is the right answer.
     pub fn new(roots: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
         PathScope::new_reporting(roots).0
     }
@@ -2529,6 +2534,10 @@ mod tests {
         assert!(!links(r"Z:\jobs", r"\\?\UNC\NAS\cad\", r"\\?\UNC\nas\cad\jobs"));
         assert!(links(r"Z:\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\other\cad\jobs"));
         assert!(!links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\nas\cad\jobs"), "named by its share");
+        assert!(!links(r"\\NAS\Cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\nas\cad\moved"), "moved on the share it names");
+        assert!(links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\other\private\jobs"), "a link on the share to another one");
+        assert!(links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\UNC\nas\private\jobs"), "another share of the server");
+        assert!(links(r"\\nas\cad\jobs", r"\\?\UNC\nas\cad\", r"\\?\C:\jobs"), "a link on the share to a local drive");
         assert!(super::links_to_a_share(r"C:\approved".as_ref(), None, r"\\?\UNC\nas\private".as_ref()), "a drive that is gone");
     }
 
@@ -2604,6 +2613,38 @@ mod tests {
         for path in outside {
             assert_eq!(scope.check(&path).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "{path}");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder named for an agent or granted to a plugin that a link takes to a share it does not
+    /// name opens nothing there: neither a local folder nor one named on another share. The links are
+    /// real ones; skipped where this account may not make them or the drive's share can't be reached.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_that_a_link_takes_to_a_share_opens_nothing_there() {
+        let base = super::temp_dir().join(format!("solidcraft-vfs-links-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("private")).unwrap();
+        std::fs::write(base.join("private").join("b.sc"), "b").unwrap();
+        let text = base.to_string_lossy().to_string();
+        let on = |server: &str, rest: &str| format!(r"\\{server}\{}$\{}\{rest}", &text[..1], &text[3..]);
+        let private = on("localhost", "private");
+        let link = base.join("approved");
+        if std::fs::read_dir(&private).is_err() || std::os::windows::fs::symlink_dir(&private, &link).is_err() {
+            eprintln!("skipped: no link to {private} can be made");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let file = format!(r"{private}\b.sc");
+        // The local folder that became a link, and the same link named through the share under the
+        // server's other name (where the system follows it).
+        for given in [link.clone(), on("127.0.0.1", "approved").into()] {
+            let scope = super::PathScope::of_agent([], [given.clone()]);
+            assert!(scope.roots().is_empty(), "{given:?}: {scope:?}");
+            assert!(scope.check(&file).is_err(), "{given:?}");
+        }
+        let named = super::PathScope::of_agent([], [private.into()]);
+        named.check(&file).expect("the folder named by its share");
+        let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(&base);
     }
 
