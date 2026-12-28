@@ -3449,7 +3449,7 @@ impl OffsetExecutive {
     /// face it is on gets a segment to it, as above. Where it lies on the crease, that face's
     /// edge is trimmed back to it and the other face's edge runs on alone: the stretch cut off
     /// and the corner bound the same triangle, which is filled the same way
-    /// (`runs_along_another_face`).
+    /// ([`Self::runs_along_another_wall`]).
     ///
     /// # Errors
     ///
@@ -3487,7 +3487,7 @@ impl OffsetExecutive {
                 let Some(corner) = rim_corner(original, v)? else {
                     continue;
                 };
-                if runs_along_another_face(kernel, b, s)? {
+                if self.runs_along_another_wall(kernel, original, b, s)? {
                     polygons.push(CapPolygon {
                         corners: vec![s.to, s.from, corner],
                         sides: vec![None, None, None],
@@ -4150,13 +4150,18 @@ fn rim_corner(original: &Brep, v: VertexId) -> Result<Option<Point3>> {
     Ok(Some(original.vertex(v)?.point))
 }
 
-/// (#38064) Whether an edge of a face other than `s`'s runs along the whole of `s`, straight
-/// between its ends, all within the gap's tolerance.
+/// (#38064) Whether an edge of a face other than `s`'s, not one `at_the_rim`, runs along the whole of
+/// `s`, straight between its ends, all within the gap's tolerance.
 ///
 /// # Errors
 ///
 /// Those of the topology queries, the closest point solves and the trim.
-fn runs_along_another_face(k: &Kernel, b: &Brep, s: &GapSegment) -> Result<bool> {
+fn runs_along_another_face(
+    k: &Kernel,
+    b: &Brep,
+    s: &GapSegment,
+    at_the_rim: &dyn Fn(EdgeId) -> Result<bool>,
+) -> Result<bool> {
     for &e in b.edge_list() {
         let faces = crate::query::edge::edge_faces(b, e)?;
         if faces.is_empty() || faces.contains(&s.face) {
@@ -4183,7 +4188,9 @@ fn runs_along_another_face(k: &Kernel, b: &Brep, s: &GapSegment) -> Result<bool>
             continue;
         }
         curve.trim(k, &mut between, TrimMode::Notify)?;
-        if crate::topology::brep::trim_extend::is_straight(&Curve::from(curve), s.tol)? {
+        if crate::topology::brep::trim_extend::is_straight(&Curve::from(curve), s.tol)?
+            && !at_the_rim(e)?
+        {
             return Ok(true);
         }
     }
@@ -5203,6 +5210,34 @@ impl OffsetExecutive {
     fn loop_gap_uncertified(&self, original: &Brep, f: FaceId) -> SolidError {
         let face = self.original_face(original, f);
         Failure::new(OP, OffsetFailure::LoopGapUncertified { face }).into_error()
+    }
+
+    /// [`runs_along_another_face`] for a stretch trimmed off at a corner of the sheet's rim: the edge
+    /// along it is the crease's, not one at the rim. Where two walls that lean alike turn by less
+    /// than half a degree, the stretch lies across the crease and the other wall's rim runs along it
+    /// within the tolerance. The triangle would lie flat on the two side walls, which leave nothing
+    /// open there (#43057).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`runs_along_another_face`] and the topology queries.
+    fn runs_along_another_wall(
+        &self,
+        k: &Kernel,
+        original: &Brep,
+        b: &Brep,
+        s: &GapSegment,
+    ) -> Result<bool> {
+        runs_along_another_face(k, b, s, &|e| {
+            for u in edge::edgeuses(b, e, None, None)? {
+                if let Some(input) = self.original_edge(original, b, u)? {
+                    if eu::edge_is_lamina(original, input)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
     }
 
     /// The original edge offset edge use `u` (or its mate) was made from, where it maps

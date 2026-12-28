@@ -10331,3 +10331,44 @@ fn a_ring_with_a_bore_that_touches_its_wall_is_pulled() {
         }
     }
 }
+
+/// #43057: two flat walls stitched at a corner that turns by 0.3 or 0.45 degrees, thickened to its
+/// inside, were refused since 0.74.0: "Face has partially Coincident Edges". The sheet's area by the
+/// thickness is left less the mitre, the square of the thickness by the tangent of half the turn, as
+/// high as the lower wall.
+#[test]
+fn stitched_walls_that_turn_by_less_than_half_a_degree_thicken_to_the_inside() {
+    for (first, second, height, lower, thickness, degrees) in [
+        (40.0, 30.0, 20.0, 20.0, 1.0, 0.45),
+        (40.0, 30.0, 20.0, 20.0, 2.5, 0.3),
+        (40.0, 30.0, 20.0, 12.0, 2.5, 0.45),
+        (100.0, 60.0, 40.0, 40.0, 2.5, 0.45),
+        (400.0, 300.0, 100.0, 100.0, 2.5, 0.45),
+        (400.0, 300.0, 100.0, 60.0, 5.0, 0.3),
+    ] {
+        let turn = f64::to_radians(degrees);
+        let (sin, cos) = turn.det_sin_cos();
+        let mut s = crate::session();
+        for (name, points, up) in
+            [("A", json!([[0, 0], [first, 0]]), height), ("B", json!([[first, 0], [first + second * cos, second * sin]]), lower)]
+        {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": name})),
+                ("sketch.line", json!({"points": points})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": name, "curves": ["l1"], "distance": up, "body_name": name})),
+            ] {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+            }
+        }
+        let what = format!("{first} and {second} by {height} and {lower}, {degrees} degrees, {thickness}");
+        s.execute("surface.stitch", &json!({"bodies": ["A", "B"], "allow_open": true, "body_name": "Z"})).unwrap();
+        s.execute("surface.thicken", &json!({"bodies": ["Z"], "thickness": -thickness, "symmetric": false, "body_name": "T"}))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let (half, _) = (turn / 2.0).det_sin_cos();
+        let want = (first * height + second * lower) * thickness - thickness * thickness * half * lower;
+        let got = volume(&s, "T");
+        // (the sine for the tangent of 0.2 degrees is off by less than 1e-5 of the mitre)
+        assert!((got - want).abs() < 1e-7 * want, "{what}: {got}, not {want}");
+    }
+}
