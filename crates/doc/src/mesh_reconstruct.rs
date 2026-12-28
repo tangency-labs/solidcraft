@@ -58,7 +58,9 @@ pub(crate) fn reconstruct<'a>(positions: &'a [Vec3], triangles: &'a [[u32; 3]], 
     // The first part refused so far: the parts after it stop, those before it go on, so the refusal
     // reported is the same one on every run.
     let refused = AtomicUsize::new(usize::MAX);
-    let bar = Bar::new(triangles.len());
+    // Of the facets that are fitted: a collapsed one is in no part, and the bar would stop short.
+    let fitted: usize = parts.iter().flat_map(|part| &part.shells).map(Vec::len).sum();
+    let bar = Bar::new(if parts.is_empty() { triangles.len() } else { fitted });
     if parts.is_empty() {
         let made = rebuild(positions, &[triangles], tolerance, &bar, &|| false)?;
         return Ok(vec![made.of(Cow::Borrowed(positions), Cow::Borrowed(triangles))]);

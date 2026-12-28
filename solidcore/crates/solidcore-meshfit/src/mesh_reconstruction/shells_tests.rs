@@ -351,6 +351,39 @@ fn a_part_that_joining_turns_does_not_turn_the_mesh() {
     }
 }
 
+/// #38132 review: joining near corners lays the top of the flat pyramid on its base, where the box
+/// under it has a corner. It encloses nothing then, though 16 667 mm³ as written, and the three parts
+/// were taken for one body.
+#[test]
+fn a_part_that_joining_flattens_is_still_a_part() {
+    let mut mesh = boxes(&[([333., 333., -2.], [335., 335., 0.], false)]);
+    let corners = [
+        [0., 0., 0.],
+        [1000., 0., 0.],
+        [0., 1000., 0.],
+        [333., 333., 0.1],
+    ];
+    for facet in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+        let n = mesh.positions.len() as u32;
+        mesh.positions
+            .extend(facet.map(|i: usize| Vec3::from(corners[i])));
+        mesh.triangles.push([n, n + 1, n + 2]);
+    }
+    let far = mesh.positions.len();
+    let (from, to) = ([1_000_000., 0., 0.], [1_000_010., 10., 10.]);
+    add_box(&mut mesh, from, to, false);
+    mesh.positions[far].x += 1e-9;
+    let volumes = volumes(&parts_of(&mesh).unwrap());
+    let exact = [8., 1e5 / 6., 1000.];
+    assert_eq!(volumes.len(), exact.len(), "{volumes:?}");
+    for (found, exact) in volumes.iter().zip(exact) {
+        assert!(
+            matches!(found[..], [v] if (v - exact).abs() < 1e-3 * exact),
+            "{volumes:?}"
+        );
+    }
+}
+
 /// One closed surface stays as it is, and so does a mesh with an open or a wrongly wound part:
 /// the fitter reads those, and refuses them in its own words.
 #[test]

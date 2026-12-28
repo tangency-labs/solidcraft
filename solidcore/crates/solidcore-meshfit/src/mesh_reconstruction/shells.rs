@@ -110,9 +110,18 @@ pub fn separate_parts(
     let Some(shells) = shells.filter(|shells| shells.len() > 1) else {
         return Ok(Vec::new());
     };
-    let volumes: Vec<f64> = shells.iter().map(|shell| volume(&mesh, shell)).collect();
-    // Facets folded flat on each other bound no part: the fitter says so.
-    if volumes.iter().any(|v| !v.is_finite() || *v == 0.) {
+    // Facets folded flat on each other bound no part: the fitter says so. A thin part can be flat
+    // over its joined corners alone, and is one still. Pinned by
+    // `a_part_that_joining_flattens_is_still_a_part`.
+    let bounds_nothing = |shell: &Vec<usize>| {
+        let over_joined = volume(&mesh, shell);
+        !over_joined.is_finite()
+            || over_joined == 0.
+                && written
+                    .as_ref()
+                    .is_none_or(|written| flat(written, shell, Rounding::Text))
+    };
+    if shells.iter().any(bounds_nothing) {
         return Ok(Vec::new());
     }
     if lost {

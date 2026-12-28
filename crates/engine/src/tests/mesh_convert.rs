@@ -1551,6 +1551,55 @@ fn reconstruct_beside_a_kept_mesh_adds_a_body_for_every_part() {
     }
 }
 
+/// #38132 review: in place of the mesh too, a placement stored for a later part places it alone. The
+/// mesh's was added to it, so the part stood 7 mm too far. The other parts lie where the mesh does.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_later_part_with_a_place_of_its_own_is_not_moved_by_the_meshs_too() {
+    let mut s = mesh_of_blocks(3);
+    // Stored placements place bodies in a design with components.
+    run(&mut s, "component.create", json!({"name":"Beside"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let at = |x: f64| solidcraft_doc::rigid(Vec3::new(x, 3., 0.), Vec3::ZERO, Vec3::Z, 0.);
+    s.doc_mut().body_offsets.insert("Mesh".into(), at(7.));
+    s.refresh();
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    s.doc_mut().body_offsets.insert("Mesh (2)".into(), at(100.));
+    s.refresh();
+    for s in [&s, &Session::new(Document::from_json(&s.doc.to_json()).unwrap())] {
+        assert_no_errors(s);
+        let world = s.world_state().unwrap();
+        for (name, x) in [("Mesh", 7.), ("Mesh (2)", 130.), ("Mesh (3)", 67.)] {
+            let b = world.bodies.iter().find(|b| b.definition_name() == name).unwrap().mesh().bounds();
+            assert!((b.min.x - x).abs() < 1e-6 && (b.min.y - 3.).abs() < 1e-6, "{name}: {b:?}");
+        }
+    }
+}
+
+/// #38132 review: the mesh takes the name kept for its own second part while the conversion is not
+/// built. Each has what it had, under its new name: both lost it.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_mesh_renamed_to_the_name_of_its_own_part_leaves_both_their_looks() {
+    let mut s = mesh_of_blocks(2);
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+    let id = s.doc.features.last().unwrap().id;
+    let looks = [("Mesh", "Steel", "#ffffff", "white"), ("Mesh (2)", "Aluminum", "#ff0000", "red")];
+    for (part, material, color, look) in looks {
+        run(&mut s, "material.assign", json!({"bodies":[part],"material":material}));
+        run(&mut s, "appearance.assign", json!({"bodies":[part],"color":color,"name":look}));
+    }
+    let of = |s: &Session, part: &str| (s.doc.materials.get(part).cloned(), s.doc.appearances.bodies.get(part).map(|l| l.name.clone()));
+    let before = ["Mesh", "Mesh (2)"].map(|part| of(&s, part));
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+    run(&mut s, "body.rename", json!({"body":"Mesh","name":"Mesh (2)"}));
+    assert_eq!(of(&s, "Mesh (2)"), before[0], "the mesh's own");
+    run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": false}));
+    assert_no_errors(&s);
+    let parts: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+    assert_eq!(parts.iter().map(|part| of(&s, part)).collect::<Vec<_>>(), before, "{parts:?}");
+}
+
 /// #38132 review: a configuration that builds the conversion decides what its parts are made of and
 /// look like where it has a column for them, also where its cell is the default: such a part takes
 /// nothing from the first one, and a part without a column does.

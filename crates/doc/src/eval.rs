@@ -43424,14 +43424,11 @@ fn eval_feature_kind(
                 st.bodies.extend(made);
                 return Ok(());
             }
-            // The part with the mesh's name has the placement stored under it, and a first part with a
-            // name of its own the one stored under that. The rest lie where the mesh does.
+            // A part is placed by what is stored under its name, as beside a kept mesh: the mesh's name
+            // has the mesh's placement. The rest lie where the mesh does.
             if let Some(offset) = offset.as_ref().filter(|m| !crate::is_identity(m)) {
-                for (k, part) in made.iter_mut().enumerate() {
-                    let placed = (k == 0 || part.name == source.name) && doc.body_offsets.contains_key(&part.name);
-                    if !placed {
-                        offset_piece(part, offset)?;
-                    }
+                for part in made.iter_mut().filter(|part| !doc.body_offsets.contains_key(&part.name)) {
+                    offset_piece(part, offset)?;
                 }
             }
             let mut made = made.into_iter();

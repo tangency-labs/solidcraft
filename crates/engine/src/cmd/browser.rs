@@ -3987,7 +3987,7 @@ fn apply_body_renames(
     let conversions = super::unbuilt_conversions(s);
     // What is kept under the name of a part that is not built waits for that part. A body that takes
     // the name now is not of the mesh, and has only what it had (#38132 review).
-    let waiting: Vec<String> = pairs
+    let mut waiting: Vec<String> = pairs
         .iter()
         .map(|(_, target)| target)
         .filter(|target| st.body(target).is_none() && conversions.iter().any(|(_, names)| names.contains(target)))
@@ -4201,16 +4201,16 @@ fn apply_body_renames(
             }
         }
     }
+    // A part whose name a body takes here, and that gets another one by it, takes what is kept for it
+    // along: all of these renames are one step (#38132 review).
+    waiting.retain(|name| !renamed_copies.iter().any(|(old, _)| old == name));
     super::features::drop_looks(d, &waiting);
-    d.rename_body_keys_batch(pairs);
-    d.rename_body_keys_batch(&renamed_copies);
+    let moved: Vec<(String, String)> = pairs.iter().chain(&renamed_copies).cloned().collect();
+    d.rename_body_keys_batch(&moved);
     if !d.canvases.is_empty() {
         d.rename_canvas_bodies_batch(pairs, st);
     }
-    let mut logged: Vec<(String, String)> = Vec::with_capacity(pairs.len() + renamed_copies.len());
-    logged.extend(pairs.iter().cloned());
-    logged.extend(renamed_copies);
-    d.note_body_renames(logged);
+    d.note_body_renames(moved);
     Ok(())
 }
 
