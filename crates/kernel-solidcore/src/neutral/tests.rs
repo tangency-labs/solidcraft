@@ -2970,7 +2970,7 @@ fn a_round_on_a_rods_side_crosses_with_the_side_longer_along_its_generators() {
         // It was short along the one direction of degree 1, and is longer there and nowhere else.
         let id = over_the_net(&given).0.supports[side].surface.clone();
         let net = net_of(&given, &id);
-        let longer = [&net.u_knots != &form.u_knots, &net.v_knots != &form.v_knots];
+        let longer = [net.u_knots != form.u_knots, net.v_knots != form.v_knots];
         assert_ne!(longer[0], longer[1], "{what}: one direction");
         assert_eq!(if longer[0] { form.u_degree } else { form.v_degree }, 1, "{what}: a generator");
         assert!(net.weights.is_some(), "{what}: a rational net");
