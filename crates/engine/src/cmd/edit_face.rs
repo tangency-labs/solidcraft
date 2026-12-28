@@ -225,6 +225,7 @@ fn edit_picked(
         },
         made_on: EditFaceBase { degree: net_counts(net.degree), count: net_counts(net.count), same_sense: net.same_sense },
         freeform,
+        keeps_directions: true,
         driven,
     };
     let mut out = add_feature(s, p, kind)?;
@@ -291,11 +292,13 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
     let ((model_name, at, mb, fi), shown) = picked_face(s, cmd, body, &face)?;
     needs_freeform(cmd, &mb, fi, freeform)?;
     // The cage is the net in the body's own frame, placed where the body is shown, so it is drawn
-    // on the shown face: the frame the viewport pick was taken into (the placement picked, which
-    // for a part placed more than once is not always the first), else the placed body's frame.
-    let picked = match &face {
-        RebuildFace::Point(seen) => crate::frames::picked_frame(*seen),
-        RebuildFace::Name(_) => None,
+    // on the shown face. A pick on a named body: the frame the viewport pick was taken into (the
+    // placement picked, which for a part placed more than once is not always the first). Without
+    // `body` that one may be hidden and passed over, so it is the frame of the body `picked_face`
+    // found, as it is for a face given by name.
+    let picked = match (&face, body) {
+        (RebuildFace::Point(seen), Some(_)) => crate::frames::picked_frame(*seen),
+        _ => None,
     };
     let frames = s.body_frames();
     let frame = match picked.or_else(|| frames.iter().find(|(w, _, _)| *w == shown).map(|(_, _, m)| *m)) {
@@ -462,11 +465,23 @@ pub(super) fn picked_face(
     }
     // A pick the viewport mapping took into the frame of the body under it (the one `body`
     // names, an occurrence included) is already on that body: it is never looked for again among
-    // the placed bodies, where another occurrence can have a face at the same point.
+    // the placed bodies, where another occurrence can have a face at the same point. With no `body`
+    // named, the placement it was taken into the frame of must be shown: the pick is on what is
+    // shown, so a hidden one is passed over (#41753).
     let under = match face {
         RebuildFace::Point(at) => crate::frames::picked_nth(*at, 0)
             .and_then(|bodies| bodies.into_iter().next())
-            .and_then(|under| world.bodies.iter().find(|b| b.name == under))
+            .and_then(|under| {
+                if body.is_some() {
+                    return world.bodies.iter().find(|b| b.name == under);
+                }
+                // `under` is the body's name in its part, the same for every placement of it.
+                let seen = crate::frames::picked_world(*at, 0)?;
+                world
+                    .bodies
+                    .iter()
+                    .find(|b| b.definition_name() == under && s.body_visible(&b.name) && crate::frames::in_body_frame(s, &b.name, seen) == Some(*at))
+            })
             .map(|b| (b.definition_name().to_owned(), *at, b.name.clone())),
         RebuildFace::Name(_) => None,
     };
