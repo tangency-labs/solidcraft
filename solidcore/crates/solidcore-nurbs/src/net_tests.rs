@@ -173,6 +173,32 @@ fn trim_support_takes_a_side_a_hair_off_its_knot_as_on_it() {
     }
 }
 
+/// The same net with its knots at 1e9, where neighbouring numbers are 1.2e-7 apart: a side 1e-6
+/// in is 50 times the hair of 2.5e-7 / 12 = 2.1e-8 off the boundary, so it holds the four rows
+/// that reach it. The side right on the boundary holds its own row.
+#[test]
+fn trim_support_does_not_widen_the_hair_for_large_knots() {
+    use cad_values::brep::Curve2;
+    let knots = [0., 0., 0., 0., 1., 2., 3., 4., 4., 4., 4.].map(|k| 1e9 + k);
+    for (u, rows) in [(1e9, 1), (1e9 + 1e-6, 4)] {
+        let side = Curve2::Spline {
+            knots: vec![0., 0., 1., 1.],
+            points: vec![[u, 1e9], [u, 1e9 + 4.]],
+        };
+        let held = trim_support(
+            [3, 3],
+            [&knots, &knots],
+            [7, 7],
+            std::iter::once(&side),
+            2.5e-7,
+        )
+        .unwrap();
+        for (at, &held) in held.iter().enumerate() {
+            assert_eq!(held, at % 7 < rows, "side at {u}, control point {at}");
+        }
+    }
+}
+
 #[test]
 fn trim_support_refuses_hostile_bounds_and_dimensions() {
     use cad_values::brep::Curve2;

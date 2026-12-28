@@ -558,7 +558,9 @@ const TRIM_HALVINGS: u32 = 8;
 /// functions reach the box are the ones the piece hangs on.
 ///
 /// A side of a box within a hair of a knot is taken as on it. The outer sides of an untrimmed
-/// face then hold their own row only, also where their curves are a rounding off. The hair is
+/// face then hold their own row only, also where their curves are a rounding off; where the
+/// knots are too large for a hair to tell from rounding, such a side holds the rows it reaches.
+/// The hair is
 /// `h * drift / (4 p)`, `h` the shortest span: the control points left free by it all have
 /// functions that vanish at the knot, and a spline of degree `p` whose coefficients are at most
 /// `d` changes by at most `2 p * d / h` per unit of its parameter, in each of the two
@@ -611,7 +613,7 @@ pub fn trim_support<'a>(
             knots: k,
             degree: p,
             domain: [lo, hi],
-            hair: hair.max(16.0 * f64::EPSILON * lo.abs().max(hi.abs())),
+            hair,
         });
     }
     let [along_u, along_v] = axes.as_slice() else {
@@ -736,13 +738,18 @@ fn trim_pieces(
         return invalid("a trim's knots do not fit its control points");
     };
     let mut pieces = Vec::new();
-    for span in domain.windows(2) {
+    for (first, span) in domain.windows(2).enumerate() {
         if let &[a, b] = span {
             if a < b {
-                let (_, piece) = crate::parameter_line::restrict_row(degree, knots, &row, [a, b])
-                    .map_err(|e| {
-                    SplineError::Invalid(format!("a trim between its knots: {e}"))
-                })?;
+                // the span's own knots and control points alone (*The NURBS Book*, section 2.2)
+                let (Some(own), Some(near)) = (
+                    knots.get(first..first + 2 * degree + 2),
+                    row.get(first..=first + degree),
+                ) else {
+                    return invalid("a trim's knots do not fit its control points");
+                };
+                let (_, piece) = crate::parameter_line::restrict_row(degree, own, near, [a, b])
+                    .map_err(|e| SplineError::Invalid(format!("a trim between its knots: {e}")))?;
                 pieces.push(piece);
             }
         }
@@ -763,7 +770,13 @@ fn halves(piece: &[[f64; 4]]) -> [Vec<[f64; 4]>; 2] {
         row = row
             .windows(2)
             .filter_map(|w| match w {
-                [a, b] => Some([0, 1, 2, 3].map(|i| 0.5 * a[i] + 0.5 * b[i])),
+                [a, b] => {
+                    let mut middle = *a;
+                    for (x, y) in middle.iter_mut().zip(b) {
+                        *x = 0.5 * *x + 0.5 * y;
+                    }
+                    Some(middle)
+                }
                 _ => None,
             })
             .collect();
