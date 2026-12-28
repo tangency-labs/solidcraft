@@ -1010,7 +1010,7 @@ mod tests {
         let resolved = fs::canonicalize(&work).unwrap();
         let missing = d.join("not there");
         let (own, named) = own_apart(&[work.clone()], &d, [jobs.clone(), work.clone(), resolved.clone(), missing.clone()]);
-        assert_eq!((own, named), (vec![work.clone(), resolved], vec![jobs, missing.clone()]));
+        assert_eq!((own, named), (vec![work.clone(), resolved], vec![jobs.clone(), missing.clone()]));
         // One that is not there yet is told by its name, and is not any other that is missing.
         let (own, named) = own_apart(&[d.join("later")], &d, [missing.clone(), d.join("later")]);
         assert_eq!((own, named), (vec![d.join("later")], vec![missing]));
