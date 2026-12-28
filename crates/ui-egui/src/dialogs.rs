@@ -19703,6 +19703,38 @@ mod refused_ok_tests {
         assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"]["min_wall"], "2.5 mm");
     }
 
+    /// The Hole window says that the wall is thinner than asked for before OK, for a new hole and
+    /// for one opened again (whose command replies with no warning), and stops saying it once the
+    /// wall is thick enough.
+    #[test]
+    fn the_hole_window_says_that_a_wall_is_too_thin() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 20})).unwrap();
+        h.app.run("solid.hole", json!({"position": [5, 20, 20], "diameter": 6, "min_wall": "2.5 mm", "name": "H"})).unwrap();
+        let feature = h.app.session.doc.find_feature("H").unwrap().id;
+        h.app.edit_feature(feature);
+        let said = |h: &mut Harness, wall: Option<&str>| {
+            if let (Some(wall), Some(Kind::Hole { opts, .. })) = (wall, h.app.dialog.as_mut().map(|d| &mut d.kind)) {
+                opts.min_wall = wall.into();
+            }
+            h.frames(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while h.app.preview.busy || !(h.app.preview.active || h.app.preview.error.is_some()) {
+                assert!(std::time::Instant::now() < deadline, "the preview did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                h.frame();
+            }
+            h.frames(2);
+            assert_eq!(h.app.preview.error, None);
+            h.app.preview.hole_past_body.clone().unwrap_or_default()
+        };
+        assert_eq!(said(&mut h, None), "the wall beside the hole is 2 mm, and 2.5 mm was asked for", "opened again");
+        assert_eq!(said(&mut h, Some("1.5 mm")), "");
+        let mut h = hole_dialog();
+        assert!(said(&mut h, Some("100 mm")).contains("and 100 mm was asked for"), "a new hole");
+        assert_eq!(said(&mut h, Some("0.1 mm")), "");
+    }
+
     /// What the dialog shows in red once the live preview has finished: its own error, else the
     /// preview's.
     fn shown(h: &mut Harness) -> Option<String> {

@@ -176,8 +176,8 @@ pub struct Built {
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
-    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]):
-    /// the Hole window shows it.
+    /// What a previewed blind hole says when it goes right through ([`solidcraft_engine::doc::FeatureResult::hole_past_body_note`]),
+    /// and what a hole asked to leave a least wall warns of: the Hole window shows it.
     pub hole_past_body: Option<String>,
     /// Extent of what the preview shows (the view's depth range must cover it).
     pub bounds: Aabb3,
@@ -450,7 +450,7 @@ pub struct PreviewState {
     pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
-    /// What the previewed hole says of its depth (see [`Built::hole_past_body`]).
+    /// What the previewed hole says of its depth and its wall (see [`Built::hole_past_body`]).
     pub hole_past_body: Option<String>,
     /// A preview is being computed.
     pub busy: bool,
@@ -1921,7 +1921,9 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
     let warnings: Vec<&str> = p.replies.iter().filter_map(|r| r.get("warning").and_then(Value::as_str)).filter(|w| !w.is_empty()).collect();
     b.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
     // Read from the result, as a timeline edit's reply carries no warning.
-    let past: Vec<&str> = features().filter_map(|id| p.model.result(id)?.hole_past_body_note()).collect();
+    let asks_for_wall = |id| p.doc.feature(id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Hole { min_wall: Some(_), .. }));
+    let said = |id: u64| p.model.result(id).map(|r| [r.hole_past_body_note(), r.warning.as_deref().filter(|_| asks_for_wall(id))]);
+    let past: Vec<&str> = features().filter_map(said).flatten().flatten().collect();
     b.hole_past_body = (!past.is_empty()).then(|| past.join(" "));
     b.tapered = features()
         .find_map(|id| Some((id, result(id)?.tapered(id)?)))

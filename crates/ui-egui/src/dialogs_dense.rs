@@ -1685,7 +1685,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [Field::expr("allowance", "ui.hole_allowance", &mut opts.allowance, tr!("None"))]);
             }
             // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
-            // finished hole.
+            // finished hole. A wall thinner than the least one asked for is said here too, before OK.
             if let Some(note) = app.preview.hole_past_body.as_deref() {
                 render(host, [Field::hint("hole_past_body", note)]);
             }
