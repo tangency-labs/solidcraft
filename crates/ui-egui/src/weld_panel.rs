@@ -851,13 +851,9 @@ impl WeldPanelState {
             return None;
         }
         Some(if self.span_by_gap == 1 {
-            "The gap between two lengths must be more than 0.".to_owned()
+            tr!("ui.weld_label.gap_between_lengths").to_owned()
         } else {
-            format!(
-                "A pitch is from centre to centre: make it more than the weld length ({} {}), or choose Gap and type the space between them.",
-                self.shown(length),
-                self.unit.0
-            )
+            solidcraft_ui_text::format("ui.weld_label.pitch_too_short", &[("shown", &self.shown(length)), ("unit", &self.unit.0)])
         })
     }
 
@@ -922,10 +918,14 @@ impl WeldPanelState {
         let places = if self.unit.1 > 1.0 { 3 } else { 1 };
         let at = |mm: f64| format!("{:.places$}", mm / self.unit.1);
         Some(if widest > 0.0 {
-            let (what, most) = if self.span_by_gap == 1 { ("gap", widest) } else { ("pitch", widest + length) };
-            format!("{count} do not fit in {} {unit}: the {what} can be at most {} {unit}.", at(room), at(most))
+            let (id, most) =
+                if self.span_by_gap == 1 { ("ui.weld_label.spans_short_gap", widest) } else { ("ui.weld_label.spans_short_pitch", widest + length) };
+            solidcraft_ui_text::format(id, &[("count", &count.to_string()), ("room", &at(room)), ("unit", unit), ("most", &at(most))])
         } else {
-            format!("{count} lengths of {} {unit} do not fit in {} {unit}.", self.shown(length), at(room))
+            solidcraft_ui_text::format(
+                "ui.weld_label.spans_short_length",
+                &[("count", &count.to_string()), ("length", &self.shown(length)), ("unit", unit), ("room", &at(room))],
+            )
         })
     }
 
