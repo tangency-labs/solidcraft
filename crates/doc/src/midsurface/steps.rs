@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use cad_geom::level_change::{
-    abreast, as_one, cut_at, edge_after, face_between, height_over, level_with, loop_in, moved, on_curve, on_line, outlines_apart, same_curve,
-    side_by_side, spanned_by, stretch_between, together,
+    abreast, along_one_edge, as_one, cut_at, edge_after, face_between, gap_between, height_over, level_with, loop_in, moved, on_curve, on_line,
+    on_one_level, outlines_apart, rises_from, same_curve, side_by_side, spanned_by, stands_square, stretch_between, together, within_height,
 };
 use solidcraft_kernel::extrude_sheet;
 
@@ -289,10 +289,8 @@ fn rims_of<'a>(q: &Query, borders: &[Vec<usize>], walls: impl Iterator<Item = &'
         let [a, b] = p.faces;
         let (Some(on_a), Some(on_b)) = (borders.get(a), borders.get(b)) else { continue };
         let half = 0.5 * p.thickest + level_slack(matching);
-        let between = |f: usize| {
-            p.round.is_some()
-                || edge_points(q, f).is_some_and(|points| points.iter().all(|at| distance_along(*at, p.mid.point, p.mid.outward).abs() <= half))
-        };
+        let between =
+            |f: usize| p.round.is_some() || edge_points(q, f).is_some_and(|points| within_height(&points, p.mid.point, p.mid.outward, half));
         rims.extend(on_a.iter().copied().filter(|f| on_b.contains(f) && between(*f)));
     }
     rims
@@ -325,14 +323,7 @@ fn rises(q: &Query, e: usize, side: usize, up: [f64; 3], matching: f64) -> Optio
     // One face runs into the other, as a fillet does.
     let [t0, t1] = q.edge_interval(e)?;
     let at = array(q.edge_at(e, 0.5 * (t0 + t1))?.0);
-    let points = edge_points(q, side)?;
-    let heights = points.iter().map(|p| distance_along(*p, at, up));
-    let (lo, hi) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| (lo.min(h), hi.max(h)));
-    match (lo < -level_slack(matching), hi > level_slack(matching)) {
-        (true, false) => Some(false),
-        (false, true) => Some(true),
-        _ => None,
-    }
+    rises_from(&edge_points(q, side)?, at, up, level_slack(matching))
 }
 
 /// Edge `e` seen on the plane `on`: its ends where it is straight, else points along it.
@@ -402,11 +393,7 @@ fn over_from(
 
 /// Whether face `f` lies on one level of the wall whose mid-plane is `mid`.
 fn is_level(q: &Query, f: usize, mid: &OutwardPlane, slack: f64) -> bool {
-    edge_points(q, f).is_some_and(|points| {
-        let heights = points.iter().map(|at| distance_along(*at, mid.point, mid.outward));
-        let (lo, hi) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| (lo.min(h), hi.max(h)));
-        hi - lo <= slack
-    })
+    edge_points(q, f).is_some_and(|points| on_one_level(&points, mid.point, mid.outward, slack))
 }
 
 /// The ways down a step from face `from` of pair `p`, whose flat side (`flat`) is its other face, to
@@ -648,7 +635,8 @@ fn step_between(
         }
         // One of the two runs on past the other: the face is square when it stands square to the
         // wall wherever it is read.
-        Ok(across && stands_square(q, side, &p.mid, (p.thickness - r.thickness).abs(), matching))
+        let height = (p.thickness - r.thickness).abs();
+        Ok(across && normals_at_edges(q, side, matching).is_some_and(|n| stands_square(&n, p.mid.outward, height, level_slack(matching))))
     };
     // Where three or more thicknesses meet, the faces between two of them lead on to those between
     // the others: an edge that runs beside another thickness's is at the step to that one, as are
@@ -715,15 +703,10 @@ fn step_between(
     Ok(Some(Step { flat, pairs: [i, j], others: [pf, rf], between, straight: lines, edges: [ours, theirs], square, loose, ledge }))
 }
 
-/// Whether face `f` stands square to the plane `mid` at the points of its edges: over a height of
-/// `height`, it leans by no more than the body's own tolerance.
-fn stands_square(q: &Query, f: usize, mid: &OutwardPlane, height: f64, matching: f64) -> bool {
-    edge_points(q, f).is_some_and(|points| {
-        points.iter().all(|at| {
-            let normal = q.face_uv(f, vec3(*at), matching).and_then(|uv| q.face_normal(f, uv));
-            normal.is_some_and(|n| distance_along(array(n), [0.0; 3], mid.outward).abs() * height <= level_slack(matching))
-        })
-    })
+/// Face `f`'s normals at the points of its edges. `None` when one of them cannot be read.
+fn normals_at_edges(q: &Query, f: usize, matching: f64) -> Option<Vec<[f64; 3]>> {
+    let normal = |at: [f64; 3]| q.face_uv(f, vec3(at), matching).and_then(|uv| q.face_normal(f, uv)).map(array);
+    edge_points(q, f)?.into_iter().map(normal).collect()
 }
 
 /// The two ends of edge `e`.
@@ -776,12 +759,7 @@ fn own_ends(q: &Query, over: &[usize], [a, b]: [(usize, [[f64; 3]; 2], &OutwardP
         let mut reached = vec![at];
         for f in over {
             let edges: Vec<[[f64; 3]; 2]> = face_edges(q, *f).into_iter().filter_map(|e| ends_of(q, e)).collect();
-            reached = reached
-                .iter()
-                .flat_map(|p| {
-                    edges.iter().filter_map(move |[s, t]| if together(*s, *p, slack) { Some(*t) } else { together(*t, *p, slack).then_some(*s) })
-                })
-                .collect();
+            reached = along_one_edge(&reached, &edges, slack);
         }
         if to.iter().any(|(t, there)| !level_with(a.1, seen, *there, slack) && reached.iter().any(|p| together(*p, *t, slack))) {
             for (own, end) in own.iter_mut().zip(a.1) {
@@ -944,14 +922,35 @@ pub fn left_out(body: &Body, analysis: &Analysis, own: &[Pair]) -> Result<Vec<[u
     Ok(all.iter().map(|p| p.faces).filter(|faces| !own.iter().any(|p| p.faces == *faces)).collect())
 }
 
-/// [`left_out`] for a feature whose pairs are `points`, as stored. One of those that is no pair any
-/// more says nothing.
+/// What a feature on one level was made without ([`left_out_by`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MadeWithout {
+    /// The pairs its walls step to and it doesn't have, by their faces.
+    pub pairs: Vec<[usize; 2]>,
+    /// Whether one of its own pairs is no pair of the body any more: what that one's wall steps to
+    /// isn't known.
+    pub lost: bool,
+}
+
+/// [`left_out`] for a feature whose pairs are `points`, as stored, and whose largest thickness was
+/// `limit`. `analysis` is of `opts`, limits the feature may not have had: where they keep one of its
+/// pairs out, the body is read again with limits that all of them are within, for what a feature
+/// was made without doesn't depend on what an edit asks for.
 ///
 /// # Errors
-/// As [`with_their_steps`].
-pub fn left_out_by(body: &Body, analysis: &Analysis, points: &[[[f64; 3]; 2]]) -> Result<Vec<[usize; 2]>> {
-    let own: Vec<Pair> = points.iter().filter_map(|two| pairs_at(body, analysis, &[*two]).ok()).flatten().collect();
-    left_out(body, analysis, &own)
+/// As [`analyze`] and [`with_their_steps`].
+pub fn left_out_by(body: &Body, analysis: &Analysis, opts: &Options, points: &[[[f64; 3]; 2]], limit: f64) -> Result<MadeWithout> {
+    let own_in = |a: &Analysis| -> Vec<Pair> { points.iter().filter_map(|two| pairs_at(body, a, &[*two]).ok()).flatten().collect() };
+    let missing = |a: &Analysis| -> Vec<[[f64; 3]; 2]> { points.iter().filter(|two| pairs_at(body, a, &[**two]).is_err()).copied().collect() };
+    let out = missing(analysis);
+    if out.is_empty() {
+        return Ok(MadeWithout { pairs: left_out(body, analysis, &own_in(analysis))?, lost: false });
+    }
+    // Two parallel faces lie no further apart than a point of one and a point of the other.
+    let apart = out.iter().filter(|two| two.iter().all(|at| face_at(body, *at).is_some())).map(|[a, b]| gap_between(*a, *b));
+    let max_thickness = apart.fold(opts.max_thickness.max(limit), f64::max);
+    let wide = analyze(body, &Options { min_thickness: 0.0, max_thickness, ..*opts })?;
+    Ok(MadeWithout { pairs: left_out(body, &wide, &own_in(&wide))?, lost: !missing(&wide).is_empty() })
 }
 
 /// [`analyze`] with `opts`, whose largest thickness was suggested, not asked for (what

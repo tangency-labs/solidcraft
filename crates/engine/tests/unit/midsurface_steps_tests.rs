@@ -886,3 +886,71 @@ fn an_edit_without_pairs_brings_back_no_thickness_left_out() {
         assert!(made.warning.contains("also step to the pairs of faces"), "{}", made.warning);
     }
 }
+
+/// `params` for the midsurface `M` of `Part` on one level, sent as an edit of it: what is made then,
+/// or why it is refused.
+fn redefined(s: &mut Session, params: &Value) -> Result<Made, String> {
+    let id = s.doc.features.iter().find(|f| f.name == "M").unwrap().id;
+    let mut p = json!({"body": "Part", "body_name": "Mid", "steps": "one_level"});
+    for (k, v) in params.as_object().unwrap() {
+        p[k.as_str()] = v.clone();
+    }
+    s.execute("timeline.redefine", &json!({"feature": id, "command": "surface.midsurface", "params": p})).map_err(|e| e.to_string())?;
+    Ok(made(s, &s.model.result(id).and_then(|f| f.warning.clone()).unwrap_or_default()))
+}
+
+/// The plate's one half on one level, the other left out, then an edit without `pairs` whose limits
+/// keep the half it has out and take the other: 3 mm at most for the 2 beside the 4, and 3 at least
+/// for the 4 beside the 2. What was left out isn't built in its place: the edit is refused, and the
+/// sheet is what it was, 50 x 60 at z = 2 or 1. Named in `pairs`, it is built.
+#[test]
+fn limits_that_hide_the_thickness_a_feature_has_bring_back_none_it_left_out() {
+    let (thick, thin) = (json!([[25, 30, 4], [25, 30, 0]]), json!([[75, 30, 2], [75, 30, 0]]));
+    for (own, other, limits, z, other_z) in [
+        (&thick, &thin, json!({"max_thickness": 3}), 2.0, 1.0),
+        (&thick, &thin, json!({"max_thickness": 3, "include_review_pairs": true}), 2.0, 1.0),
+        (&thin, &thick, json!({"min_thickness": 3, "max_thickness": 5}), 1.0, 2.0),
+    ] {
+        let mut s = stepped_plate();
+        let first = json!({"name": "M", "steps": "one_level", "max_thickness": 5, "pairs": [own.clone()], "exclude_pairs": [other.clone()]});
+        check(&midsurface(&mut s, &first).unwrap(), 3000.0, 1, [z, z]);
+        let e = redefined(&mut s, &limits).unwrap_err();
+        assert!(e.contains("this feature was made without"), "{limits}: {e}");
+        check(&made(&s, ""), 3000.0, 1, [z, z]);
+        let mut named = limits.clone();
+        named["pairs"] = json!([other.clone()]);
+        check(&redefined(&mut s, &named).unwrap(), 3000.0, 1, [other_z, other_z]);
+    }
+}
+
+/// The same plate with a wall 2 thick, 40 long and 20 high on its thick half, on one level without
+/// the thin half. An edit without `pairs` that looks up to 3 mm finds the wall and the thin half:
+/// the wall alone is built, 40 x 20 from the plate's top at z = 4 to 24, not the 50 x 60 beside it.
+#[test]
+fn an_edits_smaller_limit_builds_the_other_walls_only() {
+    let mut s = stepped_plate();
+    let (cmd, p) = block([20.0, 10.0, 4.0], [2.0, 40.0, 20.0], "join");
+    s.execute(cmd, &p).unwrap();
+    let pairs = json!([[[40, 30, 4], [40, 30, 0]], [[20, 30, 14], [22, 30, 14]]]);
+    let first = json!({"name": "M", "steps": "one_level", "max_thickness": 5, "pairs": pairs, "exclude_pairs": [[[75, 30, 2], [75, 30, 0]]]});
+    midsurface(&mut s, &first).unwrap();
+    check(&redefined(&mut s, &json!({"max_thickness": 3})).unwrap(), 800.0, 1, [4.0, 24.0]);
+}
+
+/// The thick half made 5 thick after the midsurface: the point stored on its top lies on no face any
+/// more, so nothing tells what the feature left out. An edit without `pairs` is refused and says to
+/// name them; named, with the thin half left out again, 50 x 60 is built at z = 2.5.
+#[test]
+fn an_edit_of_a_feature_whose_pair_is_gone_asks_for_its_pairs() {
+    let (cmd, mut thick) = block([0.0, 0.0, 0.0], [50.0, 60.0, 4.0], "new");
+    thick["name"] = json!("Thick");
+    let mut s = design(&[(cmd, thick), block([50.0, 0.0, 0.0], [50.0, 60.0, 2.0], "join")]);
+    let thin = json!([[[75, 30, 2], [75, 30, 0]]]);
+    let first = json!({"name": "M", "steps": "one_level", "max_thickness": 7, "pairs": [[[25, 30, 4], [25, 30, 0]]], "exclude_pairs": thin.clone()});
+    check(&midsurface(&mut s, &first).unwrap(), 3000.0, 1, [2.0, 2.0]);
+    s.execute("timeline.edit", &json!({"feature": "Thick", "set": {"height": 5}})).unwrap();
+    let e = redefined(&mut s, &json!({"max_thickness": 7})).unwrap_err();
+    assert!(e.contains("not all on the body any more"), "{e}");
+    let named = json!({"max_thickness": 7, "pairs": [[[25, 30, 5], [25, 30, 0]]], "exclude_pairs": thin});
+    check(&redefined(&mut s, &named).unwrap(), 3000.0, 1, [2.5, 2.5]);
+}

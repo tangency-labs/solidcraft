@@ -3,7 +3,10 @@
 
 use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 
-use crate::vector::{add, cross, distance_along, dot, length_squared, scaled, sub, unit};
+use crate::sketch::segs_reach;
+use crate::vector::{
+    add, cross, distance_along, dot, length, length_squared, reach_along, scaled, sub, unit,
+};
 
 /// `point` moved `distance` along the unit direction `along`.
 #[must_use]
@@ -26,6 +29,12 @@ pub fn height_over(plane: &Plane, point: [f64; 3]) -> f64 {
 #[must_use]
 pub fn together(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
     length_squared(sub(a, b)) <= tolerance * tolerance
+}
+
+/// How far two points lie from one another.
+#[must_use]
+pub fn gap_between(a: [f64; 3], b: [f64; 3]) -> f64 {
+    length(sub(a, b))
 }
 
 /// Whether two curves, each read at the same number of points spread evenly along it, are one
@@ -145,45 +154,79 @@ pub fn level_with(edge: [[f64; 3]; 2], p: [f64; 3], q: [f64; 3], tolerance: f64)
 }
 
 /// Whether outlines `a` and `b` are sure to have nothing in common, not even where they touch: the
-/// boxes that hold them stand apart.
+/// boxes that hold them ([`segs_reach`]) stand apart. An outline that has no box may reach
+/// anywhere, so it is never sure to; one of no segments holds nothing.
 #[must_use]
 pub fn outlines_apart(a: &Loop2, b: &Loop2) -> bool {
-    let ([ax, ay], [bx, by]) = (extent(a), extent(b));
-    let apart = |s: [f64; 2], t: [f64; 2]| s[1] < t[0] || t[1] < s[0];
-    apart(ax, bx) || apart(ay, by)
+    if a.segs.is_empty() || b.segs.is_empty() {
+        return true;
+    }
+    let (Some((a0, a1)), Some((b0, b1))) = (segs_reach(&a.segs, 0.0), segs_reach(&b.segs, 0.0))
+    else {
+        return false;
+    };
+    a1.x < b0.x || b1.x < a0.x || a1.y < b0.y || b1.y < a0.y
 }
 
-/// A box that holds outline `lp`: the least and the greatest x, then y. An arc counts as its whole
-/// circle, a spline as its control points.
-fn extent(lp: &Loop2) -> [[f64; 2]; 2] {
-    let none = [f64::INFINITY, f64::NEG_INFINITY];
-    let mut out = [none, none];
-    let mut add = |p: Vec2, r: f64| {
-        let [x, y] = &mut out;
-        *x = [x[0].min(p.x - r), x[1].max(p.x + r)];
-        *y = [y[0].min(p.y - r), y[1].max(p.y + r)];
-    };
-    for s in &lp.segs {
-        match s {
-            Seg2::Line { a, b } => {
-                add(*a, 0.0);
-                add(*b, 0.0);
-            }
-            Seg2::Arc { center, radius, .. } => add(*center, radius.abs()),
-            Seg2::Cubic { p0, p1, p2, p3 } => {
-                for p in [p0, p1, p2, p3] {
-                    add(*p, 0.0);
-                }
-            }
-            Seg2::Conic { a, apex, b, .. } => {
-                for p in [a, apex, b] {
-                    add(*p, 0.0);
-                }
-            }
-            Seg2::Bezier { n, p } => {
-                for p in p.iter().take(usize::from(*n) + 1) {
-                    add(*p, 0.0);
-                }
+/// The least and the greatest height of `points` over `at` along the unit direction `up`; `None`
+/// for no points. Read from `at`, a point near them, so that nothing is lost far from the origin.
+fn heights(points: &[[f64; 3]], at: [f64; 3], up: [f64; 3]) -> Option<[f64; 2]> {
+    let from_there: Vec<[f64; 3]> = points.iter().map(|p| sub(*p, at)).collect();
+    reach_along(&from_there, up).map(|r| [r.near, r.far])
+}
+
+/// Whether `points`, those of a face's edges, lie on one level of a wall: no two of them further
+/// apart along the unit direction `up` than `tolerance`. `at` is a point near them.
+#[must_use]
+pub fn on_one_level(points: &[[f64; 3]], at: [f64; 3], up: [f64; 3], tolerance: f64) -> bool {
+    points.is_empty() || heights(points, at, up).is_some_and(|[lo, hi]| hi - lo <= tolerance)
+}
+
+/// Whether every one of `points` lies within `half` of the plane through `at` square to the unit
+/// direction `up`.
+#[must_use]
+pub fn within_height(points: &[[f64; 3]], at: [f64; 3], up: [f64; 3], half: f64) -> bool {
+    points.is_empty() || heights(points, at, up).is_some_and(|[lo, hi]| -half <= lo && hi <= half)
+}
+
+/// Whether a face with edges through `points` rises along the unit direction `up` from `at`, a
+/// point of it (else it falls). `None` when it does both or neither by more than `tolerance`.
+#[must_use]
+pub fn rises_from(points: &[[f64; 3]], at: [f64; 3], up: [f64; 3], tolerance: f64) -> Option<bool> {
+    let [lo, hi] = heights(points, at, up)?;
+    match (lo < -tolerance, hi > tolerance) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether a face with the unit `normals` stands square to a wall with the unit normal `up`: over
+/// a height of `height` it leans by no more than `tolerance` at any of them.
+#[must_use]
+pub fn stands_square(normals: &[[f64; 3]], up: [f64; 3], height: f64, tolerance: f64) -> bool {
+    normals
+        .iter()
+        .all(|n| dot(*n, up).abs() * height <= tolerance)
+}
+
+/// The far ends of those of `edges`, one face's, that start or end at one of `from`: where a walk
+/// along one edge of the face leads from there. Each once, so that a walk over many faces keeps no
+/// more points than a face has ends of edges.
+#[must_use]
+pub fn along_one_edge(from: &[[f64; 3]], edges: &[[[f64; 3]; 2]], tolerance: f64) -> Vec<[f64; 3]> {
+    let mut out: Vec<[f64; 3]> = Vec::new();
+    for [s, t] in edges {
+        for p in from {
+            let far = if together(*s, *p, tolerance) {
+                *t
+            } else if together(*t, *p, tolerance) {
+                *s
+            } else {
+                continue;
+            };
+            if !out.contains(&far) {
+                out.push(far);
             }
         }
     }
@@ -536,6 +579,125 @@ mod tests {
         let circle = Loop2::circle(Vec2::new(4.0, 1.0), 1.0);
         assert!(outlines_apart(&rect(0.5), &circle));
         assert!(!outlines_apart(&rect(1.5), &circle));
+    }
+
+    #[test]
+    fn an_outline_that_leaves_its_control_points_box_is_not_sure_to_be_apart() {
+        // A conic of weight -1/2 over (0, 0), (1, 1), (2, 0) is at (a - apex + b) / 1 = (1, -1)
+        // halfway: below its control points, and on the square from y = -2 to -0.5.
+        let conic = |w: f64| Loop2 {
+            segs: vec![Seg2::Conic {
+                a: Vec2::new(0.0, 0.0),
+                apex: Vec2::new(1.0, 1.0),
+                b: Vec2::new(2.0, 0.0),
+                w,
+            }],
+        };
+        let below = Loop2::polygon(&[
+            Vec2::new(0.0, -2.0),
+            Vec2::new(2.0, -2.0),
+            Vec2::new(2.0, -0.5),
+            Vec2::new(0.0, -0.5),
+        ]);
+        assert!(!outlines_apart(&conic(-0.5), &below));
+        assert!(!outlines_apart(&below, &conic(-0.5)));
+        assert!(outlines_apart(&conic(0.5), &below));
+        // Nothing is read from an outline that isn't finite; one of no segments holds nothing.
+        assert!(!outlines_apart(&conic(f64::NAN), &below));
+        assert!(outlines_apart(&Loop2 { segs: Vec::new() }, &below));
+    }
+
+    /// The corners of a face that leans from (0, 0, 4) to (3, 0, 0), 10 wide, a million from the
+    /// origin.
+    fn leaning() -> [[f64; 3]; 4] {
+        [
+            [1e6, 0.0, 4.0],
+            [1e6, 10.0, 4.0],
+            [1e6 + 3.0, 10.0, 0.0],
+            [1e6 + 3.0, 0.0, 0.0],
+        ]
+    }
+
+    #[test]
+    fn a_face_is_on_one_level_when_its_heights_differ_by_no_more_than_the_tolerance() {
+        let up = [0.0, 0.0, 1.0];
+        let top = [[0.0, 0.0, 4.0], [5.0, 0.0, 4.0], [5.0, 5.0, 4.5]];
+        // 0.5 between the lowest and the highest, wherever it is read from.
+        for at in [[0.0; 3], [0.0, 0.0, 4.0], [9.0, 9.0, 7.0]] {
+            assert!(on_one_level(&top, at, up, 0.5));
+            assert!(!on_one_level(&top, at, up, 0.25));
+        }
+        // 3 apart along x.
+        assert!(!on_one_level(
+            &leaning(),
+            [1e6, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            2.75
+        ));
+        assert!(on_one_level(
+            &leaning(),
+            [1e6, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            3.0
+        ));
+        assert!(on_one_level(&[], [0.0; 3], up, 0.0));
+    }
+
+    #[test]
+    fn points_are_within_a_height_on_both_sides_of_the_plane() {
+        let up = [0.0, 0.0, 1.0];
+        // From z = 0 to 4: 2 either way of z = 2, and 1 and 3 of z = 1.
+        assert!(within_height(&leaning(), [1e6, 0.0, 2.0], up, 2.0));
+        assert!(!within_height(&leaning(), [1e6, 0.0, 1.0], up, 2.0));
+        assert!(!within_height(&leaning(), [1e6, 0.0, 3.0], up, 2.0));
+        assert!(within_height(&[], [0.0; 3], up, 0.0));
+    }
+
+    #[test]
+    fn a_face_rises_or_falls_from_its_edge_or_neither() {
+        let up = [0.0, 0.0, 1.0];
+        let from = |z: f64, tolerance: f64| rises_from(&leaning(), [1e6, 5.0, z], up, tolerance);
+        assert_eq!(from(4.0, 0.5), Some(false), "down from its upper edge");
+        assert_eq!(from(0.0, 0.5), Some(true), "up from its lower edge");
+        assert_eq!(from(2.0, 0.5), None, "both ways from its middle");
+        assert_eq!(from(4.0, 4.0), None, "neither, by more than 4");
+        assert_eq!(rises_from(&[], [0.0; 3], up, 0.5), None);
+    }
+
+    #[test]
+    fn a_face_stands_square_when_it_leans_little_over_its_height() {
+        // The face leaning 3 over 4 has the normal (4, 0, 3) / 5: over a height of 2 the lean
+        // reads 2 x 3 / 5 = 1.2.
+        let (up, normals) = ([0.0, 0.0, 1.0], [[1.0, 0.0, 0.0], [0.8, 0.0, 0.6]]);
+        assert!(stands_square(&normals[..1], up, 2.0, 0.0));
+        assert!(stands_square(&normals, up, 2.0, 1.25));
+        assert!(!stands_square(&normals, up, 2.0, 1.125));
+        // Whichever way it leans.
+        assert!(!stands_square(&[[0.8, 0.0, -0.6]], up, 2.0, 1.125));
+    }
+
+    #[test]
+    fn a_walk_over_many_triangles_keeps_each_point_once() {
+        // A slope in triangles between two lines: corner k is at (k mod 2, k), and triangle k has
+        // the corners k, k + 1 and k + 2. From corner 0, an edge of each triangle in turn leads to
+        // 1 and 2, then to 1, 2 and 3, then to 2, 3 and 4, and so on.
+        let corner = |k: u32| [f64::from(k % 2), f64::from(k), 0.0];
+        let mut reached = vec![corner(0)];
+        for k in 0..16 {
+            let [a, b, c] = [corner(k), corner(k + 1), corner(k + 2)];
+            reached = along_one_edge(&reached, &[[a, b], [b, c], [c, a]], 1e-6);
+            assert!(reached.len() <= 3, "triangle {k}: {}", reached.len());
+        }
+        reached.sort_by(|p, q| p[1].total_cmp(&q[1]));
+        assert_eq!(reached, [corner(15), corner(16), corner(17)]);
+        // Nothing leads on from a point on none of the edges.
+        assert!(along_one_edge(&[[5.0; 3]], &[[corner(0), corner(1)]], 1e-6).is_empty());
+    }
+
+    #[test]
+    fn a_box_of_3_4_12_has_corners_13_apart() {
+        assert!((gap_between([1.0; 3], [4.0, 5.0, 13.0]) - 13.0).abs() < 1e-12);
+        assert!(gap_between([1.0; 3], [1.0; 3]).abs() < 1e-12);
     }
 
     #[test]

@@ -1232,26 +1232,50 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
         left_out.push([a, b]);
     }
     chosen.retain(|x| !x.faces.iter().any(|f| excluded.contains(f)) && !left_out.iter().any(|two| x.is_of(*two)));
-    // The feature an edit redefines, when it is on one level already: its level and its pairs.
+    // The feature an edit redefines, when it is on one level already: its level, its pairs and its
+    // largest thickness.
     let was = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
-        FeatureKind::SurfaceMidsurface { body: Some(body), faces, steps: MidsurfaceSteps::OneLevel, level, .. } if body.0 == input.name => {
+        FeatureKind::SurfaceMidsurface { body: Some(body), faces, steps: MidsurfaceSteps::OneLevel, level, max_thickness, .. }
+            if body.0 == input.name =>
+        {
             let at = |f: &FacePick| [f.0.x, f.0.y, f.0.z];
-            Some((level.clone(), faces.as_chunks::<2>().0.iter().map(|[a, b]| [at(a), at(b)]).collect::<Vec<_>>()))
+            let points: Vec<_> = faces.as_chunks::<2>().0.iter().map(|[a, b]| [at(a), at(b)]).collect();
+            Some((level.clone(), points, max_thickness.clone()))
         }
         _ => None,
     });
     // A sheet on one level runs through every step of its wall: the feature stores them all, so
     // that a rebuild finds the same wall. An edit of such a feature takes no more of them than it
     // has: a thickness it was made without stays out until `pairs` names it, whoever sends the edit
-    // and whatever else it changes, and the feature's warning names it. With no `pairs` the
-    // confident ones are built, and that names none.
+    // and whatever else it changes (its limits too), and the feature's warning names it. With no
+    // `pairs` the confident ones are built, and that names none.
+    let mut kept_out = false;
     if steps == MidsurfaceSteps::OneLevel {
-        if let Some((_, points)) = &was {
-            let missing = mid::left_out_by(&input.body, &analysis, points).map_err(refused)?;
-            left_out.extend(missing.into_iter().filter(|two| asked.is_none() || !chosen.iter().any(|x| x.is_of(*two))));
+        if let Some((_, points, limit)) = &was {
+            let limit = built_length(s, limit).ok().filter(|v| v.is_finite()).unwrap_or(input.max);
+            let asked_for = mid::Options { max_thickness: input.max, ..opts };
+            let without = mid::left_out_by(&input.body, &analysis, &asked_for, points, limit).map_err(refused)?;
+            if without.lost && asked.is_none() {
+                return Err(bad(
+                    cmd,
+                    "the pairs this feature was made with are not all on the body any more, so which thicknesses it leaves out can't be told: name the ones to build in `pairs`",
+                ));
+            }
+            left_out.extend(without.pairs.into_iter().filter(|two| asked.is_none() || !chosen.iter().any(|x| x.is_of(*two))));
+            let before = chosen.len();
             chosen.retain(|x| !left_out.iter().any(|two| x.is_of(*two)));
+            kept_out = chosen.len() < before;
         }
         chosen = mid::with_their_steps(&input.body, &analysis, chosen, &excluded, &left_out).map_err(refused)?;
+    }
+    if chosen.is_empty() && kept_out {
+        return Err(bad(
+            cmd,
+            format!(
+                "no pairs to build: between {} and {} mm apart there are only thicknesses that this feature was made without; name them in `pairs` to build them",
+                input.min, input.max
+            ),
+        ));
     }
     if chosen.is_empty() {
         let review = analysis.pairs.iter().filter(|x| x.confidence == mid::Confidence::Review).count();
@@ -1268,7 +1292,7 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     // An edit may send back the level its feature was saved with though a change before it has left
     // no step: it is kept, and the rebuild says that it places nothing.
     let level_kept =
-        was.as_ref().and_then(|(level, _)| level.as_ref()).is_some_and(|was| built_length(s, was).is_ok_and(|was| Some(was) == level_at));
+        was.as_ref().and_then(|(level, ..)| level.as_ref()).is_some_and(|was| built_length(s, was).is_ok_and(|was| Some(was) == level_at));
     if level_at.is_some() && !level_kept && !mid::any_step(&input.body, &chosen).map_err(|e| bad(cmd, e.to_string()))? {
         return Err(bad(
             cmd,

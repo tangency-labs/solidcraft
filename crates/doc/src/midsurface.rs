@@ -56,8 +56,8 @@ use crate::{DocError, Result};
 use solidcraft_feature_sheet_metal::Query;
 
 mod steps;
+pub use steps::{MadeWithout, StepMode, analyze_to_steps, any_step, left_out, left_out_by, with_their_steps};
 use steps::{NO_STEP, ONE_LEVEL, OneWall, Settled, Stepped};
-pub use steps::{StepMode, analyze_to_steps, any_step, left_out, left_out_by, with_their_steps};
 
 /// The most faces a body may have to be analysed.
 pub const MAX_FACES: usize = 20_000;
