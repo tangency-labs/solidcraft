@@ -138,6 +138,13 @@ mod tests {
             }
         }
         let top = top.expect("a top plane");
+        // as a file that states 0.001 mm: an edge may hold 990 times what its body does
+        record.tolerance = 1e-3;
+        for t in (record.edges.iter_mut().map(|e| &mut e.tolerance))
+            .chain(record.vertices.iter_mut().map(|v| &mut v.tolerance))
+        {
+            *t = t.max(1e-3);
+        }
         for e in &mut record.edges {
             if e.uses.iter().any(|u| u.face as usize == top) {
                 e.tolerance = e.tolerance.max(3.0 * off);
@@ -184,7 +191,7 @@ mod tests {
             let [side] = sides.as_slice() else {
                 panic!("{sides:?}")
             };
-            let reach = leg / 2f64.sqrt();
+            let reach = leg * std::f64::consts::FRAC_1_SQRT_2;
             assert!((side.width - 2.0 * reach).abs() < 1e-9, "{side:?}");
             assert!((off..1.02 * off).contains(&side.gap), "{side:?}");
             let needed = 2.0 * (off + reach);

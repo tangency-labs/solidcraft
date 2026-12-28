@@ -15458,8 +15458,8 @@ fn healed_import(text: &str) -> (Vec<ImportedBody>, Vec<ImportIssue>) {
 /// keep theirs.
 #[test]
 fn a_part_with_a_narrow_side_off_its_top_comes_in_healed() {
-    // The last side is 1.4 gaps wide (0.0113 mm, 0.008 mm): the check refuses one under two.
-    let blocks = [(3e-3, 1e-2, 1e-3), (3e-3, 1e-2, 5e-3), (8e-4, 2e-3, 5e-3), (8e-4, 1e-2, 1e-3), (8e-3, 8e-3, 1e-3)];
+    // The last two sides are 1.4 and 1.9 gaps wide (gap 0.008 mm): the check refuses one under two.
+    let blocks = [(3e-3, 1e-2, 1e-3), (3e-3, 1e-2, 5e-3), (8e-4, 2e-3, 5e-3), (8e-4, 1e-2, 1e-3), (8e-3, 8e-3, 1e-3), (1.1e-2, 8e-3, 1e-3)];
     for (leg, off, accuracy) in blocks {
         let text = block_with_a_narrow_side_off_its_top(leg, off, accuracy);
         let read = {
