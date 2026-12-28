@@ -105,13 +105,15 @@ impl Piece {
     }
 
     /// How far a side of its parts may be moved, cut along `u` and along `v` as `cut` says: the mean of
-    /// two ends is off by no more than they are, and by its own rounding, half of what is counted.
+    /// two ends is off by no more than they are, and by its own rounding, half of what is counted: never
+    /// less than the smallest number, below which a mean rounds by no share of itself (#40645 review).
+    /// Pinned by `a_cut_among_the_smallest_numbers_lies_in_the_rectangles_of_both_parts`.
     #[must_use]
     pub fn off_cut(&self, cut: [bool; 2]) -> [f64; 2] {
         let ([u0, u1, v0, v1], [by_u, by_v]) = (self.uv, self.off);
         let after = |cut: bool, off: f64, from: f64, to: f64| {
             if cut {
-                off + f64::EPSILON * from.abs().max(to.abs())
+                off + (f64::EPSILON * from.abs().max(to.abs())).max(f64::from_bits(1))
             } else {
                 off
             }
@@ -1466,6 +1468,35 @@ mod tests {
             assert_eq!(half.h, quarter.h);
             assert_eq!(half.uv, quarter.uv);
             assert!(half.err > whole.err);
+        }
+    }
+
+    /// (#40645 review) The same among the smallest numbers there are: between the first and the second
+    /// the middle is told as the second, and a share of them is nothing.
+    #[test]
+    fn a_cut_among_the_smallest_numbers_lies_in_the_rectangles_of_both_parts() {
+        let one = |c: [f64; 4]| Bernstein2::new(1, 1, c.to_vec()).unwrap();
+        let h = [
+            one([0.0, 0.0, 1.0, 1.0]),
+            one([0.0, 1.0, 0.0, 1.0]),
+            one([3.0; 4]),
+            one([1.0; 4]),
+        ];
+        let [from, to] = [1, 2].map(f64::from_bits);
+        let whole = Piece::new(h, 0.0, 0, [from, to, from, to]).unwrap();
+        for along_u in [true, false] {
+            let ends = |p: &Piece| {
+                let [u0, u1, v0, v1] = p.around();
+                if along_u {
+                    [u0, u1]
+                } else {
+                    [v0, v1]
+                }
+            };
+            let [low, high] = whole.halves(along_u).unwrap();
+            let ([a0, a1], [b0, b1]) = (ends(&low), ends(&high));
+            assert!(a0 <= from && to <= a1, "the first half: {a0:e} {a1:e}");
+            assert!(b0 <= from && to <= b1, "the second half: {b0:e} {b1:e}");
         }
     }
 

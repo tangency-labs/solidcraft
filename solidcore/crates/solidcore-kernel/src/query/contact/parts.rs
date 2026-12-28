@@ -10,6 +10,7 @@
 use super::clearance::{Box3, Tangents};
 use super::own_inset::{is_regular, Bends};
 use crate::geom::certified::gamma;
+use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::offset::construction::bernstein::{Binomials, Bounded};
 use crate::query::distance_bound::Piece;
@@ -142,6 +143,7 @@ impl Leaf {
     /// Whether the inset `above` it on its `side` is told to be regular all over it.
     pub(super) fn has_regular_inset(
         self: &Rc<Self>,
+        k: &Kernel,
         (above, side): (f64, f64),
         binomials: &Binomials,
     ) -> Result<bool> {
@@ -149,7 +151,7 @@ impl Leaf {
             return Ok(known);
         }
         let regular = match Part::new(vec![Rc::clone(self)]) {
-            Some(alone) => is_regular((&alone, self), (above, side), binomials)?,
+            Some(alone) => is_regular(k, (&alone, self), (above, side), binomials)?,
             None => false,
         };
         Ok(*self.regular.get_or_init(|| regular))
@@ -340,13 +342,17 @@ impl Part {
     }
 
     /// The directions the normals along `S_u x S_v` point in all over it; `None` where they are not
-    /// told.
-    pub(super) fn cone(&self, binomials: &Binomials) -> Result<Option<Cone>> {
+    /// told. Asks the kernel whether to stop before each piece it reads (#39522 review).
+    ///
+    /// # Errors
+    /// A cancellation.
+    pub(super) fn cone(&self, k: &Kernel, binomials: &Binomials) -> Result<Option<Cone>> {
         if let Some(known) = self.cone.get() {
             return Ok(*known);
         }
         let mut each = Vec::new();
         for leaf in &self.leaves {
+            k.check_cancelled(super::clearance::OP)?;
             each.push(leaf.tangents(binomials)?.cone);
         }
         let cone = each

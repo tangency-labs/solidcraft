@@ -452,7 +452,7 @@ impl FaceClearance {
                 continue;
             }
             let by = if exact && *above > 0.0 {
-                beyond((&a, *above, *side), &s, gap, binomials)?
+                beyond(k, (&a, *above, *side), &s, gap, binomials)?
             } else {
                 Beyond::No
             };
@@ -483,7 +483,7 @@ impl FaceClearance {
                     inner = inner
                         && (*above <= 0.0
                             || *flat
-                            || leaf.has_regular_inset((*above, *side), binomials)?);
+                            || leaf.has_regular_inset(k, (*above, *side), binomials)?);
                     if !inner {
                         break;
                     }
@@ -579,12 +579,13 @@ fn between_nearest(apart: Vec3, sides: &[(Vec3, f64)]) -> Option<Vec3> {
 /// middles, or along the inset's own normal. A point of the inset is one of `a` and `above` times a
 /// unit vector within the cone of `a`'s normals.
 fn beyond(
+    k: &Kernel,
     (a, above, side): (&Part, f64, f64),
     s: &Part,
     gap: f64,
     binomials: &Binomials,
 ) -> Result<Beyond> {
-    let cone = a.cone(binomials)?;
+    let cone = a.cone(k, binomials)?;
     let up = cone.map_or_else(|| a.up(), |c| c.axis) * side;
     let apart = a.centre + up * above - s.centre;
     let Ok(between) = apart.unitize() else {
@@ -1475,7 +1476,10 @@ mod tests {
         let binomials = Binomials::new();
         let regular = |part: &Rc<Part>| {
             let each = part.leaves.iter();
-            let told = each.map(|l| l.has_regular_inset((0.1, 1.0), &binomials).unwrap());
+            let told = each.map(|l| {
+                l.has_regular_inset(&Kernel::default(), (0.1, 1.0), &binomials)
+                    .unwrap()
+            });
             told.collect::<Vec<_>>()
         };
         let at = |t3: f64, t: f64| {
@@ -1724,7 +1728,7 @@ mod tests {
             let [_, half] = part.halves(along_u).unwrap().unwrap();
             part = half;
         }
-        let cone = part.cone(&Binomials::new()).unwrap();
+        let cone = part.cone(&k, &Binomials::new()).unwrap();
         assert!(cone.is_some_and(|c| c.cos > 0.99), "{cone:?}");
     }
 
@@ -1746,7 +1750,7 @@ mod tests {
                 part = half;
             }
         }
-        let cone = part.cone(&Binomials::new()).unwrap().unwrap();
+        let cone = part.cone(&k, &Binomials::new()).unwrap().unwrap();
         let turn = ((1.0 - cone.cos) * (1.0 + cone.cos)).sqrt();
         assert!(turn < 1e-4, "{turn}");
     }

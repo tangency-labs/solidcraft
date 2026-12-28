@@ -840,7 +840,14 @@ pub fn shell_with(
 pub(crate) const fn is_the_answer(made: &Result<()>) -> bool {
     matches!(
         made,
-        Ok(()) | Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::Internal(_))
+        Ok(())
+            | Err(Error::Cancelled
+                | Error::OutOfFuel { .. }
+                | Error::Internal(_)
+                | Error::OffsetRefused {
+                    why: OffsetRefusal::Phrase { defect: true, .. },
+                    ..
+                })
     )
 }
 
