@@ -221,20 +221,63 @@ fn can_reach_axis(span: &Seg2, tol: f64, depth: u8) -> bool {
     can_reach_axis(&left, tol, depth - 1) || can_reach_axis(&right, tol, depth - 1)
 }
 
+/// For aligned ends, B(t) - A(t) is a positive combination of the
+/// two inner control differences for 0 < t < 1. A(u) - A(t) is the
+/// integral of A' between t and u, a combination of the three control
+/// edges with weights of one sign. If every edge crosses both differences
+/// with the same strict sign, the two vectors cannot be equal.
+fn separated_cubics(a: &Seg2, b: &Seg2) -> bool {
+    use crate::interval::Interval;
+    let (Seg2::Cubic { p0, p1, p2, p3 }, Seg2::Cubic { p1: q1, p2: q2, .. }) = (*a, *b) else {
+        return false;
+    };
+    let delta = |a: Vec2, b: Vec2| {
+        let sub = |x, y| Interval::point(y).sub(Interval::point(x));
+        (sub(a.x, b.x), sub(a.y, b.y))
+    };
+    let shifts = [delta(p1, q1), delta(p2, q2)];
+    let mut positive = None;
+    for (x, y) in [delta(p0, p1), delta(p1, p2), delta(p2, p3)] {
+        for (u, v) in shifts {
+            let d = x.mul(v).sub(y.mul(u));
+            if !d.is_finite()
+                || (d.lo <= 0. && d.hi >= 0.)
+                || *positive.get_or_insert(d.lo > 0.) != (d.lo > 0.)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// With aligned ends, the difference is itself a Bézier curve. If all
+// its controls are within the merge tolerance, the graph cannot separate
+// the arcs, even when their order is known.
+fn cubic_controls_close(a: &Seg2, b: &Seg2, tol: f64) -> bool {
+    matches!((*a, *b), (Seg2::Cubic { p1, p2, .. }, Seg2::Cubic { p1: q1, p2: q2, .. })
+        if p1.dist(q1).max(p2.dist(q2)) <= tol)
+}
+
 /// Does a cubic need a crossing test against a line or another cubic?
-/// For two straight cubic spans on the same chord, the result is `false`.
+/// Skip straight copies of a chord and spans with a proven order.
 pub fn cubic_crossing_candidate(a: &Seg2, b: &Seg2, tol: f64) -> bool {
     if let Seg2::Line { a: start, b: end } = *b {
         return (end - start)
             .normalized()
             .is_none_or(|axis| can_reach_axis(&in_chord_frame(a, start, axis), tol, 12));
     }
-    if ((a.start() == b.start() && a.end() == b.end())
-        || (a.start() == b.end() && a.end() == b.start()))
-        && cubic_on_chord(a)
-        && cubic_on_chord(b)
-    {
-        return false;
+    let aligned = if a.start() == b.start() {
+        *b
+    } else {
+        b.reversed()
+    };
+    if a.start() == aligned.start() && a.end() == aligned.end() {
+        if cubic_on_chord(a) && cubic_on_chord(b) {
+            return false;
+        }
+        return cubic_controls_close(a, &aligned, tol)
+            || !(separated_cubics(a, &aligned) || separated_cubics(&aligned, a));
     }
     for chord in [a, b] {
         let origin = chord.start();
@@ -466,6 +509,21 @@ fn control_axis(a: &Seg2, b: &Seg2, chord: Vec2) -> Option<Vec2> {
     (left + right).normalized()
 }
 
+/// Angles into a span from either end of the chord. Count towards the
+/// same side at both ends. Order spans from the same end even
+/// when one was drawn backwards. An inversion is a reason to check for
+/// crossings, not proof of an intersection.
+pub fn end_tangent_angles(span: &Seg2, start: Vec2) -> (f64, f64) {
+    let span = if span.start() == start {
+        *span
+    } else {
+        span.reversed()
+    };
+    let chord = span.end() - start;
+    let angle = |t| det::atan2(chord.cross(t), chord.dot(t));
+    (angle(span.start_tangent()), -angle(span.end_tangent()))
+}
+
 /// Compare the cubics at equal positions along a common axis.
 /// With `Some(max_tangent_distance)`, require the unit tangents at one
 /// common end to be within that distance. Use `None` to check a boundary
@@ -548,12 +606,8 @@ pub fn cubic_crossings(
     let Some((axis, a, b)) = frame else {
         return unresolved;
     };
-    if let (Seg2::Cubic { p1, p2, .. }, Seg2::Cubic { p1: q1, p2: q2, .. }) = (a, b) {
-        // The difference is itself a Bézier curve. If all its controls
-        // are within the merge tolerance, the graph cannot separate the arcs.
-        if p1.dist(q1).max(p2.dist(q2)) <= tol {
-            return Err("unresolved cubic separation");
-        }
+    if cubic_controls_close(&a, &b, tol) {
+        return Err("unresolved cubic separation");
     }
     let gap = |x| a.point_at(at_x(&a, x)).y - b.point_at(at_x(&b, x)).y;
     let mut stack = vec![(a, b)];
@@ -2885,6 +2939,44 @@ pub fn boundary_area_and_probes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rotated_fan_only_needs_the_pair_that_can_cross() {
+        let span = |a, b| {
+            let point = |x: f64, y: f64| Vec2::new(x - y, x + y);
+            Seg2::Cubic {
+                p0: Vec2::ZERO,
+                p1: point(1., a),
+                p2: point(2., b),
+                p3: point(3., 0.),
+            }
+        };
+        let a = span(0.005, 0.005);
+        for b in [span(0.006, 0.006), span(0.004, 0.004).reversed()] {
+            assert!(!cubic_crossing_candidate(&a, &b, 1e-6));
+        }
+        for b in [
+            span(0.006, 0.004),
+            span(0.005, 0.006).reversed(),
+            span(0.0050005, 0.0050005).reversed(),
+        ] {
+            assert!(cubic_crossing_candidate(&a, &b, 1e-6));
+        }
+    }
+
+    #[test]
+    fn end_order_uses_the_same_side_even_when_a_span_is_reversed() {
+        let span = |y| Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: Vec2::new(1., 1.),
+            p2: Vec2::new(2., y),
+            p3: Vec2::new(3., 0.),
+        };
+        let arch = end_tangent_angles(&span(1.), Vec2::ZERO);
+        assert!(arch.0 > 0. && arch.1 > 0.);
+        let crossing = end_tangent_angles(&span(-1.).reversed(), Vec2::ZERO);
+        assert_eq!(crossing, (arch.0, -arch.1));
+    }
 
     /// Our own arch, 720 units high: its curve is tightest at its top, where v = (24, 0) and
     /// a = (0, -5760), so the radius is 0.1. Upright its box is 600 by 720, a diagonal of 937.23,

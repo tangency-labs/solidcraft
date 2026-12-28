@@ -414,9 +414,23 @@ fn a_default_cut_keeps_the_hole_where_a_third_spline_crosses_a_side_before_its_f
 }
 
 #[test]
-fn a_default_cut_includes_the_loop_of_a_spline_that_crosses_both_sides_of_a_lens() {
-    use solidcraft_kernel::PointClass::{Inside, Outside};
+fn a_point_above_two_splines_that_cross_near_their_common_end_keeps_the_large_region() {
+    let mut s = plate_with_splines(
+        300.,
+        &[
+            [[0., 0.], [8.327180456614656, 5.261592286157233], [14.649562815071867, -2.3430676319254795], [20., 0.]],
+            [[20., 0.], [14.678536447565476, -2.3157765015036462], [9.521755188007194, 6.012635382637], [0., 0.]],
+        ],
+    );
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [6.992317395200017, 19.016250855465845], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", cut_at([8.320909966711866, 10.616145876217903]));
+    // From the triangle subtract the integral of y dx along the upper boundary.
+    // It changes from the first spline to the second at x = 0.03002562444.
+    check_cut_and_reopen(&s, 3_600_000., 169.473_219_677_406);
+}
 
+fn plate_with_a_loop_across_a_lens(square: bool) -> Session {
     let mut s = plate_with_splines(
         300.,
         &[
@@ -425,7 +439,9 @@ fn a_default_cut_includes_the_loop_of_a_spline_that_crosses_both_sides_of_a_lens
         ],
     );
     run(&mut s, "sketch.line", json!({"points": [[20, 0], [7.763198503663004, 27.621478929426964], [0, 0]]}));
-    run(&mut s, "sketch.line", json!({"points": [[-40, -40], [60, -40], [60, 60], [-40, 60]], "closed": true}));
+    if square {
+        run(&mut s, "sketch.line", json!({"points": [[-40, -40], [60, -40], [60, 60], [-40, 60]], "closed": true}));
+    }
     let points = [
         [1.5870298671865513, 3.731054539759082],
         [15.071617648850594, 2.000096097440771],
@@ -434,6 +450,29 @@ fn a_default_cut_includes_the_loop_of_a_spline_that_crosses_both_sides_of_a_lens
     ];
     run(&mut s, "sketch.spline.control_point", json!({"points": points}));
     run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+#[test]
+fn a_default_cut_keeps_the_loop_and_the_surrounding_area_without_an_outer_square() {
+    let mut s = plate_with_a_loop_across_a_lens(false);
+    let profiles = &s.model.state().sketches[0].profiles;
+    let at = |x, y| solidcraft_sketch::profile_at_point(profiles, cad_values::Vec2::new(x, y)).unwrap();
+    assert_ne!(at(8.7, 4.8), at(10., 15.));
+    cut_material(&mut s);
+    // The union reaches the lower spline. Subtract its integral from the triangle.
+    check_cut_and_reopen(&s, 3_600_000., 10. * 27.621478929426964 - 4.572_255_955_193);
+    let body = &s.model.state().bodies[0].body;
+    for (x, y) in [(8.7, 4.8), (10., 15.)] {
+        assert_eq!(body.classify_point(cad_values::Vec3::new(x, y, -1.)).unwrap(), solidcraft_kernel::PointClass::Outside);
+    }
+}
+
+#[test]
+fn a_default_cut_includes_the_loop_of_a_spline_that_crosses_both_sides_of_a_lens() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let mut s = plate_with_a_loop_across_a_lens(true);
     // The part of the third spline between the two crossings still divides the lens.
     let profiles = &s.model.state().sketches[0].profiles;
     let at = |x, y| solidcraft_sketch::profile_at_point(profiles, cad_values::Vec2::new(x, y)).unwrap();
@@ -1191,6 +1230,73 @@ fn moving_a_spline_cannot_replace_the_cut_with_a_lens_that_lost_both_lines() {
     // Integrate the upper curve on each side of x = 0.7384913925.
     move_control(&mut s, control, [0.6613948372892775, 0.6388029479607767]);
     check_spline_plate(&s, 2., 2.658_034_898_36, &[cut]);
+}
+
+#[test]
+fn a_point_in_one_of_two_equal_spline_lenses_keeps_its_side_after_a_move() {
+    let mut s = plate_with_splines(
+        300.,
+        &[
+            [[0., 0.], [4., 7.], [8., 9.], [12., 0.]],
+            [[0., 0.], [4., 9.], [8., 7.], [12., 0.]],
+            // Outside the triangle but inside both control boxes.
+            [[0.5, 8.5], [1., 8.6], [1.5, 8.6], [2., 8.5]],
+        ],
+    );
+    run(&mut s, "sketch.line", json!({"points":[[12., 0.], [6., 18.], [0., 0.]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let click = [9., 4.5];
+    run(&mut s, "solid.extrude", cut_at(click));
+    check_spline_plate(&s, 2., 2.25, &[click]);
+    move_control(&mut s, [8., 9.], [8., 7.25]);
+    // The right lens now starts at t = 8/9. Integrate the difference
+    // 3t(1-t)(2.25t-2) with x = 12t. The click is above both splines.
+    let inside = [11.4, 1.021546875];
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for model in [&s, &reopened] {
+        check_spline_plate(model, 2., 17. / 972., &[inside]);
+        check_plate_side(model, inside, click);
+    }
+}
+
+#[test]
+fn moving_a_spline_past_the_pick_keeps_both_sides_of_the_arc_separate() {
+    let start = [0.8030528431233049, -0.013585688562510072];
+    let end = [0.807137922911645, -0.020509798924115065];
+    let middle = [0, 1].map(|i| start[i] + (end[i] - start[i]) / 4.);
+    let click = [0.2454829771887801, -0.009953558471027777];
+    let narrow = [0.34, -0.017975];
+    let wide = [0.38, 0.31];
+    // Integrate y dx along the splines and the circle. After the move the
+    // splines cross at x = 0.31998490453 and meet the arc at x = 0.36086524073
+    // and 0.36123060783. The original click has crossed the moving boundary.
+    for (pick, before, after, cut, kept) in
+        [(click, 0.000_345_836_401, 0.000_005_380_821, narrow, wide), (wide, 0.256_994_808_691, 0.257_335_264_271, wide, narrow)]
+    {
+        let mut s = plate_with_splines(
+            300.,
+            &[
+                [[0., 0.], [0.705332127145512, -0.01193249322829475], [0.9912505958777683, -0.1793290242282811], [2., 0.]],
+                [[0., 0.], start, [0.9947293118381093, -0.1770903063555742], [2., 0.]],
+            ],
+        );
+        run(&mut s, "sketch.line", json!({"points":[[2., 0.], [0.8826841817389973, 1.4084935582557698], [0., 0.]]}));
+        run(&mut s, "sketch.line", json!({"points":[[0.7912170817954028, -0.5709683889711475], [0.32047768789793096, 0.43926739239745505]]}));
+        run(&mut s, "sketch.circle.center", json!({"center":[0.05230244440731546, 0.4613778419678896], "radius":0.5716749014202372}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", cut_at(pick));
+        check_spline_plate(&s, 2., before, &[cut]);
+        run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+        for (near, to) in [(start, middle), (middle, end)] {
+            run(&mut s, "sketch.move_points", json!({"moves":[{"near":near, "to":to}]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        for model in [&s, &reopened] {
+            check_spline_plate(model, 2., after, &[cut]);
+            check_plate_side(model, cut, kept);
+        }
+    }
 }
 
 #[test]

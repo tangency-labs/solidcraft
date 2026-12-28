@@ -192,23 +192,30 @@ two or more times, the span counts must also agree. Together, the pieces must ha
 holes as the initial profile.
 
 A different profile can have the same span counts. For paired splines, SolidCraft can
-record the side of each curve to distinguish the selected profile from its neighbour.
+record the side of each curve in the outer loop to distinguish the selected profile
+from the adjacent profile.
 
 For **Extrude** with one selected profile, SolidCraft can compare profiles before
 and after you move one or more middle control points of cubic splines.
 If control points move in different groups, the outer loop of each selected
 profile must include splines of only one of these groups.
-The splines in each group must have the same endpoints. Each spline must have four control points.
+Each group must contain two or more cubic splines with the same endpoints.
+Each spline must have four control points.
 The endpoints must not move.
 
+The selection must be one loop in `Curves` or one profile in `WholeBoundaries`.
 SolidCraft uses curve sides and hole IDs to identify one region.
 For a region at one end of two splines, SolidCraft can use the endpoint as an
 alternative to interior points.
 For this method, **Thin Extrude** must be off.
 
 Any other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
-after such a change it is an error until the profile is picked again. Commands still check a pick with the exact rule, so a curve list that names no profile is
-refused when given.
+after such a change it is an error until the profile is picked again.
+
+Each new list of curve IDs must identify one profile. For **Extrude** or **Revolve**,
+`timeline.redefine` can keep the selection that SolidCraft found again after a spline cut.
+Use the same sketch ID, the same saved `profiles` object and `"exact_regions": true`.
+
 A sketch on such an extrude's cap falls back the same way: its certificate names the loop, and
 the cap of the same solid extrude at the same end, from the same sketch and on the same body,
 that shares the most (at least half) of its curves stands for it, unless the exact cap is still

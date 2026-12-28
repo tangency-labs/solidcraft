@@ -1068,7 +1068,9 @@ fn checked_material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[b
     for i in order {
         let Some(of) = around.get(i) else { continue };
         let odd = of.iter().filter(|owner| !flagged(&filled, **owner)).count() % 2 == 1;
-        let enclosed = flagged(gaps, i) || flagged(&between, i);
+        // Removing the bridge to a spline's own loop makes it possible to
+        // pick that loop on its own. It must not open a hole in a filled face.
+        let enclosed = flagged(gaps, i) || flagged(&between, i) || (odd && ps.get(i).is_some_and(|p| p.joined_to_parent));
         if let Some(slot) = material.get_mut(i) {
             *slot = odd == enclosed;
         }
@@ -2580,6 +2582,20 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
         } else {
             if ss.profiles.iter().filter(|profile| same_ids(curves, &profile.outer_curves)).count() != 1 {
                 // Twins: the curves can't tell them apart, the sides of those curves may (#22548).
+                // Equal span counts do not distinguish two halves of a
+                // spline lens. A point may cross the moving boundary.
+                if picked.len() == 1
+                    && ss.profiles.get(index).is_some_and(Profile::has_exact_outer)
+                    && let Ok(sel) = capture_curve_loops(ss, &picked, vec![solidcraft_sketch::distinct_curves(curves)], &[false])
+                    && let ProfileSel::Curves { sides, .. } = &sel
+                    && let [saved] = sides.as_slice()
+                    && saved.iter().any(|side| side.spline)
+                    && ss.profiles.iter().filter(|p| on_saved_sides(ss, p, saved)).count() == 1
+                    && profile_selection_indices(ss, &sel).is_ok_and(|v| v == picked)
+                    && profile_selection_indices_lenient(ss, &sel).is_ok_and(|(v, _)| v == picked)
+                {
+                    return Ok(sel);
+                }
                 return Ok(sided_capture(ss, &picked).unwrap_or_else(|| ProfileSel::Indices { indices: indices.to_vec() }));
             }
             // A loop with a free curve (a conic, an ellipse, a spline) and no offset output whose

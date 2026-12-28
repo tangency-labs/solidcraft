@@ -896,7 +896,7 @@ picks the region whose outer loop is made of exactly those curves, or the pieces
 other curves cut off. After a parameter change, SolidCraft uses the curve IDs to find the
 profile again. Islands inside the region are its holes.
 
-In a command, the curve IDs must identify one profile. During a rebuild, SolidCraft can
+Each new list of curve IDs must identify one profile. During a rebuild, SolidCraft can
 use two or more pieces of a saved profile. If two profiles have the same curve IDs, SolidCraft
 can save the selected point (`[{"point": [x, y]}]`) or the sides of the curves.
 

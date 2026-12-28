@@ -171,6 +171,10 @@ pub struct Profile {
     // joins adjacent spans. Only paired components need source edge counts.
     #[serde(skip)]
     outer_edges: Vec<(usize, usize)>,
+    /// A bridge of a self-crossing spline joins this loop to the component
+    /// that surrounds it. It is a separate pick but belongs to the same drawing.
+    #[serde(skip)]
+    pub joined_to_parent: bool,
     /// The search could not resolve the outer loop or a hole. A missing
     /// spline loop can leave a surrounding profile with no hole at all.
     #[serde(skip)]
@@ -2739,6 +2743,8 @@ struct IslandLoop {
     split_from: Option<Arc<SplitBoundary>>,
     /// Connected component within the island (loops of one component never nest).
     comp: usize,
+    /// Component before removing bridges of self-crossing splines.
+    drawing_comp: usize,
     complete: Option<Vec<String>>,
     /// Place in the order a search over the whole sketch finds loops: (0, circle curve, 0) for a
     /// whole circle, (1, curve of the first edge, first half-edge) for a traced face.
@@ -2765,6 +2771,7 @@ impl IslandLoop {
             alternates: Vec::new(),
             split_from: None,
             comp,
+            drawing_comp: comp,
             complete,
             key,
             bounds,
@@ -3291,6 +3298,7 @@ fn paired_cubics(
     unresolved: &mut HashSet<usize>,
     straight: &mut [bool],
     cubics: &mut std::collections::HashMap<usize, Seg2>,
+    neighbours: &mut Vec<(usize, usize)>,
 ) -> std::collections::HashMap<(usize, usize), CubicCrossings> {
     let mut groups = std::collections::BTreeMap::new();
     for &ci in curves {
@@ -3381,6 +3389,40 @@ fn paired_cubics(
                 }
             }
         }
+        // A crossing can fall before the first chord, or two crossings
+        // between chords can leave the end orders unchanged. Test neighbours
+        // in tangent order before walking the graph. Each crossing starts
+        // a search against the other boundaries. Straight copies coincide.
+        if solidcraft_kernel::HAS_KERNEL
+            && let Some((_, first)) = spans.first()
+        {
+            let mut order: Vec<_> = spans
+                .iter()
+                .chain(lines.first())
+                .map(|(i, s)| {
+                    let (a, b) = cad_geom::profile::end_tangent_angles(s, first.start());
+                    (a, b, *i, s)
+                })
+                .collect();
+            order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            for ((_, left, i, a), (_, right, j, b)) in order.iter().copied().zip(order.iter().copied().skip(1)) {
+                if pairs.contains_key(&pair_key(i, j)) || a == b || *a == b.reversed() || !cubic_crossing_candidate(a, b, MERGE_TOL) {
+                    continue;
+                }
+                if left <= right {
+                    match cubic_crossings(a, b, MERGE_TOL, None, &mut remaining) {
+                        Ok(None) => continue,
+                        Ok(Some(pair)) if pair.points.is_empty() => continue,
+                        Err(_) => {
+                            unresolved.extend([i, j]);
+                            continue;
+                        }
+                        Ok(Some(_)) => {}
+                    }
+                }
+                neighbours.push((i, j));
+            }
+        }
     }
     pairs
 }
@@ -3391,6 +3433,7 @@ fn paired_cubics(
 fn paired_boundary_cuts(
     sk: &Sketch,
     curves: &[usize],
+    neighbours: &[(usize, usize)],
     paired: &mut HashSet<usize>,
     pairs: &mut std::collections::HashMap<(usize, usize), CubicCrossings>,
     cubics: &std::collections::HashMap<usize, Seg2>,
@@ -3399,7 +3442,7 @@ fn paired_boundary_cuts(
 ) -> Option<std::collections::HashMap<usize, Vec<Vec2>>> {
     use solidcraft_kernel::curves::{crossings, seg_curve};
     let mut cuts = std::collections::HashMap::<usize, Vec<Vec2>>::new();
-    if !solidcraft_kernel::HAS_KERNEL || (paired.is_empty() && failed.is_empty()) {
+    if !solidcraft_kernel::HAS_KERNEL || (paired.is_empty() && failed.is_empty() && neighbours.is_empty()) {
         return Some(cuts);
     }
     let mut boundaries = Vec::new();
@@ -3433,6 +3476,62 @@ fn paired_boundary_cuts(
     let mut candidates = ISLAND_PAIR_BUDGET;
     let mut remaining = MAX_EDGES;
     let mut subdivisions = MAX_EDGES;
+    // End order only describes the shared cubics. If another free-form
+    // boundary can divide the same face, keep the original trace and its
+    // check for a missing face. A disjoint curve must not affect the pair.
+    let foreign = |i: usize| {
+        !cubics.contains_key(&i)
+            && sk.curves.get(i).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
+    };
+    let mut no_split = HashSet::new();
+    if !neighbours.is_empty() && curves.iter().copied().any(foreign) {
+        // Do not charge a large group of shared cubics a second time
+        // just because another spline lies in the same island.
+        let (indices, others): (Vec<_>, Vec<_>) =
+            boundaries.iter().zip(&boxes).enumerate().filter_map(|(k, ((i, _), bounds))| foreign(*i).then_some((k, *bounds))).unzip();
+        let other_tree = Bvh::try_new(&others).ok()?;
+        let planar = |s: &Seg2| cad_geom::sketch::seg_hull(s).map(|(min, max)| Aabb2 { min, max });
+        'pair: for &(i, j) in neighbours {
+            for ci in [i, j] {
+                let seg = cubics.get(&ci)?;
+                let reach = hull(seg)?;
+                near.clear();
+                other_tree.visit(|b| b.meets(&reach), |k| near.push(k as usize));
+                candidates = candidates.checked_sub(near.len())?;
+                for &index in &near {
+                    let k = *indices.get(index)?;
+                    if !boxes.get(k)?.meets(&reach) || no_split.contains(&(ci, k)) {
+                        continue;
+                    }
+                    let (_, span) = boundaries.get(k)?;
+                    // Inside a cubic all four controls have positive weights.
+                    // Two non-flat boxes that only touch can share endpoints
+                    // but no interior point. One reported hit alone is not
+                    // enough: an overlap is reported by its start.
+                    if matches!(span, Seg2::Cubic { .. }) {
+                        let (a, b) = (planar(seg)?, planar(span)?);
+                        if a.overlaps(&a) && b.overlaps(&b) && !a.overlaps(&b) {
+                            no_split.insert((ci, k));
+                            continue;
+                        }
+                    }
+                    remaining = remaining.checked_sub(1)?;
+                    let on_plane = |s| seg_curve(s, &cad_values::Plane::XY).ok().flatten();
+                    let (Some(a), Some(b)) = (on_plane(seg), on_plane(span)) else { continue 'pair };
+                    if !crossings(&a, &b, None, ON_CARRIER_TOL).is_ok_and(|hits| hits.is_empty()) {
+                        continue 'pair;
+                    }
+                    no_split.insert((ci, k));
+                }
+            }
+            paired.extend([i, j]);
+        }
+    } else {
+        paired.extend(neighbours.iter().flat_map(|&(i, j)| [i, j]));
+    }
+    if paired.is_empty() && failed.is_empty() {
+        return Some(Default::default());
+    }
     // A third cubic can acquire a partner during this pass. Its own
     // crossings with other boundaries then need the same exact search.
     let mut pending: std::collections::VecDeque<_> = curves.iter().copied().filter(|i| paired.contains(i) || failed.contains(i)).collect();
@@ -3450,7 +3549,7 @@ fn paired_boundary_cuts(
         }
         let a = seg_curve(&seg, &cad_values::Plane::XY).ok()??;
         for &index in &near {
-            if !boxes.get(index)?.meets(&reach) {
+            if !boxes.get(index)?.meets(&reach) || no_split.contains(&(ci, index)) {
                 continue;
             }
             let &(i, other) = boundaries.get(index)?;
@@ -3460,7 +3559,7 @@ fn paired_boundary_cuts(
             if paired.contains(&i) && (pairs.contains_key(&pair_key(ci, i)) || (checked.contains(&i) && !failed.contains(&ci))) {
                 continue;
             }
-            if (paired.contains(&i) || matches!(other, Seg2::Line { .. })) && !cubic_crossing_candidate(&seg, &other, MERGE_TOL) {
+            if (cubics.contains_key(&i) || matches!(other, Seg2::Line { .. })) && !cubic_crossing_candidate(&seg, &other, MERGE_TOL) {
                 continue;
             }
             remaining = remaining.checked_sub(1)?;
@@ -3555,12 +3654,13 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, s
     // Many pairs can fail on the same curve. Store each curve only once.
     let mut unresolved = HashSet::new();
     let mut cubics = std::collections::HashMap::new();
-    let mut pairs = paired_cubics(sk, spline_candidates, &mut unresolved, &mut straight, &mut cubics);
-    let mut paired_curves: HashSet<_> = pairs.keys().flat_map(|&(i, j)| [i, j]).collect();
-    paired_curves.extend(retraced.iter().copied());
+    let mut paired_curves = retraced.clone();
+    let mut neighbours = Vec::new();
+    let mut pairs = paired_cubics(sk, spline_candidates, &mut unresolved, &mut straight, &mut cubics, &mut neighbours);
+    paired_curves.extend(pairs.keys().flat_map(|&(i, j)| [i, j]));
     let mut crossed = std::collections::HashMap::new();
-    let boundary_cuts =
-        paired_boundary_cuts(sk, curves, &mut paired_curves, &mut pairs, &cubics, &mut unresolved, &mut crossed).unwrap_or_else(|| {
+    let boundary_cuts = paired_boundary_cuts(sk, curves, &neighbours, &mut paired_curves, &mut pairs, &cubics, &mut unresolved, &mut crossed)
+        .unwrap_or_else(|| {
             // Keep the ordinary graph and its profile order. Partial cuts
             // cannot establish which boundaries the splines crossed.
             pairs.clear();
@@ -4469,10 +4569,12 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, s
     // A spline can run from a lens to its own loop. Edges on no cycle
     // would join the two components and prevent the loop from nesting
     // inside the surrounding face. Keep the span that divides the lens.
+    let mut removed_bridges = Vec::new();
     if !looped_boundaries.is_empty() {
         let bridge = bridges(n, edges.iter().zip(&alive).map(|(e, &live)| live.then_some((e.u, e.v))));
         for ((e, live), is_bridge) in edges.iter().zip(&mut alive).zip(bridge) {
             if is_bridge && looped_boundaries.contains(&e.curve) {
+                removed_bridges.push((e.u, e.v));
                 *live = false;
             }
         }
@@ -4793,6 +4895,16 @@ fn trace_island(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns, s
                     retraced.insert(edge.curve);
                 }
             }
+        }
+    }
+    // Only the default material pick needs the original connections.
+    // Keep the separate components for nesting and explicit picks.
+    if !removed_bridges.is_empty() {
+        for (u, v) in removed_bridges {
+            union(&mut comp, u, v);
+        }
+        for face in loops.iter_mut().skip(kept) {
+            face.drawing_comp = find(&mut comp, face.comp);
         }
     }
     Island { loops, incomplete, unresolved, crossed, whole, loose }
@@ -5275,6 +5387,13 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
                 complete_holes,
                 hull: OnceLock::new(),
                 outline: OnceLock::new(),
+                joined_to_parent: parent_of
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .and_then(|j| all.get(j))
+                    .zip(all.get(i))
+                    .is_some_and(|(((a, _), parent), ((b, _), child))| a == b && parent.drawing_comp == child.drawing_comp),
                 unresolved_boundary: false,
                 exact_loops: std::iter::once(i)
                     .chain(kids.iter().copied())
@@ -7404,10 +7523,65 @@ mod tests {
         }
         let curves: Vec<_> = (0..sk.curves.len()).collect();
         let mut unresolved = Default::default();
-        let pairs = paired_cubics(&sk, &curves, &mut unresolved, &mut vec![false; curves.len()], &mut Default::default());
+        let pairs = paired_cubics(&sk, &curves, &mut unresolved, &mut vec![false; curves.len()], &mut Default::default(), &mut Vec::new());
         assert!(pairs.is_empty());
         assert_eq!(unresolved.len(), curves.len());
         assert!(curves.iter().all(|i| unresolved.contains(i)));
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn opposite_end_orders_find_a_crossing_between_the_chords() {
+        let a = 0.001;
+        for b in [a, 0.] {
+            let mut sk = Sketch::new();
+            cubic(&mut sk, [(0., 0.), (1., a), (2., -2. * a), (3., 0.)]);
+            cubic(&mut sk, [(3., 0.), (2., 2. * b), (1., -b), (0., 0.)]);
+            // Only the control boxes overlap. On this interval both
+            // splines stay below 0.00045.
+            cubic(&mut sk, [(1., 0.0008), (1.2, 0.0009), (1.4, 0.0009), (1.6, 0.0008)]);
+            let result = find_profiles_checked(&sk);
+            assert!(result.unresolved_curves.is_empty());
+            assert_eq!(result.profiles.len(), 2);
+            // Integrate 3(a+b) t(1-t)(1-3t) dx on either side of t = 1/3, x = 3t.
+            for (x, y, area) in [(0.5, 0.0001, 5. * (a + b) / 36.), (2., -0.0003, 8. * (a + b) / 9.)] {
+                let i = profile_at_point(&result.profiles, Vec2::new(x, y)).unwrap();
+                assert!((result.profiles[i].area - area).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn two_crossings_between_chords_preserve_the_order_at_both_ends() {
+        let mut sk = Sketch::new();
+        cubic(&mut sk, [(0., 0.), (0.005, 0.0025), (0.010, 0.), (0.015, 0.)]);
+        cubic(&mut sk, [(0., 0.), (0.009, 0.0015), (0.014, -0.00025), (0.015, 0.)]);
+        cubic(&mut sk, [(0.004, 0.002), (0.005, 0.0021), (0.006, 0.0021), (0.007, 0.002)]);
+        // A dangling spline touches both curves only at their common end.
+        cubic(&mut sk, [(0., 0.), (-0.001, 0.001), (-0.002, 0.001), (-0.003, 0.)]);
+        let result = find_profiles_checked(&sk);
+        assert!(result.unresolved_curves.is_empty());
+        // At t = 0.25, 0.7 and 0.9 on the second cubic the sign of
+        // y2(t) - y1(x2(t) / 0.015) alternates. Each lens is selectable.
+        let picked =
+            [(0.006, 0.00084), (0.01302, 0.000143), (0.01458, -0.000007)].map(|(x, y)| profile_at_point(&result.profiles, Vec2::new(x, y)).unwrap());
+        assert_eq!(picked.into_iter().collect::<HashSet<_>>().len(), 3);
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn one_crossing_in_a_fan_does_not_exhaust_the_search() {
+        let mut sk = Sketch::new();
+        rectangle(&mut sk, -4., -4., 4., 4.);
+        for i in 1..=317 {
+            let h = f64::from(i) * 0.000016;
+            let k = if i == 317 { 315.5 * 0.000016 } else { h };
+            cubic(&mut sk, [(0., 0.), (1., h), (2., k), (3., 0.)]);
+        }
+        let result = find_profiles_checked(&sk);
+        assert!(result.unresolved_curves.is_empty() && !result.incomplete);
+        assert!(profile_at_point(&result.profiles, Vec2::new(-2., 1.)).is_some());
     }
 
     #[test]
@@ -8107,6 +8281,7 @@ mod tests {
                     outline: OnceLock::new(),
                     exact_loops: Vec::new(),
                     outer_edges: Vec::new(),
+                    joined_to_parent: false,
                     unresolved_boundary: false,
                 }
             })

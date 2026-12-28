@@ -1,0 +1,1 @@
+sketch: include the connected spline loop without a surrounding plate and split paired splines that change order near an end (#31524)

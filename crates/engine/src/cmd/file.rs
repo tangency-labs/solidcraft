@@ -3029,12 +3029,13 @@ pub(super) struct KeepOpened {
 }
 
 impl KeepOpened {
-    /// Cache the model in the background after the import checks finish.
-    /// If [`opened_design`] reports a difference, callers skip the write so the next open
-    /// reports it again. Only cache an unchanged design. Keeping saved bodies adds an undo
-    /// step even when a read-only session stays clean.
+    /// Keep it once the design is open in `s`, on a thread of its own once its imports' checks
+    /// end: the open does not wait for it. The caller asks only when no body came out otherwise
+    /// than the file has it ([`opened_design`]), or the next open would not say so. And only when
+    /// the open left the design as it was read: one that changed it (a rebuild that differs from the file's stale model keeps the saved
+    /// bodies in new features, an unsaved change) is opened as before the next time.
     pub(super) fn write(self, s: &Session) {
-        if !s.undo.is_empty() || s.is_dirty() {
+        if s.is_dirty() {
             return;
         }
         let pending = self.pending;
@@ -15213,8 +15214,7 @@ Shape { geometry Box { size 2 2 2 } }",
         let path = super::super::design_link::absolute(&dir.path().join(name));
         let path = path.to_str().unwrap();
         std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name), path).unwrap();
-        // Seed the same file-specific key as an open, before it adds the comparison version.
-        let (file, _) = solidcraft_io::read_design_file_to_open(path, None::<fn(solidcraft_io::DesignPreview)>, false, false).unwrap();
+        let file = solidcraft_io::read_design_file_once(path, None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
         let rebuilt = Session::opened(file.doc, None);
         // Seed pre-versioned and earlier-comparison entries with this build's model.
         let cache = import_cache().unwrap().within(OPENED_DESIGNS);
