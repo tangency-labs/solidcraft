@@ -578,3 +578,169 @@ fn a_design_saved_by_0_75_0_builds_as_it_did() {
     }
     saved(&mut s);
 }
+
+/// What feature `name` keeps of its picks: their places and their names.
+fn kept(s: &Session, name: &str) -> (Vec<solidcraft_doc::EdgeRef>, Vec<String>) {
+    let f = s.doc.features.iter().find(|f| f.name == name).unwrap();
+    (f.edge_refs.clone(), f.edge_names.clone())
+}
+
+/// Feature `name` made again by `command` with `params`, as OK in its window does.
+fn redefine(s: &mut Session, name: &str, command: &str, params: &Value) {
+    run(s, "timeline.redefine", json!({"feature": name, "command": command, "params": params}));
+}
+
+/// An extension redefined with another distance and its saved point is no new pick. At 50 by 70 the top edge's
+/// number is the right-hand edge's, on which the point (50, 0, 60) lies: that edge is extended as
+/// before, by 5 mm to x = 55, and the warning, the name and the place stay. Another point of the edge
+/// is a pick of it, with a place in the box of 70 mm, and the warning goes.
+#[test]
+fn an_extension_redefined_with_its_saved_point_still_says_so() {
+    let mut s = extended();
+    let picked = kept(&s, "Extend1");
+    set(&mut s, "W", "50 mm");
+    set(&mut s, "H", "70 mm");
+    let warned = "may be on a different edge than was picked: [50, 0, 60]; check it, or pick it again";
+    assert_eq!(said(&mut s, "Extend1"), warned);
+    let params = |z: f64| json!({"body": "Sheet", "edges": [[50, 0, z]], "distance": "5 mm"});
+    let mut old = saved_and_opened(&s, |doc| {
+        for feature in doc["features"].as_array_mut().unwrap() {
+            feature.as_object_mut().unwrap().remove("edge_refs");
+        }
+    });
+    redefine(&mut s, "Extend1", "surface.extend", &params(60.0));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 55.0, 0.0, 70.0]);
+    assert_eq!(kept(&s, "Extend1"), picked);
+    assert_eq!(said(&mut s, "Extend1"), warned);
+    redefine(&mut s, "Extend1", "surface.extend", &params(30.0));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 0.0, 55.0, 0.0, 70.0]);
+    let (places, _) = kept(&s, "Extend1");
+    assert!(places.len() == 1 && (places[0].max.z - 70.0).abs() < 1e-6 && places[0].dir.x.abs() < 1e-6, "{places:?}");
+    assert_eq!(said(&mut s, "Extend1"), "");
+    // Saved without places, it gets none for a point that is no new pick.
+    redefine(&mut old, "Extend1", "surface.extend", &params(60.0));
+    assert_bounds(&mut old, "Sheet", [0.0, 0.0, 0.0, 55.0, 0.0, 70.0]);
+    assert_eq!(kept(&old, "Extend1"), (Vec::new(), picked.1));
+}
+
+/// The upright sheet, a line at z = 200 and a boundary surface `Span` from it to the sheet's top edge,
+/// with the parameters that make it.
+fn spanned() -> (Session, Value) {
+    let mut s = Session::default();
+    upright(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "200 mm", "name": "Over"}));
+    let made = run(&mut s, "sketch.line", json!({"points": [[0, 30], [100, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let over = made["created"]["curves"].clone();
+    let mut params = json!({"u": [{"sketch": "Over", "curves": over}, {"body": "Sheet", "edges": [[50, 0, 60]]}], "body_name": "Strip"});
+    params["name"] = json!("Span");
+    run(&mut s, "surface.boundary", params.clone());
+    assert_eq!(said(&mut s, "Span"), "");
+    (s, params)
+}
+
+/// The same for a boundary surface, whose strip starts at the right-hand edge, from z = 0, in a sheet 50 by 70.
+#[test]
+fn a_boundary_surface_redefined_with_its_saved_point_still_says_so() {
+    let (mut s, mut params) = spanned();
+    let picked = kept(&s, "Span");
+    assert_eq!((picked.0.len(), picked.1.len()), (1, 1));
+    set(&mut s, "W", "50 mm");
+    set(&mut s, "H", "70 mm");
+    let warned = "may be on a different edge than was picked: [50, 0, 60]; check it, or pick it again";
+    assert_eq!(said(&mut s, "Span"), warned);
+    redefine(&mut s, "Span", "surface.boundary", &params);
+    assert_bounds(&mut s, "Strip", [0.0, 0.0, 0.0, 100.0, 30.0, 200.0]);
+    assert_eq!(kept(&s, "Span"), picked);
+    assert_eq!(said(&mut s, "Span"), warned);
+    params["u"][1]["edges"] = json!([[50, 0, 30]]);
+    redefine(&mut s, "Span", "surface.boundary", &params);
+    assert_bounds(&mut s, "Strip", [0.0, 0.0, 0.0, 100.0, 30.0, 200.0]);
+    assert_ne!(kept(&s, "Span"), picked);
+    assert_eq!(said(&mut s, "Span"), "");
+}
+
+/// A tube 10 by 6 from z = `z0 - D` (0) to z = `z0 + 3`, and a patch over its top.
+fn capped_tube(edges: &Value, body: Option<&str>) -> Session {
+    let mut s = Session::default();
+    for name in ["D", "z0"] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": "0 mm"}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "z0 - D", "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 6], [0, 6]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": "3 mm + D", "body_name": "Walls"}));
+    let mut patch = json!({"edges": edges, "body_name": "Top", "name": "Top"});
+    if let Some(body) = body {
+        patch["body"] = json!(body);
+    }
+    run(&mut s, "surface.patch", patch);
+    s
+}
+
+/// The foot of each pick's box.
+fn feet(s: &Session) -> Vec<f64> {
+    kept(s, "Top").0.iter().map(|r| (r.min.z * 1e6).round() / 1e6).collect()
+}
+
+/// The tube made 17 mm longer downwards leaves its top where it was. A loop with one point moved along its edge
+/// has a new place for that pick, in the box from z = -17, and the saved ones for the other three.
+#[test]
+fn a_patch_with_one_edge_picked_again_keeps_the_other_places() {
+    let rim = |last: f64| json!([[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, last, 3]]);
+    let mut s = capped_tube(&rim(3.0), Some("Walls"));
+    assert_eq!(feet(&s), [0.0; 4]);
+    set(&mut s, "D", "17 mm");
+    redefine(&mut s, "Top", "surface.patch", &json!({"edges": rim(4.0), "body": "Walls", "body_name": "Top"}));
+    assert_eq!(feet(&s), [0.0, 0.0, 0.0, -17.0]);
+    assert_bounds(&mut s, "Top", [0.0, 0.0, 3.0, 10.0, 6.0, 3.0]);
+}
+
+/// A patch that names no body, saved before such a pick could miss its body's box (#37323), sent again with its
+/// saved loop: its body is found as it was, and its edges, still where they were, keep their places.
+#[test]
+fn a_saved_patch_on_no_named_body_keeps_its_places_when_redefined() {
+    let rim = json!([[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, 3, 3]]);
+    let mut s = saved_patch_on_no_named_body(&rim);
+    let made = kept(&s, "Top");
+    assert_eq!((feet(&s), made.1.len()), (vec![0.0; 4], 4));
+    set(&mut s, "D", "17 mm");
+    redefine(&mut s, "Top", "surface.patch", &json!({"edges": rim, "body_name": "Top"}));
+    assert!(s.doc.features.iter().any(|f| f.name == "Top" && f.exact_box_pick));
+    assert_eq!(kept(&s, "Top"), made);
+    assert_bounds(&mut s, "Top", [0.0, 0.0, 3.0, 10.0, 6.0, 3.0]);
+}
+
+fn saved_patch_on_no_named_body(rim: &Value) -> Session {
+    saved_and_opened(&capped_tube(rim, None), |doc| {
+        let patch = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Top").unwrap();
+        patch["exact_box_pick"] = json!(true);
+    })
+}
+
+/// A saved point that lies on another edge by now takes that edge in a redefine, as it did before places were
+/// kept, and the place is that edge's: the sheet moved up by its height has its foot where its top was
+/// picked. The areas past it and the strips are 0.75.0's. The same goes for the saved patch that names
+/// no body, on a tube moved up by its height.
+#[test]
+fn a_saved_point_on_another_edge_takes_that_edge_in_a_redefine() {
+    let mut s = extended();
+    set(&mut s, "z0", "60 mm");
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 60.0, 100.0, 0.0, 130.0]);
+    redefine(&mut s, "Extend1", "surface.extend", &json!({"body": "Sheet", "edges": [[50, 0, 60]], "distance": "5 mm"}));
+    assert_bounds(&mut s, "Sheet", [0.0, 0.0, 55.0, 100.0, 0.0, 120.0]);
+    assert!((kept(&s, "Extend1").0[0].min.z - 60.0).abs() < 1e-6);
+    assert_eq!(said(&mut s, "Extend1"), "");
+    let (mut s, params) = spanned();
+    set(&mut s, "z0", "60 mm");
+    assert_bounds(&mut s, "Strip", [0.0, 0.0, 120.0, 100.0, 30.0, 200.0]);
+    redefine(&mut s, "Span", "surface.boundary", &params);
+    assert_bounds(&mut s, "Strip", [0.0, 0.0, 60.0, 100.0, 30.0, 200.0]);
+    let rim = json!([[5, 0, 3], [10, 3, 3], [5, 6, 3], [0, 3, 3]]);
+    let mut s = saved_patch_on_no_named_body(&rim);
+    set(&mut s, "z0", "3 mm");
+    assert_bounds(&mut s, "Top", [0.0, 0.0, 6.0, 10.0, 6.0, 6.0]);
+    redefine(&mut s, "Top", "surface.patch", &json!({"edges": rim, "body_name": "Top"}));
+    assert_bounds(&mut s, "Top", [0.0, 0.0, 3.0, 10.0, 6.0, 3.0]);
+    assert_eq!(feet(&s), [3.0; 4]);
+}

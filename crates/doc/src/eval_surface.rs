@@ -2,7 +2,7 @@
 //! Revolve, Sweep and Loft, Offset, Ruled, Untrim, Unstitch and Reverse Normal (kernel `surfaces`,
 //! `surface_offset`, `surface_ruled`, `surface_untrim`).
 
-use super::edge_picks::{Doubts, Held, followed, kept_at};
+use super::edge_picks::{Doubts, Held, Redefined, followed, kept_at};
 use super::*;
 use crate::{FaceAt, FilletTrim, RuledCorners, RuledMode, SheetSection};
 use cad_values::Seg2;
@@ -2250,12 +2250,30 @@ fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
 /// it moves them (#33103): where each is (`Feature::edge_refs`, #37158) and its name
 /// (`Feature::edge_names`), one of each a pick. A patch: its loop's edges, then the edges with a
 /// continuity of their own. A boundary surface: the edges of its U curves, then of its V curves.
-/// `component` and `exact_box_pick` are the feature's. Both empty for every other kind, and where no pick has a name.
-pub fn surface_edge_picks(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind, exact_box_pick: bool) -> (Vec<EdgeRef>, Vec<String>) {
+/// `component` and `exact_box_pick` are the feature's. `old` is the feature this one is made again from
+/// ([`Redefined`]). Both empty for every other kind, and where no pick has a name.
+pub fn surface_edge_picks(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    kind: &FeatureKind,
+    exact_box_pick: bool,
+    old: Option<&Feature>,
+) -> (Vec<EdgeRef>, Vec<String>) {
     // On the body a saved patch finds by its picks, as it is built.
     let saved = exact_box_pick.then(|| ModelState { exact_box_pick, ..st.clone() });
     let st = saved.as_ref().unwrap_or(st);
-    let kept = match kind {
+    let old = old.map(Redefined::of);
+    let mut kept = Vec::new();
+    // The next picks, given on `body` and looked for on the bodies `on`.
+    let mut keep = |on: &[&ModelBody], body: Option<&crate::BodyName>, picks: &[crate::Position]| {
+        let mut fresh = kept_at(on, picks);
+        if let Some(old) = &old {
+            old.keep(on, body, kept.len(), picks, &mut fresh);
+        }
+        kept.extend(fresh);
+    };
+    match kind {
         FeatureKind::Patch { body, edges, continuity, shown_pick, .. } if !edges.is_empty() => {
             // In the model the picks were made in, as the patch is built ([`from_shown`]).
             let shown = if *shown_pick { crate::eval::state_in_frame(doc, st, component).ok() } else { None };
@@ -2263,22 +2281,19 @@ pub fn surface_edge_picks(doc: &Document, st: &ModelState, component: u64, kind:
             let Ok(first) = body_at(st, body, &crate::plain(edges)) else { return Default::default() };
             let on = patch_pick_bodies(st, first);
             let own: Vec<crate::Position> = continuity.edges.iter().map(|e| e.edge).collect();
-            let mut kept = kept_at(&on, edges);
-            kept.extend(kept_at(&on, &own));
-            kept
+            keep(&on, body.as_ref(), edges);
+            keep(&on, body.as_ref(), &own);
         }
-        FeatureKind::SurfaceNetwork { u, v, .. } => u
-            .iter()
-            .chain(v)
-            .flat_map(|c| match c.body.as_ref().and_then(|name| st.body(name)) {
-                Some(b) => kept_at(&[b], &c.edges),
-                None => vec![(EdgeRef::NONE, String::new()); c.edges.len()],
-            })
-            .collect(),
+        FeatureKind::SurfaceNetwork { u, v, .. } => {
+            for c in u.iter().chain(v) {
+                let on = c.body.as_ref().and_then(|name| st.body(name));
+                keep(on.as_slice(), c.body.as_ref(), &c.edges);
+            }
+        }
         // Only picks kept on the sheet itself: older ones are in the component's frame (#32918).
-        FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } => st.body(body).map(|b| kept_at(&[b], edges)).unwrap_or_default(),
-        _ => Vec::new(),
-    };
+        FeatureKind::SurfaceExtend { body, edges, picks_on_bodies: true, .. } => keep(st.body(body).as_slice(), Some(body), edges),
+        _ => {}
+    }
     picks_to_keep(kept)
 }
 
@@ -2289,7 +2304,7 @@ pub fn surface_edge_picks(doc: &Document, st: &ModelState, component: u64, kind:
 /// Each pick of such a loop has the name it had, and with it the place (#37158), while an edge of `st`
 /// (the model before the feature) still answers to the name. An edge with a continuity of its own has
 /// those of the loop's pick at its point, or the ones it had there. Every other pick, and every other
-/// kind, has its `fresh` ones.
+/// kind, has its `fresh` ones, which a pick whose edge still lies there has kept already.
 pub fn patch_picks_kept(
     doc: &Document,
     st: &ModelState,

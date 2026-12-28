@@ -3259,8 +3259,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits();
             Some(s.model.state_before(id))
         };
-        let named =
-            |exact: bool| before.as_ref().map(|st| solidcraft_doc::surface_edge_picks(&s.doc, st, nf.component, &nf.kind, exact)).unwrap_or_default();
+        let named = |exact: bool| {
+            before.as_ref().map(|st| solidcraft_doc::surface_edge_picks(&s.doc, st, nf.component, &nf.kind, exact, None)).unwrap_or_default()
+        };
         let (fresh_refs, fresh) = named(nf.exact_box_pick);
         // Picks sent again with no body named may take a saved feature to another body
         // (`exact_box_pick`): there they are named anew.
@@ -7297,7 +7298,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // Every edit made this way sends the picks: the same ones keep a saved feature on its body.
         slot.exact_box_pick = old.exact_box_pick && old.kind.finds_body_as(&slot.kind);
         if slot.exact_box_pick {
-            let (refs, names) = solidcraft_doc::surface_edge_picks(&s.doc, &s.model.state_before(id), slot.component, &slot.kind, true);
+            let before = s.model.state_before(id);
+            let (refs, names) = solidcraft_doc::surface_edge_picks(&s.doc, &before, slot.component, &slot.kind, true, Some(&old));
             if !names.is_empty() {
                 (slot.edge_refs, slot.edge_names) = (refs, names);
             }

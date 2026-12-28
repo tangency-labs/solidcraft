@@ -15,10 +15,10 @@ use solidcraft_geom::Aabb3;
 
 use super::surface::seam_point;
 use super::*;
-use crate::Position;
 use crate::name_lookup::{EdgeHit, clear_of_ends, locate_edge, lookup_stopped, pick_reach};
 use crate::naming::{edge_name_index, edge_names_at};
 use crate::piece_names::strip_edge_number;
+use crate::{BodyName, Position};
 
 /// How many picks a warning names; the rest are counted.
 const NAMED_PICKS: usize = 4;
@@ -294,4 +294,47 @@ pub(super) fn kept_at(bodies: &[&ModelBody], picks: &[Position]) -> Vec<(EdgeRef
         Some((b.held(hit.edge), name))
     };
     picks.iter().map(|p| on.iter().find_map(|b| kept(b, p.0)).unwrap_or((EdgeRef::NONE, String::new()))).collect()
+}
+
+/// The edges a patch, a boundary surface or an extension picks, each with the body it is given on, in the
+/// order their places and names are kept in. Empty for every other kind.
+fn edge_picks(kind: &FeatureKind) -> Vec<(Option<&BodyName>, Vec3)> {
+    match kind {
+        FeatureKind::Patch { body, edges, continuity, .. } => {
+            edges.iter().chain(continuity.edges.iter().map(|e| &e.edge)).map(|p| (body.as_ref(), p.0)).collect()
+        }
+        FeatureKind::SurfaceNetwork { u, v, .. } => u.iter().chain(v).flat_map(|c| c.edges.iter().map(move |p| (c.body.as_ref(), p.0))).collect(),
+        FeatureKind::SurfaceExtend { body, edges, .. } => edges.iter().map(|p| (Some(body), p.0)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// What a feature being redefined had of its picks. A window sends every pick again as it was saved,
+/// which is no new pick.
+pub(super) struct Redefined<'a> {
+    old: &'a Feature,
+    was: Vec<(Option<&'a BodyName>, Vec3)>,
+}
+
+impl<'a> Redefined<'a> {
+    pub(super) fn of(old: &'a Feature) -> Self {
+        Redefined { old, was: edge_picks(&old.kind) }
+    }
+
+    /// `fresh`, what [`kept_at`] keeps of `picks` on `bodies`, the feature's picks from its pick `first`
+    /// on, given on `body`: with the place and the name the feature had, together, for each pick sent
+    /// as it was saved while its name still finds the edge that lies there. The edge is the one
+    /// `fresh` names either way.
+    pub(super) fn keep(&self, bodies: &[&ModelBody], body: Option<&BodyName>, first: usize, picks: &[Position], fresh: &mut [(EdgeRef, String)]) {
+        let edge = |name: &str, p: Vec3| bodies.iter().enumerate().find_map(|(b, on)| locate_edge(on, name, p).ok().map(|hit| (b, hit.edge)));
+        for (k, (p, slot)) in picks.iter().map(|p| p.0).zip(fresh).enumerate() {
+            let sent_again =
+                |i: &usize| self.was.get(*i).is_some_and(|(on, at)| at.dist(p) < 1e-9 && (on.is_none() || body.is_none() || *on == body));
+            let same_slot = Some(first.saturating_add(k)).filter(sent_again);
+            let Some(had) = same_slot.or_else(|| (0..self.was.len()).find(sent_again)).and_then(|i| self.old.edge_pick(i)) else { continue };
+            if !slot.1.is_empty() && (had.1 == slot.1 || edge(&had.1, p).is_some_and(|was| edge(&slot.1, p) == Some(was))) {
+                *slot = had;
+            }
+        }
+    }
 }

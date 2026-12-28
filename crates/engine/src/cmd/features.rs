@@ -1670,9 +1670,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         }
         // A patch on edges, a boundary surface through edges and an extension find them again by
         // name when a change before them moves them (#33103, #37145), and tell by where the edge was
-        // whether it is the one picked (#37158).
+        // whether it is the one picked (#37158). Redefined, they keep both for a pick sent as it was
+        // saved, so a window's OK takes no warning away.
         FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } | FeatureKind::SurfaceExtend { .. } => {
-            solidcraft_doc::surface_edge_picks(&s.doc, &s.model.state(), s.active_component, &kind, false)
+            let old = s.redefining.and_then(|id| s.doc.feature(id));
+            solidcraft_doc::surface_edge_picks(&s.doc, &s.model.state(), s.active_component, &kind, false, old)
         }
         _ => (Vec::new(), Vec::new()),
     };
