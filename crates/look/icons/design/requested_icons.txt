@@ -460,7 +460,6 @@ warning	false
 web	false
 wedge	false
 weld	false
-weld_check	false
 weld_contour_fillet_blended	false
 weld_contour_fillet_concave	false
 weld_contour_fillet_convex	false
