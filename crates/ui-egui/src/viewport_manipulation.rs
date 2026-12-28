@@ -196,8 +196,8 @@ impl Index {
     pub fn surface(&mut self, key: &Key, scene: Arc<Scene>) -> Result<(), String> {
         let target = self.targets.iter_mut().find(|t| t.key == *key).ok_or("missing target")?;
         let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
-        let Motion::Surface(surface) = &op.motion else { return Err("expected surface") };
-        let Candidate::Surface(initial) = &target.initial else { return Err("missing location") };
+        let Motion::Surface(surface) = &op.motion else { return Err("expected surface".into()) };
+        let Candidate::Surface(initial) = &target.initial else { return Err("missing location".into()) };
         let current = scene.location(surface, Sample::Point(initial.point_mm), Some(initial.support)).map_err(|e| e.to_string())?;
         if current.support != initial.support || !surface.accepts(&current) {
             return Err("invalid current support".into());
@@ -331,7 +331,9 @@ impl Index {
         };
         let resolver = match &target.surface {
             Some(scene) => DragResolver::Surface { scene: Arc::clone(scene), offset: start - press.point },
-            None => DragResolver::Linear(Resolver::begin(&target.set, &key.operation, target.initial.clone(), grab).map_err(|e| e.to_string())?),
+            None => {
+                DragResolver::Linear(Box::new(Resolver::begin(&target.set, &key.operation, target.initial.clone(), grab).map_err(|e| e.to_string())?))
+            }
         };
         let capture = Capture { id: serial, revision: target.revision };
         key.send(sink, Edit::Begin { operation: key.operation.clone(), capture })?;
@@ -368,7 +370,7 @@ fn sample(proj: &Proj, point: Pos2) -> Sample {
 }
 
 enum DragResolver {
-    Linear(Resolver),
+    Linear(Box<Resolver>),
     Surface { scene: Arc<Scene>, offset: egui::Vec2 },
 }
 

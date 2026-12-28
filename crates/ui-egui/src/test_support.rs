@@ -343,9 +343,9 @@ pub(crate) mod replay {
             };
             let NodeKind::Group { children, .. } = &fields.kind else { panic!("missing exact fields") };
             let op = set.operations.iter().find(|op| &op.id == operation).unwrap();
-            let (field, value, to) = match (&op.motion, end) {
-                (Motion::Span { length, .. }, Candidate::Span(n)) => (length, ValueData::Length(n), n),
-                (Motion::Turn { angle, .. }, Candidate::Turn(n)) => (angle, ValueData::Angle(n), n),
+            let (field, value, to) = match (&op.motion, &end) {
+                (Motion::Span { length, .. }, Candidate::Span(n)) => (length, ValueData::Length(*n), *n),
+                (Motion::Turn { angle, .. }, Candidate::Turn(n)) => (angle, ValueData::Angle(*n), *n),
                 _ => panic!("operation and destination disagree"),
             };
             let child = children.iter().find(|c| &c.id == field).unwrap();

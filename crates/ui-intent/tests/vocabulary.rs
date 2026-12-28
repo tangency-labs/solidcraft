@@ -1386,8 +1386,10 @@ fn surface_canvas_negotiates_and_edits_one_support_and_point() {
     assert_eq!(projected.as_ref(), &projected_group("tool/canvas", fallback));
     assert_eq!(canvas.for_manipulation_version(Some(2)).as_ref(), &canvas);
     let legacy: Node = serde_json::from_slice(&serde_json::to_vec(projected.as_ref()).unwrap()).unwrap();
-    let group = legacy.children().next().unwrap();
-    let picker = group.children().find(|child| child.id == binding.support).unwrap();
+    let NodeKind::Group { children, .. } = &legacy.kind else { panic!("missing projected section") };
+    let [group] = children.as_slice() else { panic!("missing fallback group") };
+    let NodeKind::Group { children, .. } = &group.kind else { panic!("missing projected fields") };
+    let picker = children.iter().find(|child| child.id == binding.support).unwrap();
     let NodeKind::Value(picker) = &picker.kind else { panic!("missing projected support picker") };
     let revision = picker.revision;
     assert_eq!(revision, 3);

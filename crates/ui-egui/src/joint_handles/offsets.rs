@@ -267,10 +267,10 @@ pub(crate) fn paint(app: &mut SolveApp, ui: &mut Ui, painter: &Painter, view: Id
         }
         let Some(field) = state.primary(key) else { continue };
         let NodeKind::Value(v) = &field.kind else { continue };
-        let candidate = if moving { state.live } else { None };
+        let candidate = if moving { state.live.as_ref() } else { None };
         let value = match &v.value {
-            ValueData::Length(n) => crate::canvas::format_len(&app.session.doc, if let Some(Candidate::Span(x)) = candidate { x } else { *n }),
-            ValueData::Angle(n) => format!("{:+.1}°", if let Some(Candidate::Turn(x)) = candidate { x } else { *n }.to_degrees()),
+            ValueData::Length(n) => crate::canvas::format_len(&app.session.doc, if let Some(Candidate::Span(x)) = candidate { *x } else { *n }),
+            ValueData::Angle(n) => format!("{:+.1}°", if let Some(Candidate::Turn(x)) = candidate { *x } else { *n }.to_degrees()),
             _ => continue,
         };
         items.push((field, key, mark.pivot(), anchor, value));

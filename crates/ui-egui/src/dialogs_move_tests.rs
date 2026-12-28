@@ -4509,7 +4509,7 @@ fn move_projection_atomic_pair_cancel_and_retry_keep_the_original_expressions() 
     assert!(copies(d));
     assert!(edit::can_apply(&h.app, d));
     assert!(edit::drag(&mut h.app, &t, Drag { started: false, done: true, ..live }, value.clone(), basis).is_err());
-    edit::drag(&mut h.app, &t, live, value, basis).unwrap();
+    edit::drag(&mut h.app, &t, live, value.clone(), basis).unwrap();
     let bad = Candidate::Translate([f64::NAN, 9.]);
     assert!(edit::drag(&mut h.app, &t, Drag { started: false, done: true, ..live }, bad, basis).is_err());
     let d = h.app.dialog.as_ref().unwrap();
@@ -4783,7 +4783,7 @@ fn shared_move_rotations_repair_incomplete_angles_only_after_motion() {
     let (_, _, initial) = edit::controls(&h.app, d, &t, handle, basis).unwrap();
     assert_eq!(initial, Candidate::Turn(0.));
     let g = Drag { handle, change: Change::Rotate { axis: 0, angle: 0. }, started: true, done: false };
-    edit::drag(&mut h.app, &t, g, initial, basis).unwrap();
+    edit::drag(&mut h.app, &t, g, initial.clone(), basis).unwrap();
     assert_eq!(shown_angles(&h)[0], raw);
     // A second frame inside the same snap step still owns the capture.
     let first = edit::progress(&h.app).unwrap();
@@ -4793,7 +4793,7 @@ fn shared_move_rotations_repair_incomplete_angles_only_after_motion() {
     assert!(second.1 > first.1);
     assert_eq!(shown_angles(&h)[0], raw);
     let quarter = Candidate::Turn(std::f64::consts::FRAC_PI_2);
-    edit::drag(&mut h.app, &t, Drag { started: false, ..g }, quarter, basis).unwrap();
+    edit::drag(&mut h.app, &t, Drag { started: false, ..g }, quarter.clone(), basis).unwrap();
     assert_eq!(shown_angles(&h)[0], "90 deg");
     edit::cancel(&mut h.app);
     assert_eq!(shown_angles(&h)[0], raw);
@@ -4809,7 +4809,7 @@ fn shared_move_rotations_repair_incomplete_angles_only_after_motion() {
     assert!(crate::scenario::handle_at("move_rotate").is_some());
     let (_, _, initial) = edit::dial_controls(&h.app, h.app.dialog.as_ref().unwrap(), centre, Vec3::Z).unwrap();
     assert_eq!(initial, Candidate::Turn(0.));
-    edit::dial(&mut h.app, centre, Vec3::Z, initial, true, false).unwrap();
+    edit::dial(&mut h.app, centre, Vec3::Z, initial.clone(), true, false).unwrap();
     let first = edit::progress(&h.app).unwrap();
     edit::dial(&mut h.app, centre, Vec3::Z, initial, false, false).unwrap();
     let second = edit::progress(&h.app).unwrap();
