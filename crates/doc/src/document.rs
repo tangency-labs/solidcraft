@@ -7821,10 +7821,12 @@ pub struct Feature {
     pub plate_face_history: bool,
     /// A Surface Extrude, Revolve or Sweep names a wall swept from a spline, an ellipse or a conic
     /// after that curve, from history (`F<feature>:side:<curve>`), as it names a line's or an
-    /// arc's, so a sketch on a flat face of a sheet thickened from it keeps that face. Set on such
-    /// a feature when it is made; one without it (saved before then) names that wall from geometry,
-    /// as older builds did: after the face of another body it lies on, where it lies on one, else
-    /// by its place (`F<feature>:face:<k>`).
+    /// arc's, so a sketch on a flat face of a sheet thickened from it keeps that face. A Surface
+    /// Revolve does so only through a full turn: through less, its walls' start and end edges are
+    /// told apart only by where they lie, and the angle can swap them. Set on such a feature when
+    /// it is made; one without it (saved before then) names that wall from geometry, as older
+    /// builds did: after the face of another body it lies on, where it lies on one, else by its
+    /// place (`F<feature>:face:<k>`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub free_form_side_history: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed

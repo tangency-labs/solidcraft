@@ -1275,7 +1275,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             } else {
                 kernel::revolve_sheet_legacy_sides(&ss.plane, &chains, o, d, start, sweep)?
             };
-            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains, free_form: f.free_form_side_history }.tool(body));
+            // A revolve through less than a full turn leaves each wall's start and end edges told
+            // apart only by where they lie, and changing the angle can swap them (a circle's do), so
+            // its free-form walls keep the names geometry gives them: a sketch on an end face of the
+            // sheet thickened is refused, as before, rather than moved to the other end.
+            let free_form = f.free_form_side_history && sweep.abs() >= std::f64::consts::TAU;
+            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains, free_form }.tool(body));
             stays_a_surface(st, *stays_surface);
             Ok(())
         }

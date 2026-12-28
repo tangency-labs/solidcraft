@@ -1,8 +1,9 @@
 //! A Surface Extrude, Surface Revolve or Surface Sweep made by this build saves
 //! `free_form_side_history: true`, and names a wall it sweeps from a spline, an ellipse or a conic
 //! after that curve, from history (`F<feature>:side:<curve>`), as it names a line's or an arc's
-//! wall: the name is exact, so Create Sketch attaches a sketch to a flat face of a sheet thickened
-//! from it, and the sketch follows the face when a parameter moves it. Builds before named such a
+//! wall (a Surface Revolve only through a full turn): the name is exact, so Create Sketch attaches a
+//! sketch to a flat face of a sheet thickened from it, and the sketch follows the face when a
+//! parameter moves it. Builds before named such a
 //! wall from geometry: after the face of another body it lies on, where it lies on one (the side
 //! of a solid extruded from the same spline), else by its place (`F<feature>:face:<k>`), and later
 //! features' stored names may hold that name. No step is needed: a feature saved without the field
