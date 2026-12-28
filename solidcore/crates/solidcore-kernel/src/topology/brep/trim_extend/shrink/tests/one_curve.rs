@@ -220,6 +220,89 @@ fn an_arc_that_runs_into_a_tighter_one_is_pulled_back() {
     assert!((a - want).abs() < 1e-6, "{a} not {want}");
 }
 
+/// So is one that runs on into a circle hardly tighter, 9.9: its quarter about (0, 0.1), from
+/// (0, 10) on to (-9.9, 0.1), and the sides down to y = 0. The bends, 0.1 and 0.10101, are within 2
+/// parts in 100, and the circles part by 0.2 in the end. The arc of 10 pulled back 1 has the radius 9 and is carried on along y = 9 to the other
+/// at x = -h, h^2 = 9.9^2 - 8.9^2 = 18.8: what is left is 81 pi / 4, the other quarter with the strip
+/// of 0.1 under it, 98.01 pi / 4 + 0.99, less its half segment above y = 9,
+/// (98.01 acos(8.9 / 9.9) - 8.9 h) / 2. The same circle in two arcs is one curve still.
+#[test]
+fn an_arc_that_runs_into_one_hardly_tighter_is_pulled_back() {
+    let mut k = Kernel::default();
+    let outline = [
+        flat([-9.9, 0.0], [10.0, 0.0]),
+        arc(0.0, 0.0, 10.0, 0.0, 90.0),
+        arc(0.0, 0.1, 9.9, 90.0, 180.0),
+        flat([-9.9, 0.1], [-9.9, 0.0]),
+    ];
+    let c = 10.0 * det::cos(PI / 4.0);
+    let a = left_of(&mut k, &outline, [c, c], 1.0);
+    let segment = 0.5 * (98.01 * det::acos(8.9 / 9.9) - 8.9 * 18.8_f64.sqrt());
+    let want = 81.0 * PI / 4.0 + 98.01 * PI / 4.0 + 0.99 - segment;
+    assert!((a - want).abs() < 1e-6, "{a} not {want}");
+    let one = [
+        flat([-10.0, 0.0], [10.0, 0.0]),
+        arc(0.0, 0.0, 10.0, 0.0, 90.0),
+        arc(0.0, 0.0, 10.0, 90.0, 180.0),
+    ];
+    let b = create_planar_faces(&mut k, &one).unwrap();
+    let f = *b.face_list().first().unwrap();
+    is_a_piece(&mut k, &(b, f), &[[c, c, 0.0]], 1.0);
+}
+
+/// A curve whose bends are nothing at every point read is not flat for that: y = 2^20 (t (t - 1/4)
+/// (t - 1/2) (t - 3/4) (t - 1))^3 over x = t has triple roots at the quarters of its span, so its
+/// bend is 0 there, but at t = 1/16 it is 0.0378 off (1/16, 3/16, 7/16, 11/16 and 15/16 multiply to
+/// 3465 / 2^20, whose cube times 2^20 is 3465^3 / 2^40). Two such spans in a row, x from 0 to 2, are
+/// one curve: neither moves alone.
+#[test]
+fn spans_that_bend_only_between_the_points_read_are_one_curve() {
+    let mut k = Kernel::default();
+    // the Bezier poles of (t - r) are -r and 1 - r; of a product, as the products' weights say
+    let choose = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n - i) as f64 / (i + 1) as f64);
+    let mut y = vec![1_048_576.0];
+    for root in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        for _ in 0..3 {
+            let n = y.len() - 1;
+            y = (0..=n + 1)
+                .map(|m| {
+                    let low = if m <= n {
+                        choose(n, m) * y[m] * -root
+                    } else {
+                        0.0
+                    };
+                    let high = if m > 0 {
+                        choose(n, m - 1) * y[m - 1] * (1.0 - root)
+                    } else {
+                        0.0
+                    };
+                    (low + high) / choose(n + 1, m)
+                })
+                .collect();
+        }
+    }
+    let span = |x: f64| {
+        let net: Vec<([f64; 2], f64)> = (0..16)
+            .map(|i| ([x + i as f64 / 15.0, y[i]], 1.0))
+            .collect();
+        bezier(&net)
+    };
+    let first = span(0.0);
+    let at = first.evaluate_point(&k, 0.0625).unwrap();
+    let off = 3465.0_f64.powi(3) / 2.0_f64.powi(40);
+    assert!((at.y.abs() - off).abs() < 1e-9 && off > 0.0378, "{at:?}");
+    let outline = [
+        first,
+        span(1.0),
+        flat([2.0, 0.0], [2.0, 5.0]),
+        flat([2.0, 5.0], [0.0, 5.0]),
+        flat([0.0, 5.0], [0.0, 0.0]),
+    ];
+    let b = create_planar_faces(&mut k, &outline).unwrap();
+    let f = *b.face_list().first().unwrap();
+    is_a_piece(&mut k, &(b, f), &[[0.5, 0.0, 0.0]], 1e-3);
+}
+
 /// A side beside a rounded corner on a curved face: drawn on the half cylinder of radius 10
 /// unrolled, x along its circles, the rectangle x from -8 to 8 and y from 0 to 10 with its corner
 /// (8, 10) rounded from (8, 8) to (6, 10): at t from 0 to 1 at the height 8 + 4 t - 2 t^2, and at

@@ -81,8 +81,8 @@ use crate::topology::loopuse::notify_ref;
 use crate::topology::{Brep, EdgeId, FaceId};
 
 use super::curved::{
-    breaks_of, end_to_end, geodesic, grown, normal_at, offset_measured, overran, winds_left, Proof,
-    GROWTH,
+    breaks_of, end_to_end, geodesic_carried, grown, normal_at, offset_measured, overran,
+    winds_left, Proof, GROWTH,
 };
 use super::{
     build_into, is_straight, loops_of, offset, segment, Built, Grown, NewCurve, TrimExtension, Use,
@@ -93,7 +93,7 @@ use crate::surface::side::BoxSide;
 mod crossings;
 mod one_curve;
 
-use crossings::{bends_within, crosses_nothing, no_corner, pieces_of, MovedLoop};
+use crossings::{crosses_nothing, folds_from, no_corner, pieces_of, MovedLoop};
 use one_curve::parts_a_curve;
 
 const OP: &str = "topology::brep::trim_extend::shrink_trim";
@@ -105,7 +105,8 @@ const MAX_HALVINGS: usize = 64;
 /// The fraction of the least distance known not to build to which [`shrink_trim`]'s search for the
 /// longest pull-back that builds closes, where that is coarser than the body's tolerance: a
 /// millionth (the application names it to the micrometre), so a refusal costs about 20
-/// constructions, not one per halving down to the tolerance.
+/// constructions, not one per halving down to the tolerance. (Two where the refusal knows its
+/// limit from the geometry and nothing else ends the pull-back before it.)
 const SEARCH_STEP: f64 = 1.0e-6;
 
 fn unsupported(reason: &'static str) -> SolidError {
@@ -115,8 +116,13 @@ fn unsupported(reason: &'static str) -> SolidError {
     }
 }
 
-/// A pull-back too far for the face, `refusal` saying why: a step of the construction says no
-/// distance; [`shrink_trim`] names the longest that builds.
+/// Why a pull-back is too far, and the distance from which on it is known to be, where the step
+/// that refused it has one from the geometry (a fold in a plane: the radius of the edge's tightest
+/// bend).
+type TooFar = (ExtendRefusal, Option<f64>);
+
+/// A pull-back too far for the face, `refusal` saying why, by a step that knows no distance from
+/// which on it is; [`shrink_trim`] names the longest that builds.
 fn too_far(refusal: ExtendRefusal) -> SolidError {
     SolidError::ExtendRefused {
         operation: OP,
@@ -175,9 +181,9 @@ pub fn shrink_trim(
             return Err(SolidError::invalid_input(OP, "an edge given twice"));
         }
     }
-    let refusal = match all_edges(k, b, f, edges, distance, Proof::Now)? {
+    let (refusal, bound) = match all_edges(k, b, f, edges, distance, Proof::Now)? {
         Ok(made) => return Ok(made),
-        Err(refusal) => refusal,
+        Err(too_far) => too_far,
     };
     // the longest that builds: bisected on the same construction, to the body's tolerance; the
     // bracket's low end always one that built (none past the tolerance names none)
@@ -185,29 +191,46 @@ pub fn shrink_trim(
     // to the body's tolerance, or a millionth of the distance where that is coarser (the note
     // names the distance to the micrometre): about 20 constructions, and one more for each time
     // the distance asked is twice too long
-    let (mut lo, mut hi) = (0.0_f64, distance);
-    // the longest that builds: a distance whose construction fails does not (a face left
-    // narrower than the kernel's shortest edge fails its validity check); a stop (a
-    // cancellation, fuel run out) or a port defect is passed on ([`native_failure`])
-    let builds = |k: &mut Kernel, at: f64, proof: Proof| -> Result<bool> {
+    let (mut lo, mut hi) = (0.0_f64, bound.unwrap_or(distance).min(distance));
+    // whether a distance builds, and where not, the one from which on none does: itself, or a
+    // shorter one its refusal knows from the geometry. A distance whose construction fails does
+    // not build (a face left narrower than the kernel's shortest edge fails its validity check);
+    // a stop (a cancellation, fuel run out) or a port defect is passed on ([`native_failure`])
+    let fails_from = |k: &mut Kernel, at: f64, proof: Proof| -> Result<Option<f64>> {
         let made = native_failure(all_edges(k, b, f, edges, at, proof))?;
-        Ok(matches!(made, Some(Ok(_))))
+        Ok(match made {
+            Some(Ok(_)) => None,
+            Some(Err((_, Some(from)))) => Some(from.min(at)),
+            _ => Some(at),
+        })
+    };
+    // where the search is done: at the body's tolerance, or at a part of the distance
+    let near = |hi: f64| tol.max(SEARCH_STEP * hi);
+    // a limit known from the geometry is likely the one that counts, unless the face ends first:
+    // tried first are distances just short of it, each farther short than the one before
+    let mut short: Vec<f64> = if bound.is_some() {
+        vec![32.0, 4.0, 0.5]
+    } else {
+        Vec::new()
     };
     // proving the moved edge on a curved surface is most of a construction: the search leaves it
     // out and the distance found is built with it; where that fails, searched again below it, each
     // proved
     for proof in [Proof::Later, Proof::Now] {
         let mut steps = 0;
-        while hi - lo > tol.max(SEARCH_STEP * hi) && steps < MAX_HALVINGS {
+        while hi - lo > near(hi) && steps < MAX_HALVINGS {
             steps += 1;
-            let mid = 0.5 * (lo + hi);
-            if builds(k, mid, proof)? {
-                lo = mid;
-            } else {
-                hi = mid;
+            let at = short
+                .pop()
+                .map(|s| hi - s * near(hi))
+                .filter(|at| *at > lo)
+                .unwrap_or(0.5 * (lo + hi));
+            match fails_from(k, at, proof)? {
+                None => lo = at,
+                Some(from) => hi = from,
             }
         }
-        if proof == Proof::Now || lo <= tol || builds(k, lo, Proof::Now)? {
+        if proof == Proof::Now || lo <= tol || fails_from(k, lo, Proof::Now)?.is_none() {
             break;
         }
         (lo, hi) = (0.0, lo);
@@ -219,7 +242,9 @@ pub fn shrink_trim(
     })
 }
 
-/// [`shrink_trim`] at `distance`, a distance too far told by its kind (`Ok(Err(_))`).
+/// [`shrink_trim`] at `distance`, a distance too far told by its kind (`Ok(Err(_))`), with the one
+/// it is too far from on where the first edge's own step knows it: the edges after it are cut by
+/// how far it moved, so what one of theirs knows holds at this distance alone.
 fn all_edges(
     k: &mut Kernel,
     b: &Brep,
@@ -227,7 +252,7 @@ fn all_edges(
     edges: &[EdgeId],
     distance: f64,
     proof: Proof,
-) -> Result<std::result::Result<TrimExtension, ExtendRefusal>> {
+) -> Result<std::result::Result<TrimExtension, TooFar>> {
     // each original edge and the edge it is now, and the edges added so far
     let mut now: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
     let mut added: Vec<EdgeId> = Vec::new();
@@ -238,14 +263,16 @@ fn all_edges(
             Some(m) => {
                 let Some(&cur) = now.get(&e) else {
                     // an edge an earlier step cut away entirely is refused there, as too far
-                    return Ok(Err(ExtendRefusal::PastFarSide));
+                    return Ok(Err((ExtendRefusal::PastFarSide, None)));
                 };
                 (&m.brep, m.face, cur)
             }
         };
         let step = match once(k, from, face, picked, distance, proof) {
             Ok(step) => step,
-            Err(SolidError::ExtendRefused { refusal, .. }) => return Ok(Err(refusal)),
+            Err(SolidError::ExtendRefused {
+                refusal, distance, ..
+            }) => return Ok(Err((refusal, distance.filter(|_| made.is_none())))),
             Err(e) => return Err(e),
         };
         let map: BTreeMap<EdgeId, EdgeId> = step.edges.iter().copied().collect();
@@ -1005,15 +1032,20 @@ fn once(
         // failing (an arc's is then the arc through its centre on the other side, a full circle's
         // a smaller circle running the other way; a spline's folds in part, between two cusps):
         // the fold the geodesic offset tells on a curved face
-        if bends_within(
+        if let Some(from) = folds_from(
             k,
             &picked.curve,
             &picked.interval,
             normal,
             inward_left,
             distance,
+            tol,
         )? {
-            return Err(too_far(ExtendRefusal::Folds));
+            return Err(SolidError::ExtendRefused {
+                operation: OP,
+                refusal: ExtendRefusal::Folds,
+                distance: Some(from),
+            });
         }
         // to its right seen from the side the face is not on
         let toward = if inward_left { -normal } else { normal };
@@ -1089,7 +1121,7 @@ fn once(
             let long = Extent1d::from_raw(0.0, reach);
             Line::create_line_segment(3, from, to, Some(&long)).map(Curve::from)
         } else {
-            geodesic(k, &on, &on_dom, from, along, reach, tol)
+            geodesic_carried(k, &on, &on_dom, from, along, reach, tol)
         }
     };
     let long = |walked: f64| {

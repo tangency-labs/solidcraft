@@ -531,8 +531,9 @@ fn extend_sheet_with_splits(
 ///
 /// # Errors
 /// - [`Error::Argument`]: a distance not finite and positive, no edges, an edge past the
-///   record's list; the kernel's refusal of an edge given twice or not on the face's outer loop
-///   as its calls are worded;
+///   record's list;
+/// - [`Error::Refused`], in the kernel's words: an edge given twice, or one not on the face's outer
+///   loop;
 /// - [`Error::Unsupported`] (with what): a sheet of no face or of several faces, and the
 ///   kernel's refusals of the face ([`shrink_trim`]: an outer loop of two edges, a seam, an edge
 ///   curve it cannot offset, a picked edge with a corner within it or, a loop of its own, where it
@@ -1455,6 +1456,24 @@ mod tests {
             assert!(found.unwrap());
             assert!(tests > 0, "the proof looked at the directions");
             assert!(tests <= most, "{tests} tests, at most {most}");
+        }
+    }
+
+    /// An edge given twice is the kernel's refusal; a distance of nothing and an edge past the
+    /// list are arguments the call itself refuses.
+    #[test]
+    fn a_pull_back_of_an_edge_given_twice_is_refused_in_the_kernels_words() {
+        let (sheet, order) = quarter();
+        let top = edge_at(&sheet, &order, [9.84807753012208, 1.7364817766693033, 20.0]);
+        match shrink_sheet(&sheet, &order, &[top, top], 1.0) {
+            Err(Error::Refused { reason, .. }) => assert!(reason.contains("twice"), "{reason}"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        for (edges, d) in [(vec![top], 0.0), (vec![order.edges.len()], 1.0)] {
+            assert!(matches!(
+                shrink_sheet(&sheet, &order, &edges, d),
+                Err(Error::Argument)
+            ));
         }
     }
 

@@ -362,9 +362,51 @@ fn a_rim_notched_at_the_seam_is_carried_on_to_it() {
 
 /// [`a_rim_notched_at_the_seam_is_carried_on_to_it`] `up` higher and `s` times its size.
 fn notched_rim(s: f64, up: f64) {
-    let (bottom, notch, top) = (0.0, (14.0 + up) * s, (15.0 + up) * s);
     let mut k = Kernel::default();
-    let surface = round_surface(&k, 10.0 * s, 10.0 * s, (20.0 + up) * s);
+    let (b, f, e) = notched_tube(&mut k, s, up);
+    let top = (15.0 + up) * s;
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0 * s).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    let want = 20.0 * PI * (10.0 + up) * s * s;
+    assert!(
+        (a - want).abs() < 1e-5 * want,
+        "{s} {up}: {a} against {want}"
+    );
+    edge_at(&k, &out.brep, [0.0, 10.0 * s, top - 5.0 * s]);
+}
+
+/// How long the notched rim takes to be pulled back 5 and to be refused at 20, past the other rim,
+/// and the longest it names: 15, the height of the rim, less at most [`short_of`]. Printed, for a
+/// release build; not run with the others.
+#[test]
+#[ignore = "prints times: run it alone in a release build"]
+fn a_notched_rim_s_times() {
+    for s in [1.0, 100.0] {
+        let mut k = Kernel::default();
+        let (b, f, e) = notched_tube(&mut k, s, 0.0);
+        let start = std::time::Instant::now();
+        shrink_trim(&mut k, &b, f, &[e], 5.0 * s).unwrap();
+        println!(
+            "TIME notched size {s}: pulled back in {:?}",
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        let l = longest(&mut k, &(b, f), &[e], 20.0 * s);
+        println!(
+            "TIME notched size {s}: refused in {:?}, longest {l}",
+            start.elapsed()
+        );
+        assert!(
+            l < 15.0 * s && 15.0 * s - l <= short_of(TOL, 20.0 * s),
+            "{s}: {l}"
+        );
+    }
+}
+
+/// The notched cylinder, its face and the edge of its rim outside the notch.
+fn notched_tube(k: &mut Kernel, s: f64, up: f64) -> (Brep, FaceId, EdgeId) {
+    let (bottom, notch, top) = (0.0, (14.0 + up) * s, (15.0 + up) * s);
+    let surface = round_surface(k, 10.0 * s, 10.0 * s, (20.0 + up) * s);
     // z falling from 15 to 14 over the turn `from` to `to` (degrees): the unrolled straight line,
     // as the quadratic arc's net with its heights even along it
     let slope = |from: f64, to: f64, za: f64, zb: f64| {
@@ -389,7 +431,7 @@ fn notched_rim(s: f64, up: f64) {
     };
     let rim = Curve::from(create_arc(Point3::new(0.0, 0.0, top), 10.0 * s, 10.0, 350.0).unwrap());
     let (b, f) = face_on(
-        &mut k,
+        k,
         surface,
         vec![
             (circle(bottom, 10.0 * s), OrientType::Same),
@@ -406,15 +448,8 @@ fn notched_rim(s: f64, up: f64) {
             ),
         ],
     );
-    let e = edge_at(&k, &b, [0.0, 10.0 * s, top]);
-    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0 * s).unwrap();
-    let a = area(&k, &mut out.brep, out.face);
-    let want = 20.0 * PI * (10.0 + up) * s * s;
-    assert!(
-        (a - want).abs() < 1e-5 * want,
-        "{s} {up}: {a} against {want}"
-    );
-    edge_at(&k, &out.brep, [0.0, 10.0 * s, top - 5.0 * s]);
+    let e = edge_at(k, &b, [0.0, 10.0 * s, top]);
+    (b, f, e)
 }
 
 /// A whole cylinder whose top has steps: z = 12 from 180 degrees on round to the seam, 6 from 90
