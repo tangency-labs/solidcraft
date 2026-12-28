@@ -733,7 +733,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             WeldLibrary(Box<crate::dialogs_weld_library::Form>),
             /// Dogbone reliefs in inside corners (`dialogs_dogbone`).
             Dogbone(crate::dialogs_dogbone::Dogbone),
-            /// The data of several welds at once (`dialogs_weld_several`).
+            /// Weld-on Parts (`dialogs_weld_part`).
+    WeldPart(Box<crate::dialogs_weld_part::WeldPart>),
+    /// The data of several welds at once (`dialogs_weld_several`).
             WeldsEdit(Box<crate::dialogs_weld_several::Form>),
             /// Tab and Slot (`dialogs_tab_slot`).
             TabSlot(crate::dialogs_tab_slot::TabSlot),
@@ -1992,6 +1994,8 @@ impl Dialog {
                     .or_else(|| crate::dialogs_end_cap::start(app, id))
                     .or_else(|| crate::dialogs_end_plate::start(app, id))
                     .or_else(|| crate::dialogs_weld::start(app, id))
+                    .or_else(|| crate::dialogs_weld_part::start(app, id))
+                    .or_else(|| crate::dialogs_weld_library::start(app, id))
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
                     .or_else(|| crate::dialogs_weld_several::start(app, id))
@@ -2575,6 +2579,7 @@ impl Dialog {
             | Kind::FramePlate(_)
             | Kind::FrameTrim(_)
             | Kind::Gusset(_)
+            | Kind::WeldPart(_)
             | Kind::TabSlot(_) => return true,
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
@@ -5114,6 +5119,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Weld(_) => "cmd.weld.create",
         Kind::WeldLibrary(k) => crate::dialogs_weld_library::title(k),
         Kind::Dogbone(_) => "ui.dogbone_title",
+        Kind::WeldPart(_) => "cmd.weld.part.place",
         Kind::WeldsEdit(_) => "cmd.weld.edit",
         Kind::TabSlot(_) => "ui.tab_slot_title",
         Kind::CellGrid(_) => "ui.cell_grid_title",
@@ -5155,6 +5161,7 @@ fn repeatable(d: &Dialog) -> bool {
         Kind::SketchModify(k) => crate::sketch_modify_ui::repeatable(k),
         Kind::Extrude { .. } => !press_pull_extrude(d),
         Kind::Revolve { .. } | Kind::Fillet { .. } | Kind::Hole { .. } | Kind::Weld(_) => true,
+        Kind::WeldPart(k) => k.editing.is_none(),
         // A new section: Apply keeps it and leaves the dialog open, its plane cleared, for the next one.
         Kind::Section { add, .. } => *add,
         _ => false,
@@ -8504,8 +8511,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         if let Kind::Weld(state) = &mut d.kind {
             crate::dialogs_weld::applied_again(app, state);
         }
-        for input in &mut d.inputs {
-            input.items.clear();
+        if let Kind::WeldPart(k) = &mut d.kind {
+            // (the direction of a row holds for the next one too)
+            crate::dialogs_weld_part::again(k, &mut d.inputs);
+        } else {
+            for input in &mut d.inputs {
+                input.items.clear();
+            }
         }
         // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
         // not bring them back into the next one.
@@ -12645,6 +12657,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), p)]),
         Kind::WeldLibrary(k) => return crate::dialogs_weld_library::commands(app, k),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
+        Kind::WeldPart(k) => return crate::dialogs_weld_part::commands(app, k, &d.inputs),
         Kind::WeldsEdit(k) => return Ok(crate::dialogs_weld_several::commands(app, k)),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),

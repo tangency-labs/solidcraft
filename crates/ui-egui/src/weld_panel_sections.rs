@@ -237,6 +237,10 @@ fn how_to(state: &WeldPanelState) -> &'static [&'static str] {
             "1. Click the top sheet once: the seam runs through the click, along the nearest straight edge.",
             "2. Or click the seam's start and its end on the top sheet.",
         ],
+        WeldType::Stud if !state.editing && !state.stud_picked => &[
+            "1. Click the stud's foot edge or its side: it is welded to the part it stands on.",
+            "2. No stud part yet: click the plate. Weld-on Parts opens and places a stud with its weld.",
+        ],
         WeldType::Stud => &[
             "1. Click the stud's foot edge or its side: it is welded to the part it stands on.",
             "2. No stud part yet: click the plate where a stud of diameter d goes.",

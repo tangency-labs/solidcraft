@@ -1475,6 +1475,14 @@ The space left between frame members where they meet, for a weld to fill.
 - **Elsewhere:** weld gap, root gap, root opening.
 - **For translators:** not a sheet metal hem gap and not a clearance.
 
+### weld-on part
+
+A stud, weld nut, weld screw, earthing part or pin that is placed on a flat face together with its weld.
+
+- **In SolidCraft:** `weld.part.place`, `weld.part.edit` and `weld.part.library`; the design-file key `weld_parts`.
+- **Don't use:** fastener, which is a part put in without a weld; stud for the whole group.
+- **For translators:** the part, not the weld. The panel's title names the tool that places it.
+
 ### weld symbol
 
 A mark identifying the type of weld required at a joint.

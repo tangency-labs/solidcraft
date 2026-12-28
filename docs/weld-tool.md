@@ -510,3 +510,38 @@ with `"partial": true` the rows that fit are imported and the reply lists the ot
 way the import is one undo step. In the app, Import Weld Points on the Welds folder's right-click
 menu, or in the command search, opens a window that asks for the file and these choices and then
 lists what became of every row.
+
+## Weld-on Parts
+
+**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earthing part or pin together with
+its weld, in one undo step. The part is a standard part: it has its row in the bill of materials and counts in the
+mass. Its weld is an ordinary weld in the Welds folder.
+
+1. Choose the type and the kind, then a listed size or **Typed**, and the length.
+2. Click the places: flat faces, the rim or wall of holes, or sketch points on a face. Studs and pins go on a tube or a
+   round bar too, and a row of them runs along it, or round it with a direction across it.
+3. Or click one place and arrange a row, a grid or a circle from it. Without a direction, a row runs along the
+   longest straight edge of the face.
+4. **OK** places the parts. **Apply** places them and keeps the panel for the next ones.
+
+The lines at the bottom say which process welds the part, where its sizes come from and which of them are in no
+source. A place where the part does not fit is left out, with the reason. No hole is drilled: a nut on a plate
+without a hole is placed and that is told, except a hexagon nut, whose pilot needs one.
+
+Double click the part, in the tree or in the view, to change its size, length, material or arrangement: its weld
+follows and keeps its number. Deleting the part deletes its weld. With the weld alone deleted the part stays, and
+**OK** in its panel welds it again. A copied part comes without a weld.
+
+| Part | What is drawn at its foot |
+|---|---|
+| Stud or pin, drawn arc (783) | the weld collar, with the sizes of ISO 13918 where it gives them |
+| Stud or pin, short cycle (784) or tip ignition (786) | a thin ring, and a melted layer under the foot |
+| Earth tab | a low ring along its outline, and a melted layer under the foot |
+| Flanged nut, weld screw | a thin ring, and three melted spots |
+| Square nut, hexagon nut | nothing outside; four or three melted spots, under the corners |
+
+The sizes of rings, layers and spots are drawing sizes, not taken from a standard. The nut tables (ISO 21670,
+DIN 928, DIN 929) were gathered from suppliers and not read in the standards.
+
+In the **Weld** panel, type Stud welds a stud that is there already. A click on a bare plate opens Weld-on Parts.
+Scripts use `weld.part.place`, `weld.part.edit` and `weld.part.library`.

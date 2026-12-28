@@ -1875,7 +1875,7 @@ fn plates(after: &ModelState, report: Option<&Value>) -> Vec<(String, Arc<Mesh>)
 }
 
 /// The commands whose preview reply a dialog reports on ([`Built::report`]).
-const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge"];
+const REPORTS: &[&str] = &["solid.tab_slot", "frame.end_plate.inspect", "solid.living_hinge", "weld.part.place", "weld.part.edit"];
 
 /// The reply a dialog reports on. An Endplate Connector's inspect reply also carries the ends
 /// its feature command (the first) left out.
@@ -3162,6 +3162,17 @@ mod tests {
 
     /// The Living Hinge dialog's report lines read the preview's reply, new and in Edit Feature;
     /// a later rule for Tab and Slot's report had replaced it, so the dialog showed none.
+    /// Three studs from x = -20, each 30 on, stand at -20, 10 and 40: the plate ends at 40, so the third is left out and told.
+    #[test]
+    fn a_weld_on_part_preview_tells_what_is_left_out_w913() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 80, "width": 40, "height": 8, "corner": [-40, -20, -8], "body_name": "Plate"})).unwrap();
+        let params = json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[-20, 0, 0]], "layout": {"row": {"count": 3, "pitch": 30, "along": [1, 0, 0]}}});
+        let built = compute(&s, &[("weld.part.place".to_string(), params)], colors()).unwrap();
+        let left: Vec<u64> = built.report.iter().filter_map(|r| r["left_out"].as_array()).flatten().filter_map(|l| l["place"].as_u64()).collect();
+        assert_eq!(left, [3], "{:?}", built.report);
+    }
+
     #[test]
     fn a_living_hinge_preview_keeps_its_report() {
         let mut s = Session::default();

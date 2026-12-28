@@ -2355,6 +2355,7 @@ fn the_loft_dialog_widens_its_label_column_for_the_current_language() {
 #[test]
 fn remaining_dialogs_keep_kit_chrome_and_cancel_restores_preview() {
     for command in [
+        "weld.part.place",
         "contact.create",
         "motion.study",
         "explode.create",
@@ -2390,6 +2391,7 @@ fn remaining_dialogs_keep_kit_chrome_and_cancel_restores_preview() {
 #[test]
 fn top_dialog_buttons_keep_every_cards_states_handles_and_close() {
     for command in [
+        "weld.part.place",
         "solid.revolve",
         "solid.shell",
         "solid.box",

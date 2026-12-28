@@ -454,6 +454,7 @@ weld_face_concave	false
 weld_face_convex	false
 weld_face_flat	false
 weld_flag_tack	false
+weld_part	false
 weld_type_fillet	false
 weld_type_groove	false
 weld_type_spot	false

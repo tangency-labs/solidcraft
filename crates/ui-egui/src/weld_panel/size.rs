@@ -656,6 +656,9 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
             WeldType::Stud if state.stud_picked => {
                 render(sink, [Field::hint("size_stud", "The stud's size comes from the stud part picked.")]);
             }
+            WeldType::Stud if !state.editing => {
+                render(sink, [Field::hint("size_stud", tr!("ui.weld.size.stud_tool"))]);
+            }
             WeldType::Stud => {
                 render(
                     sink,

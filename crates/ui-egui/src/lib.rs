@@ -4605,7 +4605,7 @@ impl SolveApp {
             return;
         }
         // Change Part Size with no standard part selected (its dialog had nothing to open on).
-        if id == "parts.resize" {
+        if matches!(id, "parts.resize" | "weld.part.edit") {
             dialogs_part_size::needs_a_part(self);
             self.restore_command_tab();
             return;

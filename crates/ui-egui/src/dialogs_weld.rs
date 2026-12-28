@@ -4042,6 +4042,67 @@ fn tell_on_status(app: &mut SolveApp, told: &[WeldNotice]) {
     }
 }
 
+/// Weld-on Parts with the place clicked, where a new stud weld has nothing picked but one flat face of a plate or one
+/// sketch point: this panel would draw a collar there with no stud in it, that tool places the stud together with its weld.
+/// A stud's own flat end, round all the way, is not such a place: its weld is at the other end.
+pub(crate) fn weld_on_instead(app: &SolveApp, d: &Dialog) -> Option<Dialog> {
+    use solidcraft_engine::kernel::{edge_circle, face_edge_indices};
+    let Kind::Weld(state) = &d.kind else { return None };
+    if state.panel.weld_type != WeldType::Stud || state.editing.is_some() {
+        return None;
+    }
+    let [place] = d.inputs.first()?.items.as_slice() else { return None };
+    match place {
+        Sel::Face { body, index, .. } => {
+            let world = app.session.world_state().ok()?;
+            let plate = &world.body(body)?.body;
+            plate.planar_face(*index)?;
+            if face_edge_indices(plate, *index).into_iter().all(|edge| edge_circle(plate, edge).is_some()) {
+                return None;
+            }
+        }
+        // (a sketch point as it is clicked, or as the rows of another type have made it a fixed place)
+        Sel::SketchPoint { .. } => {}
+        Sel::Vertex { body, .. } if body.is_empty() => {}
+        _ => return None,
+    }
+    let (Kind::WeldPart(mut parts), mut inputs) = crate::dialogs_weld_part::start(app, "weld.part.place")? else { return None };
+    parts.weld = Some(state.clone());
+    inputs.first_mut()?.items.push(place.clone());
+    Some(Dialog::new(Kind::WeldPart(parts), inputs))
+}
+
+/// The other way about: Weld-on Parts took over at a click on the plate, and now a stud that stands there already is
+/// clicked, by its side or its foot edge. Its weld is this panel's: it comes back as it was, with the stud and the places
+/// clicked before it. The rim and the wall of a hole are places for a part and stay there.
+pub(crate) fn weld_instead(app: &SolveApp, d: &Dialog) -> Option<Dialog> {
+    use solidcraft_engine::kernel::{edge_circle, exact_cylinder_face};
+    let Kind::WeldPart(parts) = &d.kind else { return None };
+    let state = parts.weld.as_ref()?;
+    let (stud, places) = d.inputs.first()?.items.split_last()?;
+    let (Sel::Face { body, .. } | Sel::Edge { body, .. }) = stud else { return None };
+    let on_it = |place: &Sel| matches!(place, Sel::Face { body: b, .. } | Sel::Edge { body: b, .. } if b == body);
+    if places.iter().any(on_it) {
+        return None;
+    }
+    let world = app.session.world_state().ok()?;
+    let part = &world.body(body)?.body;
+    let round = |face: usize| exact_cylinder_face(part, face).is_some_and(|side| !side.internal);
+    let of_stud = match stud {
+        Sel::Face { index, .. } => round(*index),
+        Sel::Edge { index, .. } => edge_circle(part, *index).is_none() || part.topology().edge_faces(*index).into_iter().any(round),
+        _ => false,
+    };
+    if !of_stud {
+        return None;
+    }
+    let mut weld = Dialog::for_command(app, "weld.create")?;
+    weld.kind = Kind::Weld(state.clone());
+    // (the stud first: that is how the weld tells it from the plate)
+    weld.inputs.first_mut()?.items = std::iter::once(stud).chain(places).cloned().collect();
+    Some(weld)
+}
+
 /// Whether `d` is the Weld panel while it takes points: those of 3D curves too (W89).
 pub(crate) fn takes_points(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Weld(_)) && d.active_input().is_some_and(|input| input.accept & crate::selection::POINTS != 0)

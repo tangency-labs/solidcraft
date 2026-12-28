@@ -178,10 +178,13 @@ impl Resize {
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
-    if id != "parts.resize" {
+    if !matches!(id, "parts.resize" | "weld.part.edit") {
         return None;
     }
-    Some((Kind::PartSize(Resize::new(app, selected_component(app)?)?), vec![]))
+    let component = selected_component(app)?;
+    // (a weld-on part is changed together with its weld, in its own panel)
+    crate::dialogs_weld_part::for_component(app, component)
+        .or_else(|| Some((Kind::PartSize(Resize::new(app, component).filter(|_| id == "parts.resize")?), vec![])))
 }
 
 /// Change Part Size has no standard part to work on: say what it takes, not the command's
@@ -193,13 +196,21 @@ pub(crate) fn needs_a_part(app: &mut SolveApp) {
 
 /// Select the context menu's exact target before using the normal command-start lifecycle.
 pub fn open(app: &mut SolveApp, component: u64) {
-    if Resize::new(app, component).is_none() {
+    if Resize::new(app, component).is_none() && crate::dialogs_weld_part::for_component(app, component).is_none() {
         needs_a_part(app);
         return;
     }
     app.session.clear_selection();
     app.tree.picked_components = vec![component];
     app.start("parts.resize");
+}
+
+/// A face of the body `body` double-clicked in the view: a weld-on part's panel opens, as from its row in the tree.
+/// Whether it did.
+pub(crate) fn double_click_weld_part(app: &mut SolveApp, body: &str) -> bool {
+    let Some(component) = component_for_bodies_where(app, &[body.to_owned()], |doc, c| doc.weld_parts.contains_key(&c)) else { return false };
+    open(app, component);
+    true
 }
 
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Resize) -> bool {
@@ -293,6 +304,39 @@ mod tests {
         let items = context_menu::items(app, &target);
         let item = items.iter().find(|i| i.id == "parts.resize").expect("Change Part Size in context menu");
         context_menu::run_item(app, item, egui::Pos2::ZERO);
+    }
+
+    /// A weld-on part is changed in its own panel, with its weld: from its menu, by a double click on it in the view and
+    /// from the command search; the ribbon opens the same panel for a new one.
+    #[test]
+    fn a_weld_on_part_opens_its_own_panel_w913() {
+        let mut app = SolveApp::new(Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length": 80, "width": 40, "height": 8, "corner": [-40, -20, -8], "body_name": "Plate"})).unwrap();
+        let placed = app.run("weld.part.place", json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[0, 0, 0]]})).unwrap();
+        let id = placed["component"].as_u64().unwrap();
+        let editing = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::WeldPart(k)) => k.editing,
+            _ => panic!("not the panel of weld-on parts"),
+        };
+        menu(&mut app, Target::Component { id });
+        assert_eq!(editing(&app), Some(id));
+        crate::dialogs::cancel(&mut app);
+
+        let body = app.session.world_state().unwrap().bodies.iter().find(|b| app.session.doc.model_body_component(b) == id).unwrap().name.clone();
+        assert!(!double_click_weld_part(&mut app, "Plate") && app.dialog.is_none());
+        assert!(double_click_weld_part(&mut app, &body));
+        assert_eq!(editing(&app), Some(id));
+        crate::dialogs::cancel(&mut app);
+
+        app.start("weld.part.edit");
+        assert_eq!(editing(&app), Some(id), "the part still selected");
+        crate::dialogs::cancel(&mut app);
+        app.session.clear_selection();
+        app.tree.picked_components.clear();
+        app.start("weld.part.edit");
+        assert!(app.dialog.is_none(), "no part selected");
+        app.start("weld.part.place");
+        assert_eq!(editing(&app), None);
     }
 
     fn editor(app: &SolveApp) -> &Resize {

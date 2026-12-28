@@ -436,6 +436,7 @@ pub const DOCUMENTED: &[&str] = &[
     "view.tool",
     "view.visual_style",
     "weld.create",
+    "weld.part.place",
 ];
 
 /// The example pictures, by command id (sorted): original SVGs on the icon grid in
