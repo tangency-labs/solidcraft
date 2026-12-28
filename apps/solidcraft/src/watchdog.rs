@@ -251,10 +251,6 @@ const SAME_STOP_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 /// This start's token, once claimed: the marker [`leaving`] writes.
 static CLAIMED: OnceLock<PathBuf> = OnceLock::new();
 
-/// macOS: the marker [`leaving`] writes for this run's helper ([`start_helper`]).
-#[cfg(target_os = "macos")]
-static HELPER_LEAVING: OnceLock<PathBuf> = OnceLock::new();
-
 /// Claim the token a watchdog made for this start, if any: `Some` when this start is supervised,
 /// holding the crash restart's details when it is one. A token already claimed (inherited by a
 /// later start) or unreadable means this start is not supervised.
@@ -277,12 +273,13 @@ fn claim_from(path: PathBuf) -> Option<Option<Restart>> {
 /// This run is ending on purpose (a quit under way, the abort after a lost graphics device): a
 /// crash from here on is not started again.
 pub fn leaving() {
+    #[cfg(target_os = "macos")]
+    if let Some(pipe) = HELPER.get() {
+        dismiss_helper(pipe);
+        return;
+    }
     if let Some(token) = CLAIMED.get() {
         let _ = std::fs::write(leaving_marker(token), b"leaving");
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(marker) = HELPER_LEAVING.get() {
-        let _ = std::fs::write(marker, b"leaving");
     }
 }
 
@@ -576,16 +573,28 @@ struct Watch {
     args: Vec<OsString>,
     /// Where the app's native crash handler writes what it caught (`crash::native_paths`).
     native: PathBuf,
-    /// The marker [`leaving`] writes.
-    leaving: PathBuf,
     /// The crash restart this run is, if it is one.
     restart: Option<Restart>,
 }
 
-/// macOS: the helper's stdin, held open for as long as the app runs. The system closes it when
-/// the app ends, however it ends, and the helper wakes.
+/// A quit sends one byte as soon as shutdown starts. A crash closes the pipe without a byte.
 #[cfg(target_os = "macos")]
-static HELPER: OnceLock<std::sync::Mutex<std::process::ChildStdin>> = OnceLock::new();
+static HELPER: OnceLock<std::sync::Mutex<Option<std::process::ChildStdin>>> = OnceLock::new();
+
+#[cfg(any(target_os = "macos", test))]
+fn dismiss_helper(pipe: &std::sync::Mutex<Option<impl std::io::Write>>) {
+    let stdin = pipe.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.write_all(b"q");
+    }
+}
+
+/// Only EOF before the quit byte warrants checking for a native crash. A read error is no
+/// evidence the app has died.
+#[cfg(any(target_os = "macos", test))]
+fn ended_without_notice(mut pipe: impl std::io::Read) -> bool {
+    matches!(pipe.read_exact(&mut [0]), Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
 
 /// macOS: start the helper that starts the app again after a crash ([`helper`]). After the crash
 /// folder is set up (`native`: where the native crash handler writes). `restart`: the crash
@@ -596,14 +605,11 @@ pub fn start_helper(native: Option<PathBuf>, restart: Option<&Restart>) {
         return;
     }
     let (Some(native), Ok(exe)) = (native, std::env::current_exe()) else { return };
-    let leaving = std::env::temp_dir().join(format!("solidcraft-watchdog-{}-{}.leaving", std::process::id(), now_secs()));
-    let _ = HELPER_LEAVING.set(leaving.clone());
     let watch = Watch {
         pid: std::process::id(),
         from: now_secs().saturating_sub(5),
         args: std::env::args_os().skip(1).collect(),
         native,
-        leaving,
         restart: restart.cloned(),
     };
     let Ok(watch) = serde_json::to_string(&watch) else { return };
@@ -617,7 +623,7 @@ pub fn start_helper(native: Option<PathBuf>, restart: Option<&Restart>) {
     match spawned {
         Ok(mut child) => {
             if let Some(stdin) = child.stdin.take() {
-                let _ = HELPER.set(std::sync::Mutex::new(stdin));
+                let _ = HELPER.set(std::sync::Mutex::new(Some(stdin)));
             }
             // Reaped when it ends, so it never lingers as a zombie of this app.
             let _ = std::thread::Builder::new().name("crash watch".into()).spawn(move || {
@@ -633,15 +639,9 @@ pub fn start_helper(native: Option<PathBuf>, restart: Option<&Restart>) {
 /// Never returns.
 #[cfg(target_os = "macos")]
 pub fn helper() -> ! {
-    use std::io::Read;
     let watch: Option<Watch> = std::env::var(WATCH_ENV).ok().and_then(|w| serde_json::from_str(&w).ok());
     let Some(watch) = watch else { std::process::exit(0) };
-    // Returns once the app has ended: its end of the pipe closes with it.
-    let mut sink = Vec::new();
-    let _ = std::io::stdin().take(4096).read_to_end(&mut sink);
-    let left = watch.leaving.is_file();
-    let _ = std::fs::remove_file(&watch.leaving);
-    if left || !watch.native.is_file() {
+    if !ended_without_notice(std::io::stdin()) || !watch.native.is_file() {
         std::process::exit(0);
     }
     let ran = Run { pid: watch.pid, from: watch.from, to: now_secs() };
@@ -1156,6 +1156,26 @@ mod tests {
         assert!(text.contains("software rendering"), "{text}");
         let offer = Restart { restore: false, crashed: vec![run; 3], ..restart };
         assert!(note(&offer, None, None).contains("crashed 3 times within 10 minutes"));
+    }
+
+    #[test]
+    fn the_macos_helper_distinguishes_quit_from_a_broken_connection() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let other_writer = writer.try_clone().unwrap();
+        let pipe = std::sync::Mutex::new(Some(writer));
+        dismiss_helper(&pipe);
+        dismiss_helper(&pipe);
+        assert!(pipe.lock().unwrap().is_none());
+        // Even a second open handle cannot delay the helper until EOF.
+        let (send, received) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            let _ = send.send(ended_without_notice(reader));
+        });
+        let ended = received.recv_timeout(std::time::Duration::from_secs(5));
+        drop(other_writer);
+        helper.join().unwrap();
+        assert_eq!(ended, Ok(false));
+        assert!(ended_without_notice(std::io::empty()));
     }
 
     #[test]
