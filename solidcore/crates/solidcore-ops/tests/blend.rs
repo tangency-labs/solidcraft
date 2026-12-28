@@ -27442,7 +27442,8 @@ fn a_round_larger_than_the_tip_builds_on_a_hollow_wall() {
     }
 }
 
-/// The same curved-wall construction tends to the existing planar bridge as B grows.
+/// The same curved-wall construction tends to the biquadratic planar bridge as B grows, the one
+/// bodies saved before #42251 hold between two planes.
 /// Put the hollow axis at (r,B+30). The initial tip centre is exactly (r,30-r),
 /// so its r=3 circle and flat-wall tangency equal the planar corner's. In the
 /// planar limit, a section is a (20-q)*(30-q) rectangle minus k*a^2, where
@@ -27529,7 +27530,13 @@ fn a_large_radius_hollow_wall_round_tends_to_the_planar_bridge() {
         assert_eq!(planar.counts().unwrap(), [10, 21, 13]);
         let report = planar.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{report}");
-        assert!((volume(&planar) - flat).abs() < 1e-3);
+        // between two planes the corner is the ball's own surface (#42251), a little off the
+        // bridge: the two roundings' prisms, the round's up to the corner's kite, and that corner
+        let ball = 6000.0
+            - 10.0 * k * tip_r * tip_r
+            - k * round_r * round_r * (50.0 - 2.0 * round_r)
+            - ball_corner(0.5 * PI, tip_r, round_r);
+        assert!((volume(&planar) - ball).abs() < 1e-6);
 
         let delta = round_r - tip_r;
         let patch = delta * (3.0 * delta + tip_r) / (2.0 * (bore + tip_r));
