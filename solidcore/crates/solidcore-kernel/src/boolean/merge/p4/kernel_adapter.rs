@@ -735,6 +735,10 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             });
         }
         let options = self.merge.options;
+        let brought = primary
+            .as_ref()
+            .map(crate::heal::bad_gaps::wide_edge_tolerances)
+            .unwrap_or_default();
         let assigned = manifold_boolean(
             kernels, primary, other, self, state, attributes, options, manifold, operation, lock,
         )?;
@@ -753,9 +757,14 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
         {
             if let Some(body) = primary.as_mut() {
                 // The merge has restored the result to world coordinates. Certify the
-                // surviving boundaries at the coordinates and tolerances the result keeps,
-                // including shortened edges of the primary operand.
-                crate::heal::bad_gaps::tighten_boolean_edge_tolerances(kernels.primary, body)?;
+                // copied boundaries and the primary's shortened ones at the coordinates and
+                // tolerances the result keeps.
+                crate::heal::bad_gaps::tighten_boolean_edge_tolerances(
+                    kernels.primary,
+                    body,
+                    &self.merge.intersector.copied_edges,
+                    &brought,
+                )?;
             }
         }
         Ok(assigned)

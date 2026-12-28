@@ -953,19 +953,44 @@ fn trim_ends_within(k: &Kernel, b: &Brep, v: VertexId, width: f64) -> Result<boo
     Ok(true)
 }
 
+/// The widths over its body's own tolerance that a body's edges have.
+pub(crate) fn wide_edge_tolerances(b: &Brep) -> Vec<f64> {
+    b.edge_list()
+        .iter()
+        .filter_map(|&e| b.edges().get(e))
+        .map(|edge| edge.tolerance)
+        .filter(|width| width.is_finite() && *width > b.tolerance())
+        .collect()
+}
+
 /// Re-enclose result boundaries whose old width exceeds the result's limit.
-/// A split can discard the stretch that needed the parent's width on either operand;
-/// the surviving primary edge is not in the merge's list of copied edges.
+/// A split can discard the stretch that needed the parent's width on either operand.
+/// Those are the `copied` edges of the other operand, and the primary's own, which the
+/// merge does not list: a piece of one still has its parent's width, one of `brought`
+/// ([`wide_edge_tolerances`] of the primary before the operation).
+///
+/// Every other wide edge got its width from the operation itself, for instance where a
+/// side runs in a thin gap along a face. That width says that the gap was left out, and the
+/// check refuses the body by it, so it stays.
+///
 /// Build missing trims before proving the widths the result will keep.
-pub(crate) fn tighten_boolean_edge_tolerances(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+pub(crate) fn tighten_boolean_edge_tolerances(
+    k: &mut Kernel,
+    b: &mut Brep,
+    copied: &BTreeSet<EdgeId>,
+    brought: &[f64],
+) -> Result<()> {
+    // The merge can take the body into its own scale and back.
+    let same = |width: f64, parent: f64| (width - parent).abs() <= 1e-9 * parent;
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     for e in b.edge_list().to_vec() {
         k.check_cancelled(OP)?;
-        if !b
-            .edges()
-            .get(e)
-            .is_some_and(|edge| edge.tolerance.is_finite() && edge.tolerance >= limit)
-        {
+        if !b.edges().get(e).is_some_and(|edge| {
+            let width = edge.tolerance;
+            width.is_finite()
+                && width >= limit
+                && (copied.contains(&e) || brought.iter().any(|&parent| same(width, parent)))
+        }) {
             continue;
         }
         // A failed tightening leaves the boundary as the merge produced it.
@@ -2609,7 +2634,16 @@ mod tests {
                         .unwrap_or_else(|| panic!("gap {gap}: no edge curve"))
                         .transform(&k, &shift, None)?;
                 }
-                tighten_boolean_edge_tolerances(&mut k, &mut b)?;
+                // A width the operation itself gave stays, whatever the edge needs.
+                tighten_boolean_edge_tolerances(&mut k, &mut b, &BTreeSet::new(), &[])?;
+                assert_eq!(
+                    b.edge(e)?.tolerance,
+                    0.1,
+                    "gap {gap}: the operation's own width"
+                );
+                let brought = wide_edge_tolerances(&b);
+                assert_eq!(brought, [0.1], "gap {gap}");
+                tighten_boolean_edge_tolerances(&mut k, &mut b, &BTreeSet::new(), &brought)?;
                 let width = b.edge(e)?.tolerance;
                 if gap == 0.0 {
                     assert!(width < 0.01, "gap {gap}: width {width}");
