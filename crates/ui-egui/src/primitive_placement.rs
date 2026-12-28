@@ -131,19 +131,25 @@ fn coord(s: &Session, v: f64) -> String {
 }
 
 /// Where a pick is in the world: a vertex, or a point on an edge or face, where it was picked; a
-/// sketch point where its sketch puts it (one without a sketch is the open sketch's).
+/// sketch point where its sketch puts it. A sketch point without a sketch of its own is the open
+/// sketch's, whose ids may have a colon too; any other names its sketch, `<sketch>:<point>`.
 pub(crate) fn world_point(s: &Session, sel: &Sel) -> Option<Vec3> {
-    let (sketch, id) = match sel {
-        Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => return Some(*point),
-        Sel::PlacedSketchPoint { sketch, id, path } => return s.world_state().ok()?.placed_sketch_point(*sketch, path, id).map(|(p, _)| p),
-        Sel::ExternalSketchPoint { sketch, id } => (*sketch, id),
-        Sel::SketchPoint { id } => (s.active_sketch?, id),
-        _ => return None,
+    let in_sketch = |sketch: u64, id: &str| {
+        let state = s.world_state().ok()?;
+        let ss = state.sketch(sketch)?;
+        let at = ss.sketch.resolve_point(id).and_then(|i| ss.sketch.point(i))?;
+        Some(ss.plane.to_world(at))
     };
-    let st = s.world_state().ok()?;
-    let ss = st.sketch(sketch)?;
-    let at = ss.sketch.resolve_point(id).and_then(|i| ss.sketch.point(i))?;
-    Some(ss.plane.to_world(at))
+    match sel {
+        Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => Some(*point),
+        Sel::PlacedSketchPoint { sketch, id, path } => s.world_state().ok()?.placed_sketch_point(*sketch, path, id).map(|(p, _)| p),
+        Sel::ExternalSketchPoint { sketch, id } => in_sketch(*sketch, id),
+        Sel::SketchPoint { id } => s.active_sketch.and_then(|open| in_sketch(open, id)).or_else(|| {
+            let (sketch, point) = id.split_once(':')?;
+            in_sketch(sketch.parse().ok()?, point)
+        }),
+        _ => None,
+    }
 }
 
 /// A point picked into the Box's input: it goes into the X, Y and Z of the current placement

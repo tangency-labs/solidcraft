@@ -126,6 +126,58 @@ fn a_thicken_saved_by_0_74_0_without_one_floor_says_so_and_a_whole_one_rebuilds(
     }
 }
 
+/// A loft from a circle of radius 1 to a triangle 1.5 above it, and a spline 1 long extruded by 1,
+/// thickened half each way (#41938): the whole walls, the sheet's area times the thickness, are
+/// built. The kernel reads a patch in each of them as outside, which is no reason to say that part
+/// of the sheet is missing.
+#[test]
+fn thin_walls_on_a_loft_and_on_a_spline_sheet_are_whole() {
+    let half = 0.75f64.sqrt() * 0.8;
+    let plane = |z: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let loft = |s: &mut Session| {
+        run(s, "sketch.create", json!({"name": "S0", "plane": plane(0.0)}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1, "connect": false}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sketch.create", json!({"name": "S15", "plane": plane(1.5)}));
+        let corners = [[1.0, 0.0], [-0.5, half], [-0.5, -half]];
+        run(s, "sketch.line", json!({"points": corners, "closed": true, "infer": false}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S15"}], "body_name": "B"}));
+    };
+    let spline = |s: &mut Session| {
+        run(s, "sketch.create", json!({"name": "S0", "plane": plane(0.0)}));
+        let points = [
+            [0.0, 0.1470731854263862],
+            [0.2, -0.03928180553217192],
+            [0.4, 0.03280464770770525],
+            [0.6, -0.16312995376550263],
+            [0.8, -0.14944081172816676],
+            [1.0, -0.17131879186818288],
+        ];
+        run(s, "sketch.spline.fit_point", json!({"points": points}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "S0", "curves": ["s1"], "distance": 1, "body_name": "B"}));
+    };
+    let whole = |sheet: &dyn Fn(&mut Session), thickness: f64, within: f64| {
+        let mut s = crate::schema::tests::session_at(crate::schema::ParamCheck::Strict);
+        sheet(&mut s);
+        let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap();
+        let wall = json!({"bodies": ["B"], "thickness": thickness, "symmetric": true, "operation": "new", "body_name": "R"});
+        run(&mut s, "surface.thicken", wall);
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(volume, area * thickness) < within, "{thickness}: {volume}, not {}", area * thickness);
+    };
+    as_the_app(|| {
+        for thickness in [0.018, 0.019, 0.02, 0.021, 0.022] {
+            whole(&loft, thickness, 1e-4);
+        }
+        // (each skin is fitted to within 1e-6, which is 0.5 % of a wall of 0.0004)
+        for thickness in [0.0002, 0.0004] {
+            whole(&spline, thickness, 5e-3);
+        }
+    });
+}
+
 /// The tube of [`split_thickened_tube`] split at z = 10, and with a 0.4 mm chamfer round one end's
 /// rim, in mm³ (0.70.0's and 0.69.0's).
 const TUBE: f64 = 61894.26972972355;
