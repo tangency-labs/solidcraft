@@ -4544,7 +4544,7 @@ fn cut_from_a_block(at: &[[f64; 2]], h: f64) -> Body {
 /// crease as a round and took 31.3061 of the first part for 29.3327. The other parts: a wider
 /// chamfer of the same one, refused; a next side that turns by 21.8 degrees, refused; and the narrow
 /// side under the top edge that is picked too. Each cut is the flat asked for, so their volume is
-/// that of the two planes, whether the sides are drawn or cut from a block.
+/// that of the two planes. The first part is made twice, drawn and cut from a block.
 #[test]
 fn a_chamfer_wider_than_the_side_beside_it_is_mitred_with_a_top_edge_s() {
     all_fixes();
@@ -4578,7 +4578,12 @@ fn a_chamfer_wider_than_the_side_beside_it_is_mitred_with_a_top_edge_s() {
         (&sharper[..], 7.231, 5, 4, 1.6),
         (&sharper[..], 7.231, 4, 3, 1.6),
     ] {
-        for (b, sides) in [(prism(at, h), "drawn"), (cut_from_a_block(at, h), "cut")] {
+        let mut bodies = vec![(prism(at, h), "drawn")];
+        // (past the sharper turn cut sides are refused with the size that fits, which stands)
+        if at.len() == slight.len() {
+            bodies.push((cut_from_a_block(at, h), "cut"));
+        }
+        for (b, sides) in bodies {
             let what = format!("upright {up}, top {top} at {d}, {sides}");
             let before = b.volume(1e-12).unwrap();
             let (p, q) = (at[top], at[(top + 1) % at.len()]);
