@@ -3438,7 +3438,7 @@ fn heal_curve_cusps_halves_the_edge_spans_until_a_smooth_trim_fits() {
         around.push(OrientedEdge {
             edge: i as u32,
             forward: i != 2,
-            pcurve,
+            pcurve: pcurve.into(),
         });
     }
     let rec = Record {
