@@ -1417,6 +1417,7 @@ mod tests {
             frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
             major_radius: 5.0,
             minor_radius: 5.0,
+            tube_start: 0.0,
         };
         face.nurbs = Some(nearly_closed_ring(2e-3, 5.0, 2.0, false));
         assert!(topology::as_form(&face, record.tolerance));
