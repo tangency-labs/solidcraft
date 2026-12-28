@@ -897,9 +897,12 @@ fn names_in_design(s: &Session) -> serde_json::Result<std::collections::HashSet<
             _ => {}
         }
     }
-    if doc.newer_file.is_some() {
-        // with what a newer version saved in it that this one does not read
-        std::io::Write::write_all(&mut texts, doc.to_json().as_bytes()).map_err(serde_json::Error::io)?;
+    if let Some(file) = &doc.newer_file {
+        // with what a newer version saved in it that this one does not read (a drawing's is written
+        // with the drawing)
+        file.texts(&mut |text| {
+            texts.held.insert(text.trim().to_string());
+        });
     }
     serde_json::to_writer(&mut texts, &doc)?;
     // (a session holds its design's visibility itself)

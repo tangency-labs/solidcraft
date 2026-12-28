@@ -177,6 +177,27 @@ impl NewerFile {
         self.records.iter().for_each(|r| strings_in(&r.value, found));
     }
 
+    /// Give `found` every string anything kept back holds and the name of every field in it, at any
+    /// depth: some records are kept under a name the user gave.
+    pub fn texts(&self, found: &mut impl FnMut(&str)) {
+        fn kept(k: &Kept, found: &mut impl FnMut(&str)) {
+            match k {
+                Kept::Field(v) => texts_in(v, found),
+                Kept::Fields(m) => m.iter().for_each(|(name, x)| {
+                    found(name);
+                    kept(x, found);
+                }),
+                Kept::Items(l) => l.iter().for_each(|(_, x)| kept(x, found)),
+            }
+        }
+        if let Some(k) = &self.kept {
+            kept(k, found);
+        }
+        let sections = self.sections.iter().map(|s| &s.value);
+        let left_out = self.elements.iter().map(|(_, v)| v).chain(self.records.iter().map(|r| &r.value));
+        sections.chain(left_out).for_each(|v| texts_in(v, found));
+    }
+
     /// Say that a section the reader couldn't finish reading is left out. `empty` is what the
     /// app writes for the section while it holds nothing, if anything.
     pub fn keep_section(&mut self, key: &str, value: Value, empty: Option<Value>, why: &str) {
@@ -271,6 +292,19 @@ pub fn strings_in(v: &Value, found: &mut impl FnMut(&str)) {
         Value::String(s) => found(s),
         Value::Array(a) => a.iter().for_each(|x| strings_in(x, found)),
         Value::Object(o) => o.values().for_each(|x| strings_in(x, found)),
+        _ => {}
+    }
+}
+
+/// Give `found` every string in `v` and every field's name, at any depth.
+fn texts_in(v: &Value, found: &mut impl FnMut(&str)) {
+    match v {
+        Value::String(s) => found(s),
+        Value::Array(a) => a.iter().for_each(|x| texts_in(x, found)),
+        Value::Object(o) => o.iter().for_each(|(name, x)| {
+            found(name);
+            texts_in(x, found);
+        }),
         _ => {}
     }
 }
