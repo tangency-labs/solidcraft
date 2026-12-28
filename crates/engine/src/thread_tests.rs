@@ -7586,6 +7586,34 @@ fn offset_face_moves_a_flank_whose_corner_passes_a_split_of_the_rim() {
     }
 }
 
+/// One flank of a left-hand M10x1.5 rod, 7.095 long with plain ends, moves in by 0.0529 and then by 0.029
+/// more. Moved in place, the flank keeps its exact definition both times.
+///
+/// The volumes are by hand. The thread's axial profile turns about the axis, so the part loses `h / P` times the
+/// integral of `2 pi r s(r) dr` between the root and the crest. `s` is how far the moved flank lies below the
+/// first one along the axis: a point of the screw surface `z = -tan(30°) r + P a / (2 pi)` moved by the sum of
+/// the distances along its normal, turned back to the angle 0. By Simpson's rule on 40 000 points.
+#[test]
+fn offset_face_moves_one_flank_a_second_time() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 7.095, "body_name": "Rod"}));
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 3.5475], "designation": "M10x1.5 LH", "modeled": true}));
+    let flank = |s: &Session| -> String {
+        let state = s.model.state();
+        let rod = state.body("Rod").unwrap();
+        let faces = &rod.body.record().faces;
+        let i = faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+        solidcraft_doc::naming::face_names(rod)[i].clone()
+    };
+    let first = flank(&s);
+    for (distance, want) in [(-0.0529, 455.401_157_4), (-0.029, 451.685_461_7)] {
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [first], "distance": distance}));
+        let got = exact_volume(&s, "Rod");
+        assert!((got - want).abs() < 1e-8 * want, "moved by {distance}: {got} for {want}");
+    }
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+}
+
 /// #16875: a pattern that repeats an Offset Face moves the copied faces as Offset Face does, and
 /// says so in the same way when a copy's flank is moved approximately. An M10 rod threaded along
 /// Z is copied as a body by a first pattern. An Offset Face moves the rod's first flank exactly,
