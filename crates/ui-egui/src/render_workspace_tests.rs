@@ -5268,6 +5268,98 @@ fn product_preview_signature_follows_what_the_preview_shows() {
     assert_ne!(preview_signature(&mut h.app), painted, "a geometry edit");
 }
 
+/// Two plates in a T, a 4 mm fillet along one side.
+fn weld_a_tee(h: &mut Harness) {
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &state.body(name).unwrap().body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face":p,"body":name,"index":index})
+    };
+    let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+    h.app.run("weld.create", json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+}
+
+/// W74: the preview's scene has the shown welds' beads, and is extracted again when they are hidden
+/// or get another colour (neither moves the session's revision or its model).
+#[test]
+fn product_preview_signature_follows_the_welds_beads() {
+    let mut h = Harness::new();
+    weld_a_tee(&mut h);
+    let shown = preview_signature(&mut h.app);
+    assert_eq!(preview_signature(&mut h.app), shown, "nothing changed");
+    assert!(product_scene(&h.app).unwrap().meshes.len() > 2, "the bead is drawn");
+    h.app.session.set_welds_folder_hidden(true);
+    assert_ne!(preview_signature(&mut h.app), shown, "the welds hidden");
+    assert_eq!(product_scene(&h.app).unwrap().meshes.len(), 2);
+    h.app.session.set_welds_folder_hidden(false);
+    assert_eq!(preview_signature(&mut h.app), shown, "shown again: the same beads");
+    h.app.preferences.weld_bead_colour = Some([200, 30, 30]);
+    assert_ne!(preview_signature(&mut h.app), shown, "another colour");
+    assert!(h.app.render_workspace.beads == shown_beads(&h.app), "what the live picture and the thumbnails compare");
+}
+
+/// W74: a shot's thumbnail takes 262,144 triangles. With a bead that brings one more it is drawn of the
+/// parts alone; parts over the limit themselves have none, as before.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_thumbnail_leaves_out_welds_that_do_not_fit() {
+    use solidcraft_engine::render::job::{CancelToken, ImageRequest, ImageTask};
+    let mut h = Harness::new();
+    weld_a_tee(&mut h);
+    let beads = shown_beads(&h.app);
+    let fits = product_scene(&h.app).unwrap();
+    let request = ImageRequest {
+        studio_weights: None,
+        camera: h.app.cam,
+        width: 104,
+        height: 60,
+        background: [255; 3],
+        transparent_background: false,
+        integrator: Default::default(),
+        raytrace: None,
+        environment: None,
+        textures: None,
+    };
+    let filled = |body: usize| {
+        let mut scene = fits.clone();
+        let mut mesh = (*scene.meshes[body].mesh).clone();
+        mesh.triangles = mesh.triangles.iter().copied().cycle().take(262_145).collect();
+        mesh.tri_face = mesh.tri_face.iter().copied().cycle().take(262_145).collect();
+        scene.meshes[body].mesh = Arc::new(mesh);
+        scene
+    };
+    let cancel = CancelToken::default();
+    let drawn = |scene: &ProductScene| thumbnails::image_task(scene.clone(), &beads, request.clone(), &cancel).is_some();
+    assert!(drawn(&fits));
+    let bead = filled(fits.meshes.len() - 1);
+    assert!(ImageTask::new(bead.clone(), request.clone(), cancel.clone()).is_err(), "over the limit with the bead");
+    assert!(drawn(&bead), "the parts are drawn");
+    assert!(!drawn(&filled(0)));
+}
+
+/// W74: a preview whose budget takes the parts but not the welds' beads with them draws the parts, and
+/// says so; one that does not take the parts is refused as before.
+#[test]
+fn product_preview_leaves_out_welds_its_budget_does_not_take() {
+    let mut h = Harness::new();
+    weld_a_tee(&mut h);
+    let _ = preview_signature(&mut h.app);
+    let all = product_scene(&h.app).unwrap();
+    let mut parts = all.clone();
+    assert!(shown_beads(&h.app).take_out(&mut parts));
+    let need = |scene: &ProductScene| preview_upload_plan(scene, usize::MAX).unwrap().bytes().unwrap() as u64;
+    let state = &mut h.app.render_workspace;
+    state.prepare_preview((1, 1, 1, need(&all)), || Ok((all.clone(), Vec::new()))).unwrap();
+    assert_eq!((state.scene.as_ref().unwrap().meshes.len(), state.preview_left_out), (all.meshes.len(), Some(false)));
+    state.prepare_preview((1, 1, 1, need(&parts)), || Ok((all.clone(), Vec::new()))).unwrap();
+    assert_eq!((state.scene.as_ref().unwrap().meshes.len(), state.preview_left_out), (2, Some(true)));
+    assert!(state.prepare_preview((1, 1, 1, need(&parts) - 1), || Ok((all.clone(), Vec::new()))).is_err());
+}
+
 #[test]
 fn refused_product_capture_is_cached_until_identity_changes_or_explicit_retry() {
     let mut h = Harness::new();

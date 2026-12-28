@@ -102,10 +102,28 @@ impl Cache {
     }
 }
 
+/// The picture of `scene`, without its welds' `beads` where it is refused with them: parts that fit
+/// are still drawn, as in the preview.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn image_task(
+    mut scene: solidcraft_engine::render::ProductScene,
+    beads: &solidcraft_engine::product_scene::ShownBeads,
+    request: solidcraft_engine::render::job::ImageRequest,
+    cancel: &CancelToken,
+) -> Option<solidcraft_engine::render::job::ImageTask> {
+    use solidcraft_engine::render::job::ImageTask;
+    let made = ImageTask::new(scene.clone(), request.clone(), cancel.clone());
+    if made.is_err() && beads.take_out(&mut scene) {
+        return ImageTask::new(scene, request, cancel.clone()).ok();
+    }
+    made.ok()
+}
+
 pub(super) fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
     let mut scene = std::collections::hash_map::DefaultHasher::new();
     app.session.visibility.hidden_bodies.hash(&mut scene);
     app.session.visibility.hidden_occurrences.hash(&mut scene);
+    app.render_workspace.beads.hash(&mut scene);
     (std::sync::Arc::as_ptr(&crate::open_meshing::session_world(&app.session)) as usize).hash(&mut scene);
     let scene = scene.finish();
     let mut keys = Vec::new();
@@ -150,15 +168,15 @@ pub(super) fn refresh(app: &mut SolveApp, ctx: &egui::Context) {
             environment: None,
             textures: None,
         };
-        let scene = solidcraft_engine::product_scene::extract(&app.session);
+        let beads = super::shown_beads(app);
+        let scene = solidcraft_engine::product_scene::extract_with(&app.session, &beads);
         let cancel = CancelToken::default();
         let worker_cancel = cancel.clone();
         let (send, result) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new().name("shot-thumbnail".into()).spawn(move || {
             let _permit = permit;
             let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let scene = scene.ok()?;
-                let mut task = solidcraft_engine::render::job::ImageTask::new(scene, request, worker_cancel).ok()?;
+                let mut task = image_task(scene.ok()?, &beads, request, &worker_cancel)?;
                 loop {
                     match task.step(1024).ok()? {
                         solidcraft_engine::render::job::TaskPoll::Pending(_) => {}

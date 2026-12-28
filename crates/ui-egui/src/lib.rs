@@ -5727,7 +5727,7 @@ impl SolveApp {
         }
         if render_workspace::active(self) {
             self.cancel_view_animation();
-            match solidcraft_engine::product_scene::extract(&self.session) {
+            match render_workspace::product_scene(self) {
                 Ok(scene) if !scene.bounds.is_empty() => self.fit_bounds(scene.bounds),
                 Err(e) => self.set_status(e.to_string(), true),
                 _ => {}

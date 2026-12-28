@@ -3999,6 +3999,31 @@ fn beads_built_for_a_command_hold_up_no_view_w563() {
     assert!(!s.weld_beads_building() && !has_bead());
 }
 
+/// W74: a picture asked for while the window has the beads built waits for them and leaves the window
+/// what it asks for; a command, which may run on the window's thread, takes the beads as they are drawn
+/// then, here none.
+#[test]
+fn a_picture_waits_for_beads_being_built_and_a_command_does_not_w74() {
+    use crate::product_scene::{ShownBeads, extract, extract_with};
+    let (s, _, world) = stem_welded();
+    let parts = world.bodies.len();
+    let shown = extract(&s).unwrap().meshes.len();
+    assert!(shown > parts, "the bead is in the scene");
+    {
+        let mut held = s.weld_beads.lock().unwrap();
+        *held = Default::default();
+        held.building = true;
+    }
+    assert_eq!(extract(&s).unwrap().meshes.len(), parts);
+    let copy = s.scratch();
+    let picture =
+        solidcraft_kernel::kernel_thread("picture").spawn(move || extract_with(&copy, &ShownBeads::of(&copy, world)).unwrap().meshes.len()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(s.weld_beads_building() && !picture.is_finished(), "it waits, and holds nothing");
+    s.weld_beads.lock().unwrap().building = false;
+    assert_eq!(picture.join().unwrap(), shown);
+}
+
 /// W120, W122: Done waits for no measuring of the beads an edited weld has already, nor of a preview
 /// no longer asked for.
 #[test]

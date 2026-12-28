@@ -446,6 +446,14 @@ pub(crate) fn still_world(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::d
     crate::viewport::joint_motions::world(app).unwrap_or_else(|| session_world(&app.session))
 }
 
+/// The model the welds' beads are shown on: an opened design's own picture once every body is in it,
+/// as in [`shown_world`], so that all who ask for them ask on the same one.
+pub(crate) fn beads_world(app: &SolveApp) -> Arc<ModelState> {
+    let world = session_world(&app.session);
+    let picture = app.open_meshing.as_ref().filter(|m| m.complete && Arc::ptr_eq(&world, &m.world)).and_then(|m| m.shown.as_ref());
+    picture.map_or_else(|| world.clone(), |(_, st)| st.clone())
+}
+
 /// The world the viewport draws: while an opened design is being meshed, the bodies meshed so
 /// far (the picture grows a few times a second), then all of them, in the order they came, until
 /// the design changes; otherwise the session's ([`session_world`]) with the welds' beads.
