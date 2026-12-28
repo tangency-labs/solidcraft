@@ -111,9 +111,15 @@ pub(crate) fn error(call: &'static str, e: solidcore_ops::Error, detail: Option<
         Ops::Cancelled => Error::Cancelled(call),
         e @ Ops::OutOfFuel { .. } => Error::Refused(e),
         Ops::Internal(what) => Error::Internal(what),
-        e => Error::Solidcore(match detail {
-            Some(kernel) => format!("{call}: {kernel}"),
-            None => format!("{call}: {e}"),
-        }),
+        e => {
+            let words = match detail {
+                Some(kernel) => format!("{call}: {kernel}"),
+                None => format!("{call}: {e}"),
+            };
+            match e {
+                Ops::SolidLeaks { by_rule } => Error::SolidLeaks { by_rule, words },
+                _ => Error::Solidcore(words),
+            }
+        }
     }
 }

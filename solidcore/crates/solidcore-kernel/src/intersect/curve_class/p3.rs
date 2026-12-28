@@ -3648,13 +3648,38 @@ pub(crate) fn curve_runs_along(
     )
 }
 
+/// Not upstream (#41733): [`curve_runs_along`] without its acceptance allowance for two coplanar
+/// circles, so `true` means within `tol` for every kind of curve.
+///
+/// # Errors
+///
+/// Those of [`curve_runs_along`].
+pub(crate) fn curve_runs_along_strictly(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    other: &Curve,
+    other_interval: &Extent1d,
+    tol: f64,
+) -> Result<bool> {
+    runs_along(
+        k,
+        (curve, interval),
+        (other, other_interval),
+        Proof::StrictTubes,
+        tol,
+    )
+}
+
 /// What proves a pair of pieces near each other in [`curve_runs_along_way`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Proof {
     /// Their enclosures about their chords ([`pieces_apart_bound`]), or their circles
     /// ([`CoplanarCircles`]).
     Tubes,
-    /// Those, or their control points ([`arcs_apart_bound`]), the pairs cut at the curves' knots
+    /// Those without the circles' acceptance allowance ([`curve_runs_along_strictly`]).
+    StrictTubes,
+    /// Those of [`Proof::Tubes`], or their control points ([`arcs_apart_bound`]), the pairs cut at the curves' knots
     /// first ([`cut_at_a_knot`]). A long bent curve and a copy of it, which take the tubes more
     /// than [`RUN_ALONG_PIECES`] pieces, take about one for each knot of either. Only
     /// [`curve_within_edges`] asks for it, so that every other answer is as it was.
@@ -3722,7 +3747,14 @@ fn curve_runs_along_way(
         // form when their chords' enclosures are not tight enough
         if pieces_apart_bound(k, &mine, &piece, &theirs, [s0, s1], tol)?.is_some_and(|d| d < tol)
             || circle_pair
-                .get_or_insert_with(|| CoplanarCircles::prepare(curve, other, tol))
+                .get_or_insert_with(|| {
+                    let pair = CoplanarCircles::prepare(curve, other, tol)?;
+                    let allowance = match proof {
+                        Proof::StrictTubes => 0.0,
+                        Proof::Tubes | Proof::ControlPoints => pair.allowance,
+                    };
+                    Some(CoplanarCircles { allowance, ..pair })
+                })
                 .as_mut()
                 .is_some_and(|pair| pair.arcs_within(curve, &piece, other, [s0, s1], tol))
             || (proof == Proof::ControlPoints
@@ -3740,7 +3772,7 @@ fn curve_runs_along_way(
         }
         let rest = Extent1d::from_min_max(s0.min(s1), s0.max(s1));
         let at_knot = match proof {
-            Proof::Tubes => None,
+            Proof::Tubes | Proof::StrictTubes => None,
             Proof::ControlPoints => cut_at_a_knot(k, (&mine, &piece), (&theirs, &rest), tol)?,
         };
         let (tm, sm) = if let Some(cut) = at_knot {
@@ -7308,6 +7340,21 @@ mod tests {
         );
         assert!(certified > tol, "the chords alone refuse: {certified:e}");
         assert!(curve_runs_along(&k, &boss, &piece, &edge, &edge_piece, tol).expect("run"));
+    }
+
+    /// The strict form has no allowance: it refuses that arc, whose gap is above the band by less
+    /// than the coordinates' resolution, and proves it with a band just above the gap.
+    #[test]
+    fn an_arc_past_the_band_by_a_rounding_does_not_run_along_strictly() {
+        let k = Kernel::default();
+        let tol = 2.0e-5;
+        let (boss, edge) = boss_and_edge(&k, 2.33002);
+        let (piece, edge_piece) = apex_piece(&k, &boss, &edge, tol);
+        let strictly = |tol: f64| {
+            curve_runs_along_strictly(&k, &boss, &piece, &edge, &edge_piece, tol).expect("run")
+        };
+        assert!(!strictly(tol));
+        assert!(strictly(tol + 1.0e-14));
     }
 
     /// #18065: the closed form refuses a real defect near the accepted case: the boss's centre

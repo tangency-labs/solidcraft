@@ -591,6 +591,10 @@ struct SessionObjects<'target> {
     /// target's faces before filleting, which the clean-up reads to leave the target's own
     /// faces, and which are removed when filleting ends.
     cleanup_face_marks: Vec<AttributeHandle>,
+    /// (not upstream, tangency-labs/solidcore#3771) Each marked target face's own tolerance, at
+    /// the place its mark names, as it was before the fillet's faces were merged into the
+    /// target's; empty until then.
+    target_face_tolerances: Vec<f64>,
     /// WR-661: the target's boundary (lamina edges) and faces before filleting, which an
     /// open result must keep to be kept ([`finish::OpenInput`]).
     open_input: finish::OpenInput,
@@ -629,6 +633,9 @@ struct SessionObjects<'target> {
     /// ([`FilletSession::set_roll_over_pass`]), and its vertices V, the corners where the
     /// concave chain meets the cliff (empty: not the second pass).
     roll_over_ends: Vec<VertexId>,
+    /// Not upstream (#36542): what the rails' classifications read of the target's faces, kept
+    /// from one rail to the next while the target is not written.
+    rail_faces: crate::query::face::p2::FaceClassifyCaches,
     /// Not upstream (T-4583): the rounds of several whose rail rolls over onto a face that no
     /// face at an open end of their edge meets, each with the largest radius that rolls no rail
     /// (`tangent_rollover::rolled_end_unbuilt`); refused by
@@ -651,6 +658,9 @@ struct SessionObjects<'target> {
     /// Not upstream (solidcraft#20018): sides roll over at a joint of the blend too
     /// ([`FilletSession::set_roll_over_at_joints`]).
     roll_over_at_joints: bool,
+    /// A tube a concave round can't keep is the caller's to join back
+    /// ([`FilletSession::set_tubes_left_to_caller`]).
+    tubes_left_to_caller: bool,
     /// Not upstream (solidcraft#20018): a side was kept on its own face because its rail comes
     /// onto it at a joint ([`FilletSession::kept_a_side_at_a_joint`]).
     kept_a_side_at_a_joint: bool,
@@ -2450,6 +2460,7 @@ impl<'target> FilletSession<'target> {
                 attributes_before,
                 merge_attributes: None,
                 cleanup_kept: None,
+                target_face_tolerances: Vec::new(),
                 cleanup_face_marks: Vec::new(),
                 open_input: finish::OpenInput::default(),
                 vertices_before: BTreeSet::new(),
@@ -2464,12 +2475,14 @@ impl<'target> FilletSession<'target> {
                 past_walls: PastWalls::Allowed,
                 roll_overs: Vec::new(),
                 roll_over_ends: Vec::new(),
+                rail_faces: crate::query::face::p2::FaceClassifyCaches::default(),
                 rolled_ends_unbuilt: Vec::new(),
                 narrowing_vertex: None,
                 narrowing_walls_gap: None,
                 auto_turn_asked: false,
                 met_a_turn: false,
                 roll_over_at_joints: false,
+                tubes_left_to_caller: false,
                 kept_a_side_at_a_joint: false,
                 set_back_vertices: Vec::new(),
                 set_back_fills: Vec::new(),
@@ -4346,6 +4359,14 @@ impl<'target> FilletSession<'target> {
         self.objects.roll_over_at_joints = roll;
     }
 
+    /// Not upstream: whether a tube in a concave round that can't be kept, because the edges it
+    /// cuts the round in end in the open, is taken by the round, bore and all, instead of the
+    /// round refused (tangency-labs/solidcraft#39741). For a caller that joins the tube back and
+    /// opens its bore again.
+    pub fn set_tubes_left_to_caller(&mut self, left: bool) {
+        self.objects.tubes_left_to_caller = left;
+    }
+
     /// Not upstream (solidcraft#20018): whether this session kept a side on its own face
     /// because its rail comes onto it at a joint of the blend, whatever the session's outcome.
     #[must_use]
@@ -4426,6 +4447,22 @@ impl<'target> FilletSession<'target> {
     /// refusal it had before the trim. Set it before [`Self::do_filleting`].
     pub fn set_concave_overflow_trim(&mut self, on: bool) {
         self.executive.concave_overflow_trim = on;
+    }
+
+    /// Not the fork's (#32426): whether an open concave round whose rail leaves its face across
+    /// the rim beside the edge's end wall is trimmed by that rim's wall and the end wall
+    /// together. Off by default: a caller turns it on only to build again a blend that failed
+    /// after [`Self::passed_end_rim`], so every blend that builds without it keeps its faces.
+    /// Set it before [`Self::do_filleting`].
+    pub fn set_end_rim_trim(&mut self, on: bool) {
+        self.executive.end_rim_trim = on;
+    }
+
+    /// Whether a rail of this session's blends left its face across a rim that
+    /// [`Self::set_end_rim_trim`] would have trimmed it by, whatever the session's outcome.
+    #[must_use]
+    pub fn passed_end_rim(&self) -> bool {
+        self.executive.passed_end_rim
     }
 
     /// Not upstream (#16948): whether a concave round whose rail leaves its face partway across
@@ -8123,6 +8160,8 @@ impl SessionObjects<'_> {
 /// them.
 struct SessionRollOver<'a> {
     corners: &'a mut [FilletCorner],
+    /// What the rails' classifications keep of the target's faces ([`classification::classify_rail`]).
+    faces: &'a mut crate::query::face::p2::FaceClassifyCaches,
     executive: &'a FilletExecutive<FilletObject>,
     /// Not upstream (#29742): the session's extended surfaces of the original faces, for the
     /// corners the rollover's recovery reads (an End's rail end found again on its end
@@ -8159,11 +8198,13 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
             crate::blend::fillet_classification::FilletClassObject,
         >,
     ) -> Result<()> {
-        self.classification()
-            .classify(k, target, pseudo, face, class)
+        classification::classify_rail(k, target, pseudo, face, class, self.faces)
     }
     fn trims_concave_overflow(&self) -> bool {
         self.executive.concave_overflow_trim
+    }
+    fn trims_end_rims(&self) -> bool {
+        self.executive.end_rim_trim
     }
     fn rides_edges(&self) -> bool {
         self.executive.ride_edges
@@ -8273,6 +8314,7 @@ impl RailClassificationAccess<FilletObject> for SessionObjects<'_> {
         });
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: extended.as_ref(),
         };
@@ -8556,6 +8598,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -8586,6 +8629,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -8649,6 +8693,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
             .ok_or_else(|| invalid("solver is not live in this session"))?;
         let mut context = SessionRollOver {
             corners: &mut self.corners,
+            faces: &mut self.rail_faces,
             executive,
             extended: None,
         };
@@ -13917,6 +13962,7 @@ mod rails_fit_seam_tests {
             let tolerance = live_solver_ops(live).solver().approx_tol_3d;
             let mut context = SessionRollOver {
                 corners: &mut objects.corners,
+                faces: &mut objects.rail_faces,
                 executive: &s.executive,
                 extended: None,
             };
