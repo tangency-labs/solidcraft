@@ -534,6 +534,18 @@ so. One that is refused is made again with the pair cut (`ZoneCrossings`), and k
 is lost and the wall is nowhere thinner than asked
 (`a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell`).
 
+A ledge between an open face and an outer side is gone from the hollow once the wall is as thick as
+the ledge is wide. The side's inset then lies in the plane of the open face, and of the ledge's
+inset two long edges are left that run back along one another, with an end of no length at either
+side. Merged so, the two edges are taken for one and the shell is refused. It is then made again
+with that part left out (`ClosedLedges`): where two stretches of a face's loops run along one
+another in opposite directions and the walls across them stand on opposite sides of the face, one
+wall ends where the other starts, and neither stretch bounds anything. Walls on one side of the
+face would lie on one another, and stay refused. An end is squeezed to its corner, also where
+its own inset got no trim, having no length. The second shell is kept on the terms above, so no
+shell that built the first time changes (`a_shell_as_thick_as_the_ledge_beside_its_open_side_builds`,
+`a_ledge_that_closes_round_a_corner_is_left_out`).
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
@@ -992,7 +1004,9 @@ blends put back (`take_off`, `move_faces`, `reblend`); refusals are `OffsetFaces
 back on the edges its removal made. Its two faces can also meet along an edge it was never on (a notch
 cuts a rim into two stretches, one of them rounded): that edge, known by its curve from before the
 removal, stays sharp (`sharp_edges_of`, solidcraft#38796), and a blend that ends part way along such
-an edge is refused. A named
+an edge is refused. Where the round on a wall's top edge would, once moved, run into the one at its
+foot, that one comes off too and goes back on after it, rolling on over it, as on the part made at its
+new size (`rounds_met_on_the_wall`, solidcraft#42399). A named
 face that is itself a clean round (a fillet of circular section and constant radius between two
 faces that meet at an angle, as `IdentifyFillet` finds it, that can be taken off and put back) is not
 moved: it is taken off and put back at a new radius, `r − d` where its outward normals point away
@@ -1317,9 +1331,10 @@ of the body with the bore made deeper, until its moved floor is clear of every m
 of the body's part below the floor's plane, closed there. Both parts lie in the body, so no wall is
 thinner than asked. For a cone of 25 to 10 over 50 with a notch of radius 2, 10 deep, on its open
 rim that is from a wall of 0.573 on (`a_cone_with_a_notch_in_its_open_rim_is_shelled`,
-`solidcore-ops/tests/shell_narrow_faces.rs`). It declines where an open face is not flat or passes
-through the floor's plane, or where the deeper bore could meet another face; the ordinary offset
-then runs. The same part showed that of the two arcs of a closed curve between an edge's two trim
+`solidcore-ops/tests/shell_narrow_faces.rs`). It is made only once the shell was refused without
+it (`FloorsPastSides`), since many bodies with the event build as they are. It declines where an open
+face is not flat or passes through the floor's plane, or where the deeper bore could meet another
+face; the shell then stays refused. The same part showed that of the two arcs of a closed curve between an edge's two trim
 points (`trim_extended_edge`, `offset_geometry_creation.rs`) the one nearer in its middle is not
 always the edge's: an arc that leaves the one end and reaches the other against the edge is not
 taken (from a wall of about 2.1 the bore's wall and the cone took the arc over the opening).
@@ -1401,7 +1416,7 @@ edge, its inset has passed the rail on the rim's: the rim's inset is turned insi
 the two, and goes. The inset of the disc's face is carried on past it, level with its own edge,
 until it ends on the round (`extend_walls_across`, `offset_executive/crossing_loops.rs`).
 Where the two fall on one line, nothing is left of the rim's inset between them, and both edges
-go (`SharedRun::closed`).
+go (`SharedRun::closes`).
 
 The result stands only where it keeps its openings and the wall (`wall_room::opening_lost`,
 `wall_room::wall_kept`), as any second try's does. A touch counts only where it is proved
@@ -1530,7 +1545,9 @@ its chart. The outer operand of the difference keeps its own chart in either cas
 
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
 results merged, the offset solid made and the sheet's side walls merged. `thicken` with
-`symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.
+`symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t. Where
+that move or that shell is refused, or the shell is not closed, the sheet itself is shelled by t/2 to each side and the two
+walls are united (`thicken_by_halves`): each side wall is then two faces that meet on the sheet's edge.
 `offset_sheet` is `offset_brep_simple` alone. A result is put in place only once it meets the
 expectation (`finish`, a closed solid for a thicken).
 

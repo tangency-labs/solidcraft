@@ -3075,6 +3075,11 @@ impl OffsetExecutive {
             // the edges that run past a step wall's corner or a gap segment's end (after
             // WR-531's caps below, in the fork's order)
             self.reconstruct_periodic_boundaries(kernel, original, notifications)?;
+            // (not upstream, solidcraft#40879) the ends of a flat's part that closed to no width
+            let mut offset = present(self.take_offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+            let status = self.squeeze_untrimmed_ends(kernel, original, &mut offset, notifications);
+            self.set_offset_brep(offset);
+            status?;
             let gap_ends = self.close_loop_gaps(kernel, original, notifications)?;
 
             // Not upstream (WR-531; the fork's tangency-labs/smlib@d5dadaa): a vertex where
@@ -3986,7 +3991,7 @@ impl OffsetExecutive {
         status
     }
 
-    fn squeeze_collapsed_end_edge_in(
+    pub(super) fn squeeze_collapsed_end_edge_in(
         &mut self,
         kernel: &mut Kernel,
         offset: &mut Brep,
@@ -6369,6 +6374,10 @@ pub struct SimpleShell {
 /// ball's zone was taken as only touching it is made again with that face cut
 /// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#40879) An inward shell refused with a part of a flat's inset left in
+/// that has no width, between an open face and a side that moves up to it, is made again without
+/// that part ([`crate::kernel::ClosedLedges`]), and kept on the same two terms.
+///
 /// (not upstream, solidcraft#18803) An inward shell refused where a notch's moved floor runs out
 /// through the body's moved side is made once more with that notch taken as such
 /// ([`crate::kernel::FloorsPastSides`]), and kept on the same two terms.
@@ -6386,7 +6395,7 @@ pub fn shell_brep_simple_reporting(
         return shell_trying_splits(kernel, original, options, faces);
     }
     kernel.floors_past_sides.set_taken(false);
-    let first = shell_rounding_parted_edges(kernel, original, options, faces);
+    let first = shell_leaving_out_closed_ledges(kernel, original, options, faces);
     let met = kernel.floors_past_sides.set_taken(false);
     let refused = match first {
         Err(e) if met && !e.is_cancelled() => e,
@@ -6399,7 +6408,29 @@ pub fn shell_brep_simple_reporting(
 }
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with a notch whose moved floor runs out through
-/// a side taken as the kernel says: with parted edges left open, then closed with a round.
+/// a side taken as the kernel says: with the flats that close beside an open face left in, then
+/// left out.
+fn shell_leaving_out_closed_ledges(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
+    kernel.closed_ledges.leave_out(false);
+    let first = shell_rounding_parted_edges(kernel, original, options, faces);
+    let met = kernel.closed_ledges.leave_out(false);
+    let refused = match first {
+        Err(e) if met && !e.is_cancelled() => e,
+        r => return r,
+    };
+    kernel.closed_ledges.leave_out(true);
+    let again = shell_rounding_parted_edges(kernel, original, options, faces);
+    kernel.closed_ledges.leave_out(false);
+    whole_or_refused(kernel, original, options, faces, again, refused)
+}
+
+/// [`shell_brep_simple_reporting`]'s inward shell, with the flats that close beside an open face
+/// taken as the kernel says: with sharp corners, then with the round along its parted edges.
 fn shell_rounding_parted_edges(
     kernel: &mut Kernel,
     original: &Brep,

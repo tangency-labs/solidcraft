@@ -4999,6 +4999,34 @@ pub(crate) mod tests {
         );
     }
 
+    /// Two balls 0.001 apart: their centres are r + s + 0.001 apart, so the nearest points lie on
+    /// the line between the centres, r and r + 0.001 from the first. The search reached them to a
+    /// double's rounding, and the check that they are square to both balls, which allowed for
+    /// none, refused them: the distance came out as 3.24.
+    #[test]
+    fn closest_faces_of_two_balls_almost_touching_are_their_gap_apart() {
+        all_fixes();
+        let (r, s, gap) = (11.432489043601, 5.470367417648, 0.001);
+        let centre = [8.345775510472, 11.48114707818, 9.179959485777];
+        let a = crate::make_sphere([0.0, 0.0, 0.0], r).unwrap();
+        let b = crate::make_sphere(centre, s).unwrap();
+        let (ao, bo) = (kernel_order(&a), kernel_order(&b));
+        let af = faces_on(&a, &ao, |s| matches!(s, SurfaceKind::Sphere(_)));
+        let bf = faces_on(&b, &bo, |s| matches!(s, SurfaceKind::Sphere(_)));
+        let on_a = centre.map(|x| x * r / (r + s + gap));
+        let on_b = centre.map(|x| x * (r + gap) / (r + s + gap));
+        for (c, from, to) in [
+            (a.closest_faces(&ao, &af, &b, &bo, &bf), on_a, on_b),
+            (b.closest_faces(&bo, &bf, &a, &ao, &af), on_b, on_a),
+        ] {
+            let c = c.unwrap();
+            assert!((c.distance - gap).abs() <= 1e-9, "{c:?}");
+            for (got, want) in c.from.iter().chain(&c.to).zip(from.iter().chain(&to)) {
+                assert!((got - want).abs() <= 1e-6, "{c:?}");
+            }
+        }
+    }
+
     /// Separated unit boxes: the selected top at z = 1 and bottom at z = 4 come nearest
     /// at corners (1, 1, 1) and (3, 4, 4), sqrt(2² + 3² + 3²) = sqrt(22) apart.
     #[test]
