@@ -10518,6 +10518,101 @@ mod tests {
         assert_eq!(bodies_shown(&mut s), want, "rebuilt again");
     }
 
+    /// #41806: one Combine uses up a body of each of two parts, `LatchA` (x 10..20) and `LatchB`
+    /// (x 30..40), and both are placed again together: by Mirror Components across x = 45 (their
+    /// images at x 70..80 and 50..60), and by a pattern of both picked placements, 50 along y,
+    /// made with a part placed moved active (free copies). Each copy of its own shows its part as
+    /// the Combine left it, its cutter removed, whichever part is copied first. The panel keeps
+    /// both slots, 80·40·5 − 2·10·10·5 = 15000 mm³ with 6 + 2·4 faces; each hook is 800 mm³.
+    #[test]
+    fn two_parts_a_combine_used_bodies_of_placed_again_together_each_place_a_copy_as_it_is_shown() {
+        let mm3 = |v: i64| v * 1_000_000;
+        for (command, at) in [("component.mirror", [[70, 10], [50, 10]]), ("solid.pattern.rectangular", [[10, 60], [30, 60]])] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 5, "body_name": "Panel"}));
+            for (part, x) in [("A", 10), ("B", 30)] {
+                run(&mut s, "component.create", json!({"name": format!("Latch{part}"), "activate": true}));
+                let hook =
+                    json!({"length": 10, "width": 10, "height": 8, "corner": [x, 10, 5], "body_name": format!("Hook{part}"), "operation": "new"});
+                run(&mut s, "solid.box", hook);
+                let cutter =
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [x, 10, -5], "body_name": format!("Cutter{part}"), "operation": "new"});
+                run(&mut s, "solid.box", cutter);
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            run(&mut s, "solid.combine", json!({"target": "Panel", "tools": ["CutterA", "CutterB"], "operation": "cut"}));
+            let placed = if command == "component.mirror" {
+                run(&mut s, command, json!({"components": ["LatchA", "LatchB"], "plane": {"origin": [45, 0, 0], "normal": [1, 0, 0]}}))
+            } else {
+                run(&mut s, "component.create", json!({"name": "Frame", "activate": false}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "translate": [0, 0, 50]}));
+                run(&mut s, "component.activate", json!({"component": "Frame"}));
+                let first = |name: &str| s.doc.occurrences.iter().find(|o| o.name == name).unwrap().id;
+                let pattern = json!({"occurrences": [[first("LatchA:1")], [first("LatchB:1")]], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50});
+                let placed = run(&mut s, command, pattern);
+                run(&mut s, "component.activate", json!({"component": 0}));
+                placed
+            };
+            assert_eq!(placed["independent"].as_array().map(Vec::len), Some(2), "{command}: {placed}");
+            for copy in ["LatchA (2)", "LatchB (2)"] {
+                let id = s.doc.resolve_component(copy).unwrap().unwrap();
+                let removes = s.doc.features.iter().filter(|f| f.component == id && matches!(f.kind, FeatureKind::Remove { .. })).count();
+                assert_eq!(removes, 1, "{command}: {copy} shows its part without its cutter");
+            }
+            let mut want = vec![
+                ("HookA".to_owned(), mm3(800), 6, [10, 10, 5]),
+                ("HookA (2)".to_owned(), mm3(800), 6, [at[0][0], at[0][1], 5]),
+                ("HookB".to_owned(), mm3(800), 6, [30, 10, 5]),
+                ("HookB (2)".to_owned(), mm3(800), 6, [at[1][0], at[1][1], 5]),
+                ("Panel".to_owned(), mm3(15000), 14, [0, 0, 0]),
+            ];
+            want.sort();
+            stays(&mut s, &format!("two parts {command}"), &want);
+        }
+    }
+
+    /// #41806: a Combine that fails for another reason (the box that makes its target suppressed)
+    /// used nothing up: the part placed again is the part itself, as before, each placement shows
+    /// its hook (800 mm³) and cutter (1000 mm³), and the Combine says why it fails.
+    #[test]
+    fn a_part_placed_again_after_a_combine_that_fails_for_another_reason_is_the_part() {
+        let mm3 = |v: i64| v * 1_000_000;
+        let mut s = panel_and_latch();
+        let combine = run(&mut s, "solid.combine", slot(false))["feature"].as_u64().unwrap();
+        run(&mut s, "timeline.suppress", json!({"features": ["Box1"], "suppressed": true}));
+        let placed = run(&mut s, "occurrence.copy", json!({"component": "Latch", "translate": [30, 0, 0]}));
+        assert!(placed.get("independent").is_none(), "{placed}");
+        let latch = s.doc.resolve_component("Latch").unwrap().unwrap();
+        assert_eq!(placed["component"], latch, "{placed}");
+        assert!(s.doc.resolve_component("Latch (2)").unwrap().is_none());
+        let error = s.model.result(combine).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("`Panel`"), "{error}");
+        let want = vec![
+            ("Cutter".to_owned(), mm3(1000), 6, [20, 10, -5]),
+            ("Cutter (Latch:2)".to_owned(), mm3(1000), 6, [50, 10, -5]),
+            ("Hook".to_owned(), mm3(800), 6, [20, 10, 5]),
+            ("Hook (Latch:2)".to_owned(), mm3(800), 6, [50, 10, 5]),
+        ];
+        assert_eq!(bodies_shown(&mut s), want);
+    }
+
+    /// #41806: the copy of its own that Paste Instance places is marked as the placement it is
+    /// copied from is (#25107): a hook hidden, locked and drawn 40 % see-through there is so in the
+    /// copy.
+    #[test]
+    fn a_part_placed_again_as_a_copy_of_its_own_keeps_its_bodys_hide_lock_and_opacity() {
+        let mut s = panel_and_latch();
+        run(&mut s, "solid.combine", slot(false));
+        run(&mut s, "browser.visibility", json!({"items": ["Hook"], "visible": false}));
+        s.visibility.locked_bodies.push("Hook".to_owned());
+        run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["Hook"]}));
+        let placed = run(&mut s, "occurrence.copy", json!({"component": "Latch", "translate": [30, 0, 0]}));
+        assert_eq!(placed["independent"][0]["copy"], "Latch (2)", "{placed}");
+        assert!(!s.body_visible("Hook (2)"), "the copy of a hidden body is hidden");
+        assert!(s.visibility.locked_bodies.iter().any(|b| b == "Hook (2)"), "the copy of a locked body is locked: {:?}", s.visibility.locked_bodies);
+        assert_eq!(s.visibility.opacity.body("Hook (2)"), 40, "the copy of a see-through body is as see-through");
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_as_through_directory_alias_keeps_links_after_reopening_and_moving() {

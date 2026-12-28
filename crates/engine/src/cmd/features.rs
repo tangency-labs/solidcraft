@@ -5396,43 +5396,81 @@ impl PlacedApart {
 }
 
 /// After a command placed parts again (`made`: its new placements; `occurrence.copy`, Mirror
-/// Components, a pattern's free copies): a Combine built now that uses up a body of such a part,
-/// tools not kept, would take that body from every placement, which it refuses
+/// Components, a pattern's free copies): a Combine that builds without them and uses up a body of
+/// such a part, tools not kept, would take that body from every placement, which it refuses
 /// ([`solidcraft_doc::combine_used_parts`]). So the new placements of that part place a copy of it
 /// of its own instead, made as Paste New makes it: the part as it is shown, all of its features
 /// (the later ones too) and the body the Combine used up removed. The Combine keeps the placement
 /// it used, and nothing else in the design changes. A note says so, as a Combine's does when it
 /// makes a placement independent ([`separate_placements`]). Only the parts that the new placements
-/// alone place more than once there: a Combine that failed before stays as it was.
-pub(crate) fn place_used_parts_apart(s: &mut Session, cmd: &str, made: &[u64]) -> Result<Vec<PlacedApart>> {
+/// alone place more than once there: a Combine that fails without them stays as it was.
+/// `source`: the placement copied and its path, whose marks the copy takes (`occurrence.copy`).
+pub(crate) fn place_used_parts_apart(
+    s: &mut Session,
+    cmd: &str,
+    made: &[u64],
+    source: Option<(&solidcraft_doc::Occurrence, &[u64])>,
+) -> Result<Vec<PlacedApart>> {
     let new_of = |doc: &solidcraft_doc::Document, part: u64| -> Vec<u64> {
         made.iter().copied().filter(|id| doc.occurrences.iter().any(|o| o.id == *id && o.component == part)).collect()
     };
-    // (part, Combine, body), each part once.
-    let mut parts: Vec<(u64, String, String)> = Vec::new();
-    let combines: std::collections::HashMap<u64, &solidcraft_doc::Feature> =
-        s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Combine { keep_tools: false, .. })).map(|f| (f.id, f)).collect();
-    if !made.is_empty() && !combines.is_empty() {
+    // Each part, once, that a Combine (keep_tools false) uses up a body of and that the new
+    // placements alone place more than once where it stands: (part, Combine, body). `built`: only
+    // a Combine that builds; `added`: how many new placements of a part are not in `s.doc`.
+    let used_parts = |s: &Session, built: bool, added: &dyn Fn(u64) -> usize| -> Vec<(u64, String, String)> {
+        let mut parts: Vec<(u64, String, String)> = Vec::new();
+        let combines: std::collections::HashMap<u64, &solidcraft_doc::Feature> =
+            s.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Combine { keep_tools: false, .. })).map(|f| (f.id, f)).collect();
+        if made.is_empty() || combines.is_empty() {
+            return parts;
+        }
         // Each result's model is the next one's start, in timeline order; a skipped one (suppressed
         // or after the marker) built nothing.
         let mut before: Option<&solidcraft_doc::ModelState> = None;
         for r in s.model.results.iter().filter(|r| !r.skipped) {
-            if let (Some(f), Some(st)) = (combines.get(&r.id), before) {
+            if let (Some(f), Some(st)) = (combines.get(&r.id), before)
+                && (!built || r.error.is_none())
+            {
                 for used in solidcraft_doc::combine_used_parts(&s.doc, st, f) {
-                    let new = new_of(&s.doc, used.part).len();
-                    if new > 0 && used.placements > 1 && used.placements.saturating_sub(new) <= 1 && parts.iter().all(|p| p.0 != used.part) {
+                    let new = new_of(&s.doc, used.part).len().saturating_add(added(used.part));
+                    let placed = used.placements.saturating_add(added(used.part));
+                    if new > 0 && placed > 1 && placed.saturating_sub(new) <= 1 && parts.iter().all(|p| p.0 != used.part) {
                         parts.push((used.part, f.name.clone(), used.tool.0.clone()));
                     }
                 }
             }
             before = Some(&*r.state);
         }
+        parts
+    };
+    let maybe = used_parts(s, false, &|_| 0);
+    if maybe.is_empty() {
+        return Ok(Vec::new());
     }
+    // Which of those Combines build without the new placements: one that fails for another reason
+    // used nothing up, and its part stays placed again.
+    let aside: Vec<solidcraft_doc::Occurrence> =
+        s.doc.occurrences.iter().filter(|o| made.contains(&o.id) && maybe.iter().any(|p| p.0 == o.component)).cloned().collect();
+    let mut without = s.scratch();
+    without.doc_mut().occurrences.retain(|o| !aside.iter().any(|a| a.id == o.id));
+    without.refresh();
+    let parts = used_parts(&without, true, &|part| aside.iter().filter(|o| o.component == part).count());
+    drop(without);
+    if parts.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The new placements of every such part go at once: each copy is made of the design as it was
+    // before them, with the Combines built.
+    let mine: Vec<solidcraft_doc::Occurrence> = aside.into_iter().filter(|o| parts.iter().any(|p| p.0 == o.component)).collect();
+    let doc = s.doc_mut();
+    // A mirror image of a part is not one now: it no longer follows the placement it mirrors.
+    doc.assembly.mirrors.retain(|m| !mine.iter().any(|o| o.id == m.occurrence));
+    doc.remove_occurrences(&mine.iter().map(|o| o.id).collect::<std::collections::BTreeSet<u64>>());
+    s.refresh();
     let name_of = |doc: &solidcraft_doc::Document, id: u64| doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
     let mut apart = Vec::new();
     for (part, combine, body) in parts {
-        let mine = new_of(&s.doc, part);
-        let placed: Vec<solidcraft_doc::Occurrence> = s.doc.occurrences.iter().filter(|o| mine.contains(&o.id)).cloned().collect();
+        let placed: Vec<&solidcraft_doc::Occurrence> = mine.iter().filter(|o| o.component == part).collect();
         let Some(first) = placed.first() else { continue };
         let part_name = name_of(&s.doc, part);
         let refused = |why: &str| {
@@ -5443,13 +5481,12 @@ pub(crate) fn place_used_parts_apart(s: &mut Session, cmd: &str, made: &[u64]) -
                 ),
             )
         };
-        // The new placements go first: the copy is made of the design as it was before them.
-        let doc = s.doc_mut();
-        // A mirror image of the part is not one now: it no longer follows the placement it mirrors.
-        doc.assembly.mirrors.retain(|m| !mine.contains(&m.occurrence));
-        doc.remove_occurrences(&mine.iter().copied().collect::<std::collections::BTreeSet<u64>>());
-        s.refresh();
-        let pasted = super::component_clone::paste(s, part, None, first.transform, first.parent, &json!({})).map_err(|e| match e {
+        // Made from the placement copied, when there is one: the copy takes its marks.
+        let (from, path) = match source.filter(|(o, _)| o.component == part) {
+            Some((o, path)) => (Some(o.clone()), json!({"path": path})),
+            None => (None, json!({})),
+        };
+        let pasted = super::component_clone::paste(s, part, from, first.transform, first.parent, &path).map_err(|e| match e {
             EngineError::BadParams { msg, .. } => refused(&msg),
             other => other,
         })?;
@@ -5479,9 +5516,7 @@ pub(crate) fn place_used_parts_apart(s: &mut Session, cmd: &str, made: &[u64]) -
         });
         apart.push(PlacedApart { placements, said: IndependentPlacement { part: part_name, copy: copy_name, component: copy, combine, body } });
     }
-    if !apart.is_empty() {
-        s.refresh();
-    }
+    s.refresh();
     Ok(apart)
 }
 
@@ -6756,7 +6791,7 @@ fn finish_pattern(
         }
     }
     // Free copies of a part a Combine used up a body of place a copy of it of its own.
-    let apart = place_used_parts_apart(s, cmd, &made)?;
+    let apart = place_used_parts_apart(s, cmd, &made, None)?;
     for o in &mut made {
         *o = PlacedApart::now(&apart, *o);
     }

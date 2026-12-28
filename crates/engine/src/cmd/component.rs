@@ -1396,14 +1396,15 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
-    // A part a Combine used up a body of is placed again as a copy of its own.
-    let apart = super::features::place_used_parts_apart(s, cmd, &[id])?;
+    let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
+    // A part a Combine used up a body of is placed again as a copy of its own, marked as the
+    // placement it is copied from is.
+    let apart = super::features::place_used_parts_apart(s, cmd, &[id], Some((&src, from.as_slice())))?;
     if let Some(a) = apart.first() {
         let (occurrence, component) = (super::features::PlacedApart::now(&apart, id), a.said.component);
         let independent = apart.into_iter().map(|a| a.said).collect();
         return reply(CopyResult { occurrence, component, independent, param_warnings: Vec::new() });
     }
-    let from = source_path.unwrap_or_else(|| [s.doc.first_path(src.parent), vec![src.id]].concat());
     let to = [s.doc.first_path(parent), vec![id]].concat();
     // The parts and folders hidden inside the source placement are hidden in the copy (#37526).
     s.hide_copied_placements((&from, &to), true, Some);

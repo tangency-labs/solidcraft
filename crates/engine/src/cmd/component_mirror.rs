@@ -185,7 +185,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     }
     // An image of a part a Combine used up a body of is a copy of the part of its own.
     let made: Vec<u64> = mirrored.iter().filter(|m| m.feature.is_none()).map(|m| m.occurrence).collect();
-    let apart = super::super::features::place_used_parts_apart(s, cmd, &made)?;
+    let apart = super::super::features::place_used_parts_apart(s, cmd, &made, None)?;
     if !apart.is_empty() {
         for m in &mut mirrored {
             m.occurrence = super::super::features::PlacedApart::now(&apart, m.occurrence);
