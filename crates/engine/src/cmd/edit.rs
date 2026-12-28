@@ -777,6 +777,7 @@ fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             held: held.then_some(true),
             restored: None,
             form_restored: None,
+            document_id: None,
             param_warnings: Vec::new(),
         },
     )
@@ -785,7 +786,7 @@ fn checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "edit.restore_checkpoint";
     let id = p.get("checkpoint").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`checkpoint` must be an id from edit.checkpoint"))?;
-    let done = |restored: bool, form_restored: bool| {
+    let done = |restored: bool, form_restored: bool, document_id: Option<String>| {
         reply(
             cmd,
             crate::schema::edit::CheckpointResult {
@@ -793,6 +794,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
                 held: None,
                 restored: Some(restored),
                 form_restored: form_restored.then_some(true),
+                document_id,
                 param_warnings: Vec::new(),
             },
         )
@@ -807,7 +809,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`expected_revision` applies to restoring a checkpoint, not `forget`"));
         }
         s.drop_checkpoint(id);
-        return done(false, false);
+        return done(false, false, None);
     }
     if let Some(expected) = expected_revision {
         let current = s.design_revision();
@@ -818,8 +820,9 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
             ));
         }
     }
+    let shown = s.document_id.clone();
     let form_restored = s.restore_checkpoint_keeping(id, keep)?;
-    done(true, form_restored)
+    done(true, form_restored, (s.document_id != shown).then(|| s.document_id.clone()))
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
@@ -6948,7 +6951,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // map a world plane themselves, or capture a face directly in the authoring frame. Surface
         // from Net neither: a `world` net is taken into the component's frame by its constructor,
         // as a new one is (a `component` net is kept as given).
-        // The surface commands and Pipe take their picks in the world, as a new one does, and no
+        // The commands of `picks_stay_world` take their picks in the world, as a new one does, and no
         // table row maps them: their constructors take them into the component's frame.
         let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim" | "surface.from_net") || crate::frames::picks_stay_world(spec.id))
             .then(crate::frames::world_geometry);

@@ -1,1 +1,0 @@
-make: a flat Ruled Surface strip whose edge turns back beside its direction, so that it folds over itself, is refused, not built with the folded part's area taken away (#41874)

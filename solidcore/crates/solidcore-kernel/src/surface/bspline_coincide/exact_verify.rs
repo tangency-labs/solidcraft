@@ -545,7 +545,7 @@ fn exact_distinct_breaks(
 impl ExactNet {
     /// Builds an exact rational Bézier decomposition via exact `ExactRat` Boehm knot insertion
     /// from raw input `f64` knots and homogeneous poles.
-    pub(super) fn from_raw(raw: &RawBSplineNet) -> Option<Self> {
+    pub(super) fn from_raw(raw: &RawBSplineNet, work: &ExactWork<'_>) -> Option<Self> {
         let (p, q) = (raw.u_degree, raw.v_degree);
         if p == 0 || q == 0 || p > MAX_PATCH_DEGREE || q > MAX_PATCH_DEGREE {
             return None;
@@ -581,7 +581,7 @@ impl ExactNet {
         }
         let mut v_decomposed = try_vec(rows_h.len())?;
         for row in rows_h {
-            v_decomposed.push(decompose_curve_exact(&v_knots, q, row)?);
+            v_decomposed.push(decompose_curve_exact(&v_knots, q, row, work)?);
         }
         let v_spans = v_decomposed.first().map_or(0, Vec::len);
         if v_spans == 0 {
@@ -596,7 +596,7 @@ impl ExactNet {
                 for row in &v_decomposed {
                     col.push(row.get(s)?.points.get(j)?.clone());
                 }
-                columns.push(decompose_curve_exact(&u_knots, p, col)?);
+                columns.push(decompose_curve_exact(&u_knots, p, col, work)?);
             }
             let u_spans = columns.first().map_or(0, Vec::len);
             for r in 0..u_spans {
@@ -655,7 +655,7 @@ impl ExactNet {
                     &pc.v1
                 };
                 if ou0.cmp_val(ou1)? == Ordering::Less && ov0.cmp_val(ov1)? == Ordering::Less {
-                    clipped.push(exact_restrict_cell(pc, ou0, ou1, ov0, ov1)?);
+                    clipped.push(exact_restrict_cell(pc, ou0, ou1, ov0, ov1, work)?);
                 }
             }
             if clipped.is_empty() {
@@ -676,9 +676,9 @@ impl ExactNet {
     }
 
     /// Fallback exact construction from already-decomposed Bézier pieces when raw net is absent.
-    pub(super) fn from_surface_net(net: &SurfaceNet) -> Option<Self> {
+    pub(super) fn from_surface_net(net: &SurfaceNet, work: &ExactWork<'_>) -> Option<Self> {
         if let Some(raw) = &net.raw_net {
-            return Self::from_raw(raw);
+            return Self::from_raw(raw, work);
         }
         let u_knots = f64_slice_to_exact(&net.u_knots)?;
         let v_knots = f64_slice_to_exact(&net.v_knots)?;
@@ -690,6 +690,7 @@ impl ExactNet {
         ];
         let mut pieces = try_vec(net.pieces.len())?;
         for p in &net.pieces {
+            work.go_on()?;
             let c = exact_cell_poles(p)?;
             pieces.push(ExactBezCell {
                 u0: ExactRat::from_f64(p.u0)?,
@@ -784,6 +785,7 @@ fn decompose_curve_exact(
     knots_in: &[ExactRat],
     p: usize,
     points_in: Vec<[ExactRat; 4]>,
+    work: &ExactWork<'_>,
 ) -> Option<Vec<ExactCurveSpan>> {
     let mut knots = knots_in.to_vec();
     let mut points = points_in;
@@ -803,6 +805,7 @@ fn decompose_curve_exact(
     for t in values {
         let mut mult = knots.iter().filter(|&k| k == &t).count();
         while mult < p {
+            work.go_on()?;
             (knots, points) = insert_knot_exact(&knots, p, &points, &t)?;
             mult += 1;
         }
@@ -833,6 +836,7 @@ fn exact_restrict_cell(
     cu1: &ExactRat,
     cv0: &ExactRat,
     cv1: &ExactRat,
+    work: &ExactWork<'_>,
 ) -> Option<ExactBezCell> {
     let du_span = cell.u1.sub(&cell.u0)?;
     let dv_span = cell.v1.sub(&cell.v0)?;
@@ -856,10 +860,10 @@ fn exact_restrict_cell(
     }
     let mut out = cell.clone();
     if s0 != zero || s1 != one {
-        out = exact_restrict_dir(&out, 0, &s0, &s1)?;
+        out = exact_restrict_dir(&out, 0, &s0, &s1, work)?;
     }
     if t0 != zero || t1 != one {
-        out = exact_restrict_dir(&out, 1, &t0, &t1)?;
+        out = exact_restrict_dir(&out, 1, &t0, &t1, work)?;
     }
     out.u0 = cu0.clone();
     out.u1 = cu1.clone();
@@ -873,6 +877,7 @@ fn exact_restrict_dir(
     dir: usize,
     lo: &ExactRat,
     hi: &ExactRat,
+    work: &ExactWork<'_>,
 ) -> Option<ExactBezCell> {
     let zero = ExactRat::zero();
     let one = ExactRat::one();
@@ -882,19 +887,20 @@ fn exact_restrict_dir(
     let left = if *hi == one {
         cell.clone()
     } else {
-        exact_split_dir(cell, dir, hi)?.0
+        exact_split_dir(cell, dir, hi, work)?.0
     };
     if *lo == zero {
         return Some(left);
     }
     let x = lo.div(hi)?;
-    Some(exact_split_dir(&left, dir, &x)?.1)
+    Some(exact_split_dir(&left, dir, &x, work)?.1)
 }
 
 fn exact_split_dir(
     cell: &ExactBezCell,
     dir: usize,
     x: &ExactRat,
+    work: &ExactWork<'_>,
 ) -> Option<(ExactBezCell, ExactBezCell)> {
     let (du, dv) = (cell.du, cell.dv);
     let (n, m) = if dir == 0 { (du, dv) } else { (dv, du) };
@@ -913,19 +919,20 @@ fn exact_split_dir(
     ];
     let mut left = vec![z4.clone(); cell.c.len()];
     let mut right = vec![z4.clone(); cell.c.len()];
-    let mut work = vec![z4; n + 1];
+    let mut row = vec![z4; n + 1];
     let ox = ExactRat::one().sub(x)?;
     for j in 0..=m {
         for i in 0..=n {
-            work.get_mut(i)?.clone_from(cell.c.get(idx(i, j))?);
+            row.get_mut(i)?.clone_from(cell.c.get(idx(i, j))?);
         }
         for r in 0..=n {
-            left.get_mut(idx(r, j))?.clone_from(work.first()?);
-            right.get_mut(idx(n - r, j))?.clone_from(work.get(n - r)?);
+            work.go_on()?;
+            left.get_mut(idx(r, j))?.clone_from(row.first()?);
+            right.get_mut(idx(n - r, j))?.clone_from(row.get(n - r)?);
             for i in 0..(n - r) {
-                let a = work.get(i)?.clone();
-                let b = work.get(i + 1)?.clone();
-                let slot = work.get_mut(i)?;
+                let a = row.get(i)?.clone();
+                let b = row.get(i + 1)?.clone();
+                let slot = row.get_mut(i)?;
                 for ((s, av), bv) in slot.iter_mut().zip(&a).zip(&b) {
                     *s = ox.mul(av)?.add(&x.mul(bv)?)?;
                 }
@@ -992,7 +999,11 @@ fn exact_pascal_ratios(p1: usize, p2: usize) -> Option<Vec<ExactRat>> {
     Some(out)
 }
 
-fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactCrossDiff> {
+fn exact_cross_product_diff(
+    a: &ExactBezCell,
+    b: &ExactBezCell,
+    work: &ExactWork<'_>,
+) -> Option<ExactCrossDiff> {
     if a.du > MAX_PATCH_DEGREE
         || a.dv > MAX_PATCH_DEGREE
         || b.du > MAX_PATCH_DEGREE
@@ -1011,6 +1022,7 @@ fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactC
         let len = a.c.len();
         let mut comp = [try_vec(len)?, try_vec(len)?, try_vec(len)?];
         for (ha, hb) in a.c.iter().zip(&b.c) {
+            work.go_on()?;
             for ((slot, av), bv) in comp
                 .iter_mut()
                 .zip(ha.iter().take(3))
@@ -1042,6 +1054,7 @@ fn exact_cross_product_diff(a: &ExactBezCell, b: &ExactBezCell) -> Option<ExactC
             let fac_u = ru.get(i * (b.du + 1) + m)?;
             let out_i = i + m;
             for j in 0..=a.dv {
+                work.go_on()?;
                 let ha = a.c.get(i * (a.dv + 1) + j)?;
                 for n in 0..=b.dv {
                     let hb = b.c.get(m * (b.dv + 1) + n)?;
@@ -1092,7 +1105,7 @@ pub(super) fn exact_bezier_identical_exact(a: &BezCell, b: &BezCell) -> bool {
     let (Some(ea), Some(eb)) = (to_exact(a), to_exact(b)) else {
         return false;
     };
-    exact_cross_product_diff(&ea, &eb).is_some_and(|d| d.all_zero())
+    exact_cross_product_diff(&ea, &eb, &ExactWork::unlimited()).is_some_and(|d| d.all_zero())
 }
 
 fn sort_and_dedup_exact(vals: &mut Vec<ExactRat>) -> Option<()> {
@@ -1693,7 +1706,11 @@ fn exact_to_ivl(r: &ExactRat) -> Option<(f64, f64)> {
 /// (`dir == 0`) or `dS/dt` (`dir == 1`) directly from an exact `ExactBezCell` (zero
 /// floating-point Boehm decomposition error, invariant under arbitrary positive weight gauges
 /// such as `2^+-600`).
-fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<[(f64, f64); 3]>> {
+fn outward_derivative_hull_exact(
+    cell: &ExactBezCell,
+    dir: usize,
+    work: &ExactWork<'_>,
+) -> Option<Vec<[(f64, f64); 3]>> {
     let first = cell.c.first()?;
     let w0 = &first[3];
     if w0.signum() <= 0 {
@@ -1705,6 +1722,7 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
         if dir == 0 {
             for i in 0..cell.du {
                 for j in 0..=cell.dv {
+                    work.go_on()?;
                     let a = cell.c.get(i * (cell.dv + 1) + j)?;
                     let b = cell.c.get((i + 1) * (cell.dv + 1) + j)?;
                     out.push([
@@ -1717,6 +1735,7 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
         } else {
             for i in 0..=cell.du {
                 for j in 0..cell.dv {
+                    work.go_on()?;
                     let a = cell.c.get(i * (cell.dv + 1) + j)?;
                     let b = cell.c.get(i * (cell.dv + 1) + j + 1)?;
                     out.push([
@@ -1735,6 +1754,7 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
     let origin = [first[0].div(w0)?, first[1].div(w0)?, first[2].div(w0)?];
     let mut shifted: Vec<[(f64, f64); 4]> = try_vec(cell.c.len())?;
     for h in &cell.c {
+        work.go_on()?;
         if h[3].signum() <= 0 {
             return None;
         }
@@ -1839,8 +1859,8 @@ fn pieces_univalent_exact_proj(
     let mut v_vecs: Vec<DirectionBox> = Vec::new();
     for piece in pieces_a.iter().chain(pieces_b.iter()) {
         let (Some(gu), Some(gv)) = (
-            outward_derivative_hull_exact(piece, 0),
-            outward_derivative_hull_exact(piece, 1),
+            outward_derivative_hull_exact(piece, 0, work),
+            outward_derivative_hull_exact(piece, 1, work),
         ) else {
             return false;
         };
@@ -2174,6 +2194,7 @@ fn overhangs_disjoint_from_all_exact(
     pieces_a: &[ExactBezCell],
     pieces_b: &[ExactBezCell],
     overlap: &[ExactRat; 4],
+    work: &ExactWork<'_>,
 ) -> bool {
     let strictly_inside = |p: &ExactBezCell| -> Option<bool> {
         Some(
@@ -2187,7 +2208,7 @@ fn overhangs_disjoint_from_all_exact(
         return false;
     };
     for pa in pieces_a {
-        let Some(ba) = exact_cell_bounds_ivl(pa) else {
+        let Some(ba) = work.go_on().and_then(|()| exact_cell_bounds_ivl(pa)) else {
             return false;
         };
         boxes_a.push(ba);
@@ -2196,7 +2217,7 @@ fn overhangs_disjoint_from_all_exact(
         return false;
     };
     for pb in pieces_b {
-        let Some(bb) = exact_cell_bounds_ivl(pb) else {
+        let Some(bb) = work.go_on().and_then(|()| exact_cell_bounds_ivl(pb)) else {
             return false;
         };
         boxes_b.push(bb);
@@ -2282,6 +2303,7 @@ pub(super) fn exact_certify_with_map(
 
     let mut b_remapped_ex = try_vec(b_ex.pieces.len())?;
     for pb in &b_ex.pieces {
+        work.go_on()?;
         b_remapped_ex.push(map.remap_piece_b(pb)?);
     }
 
@@ -2376,15 +2398,15 @@ pub(super) fn exact_certify_with_map(
             charge()?;
             let pa = find_exact_piece_covering(&a_ex.pieces, cu0, cu1, cv0, cv1)?;
             let pb = find_exact_piece_covering(&b_remapped_ex, cu0, cu1, cv0, cv1)?;
-            let ra = exact_restrict_cell(pa, cu0, cu1, cv0, cv1)?;
-            let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1)?;
+            let ra = exact_restrict_cell(pa, cu0, cu1, cv0, cv1, work)?;
+            let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1, work)?;
             // Do not build a full rational cross-product just to reject a span
             // whose exact corresponding corner already disagrees. The product
             // is needed later only if another span gives a coincidence to peel.
             let diff = if exact_corners_agree(&ra, &rb) == Some(false) {
                 None
             } else {
-                Some(exact_cross_product_diff(&ra, &rb)?)
+                Some(exact_cross_product_diff(&ra, &rb, work)?)
             };
             cells_a.push(Some(ra));
             if diff.as_ref().is_some_and(ExactCrossDiff::all_zero) {
@@ -2436,14 +2458,14 @@ pub(super) fn exact_certify_with_map(
                 let cv1 = v_grid_ex.get(j + 1)?;
                 charge()?;
                 let pb = find_exact_piece_covering(&b_remapped_ex, cu0, cu1, cv0, cv1)?;
-                let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1)?;
+                let rb = exact_restrict_cell(pb, cu0, cu1, cv0, cv1, work)?;
                 let slot = cells_a.get_mut(i * nv + j)?;
                 if slot.is_none() {
                     let pa = find_exact_piece_covering(&a_ex.pieces, cu0, cu1, cv0, cv1)?;
-                    *slot = Some(exact_restrict_cell(pa, cu0, cu1, cv0, cv1)?);
+                    *slot = Some(exact_restrict_cell(pa, cu0, cu1, cv0, cv1, work)?);
                 }
                 let ra = slot.as_ref()?;
-                *diff = Some(exact_cross_product_diff(ra, &rb)?);
+                *diff = Some(exact_cross_product_diff(ra, &rb, work)?);
             }
         }
         // Pick exact direction `dir_exact` from first nonzero coefficient of `D`.
@@ -2529,7 +2551,7 @@ pub(super) fn exact_certify_with_map(
         true
     } else if all_identical {
         union_univalent_default_normal(a_ex, b_ex, &a_fp.pieces, &b_remapped_ex, work)
-            || overhangs_disjoint_from_all_exact(&a_ex.pieces, &b_remapped_ex, &overlap_ex)
+            || overhangs_disjoint_from_all_exact(&a_ex.pieces, &b_remapped_ex, &overlap_ex, work)
     } else {
         false
     };
@@ -3399,6 +3421,7 @@ mod tests {
         let work = ExactWork {
             left: core::cell::Cell::new(0),
             cancelled: &|| false,
+            stopped: &|| false,
             direction_tests: &|_| {},
         };
         let units = [-1.0_f64, 0.0, 1.0];
