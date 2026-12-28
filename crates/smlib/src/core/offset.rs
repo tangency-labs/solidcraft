@@ -161,10 +161,11 @@ pub(crate) fn curved_wall_at_four_face_corner(body: &Body) -> Result<bool> {
 /// (#18568) A failure that does not say why: a bare status, solidcore's text, a result that is
 /// not a solid, or an offset refused as unsound.
 fn is_bare_failure(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
-    )
+    e.is_solid_leak()
+        || matches!(
+            e,
+            Error::Status(_) | Error::Solidcore(_) | Error::NotSolid | Error::Exception | Error::Refused(solidcore_ops::Error::OffsetRefused { .. })
+        )
 }
 
 /// `smlib_offset_faces`: the faces nearest `points` (each within `tolerance`) of a solid moved
@@ -211,6 +212,22 @@ pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], orig
         let motion = solidcore_ops::offset::Motion { translate, origin, axis, angle };
         let changed = solidcore_ops::offset::transform_face_with(&w, &order, face, motion, solidcore_ops::Contract::Closed)?;
         Ok((w, changed))
+    })
+}
+
+/// The faces that look like a round resting on a sharp edge which a move of `faces` leaves behind
+/// ([`solidcore_ops::offset::rounds_left_on_edges`]), in the body's own order; `motion` is a
+/// transform's translation, origin, axis and angle, none for a move along the normals.
+pub(crate) fn rounds_left_on_edges(
+    body: &Body,
+    faces: &[usize],
+    motion: Option<([f64; 3], [f64; 3], [f64; 3], f64)>,
+) -> Result<Vec<(usize, Option<usize>)>> {
+    const CALL: &str = "smlib_rounds_left_on_edges";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        let motion = motion.map(|(translate, origin, axis, angle)| solidcore_ops::offset::Motion { translate, origin, axis, angle });
+        solidcore_ops::offset::rounds_left_on_edges(body, &body.own_order(), faces, motion)
     })
 }
 
