@@ -1651,7 +1651,7 @@ fn boundary(
             // An edge whose pcurve is a straight line in the evaluator's (u, v): one span of
             // degree 1 on two points, under a map that keeps lines straight.
             let straight = !matches!(map, surface::Params::Meridian(_))
-                && matches!(&oe.pcurve, brep::Curve2::Spline { knots, points }
+                && matches!(&*oe.pcurve, brep::Curve2::Spline { knots, points }
                     if knots.len() == 4 && points.len() == 2);
             if straight {
                 out.lines.push(ep.clone());
