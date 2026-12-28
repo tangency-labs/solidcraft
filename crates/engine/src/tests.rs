@@ -1195,6 +1195,24 @@ pub(crate) mod doc_copies {
     }
 }
 
+/// How many exact edge lengths this thread worked out for Measure (`cmd::measure_sel::body_edge_len`).
+pub(crate) mod exact_edge_lengths {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 /// How many times this thread worked out a drawing view's hardware holes rather than reusing the list
 /// (`drawing_hardware_callout::holes`), for the perf tests.
 pub(crate) mod hardware_holes_read {
@@ -3079,6 +3097,7 @@ mod import_kept;
 mod import_loose_edge_saved;
 mod imported_ball_pocket_saved;
 mod imported_band_rims_wind_alike_saved;
+mod imported_bent_seam_saved;
 mod imported_face_with_branched_slit_saved;
 mod imported_strips_on_two_rounds_saved;
 mod join_beside_chamfered_bore;
@@ -3130,6 +3149,7 @@ mod offset_over_a_piece_saved;
 mod offset_over_features;
 mod offset_part_turn_twice;
 mod offset_side_beside_foot_round;
+mod offset_side_on_a_rim_saved;
 mod offset_two_bosses_saved;
 mod old_body_picks_saved;
 mod old_sections_saved;
@@ -3170,6 +3190,7 @@ mod rounds_at_chamfer_size_saved;
 mod rounds_in_turns_left_sharp_saved;
 mod seam_end_closed_saved;
 mod seam_point_follows_height_saved;
+mod sheet_takes_moved_end;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_bar_across_edge_saved;
 mod shell_beside_a_slight_turn;
