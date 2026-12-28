@@ -458,10 +458,23 @@ fn numbered_body(b: &ModelBody) -> &ModelBody {
 /// past [`MAX_DEPTH`], else as today.
 pub(crate) fn names_with_numbers(b: &ModelBody) -> Arc<Vec<String>> {
     let body = numbered_body(b);
-    if body.names.depth().is_some_and(|depth| depth >= MAX_DEPTH) {
-        return Arc::new((0..face_count(body)).map(|k| by_number(&body.name, k)).collect());
+    match body.names.depth() {
+        Some(depth) if depth >= MAX_DEPTH => Arc::new((0..face_count(body)).map(|k| by_number(&body.name, k)).collect()),
+        Some(_) => face_names(b),
+        None => numbers_kept(b).map_or_else(|| face_names(b), Arc::new),
     }
-    face_names(b)
+}
+
+/// The numbers the faces of `b` answer to (see [`numbered_too`]), whatever body they are numbered
+/// on: a moved copy kept for the next evaluation or in a saved model has its source's names, but
+/// neither the source nor its depth. `None` where a face has none.
+fn numbers_kept(b: &ModelBody) -> Option<Vec<String>> {
+    let names = names(b);
+    let number = |(k, face): (usize, &crate::history_names::FaceInfo)| {
+        let end = format!(":face:{k}");
+        face.synonyms.iter().find(|name| name.ends_with(&end) && is_number(name)).cloned()
+    };
+    if names.info.is_empty() { None } else { names.info.iter().enumerate().map(number).collect() }
 }
 
 /// Whether `name` is the number of a face of `b` (see [`by_number`]).

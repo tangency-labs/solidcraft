@@ -2838,6 +2838,65 @@ fn pieces_split_past_the_naming_limit_keep_the_names_they_were_saved_with() {
     assert_eq!(["Early", "Late", "Sawn"].map(|name| volume(&m, name)), [8000.0, 2000.0, 22400.0]);
 }
 
+/// A body moved into a component past 400 features and split there keeps its name on the same piece
+/// when the design is evaluated again after an edit, and when it is opened from its saved model: the
+/// moved body is then one kept from before, without the body it was moved from.
+#[test]
+fn a_moved_body_split_past_the_naming_limit_keeps_its_name_when_evaluated_again() {
+    use serde_json::json;
+    let mut doc = Document::new("a long design");
+    for i in 0..crate::naming::MAX_DEPTH {
+        boxed(&mut doc, 0, &format!("Peg {i}"), 500.0 + 20.0 * i as f64, &[&format!("Peg {i}")]);
+    }
+    // A block with a groove along it, its second wall the lower one.
+    for (i, (corner, size)) in [([0, 0, 0], [40, 40, 40]), ([-1, 10, 10], [42, 20, 40]), ([-1, 29, 25], [42, 12, 40])].into_iter().enumerate() {
+        let operation = if i == 0 { "new_body" } else { "cut" };
+        let [l, w, h] = size.map(|v| v.to_string());
+        let step = format!("Block {i}");
+        add_in(&mut doc, 0, &step, json!({"type": "box", "corner": corner, "length": l, "width": w, "height": h, "operation": operation}));
+        let id = doc.find_feature(&step).unwrap().id;
+        let f = doc.feature_mut(id).unwrap();
+        if i == 0 { f.body_names = vec!["Block".into()] } else { f.participants = vec!["Block".into()] }
+    }
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    add_in(&mut doc, 0, "Transfer", json!({"type": "body_transfer", "bodies": ["Block"], "from": 0, "to": part, "transform": crate::IDENTITY}));
+    let plane = json!({"type": "custom", "plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}});
+    add_in(&mut doc, part, "Split", json!({"type": "split", "body": "Block", "plane": plane}));
+    let id = doc.find_feature("Split").unwrap().id;
+    doc.feature_mut(id).unwrap().name_kept_by = None;
+
+    let mut file: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    file["format"] = json!("solidcraft/103");
+    file.as_object_mut().unwrap().remove("format_pending");
+    let mut doc = crate::format::read(&file.to_string()).unwrap();
+    let check = |m: &mut Model, doc: &Document, when: &str| {
+        m.evaluate(doc);
+        no_errors(m);
+        let pieces: Vec<(String, f64)> =
+            m.state().bodies.iter().filter(|b| b.name.starts_with("Block")).map(|b| (b.name.clone(), b.volume().unwrap().round())).collect();
+        assert_eq!(pieces.len(), 3, "{when}: {pieces:?}");
+        // What 0.74.0 gives the name: the high wall.
+        assert!(pieces.contains(&("Block".into(), 8000.0)), "{when}: {pieces:?}");
+    };
+    let mut m = Model::new();
+    check(&mut m, &doc, "evaluated");
+    let mut opened = Model::adopt(&doc, &m.saved(&doc).unwrap()).unwrap();
+    // An earlier feature that has nothing to do with the block, then the split itself.
+    let peg = doc.find_feature("Peg 5").unwrap().id;
+    let FeatureKind::Box { height, .. } = &mut doc.feature_mut(peg).unwrap().kind else { panic!() };
+    *height = "11".into();
+    check(&mut m, &doc, "after an edit before it");
+    check(&mut opened, &doc, "after the same edit in the opened design");
+    let FeatureKind::Split { plane: crate::PlaneRef::Custom { plane, .. }, .. } = &mut doc.feature_mut(id).unwrap().kind else { panic!() };
+    plane.origin.z = 20.5;
+    for (m, when) in [(&mut m, "after an edit of the split"), (&mut opened, "after the same edit in the opened design")] {
+        m.evaluate(&doc);
+        no_errors(m);
+        let volume = m.state().body("Block").and_then(crate::ModelBody::volume).unwrap();
+        assert!((volume - 7800.0).abs() < 1.0, "{when}: {volume}");
+    }
+}
+
 /// Only what can be past the limit is marked, and only in a design saved before.
 #[test]
 fn only_older_designs_past_the_naming_limit_read_numbers_for_their_pieces() {
