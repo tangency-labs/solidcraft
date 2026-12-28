@@ -193,7 +193,7 @@ fn diverging_rounds(
         let Some(rollovers) = decision else {
             return Ok(false);
         };
-        if inputs.chamfer
+        if inputs.not_circular
             || !rollovers
                 .iter()
                 .flatten()
@@ -4868,7 +4868,7 @@ mod tests {
             faces: [face, face],
             offsets: [-1.0, -1.0],
             tangency: ANG_TOL_RAD,
-            chamfer: false,
+            not_circular: false,
             seam_split: false,
         };
         let cancelled = crate::kernel::CancelToken::new();
