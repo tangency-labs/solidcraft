@@ -29,6 +29,11 @@ fn check_keep(keep: &TrimKeep<'_>) -> Result<()> {
     if at.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid("a point to keep is not finite".into()));
     }
+    if let TrimKeep::CutOff { off, .. } = keep
+        && off.iter().any(|p| !p.is_finite())
+    {
+        return Err(KernelError::Invalid("a corner to cut off is not finite".into()));
+    }
     Ok(())
 }
 
@@ -3156,5 +3161,11 @@ mod tests {
         assert!(rel(area(&cut), 375.0) < 1e-6, "{}", area(&cut));
         let one = trim_keep(&walls, &tool, TrimKeep::Regions(&at)).unwrap();
         assert!(rel(area(&one), 550.0) < 1e-6, "{}", area(&one));
+        // A corner that is no point is refused, and not left out (550).
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let off = [off[0], Vec3::new(bad, 0.0, 40.0)];
+            let e = trim_keep(&walls, &tool, TrimKeep::CutOff { at: &at, off: &off }).unwrap_err().to_string();
+            assert!(e.contains("a corner to cut off is not finite"), "{e}");
+        }
     }
 }
