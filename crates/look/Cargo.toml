@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 # The kit the look is installed into: its icon set, glyph table, type families and theme files.
 solidcraft-ui-kit = { workspace = true }
+solidcraft-ui-text = { workspace = true }
 # The tokens the glyph painters draw with.
 solidcraft-theme = { workspace = true }
 egui = { workspace = true }
@@ -23,6 +24,7 @@ log = { workspace = true }
 tiny-skia = { workspace = true }
 
 [build-dependencies]
+flate2 = { workspace = true }
 solidcraft-color = { workspace = true }
 # Reads solidcraft-color's palette and aliases.toml into compiled tables.
 toml = { workspace = true }

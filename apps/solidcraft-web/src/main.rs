@@ -597,10 +597,13 @@ mod web {
     const CHINESE_TC_FONT_PATH: &str = "./fonts/CraftUI-TC.otf";
     const KOREAN_FONT_PATH: &str = "./fonts/CraftUI-KR.otf";
     const PERSIAN_FONT_PATH: &str = "./fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf";
+    const LOCALES_DIR: &str = "locales";
 
     type FontLoadResult = Rc<std::cell::RefCell<Vec<(&'static str, Result<(String, Vec<u8>), String>)>>>;
     /// The fetches of drawing fonts that have finished, for the next frame to hand on.
     type DrawingFontsDone = Rc<std::cell::RefCell<Vec<(solidcraft_engine::sketch::fallback::WebFont, Result<Vec<u8>, String>)>>>;
+    /// Finished on-demand locale fetches (`(table, optional RTL reading-order table)`).
+    type LocalesDone = Rc<std::cell::RefCell<Vec<(&'static str, Result<(Vec<u8>, Option<Vec<u8>>), String>)>>>;
 
     enum FormRestoreAfter {
         Kept { id: String, drop: bool },
@@ -658,6 +661,14 @@ mod web {
         /// The fonts a drawing's text asked for, other than Japanese, each fetched once a session.
         drawing_fonts_asked: std::collections::HashSet<solidcraft_engine::sketch::fallback::WebFont>,
         drawing_fonts_done: DrawingFontsDone,
+        /// Non-English message catalogs whose fetch is currently in flight.
+        locales_in_flight: std::collections::HashSet<&'static str>,
+        /// Backoff state after a failed locale catalog fetch: `(id, failure_count, next_retry_time_s)`.
+        locale_retry: Option<(&'static str, u32, f64)>,
+        /// Last seen [`solidcraft_ui_text::language_choice_revision`], so re-picking the same
+        /// language clears `locale_retry` and retries immediately.
+        locale_choice_revision: u64,
+        locales_done: LocalesDone,
         space_mouse: SpaceMouse,
         wheel_gestures: solidcraft_ui_egui::WebWheelGestures,
         /// What the browser said about each wheel event since the last frame (`wheel_samples`).
@@ -1552,6 +1563,89 @@ mod web {
             }
         }
 
+        /// Fetch and install the active non-English message catalog on demand. English is embedded,
+        /// so an English session fetches nothing and an offline or failed fetch stays on English
+        /// until the user switches languages or reselects it.
+        fn tick_locale(&mut self, ctx: &egui::Context) {
+            for (id, res) in self.locales_done.borrow_mut().drain(..) {
+                self.locales_in_flight.remove(id);
+                let mut ok = false;
+                match res {
+                    Ok((table, reading)) => {
+                        if let Some(catalog) = solidcraft_ui_text::catalog(id) {
+                            let mut loaded = true;
+                            if let Err(err) = catalog.load_packed_table(&table) {
+                                log::warn!("{err}");
+                                loaded = false;
+                            }
+                            if let Some(reading) = reading
+                                && let Err(err) = catalog.load_packed_reading(&reading)
+                            {
+                                log::warn!("{err}");
+                                loaded = false;
+                            }
+                            if loaded && catalog.is_loaded() {
+                                ok = true;
+                                log::info!("loaded web locale catalog {id}");
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    Err(err) => log::warn!("failed to fetch locale catalog {id}: {err}"),
+                }
+                if ok {
+                    if self.locale_retry.is_some_and(|(failed, _, _)| failed == id) {
+                        self.locale_retry = None;
+                    }
+                } else {
+                    let prev_attempts = self.locale_retry.filter(|(failed, _, _)| *failed == id).map_or(0, |(_, n, _)| n);
+                    let delay_secs = 30u64.saturating_mul(1u64 << prev_attempts.min(3)).min(300);
+                    let delay = std::time::Duration::from_secs(delay_secs);
+                    let now = ctx.input(|i| i.time);
+                    self.locale_retry = Some((id, prev_attempts.saturating_add(1), now + delay_secs as f64));
+                    ctx.request_repaint_after(delay);
+                }
+            }
+            let effective = solidcraft_ui_text::effective_language(&self.app.preferences.language);
+            let choice_rev = solidcraft_ui_text::language_choice_revision();
+            if choice_rev != self.locale_choice_revision {
+                self.locale_choice_revision = choice_rev;
+                self.locale_retry = None;
+            }
+            if self.locale_retry.is_some_and(|(failed, _, _)| failed != effective) {
+                self.locale_retry = None;
+            }
+            let now = ctx.input(|i| i.time);
+            let waiting_retry = self.locale_retry.is_some_and(|(failed, _, next_at)| failed == effective && now < next_at);
+            if let Some(catalog) = solidcraft_ui_text::catalog(effective)
+                && !catalog.is_loaded()
+                && !waiting_retry
+                && self.locales_in_flight.insert(catalog.id)
+            {
+                let id = catalog.id;
+                let needs_reading = catalog.needs_reading_table();
+                let done = self.locales_done.clone();
+                let ctx = ctx.clone();
+                let rev = env!("SOLIDCRAFT_SHORT_COMMIT");
+                wasm_bindgen_futures::spawn_local(async move {
+                    let table_url = format!("./{LOCALES_DIR}/{id}.tbl.z?v={rev}");
+                    let res = match fetch_font_bytes(&table_url).await {
+                        Ok(table) => {
+                            if needs_reading {
+                                let reading_url = format!("./{LOCALES_DIR}/{id}.reading.tbl.z?v={rev}");
+                                fetch_font_bytes(&reading_url).await.map(|r| (table, Some(r)))
+                            } else {
+                                Ok((table, None))
+                            }
+                        }
+                        Err(err) => Err(err),
+                    };
+                    done.borrow_mut().push((id, res));
+                    ctx.request_repaint();
+                });
+            }
+        }
+
         /// Fetch and install a script font when a language needs one. If that fails, this
         /// session falls back to English (no tofu); the saved language preference is kept.
         fn tick_font(&mut self, ctx: &egui::Context) {
@@ -1712,8 +1806,9 @@ mod web {
             // take a right-click for itself and open its own menu; the app then closes or skips
             // its own menu once.
             self.app.menu.browser_menu = self.mouse_buttons.borrow_mut().take_menu();
-            // First: a language another tab chose fetches its font this frame.
+            // First: a language another tab chose fetches its catalog and font this frame.
             self.load_other_tabs_prefs();
+            self.tick_locale(ctx);
             self.tick_font(ctx);
             self.fetch_drawing_fonts(ctx);
             self.app.logic(ctx);
@@ -2102,6 +2197,10 @@ mod web {
                             font_language,
                             drawing_fonts_asked: Default::default(),
                             drawing_fonts_done: Default::default(),
+                            locales_in_flight: Default::default(),
+                            locale_retry: None,
+                            locale_choice_revision: solidcraft_ui_text::language_choice_revision(),
+                            locales_done: Default::default(),
                             space_mouse: SpaceMouse::default(),
                             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::default(),
                             wheel_samples,

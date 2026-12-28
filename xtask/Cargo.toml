@@ -17,6 +17,7 @@ resvg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+solidcraft-ui-text = { workspace = true }
 syn = { workspace = true, features = ["visit"] }
 toml = { workspace = true }
 # `plugin-examples --run`: wraps a module as a component, as `wasm-tools component new` does.

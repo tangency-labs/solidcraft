@@ -34,11 +34,13 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                     .clicked()
                                     {
                                         app.preferences.language = solidcraft_ui_text::SYSTEM.into();
+                                        solidcraft_ui_text::notify_language_selected();
                                     }
                                     for locale in crate::i18n::LOCALES {
                                         if ui_kit::list_picker(ui, locale.id, &locale.display_name(), app.preferences.language == locale.id).clicked()
                                         {
                                             app.preferences.language = locale.id.into();
+                                            solidcraft_ui_text::notify_language_selected();
                                         }
                                     }
                                 },

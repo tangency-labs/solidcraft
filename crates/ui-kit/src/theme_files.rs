@@ -1475,26 +1475,53 @@ pub fn export_file(theme: &ThemeFile) -> Value {
     value
 }
 
+#[derive(Clone, Copy)]
+enum BuiltinSources {
+    Plain(&'static [(&'static str, &'static str)]),
+    Packed(&'static [u8], &'static [(&'static str, usize, usize)]),
+}
+
 /// The host's built-in theme files, `(id, JSON text)` sorted by id: host data, installed once per
-/// process with [`install_builtin`].
-static SOURCES: OnceLock<&'static [(&'static str, &'static str)]> = OnceLock::new();
+/// process with [`install_builtin`] or [`install_builtin_packed`].
+static SOURCES: OnceLock<BuiltinSources> = OnceLock::new();
 
 /// Installs the host's built-in theme files, `(id, JSON text)` sorted by id, before the first theme
 /// is read. The first call installs them; a later call with the same table does nothing and one
 /// with another table is ignored. Returns whether `sources` is the installed table.
 pub fn install_builtin(sources: &'static [(&'static str, &'static str)]) -> bool {
-    std::ptr::eq(*SOURCES.get_or_init(|| sources), sources)
+    matches!(*SOURCES.get_or_init(|| BuiltinSources::Plain(sources)), BuiltinSources::Plain(installed) if std::ptr::eq(installed, sources))
+}
+
+/// Installs zlib-compressed built-in theme files `(zlib_bytes, &[(id, start, end)])`, inflated once
+/// on first read.
+pub fn install_builtin_packed(data: &'static [u8], index: &'static [(&'static str, usize, usize)]) -> bool {
+    matches!(
+        *SOURCES.get_or_init(|| BuiltinSources::Packed(data, index)),
+        BuiltinSources::Packed(installed_data, installed_index)
+            if std::ptr::eq(installed_data, data) && std::ptr::eq(installed_index, index)
+    )
 }
 
 /// The built-in themes, validated and ordered once; none before [`install_builtin`].
 pub fn builtin() -> &'static [ThemeFile] {
     static THEMES: OnceLock<Vec<ThemeFile>> = OnceLock::new();
-    let Some(sources) = SOURCES.get() else { return &[] };
-    THEMES.get_or_init(|| match read_builtin(sources) {
-        Ok(themes) => themes,
-        Err(e) => {
-            log::error!("built-in themes: {e}");
-            Vec::new()
+    let Some(&sources) = SOURCES.get() else { return &[] };
+    THEMES.get_or_init(|| {
+        let parsed = match sources {
+            BuiltinSources::Plain(plain) => read_builtin(plain),
+            BuiltinSources::Packed(data, index) => {
+                solidcraft_ui_text::inflate_zlib_str(data).map_err(|e| format!("inflate built-in themes: {e}")).and_then(|inflated| {
+                    let entries: Vec<(&str, &str)> = index.iter().filter_map(|&(id, start, end)| Some((id, inflated.get(start..end)?))).collect();
+                    read_builtin(&entries)
+                })
+            }
+        };
+        match parsed {
+            Ok(themes) => themes,
+            Err(e) => {
+                log::error!("built-in themes: {e}");
+                Vec::new()
+            }
         }
     })
 }

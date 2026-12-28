@@ -7405,10 +7405,12 @@ name = "solidcraft-look"
 version = "0.76.0"
 dependencies = [
  "egui",
+ "flate2",
  "log",
  "solidcraft-color",
  "solidcraft-theme",
  "solidcraft-ui-kit",
+ "solidcraft-ui-text",
  "tiny-skia",
  "toml 1.1.8+spec-1.1.0",
 ]
@@ -7519,6 +7521,7 @@ version = "0.76.0"
 dependencies = [
  "cad-geom",
  "cad-values",
+ "flate2",
  "harfrust 0.12.0",
  "serde",
  "serde_json",
@@ -9940,6 +9943,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solidcraft-ui-text",
  "syn 2.0.119",
  "toml 1.1.8+spec-1.1.0",
  "wit-component",

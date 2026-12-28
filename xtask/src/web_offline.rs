@@ -20,9 +20,14 @@ const MARKER: &str = "/* @build */";
 const SW: &str = "sw.js";
 const BUILD: &str = "build.json";
 /// Files the app fetches only when it needs them (Japanese ~4.7 MB and the Chinese and Korean
-/// subsets under `fonts/` in apps/solidcraft-web): not kept for offline use, so not every user
-/// downloads them. The worker leaves them to the network.
-const ON_DEMAND: &[&str] = &["fonts/"];
+/// subsets under `fonts/`, plus non-English message catalogs under `locales/`): not kept eagerly
+/// on a fresh install, so not every user downloads them. Chosen locale tables under `locales/`
+/// are cached on first use and updated with each new build by `sw.js` using the `locales` digest
+/// list.
+const ON_DEMAND: &[&str] = &["fonts/", "locales/"];
+/// Directory of on-demand locale catalogs whose SHA-256 digests are published in `build.json` and
+/// `sw.js` so chosen languages stay cached offline and update before a new build takes over.
+const LOCALES_PREFIX: &str = "locales/";
 /// The version that makes sw.js retire (the template's own).
 const RETIRE_VERSION: &str = "dev";
 
@@ -33,14 +38,19 @@ pub fn run(root: &Path, dir: Option<&str>) -> Result<(), String> {
             let dir = PathBuf::from(
                 std::env::var("TRUNK_STAGING_DIR").map_err(|_| "web-offline: give the built site's directory (or run as Trunk's hook)")?,
             );
+            let locales = crate::web_locales::stage(root, &dir)?;
             if std::env::var("TRUNK_PROFILE").is_ok_and(|p| p != "release") {
                 retire(root, &dir)?;
-                println!("web-offline: debug build, {SW} retires a kept release build");
+                println!("web-offline: debug build, staged {locales} locale files; {SW} retires a kept release build");
                 return Ok(());
             }
+            println!("web-offline: staged {locales} on-demand locale files");
             dir
         }
     };
+    if !dir.join("locales").is_dir() {
+        let _ = crate::web_locales::stage(root, &dir)?;
+    }
     let (version, n) = generate(root, &dir)?;
     println!("web-offline: {SW} keeps {n} files (version {version})");
     Ok(())
@@ -53,14 +63,19 @@ pub fn generate(root: &Path, dir: &Path) -> Result<(String, usize), String> {
     if !files.iter().any(|(name, _)| name == "index.html") {
         return Err(format!("web-offline: {} has no index.html", dir.display()));
     }
+    let locale_files = list_prefix(dir, LOCALES_PREFIX)?;
     let manifest: Vec<Value> = files.iter().map(|(name, bytes)| json!({ "file": name, "sha256": sha256(bytes), "size": bytes.len() })).collect();
     let manifest = Value::Array(manifest);
-    let digest = sha256(manifest.to_string().as_bytes());
+    let locales: Vec<Value> =
+        locale_files.iter().map(|(name, bytes)| json!({ "file": name, "sha256": sha256(bytes), "size": bytes.len() })).collect();
+    let locales = Value::Array(locales);
+    let digest_input = if locale_files.is_empty() { manifest.to_string() } else { format!("{}{}", manifest, locales) };
+    let digest = sha256(digest_input.as_bytes());
     let version = format!("{}-{}", env!("CARGO_PKG_VERSION"), digest.get(..16).unwrap_or(&digest));
     let template = template(root)?;
-    let sw = render(&template, &version, &manifest)?;
+    let sw = render(&template, &version, &manifest, &locales)?;
     std::fs::write(dir.join(SW), sw).map_err(|e| format!("{}: {e}", dir.join(SW).display()))?;
-    let build = json!({ "version": version, "files": manifest }).to_string();
+    let build = json!({ "version": version, "files": manifest, "locales": locales }).to_string();
     std::fs::write(dir.join(BUILD), build).map_err(|e| format!("{}: {e}", dir.join(BUILD).display()))?;
     Ok((version, files.len()))
 }
@@ -68,7 +83,7 @@ pub fn generate(root: &Path, dir: &Path) -> Result<(String, usize), String> {
 /// Write `dir/sw.js` as the worker that keeps nothing and retires a kept release build.
 pub fn retire(root: &Path, dir: &Path) -> Result<(), String> {
     let template = template(root)?;
-    let sw = render(&template, RETIRE_VERSION, &json!([]))?;
+    let sw = render(&template, RETIRE_VERSION, &json!([]), &json!([]))?;
     std::fs::write(dir.join(SW), sw).map_err(|e| format!("{}: {e}", dir.join(SW).display()))
 }
 
@@ -99,14 +114,33 @@ fn list(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(out)
 }
 
+/// Every file under `dir/<prefix>` as (URL path relative to `dir`, contents), sorted.
+fn list_prefix(dir: &Path, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let sub = dir.join(prefix);
+    if !sub.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(&sub).map_err(|e| format!("{}: {e}", sub.display()))? {
+        let e = e.map_err(|e| format!("{}: {e}", sub.display()))?;
+        let p = e.path();
+        if p.is_file() {
+            let name = format!("{prefix}{}", e.file_name().to_string_lossy());
+            out.push((name, std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
 /// Lower-case hex SHA-256, as the worker's `crypto.subtle.digest` check computes it.
 fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The template with its marker line replaced by the version and files.
-fn render(template: &str, version: &str, files: &Value) -> Result<String, String> {
-    let build = format!("{MARKER} const VERSION = {}, FILES = {files};", Value::from(version));
+/// The template with its marker line replaced by the version, core files, and on-demand locales.
+fn render(template: &str, version: &str, files: &Value, locales: &Value) -> Result<String, String> {
+    let build = format!("{MARKER} const VERSION = {}, FILES = {files}, LOCALES = {locales};", Value::from(version));
     let mut found = false;
     let lines: Vec<&str> = template
         .lines()
@@ -131,20 +165,21 @@ mod tests {
 
     #[test]
     fn render_replaces_the_marker_line_only() {
-        let t = "// head\n/* @build */ const VERSION = \"dev\", FILES = [];\nconst X = 1;\n";
+        let t = "// head\n/* @build */ const VERSION = \"dev\", FILES = [], LOCALES = [];\nconst X = 1;\n";
         let files = json!([{ "file": "a \"b\".js", "sha256": "00" }]);
-        let out = render(t, "0.3.2-00ff", &files).unwrap_or_default();
+        let locales = json!([{ "file": "locales/de.tbl.z", "sha256": "11" }]);
+        let out = render(t, "0.3.2-00ff", &files, &locales).unwrap_or_default();
         assert_eq!(
             out,
-            "// head\n/* @build */ const VERSION = \"0.3.2-00ff\", FILES = [{\"file\":\"a \\\"b\\\".js\",\"sha256\":\"00\"}];\nconst X = 1;\n"
+            "// head\n/* @build */ const VERSION = \"0.3.2-00ff\", FILES = [{\"file\":\"a \\\"b\\\".js\",\"sha256\":\"00\"}], LOCALES = [{\"file\":\"locales/de.tbl.z\",\"sha256\":\"11\"}];\nconst X = 1;\n"
         );
-        assert!(render("no marker\n", "v", &json!([])).is_err());
+        assert!(render("no marker\n", "v", &json!([]), &json!([])).is_err());
     }
 
     #[test]
     fn the_template_has_the_marker() {
         let t = std::fs::read_to_string(crate::root().join("apps/solidcraft-web").join(SW)).unwrap_or_default();
-        assert!(render(&t, "v", &json!(["x"])).is_ok_and(|s| s.contains("FILES = [\"x\"]")));
+        assert!(render(&t, "v", &json!(["x"]), &json!([])).is_ok_and(|s| s.contains("FILES = [\"x\"]")));
     }
 
     #[test]
@@ -160,6 +195,8 @@ mod tests {
         let ok = std::fs::create_dir_all(dir.join("snippets"))
             .and_then(|()| std::fs::create_dir_all(dir.join("fonts")))
             .and_then(|()| std::fs::write(dir.join("fonts/big.ttf"), "on demand"))
+            .and_then(|()| std::fs::create_dir_all(dir.join("locales")))
+            .and_then(|()| std::fs::write(dir.join("locales/fr.tbl.z"), "on demand"))
             .and_then(|()| std::fs::write(dir.join("index.html"), "<html>"))
             .and_then(|()| std::fs::write(dir.join("snippets/a.js"), "abc"))
             .and_then(|()| std::fs::write(dir.join(SW), "old"));

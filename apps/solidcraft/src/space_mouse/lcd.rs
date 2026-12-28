@@ -175,14 +175,14 @@ fn icon_svg(name: &str) -> Option<&'static str> {
         return None;
     }
     let mut found = None;
-    for (master, family, svg) in solidcraft_look::icons::DATA.masters {
-        if *master != resolved.master {
+    for (master, family, svg) in solidcraft_look::icons::masters() {
+        if master != resolved.master {
             continue;
         }
-        if *family == "small" {
+        if family == "small" {
             return Some(svg);
         }
-        found = Some(*svg);
+        found = Some(svg);
     }
     found
 }
@@ -372,7 +372,7 @@ mod tests {
         assert_eq!(icon_svg("no such icon"), None);
         // The display draws icons small: the small master where the set has one, also when a larger
         // one comes after it.
-        let masters = solidcraft_look::icons::DATA.masters;
+        let masters: Vec<_> = solidcraft_look::icons::masters().collect();
         let (name, small) = masters
             .iter()
             .enumerate()

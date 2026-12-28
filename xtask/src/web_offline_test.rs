@@ -1178,7 +1178,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     }
     other.call("Page.close", json!({}))?;
 
-    server.set(Mode::Serve(v4));
+    server.set(Mode::Serve(v4.clone()));
     cdp.eval(age)?;
     // The page on screen still uses v3 while the next one loads; the launch after that deletes it.
     let t = launch(&mut cdp, "v4")?;
@@ -1199,7 +1199,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     // step). The others may never be asked for: the worker takes a copy from the browser's HTTP
     // cache when its SHA-256 is v5's, as a real build's copies share most files.
     server.wait_asked_slowly(asked + changed_by(&v5, &v6)?)?;
-    server.set(Mode::Serve(v6));
+    server.set(Mode::Serve(v6.clone()));
     // v5's files are still held while v6 launches; they come once v6 has started.
     let t = launch(&mut cdp, "v6")?;
     server.release();
@@ -1231,6 +1231,62 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     server.set(Mode::Refuse);
     step("offline: build v6 still starts from the kept copy", launch(&mut cdp, "v6")?);
 
+    // A non-English locale table fetched online stays cached offline on this build, and a newer
+    // build fetches its own copy of that chosen language before taking over.
+    let name6 = kept.get(5).map(|(v, _)| cache_name(PREFIX, v)).unwrap_or_default();
+    let name4 = kept.get(3).map(|(v, _)| cache_name(PREFIX, v)).unwrap_or_default();
+    let has_cached_locale =
+        |cache: &str| format!("caches.match(new URL('locales/de.tbl.z', location.href).href, {{ cacheName: {} }}).then(Boolean)", json!(cache));
+    let check_german_ui = |cdp: &mut Cdp, what: &str| -> Result<(), String> {
+        cdp.eval("window.solidcraft.request('ui.home', { open: false })")?;
+        wait_for(cdp, "window.solidcraft.request('ui.describe', { all: true }).then((d) => JSON.stringify(d).includes('Skizze'))", what, |v| {
+            v == &json!(true)
+        })
+    };
+    let t = Instant::now();
+    server.set(Mode::Serve(v6));
+    launch(&mut cdp, "v6")?;
+    if site.is_some() {
+        cdp.eval("window.solidcraft.request('ui.prefs', { language: 'de' })")?;
+        check_german_ui(&mut cdp, "German UI loads online on build v6")?;
+    } else {
+        let fetched = cdp.eval("fetch('locales/de.tbl.z?v=online', { cache: 'no-store' }).then((r) => r.text())")?;
+        if fetched != json!("de:v6\n") {
+            return Err(format!("online locale fetch on v6 returned {fetched}, expected \"de:v6\\n\""));
+        }
+    }
+    wait_for(&mut cdp, &has_cached_locale(&name6), "v6 caches locales/de.tbl.z", |v| v == &json!(true))?;
+    server.set(Mode::Refuse);
+    cdp.call("Network.clearBrowserCache", json!({}))?;
+    launch(&mut cdp, "v6")?;
+    if site.is_some() {
+        check_german_ui(&mut cdp, "German UI stays loaded offline on build v6")?;
+    } else {
+        let offline = cdp.eval("fetch('locales/de.tbl.z?v=offline', { cache: 'no-store' }).then((r) => r.text())")?;
+        if offline != json!("de:v6\n") {
+            return Err(format!("offline locale fetch on v6 returned {offline}, expected \"de:v6\\n\""));
+        }
+    }
+    step("offline: chosen language table stays cached across reloads", t.elapsed());
+
+    let t = Instant::now();
+    server.set(Mode::Serve(v4));
+    launch(&mut cdp, "v4")?;
+    wait_for(&mut cdp, &state_js, "the worker keeps build v4", keeps(3))?;
+    wait_for(&mut cdp, &has_cached_locale(&name4), "v4 caches its own locales/de.tbl.z", |v| v == &json!(true))?;
+    server.set(Mode::Refuse);
+    cdp.call("Network.clearBrowserCache", json!({}))?;
+    launch(&mut cdp, "v4")?;
+    if site.is_some() {
+        check_german_ui(&mut cdp, "German UI stays loaded offline after updating to build v4")?;
+    } else {
+        let updated = cdp.eval("fetch('locales/de.tbl.z?v=updated', { cache: 'no-store' }).then((r) => r.text())")?;
+        if updated != json!("de:v4\n") {
+            return Err(format!("offline locale fetch after update to v4 returned {updated}, expected \"de:v4\\n\""));
+        }
+    }
+    step("update: a new build fetches the chosen language before taking over and serves it offline", t.elapsed());
+
     // In a tab of its own: in the tab that was redirected, Chrome skipped the next launch's check
     // for a new worker (the development build's step below needs it).
     server.set(Mode::SignIn);
@@ -1243,7 +1299,7 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 
     server.set(Mode::Serve(dev));
     let t = launch(&mut cdp, "dev")?;
-    wait_for(&mut cdp, &state_js, "the worker retires", |s| s["registered"] == 0 && s["caches"] == json!({}))?;
+    wait_for(&mut cdp, &state_js, "the worker retires", |s| s["registered"] == 0 && s["caches"] == json!({}) && s["chosenLocales"] == false)?;
     step("development build deployed: it starts while the worker retires and drops what it kept", t);
     let t = launch(&mut cdp, "dev")?;
     wait_for(&mut cdp, &state_js, "no worker", |s| s["controlled"] == false && s["registered"] == 0)?;
@@ -1314,6 +1370,7 @@ const STATE_JS: &str = "(async () => {
     scriptStartedBuild: document.documentElement.dataset.started ?? null,
     scriptSharedBuild: document.documentElement.dataset.shared ?? null,
     started: STARTED, controlled: !!navigator.serviceWorker.controller, caches: caches_, kept, retired, complete, filling,
+    chosenLocales: (await caches.keys()).includes('solidcraft-app-locales ' + new URL(scope).pathname),
     registered: (await navigator.serviceWorker.getRegistrations()).filter((r) => r.scope === scope).length,
     // The newest worker is active and controls this page (not still taking over from an older one).
     settled: await navigator.serviceWorker.getRegistration(scope).then((r) => Boolean(r && r.active && r.active.state === 'activated'
@@ -1476,7 +1533,9 @@ fn stand_in(dir: &Path, build: &str, registration: &str, loader: &str) -> Result
         write(&format!("icons/{i}.txt"), format!("{build} {i}\n"))?;
     }
     std::fs::create_dir_all(dir.join("fonts")).map_err(|e| format!("fonts: {e}"))?;
-    write("fonts/on-demand.txt", format!("{build}\n"))
+    write("fonts/on-demand.txt", format!("{build}\n"))?;
+    std::fs::create_dir_all(dir.join("locales")).map_err(|e| format!("locales: {e}"))?;
+    write("locales/de.tbl.z", format!("de:{build}\n"))
 }
 
 fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {

@@ -1039,8 +1039,7 @@ fn built_in() -> Library {
         .collect();
     entries.extend(built_in_appearances());
     // After the tables, so every id above keeps its place.
-    let curated: Vec<Listed> = curated::CURATED
-        .iter()
+    let curated: Vec<Listed> = curated::iter()
         .map(|(file, json)| curated_entry(file, json, &entries, built_in_provenance(&format!("crates/io/inputs/assets/materials/curated/{file}"))))
         .collect();
     entries.extend(curated);
@@ -1096,8 +1095,28 @@ fn built_in_appearances() -> Vec<Listed> {
     looks.chain(starters).collect()
 }
 
-#[path = "../inputs/assets/materials/curated.rs"]
-mod curated;
+mod curated {
+    use std::io::Read as _;
+    use std::sync::OnceLock;
+
+    include!(concat!(env!("OUT_DIR"), "/curated_materials.rs"));
+
+    fn inflated() -> &'static str {
+        static INFLATED: OnceLock<String> = OnceLock::new();
+        INFLATED
+            .get_or_init(|| {
+                let mut text = String::new();
+                let _ = flate2::read::ZlibDecoder::new(CURATED_PACKED_DATA).read_to_string(&mut text);
+                text
+            })
+            .as_str()
+    }
+
+    pub(super) fn iter() -> impl Iterator<Item = (&'static str, &'static str)> {
+        let text = inflated();
+        CURATED_PACKED_INDEX.iter().filter_map(move |&(file, start, end)| Some((file, text.get(start..end)?)))
+    }
+}
 
 /// A file that holds a material card alone: the entry's id within its library, the id of the
 /// appearance it looks like, and the card. Each value is written once, in the card.

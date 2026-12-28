@@ -80,7 +80,7 @@ pub(super) fn configurations_rows(
     // ... and when what the configurations' last rebuilds left wrong changes, which leaves the
     // revision as it was: Rebuild All, also when it finishes in the background (#28994).
     // Its labels are in the app's language, so another language makes them again.
-    let shown_at = (revision, app.session.config_problems_stamp(), solidcraft_ui_text::language());
+    let shown_at = (revision, app.session.config_problems_stamp(), solidcraft_ui_text::language(), solidcraft_ui_text::catalog_revision());
     if rule_editor.table.as_ref().is_none_or(|shown| shown.0 != shown_at) {
         let value = app.session.execute("config.table", &json!({})).unwrap_or(Value::Null);
         let mut tb = with_units(app, table(&value));

@@ -28,7 +28,7 @@
 // Unbuilt (VERSION "dev", as debug builds get it), the worker retires: it drops what a release
 // build kept and unregisters, so `trunk serve` after `trunk serve --release --no-autoreload`
 // shows the development build. Deploying this file unbuilt switches the worker off for everyone.
-/* @build */ const VERSION = "dev", FILES = [];
+/* @build */ const VERSION = "dev", FILES = [], LOCALES = [];
 const RETIRE = VERSION === "dev";
 
 const PATH = new URL(self.registration.scope).pathname;
@@ -36,6 +36,8 @@ const CACHE_PREFIX = `solidcraft-app ${PATH} `;
 const CACHE = CACHE_PREFIX + VERSION;
 /** Which build each open page started: page id → cache name (or NETWORK). */
 const PAGES = `solidcraft-app-pages ${PATH}`;
+/** Non-English locale tables the user has fetched, so offline starts and updates keep them. */
+const CHOSEN_LOCALES = `solidcraft-app-locales ${PATH}`;
 /** A page that came from the network gets its files from there too. */
 const NETWORK = "network";
 const NAVIGATE_TIMEOUT_MS = 4000;
@@ -44,6 +46,8 @@ const UPDATE_TIMEOUT_MS = 20000;
 const COMPLETE = "build-complete";
 /** The entry that marks a build replaced by a newer worker. */
 const RETIRED = "build-retired";
+/** The entry inside a build's cache holding that build's `locales` SHA-256 list. */
+const BUILD_LOCALES = "build-locales";
 /** A page remembered this recently may still be loading (not yet listed among the clients). A slow
  * device can take minutes between the launch's answer and the page appearing; a live page's record is
  * kept for as long as it is listed. */
@@ -73,20 +77,75 @@ async function download(file, sha256, mode, signal) {
   return [body, response.headers];
 }
 
+const localeEntry = (file) => url(`~locale/${encodeURIComponent(file)}`);
+
+/** Relative paths (`locales/<id>.tbl.z`) of non-English catalogs this browser has chosen. */
+async function chosenLocales() {
+  const store = await caches.open(CHOSEN_LOCALES);
+  const out = [];
+  for (const request of await store.keys()) {
+    const file = decodeURIComponent(request.url.split("~locale/")[1] ?? "");
+    if (file.startsWith("locales/") && file.endsWith(".tbl.z")) out.push(file);
+  }
+  return out;
+}
+
+/** Remember a locale table so future offline launches and build updates keep it. */
+async function rememberLocale(file) {
+  await (await caches.open(CHOSEN_LOCALES)).put(localeEntry(file), new Response("1"));
+}
+
+/** Relative `locales/...tbl.z` path when `requestUrl` asks for a staged locale table, else null. */
+function localePathOf(requestUrl) {
+  const base = url("locales/");
+  const clean = requestUrl.split(/[?#]/)[0];
+  if (!clean.startsWith(base)) return null;
+  const rel = "locales/" + clean.slice(base.length);
+  return rel.endsWith(".tbl.z") && !rel.includes("..") ? rel : null;
+}
+
+/** Lookup the expected SHA-256 for `file` in `build`'s cached locale list (or this worker's). */
+async function localeDigest(build, file) {
+  let list = build === CACHE ? LOCALES : null;
+  if (!list && build && build !== NETWORK) {
+    const resp = await caches.match(url(BUILD_LOCALES), { cacheName: build }).catch(() => null);
+    list = resp ? await resp.json().catch(() => null) : null;
+  }
+  if (!Array.isArray(list)) return null;
+  const entry = list.find((item) => item && item.file === file);
+  return entry && typeof entry.sha256 === "string" ? entry.sha256 : null;
+}
+
 /**
- * Keep every file of a build (an earlier partial download is resumed, and what a first visit's page
- * already kept is used: index.html puts only files with this build's SHA-256 here); resolves to
- * its cache's name. The first file that fails cancels the others.
+ * Keep every file of a build (plus any non-English locale tables this browser already chose,
+ * verified against this build's own `locales` SHA-256 list); resolves to its cache's name.
+ * The first file that fails cancels the others.
  */
-function keep(version, files) {
+function keep(version, files, locales = []) {
   const name = CACHE_PREFIX + version;
   return using(name, async () => {
     const cache = await caches.open(name);
     await cache.delete(url(RETIRED)); // Back in use (a rollback).
-    if (await has(name, COMPLETE)) return name;
+    const localeList = Array.isArray(locales) ? locales : [];
+    const chosen = await chosenLocales().catch(() => []);
+    const neededLocales = localeList.filter((entry) => chosen.includes(entry.file));
+    const allFiles = neededLocales.length ? files.concat(neededLocales) : files;
+    if (await has(name, COMPLETE)) {
+      let missing = false;
+      for (const { file } of neededLocales) {
+        if (!(await cache.match(url(file)))) {
+          missing = true;
+          break;
+        }
+      }
+      if (!missing) return name;
+    }
+    if (localeList.length) {
+      await cache.put(url(BUILD_LOCALES), new Response(JSON.stringify(localeList)));
+    }
     const cancel = new AbortController();
     const results = await Promise.allSettled(
-      files.map(async ({ file, sha256 }) => {
+      allFiles.map(async ({ file, sha256 }) => {
         try {
           if (await cache.match(url(file))) return;
           // The browser's HTTP cache first (the page has just loaded most files), which saves asking
@@ -150,7 +209,7 @@ async function sweep() {
 
 self.addEventListener("install", (event) => {
   // Clean up first: a page open for days sees updates (and failed ones) without any launch.
-  const install = () => sweep().catch(() => {}).then(() => keep(VERSION, FILES));
+  const install = () => sweep().catch(() => {}).then(() => keep(VERSION, FILES, LOCALES));
   event.waitUntil(RETIRE ? self.skipWaiting() : install().then(() => self.skipWaiting()));
 });
 
@@ -158,7 +217,9 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
       if (RETIRE) {
-        for (const name of await caches.keys()) if (name.startsWith(CACHE_PREFIX) || name === PAGES) await caches.delete(name);
+        for (const name of await caches.keys()) {
+          if (name.startsWith(CACHE_PREFIX) || name === PAGES || name === CHOSEN_LOCALES) await caches.delete(name);
+        }
         return self.registration.unregister();
       }
       const older = (await caches.keys()).filter((name) => name.startsWith(CACHE_PREFIX) && name !== CACHE);
@@ -200,7 +261,8 @@ async function deployed() {
   if (response.status === 404 || response.status === 410) return GONE;
   const build = response.ok ? await response.json() : null;
   const valid = build && typeof build.version === "string" && Array.isArray(build.files);
-  return valid && build.files.every((f) => typeof f.file === "string" && typeof f.sha256 === "string") ? build : null;
+  const localesValid = build && (build.locales === undefined || (Array.isArray(build.locales) && build.locales.every((f) => typeof f.file === "string" && typeof f.sha256 === "string")));
+  return valid && localesValid && build.files.every((f) => typeof f.file === "string" && typeof f.sha256 === "string") ? build : null;
 }
 
 /** Keep the worker alive for `promise` (allowed while the launch is being answered). */
@@ -224,7 +286,7 @@ async function launch(event) {
     return page && page.ok ? [page, NETWORK] : [kept, CACHE];
   }
   if (!build || build.version === VERSION) return [kept, CACHE];
-  const download = keep(build.version, build.files);
+  const download = keep(build.version, build.files, build.locales || []);
   extend(event, download);
   const name = await within(UPDATE_TIMEOUT_MS, download);
   const page = name && (await caches.match(url("index.html"), { cacheName: name }));
@@ -269,6 +331,29 @@ async function asset(event) {
   // (a mixed page that never starts). It fails visibly instead: reloading starts a whole build.
   if (!build || (build !== NETWORK && !(await caches.has(build)))) {
     return new Response("This page's version of the app is no longer kept. Reload the page.", { status: 503, headers: { "Content-Type": "text/plain" } });
+  }
+  const localeFile = localePathOf(event.request.url);
+  if (localeFile) {
+    const response = await fetch(event.request);
+    if (response.ok) {
+      const targetCache = build === NETWORK ? CACHE : build;
+      const expected = await localeDigest(targetCache, localeFile).catch(() => null);
+      const body = await response.arrayBuffer();
+      const digestOk = !expected || hex(await crypto.subtle.digest("SHA-256", body)) === expected;
+      if (digestOk) {
+        await rememberLocale(localeFile).catch(() => {});
+        if (await caches.has(targetCache)) {
+          await using(targetCache, async () => {
+            if (await caches.has(targetCache)) {
+              const cache = await caches.open(targetCache);
+              await cache.put(url(localeFile), new Response(body.slice(0), { headers: response.headers }));
+            }
+          }).catch(() => {});
+        }
+      }
+      return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+    }
+    return response;
   }
   return fetch(event.request);
 }

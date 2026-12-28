@@ -12,8 +12,11 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub mod bidi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod catalog_build;
 pub mod numbered;
 
 pub use numbered::{Filled, Msg};
@@ -28,61 +31,37 @@ const ENGLISH_ID: &str = "en";
 /// A shared crate's tests read it to check that the ids the crate names are in it.
 pub const SHARED_ENGLISH: &str = include_str!("../locales/en.json");
 
-/// Every shared catalogue as JSON, `(language id, {"id": "text", …})`, sorted by language id: the
-/// messages the shared crates own (the words of the kit's Preferences window and pages), one entry
-/// per file of `locales/`. A host merges each into its own catalogue for that language, so it has
-/// the kit's words in every language the kit has them without reading files at build time. An id
-/// is in a host's catalogue or here, never both. Only what a host names is linked into it.
-pub const SHARED: &[(&str, &str)] = &[
-    ("ar", include_str!("../locales/ar.json")),
-    ("bg", include_str!("../locales/bg.json")),
-    ("bs", include_str!("../locales/bs.json")),
-    ("ca", include_str!("../locales/ca.json")),
-    ("cs", include_str!("../locales/cs.json")),
-    ("da", include_str!("../locales/da.json")),
-    ("de", include_str!("../locales/de.json")),
-    ("el", include_str!("../locales/el.json")),
-    ("en", SHARED_ENGLISH),
-    ("en-GB", include_str!("../locales/en-GB.json")),
-    ("es", include_str!("../locales/es.json")),
-    ("eu", include_str!("../locales/eu.json")),
-    ("fa", include_str!("../locales/fa.json")),
-    ("fi", include_str!("../locales/fi.json")),
-    ("fr", include_str!("../locales/fr.json")),
-    ("gl", include_str!("../locales/gl.json")),
-    ("he", include_str!("../locales/he.json")),
-    ("hi", include_str!("../locales/hi.json")),
-    ("hr", include_str!("../locales/hr.json")),
-    ("hu", include_str!("../locales/hu.json")),
-    ("id", include_str!("../locales/id.json")),
-    ("it", include_str!("../locales/it.json")),
-    ("ja", include_str!("../locales/ja.json")),
-    ("ka", include_str!("../locales/ka.json")),
-    ("ko", include_str!("../locales/ko.json")),
-    ("lo", include_str!("../locales/lo.json")),
-    ("lv", include_str!("../locales/lv.json")),
-    ("ms", include_str!("../locales/ms.json")),
-    ("nb", include_str!("../locales/nb.json")),
-    ("nl", include_str!("../locales/nl.json")),
-    ("pl", include_str!("../locales/pl.json")),
-    ("pt-BR", include_str!("../locales/pt-BR.json")),
-    ("pt-PT", include_str!("../locales/pt-PT.json")),
-    ("ro", include_str!("../locales/ro.json")),
-    ("ru", include_str!("../locales/ru.json")),
-    ("sk", include_str!("../locales/sk.json")),
-    ("sr", include_str!("../locales/sr.json")),
-    ("sv", include_str!("../locales/sv.json")),
-    ("tr", include_str!("../locales/tr.json")),
-    ("uk", include_str!("../locales/uk.json")),
-    ("vi", include_str!("../locales/vi.json")),
-    ("zh", include_str!("../locales/zh.json")),
-    ("zh-TW", include_str!("../locales/zh-TW.json")),
-];
+include!(concat!(env!("OUT_DIR"), "/shared_locales.rs"));
 
-/// The shared catalogue for `language` as JSON (see [`SHARED`]), or `None` when the shared crates
-/// have no messages in that language.
+/// Inflate a zlib-compressed byte stream embedded at build time.
+pub fn inflate_zlib_bytes(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(bytes).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Inflate a zlib-compressed UTF-8 text bundle embedded at build time.
+pub fn inflate_zlib_str(bytes: &[u8]) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    flate2::read::ZlibDecoder::new(bytes).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+fn inflated_shared_locales() -> &'static str {
+    static INFLATED: OnceLock<String> = OnceLock::new();
+    INFLATED.get_or_init(|| inflate_zlib_str(SHARED_PACKED_DATA).unwrap_or_default()).as_str()
+}
+
+/// The shared catalogue for `language` as JSON, or `None` when the shared crates have no messages
+/// in that language.
 pub fn shared_catalogue(language: &str) -> Option<&'static str> {
-    SHARED.iter().find(|(id, _)| *id == language).map(|(_, json)| *json)
+    if language == ENGLISH_ID {
+        return Some(SHARED_ENGLISH);
+    }
+    let &(_, start, end) = SHARED_PACKED_INDEX.iter().find(|(id, _, _)| *id == language)?;
+    inflated_shared_locales().get(start..end)
 }
 
 /// The shared messages for `language` merged into `messages`, which keeps its own text for an id
@@ -103,15 +82,48 @@ pub fn merge_shared(language: &str, messages: &mut Messages) -> Vec<String> {
     both
 }
 
+/// Monotonic counter bumped whenever an on-demand catalog finishes loading, so caches keyed on
+/// [`language`] rebuild once the fetched translations arrive.
+static CATALOG_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter bumped whenever the user explicitly selects a language (even the one already
+/// active), so an on-demand web host retries a previously failed catalog fetch immediately.
+static LANGUAGE_CHOICE_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Shared empty map returned by an unloaded on-demand catalog without locking its [`OnceLock`].
+static EMPTY_MESSAGES: OnceLock<Messages> = OnceLock::new();
+
+/// Notify that the user explicitly chose a language (including re-selecting the active one).
+pub fn notify_language_selected() {
+    LANGUAGE_CHOICE_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Revision incremented whenever [`notify_language_selected`] is called.
+pub fn language_choice_revision() -> u64 {
+    LANGUAGE_CHOICE_REVISION.load(Ordering::Relaxed)
+}
+
+/// Revision incremented whenever an on-demand catalog is populated at run time.
+pub fn catalog_revision() -> u64 {
+    CATALOG_REVISION.load(Ordering::Relaxed)
+}
+
 /// One language's messages, parsed from JSON (`{"id": "text", …}`) the first time they are read.
 pub struct Catalog {
     pub id: &'static str,
     pub name: &'static str,
-    /// The catalog as JSON. May be empty for one with a table ([`Catalog::numbered`]).
+    /// The catalog as JSON. May be empty for one with a table ([`Catalog::numbered`]) or a
+    /// deflated JSON source ([`Catalog::numbered_packed`]).
     pub source: &'static str,
+    /// The catalog's JSON deflated (zlib), or empty when uncompressed or omitted.
+    packed_source: &'static [u8],
     /// The catalog's table of numbered texts ([`numbered`]) deflated (zlib), or empty when the
     /// host has none.
     packed_table: &'static [u8],
+    /// Loaded lazily at run time (e.g. fetched over HTTP on `wasm32`) rather than embedded.
+    on_demand: bool,
+    /// Whether an on-demand catalog also needs a reading-order table (RTL catalogs).
+    needs_reading_table: bool,
     /// [`Self::packed_table`] inflated, the first time it is read.
     table: OnceLock<Vec<u8>>,
     /// A second table, deflated, with the texts in reading order ([`Catalog::with_reading`]), or
@@ -126,6 +138,10 @@ pub struct Catalog {
     label_ids: OnceLock<BTreeMap<&'static str, Vec<&'static str>>>,
     /// The ids, sorted: a message's place among them is its number in a table ([`numbered`]).
     ids: OnceLock<Vec<&'static str>>,
+    /// The message texts aligned with [`Self::ids`], for O(1) lookup by [`Msg`] when a catalog
+    /// omits its embedded binary table (e.g. English on `wasm32`, where `en.json.z` is already
+    /// embedded).
+    id_values: OnceLock<Vec<&'static str>>,
     /// The [`numbered::fingerprint`] of [`Self::ids`].
     ids_fingerprint: OnceLock<u32>,
 }
@@ -136,7 +152,10 @@ impl Catalog {
             id,
             name,
             source,
+            packed_source: &[],
             packed_table: &[],
+            on_demand: false,
+            needs_reading_table: false,
             table: OnceLock::new(),
             packed_reading: &[],
             reading_table: OnceLock::new(),
@@ -144,6 +163,7 @@ impl Catalog {
             shown: OnceLock::new(),
             label_ids: OnceLock::new(),
             ids: OnceLock::new(),
+            id_values: OnceLock::new(),
             ids_fingerprint: OnceLock::new(),
         }
     }
@@ -155,11 +175,26 @@ impl Catalog {
     /// The table is inflated when the catalog is first read, so a program that embeds many
     /// languages carries each at a fraction of its size and unpacks only the ones it shows.
     pub const fn numbered(id: &'static str, name: &'static str, source: &'static str, packed_table: &'static [u8]) -> Self {
+        Self::numbered_packed(id, name, source, &[], packed_table)
+    }
+
+    /// [`Catalog::numbered`] with the catalog's JSON source also deflated (zlib), inflated lazily
+    /// on first read when `source` is empty.
+    pub const fn numbered_packed(
+        id: &'static str,
+        name: &'static str,
+        source: &'static str,
+        packed_source: &'static [u8],
+        packed_table: &'static [u8],
+    ) -> Self {
         Self {
             id,
             name,
             source,
+            packed_source,
             packed_table,
+            on_demand: false,
+            needs_reading_table: false,
             table: OnceLock::new(),
             packed_reading: &[],
             reading_table: OnceLock::new(),
@@ -167,6 +202,53 @@ impl Catalog {
             shown: OnceLock::new(),
             label_ids: OnceLock::new(),
             ids: OnceLock::new(),
+            id_values: OnceLock::new(),
+            ids_fingerprint: OnceLock::new(),
+        }
+    }
+
+    /// A catalog whose numbered table is fetched at run time and populated via
+    /// [`Self::load_packed_table`]. Until loaded, lookups fall back to English.
+    pub const fn on_demand(id: &'static str, name: &'static str) -> Self {
+        Self {
+            id,
+            name,
+            source: "",
+            packed_source: &[],
+            packed_table: &[],
+            on_demand: true,
+            needs_reading_table: false,
+            table: OnceLock::new(),
+            packed_reading: &[],
+            reading_table: OnceLock::new(),
+            messages: OnceLock::new(),
+            shown: OnceLock::new(),
+            label_ids: OnceLock::new(),
+            ids: OnceLock::new(),
+            id_values: OnceLock::new(),
+            ids_fingerprint: OnceLock::new(),
+        }
+    }
+
+    /// An on-demand right-to-left catalog whose display-order and reading-order tables are
+    /// populated at run time via [`Self::load_packed_table`] and [`Self::load_packed_reading`].
+    pub const fn on_demand_rtl(id: &'static str, name: &'static str) -> Self {
+        Self {
+            id,
+            name,
+            source: "",
+            packed_source: &[],
+            packed_table: &[],
+            on_demand: true,
+            needs_reading_table: true,
+            table: OnceLock::new(),
+            packed_reading: &[],
+            reading_table: OnceLock::new(),
+            messages: OnceLock::new(),
+            shown: OnceLock::new(),
+            label_ids: OnceLock::new(),
+            ids: OnceLock::new(),
+            id_values: OnceLock::new(),
             ids_fingerprint: OnceLock::new(),
         }
     }
@@ -179,14 +261,78 @@ impl Catalog {
         self
     }
 
+    /// Whether this catalog's data is already available (always `true` for embedded catalogs).
+    pub fn is_loaded(&self) -> bool {
+        if !self.on_demand {
+            return true;
+        }
+        self.table.get().is_some() && (!self.needs_reading_table || self.reading_table.get().is_some())
+    }
+
+    /// Whether an on-demand host should also fetch this catalog's reading-order table.
+    pub const fn needs_reading_table(&self) -> bool {
+        self.needs_reading_table
+    }
+
+    /// Inflate and install a zlib-compressed numbered table fetched at run time.
+    /// Rejects corrupt data or a table whose id fingerprint does not match the installed English
+    /// catalog without locking the slot.
+    pub fn load_packed_table(&self, packed: &[u8]) -> Result<(), String> {
+        let mut table = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(packed), &mut table)
+            .map_err(|error| format!("invalid packed {} message table: {error}", self.id))?;
+        if !numbered::table_matches(&table, english().ids_fingerprint()) {
+            return Err(format!("packed {} message table does not match the installed English catalog", self.id));
+        }
+        if self.table.set(table).is_ok() {
+            CATALOG_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Inflate and install a zlib-compressed reading-order numbered table fetched at run time.
+    /// Rejects corrupt data or a table whose id fingerprint does not match the installed English
+    /// catalog without locking the slot.
+    pub fn load_packed_reading(&self, packed: &[u8]) -> Result<(), String> {
+        let mut table = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(packed), &mut table)
+            .map_err(|error| format!("invalid packed {} reading message table: {error}", self.id))?;
+        if !numbered::table_matches(&table, english().ids_fingerprint()) {
+            return Err(format!("packed {} reading message table does not match the installed English catalog", self.id));
+        }
+        if self.reading_table.set(table).is_ok() {
+            CATALOG_REVISION.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// The messages in reading order, as the catalog holds them. An invalid catalog is logged and
     /// reads as empty.
     pub fn messages(&'static self) -> &'static Messages {
-        self.messages.get_or_init(|| match serde_json::from_str(if self.source.is_empty() { "{}" } else { self.source }) {
-            Ok(messages) => messages,
-            Err(error) => {
-                log::error!("invalid embedded {} message catalog: {error}", self.id);
-                Messages::new()
+        if self.on_demand {
+            return self.messages.get().unwrap_or_else(|| EMPTY_MESSAGES.get_or_init(Messages::new));
+        }
+        self.messages.get_or_init(|| {
+            let parsed = if !self.source.is_empty() {
+                serde_json::from_str(self.source)
+            } else if !self.packed_source.is_empty() {
+                let mut inflated = Vec::new();
+                match std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(self.packed_source), &mut inflated) {
+                    Ok(_) => serde_json::from_slice(&inflated),
+                    Err(error) => {
+                        log::error!("invalid packed {} message catalog: {error}", self.id);
+                        return Messages::new();
+                    }
+                }
+            } else {
+                Ok(Messages::new())
+            };
+            match parsed {
+                Ok(messages) => messages,
+                Err(error) => {
+                    log::error!("invalid embedded {} message catalog: {error}", self.id);
+                    Messages::new()
+                }
             }
         })
     }
@@ -243,11 +389,20 @@ impl Catalog {
     /// none. A table that does not inflate is logged and reads as empty, so its messages fall back
     /// to English.
     fn table(&'static self) -> &'static [u8] {
+        if self.on_demand {
+            return self.table.get().map_or(&[], Vec::as_slice);
+        }
         self.table.get_or_init(|| self.inflate(self.packed_table))
     }
 
     /// The table that holds the texts in reading order: the second one where there is one.
     fn reading_table(&'static self) -> &'static [u8] {
+        if self.on_demand {
+            if self.needs_reading_table {
+                return self.reading_table.get().map_or(&[], Vec::as_slice);
+            }
+            return self.table();
+        }
         if self.packed_reading.is_empty() {
             return self.table();
         }
@@ -271,6 +426,12 @@ impl Catalog {
     /// The id of `msg`, when it was numbered among this catalog's ids.
     fn id_of(&'static self, msg: Msg) -> Option<&'static str> {
         self.ids().get(msg.place_in(self.ids_fingerprint())?).copied()
+    }
+
+    /// O(1) message text of `msg` from `self.messages()` (aligned with `self.ids()`).
+    fn value_of(&'static self, msg: Msg) -> Option<&'static str> {
+        let idx = msg.place_in(self.ids_fingerprint())?;
+        self.id_values.get_or_init(|| self.messages().values().map(String::as_str).collect()).get(idx).copied()
     }
 
     /// The language's own name as the language list draws it.
@@ -355,6 +516,17 @@ fn same_catalogs(a: &[&Catalog], b: &[&Catalog]) -> bool {
 /// The installed catalogs, in the host's order (none before [`install`]).
 pub fn locales() -> &'static [&'static Catalog] {
     INSTALLED.get().map_or(&[], |installed| installed.locales)
+}
+
+/// Look up an installed catalog by id (case-insensitive, normalizing `_` and legacy `iw`).
+pub fn catalog(id: &str) -> Option<&'static Catalog> {
+    let id = normalize_legacy_id(id.trim()).replace('_', "-");
+    locales().iter().copied().find(|catalog| catalog.id.eq_ignore_ascii_case(&id))
+}
+
+/// Whether `id` names an installed on-demand catalog that has not finished loading yet.
+pub fn needs_loading(id: &str) -> bool {
+    catalog(id).is_some_and(|catalog| !catalog.is_loaded())
 }
 
 fn english() -> &'static Catalog {
@@ -511,6 +683,9 @@ impl Locale {
     /// This catalog's own text for `id`, as it is shown: from its table when it has one, else from
     /// its JSON. No fall back to English.
     fn own(self, id: &str) -> Option<&'static str> {
+        if self.0.on_demand {
+            return numbered::lookup(self.0.table(), Msg::of(id)?);
+        }
         if self.0.packed_table.is_empty() {
             return self.0.shown().get(id).map(String::as_str);
         }
@@ -524,7 +699,7 @@ impl Locale {
     /// language but a right-to-left one, so those need a second table ([`Catalog::with_reading`])
     /// or their JSON.
     pub fn reading(self, id: &str) -> Option<&'static str> {
-        if !self.0.source.is_empty() {
+        if !self.0.source.is_empty() || !self.0.packed_source.is_empty() {
             return self.0.messages().get(id).map(String::as_str);
         }
         numbered::lookup(self.0.reading_table(), Msg::of(id)?)
@@ -601,7 +776,18 @@ impl Locale {
     /// no table has, which reads as its id. A message numbered among other ids than the installed
     /// English catalog's, or read before any is installed, reads as the id the macro kept.
     pub fn message(self, msg: Msg) -> &'static str {
-        if let Some(text) = numbered::lookup(self.0.table(), msg).or_else(|| numbered::lookup(english().table(), msg)) {
+        if let Some(text) = numbered::lookup(self.0.table(), msg) {
+            return text;
+        }
+        if !self.0.packed_table.is_empty() || self.0.on_demand {
+            if let Some(text) = numbered::lookup(english().table(), msg).or_else(|| english().value_of(msg)) {
+                return text;
+            }
+        } else if self.0.id == ENGLISH_ID
+            && let Some(text) = self.0.value_of(msg)
+        {
+            return text;
+        } else if let Some(text) = numbered::lookup(english().table(), msg) {
             return text;
         }
         match english().id_of(msg) {
@@ -992,8 +1178,52 @@ mod tests {
         assert_eq!(ids.len(), ENGLISH.messages().len());
     }
 
-    /// `SHARED` lists every file of `locales/` once, sorted, each a catalogue of texts, so a host
-    /// merging it misses no language the shared crates have.
+    /// An on-demand catalog falls back to English before its packed bytes arrive (without locking
+    /// its slot), rejects corrupt or mismatched tables, and serves translations once loaded.
+    #[test]
+    fn an_on_demand_catalog_loads_at_runtime_without_poisoning() {
+        installed();
+        let catalog: &'static Catalog = Box::leak(Box::new(Catalog::on_demand("fr", "Français")));
+        let fr = Locale::new(catalog);
+        assert!(!catalog.is_loaded());
+        assert!(!catalog.needs_reading_table());
+        // Reading before load falls back to English without permanently locking the OnceLock.
+        assert_eq!(fr.text("ui.cancel"), "Cancel");
+        assert_eq!(fr.tr(Msg::of("ui.cancel").unwrap()), "Cancel");
+        assert_eq!(fr.reading("ui.cancel"), None);
+        // Corrupt bytes and a table with the wrong id fingerprint are refused without locking.
+        assert!(catalog.load_packed_table(b"not zlib").is_err());
+        let stale = numbered::encode(&["other.id"], |_| Some("Autre")).unwrap();
+        assert!(catalog.load_packed_table(deflated(&stale)).is_err());
+        assert!(!catalog.is_loaded());
+        // A valid packed table installs cleanly and bumps catalog_revision().
+        let rev_before = catalog_revision();
+        let table = numbered::encode(ENGLISH.ids(), |id| (id == "ui.cancel").then_some("Annuler")).unwrap();
+        catalog.load_packed_table(deflated(&table)).unwrap();
+        assert!(catalog.is_loaded());
+        assert!(catalog_revision() > rev_before);
+        assert_eq!(fr.text("ui.cancel"), "Annuler");
+        assert_eq!(fr.tr(Msg::of("ui.cancel").unwrap()), "Annuler");
+        assert_eq!(fr.reading("ui.cancel"), Some("Annuler"));
+        assert_eq!(fr.text("ui.open"), "Open");
+
+        // An RTL on-demand catalog needs both display-order and reading-order tables.
+        let rtl: &'static Catalog = Box::leak(Box::new(Catalog::on_demand_rtl("he", "עברית")));
+        assert!(rtl.needs_reading_table());
+        assert!(!rtl.is_loaded());
+        let rtl_table = numbered::encode(ENGLISH.ids(), |id| (id == "ui.cancel").then_some("ןולח לוטיב")).unwrap();
+        rtl.load_packed_table(deflated(&rtl_table)).unwrap();
+        assert!(!rtl.is_loaded(), "still waiting for reading-order table");
+        assert_eq!(Locale::new(rtl).reading("ui.cancel"), None);
+        let rtl_reading = numbered::encode(ENGLISH.ids(), |id| (id == "ui.cancel").then_some("ביטול חלון")).unwrap();
+        rtl.load_packed_reading(deflated(&rtl_reading)).unwrap();
+        assert!(rtl.is_loaded());
+        assert_eq!(Locale::new(rtl).tr(Msg::of("ui.cancel").unwrap()), "ןולח לוטיב");
+        assert_eq!(Locale::new(rtl).reading("ui.cancel"), Some("ביטול חלון"));
+    }
+
+    /// `SHARED_IDS` lists every file of `locales/` once, sorted, each a catalogue of texts, so a
+    /// host merging it misses no language the shared crates have.
     #[test]
     fn shared_lists_every_shared_catalogue() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
@@ -1003,12 +1233,13 @@ mod tests {
             .filter_map(|entry| entry.path().file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")).map(str::to_owned))
             .collect();
         files.sort();
-        let listed: Vec<String> = SHARED.iter().map(|(id, _)| (*id).to_owned()).collect();
+        let listed: Vec<String> = SHARED_IDS.iter().map(|id| (*id).to_owned()).collect();
         let mut sorted = listed.clone();
         sorted.sort();
-        assert_eq!(listed, sorted, "SHARED is sorted by language id");
-        assert_eq!(listed, files, "SHARED lists every file of locales/ and only those");
-        for (id, json) in SHARED {
+        assert_eq!(listed, sorted, "SHARED_IDS is sorted by language id");
+        assert_eq!(listed, files, "SHARED_IDS lists every file of locales/ and only those");
+        for &id in SHARED_IDS {
+            let json = shared_catalogue(id).unwrap_or_else(|| panic!("missing shared catalogue {id}"));
             let messages: Messages = serde_json::from_str(json).unwrap_or_else(|e| panic!("locales/{id}.json: {e}"));
             assert!(!messages.is_empty(), "locales/{id}.json has messages");
             assert_eq!(std::fs::read_to_string(dir.join(format!("{id}.json"))).unwrap().replace("\r\n", "\n"), json.replace("\r\n", "\n"));

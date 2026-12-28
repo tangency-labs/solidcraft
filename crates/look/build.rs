@@ -13,6 +13,10 @@ fn main() {
         eprintln!("themes: {e}");
         std::process::exit(1);
     }
+    if let Err(e) = compressed_fonts() {
+        eprintln!("fonts: {e}");
+        std::process::exit(1);
+    }
 }
 
 /// The SVG masters and aliases in `icons/design`, plus the colour crate's palette,
@@ -87,8 +91,11 @@ fn icon_data() -> Result<(), String> {
         }
     }
     let _ = writeln!(out, "pub const ACCENT_VARIANTS: &[(&str, usize, usize, [u8; 3], [u8; 3])] = &[{}];", variants.join(", "));
-    // The masters, by family.
-    let mut svgs = Vec::new();
+    // The masters, by family, deflated into one zlib stream so the web binary does not ship
+    // ~675 KB of raw SVG XML in `.data`.
+    use std::io::Write as _;
+    let mut svg_combined = Vec::new();
+    let mut svg_index = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     let svg_dir = root.join("svg");
     println!("cargo:rerun-if-changed={}", root.display());
@@ -104,10 +111,21 @@ fn icon_data() -> Result<(), String> {
             }
             let abs = f.canonicalize().map_err(|e| e.to_string())?;
             println!("cargo:rerun-if-changed={}", abs.display());
-            svgs.push(format!("({id:?}, {fam:?}, include_str!({:?}))", abs.display().to_string()));
+            let src = std::fs::read_to_string(&abs).map_err(|e| format!("{}: {e}", abs.display()))?;
+            let start = svg_combined.len();
+            svg_combined.extend_from_slice(src.as_bytes());
+            let end = svg_combined.len();
+            svg_index.push(format!("({id:?}, {fam:?}, {start}, {end})"));
         }
     }
-    let _ = writeln!(out, "pub const MASTERS: &[(&str, &str, &str)] = &[{}];", svgs.join(", "));
+    let out_dir_str = std::env::var("OUT_DIR").map_err(|e| e.to_string())?;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&svg_combined).map_err(|e| e.to_string())?;
+    let compressed_svgs = enc.finish().map_err(|e| e.to_string())?;
+    std::fs::write(std::path::Path::new(&out_dir_str).join("icon_masters.z"), compressed_svgs).map_err(|e| e.to_string())?;
+    let _ = writeln!(out, "pub const MASTERS: &[(&str, &str, &str)] = &[];");
+    let _ = writeln!(out, "pub const PACKED_MASTERS_DATA: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/icon_masters.z\"));");
+    let _ = writeln!(out, "pub const PACKED_MASTERS_INDEX: &[(&str, &str, usize, usize)] = &[{}];", svg_index.join(", "));
     let aliases = table("aliases.toml")?;
     let mut al = Vec::new();
     if let Some(t) = aliases.get("alias").and_then(toml::Value::as_table) {
@@ -167,18 +185,51 @@ fn builtin_themes() -> Result<(), String> {
         }
     }
     files.sort_by(|a, b| a.file_stem().cmp(&b.file_stem()));
-    let mut out = String::from("/// The theme files shipped with SolidCraft.\npub const BUILTIN: &[(&str, &str)] = &[\n");
+    use std::io::Write as _;
+    let mut combined = Vec::new();
+    let mut out = String::from(
+        "/// The theme files shipped with SolidCraft, deflated into one zlib stream.\npub const BUILTIN_PACKED_DATA: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/builtin_themes.z\"));\npub const BUILTIN_PACKED_INDEX: &[(&str, usize, usize)] = &[\n",
+    );
     for path in files {
         let id = path.file_stem().and_then(|s| s.to_str()).ok_or("theme file name is not UTF-8")?;
+        println!("cargo:rerun-if-changed={}", path.display());
         let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
         // Keep each file's provenance beside its generated entry, never in a shared header.
         let provenance = text
             .lines()
             .find(|line| line.trim_start().starts_with("\"provenance\":"))
             .ok_or_else(|| format!("{}: missing provenance", path.display()))?;
-        out += &format!("    ({id:?}, include_str!({:?})), // {}\n", path.display().to_string(), provenance.trim());
+        let start = combined.len();
+        combined.extend_from_slice(text.as_bytes());
+        let end = combined.len();
+        out += &format!("    ({id:?}, {start}, {end}), // {}\n", provenance.trim());
     }
     out += "];\n";
-    let dest = std::path::Path::new(&std::env::var("OUT_DIR").map_err(|e| e.to_string())?).join("builtin_themes.rs");
+    let out_dir = std::env::var("OUT_DIR").map_err(|e| e.to_string())?;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&combined).map_err(|e| e.to_string())?;
+    let compressed = enc.finish().map_err(|e| e.to_string())?;
+    std::fs::write(std::path::Path::new(&out_dir).join("builtin_themes.z"), compressed).map_err(|e| e.to_string())?;
+    let dest = std::path::Path::new(&out_dir).join("builtin_themes.rs");
     std::fs::write(dest, out).map_err(|e| e.to_string())
+}
+
+/// Deflate the bundled IBM Plex TTF faces so the web wasm embeds compressed bytes instead of
+/// ~670 KB of raw TrueType tables; inflated once at startup via `solidcraft_ui_text`.
+fn compressed_fonts() -> Result<(), String> {
+    use std::io::Write as _;
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").map_err(|e| e.to_string())?;
+    let out_dir = std::env::var("OUT_DIR").map_err(|e| e.to_string())?;
+    for (rel, out_name) in
+        [("fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf", "plex_sans.ttf.z"), ("fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf", "plex_mono.ttf.z")]
+    {
+        let src = std::path::Path::new(&manifest).join(rel);
+        println!("cargo:rerun-if-changed={}", src.display());
+        let raw = std::fs::read(&src).map_err(|e| format!("{}: {e}", src.display()))?;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(&raw).map_err(|e| e.to_string())?;
+        let z = enc.finish().map_err(|e| e.to_string())?;
+        std::fs::write(std::path::Path::new(&out_dir).join(out_name), z).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
