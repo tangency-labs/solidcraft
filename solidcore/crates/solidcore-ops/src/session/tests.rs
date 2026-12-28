@@ -1806,6 +1806,14 @@ fn an_internal_failure_of_a_second_try_is_the_answer() {
         run(|| Err(Error::Record("the second".into()))),
         Ok(())
     ));
+    let spent = || {
+        Err(Error::OutOfFuel {
+            op: "shell",
+            spent: 2,
+            limit: 1,
+        })
+    };
+    assert!(matches!(run(spent), Err(Error::OutOfFuel { .. })));
     let twice = settling_by(
         refused(),
         || Err(Error::Record("the second".into())),

@@ -202,7 +202,8 @@ impl Grouped {
         if let Some(known) = part.on.get() {
             return Ok(*known);
         }
-        let on = if self.face.crossed(part.uv) && self.trims.cross(k, part.uv)? {
+        let around = part.around();
+        let on = if self.face.crossed(around) && self.trims.cross(k, around)? {
             None
         } else {
             uv_classified(k, b, &self.face, part.uv, false)?

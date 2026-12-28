@@ -49,7 +49,7 @@
 //! [`HALVINGS`] halvings an end. A closed part shorter than the space between two sections can
 //! be missed: such a shell is refused as before.
 
-use super::cavity::material_at;
+use super::cavity::material_told;
 use super::p1::ignored_unless_defect;
 use super::p2::select_offset_faceuse;
 use crate::curve::curve::Curve;
@@ -1260,7 +1260,7 @@ pub(super) fn keeps_wall(
 }
 
 /// Whether every face of `source` that is not `open` lies outside `cavity`, whose boundary keeps
-/// clear of them all: the start of one of its edges is told ([`material_at`]). `false` for a cavity
+/// clear of them all: the start of one of its edges is told ([`material_told`]). `false` for a cavity
 /// that is not closed, for a point that is not told or told to be on the boundary, and for a face
 /// without an edge.
 fn outside(k: &Kernel, source: &Brep, cavity: &Brep, open: &[FaceId]) -> Result<bool> {
@@ -1278,7 +1278,7 @@ fn outside(k: &Kernel, source: &Brep, cavity: &Brep, open: &[FaceId]) -> Result<
                 break;
             }
         }
-        let held = at.map(|p| material_at(k, &mut hollow, zone, p));
+        let held = at.map(|p| material_told(k, &mut hollow, zone, p));
         if held.transpose()?.flatten() != Some(false) {
             return Ok(false);
         }

@@ -3772,7 +3772,7 @@ fn one_band(
         for (pair, boxes, along, room) in boxed {
             k.check_cancelled(OP)?;
             let proved = match apart(over(&pair), room)? {
-                Some(gap) => gap <= room || branch.over(boxes, along, gap)?,
+                Some(gap) => gap <= room || branch.over(k, boxes, along, gap)?,
                 None => false,
             };
             if !proved {

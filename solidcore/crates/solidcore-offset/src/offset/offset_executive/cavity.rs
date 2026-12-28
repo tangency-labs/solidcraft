@@ -18,7 +18,7 @@
 //! Not in the fork (solidcraft#32440): `solid_where_hollow`, points that every correct shell
 //! hollows, tried against the regions an inset keeps.
 
-use super::p1::{solve_original_brep_point, OriginalKeys};
+use super::p1::{ignored_unless_defect, solve_original_brep_point, OriginalKeys};
 use crate::error::offset::OffsetFailure;
 use crate::error::{ignored, EntityRef, Failure, Result, SM_ERR_NULL_POINTER};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -1040,14 +1040,26 @@ fn clear_of_walls(
 }
 
 /// Whether `p` lies in a material region of the classifier's body: `None` on its boundary, in a
-/// region the kernel is unsure of, or where the classification fails.
+/// region the kernel is unsure of, or where the classification fails, also by a defect.
 pub(in crate::offset) fn material_at(
     kernel: &Kernel,
     classifier: &mut BrepClassifier<'_, '_>,
     zone: f64,
     p: Point3,
 ) -> Result<Option<bool>> {
-    let Some(pc) = ignored(classifier.point_3d_classify(kernel, p, zone, true))? else {
+    ignored(material_told(kernel, classifier, zone, p)).map(Option::flatten)
+}
+
+/// [`material_at`], with a defect of the kernel as its own error, for a caller that refuses the shell
+/// where the point is not told and has to say why (#39522 review).
+pub(in crate::offset) fn material_told(
+    kernel: &Kernel,
+    classifier: &mut BrepClassifier<'_, '_>,
+    zone: f64,
+    p: Point3,
+) -> Result<Option<bool>> {
+    let Some(pc) = ignored_unless_defect(classifier.point_3d_classify(kernel, p, zone, true))?
+    else {
         return Ok(None);
     };
     let (PointClassType::Region, Some(EntityRef::Region(region))) = (pc.point_class(), pc.object())

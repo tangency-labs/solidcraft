@@ -815,7 +815,7 @@ impl FacePieces {
     /// Whether a part of a trim curve may meet the piece's rectangle ([`TrimPart::may_meet`]); so it
     /// counts where the parts are missing.
     fn trimmed_in(&self, p: &Piece) -> bool {
-        self.crossed(p.uv)
+        self.crossed(p.around())
     }
 
     /// The same of any rectangle of the parameters.

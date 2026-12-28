@@ -232,6 +232,14 @@ impl Part {
         Ok(Self::new(leaves.collect::<Result<_>>()?))
     }
 
+    /// The least rectangle that holds the parameters its pieces stand for ([`Piece::around`]).
+    pub(super) fn around(&self) -> [f64; 4] {
+        let all = self.leaves.iter().map(|l| l.piece.around());
+        all.fold(self.uv, |[a, b, c, d], [e, f, g, h]| {
+            [a.min(e), b.max(f), c.min(g), d.max(h)]
+        })
+    }
+
     fn new(leaves: Vec<Rc<Leaf>>) -> Option<Rc<Self>> {
         let hull = |[a, b, c, d]: [f64; 4], [e, f, g, h]: [f64; 4]| {
             [a.min(e), b.max(f), c.min(g), d.max(h)]
