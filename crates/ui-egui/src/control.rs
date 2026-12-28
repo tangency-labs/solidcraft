@@ -467,6 +467,9 @@ fn app_menu_dialog_intent(params: &Value) -> Option<&str> {
     let mut steps = batch.map_or(std::slice::from_ref(params), Vec::as_slice).iter();
     steps.find_map(|step| {
         let node = step.get("node")?.as_str()?;
+        if node.starts_with("app_menu/help/plugins/") {
+            return Some(node);
+        }
         let file = node.strip_prefix("app_menu/file/")?;
         let row = file.rsplit('/').next()?;
         (matches!(
@@ -3952,12 +3955,44 @@ pub(crate) mod tests {
     fn control_app_menu_refuses_dialogs_and_runs_the_described_help_action() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
+        let plugins = h.dir.join("plugins");
+        let package = plugins.join("menu-helper");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            json!({
+                "id":"menu-helper","name":"Menu helper","version":"1.0","capabilities":["commands@0.1"],
+                "runtime":{"module":"entry.wasm","commands":[],"entries":[{
+                    "name":"report","effect":"read",
+                    "input_schema":{"type":"object","properties":{},"x-solidcraft-dialog":false},
+                    "slots":[{"kind":"menu","name":"Help"}]
+                }]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(plugins);
+        crate::plugin_slots::invalidate(&mut h.app);
+        crate::plugin_slots::refresh(&mut h.app);
+        crate::plugin_slots::wait_for_discovery(&mut h.app);
         let description = h.call("ui.describe", json!({"module":"app_menu"}));
         assert_eq!(description["result"]["modules"][0]["role"], "app_menu");
         for path in ["app_menu/file/save_as", "app_menu/file/file.menu.export/file.menu.cad_2d/file.export_step"] {
             let reply = h.call("ui.intent", menu_intent(&description, path));
             assert!(reply["error"].as_str().is_some_and(|e| e.contains("use ui.start")), "{reply}");
             assert!(h.app.file_picker.is_none());
+        }
+        let plugin = menu_intent(&description, "app_menu/help/plugins/menu-helper.report");
+        let mut scoped = plugin.clone();
+        scoped["allow_paths"] = json!([std::env::temp_dir()]);
+        for intent in [plugin, scoped] {
+            let reply = h.call("ui.intent", intent);
+            assert!(
+                reply["error"].as_str().is_some_and(|e| e.contains("app_menu/help/plugins/menu-helper.report") && e.contains("use ui.start")),
+                "{reply}"
+            );
+            assert!(h.app.plugin_menu.dialogs.is_empty());
         }
         let reply = h.call_queued("ui.intent", menu_intent(&description, "app_menu/help/messages")).0;
         assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
