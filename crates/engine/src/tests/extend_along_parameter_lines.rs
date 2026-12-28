@@ -486,9 +486,10 @@ fn a_side_extends_after_another_step_moved_the_one_beside_it() {
 }
 
 /// Two sides of [`waved`] extended Curvature in separate steps, all of which 0.75.0 built (it met
-/// both at their middles, so its areas are not these). The first is moved all along; the later one
-/// is moved all along too, or at its middle only and says so. Either way the area is the one worked
-/// out apart from the kernel for that: the sheet out to the first side's offset (its points
+/// both at their middles, so its areas are not these). The first is moved all along, and so is the
+/// later one in three cases. The near side and the step of 16 are met at their middle only and say
+/// so. The near side is so because of #37096: with that fixed it is moved all along (13896.7652).
+/// The areas are worked out apart from the kernel: the sheet out to the first side's offset (its points
 /// geodesics by Runge-Kutta steps), and past the later side either to its offset or one step of the
 /// surface's parameter, the first side running on along its geodesic. The surface is the rows
 /// mirrored one by one, each join between two pieces written with one knot.
@@ -496,15 +497,15 @@ fn a_side_extends_after_another_step_moved_the_one_beside_it() {
 fn a_side_extends_curvature_after_another_step_moved_the_one_beside_it() {
     let (west, east) = ([0.0, 60.0, 0.0], [100.0, 60.0, 0.5]);
     let (near, far) = ([30.0, 0.0, 0.0], [30.0, 120.0, 10.0]);
-    // the distance, the sides, the area with the later side at its middle and all along
+    // the distance, the sides, whether the later one is met at its middle only, the area
     let cases = [
-        (5.0, [west, far], 14050.7206, 13952.8303),
-        (5.0, [west, near], 13952.3562, 13896.7652),
-        (5.0, [east, far], 14059.9492, 13961.4584),
-        (12.0, [east, far], 15913.956, 15833.973),
-        (16.0, [east, far], 16964.0568, 17029.5462),
+        (5.0, [west, far], false, 13952.8303),
+        (5.0, [west, near], true, 13952.3562),
+        (5.0, [east, far], false, 13961.4584),
+        (12.0, [east, far], false, 15833.973),
+        (16.0, [east, far], true, 16964.0568),
     ];
-    for (distance, sides, at_middle, all_along) in cases {
+    for (distance, sides, at_middle, want) in cases {
         let what = format!("{distance} {sides:?}");
         let mut s = waved();
         let mut said = [false; 2];
@@ -512,8 +513,7 @@ fn a_side_extends_curvature_after_another_step_moved_the_one_beside_it() {
             let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [side], "mode": "curvature", "distance": distance}));
             *said = reply["warning"].as_str().is_some_and(|w| w.contains("at its middle only"));
         }
-        assert!(!said[0], "{what}: the first side is moved all along");
-        let want = if said[1] { at_middle } else { all_along };
+        assert_eq!(said, [false, at_middle], "{what}: which sides are met at their middle only");
         let (area, edges, _) = shown(&mut s, "Sheet");
         assert_eq!(edges, 4, "{what}");
         assert!(rel(area, want) < 1e-4, "{what}: {area}, not {want}");
