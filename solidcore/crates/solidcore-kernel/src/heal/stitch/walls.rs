@@ -639,6 +639,12 @@ fn touch(
     Ok(false)
 }
 
+/// Whether the boxes `x` and `y` are further than `tolerance` apart.
+#[must_use]
+pub fn boxes_apart(x: &Extent3d, y: &Extent3d, tolerance: f64) -> bool {
+    x.are_disjoint(y, tolerance)
+}
+
 /// Whether box `inner` lies in box `outer`, `tolerance` over: a shell can lie in another only
 /// where its box does.
 #[must_use]

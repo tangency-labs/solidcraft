@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore::heal::stitch::parted::{
     face_pair, joined_smoothly, parted_seams, shared_edges, JoinFirst, PartedSeam, SharedEdge,
 };
-use solidcore::heal::stitch::walls::{box_within, filled_twice, shells_apart, Shells};
+use solidcore::heal::stitch::walls::{box_within, boxes_apart, filled_twice, shells_apart, Shells};
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::{calculate_bounding_box, BoundingBoxOptions, BrepQuery};
@@ -604,13 +604,16 @@ pub fn solids_that_cross(body: &Body) -> Result<Option<[f64; 3]>> {
         }
         for (i, (solid, around, _)) in solids.iter().enumerate() {
             for (j, (_, other, on)) in solids.iter().enumerate() {
-                if i == j || around.are_disjoint(other, tolerance) {
+                if i == j || boxes_apart(around, other, tolerance) {
                     continue;
                 }
                 let (mut within, mut out) = (None, false);
                 for (located, &p) in locate_points(k, solid, on).into_iter().zip(on) {
                     match located {
-                        Ok(Located::InRegion { material, .. }) if material == Some(true) => {
+                        Ok(Located::InRegion {
+                            material: Some(true),
+                            ..
+                        }) => {
                             within = Some(p);
                         }
                         Ok(Located::InRegion { .. }) => out = true,
