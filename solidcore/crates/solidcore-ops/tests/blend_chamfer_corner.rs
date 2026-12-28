@@ -4360,7 +4360,7 @@ fn a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on() {
 }
 
 /// A chamfer that fills past a wall's rim is built on the body with its walls carried on in a box,
-/// cut back to the planes the chamfer ends on. The top of a tab low on one of the edge's faces is
+/// cut back to the planes the chamfer ends on. A side of a tab low on one of the edge's faces is
 /// none: that face, and the chamfer on it, go on past it. The chamfer was cut off there.
 #[test]
 fn a_tab_beside_the_edge_does_not_end_a_chamfer_past_a_rim() {
@@ -4372,7 +4372,7 @@ fn a_tab_beside_the_edge_does_not_end_a_chamfer_past_a_rim() {
     for (low, high) in [
         ([0.0; 3], [5.0, 10.0, 15.0]),
         // a tab at the wall's end, from half a millimetre above the edge to one
-        ([0.0, 5.5, 15.0], [5.0, 6.0, 17.5]),
+        ([0.0, 5.5, 15.0], [5.0, 6.0, 17.0]),
     ] {
         let union = solidcore_ops::BooleanOp::Union;
         block = solidcore_ops::boolean::boolean(block, part(low, high), union)
@@ -4399,10 +4399,16 @@ fn a_tab_beside_the_edge_does_not_end_a_chamfer_past_a_rim() {
         })
         .collect();
     planes.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    // the edge's two ends and the wall's top
+    // the edge's two ends, the wall's top, and the tab's top, which all of the chamfer lies
+    // under; not the tab's sides, which cut it
     assert_eq!(
         planes,
-        [[0.0; 3], [0.0, 0.0, 15.0], [0.0, 10.0, 0.0]],
+        [
+            [0.0; 3],
+            [0.0, 0.0, 15.0],
+            [0.0, 0.0, 17.0],
+            [0.0, 10.0, 0.0]
+        ],
         "{:?}",
         plan.ends
     );
