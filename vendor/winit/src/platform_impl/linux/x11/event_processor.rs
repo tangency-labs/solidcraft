@@ -28,7 +28,9 @@ use crate::event_loop::ActiveEventLoop as RootAEL;
 use crate::keyboard::ModifiersState;
 use crate::platform_impl::common::xkb::{self, XkbState};
 use crate::platform_impl::platform::common::xkb::Context;
-use crate::platform_impl::platform::x11::ime::{ImeEvent, ImeEventReceiver, ImeRequest};
+use crate::platform_impl::platform::x11::ime::{
+    AskedByWindow, ImeEvent, ImeEventReceiver, ImeRequest,
+};
 use crate::platform_impl::platform::x11::ActiveEventLoop;
 use crate::platform_impl::platform::ActiveEventLoop as PlatformActiveEventLoop;
 use crate::platform_impl::x11::atoms::*;
@@ -41,6 +43,9 @@ use crate::platform_impl::x11::{
 /// The maximum amount of X modifiers to replay.
 pub const MAX_MOD_REPLAY_LEN: usize = 32;
 
+/// SolidCraft: Xlib's `QueuedAlready`: count the events it has read, without reading more.
+const QUEUED_ALREADY: c_int = 0;
+
 /// The X11 documentation states: "Keycodes lie in the inclusive range `[8, 255]`".
 const KEYCODE_OFFSET: u8 = 8;
 
@@ -48,6 +53,8 @@ pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
     pub ime_event_receiver: ImeEventReceiver,
+    /// SolidCraft: requests that wait until the input method has answered its keys.
+    pub ime_asked: AskedByWindow,
     pub randr_event_offset: u8,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
     pub xi2ext: ExtensionInformation,
@@ -79,29 +86,24 @@ impl EventProcessor {
     where
         F: FnMut(&RootAEL, Event<T>),
     {
+        // SolidCraft: what was asked since the last event, before a key of this one goes out.
+        if !self.is_ime_answer(xev) {
+            self.handle_ime_requests();
+        }
+
         self.process_xevent(xev, &mut callback);
 
-        let window_target = Self::window_target_mut(&mut self.target);
-
-        // Handle IME requests.
-        while let Ok(request) = self.ime_receiver.try_recv() {
-            let ime = match window_target.ime.as_mut() {
-                Some(ime) => ime,
-                None => continue,
-            };
-            let ime = ime.get_mut();
-            match request {
-                ImeRequest::Position(window_id, x, y) => {
-                    ime.send_xim_spot(window_id, x, y);
-                },
-                ImeRequest::Allow(window_id, allowed) => {
-                    ime.set_ime_allowed(window_id, allowed);
-                },
-            }
-        }
+        self.handle_ime_requests();
 
         // Drain IME events.
         while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
+            // SolidCraft: this composition was ended when input methods were turned off.
+            if matches!(event, ImeEvent::Start | ImeEvent::Update(..) | ImeEvent::End)
+                && self.drops_ime_text(window)
+            {
+                continue;
+            }
+
             let window_id = mkwid(window as xproto::Window);
             let event = match event {
                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
@@ -126,6 +128,87 @@ impl EventProcessor {
 
             callback(&self.target, Event::WindowEvent { window_id, event });
         }
+    }
+
+    /// SolidCraft: carry out what the application asked of the input method, unless it still has
+    /// keys to answer. Then a later event does it, and the answer is one.
+    fn handle_ime_requests(&mut self) {
+        while let Ok(request) = self.ime_receiver.try_recv() {
+            match request {
+                ImeRequest::Position(window, x, y) => {
+                    self.ime_asked.entry(window).or_default().spot = Some((x, y));
+                },
+                ImeRequest::Allow(window, allowed) => {
+                    self.ime_asked.entry(window).or_default().allow(allowed);
+                },
+            }
+        }
+
+        let windows: Vec<_> = self.ime_asked.keys().copied().collect();
+        for window in windows {
+            if !self.is_ime_free() {
+                return;
+            }
+            let Some(mut asked) = self.ime_asked.remove(&window) else { continue };
+            if let Some(allowed) = asked.allowed.take() {
+                if let Some(ime) = Self::window_target(&self.target).ime.as_ref() {
+                    ime.borrow_mut().set_ime_allowed(window, allowed, asked.ends_composition);
+                }
+                asked.ends_composition = false;
+                // The end of a composition can come with a last piece of text to answer.
+                if asked.spot.is_some() && !self.is_ime_free() {
+                    self.ime_asked.insert(window, asked);
+                    return;
+                }
+            }
+            if let Some((x, y)) = asked.spot {
+                if let Some(ime) = Self::window_target(&self.target).ime.as_ref() {
+                    ime.borrow_mut().send_xim_spot(window, x, y);
+                }
+            }
+        }
+    }
+
+    /// SolidCraft: whether the input method can answer a request: it has no key of ours, and we
+    /// have nothing of it still to handle.
+    fn is_ime_free(&self) -> bool {
+        let wt = Self::window_target(&self.target);
+        if !wt.ime.as_ref().is_none_or(|ime| ime.borrow().is_free()) {
+            return false;
+        }
+        // Its answers go to the front of the queue. With an event there, peeking does not wait.
+        let display = wt.xconn.display;
+        if unsafe { (wt.xconn.xlib.XEventsQueued)(display, QUEUED_ALREADY) } == 0 {
+            return true;
+        }
+        let mut next = std::mem::MaybeUninit::uninit();
+        unsafe { (wt.xconn.xlib.XPeekEvent)(display, next.as_mut_ptr()) };
+        !self.is_ime_answer(&unsafe { next.assume_init() })
+    }
+
+    /// SolidCraft: whether this may be the input method's answer to a key. Its reply only goes out
+    /// once the event is filtered, so nothing can be asked before that.
+    fn is_ime_answer(&self, xev: &XEvent) -> bool {
+        let event_type = xev.get_type();
+        if event_type != xlib::KeyPress && event_type != xlib::KeyRelease {
+            return false;
+        }
+        let xev: &XKeyEvent = xev.as_ref();
+        xev.keycode == 0
+            || self.active_window.is_some_and(|window| {
+                Self::window_target(&self.target).ime.as_ref().is_some_and(|ime| {
+                    ime.borrow()
+                        .context(window as XWindow)
+                        .is_some_and(|context| context.keys.is_out((xev.keycode, event_type)))
+                })
+            })
+    }
+
+    /// SolidCraft: whether text from the input method belongs to a composition that has ended.
+    fn drops_ime_text(&self, window: XWindow) -> bool {
+        Self::window_target(&self.target).ime.as_ref().is_some_and(|ime| {
+            ime.borrow().context(window).is_some_and(|context| context.drops_text())
+        })
     }
 
     /// XFilterEvent tells us when an event has been discarded by the input method.
@@ -161,7 +244,25 @@ impl EventProcessor {
                 .and_then(|ime| window.map(|window| ime.borrow().is_ime_allowed(window)))
                 .unwrap_or(false);
 
-            let filtered = forward_to_ime && self.filter_event(xev);
+            // SolidCraft: an event without a keycode is text from the input method, which waits
+            // for the reply that filtering it sends.
+            let keycode = AsRef::<XKeyEvent>::as_ref(&*xev).keycode;
+            let filtered = (forward_to_ime || keycode == 0) && self.filter_event(xev);
+
+            // SolidCraft: remember which keys the input method has.
+            let wt = Self::window_target(&self.target);
+            if let (Some(ime), Some(window)) = (wt.ime.as_ref(), window) {
+                if let Some(context) = ime.borrow_mut().context_mut(window) {
+                    if keycode == 0 {
+                        context.keys.text_came();
+                    } else if filtered {
+                        context.key_sent((keycode, event_type));
+                    } else {
+                        context.keys.returned((keycode, event_type));
+                    }
+                }
+            }
+
             if filtered {
                 let xev: &XKeyEvent = xev.as_ref();
                 if self.xmodmap.is_modifier(xev.keycode as u8) {
@@ -394,15 +495,6 @@ impl EventProcessor {
     /// Get the platform window target.
     pub fn window_target(window_target: &RootAEL) -> &ActiveEventLoop {
         match &window_target.p {
-            PlatformActiveEventLoop::X(target) => target,
-            #[cfg(wayland_platform)]
-            _ => unreachable!(),
-        }
-    }
-
-    /// Get the platform window target.
-    pub fn window_target_mut(window_target: &mut RootAEL) -> &mut ActiveEventLoop {
-        match &mut window_target.p {
             PlatformActiveEventLoop::X(target) => target,
             #[cfg(wayland_platform)]
             _ => unreachable!(),
@@ -1010,7 +1102,9 @@ impl EventProcessor {
             wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(window as XWindow))
         {
             let written = wt.xconn.lookup_utf8(ic, xev);
-            if !written.is_empty() {
+            // SolidCraft: text without a key that belongs to an ended composition is left out.
+            let dropped = keycode == 0 && self.drops_ime_text(window as XWindow);
+            if !written.is_empty() && !dropped {
                 let event = Event::WindowEvent {
                     window_id,
                     event: WindowEvent::Ime(Ime::Preedit(String::new(), None)),

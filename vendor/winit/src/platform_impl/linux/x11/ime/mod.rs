@@ -4,9 +4,11 @@ mod callbacks;
 mod context;
 mod inner;
 mod input_method;
+mod sent_keys;
 
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
+use std::time::Instant;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
@@ -16,6 +18,7 @@ use self::context::ImeContext;
 pub use self::context::ImeContextCreationError;
 use self::inner::{close_im, ImeInner};
 use self::input_method::PotentialInputMethods;
+pub use self::sent_keys::AskedByWindow;
 use super::{ffi, util, XConnection, XError};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -164,6 +167,7 @@ impl Ime {
     }
 
     pub fn focus(&mut self, window: ffi::Window) -> Result<bool, XError> {
+        self.inner.focused = Some(window);
         if self.is_destroyed() {
             return Ok(false);
         }
@@ -175,6 +179,9 @@ impl Ime {
     }
 
     pub fn unfocus(&mut self, window: ffi::Window) -> Result<bool, XError> {
+        if self.inner.focused == Some(window) {
+            self.inner.focused = None;
+        }
         if self.is_destroyed() {
             return Ok(false);
         }
@@ -194,13 +201,35 @@ impl Ime {
         }
     }
 
-    pub fn set_ime_allowed(&mut self, window: ffi::Window, allowed: bool) {
-        if self.is_destroyed() {
+    /// SolidCraft: `ends_composition` when input methods were off in between, even if they are to
+    /// stay on.
+    pub fn set_ime_allowed(&mut self, window: ffi::Window, allowed: bool, ends_composition: bool) {
+        // SolidCraft: the window may have closed since this was asked.
+        if self.is_destroyed() || !self.inner.contexts.contains_key(&window) {
             return;
         }
 
         if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
-            if allowed == context.is_allowed() {
+            let was_allowed = context.is_allowed();
+
+            // SolidCraft: turned on and off in place. A new context would lose the keys that the
+            // input method still has, and whether the user had it switched on.
+            if context.can_compose() {
+                let ends = was_allowed && (ends_composition || !allowed);
+                if ends {
+                    context.end_composition(&self.xconn);
+                }
+                context.allowed = allowed;
+                if ends {
+                    let _ = self.inner.event_sender.send((window, ImeEvent::Disabled));
+                }
+                if allowed && (ends || !was_allowed) {
+                    let _ = self.inner.event_sender.send((window, ImeEvent::Enabled));
+                }
+                return;
+            }
+
+            if allowed == was_allowed {
                 return;
             }
         }
@@ -210,6 +239,27 @@ impl Ime {
 
         // Create new context supporting IME input.
         let _ = self.create_context(window, allowed);
+
+        // SolidCraft: the window already has the keyboard, so no focus event follows.
+        if self.inner.focused == Some(window) {
+            let _ = self.focus(window);
+        }
+    }
+
+    /// SolidCraft: whether the input method can answer a request now (see [`sent_keys`]).
+    pub fn is_free(&self) -> bool {
+        let now = Instant::now();
+        self.inner.contexts.values().flatten().all(|context| context.keys.all_answered(now))
+    }
+
+    /// SolidCraft: the context of `window`.
+    pub fn context(&self, window: ffi::Window) -> Option<&ImeContext> {
+        self.inner.contexts.get(&window)?.as_ref()
+    }
+
+    /// SolidCraft: the context of `window`, to change.
+    pub fn context_mut(&mut self, window: ffi::Window) -> Option<&mut ImeContext> {
+        self.inner.contexts.get_mut(&window)?.as_mut()
     }
 
     pub fn is_ime_allowed(&self, window: ffi::Window) -> bool {

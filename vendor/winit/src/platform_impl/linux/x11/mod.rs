@@ -318,6 +318,7 @@ impl<T: 'static> EventLoop<T> {
             randr_event_offset,
             ime_receiver,
             ime_event_receiver,
+            ime_asked: Default::default(),
             xi2ext,
             xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
             xmodmap,

@@ -325,6 +325,18 @@ SolidCraft changes:
   to `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)` instead of skipping the work-area
   clamp and leaving the `WS_THICKFRAME` overhang in the client area. Test:
   `maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors`.
+- `src/platform_impl/linux/x11/ime/sent_keys.rs` (new), `ime/context.rs`, `ime/mod.rs`,
+  `ime/callbacks.rs`, `ime/inner.rs`, `event_processor.rs`, `mod.rs`: one X11 input context for as
+  long as its window lives, where winit destroyed it and made another at every
+  `set_ime_allowed`. That lost the keys which the input method (ibus, fcitx) still had, switched
+  the input method off, as each context has its own state, and left the new context without the
+  focus. Turning input methods off now ends the composition with `Xutf8ResetIC`, and text that
+  still comes from it is left out. libX11 waits for the answer to that request and to a new caret
+  place, and an input method that waits for our reply about a key never gives one, so both wait
+  for each other. `SentKeys` keeps the keys that are out, and requests wait until they are back
+  (300 ms for a key that the input method keeps). A context made while its window has the
+  keyboard gets the focus, also after the input method restarted (#37115). Tests:
+  `cargo test -p winit --lib -- sent_keys`.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 

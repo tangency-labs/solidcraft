@@ -56,3 +56,7 @@ changelog entry.
 - On Windows 11, a window that isn't maximized or fullscreen takes the rect `WM_DPICHANGED`
   suggests. SolidCraft: same behaviour as rust-windowing/winit#4341 (winit 0.31 only upstream),
   so a window moved to a monitor with another scale doesn't stay on the boundary.
+- On X11, `Window::set_ime_allowed` keeps the window's input context, and it and
+  `Window::set_ime_cursor_area` wait until the input method has given its keys back.
+  SolidCraft: keys were lost, input methods switched themselves off, and the window could hang
+  (#37115).
