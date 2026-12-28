@@ -47,11 +47,11 @@ impl Default for FilterBarGalleryState {
     }
 }
 
-const CORE_SCOPES: [(&str, &str); 5] = [("all", "All"), ("category", "Category"), ("owner", "Owner"), ("tags", "Tags"), ("status", "Status")];
+const CORE_SCOPES: &[(&str, &str)] = &[("all", "All"), ("category", "Category"), ("owner", "Owner"), ("tags", "Tags"), ("status", "Status")];
 
-const EXTRA_SCOPES: [(&str, &str); 2] = [("region", "Region"), ("updated", "Updated")];
+const EXTRA_SCOPES: &[(&str, &str)] = &[("region", "Region"), ("updated", "Updated")];
 
-const SAMPLE_SUGGESTIONS: [(&str, &str, &str); 12] = [
+const SAMPLE_SUGGESTIONS: &[(&str, &str, &str)] = &[
     ("audio-mixer", "Stereo bus controller", "Audio"),
     ("audio-routing", "Low-latency channel graph", "Audio"),
     ("telemetry-ingest", "Streaming event collector", "Telemetry"),
