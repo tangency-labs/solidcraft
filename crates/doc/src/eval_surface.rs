@@ -820,7 +820,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let ss = crate::eval::require_sketch(doc, st, c.sketch.0, "sketch")?;
                     let shown = crate::eval::sketch_from_body(doc, ss, &mb)?;
                     let in_space = crate::eval::sketch_splits_with_wires(st, c.sketch.0);
-                    let curves = curves_to_extend_to(&shown, &c.curves, in_space)?;
+                    let curves = curves_to_extend_to(&shown, c.curves.as_deref(), in_space)?;
                     kernel::extend_up_to_curve(sheet, &edges, curves, mode, *neighbours)?
                 }
             };
@@ -3706,13 +3706,26 @@ pub(super) fn curve_chains(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec<
 }
 
 /// The curves of `ss` a Surface Extend goes up to, each as its exact segments end to end: those
-/// named by `ids`, planar or in space; none named, its 3D curves with `in_space`, else every planar
-/// curve that is not construction geometry. A curve known only as points, or a spline the sketch
+/// named by `ids`, planar or in space; with `None`, its 3D curves with `in_space`, else every planar
+/// curve that is not construction geometry. An empty `ids` is refused: the curves named are gone, and
+/// the sketch's others are not what was picked. More than [`MAX_CHAIN_CURVES`] are refused before any
+/// is read, however they are given. A curve known only as points, or a spline the sketch
 /// gives only the lines between points on it of ([`solidcraft_sketch::Sketch::exact_segs`]), is
 /// refused: the new edge would not be the curve's.
-fn curves_to_extend_to(ss: &SolvedSketch, ids: &[String], in_space: bool) -> Result<Vec<Vec<kernel::PathSeg>>> {
-    if ids.len() > MAX_CHAIN_CURVES {
-        return Err(DocError::Invalid(format!("at most {MAX_CHAIN_CURVES} curves")));
+fn curves_to_extend_to(ss: &SolvedSketch, ids: Option<&[String]>, in_space: bool) -> Result<Vec<Vec<kernel::PathSeg>>> {
+    let count = match ids {
+        Some([]) => {
+            return Err(DocError::Invalid(format!(
+                "the curves of sketch `{}` it extended up to are gone: name the curves to extend up to now, or leave `curves` out for all of the sketch's",
+                ss.name
+            )));
+        }
+        Some(ids) => ids.len(),
+        None if in_space => ss.sketch.wires.len(),
+        None => ss.sketch.curves.iter().filter(|c| !c.construction).count(),
+    };
+    if count > MAX_CHAIN_CURVES {
+        return Err(DocError::Invalid(format!("a surface extends up to at most {MAX_CHAIN_CURVES} curves, not the {count} of sketch `{}`", ss.name)));
     }
     let planar = |i: usize| -> Result<Vec<kernel::PathSeg>> {
         let segs = match (ss.sketch.exact_segs(i), ss.sketch.curves.get(i)) {
@@ -3735,7 +3748,7 @@ fn curves_to_extend_to(ss: &SolvedSketch, ids: &[String], in_space: bool) -> Res
             })
         })
     };
-    let curves: Vec<Vec<kernel::PathSeg>> = if !ids.is_empty() {
+    let curves: Vec<Vec<kernel::PathSeg>> = if let Some(ids) = ids {
         ids.iter()
             .map(|id| match (ss.sketch.curve_index(id), ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
                 (Some(i), _) => planar(i),
@@ -4781,18 +4794,62 @@ mod tests {
                 ends: Default::default(),
             }
         };
-        let taken = |ss: &SolvedSketch, ids: &[&str]| {
-            curves_to_extend_to(ss, &ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(), false).map_err(|e| e.to_string())
+        let taken = |ss: &SolvedSketch, ids: Option<&[&str]>| {
+            let ids: Option<Vec<String>> = ids.map(|ids| ids.iter().map(|id| id.to_string()).collect());
+            curves_to_extend_to(ss, ids.as_deref(), false).map_err(|e| e.to_string())
         };
         let weighted = made(Some(vec![1.0, 2.0, 0.5, 1.0]), false);
-        for ids in [&["spline"][..], &[]] {
+        for ids in [Some(&["spline"][..]), None] {
             let e = taken(&weighted, ids).unwrap_err();
             assert!(e.contains("not supported yet: extending up to curve `spline`"), "{e}");
         }
-        assert_eq!(taken(&weighted, &["line"]).unwrap().len(), 1);
-        assert_eq!(taken(&made(Some(vec![1.0, 2.0, 0.5, 1.0]), true), &[]).unwrap().len(), 1);
-        let plain = taken(&made(None, false), &["spline"]).unwrap();
+        assert_eq!(taken(&weighted, Some(&["line"])).unwrap().len(), 1);
+        assert_eq!(taken(&made(Some(vec![1.0, 2.0, 0.5, 1.0]), true), None).unwrap().len(), 1);
+        let plain = taken(&made(None, false), Some(&["spline"])).unwrap();
         assert!(matches!(plain[0][..], [kernel::PathSeg::Curve { seg: Seg2::Cubic { .. }, .. }]), "{plain:?}");
+    }
+
+    /// All of a sketch's curves are at most 1000, as a list of them is, and only those that would be taken
+    /// count: with 1000 lines drawn end to end beside one construction line and one 3D line, all 1000 are
+    /// taken; one line more is refused with the count, 1001, though one of them can still be named. The
+    /// same of 3D lines, 1000 taken and 1001 refused, where the sketch's planar curves don't count.
+    #[test]
+    fn all_of_a_sketchs_curves_extended_up_to_are_counted_first() {
+        let line = |sketch: &mut solidcraft_sketch::Sketch, x: f64| {
+            let (a, b) = (sketch.add_point(Vec2::new(x, 0.0), None).unwrap(), sketch.add_point(Vec2::new(x + 1.0, 0.0), None).unwrap());
+            sketch.add_line_pts(a, b, None).unwrap()
+        };
+        let solved = |sketch: &solidcraft_sketch::Sketch| SolvedSketch {
+            feature: 1,
+            name: "S".into(),
+            plane: Plane::XY,
+            sketch: sketch.clone(),
+            report: solidcraft_sketch::solve(&mut solidcraft_sketch::Sketch::default()),
+            profiles: Vec::new(),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let space = |sketch: &mut solidcraft_sketch::Sketch, x: f64| {
+            sketch.add_drawn_wire(&[Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0)]).unwrap();
+        };
+        let mut sketch = solidcraft_sketch::Sketch::default();
+        let aside = line(&mut sketch, -5.0);
+        sketch.curves[aside].construction = true;
+        for i in 0..1000 {
+            line(&mut sketch, f64::from(i));
+        }
+        space(&mut sketch, 0.0);
+        assert_eq!(curves_to_extend_to(&solved(&sketch), None, false).unwrap().len(), 1000);
+        let last = line(&mut sketch, 1000.0);
+        let ss = solved(&sketch);
+        let e = curves_to_extend_to(&ss, None, false).unwrap_err().to_string();
+        assert!(e.contains("at most 1000 curves, not the 1001 of sketch `S`"), "{e}");
+        assert_eq!(curves_to_extend_to(&ss, Some(&[sketch.curves[last].id.clone()]), false).unwrap().len(), 1);
+        (1..1000).for_each(|i| space(&mut sketch, f64::from(i)));
+        assert_eq!(curves_to_extend_to(&solved(&sketch), None, true).unwrap().len(), 1000);
+        space(&mut sketch, 1000.0);
+        let e = curves_to_extend_to(&solved(&sketch), None, true).unwrap_err().to_string();
+        assert!(e.contains("not the 1001 of sketch `S`"), "{e}");
     }
 
     /// Lines drawn over two chords of a spline known only by points keep their corner: the spline

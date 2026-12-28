@@ -1999,7 +1999,17 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
             let sketch = sketch_id(s, o.get("sketch"), cmd, "up_to.sketch")?;
-            Some(ExtendTo::Curves(ExtendCurves { sketch: SketchId(sketch), curves: curve_ids(o.get("curves"), cmd, "up_to.curves")? }))
+            // Left out means all of the sketch's curves. An empty list names none, as is left when a Trim
+            // took the last named one away, and never means all.
+            let named = o.get("curves").is_some_and(|v| !v.is_null());
+            let curves = curve_ids(o.get("curves"), cmd, "up_to.curves")?;
+            if named && curves.is_empty() {
+                return Err(bad(
+                    cmd,
+                    "`up_to.curves` names no curve: name the curves to extend up to, or leave `curves` out for all of the sketch's",
+                ));
+            }
+            Some(ExtendTo::Curves(ExtendCurves { sketch: SketchId(sketch), curves: named.then_some(curves) }))
         }
         // A point (#34040): `{point}` with none of a plane's keys (a plane is read as one
         // whatever else it holds).

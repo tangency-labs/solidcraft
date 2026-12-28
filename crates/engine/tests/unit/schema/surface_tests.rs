@@ -454,6 +454,7 @@ fn surface_extend_and_trim_contracts_and_replies() {
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": "Sheet", "vertex": [5, 5, 0]}}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"sketch": "No such sketch"}}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"sketch": "No such sketch", "curves": 3}}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"sketch": 1, "curves": []}}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "bounds", "mode": "tangent"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "each_other"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0], [5, 10, 0]], "up_to": "each_other", "mode": "law"}),

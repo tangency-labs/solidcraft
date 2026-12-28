@@ -102,6 +102,7 @@ fn planar_curves_of_a_sketch_are_picked_by_id() {
     for (more, says) in [
         (json!({"up_to": {"sketch": "Curve", "curves": ["none"]}}), "curve `none`"),
         (json!({"up_to": {"sketch": "Curve", "curves": "low"}}), "must list curve ids"),
+        (json!({"up_to": {"sketch": "Curve", "curves": []}}), "names no curve"),
         (json!({"up_to": {"sketch": "Curve", "point": [1, 2, 3]}}), "not `point`"),
         (json!({"mode": "law"}), "not supported yet"),
     ] {
@@ -148,6 +149,92 @@ fn curves_named_follow_a_fillet_and_a_break_of_them() {
     as_it_should(&s, rounded, "the break undone");
     run(&mut s, "edit.undo", json!({}));
     as_it_should(&s, 550.0, "the fillet undone");
+}
+
+/// The curves the extension `id` is saved with, `None` for all of its sketch's.
+fn named(doc: &solidcraft_doc::Document, id: u64) -> Option<Vec<String>> {
+    match &doc.feature(id).unwrap().kind {
+        solidcraft_doc::FeatureKind::SurfaceExtend { up_to: Some(solidcraft_doc::ExtendTo::Curves(c)), .. } => c.curves.clone(),
+        kind => panic!("no extension up to curves: {kind:?}"),
+    }
+}
+
+/// The sheet and a sketch `Curve` with the spline `s1`, straight along x = 30 from y = -5 to 25, and the line
+/// `other` from (24, -5) to (34, 25), which crosses it at y = 13: the sheet up to `s1` is 30 · 20 = 600, and up to
+/// `other`, x = 29 half way along, 29 · 20 = 580.
+fn spline_and_line(s: &mut Session) {
+    sheet(s);
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+    let made = run(s, "sketch.spline.fit_point", json!({"points": [[30, -5], [30, 5], [30, 15], [30, 25]]}));
+    assert_eq!(made["curves"], json!(["s1"]));
+    run(s, "sketch.line", json!({"points": [[24, -5], [34, 25]], "ids": ["other"]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// One stroke of Trim takes both parts of the only curve named ([`spline_and_line`]), below and above the line
+/// that crosses it. The extension doesn't go to that line, 580, in its place: it fails and says that its curves
+/// are gone, also saved and opened, and with all of the sketch's curves asked for it goes there. Undo gives the
+/// curve and its 600 back.
+#[test]
+fn an_extension_whose_curves_are_all_trimmed_away_takes_no_other() {
+    let mut s = Session::default();
+    spline_and_line(&mut s);
+    let made = run(&mut s, "surface.extend", extend(json!({"up_to": {"sketch": "Curve", "curves": ["s1"]}})));
+    let id = made["feature"].as_u64().unwrap();
+    is(&s, 600.0, "up to the spline");
+    // Across the spline at y = 0, then round the line's upper end, and across the spline at y = 20.
+    let stroke = json!({"sketch": "Curve", "points": [[29, 0], [35, 0], [35, 30], [29, 30], [29, 20], [31, 20]]});
+    let trimmed = run(&mut s, "sketch.trim.path", stroke);
+    assert_eq!(trimmed["trimmed"].as_array().map(Vec::len), Some(2), "{trimmed}");
+    let gone = |s: &Session, what: &str| {
+        assert_eq!(named(&s.doc, id), Some(Vec::new()), "{what}: named, and none left");
+        let said = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+        assert!(said.contains("the curves of sketch `Curve` it extended up to are gone"), "{what}: {said:?}");
+        let got = area(s, "Sheet");
+        assert!((got - 400.0).abs() < 1e-6, "{what}: not extended, not {got}");
+    };
+    gone(&s, "trimmed");
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    gone(&opened, "opened");
+    run(&mut opened, "timeline.redefine", json!({"feature": id, "command": "surface.extend", "params": extend(json!({}))}));
+    assert_eq!(named(&opened.doc, id), None, "all of the sketch's");
+    is(&opened, 580.0, "up to the line, asked for");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(named(&s.doc, id), Some(vec!["s1".to_string()]));
+    assert!(s.model.result(id).unwrap().error.is_none(), "undone");
+    is(&s, 600.0, "undone");
+}
+
+/// The named curve deleted from the sketch ([`spline_and_line`]) stays named: the extension fails by its name,
+/// and doesn't go to the line that is left. Undo gives it back.
+#[test]
+fn an_extension_whose_curve_is_deleted_takes_no_other() {
+    let mut s = Session::default();
+    spline_and_line(&mut s);
+    let made = run(&mut s, "surface.extend", extend(json!({"up_to": {"sketch": "Curve", "curves": ["s1"]}})));
+    let id = made["feature"].as_u64().unwrap();
+    run(&mut s, "sketch.delete", json!({"sketch": "Curve", "entities": ["s1"]}));
+    assert_eq!(named(&s.doc, id), Some(vec!["s1".to_string()]));
+    let said = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+    assert!(said.contains("curve `s1` in sketch `Curve`"), "{said:?}");
+    is(&s, 400.0, "not extended");
+    run(&mut s, "edit.undo", json!({}));
+    is(&s, 600.0, "undone");
+}
+
+/// A design saved with no list of curves goes up to all of the sketch's, as it did, and is saved without one.
+#[test]
+fn an_extension_saved_with_no_list_of_curves_goes_up_to_all() {
+    let mut s = Session::default();
+    sheet(&mut s);
+    line_at_l(&mut s, 0.0);
+    let id = run(&mut s, "surface.extend", extend(json!({})))["feature"].as_u64().unwrap();
+    let curve = s.doc.features.iter().find(|f| f.name == "Curve").unwrap().id;
+    let saved = serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+    assert_eq!(saved["up_to"], json!({"curves": {"sketch": curve}}));
+    let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(named(&opened.doc, id), None);
+    is(&opened, 540.0, "opened");
 }
 
 /// `{origin, normal}` is a plane whatever else it holds, a sketch's name too, as before a curve could be given.

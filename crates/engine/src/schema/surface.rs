@@ -646,8 +646,9 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
             "curves": {
                 "type": ["array", "null"],
                 "items": {"type": "string"},
+                "minItems": 1,
                 "maxItems": 1000,
-                "description": "Ids of its curves, planar or 3D, that join end to end into one curve. Default: all of its planar curves but construction geometry, or, where it has none, all of its 3D curves."
+                "description": "Ids of its curves, planar or 3D, that join end to end into one curve. Left out: all of its planar curves but construction geometry, or, where it has none, all of its 3D curves."
             }
         },
         "required": ["sketch"],

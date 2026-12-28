@@ -2853,9 +2853,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     let at = solidcraft_engine::doc::apply_point(&saved(t.body.as_ref()), t.point.0);
                     extra.insert("up_to".into(), json!({"body": t.body, "vertex": pt(at)}));
                 }
-                // Curves of a sketch have no pick here either: kept as stored.
+                // Curves of a sketch have no pick here either: kept as stored, all of the sketch's as
+                // no list.
                 Some(ExtendTo::Curves(c)) => {
-                    extra.insert("up_to".into(), json!({"sketch": c.sketch.0, "curves": c.curves}));
+                    let up_to = match &c.curves {
+                        Some(curves) => json!({"sketch": c.sketch.0, "curves": curves}),
+                        None => json!({"sketch": c.sketch.0}),
+                    };
+                    extra.insert("up_to".into(), up_to);
                 }
                 _ => {}
             }
