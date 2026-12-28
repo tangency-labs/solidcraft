@@ -8,6 +8,7 @@ use std::sync::Arc;
 use solidcraft_kernel::scx::{NAME, ScxKernel};
 use solidcraft_kernel::{Body, ChamferSide, FilletTurn, held_kernel};
 use solidcraft_kernel_api::Vec3;
+use solidcraft_math::det::DetMath as _;
 
 fn on_scx(b: &Body) -> bool {
     b.held_body().is_some_and(|h| h.backend().0 == NAME)
@@ -117,7 +118,7 @@ fn too_large_is_refused() {
 fn two_rounds_too_large_to_roll_past_build_keeping_the_sides_far_edges() {
     use solidcraft_kernel::{FilletOverflow, fillet_overflow_scope};
     let c = 875.0_f64.sqrt();
-    let under = |u: f64| 0.5 * (u * (900.0 - u * u).sqrt() + 900.0 * (u / 30.0).asin());
+    let under = |u: f64| 0.5 * (u * (900.0 - u * u).sqrt() + 900.0 * (u / 30.0).det_asin());
     let taken = 20.0 * 30.0 - (under(c) - under(c - 20.0));
     let truth = BOX - 2.0 * 60.0 * taken;
     assert!((truth - 38_761.018_9).abs() < 1e-3, "{truth}");

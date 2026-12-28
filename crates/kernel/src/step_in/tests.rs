@@ -13072,7 +13072,7 @@ fn a_pipe_along_an_ellipse_says_how_near_it_is() {
     let steps = 256_u32;
     let speed = |i: u32| {
         let t = std::f64::consts::TAU * f64::from(i) / f64::from(steps);
-        (100.0 * t.sin() * t.sin() + 36.0 * t.cos() * t.cos()).sqrt()
+        (100.0 * t.det_sin() * t.det_sin() + 36.0 * t.det_cos() * t.det_cos()).sqrt()
     };
     let length = std::f64::consts::TAU / f64::from(steps) * (0..steps).map(speed).sum::<f64>();
     let (got, want) = (crate::measure(&imp.bodies[0].body).unwrap().volume, std::f64::consts::PI * length);
