@@ -3101,6 +3101,9 @@ fn a_review_is_saved_in_the_design_and_an_older_designs_contacts_are_accepted() 
 
 /// Bodies of more than a cubic metre (a design file takes numbers with a fraction only up to 1e9)
 /// that share more than one: the design opens again, with the review as it was.
+///
+/// Test change: a save on scx writes the kernel's stamp into the file and not into the open design,
+/// so the design is compared with its stamp added.
 #[test]
 fn a_review_of_bodies_of_cubic_metres_opens_again() {
     let dir = std::env::temp_dir().join(format!("solidcraft-clash-large-{}", std::process::id()));
@@ -3114,7 +3117,9 @@ fn a_review_of_bodies_of_cubic_metres_opens_again() {
     run(&mut s, "file.save", json!({"path": path}));
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path}));
-    assert_eq!(opened.doc.to_json(), s.doc.to_json());
+    let mut expected = s.doc.clone();
+    expected.kernel = solidcraft_doc::kernel_stamp::stamp(&s.model);
+    assert_eq!(opened.doc.to_json(), expected.to_json());
     let r = reviewed(&mut opened);
     assert_eq!(state(&r, "Tank", "Base"), "to_fix", "{r}");
     assert!((f(&r["overlaps"][0]["volume_mm3"]) / 2.002e9 - 1.0).abs() < 1e-9, "{r}");

@@ -611,7 +611,8 @@ fn renumber_edge(o: &mut solidcraft_kernel_api::history::EdgeOrigin, renumber: &
 /// natural extension grows the original's faces in place, so no face of `long` is the
 /// original's alone for [`stop_extension`] to keep; the stop starts instead from `long`'s
 /// boundary edges farthest back along `along`, which the extension did not cross. `None` for an
-/// extension part of which never meets the target. The history is over `[long]`.
+/// extension part of which never meets the target, and where only a corner lies farthest back.
+/// The history is over `[long]`.
 pub(crate) fn stop_extension_along(long: &Body, original: &Body, target: &Body, along: Vec3) -> Result<Option<Body>> {
     const NAME: &str = "the imprint of the body the surface extends up to";
     let _span = solidcraft_profile::span("kernel", "stop_extension_along");
@@ -630,6 +631,11 @@ pub(crate) fn stop_extension_along(long: &Body, original: &Body, target: &Body, 
         .filter(|e| ends(e).iter().all(|d| (d - level).abs() <= tol) && edge_middle(*e).is_some_and(|m| (m.dot(unit) - level).abs() <= tol))
         .map(|e| e.id())
         .collect();
+    // A corner is farthest back (a slanted side extended): no edge for the stop to start from. The
+    // caller asks which faces the extension meets first and stops it on those, checked.
+    if edges.is_empty() {
+        return Ok(None);
+    }
     let start = Start { edges: &edges, along: XVec3::new(unit.x, unit.y, unit.z) };
     let (o, t) = (original.scx()?, target.scx()?);
     match with_cx(|cx| scx_boolean::stop::stop_at_bodies(l, start, Reach::Extension { original: o }, &[t], cx)).map_err(|e| stop_error(NAME, e))? {

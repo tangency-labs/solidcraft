@@ -173,6 +173,33 @@ fn turned_over(then: [[f64; 2]; 2], now: [[f64; 2]; 2]) -> bool {
     then.into_iter().zip(now).any(|(then, now)| then != now && now == [-then[1], -then[0]])
 }
 
+/// Whether a step saved without its surface's parameter box (`made_on.domain`, so by solidcore) was
+/// made on `net` with u and v swapped. Solidcore swaps a reversed surface's u and v where scx runs
+/// one of them backwards, so what it saved as reversed (`same_sense` false) is not reversed on scx
+/// but transposed. Told only where the degrees and counts fit swapped and don't fit as they are,
+/// and neither parameter runs backwards now; any other such step is refused as reversed.
+fn saved_transposed(made_on: &EditFaceBase, net: &FaceNet, now: &NetNow) -> bool {
+    let swapped = |c: NetCounts| NetCounts { u: c.v, v: c.u };
+    made_on.domain.is_none()
+        && made_on.same_sense == Some(false)
+        && net.same_sense == Some(true)
+        && (made_on.degree, made_on.count) != (now.degree, now.count)
+        && (swapped(made_on.degree), swapped(made_on.count)) == (now.degree, now.count)
+        && net.domain.iter().all(|[start, _]| *start >= 0.0)
+}
+
+/// `field` with u and v swapped: the same displacement at the same point of the face.
+fn transposed(field: &EditField) -> EditField {
+    let EditField { degree, count, knots, vectors } = field;
+    let (rows, columns) = (count.u as usize, count.v as usize);
+    EditField {
+        degree: NetCounts { u: degree.v, v: degree.u },
+        count: NetCounts { u: count.v, v: count.u },
+        knots: crate::EditKnots { u: knots.v.clone(), v: knots.u.clone() },
+        vectors: (0..columns).flat_map(|j| (0..rows).filter_map(move |i| vectors.get(i * columns + j).copied())).collect(),
+    }
+}
+
 /// The kernel's refusal of the field as the design's error: stopped work is the kernel's, a net
 /// changed under a moved side says what changed ([`net_change`]), any other refusal keeps its code.
 fn refused(why: NetEditRefused, made_on: &EditFaceBase, field: &EditField, now: &NetNow) -> DocError {
@@ -199,7 +226,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     if let Some(why) = field_problem(field) {
         return Err(DocError::Invalid(format!("Edit Face: {why}")));
     }
-    let moves = driven_moves(vals, driven)?;
+    let mut moves = driven_moves(vals, driven)?;
     let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let fi = followed_face(body, &mb, face.0)?;
@@ -218,6 +245,17 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
         knots: None,
         rational: net.rational,
         untrims_whole: untrims_whole(&mb, &net),
+    };
+    let (swapped_field, swapped_base);
+    let (field, made_on) = if saved_transposed(made_on, &net, &now) {
+        for (at, _) in moves.iter_mut().flat_map(|m| &mut m.points) {
+            at.swap(0, 1);
+        }
+        swapped_field = transposed(field);
+        swapped_base = EditFaceBase { degree: swapped_field.degree, count: swapped_field.count, same_sense: net.same_sense, domain: None };
+        (&swapped_field, &swapped_base)
+    } else {
+        (field, made_on)
     };
     let turned = made_on.domain.is_some_and(|then| turned_over(then, net.domain))
         || made_on.same_sense.zip(net.same_sense).is_some_and(|(then, now)| then != now);
@@ -311,6 +349,29 @@ mod tests {
         assert!(turned_over(then, [[-1.0, 0.0], [-1.0, 0.0]]));
         assert!(!turned_over(then, [[0.0, 2.0], [-3.0, 0.0]]), "another size");
         assert!(!turned_over([[-1.0, 1.0]; 2], [[-1.0, 1.0]; 2]));
+    }
+
+    /// A field of 2 by 3 points, the one at (1, 0) moved by x and the one at (0, 2) by y: with u and
+    /// v swapped it is 3 by 2, the first at (0, 1) and the second at (2, 0). Swapped twice it is
+    /// itself.
+    #[test]
+    fn a_transposed_field_moves_the_same_points() {
+        let mut vectors = vec![[0.0; 3]; 6];
+        vectors[3] = [1.0, 0.0, 0.0];
+        vectors[2] = [0.0, 1.0, 0.0];
+        let field = EditField {
+            degree: NetCounts { u: 1, v: 2 },
+            count: NetCounts { u: 2, v: 3 },
+            knots: crate::EditKnots { u: vec![0.0, 0.0, 1.0, 1.0], v: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0] },
+            vectors,
+        };
+        let swapped = transposed(&field);
+        assert_eq!((swapped.degree, swapped.count), (NetCounts { u: 2, v: 1 }, NetCounts { u: 3, v: 2 }));
+        assert_eq!((&swapped.knots.u, &swapped.knots.v), (&field.knots.v, &field.knots.u));
+        let moved = |i: usize, j: usize| swapped.vectors[i * 2 + j];
+        assert_eq!((moved(0, 1), moved(2, 0)), ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+        assert_eq!(swapped.vectors.iter().filter(|v| **v != [0.0; 3]).count(), 2);
+        assert_eq!(transposed(&swapped), field);
     }
 
     /// The ways an Edit Face can't follow its face each say what changed.

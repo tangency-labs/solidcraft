@@ -370,7 +370,16 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             fitted_pieces(body, face, at, plane, regions, &prisms, Some((start, end)), &slab, place)
         };
         let whole = || {
-            let sheet = solidcraft_kernel::surfaces::offset_faces(body, &[face], lo, (body.size() * 1e-7).max(1e-7))?;
+            let offset = |by: f64| solidcraft_kernel::surfaces::offset_faces(body, &[face], by, (body.size() * 1e-7).max(1e-7));
+            let sheet = offset(lo)?;
+            // A face that closes on itself (a whole sphere or torus, #23220) has a closed shell for
+            // its offset, which scx doesn't thicken: the slab is what lies between its two offsets.
+            let inner = solidcraft_kernel::surfaces::fill_closed_shells(&sheet)?;
+            if !inner.is_surface() {
+                let outer = solidcraft_kernel::surfaces::fill_closed_shells(&offset(hi)?)?;
+                let between = solidcraft_kernel::boolean(&outer, &inner, solidcraft_kernel::BoolOp::Cut)?;
+                return projected(between.ok_or_else(|| refuse("slab"))?);
+            }
             projected(solidcraft_kernel::thicken(&sheet, hi - lo, false)?)
         };
         // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read as a

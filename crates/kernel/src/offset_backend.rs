@@ -820,12 +820,49 @@ pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, 
     let _span = solidcraft_profile::span("kernel", "transform_face");
     b.require_brep(NAME)?;
     let chosen = b.face_within(at, exact_pick_reach(b))?.ok_or_else(|| KernelError::Invalid(format!("no face at {at}")))?;
-    let made = transform_numbered(b, chosen, translate, origin, axis, angle)?;
+    let made = match transform_numbered(b, chosen, translate, origin, axis, angle) {
+        // Neighbours in several pieces on one surface can't follow a move that uses up a wall
+        // between them, though the whole faces can (#41723): the body is healed first, as for
+        // Offset Face. What moves without it is as it was, and the first refusal stands where the
+        // healed body is no other or is refused too.
+        Err(refusal) => {
+            let whole = if crate::blend::cancelled() { None } else { transform_healed(b, at, chosen, translate, origin, axis, angle)? };
+            whole.ok_or(refusal)?
+        }
+        Ok(made) => made,
+    };
     if angle == 0.0 {
         // Moved the same way, a face that lies on this one goes into its own solid where this goes out.
         one_meant(NAME, b, &[chosen], &[at], &made, |second| transform_numbered(b, second, translate, origin, axis, angle))?;
     }
     Ok(made)
+}
+
+/// [`transform_face`] on `b` healed ([`crate::boolean_record::healed`]), its history over `b`.
+/// `None` where healing joins no faces, where it joins the picked face `chosen` to another (more
+/// than the picked face would move), and where the healed body is refused.
+///
+/// # Errors
+/// The healing's; stopped work.
+fn transform_healed(b: &Body, at: Vec3, chosen: usize, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Option<Body>> {
+    use crate::history::FaceOrigin;
+    let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
+    if healed.face_count() == b.face_count() {
+        return Ok(None);
+    }
+    let Some(face) = healed.face_within(at, exact_pick_reach(&healed))? else { return Ok(None) };
+    let alone = healed
+        .history()
+        .and_then(|h| h.faces.get(face))
+        .is_some_and(|f| matches!(f.origins.as_slice(), [FaceOrigin::Face { operand: 0, face }] if *face == chosen));
+    if !alone {
+        return Ok(None);
+    }
+    match transform_numbered(&healed, face, translate, origin, axis, angle) {
+        Ok(moved) => Ok(Some(crate::record::after(moved, &healed, &crate::record::counts(&[b])).inherit_split_lines(&[b]))),
+        Err(e) if crate::blend::cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// [`transform_face`] of the face numbered `chosen` in `b`'s face order.

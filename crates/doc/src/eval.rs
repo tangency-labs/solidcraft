@@ -20115,10 +20115,7 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
     if let [_] = st.bodies.as_slice() {
         return Ok(0);
     }
-    // A pick within a body's resolution of its box is in it: scx measures the tight box within
-    // its search tolerance, so a point on two bodies touching flush may land a hair outside one
-    // box and not the other (round 25, 98648a4369); such bodies tie, and the tie goes below.
-    let gaps: Vec<f64> = st.bodies.iter().map(|b| Some(box_dist(b, *p)).filter(|d| *d > b.body.tolerance()).unwrap_or(0.0)).collect();
+    let gaps: Vec<f64> = st.bodies.iter().map(|b| pick_box_gap(b, *p)).collect();
     let least = gaps.iter().copied().min_by(f64::total_cmp).ok_or_else(|| DocError::Invalid("there is no body".into()))?;
     if st.first_box_pick {
         return gaps.iter().position(|&gap| gap == least).ok_or_else(|| DocError::Invalid("there is no body".into()));
@@ -20133,6 +20130,33 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
     tied.sort_by(|a, b| a.1.total_cmp(&b.1));
     let tied: Vec<usize> = tied.into_iter().map(|(i, _)| i).collect();
     nearest_surface(st, &tied, *p, least).ok_or_else(|| DocError::Invalid("there is no body".into()))
+}
+
+/// How far `p` is from body `b`'s box, for telling whose pick it is. scx measures a curved body's
+/// tight box within its search tolerance, so a point on two bodies touching flush may land a hair
+/// outside one box and not the other: a gap within the body's resolution is none, and such bodies
+/// tie. A side of the box a vertex lies on is exact, and a gap past one stays, however small: a
+/// saved pick may tell two bodies apart by it (#37153).
+fn pick_box_gap(b: &ModelBody, p: Vec3) -> f64 {
+    let gap = box_dist(b, p);
+    if gap == 0.0 || gap > b.body.tolerance() {
+        return gap;
+    }
+    let (Ok(tight), corners) = (b.body.exact_bounds(), more::vertex_box(&b.body)) else { return gap };
+    if corners.is_empty() {
+        return 0.0;
+    }
+    let rounding = 1e-12 * (1.0 + b.body.size() + p.len());
+    let past_a_vertex = [
+        (p.x, tight.min.x, tight.max.x, corners.min.x, corners.max.x),
+        (p.y, tight.min.y, tight.max.y, corners.min.y, corners.max.y),
+        (p.z, tight.min.z, tight.max.z, corners.min.z, corners.max.z),
+    ]
+    .into_iter()
+    .any(|(at, low, high, first, last)| {
+        (low - at > rounding && (low - first).abs() <= rounding) || (at - high > rounding && (high - last).abs() <= rounding)
+    });
+    if past_a_vertex { gap } else { 0.0 }
 }
 
 /// Of the bodies `tied` (indices into the model's bodies), whose boxes lie as near `p` (by

@@ -78,6 +78,7 @@ crates/engine/src/cmd/browser.rs::body_repair_covers_bad_gap_and_unlocks_boolean
 crates/engine/src/cmd/browser.rs::body_repair_partial_keeps_warning_and_needs_repair_until_resolved D11 on solidcore the part failed the check
 crates/engine/src/cmd/browser.rs::repair_part_patches_a_six_sided_hole_of_spline_edges unknown scx fills the hole with one patch where main puts one to each corner; closed, and the volume held as before
 crates/engine/src/cmd/browser.rs::split_pieces_are_renamed_on_their_own D34 renaming the split body renamed it alone, and the other piece kept Top (1)
+crates/engine/src/cmd/clearance_tests.rs::a_review_of_bodies_of_cubic_metres_opens_again unknown a save writes the kernel's stamp into the file and not into the open design
 crates/engine/src/cmd/component_clone_tests.rs::a_copied_import_that_needs_repair_is_the_same_body D153 scx models on main's block as read, so the part is one scx's check fails (a pocket beside its face, LoopNotNested)
 crates/engine/src/cmd/component_link.rs::linked_design_preserves_needs_repair_defects_on_insert_update_and_reload D11 on solidcore the part failed the check, so the link carried its needs_repair defect and warning until...
 crates/engine/src/cmd/component_link.rs::linked_design_preserves_partial_repair_needs_repair_across_insert_update_and_reload D11 on solidcore both parts failed the check
@@ -184,6 +185,7 @@ crates/engine/src/cmd/surface.rs::a_large_patch_saved_by_0_64_0_is_made_again_an
 crates/engine/src/cmd/surface.rs::extend_at_the_middle_only_says_why_the_offset_is_too_far unknown scx's reason is the true one (ruling 2026-12-23): 20 mm towards a centre 10 mm away folds over itself
 crates/engine/src/cmd/surface.rs::extend_both_sloping_tops_of_two_whole_box_flat_walls D124 each top moves exactly the 5 typed, so the walls end at different heights and the crease has a step
 crates/engine/src/cmd/surface.rs::extend_refuses_a_face_that_must_move_on_with_a_second_pick D124 no edge moves on past the 5 typed, so nothing refuses; areas and step derived
+crates/engine/src/cmd/surface_analysis.rs::a_plate_with_a_hole_is_as_thick_at_every_angle unknown 233 is the number of points of solidcore's display mesh; every angle measures the same points
 crates/engine/src/cmd/surface_boundary_tests.rs::a_network_of_curves_that_run_past_saved_by_0_71_0_opens_live D180 the kept body stays, one undo step from the rebuilt one
 crates/engine/src/kernel_case_tests.rs::wall PF5383 the refused fillet was the two top edges of a 30 x 2 x 10 wall at R1.5, which rule B builds as the two...
 crates/engine/src/plugin/tests.rs::nested_plugin_edits_save_their_current_token_without_retagging_at_acceptance D10 a save here stamps the design with scx's route (owner ruling 2026-12-09
@@ -259,6 +261,7 @@ crates/engine/src/tests/fillet_cone_run_out_saved.rs::a_shell_over_a_slight_dip_
 crates/engine/src/tests/fillet_cone_run_out_saved.rs::a_variable_round_is_split_at_a_slight_law_corner_or_built_as_0_69_0_built_it unknown the first row has the ball's own face at the law's corner, nine faces
 crates/engine/src/tests/fillet_cone_run_out_saved.rs::a_variable_round_with_a_slight_law_corner_saved_by_0_69_0_is_rebuilt_split_there D97 the saved round is measured as the balls' surface it holds, the volume integrated from the sizes; the rebuild is said to be unverified
 crates/engine/src/tests/fillet_ends_on_round_saved.rs::a_fillet_that_ends_on_a_round_saved_by_0_70_0_opens_as_saved_and_rebuilds_with_one_cylinder D97 proved the same solid, so the rebuild is shown with nothing said
+crates/engine/src/tests/fillet_ends_on_round_saved.rs::an_inside_corner_s_round_saved_by_0_73_0_is_built_again_with_the_plate_s_tolerance unknown the saved edges' tolerances are solidcore's own; at most the round's four edges are loose when built again
 crates/engine/src/tests/fillet_ends_on_round_saved.rs::strips_on_edges_the_spline_face_split_saved_by_0_70_0_open_as_saved D97 the block is proved the same solid; the two strips are said as before
 crates/engine/src/tests/fillet_inside_out_saved.rs::a_fillet_0_69_0_ran_through_itself_is_refused_when_its_design_is_opened D39+PF3326 the two rounds were refused; they meet in a ridge and leave the derived 276.822
 crates/engine/src/tests/fillet_inside_out_saved.rs::a_fillet_0_69_0_turned_inside_out_is_refused_when_its_design_is_opened D39+PF3326 scx's reason is the true one (ruling 2026-12-23): the body is turned inside out; the two rounds were refused, and now leave the derived 4062.799

@@ -3735,8 +3735,13 @@ mod tests {
     fn a_plate_with_a_hole_is_as_thick_at_every_angle() {
         let hole = [("solid.hole", json!({"position": [10, 10, 5], "diameter": 6}))];
         let angles = (1..=90).chain((100..360).step_by(10));
+        // Test change: main asks for 233 points, the count on solidcore's display mesh. scx's mesh has
+        // its own count; what holds on either is that every angle measures the same points.
+        let mut upright = None;
         for (at, measured, below, thinnest) in turned_thicknesses(&hole, &[[1, 0, 0], [0, 1, 0]], angles) {
-            assert!(measured == 233 && below == 0 && (thinnest - 5.0).abs() < 1e-9, "{at}: {measured} measured, {below} below, {thinnest}");
+            let points = *upright.get_or_insert(measured);
+            assert!(points > 0 && measured == points, "{at}: {measured} measured, {points} upright");
+            assert!(below == 0 && (thinnest - 5.0).abs() < 1e-9, "{at}: {below} below, {thinnest}");
         }
     }
 
