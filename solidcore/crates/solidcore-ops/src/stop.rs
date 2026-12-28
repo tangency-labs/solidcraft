@@ -20,6 +20,7 @@
 
 use std::collections::BTreeSet;
 
+use cad_geom::disjoint::{join_least, root};
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::{
     edgeuse_binormal_away_from, unit_direction, vertex_match_tolerance,
@@ -174,17 +175,21 @@ pub fn stop_at_bodies(
 /// extended across, cut where it first runs into `body`: the body's faces exactly as they are,
 /// bounded where they end and never extended (the kernel's imprint). `original` is the surface
 /// before it was extended, and `inside` points inside its faces: the pieces kept are those
-/// joined to them without crossing an edge the body cut.
+/// joined to them without crossing an edge the body cut. `moved` are the edges of `long` (by its
+/// record order) the caller knows to be edges of `original` moved out, none where it can't tell.
 ///
 /// `None` when part of the extension never meets the body: its far end (a boundary edge of
-/// `long` that continues none of `original`'s) is joined to the surface, or the body cuts
-/// nothing.
+/// `long` that continues none of `original`'s, or one of `moved`) is joined to the surface, or the
+/// body cuts nothing.
 ///
 /// Each kept piece must lie on the surface's side of every cut edge bounding it: the kernel's
 /// binormal of the edge use, into the piece, never leads away from the original surface's point
 /// nearest the edge there (sampled along the edge). A piece that runs on past a side of the body
 /// is refused, as [`stop_at_bodies`] refuses it, and so is a body that cuts the original surface
 /// itself. The bodies are unchanged.
+/// With one extended start edge and a far boundary, every discarded component must reach that
+/// boundary without crossing the kept surface: the surface must not go around a bounded
+/// contact and continue behind it, even where a fold turns its binormal toward the start.
 ///
 /// # Errors
 /// - [`Error::Argument`]: no point inside, more than [`MAX_STARTS`] of them, or a coordinate that
@@ -197,6 +202,7 @@ pub fn stop_at_bodies(
 pub fn stop_extension(
     long: &Body,
     order: &Order,
+    moved: &BTreeSet<usize>,
     original: &Body,
     inside: &[[f64; 3]],
     body: &Body,
@@ -215,7 +221,11 @@ pub fn stop_extension(
     );
     provenance::take::<Piece>()?;
     let (cur, mapped) = long.copy_with_order(order)?;
-    let (far, starts) = far_and_starts(&cur, &mapped, original, &before, &border, accept)?;
+    let moved = moved
+        .iter()
+        .map(|&e| order::edge(&mapped, e))
+        .collect::<Result<Vec<_>>>()?;
+    let (far, starts) = far_and_starts(&cur, &mapped, &moved, original, &before, &border, accept)?;
     tag(&cur, &mapped, &far)?;
     let Some(cur) = imprinted(cur, &[body])? else {
         return Ok(None);
@@ -232,6 +242,11 @@ pub fn stop_extension(
     });
     if reached {
         return Ok(None);
+    }
+    // A single growth front has one discarded tail. With opposing growth fronts a
+    // discarded band between them can instead be a valid stop for both fronts.
+    if starts.all.len() == 1 && far.iter().any(|f| *f) {
+        runs_around(&record, &kept, &cut, &far)?;
     }
     let feet = face_cut_feet(
         &cur,
@@ -310,7 +325,7 @@ pub fn faces_met_first(
     );
     provenance::take::<Piece>()?;
     let (cur, mapped) = long.copy_with_order(order)?;
-    let (far, starts) = far_and_starts(&cur, &mapped, original, &before, &border, accept)?;
+    let (far, starts) = far_and_starts(&cur, &mapped, &[], original, &before, &border, accept)?;
     tag(&cur, &mapped, &far)?;
     let Some(cur) = imprinted_by(cur, &[body], imprint_edges)? else {
         return Ok(Vec::new());
@@ -485,9 +500,13 @@ struct Starts {
 /// far, through no middle and no corner. Elsewhere it stays far: the far meridian of a sphere's
 /// lune runs from pole to pole, and a cone patch's far ruling leaves its apex for the continued
 /// rim, which holds a middle.
+///
+/// An edge the caller knows was moved out (`moved`) is plainly far whatever it runs through: a side
+/// that ends on the side beside it can end on that side's middle, or at its other corner.
 fn far_and_starts(
     long: &Body,
     mapped: &Order,
+    moved: &[EdgeId],
     original: &Body,
     before: &Record,
     border: &Order,
@@ -527,9 +546,16 @@ fn far_and_starts(
         Ok(false)
     };
     let mut orig_kept = vec![false; orig_open.len()];
-    // The boundary edges holding no middle, each with whether it passes through a corner.
+    // The boundary edges moved or holding no middle, each with whether it may be a side for passing
+    // through a corner.
     let mut open = Vec::new();
     for &i in &long_open {
+        // An edge moved out keeps none of the original's, also where it ends on a middle.
+        if moved.contains(&order::edge(&order, i)?) {
+            let vertices = record.edges.get(i).map_or([0, 0], |e| e.vertices);
+            open.push((i, vertices, false));
+            continue;
+        }
         let mut holds_middle = false;
         for (slot, &(_, m)) in orig_kept.iter_mut().zip(&orig_open) {
             if on_long_edge(i, m)? {
@@ -686,14 +712,6 @@ fn taken(cur: Body, rorder: &Order, kept: &[bool]) -> Result<Stopped> {
     Ok(Stopped { record, from })
 }
 
-/// The region face `i` belongs to: the root of its chain in `parent` (union-find).
-fn root(parent: &[usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i).filter(|p| **p != i) {
-        i = p;
-    }
-    i
-}
-
 /// Which record faces of the imprinted walls `cur` (record `record`, the edges a body cut
 /// `cut`) are kept: the regions, faces joined across edges no body cut, that hold a vertex at
 /// one of `starts`.
@@ -703,7 +721,7 @@ fn kept_regions(
     cut: &[bool],
     starts: &[[f64; 3]],
 ) -> Result<Vec<bool>> {
-    let parent = joined(record, cut);
+    let mut parent = joined(record, cut);
     let (lo, hi) = cur.bounds()?;
     let size = box_max_distance_to_point(lo, hi, lo)?;
     let accept = vertex_match_tolerance(largest_tolerance(record), size);
@@ -725,7 +743,7 @@ fn kept_regions(
             .iter()
             .any(|v| at_start.get(*v as usize).copied().unwrap_or(false))
         {
-            wanted.extend(edge.uses.iter().map(|u| root(&parent, u.face as usize)));
+            wanted.extend(edge.uses.iter().map(|u| root(&mut parent, u.face as usize)));
         }
     }
     if wanted.is_empty() {
@@ -734,7 +752,7 @@ fn kept_regions(
         ));
     }
     Ok((0..parent.len())
-        .map(|f| wanted.contains(&root(&parent, f)))
+        .map(|f| wanted.contains(&root(&mut parent, f)))
         .collect())
 }
 
@@ -751,10 +769,7 @@ fn joined(record: &Record, cut: &[bool]) -> Vec<usize> {
             let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
                 continue;
             };
-            let (a, b) = (root(&parent, a), root(&parent, b));
-            if let Some(slot) = parent.get_mut(a.max(b)) {
-                *slot = a.min(b);
-            }
+            join_least(&mut parent, a, b);
         }
     }
     parent
@@ -780,7 +795,7 @@ fn regions_at(
         ),
     })?;
     let native = cur.lock().face_list().to_vec();
-    let parent = joined(record, cut);
+    let mut parent = joined(record, cut);
     let mut wanted = BTreeSet::new();
     for i in picked {
         let at = native
@@ -789,11 +804,55 @@ fn regions_at(
             .ok_or_else(|| {
                 Error::Internal("stop_extension: a picked piece is not in the record".into())
             })?;
-        wanted.insert(root(&parent, at));
+        wanted.insert(root(&mut parent, at));
     }
     Ok((0..parent.len())
-        .map(|f| wanted.contains(&root(&parent, f)))
+        .map(|f| wanted.contains(&root(&mut parent, f)))
         .collect())
+}
+
+/// For one growth front with a far boundary, a discarded region must lead to that boundary
+/// without passing through the kept surface.
+/// Otherwise the surface goes around a bounded contact with the body and continues behind it.
+/// Join discarded faces across cut edges too: several contacts beyond a complete stop may
+/// divide the discarded tail, and all of those pieces still lead to the far end.
+///
+/// This is a topological check. A chord back to the start cannot identify the far side of a
+/// contact when the surface folds back toward its start.
+fn runs_around(record: &Record, kept: &[bool], cut: &[bool], far: &[bool]) -> Result<()> {
+    let touches_kept: Vec<bool> = record
+        .edges
+        .iter()
+        .map(|e| {
+            e.uses
+                .iter()
+                .any(|u| kept.get(u.face as usize).copied().unwrap_or(false))
+        })
+        .collect();
+    let mut parent = joined(record, &touches_kept);
+    let mut tails = BTreeSet::new();
+    for (edge, far) in record.edges.iter().zip(far) {
+        if *far {
+            for u in &edge.uses {
+                tails.insert(root(&mut parent, u.face as usize));
+            }
+        }
+    }
+    for (i, edge) in record.edges.iter().enumerate() {
+        if !(cut.get(i).copied().unwrap_or(false) && touches_kept.get(i).copied().unwrap_or(false))
+        {
+            continue;
+        }
+        for u in &edge.uses {
+            let f = u.face as usize;
+            if !kept.get(f).copied().unwrap_or(false) && !tails.contains(&root(&mut parent, f)) {
+                return Err(Error::Unsupported(
+                    "part of the extension runs on past the side of the body it would stop at",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Samples along one cut edge: its record index, kernel edge id, and at each of [`SIDE_SAMPLES`]
@@ -1026,7 +1085,8 @@ const BLOCKING_ANGLE: f64 = std::f64::consts::FRAC_PI_2 + CAP_ANGLE;
 
 /// What a face of a To Next prism ([`extrude_to_next`]) stands for through the booleans: the
 /// record faces of the prism it is a piece of, whether one of them is the start or the far cap,
-/// and the faces of the bodies in its way (`(body, record face)`) it is a piece of.
+/// and the faces of the bodies in its way (`(body, record face)`) it is a piece of. Of the
+/// edges only a prism's [`PrismEnds::tip`] carries one, `far` alone.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Origin {
     prism: BTreeSet<usize>,
@@ -1122,6 +1182,15 @@ pub enum ToNext {
     Mixed,
 }
 
+/// Whether `bodies` and `along` are ones an extrude To Next can run with ([`extrude_to_next`]).
+fn runs(bodies: &[(&Body, &Order)], along: [f64; 3]) -> Result<()> {
+    if bodies.is_empty() || bodies.len() > MAX_BODIES || !along.iter().all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    unit_direction(Vec3::new(along[0], along[1], along[2])).map_err(|_| Error::Argument)?;
+    Ok(())
+}
+
 /// A solid extrude To Next: the straight prism `prism` (record order `order`, run along
 /// `along` from its start cap past every body) cut where each part of it first meets the
 /// material of `bodies` (solids, each with its record order). Each line of the prism along
@@ -1153,25 +1222,77 @@ pub fn extrude_to_next(
     bodies: &[(&Body, &Order)],
     along: [f64; 3],
 ) -> Result<ToNext> {
-    if bodies.is_empty() || bodies.len() > MAX_BODIES || !along.iter().all(|x| x.is_finite()) {
+    runs(bodies, along)?;
+    let mut ends = PrismEnds::default();
+    for i in 0..order.faces.len() {
+        let Some([lo, hi]) = prism.face_normal_angle_interval(order, i, along)? else {
+            continue;
+        };
+        if lo >= START_CAP_ANGLE {
+            ends.start.push(i);
+        }
+        if hi <= CAP_ANGLE {
+            ends.far.push(i);
+        }
+    }
+    prism_to_next(prism, order, &ends, bodies, along)
+}
+
+/// Where a To Next prism starts and ends ([`prism_to_next`]), as whoever built it knows: neither
+/// an oblique cap nor a side drafted toward or against the travel shows its part by its angle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrismEnds {
+    /// The record faces it starts from.
+    pub start: Vec<usize>,
+    /// The record faces it ends in where no body stops it.
+    pub far: Vec<usize>,
+    /// The record edges it ends in instead, where its drafted sides meet before the far cap.
+    pub tip: Vec<usize>,
+}
+
+/// [`extrude_to_next`] of a prism whose ends are given (`ends`) instead of told by their angle, so
+/// its caps may be oblique to `along` and its sides drafted. A drafted side bounds the prism as a
+/// straight one does, whichever way it leans: a kept lump still holds nothing behind a body, whose
+/// back faces are refused in it. A part that runs on to the far cap or the tip met no body
+/// ([`ToNext::Missed`]).
+///
+/// # Errors
+/// Those of [`extrude_to_next`], and [`Error::Argument`] for a face or an edge of `ends` the prism
+/// does not have.
+pub fn prism_to_next(
+    prism: &Body,
+    order: &Order,
+    ends: &PrismEnds,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<ToNext> {
+    runs(bodies, along)?;
+    let past = |of: &[usize], count: usize| of.iter().any(|&i| i >= count);
+    if past(&ends.start, order.faces.len())
+        || past(&ends.far, order.faces.len())
+        || past(&ends.tip, order.edges.len())
+    {
         return Err(Error::Argument);
     }
-    unit_direction(Vec3::new(along[0], along[1], along[2])).map_err(|_| Error::Argument)?;
     provenance::take::<Origin>()?;
     let (cur, mapped) = prism.copy_with_order(order)?;
-    let mut tags = Vec::with_capacity(mapped.faces.len());
-    for i in 0..mapped.faces.len() {
-        let angle = prism.face_normal_angle_interval(order, i, along)?;
-        tags.push((
-            Carrier::Face(i),
-            Origin {
-                prism: BTreeSet::from([i]),
-                start: angle.is_some_and(|[lo, _]| lo >= START_CAP_ANGLE),
-                far: angle.is_some_and(|[_, hi]| hi <= CAP_ANGLE),
-                ..Origin::default()
-            },
-        ));
-    }
+    let faces = (0..mapped.faces.len()).map(|i| {
+        let origin = Origin {
+            prism: BTreeSet::from([i]),
+            start: ends.start.contains(&i),
+            far: ends.far.contains(&i),
+            ..Origin::default()
+        };
+        (Carrier::Face(i), origin)
+    });
+    let tip = ends.tip.iter().map(|&i| {
+        let origin = Origin {
+            far: true,
+            ..Origin::default()
+        };
+        (Carrier::Edge(i), origin)
+    });
+    let tags = faces.chain(tip).collect();
     cur.attach(&mapped, tags)?;
     let mut tools = Vec::with_capacity(bodies.len());
     for (j, (body, border)) in bodies.iter().enumerate() {
@@ -1210,8 +1331,11 @@ pub fn extrude_to_next(
         origins,
         regions,
         faces,
+        tip,
     } = kept;
-    // A part that runs on to the far cap met nothing: told first, as the plainest reason.
+    // A part that runs on to the far cap or the tip met nothing: told first, as the plainest
+    // reason.
+    let mut missed = tip;
     for &f in &faces {
         if origins.get(f).is_some_and(|o| o.far && !o.start) {
             let edge = record
@@ -1219,10 +1343,14 @@ pub fn extrude_to_next(
                 .iter()
                 .position(|e| e.uses.iter().any(|u| u.face as usize == f))
                 .ok_or_else(|| Error::Internal("extrude_to_next: a far cap with no edge".into()))?;
-            return Ok(ToNext::Missed {
-                near: body.edge_middle(&rorder, edge)?,
-            });
+            missed = Some(edge);
+            break;
         }
+    }
+    if let Some(edge) = missed {
+        return Ok(ToNext::Missed {
+            near: body.edge_middle(&rorder, edge)?,
+        });
     }
     let mut hit = BTreeSet::new();
     for &f in &faces {
@@ -1291,20 +1419,24 @@ struct Kept {
     regions: Vec<usize>,
     /// The record faces of the kept regions.
     faces: Vec<usize>,
+    /// A record edge of the kept regions that is a piece of the prism's tip ([`PrismEnds::tip`]).
+    tip: Option<usize>,
 }
 
 /// The lumps of `body` (a To Next prism less the bodies, or within them) that hold a piece of
 /// the start cap; `None` when none does.
 fn starting(body: Body) -> Result<Option<Kept>> {
     let (record, rorder) = body.to_record()?;
-    let origins = body
-        .carried::<Origin>(&rorder)?
+    let carried = body.carried::<Origin>(&rorder)?;
+    let origins = carried
         .faces
         .into_iter()
         .map(Option::unwrap_or_default)
         .collect::<Vec<_>>();
+    let far_edge = |e: &usize| matches!(carried.edges.get(*e), Some(Some(o)) if o.far);
     let mut regions = Vec::new();
     let mut faces = Vec::new();
+    let mut tip = None;
     for r in record.material_regions() {
         let part = record
             .part(&[r])
@@ -1316,6 +1448,7 @@ fn starting(body: Body) -> Result<Option<Kept>> {
         if starts {
             regions.push(r);
             faces.extend(part.faces.iter().map(|&f| f as usize));
+            tip = tip.or_else(|| part.edges.iter().map(|&e| e as usize).find(far_edge));
         }
     }
     if regions.is_empty() {
@@ -1328,6 +1461,7 @@ fn starting(body: Body) -> Result<Option<Kept>> {
         origins,
         regions,
         faces,
+        tip,
     }))
 }
 
@@ -1577,7 +1711,7 @@ mod tests {
         let (_, order) = long.to_record().unwrap();
         let inside = [[5.0 * 0.6, 5.0 * 0.8, 1.0]];
         let roof = folded(&[[-20.0, 10.0], [0.0, 20.0], [20.0, 10.0]], 20.0);
-        let s = stop_extension(&long, &order, &short, &inside, &roof)
+        let s = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &roof)
             .unwrap()
             .unwrap();
         let (area, top) = area_and_top(&s);
@@ -1588,13 +1722,15 @@ mod tests {
         let half = folded(&[[-20.0, 10.0], [0.0, 20.0]], 20.0);
         let aside = folded(&[[40.0, 10.0], [60.0, 20.0]], 20.0);
         for body in [&half, &aside] {
-            assert!(stop_extension(&long, &order, &short, &inside, body)
-                .unwrap()
-                .is_none());
+            assert!(
+                stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, body)
+                    .unwrap()
+                    .is_none()
+            );
         }
         // A roof through the ring itself.
         let low = folded(&[[-20.0, 1.0], [20.0, 1.0]], 20.0);
-        let e = stop_extension(&long, &order, &short, &inside, &low).unwrap_err();
+        let e = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &low).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
         // The bodies are unchanged.
         assert_eq!(roof.counts().unwrap()[0], 2);
@@ -1623,7 +1759,7 @@ mod tests {
         let (_, order) = long.to_record().unwrap();
         let inside = [[5.0, 5.0, 0.0]];
         let wall = make_box([30.0, -50.0, -5.0], [10.0, 100.0, 10.0]).unwrap();
-        let s = stop_extension(&long, &order, &short, &inside, &wall)
+        let s = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &wall)
             .unwrap()
             .unwrap();
         let (b, _) = Body::from_record(&s.record, true).unwrap();
@@ -1632,9 +1768,11 @@ mod tests {
         assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
         assert!((b.bounds().unwrap().1[0] - 30.0).abs() < 1e-6);
         let part = make_box([30.0, 0.0, -5.0], [10.0, 5.0, 10.0]).unwrap();
-        assert!(stop_extension(&long, &order, &short, &inside, &part)
-            .unwrap()
-            .is_none());
+        assert!(
+            stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &part)
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// An edge through corners of the surface is the far end where nothing plainly far meets it:
@@ -1662,11 +1800,16 @@ mod tests {
         let long = crate::stitch::sew(&[&short, &piece], 1e-6).unwrap().body;
         let (_, order) = long.to_record().unwrap();
         let wall = make_box([15.0, -1.0, -5.0], [10.0, 5.0, 10.0]).unwrap();
-        assert!(
-            stop_extension(&long, &order, &short, &[[5.0, 5.0, 0.0]], &wall)
-                .unwrap()
-                .is_none()
-        );
+        assert!(stop_extension(
+            &long,
+            &order,
+            &BTreeSet::new(),
+            &short,
+            &[[5.0, 5.0, 0.0]],
+            &wall
+        )
+        .unwrap()
+        .is_none());
     }
 
     /// A wall 10 wide and 2 high, extended under a stair (5 of it at z = 20, 5 at z = 30) is
@@ -1681,19 +1824,21 @@ mod tests {
         let (_, order) = long.to_record().unwrap();
         let inside = [[3.0, 0.0, 1.0]];
         let stair = folded(&[[-1.0, 20.0], [5.0, 20.0], [5.0, 30.0], [11.0, 30.0]], 1.0);
-        let s = stop_extension(&long, &order, &short, &inside, &stair)
+        let s = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &stair)
             .unwrap()
             .unwrap();
         let (area, top) = area_and_top(&s);
         assert!((area - 250.0).abs() < 1e-6, "{area}");
         assert!((top - 30.0).abs() < 1e-6, "{top}");
         let lean = folded(&[[-1.0, 20.0], [6.0, 20.0], [3.0, 30.0], [11.0, 30.0]], 1.0);
-        let e = stop_extension(&long, &order, &short, &inside, &lean).unwrap_err();
+        let e =
+            stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &lean).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
         // Hostile points.
         for inside in [&[][..], &[[f64::NAN, 0.0, 1.0]][..]] {
             assert_eq!(
-                stop_extension(&long, &order, &short, inside, &stair).unwrap_err(),
+                stop_extension(&long, &order, &BTreeSet::new(), &short, inside, &stair)
+                    .unwrap_err(),
                 Error::Argument
             );
         }
@@ -1716,9 +1861,11 @@ mod tests {
         let faces = |m: &[MetFirst]| m.iter().map(|m| m.face).collect::<Vec<_>>();
         let stop = make_box([30.0, 5.0, -2.0], [4.0, 6.0, 4.0]).unwrap();
         let (_, stop_order) = stop.to_record().unwrap();
-        assert!(stop_extension(&long, &order, &short, &inside, &stop)
-            .unwrap()
-            .is_none());
+        assert!(
+            stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &stop)
+                .unwrap()
+                .is_none()
+        );
         let near = stop
             .face_at(&stop_order, [30.0, 8.0, 0.0], 1e-6)
             .unwrap()
@@ -1772,6 +1919,86 @@ mod tests {
                 (p[0] - 30.0).abs() < 1e-9 && p[1] > 5.0 && p[1] < 11.0,
                 "{p:?}"
             );
+        }
+    }
+
+    /// The continuation is x = 5/8 s(s-6)^2, y = 2s, extruded over z = 0..20.
+    /// It enters and leaves the half-height block before reaching the full-height wall.
+    /// The kept region must not wrap around that first contact, even after two turns.
+    #[test]
+    fn a_folded_extension_cannot_resume_behind_a_partial_stop() {
+        use crate::extend::{extend_sheet, Continuation};
+
+        all_fixes();
+        for (sign, top) in [(1.0, 10.0), (-1.0, 10.0), (1.0, 20.0), (1.0, 25.0)] {
+            let points = [
+                [18.0, -2.0, 0.0, 1.0],
+                [18.0, -17.0, 0.0, 1.0],
+                [18.0, -45.0, 0.0, 1.0],
+                [-38.0, -45.0, 0.0, 1.0],
+                [-43.75, -8.0 / 3.0, 0.0, 1.0],
+                [-17.5, -4.0 / 3.0, 0.0, 1.0],
+                [-7.5, -2.0 / 3.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let short = extrude(
+                &[Curve::Nurbs {
+                    degree: 3,
+                    points: points
+                        .into_iter()
+                        .map(|[x, y, z, w]| [sign * x, y, z, w])
+                        .collect(),
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0],
+                }],
+                [0.0, 0.0, 1.0],
+                20.0,
+                0.0,
+                DraftCorner::Curvature,
+                false,
+            )
+            .unwrap();
+            let (_, order) = short.to_record().unwrap();
+            let start = (0..order.edges.len())
+                .find(|&i| {
+                    short
+                        .edge_closest_point(&order, i, [0.0, 0.0, 10.0])
+                        .unwrap()
+                        .is_some_and(|p| p.distance < 1e-6)
+                })
+                .unwrap();
+            let inside = short.face_internal_points(&order).unwrap();
+            // To s=8 the length is at most total variation in x plus y:
+            // 20+20+20+16=76. Thus 100 reaches past the wall.
+            let long = extend_sheet(&short, &order, start, 100.0, Continuation::Natural).unwrap();
+            let block_x = if sign > 0.0 { 15.0 } else { -22.0 };
+            let wall_x = if sign > 0.0 { 12.0 } else { -30.0 };
+            let target = union_all(vec![
+                make_box([block_x, 0.0, -5.0], [7.0, 9.0, top + 5.0]).unwrap(),
+                make_box([wall_x, 13.0, -5.0], [18.0, 9.0, 30.0]).unwrap(),
+                make_box([block_x, 0.0, -5.0], [7.0, 22.0, 4.0]).unwrap(),
+            ])
+            .unwrap();
+            let (_, order) = long.to_record().unwrap();
+            let result = stop_extension(&long, &order, &BTreeSet::new(), &short, &inside, &target);
+            if top < 20.0 {
+                assert!(
+                    matches!(result, Err(Error::Unsupported(m)) if m.contains("runs on past the side")),
+                    "sign={sign}, top={top}"
+                );
+            } else {
+                let stopped = result.unwrap().unwrap();
+                let (body, _) = Body::from_record(&stopped.record, false).unwrap();
+                // Both full-height neighbours stop at the first x=15 crossing.
+                // x(.93)=14.940973125 < 15 < x(.94)=15.042115, so 1.86 < y < 1.88.
+                // This arc has increasing x,y: 15 < length < 15+1.88.
+                // The added area is 20 times that length.
+                let added = body.mass_properties(1e-6).unwrap().area
+                    - short.mass_properties(1e-6).unwrap().area;
+                assert!(added > 300.0 && added < 337.6, "{added}");
+                let (_, hi) = body.bounds().unwrap();
+                assert!(hi[1] > 1.86 && hi[1] < 1.88, "{hi:?}");
+                assert!((hi[2] - 20.0).abs() < 1e-6, "{hi:?}");
+            }
         }
     }
 
@@ -1838,7 +2065,8 @@ mod tests {
 
         for (label, long) in [("natural", &long_natural), ("law", &long_law)] {
             let (_, order) = long.to_record().unwrap();
-            let err = stop_extension(long, &order, &short, &inside, &target).unwrap_err();
+            let err = stop_extension(long, &order, &BTreeSet::new(), &short, &inside, &target)
+                .unwrap_err();
             assert!(
                 matches!(&err, Error::Unsupported(m) if m.contains("runs on past the side")),
                 "{label}: expected runs-on-past refusal, got {err:?}"
@@ -1868,9 +2096,16 @@ mod tests {
         // A full-height block at x = 7..9 still stops the hooked sheet cleanly at x = 7.
         let full_block = make_box([7.0, -5.0, -5.0], [2.0, 7.0, 30.0]).unwrap();
         let (_, nat_order) = long_natural.to_record().unwrap();
-        let stopped = stop_extension(&long_natural, &nat_order, &short, &inside, &full_block)
-            .unwrap()
-            .expect("full-height block should stop the hooked sheet");
+        let stopped = stop_extension(
+            &long_natural,
+            &nat_order,
+            &BTreeSet::new(),
+            &short,
+            &inside,
+            &full_block,
+        )
+        .unwrap()
+        .expect("full-height block should stop the hooked sheet");
         let (kept_body, _) = Body::from_record(&stopped.record, false).unwrap();
         let area = kept_body.mass_properties(1e-6).unwrap().area;
         // Original hook: (17 + 26 + 20 + 10) * 20 = 1460 mm^2; extended strip 0..7: 7 * 20 = 140 mm^2.
@@ -1912,7 +2147,15 @@ mod tests {
 
         for (label, long) in [("natural", &long_natural), ("law", &long_law)] {
             let (_, order) = long.to_record().unwrap();
-            let err = stop_extension(long, &order, &short, &inside, &fin_and_wall).unwrap_err();
+            let err = stop_extension(
+                long,
+                &order,
+                &BTreeSet::new(),
+                &short,
+                &inside,
+                &fin_and_wall,
+            )
+            .unwrap_err();
             assert!(
                 matches!(&err, Error::Unsupported(m) if m.contains("runs on past the side")),
                 "{label}: expected runs-on-past refusal across fin slit, got {err:?}"
@@ -1975,6 +2218,128 @@ mod tests {
         let (b, _) = Body::from_record(&n.record, true).unwrap();
         assert_eq!(n.from.len(), n.record.faces.len());
         (b.volume(1e-9).unwrap(), n.hit, n.inside)
+    }
+
+    /// What [`prism_to_next`] finds for the `prism` that starts at its face through `start` and
+    /// ends at its face through `far`, or in its edge there where its sides meet.
+    fn next_between(
+        prism: &Body,
+        [start, far]: [[f64; 3]; 2],
+        bodies: &[&Body],
+        along: [f64; 3],
+    ) -> ToNext {
+        let (record, order) = prism.to_record().unwrap();
+        let tip: Vec<usize> = (0..record.edges.len())
+            .filter(|&e| points_meet(prism.edge_middle(&order, e).unwrap(), far, 1e-9).unwrap())
+            .collect();
+        let face = |p| prism.face_at(&order, p, 1e-9).unwrap().unwrap();
+        let ends = PrismEnds {
+            start: vec![face(start)],
+            far: if tip.is_empty() {
+                vec![face(far)]
+            } else {
+                Vec::new()
+            },
+            tip,
+        };
+        let orders: Vec<Order> = bodies.iter().map(|b| b.to_record().unwrap().1).collect();
+        let with: Vec<(&Body, &Order)> = bodies.iter().copied().zip(orders.iter()).collect();
+        prism_to_next(prism, &order, &ends, &with, along).unwrap()
+    }
+
+    /// Extruding a parallelogram across the wall thickness produces a prism
+    /// whose start and end are oblique to its growth. At y = 10 the run from
+    /// x = 0..20 has shifted 7.5 mm. Only the shifted span fits the support.
+    #[test]
+    fn a_prism_to_next_can_start_at_an_oblique_cap() {
+        all_fixes();
+        let a = [0.0; 3];
+        let b = [20.0, 0.0, 0.0];
+        let c = [50.0, 40.0, 0.0];
+        let d = [30.0, 40.0, 0.0];
+        let profile =
+            [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| Curve::Line { start, end });
+        let wall = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            2.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let stop = make_box([7.0, 10.0, -1.0], [24.0, 4.0, 4.0]).unwrap();
+        let ends = [[10.0, 0.0, 1.0], [40.0, 40.0, 1.0]];
+        let (volume, hit, inside) = kept(next_between(&wall, ends, &[&stop], [0.6, 0.8, 0.0]));
+        assert!(
+            (volume - 20.0 * 10.0 * 2.0).abs() < 1e-6 && hit == [0] && !inside,
+            "{volume} {hit:?}"
+        );
+    }
+
+    /// tan 2 degrees, the double nearest it (ops computes no trigonometry, its tests included).
+    const TAN_TWO: f64 = 0.034_920_769_491_747_73;
+
+    /// A wall 20 long (x), drawn at y = 0 and run to y = `end`, 2 thick (z) at y = 0. Both long
+    /// sides tilt by `slope` = tan(draft) about y = 0, so its section is |z| <= 1 + y slope: a
+    /// triangle where `end` is where they meet, y = -1 / slope.
+    fn drafted_wall(slope: f64, end: f64) -> Body {
+        let half = 1.0 + end * slope;
+        let mut corners = vec![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, end, -half]];
+        if half > 1e-12 {
+            corners.push([0.0, end, half]);
+        }
+        let next = corners.iter().cycle().skip(1);
+        let section: Vec<Curve> = corners
+            .iter()
+            .zip(next)
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        let along_run = [1.0, 0.0, 0.0];
+        extrude(&section, along_run, 20.0, 0.0, DraftCorner::Curvature, true).unwrap()
+    }
+
+    /// The tilted sides of a drafted wall face partly along the travel or partly against it, but
+    /// are no caps. With a first support at y = 10 and a second at y = 20 only the run up to the
+    /// first is kept: 20 times the integral of 2 + 2 y slope from 0 to 10, 400 + 2000 slope. The
+    /// same where the wall narrows to an edge at y = 1 / tan 2 deg = 28.6 instead of a far cap.
+    #[test]
+    fn a_drafted_prism_to_next_keeps_nothing_behind_its_first_stop() {
+        all_fixes();
+        let stop = make_box([-1.0, 10.0, -5.0], [22.0, 4.0, 10.0]).unwrap();
+        let behind = make_box([-1.0, 20.0, -5.0], [22.0, 4.0, 10.0]).unwrap();
+        let slope = TAN_TWO;
+        for (slope, end) in [(slope, 26.0), (-slope, 26.0), (-slope, 1.0 / slope)] {
+            let wall = drafted_wall(slope, end);
+            let ends = [[10.0, 0.0, 0.0], [10.0, end, 0.0]];
+            let found = next_between(&wall, ends, &[&stop, &behind], [0.0, 1.0, 0.0]);
+            let (volume, hit, inside) = kept(found);
+            assert!(
+                (volume - (400.0 + 2000.0 * slope)).abs() < 1e-6 && hit == [0] && !inside,
+                "{slope} {end}: {volume} {hit:?}"
+            );
+        }
+    }
+
+    /// A wall narrowing to an edge at y = 1 / tan 2 deg that is not stopped all along its run
+    /// before that edge has missed, as one that runs on to its far cap has: a support behind the
+    /// edge, or one across half of the run only.
+    #[test]
+    fn a_prism_to_next_that_narrows_to_an_edge_first_has_missed() {
+        all_fixes();
+        let slope = TAN_TWO;
+        let end = 1.0 / slope;
+        let wall = drafted_wall(-slope, end);
+        let ends = [[10.0, 0.0, 0.0], [10.0, end, 0.0]];
+        let behind = make_box([-1.0, 30.0, -5.0], [22.0, 4.0, 10.0]).unwrap();
+        let half = make_box([-1.0, 10.0, -5.0], [11.0, 4.0, 10.0]).unwrap();
+        for body in [&behind, &half] {
+            let found = next_between(&wall, ends, &[body], [0.0, 1.0, 0.0]);
+            let ToNext::Missed { near } = found else {
+                panic!("not missed: {found:?}");
+            };
+            assert!((near[1] - end).abs() < 1e-9, "{near:?}");
+        }
     }
 
     /// A 10 x 10 column from z = 0 run up To Next ends on the first face it meets: the volumes
