@@ -15534,8 +15534,9 @@ fn a_leaning_profile_side_has_no_step_across_the_bend() {
 /// SolidCraft 0.69.0 saved `profile-flange-leaning-sides-refused-0.69.0.sc` (`solidcraft-cli run`)
 /// from the design of `redrawn_profile_flange` with the trapezoid 0…100 on the edge and 20…80 at
 /// 20: its flange was refused, which left the plate, 100 × 50 × 2. Opened, the part is shown as
-/// saved, the rebuild says it came out differently, and Undo shows the flange, by hand as in
-/// `a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds`.
+/// saved at first; the rebuild shows the flange, by hand as in
+/// `a_trapezoid_profile_flange_leans_across_its_bend_and_unfolds`, naming the flange that builds
+/// now, Undo shows the plate as saved, and Redo the flange again.
 #[test]
 fn a_leaning_profile_flange_refused_by_0_69_0_builds_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/profile-flange-leaning-sides-refused-0.69.0.sc");
@@ -15543,10 +15544,11 @@ fn a_leaning_profile_flange_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "shown as saved: {}", volume(&mut s));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
-    assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
     let want = 2.0 * (5816.0 + 144.0 * PI);
+    assert!((volume(&mut s) - want).abs() < 2e-2, "rebuilt: {} vs {want}", volume(&mut s));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
+    assert!((volume(&mut s) - 10000.0).abs() < 1e-6, "as saved after Undo: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
     assert!((volume(&mut s) - want).abs() < 2e-2, "rebuilt: {} vs {want}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
