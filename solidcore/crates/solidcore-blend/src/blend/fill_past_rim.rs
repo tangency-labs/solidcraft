@@ -885,7 +885,7 @@ fn plan_with_floor(
     // a tab or a notch beside the edge, and so may the chamfer.
     let mut ends: Vec<Outside> = Vec::new();
     let around = crate::topology::face::p4::edges(b, floor, None, false, None)?;
-    let mut outline = Vec::with_capacity(5 * around.len());
+    let mut outline = Vec::new();
     for &e in &around {
         let Some(on_floor) = edge::edgeuse_of_face(b, e, Some(floor))? else {
             continue;
