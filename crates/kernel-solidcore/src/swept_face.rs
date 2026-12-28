@@ -294,7 +294,7 @@ fn corners_on(from: &Body, own: &[usize], along: f64, to: &Body, now: &[usize], 
     let mut carried_on: BTreeSet<usize> = own.iter().copied().collect();
     for (e, sides) in from.record().edges.iter().map(faces_of).enumerate().filter(|(_, sides)| sides.iter().any(|f| own.contains(f))) {
         for f in sides.into_iter().filter(|f| !own.contains(f)) {
-            let Some(up) = from.planar_face(f).and_then(|p| (way - p.normal() * way.dot(p.normal())).normalized()) else { continue };
+            let Some(up) = from.planar_face(f).and_then(|p| cad_geom::lean_geom::shadow_dir(way, p.normal())) else { continue };
             let Some(Some(middle)) = unless_stopped(crate::curvature_comb::edge_middle(from, e))? else { return Ok(false) };
             let Some(off) = distance(f, middle + up * step)? else { return Ok(false) };
             if off > tol {
