@@ -3253,7 +3253,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let before = s.model.state_before(id);
         let points = solidcraft_doc::plain(a);
         let mut refs = solidcraft_doc::edge_refs(&before, body, &points);
-        let mut names = solidcraft_doc::edge_names_for(&before, body, &points);
+        let mut names = solidcraft_doc::blend_edge_names_for(&before, body, &points);
         // A point sent as it was saved means the pick's own edge while that edge is there, as for
         // the window (#31498): another edge, or none, may lie at the point by now. An edge that is
         // gone is picked again by the point (#16661).

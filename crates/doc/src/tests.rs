@@ -2527,7 +2527,7 @@ fn rounded_boxes(n: usize) -> Document {
         if let FeatureKind::Fillet { edges, body, .. } = &f.kind {
             let st = m.state_before(f.id);
             f.edge_refs = crate::edge_refs(&st, body, &plain(edges));
-            f.edge_names = crate::edge_names_for(&st, body, &plain(edges));
+            f.edge_names = crate::blend_edge_names_for(&st, body, &plain(edges));
         }
     }
     doc
@@ -2597,7 +2597,7 @@ fn a_bevel_is_not_kept_once_another_body_names_its_face() {
     // A pick a little off its edge, as one kept from before an edit is: the point alone finds nothing.
     let edge = Vec3::new(8.0, 4.6, 11.8);
     let body = Some(BodyName("Block".into()));
-    let (refs, names) = (crate::edge_refs(&m.state(), &body, &[edge]), crate::edge_names_for(&m.state(), &body, &[edge]));
+    let (refs, names) = (crate::edge_refs(&m.state(), &body, &[edge]), crate::blend_edge_names_for(&m.state(), &body, &[edge]));
     add_in(&mut doc, 0, "Bevel", serde_json::json!({"type": "chamfer", "edges": [[8.0, 4.6, 11.8]], "distance": "0.2", "body": "Block"}));
     let bevel = doc.find_feature("Bevel").unwrap().id;
     let f = doc.feature_mut(bevel).unwrap();
@@ -2888,7 +2888,7 @@ impl Edits {
             && picked
         {
             f.edge_refs = crate::edge_refs(&m.state(), body, &plain(edges));
-            f.edge_names = crate::edge_names_for(&m.state(), body, &plain(edges));
+            f.edge_names = crate::blend_edge_names_for(&m.state(), body, &plain(edges));
         }
     }
 

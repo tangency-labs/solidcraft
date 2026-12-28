@@ -714,6 +714,155 @@ struct OperandNames<'a> {
     no_mesh: bool,
 }
 
+/// Names of surviving edges whose incident faces were merged, from their original incidence.
+/// Face aliases describe a union of faces, not which source face bounded an edge. Only a single
+/// recorded source edge, with verified sides and one surviving edge of its name, identifies it.
+pub(crate) fn merged_edge_names(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Vec<Option<String>> {
+    use solidcraft_kernel::history::EdgeOrigin;
+
+    let faces = crate::naming::names(b);
+    let operands: Vec<Option<OperandNames>> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect();
+    // Counted once for all edges: a part can have thousands of them.
+    let answering = AnsweringFaces::new(&faces);
+    let between = pair_counts(lineage.history.edges.iter().map(|edge| edge.faces.as_slice()));
+    let mut pieces: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for edge in &lineage.history.edges {
+        let from: BTreeSet<_> = edge
+            .origins
+            .iter()
+            .filter_map(|origin| match origin {
+                EdgeOrigin::Edge { operand, edge } => Some((*operand, *edge)),
+                _ => None,
+            })
+            .collect();
+        for source in from {
+            *pieces.entry(source).or_default() += 1;
+        }
+    }
+    let source_pairs: Vec<OnceLock<PairCounts>> = operands.iter().map(|_| OnceLock::new()).collect();
+    let source_name = |edge: &solidcraft_kernel::history::EdgeProv| -> Option<String> {
+        let [a, c] = edge.faces.as_slice() else { return None };
+        if !faces.verified(*a) || !faces.verified(*c) {
+            return None;
+        }
+        if ![*a, *c].iter().any(|&f| faces.info.get(f).is_some_and(|info| !info.aliases.is_empty())) {
+            return None;
+        }
+        let [EdgeOrigin::Edge { operand, edge }] = edge.origins.as_slice() else { return None };
+        let source = operands.get(*operand)?.as_ref()?;
+        let incidence = match lineage.tool_edges.get(operand) {
+            Some(edges) => edges.get(*edge)?.clone(),
+            None => source.body.as_ref()?.body.topology().edge_faces(*edge),
+        };
+        let [p, q] = incidence.as_slice() else { return None };
+        // A pair alone cannot name an edge numbered among several on its source, nor one
+        // that survives as several pieces. Keep the existing numbered/split-edge lookup.
+        let source_pairs = source_pairs.get(*operand)?.get_or_init(|| match lineage.tool_edges.get(operand) {
+            Some(edges) => pair_counts(edges.iter().map(|sides| sides.as_slice())),
+            None => source.body.as_ref().map_or_else(BTreeMap::new, |body| {
+                let topology = body.body.topology();
+                pair_counts((0..topology.edge_count()).map(|e| topology.edge_faces(e)))
+            }),
+        });
+        let source_count = source_pairs.get(&unordered(*p, *q)).copied().unwrap_or_default();
+        let pieces = pieces.get(&(*operand, *edge)).copied().unwrap_or_default();
+        if source_count != 1 || pieces != 1 {
+            return None;
+        }
+        let (p, q) = (source.face(*p, o.feature.id)?, source.face(*q, o.feature.id)?);
+        if !p.verified || !q.verified || p.name == q.name {
+            return None;
+        }
+        let (first, second) = (answering.faces(&p.name), answering.faces(&q.name));
+        if !((first.contains(a) && second.contains(c)) || (second.contains(a) && first.contains(c))) {
+            return None;
+        }
+        let pairs: BTreeSet<_> = first.iter().flat_map(|&x| second.iter().map(move |&y| unordered(x, y))).collect();
+        if pairs.iter().filter_map(|pair| between.get(pair)).sum::<usize>() != 1 {
+            return None;
+        }
+        let mut sides = [p.name, q.name];
+        sides.sort();
+        Some(sides.join("|"))
+    };
+    let mut names: Vec<Option<String>> = lineage.history.edges.iter().map(source_name).collect();
+    let mut counts = BTreeMap::new();
+    for name in names.iter().flatten() {
+        *counts.entry(name.clone()).or_insert(0usize) += 1;
+    }
+    for name in &mut names {
+        if name.as_ref().is_some_and(|name| counts.get(name) != Some(&1)) {
+            *name = None;
+        }
+    }
+    names
+}
+
+/// How many edges lie between two faces, the lower index first.
+type PairCounts = BTreeMap<(usize, usize), usize>;
+
+fn unordered(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}
+
+/// How many edges lie between each two faces, from the edges' faces. Edges of one face or of
+/// more than two are left out.
+fn pair_counts<F: AsRef<[usize]>>(edges: impl Iterator<Item = F>) -> PairCounts {
+    let mut counts = BTreeMap::new();
+    for faces in edges {
+        if let [a, b] = faces.as_ref() {
+            *counts.entry(unordered(*a, *b)).or_default() += 1;
+        }
+    }
+    counts
+}
+
+/// Finds the faces that answer to a name, by its very name or as a face merged into them, without
+/// comparing the name with every face. The index only proposes faces by the texts they can answer
+/// to; [`matches`] and [`merged_from`] decide.
+struct AnsweringFaces<'a> {
+    names: &'a Names,
+    by_text: BTreeMap<String, BTreeSet<usize>>,
+}
+
+impl<'a> AnsweringFaces<'a> {
+    fn new(names: &'a Names) -> Self {
+        let mut by_text: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        for (index, face) in names.faces.iter().enumerate() {
+            let info = names.info.get(index);
+            let others = info.into_iter().flat_map(|i| i.former.iter().chain(&i.synonyms).chain(&i.aliases));
+            for name in std::iter::once(face).chain(others) {
+                for text in Self::texts(name) {
+                    by_text.entry(text).or_default().insert(index);
+                }
+            }
+        }
+        Self { names, by_text }
+    }
+
+    /// `name` as it stands, and as it is written today.
+    fn texts(name: &str) -> [String; 2] {
+        let today = crate::persistent_name::FaceName::parse(name).map_or_else(|_| name.to_string(), |read| read.to_string());
+        [name.to_string(), today]
+    }
+
+    fn faces(&self, name: &str) -> BTreeSet<usize> {
+        let mut texts = BTreeSet::from(Self::texts(name));
+        // `matches` compares a name of a converted mesh in the form the body's faces have.
+        let mut converted = self.names.with_same_meshes(name);
+        while let Some(name) = converted {
+            converted = self.names.with_same_meshes(&name).filter(|next| *next != name);
+            texts.extend(Self::texts(&name));
+        }
+        // `merged_from` finds a piece by the whole face's name among the merged ones.
+        let written = crate::persistent_name::written_now(name);
+        let (core, at) = instance_suffix(&written);
+        texts.insert(format!("{}{at}", crate::naming::strip_piece(core)));
+        let proposed: BTreeSet<usize> = texts.iter().filter_map(|text| self.by_text.get(text)).flatten().copied().collect();
+        proposed.into_iter().filter(|&f| matches(self.names, f, name) == Some(Match::Exact) || merged_from(self.names, f, name)).collect()
+    }
+}
+
 impl<'a> OperandNames<'a> {
     fn new(operand: &'a Operand, o: &NamingOrigin) -> Option<OperandNames<'a>> {
         match operand {

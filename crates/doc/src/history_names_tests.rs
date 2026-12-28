@@ -906,7 +906,7 @@ mod one_pass_lineage {
     use std::sync::Arc;
 
     use cad_values::Vec3;
-    use solidcraft_kernel::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
+    use solidcraft_kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
     use solidcraft_kernel::{self as kernel, Body, BoolOp};
 
     use crate::lineage::{COMPOSED, Lineage, Operand};
@@ -934,7 +934,7 @@ mod one_pass_lineage {
     /// A lineage over bodies of the model whose history is `history`.
     fn over_bodies(history: History) -> Lineage {
         let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
-        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+        Lineage { history, operands, tool_edges: Default::default(), cap_pieces: Vec::new(), pieces: None }
     }
 
     fn of(body: &Body, name: &str) -> Lineage {
@@ -943,6 +943,25 @@ mod one_pass_lineage {
 
     fn cube(x: f64, y: f64, z: f64, size: f64) -> Body {
         kernel::box_solid(Vec3::new(x, y, z), Vec3::new(x + size, y + size, z + size)).unwrap()
+    }
+
+    #[test]
+    fn made_tool_edge_incidence_follows_operand_substitution_and_copying() {
+        let body = cube(0.0, 0.0, 0.0, 10.0);
+        let tool = Lineage::of(&body, Operand::Made(vec![vec!["wall".into()]; body.face_count()]));
+        let incidence = tool.tool_edges.get(&0).unwrap();
+        let expected: Vec<Vec<usize>> = History::identity(&body).edges.into_iter().map(|edge| edge.faces).collect();
+        assert_eq!(incidence.as_ref(), &expected);
+        let before = of(&body, "Block");
+        let step = History { operands: 2, faces: Vec::new(), edges: Vec::new() };
+        let joined = Lineage::from_history(step.clone(), &[&before, &tool]).unwrap();
+        assert_eq!(joined.tool_edges.keys().copied().collect::<Vec<_>>(), [1]);
+        assert!(Arc::ptr_eq(joined.tool_edges.get(&1).unwrap(), incidence));
+        let nested = Lineage::from_history(step, &[&tool, &joined]).unwrap();
+        assert_eq!(nested.tool_edges.keys().copied().collect::<Vec<_>>(), [0, 2]);
+        assert!(Arc::ptr_eq(nested.tool_edges.get(&2).unwrap(), incidence));
+        let copied = nested.copied(7, 1);
+        assert!(Arc::ptr_eq(copied.tool_edges.get(&2).unwrap(), incidence));
     }
 
     /// A plate and `n` × `n` pins 5 mm square at height `z` over its top (0: standing on it), with

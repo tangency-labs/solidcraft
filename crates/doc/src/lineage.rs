@@ -128,6 +128,9 @@ pub(crate) struct SplitPieces {
 pub(crate) struct Lineage {
     pub(crate) history: History,
     pub(crate) operands: Vec<Arc<Operand>>,
+    /// Original edge incidence of made tools, keyed by operand. A merged result face cannot
+    /// say which of its source faces bounded a surviving tool edge.
+    pub(crate) tool_edges: std::collections::BTreeMap<usize, Arc<Vec<Vec<usize>>>>,
     /// The pieces of a sheet's panel caps that folds parted, by face of the body this is the
     /// lineage of: each the folds' roles of the piece it is on (`F30:fold:stay`, the part Fold F30
     /// left where it was; `F30:fold:1`, the first part it folded, see `sheet_lineage`), `None` for
@@ -155,7 +158,12 @@ impl Lineage {
 
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
-        Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None }
+        let history = History::identity(body);
+        let mut tool_edges = std::collections::BTreeMap::new();
+        if !body.is_mesh() && matches!(&operand, Operand::Made(roles) if roles.iter().any(|names| !names.is_empty())) {
+            tool_edges.insert(0, Arc::new(history.edges.iter().map(|edge| edge.faces.clone()).collect()));
+        }
+        Lineage { history, operands: vec![Arc::new(operand)], tool_edges, cap_pieces: Vec::new(), pieces: None }
     }
 
     /// The lineage of `result`, made by one kernel operation from operands whose lineages are
@@ -179,7 +187,13 @@ impl Lineage {
             return None;
         }
         let operands: Vec<Arc<Operand>> = inputs.iter().flat_map(|l| l.operands.iter().cloned()).collect();
-        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })
+        let mut tool_edges = std::collections::BTreeMap::new();
+        let mut offset = 0;
+        for input in inputs {
+            tool_edges.extend(input.tool_edges.iter().map(|(operand, edges)| (offset + operand, edges.clone())));
+            offset += input.operands.len();
+        }
+        (history.operands == operands.len()).then_some(Lineage { history, operands, tool_edges, cap_pieces: Vec::new(), pieces: None })
     }
 
     /// This lineage for a moved copy of what feature `feature` built (instance `instance` of a
@@ -204,7 +218,7 @@ impl Lineage {
                 _ => op.clone(),
             })
             .collect();
-        Lineage { history: self.history.clone(), operands, cap_pieces: self.cap_pieces.clone(), pieces: None }
+        Lineage { history: self.history.clone(), operands, tool_edges: self.tool_edges.clone(), cap_pieces: self.cap_pieces.clone(), pieces: None }
     }
 
     /// What the body this is the lineage of is a copy or a change of: its first operand, through
@@ -304,7 +318,13 @@ impl Lineage {
             .iter()
             .map(|piece| {
                 let history = piece.history()?.clone();
-                (history.operands == 1).then(|| Lineage { history, operands: vec![stage.clone()], cap_pieces: Vec::new(), pieces: None })
+                (history.operands == 1).then(|| Lineage {
+                    history,
+                    operands: vec![stage.clone()],
+                    tool_edges: Default::default(),
+                    cap_pieces: Vec::new(),
+                    pieces: None,
+                })
             })
             .collect()
     }
@@ -320,7 +340,13 @@ impl Lineage {
                 let history = piece.history()?.clone();
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
                 let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
-                (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
+                (history.operands == 1).then(|| Lineage {
+                    history,
+                    operands: vec![stage],
+                    tool_edges: Default::default(),
+                    cap_pieces: Vec::new(),
+                    pieces: None,
+                })
             })
             .collect()
     }
@@ -580,7 +606,7 @@ impl Traced {
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
             let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
-            Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
+            Some(Lineage { history, operands: vec![stage], tool_edges: Default::default(), cap_pieces: Vec::new(), pieces: None })
         });
         Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
     }
@@ -1325,6 +1351,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
                     Lineage {
                         history: History { operands: 1, faces, edges: Vec::new() },
                         operands: vec![Arc::new(Operand::Body(b.name.to_string()))],
+                        tool_edges: Default::default(),
                         cap_pieces: Vec::new(),
                         pieces: None,
                     }
@@ -1421,6 +1448,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
         return Some(Lineage {
             history,
             operands: vec![Arc::new(Operand::Grown { body: None, faces: grown, unnamed_before })],
+            tool_edges: Default::default(),
             cap_pieces,
             pieces: None,
         });
@@ -1461,7 +1489,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     history.substitute(0, &first.history).ok()?;
     let mut operands = first.operands.clone();
     operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, unnamed_before }));
-    (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None })
+    (history.operands == operands.len()).then_some(Lineage { history, operands, tool_edges: first.tool_edges.clone(), cap_pieces, pieces: None })
 }
 
 /// The role of a face a sheet's build made for `part` (see `SheetPart`), the `place`th of the faces

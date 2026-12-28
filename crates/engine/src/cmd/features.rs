@@ -1649,7 +1649,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             let st = s.model.state();
             (
                 solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges)),
-                solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
+                solidcraft_doc::blend_edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
             )
         }
         // A path along a body's edges follows each edge by name, as a blend does (#35212).

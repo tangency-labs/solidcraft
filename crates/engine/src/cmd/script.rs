@@ -402,7 +402,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
                     }
                 }
                 if need_edge_names {
-                    let names = solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges));
+                    let names = solidcraft_doc::blend_edge_names_for(&st, body, &solidcraft_doc::plain(edges));
                     if names.iter().any(|n| !n.is_empty()) {
                         f.edge_names = names;
                     }

@@ -585,6 +585,18 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
 /// As [`locate_projected_edge`], for the edge of a fillet or chamfer: also by the name its wall had
 /// before it became part of another face (see [`recover_edge_of_merged_face`]).
 pub(crate) fn locate_rounded_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    let index = naming::edge_name_index(b);
+    let mut sources = index
+        .before_merge(b)
+        .iter()
+        .enumerate()
+        .filter(|(_, source)| source.as_ref().is_some_and(|source| crate::persistent_name::same_edge(source, name)));
+    if let Some((edge, _)) = sources.next().filter(|_| sources.next().is_none()) {
+        let lookup = LookupEdges::of(b);
+        let on_point = lookup.near(edge, near).map_err(|e| e.to_string())?;
+        let point = if on_point { Some(near) } else { lookup.middle(edge) }.ok_or_else(|| "edge".to_string())?;
+        return Ok(EdgeHit { edge, point, verified: true, on_point });
+    }
     locate_projected_edge(b, name, near).or_else(|miss| recover_edge_of_merged_face(b, name, near).ok_or(miss))
 }
 
