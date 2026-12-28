@@ -50,6 +50,7 @@ use super::{
     editing_disabled, face_surface, glue_edges, have, null, own, own_edge_curve, refused,
     set_vertex_point, stopped, OP, TANGENCY_TOL_DEG,
 };
+use crate::blend::blend_corner::end::circle_of;
 use crate::blend::fillet_section::interval::{box3, Ivl};
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::curve::curve::{Curve, CurveKind};
@@ -75,6 +76,7 @@ use crate::surface::cone::Cone;
 use crate::surface::extend::Continuity;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::plane::Plane;
+use crate::surface::recognise::torus_of;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::exact_pieces::certified_lift;
 use crate::surface::surface::p2::SurfaceKind;
@@ -221,21 +223,37 @@ fn commit_ring_removal(
 /// cylinder continues to that plane. Only complete, unsplit circular rims and a
 /// straight cylindrical seam are taken. Existing ring removals run before this.
 ///
+/// A fillet keeps its round and that round's rims as splines, so the torus is read out of the
+/// face's surface ([`torus_of`]) and the circles out of the rims ([`circle_of`]), each proved
+/// on what it is read from.
+///
 /// The old round's face becomes the shoulder and both cylindrical faces keep their
 /// identities. The edit is transactional, including the new trim certificates.
 ///
 /// # Errors
 /// The topology, continuation, and certified-trim errors; cancellation is passed on.
 pub fn remove_consumed_shoulder(k: &mut Kernel, b: &mut Brep, face: FaceId) -> Result<bool> {
-    let Some(Implicit::Torus {
+    let domain = crate::topology::face::p2::uv_domain(b, face)?;
+    let read = match torus_of(k, face_surface(b, face)?, &domain) {
+        Ok(Some(read)) => read,
+        Err(e) if e.is_unported_or_cancelled() && !matches!(e, SolidError::Unported { .. }) => {
+            return Err(e)
+        }
+        // a face that cannot be read as a torus is no round this takes off
+        Ok(None) | Err(_) => return Ok(false),
+    };
+    let Implicit::Torus {
         centre,
         axis,
         major,
         minor,
-    }) = AnalyticSupport::of(face_surface(b, face)?).map(|s| s.implicit())
+    } = read.implicit
     else {
         return Ok(false);
     };
+    if read.past_axis {
+        return Ok(false);
+    }
     let tol = b.tolerance();
     if !(major > minor && minor > tol) {
         return Ok(false);
@@ -276,19 +294,18 @@ pub fn remove_consumed_shoulder(k: &mut Kernel, b: &mut Brep, face: FaceId) -> R
         {
             return Ok(false);
         }
-        let Some([p, q]) = exact_profile(
-            k,
-            edge_curve(b, edge)?,
-            &edge::interval(b, edge)?,
-            &about,
-            tol,
-        )?
-        else {
+        let Some((middle, square, rim)) = circle_of(k, edge_curve(b, edge)?, tol)? else {
             return Ok(false);
         };
-        if p != q || (p[0] - radius).abs() > tol {
+        let rel = middle - about.origin;
+        let height = rel.dot(about.dir);
+        if (rel - about.dir * height).length() > tol
+            || square.cross(about.dir).length() * rim > tol
+            || (rim - radius).abs() > tol
+        {
             return Ok(false);
         }
+        let p = [rim, height];
         rings.push((edge, across, p));
     }
     rings.sort_by(|a, z| a.2[0].total_cmp(&z.2[0]));

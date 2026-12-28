@@ -845,7 +845,7 @@ fn a_spline_carries_the_foot_fillet_when_the_shaft_is_turned_down_or_built_up() 
     // the translated fillet section (area 1 - pi/4) contributes (1 - pi/4)*2*pi*0.15.
     // Their sum rounds to the reported 9.698 mm³.
     // After sizing, the same collar, 10 mm shaft radius and fillet radius define the same
-    // solid as the 20 mm blank, including where a 3 mm fillet rolls past the ledge.
+    // solid as the 20 mm blank, including where a 3 mm fillet is wider than the ledge and keeps its edge.
     for fillet in [1.0, 3.0] {
         let mut reference = shaft_on_collar(10.0, Some(("solid.fillet", fillet)));
         run(&mut reference, CMD, foot_spline(10.0));

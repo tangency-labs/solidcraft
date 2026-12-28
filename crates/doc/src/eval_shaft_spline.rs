@@ -862,7 +862,9 @@ fn rebuild_foot_fillet(st: &mut ModelState, seat: &Seat, by: f64) -> Result<()> 
     }
     let [edge] = edges.as_slice() else { return Err(refused()) };
     let at = kernel::edge_middle(&moved.body, *edge)?.ok_or_else(refused)?;
-    let _overflow = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
+    // The body doesn't say which way a round wider than its shoulder was made: its outer rim is the
+    // shoulder's edge as `delete_faces` puts it back, so the new round keeps that edge.
+    let _overflow = kernel::fillet_overflow_scope(kernel::FilletOverflow::KeepEdges);
     let (rounded, _) = kernel::fillet_removing(&moved.body, &[at], radius, kernel::FilletTurn::Mitre)?;
     let rounded = rounded.with_preserved_planar_sources(&moved.body)?;
     let mut history = rounded.history().filter(|h| h.operands == 1).cloned().ok_or_else(refused)?;

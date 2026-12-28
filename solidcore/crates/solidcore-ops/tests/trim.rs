@@ -21,7 +21,10 @@ use solidcore_ops::trim::{
     EdgeCut, Lands, Region, SolidKeep, MAX_PICKS, SHEET_ON_THE_SOLID_BOUNDARY,
     SOLID_PICK_ON_THE_BOUNDARY,
 };
-use solidcore_ops::{make_box, make_cylinder, Body, CheckLevel, Error, Order};
+use solidcore_ops::{
+    blend_ordered, make_box, make_cylinder, Blend, BlendOptions, Body, CheckLevel, Corners, Error,
+    Order,
+};
 use solidcore_record::brep::{Brep as Record, Surface};
 
 const DOWN: [f64; 3] = [0.0, 0.0, -1.0];
@@ -29,11 +32,44 @@ const TOL: f64 = 1e-6;
 
 /// The R3 foot round consumed the 2 mm shoulder. In the meridian its centre is
 /// (13,sqrt(8)): the circle of radius 3 meets the collar at (12,0) and is tangent
-/// to the shaft at (10,sqrt(8)). Removing it restores the two sharp cylinders.
+/// to the shaft at (10,sqrt(8)). Removing it restores the two sharp cylinders, whether the
+/// round is turned from an arc, which the kernel keeps as a torus, or made by the fillet of the
+/// sharp step's edge, which it keeps as a spline surface.
 #[test]
 fn removing_a_round_that_consumed_its_shoulder_restores_the_sharp_step() {
     let q = det::sqrt(8.0);
     let angle = det::acos(1.0 / 3.0);
+    let sharp = [
+        line([0.0, 0.0, -10.0], [12.0, 0.0, -10.0]),
+        line([12.0, 0.0, -10.0], [12.0, 0.0, 0.0]),
+        line([12.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+        line([10.0, 0.0, 0.0], [10.0, 0.0, 25.0]),
+        line([10.0, 0.0, 25.0], [0.0, 0.0, 25.0]),
+        line([0.0, 0.0, 25.0], [0.0, 0.0, -10.0]),
+    ];
+    let turned = |profile: &[Curve], turn: f64| {
+        solidcore_ops::sweep::revolve(profile, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap()
+    };
+    let filleted = {
+        let step = turned(&sharp, 2.0 * PI);
+        let (_, order) = step.to_record().unwrap();
+        let (edge, _) = step
+            .circle_edge_at(&order, [0.0, 10.0, 0.0], TOL, &[])
+            .unwrap()
+            .unwrap();
+        blend_ordered(
+            &step,
+            &order,
+            Blend::Round,
+            &[edge],
+            &[3.0],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        )
+        .unwrap();
+        step
+    };
     let profile = [
         line([0.0, 0.0, -10.0], [12.0, 0.0, -10.0]),
         line([12.0, 0.0, -10.0], [12.0, 0.0, 0.0]),
@@ -49,17 +85,18 @@ fn removing_a_round_that_consumed_its_shoulder_restores_the_sharp_step() {
         line([10.0, 0.0, 25.0], [0.0, 0.0, 25.0]),
         line([0.0, 0.0, 25.0], [0.0, 0.0, -10.0]),
     ];
-    for turn in [2.0 * PI, PI] {
-        let body =
-            solidcore_ops::sweep::revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap();
+    // Halfway along the round's arc, clear of the seam in the half-plane y = 0, x > 0.
+    let r = 13.0 - 3.0 * det::cos(angle / 2.0);
+    let middle = [0.0, r, q - 3.0 * det::sin(angle / 2.0)];
+    for (partial, body) in [
+        (false, turned(&profile, 2.0 * PI)),
+        (true, turned(&profile, PI)),
+        (false, filleted),
+    ] {
         let (record, order) = body.to_record().unwrap();
-        let round = record
-            .faces
-            .iter()
-            .position(|f| matches!(f.surface, Surface::Torus { .. }))
-            .unwrap_or_else(|| panic!("the analytic foot torus"));
+        let round = body.face_at(&order, middle, TOL).unwrap().unwrap();
         let removed = solidcore_ops::trim::remove_ring_groove(&body, &order, &[round]).unwrap();
-        if turn == PI {
+        if partial {
             assert!(
                 removed.is_none(),
                 "a partial torus is no complete foot round"
