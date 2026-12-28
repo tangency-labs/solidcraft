@@ -15,7 +15,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
@@ -1004,7 +1004,8 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
 fn on_line(sk: &Sketch, p: usize, l: usize) -> bool {
     let Some(&CurveKind::Line { a, b }) = sk.curves.get(l).map(|x| &x.kind) else { return false };
     let (Some(p), Some(a), Some(b)) = (sk.point(p), sk.point(a), sk.point(b)) else { return false };
-    (b - a).normalized().is_some_and(|along| along.cross(p - a).abs() < 1e-6)
+    let flat = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
+    a != b && cad_geom::vec_geom::line_point_distance(flat(a), flat(b) - flat(a), flat(p)) < 1e-6
 }
 
 /// Conic `c` and the conics that mirror it, directly or through another image. `sketch.mirror`
