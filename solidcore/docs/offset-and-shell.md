@@ -534,6 +534,18 @@ so. One that is refused is made again with the pair cut (`ZoneCrossings`), and k
 is lost and the wall is nowhere thinner than asked
 (`a_pocket_through_the_point_a_dips_ball_touches_is_cut_in_its_shell`).
 
+A ledge between an open face and an outer side is gone from the hollow once the wall is as thick as
+the ledge is wide. The side's inset then lies in the plane of the open face, and of the ledge's
+inset two long edges are left that run back along one another, with an end of no length at either
+side. Merged so, the two edges are taken for one and the shell is refused. It is then made again
+with that part left out (`ClosedLedges`): where two stretches of a face's loops run along one
+another in opposite directions and the walls across them stand on opposite sides of the face, one
+wall ends where the other starts, and neither stretch bounds anything. Walls on one side of the
+face would lie on one another, and stay refused. An end is squeezed to its corner, also where
+its own inset got no trim, having no length. The second shell is kept on the terms above, so no
+shell that built the first time changes (`a_shell_as_thick_as_the_ledge_beside_its_open_side_builds`,
+`a_ledge_that_closes_round_a_corner_is_left_out`).
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
@@ -1077,6 +1089,17 @@ move is refused and the part stays as it was. Two cases still leave the round wh
 that is no round hole, and a hole that leaves a strip of the moved side beside the round, which is
 then a face of its own.
 
+**A round that rests on an edge** (tangency-labs/solidcraft#42589). At a wall's foot, on a ledge
+narrower than the ball, the round is tangent to the wall alone and ends on the ledge's edge
+(`generic-blend.md`), so it is no blend that follows, and the move left it as it was, or cut or
+carried it on. Where the ball sits hangs on the wall, on the ledge and on the face past the edge.
+`offset_faces/edge_rests.rs` finds such a face from its definition (a support that has shrunk to a
+curve) or, a straight round being stored as its cylinder, from its shape: a concave cylinder or
+torus that is tangent to a wall and ends along its length on a sharp edge, and lies on no floor. An
+arc somebody drew there looks the same, so `rounds_left_on_edges` only names the faces, and the
+application, which knows that a fillet made one, refuses the move before it starts. A turn about the
+edge itself leaves the ball where it is. Test: `offset_side_beside_foot_round.rs`.
+
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane not square to the pull turns about its
 line on the neutral plane until its angle with the pull is its own lean plus the draft angle (a
 side parallel to the pull ends at the draft angle); a cone or cylinder about the
@@ -1301,6 +1324,22 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
+**A hole across the rim whose wall reaches the side's** (`offset_executive/lost_bores.rs`). A
+hole of radius r, its axis along the opening's plane P and a depth d below it, parts the plane
+face there into the opening and a closed piece, the cap. Once the hole's offset (radius r + w)
+reaches the inset of the body's side, the cap's inset has shrunk to a point or to nothing, and
+the offset is refused, or closes with only a piece of the hole's wall. For a hole of radius 4 at
+y = 12 in a bar of radius 20 that is from a wall of 2, where 12 + 4 + w = 20 - w. So where a hole
+parts P, the cavity is first made apart from the caller. If it is nowhere nearer than w to the
+body's outside (`wall_kept`), the ordinary offset runs. Otherwise two pieces are cut from it: the
+step, all that lies past the hole's axis on the cap's side and nearer to P than w, and the
+cylinder of radius r + w along the hole. No point of either belongs to the cavity: the way
+straight up from the step, and towards the axis from the cylinder, leaves the body within w
+through a wall that is not open. The result stands only where `wall_kept` then holds; if not, the
+ordinary offset runs as before. A hole that leans against P, or ends in the body, is left to the
+ordinary offset (`shell_keeps_the_wall_of_a_hole_at_the_rim_beside_a_second_hole`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **An opening the wall covers** (`offset_executive/covered_opening.rs`). An open face O on a
 plane P runs between a concave edge, with a face that stands on it, and a convex edge, with a
 face that falls away from it: a pocket's floor that is only a rim round a recess with shallow
@@ -1362,7 +1401,7 @@ edge, its inset has passed the rail on the rim's: the rim's inset is turned insi
 the two, and goes. The inset of the disc's face is carried on past it, level with its own edge,
 until it ends on the round (`extend_walls_across`, `offset_executive/crossing_loops.rs`).
 Where the two fall on one line, nothing is left of the rim's inset between them, and both edges
-go (`SharedRun::closed`).
+go (`SharedRun::closes`).
 
 The result stands only where it keeps its openings and the wall (`wall_room::opening_lost`,
 `wall_room::wall_kept`), as any second try's does. A touch counts only where it is proved
@@ -1491,7 +1530,9 @@ its chart. The outer operand of the difference keeps its own chart in either cas
 
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
 results merged, the offset solid made and the sheet's side walls merged. `thicken` with
-`symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.
+`symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t. Where
+that move or that shell is refused, or the shell is not closed, the sheet itself is shelled by t/2 to each side and the two
+walls are united (`thicken_by_halves`): each side wall is then two faces that meet on the sheet's edge.
 `offset_sheet` is `offset_brep_simple` alone. A result is put in place only once it meets the
 expectation (`finish`, a closed solid for a thicken).
 

@@ -275,11 +275,14 @@ enum Note {
     /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
     /// the other's surface all over ([`ContactReadings::along_all_over`]).
     AlongInPart = 1 << 22,
+    /// A line of two faces beside an edge both bodies share was kept
+    /// ([`ContactReadings::without_lines_beside`]).
+    LineBeside = 1 << 24,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -303,6 +306,7 @@ impl Note {
         Self::SteppedThrough,
         Self::EdgeKeptWhole,
         Self::AlongInPart,
+        Self::LineBeside,
     ];
 }
 
@@ -412,6 +416,8 @@ pub struct ContactReadings {
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
     grazes: Grazes,
+    /// ([`Self::without_lines_beside`])
+    drops_lines_beside: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -1032,6 +1038,36 @@ impl ContactReadings {
     }
 }
 
+/// Whether the crossing of two faces that runs beside an edge the two bodies share, within the
+/// tolerance taken twice, is left out as saying the same as the edge (not upstream,
+/// tangency-labs/solidcraft#41733), and whether there was such a line.
+impl ContactReadings {
+    /// These readings with such a line left out. They note into the same record.
+    #[must_use]
+    pub fn without_lines_beside(&self) -> Self {
+        Self {
+            drops_lines_beside: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a line is left out ([`Self::without_lines_beside`]).
+    pub(crate) const fn drops_lines_beside(&self) -> bool {
+        self.drops_lines_beside
+    }
+
+    /// Notes that such a line was kept.
+    pub(crate) fn note_line_beside(&self) {
+        self.keep(Note::LineBeside);
+    }
+
+    /// Whether such a line was kept, so an operation that failed may succeed without it.
+    #[must_use]
+    pub fn had_line_beside(&self) -> bool {
+        self.has(Note::LineBeside)
+    }
+}
+
 /// Whether a flat face and a cylinder's face that run together along a narrow strip coincide (not
 /// upstream, tangency-labs/solidcraft#41541), and whether some pair was in doubt.
 impl ContactReadings {
@@ -1050,6 +1086,18 @@ impl ContactReadings {
     pub(crate) fn coincides_in_part(&self) -> bool {
         self.keep(Note::AlongInPart);
         !self.all_over
+    }
+
+    /// `ask`, a question whose answer places no face: that such a pair was in doubt in it is not
+    /// noted, as the operation comes out the same with [`Self::along_all_over`] (#42255).
+    pub(crate) fn only_asking<R>(&self, ask: impl FnOnce() -> R) -> R {
+        let noted = self.along_in_part();
+        let answer = ask();
+        if !noted {
+            self.given
+                .fetch_and(!(Note::AlongInPart as u32), Ordering::Relaxed);
+        }
+        answer
     }
 
     /// Whether some such pair was in doubt, so an operation that failed with these may succeed
@@ -1360,6 +1408,35 @@ impl ShortWalls {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#40879): whether an inset leaves out the parts of a flat
+/// that close to no width between an open face and a side that moves up to it, and whether it met
+/// any that it left in. Only a shell asks for it: one that was refused with such a part left in is
+/// made again without it.
+#[derive(Debug, Default)]
+pub struct ClosedLedges {
+    left_out: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl ClosedLedges {
+    /// Whether such parts are left out.
+    #[must_use]
+    pub fn left_out(&self) -> bool {
+        self.left_out.get()
+    }
+
+    /// Notes that one was left in.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Leaves them out from here on, or not. Whether one was left in since this was last called.
+    pub fn leave_out(&self, leave: bool) -> bool {
+        self.left_out.set(leave);
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#37182): when a shell refused because a merged vertex
 /// reaches another one closes the narrow gaps in its offset faces' loops.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1511,6 +1588,8 @@ pub struct WorkCounters {
     blends_recertified: Cell<u64>,
     vertex_drops: Cell<u64>,
     seam_tests: Cell<u64>,
+    boundary_vertices_classified: Cell<u64>,
+    face_boundary_searches: Cell<u64>,
     line_scratch_boxes: Cell<u64>,
     line_roots_added: Cell<u64>,
     line_leaves_not_run: Cell<u64>,
@@ -2010,6 +2089,22 @@ impl WorkCounters {
     #[must_use]
     pub fn seam_tests(&self) -> u64 {
         self.seam_tests.get()
+    }
+
+    /// Vertices of a face that a curve classified on it is tried against: every one of the
+    /// face's, or those near the curve where a search of the face's boundary is kept from one
+    /// curve to the next ([`crate::query::face::p2::FaceClassifyCaches`]). Not the fork's
+    /// (#36542).
+    #[must_use]
+    pub fn boundary_vertices_classified(&self) -> u64 {
+        self.boundary_vertices_classified.get()
+    }
+
+    /// Searches built over the vertices and edges of a face with many of them, for the curves
+    /// classified on it (`query::face::p2::FaceBoundaryIndex`). Not the fork's (#36542).
+    #[must_use]
+    pub fn face_boundary_searches(&self) -> u64 {
+        self.face_boundary_searches.get()
     }
 
     /// Stretches a curve intersection certified to keep its two curves within the
@@ -2529,6 +2624,8 @@ impl WorkCounters {
         self.blends_recertified.set(0);
         self.vertex_drops.set(0);
         self.seam_tests.set(0);
+        self.boundary_vertices_classified.set(0);
+        self.face_boundary_searches.set(0);
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
         self.moved_edges_unproved.set(0);
@@ -2863,6 +2960,19 @@ impl WorkCounters {
         self.seam_tests.set(self.seam_tests.get().saturating_add(1));
     }
 
+    /// Counts the `n` vertices of a face that a curve is classified against.
+    pub(crate) fn add_boundary_vertices_classified(&self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        let sum = self.boundary_vertices_classified.get().saturating_add(n);
+        self.boundary_vertices_classified.set(sum);
+    }
+
+    /// Counts one search built over the vertices and edges of a face.
+    pub(crate) fn add_face_boundary_search(&self) {
+        self.face_boundary_searches
+            .set(self.face_boundary_searches.get().saturating_add(1));
+    }
+
     /// Counts one stretch certified for a contact's move to a curve end.
     pub(crate) fn add_contact_stretch_certification(&self) {
         self.contact_stretch_certifications
@@ -3097,6 +3207,8 @@ impl WorkCounters {
             blends_recertified,
             vertex_drops,
             seam_tests,
+            boundary_vertices_classified,
+            face_boundary_searches,
             line_scratch_boxes,
             line_roots_added,
             line_leaves_not_run,
@@ -3207,6 +3319,8 @@ impl WorkCounters {
             blends_recertified,
             vertex_drops,
             seam_tests,
+            boundary_vertices_classified,
+            face_boundary_searches,
             line_scratch_boxes,
             line_roots_added,
             line_leaves_not_run,
@@ -4068,6 +4182,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#35983): how a shell's inset takes the faces through
     /// the end of a ball's zone that are not tangent to the ball.
     pub zone_crossings: ZoneCrossings,
+    /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
+    /// that is as wide as its wall is thick.
+    pub closed_ledges: ClosedLedges,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -4300,6 +4417,7 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            closed_ledges: ClosedLedges::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -4450,6 +4568,7 @@ impl Kernel {
             narrow_gaps: NarrowGaps::default(),
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
+            closed_ledges: ClosedLedges::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
@@ -4848,10 +4967,11 @@ mod tests {
                     readings.hook_in_doubt(),
                     readings.split_at_tolerance(),
                     readings.along_in_part(),
+                    readings.had_line_beside(),
                 ],
             )
         };
-        let none = [false; 5];
+        let none = [false; 6];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -4861,7 +4981,7 @@ mod tests {
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
         );
-        let taken: [Take; 5] = [
+        let taken: [Take; 6] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -4870,12 +4990,24 @@ mod tests {
                 assert!(r.coincides_in_part());
                 assert!(!r.along_all_over().coincides_in_part());
             },
+            ContactReadings::note_line_beside,
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// #42255: a doubt met while only asking is no doubt of the operation; one met before stays.
+    #[test]
+    fn a_doubt_met_while_only_asking_is_not_noted() {
+        let readings = ContactReadings::default();
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(!readings.along_in_part());
+        assert!(readings.coincides_in_part());
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(readings.along_in_part());
     }
 
     #[test]
