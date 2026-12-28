@@ -1388,7 +1388,7 @@ fn linked_component(doc: &Document, body: &ModelBody) -> Option<String> {
 /// rebuild differs from it (see the module notes). Returns what the open says about it: nothing
 /// when every body matches.
 pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<String> {
-    if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) {
+    if !saved.supports_rib_draft(&s.doc) || !saved.supports_rib_new_body(&s.doc) || !saved.reads_own_distances(&s.doc) {
         return Vec::new();
     }
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
@@ -2229,9 +2229,8 @@ fn keep_bodies(
             }
             let mut doc: Document = (*s.doc).clone();
             let name = free_name(&doc, format!("Remove {}", bodies.join(", ")));
-            let remove = FeatureKind::Remove { bodies: bodies.iter().cloned().map(BodyName).collect(), body_features: Vec::new() };
             let component = doc.feature(step.feature).map(|f| f.component);
-            match doc.add_feature(remove, Some(&name)) {
+            match doc.add_remove_for_open(bodies.iter().cloned().map(BodyName).collect(), &name) {
                 Ok(id) => {
                     if let (Some(f), Some(component)) = (doc.feature_mut(id), component) {
                         f.component = component;
@@ -2330,7 +2329,7 @@ fn leave_out(doc: &mut Document, unsaved: &[&ModelBody]) -> crate::Result<Option
     let Some(first) = unsaved.first() else { return Ok(None) };
     let name = free_name(doc, format!("Remove {}", first.name));
     let bodies = unsaved.iter().map(|b| BodyName(b.name.clone())).collect();
-    let id = doc.add_feature(FeatureKind::Remove { bodies, body_features: Vec::new() }, Some(&name))?;
+    let id = doc.add_remove_for_open(bodies, &name)?;
     if let Some(f) = doc.feature_mut(id) {
         f.component = first.component;
     }
@@ -2392,7 +2391,7 @@ fn keep_body(
     let mut added = Vec::new();
     if !removed.is_empty() {
         let name = free_name(&next, format!("{}{}", if others { REMOVE_OTHERS } else { "Remove " }, body.name));
-        added.push(next.add_feature(FeatureKind::Remove { bodies: removed.to_vec(), body_features: Vec::new() }, Some(&name))?);
+        added.push(next.add_remove_for_open(removed.to_vec(), &name)?);
     }
     let base_name = free_name(&next, format!("{} Saved Model", body.name));
     let base = next.add_feature(
@@ -3621,6 +3620,43 @@ mod tests {
         }
     }
 
+    /// The saved Intersect used B up without changing A: a 10 mm cube inside a 20 mm cube
+    /// still has volume 10 x 10 x 10 = 1000 mm³. Its refused rebuild adds only a Remove for B,
+    /// with no saved base body. Repairing the Intersect uses B up again, leaving that Remove idle.
+    #[test]
+    fn a_remove_of_a_refused_steps_tool_allows_the_step_to_build_again() {
+        use super::super::open_kept_tests::{check_missing_remove_after_reopen, opened_both_ways, with_stale_model};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = Session::default();
+        for (name, size) in [("A", 10), ("B", 20)] {
+            original.execute("solid.box", &json!({"body_name": name, "length": size, "width": size, "height": size})).unwrap();
+        }
+        original.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "intersect"})).unwrap();
+        let saved = original.model.saved(&original.doc).unwrap();
+        let combine = original.doc.features.last().unwrap().id;
+        let valid = original.doc.feature(combine).unwrap().kind.clone();
+        let mut doc = (*original.doc).clone();
+        if let solidcraft_doc::FeatureKind::Combine { tools, .. } = &mut doc.feature_mut(combine).unwrap().kind {
+            tools.push(solidcraft_doc::BodyName("A".into()));
+        }
+        let path = with_stale_model(dir.path(), "refused-intersect.sc", &doc, &saved);
+        for (mut s, said) in opened_both_ways(&path) {
+            assert!(s.kept_as_saved().is_empty(), "A is unchanged: {said}");
+            let remove = s.doc.features.iter().find(|f| f.name == "Remove B").unwrap().id;
+            assert!(s.doc.feature(remove).unwrap().added_by_open.is_some(), "{said}");
+            assert!(s.model.result(remove).unwrap().error.is_none(), "{said}");
+            assert_eq!(s.model.state().bodies.len(), 1, "{said}");
+            let volume = solidcraft_kernel::measure(&s.model.state().body("A").unwrap().body).unwrap().volume;
+            assert!((volume - 1000.0).abs() < 1e-6, "{volume}: {said}");
+            s.doc_mut().feature_mut(combine).unwrap().kind = valid.clone();
+            s.refresh();
+            assert!(s.model.result(combine).unwrap().error.is_none());
+            check_missing_remove_after_reopen(&mut s, remove, "A", 1000.0, dir.path());
+        }
+        crate::wait_for_kept_designs();
+    }
+
     /// A design whose rebuild has a body more than its saved model: here a Combine that kept its tool
     /// only in the rebuild.
     fn gained() -> (Session, solidcraft_doc::SavedModel, Arc<solidcraft_doc::ModelState>) {
@@ -3670,6 +3706,34 @@ mod tests {
         assert_eq!(s.settle_recheck(true), [want]);
         assert_eq!(s.undo.len(), steps + 1, "one undo step");
         both_ways_bring_it_in(&mut s, features);
+    }
+
+    /// The old saved Intersect used B up; this rebuild keeps B, so the open adds a Remove for it.
+    /// Restoring the Intersect's choice uses B up again. A is the 10 mm cube inside B's 20 mm
+    /// cube, unchanged at 10 x 10 x 10 = 1000 mm³ throughout, including a save and another open.
+    #[test]
+    fn a_remove_of_an_unsaved_body_allows_that_body_to_be_used_up() {
+        use super::super::open_kept_tests::{check_missing_remove_after_reopen, opened_both_ways, with_stale_model};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (original, saved, _) = gained();
+        let combine = original.doc.features.last().unwrap().id;
+        let path = with_stale_model(dir.path(), "extra-tool.sc", &original.doc, &saved);
+        for (mut s, said) in opened_both_ways(&path) {
+            let remove = s.doc.features.iter().find(|f| f.name == "Remove B").unwrap().id;
+            assert!(s.doc.feature(remove).unwrap().added_by_open.is_some(), "{said}");
+            assert!(s.model.result(remove).unwrap().error.is_none(), "{said}");
+            assert_eq!(s.model.state().bodies.len(), 1, "{said}");
+            let volume = solidcraft_kernel::measure(&s.model.state().body("A").unwrap().body).unwrap().volume;
+            assert!((volume - 1000.0).abs() < 1e-6, "{volume}: {said}");
+            if let solidcraft_doc::FeatureKind::Combine { keep_tools, .. } = &mut s.doc_mut().feature_mut(combine).unwrap().kind {
+                *keep_tools = false;
+            }
+            s.refresh();
+            assert!(s.model.result(combine).unwrap().error.is_none());
+            check_missing_remove_after_reopen(&mut s, remove, "A", 1000.0, dir.path());
+        }
+        crate::wait_for_kept_designs();
     }
 
     /// The body of a step refused when the design was saved, which builds now, is said and shown: the
@@ -3799,6 +3863,40 @@ mod tests {
         assert_eq!(bases.len(), 1, "A is kept as saved: {said}");
         assert!(said.contains("B is left out: Combine1 had used it up"), "{said}");
         assert_eq!(volumes(&s), [("A".to_string(), 1125.0)]);
+    }
+
+    /// A join that built when the design was saved and fails now, its tool B wholly inside A: A is as
+    /// it was saved, and B is loose for the join's failure alone. B is not said to
+    /// be a new body.
+    #[test]
+    fn a_tool_left_loose_by_a_refused_join_is_no_piece_of_the_target() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "corner": [2, 2, 2], "length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
+        let model = s.model.saved(&s.doc).unwrap();
+        let saved = s.model.state();
+        assert_eq!(shown(&s), ["A"]);
+        let built: std::collections::BTreeSet<u64> = s.model.results.iter().map(|r| r.id).collect();
+        // The Combine refused: here, for the target listed as its own tool too.
+        let mut doc = (*s.doc).clone();
+        let combine = doc.features.last().unwrap().id;
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("A".into()));
+        }
+        s.set_doc(doc);
+        s.refresh();
+        assert_eq!(shown(&s), ["A", "B"]);
+
+        let rebuilt = s.model.state();
+        let spent = super::all_used_up(&s.doc, [combine], &saved, &rebuilt);
+        let (differs, new) = super::differing(&saved, (&s.model, &rebuilt), &s.doc, &spent);
+        let differs: Vec<_> = differs.into_iter().map(|(body, why, _)| (body.name.clone(), why)).collect();
+        let new: Vec<_> = new.into_iter().map(|body| body.name.clone()).collect();
+        assert!(differs.is_empty() && new.is_empty(), "{differs:?}, {new:?}");
+        let opened = s.doc.clone();
+        let said = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None).0.join(" ");
+        assert!(!said.contains("A came out differently") && !said.contains("This version also builds"), "{said}");
     }
 
     /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
