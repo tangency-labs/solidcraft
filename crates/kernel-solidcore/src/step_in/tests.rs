@@ -15581,10 +15581,10 @@ fn each_narrow_side_goes_whatever_else_the_part_fails() {
 }
 
 /// A roof of five flat faces, 2 mm and `ridge` by 20 mm and 8 mm high, in a file that states 0.01 mm. Its
-/// ridge is an edge `ridge` mm long, on both its faces. The slanted edge from the origin to it is bent, so
-/// its middle lies `bend` mm off both its faces: to the side its end moves to when the ridge is made a
-/// point where that is positive, to the other where negative. A base edge lies 0.004 mm off its slanted face, so the
-/// file is read as stated and not finer.
+/// ridge is an edge `ridge` mm long, on both its faces. The slanted edge from the origin to it is bent: its
+/// middle lies 0.99 `bend` mm off the steep end face and a quarter of `bend` off the other, to the side its
+/// end moves to when the ridge is made a point where `bend` is positive. A base edge bends 0.003 mm out of
+/// its line, 0.0019 mm off its slanted face, so the file is read as stated and not finer.
 fn roof_with_a_tiny_ridge(ridge: f64, bend: f64) -> String {
     use std::fmt::Write as _;
     let corners = [[0.0, 0.0, 0.0], [2.0 + ridge, 0.0, 0.0], [2.0 + ridge, 20.0, 0.0], [0.0, 20.0, 0.0], [1.0, 10.0, 8.0], [1.0 + ridge, 10.0, 8.0]];

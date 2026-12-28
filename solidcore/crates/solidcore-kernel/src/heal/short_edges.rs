@@ -17,12 +17,17 @@ use crate::topology::face::p4 as face4;
 use crate::topology::{edge, vertex, Brep, EdgeId, VertexId};
 
 use super::narrow_sides::{chord, edge_gap, two_ends, GAP_SHARE, MOST_TO_THE_BODY};
-use super::tolerance_defects::{short_edge_bound, within};
+use super::stitch::bounds;
+use super::tolerance_defects::{curve_of, midpoint, short_edge_bound, within};
 
 const OP: &str = "heal::short_edges";
 
 /// The fewest edges of a face that keeps its shape without one of them.
 const FEWEST_EDGES: usize = 4;
+
+/// What an edge needs, over twice its gap and its end's move: the heal proves the moved curve's gap
+/// anew, and its bound is not the sum of these two to the last digit.
+const ROOM_FOR_THE_PROOF: f64 = 1.01;
 
 /// A short edge that can become a vertex once the edges beside it hold what they need.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,7 +50,7 @@ pub struct ShortEdge {
 /// tolerance, that some edge beside them keeps from becoming a vertex; in the order of `b`'s edges.
 ///
 /// Each edge at the short one's ends needs twice the sum of its own proved gap and how far its end
-/// moves ([`GAP_SHARE`]). A short edge is left out where every edge beside it holds that already (then
+/// moves ([`GAP_SHARE`]), from where its curve ends and not from the vertex, which can lie off it. A short edge is left out where every edge beside it holds that already (then
 /// something else is in the way), where a gap is not proved, where a tolerance would pass `most` or
 /// [`MOST_TO_THE_BODY`], where it would reach another vertex or the whole of an edge beside it, and
 /// where a face on it has fewer than four edges and would lose its shape.
@@ -93,21 +98,41 @@ fn short_at(
             return Ok(None);
         }
     }
-    let mut edges: Vec<(EdgeId, f64)> = Vec::new();
-    let (mut gap, mut lacking) = (0.0f64, false);
-    for v in ends {
-        for e in vertex::edges(b, v, None)? {
-            if e == short || edges.iter().any(|x| x.0 == e) {
-                continue;
+    let [v, w] = ends;
+    let points = [vertex::point(b, v)?, vertex::point(b, w)?];
+    let [at_v, at_w] = points;
+    let middle = midpoint(at_v, at_w);
+    let mut beside: Vec<(EdgeId, f64)> = Vec::new();
+    for x in ends {
+        for e in vertex::edges(b, x, None)?
+            .into_iter()
+            .filter(|&e| e != short)
+        {
+            // (an edge that needs the least any can is longer than two such tolerances: asked first,
+            // as the gaps' proofs cost far more)
+            let long = chord(b, e)? > 4.0 * reach / GAP_SHARE;
+            if !long || beside.iter().any(|y| y.0 == e) {
+                return Ok(None);
             }
-            let Some(g) = edge_gap(k, b, e)? else {
+            let range = edge::interval(b, e)?;
+            let starts = edge::start_end_vertices(b, e)?.0 == Some(x);
+            let end = if starts { range.min() } else { range.max() };
+            let Ok(moves) = bounds::point_at_curve(middle, curve_of(b, e)?, end) else {
                 return Ok(None);
             };
-            let needs = (g + reach) / GAP_SHARE;
-            gap = gap.max(g);
-            lacking |= needs > edge::tolerance(b, e)?;
-            edges.push((e, needs));
+            beside.push((e, moves));
         }
+    }
+    let mut edges: Vec<(EdgeId, f64)> = Vec::new();
+    let (mut gap, mut lacking) = (0.0f64, false);
+    for (e, moves) in beside {
+        let Some(g) = edge_gap(k, b, e)? else {
+            return Ok(None);
+        };
+        let needs = ROOM_FOR_THE_PROOF * (g + moves.max(reach)) / GAP_SHARE;
+        gap = gap.max(g);
+        lacking |= needs > edge::tolerance(b, e)?;
+        edges.push((e, needs));
     }
     let tolerance = edges.iter().fold(0.0, |t: f64, x| t.max(x.1));
     if !lacking || !within(tolerance, most) {
@@ -119,8 +144,6 @@ fn short_at(
             return Ok(None);
         }
     }
-    let [v, w] = ends;
-    let points = [vertex::point(b, v)?, vertex::point(b, w)?];
     for &x in vertices.iter().filter(|x| !ends.contains(x)) {
         let at = vertex::point(b, x)?;
         let own = 2.0 * (tolerance + vertex::tolerance(b, x)?.max(tolerance));

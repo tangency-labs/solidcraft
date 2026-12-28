@@ -78,3 +78,105 @@ pub fn stay_clear(body: &Body, edges: &[ShortEdge]) -> Result<bool> {
         .collect();
     clear_at(body, &places)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::narrow_sides::tests::prism;
+
+    /// The corner at (20, 0) cut by a side this * sqrt(2) wide.
+    const LEG: f64 = 6e-4;
+
+    /// How far each end of that side's edges is from their middle.
+    const REACH: f64 = LEG * std::f64::consts::FRAC_1_SQRT_2;
+
+    fn cut_block() -> (Record, usize) {
+        let outline = [
+            (0.0, 0.0),
+            (20.0 - LEG, 0.0),
+            (20.0, LEG),
+            (20.0, 10.0),
+            (0.0, 10.0),
+        ];
+        let (record, top, _) = prism(&outline, 0.0);
+        (record, top)
+    }
+
+    /// What [`widened`] makes of `record` where the check refuses its edge `short`.
+    fn asked(record: &Record, short: usize, most: f64) -> Option<(Record, Vec<ShortEdge>)> {
+        let (body, order) = Body::from_record(record, true).unwrap();
+        let refused = [order.edges[short].index()];
+        widened(record, &body, &order, &refused, most).unwrap()
+    }
+
+    /// The four edges beside the short one, and no other, get twice how far their ends move (in the
+    /// record: four times). Nothing is written past `most`, nor where they hold that already.
+    #[test]
+    fn the_edges_beside_a_short_one_get_what_the_move_asks_for() {
+        let (record, top) = cut_block();
+        let (wide, edges) = asked(&record, top, 0.05).expect("the short edge");
+        let [edge] = edges.as_slice() else {
+            panic!("{edges:?}")
+        };
+        assert!((edge.length - 2.0 * REACH).abs() < 1e-9, "{edge:?}");
+        let needed = 2.0 * REACH;
+        assert!(
+            (needed..1.05 * needed).contains(&edge.tolerance),
+            "{edge:?}"
+        );
+        let ends = record.edges[top].vertices;
+        for (i, (was, is)) in record.edges.iter().zip(&wide.edges).enumerate() {
+            let beside = i != top && was.vertices.iter().any(|v| ends.contains(v));
+            assert_eq!(is.tolerance > was.tolerance, beside, "edge {i}");
+        }
+        assert_eq!(asked(&record, top, 1.9 * REACH), None);
+        let mut held = record;
+        for e in &mut held.edges {
+            e.tolerance = 5e-3;
+        }
+        assert_eq!(asked(&held, top, 0.05), None);
+    }
+
+    /// An edge whose curve stops short of its vertex moves its end from there.
+    #[test]
+    fn an_edge_that_ends_short_of_its_vertex_needs_more() {
+        let (mut record, top) = cut_block();
+        let at = |v: u32| record.vertices[v as usize].point;
+        let front = |e: &solidcore_record::brep::Edge| {
+            e.vertices
+                .iter()
+                .all(|&v| at(v)[1] == 0.0 && at(v)[2] > 4.0)
+        };
+        let front = record.edges.iter().position(front).expect("the front edge");
+        let last = usize::from(at(record.edges[front].vertices[1])[0] > 10.0);
+        let short_by = 4e-4;
+        let interval = &mut record.edges[front].interval;
+        interval[last] += if last == 1 { -short_by } else { short_by };
+        let (_, edges) = asked(&record, top, 0.05).expect("the short edge");
+        let (x, y) = (short_by + LEG / 2.0, LEG / 2.0);
+        let needed = 2.0 * (x * x + y * y);
+        let holds = edges[0].tolerance * edges[0].tolerance / 2.0;
+        assert!(
+            (needed..1.1 * needed).contains(&holds),
+            "{holds}, not {needed}"
+        );
+    }
+
+    /// A short edge of a three-sided face stays, and so does one beside another short edge.
+    #[test]
+    fn a_short_edge_of_a_triangle_or_beside_another_stays() {
+        let triangle = [(0.0, 0.0), (20.0 - LEG, 0.0), (20.0, LEG)];
+        let two = [
+            (0.0, 0.0),
+            (20.0 - 2.0 * LEG, 0.0),
+            (20.0 - 0.6 * LEG, 0.6 * LEG),
+            (20.0, 2.0 * LEG),
+            (20.0, 10.0),
+            (0.0, 10.0),
+        ];
+        for outline in [&triangle[..], &two[..]] {
+            let (record, short, _) = prism(outline, 0.0);
+            assert_eq!(asked(&record, short, 0.05), None, "{outline:?}");
+        }
+    }
+}

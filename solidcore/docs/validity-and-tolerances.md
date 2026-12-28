@@ -458,7 +458,7 @@ tubes and balls there are not proved clear of what they do not bound. As in its 
 the proof for a tube passes over the faces and edges that meet the tube's edge at one of its ends
 (`solidcore-kernel/src/heal/narrow_sides.rs`).
 An edge the check refuses as shorter than its tolerance, between faces that keep their shape without it,
-is made a vertex. Where an edge beside it holds too little for its own gap and the move of its end, that
+is made a vertex where the heal can prove that. Where an edge beside it holds too little for its own gap and the move of its end, that
 edge is first given what the two need, by the same rule, limits and proof
 (`solidcore-kernel/src/heal/short_edges.rs`).
 In a construction the topology intersector bounds each tolerance update by the entity's current

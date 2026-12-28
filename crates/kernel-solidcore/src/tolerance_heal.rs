@@ -344,7 +344,7 @@ impl ShortEdgeHeal {
             1 => format!("an edge at most {length:.2e} mm long made a point"),
             n => format!("{n} edges at most {length:.2e} mm long each made a point"),
         };
-        format!("{what} (the edges that meet there lie up to {gap:.2e} mm off their faces and hold up to {tolerance:.2e} mm now)")
+        format!("{what} (the edges that meet there lie up to {gap:.2e} mm off their faces and need up to {tolerance:.2e} mm of tolerance)")
     }
 }
 

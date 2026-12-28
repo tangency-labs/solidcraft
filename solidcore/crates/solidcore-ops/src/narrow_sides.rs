@@ -107,7 +107,7 @@ pub(crate) fn clear_at(body: &Body, places: &[([Point3; 4], f64)]) -> Result<boo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use solidcore_record::brep::Surface;
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
@@ -117,20 +117,27 @@ mod tests {
     /// plane is then put `off` below its edges, their tolerances three times that; and the side's top
     /// and bottom edge.
     fn block(leg: f64, off: f64) -> (Record, usize, usize) {
-        let outline = [
-            (0.0, 0.0),
-            (20.0 - leg, 0.0),
-            (20.0, leg),
-            (20.0, 10.0),
-            (0.0, 10.0),
-        ];
+        let cut = [(20.0 - leg, 0.0), (20.0, leg)];
+        prism(
+            &[&[(0.0, 0.0)], &cut[..], &[(20.0, 10.0), (0.0, 10.0)]].concat(),
+            off,
+        )
+    }
+
+    /// [`block`] over any `outline` with a short side at (20, 0).
+    pub(crate) fn prism(outline: &[(f64, f64)], off: f64) -> (Record, usize, usize) {
         let plane = Plane {
             origin: Vec3::ZERO,
             x: Vec3::X,
             y: Vec3::Y,
         };
         let region = Region2 {
-            outer: Loop2::polygon(&outline.map(|(x, y)| Vec2::new(x, y))),
+            outer: Loop2::polygon(
+                &outline
+                    .iter()
+                    .map(|&(x, y)| Vec2::new(x, y))
+                    .collect::<Vec<_>>(),
+            ),
             holes: Vec::new(),
         };
         let made = crate::prism::extrude_planar_regions(&plane, &[region], 0.0, 5.0).unwrap();
