@@ -60,6 +60,9 @@ pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
 pub(crate) mod annotation_rules;
+mod annotation_sketch;
+mod annotation_zone;
+mod annotation_zone_check;
 pub(crate) mod assemble_mode;
 pub mod assembly_stability;
 mod bend_notes;
@@ -69,6 +72,8 @@ mod bom;
 pub(crate) mod browser;
 pub use browser::camera_of as named_view_camera;
 mod cell_grid;
+mod check_body;
+mod clash_review;
 pub(crate) mod clearance;
 mod clipboard;
 mod clipboard_foreign;
@@ -78,6 +83,7 @@ mod compare_picture;
 mod compare_picture_tests;
 mod component;
 pub(crate) use clipboard_foreign::length_with_unit;
+pub(crate) use component::inertia_about::{AboutForm, about_form};
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
@@ -123,6 +129,7 @@ pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
+mod export_curves;
 mod export_stamp;
 mod extrude_component;
 mod face;
@@ -195,6 +202,7 @@ pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
 pub(crate) use face::transform_face_owner;
 pub(crate) use features::EdgeRefForm;
+pub use features::HEAD_GAP_MM;
 pub(crate) use features::MAX_LOFT_CONNECTORS;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::active_ancestor_frame;
@@ -206,6 +214,7 @@ pub(crate) use features::axis_dir_form;
 pub(crate) use features::axis_expr_form;
 pub(crate) use features::axis_line_object;
 pub(crate) use features::axis_param;
+pub(crate) use features::carry_looks_to_late_pieces;
 pub use features::clearance_diameter;
 pub use features::clearance_sizes;
 pub(crate) use features::copy_pairs_for;
@@ -280,6 +289,7 @@ pub use joints::automatic_joint_name;
 pub use joints::automatic_joint_suffix;
 pub use joints::drive_preview;
 pub use joints::joint_name_for_kind;
+pub use joints::kept_by_expressions;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
@@ -307,6 +317,7 @@ pub use sketch_construction::construction_line_mode;
 pub use sketch_construction::construction_line_solutions;
 pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
+pub use sketch_create::arc_start_toward;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
 pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
@@ -335,9 +346,9 @@ pub(crate) mod config;
 mod design_link;
 mod documents;
 mod file;
-pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};
+pub use file::{save_all_failure, save_all_skip_reason};
 mod file_library;
 pub(crate) use file_library::uses_file as file_library_uses_file;
 mod file_locks;
@@ -385,6 +396,7 @@ pub mod motion_warm;
 mod named_selection;
 mod net_edits;
 mod notes;
+pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
 pub(crate) mod open_saved_model;
@@ -410,9 +422,9 @@ mod section;
 mod selection;
 pub mod settings;
 mod shaft_spline;
-pub(crate) use clipboard::CopiedProfile;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
+pub(crate) use clipboard::{CopiedProfile, MadeIn};
 pub(crate) use component::base_transform;
 pub(crate) use component::matrix::rigid as rigid_matrix;
 pub(crate) use component::matrix::tolerance as matrix_tolerance;
@@ -483,13 +495,13 @@ pub(crate) use sketch::CORNER_MUST;
 pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
 pub(crate) use sketch::author_path_for_rebind;
-pub(crate) use sketch::collapse_reason;
 pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
 pub(crate) use sketch::fixed_in_conflict;
 pub(crate) use sketch::is_snap;
 pub(crate) use sketch::point_arg_form;
+pub(crate) use sketch::{collapse_reason, round_too_large};
 mod canvas_sketch;
 mod canvas_svg;
 mod sketch_3d;
@@ -552,6 +564,7 @@ mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
 mod tolerance_stack;
+mod varying_size;
 mod vertex_chamfer;
 mod view_dxf;
 mod view_navigation;
@@ -563,9 +576,10 @@ mod where_used;
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::schema::edit::FailingFeature;
+use crate::schema::parameters::WarnedFeature;
 use crate::{Result, Session};
 
 /// Record only features that actually built, so skipped features and existing errors stay out of edit replies.
@@ -582,6 +596,21 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
             worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
         })
         .collect()
+}
+
+/// Add to the `warnings` of a command's reply the features whose warning is not the one they had
+/// `before` the command ([`WarnedFeature::before`]), after the texts it may hold already. A
+/// feature that is not built now (suppressed, or after the history marker) is left out: that it
+/// has no warning says nothing about it.
+pub(crate) fn add_changed_warnings(reply: &mut Value, s: &Session, mut before: HashMap<u64, Option<String>>) {
+    for r in s.model.results.iter().filter(|r| r.skipped) {
+        before.remove(&r.id);
+    }
+    let changed = WarnedFeature::changed(&before, &s.model.results);
+    let Some(out) = reply.as_object_mut().filter(|_| !changed.is_empty()) else { return };
+    if let Some(warnings) = out.entry("warnings").or_insert_with(|| serde_json::json!([])).as_array_mut() {
+        warnings.extend(changed.iter().map(|warned| serde_json::json!(warned)));
+    }
 }
 
 /// The joints (mates and constraints too) the solve cannot apply now, by id: a joint whose face,
@@ -843,6 +872,10 @@ impl CommandSpec {
         {
             return Ok(());
         }
+        // Look At on a plane of the section, named in the call, needs nothing selected.
+        if self.id == "view.normal_to" && p.get("section").is_some_and(|v| !v.is_null()) {
+            return mode::gate(s, self);
+        }
         self.allowed(s)
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
@@ -1057,6 +1090,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());
+    v.extend(check_body::COMMANDS.iter());
     v.extend(clearance::COMMANDS.iter());
     v.extend(free_occurrences::COMMANDS.iter());
     v.extend(hole_stacks::COMMANDS.iter());
@@ -1065,6 +1099,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());
+    v.extend(clash_review::COMMANDS.iter());
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(terminals::COMMANDS.iter());
@@ -1089,6 +1124,8 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation::COMMANDS.iter());
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(annotation_zone::COMMANDS.iter());
+    v.extend(annotation_zone_check::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
     v.extend(drag_scope::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
