@@ -1,0 +1,1 @@
+offset: a chamfer put back by Move or Offset Faces along a crease whose two faces end tangent to each other keeps one offset along it, however the angle at that end rounds, as a chamfer does (#39425)
