@@ -15,7 +15,7 @@ use cad_geom::Aabb3;
 use solidcore::blend::carried_face::BehindOther;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
-use super::{CarriedFace, FillPastRim, Raised, RimBound};
+use super::{CarriedFace, CornerNotch, FillPastRim, Raised, RimBound};
 
 /// A boolean of [`CarryOnOps::boolean`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub struct Lids {
     pub depth: [f64; 2],
     /// Their outlines, in the frame of the face's slab.
     pub outlines: Vec<Region2>,
+    /// Holes in the outer boundary, closed inside their corner's planes.
+    pub notches: Vec<CornerNotch>,
 }
 
 /// The operations [`carry_on`] and [`fill_past_rim`] run on an application's bodies. `body` in
@@ -501,9 +503,11 @@ pub enum OverHoles<B> {
 /// square there (solidcraft#39498). So the holes are closed with thin lids under their faces,
 /// `blend` made on that body, and what it adds, less the holes' own columns straight out of their
 /// faces, joined to `body`: the blend as it is without the holes, less the holes. The column of one
-/// that leans a little runs along its axis. A hole at a greater angle, one no deeper than the kernel
-/// reads it, or one wider at a mouth that is not made of lines and arcs, has no such column, and is
-/// refused where the blend builds. Where a face ends so near the contact line that the blend is as good as
+/// that leans a little runs along its axis. A cylindrical hole in a convex corner's outer boundary
+/// is closed inside the corner's planes and reopened along its axis too ([`Raised::notches`]).
+/// Other holes at a greater angle, ones no deeper than the kernel reads them, or ones wider at a
+/// mouth that is not made of lines and arcs, have no such column, and are refused where the blend
+/// builds. Where a face ends so near the contact line that the blend is as good as
 /// level with it there ([`Raised::ledge`]), what can't be built this way is left to [`carry_on`],
 /// whose blend then has no ledge. Else only the faces that hold the whole contact line are carried
 /// on for it: the blend then still rolls on over the end of the other. `found`: the edge's faces, as [`super::carried_faces`] gives them;
@@ -523,7 +527,11 @@ pub fn blend_over_holes<O: CarryOnOps>(
         .map(|c| ops.raised(c).map(|r| (c, r)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(failed("reading the holes in the flat faces"))?;
-    if !faces.iter().any(|(_, r)| r.short) || faces.iter().all(|(_, r)| r.lids.is_empty()) {
+    if !faces.iter().any(|(_, r)| r.short)
+        || faces
+            .iter()
+            .all(|(_, r)| r.lids.is_empty() && r.notches.is_empty())
+    {
         return Ok(OverHoles::No);
     }
     let whole: Vec<CarriedFace> = faces
@@ -558,23 +566,66 @@ fn over_holes<O: CarryOnOps>(
         y: v(c.across),
     };
     let what = "closing the holes in the flat faces";
-    let holed = || faces.iter().filter(|(_, r)| !r.lids.is_empty());
+    let holed = || {
+        faces
+            .iter()
+            .filter(|(_, r)| !r.lids.is_empty() || !r.notches.is_empty())
+    };
     let lids: Vec<Lids> = holed()
         .map(|(c, r)| Lids {
             face: c.face,
             depth: r.lid_depth,
             outlines: r.lids.clone(),
+            notches: r.notches.clone(),
         })
         .collect();
     let closed = ops.closing(&lids, || {
         let mut closed: Option<O::Body> = None;
         for (c, raised) in holed() {
             let [from, to] = raised.lid_depth;
-            for lid in &ops.extrude(&plane(c), &raised.lids, from, to)? {
-                let so_far = closed.as_ref().unwrap_or(body);
-                closed = ops.boolean(so_far, lid, CarryOnBool::Union)?;
-                if closed.is_none() {
-                    return Ok(None);
+            if !raised.lids.is_empty() {
+                for lid in &ops.extrude(&plane(c), &raised.lids, from, to)? {
+                    let so_far = closed.as_ref().unwrap_or(body);
+                    closed = ops.boolean(so_far, lid, CarryOnBool::Union)?;
+                    if closed.is_none() {
+                        return Ok(None);
+                    }
+                }
+            }
+            // A notch has no closed planar mouth. Fill its exact cylinder only inside the
+            // corner's two half-spaces; a lid extended past either would change the rollover.
+            let boundary = Region2 {
+                outer: polygon(&solidcore::blend::carried_face::all_round(c.reach, size)),
+                holes: Vec::new(),
+            };
+            let [below, above] = solidcore::blend::carried_face::both_ways(c.reach);
+            for notch in &raised.notches {
+                for cylinder in ops.extrude(
+                    &notch.plane,
+                    std::slice::from_ref(&notch.circle),
+                    below,
+                    above,
+                )? {
+                    let mut fill = Some(cylinder);
+                    for bound in &notch.bounds {
+                        for inside in
+                            ops.extrude(bound, std::slice::from_ref(&boundary), below, 0.0)?
+                        {
+                            if let Some(part) = fill.take() {
+                                fill = ops.boolean(&part, &inside, CarryOnBool::Intersect)?;
+                            }
+                        }
+                    }
+                    if let Some(fill) = fill {
+                        closed = ops.boolean(
+                            closed.as_ref().unwrap_or(body),
+                            &fill,
+                            CarryOnBool::Union,
+                        )?;
+                        if closed.is_none() {
+                            return Ok(None);
+                        }
+                    }
                 }
             }
         }
@@ -694,7 +745,9 @@ fn opened<O: CarryOnOps>(
             let feet = ops.extrude(&plane(c), &whole, room.below, room.room);
             feet.map_err(failed(what))?
         };
-        for (plane, outline) in &raised.open_aside {
+        let leaning = raised.open_aside.iter().map(|(p, r)| (p, r));
+        let notched = raised.notches.iter().map(|n| (&n.plane, &n.circle));
+        for (plane, outline) in leaning.chain(notched) {
             let one = std::slice::from_ref(outline);
             let leaning = ops.extrude(plane, one, room.below, room.room);
             let mut leaning = leaning.map_err(failed(what))?;

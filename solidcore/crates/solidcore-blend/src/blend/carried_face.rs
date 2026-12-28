@@ -343,6 +343,12 @@ pub fn before_other(
     behind_other(along, across, length, other.map(|n| -n), None, room)
 }
 
+/// `reach` to both sides of a plane: how far a solid built on it goes under and above it.
+#[must_use]
+pub fn both_ways(reach: f64) -> [f64; 2] {
+    [-reach, reach]
+}
+
 /// The space over the slab past the carried face's own end, `turn` from the edge's line (the
 /// first of [`CarriedFace::turn`]), as [`behind_other`] gives the one behind the other face, and as
 /// far as `room` to either side of the face's plane. `other_side`: [`CarriedFace::other_side`]. A
@@ -777,6 +783,9 @@ pub struct Raised {
     /// The mouths of every hole in the face, each a little wider than it is ([`WIDER`]), in
     /// that frame: a thin solid of this outline under the face closes the hole.
     pub lids: Vec<Region2>,
+    /// Cylindrical holes that cut a convex corner out of the outer loop, bounded by the
+    /// corner's two planes. These have no inner loop from which to make a planar lid.
+    pub notches: Vec<CornerNotch>,
     /// How far along the face's normal the lids go, up to the face: [`LID`] of the round's contact
     /// distance deep.
     pub lid_depth: [f64; 2],
@@ -788,6 +797,18 @@ pub struct Raised {
     /// Whether it ends so far before it that a round kept over the face alone would end in a ledge
     /// higher than [`LEDGE`] of its radius.
     pub ledge: bool,
+}
+
+/// A cylindrical bite out of a convex corner between two planes. Closing the cylinder only
+/// inside both planes restores the corner without carrying either plane past its edge.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CornerNotch {
+    /// The plane square to the cylinder's axis.
+    pub plane: Frame,
+    /// The cylinder's exact circle in that plane.
+    pub circle: Region2,
+    /// The corner's planes, with their normals pointing out of the material.
+    pub bounds: [Frame; 2],
 }
 
 /// The mouth of a hole in a carried face ([`raised`]).
@@ -1005,6 +1026,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     };
     let mut feet: Vec<Loop2> = Vec::new();
     let mut mouths: Vec<Mouth> = Vec::new();
+    let mut read_notches = Vec::new();
     for &face in &faces {
         let loops = face_get_boundary_loops(b, face)?;
         let mut uses = loops.edges.into_iter().zip(loops.orientations);
@@ -1024,6 +1046,19 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
                 out.ledge = level > 0.0 && ends_short(c, &outline, level);
             }
             if i == 0 || rim.is_empty() || rim.iter().any(|&(e, _)| e == picked) {
+                if i == 0 {
+                    for &(e, _) in &rim {
+                        for wall in edge::faces(b, e, None)? {
+                            if wall == face || read_notches.contains(&wall) {
+                                continue;
+                            }
+                            read_notches.push(wall);
+                            if let Some(notch) = corner_notch(k, b, c, wall)? {
+                                out.notches.push(notch);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let mut falls = Vec::new();
@@ -1128,6 +1163,7 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
             lid_depth: out.lid_depth,
             short: out.short,
             ledge: out.ledge,
+            notches: out.notches,
             ..Raised::default()
         });
     }
@@ -1258,6 +1294,92 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
         });
     }
     Ok(out)
+}
+
+/// A hole wall bounded by two planes that meet on a convex edge. Both planes cut the cylinder
+/// across its axis, in opposite directions, so their inside half-spaces bound a finite piece
+/// of it. Its circular section and these planes define the missing material exactly; an
+/// ellipse sampled from the face's outer loop would neither close nor reopen that same hole.
+fn corner_notch(
+    k: &Kernel,
+    b: &mut Brep,
+    c: &CarriedFace,
+    wall: FaceId,
+) -> Result<Option<CornerNotch>> {
+    let Some(AnalyticSupport::Cylinder { placement, radius }) = wall_support(k, b, wall)? else {
+        return Ok(None);
+    };
+    let axis = placement.z_axis();
+    let mut planes = Vec::new();
+    let mut inward = false;
+    for e in face_p4::edges(b, wall, None, false, None)? {
+        let t = b.edge(e)?.interval.evaluate(0.5);
+        let Some(curve) = edge::curve(b, e)? else {
+            return Ok(None);
+        };
+        let p = curve.evaluate_point(k, t)?;
+        for u in edge::edgeuses(b, e, None, None)? {
+            let (next, normal) = outward(k, b, u, t)?;
+            if next == wall {
+                let d = p - placement.origin();
+                let radial = d - axis * d.dot(axis);
+                // A boss has the same analytic surface but adds material, not a hole.
+                inward |= radial.dot(normal) < 0.0;
+                continue;
+            }
+            if planes.iter().any(|&(f, _, _)| f == next) {
+                continue;
+            }
+            let Some(surface) = b.face(next)?.surface.as_ref() else {
+                return Ok(None);
+            };
+            let flat = surface.is_planar(k, b.tolerance())?;
+            if !flat.is_planar {
+                return Ok(None);
+            }
+            planes.push((next, flat.point, normal));
+        }
+    }
+    let &[(first, p, n), (second, q, m)] = planes.as_slice() else {
+        return Ok(None);
+    };
+    if !inward || n.cross(m).length() <= SQUARE || n.dot(axis) * m.dot(axis) >= 0.0 {
+        return Ok(None);
+    }
+    let mut convex = false;
+    for e in face_p4::edges(b, first, None, false, None)? {
+        if edge::faces(b, e, None)?.contains(&second) && !is_concave_edge(k, b, e)? {
+            convex = true;
+            break;
+        }
+    }
+    if !convex {
+        return Ok(None);
+    }
+    let frame = |origin: Point3, normal: Vec3| -> Result<Frame> {
+        let a = c.along - normal * c.along.dot(normal);
+        let a = if a.length() > SQUARE {
+            a
+        } else {
+            c.across - normal * c.across.dot(normal)
+        };
+        let x = a.unitize()?;
+        let y = normal.cross(x);
+        Ok(Frame {
+            origin: [origin.x, origin.y, origin.z],
+            x_axis: [x.x, x.y, x.z],
+            y_axis: [y.x, y.y, y.z],
+        })
+    };
+    let plane = frame(c.origin, axis)?;
+    let x = Vec3::new(plane.x_axis[0], plane.x_axis[1], plane.x_axis[2]);
+    let y = Vec3::new(plane.y_axis[0], plane.y_axis[1], plane.y_axis[2]);
+    let d = placement.origin() - c.origin;
+    Ok(Some(CornerNotch {
+        plane,
+        circle: whole_circle(Point2::new(d.dot(x), d.dot(y)), radius),
+        bounds: [frame(p, n)?, frame(q, m)?],
+    }))
 }
 
 /// The openings over `mouth`, a hole whose mouth what stands beside it covers in part: the holes

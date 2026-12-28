@@ -12138,12 +12138,25 @@ pub struct Raised {
     /// The mouths of every hole in the face, each a little wider than it is: a thin solid of this
     /// outline under the face closes the hole.
     pub lids: Vec<solidcore_record::Region2>,
+    /// Cylindrical holes that cut the outer boundary at a convex corner.
+    pub notches: Vec<CornerNotch>,
     /// How far along the face's normal the lids go, up to the face.
     pub lid_depth: [f64; 2],
     /// Whether the face ends before the round's contact line somewhere along the edge.
     pub short: bool,
     /// Whether a round kept over the face alone would end in a ledge there.
     pub ledge: bool,
+}
+
+/// A cylindrical hole at a convex corner, closed only inside both of the corner's planes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CornerNotch {
+    /// A plane square to the hole's axis.
+    pub plane: solidcore_record::Plane,
+    /// Its exact circular section.
+    pub circle: solidcore_record::Region2,
+    /// The corner's planes, with outward normals.
+    pub bounds: [solidcore_record::Plane; 2],
 }
 
 /// `c` as the kernel's own, its face `face`: without the other face, which nothing read off the face
@@ -12190,6 +12203,11 @@ pub fn raised_ordered(
         };
         let carried = kernel_carried_face(c, face);
         let raised = solidcore::blend::carried_face::raised(k, b, &carried, e)?;
+        let plane = |f: &solidcore::eval::Frame| solidcore_record::Plane {
+            origin: solidcore_record::Vec3::new(f.origin[0], f.origin[1], f.origin[2]),
+            x: solidcore_record::Vec3::new(f.x_axis[0], f.x_axis[1], f.x_axis[2]),
+            y: solidcore_record::Vec3::new(f.y_axis[0], f.y_axis[1], f.y_axis[2]),
+        };
         let faces: Option<Vec<usize>> = raised
             .faces
             .iter()
@@ -12252,6 +12270,15 @@ pub fn raised_ordered(
                     .lids
                     .iter()
                     .map(solidcore_convert::record_region2)
+                    .collect(),
+                notches: raised
+                    .notches
+                    .iter()
+                    .map(|n| CornerNotch {
+                        plane: plane(&n.plane),
+                        circle: solidcore_convert::record_region2(&n.circle),
+                        bounds: n.bounds.each_ref().map(plane),
+                    })
                     .collect(),
                 lid_depth: raised.lid_depth,
                 short: raised.short,
