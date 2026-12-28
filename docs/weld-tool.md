@@ -79,9 +79,9 @@ Butt keeps face, side and process even when penetration `s` is empty.
 A weld on both sides may give its other side a weld of its own in `other_side` (type, groove,
 penetration, face and sizes; ISO 2553:2019 4.4.3 and 5.4.2): each side is built on its own, and
 where the parts cannot take the other side the arrow side is built with a notice saying why.
-`weld.create` refuses `other_side` without `both_sides`. A weld along a sketch (`path`) is built on
-one side only, so `weld.create` refuses `other_side` for it, and `both_sides` for a fillet, butt,
-edge, tack or surfacing weld. A groove `x`, `k`, `uu` or `jj` there is built from both faces, so it
+`weld.create` refuses `other_side` without `both_sides`. Along a sketch (`path`) no weld is
+built on an other side of its own, so `weld.create` refuses `other_side` there, and `both_sides`
+for a fillet, butt, edge, tack or surfacing weld. A groove `x`, `k`, `uu` or `jj` there is built from both faces, so it
 takes `both_sides`.
 
 **Preferences → Design → Weld symbol standard** selects `iso2553_2019_a`

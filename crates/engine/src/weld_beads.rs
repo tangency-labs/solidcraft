@@ -1219,11 +1219,7 @@ impl Session {
         // Done places, which was built again on the window thread (W121)
         solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &world);
         solidcraft_doc::weld_path::seam_clicks_on_sketch(&mut settings, &world);
-        // refused here for what weld.create refuses it
-        match crate::cmd::weld::not_built(&settings) {
-            Some(why) => Err(why),
-            None => Ok(Some((settings, world))),
-        }
+        Ok(Some((settings, world)))
     }
 
     /// `world` with the beads of the shown welds added, weld blue, each named after its weld

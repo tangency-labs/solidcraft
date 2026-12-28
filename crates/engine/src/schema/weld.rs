@@ -1239,7 +1239,6 @@ mod tests {
             let error = s.execute("weld.create", &weld).err().unwrap_or_else(|| panic!("taken: {weld}")).to_string();
             assert!(error.contains(&format!("{key}: {why}")), "{weld}: {error}");
             assert_eq!(s.doc, before, "{weld}");
-            assert!(s.weld_preview(&weld).is_err_and(|e| e.contains(why)), "{weld}: its preview");
         }
         for weld in [
             json!({"weld_type":"fillet","size":{"z":5},"path":path}),

@@ -186,10 +186,10 @@ pub(crate) fn not_built(settings: &WeldSettings) -> Option<String> {
     if settings.sharp_mitre && !matches!(kind, "fillet" | "edge") {
         return Some("`sharp_mitre`: corners are turned by fillet and edge welds".into());
     }
-    // a seam guided by a sketch is one weld through its sheets, with no other side to weld
+    // a seam guided by a sketch is one weld that joins its sheets, with no other side to weld
     let own = settings.other_side.is_some();
     if settings.path.is_some() && kind == "seam" && own {
-        return Some("`other_side`: a seam weld along a sketch is built as one weld through its sheets: leave `other_side` out".into());
+        return Some("`other_side`: a seam weld along a sketch is one weld that joins its sheets: leave `other_side` out".into());
     }
     // along a sketch the types that float are laid on one side; a double groove is prepared, and
     // built, from both faces as it is
