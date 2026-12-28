@@ -91,6 +91,26 @@ fn a_dimension_on_a_face_of_a_turned_part_measures_the_face() {
     assert!(values.len() == 2 && (values[0] - 40.0).abs() < 1e-6 && (values[1] - 72.111_025_509_279_78).abs() < 1e-6, "{values:?}");
 }
 
+/// A plate 90 x 55 x 12 mm turned by 30 degrees, as the issue was confirmed with: its edge of 55 mm read 47.6314 and the
+/// diagonal of the face, √(90² + 55²) = 105.4751, read 101.8271.
+#[test]
+fn a_dimension_on_a_face_of_a_tilted_part_measures_the_face() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name": "Plate", "parent": 0, "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 90, "width": 55, "height": 12, "body_name": "P", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    turn(&mut s, made["occurrence"].as_u64().unwrap(), [1, 0, 0], "30 deg");
+    // Where the turn takes (x, y, 12), on the plate's top.
+    let (cos, sin) = (0.866_025_403_784_438_6, 0.5);
+    let on_top = |x: f64, y: f64| [x, y * cos - 12.0 * sin, y * sin + 12.0 * cos];
+    let top = plane(&mut s, made["component"].as_u64().unwrap(), json!(on_top(45.0, 27.5)));
+    corners(&mut s, top, on_top(0.0, 0.0), on_top(0.0, 55.0));
+    corners(&mut s, top, on_top(0.0, 0.0), on_top(90.0, 55.0));
+    assert_eq!(texts(&mut s, top), ["55", "105.4751"]);
+    ends(&s, top, [on_top(0.0, 0.0), on_top(0.0, 55.0)]);
+    sound(&mut s, top);
+}
+
 /// Moved, and turned about the face's own normal: the dimension is on the part.
 #[test]
 fn a_dimension_on_a_face_of_a_moved_part_is_drawn_on_it() {
