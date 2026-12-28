@@ -225,6 +225,9 @@ fn bodies(loops: &[Vec<Seg2>], height: f64, place: &Plane) -> Result<Option<usiz
     if regions.is_empty() {
         return Ok(None);
     }
+    // Asked with its curves as they are: cut round a turn, a letter can pass on every one of the
+    // places asked about and be refused on others (#39440).
+    let _turns = solidcraft_kernel::rigor::LeavingTurns::new(true);
     let checked = solidcraft_kernel::extrude(place, &regions, 0.0, height).and_then(|bodies| {
         for body in &bodies {
             if solidcraft_kernel::failing_check(body)?.gate()?.is_some() {

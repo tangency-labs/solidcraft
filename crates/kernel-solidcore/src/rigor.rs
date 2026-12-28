@@ -52,6 +52,8 @@ pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+pub use solidcore_ops::session::{leave_sharp_turns, sharp_turns_left};
+
 /// Whether this thread's kernel work is a second try ([`second_try`]), for the work it hands to
 /// other threads.
 pub(crate) fn is_second_try() -> bool {

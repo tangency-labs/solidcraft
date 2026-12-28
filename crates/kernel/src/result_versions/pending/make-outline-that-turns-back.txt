@@ -1,1 +1,1 @@
-make: an outline with a curve that turns back within a small part of its length, refused before, is swept to a solid, cut round the turn (#42492)
+make: an outline with a curve that turns back within a small part of its length is swept with the curve cut round the turn, where it is refused with the curve as it is (#42492)

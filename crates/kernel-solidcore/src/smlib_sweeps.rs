@@ -386,6 +386,20 @@ mod imp {
         Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
     }
 
+    /// `body`, swept while `turns` ([`solidcore_ops::session::sharp_turns_cut`]) was read before
+    /// the sweep: where a curve of its profile was cut round a turn, it is checked at once unless
+    /// nothing is checked. Such a body can come out inside out, and a boolean that takes it for a
+    /// tool gives the tool for the part (#42494).
+    fn sound_where_cut(body: Body, turns: u64, what: &str) -> Result<Body> {
+        if solidcore_ops::session::sharp_turns_cut() == turns || crate::validation::step() == crate::validation::Step::Skip {
+            return Ok(body);
+        }
+        match crate::validation::failing_check(&body)?.into_failure() {
+            Some(failure) => Err(failed(what, format!("SMLib's check refuses the result: {failure}"))),
+            None => Ok(body),
+        }
+    }
+
     /// [`body_of`] for a result valid by construction (a straight prism over a region proven
     /// simple): checked at once where every step is ([`crate::validation::Step::Check`]: the rig
     /// and the tests that ask for it keep proving the construction), and otherwise left to the
@@ -522,7 +536,9 @@ mod imp {
     /// `way`, the face's unit normal: a line sweeps a plane and an arc a cylinder. The body has no
     /// history: the caller names its faces.
     pub(crate) fn extrude_loops(loops: &[Curve], way: Vec3, distance: f64) -> Result<Body> {
-        body_of(Brep::extrude(loops, p(way), distance, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?, "extrude")
+        let turns = solidcore_ops::session::sharp_turns_cut();
+        let brep = Brep::extrude(loops, p(way), distance, 0.0, DraftCorner::default(), true).map_err(|e| failed("extrude", e))?;
+        sound_where_cut(body_of(brep, "extrude")?, turns, "extrude")
     }
 
     /// Cylinder built via `Brep::extrude` of the single circle arc on `plane` spanning `[lo, hi]`
@@ -915,6 +931,7 @@ mod imp {
         draft: Option<Draft>,
         exact: bool,
     ) -> Result<Body> {
+        let turns = solidcore_ops::session::sharp_turns_cut();
         let base = plane.offset(from);
         let n = profile_normal(plane)?;
         let dir = n * sign.signum();
@@ -937,7 +954,7 @@ mod imp {
                 .map_err(|e| draft_failed(e, from, d))?;
             let brep = prism.boolean(&slope, solidcraft_smlib::BooleanOp::Union).map_err(|e| failed("extrude", e))?;
             let brep = brep.ok_or_else(|| failed("extrude", "nothing is left"))?;
-            let body = body_of(brep, "extrude")?;
+            let body = sound_where_cut(body_of(brep, "extrude")?, turns, "extrude")?;
             // The caps and the foot's walls from the base; the sloping walls (and the foot's again)
             // from the edges at the knee, which both stand on.
             let low = roles(&body, &base, Some(&top), &edges, &[], false)?;
@@ -966,6 +983,7 @@ mod imp {
         // A straight prism over a region proven simple is a valid solid by construction.
         let certified = draft.is_none() && region.is_some_and(|r| cad_geom::simple_region::prism_proven(r, distance));
         let body = if certified { body_of_certified(brep, "extrude")? } else { body_of(brep, "extrude")? };
+        let body = sound_where_cut(body, turns, "extrude")?;
         named_extrusion(body, plane, pieces, region, &base, &top, &edges, draft.is_none() && sign > 0.0)
     }
 
@@ -1098,6 +1116,7 @@ mod imp {
         sign: f64,
         draft: Draft,
     ) -> Result<Body> {
+        let turns = solidcore_ops::session::sharp_turns_cut();
         let mut brep = drafted_loop(plane, outer, from, distance, sign, draft)?;
         for h in holes {
             let cutter = drafted_loop(plane, h, from, distance, sign, Draft { taper: -draft.taper, ..draft })?;
@@ -1106,7 +1125,7 @@ mod imp {
                 .map_err(|e| failed("extrude", e))?
                 .ok_or_else(|| KernelError::Invalid("the draft leaves nothing of the profile".into()))?;
         }
-        let body = body_of(brep, "extrude")?;
+        let body = sound_where_cut(body_of(brep, "extrude")?, turns, "extrude")?;
         let base = plane.offset(from);
         let top = plane.offset(from + sign.signum() * distance);
         let low = roles(&body, &base, Some(&top), &seeds(&base, all, |q| q), &[], false)?;
@@ -1197,8 +1216,9 @@ mod imp {
     pub(crate) fn revolve(plane: &Plane, pieces: &[Piece], origin: Vec3, axis: Vec3, angle: f64, join_arcs: bool) -> Result<Body> {
         let (c, o, k, turn) = revolution_curves(plane, pieces, origin, axis, angle)?;
         let revolve = if join_arcs { Brep::revolve_joining_arcs } else { Brep::revolve };
+        let turns = solidcore_ops::session::sharp_turns_cut();
         let brep = revolve(&c, o, k, turn, true).map_err(|e| failed("revolve", e))?;
-        let body = body_of(brep, "revolve")?;
+        let body = sound_where_cut(body_of(brep, "revolve")?, turns, "revolve")?;
         name_revolution(body, plane, pieces, origin, Vec3::new(k[0], k[1], k[2]), turn)
     }
 

@@ -4571,7 +4571,14 @@ fn text_curvature_synthetic_arch_extrudes_as_one_closed_body() {
         };
         let [p0, p1, p2, p3] = points;
         let mut original = build(vec![Seg2::Cubic { p0, p1, p2, p3 }]);
-        assert!(original.execute("solid.extrude", &json!({"distance":"0.75 in","operation":"new","exact_regions":true})).is_err());
+        // The arch as it is extrudes too, cut round its tip (#42492). Its area by Green's theorem:
+        // 3/20 of the cross products of the cubic's points about its first, weighted.
+        run(&mut original, "solid.extrude", json!({"distance":"0.75 in","operation":"new","exact_regions":true}));
+        let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
+        let area = (0.15 * (cross(p1, p2) + cross(p1, p3)) + 0.3 * cross(p2, p3)).abs();
+        let m = run(&mut original, "inspect.measure", json!({}));
+        let volume = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 19.05 * area).abs() < 1e-6 * volume, "{volume}, not {}", 19.05 * area);
         let segments = solidcraft_geom::cubic_cleanup_corners(points, 12.0 * scale / 500.0, 2e-4, &[], solidcraft_geom::TextCorner::Pointed)
             .expect("bounded corner");
         let mut repaired = build(segments);

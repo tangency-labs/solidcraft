@@ -320,6 +320,40 @@ fn joined_free_form(k: &Kernel, curve: &BSplineCurve, tol: f64) -> Result<Vec<BS
     Ok(out)
 }
 
+thread_local! {
+    /// [`leave_sharp_turns`]'s setting.
+    static LEAVE_TURNS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`sharp_turns_left`]'s count.
+    static TURNS_LEFT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`sharp_turns_cut`]'s count.
+    static TURNS_CUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Sets whether this thread's sweeps from now on leave a profile's curve that turns back on
+/// itself as it is: cut only at a turn at its end (#22184), not round one inside it (#42492).
+/// Gives the setting before, for the caller to put back. It is for a first try: the curve can pass
+/// the check in the place the body gets, and the walls it leaves on a body that is cut or joined
+/// with this one can pass where this one does not. It then has one wall along the curve.
+pub fn leave_sharp_turns(on: bool) -> bool {
+    LEAVE_TURNS.with(|c| c.replace(on))
+}
+
+/// How many curves this thread has left as they are for [`leave_sharp_turns`], a count that only
+/// grows. A caller whose result failed with the count moved may sweep the profile again with the
+/// cuts.
+#[must_use]
+pub fn sharp_turns_left() -> u64 {
+    TURNS_LEFT.with(std::cell::Cell::get)
+}
+
+/// How many curves this thread has cut round a turn, or given more knots, a count that only
+/// grows. A caller that cuts or joins with the body checks it first where the count moved: a
+/// boolean does not notice a tool turned inside out, and gives the tool for the part (#42494).
+#[must_use]
+pub fn sharp_turns_cut() -> u64 {
+    TURNS_CUT.with(std::cell::Cell::get)
+}
+
 /// The curves of a profile cut where the swept walls need it. `about` is the axis the profile is
 /// turned about, `None` where it moves along a line. `far` is the same profile moved to the
 /// sweep's other end, where the caller placed it: it takes the same cuts, so that the walls meet
@@ -354,7 +388,28 @@ fn split(
         // geometry. A piece whose control polygon alone turns back on itself takes knots there,
         // so its wall passes test 5.
         let mut sharp = false;
-        if spline {
+        if spline && LEAVE_TURNS.with(std::cell::Cell::get) {
+            let mut cut = Vec::new();
+            let mut left = false;
+            for piece in pieces {
+                if !piece.turns_sharply(k)? {
+                    cut.push(piece);
+                    continue;
+                }
+                left = left || piece.split_sharp_turns(k)?.is_some();
+                match piece.split_sharp_ends(k)? {
+                    Some(ends) => cut.extend(ends),
+                    None => cut.push(piece),
+                }
+            }
+            for piece in &cut {
+                left = left || piece.unfolded(about)?.is_some();
+            }
+            if left {
+                TURNS_LEFT.with(|c| c.set(c.get().wrapping_add(1)));
+            }
+            pieces = cut;
+        } else if spline {
             let mut cut = Vec::new();
             for piece in pieces {
                 match piece.split_sharp_turns(k)? {
@@ -372,6 +427,9 @@ fn split(
                 }
             }
             pieces = cut;
+        }
+        if sharp {
+            TURNS_CUT.with(|c| c.set(c.get().wrapping_add(1)));
         }
         if let Some(far) = far.as_deref_mut() {
             let curve = far
@@ -686,7 +744,12 @@ impl PrimitiveCreation {
         let previous = a.kernel(brep)?.context.doing_boolean();
         a.kernel_mut(brep)?.context.set_doing_boolean(true);
         let result = (|| {
-            split(a, brep, &mut start, Some(&mut end), None)?;
+            if LEAVE_TURNS.with(std::cell::Cell::get) {
+                split(a, brep, &mut start, None, None)?;
+                split(a, brep, &mut end, None, None)?;
+            } else {
+                split(a, brep, &mut start, Some(&mut end), None)?;
+            }
             let profiles = (
                 start.into_iter().flatten().collect(),
                 end.into_iter().flatten().collect(),

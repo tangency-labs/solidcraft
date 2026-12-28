@@ -1,6 +1,7 @@
 //! Steps on a cut along a sketch spline, which leaves one edge (#37612) where it left one for each
 //! piece of the spline (#38786).
 use super::*;
+use cad_geom::det::DetMath;
 
 /// The three designs of the issue: two chamfers of 0.4 round a plate cut along a closed spline, and
 /// a sheet extended by 1.5 at an open one.
@@ -124,5 +125,116 @@ fn a_chamfer_round_a_spline_cut_saved_by_0_73_0_stays_as_saved_until_undo() {
         holds(&mut s, EXACT, "undone");
         run(&mut s, "edit.redo", json!({}));
         holds(&mut s, SAVED, "redone");
+    });
+}
+
+/// Twice the signed area between the origin and the cubic with the control points `p`. The
+/// integrand `x y' - y x'` has degree 4, which Simpson's rule over 200 steps takes to 1e-9 here.
+fn swept_by_cubic(p: &[[f64; 2]]) -> f64 {
+    let at = |t: f64| {
+        let u = 1.0 - t;
+        let on = |i: usize| u * u * u * p[0][i] + 3.0 * u * u * t * p[1][i] + 3.0 * u * t * t * p[2][i] + t * t * t * p[3][i];
+        let speed = |i: usize| 3.0 * (u * u * (p[1][i] - p[0][i]) + 2.0 * u * t * (p[2][i] - p[1][i]) + t * t * (p[3][i] - p[2][i]));
+        on(0) * speed(1) - on(1) * speed(0)
+    };
+    let step = 1.0 / 200.0;
+    (0..100).map(|i| f64::from(i) * 2.0 * step).map(|t| step / 3.0 * (at(t) + 4.0 * at(t + step) + at(t + 2.0 * step))).sum()
+}
+
+/// A block of 100 x 100 x `height` centred over the origin, extruded with an outline of one cubic
+/// control point spline (`points[..4]`) and lines on through the rest of `points`: the outline's
+/// area and the answer of the last command.
+fn block_with_outline(height: f64, points: &[[f64; 2]], extrude: Value) -> (Session, f64, Result<Value>) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+    run(&mut s, "sketch.line", json!({"points": [[-50, -50], [50, -50], [50, 50], [-50, 50]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "B", "operation": "new_body", "distance": height}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C", "project_edges": false}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": points[..4], "degree": 3}));
+    let rest: Vec<[f64; 2]> = points[3..].iter().chain(&points[..1]).copied().collect();
+    let mut twice = swept_by_cubic(points);
+    for w in rest.windows(2) {
+        run(&mut s, "sketch.line", json!({"points": w}));
+        twice += w[0][0] * w[1][1] - w[0][1] * w[1][0];
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let made = s.execute("solid.extrude", &extrude);
+    (s, twice.abs() / 2.0, made)
+}
+
+/// #42494: a cut as deep as the block along a curve with a turn too sharp for the check of a body
+/// by itself. The walls it leaves in the block pass, so the cut takes the outline as it is and has
+/// one wall along the curve: 8 faces, not one more for each piece.
+#[test]
+fn a_cut_along_a_sharp_turn_keeps_one_wall_where_that_builds() {
+    let points = [[20.0, 0.0], [32.04, 4.81], [32.45, 4.84], [20.0, 0.24]];
+    both_ways(|| {
+        let (mut s, area, made) = block_with_outline(12.0, &points, json!({"sketch": "C", "operation": "cut", "distance": 12}));
+        made.expect("the cut");
+        let body = &run(&mut s, "inspect.measure", json!({}))["bodies"][0];
+        let (got, want) = (body["volume_mm3"].as_f64().expect("a volume"), 12.0 * (1e4 - area));
+        assert!((got - want).abs() < 1e-3, "{got}, not {want}");
+        assert_eq!(body["faces"], 8);
+    });
+}
+
+/// #42494: a boss on an outline with such a turn is refused as it is, and is made with the curve
+/// cut round the turn. It stands on the block's underside and comes out 5 above the block.
+#[test]
+fn a_boss_with_a_sharp_turn_is_joined_with_the_curve_cut() {
+    let points = [[0.0, 0.0], [6.5887, 2.3187], [19.2516, 4.3698], [18.7399, 4.2759], [18.7399, -36.0], [0.0, -36.0]];
+    both_ways(|| {
+        let (mut s, area, made) = block_with_outline(12.0, &points, json!({"sketch": "C", "operation": "join", "distance": 17}));
+        let boss = made.expect("the boss")["name"].clone();
+        let (got, want) = (volume(&mut s), 12e4 + 5.0 * area);
+        assert!((got - want).abs() < 1e-2, "{got}, not {want}");
+        // A copy of it 25 to the side, clear of the first, is made the same way.
+        run(&mut s, "solid.pattern.rectangular", json!({"features": [boss], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25}));
+        let (got, want) = (volume(&mut s), 12e4 + 10.0 * area);
+        assert!((got - want).abs() < 1e-2, "{got}, not {want}");
+    });
+}
+
+/// #42492: the smallest radius the check of a body takes grows with the curve's box along the
+/// world's axes. The radius at the top of this arch is 1/600: more than 1/10000 of its box standing
+/// upright, and less turned a little on a slanted plane. It is built either way, with two walls
+/// where the arch passes as it is and four where it is cut round its top.
+#[test]
+fn an_arch_with_a_sharp_top_is_extruded_whatever_way_it_faces() {
+    let (a, b) = (0.5_f64.sqrt(), 1.0 / 6.0_f64.sqrt());
+    let slanted = json!({"origin": [0, 0, 0], "x_dir": [a, -a, 0.0], "y_dir": [b, b, -2.0 * b]});
+    let arch = [[0.0, 0.0], [584.0 / 60.0, 16.0], [16.0 / 60.0, 16.0], [10.0, 0.0]];
+    for (plane, angles) in [(json!("XY"), [0.0_f64, 45.0, 90.0]), (slanted, [0.0, 20.0, 90.0])] {
+        for angle in angles {
+            let (sin, cos) = angle.to_radians().det_sin_cos();
+            let points = arch.map(|[x, y]| [x * cos - y * sin, x * sin + y * cos]);
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": plane, "project_edges": false}));
+            run(&mut s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+            run(&mut s, "sketch.line", json!({"points": [points[3], points[0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 3, "operation": "new_body"}));
+            let body = &run(&mut s, "inspect.measure", json!({}))["bodies"][0];
+            // 1/2 of the integral of x dy - y dx: the arch's two feet are on a line through the origin
+            let (got, want) = (body["volume_mm3"].as_f64().expect("a volume"), 1.5 * swept_by_cubic(&arch).abs());
+            assert!((got - want).abs() < 1e-3, "{angle} on {plane}: {got}, not {want}");
+            let upright = plane == json!("XY") && angle != 45.0;
+            assert!(!upright || body["faces"] == 4, "{angle} on {plane}: {body}");
+        }
+    }
+}
+
+/// #42494: a tool that is not a valid solid with the curve cut round its turn either. A boolean
+/// that did not notice gave the tool for the part, 39,789 of a block of 400,000. The cut is made
+/// right or not at all.
+#[test]
+fn a_cut_never_leaves_the_tool_for_the_part() {
+    let points = [[30.8349, -3.3019], [30.85, -3.3029], [16.425, -1.1576], [2.0, 0.0], [2.0, -36.0], [30.8349, -36.0]];
+    both_ways(|| {
+        let (mut s, area, made) = block_with_outline(40.0, &points, json!({"sketch": "C", "operation": "cut", "distance": 40}));
+        let want = if made.is_ok() { 40.0 * (1e4 - area) } else { 4e5 };
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-2, "{got}, not {want}: {made:?}");
     });
 }

@@ -307,6 +307,13 @@ impl Unchecked {
         }
         self.operands.lock().ok().and_then(|mut r| r.take())
     }
+
+    /// Puts back the operands [`Self::take`] gave.
+    fn give_back(&self, operands: Vec<Operand>) {
+        if let Ok(mut r) = self.operands.lock() {
+            *r = Some(operands);
+        }
+    }
 }
 
 /// Outcome of checking a decoded record as [`Body::smlib`] imports it
@@ -1054,6 +1061,20 @@ pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
 /// made is checked at the stitch's scope ([`check_imported_stitched`]). A mesh body has
 /// nothing to check.
 pub fn check_kept(body: &Body) -> Result<()> {
+    judge_kept(body, false)
+}
+
+/// [`check_kept`] of `body` before the end of its feature, which then still judges it as the step
+/// that made it left it: for a feature that does its work another way where the check refuses it.
+///
+/// # Errors
+/// As [`check_kept`].
+pub fn check_kept_ahead(body: &Body) -> Result<()> {
+    judge_kept(body, true)
+}
+
+/// [`check_kept`], and with `ahead` the step's operands put back for the check at the end.
+fn judge_kept(body: &Body, ahead: bool) -> Result<()> {
     if body.is_mesh() {
         return Ok(());
     }
@@ -1062,13 +1083,22 @@ pub fn check_kept(body: &Body) -> Result<()> {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
-        Some((u, _)) if u.proved && body.smlib().is_ok() => Ok(()),
+        Some((u, operands)) if u.proved && body.smlib().is_ok() => {
+            if ahead {
+                u.give_back(operands);
+            }
+            Ok(())
+        }
         Some((u, operands)) => {
             // A stitch sets the tolerances of the edges it sewn: its kept body's check holds the
             // tolerance pass to the stitch's scope, as the stitch's own check did, so a gap the
             // stitch took is not refused only because its check moved to the feature's end.
             let check = if u.what == "SMLib stitch" { check_imported_stitched(&u.what, body) } else { check_imported(&u.what, body) };
-            verdict(&u.what, Some(body), check, &operands, u.cut_target)
+            let judged = verdict(&u.what, Some(body), check, &operands, u.cut_target);
+            if ahead {
+                u.give_back(operands);
+            }
+            judged
         }
         None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[], None),
         None => verdict(

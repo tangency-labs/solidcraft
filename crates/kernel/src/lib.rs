@@ -128,7 +128,8 @@ pub use stub::query;
 /// The stub build's checks of a feature's results, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::validation::{
-    KeptCheck, NotedFolds, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, noted_folds, validating, validating_recorded,
+    KeptCheck, NotedFolds, check_kept, check_kept_ahead, detach_kept, failing_check, kept_check_intact, not_recordable, noted_folds, validating,
+    validating_recorded,
 };
 #[cfg(feature = "solidcore")]
 pub use unrouted::{

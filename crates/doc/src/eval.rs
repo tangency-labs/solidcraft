@@ -25242,6 +25242,12 @@ fn with_slivers(
     taken.then_some(tools)
 }
 
+thread_local! {
+    /// Whether this thread evaluates a feature with a curve that turns back on itself cut round
+    /// the turn ([`eval_swept_either_way`]).
+    static TURNS_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Result of checking the host face of a loft end section when end continuity is above G0.
 enum LoftEndDraft {
     /// Draft angle (0 for a sketch not on a body face or for straight walls square to the face).
@@ -33975,7 +33981,13 @@ fn refilled_cut_tools(
     }
     let _frames = ToolFrames::install(doc, src, st);
     // A tool the cut cannot build again here leaves the cut as it was made: the copies still cut.
-    let Ok(tools) = source_tools(doc, vals, st, inputs, src, sources, separate) else { return Ok(None) };
+    // With its curve cut round a turn it may have been refused for that, and then its copies are not
+    // this feature's result ([`eval_swept_either_way`]).
+    let tools = match source_tools(doc, vals, st, inputs, src, sources, separate) {
+        Ok(tools) => tools,
+        Err(e) if TURNS_CUT.get() => return Err(e),
+        Err(_) => return Ok(None),
+    };
     let frame = tools_frame(doc, src);
     let mut refilled = Vec::new();
     for tool in tools {
@@ -36705,7 +36717,7 @@ fn replay_planned(
             // A source whose tools cannot be built again here is left out: its copies join as before.
             let own_tools = match own_tools {
                 Ok(tools) => tools,
-                Err(e) if kernel::watch::cancelled() => return Err(e),
+                Err(e) if kernel::watch::cancelled() || TURNS_CUT.get() => return Err(e),
                 Err(_) => Vec::new(),
             };
             new_bodies.extend(own_tools.into_iter().map(|tool| NewBodyTool { feature: src.id, instance: None, tool }));
@@ -39798,7 +39810,21 @@ fn eval_feature(
     let mut result = if forced {
         Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
     } else {
-        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+        eval_swept_either_way(
+            doc,
+            vals,
+            f,
+            st,
+            warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+        )
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
     // blends kept edges (a round of several edges rolls past whatever is asked), the blends
@@ -39813,7 +39839,7 @@ fn eval_feature(
             let _scope = kernel::fillet_overflow_scope(overflow);
             let (mut again_st, mut again_warning) = (st0.clone(), warning0.clone());
             JOINED_TARGETS.with(|n| n.borrow_mut().clear());
-            let made = eval_feature_kind(
+            let made = eval_swept_either_way(
                 doc,
                 vals,
                 f,
@@ -39950,7 +39976,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
         let (result, deferred) = kernel::validating(validation, || {
             // A revolve is never a copied source, so no replay reads this history; the state
             // stands in for the empty prefix one would rebuild from.
-            eval_feature_kind(
+            eval_swept_either_way(
                 doc,
                 vals,
                 f,
@@ -40239,6 +40265,113 @@ fn joined_face_targets(doc: &Document, st: &ModelState, f: &Feature, operation: 
         }
     }
     out
+}
+
+/// [`eval_feature_kind`]. An outline with a curve that turns back on itself is swept as it is
+/// (#42494): it can pass the check, and the walls it leaves on a body it cuts or joins can where the
+/// tool does not. Only where that is refused is the feature evaluated again, with the curve cut
+/// round its turn (#42492), so a result that builds without the cuts keeps its faces. Where both
+/// are refused, the first refusal stands: the check's is left to the feature's end, which refuses
+/// the bodies as it always has.
+#[allow(clippy::too_many_arguments)]
+fn eval_swept_either_way(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &mut ModelState,
+    warning: &mut Option<String>,
+    import_report: &mut Option<Arc<kernel::ImportReport>>,
+    repair: &mut Option<Arc<kernel::RepairReport>>,
+    heal: bool,
+    prepared_meshes: Option<&PreparedMeshImport>,
+    prepared_import: Option<&parallel::PreparedImport>,
+    previous_import: Option<(&ImportLayout, &FeatureResult)>,
+    history: &ReplayHistory<'_>,
+    sources: Option<&SourceStates>,
+) -> Result<()> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TURNS_CUT.set(self.0);
+        }
+    }
+    let mut once = |st: &mut ModelState, warning: &mut Option<String>| {
+        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+    };
+    if TURNS_CUT.get() {
+        return once(st, warning);
+    }
+    let _turns = kernel::rigor::LeavingTurns::new(true);
+    if !sweeps_outlines(&f.kind) {
+        return once(st, warning);
+    }
+    // A shallow copy, as the one [`eval_feature`] keeps for a fillet's second try.
+    let (before, note) = (st.clone(), warning.clone());
+    let turns_left = kernel::rigor::sharp_turns_left();
+    let first = once(st, warning);
+    if kernel::rigor::sharp_turns_left() == turns_left {
+        return first;
+    }
+    let checks = EVAL_VALIDATION.get() == kernel::Validation::EachFeature;
+    if !checks {
+        // A preview that checks nothing takes the first that builds; an evaluation that checks
+        // may take the other.
+        kernel::not_recordable();
+    }
+    let prior = ShapeIndex::new(&before.bodies);
+    // At the design's rigor, as the check at the feature's end runs.
+    let passes = |after: &ModelState| -> Result<()> {
+        kernel::with_rigor(feature_rigor(doc, f), || {
+            after.bodies.iter().filter(|b| checks && !prior.contains(&b.body)).try_for_each(|b| kernel::check_kept_ahead(&b.body))
+        })?;
+        Ok(())
+    };
+    let refused = match &first {
+        Ok(()) => passes(st).err(),
+        // A panic the kernel caught stays one.
+        Err(DocError::Kernel(kernel::KernelError::Internal(_))) => None,
+        Err(e) => Some(e.clone()),
+    };
+    match refused {
+        None => return first,
+        Some(e) if rebuild_stopped(&e) => return Err(e),
+        // The certified run may still build it with the curve as it is.
+        Some(e) if kernel::rigor::certified_retry_follows() && (first.is_ok() || !proofs_cannot_change(&f.kind, &e)) => return first,
+        Some(_) => {}
+    }
+    let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let (mut after, mut said) = (before.clone(), note);
+    let cut = {
+        let _restore = Restore(TURNS_CUT.replace(true));
+        let _turns = kernel::rigor::LeavingTurns::new(false);
+        once(&mut after, &mut said)
+    };
+    match cut.and_then(|()| passes(&after)) {
+        Ok(()) => {
+            (*st, *warning) = (after, said);
+            Ok(())
+        }
+        Err(e) if rebuild_stopped(&e) => Err(e),
+        Err(_) => {
+            JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
+            first
+        }
+    }
+}
+
+/// Whether a feature of this kind is evaluated again with its outline's curves cut
+/// ([`eval_swept_either_way`]): an extrude, a revolve, and the features that make copies of one. Whatever
+/// else sweeps an outline (an emboss, a rib, a boss) has the first try alone.
+fn sweeps_outlines(kind: &FeatureKind) -> bool {
+    matches!(
+        kind,
+        FeatureKind::Extrude { .. }
+            | FeatureKind::Revolve { .. }
+            | FeatureKind::SurfaceExtrude { .. }
+            | FeatureKind::SurfaceRevolve { .. }
+            | FeatureKind::Pattern { .. }
+            | FeatureKind::Mirror { .. }
+    )
 }
 
 /// [`eval_feature`] for one kind of feature. `heal` is the tolerance heal preference the

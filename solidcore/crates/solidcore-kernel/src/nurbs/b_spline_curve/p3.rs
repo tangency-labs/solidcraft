@@ -359,10 +359,18 @@ enum SmallRadius {
 enum SharpCuts {
     /// Turns at the ends, against [`bounded_scale`].
     Ends,
-    /// Turns at the ends and inside, against the check's own threshold ([`bounded_radius_tol`]).
-    /// It is the looser one on an interval shorter than a parameter unit.
+    /// Turns at the ends and inside, against the check's own threshold ([`bounded_radius_tol`])
+    /// for the curve turned any way ([`ANY_WAY`]).
     Turns,
+    /// The larger of the two: a curve that clears it takes no cuts of either kind.
+    Either,
 }
+
+/// How much larger than a curve's bounding box, by the diagonal, the box of the curve turned
+/// another way can be: the square root of 3. No two points of the curve are farther apart than the
+/// diagonal, so no side of the turned box is longer. The check's threshold grows with the box, and a
+/// body is made in one place and set in another.
+const ANY_WAY: f64 = 1.732_050_807_568_877_2;
 
 /// The most turns [`BSplineCurve::split_sharp_turns`] cuts out from inside one curve: a bound
 /// on its work, past which the curve is used as given.
@@ -2178,8 +2186,19 @@ impl BSplineCurve {
         self.split_sharp(k, SharpCuts::Ends)
     }
 
+    /// Not upstream (#42492): whether the curve turns too sharply for the check of a body on it,
+    /// whichever way the body is turned, or for [`BSplineCurve::split_sharp_ends`].
+    ///
+    /// # Errors
+    ///
+    /// As [`BSplineCurve::split_sharp_ends`].
+    pub fn turns_sharply(&self, k: &Kernel) -> Result<bool> {
+        Ok(self.dim() == 3 && self.small_radius(k, SharpCuts::Either)? != SmallRadius::Nowhere)
+    }
+
     /// Not upstream (#42492): [`BSplineCurve::split_sharp_ends`], and where that makes no cuts
-    /// the same with a turn too sharp inside the curve cut out as well: the longest piece with
+    /// or its pieces would not pass turned another way ([`ANY_WAY`]), the same with a turn too
+    /// sharp inside the curve cut out as well: the longest piece with
     /// the turn in its middle that clears its own threshold ([`BSplineCurve::cut_sharp_turn`]),
     /// at most [`SHARP_TURN_CUTS`] of them. The second reading takes the radius as test 14 of
     /// the check does ([`bounded_radius_tol`]), so a turn is cut out wherever the check accepts
@@ -2189,14 +2208,20 @@ impl BSplineCurve {
     ///
     /// As [`BSplineCurve::split_sharp_ends`].
     pub fn split_sharp_turns(&self, k: &Kernel) -> Result<Option<Vec<Self>>> {
-        // (a curve that clears the first threshold clears the second, never the larger one)
-        if self.dim() != 3 || self.small_radius(k, SharpCuts::Ends)? == SmallRadius::Nowhere {
+        if !self.turns_sharply(k)? {
             return Ok(None);
         }
-        match self.split_sharp(k, SharpCuts::Ends)? {
-            Some(pieces) => Ok(Some(pieces)),
-            None => self.split_sharp(k, SharpCuts::Turns),
+        if let Some(pieces) = self.split_sharp(k, SharpCuts::Ends)? {
+            let mut any_way = true;
+            for piece in &pieces {
+                any_way =
+                    any_way && piece.small_radius(k, SharpCuts::Turns)? == SmallRadius::Nowhere;
+            }
+            if any_way {
+                return Ok(Some(pieces));
+            }
         }
+        self.split_sharp(k, SharpCuts::Turns)
     }
 
     /// The cuts of [`BSplineCurve::split_sharp_ends`] or [`BSplineCurve::split_sharp_turns`].
@@ -2254,7 +2279,8 @@ impl BSplineCurve {
         let (speed, sep) = bounded_scale(size_xyz, size_t);
         let tol = match cuts {
             SharpCuts::Ends => speed,
-            SharpCuts::Turns => bounded_radius_tol(size_xyz, size_t),
+            SharpCuts::Turns => ANY_WAY * bounded_radius_tol(size_xyz, size_t),
+            SharpCuts::Either => speed.max(ANY_WAY * bounded_radius_tol(size_xyz, size_t)),
         };
         let (ok, solutions) = global_property_analysis(
             k,

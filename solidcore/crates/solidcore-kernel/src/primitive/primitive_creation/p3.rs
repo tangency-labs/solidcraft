@@ -35,4 +35,4 @@ pub(super) use geometry::bspline_with_nurb;
 pub use geometry::{prepare_curve_sweep, PreparedCurveSweep};
 pub use ruled::{ruled_surface_from_offset, OffsetRuleOptions};
 pub(crate) use ruled::{ruled_wall_from_offset, RuledWall};
-pub use sweeps::RepeatedSweepOptions;
+pub use sweeps::{leave_sharp_turns, sharp_turns_cut, sharp_turns_left, RepeatedSweepOptions};
