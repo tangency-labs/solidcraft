@@ -5,35 +5,38 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base 1b9e1b5490
-previous 3082f5a084
-main 58b1877ee3
-crates/kernel/src/matchsurf.rs:match_surface_with_warning c36 the function match_surface under main's new name: the same maths
-crates/math/src/circle_points.rs:common_depth c36 main's cad-geom circle_points.rs (#32487): the one depth a bolt circle's holes lie at; scx's base crates have none (row to ask)
-crates/math/src/circle_points.rs:hole_grid c36 main's cad-geom circle_points.rs (#32487): the rectangular grid hole centres make; scx's base crates have none (row to ask)
-crates/math/src/circle_points.rs:moved_along_3d c36 main's cad-geom circle_points.rs (#32487): moved_along in model space; debt PF5787 with it
-crates/math/src/circle_points.rs:opens_towards c36 main's cad-geom circle_points.rs (#32487): the side two radii open towards; scx's base crates have none (row to ask)
-crates/math/src/circle_points.rs:ray_out c36 main's cad-geom circle_points.rs (#32487): the way out of a radius from its centre; scx's base crates have none (row to ask)
-crates/math/src/circle_points.rs:run_apart c36 main's cad-geom circle_points.rs (#32487): whether two segments run opposite ways; scx's base crates have none (row to ask)
-crates/math/src/circle_points.rs:same_ray c36 main's cad-geom circle_points.rs (#32487): whether two pieces lie on one radial line; scx's base crates have none (row to ask)
-crates/math/src/circle_points.rs:turned_about c36 main's cad-geom circle_points.rs (#32487): a centre mark's point turned with its edge; scx's base crates have none (row to ask)
-crates/math/src/circle_points.rs:turned_plane c36 main's cad-geom circle_points.rs (#32487): a view plane turned to a mark's edge; scx's base crates have none (row to ask)
-crates/math/src/circle_points.rs:way_to c36 main's cad-geom circle_points.rs (#32487): the unit way from one point to another; scx's base crates have none (row to ask)
-crates/math/src/cylinder.rs:plane_square_through_wall c36 main's cad-geom cylinder.rs (#37798): whether a cut wall runs square through a roll; scx's base crates have none (row to ask)
-crates/math/src/label_place.rs:filling_height c36 main's cad-geom label_place.rs (#19884): the letter height that fills a title block's cell; scx's base crates have none (row to ask)
-crates/math/src/line_pair.rs:centre_between c36 main's cad-geom line_pair.rs (#32487): the centre line between two edges; scx's base crates have none (row to ask)
-crates/math/src/line_pair.rs:clip c36 main's cad-geom line_pair.rs (#32487): that line cut to what both edges share; scx's base crates have none (row to ask)
-crates/math/src/line_pair.rs:crossing c36 main's cad-geom line_pair.rs (#32487): where two lines cross, refused where parallel within a tolerance; scx's base crates have none (row to ask)
-crates/math/src/line_pair.rs:direction c36 main's cad-geom line_pair.rs (#32487): an edge's way and length, refused seen end on; scx's base crates have none (row to ask)
-crates/math/src/line_pair.rs:foot c36 main's cad-geom line_pair.rs (#32487): a point's foot as a share of a line; scx_planar loop_lines::foot gives the point, with no tolerance or reason (row to ask)
-crates/math/src/line_pair.rs:middle c36 main's cad-geom line_pair.rs (#32487): an edge's middle; part of centre_between (row to ask)
-crates/math/src/line_pair.rs:parallel_foot c36 main's cad-geom line_pair.rs (#32487): the foot of a parallel line's middle; scx's base crates have none (row to ask)
-crates/math/src/loop_close.rs:on_turn_near c36 main's cad-geom loop_close.rs (#37798): an angle brought within half a turn of another; scx ParamDomain::turned_to is given the turns (row to ask)
-crates/math/src/mass.rs:area_and_signed_volume6 c36 main's (#39876), moved here from crates/gpu, which had it at the last baseline; one copy less
-crates/math/src/mass.rs:moment_about_line c36 main's cad-geom mass.rs (#40227): the moment of inertia about a line; scx's base crates have none (row to ask)
-crates/math/src/parted.rs:parted c36 main's cad-geom parted.rs (#36426): whether a direction parts two sets of points; scx's base crates have none (row to ask)
-crates/math/src/runs_along.rs:boxes_that_meet c36 main's cad-geom runs_along.rs (#38346): which boxes of an outline drawn twice meet; scx's base crates have none (row to ask)
-crates/math/src/runs_along.rs:off_box c36 main's cad-geom runs_along.rs (#38346): a point's distance from a box; part of runs_along (row to ask)
-crates/math/src/runs_along.rs:sides_beside c36 main's cad-geom runs_along.rs (#38346): on which side of a curve the next one lies; scx's base crates have none (row to ask)
-crates/math/src/vec.rs:label_beyond c36 main's cad-geom vec.rs (#32487): a letter set past its mark; scx's base crates have none (row to ask)
-crates/sketch/src/text.rs:quadratic_cleanup_chord c36 the port's form of main's quadratic_cleanup_chord: whether a quadratic turns back, then scx_profile's cubic_cleanup_chord on it one degree up (PF5068)
+base 5ccdd963a6
+previous 1b9e1b5490
+main 1551075095
+crates/kernel/services/src/form_offset.rs:bound_aims c37 main's solidcore-forms offset (#40710): a cage's points moved so the wall comes out as thick as asked (PF10643)
+crates/kernel/services/src/form_offset.rs:face_areas c37 main's solidcore-forms offset (#40710): a cage's points moved so the wall comes out as thick as asked (PF10643)
+crates/kernel/services/src/form_offset.rs:offset_aims c37 main's solidcore-forms offset (#40710): a cage's points moved so the wall comes out as thick as asked (PF10643)
+crates/kernel/src/body.rs:Body::touching_faces c37 main's #41893 (kernel-solidcore body.rs): whether two exact normals face each other; the contact itself is scx_bodyq::flush_contact's
+crates/kernel/src/body.rs:points_across c37 main's #41893: points on a display mesh's triangles to ask scx at
+crates/kernel/src/build.rs:PathSeg::with_plane_crossings c37 main's #35968 (cad-geom path.rs): the side of a rail's plane crossing; scx has no such helper by name (PF10643)
+crates/kernel/src/feature_simplify.rs:FaceChains::assemble c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:FaceChains::face_normal c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:FaceChains::is_planar c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:FaceChains::new c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:FaceChains::rebuild_planar c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:FaceChains::rebuild_ruled_wall c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:add c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:cross c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:dot c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:inside c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:loops_clear c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:norm c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:orient c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:point_segment c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:point_segment_2d c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:ring_area c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:sub c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:thin_mesh_to_fit c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/feature_simplify.rs:triangle_distance c37 main's solidcore-faceted feature_simplify.rs (#30082): display mesh only; to move into scx, PF10963
+crates/kernel/src/loft_rails.rs:passes c37 main's #35968 (kernel-solidcore loft_rails.rs): whether a rail passes a section's plane (PF10643)
+crates/kernel/src/loft_shape.rs:off_section c37 split out of rail_off_section, which has the rest: the same maths
+crates/kernel/src/surfaces.rs:missing_part c37 main's #41938: middles of display triangles, moved onto scx's exact face before anything is asked
+crates/math/src/plane_geom.rs:gaps_beside_segment c37 main's cad-geom plane_geom.rs: the free space beside a segment; scx has none by name (PF10643)
+crates/math/src/sketch.rs:crossing_along c37 main's cad-geom sketch.rs (#39483): scx has none by name (PF10643)
+crates/math/src/sketch.rs:loop_with_lines_moved c37 main's cad-geom sketch.rs (#39483): to move into scx, PF10963
+crates/math/src/sketch.rs:side_lines c37 main's cad-geom sketch.rs (#39483): scx has none by name (PF10643)
