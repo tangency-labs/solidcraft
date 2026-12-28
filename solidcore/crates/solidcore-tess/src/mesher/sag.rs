@@ -96,6 +96,7 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles,
     let mut sides = triangle_sides(tris);
     let initial_nodes = uv.len();
     let mut sag_of: BitsMap<(u32, u32), f64> = BitsMap::default();
+    let mut quarter_sag_of: BitsMap<(u32, u32), f64> = BitsMap::default();
     let limit = uv.len().saturating_add(limits.points);
     for edge in overlapping_seam_edges(uv, fixed, &sides, poles, limits.seam_periods) {
         let Some((a, b)) = uv.get(edge.0 as usize).zip(uv.get(edge.1 as usize)) else { continue };
@@ -130,6 +131,11 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles,
         let (Some(pa), Some(pb), Some(pc), Some(qa), Some(qb), Some(qc)) = (p(t[0]), p(t[1]), p(t[2]), q(t[0]), q(t[1]), q(t[2])) else {
             continue;
         };
+        // Where the finer tolerance of a box holds, the lines the triangle was made from may be those
+        // of the rest of the face: a section with an inflection passes through the middle of its
+        // chord there, so the quarters of a side are looked at too. Pinned by
+        // `an_inflection_in_the_box_is_divided`.
+        let quarters = chord.finer_than_lines([pa, pb, pc]);
         // Sides inside the face (two triangles on them), long enough to split, with their sag.
         let mut inner: Vec<(f64, f64, (u32, u32))> = Vec::with_capacity(3);
         for [a, b, _] in (0..3).map(|k| rot3(t, k)) {
@@ -145,6 +151,15 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles,
             let sag = *sag_of.entry(e).or_insert_with(|| {
                 off(mean(&[ua, ub]), (surface_corner(a, xa) + surface_corner(b, xb)) * 0.5)
             });
+            let sag = if quarters {
+                sag.max(*quarter_sag_of.entry(e).or_insert_with(|| {
+                    let (xa, xb) = (surface_corner(a, xa), surface_corner(b, xb));
+                    let middle = mean(&[ua, ub]);
+                    off(mean(&[ua, middle]), xa * 0.75 + xb * 0.25).max(off(mean(&[middle, ub]), xa * 0.25 + xb * 0.75))
+                }))
+            } else {
+                sag
+            };
             inner.push((sag, len, e));
         }
         // The surface's departure from a flat triangle is about quadratic over it: at the
@@ -209,6 +224,7 @@ pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles,
         uv.push(m);
         pos.push(at(m));
         sag_of.remove(&split);
+        quarter_sag_of.remove(&split);
         queue.extend(split_side(tris, &mut sides, split, mi));
     }
     // Every split appends a node and can retag sides out of triangle order.
@@ -691,6 +707,49 @@ mod tests {
         flip(&face, 1., &poles, &fixed, &uv, &mut rebuilt);
         assert_eq!(tris, rebuilt);
         assert!(tris.iter().all(|t| t.contains(&1) && t.contains(&3)));
+    }
+
+    /// The cubic wall (u, 0.3 u (u - 1/2)(u - 1), v), 100 mm tall in ten rows, crosses the chord of its
+    /// section at the middle, and its ends turn alike, so the outside tolerance of 0.1 mm takes one
+    /// column. In a box round its middle, finer to 0.001875 mm, the triangles are divided until they
+    /// follow it; on the sides' middles alone they stayed 0.011 mm off.
+    #[test]
+    fn an_inflection_in_the_box_is_divided() {
+        let y = [0.0, 0.05, -0.05, 0.0];
+        let ctrl = (0..4).flat_map(|i| [0.0, 100.0].map(|v| [i as f64 / 3.0, y[i], v, 1.0])).collect();
+        let knots = [vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 100.0, 100.0]];
+        let face = super::super::poles::Face::new(EvalSurface::nurbs([3, 1], knots, [4, 2], ctrl), 0.0);
+        let poles = Poles::new(&face, 1e-9);
+        let mut uv: Vec<[f64; 2]> = (0..=10).flat_map(|j| [[0.0, 10.0 * f64::from(j)], [1.0, 10.0 * f64::from(j)]]).collect();
+        let mut tris: Vec<[u32; 3]> = (0..10u32).flat_map(|j| [[2 * j, 2 * j + 1, 2 * j + 3], [2 * j, 2 * j + 3, 2 * j + 2]]).collect();
+        let p = solidcore_record::Vec3::new;
+        let within = cad_geom::Aabb3 { min: p(-2.0, -2.0, 47.0), max: p(3.0, 2.0, 53.0) };
+        let tol = 0.001875;
+        let rules = super::super::size::Rules {
+            tol,
+            max_len: f64::INFINITY,
+            turn: None,
+            focus: Some(super::super::size::Focus { within, tol: 0.1, turn: None }),
+        };
+        let done = refine(&face, &rules, &poles, &[], &mut uv, &mut tris, RefineLimits { points: 5000, seam_periods: [None; 2] });
+        assert!(!done.capped, "{} points", uv.len());
+        let wall = |u: f64| 0.3 * u * (u - 0.5) * (u - 1.0);
+        let (mut worst, mut in_box) = (0.0f64, 0);
+        for t in &tris {
+            let q = t.map(|i| uv[i as usize]);
+            if !rules.finer_than_lines(t.map(|i| done.pos[i as usize])) {
+                continue;
+            }
+            in_box += 1;
+            for (i, j) in (0..=8).flat_map(|i| (0..=8 - i).map(move |j| (i, j))) {
+                let w = [f64::from(i) / 8.0, f64::from(j) / 8.0, f64::from(8 - i - j) / 8.0];
+                let sum = |f: &dyn Fn([f64; 2]) -> f64| w[0] * f(q[0]) + w[1] * f(q[1]) + w[2] * f(q[2]);
+                worst = worst.max((wall(sum(&|q| q[0])) - sum(&|q| wall(q[0]))).abs());
+            }
+        }
+        assert!(in_box > 2, "{in_box} triangles in the box");
+        assert!(worst < 2.0 * tol, "{worst} mm off in the box");
+        assert!(uv.len() < 500, "only the box is divided: {} points", uv.len());
     }
 
     /// Refining and flipping a coarse patch of a cylinder (every sag over the tolerance, so the

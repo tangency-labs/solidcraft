@@ -446,6 +446,29 @@ impl Lod {
         changed
     }
 
+    /// The [`body_id`]s of the bodies drawn with a rest coarser than the chosen level `q`.
+    pub fn coarser_rests(&self, q: DisplayQuality) -> std::collections::HashSet<usize> {
+        self.shown.iter().filter(|(_, s)| s.near.is_some_and(|p| p.rest != q)).map(|(id, _)| *id).collect()
+    }
+
+    /// Draws at the chosen level `q` again each body of which the view shows something its step has
+    /// coarser than that; `views` are bodies and what the view shows of them now. Plans nothing, so it
+    /// is for every frame of a moving camera. Returns whether any changed.
+    pub fn leave_coarser_rests(&mut self, q: DisplayQuality, views: &[(usize, Option<Near>)]) -> bool {
+        let before = self.shown.len();
+        for (id, near) in views {
+            if self.shown.get(id).is_some_and(|s| s.too_coarse(*near, q)) {
+                self.shown.remove(id);
+            }
+        }
+        let changed = self.shown.len() != before;
+        if changed {
+            self.generation += 1;
+            self.refresh_stats(q);
+        }
+        changed
+    }
+
     /// The step `b` is drawn at.
     #[cfg(test)]
     pub fn step(&self, b: &ModelBody) -> u8 {
@@ -1215,6 +1238,42 @@ mod tests {
         // Zoomed out to all of it, at the same step.
         let whole = vec![Candidate { body: &b, id: body_id(&b).0, err_px: 3.0, seen: (3.0, None), triangles: Some(HEAVY) }];
         assert!(lod.update(q, whole, &live) && lod.step(&b) == 0);
+    }
+
+    /// The same while the camera moves, when nothing is planned: a pan off the box draws the chosen
+    /// level in that very frame, not once the camera has stopped. A pan inside the box, or one that
+    /// takes the body out of the picture, leaves its step.
+    #[test]
+    fn a_pan_off_a_coarser_rest_draws_the_chosen_level_before_the_camera_stops() {
+        let q = DisplayQuality::Fine;
+        let mut app = crate::SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.preferences.display_quality = "fine".into();
+        let rod = serde_json::json!({"radius": 10, "height": 800, "operation": "new"});
+        app.run("solid.cylinder", rod).unwrap();
+        let st = crate::open_meshing::shown_world(&app);
+        let b = &st.bodies[0];
+        let live: std::collections::HashSet<usize> = [body_id(b).0].into();
+        let mut lod = Lod::default();
+        for _ in 0..4000 {
+            lod.update(q, part(b, 200.0, 3.0, HEAVY), &live);
+            if lod.step(b) == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(lod.step(b), 2, "refined in part");
+        *app.viewport.lod.lock().unwrap() = lod;
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 1000.0));
+        let mut look = |cam: Camera| {
+            app.cam = cam;
+            let proj = crate::viewport::projection(&app, rect);
+            crate::viewport::leave_coarser_rests(&mut app, &proj, q);
+            app.viewport.lod.lock().unwrap().step(b)
+        };
+        assert_eq!(look(at_the_rod(220.0, 30.0, 0.6)), 2, "inside the box");
+        let aside = Camera { target: Vec3::new(1000.0, -10.0, 220.0), ..at_the_rod(220.0, 30.0, 0.6) };
+        assert_eq!(look(aside), 2, "out of the picture");
+        assert_eq!(look(at_the_rod(500.0, 30.0, 0.6)), 0, "off the box");
     }
 
     /// Without threads (the web app) a heavy body is asked for whole wherever the view shows it, so a

@@ -167,6 +167,10 @@ pub(crate) trait ChordAt: Copy {
     /// made of hold it already: all but what reaches into the box of a plan with a finer angle there,
     /// whose lines may be those of the rest of the face.
     fn turn_over(self, t: [Vec3; 3]) -> Option<Turn>;
+    /// Whether the triangle `t` is held to a finer tolerance than the lines it is made from may be:
+    /// it reaches into the box of a plan finer there. Those lines were then not checked for a bend
+    /// that crosses its own chord, which the middle of a side does not show.
+    fn finer_than_lines(self, t: [Vec3; 3]) -> bool;
 }
 
 impl ChordAt for f64 {
@@ -185,6 +189,9 @@ impl ChordAt for f64 {
     fn turn_over(self, _: [Vec3; 3]) -> Option<Turn> {
         None
     }
+    fn finer_than_lines(self, _: [Vec3; 3]) -> bool {
+        false
+    }
 }
 
 impl ChordAt for &Rules {
@@ -199,6 +206,9 @@ impl ChordAt for &Rules {
     }
     fn over(self, t: [Vec3; 3]) -> f64 {
         Rules::over(self, t).tol
+    }
+    fn finer_than_lines(self, t: [Vec3; 3]) -> bool {
+        Rules::over(self, t).focus.is_some_and(|outside| self.tol < outside.tol)
     }
     fn turn_over(self, t: [Vec3; 3]) -> Option<Turn> {
         let own = Rules::over(self, t);

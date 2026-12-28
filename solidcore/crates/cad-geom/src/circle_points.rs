@@ -394,6 +394,45 @@ pub fn arc_cover(spans: &[(f64, f64)]) -> Option<f64> {
     Some(covered.min(TAU))
 }
 
+/// A circle in space, to tell which points lie on it.
+#[derive(Clone, Copy, Debug)]
+pub struct SpaceCircle {
+    centre: Vec3,
+    normal: Vec3,
+    radius: f64,
+    /// How far off it a point still counts as on it: a millionth of its radius.
+    pub tol: f64,
+}
+
+impl SpaceCircle {
+    /// The circle through three points, `None` where they lie on one line.
+    #[must_use]
+    pub fn through(a: Vec3, b: Vec3, c: Vec3) -> Option<SpaceCircle> {
+        let (u, v) = (b - a, c - a);
+        let n = u.cross(v);
+        if !(n.len2() > u.len2() * v.len2() * 1e-12) {
+            return None;
+        }
+        let centre = a + (v.cross(n) * u.len2() + n.cross(u) * v.len2()) / (2.0 * n.len2());
+        let radius = centre.dist(a);
+        let normal = n.normalized().unwrap_or(Vec3::ZERO);
+        radius.is_finite().then_some(SpaceCircle {
+            centre,
+            normal,
+            radius,
+            tol: (radius * 1e-6).max(1e-9),
+        })
+    }
+
+    /// Whether `q` lies on it.
+    #[must_use]
+    pub fn holds(&self, q: Vec3) -> bool {
+        q.is_finite()
+            && (q.dist(self.centre) - self.radius).abs() <= self.tol
+            && (q - self.centre).dot(self.normal).abs() <= self.tol
+    }
+}
+
 /// The most points [`hole_grid`] reads; past it no grid is looked for. Its work and memory grow
 /// with the count, and a caller reads the points' centre lines one by one.
 pub const MAX_GRID_POINTS: usize = 1024;

@@ -43,6 +43,9 @@ pub(crate) struct Nodes {
     /// The chord tolerance the edge was sampled to (mm): the plan's, or a finer one where a
     /// narrow band asked for it (#33085), so a capped edge is reported against its own.
     pub tol: f64,
+    /// Whether each chord is within the tolerance of its own place, though the farthest one is past
+    /// `tol`: in a plan finer in a box the farthest chord may lie outside the box.
+    pub held: bool,
 }
 
 /// How far past the tolerance, as a factor, a spline may run from a chord between the quarter points
@@ -165,7 +168,7 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
         // A line's chords lie on it; past the node bound its sides are longer than asked.
         let side = front.dist(back) / n as f64;
         let capped = (h > 0.0 && side > h * (1.0 + 1e-9)).then(|| (crate::EdgeCap::Nodes, 0.0, side / h));
-        return Ok(Nodes { points: pts, params, snapped: Vec::new(), capped, tol: rules.tol });
+        return Ok(Nodes { points: pts, params, snapped: Vec::new(), capped, tol: rules.tol, held: false });
     }
     let curve_value = kernel::curve(edge.parameters()).map_err(|e| fail(e.to_string()))?;
     let curve = CurveEval::new(&curve_value).map_err(|e| fail(crate::eval_message(e)))?;
@@ -355,6 +358,7 @@ pub(crate) fn bisect_at(
     let mut capped: Option<(crate::EdgeCap, f64, f64)> = None;
     // The sag that is the most of the tolerance of its own place, and that tolerance.
     let mut worst = (0.0, rules.tol);
+    let mut farthest = 0.0f64;
     let worse = |(sag, tol): (f64, f64), sg: &Pending| {
         let more = if sg.tol == tol { sg.sag > sag } else { sg.sag * tol > sag * sg.tol };
         if more { (sg.sag, sg.tol) } else { (sag, tol) }
@@ -373,6 +377,7 @@ pub(crate) fn bisect_at(
         let (seg, ok) = evaluate(t_at(i), t_at(i + 1), pa, pb, None, 0)?;
         if ok || seg.depth >= MAX_DEPTH {
             worst = worse(worst, &seg);
+            farthest = farthest.max(seg.sag);
             if !ok {
                 record_cap(crate::EdgeCap::Depth, seg.over);
             }
@@ -391,6 +396,7 @@ pub(crate) fn bisect_at(
             let (child, ok) = evaluate(a, b, pa, pb, mid, depth)?;
             if ok || child.depth >= MAX_DEPTH {
                 worst = worse(worst, &child);
+                farthest = farthest.max(child.sag);
                 if !ok {
                     record_cap(crate::EdgeCap::Depth, child.over);
                 }
@@ -402,6 +408,7 @@ pub(crate) fn bisect_at(
     }
     for sg in heap {
         worst = worse(worst, &sg);
+        farthest = farthest.max(sg.sag);
         record_cap(crate::EdgeCap::Nodes, sg.over);
         done.push((sg.a, sg.b, sg.pb));
     }
@@ -416,8 +423,8 @@ pub(crate) fn bisect_at(
         *p = back;
         *t = t1;
     }
-    let capped = capped.map(|(c, _, x)| (c, worst.0, x));
-    Ok(Nodes { points, params, snapped: Vec::new(), capped, tol: worst.1 })
+    let capped = capped.map(|(c, _, x)| (c, farthest, x));
+    Ok(Nodes { points, params, snapped: Vec::new(), capped, tol: worst.1, held: worst.0 <= worst.1 })
 }
 
 /// Merge exact bounded display parameters once per native edge, preserving its
@@ -821,6 +828,44 @@ mod tests {
         for (i, &count) in quarters.iter().enumerate() {
             assert!(count >= MAX_EDGE_NODES / 8, "quarter {i} starved: {quarters:?}");
         }
+    }
+
+    /// In a plan finer in a box, a capped edge names the farthest any of its chords lies from the
+    /// curve, not the sag that takes the most of its own tolerance: an arc outside the box sags
+    /// 0.3 mm of the 0.4 mm allowed there, one inside it 0.009 mm of 0.01 mm, and a hairpin past
+    /// them is what stops at the bound. Every chord is still within its place's tolerance.
+    #[test]
+    fn a_capped_edge_finer_in_a_box_names_its_farthest_chord() {
+        let arc = |r: f64, sag: f64, s: f64| {
+            let a = 2.0 * det::acos(1.0 - sag / r) * s;
+            Vec3::new(r * det::sin(a), r * (1.0 - det::cos(a)), 0.0)
+        };
+        let from = arc(10.0, 0.3, 1.0);
+        let near = from + Vec3::new(20.0, 0.0, 0.0);
+        let bend = near + arc(1.0, 0.009, 1.0);
+        let point = |t: f64| {
+            let s = 4.0 * t;
+            if s <= 1.0 {
+                arc(10.0, 0.3, s)
+            } else if s <= 2.0 {
+                from + (near - from) * (s - 1.0)
+            } else if s <= 3.0 {
+                near + arc(1.0, 0.009, s - 2.0)
+            } else {
+                let s = s - 3.0;
+                let out = if s < 1.0 / 3.0 { 3.0 * s } else { 1.0 - 0.75 * (s - 1.0 / 3.0) };
+                bend + Vec3::new(0.0, 0.1 * out, 0.0)
+            }
+        };
+        let at = |t: f64| -> Result<Vec3> { Ok(point(t)) };
+        let b = solidcore_record::Vec3::new(near.x, near.y, near.z);
+        let within = cad_geom::Aabb3 { min: b - solidcore_record::Vec3::new(1.0, 1.0, 1.0), max: b + solidcore_record::Vec3::new(1.0, 1.0, 1.0) };
+        let focus = Some(crate::mesher::size::Focus { within, tol: 0.4, turn: None });
+        let rules = Rules { tol: 0.01, max_len: f64::INFINITY, turn: None, focus };
+        let nodes = bisect(&at, &Between::POINTS, [0.0, 1.0], [point(0.0), point(1.0)], 4, &rules, f64::INFINITY).unwrap();
+        let (_, sag, _) = nodes.capped.expect("the hairpin never settles");
+        assert!((sag - 0.3).abs() < 1e-9, "the farthest chord: {sag}");
+        assert!((nodes.tol - 0.01).abs() < 1e-15 && nodes.held, "each within its own tolerance: {}", nodes.tol);
     }
 
     /// #33085: four whole turns of a coil (radius 8, lead 5, the crest helix of the reported ball

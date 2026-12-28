@@ -3052,7 +3052,7 @@ fn stopped(n: &edges::Nodes) -> Option<String> {
 /// own within.
 fn capped_edge(edge: usize, n: &edges::Nodes) -> Option<crate::CappedEdge> {
     let (cap, sag, excess) = n.capped?;
-    Some(crate::CappedEdge { edge, cap, sag, excess, tol: n.tol, within: sag <= n.tol })
+    Some(crate::CappedEdge { edge, cap, sag, excess, tol: n.tol, within: n.held || sag <= n.tol })
 }
 
 /// The finest chord tolerance a narrow edge is sampled at, as a share of the tolerance (see
