@@ -25,10 +25,12 @@ use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
-use crate::body::Body;
+use crate::body::{Body, OpsForm};
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
 use crate::{KernelError, OffsetKeptApart, Result, record};
+
+pub(crate) mod joined_sheets;
 
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),
@@ -229,9 +231,50 @@ impl Parts {
         })
     }
 
-    /// The faces in shells: faces joined by an edge are in one shell, shells in the order of their
-    /// first face, each shell's faces in part order.
+    /// The vertices a face's loops pass through, as often as a use starts or ends at one.
+    fn vertices_of(&self, f: &b::Face) -> Result<Vec<usize>> {
+        let mut at = Vec::new();
+        for l in &f.loops {
+            match l {
+                b::Loop::Edges { edges } => {
+                    for u in edges {
+                        let e = self.edges.get(u.edge as usize).ok_or_else(|| invalid("an edge reference"))?;
+                        at.extend(e.vertices.iter().map(|v| *v as usize));
+                    }
+                }
+                b::Loop::Vertex { vertex } => at.push(*vertex as usize),
+            }
+        }
+        Ok(at)
+    }
+
+    /// The faces in shells, shells in the order of their first face, each shell's faces sheet by
+    /// sheet (the sheets in the order of their first face, each sheet's faces in part order):
+    /// faces joined by an edge are in one shell, and so are sheets (faces joined by edges, one of
+    /// them an edge of one face) that share a vertex. That is the kernel's shell: its walk
+    /// over a shell passes through every use of a vertex, so sheets sewn where they only meet at a
+    /// point, or a third sheet held by the two ends of an edge two others share, are one shell.
+    /// Split by edges alone, their record gave two shells the same vertices, which the kernel
+    /// does not take: a copy of the vertex would part the sheets. Closed shells that only touch at
+    /// a vertex (solids touching) stay shells of their own, each given its own copy of the vertex
+    /// when the kernel reads the record.
     fn shells(&self) -> Result<Vec<Vec<usize>>> {
+        self.joined_through(true)
+    }
+
+    /// The faces in sheets: faces joined by an edge they share are in one sheet, sheets in the
+    /// order of their first face, each sheet's faces in part order. Sheets that share only a
+    /// vertex are two sheets of one shell ([`Parts::shells`]): an operation that sews along edges
+    /// keeps them apart (an offset, an unstitch, a stitch's sewing: [`Parts::canonical_sheets`]).
+    fn sheets(&self) -> Result<Vec<Vec<usize>>> {
+        self.joined_through(false)
+    }
+
+    /// The faces in the sets their shared edges join, and with `vertices` the sets that are
+    /// sheets joined where they share a vertex too, each set's faces sheet by sheet:
+    /// [`Parts::shells`], [`Parts::sheets`]. Listed so, a shell of sheets joined at a vertex
+    /// numbers its faces as the sheets were numbered when each was a shell of its own.
+    fn joined_through(&self, vertices: bool) -> Result<Vec<Vec<usize>>> {
         let n = self.faces.len();
         let mut root: Vec<usize> = (0..n).collect();
         let find = |root: &[usize], mut i: usize| {
@@ -240,17 +283,49 @@ impl Parts {
             }
             i
         };
+        let join = |root: &mut [usize], i: usize, j: usize| {
+            let (a, c) = (find(&*root, i), find(&*root, j));
+            if let Some(g) = root.get_mut(a.max(c)) {
+                *g = a.min(c);
+            }
+        };
         let mut first: Vec<Option<usize>> = vec![None; self.edges.len()];
+        let mut uses = vec![0usize; self.edges.len()];
         for (fi, (f, _)) in self.faces.iter().enumerate() {
             for e in Parts::uses_of(f) {
                 let slot = first.get_mut(e as usize).ok_or_else(|| invalid("an edge reference"))?;
                 match *slot {
                     None => *slot = Some(fi),
-                    Some(other) => {
-                        let (a, c) = (find(&root, other), find(&root, fi));
-                        if let Some(g) = root.get_mut(a.max(c)) {
-                            *g = a.min(c);
-                        }
+                    Some(other) => join(&mut root, other, fi),
+                }
+                if let Some(count) = uses.get_mut(e as usize) {
+                    *count += 1;
+                }
+            }
+        }
+        // Each face's sheet by its first face (a set's root is its least face).
+        let sheet_of: Vec<usize> = (0..n).map(|fi| find(&root, fi)).collect();
+        if vertices {
+            // The sets that are sheets: an edge of theirs bounds one face.
+            let mut sheet = vec![false; n];
+            for (fi, (f, _)) in self.faces.iter().enumerate() {
+                if Parts::uses_of(f).any(|e| uses.get(e as usize) == Some(&1))
+                    && let Some(s) = sheet.get_mut(find(&root, fi))
+                {
+                    *s = true;
+                }
+            }
+            // Joining two sheets makes a sheet, so each set's root stays a sheet's.
+            let mut at: Vec<Option<usize>> = vec![None; self.vertices.len()];
+            for (fi, (f, _)) in self.faces.iter().enumerate() {
+                if !sheet.get(find(&root, fi)).copied().unwrap_or(false) {
+                    continue;
+                }
+                for v in self.vertices_of(f)? {
+                    let slot = at.get_mut(v).ok_or_else(|| invalid("a vertex reference"))?;
+                    match *slot {
+                        None => *slot = Some(fi),
+                        Some(other) => join(&mut root, other, fi),
                     }
                 }
             }
@@ -265,6 +340,10 @@ impl Parts {
             if let Some(list) = shells.get_mut(s) {
                 list.push(fi);
             }
+        }
+        // Sheet by sheet: a stable sort keeps each sheet's faces in part order.
+        for list in &mut shells {
+            list.sort_by_key(|fi| sheet_of.get(*fi).copied().unwrap_or(*fi));
         }
         Ok(shells)
     }
@@ -375,10 +454,23 @@ impl Parts {
     /// natural normal), each edge's uses in that order; vertices in first appearance walking
     /// edges, then vertex loops.
     pub(crate) fn canonical(&self) -> Result<Canonical> {
+        self.canonical_in(self.shells()?)
+    }
+
+    /// [`Parts::canonical`] with each sheet a shell of its own ([`Parts::sheets`]): sheets that
+    /// share only a vertex are two shells on it. The record a stitch sews ([`stitch`]): the
+    /// sewing gives each such shell its own copy of the vertex and numbers a shell it sews
+    /// nothing to apart from the rest, and the stitch puts the copies back together
+    /// ([`held_back`]).
+    fn canonical_sheets(&self) -> Result<Canonical> {
+        self.canonical_in(self.sheets()?)
+    }
+
+    /// [`Parts::canonical`] with the faces in `shells`.
+    fn canonical_in(&self, shells: Vec<Vec<usize>>) -> Result<Canonical> {
         if self.faces.is_empty() {
             return Err(invalid("no faces"));
         }
-        let shells = self.shells()?;
         // The record as the parts stand (shell k as `shells` groups it), then in canonical order.
         let mut regions = vec![b::Region { shells: Vec::new(), void: false }];
         let mut shell_records = Vec::with_capacity(shells.len());
@@ -1261,7 +1353,7 @@ pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)>
 
 /// The root of `k`'s set in the union-find forest `up` (each entry its parent, a root its own),
 /// halving the path on the way: each step points an entry at its grandparent.
-fn root(up: &mut [usize], mut k: usize) -> usize {
+pub(crate) fn root(up: &mut [usize], mut k: usize) -> usize {
     while let Some(&p) = up.get(k).filter(|&&p| p != k) {
         let grand = up.get(p).copied().unwrap_or(p);
         if let Some(slot) = up.get_mut(k) {
@@ -1274,7 +1366,7 @@ fn root(up: &mut [usize], mut k: usize) -> usize {
 
 /// `i`'s and `j`'s sets in `up` joined, under the smaller root, so each set's root is its
 /// smallest member.
-fn join(up: &mut [usize], i: usize, j: usize) {
+pub(crate) fn join(up: &mut [usize], i: usize, j: usize) {
     let (ri, rj) = (root(up, i), root(up, j));
     if let Some(slot) = up.get_mut(ri.max(rj)) {
         *slot = ri.min(rj);
@@ -1848,12 +1940,12 @@ pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Bod
             opened.push(e);
         }
     }
-    let was = parts.shells()?;
+    let was = parts.sheets()?;
     let source = parts.open(&opened)?;
     // The faces left: each set of joined faces holding the first face of a set joined before.
     let firsts: Vec<usize> = was.iter().filter_map(|s| s.first().copied()).collect();
     let (mut left, mut cut_off) = (Vec::new(), Vec::new());
-    for set in parts.shells()? {
+    for set in parts.sheets()? {
         if set.iter().any(|f| firsts.contains(f)) {
             left.extend(set);
         } else {
@@ -2147,7 +2239,7 @@ pub fn stitch_ranked(bodies: &[&Body], tol: f64, rank: &[usize]) -> Result<Body>
 /// face order, whether or not the check would take that body; `None` where the sewing keeps no
 /// history. For numbering another body's faces like it ([`stitch_ranked`]).
 pub fn stitch_order(bodies: &[&Body], tol: f64) -> Result<Option<Vec<usize>>> {
-    let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
+    let ToSew { c, offsets, tol, .. } = joined_for_stitch(bodies, tol)?;
     let (_, h) = imp::stitched_unchecked(&c, tol)?;
     let body_of = |f: &FaceProv| {
         f.origins.iter().find_map(|o| match o {
@@ -2205,48 +2297,269 @@ pub(crate) fn stitch_reach(size: f64) -> f64 {
     size * 1e-6 + 1e-6
 }
 
-/// The faces of `bodies` as one record to sew, and the tolerance to sew it at (`tol`, or the
-/// bodies' working tolerance when not positive).
-fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<(Canonical, Offsets, f64)> {
+/// The faces of a stitch's bodies as one record to sew ([`joined_for_stitch`]).
+struct ToSew {
+    /// The record, each sheet a shell of its own ([`Parts::canonical_sheets`]).
+    c: Canonical,
+    offsets: Offsets,
+    /// The tolerance to sew it at (the one asked, or the bodies' working tolerance when not
+    /// positive).
+    tol: f64,
+    /// The vertices where a body's sheets meet that share no edge (stitched at a point, or one
+    /// held by the two ends of an edge two others share), each with the body's index
+    /// ([`crate::surface_extend::held_between`]): the sewing gives each sheet its own copy, and
+    /// the stitch puts them back together ([`held_back`]).
+    held: Vec<(usize, Held)>,
+    /// `c`'s record with those copies ([`sheets_apart`]), which SMLib's import makes of it, for
+    /// the sewing to number `c`'s faces and edges by; `None` where it makes none.
+    numbered: Option<Brep>,
+}
+
+/// The faces of `bodies` as one record to sew, and what goes with it ([`ToSew`]).
+fn joined_for_stitch(bodies: &[&Body], tol: f64) -> Result<ToSew> {
     crate::checks::stitch(bodies.len())?;
     for b in bodies {
         b.require_brep("stitch")?;
     }
     let tol = stitch_distance(bodies, tol);
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
+    let held: Vec<(usize, Held)> = records
+        .iter()
+        .enumerate()
+        .flat_map(|(k, r)| crate::surface_extend::held_between(r, &crate::surface_extend::connected_faces(r)).into_iter().map(move |h| (k, h)))
+        .collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());
-    let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
-    Ok((c, offsets, tol))
+    let c = without_t_junctions(parts.canonical_sheets()?, &offsets, tol)?;
+    let numbered = if held.is_empty() { None } else { sheets_apart(&c.brep)? };
+    Ok(ToSew { c, offsets, tol, held, numbered })
 }
 
 fn stitch_using(bodies: &[&Body], tol: f64, sew: Sew, stays_surface: bool, rank: Option<&[usize]>) -> Result<Body> {
-    let (c, offsets, tol) = joined_for_stitch(bodies, tol)?;
+    let ToSew { c, offsets, tol, held, numbered } = joined_for_stitch(bodies, tol)?;
     // Each face of the joined record by its body's rank.
     let rank: Option<Vec<usize>> = rank.map(|rank| {
         let of = |part: &usize| owner(&offsets, *part, 0).and_then(|(k, _)| rank.get(k).copied()).unwrap_or(usize::MAX);
         c.faces.iter().map(of).collect()
     });
-    // Before the check left to the feature's end is kept with it: that check is of the body kept.
-    let kept = |body: Body| if stays_surface { kept_a_surface(body) } else { Ok(body) };
     // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its
     // check there, with its operands: the carried-fault verdict (`check_kept`) needs them, as a
     // sweep's or a boolean's does. The other modes check here.
-    let (body, h) = if crate::validation::step() == crate::validation::Step::Defer {
+    let (body, h, valid) = if crate::validation::step() == crate::validation::Step::Defer {
         // A result the stitch's check passes as made is kept checked; only one it refuses is left
         // to the feature's end, where the carried-fault verdict judges it with its operands.
-        let (body, h, valid) = imp::stitched_deferred(&c, tol, sew, rank.as_deref())?;
-        let body = kept(body)?;
-        (if valid { body } else { body.left_unchecked("SMLib stitch", bodies) }, h)
+        imp::stitched_deferred(&c, numbered.as_ref(), tol, sew, rank.as_deref())?
     } else {
-        let (body, h) = imp::stitched(&c.brep, &c.unchecked, tol, sew, rank.as_deref())?;
-        (kept(body)?, h)
+        let (body, h) = imp::stitched(&c.brep, numbered.as_ref(), &c.unchecked, tol, sew, rank.as_deref())?;
+        (body, h, true)
     };
     if matches!(sew, Sew::Requested | Sew::RequestedSheets) {
         within_widest_gap(body.record())?;
     }
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
+    let (body, h) = held_back(body, h, &held, tol)?;
+    // Before the check left to the feature's end is kept with it: that check is of the body kept.
+    let body = if stays_surface { kept_a_surface(body)? } else { body };
+    let body = if valid { body } else { body.left_unchecked("SMLib stitch", bodies) };
     Ok(body.with_checked_history(h, &record::counts(bodies)))
+}
+
+/// `r` (a record each sheet of which is a shell of its own, [`Parts::canonical_sheets`]) with
+/// each open shell after the first that uses a vertex an earlier open shell uses given its own
+/// copy of it, or `None` where no two open shells share a vertex: the vertices SMLib's import
+/// makes of `r`, so that the record numbers SMLib's faces and edges as `r` does (`r`'s own
+/// vertices are fewer). Closed shells keep the vertices they share.
+fn sheets_apart(r: &Brep) -> Result<Option<Brep>> {
+    let mut out = r.clone();
+    // The open shell that keeps each vertex, the first to use it.
+    let mut kept: Vec<Option<usize>> = vec![None; r.vertices.len()];
+    let mut copied = false;
+    for (s, shell) in r.shells.iter().enumerate() {
+        let b::Shell::Faces { faces, .. } = shell else { continue };
+        let faces: Vec<usize> = faces.iter().map(|f| f.face as usize).collect();
+        let edges: BTreeSet<usize> = faces.iter().filter_map(|f| r.faces.get(*f)).flat_map(|f| Parts::uses_of(f).map(|e| e as usize)).collect();
+        if !edges.iter().any(|e| r.edges.get(*e).is_some_and(|e| e.uses.len() == 1)) {
+            continue;
+        }
+        let mut copies: Vec<(u32, u32)> = Vec::new();
+        let mut own = |v: &mut u32, vertices: &mut Vec<b::Vertex>| -> Result<()> {
+            let slot = kept.get_mut(*v as usize).ok_or_else(|| invalid("a vertex reference"))?;
+            match *slot {
+                None => *slot = Some(s),
+                Some(t) if t == s => {}
+                Some(_) => {
+                    let copy = match copies.iter().find(|(was, _)| *was == *v) {
+                        Some((_, copy)) => *copy,
+                        None => {
+                            let point = vertices.get(*v as usize).cloned().ok_or_else(|| invalid("a vertex reference"))?;
+                            let copy = index(vertices.len())?;
+                            vertices.push(point);
+                            copies.push((*v, copy));
+                            copy
+                        }
+                    };
+                    *v = copy;
+                    copied = true;
+                }
+            }
+            Ok(())
+        };
+        let Brep { vertices, edges: all_edges, faces: all_faces, .. } = &mut out;
+        for e in &edges {
+            for v in &mut all_edges.get_mut(*e).ok_or_else(|| invalid("an edge reference"))?.vertices {
+                own(v, vertices)?;
+            }
+        }
+        for f in &faces {
+            for l in &mut all_faces.get_mut(*f).ok_or_else(|| invalid("a face reference"))?.loops {
+                if let b::Loop::Vertex { vertex } = l {
+                    own(vertex, vertices)?;
+                }
+            }
+        }
+    }
+    Ok(copied.then_some(out))
+}
+
+/// The stitch's sewn `body`, with its history `h` over the stitch's operands, each vertex of
+/// `held` (an operand's index, and a vertex where its sheets meet that share no edge) one vertex
+/// again. The sewing gives each sheet a shell of its own, so where it sews nothing to such a
+/// sheet, the sheet comes out a shell apart with its own copy of the vertex. In each open shell
+/// of `body` with a face made from a face that used the vertex, the kernel finds the shell's
+/// vertex on its point within `reach`, the tolerance the stitch sews at
+/// (`solidcore_ops::pick::vertices`, [`vertex_at`]), and those vertices become one, as they were
+/// in the operand: the first of the shells they join takes the faces of the others after its own,
+/// so the faces keep the sewing's order where the shells came one after the other, and the edges
+/// with them. A shell where no vertex or two are found keeps what it has; so does a closed shell,
+/// which a sheet does not join at a vertex. Nothing else of the record changes, and the stitch's
+/// verdict on what it sewed stands: the faces and edges are the ones it checked, and the vertex
+/// they share is one of its copies. With nothing to join, or no history to tell the faces by,
+/// `body` and `h` as they are.
+fn held_back(body: Body, h: Option<History>, held: &[(usize, Held)], reach: f64) -> Result<(Body, Option<History>)> {
+    let Some(hist) = h.as_ref().filter(|_| !held.is_empty()) else { return Ok((body, h)) };
+    let r = body.record();
+    // The open shells, each by its index with its faces.
+    let mut open = vec![false; r.faces.len()];
+    for e in &r.edges {
+        if let [u] = e.uses.as_slice()
+            && let Some(slot) = open.get_mut(u.face as usize)
+        {
+            *slot = true;
+        }
+    }
+    let shells: Vec<(usize, Vec<(usize, bool)>)> = r
+        .shells
+        .iter()
+        .enumerate()
+        .filter_map(|(s, shell)| match shell {
+            b::Shell::Faces { faces, .. } => Some((s, faces.iter().map(|f| (f.face as usize, false)).collect::<Vec<_>>())),
+            _ => None,
+        })
+        .filter(|(_, faces)| faces.iter().any(|(f, _)| open.get(*f).copied().unwrap_or(false)))
+        .collect();
+    let (mut up, mut into): (Vec<usize>, Vec<usize>) = ((0..r.vertices.len()).collect(), (0..r.shells.len()).collect());
+    let mut forms: Vec<Option<Option<(Canonical, OpsForm)>>> = shells.iter().map(|_| None).collect();
+    let mut joined = false;
+    for (k, vertex) in held {
+        let made_from = |f: &usize| {
+            hist.faces.get(*f).is_some_and(|p| {
+                p.origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand, face } if operand == k && vertex.faces.contains(face)))
+            })
+        };
+        let mut first: Option<(usize, usize)> = None;
+        for ((s, faces), slot) in shells.iter().zip(forms.iter_mut()) {
+            if !faces.iter().any(|(f, _)| made_from(f)) {
+                continue;
+            }
+            if slot.is_none() {
+                let piece = Parts::of_body(&body, r, faces)?.canonical()?;
+                *slot = Some(piece_form(&piece.brep)?.map(|form| (piece, form)));
+            }
+            let Some(Some((piece, form))) = slot.as_ref() else { continue };
+            let Some(v) = vertex_at(form, &piece.brep, vertex.point, reach)?.and_then(|v| vertex_of(piece, r, faces, v)) else { continue };
+            let Some((w, t)) = first else {
+                first = Some((v, *s));
+                continue;
+            };
+            if root(&mut up, w) != root(&mut up, v) {
+                join(&mut up, w, v);
+                join(&mut into, t, *s);
+                joined = true;
+            }
+        }
+    }
+    if !joined {
+        return Ok((body, h));
+    }
+    let mut out = r.clone();
+    let mut same = |v: &mut u32| -> Result<()> {
+        *v = index(root(&mut up, *v as usize))?;
+        Ok(())
+    };
+    for e in &mut out.edges {
+        for v in &mut e.vertices {
+            same(v)?;
+        }
+    }
+    for f in &mut out.faces {
+        for l in &mut f.loops {
+            if let b::Loop::Vertex { vertex } = l {
+                same(vertex)?;
+            }
+        }
+    }
+    for s in 0..out.shells.len() {
+        let first = root(&mut into, s);
+        if first == s {
+            continue;
+        }
+        let Some(b::Shell::Faces { faces, wires }) = out.shells.get_mut(s) else { continue };
+        let (faces, wires) = (std::mem::take(faces), std::mem::take(wires));
+        if let Some(b::Shell::Faces { faces: to, wires: wired }) = out.shells.get_mut(first) {
+            to.extend(faces);
+            wired.extend(wires);
+        }
+        let s = index(s)?;
+        for region in &mut out.regions {
+            region.shells.retain(|t| *t != s);
+        }
+    }
+    let part = out.canonical().map_err(|e| failed(format!("stitch: the sheets on the vertices they share: {e}")))?;
+    let faces: Vec<usize> = part.faces.iter().map(|f| *f as usize).collect();
+    let made = Body::from_smlib_record_unchecked(part.brep, unchecked_among(&faces, &body.unchecked_faces()))?;
+    if body.known.lock().is_ok_and(|k| k.stitch_passed) {
+        crate::validation::know(&made, |k| k.stitch_passed = true);
+    }
+    // Each face's and edge's history, as the face or edge of `body` it is.
+    let lost = || failed("stitch: a face or an edge without its history");
+    let face_history = faces.iter().map(|f| hist.faces.get(*f).cloned()).collect::<Option<Vec<_>>>().ok_or_else(lost)?;
+    let edge_history = part
+        .edges
+        .iter()
+        .zip(&made.record().edges)
+        .map(|(was, e)| Some(EdgeProv { faces: crate::history::faces_of(e), origins: hist.edges.get(*was as usize)?.origins.clone() }))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(lost)?;
+    Ok((made, Some(History { operands: hist.operands, faces: face_history, edges: edge_history })))
+}
+
+/// The vertex of `r` that vertex `v` of `piece` is, where `piece` is the record of the faces
+/// `picked` of `r` on `r`'s own edges and vertices ([`Parts::of`]): an end of an edge keeps its
+/// place on the edge, and a face's vertex loop its place among the face's loops.
+fn vertex_of(piece: &Canonical, r: &Brep, picked: &[(usize, bool)], v: usize) -> Option<usize> {
+    let on_edge = piece.brep.edges.iter().zip(&piece.edges).find_map(|(e, was)| {
+        let end = e.vertices.iter().position(|w| *w as usize == v)?;
+        r.edges.get(*was)?.vertices.get(end).map(|w| *w as usize)
+    });
+    on_edge.or_else(|| {
+        piece.brep.faces.iter().zip(&piece.faces).find_map(|(face, part)| {
+            let (was, _) = picked.get(*part)?;
+            face.loops.iter().zip(&r.faces.get(*was)?.loops).find_map(|pair| match pair {
+                (b::Loop::Vertex { vertex }, b::Loop::Vertex { vertex: w }) if *vertex as usize == v => Some(*w as usize),
+                _ => None,
+            })
+        })
+    })
 }
 
 /// Refuses a stitch's result sewn across a wider gap than a body may have: above a tolerance of
@@ -2901,7 +3214,7 @@ fn components_apart(e: KernelError, body: &Body, picked: &[usize], distance: f64
     if matches!(e, KernelError::Stopped(_)) {
         return Err(e);
     }
-    let components = Parts::of(body.record(), &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells());
+    let components = Parts::of(body.record(), &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.sheets());
     let components = match components {
         Ok(components) if components.len() > 1 => components,
         _ => return Err(e),
@@ -3134,7 +3447,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     }
     // the picked faces in components joined by the edges they share; where they cannot be
     // grouped, all of them moved apart, said
-    let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells()).map(|shells| {
+    let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.sheets()).map(|shells| {
         shells.into_iter().map(|shell| shell.into_iter().filter_map(|i| picked.get(i).copied()).collect::<Vec<usize>>()).collect::<Vec<_>>()
     });
     let components = match components {
@@ -3425,13 +3738,18 @@ pub(crate) type Followed = BTreeMap<usize, Vec<EdgeOrigin>>;
 pub(crate) fn sheet_of_following(pieces: Vec<(Brep, Vec<FaceProv>)>, followed: &[Followed], stitch: bool, operands: &[&Body]) -> Result<Body> {
     let (c, faces, edges) = pieces_joined(&pieces, followed, &[])?;
     let (body, faces, edges) = if stitch { stitch_joined(&c.brep, faces, &edges)? } else { (c.body()?, faces, edges) };
+    Ok(attached(body, faces, edges, operands))
+}
+
+/// `body` with the history of its faces, its edges that `edges` names being what that says.
+fn attached(body: Body, faces: Option<Vec<FaceProv>>, edges: Followed, operands: &[&Body]) -> Body {
     let mut named = vec![Vec::new(); edges.last_key_value().map_or(0, |(e, _)| e + 1)];
     for (e, origins) in edges {
         if let Some(slot) = named.get_mut(e) {
             *slot = origins;
         }
     }
-    Ok(record::attach(body, &record::counts(operands), faces, &named))
+    record::attach(body, &record::counts(operands), faces, &named)
 }
 
 /// [`sheet_of`]'s unsewn body, the faces `unchecked` of each piece unproved in it (piece by piece;
@@ -3439,6 +3757,97 @@ pub(crate) fn sheet_of_following(pieces: Vec<(Brep, Vec<FaceProv>)>, followed: &
 fn sheet_unsewn(pieces: &[(Brep, Vec<FaceProv>)], unchecked: &[Vec<usize>], operands: &[&Body]) -> Result<Body> {
     let (c, faces, _) = pieces_joined(pieces, &[], unchecked)?;
     Ok(record::attach(c.body()?, &record::counts(operands), faces, &[]))
+}
+
+/// A vertex of a body where sheets that are sewn back apart met: a sheet held to the others by a
+/// vertex alone (stitched at a point, or by the two ends of an edge two others share). Its point,
+/// and the body's faces that use it.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub point: [f64; 3],
+    pub faces: Vec<usize>,
+}
+
+/// [`sheet_of_following`]'s unsewn body of `pieces` (faces of one body, as their histories name them), each
+/// vertex of `held` one vertex again: in each piece with a face that used it, the kernel finds the
+/// piece's vertex on its point, within `reach` (`solidcore_ops::pick::vertices`), and those
+/// vertices become one. A piece whose corner moved off the point keeps the corner it has, and
+/// nothing else of the pieces is joined: where an extension reaches another sheet, the two stay
+/// as they are. With nothing held, [`sheet_of_following`] unsewn.
+pub(crate) fn sheet_held(pieces: Vec<(Brep, Vec<FaceProv>)>, followed: &[Followed], held: &[Held], reach: f64, operands: &[&Body]) -> Result<Body> {
+    if held.is_empty() {
+        return sheet_of_following(pieces, followed, false, operands);
+    }
+    let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
+    let (mut parts, offsets) = Parts::joined(&records)?;
+    let mut up: Vec<usize> = (0..parts.vertices.len()).collect();
+    let mut forms: Vec<Option<Option<OpsForm>>> = vec![None; pieces.len()];
+    for h in held {
+        let mut first: Option<usize> = None;
+        for (k, (record, faces)) in pieces.iter().enumerate() {
+            let used = faces.iter().flat_map(|p| p.origins.iter()).any(|o| matches!(o, FaceOrigin::Face { face, .. } if h.faces.contains(face)));
+            if !used {
+                continue;
+            }
+            let Some(slot) = forms.get_mut(k) else { continue };
+            if slot.is_none() {
+                *slot = Some(piece_form(record)?);
+            }
+            let Some(Some(form)) = slot.as_ref() else { continue };
+            let Some(v) = vertex_at(form, record, h.point, reach)? else { continue };
+            let Some(at) = offsets.get(k).map(|o| o[2] + v) else { continue };
+            match first {
+                None => first = Some(at),
+                Some(f) => join(&mut up, f, at),
+            }
+        }
+    }
+    let mut same = |v: &mut u32| -> Result<()> {
+        *v = index(root(&mut up, *v as usize))?;
+        Ok(())
+    };
+    for e in &mut parts.edges {
+        for v in &mut e.vertices {
+            same(v)?;
+        }
+    }
+    for (f, _) in &mut parts.faces {
+        for l in &mut f.loops {
+            if let b::Loop::Vertex { vertex } = l {
+                same(vertex)?;
+            }
+        }
+    }
+    let c = parts.canonical()?;
+    let prov = |part: usize| owner(&offsets, part, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned());
+    let faces = c.faces.iter().map(|p| prov(*p)).collect();
+    let edges = followed_into(&c, &offsets, followed);
+    Ok(attached(c.body()?, faces, edges, operands))
+}
+
+/// The kernel's form of a piece [`sheet_held`] joins, or `None` where the kernel does not take its
+/// record: then none of its vertices is found, and it stays apart as before. A stop is passed on.
+fn piece_form(record: &Brep) -> Result<Option<OpsForm>> {
+    match Body::from_record(record.clone()).and_then(|b| b.ops_body_result("sew back", || invalid("a mesh"))) {
+        Ok(form) => Ok(Some(form)),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The index in `record` of its vertex the kernel finds on `point`, within `reach`, through its
+/// form `form` (made from `record`, whose vertices it lists in the record's order); `None` where
+/// no vertex is there or two are. A stop is passed on.
+fn vertex_at(form: &OpsForm, record: &Brep, point: [f64; 3], reach: f64) -> Result<Option<usize>> {
+    let (ops, _) = &**form;
+    match solidcore_ops::pick::vertices(ops, &[point], reach) {
+        Ok(Ok(picked)) => Ok(picked.first().copied().filter(|v| *v < record.vertices.len())),
+        Ok(Err(_)) => Ok(None),
+        Err(e) => match crate::body::ops_failure("sew back", e) {
+            e @ KernelError::Stopped(_) => Err(e),
+            _ => Ok(None),
+        },
+    }
 }
 
 /// The pieces in one record, with the history of each of its faces (`None` where one has none) and
@@ -3468,7 +3877,7 @@ fn followed_into(c: &Canonical, offsets: &Offsets, followed: &[Followed]) -> Fol
 /// come from those of `r` that `followed` names. The gap solidcore keeps
 /// between a tube's edges round a turn (`trim_extend::turn`) is worked out from this distance.
 fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>, followed: &Followed) -> Result<(Body, Option<Vec<FaceProv>>, Followed)> {
-    let (body, h) = imp::stitched(r, &[], r.tolerance * 10.0, Sew::Construction, None)?;
+    let (body, h) = imp::stitched(r, None, &[], r.tolerance * 10.0, Sew::Construction, None)?;
     let mut edges = Followed::new();
     for (e, prov) in h.iter().flat_map(|h| h.edges.iter().enumerate()) {
         for o in &prov.origins {
@@ -5832,10 +6241,16 @@ mod imp {
     /// ([`kept_as_checked`]); one it refuses is left to the evaluation's check of the body the
     /// stitch keeps at the feature's end, with the stitch's operands
     /// ([`crate::validation::check_kept`], the carried-fault verdict): the second value says it
-    /// passed.
-    pub(super) fn stitched_deferred(c: &Canonical, tol: f64, sew: Sew, rank: Option<&[usize]>) -> Result<(Body, Option<History>, bool)> {
+    /// passed. `numbered`: as in [`stitched_with`].
+    pub(super) fn stitched_deferred(
+        c: &Canonical,
+        numbered: Option<&Brep>,
+        tol: f64,
+        sew: Sew,
+        rank: Option<&[usize]>,
+    ) -> Result<(Body, Option<History>, bool)> {
         let mut passed = None;
-        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, sew, rank, |_, made, _| {
+        let (body, h) = stitched_with(&c.brep, numbered, &c.unchecked, tol, sew, rank, |_, made, _| {
             let check = made.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             passed = check.is_valid().then_some(check);
             Ok(())
@@ -5847,10 +6262,17 @@ mod imp {
     /// The record `r` sewn by SMLib at `tol` (`smlib_stitch`), with its history over `[r]` (faces
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
     /// `r` does. A result its check passes as the stitch made it is kept as checked
-    /// ([`kept_as_checked`]). `unchecked`: the faces of `r` that are unproved, as in [`stitched_with`].
-    pub(super) fn stitched(r: &Brep, unchecked: &[usize], tol: f64, sew: Sew, rank: Option<&[usize]>) -> Result<(Body, Option<History>)> {
+    /// ([`kept_as_checked`]). `numbered` and `unchecked`: as in [`stitched_with`].
+    pub(super) fn stitched(
+        r: &Brep,
+        numbered: Option<&Brep>,
+        unchecked: &[usize],
+        tol: f64,
+        sew: Sew,
+        rank: Option<&[usize]>,
+    ) -> Result<(Body, Option<History>)> {
         let mut passed = None;
-        let (body, h) = stitched_with(r, unchecked, tol, sew, rank, |input, sewn, h| {
+        let (body, h) = stitched_with(r, numbered, unchecked, tol, sew, rank, |input, sewn, h| {
             let check = sewn.check_stitched(CheckLevel::All).map_err(sm("stitch"))?;
             if check.is_valid() {
                 passed = Some(check);
@@ -5878,13 +6300,13 @@ mod imp {
 
     /// [`stitched`], the result not checked.
     pub(super) fn stitched_unchecked(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(&c.brep, &c.unchecked, tol, Sew::Construction, None, |_, _, _| Ok(()))
+        stitched_with(&c.brep, None, &c.unchecked, tol, Sew::Construction, None, |_, _, _| Ok(()))
     }
 
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(c: &Canonical, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() { stitched_unchecked(c, tol) } else { stitched(&c.brep, &c.unchecked, tol, Sew::Construction, None) }
+        if crate::validation::skipped() { stitched_unchecked(c, tol) } else { stitched(&c.brep, None, &c.unchecked, tol, Sew::Construction, None) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -5898,7 +6320,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(&c.brep, &c.unchecked, tol, Sew::Uncovered, None, |before, after, _| {
+        let (body, h) = stitched_with(&c.brep, None, &c.unchecked, tol, Sew::Uncovered, None, |before, after, _| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -5973,8 +6395,12 @@ mod imp {
     /// result, and the record-level history over `r`) does; sewn as `sew` says. The faces
     /// `unchecked` of `r` are taken with their stated bounds, and stay unproved in the result. With
     /// a `rank` of each face of `r`, the result's faces are numbered by it ([`ranked`]).
+    /// With `numbered` (`r` with the copies of vertices SMLib's import gives shells that share
+    /// them, [`sheets_apart`]), the history numbers `r`'s faces and edges as SMLib's import of `r`
+    /// numbers them against that record: `r`'s own vertices are fewer than the import's.
     fn stitched_with(
         r: &Brep,
+        numbered: Option<&Brep>,
         unchecked: &[usize],
         tol: f64,
         sew: Sew,
@@ -5984,7 +6410,7 @@ mod imp {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
-        let (brep, order) = crate::native::smlib_record_ordered_unchecked(r, unchecked)?;
+        let (brep, order) = crate::native::smlib_record_numbered_unchecked(r, numbered.unwrap_or(r), unchecked)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
         let (sewn, _closed) = match sew {
             Sew::Construction => tagged.stitch(tol),
@@ -7316,7 +7742,7 @@ mod tests {
         // Renumber the complete record before passing it to the native import.
         let record = record.canonical().unwrap().brep;
         Body::from_record(record.clone()).expect("rotated loops form a valid canonical source");
-        let (sewn, history) = imp::stitched(&record, &[], 1e-6, Sew::Construction, None).unwrap();
+        let (sewn, history) = imp::stitched(&record, None, &[], 1e-6, Sew::Construction, None).unwrap();
         let history = history.expect("cyclic loop starts preserve verified topology correspondence");
         history.check_counts((sewn.face_count(), sewn.edge_count()), &[(record.faces.len(), record.edges.len())]).unwrap();
         assert_eq!(sewn.face_count(), record.faces.len());
@@ -8496,6 +8922,91 @@ mod tests {
         for wall in pieces.iter().chain(rest.as_ref()) {
             assert_eq!(counts(wall), (1, 4, 4, 4));
             assert!(rel(measure(wall).unwrap().area, 50.0) < 1e-9);
+        }
+    }
+
+    /// Three walls 40 long and 20 high from the z axis, to (40, 0), (0, 40) and (-24, -32)
+    /// (#40112), each extruded alone and stitched: the stitch shares the edge on the axis between
+    /// two of them and holds the third by that edge's two vertices alone (its own edge there stays
+    /// open). One shell: 3 faces, 12 - 1 = 11 edges (10 open), 2 + 3 × 2 = 8 vertices, and
+    /// 3 × 40 × 20 = 2400 mm². Turned over, or stitched again on its own, it stays so. With one of
+    /// the two walls that share the edge deleted, the other two are still held by the line's ends:
+    /// one shell of 2 faces, 4 + 4 = 8 edges (all open) and 6 vertices. Split into shells by
+    /// shared edges alone, the held wall was a shell of its own with the same two vertices, and
+    /// the next stitch gave it two of its own (10).
+    #[test]
+    fn walls_held_by_the_ends_of_a_line_stay_one_shell() {
+        use solidcore_record::{Seg2, Vec2};
+        let wall = |x: f64, y: f64| extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(x, y) }]], 0.0, 20.0).unwrap();
+        let walls = [wall(40.0, 0.0), wall(0.0, 40.0), wall(-24.0, -32.0)];
+        let star = stitch(&walls.iter().collect::<Vec<_>>(), 0.0).unwrap();
+        let shape = |b: &Body| (counts(b), b.shell_count());
+        assert_eq!(shape(&star), ((3, 11, 8, 10), 1));
+        for again in [reverse_faces(&star, &[]).unwrap(), stitch(&[&star], 0.0).unwrap()] {
+            assert_eq!(shape(&again), ((3, 11, 8, 10), 1));
+            assert!(rel(measure(&again).unwrap().area, 2400.0) < 1e-9);
+        }
+        let shared = star.record().edges.iter().find(|e| e.uses.len() == 2).unwrap();
+        let two = remove_faces(&star, &[shared.uses[0].face as usize]).unwrap();
+        assert_eq!(shape(&two), ((2, 8, 6, 8), 1));
+        assert!(rel(measure(&two).unwrap().area, 1600.0) < 1e-9);
+    }
+
+    /// Four walls 20 high: A (0, 0)-(40, 0), B (0, 0)-(0, 40), C (0, 0)-(-24, -32) and D
+    /// (-24, -32)-(-50, -32) (#40112). A, B and C stitched hold A by the ends of the edge B and C
+    /// share; stitched again with D, which C meets along the line at (-24, -32): one shell of 4
+    /// faces, 16 - 2 = 14 edges (12 open), 5 lines × 2 = 10 vertices, 3 × 40 × 20 + 26 × 20 = 2920
+    /// mm². The sewing sews each sheet as a shell of its own, A alone and B with C; it sews nothing
+    /// to A, so A comes first as it is, and the shell it sewed after it, D, C, B. Put back on the
+    /// line's ends, A stays first: A, D, C, B, as every release numbered them. A's open edge on
+    /// the line and the edge B and C share are one segment, and a pick there (a weld's, a T-spline
+    /// side's) takes the first in the body's order: A's. Sewn as one shell with B and C, the body
+    /// came out D, C, B, A and the pick took the edge B and C share.
+    #[test]
+    fn a_wall_held_on_a_line_keeps_its_place_when_stitched_again() {
+        use solidcore_record::{Seg2, Vec2};
+        let wall = |a: [f64; 2], b: [f64; 2]| {
+            let line = Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+            extrude_sheet(&Plane::XY, &[vec![line]], 0.0, 20.0).unwrap()
+        };
+        let (a, b, c) = (wall([0.0, 0.0], [40.0, 0.0]), wall([0.0, 0.0], [0.0, 40.0]), wall([0.0, 0.0], [-24.0, -32.0]));
+        let d = wall([-24.0, -32.0], [-50.0, -32.0]);
+        let abc = stitch(&[&a, &b, &c], 0.0).unwrap();
+        let all = stitch(&[&abc, &d], 0.0).unwrap();
+        assert_eq!((counts(&all), all.shell_count()), ((4, 14, 10, 12), 1));
+        assert!(rel(measure(&all).unwrap().area, 2920.0) < 1e-9);
+        // Each face by its wall, through the two stitches' histories.
+        let first = abc.history().unwrap();
+        let name = |f: &FaceProv| match f.origins.as_slice() {
+            [FaceOrigin::Face { operand: 1, .. }] => "D",
+            [FaceOrigin::Face { operand: 0, face }] => match first.faces[*face].origins.as_slice() {
+                [FaceOrigin::Face { operand, .. }] => ["A", "B", "C"][*operand],
+                _ => "?",
+            },
+            _ => "?",
+        };
+        let order: Vec<&str> = all.history().unwrap().faces.iter().map(name).collect();
+        assert_eq!(order, ["A", "D", "C", "B"]);
+        let picked = crate::bead::edges_at(&all, &[[0.0, 0.0, 10.0]]).unwrap();
+        let edge = &all.record().edges[picked[0]];
+        assert_eq!((edge.uses.len(), order[edge.uses[0].face as usize]), (1, "A"), "edge {}", picked[0]);
+    }
+
+    /// Two 10 mm squares that touch at one corner, (10, 10, 0), stitched (#40112): one shell of 2
+    /// faces, 4 + 4 = 8 edges (all open) and 4 + 4 - 1 = 7 vertices, 200 mm². Turned over, or
+    /// stitched again on its own, it stays so.
+    #[test]
+    fn squares_stitched_at_a_corner_stay_one_shell() {
+        let square = |x: f64| {
+            let corners = [Vec2::new(x, x), Vec2::new(x + 10.0, x), Vec2::new(x + 10.0, x + 10.0), Vec2::new(x, x + 10.0)];
+            patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+        };
+        let both = stitch(&[&square(0.0), &square(10.0)], 0.0).unwrap();
+        let shape = |b: &Body| (counts(b), b.shell_count());
+        assert_eq!(shape(&both), ((2, 8, 7, 8), 1));
+        for again in [reverse_faces(&both, &[]).unwrap(), stitch(&[&both], 0.0).unwrap()] {
+            assert_eq!(shape(&again), ((2, 8, 7, 8), 1));
+            assert!(rel(measure(&again).unwrap().area, 200.0) < 1e-9);
         }
     }
 

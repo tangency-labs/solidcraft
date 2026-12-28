@@ -656,13 +656,13 @@ pub(crate) fn chamfer_end(
 }
 
 /// A tangent conic round between two setback rails.
-pub(crate) fn fillet_two_distances(body: &Body, points: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Body> {
-    if !points_ok(points, false) || !tolerance_ok(tolerance) || !distances.into_iter().all(size_ok) {
+pub(crate) fn fillet_two_distances(body: &Body, edges: Edges<'_>, distances: [f64; 2], flip: bool) -> Result<Body> {
+    if !edges.is_ok() || !distances.into_iter().all(size_ok) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_fillet_two_distances";
     let copy = copy(CALL, body)?;
-    let picked = picked_edges(CALL, &copy, points, tolerance)?;
+    let picked = resolve_edges(CALL, &copy, edges)?;
     ops(CALL, &copy, || solidcore_ops::blend::fillet_two_distances(&copy, &picked.entities, distances, flip))?;
     Ok(copy)
 }

@@ -192,9 +192,17 @@ pub(crate) const NO_EDGE_NEAR: &str = "no edge near the pick";
 /// The edges `picks` select, in the body's edge order, as a blend resolves them, and per edge
 /// whether a pick passes it over (a seam or a smooth join: never a blend's edge), for a caller
 /// that selects edges to blend ([`crate::tangent_chain`]).
-pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)> {
+pub(crate) fn blended_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)> {
     let picked = imp::resolve(body, picks)?;
     Ok((picked.edges, picked.hidden))
+}
+
+/// The edges `picks` select for a caller that blends nothing (a weld's bead, a sheet attached to an
+/// edge): as [`blended_edges`], but an open edge of a sheet is an edge like any other to it. Of an
+/// open edge and one two faces share that are as near, it takes the first in the body's order.
+pub(crate) fn picked_edges(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<bool>)> {
+    let picked = imp::resolve(body, picks)?;
+    Ok((picked.first, picked.hidden))
 }
 
 /// The edges within a pick's reach of a point ([`edges_near`]).
@@ -211,7 +219,7 @@ pub(crate) fn edges_near(body: &Body, points: &[Vec3]) -> Result<Vec<EdgesNear>>
     imp::edges_near(body, points)
 }
 
-/// The edges `picks` select, as [`picked_edges`], and the point halfway along each, on its curve:
+/// The edges `picks` select, as [`blended_edges`], and the point halfway along each, on its curve:
 /// the point a blend picks it by.
 pub(crate) fn picked_middles(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, Vec<Vec3>)> {
     let picked = imp::resolve(body, picks)?;
@@ -248,6 +256,7 @@ mod imp {
     use crate::body::Body;
     use crate::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin, History};
     use crate::native::{body_from_smlib_ordered, smlib_operand_ordered, smlib_round_shaft_copy_ordered};
+    use crate::surfaces::joined_sheets::{Aside, apart, whole_again};
     use crate::{KernelError, Result, guard, record};
 
     fn failed(what: &str, step: &str, e: impl crate::Cause) -> KernelError {
@@ -263,7 +272,9 @@ mod imp {
     /// along it, on its curve ([`exact_middle`]), for SMLib to pick. A pick as near to a smooth
     /// join (a seam where a face meets itself, or faces meeting tangentially: never a blend's
     /// edge) as to a sharp edge, such as one at the vertex where a cylinder's seam meets its rim,
-    /// takes the sharp edge.
+    /// takes the sharp edge. A pick as near to an open edge of a sheet (never a blend's either) as
+    /// to a sharp edge two faces share takes the shared one: where three sheets meet at a line,
+    /// the third's own edge lies on the one the other two share.
     pub(super) fn resolve(body: &Body, picks: &[Vec3]) -> Result<Picked> {
         if picks.iter().any(|p| !p.is_finite()) {
             return Err(KernelError::Invalid("edge picks must be finite points".into()));
@@ -290,7 +301,15 @@ mod imp {
             (0..mesh.edges.len()).map(|i| seams.get(i).copied().unwrap_or(false) || smooth.get(i).copied().unwrap_or(false)).collect();
         let reach = pick_tolerance(body);
         let tie = (body.size() * 1e-6).max(1e-6);
-        let mut out = Picked { edges: Vec::with_capacity(picks.len()), points: Vec::with_capacity(picks.len()), hidden: Vec::new() };
+        let topology = body.topology();
+        // How often faces use an edge: once for an open edge, twice for a seam or a shared edge.
+        let uses = |edge: usize| topology.edge_uses(edge).into_iter().flatten().count();
+        let mut out = Picked {
+            edges: Vec::with_capacity(picks.len()),
+            first: Vec::with_capacity(picks.len()),
+            points: Vec::with_capacity(picks.len()),
+            hidden: Vec::new(),
+        };
         for p in picks {
             // A polyline is up to `chord` off its edge, which may be more than the edges are
             // apart: those that close are measured on their curves.
@@ -299,10 +318,16 @@ mod imp {
             };
             let near: Vec<f64> = mesh.edges.iter().map(|line| polyline(line)).collect();
             let nearest = near.iter().copied().fold(f64::INFINITY, f64::min);
+            let near: Vec<f64> =
+                (0..).zip(near).map(|(i, d)| if d <= nearest + 2.0 * chord { exact_distance(body, i, *p).unwrap_or(d) } else { d }).collect();
+            // The nearest edge within `reach` that is neither open nor a seam.
+            let shared = |reach: f64| {
+                let sharp = near.iter().copied().enumerate().filter(|(i, d)| *d <= reach && !hidden.get(*i).copied().unwrap_or(false));
+                sharp.filter(|(i, _)| uses(*i) > 1).map(|(i, d)| (d, i)).min_by(|a, b| a.0.total_cmp(&b.0))
+            };
             // The nearest edge, and the nearest that is no seam.
             let (mut any, mut edge): (Option<(f64, usize)>, Option<(f64, usize)>) = (None, None);
             for (i, d) in near.iter().copied().enumerate() {
-                let d = if d <= nearest + 2.0 * chord { exact_distance(body, i, *p).unwrap_or(d) } else { d };
                 let seam = hidden.get(i).copied().unwrap_or(false);
                 for (slot, take) in [(&mut any, true), (&mut edge, !seam)] {
                     if take && slot.is_none_or(|(bd, _)| d < bd) {
@@ -314,10 +339,13 @@ mod imp {
                 (Some((d, _)), Some(e)) if e.0 <= d + tie => Some(e),
                 (a, _) => a,
             };
-            let Some((_, i)) = chosen.filter(|(d, _)| *d <= reach) else {
+            // `shared` is within `tie` of it, or the edge is taken as it is.
+            let taken = chosen.map(|(d, i)| (d, i, if uses(i) == 1 { shared((d + tie).min(reach)).map_or(i, |(_, i)| i) } else { i }));
+            let Some((_, first, i)) = taken.filter(|(d, ..)| *d <= reach) else {
                 return Err(KernelError::Invalid(format!("{} at ({:.3}, {:.3}, {:.3})", super::NO_EDGE_NEAR, p.x, p.y, p.z)));
             };
             let mid = exact_middle(body, i).unwrap_or_else(|| crate::body::polyline_mid(mesh.edges.get(i).map(Vec::as_slice).unwrap_or(&[])).0);
+            out.first.push(first);
             out.edges.push(i);
             out.points.push([mid.x, mid.y, mid.z]);
         }
@@ -399,6 +427,9 @@ mod imp {
     pub(super) struct Picked {
         /// Each pick's edge in the body's edge order.
         pub(super) edges: Vec<usize>,
+        /// Each pick's edge for a caller that takes an open edge as it takes any other
+        /// ([`super::picked_edges`]).
+        pub(super) first: Vec<usize>,
         /// A point halfway along each, on its curve ([`exact_middle`]).
         pub(super) points: Vec<[f64; 3]>,
         /// Per edge of the body: does a pick pass it over (a seam or a smooth join)?
@@ -751,7 +782,7 @@ mod imp {
         let tol = pick_tolerance(body);
         let sizes = vec![radius; picked.points.len()];
         let distances = [radius * 1e-3];
-        let (sb, order) = smlib_operand_ordered(body)?;
+        let Operand { form: sb, order, .. } = operand(body, &picked.edges)?;
         let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
         let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
         let made = match edge_ids {
@@ -884,7 +915,7 @@ mod imp {
             return Ok(done);
         }
         let tol = pick_tolerance(body);
-        run(body, "two-distance fillet", &picked.edges, |b, _| b.fillet_two_distances(&picked.points, tol, distances, flip))
+        run(body, "two-distance fillet", &picked.edges, |b, edge_ids| b.fillet_two_distances(&picked.points, tol, edge_ids, distances, flip))
             .map_err(|e| crate::blend::noting_loose_edge(e, body, &picked.edges, &distances))
     }
 
@@ -928,7 +959,7 @@ mod imp {
         let picked = resolve(body, edges)?;
         let tol = pick_tolerance(body);
         guard("hold line", || {
-            let (sb, order) = smlib_operand_ordered(body)?;
+            let Operand { form: sb, order, .. } = operand(body, &picked.edges)?;
             let edge_ids = smlib_edges_for_blend(&picked.edges, order.as_ref());
             let (at, on) = ([start.x, start.y, start.z], [on.x, on.y, on.z]);
             let line: Vec<[f64; 3]> = hold.iter().map(|p| [p.x, p.y, p.z]).collect();
@@ -1003,6 +1034,30 @@ mod imp {
             })
     }
 
+    /// What a blend works on: the kernel's form of a body, and its order in the body's.
+    struct Operand {
+        form: std::sync::Arc<Brep>,
+        order: Option<solidcraft_smlib::history::Order>,
+        /// Whether `form` is the body's own form, not one of a copy.
+        own: bool,
+        /// Whether sheets of the body that a corner alone holds together are not together in `form`.
+        parted: bool,
+        /// The body's sheets that are not in `form`.
+        aside: Option<Aside>,
+    }
+
+    /// `body` for a blend of its edges `edges`, which takes sheets that edges join: of sheets that a
+    /// corner alone holds to each other (three sheets meeting at a line), it has those with an edge
+    /// to blend, each on corners of its own, and the others are set aside. Any other body is as it is.
+    fn operand(body: &Body, edges: &[usize]) -> Result<Operand> {
+        let Some((apart, aside)) = apart(body, edges)? else {
+            let (form, order) = smlib_operand_ordered(body)?;
+            return Ok(Operand { form, order, own: true, parted: false, aside: None });
+        };
+        let (form, order) = smlib_operand_ordered(&apart.body)?;
+        Ok(Operand { form, order: order.map(|order| apart.order_before(order)), own: false, parted: true, aside })
+    }
+
     /// [`run`] for an `op` that also gives something of its own, with where SMLib's faces and
     /// edges of the result are in the body's orders.
     fn run_with<T>(
@@ -1015,10 +1070,9 @@ mod imp {
         guard(what, || {
             let shaft =
                 if matches!(input, BlendInput::Round) && native_cylinder_rims(body, edges) { smlib_round_shaft_copy_ordered(body)? } else { None };
-            let own_form = shaft.is_none();
-            let (sb, order) = match shaft {
-                Some((shaft, order)) => (std::sync::Arc::new(shaft), order),
-                None => smlib_operand_ordered(body)?,
+            let Operand { form: sb, order, own: own_form, parted, aside } = match shaft {
+                Some((shaft, order)) => Operand { form: std::sync::Arc::new(shaft), order, own: false, parted: false, aside: None },
+                None => operand(body, edges)?,
             };
             let corners = match input {
                 BlendInput::Corners(corners) => corners,
@@ -1157,10 +1211,14 @@ mod imp {
                 e => failed(what, "operation", e),
             }))?;
             let step = crate::validation::step();
-            let (out, result_order) = body_from_smlib_ordered(&r)?;
+            let (out, mut result_order) = body_from_smlib_ordered(&r)?;
             let history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {
-                    Ok(mut h) => {
+                    Ok(h) => {
+                        let mut h = match &aside {
+                            Some(aside) => aside.after(&out, h, body)?,
+                            None => h,
+                        };
                         let operand = History::identity(body).edges;
                         let taken_up = taken_up(body, edges, &h);
                         solidcraft_smlib::history::blends(&mut h, &operand, edges, &taken_up);
@@ -1173,6 +1231,12 @@ mod imp {
                 },
                 _ => None,
             };
+            // The sheets set aside ([`operand`]) come back, and those that shared corners share again
+            // the ones left in place.
+            let (out, history, rebuilt) = whole_again(out, history, (parted, aside.as_ref()), body, what)?;
+            if let Some(rebuilt) = rebuilt {
+                result_order = result_order.map(|order| rebuilt.order_after(order));
+            }
             let out = out.with_checked_history(history, &record::counts(&[body])).inherit_regularization_protection(body);
             // Checked here when the evaluation's validation mode checks each step
             // (`crate::validation`), on the decoded record every later operation imports (#22138),
@@ -1182,7 +1246,9 @@ mod imp {
                 && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
             {
                 // as the boolean checks its operands: `sb` may be the body's kept form, which later operations share
-                let input = [crate::validation::operand_check(crate::validation::Judged::Open(&sb), &detail)];
+                // (with sheets set aside, the whole body: the result has them too)
+                let whole = if aside.is_some() { smlib_operand_ordered(body)?.0 } else { sb.clone() };
+                let input = [crate::validation::operand_check(crate::validation::Judged::Open(&whole), &detail)];
                 if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
                     let detail = crate::validation::with_loose_edge_note(detail, std::iter::once((body.record(), body.face_sources())));
                     return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));

@@ -686,11 +686,16 @@ fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
     let sides_pt = c.chamfer_sides(&[edge_mid], 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
     let sides_idx = c.chamfer_sides_edges(&[edge_idx], 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
     assert_close(volume(&sides_idx), volume(&sides_pt), 1e-9, "chamfer_sides_edges");
+    let two_pt = c.fillet_two_distances(&[edge_mid], 0.1, None, [2.0, 3.0], false).unwrap();
+    let two_idx = c.fillet_two_distances(&[], 0.0, Some(&[edge_idx]), [2.0, 3.0], false).unwrap();
+    assert_close(volume(&two_idx), volume(&two_pt), 1e-9, "fillet_two_distances by index");
 
     assert_eq!(c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[], &[]).err(), Some(Error::Argument));
     assert_eq!(c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[999], &[2.0]).err(), Some(Error::Argument));
     assert_eq!(c.chamfer_sides_edges(&[], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
     assert_eq!(c.chamfer_sides_edges(&[999], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.fillet_two_distances(&[edge_mid], 0.1, Some(&[]), [1.0, 1.0], false).err(), Some(Error::Argument));
+    assert_eq!(c.fillet_two_distances(&[edge_mid], 0.1, Some(&[999]), [1.0, 1.0], false).err(), Some(Error::Argument));
     assert_eq!(c.fillet_variable_edge(999, [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
     assert_eq!(c.fillet_variable_chain_edges(&[999], [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
 }

@@ -224,7 +224,7 @@ fn hold_line_points(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at
 /// it: the face lies on the seam's other side, and the line on the part of its surface cut away.
 fn past_the_seam(body: &Body, edges: &[Vec3], hold: &[Vec3], face: usize) -> Result<bool> {
     use crate::distance::{Members, point_closest};
-    let seam = crate::blend_smlib::picked_edges(body, edges)?.0;
+    let seam = crate::blend_smlib::blended_edges(body, edges)?.0;
     let near = body.size() * 1e-9;
     for p in hold {
         let (Some(to_face), Some(to_seam)) = (point_closest(*p, body, Members::Faces(&[face]))?, point_closest(*p, body, Members::Edges(&seam))?)
@@ -244,7 +244,7 @@ fn seam_face(body: &Body, edges: &[Vec3], first: usize) -> Result<Option<usize>>
     use crate::history::FaceOrigin;
     let Some(history) = body.history() else { return Ok(None) };
     let Some(&pick) = edges.first() else { return Ok(None) };
-    let Some(&edge) = crate::blend_smlib::picked_edges(body, &[pick])?.0.first() else { return Ok(None) };
+    let Some(&edge) = crate::blend_smlib::blended_edges(body, &[pick])?.0.first() else { return Ok(None) };
     let from_first = |f: usize| {
         history.faces.get(f).is_some_and(|h| {
             let mut operands = h.origins.iter().filter_map(|o| match o {
@@ -274,7 +274,7 @@ struct EdgeSetup {
 impl EdgeSetup {
     /// The edge of `body` a pick at `at` takes, as the blend takes it.
     fn new(body: &Body, at: Vec3) -> Result<EdgeSetup> {
-        let (picked, _) = crate::blend_smlib::picked_edges(body, &[at])?;
+        let (picked, _) = crate::blend_smlib::blended_edges(body, &[at])?;
         let edge = *picked.first().ok_or_else(|| KernelError::Invalid(format!("no edge at {at}")))?;
         let rec = Faces::of(body)?;
         if !rec.straight(edge) {

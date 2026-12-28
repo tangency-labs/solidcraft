@@ -2262,6 +2262,14 @@ pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> 
     refused("a tangent chain")
 }
 
+/// [`tangent_chain_edges`] for a path that runs along edges and blends none.
+///
+/// # Errors
+/// Always, in the stub build: it reads no edge.
+pub fn tangent_chain_edges_with_open(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
+    refused("a tangent chain")
+}
+
 /// Whether the tangent chain of the edge at `pick` closes on itself.
 ///
 /// # Errors

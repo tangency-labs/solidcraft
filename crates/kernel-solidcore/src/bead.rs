@@ -29,8 +29,9 @@ fn ops_of(b: &Body) -> Result<crate::body::OpsForm> {
     b.ops_body_result(WHAT, || KernelError::Invalid(format!("{WHAT}: the part is a mesh body, not a solid or a sheet")))
 }
 
-/// The edges of `body` through `points` (record indices, one per point), picked as blends pick
-/// them.
+/// The edges of `body` through `points` (record indices, one per point), picked as a blend picks
+/// them, but that an open edge of a sheet is taken as any other
+/// ([`crate::picked_edges`]).
 ///
 /// # Errors
 /// A point on no edge, or a mesh body.

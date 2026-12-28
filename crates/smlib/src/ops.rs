@@ -923,18 +923,19 @@ impl Brep {
         r
     }
 
-    /// Round the nearest edges with a tangent conic between two face setbacks.
-    pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, distances: [f64; 2], flip: bool) -> Result<Brep> {
-        if edges.is_empty() || edges.len() > MAX_POINTS {
+    /// Round edges with a tangent conic between two face setbacks: the edges `known`, by index in
+    /// SMLib's edge order, or without them the ones nearest `edges`.
+    pub fn fillet_two_distances(&self, edges: &[[f64; 3]], tolerance: f64, known: Option<&[usize]>, distances: [f64; 2], flip: bool) -> Result<Brep> {
+        let count = known.map_or(edges.len(), <[usize]>::len);
+        if count == 0 || count > MAX_POINTS {
             return Err(Error::Argument);
         }
-        let r = core::blend::fillet_two_distances(self.core(), edges, tolerance, distances, flip).map(Brep::made_core);
-        trace::made(
-            "fillet_two_distances",
-            &[self],
-            &r,
-            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "distances": distances, "flip": flip}),
-        );
+        let picked = known.map_or(core::blend::Edges::Nearest { points: edges, tolerance }, core::blend::Edges::Native);
+        let r = core::blend::fillet_two_distances(self.core(), picked, distances, flip).map(Brep::made_core);
+        trace::made("fillet_two_distances", &[self], &r, || {
+            let picks = known.map_or_else(|| trace::picks(self, PickKind::Edge, edges, tolerance), traced_edge_indices);
+            json!({"edges": picks, "distances": distances, "flip": flip})
+        });
         r
     }
 

@@ -335,6 +335,30 @@ mod tests {
         assert_ne!(again.id, round.id);
     }
 
+    /// A round of two distances over more edges than one call takes, or over none, is refused
+    /// before it is traced: tracing it would pick every point again. The indices count when they
+    /// are given, whatever the points are, and the points without them.
+    #[test]
+    fn a_selection_over_the_limit_is_refused_untraced() {
+        let block = Brep::make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        let top = [10.0, 10.0, 30.0];
+        let (points, indices) = (vec![top; crate::MAX_POINTS + 1], vec![0; crate::MAX_POINTS + 1]);
+        let run = Run::new();
+        for (points, known) in [(&points[..], None), (&points[..0], None), (&points[..1], Some(&indices[..])), (&points[..1], Some(&indices[..0]))] {
+            let r = run.within(|| block.fillet_two_distances(points, 1e-3, known, [2.0, 2.0], false));
+            assert_eq!(r.unwrap_err(), crate::Error::Argument, "{} points, {:?} indices", points.len(), known.map(<[usize]>::len));
+            assert!(run.take().is_empty());
+        }
+        // One index with more points than the limit is one edge. The block was made outside the run,
+        // so its record comes in first, once ([`call`]), and then the round, with its one edge.
+        let round = run.within(|| block.fillet_two_distances(&points, 1e-3, Some(&indices[..1]), [2.0, 2.0], false)).unwrap();
+        let events = run.take();
+        let [Event::Import { id, .. }, Event::Call { op, inputs, params, outputs, .. }] = events.as_slice() else { panic!("{events:?}") };
+        assert_eq!((*id, *op, inputs), (block.id, "fillet_two_distances", &vec![block.id]));
+        assert_eq!(params["edges"], json!({"kind": "edge", "picked": [{"index": 0, "at": []}]}));
+        assert_eq!(outputs, &Ok(vec![round.id]));
+    }
+
     #[test]
     fn transform_face_records_the_resolved_pick_and_motion() {
         let block = Brep::make_box([0.0; 3], [10.0; 3]).unwrap();

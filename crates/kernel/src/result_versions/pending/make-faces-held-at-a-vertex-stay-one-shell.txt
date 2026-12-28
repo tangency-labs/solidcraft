@@ -1,0 +1,1 @@
+make: faces that meet only at a vertex (a sheet stitched at a point, or by the two ends of an edge two others share) stay one shell on those vertices when Stitch, Reverse Normal or another operation builds the body again from its faces (#40112)

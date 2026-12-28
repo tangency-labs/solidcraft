@@ -4396,7 +4396,15 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         let nearest = hit.near.iter().map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
         let mut meeting: Vec<Option<Vec3>> = Vec::new();
         let mut wholes: Vec<Vec<usize>> = Vec::new();
-        for (_, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
+        // Where the pick lies inside an edge two faces share and inside a sheet's open edge alike
+        // (three sheets meeting at a line), it means the shared one: no blend takes an open edge.
+        let uses = |i: usize| st.bodies.get(row.body).map_or(0, |b| b.body.topology().edge_uses(i).into_iter().flatten().count());
+        let as_near = || hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3);
+        let inside_shared = as_near().any(|(_, _, dir, i)| dir.is_none() && uses(*i) > 1);
+        for (_, _, dir, i) in as_near() {
+            if inside_shared && dir.is_none() && uses(*i) == 1 {
+                continue;
+            }
             if wholes.iter().any(|w| w.contains(i)) {
                 continue;
             }

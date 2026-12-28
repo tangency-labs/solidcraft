@@ -1,0 +1,1 @@
+split: Unstitch and Surface Trim keep faces that meet only at a vertex in one shell (#40112)
