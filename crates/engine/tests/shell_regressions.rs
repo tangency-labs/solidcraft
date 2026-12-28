@@ -1206,59 +1206,51 @@ fn every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume() {
         ("lean_top_outside_2", "lean", "[[12, 6, 35]]", "outside", "2", false),
         ("lean_top_outside_3", "lean", "[[12, 6, 35]]", "outside", "3", false),
     ];
-    let failures: Vec<String> = std::thread::scope(|scope| {
-        let runs: Vec<_> = cases
-            .iter()
-            .map(|&(name, body, faces, direction, t, _)| {
-                scope.spawn(move || -> Result<(), String> {
-                    let (_, commands) = bodies.iter().find(|(b, _)| *b == body).ok_or("no body")?;
-                    let commands: Vec<serde_json::Value> = serde_json::from_str(commands).map_err(|e| e.to_string())?;
-                    let mut s = crate::session();
-                    for c in &commands {
-                        s.execute(c["command"].as_str().unwrap_or(""), &c["params"]).map_err(|e| format!("{name}: {c}: {e}"))?;
-                    }
-                    let faces: serde_json::Value = serde_json::from_str(faces).map_err(|e| e.to_string())?;
-                    let before =
-                        s.model.state().bodies.first().map(|b| solidcraft_kernel::measure(&b.body)).ok_or("no body")?.map_err(|e| e.to_string())?;
-                    let shell = json!({"body": "Body1", "faces": faces, "thickness": format!("{t} mm"), "direction": direction});
-                    s.execute("solid.shell", &shell).map_err(|e| format!("{name}: refused: {e}"))?;
-                    let st = s.model.state();
-                    let [b] = st.bodies.as_slice() else {
-                        return Err(format!("{name}: {} bodies", st.bodies.len()));
-                    };
-                    // shelled closed, the body keeps its inside as a void: an outer and an inner shell
-                    let shells = if faces.as_array().is_some_and(Vec::is_empty) { 2 } else { 1 };
-                    if b.body.shell_count() != shells || !b.body.validity().is_empty() {
-                        return Err(format!("{name}: {} shells, {:?}", b.body.shell_count(), b.body.validity()));
-                    }
-                    let got = solidcraft_kernel::measure(&b.body).map_err(|e| e.to_string())?.volume;
-                    let &(_, [l, w, h], concave, bottom, top) = geometry.iter().find(|g| g.0 == body).ok_or("no geometry")?;
-                    let t: f64 = t.parse().map_err(|_| "wall")?;
-                    // the faces that grow: every face but those left open
-                    let open = if name.contains("_bottom_") {
-                        bottom
-                    } else if name.contains("_top_") {
-                        top
-                    } else {
-                        0.0
-                    };
-                    let a = before.area - open;
-                    let (low, high) = if direction == "both" {
-                        (0.95 * a * t, 1.05 * a * t)
-                    } else {
-                        let r = if body == "flat" { 7.0 } else { 3.0 } * t;
-                        let low = concave.map_or(a * t, |c| a * t * (1.0 - t / c));
-                        (low, (l + 2.0 * r) * (w + 2.0 * r) * (h + 2.0 * r) - before.volume)
-                    };
-                    if !(got > low && got < high) {
-                        return Err(format!("{name}: volume {got}, outside ({low}, {high}) from the body's area {a} and wall {t}"));
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        runs.into_iter().filter_map(|r| r.join().unwrap_or_else(|_| Err("panicked".into())).err()).collect()
-    });
+    let shell = |&(name, body, faces, direction, t, _): &(&str, &str, &str, &str, &str, bool)| -> Result<(), String> {
+        let (_, commands) = bodies.iter().find(|(b, _)| *b == body).ok_or("no body")?;
+        let commands: Vec<serde_json::Value> = serde_json::from_str(commands).map_err(|e| e.to_string())?;
+        let mut s = crate::session();
+        for c in &commands {
+            s.execute(c["command"].as_str().unwrap_or(""), &c["params"]).map_err(|e| format!("{name}: {c}: {e}"))?;
+        }
+        let faces: serde_json::Value = serde_json::from_str(faces).map_err(|e| e.to_string())?;
+        let before = s.model.state().bodies.first().map(|b| solidcraft_kernel::measure(&b.body)).ok_or("no body")?.map_err(|e| e.to_string())?;
+        let shell = json!({"body": "Body1", "faces": faces, "thickness": format!("{t} mm"), "direction": direction});
+        s.execute("solid.shell", &shell).map_err(|e| format!("{name}: refused: {e}"))?;
+        let st = s.model.state();
+        let [b] = st.bodies.as_slice() else {
+            return Err(format!("{name}: {} bodies", st.bodies.len()));
+        };
+        // shelled closed, the body keeps its inside as a void: an outer and an inner shell
+        let shells = if faces.as_array().is_some_and(Vec::is_empty) { 2 } else { 1 };
+        if b.body.shell_count() != shells || !b.body.validity().is_empty() {
+            return Err(format!("{name}: {} shells, {:?}", b.body.shell_count(), b.body.validity()));
+        }
+        let got = solidcraft_kernel::measure(&b.body).map_err(|e| e.to_string())?.volume;
+        let &(_, [l, w, h], concave, bottom, top) = geometry.iter().find(|g| g.0 == body).ok_or("no geometry")?;
+        let t: f64 = t.parse().map_err(|_| "wall")?;
+        // the faces that grow: every face but those left open
+        let open = if name.contains("_bottom_") {
+            bottom
+        } else if name.contains("_top_") {
+            top
+        } else {
+            0.0
+        };
+        let a = before.area - open;
+        let (low, high) = if direction == "both" {
+            (0.95 * a * t, 1.05 * a * t)
+        } else {
+            let r = if body == "flat" { 7.0 } else { 3.0 } * t;
+            let low = concave.map_or(a * t, |c| a * t * (1.0 - t / c));
+            (low, (l + 2.0 * r) * (w + 2.0 * r) * (h + 2.0 * r) - before.volume)
+        };
+        if !(got > low && got < high) {
+            return Err(format!("{name}: volume {got}, outside ({low}, {high}) from the body's area {a} and wall {t}"));
+        }
+        Ok(())
+    };
+    let failures: Vec<String> = on_workers(&cases, shell).into_iter().filter_map(Result::err).collect();
     assert!(failures.is_empty(), "{} of {} shells: {failures:#?}", failures.len(), cases.len());
 }
 
@@ -1715,6 +1707,11 @@ fn quarters_are_alike(shells: &[(&[[i32; 3]], f64, f64)]) {
             failures.push(format!("{case}: {} halves, {} quarters", halves.len(), quarters.len()));
             continue;
         }
+        // (`min` and `max` pass over a volume that is no number, and a comparison with one is false)
+        if !quarters.iter().all(|v| v.is_finite()) {
+            failures.push(format!("{case}: a quarter without a volume: {quarters:?}"));
+            continue;
+        }
         let (least, most) = quarters.iter().fold((f64::INFINITY, 0.0_f64), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
         if most - least > 0.01 {
             failures.push(format!("{case}: the quarters differ by {:.3} mm^3: {quarters:.3?}", most - least));
@@ -1725,6 +1722,23 @@ fn quarters_are_alike(shells: &[(&[[i32; 3]], f64, f64)]) {
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// `run` of each of `items`, several beside each other: as many as the test runner gives this program
+/// (`RUST_TEST_THREADS`, which `cargo xtask test` sets to its share of the machine), or one for each
+/// core.
+fn on_workers<T: Sync, R: Send>(items: &[T], run: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let given = std::env::var("RUST_TEST_THREADS").ok().and_then(|n| n.parse().ok());
+    let workers = given.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let taken = std::iter::from_fn(|| items.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        taken.map(&run).collect::<Vec<R>>()
+    };
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..workers.clamp(1, items.len().max(1))).map(|_| scope.spawn(work)).collect();
+        runs.into_iter().flat_map(|r| r.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    })
 }
 
 /// The volume and outside area of the one body.
@@ -1818,10 +1832,7 @@ fn a_loft_between_two_rounded_rectangles_shells_outward() {
         }
         wrong
     };
-    let wrong: Vec<String> = std::thread::scope(|scope| {
-        let runs: Vec<_> = lofts.iter().map(|loft| scope.spawn(|| shell(loft))).collect();
-        runs.into_iter().flat_map(|r| r.join().unwrap_or_else(|_| vec!["panicked".into()])).collect()
-    });
+    let wrong: Vec<String> = on_workers(&lofts, |loft| shell(loft)).into_iter().flatten().collect();
     assert!(wrong.is_empty(), "{} of 16 shells: {wrong:#?}", wrong.len());
 }
 

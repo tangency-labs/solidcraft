@@ -2426,6 +2426,35 @@ pub fn ball_clears_face(
     Ok(matches!(contact, FaceContact::Clear))
 }
 
+/// Whether the ball of `radius` about `point` is found to reach face `f`: its closest point, on the
+/// trimmed face, lies within `radius` of `point`. `false` says nothing: the face may be clear of the
+/// ball, or the query failed ([`ball_clears_face`] is `false` for that too).
+///
+/// # Errors
+///
+/// As [`vertex_ball_reaches`].
+pub fn ball_meets_face(
+    k: &Kernel,
+    b: &Brep,
+    scratch: &mut Option<Brep>,
+    f: FaceId,
+    point: Vec3,
+    radius: f64,
+) -> Result<bool> {
+    let face = b.face(f)?;
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(false);
+    };
+    let Some(surface) = exclusion_probe(surface.clone_for_evaluation())? else {
+        return Ok(false);
+    };
+    let own = own_copy(b, scratch)?;
+    let limit = radius + tol::zone_tol3d(k, face.tolerance);
+    let mut caches = FaceCaches::new();
+    let contact = face_contact(k, own, f, &surface, point, limit, true, &mut caches)?;
+    Ok(matches!(contact, FaceContact::Contact(_)))
+}
+
 /// [`ball_clears_face`] for the tube of `radius` about `curve` over `interval`, as
 /// [`edge_tube_reaches_trimmed`] holds an edge to a face.
 ///

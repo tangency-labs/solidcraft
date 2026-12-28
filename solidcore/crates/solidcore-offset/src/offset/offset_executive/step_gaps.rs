@@ -62,7 +62,7 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::{delete_face_with_body_identity, squeeze_edge, DeleteFaceOptions};
 use crate::topology::brep::p9::make_vertex_split_edge_with_state;
-use crate::topology::brep::validation::{ball_clears_face, tube_clears_face};
+use crate::topology::brep::validation::{ball_clears_face, ball_meets_face, tube_clears_face};
 use crate::topology::edge::{self, NotificationStores, NotifyState, SetCurveOptions};
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
 use crate::topology::face::{p2 as face2, p3 as face3, p4 as face4};
@@ -330,12 +330,17 @@ pub(super) fn moved_ball_is_clear(
         if corners.iter().any(|w| same.contains(w) || *w == v) {
             continue;
         }
-        if ball_clears_face(kernel, b, &mut scratch, f, was, before)? {
+        // (a face the ball had reached already is found there; where that is not known, neither is
+        // this face cleared)
+        if !ball_meets_face(kernel, b, &mut scratch, f, was, before)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
+
+/// The points an edge is asked at, less one, for a face it already reaches ([`tube_is_clear`]).
+const TOUCHES: u32 = 8;
 
 /// Not upstream (#34749 review): whether a tube of radius `r` about `curve` over `ivl`, the
 /// edge `e`'s new curve, reaches no vertex or edge of `b` that `e` does not bound, so that `e`'s
@@ -466,12 +471,17 @@ fn tube_is_clear(
         if met {
             continue;
         }
-        // a face `e` as stored already reaches is not newly reached
-        let newly = match stored.as_ref() {
-            Some(c) => tube_clears_face(kernel, b, &mut scratch, f, (c, &stored_ivl), before)?,
-            None => true,
-        };
-        if newly {
+        // A face `e` as stored already reaches is not newly reached. It is found at a point of `e`;
+        // where none is found, nothing shows that it did.
+        let mut reached = false;
+        if let Some(c) = stored.as_ref() {
+            for i in 0..=TOUCHES {
+                let at = stored_ivl.evaluate(f64::from(i) / f64::from(TOUCHES));
+                let at = c.evaluate_point(kernel, at)?;
+                reached = reached || ball_meets_face(kernel, b, &mut scratch, f, at, before)?;
+            }
+        }
+        if !reached {
             return Ok(false);
         }
     }
@@ -2324,7 +2334,8 @@ impl OffsetExecutive {
         {
             if let Some(cover) = certified_gap_cover(kernel, b, v, vertex_point, farther)? {
                 let grown = max2(2.0 * cover, b.tolerance());
-                if cover <= tolerance_gap(b)
+                // (the grown tolerance keeps to the limit: a corner may have no more, #40645 review)
+                if grown <= tolerance_gap(b)
                     && ball_is_clear(kernel, b, v, grown, |w| self.are_copies(original, b, v, w))?
                 {
                     crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
@@ -4901,7 +4912,7 @@ fn reversed(curve: Option<BSplineCurve>) -> Result<Option<BSplineCurve>> {
 /// merge refuses. 64 tolerances is 0.00064 mm at the B-rep's usual 0.00001 mm.
 const TOLERANCE_GAP_FACTOR: f64 = 64.0;
 
-/// The longest loop gap closed by a vertex's tolerance: [`TOLERANCE_GAP_FACTOR`] times the
+/// The largest tolerance a vertex is given to close a loop gap: [`TOLERANCE_GAP_FACTOR`] times the
 /// body's tolerance (6.4e-4 mm at 1e-5), never the loop's own working tolerance, which is ten
 /// times its edges' or the approximation's and would let a vertex swallow millimetres (#34749).
 /// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: by
@@ -4973,6 +4984,8 @@ fn give_back_curves(shell: &mut Brep, owners: &[(EdgeId, Option<ObjectRef>)]) ->
         if let Some(curve) = shell.edge_mut(e)?.curve.as_mut() {
             curve.set_owner(owner, None);
         }
+        // (and the edge's own record of who owns its geometry, which the check compares with)
+        shell.set_geometry_owner_key(EntityRef::Edge(e), owner);
     }
     Ok(())
 }
@@ -6959,7 +6972,8 @@ mod tests {
 
     /// #40645 (review): in a box whose edges a caller names, an edit under the kernel's names gives an
     /// edge's new curve to the kernel's name of it, which no scheme gives back: the curve is not the
-    /// edge's own, as the check asks. It goes to the owner of the one it replaces; the others stay.
+    /// edge's own, as the check asks. It goes to the owner of the one it replaces, in the curve and in
+    /// the edge's own record of it; the others stay.
     #[test]
     fn a_curve_made_anew_goes_to_the_owner_of_the_one_it_replaces() {
         use crate::topology::brep::p3::edit_brep;
@@ -6977,21 +6991,28 @@ mod tests {
             b.set_geometry_owner_key(EntityRef::Edge(e), Some(owner));
         }
         b.set_naming(NamingScheme::Caller);
-        let own = |b: &Brep, e: EdgeId| {
+        // the owner the curve names, and the one the edge has on record
+        let named = |b: &Brep, e: EdgeId| {
             let owner = b.edge(e).unwrap().curve.as_ref().unwrap().owner();
-            owner == Some(b.owner_identity(EntityRef::Edge(e)))
+            [owner, Some(b.owner_identity(EntityRef::Edge(e)))]
         };
-        assert!(edges.iter().all(|&e| own(&b, e)));
         let owners = curve_owners(&b);
+        let given = |e: EdgeId| owners.iter().find(|(at, _)| *at == e).unwrap().1;
+        assert!(edges.iter().all(|&e| given(e).is_some()));
+        assert!(edges.iter().all(|&e| named(&b, e) == [given(e); 2]));
         edit_brep(&mut k, &mut b, |_, b, scope| {
             let curve = b.edge(edges[3])?.curve.as_ref().unwrap();
             let curve = curve.clone_for_evaluation()?;
             edge::replace_3d_curve(b, edges[3], Some(curve), scope.env)
         })
         .unwrap();
-        assert!(!own(&b, edges[3]), "the kernel's name of the edge");
+        let anew = named(&b, edges[3]);
+        assert!(
+            anew.iter().all(|owner| *owner != given(edges[3])),
+            "the kernel's name of the edge: {anew:?}"
+        );
         give_back_curves(&mut b, &owners).unwrap();
-        assert!(edges.iter().all(|&e| own(&b, e)));
+        assert!(edges.iter().all(|&e| named(&b, e) == [given(e); 2]));
     }
 
     /// A gap segment's end that the split takes for an end of an edge is that vertex and is

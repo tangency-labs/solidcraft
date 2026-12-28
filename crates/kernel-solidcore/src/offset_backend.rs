@@ -1214,8 +1214,8 @@ pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wal
     // which designs refer to.
     let flat = if closed || stopped() { None } else { flat_volume(b, thickness.abs())? };
     let (r, h) = match (made, flat) {
-        (Err(e @ KernelError::Internal(_)), _) | (Err(e), None) => return Err(e),
-        (Err(e), _) if stopped() => return Err(e),
+        (Err(e), None) => return Err(e),
+        (Err(e), _) if stopped() || ends_the_search(&e) => return Err(e),
         (Err(e), Some(want)) => exactly_lifted(b, thickness, symmetric, want)?.ok_or(e)?,
         (Ok(made), Some(want)) if !has_volume(&made.0, want, WALL_KEPT)? => exactly_lifted(b, thickness, symmetric, want)?.unwrap_or(made),
         (Ok(made), _) => made,

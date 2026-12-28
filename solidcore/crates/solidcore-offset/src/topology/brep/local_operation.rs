@@ -249,7 +249,7 @@ pub(crate) fn contract_complete_cone(
             b.set_editing_enabled(editing);
             moved?;
             b.refresh_cached_topology();
-            sound_or_healed(k, b, &mut input)
+            sound_or_healed(k, b, &mut input, &Cell::new(false))
         },
         Result::is_ok,
     )?;
@@ -825,7 +825,7 @@ fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) 
             b.set_editing_enabled(editing);
             moved?;
             b.refresh_cached_topology();
-            sound_or_healed(k, b, &mut input)
+            sound_or_healed(k, b, &mut input, &Cell::new(false))
         },
         Result::is_ok,
     )?;
@@ -1910,15 +1910,17 @@ pub(crate) fn local_operation_for_thread(
     // before, and its result or refusal is the one given.
     let blunt_end = Cell::new(false);
     let closed_a_recess = Cell::new(false);
+    let heal_fault = Cell::new(false);
     let how = How {
         attempt: Attempt::BluntEndsExact(&blunt_end),
         rounded_seam_joined,
         closed_a_recess: &closed_a_recess,
+        heal_fault: &heal_fault,
     };
     let before = surfaces.clone();
     let last = surfaces.clone();
     let first = match attempted(k, b, faces, surfaces, notifications, how) {
-        Err(e) if blunt_end.get() && !e.is_cancelled() => {
+        Err(e) if blunt_end.get() && !e.is_cancelled() && !heal_fault.get() => {
             let how = How {
                 attempt: Attempt::AsGiven,
                 ..how
@@ -1934,7 +1936,7 @@ pub(crate) fn local_operation_for_thread(
                 "unturned local_operation_on returned None without cone-seam clearing",
             ));
         }
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(e) if e.is_unported_or_cancelled() || heal_fault.get() => return Err(e),
         Err(e) => e,
     };
     let seam_opened = matches!(
@@ -1954,7 +1956,7 @@ pub(crate) fn local_operation_for_thread(
         let Some(surfaces) = surfaces else { continue };
         match attempted(k, b, faces, surfaces, notifications, How { attempt, ..how }) {
             Ok(Some(swallowed)) => return Ok(swallowed),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) if e.is_unported_or_cancelled() || heal_fault.get() => return Err(e),
             Ok(None) | Err(_) => {}
         }
     }
@@ -1978,7 +1980,7 @@ pub(crate) fn local_operation_for_thread(
         let how = How { attempt, ..how };
         match attempted(k, b, faces, last.clone(), notifications, how) {
             Ok(Some(swallowed)) => return Ok(swallowed),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(e) if e.is_unported_or_cancelled() || heal_fault.get() => return Err(e),
             Ok(None) | Err(_) => {}
         }
     }
@@ -2036,6 +2038,9 @@ struct How<'a> {
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
+    /// Set where the healing of a result ([`sound_or_healed`]) failed with a kernel defect. That is
+    /// the operation's answer: no other attempt is made after it (#35649 review).
+    heal_fault: &'a Cell<bool>,
 }
 
 /// What one run of a local operation came to.
@@ -2557,7 +2562,7 @@ fn local_operation_on(
     // outside along a line (a notch's wall tangent to it) into a region of its own, made
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
-    sound_or_healed(k, b, &mut input)?;
+    sound_or_healed(k, b, &mut input, how.heal_fault)?;
     // (a run that is made again without the swallowed skins is judged then)
     if swallowed && !drop_swallowed {
         return Ok(Some(Run::SkinsNested));
@@ -2698,8 +2703,13 @@ fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Re
 /// # Errors
 ///
 /// Those of [`refuse_unsound`], the first where the healing changes nothing or cannot run; a
-/// cancellation or a kernel defect of the healing.
-fn sound_or_healed(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
+/// cancellation or a kernel defect of the healing, which also sets `fault`.
+fn sound_or_healed(
+    k: &mut Kernel,
+    b: &mut Brep,
+    input: &mut InputStanding,
+    fault: &Cell<bool>,
+) -> Result<()> {
     use crate::geom::assert_array::labels::{BREP_TYPE, B_SPLINE_CURVE_TYPE};
     use crate::heal::bad_gaps::heal_bad_gaps;
     use crate::offset::offset_executive::step_gaps::{heal_trims_where_clear, tolerance_gap};
@@ -2731,6 +2741,7 @@ fn sound_or_healed(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> R
         };
         // a defect of the kernel is no refusal of the geometry: it is passed on (#35649 review)
         if healed.as_ref().is_err_and(SolidError::is_defect) {
+            fault.set(true);
             return healed.map(|_| ());
         }
         if crate::error::ignored(healed)? != Some(true) {

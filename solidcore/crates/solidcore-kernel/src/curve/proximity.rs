@@ -874,7 +874,10 @@ fn breaks_between(knots: &[f64], a: f64, b: f64, most: Option<usize>) -> Option<
 /// (#39522 review). And each asks that kernel whether to stop.
 ///
 /// The span of a piece is found by bisection where the knots allow it ([`searchable_knots`]): a pass
-/// over all of them for each made one question cost their square (#34749 review).
+/// over all of them for each made one question cost their square (#34749 review). For such a proof a
+/// curve whose knots do not has none: a scan takes knots next to each other for one, and passes over
+/// the piece of the curve between them (#39522 review). Pinned by
+/// `a_piece_between_two_knots_next_to_each_other_is_not_passed_over`.
 ///
 /// # Errors
 ///
@@ -895,25 +898,17 @@ fn control_pieces(
         }
         Form::Spline(c, seen) => {
             let knots = searchable_knots(c, seen);
-            // The allowance is asked before the spans are collected, too: of a curve whose spans are
-            // searched, only the knots inside the piece are passed, as many as it covers; of one that
-            // is scanned, each span costs all of them (#40645 review).
-            let over = |knots: usize| within.is_some() && knots > MAX_PIECES;
+            // The allowance is asked before the spans are collected, too: only the knots inside the
+            // piece are passed, as many as it covers (#40645 review).
             let cuts = match knots {
                 Some(knots) => breaks_between(knots, a, b, within.map(|_| MAX_PIECES)),
-                None if over(c.nurb_ref()?.knots().len()) => None,
+                None if within.is_some() => None,
                 None => soft(spline_breaks(c, a, b))?,
             };
             let Some(cuts) = cuts else {
                 return Ok(None);
             };
-            // (a span that is scanned for counts each knot it passes)
-            let each = match knots {
-                Some(_) => 1,
-                None => c.nurb_ref()?.knots().len(),
-            };
-            let too_many = (cuts.len() - 1).saturating_mul(each) > MAX_PIECES;
-            if within.is_some() && (too_many || c.degree()? >= MAX_DEGREE) {
+            if within.is_some() && c.degree()? >= MAX_DEGREE {
                 return Ok(None);
             }
             for w in cuts.windows(2) {
@@ -2664,6 +2659,30 @@ mod tests {
         assert!(!reads_stored_knots(&falls).unwrap());
         assert_eq!(line.leaving_sine(&k, along, &falls, whole).unwrap(), None);
         assert_eq!(falls.leaving_sine(&k, whole, &line, along).unwrap(), None);
+    }
+
+    /// (#39522 review) A curve can run back between two knots next to each other: up from the origin to
+    /// `(0, 1)`, down to `(1, 0)` on the line along x, and up to `(1, 10)`. Read by a scan, the two
+    /// knots were one, and the piece between them was passed over: the angle was given as one of
+    /// 0.98 in sine, though the curve comes back to the line.
+    #[test]
+    fn a_piece_between_two_knots_next_to_each_other_is_not_passed_over() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let end = Point3::new(10.0, 0.0, 0.0);
+        let line = Curve::from(Line::from_points(Point3::ZERO, end, 3));
+        let along = line.natural_interval();
+        let along = ([along.min(), along.max()], true);
+        let points = [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 10.0]];
+        let points = points.map(|[x, y]| CPoint::new(x, y, 0.0, 1.0)).to_vec();
+        let knots = vec![0.0, 0.0, 0.5, 0.5_f64.next_up(), 1.0, 1.0];
+        let nurb = NurbCurve::new(points, 1, knots).unwrap();
+        let back = Curve::from(BSplineCurve::from_nurb(nurb, 3, true));
+        let whole = ([0.0, 1.0], true);
+        assert_eq!(line.leaving_sine(&k, along, &back, whole).unwrap(), None);
+        assert_eq!(back.leaving_sine(&k, whole, &line, along).unwrap(), None);
     }
 
     /// (#40645 review) One segment written twice leaves its start at no angle, also where the

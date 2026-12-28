@@ -6557,7 +6557,8 @@ fn shell_trying_splits(
 /// (#34749 review) What is left of the refusal `refused` of a shell once its try with the closing
 /// strips split has failed with `retry`: a retry refused too says nothing about the shell that was
 /// asked for, so the first refusal stands as it is; a fault of the kernel in it is said beside
-/// that refusal, so it is reported and not lost.
+/// that refusal, so it is reported and not lost. A refusal that has no room for it beside it (all but
+/// [`SolidError::Failed`]) gives way to the fault (#35649 review).
 ///
 /// # Errors
 ///
@@ -6567,10 +6568,12 @@ fn refused_beside_retry(refused: SolidError, retry: SolidError) -> Result<SolidE
     if retry.is_cancelled() || retry.is_port_failure() {
         return Err(retry);
     }
-    Ok(if retry.is_defect() {
-        refused.with_retry("with its closing strips split", retry)
-    } else {
-        refused
+    if !retry.is_defect() {
+        return Ok(refused);
+    }
+    Ok(match refused {
+        SolidError::Failed(_) => refused.with_retry("with its closing strips split", retry),
+        _ => retry,
     })
 }
 
@@ -11648,6 +11651,13 @@ mod tests {
         let why = "a face lost its loop";
         let fault = failure(OffsetFailure::Defect { why });
         assert!(fault.is_defect() && !fault.is_port_failure());
+        // (a refusal of a surface's extension has no room for a second message)
+        let bare = SolidError::ExtendRefused {
+            operation: OP_SHELL,
+            refusal: crate::surface::extend::ExtendRefusal::PastApex,
+            distance: None,
+        };
+        assert_eq!(refused_beside_retry(bare, fault.clone()), Ok(fault.clone()));
         let left = refused_beside_retry(refused(), fault).unwrap();
         let (left, first) = (left.to_string(), refused().to_string());
         assert!(left.starts_with(&first) && left.contains(why), "{left}");

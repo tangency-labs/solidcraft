@@ -38,8 +38,8 @@ pub use assert_valid::{
 };
 pub use pointers::validate_geometry;
 pub use pointers::{
-    ball_clears_face, edge_tube_reaches, edge_tube_reaches_trimmed, tolerance_too_wide,
-    tube_clears_face, validate_pointers, vertex_ball_reaches, PointerCheck,
+    ball_clears_face, ball_meets_face, edge_tube_reaches, edge_tube_reaches_trimmed,
+    tolerance_too_wide, tube_clears_face, validate_pointers, vertex_ball_reaches, PointerCheck,
 };
 pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};

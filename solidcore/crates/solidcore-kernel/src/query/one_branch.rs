@@ -196,7 +196,11 @@ impl OneBranch<'_> {
         let ([n1, n2], [b1, b2]) = (&self.nets, boxes);
         Ok(
             match (first_partials(k, n1, b1)?, first_partials(k, n2, b2)?) {
-                (Some((a, on_a)), Some((b, on_b))) => Some(([a, b], round_up(on_a + on_b))),
+                (Some((a, on_a)), Some((b, on_b))) => {
+                    // (two that jump nowhere: nought is no rounded sum, and no gap at all is needed)
+                    let jump = on_a + on_b;
+                    Some(([a, b], if jump > 0.0 { round_up(jump) } else { 0.0 }))
+                }
                 _ => None,
             },
         )
@@ -271,7 +275,9 @@ fn first_partials(k: &Kernel, net: &NetSurface, [u, v]: Box2) -> Result<Option<(
                     None => return Ok(None),
                 }
             };
-            jump = round_up(jump + slack);
+            if slack > 0.0 {
+                jump = round_up(jump + slack);
+            }
         }
     }
     Ok(all.map(|all| (all, jump)))

@@ -41696,15 +41696,17 @@ fn eval_feature_kind(
                         };
                         // Where the kernel can't move them by number, it may by points: kept if every
                         // wall is there and none is grown into another.
+                        // A fault of the kernel is no answer about the walls, so it is passed on.
+                        let ends = |e: &DocError| rebuild_stopped(e) || matches!(e, DocError::Kernel(e) if ends_the_work(e));
                         let (cut, outer, cavity) = match &apart {
                             Some(w) => hollowed(Some(w)).or_else(|e| {
-                                if rebuild_stopped(&e) {
+                                if ends(&e) {
                                     return Err(e);
                                 }
                                 let again = hollowed(None).and_then(|made| Ok((crate::shell_outward::none_overlap(&made.0)?, made)));
                                 match again {
                                     Ok((true, made)) => Ok(made),
-                                    Err(stop) if rebuild_stopped(&stop) => Err(stop),
+                                    Err(stop) if ends(&stop) => Err(stop),
                                     _ => Err(e),
                                 }
                             })?,
