@@ -62,7 +62,8 @@ pub fn runs_into(
             (lo.min(h), hi.max(h))
         });
     let (first, last) = (-past.0, c.dist(d) + past.1);
-    let (mut all, mut any) = (!section.is_empty(), false);
+    // What the member as a whole meets: a narrow one may lie between its corners.
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for p in section {
         // Where along the other the line on from this corner reaches its near and far sides.
         let along = |h: f64| {
@@ -70,10 +71,9 @@ pub fn runs_into(
             at.dot(u) + t.dot(u) * (h - at.dot(w)) / t.dot(w)
         };
         let (s, e) = (along(near), along(far));
-        all &= s.min(e) >= first - tol && s.max(e) <= last + tol;
-        any |= s.max(e) > first + tol && s.min(e) < last - tol;
+        (lo, hi) = (lo.min(s).min(e), hi.max(s).max(e));
     }
-    any.then_some(all)
+    (hi > first + tol && lo < last - tol).then_some(lo >= first - tol && hi <= last + tol)
 }
 
 /// How far a member's section, given by its corners, reaches from the line it runs along, from `p`
@@ -160,5 +160,22 @@ mod tests {
         let section = square(Vec3::new(10.0, 500.0, 20.0), Vec3::X, Vec3::Z);
         assert_eq!(stands_off((Vec3::ZERO, Vec3::Y * 7.0), &section), 50.0);
         assert_eq!(stands_off((Vec3::ZERO, Vec3::ZERO), &section), 0.0);
+    }
+
+    /// A member wider than the other is long meets it between its corners.
+    #[test]
+    fn runs_into_one_shorter_than_it_is_wide() {
+        let post = square(Vec3::ZERO, Vec3::X, Vec3::Z);
+        let rail = square(Vec3::new(0.0, -100.0, 0.0), Vec3::Y, Vec3::Z);
+        let run = |half: f64, at: f64| {
+            let line = (
+                Vec3::new(at - half, 0.0, 0.0),
+                Vec3::new(at + half, 0.0, 0.0),
+            );
+            runs_into((&post, Vec3::Y * -1.0), line, &rail, (0.0, 0.0), 1e-6)
+        };
+        assert_eq!(run(5.0, 0.0), Some(false));
+        assert_eq!(run(30.0, 0.0), Some(true));
+        assert_eq!(run(5.0, 30.0), None);
     }
 }

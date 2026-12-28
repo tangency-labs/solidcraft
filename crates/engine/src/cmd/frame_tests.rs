@@ -2587,6 +2587,33 @@ fn a_pasted_frame_keeps_its_names_when_a_split_tube_becomes_whole() {
     assert_eq!((left.len(), c(&left)), (2, c(&before)), "{left:?}");
 }
 
+/// #42600: each pasted tube is named after the one it copies where a tube passes a crossing whole, and so is a copy's copy.
+#[test]
+fn a_pasted_frame_names_its_tubes_after_their_own_past_a_crossing_left_whole() {
+    for whole in ["a", "b"] {
+        let mut s = Session::default();
+        crossing_and_one_apart(&mut s);
+        let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+        let names = json!({"a": "Ta", "b": "Tb", "c": "Tc"});
+        let rest: Vec<&str> = ["a", "b", "c"].into_iter().filter(|l| *l != whole).collect();
+        let groups = json!([{"lines": [whole], "offset": [0, 60]}, {"lines": rest}]);
+        let params = json!({"sketch": "F", "profile": profile, "corner": "auto", "names": names, "groups": groups});
+        let mut fid = run(&mut s, "frame.member", params)["feature"].clone();
+        let source = feature_boxes(&mut s, fid.as_u64().unwrap());
+        assert_eq!(source.keys().collect::<Vec<_>>(), ["Ta", "Tb", "Tc"]);
+        for _ in 0..2 {
+            run(&mut s, "timeline.copy", json!({"features": [fid]}));
+            fid = run(&mut s, "timeline.paste", json!({}))["pasted"][0]["id"].clone();
+            let copy = feature_boxes(&mut s, fid.as_u64().unwrap());
+            assert_eq!(copy.len(), 3, "{copy:?}");
+            for (name, bb) in &copy {
+                let from = source.get(name.get(..2).unwrap()).unwrap();
+                assert!(near3(from.0, bb.0) && near3(from.1, bb.1), "{whole} whole: {name} is not its copy: {copy:#?}");
+            }
+        }
+    }
+}
+
 /// A removed pair's id is never given again: not by an Edit Feature that names a lower
 /// `next_pair`, not by a new Frame Member that names ids, and `timeline.edit` can't lower it.
 #[test]

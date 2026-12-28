@@ -200,8 +200,8 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let passing: Passing =
         cutting.into_iter().flat_map(|p| &p.passing).filter_map(|&(m, x, own)| Some(((line_id(m)?, line_id(x)?), stand_off(m, x, own)))).collect();
     // The members a copy keeps a name for, each with its line: every piece crossings may make, those of a tube left
-    // whole too.
-    let every: Vec<(String, String)> = if f.body_names.is_empty() || passing.is_empty() {
+    // whole too. The frame it is pasted from records the same, so each name lands in its own place.
+    let every: Vec<(String, String)> = if passing.is_empty() {
         Vec::new()
     } else {
         frame_layout::pieces(&segments, &planes, &drawn, corners).into_iter().filter_map(|p| Some((line_id(p.parent)?, p.id))).collect()
@@ -410,13 +410,23 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
         Vec::new()
     };
     let mut later_of = |m: usize| split.get_mut(m).map(std::mem::take).unwrap_or_default();
+    // How many of `every` are passed.
+    let mut passed = 0;
+    // The names passed over to reach member `id` of `line`: its own, or, cut by another tube than the lines say, the
+    // next free one of its line. `still`: the line's pieces to come.
+    let mut skip_to = |id: &str, line: &str, still: &[String]| -> usize {
+        let rest = every.get(passed..).unwrap_or_default();
+        let free = || rest.iter().position(|(l, e)| l == line && !still.contains(e));
+        let skip = rest.iter().position(|(_, e)| *e == id).or_else(free);
+        passed += skip.map_or(0, |s| s + 1);
+        skip.unwrap_or(0)
+    };
+    // The next name's place, and the names left unused, for the members no body was made for.
+    let (mut k, mut left_out) = (0, Vec::new());
     if !f.body_names.is_empty() {
         // A copy (pasted, or in a copied component) names its members by position, as any
         // feature's bodies.
         let mut recorded = Vec::new();
-        let mut k = 0;
-        // How many of `every` are passed, and the names left unused, for the ones no body was made for.
-        let (mut passed, mut left_out) = (0, Vec::new());
         for (m, t) in made.into_iter().enumerate() {
             let later = later_of(m);
             let member = segments.get(m).map_or("", |s| s.0.as_str());
@@ -435,15 +445,9 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
             let ids: Vec<String> = pieces.iter().map(|p| p.0.clone()).collect();
             let line = lines.get(m).map_or("", String::as_str);
             for (n, (id, t, ends)) in pieces.into_iter().enumerate() {
-                // Its own name, or, cut by another tube than the lines say, the next free one of its line.
-                let rest = every.get(passed..).unwrap_or_default();
-                let still = ids.get(n + 1..).unwrap_or_default();
-                let free = || rest.iter().position(|(l, e)| l == line && !still.contains(e));
-                if let Some(skip) = rest.iter().position(|(_, e)| *e == id).or_else(free) {
-                    left_out.extend(copy_offset + k..copy_offset + k + skip);
-                    k += skip;
-                    passed += skip + 1;
-                }
+                let skip = skip_to(&id, line, ids.get(n + 1..).unwrap_or_default());
+                left_out.extend(copy_offset + k..copy_offset + k + skip);
+                k += skip;
                 let name = new_name(st, f, copy_offset + k);
                 st.frame_members.push(trimming::record(f.id, &id, &name, [None, None], &t.body));
                 k += 1;
@@ -466,6 +470,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let mut recorded = Vec::new();
     // A piece with no body leaves its name unused.
     for (m, (name, t)) in named.iter().zip(made).enumerate() {
+        let first = recorded.len();
         let later = later_of(m);
         let mut pieces = piece_ends(finished.get(m).copied().unwrap_or([EndCut::Square; 2]), later.len()).into_iter();
         let member = ids.get(m).map_or("", String::as_str);
@@ -499,6 +504,17 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
             recorded.push(MemberEnds { body: body.clone(), member: id, ends: pieces.next().unwrap_or([EndCut::Square; 2]) });
             st.bodies.push(ModelBody::traced_new(body, t, f.id));
         }
+        // The places a copy of this frame leaves unused (its names are pasted past them).
+        let made: Vec<String> = recorded.iter().skip(first).map(|e: &MemberEnds| e.member.clone()).collect();
+        for (n, id) in made.iter().enumerate() {
+            let skip = skip_to(id, lines.get(m).map_or("", String::as_str), made.get(n + 1..).unwrap_or_default());
+            left_out.extend(copy_offset + k..copy_offset + k + skip);
+            k += skip + 1;
+        }
+    }
+    left_out.extend(copy_offset + k..copy_offset + k + every.len().saturating_sub(passed));
+    if !left_out.is_empty() {
+        st.pattern_left_out.entry(f.id).or_default().extend(left_out);
     }
     record_ends(st, f.id, recorded);
     Ok(())
