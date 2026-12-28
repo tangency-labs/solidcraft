@@ -9845,6 +9845,45 @@ fn a_hole_without_a_face_is_on_a_part_that_maps_two_solids_once() {
     assert_eq!(on, vec![(0, vec![901, 921]), (1, vec![901]), (2, vec![901, 921]), (3, vec![901])]);
 }
 
+/// The ids of each body's holes.
+fn hole_ids(imp: &StepImport) -> Vec<(usize, Vec<u64>)> {
+    placed_holes(imp).into_iter().map(|(body, holes)| (body, holes.into_iter().map(|h| h.0).collect())).collect()
+}
+
+/// A part the file gives as an exact solid and as a mesh of the same shape comes in once, with each
+/// of its holes once: at each of its places, where another part maps it, and on the mesh where the
+/// solid cannot be read.
+#[test]
+fn a_part_with_alternative_shapes_has_its_holes_once() {
+    let side = round_hole(1000, 54, (22, 20), (0.4, Some(1.0)), "1.,0.5,0.5", "-1.,0.,0.", Some((471, 60)));
+    let top = round_hole(1020, 54, (22, 20), (0.3, Some(1.0)), "0.25,0.5,1.", "0.,0.,-1.", None);
+    let holes = side + &top;
+    let both = vec![1001, 1021];
+    let mesh = format!("{BOX_FACES}{LOD_1}{LOD_1_IS_ALTERNATIVE}#770=TESSELLATED_SOLID('',(#781,#782,#783),$);\n");
+    let twice = stating(&two_instance_assembly(), &(mesh + &holes));
+    let imp = step_import(&twice).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.source_item).collect::<Vec<_>>(), [101, 101], "{:?}", imp.warnings);
+    assert_eq!(hole_ids(&imp), [(0, both.clone()), (1, both.clone())]);
+    assert_eq!(imp.report.holes.not_read, Vec::<String>::new());
+    // One body chosen by its number: the solid has the hole its face is of, and a hole that is not
+    // on the body is named.
+    for index in 0..4 {
+        let one = step_import_selection_shared(&twice, Some(index)).unwrap();
+        let ids: Vec<u64> = hole_ids(&one).into_iter().flat_map(|(_, ids)| ids).collect();
+        assert_eq!(ids.contains(&1001), one.bodies[0].source_item == 101, "body {index}: {ids:?}");
+        assert_eq!(one.report.holes.not_read.is_empty(), ids == both, "body {index}: {ids:?}, {:?}", one.report.holes.not_read);
+    }
+    // Mapped 5 cm along x by another part.
+    let no_solid = [&EXACT.replace("#101", "#102"), NO_SOLID, LOD_1_IS_ALTERNATIVE];
+    for (shapes, item) in [(&[EXACT, LOD_1_IS_ALTERNATIVE][..], 101), (&no_solid, 770)] {
+        let imp = step_import(&stating(&mapped_block(shapes, ""), &holes)).unwrap();
+        assert_eq!(root_items(&imp), [("Holder", &[item][..])], "{:?}", imp.warnings);
+        assert_eq!(hole_ids(&imp), [(0, both.clone())]);
+        let at: Vec<_> = placed_holes(&imp)[0].1.iter().map(|h| h.1).collect();
+        assert_eq!(at, [Some(([60.0, 5.0, 5.0], [-1.0, 0.0, 0.0])), Some(([52.5, 5.0, 10.0], [0.0, 0.0, -1.0]))]);
+    }
+}
+
 /// Bodies past the most faces looked at for holes have none, and that is said; a hole that may be
 /// one of theirs is not given to a body before them.
 #[test]
