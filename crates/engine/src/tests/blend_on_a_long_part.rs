@@ -4,8 +4,9 @@ use solidcraft_derive::json;
 /// #41439: the edge at the foot of a wall on a floor `length` long. A pocket in the floor starts
 /// 1.9733 from the edge, so the floor beside the edge is narrower there than the blends of 2.5:
 /// each is made with the floor carried on, and kept over the floor's outline, thickened by twice
-/// the length of what the blend adds and more. From 374 mm on, that sheet could not be thickened
-/// and the blend was refused.
+/// the length of what the blend adds and more. Past some length that sheet could not be thickened and
+/// both blends were refused: from 374 mm on by the 0.75.0 release, and from 593 mm on by a program built
+/// from the later `main` 2dbb577e677.
 ///
 /// By hand: the two boxes less the pocket, and the blend's section times the length, less what of
 /// it stands over the pocket, which stays open.
@@ -51,19 +52,23 @@ fn a_blend_wider_than_the_floor_beside_a_pocket_builds_on_a_long_part() {
 }
 
 /// #41439, beside a pocket that leans in the floor: what the blend adds may not be kept straight over the
-/// floor's outline there, since the pocket is open along its own walls. On a part 400 long such a blend was
-/// refused, but only because the floor's sheet could not be thickened, and it stays refused. A chamfer
-/// would come out 0.007 mm³ too heavy where the pocket leans by 1 degree, and 0.025 where it leans by 3.
-/// The part with the blend made before the pocket is the right one.
+/// floor's outline there, since the pocket is open along its own walls. On a part 1000 long such a blend was
+/// refused, but only because the floor's sheet could not be thickened, and it stays refused. Where that
+/// sheet can be, a chamfer comes out too heavy: on a part 400 long that `main` at 2dbb577e677 builds,
+/// by 0.0073 mm³ where the pocket leans by 1 degree, and by 0.0228 where it leans by 3.
+///
+/// By hand: the two boxes and the blend's section times the length, less the leaning pocket's prism
+/// inside them, integrated across the floor apart from the kernel. The part with the blend made before the
+/// pocket holds that.
 #[test]
 fn a_blend_beside_a_leaning_pocket_on_a_long_part_is_right_or_refused() {
     let (hx, hy, deep) = (1.4796, 1.000_45, 2.4442);
-    for lean in [1.0_f64, 3.0] {
+    for (lean, wants) in [(1.0_f64, [423_110.109_743_f64, 421_326.760_089]), (3.0, [423_110.092_315, 421_326.759_717])] {
         let (sin, cos) = lean.to_radians().det_sin_cos();
         let origin = [30.6449 + hx, -10.0 - 1.9733 - hy - deep * sin, 10.0 - deep * cos];
-        for blend in
-            [("solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 2.5})), ("solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 2.5}))]
-        {
+        let blends =
+            [("solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 2.5})), ("solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 2.5}))];
+        for (blend, want) in blends.into_iter().zip(wants) {
             let pocket = [
                 ("sketch.create", json!({"plane": {"origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, cos, -sin]}, "name": "H"})),
                 ("sketch.line", json!({"points": [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]], "closed": true})),
@@ -75,9 +80,9 @@ fn a_blend_beside_a_leaning_pocket_on_a_long_part_is_right_or_refused() {
                 run(
                     &mut s,
                     "solid.box",
-                    json!({"corner": [0, -30, 0], "length": 400, "width": 30, "height": 10, "operation": "new", "body_name": "S"}),
+                    json!({"corner": [0, -30, 0], "length": 1000, "width": 30, "height": 10, "operation": "new", "body_name": "S"}),
                 );
-                run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 400, "width": 10, "height": 12, "operation": "join"}));
+                run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 1000, "width": 10, "height": 12, "operation": "join"}));
                 for (id, params) in steps {
                     if let Err(e) = s.execute(id, params) {
                         assert_eq!(*id, blend.0, "{lean} degrees: {e}");
@@ -88,7 +93,8 @@ fn a_blend_beside_a_leaning_pocket_on_a_long_part_is_right_or_refused() {
             };
             let mut first = vec![blend.clone()];
             first.extend(pocket.clone());
-            let want = part(&first).expect("the blend alone builds");
+            let alone = part(&first).expect("the blend alone builds");
+            assert!((alone - want).abs() < 1e-3, "{} first, {lean} degrees: {alone} against {want}", blend.0);
             let mut last = pocket.to_vec();
             last.push(blend.clone());
             if let Some(got) = part(&last) {
