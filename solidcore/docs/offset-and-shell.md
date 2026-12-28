@@ -491,7 +491,7 @@ closes at the same wall, is offset as any other face, and refused as before wher
 turns inside out.
 
 A band that runs on smoothly into a ball or a ring round (the straight side of a tank under a
-dome or a rounded edge, solidcraft#43217) has no ridge there: the two faces have one normal n at
+dome or a rounded edge) has no ridge there: the two faces have one normal n at
 that rail q, so the band's inset always ends in q − d n. Its other rail, on the floor, moves along
 the band, and the band is used up once it reaches that point. The floor's inset then cuts the
 ball's, and the two are mated across the band in the same way (`smooth_section`,
@@ -1515,8 +1515,7 @@ With faces left open, only a feature clear of the opening comes off (`clear_of`)
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
 Under a feature taken off, the wall may not come out thicker than asked (`thicker_under_a_cap`).
-That is measured to the faces that stay closed only: an open face is no outside of the wall
-(solidcraft#43217).
+That is measured to the faces that stay closed only: an open face is no outside of the wall.
 
 **An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
 solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along
