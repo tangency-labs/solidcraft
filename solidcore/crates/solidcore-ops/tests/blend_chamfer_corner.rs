@@ -4724,8 +4724,8 @@ fn pocketed_corner_round_volume() -> f64 {
 /// the one-flat cap's junction with the rail. The actual two-flat foot is below 1.5:
 /// its highest point is at `y = 2.25-sqrt(2.8575)`, `z = 0.9+y < 1.5`.
 /// All pockets therefore lie above the completed foot, rather than through it like the duct.
-/// Before rounding the volume is `5841 - 12.5(0.9^2+0.6^2)
-/// - (0.9*0.6^2/2-0.6^3/6) - 4*2.4*2 = 5807.049`.
+/// Before rounding the volume is `5841 - 12.5(0.9^2+0.6^2) - c - 4*2.4*2 = 5807.049`, where
+/// the two chamfers share `c = 0.9*0.6^2/2 - 0.6^3/6` at the corner.
 /// Below the junction, a pocket across the x=0 wall takes away the rail the foot hangs on, so
 /// the unfilled round must be refused with its input untouched; a smaller successful round
 /// fails that assertion. Across the y=0 wall the rail that carries the foot stays whole, and
