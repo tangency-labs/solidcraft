@@ -2534,6 +2534,7 @@ impl Dialog {
                 *at = None;
             }
         }
+        crate::hole_refs::stand_on_round_edge(s, &mut d);
         // Ordinary Extrude cannot use open curves. Keep the opening selection for Thin when
         // it identifies one sketch and there is no explicit profile or face pick.
         if let Kind::Extrude { thin, smart, .. } = &mut d.kind
