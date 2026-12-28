@@ -12917,12 +12917,25 @@ fn blend_running_out(
             if let Some(void) =
                 crate::boolean::boolean(strip, out.copy()?, crate::BooleanOp::Subtract)?
             {
-                let Some(kept) =
-                    crate::boolean::boolean(blended, void, crate::BooleanOp::Subtract)?
-                else {
-                    return Ok(None);
-                };
-                blended = kept;
+                // Beyond a slanted or rounded end the strip holds air that the round never
+                // filled. Cutting it away would change no shape but write the body anew,
+                // so an ordinary round is left exactly as it was built.
+                let untouched = matches!(
+                    crate::boolean::boolean(
+                        blended.copy()?,
+                        void.copy()?,
+                        crate::BooleanOp::Intersect
+                    ),
+                    Ok(None)
+                );
+                if !untouched {
+                    let Some(kept) =
+                        crate::boolean::boolean(blended, void, crate::BooleanOp::Subtract)?
+                    else {
+                        return Ok(None);
+                    };
+                    blended = kept;
+                }
             }
         }
         // The part as cut is kept unless it came apart and what came loose can be left
