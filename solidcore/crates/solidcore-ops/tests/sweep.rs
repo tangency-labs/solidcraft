@@ -730,7 +730,7 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
                 continue;
             };
             for u in edges {
-                let points = match &u.pcurve {
+                let points = match &*u.pcurve {
                     Curve2::Spline { points, .. } => points.len(),
                     Curve2::RationalSpline { homogeneous, .. } => homogeneous.len(),
                 };
@@ -743,7 +743,7 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
                 let helix = matches!(
                     record.edges[u.edge as usize]
                         .nurbs
-                        .as_ref()
+                        .as_deref()
                         .unwrap_or(&record.edges[u.edge as usize].curve),
                     solidcore_record::brep::Curve::RationalSpline { .. }
                 );
@@ -3422,6 +3422,155 @@ fn a_loft_sheet_to_a_turned_square_is_a_band() {
     assert_eq!(all, (0..8).collect::<Vec<_>>());
 }
 
+/// A half-disc on a block, in a radial plane about Z. The block extends `width` inwards
+/// from the half-disc's diameter at `distance`; positive angles turn towards +Y.
+fn radial_loft_section(radius: f64, width: f64, distance: f64, angle: f64) -> Vec<Curve> {
+    let (sin, cos) = det::sin_cos(angle);
+    let point = |r: f64, z: f64| [r * cos, r * sin, z];
+    vec![
+        line(point(distance, radius), point(distance - width, radius)),
+        line(
+            point(distance - width, radius),
+            point(distance - width, -radius),
+        ),
+        line(point(distance - width, -radius), point(distance, -radius)),
+        Curve::Arc {
+            center: point(distance, 0.0),
+            axis: [sin, -cos, 0.0],
+            reference: [cos, sin, 0.0],
+            radius,
+            start: -FRAC_PI_2,
+            end: FRAC_PI_2,
+        },
+    ]
+}
+
+/// A ruling at radius r sweeps a triangle, so V = |sin(theta)| integral r dA.
+/// The block's first moment is 2*R*w*(d-w/2); the half-disc's is
+/// (pi*R^2/2)*d + 2*R^3/3. For R=4, w=6, d=40 their sum is
+/// M = 40*(48+8*pi)-144+128/3 = 2823.9763158 mm^3. Thus at 30,60,90,120 degrees
+/// V = 1411.9881579, 2445.6352292, 2823.9763158, 2445.6352292 mm^3.
+#[test]
+fn turned_solid_lofts_pair_the_half_disc_with_the_half_disc() {
+    use solidcore_ops::sweep::{loft_with, LoftOptions};
+    rig_fixes();
+    let moment = 40.0 * (48.0 + 8.0 * PI) - 144.0 + 128.0 / 3.0;
+    for sign in [-1.0, 1.0] {
+        for (degrees, sine) in [
+            (30.0, 0.5),
+            (60.0, 3.0_f64.sqrt() / 2.0),
+            (90.0, 1.0),
+            (120.0, 3.0_f64.sqrt() / 2.0),
+        ] {
+            let angle = sign * degrees * PI / 180.0;
+            let sections = [
+                radial_loft_section(4.0, 6.0, 40.0, 0.0),
+                radial_loft_section(4.0, 6.0, 40.0, angle),
+            ];
+            let expected = moment * sine;
+            let turns_matched = LoftOptions {
+                turns_matched: true,
+                ..LoftOptions::default()
+            };
+            for (matched, body) in [
+                ("not", loft(&sections, 1, true)),
+                ("on turns", loft_with(&sections, 1, true, turns_matched)),
+                (
+                    "all",
+                    loft_leaving(&sections, 1, true, [LoftLeave::default(); 2], false),
+                ),
+            ] {
+                let body = body.unwrap();
+                assert!(body.check(CheckLevel::All).unwrap().is_valid());
+                let got = body.volume(1e-9).unwrap();
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "angle {angle}, matched {matched}: {got} vs {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// The issue's R=5, w=5, d=50: M = 50*(50+12.5*pi)-125+250/3
+/// = 4421.8287418 mm^3. A larger neighbour (R=8,w=8,d=70) gives
+/// 70*(128+32*pi)-512+1024/3 = 15826.5008774 mm^3. Neither is a revolution:
+/// these are the triangles swept by the ruled walls between paired section points.
+#[test]
+fn quarter_turn_solid_lofts_keep_their_radial_first_moments() {
+    rig_fixes();
+    for (radius, width, distance, expected) in [
+        (
+            5.0,
+            5.0,
+            50.0,
+            50.0 * (50.0 + 12.5 * PI) - 125.0 + 250.0 / 3.0,
+        ),
+        (
+            8.0,
+            8.0,
+            70.0,
+            70.0 * (128.0 + 32.0 * PI) - 512.0 + 1024.0 / 3.0,
+        ),
+    ] {
+        let sections = [
+            radial_loft_section(radius, width, distance, 0.0),
+            radial_loft_section(radius, width, distance, FRAC_PI_2),
+        ];
+        let got = loft(&sections, 1, true).unwrap().volume(1e-9).unwrap();
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "R={radius}: {got} vs {expected}"
+        );
+    }
+}
+
+/// Three sections at 0,60,120 degrees with degree-one walls sweep two disjoint
+/// triangular sectors: V = 2*sin(60)*M = sqrt(3)*M = 4891.2704584 mm^3,
+/// where M is the first moment derived above. The same holds turning the other way.
+#[test]
+fn three_turned_sections_keep_their_pairing_through_both_spans() {
+    rig_fixes();
+    let expected = 3.0_f64.sqrt() * (40.0 * (48.0 + 8.0 * PI) - 144.0 + 128.0 / 3.0);
+    for sign in [-1.0, 1.0] {
+        let sections =
+            [0.0, PI / 3.0, 2.0 * PI / 3.0].map(|a| radial_loft_section(4.0, 6.0, 40.0, sign * a));
+        let got = loft(&sections, 1, true).unwrap().volume(1e-9).unwrap();
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "turn {sign}: {got} vs {expected}"
+        );
+    }
+}
+
+/// Parallel copies of the r4 section, 10 mm apart: V = 10*A = 480+80*pi.
+/// Automatic alignment and keeping the caller's correspondence give identical records.
+#[test]
+fn parallel_half_disc_sections_keep_the_same_solid_record() {
+    rig_fixes();
+    let lower = radial_loft_section(4.0, 6.0, 40.0, 0.0);
+    let mut upper = lower.clone();
+    for curve in &mut upper {
+        match curve {
+            Curve::Line { start, end } => {
+                start[1] += 10.0;
+                end[1] += 10.0;
+            }
+            Curve::Arc { center, .. } => center[1] += 10.0,
+            Curve::Nurbs { .. } => panic!("the synthetic section has only lines and an arc"),
+        }
+    }
+    let sections = [lower, upper];
+    let automatic = loft(&sections, 1, true).unwrap();
+    let kept = loft_leaving(&sections, 1, true, [LoftLeave::default(); 2], false).unwrap();
+    let expected = 480.0 + 80.0 * PI;
+    assert!((automatic.volume(1e-9).unwrap() - expected).abs() < 1e-4);
+    assert_eq!(
+        automatic.to_record().unwrap().0,
+        kept.to_record().unwrap().0
+    );
+}
+
 /// A loft at degree 1 between two 40 by 40 squares 20 apart, each with a circular hole of
 /// radius 5 on the axis, is the block less the straight bore: 32000 - 500 pi. A circle has no
 /// corner, so where each is drawn from (its reference direction) or which way round it runs
@@ -3503,6 +3652,17 @@ fn a_ruled_loft_between_circles_a_quarter_turn_apart_keeps_its_twist_when_asked(
     for b in [
         loft(&[lower(), upper()], 1, true).unwrap(),
         loft_with(&[lower(), upper()], 1, true, LoftOptions::default()).unwrap(),
+        // sections matched on their turns: these are parallel, so the circles line up as before
+        loft_with(
+            &[lower(), upper()],
+            1,
+            true,
+            LoftOptions {
+                turns_matched: true,
+                ..LoftOptions::default()
+            },
+        )
+        .unwrap(),
     ] {
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         let v = b.volume(1e-9).unwrap();
@@ -6116,7 +6276,7 @@ fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
             assert_eq!(record.shells.len(), 1, "{case}");
             let exact = theta / 2.0 * (25.0 - 4.0);
             let mut rings = 0;
-            for f in 0..record.faces.len() {
+            for (f, face) in record.faces.iter().enumerate() {
                 let Some(n) = body.face_plane_normal(&order, f).unwrap() else {
                     continue;
                 };
@@ -6125,12 +6285,12 @@ fn a_partial_revolve_s_annular_faces_have_the_sector_area_at_every_angle() {
                     continue; // an end cap
                 }
                 rings += 1;
-                for ring in &record.faces[f].loops {
+                for ring in &face.loops {
                     let Loop::Edges { edges } = ring else {
                         panic!("{case}, face {f}: a vertex loop");
                     };
                     for e in edges {
-                        let (exact_drop, what) = match &e.pcurve {
+                        let (exact_drop, what) = match &*e.pcurve {
                             Curve2::Spline { knots, points } => {
                                 (knots.len() == points.len() + 2, "spline")
                             }

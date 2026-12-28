@@ -3227,7 +3227,15 @@ mod imp {
     /// and lined up), `first` the index of the section given first (its cap is the start cap),
     /// every piece a curve of its own: the loft of pieces given without their drawn curves.
     pub(crate) fn loft(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false, false)
+        loft_through(
+            sections,
+            first,
+            &loft_section_curves(sections, false)?,
+            loft_degree(sections.len()),
+            PLAIN_ENDS,
+            false,
+            matched_turns(Default::default()),
+        )
     }
 
     /// [`loft`] where the pieces' [`Piece::joins_previous`] are the sections' matched runs of one
@@ -3236,16 +3244,23 @@ mod imp {
     /// its first section and arrives at its last, in the order the sections are given here
     /// (#16528); both at their default, it is the loft without them. `connected` says the
     /// sections' starts are a connector's points: the skin keeps them ([`loft_through`]).
+    /// `options` as [`loft_through`] takes them.
     pub(crate) fn loft_joined(
         sections: &[(Plane, Vec<Piece>)],
         first: usize,
         leaves: [solidcore_ops::sweep::LoftLeave; 2],
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         connected: bool,
-        homogeneous_spacing: bool,
+        options: solidcore_ops::sweep::LoftOptions,
     ) -> Result<Body> {
         let (curves, degree) = joined_skin(sections)?;
-        loft_through(sections, first, &curves, degree, (leaves, ends), connected, homogeneous_spacing)
+        loft_through(sections, first, &curves, degree, (leaves, ends), connected, matched_turns(options))
+    }
+
+    /// `options` for sections matched here: one whose plane turns from the one before keeps the
+    /// start it was matched with.
+    fn matched_turns(options: solidcore_ops::sweep::LoftOptions) -> solidcore_ops::sweep::LoftOptions {
+        solidcore_ops::sweep::LoftOptions { turns_matched: true, ..options }
     }
 
     /// The curves [`loft_joined`] skins `sections` through, and the degree across them.
@@ -3276,7 +3291,15 @@ mod imp {
     /// what a loft through joined pieces is measured against.
     #[cfg(test)]
     pub(crate) fn loft_piece_by_piece(sections: &[(Plane, Vec<Piece>)], first: usize) -> Result<Body> {
-        loft_through(sections, first, &loft_section_curves(sections, false)?, loft_degree(sections.len()), PLAIN_ENDS, false, false)
+        loft_through(
+            sections,
+            first,
+            &loft_section_curves(sections, false)?,
+            loft_degree(sections.len()),
+            PLAIN_ENDS,
+            false,
+            matched_turns(Default::default()),
+        )
     }
 
     /// Whether a curve [`loft_joined`] gives the skin for `sections` has a control polygon that
@@ -3292,12 +3315,13 @@ mod imp {
     /// against the skin without them (`solidcore_ops::sweep::loft_leaving`, #16528); its refusal
     /// of an end names the end as the app gave it (`first` says whether the loft runs last
     /// section first). With `connected` (the sections' pairing pinned by connectors) the skin
-    /// keeps each section's start where a section's plane turns from the one before, as with
-    /// `leaves`; without, it moves that start to the one nearest the section before, as it
-    /// always did. With `ends` not both free (#20545; `leaves` then at their default and no
-    /// connectors), solidcore's skin square to the end sections' planes, cubic across them, or
-    /// quartic for an end fixing three derivatives (`solidcore_ops::sweep::loft_with_ends`).
-    /// `homogeneous_spacing` as [`crate::LoftShape::homogeneous_spacing`].
+    /// keeps every section's start, as with `leaves`; without, `options` say what becomes of the
+    /// start of a section whose plane turns from the one before. With `ends` not both free
+    /// (#20545; `leaves` then at their default and no connectors), solidcore's skin square to the
+    /// end sections' planes, cubic across them, or quartic for an end fixing three derivatives
+    /// (`solidcore_ops::sweep::loft_with_ends`).
+    /// `options` say how the sections are spaced and, in the plain skin, whether each full circle
+    /// is lined up with the circle before; the other skins keep every start as it is.
     ///
     /// A loft spaced by points on its sections that is not sound gives way to the older spacing's
     /// where that one is ([`first_sound`]). A wall that runs through itself is made again (#38194)
@@ -3310,11 +3334,14 @@ mod imp {
         degree: u32,
         (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
         connected: bool,
-        homogeneous_spacing: bool,
+        options: solidcore_ops::sweep::LoftOptions,
     ) -> Result<Body> {
-        let build = |homogeneous, walls| loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, homogeneous, walls);
-        if homogeneous_spacing || !curves_spacing_matters(curves) {
-            return Ok(build(homogeneous_spacing, LoftWalls::MadeAgain)?);
+        let build = |homogeneous_spacing, walls| {
+            let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, walls, ..options };
+            loft_through_spaced(sections, first, curves, degree, (leaves, ends), connected, options)
+        };
+        if options.homogeneous_spacing || !curves_spacing_matters(curves) {
+            return Ok(build(options.homogeneous_spacing, LoftWalls::MadeAgain)?);
         }
         // The check does not see a solid that is inside out. Of every loft that is asked by a
         // ray first, which costs little; one taken instead always has its volume measured. Nor
@@ -3463,8 +3490,8 @@ mod imp {
         }
     }
 
-    /// [`loft_through`] with its sections spaced as `homogeneous_spacing` says, and what becomes of
-    /// a wall that runs through itself as `walls` says.
+    /// [`loft_through`] with its sections spaced as `options` says, and what becomes of a wall
+    /// that runs through itself as its `walls` says.
     #[allow(clippy::too_many_arguments)]
     fn loft_through_spaced(
         sections: &[(Plane, Vec<Piece>)],
@@ -3473,23 +3500,22 @@ mod imp {
         degree: u32,
         (leaves, ends): ([solidcore_ops::sweep::LoftLeave; 2], [solidcore_ops::sweep::LoftEnd; 2]),
         connected: bool,
-        homogeneous_spacing: bool,
-        walls: LoftWalls,
+        options: solidcore_ops::sweep::LoftOptions,
     ) -> std::result::Result<Body, LoftFailed> {
         if ends != [solidcore_ops::sweep::LoftEnd::Free; 2] {
-            let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, homogeneous_spacing)).map_err(|e| {
-                let cross = solidcore_ops::sweep::is_walls_cross(&e);
-                let said = match e {
-                    solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
-                    e => KernelError::Failed(format!("loft: {e}")),
-                };
-                LoftFailed::of(cross, said)
-            })?;
+            let made =
+                crate::watch::under_stop(|| solidcore_ops::sweep::loft_with_ends(curves, true, ends, options.homogeneous_spacing)).map_err(|e| {
+                    let cross = solidcore_ops::sweep::is_walls_cross(&e);
+                    let said = match e {
+                        solidcore_ops::Error::Argument => KernelError::Invalid("loft: a section or an end refused".into()),
+                        e => KernelError::Failed(format!("loft: {e}")),
+                    };
+                    LoftFailed::of(cross, said)
+                })?;
             let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
             return Ok(loft_roles(body_from_record(&record, "loft")?, sections, first)?);
         }
         if !connected && leaves.iter().all(solidcore_ops::sweep::LoftLeave::is_default) {
-            let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, walls, ..Default::default() };
             let brep = Brep::loft_with(curves, degree, true, options).map_err(|e| {
                 let cross = matches!(&e, solidcraft_smlib::Error::Rejected { reason, .. } if *reason == solidcore_ops::sweep::WALLS_CROSS);
                 LoftFailed::of(cross, failed("loft", e))
@@ -3498,11 +3524,13 @@ mod imp {
         }
         // (under the job's stop: a dialog's preview left behind stops in the check that the walls
         // do not fold, which can take seconds to refuse them, #28187)
-        let made = crate::watch::under_stop(|| solidcore_ops::sweep::loft_leaving_with(curves, degree, true, leaves, homogeneous_spacing, walls))
-            .map_err(|e| {
-                let said = crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}")));
-                LoftFailed::of(solidcore_ops::sweep::is_walls_cross(&e), said)
-            })?;
+        let made = crate::watch::under_stop(|| {
+            solidcore_ops::sweep::loft_leaving_with(curves, degree, true, leaves, options.homogeneous_spacing, options.walls)
+        })
+        .map_err(|e| {
+            let said = crate::loft_shape::leave_refused(&e, first != 0).unwrap_or_else(|| KernelError::Failed(format!("loft: {e}")));
+            LoftFailed::of(solidcore_ops::sweep::is_walls_cross(&e), said)
+        })?;
         let (record, _) = made.to_record().map_err(|e| KernelError::Failed(format!("loft: {e}")))?;
         Ok(loft_roles(body_from_record(&record, "loft")?, sections, first)?)
     }
@@ -3588,7 +3616,8 @@ mod imp {
         ends: [solidcore_ops::sweep::LoftEnd; 2],
         homogeneous_spacing: bool,
     ) -> Result<Body> {
-        loft_through(sections, first, all, 3, (PLAIN_ENDS.0, ends), connected, homogeneous_spacing)
+        let options = solidcore_ops::sweep::LoftOptions { homogeneous_spacing, ..Default::default() };
+        loft_through(sections, first, all, 3, (PLAIN_ENDS.0, ends), connected, options)
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
