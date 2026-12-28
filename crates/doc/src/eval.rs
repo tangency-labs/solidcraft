@@ -5791,6 +5791,23 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuilt; a pattern or mirror of one follows it in the chain.
         "hole-run-on-cut-31891".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Hole { .. })
+        && doc.features.iter().any(|g| {
+            matches!(
+                g.kind,
+                FeatureKind::SheetBase { .. }
+                    | FeatureKind::SheetContour { .. }
+                    | FeatureKind::SheetConvert { .. }
+                    | FeatureKind::SheetRecognize { .. }
+                    | FeatureKind::SheetSurfaceConvert { .. }
+            )
+        })
+    {
+        // Saved holes drilled along a sheet left a wedge of it at a rim not square to them
+        // (#41520): the holes of a design with sheet metal in it rebuild once, with the features
+        // after them, so a design that comes out differently says so.
+        "sheet-hole-along-slanted-rim-41520".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Scale { .. }) && doc.features.iter().any(|x| matches!(x.kind, FeatureKind::SheetPerforate { .. })) {
         // Saved scales predating a perforated sheet keeping the scale for its holes rebuild once:
         // the cached sheet lacks it, and its holes would be measured unscaled.
