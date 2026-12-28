@@ -2076,38 +2076,6 @@ mod imp {
         Ok((joined, [IDENTITY, middle, affine_after(&onward, &to_joint)]))
     }
 
-    /// The wall a straight side of the profile sweeps along a straight stretch of the route.
-    struct FlatWall {
-        /// In the wall's plane, whose x runs along the stretch.
-        plane: Plane,
-        outline: Vec<Seg2>,
-        /// The wall's corners in space, for its bounds.
-        corners: [Vec3; 4],
-    }
-
-    impl FlatWall {
-        /// The wall of the line from `a` to `b` moved by `along`, its plane facing `a -> b` across
-        /// `along`; seen from the other side, `turned`. None for a line along the stretch.
-        fn new([a, b]: [Vec3; 2], along: Vec3, turned: bool) -> Option<FlatWall> {
-            let x = along.normalized()?;
-            let n = (b - a).cross(along).normalized()?;
-            let n = if turned { -n } else { n };
-            let plane = Plane { origin: a, x, y: n.cross(x) };
-            let corners = [a, b, b + along, a + along];
-            let mut flat = corners.map(|q| plane.to_local(q));
-            if Loop2::polygon(&flat).signed_area() < 0.0 {
-                flat.reverse();
-            }
-            Some(FlatWall { plane, outline: Loop2::polygon(&flat).segs, corners })
-        }
-
-        fn bounds(&self) -> Aabb3 {
-            let mut out = Aabb3::EMPTY;
-            self.corners.iter().for_each(|q| out.add(*q));
-            out
-        }
-    }
-
     /// The first segment of `route` along which a flat wall of the sweep lies back to back on the
     /// flat wall of an earlier segment: the route turns back beside itself, and the profile is
     /// exactly as wide as the two stretches are apart (a U whose bend the profile's side runs
@@ -2115,7 +2083,7 @@ mod imp {
     /// and where they share area the solid goes on through both: faces that bound nothing, which
     /// the next boolean refuses. Only straight sides along straight segments, while the motion to
     /// them is the route's own ([`carried_along`]); whether two walls share area is the kernel's
-    /// answer ([`solidcore_ops::sweep::outlines_back_to_back`]), and one it leaves undecided is
+    /// answer ([`solidcore_ops::sweep::walls_back_to_back`]), and one it leaves undecided is
     /// taken as back to back, since the sweep in stretches is right either way.
     fn doubled_at(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg]) -> Result<Option<usize>> {
         let straight = |s: &crate::PathSeg| if let crate::PathSeg::Line { a, b } = *s { Some(b - a) } else { None };
@@ -2140,11 +2108,12 @@ mod imp {
             let mut all = Aabb3::EMPTY;
             let walls: Vec<([Vec3; 2], Aabb3)> = sides
                 .iter()
-                .filter_map(|side| {
+                .map(|side| {
                     let side = side.map(|q| apply(&m, q));
-                    let bounds = FlatWall::new(side, along, false)?.bounds();
+                    let mut bounds = Aabb3::EMPTY;
+                    side.iter().for_each(|q| [*q, *q + along].into_iter().for_each(|q| bounds.add(q)));
                     all = all.union(&bounds);
-                    Some((side, bounds))
+                    (side, bounds)
                 })
                 .collect();
             for (other_along, others, other_all) in &before {
@@ -2152,10 +2121,8 @@ mod imp {
                     continue;
                 }
                 for (other, other_bounds) in others.iter().filter(|(_, b)| meet(&all, b)) {
-                    let Some(first) = FlatWall::new(*other, *other_along, false) else { continue };
                     for (side, _) in walls.iter().filter(|(_, b)| meet(other_bounds, b)) {
-                        let Some(second) = FlatWall::new(*side, along, true) else { continue };
-                        let shared = solidcore_ops::sweep::outlines_back_to_back((&first.outline, &first.plane), (&second.outline, &second.plane))
+                        let shared = solidcore_ops::sweep::walls_back_to_back((*other, *other_along), (*side, along))
                             .map_err(|e| KernelError::Failed(format!("sweep: {e}")))?;
                         if shared != Some(false) {
                             return Ok(Some(j));
