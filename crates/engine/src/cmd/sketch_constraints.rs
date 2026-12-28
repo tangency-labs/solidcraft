@@ -229,8 +229,8 @@ struct Search {
 }
 
 impl Search {
-    /// Take one solve; false when none is left, or the command was cancelled.
-    fn solve(&mut self) -> bool {
+    /// Count one more solve against the limit; false when none is left, or the command was cancelled.
+    fn take_trial(&mut self) -> bool {
         if solidcraft_doc::progress::cancelled() {
             return false;
         }
@@ -287,7 +287,7 @@ impl MeasuredDims {
             return self.search.judge(group.len());
         }
         let removes = removes.or_else(|| {
-            if !self.search.solve() {
+            if !self.search.take_trial() {
                 return Some(0);
             }
             solved_with(&self.sk, group.iter().map(|(_, k)| k)).map(|(_, dof)| self.dof.saturating_sub(dof))
@@ -403,7 +403,7 @@ fn run_auto(
     // Add `k` if it removes a degree of freedom and the sketch still solves.
     let mut attempt = |sk: &mut Sketch, k: ConstraintKind, dof: &mut usize| {
         // One it has already takes no solve, so running the command again goes on where it stopped.
-        if *dof == 0 || left_out(&k) || sk.constraints.iter().any(|c| c.kind == k) || !search.solve() {
+        if *dof == 0 || left_out(&k) || sk.constraints.iter().any(|c| c.kind == k) || !search.take_trial() {
             return;
         }
         if let Some((solved, left)) = solved_with(sk, [&k]).filter(|(_, left)| *left < *dof) {
