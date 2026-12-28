@@ -505,6 +505,11 @@ mod tests {
         }
         assert!(s.execute("weld.next", &json!({"id": 999_999})).is_err());
         assert_eq!((&s.doc, s.undo.len()), (&doc, undo), "nothing in the design changes");
+        // W898: a weld with a label is told with it, beside its number
+        s.execute("weld.rename", &json!({"id": ids[1], "name": "Rib"})).unwrap();
+        let r = s.execute("weld.next", &json!({"id": ids[0]})).unwrap();
+        assert_eq!(r, json!({"id": ids[1], "number": "W2", "label": "Rib", "place": 2, "count": 3}));
+        assert!(conforms(&schema, &schema, &r), "{r}");
     }
     /// T355: a fillet's leg up to a plate's edge is measured once, as a number; nothing is saved,
     /// and a pick that tells no one leg is refused in words.
@@ -3171,6 +3176,9 @@ pub struct WeldStepped {
     pub id: u64,
     /// Visible weld number, W1, W2, etc.
     pub number: String,
+    /// The label shown in place of the number, where the weld has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     /// Its place among the design's welds, from 1.
     pub place: usize,
     /// How many welds the design has.

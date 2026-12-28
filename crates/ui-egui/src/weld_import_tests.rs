@@ -57,6 +57,14 @@ fn the_welds_folder_opens_the_window_and_its_list_tells_of_every_row() {
     assert!(h.app.weld_import.is_none(), "Close closes it");
 }
 
+/// W898: the list calls a weld as the Browser does, by its label where it has one.
+#[test]
+fn the_list_calls_a_weld_by_its_label_w898() {
+    let called = |item: serde_json::Value| Line::of(&item, "weld_import.skipped").weld;
+    assert_eq!(called(json!({"row": 2, "number": "W1", "label": "Rib", "reason": ""})), "Rib");
+    assert_eq!(called(json!({"row": 2, "number": "W1", "reason": ""})), "W1");
+}
+
 /// Beside the window: the design changes only when the result is taken, and a window closed
 /// meanwhile takes nothing.
 #[test]

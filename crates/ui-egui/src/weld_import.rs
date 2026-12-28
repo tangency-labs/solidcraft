@@ -96,7 +96,9 @@ impl Line {
             (None, None) => reason,
         };
         let row = item.get("row").and_then(Value::as_u64).map(|row| row.to_string()).unwrap_or_default();
-        Self { row, id: text("external_id"), weld: text("number"), what, note }
+        // (called as everywhere: by its label, where it has one)
+        let weld = Some(text("label")).filter(|label| !label.is_empty()).unwrap_or_else(|| text("number"));
+        Self { row, id: text("external_id"), weld, what, note }
     }
 }
 

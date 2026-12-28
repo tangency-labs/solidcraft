@@ -260,6 +260,10 @@ use tack_rows::Row;
 
 mod pressed;
 mod projected;
+pub use crate::weld_spot_rules::between::{SpotsNear, spots_laid, spots_too_near};
+pub use row_read::thinner_part;
+
+pub use crate::weld_spot_rules::{Metal, Short, SpotLaid, SpotRule, spots_told_by_metal, spots_told_together};
 pub use pressed::{Held, Pressed, pressed_sheets};
 
 /// A fusion weld's depth into the lower sheet when nothing else is given: half of it (Q134).
@@ -406,6 +410,10 @@ pub enum WeldNotice {
         stud: u32,
         why: String,
     },
+    /// A resistance spot as built, for the rules between spots ([`crate::weld_spot_rules`]): no text of its own.
+    SpotLaid(Box<SpotLaid>),
+    /// A standard's rule on pitch, edge distance or flange width the weld's spots do not keep (W47).
+    SpotRule(SpotRule),
     /// A fusion weld clicked on the top sheet alone joins it to the next one; `part` lies against that
     /// one's far side and is not welded.
     SheetNotWelded {
@@ -894,6 +902,7 @@ impl WeldNotice {
             Self::PlugGap { gap } => Some(format!("The part below lies {gap:.2} mm under the hole: the gap is not filled.")),
             Self::SpotLeftOut { spot, why } => Some(format!("Spot {spot} is left out: {why}.")),
             Self::StudLeftOut { stud, why } => Some(format!("Stud {stud} is left out: {why}.")),
+            Self::SpotRule(rule) => Some(rule.text()),
             Self::SpotJoinsNothing { count } => Some(format!(
                 "{count} spot(s) find no sheet under them within {STACK_REACH:.0} mm: each is drawn as its mark on this sheet only and joins nothing. Bring the sheets together, or pick a face of the sheet below too."
             )),
@@ -16081,7 +16090,10 @@ fn each_spot(
             Ok(one) if matches!(one.notices.as_slice(), [WeldNotice::SpotJoinsNothing { .. }]) => marks.extend(one.bodies),
             Ok(one) => {
                 built.bodies.extend(one.bodies);
-                for notice in one.notices {
+                for mut notice in one.notices {
+                    if let WeldNotice::SpotLaid(laid) = &mut notice {
+                        laid.spot = spot;
+                    }
                     if !matches!(notice, WeldNotice::SheetNotWelded { .. } | WeldNotice::SizeReduced { .. } | WeldNotice::FayingSize { .. })
                         || !built.notices.contains(&notice)
                     {
@@ -16155,6 +16167,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                     Err(e) => return Err(e),
                 };
                 let sheets: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
+                let names = || order.iter().map(|&i| parts[i].0.to_owned()).collect();
                 match on {
                     SpotOn::Exact { site, notices } => {
                         let style = spot_look(s).style().within(d, site.room);
@@ -16173,6 +16186,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                 Ok(built)
             };
             each_spot(&places, parts, &mut built, lay)?;
+            crate::weld_spot_rules::tell(&mut built.notices);
         }
         Heat::Fusion(shape) => {
             let lay = |place: SpotPlace| -> Result<BuiltWeld> {

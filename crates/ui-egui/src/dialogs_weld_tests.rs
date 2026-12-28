@@ -1801,6 +1801,150 @@ fn refusals_that_name_a_part_are_told_in_the_user_s_language_h117() {
     }
 }
 
+/// H117: what the commands behind the weld dialogs refuse (Weld-on Parts, library, certificates, import, export) is told in every
+/// language it has, each text as itself; without the command's name, with a reason inside another; another command's is left alone.
+#[test]
+fn a_weld_command_s_refusals_are_told_in_the_user_s_language_h117() {
+    crate::i18n::install();
+    let [german, english] = ["de", "en"].map(solidcraft_ui_text::Locale::for_language);
+    let hole = "the hole is 9.00 mm wide, and the part covers only 8.00 mm";
+    let shown = "das Loch ist 9.00 mm breit, und das Teil deckt nur 8.00 mm ab";
+    assert_eq!(said::refused(&format!("invalid parameters for `weld.part.place`: {hole}"), german).as_deref(), Some(shown));
+    assert_eq!(said::refused(&format!("invalid parameters for `weld.part.place`: {hole}"), english), None);
+    assert_eq!(said::refused(&format!("invalid parameters for `solid.box`: {hole}"), german), None);
+    let file = "invalid parameters for `weld.library.import`: nothing was imported: certificate 2 is there twice";
+    assert_eq!(said::refused(file, german).as_deref(), Some("nichts wurde importiert: die Bescheinigung 2 ist doppelt vorhanden"));
+    let library = "your weld library weld-library.json: another SolidCraft is changing it now; try again";
+    assert_eq!(
+        said::refused(library, german).as_deref(),
+        Some("Ihre Schweißbibliothek weld-library.json: ein anderes SolidCraft ändert sie gerade; erneut versuchen")
+    );
+    let mut texts = Vec::new();
+    solidcraft_ui_text::each_english_message(|id, text| {
+        if id.starts_with("ui.weld.command.") {
+            texts.push((id.to_owned(), text.to_owned()));
+        }
+    });
+    assert_eq!(texts.len(), 99);
+    for (id, text) in &texts {
+        let names = text.split('{').skip(1).filter_map(|part| part.split_once('}').map(|(name, _)| name));
+        let values: Vec<(&str, &str)> = names.map(|name| (name, "1.5 mm")).collect();
+        let words = english.format(id, &values);
+        for language in ["de", "ko", "ar", "he", "ja", "vi", "zh"].map(solidcraft_ui_text::Locale::for_language) {
+            assert_eq!(said::by_command(&words, language), Some(language.format(id, &values)), "{id}");
+        }
+    }
+}
+
+/// H76: the builder's sentences without a kind of their own are found by their English words. Each English text is the
+/// builder's still, piece by piece between its values, so one reworded there and not here is found; each is told in every
+/// language it has; and a length keeps its unit.
+#[test]
+fn the_builder_s_sentences_are_told_in_the_user_s_language_h76() {
+    fn sources(dir: &std::path::Path, all: &mut String) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, all);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.to_string_lossy().ends_with("tests.rs") {
+                // (a text goes on past a line's end after a backslash)
+                let text = std::fs::read_to_string(&path).unwrap().replace("\r\n", "\n");
+                let mut lines = text.split("\\\n");
+                all.push_str(lines.next().unwrap_or_default());
+                lines.for_each(|line| all.push_str(line.trim_start()));
+            }
+        }
+    }
+    crate::i18n::install();
+    let mut builder = String::new();
+    sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../feature-weld/src"), &mut builder);
+    let builder = builder.replace("centre to centre", "center to center").replace("modelled", "modeled");
+    // (of tubes the builder says "walls" where it says "plates" of plates; the root gaps of a face that drifts have a text of their own)
+    let builder = builder.replace("{what}", "plates").replace("{gaps}", "");
+    let side = |side: &str, opposite: &str| builder.replace("{side}", side).replace("{opposite}", opposite).to_lowercase();
+    let builder = [side("arrow side", "other side"), side("other side", "arrow side")];
+    let mut texts = Vec::new();
+    solidcraft_ui_text::each_english_message(|id, text| {
+        if id.starts_with("ui.weld.notice.said_") {
+            texts.push((id.to_owned(), text.to_owned()));
+        }
+    });
+    assert!(texts.len() > 90, "{}", texts.len());
+    let languages = ["de", "ko", "ar", "he", "ja", "vi", "zh"].map(solidcraft_ui_text::Locale::for_language);
+    let english = solidcraft_ui_text::Locale::for_language("en");
+    for (id, text) in &texts {
+        let own: Vec<&str> = text.split('{').map(|part| part.split_once('}').map_or(part, |(_, own)| own)).collect();
+        for piece in own.iter().flat_map(|own| own.split(": ")).flat_map(|own| own.split(". ")) {
+            let piece = piece.trim().trim_end_matches('.').to_lowercase();
+            assert!(piece.len() < 8 || builder.iter().any(|b| b.contains(&piece)), "{id}: the builder says no more: {piece}");
+        }
+        let names = text.split('{').skip(1).filter_map(|part| part.split_once('}').map(|(name, _)| name));
+        let values: Vec<(&str, &str)> =
+            names.map(|name| (name, if name == "said" { "The plates reach 1 mm into each other." } else { "1.5 mm" })).collect();
+        let words = english.format(id, &values);
+        assert_eq!(said::told(&words, english), words);
+        for language in languages {
+            let shown = said::said(&words, language).unwrap_or_else(|| panic!("{id} is not told: {words}"));
+            let own = !values.iter().any(|(name, _)| *name == "said");
+            assert!(shown != words && !shown.contains('{') && (!own || shown == language.format(id, &values)), "{id}: {shown}");
+        }
+    }
+    let [.., japanese, _, _] = languages;
+    // two sentences, the second a side's; and a reason inside another text
+    let shown = said::told("On the arrow side: The plates reach 1 mm into each other. The other side's has the size asked.", japanese);
+    assert_eq!(shown, "矢の側: 板どうしが 1 mm 食い込んでいます。 反対側のビードは指定したサイズです。");
+    let shown = said::told("Spot 2 is left out: the spot's line misses sheet 3.", japanese);
+    assert_eq!(shown, "スポット 2 は省かれました: スポットの線が板 3 を通りません。");
+    // a refusal behind the words every one of its kind begins with, and a side by its English name (H81)
+    let shown = said::told("the weld's picks do not say where it goes: no joint found between the two parts picked", japanese);
+    assert_eq!(shown, "溶接の選択からは位置が決まりません: 選択した 2 つの部品の間に継手が見つかりません");
+    assert_eq!(said::told("inside", japanese), "内側");
+    // a plain one, and the engine's own reason why a weld was not copied along (H95)
+    let shown = said::told(
+        "All around: the foot's ends are flush with the part it stands on, so nothing is welded round them; a bead lies along each side.",
+        japanese,
+    );
+    assert_eq!(shown, "全周: 足元の端は載っている部品と面一なので、端は回して溶接されません。ビードは両側に沿って置かれます。");
+    let why = "Pattern1 had failed and works again, so it is not known whether the weld on its copies was deleted; add it there where it is missing";
+    let shown = said::told(why, japanese);
+    assert_eq!(
+        shown,
+        "Pattern1 は失敗していましたが、再び機能しています。コピーの溶接が削除されたのかどうか分かりません。ないところには追加してください"
+    );
+    assert_eq!(said::told(why, solidcraft_ui_text::Locale::for_language("en")), why);
+    // one with a full stop of its own (H86)
+    let shown = said::told(
+        "The bead could not be made in one piece round the sharp corners: each side of the section has a bead of its own, which ends at the corner.",
+        japanese,
+    );
+    assert_eq!(shown, "鋭い角を回る一体のビードを作れませんでした。断面の各辺に、角で終わる別々のビードがあります。");
+    // a sentence without a text leaves all of them in English
+    let unknown = "The plates reach 1 mm into each other. Nobody has worded this one.";
+    assert_eq!(said::told(unknown, japanese), unknown);
+}
+
+/// W47: spot 2 holds the size at 2 mm and the panel's own line says how near its edge it lies: the rule's notice of
+/// that spot is left out beside it, in an inch design too, and is back once a size is typed or another spot holds it.
+#[test]
+fn a_spot_near_an_edge_is_told_once_w47() {
+    use solidcraft_engine::doc::weld_build::{Held, Short, SpotRule, WeldNotice as Built};
+    let rule = Built::SpotRule(SpotRule::Edge { spot: 2, found: Short { is: 1.0, least: 2.5 }, metal: Default::default() });
+    for unit in [("mm", 1.0), ("in", 25.4)] {
+        let mut state = WeldDialog::default();
+        state.panel.pick_type(WeldType::Spot);
+        state.panel.unit = (unit.0.into(), unit.1);
+        state.panel.size.d = "2".into();
+        state.panel.spot_proposed = Some("2".into());
+        state.panel.built = std::sync::Arc::from([rule.clone()]);
+        state.notes = vec!["another".into(), solidcraft_engine::weld_beads::in_unit(&rule.text().unwrap(), unit.0, unit.1)];
+        for (spot, d, told) in [(2, "2", 1), (1, "2", 2), (2, "3", 2)] {
+            state.panel.spot_held = Some(Held { proposed: 6.12, spot, room: 1.0 });
+            state.panel.size.d = d.into();
+            assert_eq!(notes(&state).len(), told, "{unit:?}, spot {spot}, {d}");
+        }
+    }
+}
+
 /// B25-U2: a resistance seam's nugget and its depth reach weld.create, the depth typed in % as the
 /// fraction kept (30 % is 0.3, none typed half); on sheets that cannot take it only its marks do.
 #[test]

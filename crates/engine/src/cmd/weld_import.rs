@@ -128,7 +128,7 @@ fn import_points(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .map(|gone| {
             let weld = &s.doc.welds[gone.weld];
-            WeldImportMissing { external_id: gone.external_id, id: weld.id, number: format!("W{}", weld.number) }
+            WeldImportMissing { external_id: gone.external_id, id: weld.id, number: format!("W{}", weld.number), label: weld.label.clone() }
         })
         .collect();
     let mut updated = Vec::with_capacity(updates.len());

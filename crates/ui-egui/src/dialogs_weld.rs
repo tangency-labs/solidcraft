@@ -1746,7 +1746,12 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             let rereads = built.groove.is_some_and(|g| flare_named(g) && g != state.panel.groove_name())
                 && built.groove != state.panel.read_groove
                 && !(state.editing.is_some() && state.panel.read_groove.is_none());
-            show_preview(state, if rereads { built.beads.or_else(|_| Ok(Default::default())) } else { built.beads });
+            // (what the sheets are made of is the design's: the rules between spots go by it, W47)
+            let beads = built.beads.map(|preview| app.session.preview_by_metal(preview, &built.from.1));
+            show_preview(state, if rereads { beads.or_else(|_| Ok(Default::default())) } else { beads });
+            // (the other welds' spots are the session's: the builder knows of this weld alone, W47)
+            let near = state.jobs.last.as_ref().and_then(|last| app.session.spots_beside_told(state.editing, &last.0, &last.2.notices, &last.1));
+            state.notes.extend(near.map(|near| whole_mm(&app.session.weld_text(&near))));
             // no other side on these parts: the arrow side, said where another was chosen (pg2 W2, B16-U1)
             // (picks changed since: theirs is still to be read, and a side chosen for them is kept)
             if built.joint.picks == joint_key(state, &items) {
@@ -4269,7 +4274,22 @@ fn in_language(state: &WeldDialog, note: String, language: solidcraft_ui_text::L
 /// ([`solidcraft_feature_weld::weld_symbol_by_hand::SymbolByHand::note`]).
 fn notes(state: &WeldDialog) -> Vec<String> {
     let set = crate::weld_panel::symbol::by_hand_sent(&state.panel);
-    state.notes.iter().map(|note| in_language(state, set.note(note), solidcraft_ui_text::locale())).collect()
+    let twice = told_as_held(&state.panel);
+    state
+        .notes
+        .iter()
+        .filter(|note| twice.as_ref() != Some(*note))
+        .map(|note| in_language(state, set.note(note), solidcraft_ui_text::locale()))
+        .collect()
+}
+
+/// The builder's notice that a spot lies too near an edge (W47), where the panel's line on the size that spot
+/// holds ([`WeldPanelState::held_spot`]) says how near already.
+fn told_as_held(panel: &WeldPanelState) -> Option<String> {
+    use solidcraft_engine::doc::weld_build::WeldNotice as Built;
+    let spot = u32::try_from(panel.held_spot()?.spot).ok()?;
+    let told = panel.built.iter().find(|n| matches!(n, Built::SpotRule(rule) if rule.near_edge() == Some(spot)))?;
+    Some(solidcraft_engine::weld_beads::in_unit(&told.text()?, &panel.unit.0, panel.unit.1))
 }
 
 /// The weld symbol's editor, in its own window while it is open.

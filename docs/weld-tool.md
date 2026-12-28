@@ -192,6 +192,16 @@ on a sketch). Optional `spans` contains
 accepting length expressions). Pitch is centre to centre. Chain and staggered lengths are on the symbol.
 Use the Pattern tool to repeat spot welds.
 
+Resistance spots on steel are checked against the pitch, edge distance and flange width the
+standards ask: ISO/DIS 14373:2013 (a draft) in ISO documents, AWS C1.1M/C1.1:2012 Table 1 in AWS
+ones, with the draft's edge distance. What falls short is told as a notice; no weld is refused or
+changed. The pitch is also checked between the spots of two welds on a common sheet, as imported
+points are. The material of the sheets decides: stainless steel and aluminium are checked in AWS
+documents (C1.1 Tables 15 and 10); in ISO ones, and for other materials or sheets of two metals, the
+weld says that its spots are not checked. A sheet with no material counts as steel. One whose own
+material has a name that tells no metal, or two, is not checked. Not checked either: thicknesses outside the standard, and
+the edge distance on stainless steel in AWS documents, for which Table 15 has no value; the weld says so.
+
 Manufacturing data, all optional and saved only when set: `position` (ISO 6947
 main position `PA`–`PK`), `quality` (`ISO 5817`, `ISO 10042`, `ISO 13919-1` or
 `ISO 13919-2` with level `B`, `C` or `D`, e.g. `"ISO 5817-C"`), `wps`, `ndt`

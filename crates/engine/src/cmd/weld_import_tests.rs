@@ -58,6 +58,70 @@ fn a_file_becomes_one_built_spot_weld_a_row_in_one_undo_step() {
     assert_eq!(sources(&s).len(), 3);
 }
 
+/// W47: every row is a weld of its own, its pitch checked against the others': on 1 mm sheets ISO/DIS 14373 asks
+/// 16 t = 16 mm. 15 apart both are told, by each other's number; 25 from the next is far enough. Out of the
+/// design's welds (suppressed) a spot asks nothing.
+#[test]
+fn spots_of_two_welds_too_near_each_other_are_told_w47() {
+    let mut s = sheets();
+    import(&mut s, "x_mm,y_mm,z_mm,diameter_mm\n25,40,3,5\n40,40,3,5\n65,40,3,5\n", json!({})).unwrap();
+    let told = |s: &mut Session| -> Vec<Vec<String>> {
+        let status = s.execute("weld.status", &json!({})).unwrap();
+        let notices = |w: &Value| w["notices"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect::<Vec<_>>();
+        status["welds"].as_array().unwrap().iter().map(|w| notices(w).into_iter().filter(|n| n.contains("centre to centre")).collect()).collect()
+    };
+    let [first, second, third]: [Vec<String>; 3] = told(&mut s).try_into().unwrap();
+    for (told, other) in [(first, "W2"), (second, "W1")] {
+        let [told] = told.as_slice() else { panic!("{told:?}") };
+        assert!(["15.00 mm", "16.00 mm", format!("spot 1 of {other}").as_str()].iter().all(|part| told.contains(part)), "{told}");
+    }
+    // (the pitch counts for the weld's grade, W69)
+    let status = s.execute("weld.status", &json!({})).unwrap();
+    let graded: Vec<_> = status["welds"].as_array().unwrap().iter().map(|w| w["grade"].as_str().unwrap()).collect();
+    assert_eq!(graded[..2], ["notice", "notice"], "{status}");
+    assert!(third.is_empty(), "{third:?}");
+    let id = s.doc.welds[1].id;
+    s.execute("weld.suppress", &json!({"ids": [id], "suppressed": true})).unwrap();
+    assert!(told(&mut s).iter().all(Vec::is_empty));
+}
+
+/// W47: the same spots, 15 and 25 apart, on 1 mm sheets of stainless steel. ISO/DIS 14373 is for low-carbon steel: the
+/// welds say that they are not checked, which is no fault of theirs, and no steel rule is told. AWS C1.1 Table 15 asks
+/// 14.3 mm at 0.86 and 15.9 at 1.02: at 1 mm the larger, and the pitch is told by it. It has no edge distance: told too.
+#[test]
+fn spots_on_stainless_steel_are_not_told_the_rule_for_steel_w47() {
+    let mut s = sheets();
+    import(&mut s, "x_mm,y_mm,z_mm,diameter_mm\n25,40,3,5\n40,40,3,5\n65,40,3,5\n", json!({})).unwrap();
+    s.execute("material.assign", &json!({"bodies": ["Inner", "Middle", "Outer"], "material": "Stainless Steel"})).unwrap();
+    let told = |s: &mut Session| -> Vec<(String, String)> {
+        let status = s.execute("weld.status", &json!({})).unwrap();
+        let words = |w: &Value| w["notices"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+        status["welds"].as_array().unwrap().iter().map(|w| (w["grade"].as_str().unwrap().to_owned(), words(w))).collect()
+    };
+    for (grade, words) in told(&mut s) {
+        assert!(grade == "ok" && words.contains("not checked") && words.contains("stainless steel"), "{grade}: {words}");
+        assert!(!words.contains("centre to centre"), "{words}");
+    }
+    // the Weld panel's preview says the same
+    let (mut settings, world) = (s.doc.welds[0].settings.clone(), s.world_state().unwrap());
+    let preview = crate::weld_beads::build_weld_preview_saving(&mut settings, &world).unwrap();
+    assert!(preview.notes.iter().all(|note| !note.contains("not checked")), "the builder knows no materials: {:?}", preview.notes);
+    let preview = s.preview_by_metal(preview, &world);
+    assert!(preview.notes.iter().any(|note| note.contains("not checked")), "{:?}", preview.notes);
+
+    for weld in &mut s.doc_mut().welds {
+        weld.settings.symbol_standard = "aws_a2_4_2020".into();
+    }
+    let [first, second, third]: [(String, String); 3] = told(&mut s).try_into().unwrap();
+    for (grade, words) in [first, second] {
+        assert_eq!(grade, "notice", "{words}");
+        for part in ["15.00 mm", "15.90 mm", "stainless steel sheets", "Table 15", "edge distance of the spots is not checked"] {
+            assert!(words.contains(part), "no {part}: {words}");
+        }
+    }
+    assert!(third.0 == "ok" && !third.1.contains("centre to centre") && third.1.contains("edge distance of the spots is not checked"), "{third:?}");
+}
+
 #[test]
 fn one_failing_row_imports_nothing_unless_partial_is_asked_for() {
     let mut s = sheets();
@@ -122,6 +186,10 @@ fn a_row_of_a_labelled_weld_tells_its_label_w898() {
         assert_eq!((&named["id"], &named["number"], &named["label"]), (&json!(first), &json!("W1"), &json!("Rib")), "{how}");
         assert!(other["number"] == "W2" && other.get("label").is_none(), "{how}: {other}");
     }
+    // a file without its row: the weld is told as missing, by its label too
+    let rest = THREE.replace("SP001,25,40,3,5\n", "");
+    let reply = import(&mut s, &rest, json!({"duplicates": "skip"})).unwrap();
+    assert_eq!(reply["missing"], json!([{"external_id": "SP001", "id": first, "number": "W1", "label": "Rib"}]));
 }
 
 #[test]

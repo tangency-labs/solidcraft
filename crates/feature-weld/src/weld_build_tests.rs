@@ -20422,7 +20422,7 @@ fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
     let top = face_at(&upper, UP, [0.0, 0.0, 3.0]);
     let area = vec![face("lower", face_at(&lower, UP, [0.0; 3]), [0.0; 3])];
     for (weld_type, process, size, kind, points) in [
-        ("spot", None, ("d", 5.0), "point", vec![[2.0, 3.0, 3.0], [-8.0, -6.0, 3.0]]),
+        ("spot", None, ("d", 5.0), "point", vec![[2.0, 3.0, 3.0], [-12.0, -6.0, 3.0]]),
         ("spot", Some("23"), ("d", 4.0), "point", vec![[-10.0, 0.0, 3.0], [10.0, 0.0, 3.0]]),
         ("seam", None, ("w", 5.0), "line", vec![[-10.0, 0.0, 3.0], [0.0, 0.0, 3.0], [5.0, 5.0, 3.0]]),
     ] {
@@ -20441,7 +20441,7 @@ fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
             .filter_map(|n| match n {
                 WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lower" => Some(*gap),
                 // the seam's path turns a corner, told as before; the spots' places (pg2-4)
-                WeldNotice::Seam(_) | WeldNotice::Sections { .. } => None,
+                WeldNotice::Seam(_) | WeldNotice::Sections { .. } | WeldNotice::SpotLaid(_) => None,
                 n => panic!("{weld_type} {process:?}: {n:?}"),
             })
             .collect();
@@ -20592,7 +20592,7 @@ fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
     let bracket = block([-20.0, -20.0, -6.0], [20.0, 20.0, -5.0]);
     let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
     for (process, look, size) in [(None, "marks_ball", 5.0), (None, "marks", 5.0), (Some("23"), "marks", 4.0)] {
-        let points = [[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]];
+        let points = [[2.0, 3.0, 2.5], [-12.0, -6.0, 2.5]];
         let picks = points.iter().map(|&p| face("upper", top, p)).collect();
         let s = saved("spot", &[("d", size)], vec![("point", picks)], |s| {
             s.process = process.map(Into::into);
@@ -20601,7 +20601,8 @@ fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
         let with =
             build_weld(&s, &[("lower", &lower), ("upper", &upper), ("bracket", &bracket)]).unwrap_or_else(|e| panic!("{process:?} {look}: {e}"));
         // (the spots' places alone, for the panel's Instances to skip: pg2-4)
-        assert!(with.notices.iter().all(|n| matches!(n, WeldNotice::Sections { .. })), "{process:?} {look}: {:?}", with.notices);
+        let told = with.notices.iter().find(|n| !matches!(n, WeldNotice::Sections { .. } | WeldNotice::SpotLaid(_)));
+        assert!(told.is_none(), "{process:?} {look}: {told:?}");
         let without = built(&s, &[("lower", &lower), ("upper", &upper)]);
         assert_eq!(with.bodies.len(), without.len(), "{process:?} {look}");
         for (a, b) in with.bodies.iter().zip(&without) {
@@ -20631,7 +20632,7 @@ fn a_spot_through_a_sheet_thicker_than_the_stack_s_reach_builds() {
         let mut got = build(&lower, process, &one);
         // (the size its symbol gives, no text)
         got.notices.retain(|n| !matches!(n, WeldNotice::FayingSize { .. }));
-        assert!(got.notices.iter().all(|n| matches!(n, WeldNotice::Sections { .. })), "{process:?}: {:?}", got.notices);
+        assert!(got.notices.iter().all(|n| matches!(n, WeldNotice::Sections { .. } | WeldNotice::SpotLaid(_))), "{process:?}: {:?}", got.notices);
         let foot = got.bodies.iter().map(|b| b.exact_bounds().unwrap().min.z).fold(f64::INFINITY, f64::min);
         assert!(if process == Some("52") { (foot - 6.0).abs() < 1e-3 } else { foot < 1e-6 }, "{process:?}: down to {foot}");
         let both = build(&lower, process, &two).bodies;
@@ -20670,7 +20671,7 @@ fn a_spot_under_a_tilted_sheet_touching_it_is_exact_and_tells_the_tilt() {
         });
     let got = build_weld(&s, &[("lower", &lower), ("upper", &tilted)]).unwrap();
     // (less the spot's place, for the panel's Instances to skip: pg2-4)
-    let fit: Vec<&WeldNotice> = got.notices.iter().filter(|n| !matches!(n, WeldNotice::Sections { .. })).collect();
+    let fit: Vec<&WeldNotice> = got.notices.iter().filter(|n| !matches!(n, WeldNotice::Sections { .. } | WeldNotice::SpotLaid(_))).collect();
     assert_eq!(fit.len(), 2, "{:?}", got.notices);
     for n in fit {
         let WeldNotice::FitUp { part, notice: SpotNotice::Tilted { angle, .. }, .. } = n else {
@@ -27580,6 +27581,213 @@ fn the_symbol_s_number_is_the_number_built_in_mm_and_in_inches_w574() {
         }
     }
     none_off(&off);
+}
+
+/// The spot weld rules (W47) told of spots of `d` at `at` on part `Up` of `parts`, whose top is at z 3.
+fn spot_rules_told(parts: &[(&str, &Body)], at: &[[f64; 2]], d: f64, edit: fn(&mut WeldSettings)) -> Vec<super::SpotRule> {
+    let picks = at.iter().map(|&[x, y]| [x, y, 3.0]).map(|p| face("Up", face_at(parts[1].1, UP, p), p)).collect();
+    let got = build_weld(&saved("spot", &[("d", d)], vec![("point", picks)], edit), parts).unwrap_or_else(|e| panic!("{at:?}: {e}"));
+    got.notices.iter().filter_map(|n| if let WeldNotice::SpotRule(rule) = n { Some(*rule) } else { None }).collect()
+}
+
+/// Whether `found` is `is` where `least` is asked.
+fn is_short(found: super::Short, is: f64, least: f64) -> bool {
+    (found.is - is).abs() < 1e-6 && (found.least - least).abs() < 1e-6
+}
+
+const ISO: fn(&mut WeldSettings) = |_| {};
+const AWS: fn(&mut WeldSettings) = |s| s.symbol_standard = "aws_a2_4_2020".into();
+
+/// W47: spots of 5 on two 1.5 mm sheets. ISO/DIS 14373 asks a pitch of 16 x 1.5 = 24 and 1.25 x 5 = 6.25 to the edge:
+/// 20 and 6 are told, 24 and 6.25 are not. AWS C1.1 Table 1 asks 27 (from 1.40 to 1.52 mm). Aluminium (ISO
+/// 10042) has no such rule here and says so, once, on parts of any material; an ultrasonic spot has none.
+#[test]
+fn spots_too_near_each_other_or_an_edge_are_told_w47() {
+    use super::SpotRule::{Edge, Pitch};
+    let (lower, upper) = (block([0.0, 0.0, 0.0], [80.0, 60.0, 1.5]), block([0.0, 0.0, 1.5], [80.0, 60.0, 3.0]));
+    let parts = [("Lo", &lower), ("Up", &upper)];
+    let near = [[20.0, 30.0], [40.0, 30.0], [64.0, 6.0]];
+    let told = spot_rules_told(&parts, &near, 5.0, ISO);
+    assert!(
+        matches!(told[..], [Pitch { spots: [1, 2], found, aws: false, .. }, Edge { spot: 3, found: edge, .. }]
+            if is_short(found, 20.0, 24.0) && is_short(edge, 6.0, 6.25)),
+        "{told:?}"
+    );
+    let said = WeldNotice::SpotRule(told[0]).text().unwrap();
+    assert!(["20.00 mm", "24.00 mm", "a draft standard"].iter().all(|part| said.contains(part)), "{said}");
+    let told = spot_rules_told(&parts, &near, 5.0, AWS);
+    assert!(matches!(told[..], [Pitch { spots: [1, 2], found, aws: true, .. }, Edge { spot: 3, .. }] if is_short(found, 20.0, 27.0)), "{told:?}");
+    assert!(spot_rules_told(&parts, &[[20.0, 30.0], [44.0, 30.0], [64.0, 6.25]], 5.0, ISO).is_empty());
+    let told = spot_rules_told(&parts, &near, 5.0, |s| s.quality = Some("ISO 10042-C".into()));
+    assert_eq!(told, [super::SpotRule::Unchecked { metal: super::Metal::Aluminium }]);
+    let said = WeldNotice::SpotRule(told[0]).text().unwrap();
+    assert!(said.contains("not checked") && said.contains("aluminium"), "{said}");
+    let picks = near.map(|[x, y]| [x, y, 3.0]).map(|p| face("Up", face_at(&upper, UP, p), p)).to_vec();
+    let s = saved("spot", &[("d", 5.0)], vec![("point", picks)], |s| s.quality = Some("ISO 10042-C".into()));
+    let built = build_weld(&s, &parts).unwrap().notices;
+    assert!(super::spots_told_by_metal(&built, |_| Some(super::Metal::Steel)).is_none(), "{built:?}");
+    assert!(spot_rules_told(&parts, &near, 5.0, |s| s.process = Some("41".into())).is_empty());
+    // the user's own tolerance: 2 mm nearer an edge is near enough
+    let told = spot_rules_told(&parts, &near, 5.0, |s| {
+        s.tolerances.insert("toe".into(), 2.0);
+    });
+    assert!(matches!(told[..], [Pitch { .. }]), "{told:?}");
+    // three sheets: AWS C1.1 page 46 asks 30 % more than two, 1.3 x 27 = 35.1
+    let base = block([0.0, 0.0, -1.5], [80.0, 60.0, 0.0]);
+    let apart = [[20.0, 30.0], [50.0, 30.0]];
+    let told = spot_rules_told(&[("Lo", &lower), ("Up", &upper), ("Base", &base)], &apart, 5.0, AWS);
+    assert!(matches!(told[..], [Pitch { found, aws: true, three: true, .. }] if is_short(found, 30.0, 35.1)), "{told:?}");
+    assert!(spot_rules_told(&parts, &apart, 5.0, AWS).is_empty());
+}
+
+/// W47: a channel of 1.5 mm, its two flanges 12 clear of each other, each welded to a sheet of its own. The two spots
+/// at one place on it are 15 apart, one over the other, where 24 is asked along a sheet: nothing told, in one weld or two.
+/// A third 20 along the lower flange is too near the first there.
+#[test]
+fn spots_on_two_flanges_over_each_other_are_not_near_w47() {
+    let channel = block_less([0.0, 0.0, 1.5], [100.0, 40.0, 16.5], [-1.0, 1.5, 3.0], [101.0, 41.0, 15.0]);
+    let (low, high) = (block([0.0, 0.0, 0.0], [100.0, 60.0, 1.5]), block([0.0, 0.0, 16.5], [100.0, 60.0, 18.0]));
+    let parts = [("Low", &low), ("Channel", &channel), ("High", &high)];
+    let told = |at: &[[f64; 3]]| {
+        let picks = at.iter().map(|&p| face("Channel", face_at(&channel, UP, p), p)).collect();
+        build_weld(&saved("spot", &[("d", 5.0)], vec![("point", picks)], |_| {}), &parts).unwrap_or_else(|e| panic!("{at:?}: {e}")).notices
+    };
+    let (on_low, on_high, along) = ([40.0, 20.0, 3.0], [40.0, 20.0, 15.0], [60.0, 20.0, 3.0]);
+    let rules =
+        |all: &[WeldNotice]| all.iter().filter_map(|n| if let WeldNotice::SpotRule(rule) = n { Some(*rule) } else { None }).collect::<Vec<_>>();
+    let both = told(&[on_low, on_high]);
+    assert_eq!(super::spots_laid(&both).len(), 2, "{both:?}");
+    assert!(rules(&both).is_empty(), "{both:?}");
+    let first = super::spots_laid(&told(&[on_low]));
+    assert!(super::spots_too_near(&first, &told(&[on_high]), |_| None).is_none());
+    assert!(super::spots_too_near(&first, &told(&[along]), |_| None).is_some());
+    let three = rules(&told(&[on_low, on_high, along]));
+    assert!(matches!(three[..], [super::SpotRule::Pitch { spots: [1, 3], found, .. }] if is_short(found, 20.0, 24.0)), "{three:?}");
+}
+
+/// W47: a bend's line is no edge of a sheet. An angle 1.5 thick, bent 3 inside, its flange flat from y 4.5 to 30: a spot of 5
+/// at y 8.5 lies 4 from the bend and 21.5 from the edge, where 6.25 is asked: nothing told.
+#[test]
+fn a_spot_near_a_bend_is_not_near_an_edge_w47() {
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [0.0, a[0], a[1]], end: [0.0, b[0], b[1]] };
+    let arc = |radius: f64, way: f64, reference: [f64; 3]| Curve::Arc {
+        center: [0.0, 4.5, 6.0],
+        axis: [way, 0.0, 0.0],
+        reference,
+        radius,
+        start: 0.0,
+        end: std::f64::consts::FRAC_PI_2,
+    };
+    let section = [
+        l([4.5, 1.5], [30.0, 1.5]),
+        l([30.0, 1.5], [30.0, 3.0]),
+        l([30.0, 3.0], [4.5, 3.0]),
+        arc(3.0, -1.0, [0.0, 0.0, -1.0]),
+        l([1.5, 6.0], [1.5, 30.0]),
+        l([1.5, 30.0], [0.0, 30.0]),
+        l([0.0, 30.0], [0.0, 6.0]),
+        arc(4.5, 1.0, [0.0, -1.0, 0.0]),
+    ];
+    let angle = profiles::extrude_curves(&section, [1.0, 0.0, 0.0], 80.0, true).unwrap();
+    let under = block([0.0, -20.0, 0.0], [80.0, 60.0, 1.5]);
+    let told = spot_rules_told(&[("Lo", &under), ("Up", &angle)], &[[40.0, 8.5]], 5.0, ISO);
+    assert!(told.is_empty(), "{told:?}");
+}
+
+/// W47: the width of the flat under a spot, 1.5 mm sheets. A lap 9 wide, spot in the middle: d 4 asks 10 and is told
+/// that alone (4.5 to each edge is the same fault), d 3.5 asks 8.75. A bore 10 in from the edge: 10 wide there, 10.5
+/// asked for d 4.2. An angle's flange, 14 wide with a 1.5 web: 12.5 from the web, 12.75 asked for d 5.1; AWS C1.1
+/// takes the 14 that touch and asks 16, and the 6.25 to the web is under 1.25 d = 6.375.
+#[test]
+fn a_flange_too_narrow_for_its_spot_is_told_w47() {
+    use super::SpotRule::{Edge, Flange};
+    let upper = block([0.0, 0.0, 1.5], [80.0, 60.0, 3.0]);
+    let lap = block([0.0, -10.0, 0.0], [80.0, 9.0, 1.5]);
+    let parts = [("Lo", &lap), ("Up", &upper)];
+    for (edit, least) in [(ISO, 10.0), (AWS, 16.0)] {
+        let told = spot_rules_told(&parts, &[[40.0, 4.5]], 4.0, edit);
+        assert!(matches!(told[..], [Flange { spot: 1, found, .. }] if is_short(found, 9.0, least)), "{told:?}");
+    }
+    assert!(spot_rules_told(&parts, &[[40.0, 4.5]], 3.5, ISO).is_empty());
+
+    let under = block([0.0, -20.0, 0.0], [80.0, 60.0, 1.5]);
+    let bore = solidcraft_kernel::cylinder([40.0, 20.0, 1.0].into(), UP.into(), 10.0, 3.0).unwrap();
+    let bored = solidcraft_kernel::boolean(&upper, &bore, BoolOp::Cut).unwrap().unwrap();
+    let told = spot_rules_told(&[("Lo", &under), ("Up", &bored)], &[[40.0, 4.6]], 4.2, ISO);
+    assert!(matches!(told[..], [Flange { spot: 1, found, .. }] if is_short(found, 10.0, 10.5)), "{told:?}");
+
+    let angle = block_less([0.0, 0.0, 1.5], [80.0, 14.0, 30.0], [-1.0, 1.5, 3.0], [81.0, 15.0, 31.0]);
+    let parts = [("Lo", &under), ("Up", &angle)];
+    let told = spot_rules_told(&parts, &[[40.0, 7.75]], 5.1, ISO);
+    assert!(matches!(told[..], [Flange { spot: 1, found, aws: false, .. }] if is_short(found, 12.5, 12.75)), "{told:?}");
+    let told = spot_rules_told(&parts, &[[40.0, 7.75]], 5.1, AWS);
+    assert!(
+        matches!(told[..], [Edge { spot: 1, found: edge, .. }, Flange { spot: 1, found, aws: true, .. }]
+            if is_short(edge, 6.25, 6.375) && is_short(found, 14.0, 16.0)),
+        "{told:?}"
+    );
+}
+
+/// W47: spots of 4.5 on two sheets 1.02 thick, 16 apart, a third 6 from the edge. AWS C1.1 asks a pitch of 19.0 on
+/// steel (Table 1), 15.9 on stainless steel (Table 15) and 19.0 on aluminium, with 6.4 to the edge (Table 10); on
+/// steel the edge distance is 1.25 x 4.5 = 5.625. ISO/DIS 14373 asks 16 x 1.02 = 16.32 on steel and is for no other
+/// metal; for copper, or a stainless sheet on a steel one, there is no rule. Table 15 has no edge distance, and the weld
+/// says so. Sheets of no material count as steel.
+#[test]
+fn a_spot_s_rules_go_by_what_its_sheets_are_made_of_w47() {
+    use super::Metal::{Aluminium, Other, Stainless, Steel};
+    use super::SpotRule::{Edge, NoEdgeRule, Pitch, Unchecked};
+    let (lower, upper) = (block([0.0, 0.0, 0.0], [80.0, 60.0, 1.02]), block([0.0, 0.0, 1.02], [80.0, 60.0, 2.04]));
+    let parts = [("Lo", &lower), ("Up", &upper)];
+    let picks = [[20.0, 30.0], [36.0, 30.0], [64.0, 6.0]].map(|[x, y]| [x, y, 2.04]);
+    let picks = picks.map(|p| face("Up", face_at(&upper, UP, p), p)).to_vec();
+    let told = |edit: fn(&mut WeldSettings), of: [Option<super::Metal>; 2]| {
+        let built = build_weld(&saved("spot", &[("d", 4.5)], vec![("point", picks.clone())], edit), &parts).unwrap().notices;
+        let by_metal = super::spots_told_by_metal(&built, |part| of[usize::from(part == "Up")]);
+        assert_eq!(by_metal.is_none(), of == [None; 2] || of == [Some(Steel); 2], "{of:?}: as the builder told it, or told anew");
+        let rules = |n: WeldNotice| if let WeldNotice::SpotRule(rule) = n { Some(rule) } else { None };
+        by_metal.unwrap_or(built).into_iter().filter_map(rules).collect::<Vec<_>>()
+    };
+    for (edit, least) in [(ISO, 16.32), (AWS, 19.0)] {
+        for of in [[None; 2], [Some(Steel); 2]] {
+            let told = told(edit, of);
+            assert!(matches!(told[..], [Pitch { spots: [1, 2], found, metal: Steel, .. }] if is_short(found, 16.0, least)), "{told:?}");
+        }
+    }
+    assert_eq!(told(AWS, [Some(Stainless); 2]), [NoEdgeRule]);
+    let aluminium = told(AWS, [Some(Aluminium); 2]);
+    assert!(
+        matches!(aluminium[..], [Pitch { spots: [1, 2], found, .. }, Edge { spot: 3, found: edge, .. }]
+            if is_short(found, 16.0, 19.0) && is_short(edge, 6.0, 6.4)),
+        "{aluminium:?}"
+    );
+    let said = aluminium.iter().filter_map(|rule| WeldNotice::SpotRule(*rule).text()).collect::<Vec<_>>();
+    assert!(said.iter().all(|said| said.contains("aluminium") && said.contains("Table 10") && !said.contains("steel")), "{said:?}");
+    // (a sheet of no material goes by the one that has one)
+    assert_eq!(told(ISO, [None, Some(Stainless)]), [Unchecked { metal: Stainless }]);
+    assert_eq!(told(AWS, [Some(Steel), Some(Stainless)]), [Unchecked { metal: Other }]);
+    assert_eq!(told(AWS, [Some(Other); 2]), [Unchecked { metal: Other }]);
+}
+
+/// W47: spots at 20, 40 and 50, each clicked after the others and built alone: the pitch is told as the weld built
+/// whole tells it, once, by the numbers of the nearest two.
+#[test]
+fn a_spot_clicked_near_another_is_told_as_the_whole_weld_w47() {
+    let (lower, upper) = (block([0.0, 0.0, 0.0], [80.0, 60.0, 1.5]), block([0.0, 0.0, 1.5], [80.0, 60.0, 3.0]));
+    let top = face_at(&upper, UP, [40.0, 30.0, 3.0]);
+    let spots = |at: &[f64]| saved("spot", &[("d", 5.0)], vec![("point", at.iter().map(|&x| face("Up", top, [x, 30.0, 3.0])).collect())], |_| {});
+    let told = |s: &WeldSettings| build_weld(s, &[("Lo", &lower), ("Up", &upper)]).unwrap().notices;
+    let rules = |all: &[WeldNotice]| -> Vec<WeldNotice> { all.iter().filter(|n| matches!(n, WeldNotice::SpotRule(_))).cloned().collect() };
+    let mut shown = told(&spots(&[20.0]));
+    for (count, pair) in [(1, [1, 2]), (2, [2, 3])] {
+        let at = [20.0, 40.0, 50.0];
+        let (before, now) = (spots(&at[..count]), spots(&at[..=count]));
+        let alone = told(&super::spots_added(&before, &now).expect("one spot added"));
+        assert!(rules(&alone).is_empty());
+        shown = super::spots_told_together(&shown, &alone, count);
+        assert_eq!(rules(&shown), rules(&told(&now)));
+        assert!(matches!(rules(&shown)[..], [WeldNotice::SpotRule(super::SpotRule::Pitch { spots, .. })] if spots == pair), "{shown:?}");
+    }
 }
 
 /// B25-U4, U5: what the panel reads under a spot or a seam. 4 on 6 mm: two sheets, 5 x root 4 = 10

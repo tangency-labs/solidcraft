@@ -16,6 +16,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
+mod spots_between;
+
 pub use cad_geom::strip::{Strips, dome, strips};
 
 mod places_told;
@@ -845,7 +847,7 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
         over: built.over.clone(),
         name: built.name.clone(),
         beads: Ok(beads),
-        notices: built.notices.clone(),
+        notices: spots_between::carried(&built.notices, &m),
         failed: built.failed.clone(),
         course,
         region: Some(region),
@@ -1379,7 +1381,14 @@ pub fn build_weld_preview_adding(
             None => sections.push((run, more)),
         }
     }
-    let notices = shown.notices.iter().chain(added.notices.iter()).cloned().collect();
+    // the rules between spots (W47) told anew over all of them
+    let before = last.and_then(|(before, ..)| before.picks.get("point")).map_or(0, Vec::len);
+    let notices = solidcraft_doc::weld_build::spots_told_together(&shown.notices, &added.notices, before);
+    let rules = spots_between::rules;
+    let apart = [rules(&shown.notices), rules(&added.notices)].concat();
+    notes.retain(|n| !apart.contains(n));
+    notes.extend(rules(&notices));
+    let notices = notices.into();
     Ok(WeldPreview { beads: shown.beads.iter().cloned().chain(added.beads).collect(), notes, notices, sections, ..WeldPreview::default() })
 }
 

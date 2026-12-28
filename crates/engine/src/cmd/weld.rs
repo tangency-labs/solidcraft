@@ -85,10 +85,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("id?: one weld's identity (else every weld) → welds: [{id, number, label?, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, members?: [{part, found}], notices?, size?, fits_mm?, part?, faces?, last_good_shape?: true when its bead on show is its last good shape, drawn in the error colour}], each weld found again by its picks' names on the parts as they are now; members: the parts a built weld joins, found: not picked, its bead lies on it; notices: a built weld's builder's words about it (a gap bridged, a leg cut short); nothing saved"),
     CommandSpec::new("weld.next", "Next Weld", crate::checked!("weld.next", next))
         .icon("chevron_right").noundo().doc_only().read_only().contract(&STEP).output(output_schema_for::<WeldStepped>)
-        .params("id?: weld graphic identity to step from (left out: the first weld) → id, number, place, count: the weld after it in the design's order, after the last the first; reads only. Started in the app it steps from the selected weld, selects the one it finds and frames its bead"),
+        .params("id?: weld graphic identity to step from (left out: the first weld) → id, number, label?, place, count: the weld after it in the design's order, after the last the first; reads only. Started in the app it steps from the selected weld, selects the one it finds and frames its bead"),
     CommandSpec::new("weld.previous", "Previous Weld", crate::checked!("weld.previous", previous))
         .icon("chevron_right").noundo().doc_only().read_only().contract(&STEP).output(output_schema_for::<WeldStepped>)
-        .params("id?: weld graphic identity to step from (left out: the last weld) → id, number, place, count: the weld before it in the design's order, before the first the last; reads only. Started in the app it steps from the selected weld, selects the one it finds and frames its bead"),
+        .params("id?: weld graphic identity to step from (left out: the last weld) → id, number, label?, place, count: the weld before it in the design's order, before the first the last; reads only. Started in the app it steps from the selected weld, selects the one it finds and frames its bead"),
     CommandSpec::new("weld.symbol.place", "Move Weld Symbol", crate::checked!("weld.symbol.place", symbol_place))
         .icon("move").contract(&SYMBOL_PLACE).output(output_schema_for::<WeldSymbolPlaced>)
         .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first; with?: [weld graphic identities] of welds with the same symbol, whose arrows then start from this weld's symbol (its own identity among them: one symbol with an arrow to each of its spots), []: each its own symbol again → id, offset?, along?, with?"),
@@ -823,7 +823,10 @@ pub(super) fn create_parsed(
             return Err(bad(CMD, s.weld_text(&why)));
         } else {
             // the builder's words in the design's unit (item 18)
-            let (beads, told, notices) = crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, s.weld_text(&why)))?;
+            let (beads, mut told, notices) =
+                crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, s.weld_text(&why)))?;
+            s.spot_notes_by_metal(&mut told, &notices, &state);
+            let told = solidcraft_feature_weld::weld_grade::words_that_count(told, &notices, s.doc.weld_execution_class);
             (placed, notes) = (Some((state.clone(), beads, notices)), told.iter().map(|n| s.weld_text(n)).collect());
         }
         // saved with their names, so a later move or edit of the parts finds them (SY20: a moved
@@ -990,7 +993,8 @@ fn step(s: &Session, p: &Value, cmd: &str, back: bool) -> Result<Value> {
         None => 0,
     };
     let weld = welds.get(at).ok_or_else(|| bad(cmd, "the design has no welds"))?;
-    serde_json::to_value(WeldStepped { id: weld.id, number: format!("W{}", weld.number), place: at + 1, count, param_warnings: Vec::new() })
+    let (number, label) = (format!("W{}", weld.number), weld.label.clone());
+    serde_json::to_value(WeldStepped { id: weld.id, number, label, place: at + 1, count, param_warnings: Vec::new() })
         .map_err(|e| bad(cmd, e.to_string()))
 }
 /// Where the design's welds stand with their parts as they are now (T80): each found again by its
@@ -1137,6 +1141,8 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                         (entry.status, entry.why) = (WeldStatusKind::Failed, alone.text());
                         entry.members.clear();
                     }
+                    // (what the sheets are made of may have changed since they were welded, W47)
+                    let notices = s.spots_by_metal(&notices, &state).unwrap_or(notices);
                     entry.notices = solidcraft_doc::weld_build::in_words(&notices);
                     entry.notices.extend(spots_aside.remove(&w.id));
                     entry.notices.extend(on_another.remove(&w.id));

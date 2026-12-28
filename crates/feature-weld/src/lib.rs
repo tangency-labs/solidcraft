@@ -42,6 +42,7 @@ mod weld_repeat;
 mod weld_rolled;
 pub mod weld_seam;
 pub mod weld_spot;
+pub mod weld_spot_rules;
 pub mod weld_stake;
 pub mod weld_standard_unknown;
 pub mod weld_stud;

@@ -113,6 +113,9 @@ pub struct WeldImportMissing {
     pub id: u64,
     /// That weld's visible number, W1, W2, etc.
     pub number: String,
+    /// The label shown in place of the number, where the weld has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// One row left out, with why.
