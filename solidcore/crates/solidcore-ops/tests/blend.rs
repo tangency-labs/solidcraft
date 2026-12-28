@@ -27709,7 +27709,7 @@ fn issue_34106_plate_edge_round_overflows_consistently_past_thickness() {
             let taken = before - volume(&b);
             let expected = exact_removed_volume(width, r);
             assert!(
-                (taken - expected).abs() < 1e-4,
+                (taken - expected).abs() < 1e-8,
                 "width={width} r={r}: taken={taken:.9} expected={expected:.9} diff={:.3e}",
                 taken - expected
             );
