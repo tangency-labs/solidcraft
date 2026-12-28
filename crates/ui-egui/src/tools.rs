@@ -13,12 +13,27 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[|| {
-    Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
-        command: "inspect.undercuts",
-        reason: "it only reads a body and returns a report, called with its parameters",
-    })
-}];
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.clash_review.save_check",
+            reason: "checks every body with the values given and saves what it found",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.clash_review.set",
+            reason: "takes both parts and the decision as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.undercuts",
+            reason: "it only reads a body and returns a report, called with its parameters",
+        })
+    },
+];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
@@ -1108,7 +1123,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             let d = (p1 - a).normalized().ok_or("the edge's end must differ from its middle")?;
             let corner = a + d * (p1 - a).len() + d.perp() * (p[2].0 - a).dot(d.perp());
             let anchor = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             json!({"anchor": anchor, "direction": [d.x, d.y], "corner": xy(&(corner, None))})
@@ -1119,7 +1134,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             // body-vertex snap goes as itself, so the centre is held there. A second click
             // snapped to a point keeps the circle on that point (#3099).
             let center = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             let mut v = json!({"center": center, "radius": d(0, 1)});
@@ -1138,7 +1153,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             // them with a Coincident the sketch shows (#7299); a midpoint, on-curve, crossing or
             // body-vertex snap goes as itself, so the centre is held there.
             let center = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             match crate::sketch_dims::locked_value(app, t, "Sweep") {
@@ -1165,7 +1180,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
         // there (#4691, #15387); a snap to an existing point goes as its place, where `connect`
         // joins them.
         "sketch.point" => match &p[0].1 {
-            Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!({"point": id}),
+            Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!({"point": id}),
             _ => json!({"point": xy(&p[0])}),
         },
         _ => return Err(format!("drawing {} is not supported", t.cmd)),
