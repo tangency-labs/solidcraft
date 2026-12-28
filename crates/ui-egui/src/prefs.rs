@@ -4699,6 +4699,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !HOME_FIT_SIZE.contains(&p.navigation.home_fit_size) {
         p.navigation.home_fit_size = Prefs::default().navigation.home_fit_size;
     }
+    if !accepted::drag_arrow_scale(&p) {
+        p.drag_arrow_scale = Prefs::default().drag_arrow_scale;
+    }
     if !accepted::constraint_glyph_scale(&p) {
         p.constraint_glyph_scale = Prefs::default().constraint_glyph_scale;
     }
@@ -5117,6 +5120,9 @@ fn prepare_preferences(
     }
     if !HOME_FIT_SIZE.contains(&new.navigation.home_fit_size) {
         return Err("`home_fit_size` must be 0.1…1".into());
+    }
+    if !accepted::drag_arrow_scale(&new) {
+        return Err("`drag_arrow_scale` must be 1…2".into());
     }
     if !accepted::constraint_glyph_scale(&new) {
         return Err("`constraint_glyph_scale` must be 1…3".into());
@@ -8608,6 +8614,7 @@ mod tests {
             ("joint_rotation_fine", json!(0.2), PAGE_TOOLS),
             ("drive_joints_ghost", json!(false), PAGE_TOOLS),
             ("measure_axis_distances", json!(false), PAGE_TOOLS),
+            ("drag_arrow_scale", json!(2.0), PAGE_TOOLS),
             ("network_locations", json!(true), PAGE_GENERAL),
             ("network_hosts", json!(["files.studio"]), PAGE_GENERAL),
             ("nav_bridge_enabled", json!(true), PAGE_MOUSE3D),
@@ -15801,6 +15808,20 @@ mod tests {
         }
         assert_eq!(app.preferences.constraint_glyph_scale, 2.0, "a refused value changes nothing");
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
+    }
+
+    /// Drag arrows keep their size unless a larger one is chosen (#38924); `ui.prefs` takes only
+    /// the offered range, and a hand-edited file out of it reads as the default.
+    #[test]
+    fn drag_arrow_size_defaults_to_the_old_size_and_stays_in_range() {
+        assert_eq!(Prefs::default().drag_arrow_scale, 1.0);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"drag_arrow_scale": 1.5})).unwrap();
+        for bad in [0.5, 2.5, -1.0] {
+            assert!(set(&mut app, &json!({"drag_arrow_scale": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.drag_arrow_scale, 1.5, "a refused value changes nothing");
+        assert_eq!(migrate(lenient(&json!({"drag_arrow_scale": 40.0}))).drag_arrow_scale, 1.0);
     }
 
     /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom

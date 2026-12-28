@@ -158,6 +158,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.drag_arrow_size"));
+            ui_kit::settings_form(ui, label_width, |ui| {
+                setting::drag_arrow_scale(app, ui).backing_on_hover_text(tr!(app, "prefs.drag_arrow_size_note"));
+            });
         });
     });
 }

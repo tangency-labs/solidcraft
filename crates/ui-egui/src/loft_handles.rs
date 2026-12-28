@@ -991,6 +991,12 @@ fn write_dot(d: &mut Dialog, shown: &Shown, c: usize, k: usize, stored: &mut Opt
 
 /// The arrows at the first and the last section: strength and angle, and their drags.
 fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, shown: &Shown, held: &mut bool) {
+    let ctx = ui.ctx().clone();
+    // Where a press takes the grip of an arrow with its tip at `at`.
+    let grip = |id: egui::Id, at: Pos2| {
+        let area = |scale: f32| egui::Rect::from_center_size(at, egui::Vec2::splat((GRIP + 4.0) * scale));
+        area(crate::motion::reach_scale(&ctx, id, crate::motion::Reach::Area(area(1.0)), crate::canvas::arrow_scale(&ctx)))
+    };
     let t = Tokens::get();
     let [strength_ink, strength_hot] = [t.manipulator, t.accent];
     let [angle_ink, angle_hot] = crate::canvas::second_inks();
@@ -1026,9 +1032,10 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let mut s_hot = false;
         if strength_ok {
             // Strength: dragged along its own line.
-            let srect = egui::Rect::from_center_size(st, vec2(GRIP + 4.0, GRIP + 4.0));
+            let sid = egui::Id::unique(("sc_loft_strength", e));
+            let srect = grip(sid, st);
             d.loft_shape.grips.push(srect);
-            let sr = crate::motion::handle(ui, srect, egui::Id::unique(("sc_loft_strength", e)), egui::Sense::click_and_drag());
+            let sr = crate::motion::handle(ui, srect, sid, egui::Sense::click_and_drag());
             let s_dragging = sr.dragged_by(egui::PointerButton::Primary);
             s_hot = sr.hovered() || s_dragging;
             let sr = if s_dragging { sr } else { sr.backing_on_hover_text(tr!("ui.loft_strength_tip")) };
@@ -1068,9 +1075,10 @@ fn arrows(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialo
         let mut angle_now = angle;
         let mut a_hot = false;
         if angle_ok {
-            let arect = egui::Rect::from_center_size(at, vec2(GRIP + 4.0, GRIP + 4.0));
+            let aid = egui::Id::unique(("sc_loft_angle", e));
+            let arect = grip(aid, at);
             d.loft_shape.grips.push(arect);
-            let ar = crate::motion::handle(ui, arect, egui::Id::unique(("sc_loft_angle", e)), egui::Sense::click_and_drag());
+            let ar = crate::motion::handle(ui, arect, aid, egui::Sense::click_and_drag());
             let a_dragging = ar.dragged_by(egui::PointerButton::Primary);
             let ar = if a_dragging { ar } else { ar.backing_on_hover_text(tr!("ui.loft_angle_tip")) };
             if Menu::context_items(&ar, &[reset_item(angle != 0.0)]).is_some() {

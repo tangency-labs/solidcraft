@@ -85,7 +85,104 @@ pub fn grab<T: Clone + Send + Sync + 'static>(ui: &Ui, id: Id, r: &Response, at_
 /// [`primary_only`], so only the primary button drags it. Every handle a drag moves (tool arrows,
 /// gizmos, placement markers, spline and value-box grips) is made here.
 pub fn handle(ui: &Ui, rect: egui::Rect, id: Id, sense: egui::Sense) -> Response {
+    if rect.is_positive() {
+        with_reaches(ui.ctx(), |r| r.note(id, Reach::Area(rect), false));
+    }
     primary_only(ui.interact(rect, id, sense))
+}
+
+/// Where a press takes a handle of the usual size.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Reach {
+    Area(egui::Rect),
+    /// An arrow: `stem` points either side of its line, and `tip` points each way from its tip.
+    Arrow {
+        from: Pos2,
+        to: Pos2,
+        stem: f32,
+        tip: f32,
+    },
+}
+
+impl Reach {
+    pub(crate) fn contains(self, p: Pos2) -> bool {
+        match self {
+            Self::Area(r) => r.contains(p),
+            Self::Arrow { from, to, stem, tip } => {
+                crate::canvas::to_segment(p, from, to) <= stem || egui::Rect::from_center_size(to, Vec2::splat(2.0 * tip)).contains(p)
+            }
+        }
+    }
+
+    /// How far `p` is from the arrow's line, or from the middle of the area.
+    fn away(self, p: Pos2) -> f32 {
+        match self {
+            Self::Area(r) => crate::canvas::to_segment(p, r.center(), r.center()),
+            Self::Arrow { from, to, .. } => crate::canvas::to_segment(p, from, to),
+        }
+    }
+
+    /// The rectangle round the reach when it is `scale` times as wide.
+    fn bounds(self, scale: f32) -> egui::Rect {
+        match self {
+            Self::Area(r) => egui::Rect::from_center_size(r.center(), r.size() * scale),
+            Self::Arrow { from, to, stem, tip } => {
+                egui::Rect::from_two_pos(from, to).expand(stem * scale).union(egui::Rect::from_center_size(to, Vec2::splat(2.0 * tip * scale)))
+            }
+        }
+    }
+}
+
+/// The handles of a window's last pass and of the one being drawn.
+#[derive(Clone, Default)]
+struct Reaches {
+    pass: u64,
+    last: Vec<(Id, Reach)>,
+    now: Vec<(Id, Reach)>,
+}
+
+impl Reaches {
+    fn note(&mut self, id: Id, reach: Reach, replace: bool) {
+        match self.now.iter_mut().find(|(i, _)| *i == id) {
+            Some(known) if replace => known.1 = reach,
+            Some(_) => {}
+            None => self.now.push((id, reach)),
+        }
+    }
+}
+
+fn with_reaches<R>(ctx: &Context, f: impl FnOnce(&mut Reaches) -> R) -> R {
+    let pass = ctx.cumulative_pass_nr();
+    let key = Id::unique("sc_handle_reaches").with(ctx.viewport_id());
+    ctx.data_mut(|d| {
+        let r = d.get_temp_mut_or_default::<Reaches>(key);
+        if r.pass != pass {
+            let shown = std::mem::take(&mut r.now);
+            r.last = if r.pass.wrapping_add(1) == pass { shown } else { Vec::new() };
+            r.pass = pass;
+        }
+        f(r)
+    })
+}
+
+/// How much larger than `usual` the handle `id` is to be taken now, when its handles are drawn at
+/// `scale` (#38924): `scale`, but 1 where the larger reach would take a press from the handle that
+/// is under the pointer. That is one whose usual reach holds the pointer, or an arrow nearer to
+/// it. With no pointer in the view yet (a finger's first touch), it is 1 beside any other handle.
+pub(crate) fn reach_scale(ctx: &Context, id: Id, usual: Reach, scale: f32) -> f32 {
+    let others = with_reaches(ctx, |r| {
+        r.note(id, usual, true);
+        if scale > 1.0 { r.last.iter().filter(|(i, _)| *i != id).map(|(_, reach)| *reach).collect() } else { Vec::new() }
+    });
+    if ctx.is_being_dragged(id) {
+        return scale;
+    }
+    let taken = match ctx.input(|i| i.pointer.hover_pos()) {
+        Some(p) if usual.contains(p) => false,
+        Some(p) => others.iter().any(|o| o.contains(p) || (matches!(o, Reach::Arrow { .. }) && o.away(p) < usual.away(p))),
+        None => others.iter().any(|o| o.bounds(scale).intersects(usual.bounds(scale))),
+    };
+    if taken { 1.0 } else { scale }
 }
 
 /// `r` with any drag by a button other than the primary one taken out: such a drag never starts,
