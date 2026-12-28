@@ -473,7 +473,7 @@ fn checkbox_response(ui: &mut egui::Ui, label: &str, on: bool, help: Option<&str
     let painter = ui
         .painter()
         .with_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(rect.min, egui::pos2(square.left() - t.space_6, rect.bottom()))));
-    painter.galley(egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley, t.form_ink);
+    painter.galley(egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), galley.size()).min, galley, t.form_ink);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), on, label));
     (rect, response.backing_on_hover_text(help.unwrap_or(label)))
 }
