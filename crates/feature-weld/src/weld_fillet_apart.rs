@@ -393,10 +393,11 @@ fn bead(
             if trim && reach <= MARK_HEIGHT && cut_to - cut_from < length - zone {
                 return stretches(parts, joint, length, [cut_from, cut_to], legs, options, settings, level);
             }
-            // the face ends `before + reach` from C: a part that thick at its edge, the legs grown
-            // by the gap as these were
-            let fits = crate::weld_fillet::aws_edge_leg(before + reach) - (size - legs);
-            return Err(FilletRefusal::LegPastFace { part, legs: size, fits: (fits > zone && fits < legs).then_some(fits) });
+            // the face ends `before + reach` from C: legs up to there fit, grown by the gap as these were
+            // (B41-5: 1.6 mm less was laid, AWS's for a lap's edge, though the full legs build); one that
+            // ends at the root holds no leg (legs of 0.00 mm were laid, a weld of no metal: B28-4, B34-1)
+            let fits = before + reach - (size - legs);
+            return Err(FilletRefusal::LegPastFace { part, legs: size, fits: (fits > MARK_HEIGHT && fits < legs).then_some(fits) });
         }
     }
 

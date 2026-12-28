@@ -11,9 +11,9 @@ use cad_geom::vector::clamped_acos;
 use std::cell::{Cell, RefCell};
 
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::EdgeCurve;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::End;
+use solidcraft_kernel::{EdgeCurve, PointClass};
 
 use crate::stock::{Face, Part, Rim};
 use crate::surf::Surf;
@@ -185,6 +185,8 @@ pub(crate) enum Flaw {
     Surface(&'static str),
     /// The root lies this far (mm) off its seat.
     OffSeat(f64),
+    /// Nothing lies under the root ([`Tracer::open_under`]).
+    NoSeat,
     /// The two faces run into each other: their opening angle (degrees).
     Flat(f64),
     /// The named leg cannot be laid.
@@ -206,6 +208,7 @@ impl std::fmt::Display for Flaw {
             Flaw::NoPoint => write!(f, "the root has no direction there"),
             Flaw::Surface(which) => write!(f, "the {which} face is not flat, round, conical, a ball's or an elbow's"),
             Flaw::OffSeat(gap) => write!(f, "the root lies {gap:.3} mm off its seat (more than {OFF_SEAT} mm)"),
+            Flaw::NoSeat => write!(f, "nothing of the part under it lies there (an opening in it, or past its end)"),
             Flaw::Flat(open) => write!(f, "the two faces open to {open:.1} degrees, too flat on each other for a fillet's two sides"),
             Flaw::NoLeg(which) => write!(f, "the {which} leg finds no face to lie on"),
             Flaw::Cut(which, long) => write!(f, "a sharp edge of its part cuts the {which} leg to {long:.3} mm (under {THIN} mm)"),
@@ -654,6 +657,116 @@ impl<'a> Tracer<'a> {
         out
     }
 
+    /// The stretches of the root between the parameters `a` and `b` with nothing under them: over a
+    /// slot or a hole in its seat, or past the seat's end (B14-7: a bead was laid in the air there).
+    /// Read at `steps` steps and closed in on: where the root lies on its seat's face, the seat leg's
+    /// line leaves the face once more than it comes onto it. The kernel is asked once a stretch, half
+    /// way along it: there the root may lie beside the face on a part flush with it.
+    /// A round seat is asked otherwise ([`Tracer::open_round`]).
+    pub(crate) fn open_under(&self, [a, b]: [f64; 2], steps: usize) -> Vec<[f64; 2]> {
+        let data = self.seat.face(self.seat_face);
+        let (Some(seat @ Surf::Plane { normal, .. }), Some(wall)) = (data.surf, self.wall.face(self.wall_face).surf) else {
+            return self.open_round([a, b], steps);
+        };
+        let leg = |t: f64| {
+            let (r, tan) = (self.curve.point(t)?, self.curve.tangent(t)?);
+            Some((r, tan, sides(&wall, &seat, r, tan)?.3))
+        };
+        let off = |t: f64| {
+            let Some((r, tan, toward)) = leg(t) else { return false };
+            let mut hits = Vec::new();
+            for rim in &data.rims {
+                rim.crossings(r, tan, &mut hits);
+            }
+            hits.iter().filter(|x| lean(**x - r, toward) > ON_RIM).count() % 2 == 0
+        };
+        // the parameter where the root leaves its seat, from one on it to one off it
+        let edge = |mut on: f64, mut away: f64| {
+            for _ in 0..48 {
+                let mid = 0.5 * (on + away);
+                if off(mid) { away = mid } else { on = mid }
+            }
+            away
+        };
+        let mut bare: Vec<[f64; 2]> = Vec::new();
+        let (mut before, mut from) = (a, off(a).then_some(a));
+        for k in 1..=steps {
+            let t = if k == steps { b } else { a + (b - a) * k as f64 / steps as f64 };
+            match (from, off(t)) {
+                (None, true) => from = Some(edge(before, t)),
+                (Some(start), false) => {
+                    bare.push([start, edge(t, before)]);
+                    from = None;
+                }
+                _ => {}
+            }
+            before = t;
+        }
+        bare.extend(from.map(|start| [start, b]));
+        bare.retain(|[from, to]| {
+            leg(0.5 * (from + to)).is_some_and(|(r, _, toward)| {
+                let under = r + toward * PROBE - normal * (OFF_SEAT + INTO);
+                matches!(self.seat.body.classify_point(under), Ok(PointClass::Outside)) && !self.others.iter().any(|other| other.holds(under))
+            })
+        });
+        bare
+    }
+
+    /// [`Tracer::open_under`] on a round seat (a branch over an open joint of its run, B46-7). A
+    /// section's line over it closes on itself, so its crossings tell nothing: the kernel is asked, at
+    /// the steps near an edge of the seat, the only places where the root can leave it.
+    fn open_round(&self, [a, b]: [f64; 2], steps: usize) -> Vec<[f64; 2]> {
+        let at = |k: usize| if k == steps { b } else { a + (b - a) * k as f64 / steps as f64 };
+        let data = self.seat.face(self.seat_face);
+        // (within two steps; an edge bows off the points read along it by under an eighth of their spacing)
+        let step = 2.0 * (b - a) * self.pace / steps as f64 + OFF_SEAT;
+        let near = |p: Vec3| {
+            data.rims.iter().any(|rim| rim.points().windows(2).any(|w| p.dist_to_segment(w[0], w[1]) <= step + 0.125 * (w[1] - w[0]).len()))
+        };
+        // (a part that cannot be asked is taken to lie there)
+        let on =
+            |body: &solidcraft_kernel::Body, points: &[Vec3]| body.points_within_faces(points, OFF_SEAT).ok().filter(|on| on.len() == points.len());
+        let own = |points: &[Vec3]| on(self.seat.body, points).unwrap_or_else(|| vec![true; points.len()]);
+        let lies = |p: Vec3| self.others.iter().any(|other| other.boxed(p) && on(&other.body, &[p]).is_none_or(|on| on.first() == Some(&true)));
+        let mut places: Vec<(f64, Vec3, bool)> = (0..=steps).filter_map(|k| self.curve.point(at(k)).map(|p| (at(k), p, near(p)))).collect();
+        if let Some(first) = places.first_mut() {
+            first.2 = true;
+        }
+        let edges: Vec<Vec3> = places.iter().filter(|(.., near)| *near).map(|(_, p, _)| *p).collect();
+        let mut on_seat = own(&edges).into_iter();
+        // (off its seat the root may come onto another part anywhere, or leave it: asked at every step until it is back on
+        // the seat, past an edge of that. A pipe across an open joint from the seat got no bead, W673)
+        let (mut asked, mut away): (Vec<(f64, bool)>, bool) = (Vec::new(), false);
+        for (t, p, near) in places {
+            if near {
+                away = !on_seat.next().unwrap_or(true);
+            }
+            if near || away {
+                asked.push((t, !away || lies(p)));
+            }
+        }
+        let mut bare = Vec::new();
+        let mut from = asked.first().is_some_and(|(_, on)| !on).then_some(a);
+        for pair in asked.windows(2) {
+            let &[(mut lo, was), (mut hi, is)] = pair else { continue };
+            if was == is {
+                continue;
+            }
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                let on = self.curve.point(mid).is_some_and(|p| own(&[p]).first() == Some(&true) || lies(p));
+                if on == was { lo = mid } else { hi = mid }
+            }
+            if is {
+                bare.extend(from.take().map(|start| [start, lo]));
+            } else {
+                from = Some(hi);
+            }
+        }
+        bare.extend(from.map(|start| [start, b]));
+        bare
+    }
+
     /// The part a section's seat leg lies on: the seat (0), or one of the parts it may lie over.
     pub(crate) fn seat_of(&self, on: usize) -> &Part<'a> {
         on.checked_sub(1).and_then(|k| self.over.get(k)).map_or(&self.seat, |over| &over.part)
@@ -1076,6 +1189,9 @@ impl<'a> Tracer<'a> {
         let over = |which: usize| self.openings.borrow().iter().any(|&([from, to], leg)| leg == which && t > from && t < to);
         self.running.set([over(0), over(1)]);
         let Some((at, tan, beyond)) = self.guide(t) else { return Err(Flaw::NoPoint) };
+        if !beyond && self.bare.iter().any(|[from, to]| t >= *from && t <= *to) {
+            return Err(Flaw::NoSeat);
+        }
         let wall_surf = self.wall.face(self.wall_face).surf.ok_or(Flaw::Surface("wall"))?;
         let seat_surf = self.seat.face(self.seat_face).surf.ok_or(Flaw::Surface("seat"))?;
         let gap = seat_surf.off(at).abs();

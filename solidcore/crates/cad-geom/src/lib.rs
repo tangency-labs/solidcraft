@@ -70,6 +70,8 @@ pub mod rigid;
 pub mod ring;
 pub mod ring_section;
 pub mod rolling_circle;
+pub mod round_form;
+pub mod rounded_line;
 pub mod run;
 pub mod section_axes;
 pub mod section_path;

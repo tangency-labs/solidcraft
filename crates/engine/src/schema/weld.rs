@@ -1761,7 +1761,9 @@ pub struct WeldStatusEntry {
     /// faces meet at `degrees`, outside `least` to `most` of `source`, built all the same;
     /// row_past_joint: `built` of the `saved` intermittent lengths fit on joint `joint`, `length`
     /// mm long; around_ends_flush: all around a foot flush with its part's ends, a bead along each
-    /// side only; convex_built_flat: a convex face the kernel cannot prove on the joint, built flat;
+    /// side only; around_sides_flush: all around a foot with `sides` sides that have no corner, the
+    /// bead round the others; around_not_built: the bead all around does not build (`why`), beads on
+    /// the sides that do; convex_built_flat: a convex face the kernel cannot prove on the joint, built flat;
     /// stops_past_fillet_angle: round a tube on a tube joint `joint`'s bead stops where the faces
     /// open past `degrees`, per `source`, and a groove weld is needed beyond;
     /// stops_where_leg_leaves_face: round a tube on a tube joint `joint`'s bead stops where a leg

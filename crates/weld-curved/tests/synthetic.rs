@@ -115,6 +115,25 @@ fn a_post_on_a_plate_gets_its_ring() {
     assert!(!inside(AT + Vec3::new(18.5, 0.0, 1.0)) && !inside(AT + Vec3::new(20.0, 0.0, -0.5)) && !inside(AT + Vec3::new(22.5, 0.0, 2.5)));
 }
 
+/// A slot 8 mm wide in the plate, from under the post out past the ring (B14-7): the ring stops at
+/// the slot's two walls. It was laid on in the air over the slot. Round the post the slot takes
+/// 2 asin(4 / 19) of the turn.
+#[test]
+fn a_ring_stops_at_a_slot_under_it() {
+    let (post, plate) = post_on_plate();
+    let slot = solidcraft_kernel::box_solid(AT + Vec3::new(10.0, -4.0, -20.0), AT + Vec3::new(40.0, 4.0, 5.0)).expect("a slot");
+    let plate = made(solidcraft_kernel::boolean(&plate, &slot, BoolOp::Cut));
+    let beads = weld("post over a slot", &post, 19.0, &plate, Size { legs: [4.0, 4.0], finish: Finish::Flat });
+    let total = sound("post over a slot", &beads);
+    let open = 2.0 * cad_geom::det::asin(4.0 / 19.0);
+    let want = (2.0 * PI - open) * (19.0 + 4.0 / 3.0) * 8.0;
+    assert!((total - want).abs() < 1e-3 * want, "{total} against {want}");
+    let bare: f64 = beads.iter().flatten().map(|b| b.stats.bare).sum();
+    assert!((bare - 19.0 * open).abs() < 0.01, "{bare} mm of root over the slot");
+    let inside = |p: Vec3| beads.iter().flatten().flat_map(|b| &b.bodies).any(|b| matches!(b.classify_point(p), Ok(PointClass::Inside)));
+    assert!(!inside(AT + Vec3::new(20.0, 0.0, 1.0)) && inside(AT + Vec3::new(-20.0, 0.0, 1.0)));
+}
+
 /// A 40 mm tube with a 3 mm wall laid across the ring cuts it off at its outer skin: the bead
 /// under its wall goes, and so does the bead in its hollow. Two stretches are left.
 #[test]

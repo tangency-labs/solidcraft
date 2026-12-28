@@ -357,11 +357,34 @@ fn bores(lines: &[Line]) -> Vec<bool> {
         .collect()
 }
 
+/// Whether the round face `wall` of `body` closes on itself as a tube's bore does: seen from its
+/// axis, somewhere along it from the root at `p`, the wall stands all the way round.
+fn goes_round(body: &Body, wall: BraceWall, p: [f64; 3]) -> bool {
+    const WAYS: u32 = 12;
+    let p = Vec3::from(p);
+    let out = wall.radial(p);
+    let Some([x, y]) = cad_geom::space_points::spoke(out, wall.axis) else { return false };
+    let at = |along: f64| arr(p - out + wall.axis * along);
+    let met = |from: [f64; 3], way: Vec3| {
+        body.face_hits_by_ray(from, arr(way)).is_ok_and(|hits| hits.iter().any(|h| (h.distance - wall.radius).abs() <= TOUCH))
+    };
+    // (from just off a square foot to well past a slanted one, whose far wall starts higher up)
+    std::iter::once(1.0).chain((1..=16).map(|k| 0.5 * wall.radius * f64::from(k))).flat_map(|h| [h, -h]).any(|along| {
+        (0..WAYS).all(|k| {
+            // (off the quarters, where a round's halves meet)
+            let (s, c) = (std::f64::consts::TAU * (f64::from(k) + 0.3) / f64::from(WAYS)).det_sin_cos();
+            met(at(along), x * c + y * s)
+        })
+    })
+}
+
 // A support can see just a sliver of the inside of a tube, with the
 // rest of the rim on another member. The centre of that support's
 // footprint then says nothing about which skin the sliver belongs to.
 // Match the two opposed skins on the same part across support changes.
-// A concave saddle alone is not evidence of a bore.
+// A concave saddle alone is not evidence of a bore, nor is the inside
+// of a bent sheet, an arc web or a split pipe: that skin is open, and
+// a weld all around the part goes on along it.
 fn exterior_bores(parts: &[&Body], lines: &[Line]) -> Vec<bool> {
     // Round a slanted hole the beads of the far side lie towards the footprint's middle too.
     let mut hidden: Vec<bool> = bores(lines)
@@ -383,11 +406,14 @@ fn exterior_bores(parts: &[&Body], lines: &[Line]) -> Vec<bool> {
             Some((line.rest, wall, facing))
         })
         .collect();
-    for (flag, skin) in hidden.iter_mut().zip(&walls) {
+    for ((flag, skin), line) in hidden.iter_mut().zip(&walls).zip(lines) {
         let Some((owner, wall, facing)) = *skin else { continue };
         if facing > 0.0 && walls.iter().flatten().any(|&(other, inner, sign)| owner == other && sign < 0.0 && wall.encloses(inner)) {
             *flag = false;
-        } else if facing < 0.0 && walls.iter().flatten().any(|&(other, outer, sign)| owner == other && sign > 0.0 && outer.encloses(wall)) {
+        } else if facing < 0.0
+            && walls.iter().flatten().any(|&(other, outer, sign)| owner == other && sign > 0.0 && outer.encloses(wall))
+            && parts.get(owner).is_some_and(|body| goes_round(body, wall, line.out.0))
+        {
             *flag = true;
         }
     }

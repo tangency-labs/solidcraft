@@ -315,7 +315,9 @@ pub(super) fn lost_picks(line: &[Picked], parts: &[(&str, &Body)], roots: &[Root
 pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around: bool, straight_too: bool) -> Option<Vec<ContactEdge>> {
     let candidate = contact_candidate(parts);
 
-    let picks: Vec<_> = line.iter().filter(|p| p.edge).collect();
+    // (the edge clicked, a tube's bore edge too: the bead goes there, W117)
+    let named = |p: &Picked| candidate(p.part, p.index, None);
+    let picks: Vec<&Picked> = line.iter().filter(|p| p.edge).collect();
     let mut seeds: Vec<_> = if picks.len() >= 8 {
         let workers = crate::weld_contact::contact_workers();
         solidcraft_kernel::map_on_threads(&picks, workers, |p| named(p))
@@ -489,6 +491,32 @@ pub fn fillet_joint_roots(parts: &[(&str, &Body)], centre: [f64; 3], radius: f64
     roots
 }
 
+/// The runs of a weld all around one part, along its edges `group`: round its outside. Where one of
+/// the picks `line` names a root round its bore, by its edge or by the wall it rises up, the runs
+/// round the bore: the bead goes where clicked (W117), round the outside too where a pick names that.
+fn runs_around(parents: &[&Body], group: &[ContactEdge], line: &[Picked]) -> Vec<(Vec<Root>, bool)> {
+    let (outside, _) = contact_roots(parents, group, true);
+    let laid = |edge: usize| outside.iter().flat_map(|(run, _)| run).any(|r| r.edge == edge);
+    let named = |part: usize, edge: usize, walls: &[usize]| {
+        line.iter().any(|p| p.part == part && if p.edge { p.index == edge } else { walls.contains(&p.index) })
+    };
+    let faces = |e: &ContactEdge| parents.get(e.part).map_or_else(Vec::new, |b| b.topology().edge_faces(e.edge));
+    if !group.iter().any(|e| !laid(e.edge) && named(e.part, e.edge, &faces(e))) {
+        return outside;
+    }
+    let (every, _) = contact_roots(parents, group, false);
+    let picked = |out: bool| every.iter().flat_map(|(run, _)| run).any(|r| laid(r.edge) == out && named(r.rest, r.edge, &[r.wall]));
+    let [bore, skin] = [picked(false), picked(true)];
+    if !bore {
+        return outside;
+    }
+    if skin {
+        return every;
+    }
+    // (the walk along the rim's edges leads across the wall to its outside as well)
+    every.into_iter().filter(|(run, _)| run.iter().any(|r| !laid(r.edge))).collect()
+}
+
 /// One run of a joint's roots along one member's rim.
 pub(super) struct JointRun {
     pub(super) roots: Vec<Root>,
@@ -496,14 +524,17 @@ pub(super) struct JointRun {
     pub(super) selected: Vec<ContactEdge>,
 }
 
-pub(super) fn joint_runs(parents: &[&Body], edges: &[ContactEdge]) -> Vec<JointRun> {
+/// The runs along `edges`, which the picks `line` gave: every one of them, but all around only the
+/// ones round the outside of a part, unless a pick names a root round its bore ([`runs_around`]).
+pub(super) fn joint_runs(parents: &[&Body], edges: &[ContactEdge], line: &[Picked], all_around: bool) -> Vec<JointRun> {
+    let runs_of = |group: &[ContactEdge]| if all_around { runs_around(parents, group, line) } else { contact_roots(parents, group, false).0 };
     let mut used: Vec<ContactEdge> = Vec::new();
     let mut out = Vec::new();
     let groups: Vec<_> = edges.chunk_by(|a, b| a.part == b.part).collect();
-    let read = solidcraft_kernel::map_on_threads(&groups, crate::weld_contact::contact_workers(), |group| contact_roots(parents, group, true));
+    let read = solidcraft_kernel::map_on_threads(&groups, crate::weld_contact::contact_workers(), |group| runs_of(group));
     for (group, read) in groups.into_iter().zip(read) {
         let owner = group[0].part;
-        let (runs, _) = read.unwrap_or_else(|| contact_roots(parents, group, true));
+        let runs = read.unwrap_or_else(|| runs_of(group));
         for (run, _) in runs {
             let selected: Vec<_> = run
                 .iter()

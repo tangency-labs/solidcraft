@@ -406,6 +406,8 @@ pub struct Stats {
     /// The root's length (mm) and how much of it carries bead.
     pub length: f64,
     pub covered: f64,
+    /// How much of it has nothing under it: an opening in the seat, or past the seat's end.
+    pub bare: f64,
     /// Stretches built, the segments they are in, and the pieces of their curves.
     pub spans: usize,
     pub segments: usize,
@@ -701,6 +703,13 @@ fn sewn_as(joint: &Joint<'_>, size: Size, ends: &Ends, only: Option<&Length>) ->
     // Sections along the whole root. A flat face that would cut into a part somewhere has to
     // stand proud there, which one strip cannot: the root is then read again in strips.
     let n = ((length / COARSE).ceil() as usize).clamp(16, 400);
+    tracer.bare = tracer.open_under([a, b], n);
+    // (measured along the root: a ring's parameter does not run evenly)
+    let long = |&[from, to]: &[f64; 2]| -> f64 {
+        let along: Vec<Vec3> = (0..=64).filter_map(|k| tracer.curve.point(from + (to - from) * f64::from(k) / 64.0)).collect();
+        along.windows(2).map(|w| (w[1] - w[0]).len()).sum()
+    };
+    stats.bare = tracer.bare.iter().map(long).sum();
     // Past an end the bead runs on from, as many more sections as take it RUN_ON times its
     // larger leg further, and no further than the root's last direction can stand for the root
     // itself round a cylinder (three quarters of its radius).

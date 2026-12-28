@@ -29,7 +29,8 @@ fn kept_leg(state: &WeldPanelState) -> Option<f64> {
     Some(if state.size_by_leg { typed } else { typed * std::f64::consts::SQRT_2 })
 }
 
-/// The equal leg as the text an empty unequal-leg box shows; empty when the fillet has none.
+/// The equal leg as the text an empty unequal-leg box shows, as the builder takes a leg left empty (a·√2
+/// at any angle); empty when the fillet has none.
 pub(super) fn kept_leg_text(state: &WeldPanelState) -> String {
     kept_leg(state).map(tidy).unwrap_or_default()
 }
@@ -316,6 +317,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                     return;
                 }
                 WeldType::Edge => "A cap over plate edges whose tops are the sketch: type its width w.",
+                WeldType::Tack if state.tack_mode == 2 => "Domes standing on the sketch at the points clicked.",
                 WeldType::Tack => "Domes laid along the sketch, by pitch or count.",
                 _ => "A layer over each contour picked, its holes left out.",
             };
@@ -368,7 +370,10 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                 render(sink, [Field::hint("size_stud", "The stud's size comes from the stud part picked.")]);
             }
             WeldType::Stud => {
-                render(sink, [Field::hint("size_stud", "No stud part picked: a stud of this diameter is placed at the click.")]);
+                render(
+                    sink,
+                    [Field::hint("size_stud", "Each click on a plate gets the collar of a stud of this diameter; the stud itself is not made.")],
+                );
             }
             WeldType::Surfacing if state.surfacing_rows => {
                 // what one bead lays with this process and position, from the standard

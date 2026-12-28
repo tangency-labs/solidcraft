@@ -507,8 +507,8 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             state.panel.path_run = None;
             state.panel.path_course.clear();
             state.panel.section_runs.clear();
+            // (whether the joint has corners is kept as last read: a refusal tells nothing of it)
             state.panel.preview_corners.clear();
-            state.panel.no_corners = false;
             (Vec::new(), None)
         }
     };
@@ -547,12 +547,13 @@ fn read_closed(state: &mut WeldDialog, closed: bool) {
     }
 }
 
-/// A fillet on sheet metal opens at the sheet's thickness, not at a3 (W111, Alexander 19 Dec):
+/// A fillet on sheet metal opens at the sheet's thickness, not at a3 (W111, AlexanderMech 19 Dec):
 /// the leg is the thinnest picked sheet's thickness, so the throat is that over root 2 (an equal-leg
 /// fillet on a square joint). Set only while the size is still the one the panel set itself (its
 /// default, or the last picks' sheet), each time the picks change; picks on no sheet keep it.
 fn sheet_fillet_size(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
-    let shown = |p: &WeldPanelState| if p.size_by_leg { p.size.z.clone() } else { p.size.a.clone() };
+    // both boxes, so switching between throat and leg keeps the sheet's size (W391)
+    let shown = |p: &WeldPanelState| format!("{} {}", p.size.a, p.size.z);
     let key = format!("{items:?}");
     let (last_key, last) = state.auto_size.get_or_insert_with(|| (String::new(), shown(&state.panel))).clone();
     if key == last_key || shown(&state.panel) != last {
@@ -577,15 +578,11 @@ fn sheet_fillet_size(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
         state.auto_size = Some((key, last));
         return;
     };
-    let leg = if state.panel.size_by_leg { t } else { t / std::f64::consts::SQRT_2 };
     let places = if state.panel.unit.1 > 1.0 { 4 } else { 2 };
-    let text = format!("{:.places$}", leg / state.panel.unit.1).trim_end_matches('0').trim_end_matches('.').to_owned();
-    if state.panel.size_by_leg {
-        state.panel.size.z = text.clone();
-    } else {
-        state.panel.size.a = text.clone();
-    }
-    state.auto_size = Some((key, text));
+    let text = |mm: f64| format!("{:.places$}", mm / state.panel.unit.1).trim_end_matches('0').trim_end_matches('.').to_owned();
+    let (a, z) = (text(t / std::f64::consts::SQRT_2), text(t));
+    (state.panel.size.a, state.panel.size.z) = (a, z);
+    state.auto_size = Some((key, shown(&state.panel)));
 }
 
 /// As the picks change: the type they mean, unless one was chosen in the panel (before or after
@@ -1040,10 +1037,19 @@ fn collect_for_type(d: &mut Dialog) {
 /// `sel`, and where it is a sketch's curve every curve that carries it on smoothly (Tangent Chain,
 /// [`solidcraft_engine::doc::sketch::Sketch::tangent_chain`]; a 3D curve's,
 /// [`solidcraft_engine::doc::weld_path::wire_tangent_chain`]); a part's edge brings the edges it runs
-/// on into.
+/// on into, but for those under another part or on no joint ([`solidcraft_engine::doc::weld_path::fillet_chain`]).
 pub(crate) fn tangent_curves(s: &solidcraft_engine::Session, sel: &Sel) -> Vec<Sel> {
-    if matches!(sel, Sel::Edge { .. }) {
-        return crate::dialogs::curve_edges(s, sel);
+    if let Sel::Edge { body, index, .. } = sel {
+        let chain = solidcraft_engine::doc::weld_path::fillet_chain(&crate::open_meshing::session_world(s), body, *index);
+        let mut edges = crate::dialogs::curve_edges(s, sel).into_iter();
+        let clicked = edges.next();
+        let on = edges.filter_map(|mut edge| {
+            let Sel::Edge { index, point, .. } = &mut edge else { return None };
+            let (_, open) = chain.iter().find(|(i, _)| i == index)?;
+            *point = open.map_or(*point, Into::into);
+            Some(edge)
+        });
+        return clicked.into_iter().chain(on).collect();
     }
     let alone = vec![sel.clone()];
     let Some((sketch, id)) = sketch_curve(sel) else { return alone };
@@ -1764,7 +1770,8 @@ fn list_made(app: &SolveApp, state: &mut WeldDialog) {
 }
 
 /// The "Will create" list of picks of several types (#24180 W7): each weld's number, type and
-/// picks, and whether it is the one the panel shows; then each pick left out with why.
+/// picks, and whether it is the one the panel shows; then each pick left out with why. For the welds of one joint
+/// beside a plate that steps back each one's size, the panel's settings being those of all.
 fn list_rows(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
     let named = |taken: &[usize]| taken.iter().filter_map(|&i| items.get(i).and_then(chip)).collect::<Vec<_>>().join(", ");
     let rows: Vec<(String, bool)> = state
@@ -2017,12 +2024,23 @@ pub(crate) fn applied(app: &mut SolveApp, d: &mut Dialog, again: bool) {
 /// Every notice of `told` on the status line, in the builder's order (a gap and a hole under the
 /// toe both); nothing when there is none.
 fn tell_on_status(app: &mut SolveApp, told: &[WeldNotice]) {
-    let text = told.iter().filter_map(|n| n.text.as_deref()).collect::<Vec<_>>().join(" ");
+    // (two joints told the same: once)
+    let mut texts: Vec<&str> = Vec::new();
+    for text in told.iter().filter_map(|n| n.text.as_deref()) {
+        if !texts.contains(&text) {
+            texts.push(text);
+        }
+    }
+    let text = texts.join(" ");
     if !text.is_empty() {
         app.set_localized_status(text, false);
     }
 }
 
+/// Whether `d` is the Weld panel while it takes points: those of 3D curves too (W89).
+pub(crate) fn takes_points(d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Weld(_)) && d.active_input().is_some_and(|input| input.accept & crate::selection::POINTS != 0)
+}
 /// The shared tool host owns placement, keyboard routing, validation and actions.
 pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::dialogs::tool_body::ToolBody) {
     // a face or edge clicked again is taken out, except where the type takes places on one face
@@ -2226,6 +2244,16 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                 "around_ends_flush" => {
                     let text = tr!(app, "ui.weld.notice.around_ends_flush").to_owned();
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.around_ends_flush", text: Some(text), action: None })
+                }
+                "around_sides_flush" => {
+                    let sides = format!("{:.0}", value("sides")?);
+                    let text = tr!(app, "ui.weld.notice.around_sides_flush", sides = &sides);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.around_sides_flush", text: Some(text), action: None })
+                }
+                "around_not_built" => {
+                    let why = told.words.iter().find(|(n, _)| *n == "why").map(|(_, w)| w.as_str())?;
+                    let text = tr!(app, "ui.weld.notice.around_not_built", why = why);
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.around_not_built", text: Some(text), action: None })
                 }
                 "convex_built_flat" => {
                     let text = tr!(app, "ui.weld.notice.convex_built_flat").to_owned();

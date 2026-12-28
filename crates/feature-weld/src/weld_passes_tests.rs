@@ -216,6 +216,16 @@ fn a_weld_taller_than_one_pass_lays_is_laid_in_passes_by_itself() {
     // no thicker than the fill
     assert_eq!(auto_layout(false, 10.0, 12.0, 60.0, 0.0, Some(&gmaw), None), None);
     assert_eq!(auto_layout(false, 12.0, 12.0, 72.0, 0.0, Some(&gmaw), None), Some(vec![1, 1]));
+    // B49-1: turned or far from the origin the size read off the weld is a few nanometres off; at a
+    // limit the count stays (10 the root's, 12 two fills of 6, a leg of 10), past it by a hundredth it
+    // does not
+    for off in [-2e-9, 2e-9] {
+        assert_eq!(auto_layout(false, 10.0 + off, 12.0, 60.0, 0.0, Some(&gmaw), None), None, "{off}");
+        assert_eq!(auto_layout(false, 12.0 + off, 12.0, 72.0, 0.0, Some(&gmaw), None), Some(vec![1, 1]), "{off}");
+        assert_eq!(auto_layout(true, 7.0, 14.0, 24.5, 10.0 + off, Some(&fillet), None), None, "{off}");
+    }
+    assert_eq!(auto_layout(false, 10.01, 12.0, 60.0, 0.0, Some(&gmaw), None), Some(vec![1, 1]));
+    assert_eq!(auto_layout(false, 12.01, 12.0, 72.0, 0.0, Some(&gmaw), None), Some(vec![1, 1, 1]));
     // a wide layer is split: 20 tall, 24 wide: four layers 6, 12, 18 and 24 wide, split past 16
     assert_eq!(auto_layout(false, 20.0, 24.0, 240.0, 0.0, Some(&gmaw), None), Some(vec![1, 1, 2, 2]));
     // passes ≈ area ÷ area per pass (6 × 16 = 96 for GMAW): a square groove 12 × 30 (360) needs

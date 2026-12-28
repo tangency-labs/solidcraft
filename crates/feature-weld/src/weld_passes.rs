@@ -26,8 +26,9 @@
 //! around with its corners wrapped, or along an open run of a foot's edges (one curved edge, or
 //! edges meeting tangent) ([`Section`]). Laid out as 3D bodies cut with 3D booleans, six
 //! passes took 2.9 s in a test build (pg2 group 5b, task 1). A straight weld with tapered ends
-//! is laid out in its middle's section, each pass then cut to the weld; with rounded ends that
-//! cut is refused by the kernel's boolean, and the weld is drawn whole.
+//! is laid out in its middle's section, each pass then cut to the weld; with a rounded end, which
+//! the kernel's boolean cannot cut a pass to, each pass shrinks to the root along the end as the weld
+//! itself does ([`sweep_smooth`]).
 //!
 //! # Passes by themselves
 //!
@@ -46,12 +47,11 @@
 use std::f64::consts::{SQRT_2, TAU};
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_geom::PlaneGeom;
-use solidcraft_kernel::affine::region_extent_along;
+use solidcraft_geom::{PlaneGeom, Vec2Geom};
 use solidcraft_kernel::profiles;
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, PathSeg, SweepOptions, affine, extrude_planar_regions, planar_regions_boolean, plane_section_regions, revolve,
-    sweep_with, transform_matrix,
+    Body, BoolOp, KernelError, PLANAR_FIT_TOL, PathEnd, PathSeg, SweepOptions, affine, extrude_planar_regions, planar_regions_boolean,
+    plane_section_regions, revolve, sweep_smooth, sweep_with, transform_matrix,
 };
 
 /// The most layers a layout may have, and the most passes in one layer.
@@ -161,6 +161,11 @@ pub fn pass_limits(process: Option<&str>, position: Option<&str>, fillet: bool) 
 /// weld panel's default for those types.
 pub const DEFAULT_PROCESS: &str = "135";
 
+/// How far a size read off a built weld may lie from the size it was made to (mm; of an area, the
+/// part of it): the fit [`Section::same_at`] holds two sections to. A weld that stands at a limit is
+/// within it, wherever the parts lie and however they are turned.
+pub(crate) const READ_OFF: f64 = 1e-4;
+
 /// The layout (passes per layer, root first) for a weld `height` tall across its layers and
 /// `width` wide at its top, a fillet of leg `leg` when `fillet`: none where one pass lays it.
 /// A `pass_height` asked for sets the layers (each no taller); otherwise, with `limits`, a groove
@@ -184,18 +189,18 @@ pub fn auto_layout(
     limits: Option<&PassLimits>,
     pass_height: Option<f64>,
 ) -> Option<Vec<u32>> {
-    let count = |over: f64, each: f64| (over / each).ceil();
+    let count = |over: f64, each: f64| ((over - READ_OFF) / each).ceil();
     let layers = match (pass_height.filter(|h| h.is_finite() && *h > 0.0), limits) {
         (Some(h), _) => count(height, h),
         (None, None) => return None,
         (None, Some(l)) if fillet => {
-            if leg <= l.fillet {
+            if leg <= l.fillet + READ_OFF {
                 return None;
             }
             count(leg, l.fillet)
         }
         (None, Some(l)) => {
-            if height <= l.root {
+            if height <= l.root + READ_OFF {
                 return None;
             }
             count(height, l.fill)
@@ -217,7 +222,7 @@ pub fn auto_layout(
     // number of passes ≈ area ÷ area per pass, added a pass at a time from the top layer down
     let per_pass = limits.and_then(|l| l.width.map(|w| w * l.fill)).filter(|a| *a > 0.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let least = per_pass.map(|a| count(area, a)).filter(|n| n.is_finite()).map_or(0, |n| n.clamp(0.0, 400.0) as u32);
+    let least = per_pass.map(|a| count(area * (1.0 - READ_OFF), a)).filter(|n| n.is_finite()).map_or(0, |n| n.clamp(0.0, 400.0) as u32);
     let mut j = layers;
     while layout.iter().sum::<u32>() < least && layout.iter().any(|&m| m < MAX_PASSES_PER_LAYER) {
         j = if j == 0 { layers - 1 } else { j - 1 };
@@ -245,8 +250,11 @@ const TOL: f64 = 1e-7;
 #[derive(Debug, Clone)]
 enum Run {
     /// Straight along the plane's normal, from `from` to `to` off the plane; `trim`: the weld
-    /// each pass is cut to (its ends tapered or rounded).
+    /// each pass is cut to (its ends tapered).
     Straight { from: f64, to: f64, trim: Option<Box<Body>> },
+    /// As `Straight`, the plane's origin on the weld's root, toward which the section shrinks along
+    /// `ends`, one of them at least rounded.
+    Shaped { from: f64, to: f64, ends: [PathEnd; 2] },
     /// A whole turn about the line through `origin` along `axis` (plane coordinates).
     Ring { origin: Vec2, axis: Vec2 },
     /// Swept along `path`, which starts in the plane and leaves it along its normal.
@@ -290,6 +298,10 @@ impl Section {
         if (area * (z1 - z0) - volume).abs() <= fit {
             return Ok(section);
         }
+        if let Some(run) = section.rounded_run(weld, area, volume) {
+            section.run = run;
+            return Ok(section);
+        }
         // tapered or rounded ends: less than the middle's section all along, and that section
         // the same a quarter of the way in from each end; each pass is then cut to the weld
         if volume < area * (z1 - z0) - fit && [0.25, 0.75].iter().all(|k| section.same_at(weld, n, (z0 + (z1 - z0) * k) - mid, area)) {
@@ -297,6 +309,52 @@ impl Section {
             return Ok(section);
         }
         bad("a weld that does not run straight along its frame")
+    }
+
+    /// How `weld`, of volume `volume`, runs where an end of it is rounded and this section, of area
+    /// `area`, shrinks toward the plane's origin along its ends: read off its edges. An edge from an
+    /// end's tip on the root out to the whole section runs as long as that end; it is straight along a
+    /// tapered end and a quarter of an ellipse along a rounded one. `None` for a weld with no rounded
+    /// end, or whose volume is not that of its section so shrunk.
+    fn rounded_run(&self, weld: &Body, area: f64, volume: f64) -> Option<Run> {
+        // how far along the weld a point lies, and how far off the root
+        let at = |p: Vec3| [self.plane.height(p), self.plane.to_local(p).len()];
+        let edges = weld.edges(PLANAR_FIT_TOL).ok()?;
+        let lines: Vec<[[f64; 2]; 3]> = edges.iter().filter_map(|e| Some([at(*e.points.first()?), at(e.mid), at(*e.points.last()?)])).collect();
+        let (mut from, mut to) = (f64::INFINITY, f64::NEG_INFINITY);
+        for [along, _] in lines.iter().flatten() {
+            (from, to) = (from.min(*along), to.max(*along));
+        }
+        let ends = [from, to].map(|tip| {
+            let mut both_ways = lines.iter().flat_map(|&[a, mid, b]| [[a, mid, b], [b, mid, a]]);
+            let shape = |[a, mid, b]: [[f64; 2]; 3]| {
+                let long = (b[0] - tip).abs();
+                if (a[0] - tip).abs() > READ_OFF || a[1] > READ_OFF || long <= READ_OFF || b[1] <= READ_OFF {
+                    return None;
+                }
+                // (how far the edge's middle stands off its chord, a part of the end: 0 for a line,
+                // √2 − 1 for a quarter round)
+                let bulge = mid[1] / b[1] - (mid[0] - tip).abs() / long;
+                Some(if bulge > (SQRT_2 - 1.0) / 2.0 { PathEnd::Round(long) } else { PathEnd::Taper(long) })
+            };
+            both_ways.find_map(shape).unwrap_or(PathEnd::Square)
+        });
+        if !ends.iter().any(|end| matches!(end, PathEnd::Round(_))) {
+            return None;
+        }
+        // the section's area goes by the square of its size: a third of a taper's length is kept, two
+        // thirds of a round's (the ends are fitted faces: held to ten times the straight weld's fit)
+        let lost = |end: PathEnd| match end {
+            PathEnd::Square => 0.0,
+            PathEnd::Taper(l) => l * 2.0 / 3.0,
+            PathEnd::Round(l) => l / 3.0,
+        };
+        let want = area * (to - from - lost(ends[0]) - lost(ends[1]));
+        if (want - volume).abs() > 1e-3 * volume.abs() {
+            return None;
+        }
+        let [(a, first), (b, last)] = ends.map(PathEnd::stopped);
+        Some(Run::Shaped { from: from + a, to: to - b, ends: [first, last] })
     }
 
     /// Whether `weld`'s section `off` along `n` from this section's plane has its area `area`
@@ -396,6 +454,24 @@ impl Section {
         match (extent(&self.regions, Vec2::new(1.0, 0.0)), extent(&self.regions, Vec2::new(0.0, 1.0))) {
             (Ok([x0, x1]), Ok([y0, y1])) => u >= x0 - margin && u <= x1 + margin && v >= y0 - margin && v <= y1 + margin,
             _ => false,
+        }
+    }
+
+    /// The longer leg of a fillet of this section: from its corner at `root` (in the model; along a
+    /// straight weld, anywhere along it) to the farther toe. Where the section has no corner within
+    /// `margin` of `root` (across a gap, against a bar's side), or `root` is not known, how far apart two of its corners are
+    /// at most. `None` for a section with no corners.
+    #[must_use]
+    pub fn longer_leg(&self, root: Option<Vec3>, margin: f64) -> Option<f64> {
+        use cad_geom::profile::Seg2Geom as _;
+        use cad_geom::vec_geom::Vec2Geom as _;
+        let (o, x, y) = (self.plane.origin, self.plane.x, self.plane.y);
+        let in_plane = |p: Vec3| Vec2::new(cad_geom::about_line::lean(p - o, x), cad_geom::about_line::lean(p - o, y));
+        let corners: Vec<Vec2> = self.regions.iter().flat_map(|r| r.outer.segs.iter().map(|s| s.start())).collect();
+        let farthest = |p: Vec2| corners.iter().map(|&q| p.dist(q)).reduce(f64::max);
+        match root.map(in_plane).filter(|&root| corners.iter().any(|&p| p.dist(root) <= margin)) {
+            Some(root) => farthest(root),
+            None => corners.iter().filter_map(|&p| farthest(p)).reduce(f64::max),
         }
     }
 
@@ -503,10 +579,18 @@ impl Section {
             Run::Straight { from, to, trim: None } => Ok(extrude_planar_regions(&self.plane, regions, *from, *to)?),
             Run::Straight { from, to, trim: Some(weld) } => {
                 // (a rounded end's surface is one the boolean cannot classify the passes against:
-                // "a classification found 0 nearest points on the face's surface", pg2-5c probe 1;
-                // that bead is drawn whole, with the notice)
+                // "a classification found 0 nearest points on the face's surface", pg2-5c probe 1)
                 let long = extrude_planar_regions(&self.plane, regions, *from, *to)?;
                 solidcraft_kernel::boolean(&long, weld, BoolOp::Intersect)?.ok_or(PassRefusal::Invalid("a pass cut away by the weld's ends"))
+            }
+            Run::Shaped { from, to, ends } => {
+                let [start, end] = [*from, *to].map(|off| self.plane.offset(off));
+                let path = [PathSeg::Line { a: start.origin, b: end.origin }];
+                let piece = |r: &Region2| {
+                    sweep_smooth(&start, r, &path, PLANAR_FIT_TOL, *ends)?
+                        .ok_or_else(|| KernelError::Failed("a pass the kernel does not sweep to a rounded end".to_owned()))
+                };
+                joined(regions.iter().map(piece).collect::<std::result::Result<Vec<Body>, KernelError>>()?)
             }
             Run::Ring { origin, axis } => joined(revolve(&self.plane, regions, *origin, *axis, TAU)?),
             Run::Swept { path } => {

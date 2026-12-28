@@ -240,7 +240,7 @@ fn read_joint(s: &WeldSettings, parts: &[(&str, &Body)], picks: &[WeldPick]) -> 
         return None;
     }
     let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
-    let roots = roots_of(&parents, &edges);
+    let roots = roots_of(&parents, &edges, &line, around(s, parts));
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
         solidcraft_geom::note!(
             "WAIT   in that: {} edges found in {found:.3} s, {} roots read from them in {:.3} s",
@@ -260,10 +260,10 @@ fn read_joint(s: &WeldSettings, parts: &[(&str, &Body)], picks: &[WeldPick]) -> 
     }))
 }
 
-/// The roots along `edges`, one that two members share once.
-fn roots_of(parents: &[&Body], edges: &[ContactEdge]) -> Vec<Root> {
+/// The roots along `edges`, which the picks `line` gave, one that two members share once.
+fn roots_of(parents: &[&Body], edges: &[ContactEdge], line: &[Picked], all_around: bool) -> Vec<Root> {
     let selected = |JointRun { roots, selected }: JointRun| roots.into_iter().filter(move |r| selected.iter().any(|e| e.edge == r.edge));
-    joint_runs(parents, edges).into_iter().flat_map(selected).collect()
+    joint_runs(parents, edges, line, all_around).into_iter().flat_map(selected).collect()
 }
 
 /// The weld's legs and face as the curved builder takes them.
@@ -564,6 +564,73 @@ fn sew_roots(
     Ok(roots.into_iter().map(|(_, r)| r).collect())
 }
 
+/// The angle, throat and face height notices the other fillet builders give, for the beads of `joint`
+/// (B43-7): one joint, its faces' angle read at nine places along each root, but where a third part
+/// covers the root. A tube on a tube's own notices (its zones, its diameters' ratio) and the advice on a
+/// T's preparation are not given here.
+/// shortcut: legs are read against the least throat at the first root's middle; read every root when a
+/// weld is found whose shortest throat lies elsewhere.
+fn standards_told(s: &WeldSettings, parts: &[(&str, &Body)], joint: &SewnJoint) -> Vec<WeldNotice> {
+    use crate::weld_fillet::{FilletWeld, OutsideCorner, OutsideCorners, RootJoint, roots_told};
+    use crate::weld_tolerance::{Deviation, Family};
+    use cad_geom::det::DetMath as _;
+    let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
+    let (Ok(size), [part, others @ ..]) = (fillet_size(s), &parents[..]) else { return Vec::new() };
+    let read = |root: &Root| -> Option<RootJoint> {
+        let (wall, seat) = (*parents.get(root.rest)?, *parents.get(root.below)?);
+        let curve = wall.edge_curve(root.edge)?;
+        let [a, b] = curve.interval();
+        let normal = |body: &Body, face: usize, p: Vec3| {
+            let on = body.point_lies_on_face(face, p, TOUCH).ok().flatten()?;
+            body.face_normal_at(face, on).ok().flatten().map(super::arr)
+        };
+        let angle = |p: Vec3| -> Option<f64> {
+            let (n, m) = (normal(wall, root.wall, p)?, normal(seat, root.support_face, p)?);
+            Some(std::f64::consts::PI - super::dot(n, m).clamp(-1.0, 1.0).det_acos())
+        };
+        let covered = |p: Vec3| {
+            parents.iter().enumerate().any(|(k, body)| {
+                cuts(root, k, body.is_mesh())
+                    && !super::box_beyond(body, super::arr(p), 0.0)
+                    && matches!(body.classify_point(p), Ok(solidcraft_kernel::PointClass::Inside))
+            })
+        };
+        let middle = curve.point(0.5 * (a + b))?;
+        let at_middle = angle(middle)?;
+        let along = (0..=8).filter_map(|k| curve.point(a + (b - a) * f64::from(k) / 8.0)).filter(|p| !covered(*p)).filter_map(angle);
+        let range = along.fold([at_middle; 2], |[lo, hi], x| [lo.min(x), hi.max(x)]);
+        Some(RootJoint {
+            joint: 1,
+            angle: at_middle,
+            range,
+            at: super::arr(middle),
+            bodies: [root.rest, root.below],
+            faces: [root.wall, root.support_face],
+            tee: false,
+        })
+    };
+    let roots: Vec<RootJoint> = joint.roots.iter().filter(|r| r.sewn.is_ok()).filter_map(|r| read(&r.root)).collect();
+    let weld = FilletWeld {
+        part,
+        others: others.to_vec(),
+        picks: Vec::new(),
+        size,
+        face: super::fillet_face(s),
+        other_side: false,
+        spans: Vec::new(),
+        row: None,
+        start: None,
+        start_at: None,
+        ends: [End::Square; 2],
+        corner: OutsideCorners::from(OutsideCorner::Wrap),
+        family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
+        level: super::level(s),
+        concavity: s.tolerances.get(Deviation::Concavity.key()).copied(),
+        second: None,
+    };
+    roots_told(&weld, &roots).into_iter().map(WeldNotice::Fillet).collect()
+}
+
 /// The weld of `joint`: every root's bead cut off at the other parts, and what was left out.
 pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<JointRead>, task: Option<&WeldTask>) -> Result<BuiltWeld> {
     let joint = sewn(s, parts, joint, task)?;
@@ -654,10 +721,12 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     }
     let (length, covered) =
         joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).fold((0.0, 0.0), |(l, c), s| (l + s.bead.stats.length, c + s.bead.stats.covered));
-    if length - covered > 1.0 {
+    // (an opening under the root, B14-7: told as the other fillets tell it, below)
+    let bare: f64 = joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).map(|s| s.bead.stats.bare).sum();
+    if length - covered - bare > 1.0 {
         notices.push(format!(
             "{:.0} mm of the {length:.0} mm of root under these beads carries none (a gap in a bead, or a stretch that was not built).",
-            length - covered
+            length - covered - bare
         ));
     }
     let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
