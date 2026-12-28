@@ -11,6 +11,7 @@
 //! | [`Curve::proved_near`]     | a line, a B-spline, and a conic by its rational B-spline |
 //! | [`Curve::proved_together`] | both ways                                               |
 //! | [`Curve::proved_overlap`]  | where two curves run together, the run proved both ways |
+//! | [`Curve::certified_overlap`] | the same, two curves along one circle or two copies of one spline proved without the tubes |
 //!
 //! **A tube.** A piece of a curve is enclosed by its chord and a radius `rho`: every point
 //! of the piece lies within `rho` of the chord's segment. A line's piece is its segment,
@@ -77,6 +78,18 @@
 //! curve's parameter need not hold the other's), and the other runs the loop's way where their
 //! tangents at the middle and its foot agree.
 //!
+//! **A certified run.** The tubes need pieces about `sqrt(8 R radius)` long, so two circles
+//! along each other within `1e-6` of their radius are past [`MAX_PIECES`] before their whole
+//! turn is proved, and a run of thousands of pieces is slow. [`Curve::certified_overlap`] finds
+//! the run the same way and asks two closed bounds first: where one of the curves is a circle or
+//! an arc of one, each piece between knots by
+//! [`hausdorff_about_circle`](crate::nurbs::circle_deviation::hausdorff_about_circle) (in
+//! [`Curve::proved_near`], with an allowance of its own); for two B-splines,
+//! [`certified_hausdorff`](crate::nurbs::crv_deviation::certified_hausdorff) over the run. That
+//! bound cuts both whole curves into their Bézier pieces, so it is asked of [`MAX_PIECES`] control
+//! points at most, the two together, and polls the kernel's cancel token as it cuts. Where neither
+//! holds, the tubes decide.
+//!
 //! Deviations: not a port. Curves of other kinds (offset, composite, iso, projected and
 //! curve-on-surface curves, a Hermite curve, a conic without its B-spline) have no hull
 //! here, and nothing is proved for them. No recursion: the pieces wait on a stack bounded
@@ -95,6 +108,7 @@ use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::EFF_ZERO;
 use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::crv_deviation::certified_hausdorff_with_poll;
 use crate::nurbs::math::gamma;
 use std::cell::OnceCell;
 
@@ -122,6 +136,13 @@ const EXIT_MAX_PIECES: usize = 64;
 
 /// The most pieces tried for one bound.
 pub const MAX_PIECES: usize = 4096;
+
+/// The most control points of two B-splines together that [`Curve::certified_overlap`] bounds
+/// whole: as many as the pieces tried for one tube bound.
+const SPLINE_POINTS: usize = MAX_PIECES;
+
+/// The most work [`Curve::certified_overlap`] gives the proof of one run about a circle.
+const CIRCLE_WORK: usize = 2_000_000;
 
 /// A piece of a curve enclosed by a segment: the piece lies within `rho` of the segment
 /// from `a` to `b`, and the segment within `rho` of the piece (module docs).
@@ -2272,6 +2293,87 @@ impl Curve {
         other_interval: &Extent1d,
         radius: f64,
     ) -> Result<Overlap> {
+        let Some(run) = self.run_with(k, interval, other, other_interval, radius)? else {
+            return Ok(Overlap::Apart);
+        };
+        let [mine, theirs] = &run.intervals;
+        Ok(
+            if self.proved_together(k, mine, other, theirs, radius, &[])? {
+                Overlap::Proved(run)
+            } else {
+                Overlap::Unproved(run)
+            },
+        )
+    }
+
+    /// [`Curve::proved_overlap`], the run proved first by the closed bounds for two curves along
+    /// one circle and for two copies of one spline (module docs, "A certified run"): a run they
+    /// prove takes a few pieces however small `radius` is. What [`Curve::proved_overlap`] proves
+    /// is proved here too, and the run is the same.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Curve::proved_overlap`].
+    pub fn certified_overlap(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        other: &Self,
+        other_interval: &Extent1d,
+        radius: f64,
+    ) -> Result<Overlap> {
+        let Some(run) = self.run_with(k, interval, other, other_interval, radius)? else {
+            return Ok(Overlap::Apart);
+        };
+        let [mine, theirs] = &run.intervals;
+        let circle = |c: &Self| matches!(c.kind(), CurveKind::Ellipse(e) if e.is_circle());
+        let certified = match (self.kind(), other.kind()) {
+            (CurveKind::BSpline(a), CurveKind::BSpline(b)) => {
+                match (a.nurb.as_ref(), b.nurb.as_ref()) {
+                    (Some(a), Some(b))
+                        if a.cpts().len().saturating_add(b.cpts().len()) <= SPLINE_POINTS =>
+                    {
+                        // a bound that can't be formed proves nothing; a stop is passed on
+                        soft(certified_hausdorff_with_poll(
+                            a,
+                            [mine.min(), mine.max()],
+                            b,
+                            [theirs.min(), theirs.max()],
+                            || k.check_cancelled(OP),
+                        ))?
+                        .is_some_and(|bound| bound <= radius)
+                    }
+                    _ => false,
+                }
+            }
+            _ if circle(self) || circle(other) => {
+                let work = ProofWork::new(CIRCLE_WORK);
+                self.proved_together_with_work(k, mine, (other, theirs), radius, &[], &work)?
+            }
+            _ => false,
+        };
+        Ok(
+            if certified || self.proved_together(k, mine, other, theirs, radius, &[])? {
+                Overlap::Proved(run)
+            } else {
+                Overlap::Unproved(run)
+            },
+        )
+    }
+
+    /// The run of [`Curve::proved_overlap`], found and not proved; `None` for curves apart.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Curve::proved_overlap`] but for the proof's.
+    fn run_with(
+        &self,
+        k: &Kernel,
+        interval: &Extent1d,
+        other: &Self,
+        other_interval: &Extent1d,
+        radius: f64,
+    ) -> Result<Option<Run>> {
         let bounds = [
             interval.min(),
             interval.max(),
@@ -2311,7 +2413,7 @@ impl Curve {
         let first = ends.iter().min_by(|a, b| a.0.total_cmp(&b.0));
         let last = ends.iter().max_by(|a, b| a.0.total_cmp(&b.0));
         let (Some(&(t0, s0, p0)), Some(&(t1, s1, p1))) = (first, last) else {
-            return Ok(Overlap::Apart);
+            return Ok(None);
         };
         let (mine, theirs, same_sense) = if (p1 - p0).length() > radius {
             // the run lies between its two ends
@@ -2335,7 +2437,7 @@ impl Curve {
             let theirs = Extent1d::from_min_max(s_lo, s_hi);
             match self.loop_along(k, &mine, other, &theirs, p0, radius)? {
                 Some(same_sense) => (mine, theirs, same_sense),
-                None => return Ok(Overlap::Apart),
+                None => return Ok(None),
             }
         };
         let fraction = |ivl: &Extent1d, v: f64| ivl.inversion(v).parameter;
@@ -2345,20 +2447,13 @@ impl Curve {
             fraction(other_interval, theirs.min()),
             fraction(other_interval, theirs.max()),
         ) else {
-            return Ok(Overlap::Apart);
+            return Ok(None);
         };
-        let run = Run {
+        Ok(Some(Run {
             intervals: [mine, theirs],
             fractions: [[a0, a1], [b0, b1]],
             same_sense,
-        };
-        Ok(
-            if self.proved_together(k, &mine, other, &theirs, radius, &[])? {
-                Overlap::Proved(run)
-            } else {
-                Overlap::Unproved(run)
-            },
-        )
+        }))
     }
 
     /// Whether this curve over `mine`, whose ends both lie at `at` (to `radius`), is a loop
@@ -3019,6 +3114,171 @@ mod tests {
                     .unwrap(),
                 Overlap::Apart,
                 "{centre:?}"
+            );
+        }
+    }
+
+    /// Two circles of radius 50 along each other, whichever way each starts and runs, at a
+    /// radius of 1e-6: the tubes would need pieces of about sqrt(8 * 50 * 1e-6) = 0.02 mm, over
+    /// 15000 for the turn of 314 mm, and give up; the circle's certificate proves them. One moved
+    /// by 1e-3, a thousand times the radius, is not along the first.
+    #[test]
+    fn two_circles_are_certified_along_one_another_at_a_radius_the_tubes_give_up_at() {
+        let k = Kernel::default();
+        let o = Point3::ZERO;
+        let (a, radius) = (circle_along(&k, o, Vec3::X, Vec3::Y, 50.0, 50.0), 1e-6);
+        let ia = a.natural_interval();
+        for (x, y, same) in [
+            (Vec3::X, Vec3::Y, true),
+            (Vec3::Y, -Vec3::X, true),
+            (Vec3::X, -Vec3::Y, false),
+        ] {
+            let b = circle_along(&k, o, x, y, 50.0, 50.0);
+            let ib = b.natural_interval();
+            let run = Run {
+                intervals: [ia, ib],
+                fractions: [[0.0, 1.0]; 2],
+                same_sense: same,
+            };
+            assert_eq!(
+                a.proved_overlap(&k, &ia, &b, &ib, radius).unwrap(),
+                Overlap::Unproved(run),
+                "x {x:?}, y {y:?}"
+            );
+            assert_eq!(
+                a.certified_overlap(&k, &ia, &b, &ib, radius).unwrap(),
+                Overlap::Proved(run),
+                "x {x:?}, y {y:?}"
+            );
+        }
+        let moved = circle_along(
+            &k,
+            Point3::new(0.0, 0.0, 1e-3),
+            Vec3::X,
+            Vec3::Y,
+            50.0,
+            50.0,
+        );
+        let im = moved.natural_interval();
+        assert_eq!(
+            a.certified_overlap(&k, &ia, &moved, &im, radius).unwrap(),
+            Overlap::Apart
+        );
+    }
+
+    /// A spline and its copy moved by 1e-7 are certified along each other at 1e-6. A spline with
+    /// the same ends whose inner points are 0.01 off, so 0.0075 off at its middle (the inner
+    /// weights there are 3/8 + 3/8), has its ends on the first and is not proved along it.
+    #[test]
+    fn copies_of_a_spline_are_certified_along_one_another() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let spline = |lift: f64, inner: f64| {
+            let points = [(-200.0, 0.0), (-100.0, 120.0), (100.0, 120.0), (200.0, 0.0)];
+            let points = points.into_iter().map(|(x, y)| {
+                let z = if y > 0.0 { lift + inner } else { lift };
+                CPoint::new(x, y, z, NOW)
+            });
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let nurb = Nurb::new(points.collect(), 3, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 3, true))
+        };
+        let a = spline(0.0, 0.0);
+        let whole = a.natural_interval();
+        let copy = a
+            .certified_overlap(&k, &whole, &spline(1e-7, 0.0), &whole, 1e-6)
+            .unwrap();
+        assert!(
+            matches!(copy, Overlap::Proved(run) if run.same_sense),
+            "{copy:?}"
+        );
+        let bowed = a
+            .certified_overlap(&k, &whole, &spline(0.0, 0.01), &whole, 1e-6)
+            .unwrap();
+        assert!(matches!(bowed, Overlap::Unproved(_)), "{bowed:?}");
+    }
+
+    /// The splines' bound is asked of so many control points at most. Two copies of a cubic drawn
+    /// along half a circle of radius 500 (1571 mm), at 1e-6: with half of [`SPLINE_POINTS`] each
+    /// they are proved; with one more each only the tubes are left, whose pieces of about
+    /// sqrt(8 * 500 * 1e-6) = 0.06 mm would be over 20000, and they give up.
+    #[test]
+    fn splines_of_too_many_points_are_left_to_the_tubes() {
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let half = SPLINE_POINTS / 2;
+        for (count, proved) in [(half, true), (half + 1, false)] {
+            let number = |i: usize| f64::from(u32::try_from(i).unwrap());
+            let points = (0..count).map(|i| {
+                let turn = std::f64::consts::PI * number(i) / number(count - 1);
+                CPoint::new(500.0 * det::cos(turn), 500.0 * det::sin(turn), 0.0, NOW)
+            });
+            let last = number(count - 3);
+            let mut knots = vec![0.0; 4];
+            knots.extend((1..count - 3).map(number));
+            knots.extend([last; 4]);
+            let nurb = Nurb::new(points.collect(), 3, knots).unwrap();
+            let curve = || Curve::from(BSplineCurve::from_nurb(nurb.clone(), 3, true));
+            let (a, b) = (curve(), curve());
+            let whole = a.natural_interval();
+            let run = a.certified_overlap(&k, &whole, &b, &whole, 1e-6).unwrap();
+            assert_eq!(
+                matches!(run, Overlap::Proved(_)),
+                proved,
+                "{count}: {run:?}"
+            );
+            assert_eq!(
+                matches!(run, Overlap::Unproved(_)),
+                !proved,
+                "{count}: {run:?}"
+            );
+        }
+    }
+
+    /// A stop that comes while two long splines are bounded whole ends the overlap with the stop,
+    /// and is not read as a run that isn't proved. Each spline has 1000 points of degree 3, so
+    /// 997 Bezier pieces, and the bound asks at least once for each of the two's.
+    #[test]
+    fn a_stop_during_the_splines_bound_ends_the_overlap() {
+        use crate::kernel::CancelToken;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::nurbs::knots::clamped_uniform;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::SolidError;
+        let count = 1000_u32;
+        let points = (0..count).map(|i| {
+            let x = f64::from(i);
+            CPoint::new(x, 0.001 * x * x, 0.0, NOW)
+        });
+        let knots = clamped_uniform(1000, 3).unwrap();
+        let nurb = Nurb::new(points.collect(), 3, knots).unwrap();
+        let curve = || Curve::from(BSplineCurve::from_nurb(nurb.clone(), 3, true));
+        let (a, b) = (curve(), curve());
+        let whole = a.natural_interval();
+        let with = |n: u64| {
+            let mut k = Kernel::default();
+            let token = CancelToken::after_polls(n);
+            k.set_cancel_token(token.clone());
+            (k, token)
+        };
+        // the polls of finding the run, which come before the bound's
+        let (k, token) = with(u64::MAX);
+        let found = a.run_with(&k, &whole, &b, &whole, 1e-6).unwrap();
+        assert!(found.is_some());
+        let before = token.polls().unwrap();
+        let (k, token) = with(u64::MAX);
+        let run = a.certified_overlap(&k, &whole, &b, &whole, 1e-6);
+        assert!(matches!(run, Ok(Overlap::Proved(_))), "{run:?}");
+        let polls = token.polls().unwrap();
+        assert!(polls >= before + 2 * 997, "{before}, {polls}");
+        for n in [before + 1, before + 997, polls - 1, polls] {
+            let (k, _) = with(n);
+            let run = a.certified_overlap(&k, &whole, &b, &whole, 1e-6);
+            assert!(
+                run.as_ref().is_err_and(SolidError::is_cancelled),
+                "{n}: {run:?}"
             );
         }
     }
