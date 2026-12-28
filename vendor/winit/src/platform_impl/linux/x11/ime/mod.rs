@@ -252,6 +252,12 @@ impl Ime {
         self.inner.contexts.values().flatten().all(|context| context.keys.all_answered(now))
     }
 
+    /// SolidCraft: when it can at the latest, `None` if nothing is waited for.
+    pub fn free_by(&self) -> Option<Instant> {
+        let contexts = self.inner.contexts.values().flatten();
+        contexts.filter_map(|context| context.keys.answered_by()).max()
+    }
+
     /// SolidCraft: the context of `window`.
     pub fn context(&self, window: ffi::Window) -> Option<&ImeContext> {
         self.inner.contexts.get(&window)?.as_ref()

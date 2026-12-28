@@ -461,7 +461,13 @@ impl<T: 'static> EventLoop<T> {
                 },
             };
 
-            min_timeout(control_flow_timeout, timeout)
+            // SolidCraft: requests that wait for the input method don't wait for an event as well.
+            let ime_timeout = self
+                .event_processor
+                .ime_deadline()
+                .map(|deadline| deadline.saturating_duration_since(start));
+
+            min_timeout(ime_timeout, min_timeout(control_flow_timeout, timeout))
         };
 
         self.state.x11_readiness = Readiness::EMPTY;
@@ -520,6 +526,11 @@ impl<T: 'static> EventLoop<T> {
 
         // Process all pending events
         self.drain_events(callback);
+
+        // SolidCraft: the requests that no event took along.
+        if self.event_processor.ime_deadline().is_some_and(|deadline| deadline <= Instant::now()) {
+            self.event_processor.process_ime(|window_target, event| callback(event, window_target));
+        }
 
         // Empty activation tokens.
         while let Ok((window_id, serial)) = self.activation_receiver.try_recv() {

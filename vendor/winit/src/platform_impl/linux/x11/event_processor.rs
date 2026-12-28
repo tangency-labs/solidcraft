@@ -3,6 +3,7 @@ use std::collections::{HashMap, VecDeque};
 use std::os::raw::{c_char, c_int, c_long, c_ulong};
 use std::slice;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use x11_dl::xinput2::{
     self, XIDeviceEvent, XIEnterEvent, XIFocusInEvent, XIFocusOutEvent, XIHierarchyEvent,
@@ -93,6 +94,25 @@ impl EventProcessor {
 
         self.process_xevent(xev, &mut callback);
 
+        self.process_ime(&mut callback);
+    }
+
+    /// SolidCraft: when requests that wait for the input method are to be tried again, if no event
+    /// does it before. It may never answer a key that it composes with, nor another event come.
+    pub fn ime_deadline(&mut self) -> Option<Instant> {
+        self.take_ime_requests();
+        if self.ime_asked.is_empty() {
+            return None;
+        }
+        let ime = Self::window_target(&self.target).ime.as_ref();
+        Some(ime.and_then(|ime| ime.borrow().free_by()).unwrap_or_else(Instant::now))
+    }
+
+    /// Carries out what was asked of the input method and passes on what it sent.
+    pub fn process_ime<T: 'static, F>(&mut self, mut callback: F)
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
         self.handle_ime_requests();
 
         // Drain IME events.
@@ -131,18 +151,9 @@ impl EventProcessor {
     }
 
     /// SolidCraft: carry out what the application asked of the input method, unless it still has
-    /// keys to answer. Then a later event does it, and the answer is one.
+    /// keys to answer. Then a later event does it, and the answer is one, or [`Self::ime_deadline`].
     fn handle_ime_requests(&mut self) {
-        while let Ok(request) = self.ime_receiver.try_recv() {
-            match request {
-                ImeRequest::Position(window, x, y) => {
-                    self.ime_asked.entry(window).or_default().spot = Some((x, y));
-                },
-                ImeRequest::Allow(window, allowed) => {
-                    self.ime_asked.entry(window).or_default().allow(allowed);
-                },
-            }
-        }
+        self.take_ime_requests();
 
         let windows: Vec<_> = self.ime_asked.keys().copied().collect();
         for window in windows {
@@ -165,6 +176,20 @@ impl EventProcessor {
                 if let Some(ime) = Self::window_target(&self.target).ime.as_ref() {
                     ime.borrow_mut().send_xim_spot(window, x, y);
                 }
+            }
+        }
+    }
+
+    /// SolidCraft: notes what the application asked, the last word for each window.
+    fn take_ime_requests(&mut self) {
+        while let Ok(request) = self.ime_receiver.try_recv() {
+            match request {
+                ImeRequest::Position(window, x, y) => {
+                    self.ime_asked.entry(window).or_default().spot = Some((x, y));
+                },
+                ImeRequest::Allow(window, allowed) => {
+                    self.ime_asked.entry(window).or_default().allow(allowed);
+                },
             }
         }
     }

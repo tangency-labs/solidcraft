@@ -52,8 +52,13 @@ impl SentKeys {
 
     /// Whether no answer is on its way: every key is back, or the last one went long ago.
     pub fn all_answered(&self, now: Instant) -> bool {
-        let long_ago = |then: Instant| now.saturating_duration_since(then) >= KEPT_AFTER;
-        (self.keys.is_empty() || self.last.is_none_or(long_ago)) && self.ended.is_none_or(long_ago)
+        self.answered_by().is_none_or(|by| now >= by)
+    }
+
+    /// When the answers still out stop being waited for, `None` with none out.
+    pub fn answered_by(&self) -> Option<Instant> {
+        let last = self.last.filter(|_| !self.keys.is_empty());
+        last.max(self.ended).map(|then| then + KEPT_AFTER)
     }
 
     /// Whether the input method kept a key since the last [`Self::end`], so may be composing.
@@ -138,6 +143,20 @@ mod tests {
         assert!(keys.all_answered(now + KEPT_AFTER) && keys.may_compose());
         keys.end(now);
         assert!(keys.all_answered(now + KEPT_AFTER));
+    }
+
+    #[test]
+    fn the_wait_ends_a_while_after_the_last_key_or_the_end() {
+        let (now, later) = (Instant::now(), Instant::now() + KEPT_AFTER / 3);
+        let mut keys = SentKeys::default();
+        assert_eq!(keys.answered_by(), None);
+        keys.sent(A, now);
+        keys.sent(B, later);
+        assert_eq!(keys.answered_by(), Some(later + KEPT_AFTER));
+        keys.returned(B);
+        assert_eq!(keys.answered_by(), None, "with every key back nothing is waited for");
+        keys.end(now);
+        assert_eq!(keys.answered_by(), Some(now + KEPT_AFTER));
     }
 
     #[test]
