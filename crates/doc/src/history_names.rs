@@ -26,6 +26,7 @@
 //! came from apart: its name lists the faces around it, not the qualifiers of the pieces
 //! before it, so a name does not grow with every split.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -235,7 +236,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         // Geometry lent them the names the faces before had then, not those they have now.
         let geometric = crate::naming::geometric_names_from(b, o, named.len(), &names_before);
         let mut then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
-        for &fi in unnamed_before {
+        for &fi in unnamed_before.iter() {
             let (Some(slot), Some(name)) = (then.get_mut(fi), geometric.get(fi)) else { continue };
             *slot = Named { name: crate::naming::strip_piece(name).to_string(), ..Named::default() };
         }
@@ -250,7 +251,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         None => names,
     };
     let names = match then {
-        Some(then) => keep_earlier_names(names, &then, unnamed_before),
+        Some(then) => keep_earlier_names(names, &then, &unnamed_before),
         None => names,
     };
     Some(part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres)))
@@ -267,11 +268,19 @@ fn names_before(body: &ModelBody) -> Arc<Vec<String>> {
 }
 
 /// The faces of `lineage`'s body that builds before named from geometry (see
-/// `lineage::Operand::Grown`).
-fn unnamed_before(lineage: &Lineage) -> &[usize] {
-    match lineage.operands.last().map(|op| op.as_ref()) {
-        Some(Operand::Grown { faces, unnamed_before, .. }) if faces.len() == lineage.history.faces.len() => unnamed_before,
-        _ => &[],
+/// `lineage::Operand::Grown`): with a section (`lineage::Operand::Section`), the faces it left, or
+/// every face where the section cost the whole body its history.
+pub(crate) fn unnamed_before(lineage: &Lineage) -> Cow<'_, [usize]> {
+    if let Some(Operand::Grown { faces, unnamed_before, .. }) = lineage.operands.last().map(|op| op.as_ref())
+        && faces.len() == lineage.history.faces.len()
+    {
+        return Cow::Borrowed(unnamed_before);
+    }
+    let sections = || lineage.operands.iter().filter_map(|op| if let Operand::Section { guessed } = op.as_ref() { Some(*guessed) } else { None });
+    match sections().reduce(|a, b| a || b) {
+        None => Cow::Borrowed(&[]),
+        Some(true) => Cow::Owned((0..lineage.history.faces.len()).collect()),
+        Some(false) => Cow::Owned(lineage.section_faces()),
     }
 }
 
@@ -728,7 +737,11 @@ impl<'a> OperandNames<'a> {
                 edges: OnceLock::new(),
                 no_mesh: false,
             }),
-            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
+            Operand::Made(_)
+            | Operand::CopiedTool { .. }
+            | Operand::Rebuilt { .. }
+            | Operand::Grown { body: None, .. }
+            | Operand::Section { .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false })
             }
             // Grown from a body before the feature: named after its faces.
@@ -767,7 +780,11 @@ impl<'a> OperandNames<'a> {
                 let names = body.names.cached_names()?;
                 Some(OperandNames { operand, names, body: Some(body.as_ref().clone()), edges: OnceLock::new(), no_mesh: true })
             }
-            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
+            Operand::Made(_)
+            | Operand::CopiedTool { .. }
+            | Operand::Rebuilt { .. }
+            | Operand::Grown { body: None, .. }
+            | Operand::Section { .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: true })
             }
             Operand::Stage(stage) => {
@@ -786,10 +803,14 @@ impl<'a> OperandNames<'a> {
     }
 
     /// Whether face `face` is a face of a tool the feature built whose roles are not known (a
-    /// thread's narrowing sleeve): it has no name to give, and says nothing about the face it
-    /// merged into.
+    /// thread's narrowing sleeve, the end of an extrude on its To face): it has no name to give,
+    /// and says nothing about the face it merged into.
     fn is_unnamed_tool_face(&self, face: usize) -> bool {
-        matches!(self.operand, Operand::Made(roles) if roles.get(face).is_none_or(Vec::is_empty))
+        match self.operand {
+            Operand::Made(roles) => roles.get(face).is_none_or(Vec::is_empty),
+            Operand::Section { .. } => true,
+            _ => false,
+        }
     }
 
     /// The name of face `face`.
@@ -830,6 +851,7 @@ impl<'a> OperandNames<'a> {
             Operand::Inner(_) => given(&self.names).map(|n| inner_face(&n, fid)),
             Operand::Made(roles) => made_face(roles, face, fid),
             Operand::Rebuilt { roles, feature } => made_face(roles, face, *feature),
+            Operand::Section { .. } => None,
             Operand::CopiedTool { roles, feature, instance, .. } => {
                 let named = |role: &String| format!("F{feature}:{role}@F{fid}.{instance}");
                 let (first, rest) = roles.get(face)?.split_first()?;
@@ -944,7 +966,8 @@ impl<'a> OperandNames<'a> {
             | Operand::Made(_)
             | Operand::CopiedTool { .. }
             | Operand::Rebuilt { .. }
-            | Operand::Grown { .. } => None,
+            | Operand::Grown { .. }
+            | Operand::Section { .. } => None,
         }
     }
 }

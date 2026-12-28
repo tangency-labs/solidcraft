@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use cad_values::{Region2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
+use solidcraft_kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
 
 use crate::SolvedSketch;
 
@@ -54,6 +54,12 @@ pub(crate) enum Operand {
     /// `unnamed_before` lists the faces builds before named from geometry (see
     /// `HoleRecord::unnamed_before`): that name stays a former name of each.
     Grown { body: Option<String>, faces: Vec<Option<GrownFace>>, unnamed_before: Vec<usize> },
+    /// The faces a cut at a surface left on a tool, by their order there: the end of an extrude To
+    /// Object, on the face it runs to (see [`Traced::cut_at_surface`]). No body the tool came from
+    /// has them, so they are named from geometry, but a later step can say what met them.
+    /// `guessed`: builds before lost the history of the whole result over them and named all its
+    /// faces from geometry; those names stay former names ([`crate::history_names::unnamed_before`]).
+    Section { guessed: bool },
 }
 
 /// A face a feature grew (see [`Operand::Grown`]): `F<feature>:<role>`, and `:<name>` after it,
@@ -179,7 +185,51 @@ impl Lineage {
             return None;
         }
         let operands: Vec<Arc<Operand>> = inputs.iter().flat_map(|l| l.operands.iter().cloned()).collect();
-        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })
+        let mut lineage = (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })?;
+        lineage.note_met_sections();
+        Some(lineage)
+    }
+
+    /// Whether `origin` is a face of an [`Operand::Section`].
+    fn on_section(&self, origin: &FaceOrigin) -> bool {
+        matches!(*origin, FaceOrigin::Face { operand, .. } if matches!(self.operands.get(operand).map(Arc::as_ref), Some(Operand::Section { .. })))
+    }
+
+    /// The faces of the body that come from a section alone ([`Operand::Section`]).
+    pub(crate) fn section_faces(&self) -> Vec<usize> {
+        let only = |face: &FaceProv| !face.origins.is_empty() && face.origins.iter().all(|origin| self.on_section(origin));
+        self.history.faces.iter().enumerate().filter(|(_, face)| only(face)).map(|(i, _)| i).collect()
+    }
+
+    /// Note on each section that builds before lost this history, where a face from a section alone
+    /// meets another at a new edge: with no origin for that face they could not say what met there.
+    fn note_met_sections(&mut self) {
+        if !self.operands.iter().any(|op| matches!(op.as_ref(), Operand::Section { guessed: false })) {
+            return;
+        }
+        let alone = |side: &Side| side.origins().iter().all(|origin| self.on_section(origin));
+        let met = |origin: &EdgeOrigin| matches!(origin, EdgeOrigin::Meet { a, b } if alone(a) || alone(b));
+        if self.history.edges.iter().flat_map(|edge| &edge.origins).any(met) {
+            for operand in &mut self.operands {
+                if matches!(operand.as_ref(), Operand::Section { .. }) {
+                    *operand = Arc::new(Operand::Section { guessed: true });
+                }
+            }
+        }
+    }
+
+    /// Give the faces this history has no origin for one of their own ([`Operand::Section`]).
+    fn add_section(&mut self, guessed: bool) {
+        let operand = self.history.operands;
+        let mut made = 0;
+        for face in self.history.faces.iter_mut().filter(|face| face.origins.is_empty()) {
+            face.origins.push(FaceOrigin::Face { operand, face: made });
+            made += 1;
+        }
+        if made > 0 || guessed {
+            self.history.operands += 1;
+            self.operands.push(Arc::new(Operand::Section { guessed }));
+        }
     }
 
     /// This lineage for a moved copy of what feature `feature` built (instance `instance` of a
@@ -503,6 +553,19 @@ impl Traced {
         let lineages: Option<Vec<&Lineage>> = inputs.iter().map(|t| t.lineage.as_ref()).collect();
         let lineage = lineages.and_then(|l| Lineage::step(&result, &l));
         Traced { body: result, lineage, recipe: None }
+    }
+
+    /// `part`, the piece of this tool a cut at a surface left, such as an extrude's prism ended on
+    /// its To face: the kernel's history is over the tool alone, and the end is a new face of no
+    /// body. It gets an origin of its own here ([`Operand::Section`]), or a step after this one
+    /// that has the end meet another face could not be told from the histories, and the whole
+    /// result lost its own (#43436). `guessed`: builds before gave this piece no history at all.
+    pub(crate) fn cut_at_surface(&self, part: Body, guessed: bool) -> Traced {
+        let mut made = Traced::step(part, &[self]);
+        if let Some(lineage) = &mut made.lineage {
+            lineage.add_section(guessed);
+        }
+        made
     }
 
     /// This body with the pieces its feature split faces into named by their roles there (one per

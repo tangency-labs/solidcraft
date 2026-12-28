@@ -10039,11 +10039,12 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
     use crate::lineage::{Lineage, Operand};
     fn exact(l: &Lineage) -> bool {
         l.history.faces.iter().all(|face| !face.origins.is_empty())
+            && crate::history_names::unnamed_before(l).is_empty()
             && l.operands.iter().all(|operand| match operand.as_ref() {
                 Operand::Made(roles) | Operand::CopiedTool { roles, .. } | Operand::Rebuilt { roles, .. } => roles.iter().all(|r| !r.is_empty()),
                 Operand::Grown { faces, unnamed_before, .. } => unnamed_before.is_empty() && faces.iter().all(Option::is_some),
                 Operand::Stage(stage) => exact(&stage.lineage),
-                Operand::Body(_) | Operand::Historical(_) | Operand::Copy { .. } | Operand::Inner(_) => true,
+                Operand::Body(_) | Operand::Historical(_) | Operand::Copy { .. } | Operand::Inner(_) | Operand::Section { .. } => true,
             })
     }
     if matches!(f.kind, FeatureKind::Move { .. }) || independent_solid(f) {
@@ -26367,7 +26368,7 @@ fn feature_tools_with_constructor(
                                         _ => refusal(&e.to_string()),
                                     })?
                                     .filter(|parts| !parts.is_empty())
-                                    .map(|parts| parts.into_iter().map(|part| Traced::step(part, &[&tool])).collect())
+                                    .map(|parts| parts.into_iter().map(|part| tool.cut_at_surface(part, false)).collect())
                                     .ok_or_else(|| refusal("the whole profile must project onto the picked face exactly"))
                             };
                             let below = section(&lower, low)?;
@@ -38803,7 +38804,7 @@ fn trim_to_face(
             on_face = false;
             break;
         };
-        out.extend(parts.into_iter().map(|part| Traced::step(part, &[t])));
+        out.extend(parts.into_iter().map(|part| t.cut_at_surface(part, false)));
     }
     if !on_face && exact {
         return Err(DocError::Invalid(
@@ -38829,7 +38830,7 @@ fn trim_to_face(
             let travel = if far > start { n } else { n * -1.0 };
             // Its refusals speak of an offset this extent does not have: refused as before.
             let past = || DocError::Invalid("the profile reaches past the To face".into());
-            let surfaced = trim_to_offset_face(tools, target, face, near, travel, 0.0, from_start, operand).map_err(|_| past())?;
+            let surfaced = trim_to_offset_face(tools, target, face, near, travel, 0.0, from_start).map_err(|_| past())?;
             if surfaced.iter().any(|t| kernel::has_cap_at(&t.body, plane, far, far - start)) {
                 return Err(past());
             }
@@ -38857,7 +38858,7 @@ fn trim_to_extended_face(tools: Vec<Traced>, target: &ModelBody, face: usize, pl
                 "the To face, extended, does not meet the whole profile: its surface never crosses the extrusion's path over part of it (the far side of a cone's apex, or a plane that runs along the extrusion)".into(),
             ));
         };
-        out.extend(parts.into_iter().map(|part| Traced::step(part, &[t])));
+        out.extend(parts.into_iter().map(|part| t.cut_at_surface(part, false)));
     }
     if out.is_empty() {
         return Err(DocError::Invalid("nothing lies between the profile and the To object".into()));
@@ -38914,9 +38915,7 @@ fn trim_to_offset_face(
     travel: Vec3,
     offset: f64,
     dist_to_start: impl Fn(Vec3) -> f64,
-    operand: fn(&ModelBody) -> Traced,
 ) -> Result<Vec<Traced>> {
-    let target_traced = operand(target);
     let sheet = offset_sheet(target, face, near, travel, offset)?;
     // Split where each tool crosses the sheet the way it does at the pick (#20389).
     let split = tools.iter().map(|t| kernel::split_at_facing_side(&t.body, &sheet, 0, near, travel)).collect::<std::result::Result<Vec<_>, _>>().map_err(|e| {
@@ -38935,7 +38934,7 @@ fn trim_to_offset_face(
                     if normal.vec().cross(travel).len() <= 1e-6 * travel.len() && dist_to_start(point) < tol)
             });
             if touches {
-                out.push(Traced::step(part, &[t, &target_traced]));
+                out.push(t.cut_at_surface(part, true));
             }
         }
     }
@@ -38982,7 +38981,7 @@ fn trim_to_curved_face(
     }
     let n = plane.normal();
     let travel = if far > start { n } else { n * -1.0 };
-    let trimmed = trim_to_offset_face(tools, target, face, to, travel, to_offset, |q: Vec3| ((q - plane.origin).dot(n) - start).abs(), operand)?;
+    let trimmed = trim_to_offset_face(tools, target, face, to, travel, to_offset, |q: Vec3| ((q - plane.origin).dot(n) - start).abs())?;
     // A tool the offset surface misses comes back whole, its end cap still at the far height the
     // extent was run out to: refused, as `trim_to_face` does.
     if trimmed.iter().any(|t| kernel::has_cap_at(&t.body, plane, far, far - start)) {

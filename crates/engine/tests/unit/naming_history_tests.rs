@@ -2082,6 +2082,109 @@ fn a_sketch_and_a_plane_on_the_end_face_of_a_threaded_revolve_keep_their_attachm
     }
 }
 
+/// A 100 x 30 x 10 plate ("Block") with a wall on it at x 40 to 50, its left side leaning from x 40
+/// at the plate's top to x 44 at z 30, and a post at x 70 to 90 up to z 16. The first extrude's
+/// start is the side at y 0.
+fn wall_and_post(s: &mut Session) {
+    let solids = [
+        ("Plate", "new", json!([[0, 0], [100, 0], [100, 10], [0, 10]])),
+        ("Wall", "join", json!([[40, 10], [50, 10], [50, 30], [44, 30]])),
+        ("Post", "join", json!([[70, 10], [90, 10], [90, 16], [70, 16]])),
+    ];
+    for (name, operation, points) in solids {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(s, "sketch.line", json!({"points": points, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 30, "operation": operation, "name": name, "body_name": "Block"}));
+    }
+}
+
+/// An extrude To Object keeps the history of the body it joins when its end stays on the result
+/// (#43436): only that end, on the To face's surface, is named from geometry. A 10 x 8 lug runs from
+/// x 20 To the wall's leaning side, under its whole profile; at z the side is at x = 40 + (z - 10) / 5,
+/// so the lug is 21.2 long on average (1696). Its end lies on the wall, but the end of a copy, mirrored
+/// about x 60 or patterned 40 along x, stands in the post, which takes 10.8 x 10 x 4 of it (432).
+/// Stopped 3 short of the side the lug's own end stays: 3 * 1.04^0.5 less along x. Each time the
+/// plate's side at y 0, a face of the first extrude, takes an attached sketch and the print face.
+#[test]
+fn an_extrude_to_object_keeps_the_face_history_of_the_body_its_end_stays_on() {
+    let short = 3.0 * 1.04_f64.sqrt();
+    let base = 30_000.0 + 8.0 * 20.0 * 30.0 + 20.0 * 6.0 * 30.0;
+    let lug = |short: f64| (21.2 - short) * 80.0;
+    let copy = |short: f64| lug(short) - (10.8 - short) * 40.0;
+    let mirror = ("solid.mirror", json!({"features": ["Lug"], "plane": {"origin": [60, 0, 0], "normal": [1, 0, 0]}}));
+    let pattern = ("solid.pattern.rectangular", json!({"features": ["Lug"], "dir1": [1, 0, 0], "spacing1": 40, "count1": 2}));
+    let cases = [
+        ("mirrored", json!({}), Some(mirror.clone()), 25, 1, base + lug(0.0) + copy(0.0)),
+        ("patterned", json!({}), Some(pattern), 25, 1, base + lug(0.0) + copy(0.0)),
+        ("extended, mirrored", json!({"extend_to_face": true}), Some(mirror.clone()), 25, 1, base + lug(0.0) + copy(0.0)),
+        ("3 short", json!({"to_offset": -3}), None, 20, 1, base + lug(short)),
+        ("3 short, mirrored", json!({"to_offset": -3}), Some(mirror), 26, 2, base + lug(short) + copy(short)),
+    ];
+    for (case, extent, copies, faces, ends, volume) in cases {
+        let mut s = crate::session();
+        wall_and_post(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 12], [-10, 12], [-10, 20], [-20, 20]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"to": [42, -25, 20], "operation": "join", "name": "Lug"});
+        params.as_object_mut().unwrap().extend(extent.as_object().unwrap().clone());
+        run(&mut s, "solid.extrude", params);
+        if let Some((command, params)) = copies {
+            run(&mut s, command, params);
+        }
+        let measured = volume_of(&s, "Block");
+        assert!((measured - volume).abs() < 1e-6, "{case}: {measured}, want {volume}");
+        let named = listed(&mut s, "Block");
+        assert_eq!(named.len(), faces, "{case}: {named:?}");
+        let guessed: Vec<_> = named.iter().filter(|(_, exact, _)| !exact).collect();
+        // The ends lean as the wall's side does; nothing else on the body but that side does.
+        assert_eq!(guessed.len(), ends, "{case}: {guessed:?}");
+        for (name, _, [x, y, z]) in guessed {
+            let from_side = x - (40.0 + (z - 10.0) / 5.0);
+            let from_mirrored = x - (80.0 - (z - 10.0) / 5.0);
+            let on_an_end = [-short, 40.0].iter().any(|d| (from_side - d).abs() < 1e-6) || [0.0, short].iter().any(|d| (from_mirrored - d).abs() < 1e-6);
+            assert!(on_an_end, "{case}: {name} at {x}, {y}, {z}");
+        }
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": [30, 0, 5]}}));
+        assert_eq!(made["attachment"], "exact_face", "{case}: {made}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "body.print_face", json!({"body": "Block", "point": [30, 0, 5]}));
+    }
+}
+
+/// Designs the SolidCraft 0.76.0 release saved while the body lost its history (#43436): the lug of
+/// [`an_extrude_to_object_keeps_the_face_history_of_the_body_its_end_stays_on`], mirrored in one and
+/// stopped 3 short in the other, with a round of 1 on a lug edge ("Round") and a lug end pushed out by
+/// 2 ("Push"). They hold names that release guessed: `F9:face:19|F9:face:22` and `F9:face:23` in the
+/// first, and in the second the lug's leaning end under the name of its underside. Both find the same
+/// edge and face when the plate is made 31 deep and all is built again: the volumes are those
+/// 0.76.0 measures after that edit, and derived here.
+#[test]
+fn picks_on_an_extrude_to_object_saved_by_0_76_0_stay_where_they_were() {
+    let slant = 1.04_f64.sqrt();
+    let base = 31_000.0 + 8.0 * 20.0 * 30.0 + 20.0 * 6.0 * 30.0;
+    // What a round of 1 takes off a square edge, by its length, and by how fast that length changes
+    // with the depth under the top: the corner's area, and that area's moment about the top.
+    let corner = 1.0 - std::f64::consts::FRAC_PI_4;
+    let moment = 0.5 - (std::f64::consts::FRAC_PI_4 - 1.0 / 3.0);
+    // The copy, from the leaning end at x 78 at its top to x 102.
+    let mirrored = base + 1696.0 + (1696.0 - 432.0) + 160.0 - (24.0 * corner - moment / 5.0);
+    // The lug, from x 20 to its leaning end, 3 back from the wall and 2 out again.
+    let stopped = base + (21.2 - slant) * 80.0 - ((22.0 - slant) * corner - moment / 5.0);
+    for (file, volume) in [("to-object-mirrored-round-0.76.0.sc", mirrored), ("to-object-offset-round-0.76.0.sc", stopped)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path}));
+        run(&mut s, "timeline.edit", json!({"feature": 2, "set": {"extent.distance": "31"}}));
+        for feature in ["Round", "Push"] {
+            assert_eq!(error(&s, feature), None, "{file}: {feature}");
+        }
+        let measured = volume_of(&s, "Block");
+        assert!((measured - volume).abs() < 1e-5, "{file}: {measured}, want {volume}");
+    }
+}
+
 /// A whole-turn revolve cut drawn in the plane a revolved body has its seam in turns its tool's
 /// seam away from that plane (#18039). Its faces keep the names of the profile lines that made
 /// them: the turn's own history says nothing of the profile, and read as the revolve's it named
