@@ -507,9 +507,12 @@ fn a_pick_on_a_patch_saved_by_0_70_0_is_left_alone() {
     assert_eq!(picks(&text), ["1"], "the pick as 0.70.0 saved it");
     let mut opened: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
     // The round was saved before how it ends was a choice: the word for that is written now (behaviour decision
-    // 206), and nothing else is new.
-    let written: Vec<_> = opened["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.as_object_mut()?.remove("ends")).collect();
-    assert_eq!(written, ["as_before"]);
+    // 206). Test change: so is the mark that it was saved before a round of several edges kept a far edge
+    // (decision 214). Nothing else is new.
+    for (field, word) in [("ends", json!("as_before")), ("keeps_alone", json!(true))] {
+        let written: Vec<_> = opened["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.as_object_mut()?.remove(field)).collect();
+        assert_eq!(written, [word], "{field}");
+    }
     assert_eq!(opened["features"], saved["features"]);
     let mut s = Session::default();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-half-disc-0.70.0.sc");

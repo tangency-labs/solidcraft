@@ -300,6 +300,7 @@ crates/engine/src/tests/offset_two_bosses_saved.rs::a_shell_saved_by_0_69_0_with
 crates/engine/src/tests/old_body_picks_saved.rs::a_pick_made_now_takes_its_own_body_and_so_does_a_saved_step_picked_again D97 the pick lies on T's own face, so scx takes T; the saved body is kept and that is said
 crates/engine/src/tests/old_body_picks_saved.rs::a_saved_pick_with_no_body_keeps_its_body_after_an_edit_elsewhere_and_a_save D97 the pick lies on T's own face, so scx takes T; the saved bodies are kept and that is said
 crates/engine/src/tests/patch_half_discs_saved.rs::a_patch_whose_edges_cannot_be_worked_out_still_opens unknown the port's look for former edge numbers finds all three picks, the same edges and the same face as without the field
+crates/engine/src/tests/patch_half_discs_saved.rs::a_pick_on_a_patch_saved_by_0_70_0_is_left_alone D206+D214 an older round is marked with how it ends and that it is from before several edges kept a far edge
 crates/engine/src/tests/reduced_rim_round_saved.rs::rounded D134+PF8766 the saved round says keep_edges, so the edited sizes keep the boss's foot; main's round rolls past it
 crates/engine/src/tests/rim_blend_past_the_side_saved.rs::a_chamfer_past_the_side_refused_by_0_69_0_builds_on_open D99+PF7241 the foot in the ball stood 2 in a straight line, not 2 round it
 crates/engine/src/tests/rim_blend_past_the_side_saved.rs::a_refused_rim_blend_builds_on_open D148+PF6853 the blend's warning that it cut through the side's edge, with its two places; main says nothing
