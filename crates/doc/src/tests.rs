@@ -1023,6 +1023,7 @@ fn plate_doc() -> (Document, u64) {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                whole_fit_splines: false,
                 to_next: false,
             },
             operation: Operation::NewBody,
@@ -1254,6 +1255,7 @@ fn an_outline_closed_by_point_on_curve_tangent_joints_extrudes() {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                whole_fit_splines: false,
                 to_next: false,
             },
             operation: Operation::NewBody,
@@ -3520,6 +3522,7 @@ fn box_fillet_cut_timeline() {
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                whole_fit_splines: false,
                 to_next: false,
             },
             operation: Operation::Cut,
@@ -5414,6 +5417,7 @@ fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side
                 to2_ref: None,
                 extend_to_face: false,
                 to_snapped_face: false,
+                whole_fit_splines: false,
                 to_next: false,
             },
             operation: Operation::NewBody,
@@ -6027,12 +6031,13 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             to2_ref: None,
             extend_to_face: false,
             to_snapped_face: false,
+            whole_fit_splines: true,
             to_next: false,
         },
         operation: Operation::NewBody,
         targets: vec![],
     };
-    for spline in [false, true] {
+    for (spline, extra_lines) in [(false, 0), (true, 0), (true, 1996), (true, 1997)] {
         let mut sk = Sketch::new();
         let curve = if spline {
             let pts: Vec<usize> =
@@ -6059,6 +6064,13 @@ fn an_extruded_ellipse_or_spline_is_one_wall_named_by_its_curve() {
             let m = sk.add_point(Vec2::new(10., 0.), None).unwrap();
             sk.add_curve(solidcraft_sketch::CurveKind::Ellipse { c: 0, m, r: 5. }, None).unwrap()
         };
+        // The same four-sided profile at 2000 and 2001 curves (#41981). Construction lines
+        // must not split the spline's wall or change the name a later feature uses for it.
+        for n in 0..extra_lines {
+            let x = f64::from(n) + 40.;
+            let line = sk.add_line(Vec2::new(x, 0.), Vec2::new(x, 1.), None, None, None).unwrap();
+            sk.curves[line].construction = true;
+        }
         let id = sk.curves[curve].id.clone();
         let mut doc = Document::new("one wall");
         let s = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
@@ -8854,6 +8866,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                     to2_ref: None,
                     extend_to_face: false,
                     to_snapped_face: false,
+                    whole_fit_splines: false,
                     to_next: false,
                 },
                 operation: Operation::NewBody,
@@ -9225,6 +9238,7 @@ fn extrude_start_offset_caps_are_named_consistently_across_rotations() {
                         to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        whole_fit_splines: false,
                         to_next: false,
                     },
                     operation: Operation::NewBody,

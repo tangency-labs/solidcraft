@@ -148,16 +148,24 @@ impl Bvh {
     }
 
     /// Calls `item` with every item in a leaf whose box, and every box above it, `enter` accepts.
-    pub fn visit(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) {
+    pub fn visit(&self, enter: impl FnMut(&Aabb3) -> bool, item: impl FnMut(u32)) {
+        let _ = self.visit_bounded(usize::MAX, enter, item);
+    }
+
+    /// Like [`Bvh::visit`], charging each box and each item before visiting it. Returns
+    /// `None` on exhaustion: a partial visit cannot establish a unique match.
+    pub fn visit_bounded(&self, mut remaining: usize, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) -> Option<()> {
         let mut stack = vec![0usize];
         while let Some(n) = stack.pop() {
             let Some(node) = self.nodes.get(n) else { continue };
+            remaining = remaining.checked_sub(1)?;
             if !enter(&node.bounds) {
                 continue;
             }
             if node.count > 0 {
                 let (a, b) = (node.first as usize, node.first as usize + node.count as usize);
                 for &i in self.order.get(a..b).unwrap_or(&[]) {
+                    remaining = remaining.checked_sub(1)?;
                     item(i);
                 }
             } else {
@@ -165,6 +173,7 @@ impl Bvh {
                 stack.push(node.first as usize);
             }
         }
+        Some(())
     }
 
     /// The nearest item along the ray from `o` along `d`: `hit` gives an item's distance along

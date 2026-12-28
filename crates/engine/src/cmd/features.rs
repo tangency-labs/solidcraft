@@ -2592,6 +2592,7 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
         None if thin.is_some() => outline.unwrap_or(ProfileSel::All),
         None => profiles_or_default(s, &p, sketch, cmd)?,
     };
+    extent.whole_fit_splines = thin.is_none();
     let kind = FeatureKind::Extrude {
         sketch: SketchId(sketch),
         profiles,
@@ -3338,6 +3339,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         to2_ref,
         extend_to_face: extend,
         to_snapped_face: false,
+        whole_fit_splines: false,
         to_next: false,
     })
 }

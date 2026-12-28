@@ -76,6 +76,29 @@ fn indexed_raycast_of_another_mesh_falls_back_to_the_scan() {
 }
 
 #[test]
+fn bounded_visit_charges_boxes_and_each_item_even_in_one_large_leaf() {
+    let tree = Bvh::new(&[Aabb3 { min: Vec3::ZERO, max: Vec3::X }; 1000]);
+    let mut visited = Vec::new();
+    let mut boxes = 0;
+    let mut reject = |_: &Aabb3| {
+        boxes += 1;
+        false
+    };
+    assert_eq!(tree.visit_bounded(0, &mut reject, |i| visited.push(i)), None);
+    assert_eq!(tree.visit_bounded(1, reject, |i| visited.push(i)), Some(()));
+    assert_eq!(boxes, 1);
+    assert!(visited.is_empty());
+    assert_eq!(tree.visit_bounded(4, |_| true, |i| visited.push(i)), None);
+    assert_eq!(visited.len(), 3);
+    visited.clear();
+    assert_eq!(tree.visit_bounded(1001, |_| true, |i| visited.push(i)), Some(()));
+    let mut all = Vec::new();
+    tree.visit(|_| true, |i| all.push(i));
+    assert_eq!(visited, all);
+    assert_eq!(all.len(), 1000);
+}
+
+#[test]
 fn bounded_raycast_charges_node_boxes_and_triangles_and_never_returns_a_partial_hit() {
     let m = mesh(1, 0, &mut Lcg(1));
     let index = MeshIndex::new(&m);

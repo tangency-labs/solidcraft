@@ -3099,6 +3099,7 @@ mod tests {
                         to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
+                        whole_fit_splines: false,
                         to_next: false,
                     },
                     operation: Operation::NewBody,

@@ -798,6 +798,10 @@ pub struct Extent {
     pub distance: Expr,
     #[serde(default)]
     pub convention: ExtrudeConvention,
+    /// A straight extrusion keeps the spans of one fit spline on one wall even above the
+    /// sketch certificate limit. Older extrusions keep their separate faces and saved picks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_fit_splines: bool,
     #[serde(default)]
     pub direction: Direction,
     /// Optional second side distance (two-sided extrude): the other way from the first side (against

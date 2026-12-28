@@ -7359,6 +7359,38 @@ fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
 }
 
 #[test]
+fn an_older_extrusion_keeps_its_picked_spline_span_through_an_edit() {
+    use solidcraft_doc::{Document, FeatureKind};
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"name":"Arch", "plane":"XY"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points":[[0,5],[2,8],[6,9],[10,5]]}));
+    run(&mut s, "sketch.line", json!({"points":[[10,5],[10,0],[0,0],[0,5]]}));
+    // Three lines, one three-span fit spline, and 1997 construction lines (#41981).
+    let points: Vec<_> = (0..1998).map(|i| [i + 20, -5]).collect();
+    run(&mut s, "sketch.line", json!({"construction":true,"points":points,"infer":false,"connect":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"sketch":"Arch","operation":"new","distance":1});
+    run(&mut s, "solid.extrude", params.clone());
+    let faces = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["faces"].as_u64().unwrap();
+    assert_eq!(faces(&mut s), 6);
+    // Reopen the same extrusion as saved before the marker, with three separate spline walls.
+    let f = s.doc_mut().features.last_mut().unwrap();
+    let id = f.id;
+    let FeatureKind::Extrude { extent, .. } = &mut f.kind else { panic!("extrusion") };
+    extent.whole_fit_splines = false;
+    let reopen = |s: &Session| Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let mut old = reopen(&s);
+    assert_eq!(faces(&mut old), 8);
+    let walls = run(&mut old, "model.faces", json!({"body":"Body1"}));
+    let wall = walls["faces"].as_array().unwrap().iter().find(|face| face["surface_type"] == "spline").unwrap();
+    run(&mut old, "face.delete", json!({"faces":[wall["point"]], "heal":false}));
+    let mut old = reopen(&old);
+    assert_eq!(faces(&mut old), 7);
+    run(&mut old, "timeline.redefine", json!({"feature":id,"command":"solid.extrude","params":params}));
+    assert_eq!(faces(&mut old), 7, "only the one saved span is removed");
+}
+
+#[test]
 fn redefining_an_extrude_keeps_what_its_window_has_no_control_for() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));

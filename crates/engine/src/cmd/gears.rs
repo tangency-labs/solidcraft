@@ -337,16 +337,19 @@ fn saved_values(was: &SpurGear) -> Value {
     })
 }
 
-/// Build the recipe in a scratch component. For a single extrusion, point the probe's
-/// extrusion at the original sketch so the definitions can be compared and reused in place.
-fn gear_features(s: &Session, g: &GearSpec, e: &Extent, profile: Option<u64>, cmd: &str) -> Result<Vec<FeatureKind>> {
+/// Build the recipe in a scratch component. A drilled gear reuses both feature ids, so the
+/// comparison and the replacement must use the original sketch and spline wall convention.
+fn gear_features(s: &Session, g: &GearSpec, e: &Extent, ids: &[u64], cmd: &str) -> Result<Vec<FeatureKind>> {
     let mut probe = s.scratch();
     let c = probe.execute("component.create", &json!({"name": "probe", "grounded": false}))?;
     let comp = c["component"].as_u64().unwrap_or(0);
     build(&mut probe, g, e, None, cmd)?;
     let mut kinds: Vec<_> = probe.doc.features.iter().filter(|f| f.component == comp).map(|f| f.kind.clone()).collect();
-    if let (Some(id), [FeatureKind::Sketch { .. }, FeatureKind::Extrude { sketch, .. }]) = (profile, kinds.as_mut_slice()) {
-        *sketch = solidcraft_doc::SketchId(id);
+    if let ([profile, solid, ..], [FeatureKind::Sketch { .. }, FeatureKind::Extrude { sketch, extent, .. }]) = (ids, kinds.as_mut_slice()) {
+        *sketch = solidcraft_doc::SketchId(*profile);
+        if let Some(FeatureKind::Extrude { extent: saved, .. }) = s.doc.feature(*solid).map(|f| &f.kind) {
+            extent.whole_fit_splines = saved.whole_fit_splines;
+        }
     }
     Ok(kinds)
 }
@@ -431,7 +434,7 @@ fn edit_drilled_gear(s: &mut Session, ids: &[u64], extra: &[u64], expected: &[Fe
         }
     }
     check_tooth_picks(s, *profile, *solid, cmd)?;
-    let new = gear_features(s, g, e, Some(*profile), cmd)?;
+    let new = gear_features(s, g, e, ids, cmd)?;
     if !matches!(new.as_slice(), [FeatureKind::Sketch { .. }, FeatureKind::Extrude { .. }]) {
         return Err(unsupported());
     }
@@ -499,7 +502,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let own: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
     let (was_g, was_ext) = spec(&saved_values(&was), cmd)?;
-    let expected = gear_features(s, &was_g, &was_ext, own.first().copied(), cmd)?;
+    let expected = gear_features(s, &was_g, &was_ext, &own, cmd)?;
     let Some((ids, extra)) = own.split_at_checked(expected.len()) else {
         return Err(bad(cmd, "one of this gear's original features is missing"));
     };
@@ -521,6 +524,14 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         let held = s.doc.hold_feature_configuration(ids);
         let old_kinds = super::parts::feature_kinds(s, ids);
         let drawn = super::parts::outlines(s, ids);
+        // A joint on one strip of an older flank needs that same strip on the rebuilt teeth.
+        let split_walls: Vec<_> = s
+            .doc
+            .features
+            .iter()
+            .filter(|f| f.component == comp && matches!(&f.kind, FeatureKind::Extrude { extent, .. } if !extent.whole_fit_splines))
+            .map(|f| f.id)
+            .collect();
         // Material, colour and other settings are saved by the body's name: the new teeth take it (#42639).
         let body_name = ids.iter().filter_map(|id| s.doc.feature(*id)).flat_map(|f| &f.body_names).find(|name| !name.trim().is_empty()).cloned();
         for id in ids.iter().rev() {
@@ -537,9 +548,17 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         build(s, &g, &ext, body_name.as_deref(), cmd)?;
         let made: Vec<u64> = s.doc.features.iter().filter(|f| f.component == comp).map(|f| f.id).collect();
         let new_kinds = super::parts::feature_kinds(s, &made);
-        s.doc_mut().restore_feature_configuration(held, &super::parts::same_kinds_map(&old_kinds, &new_kinds));
+        let rebuilt = super::parts::same_kinds_map(&old_kinds, &new_kinds);
+        s.doc_mut().restore_feature_configuration(held, &rebuilt);
         // Joints on the old faces follow to the new ones, except across turning the gear inside out.
         if was.internal == g.internal {
+            for old in split_walls {
+                if let Some(&new) = rebuilt.get(&old)
+                    && let Some(FeatureKind::Extrude { extent, .. }) = s.doc_mut().feature_mut(new).map(|f| &mut f.kind)
+                {
+                    extent.whole_fit_splines = false;
+                }
+            }
             super::parts::follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
         }
     } else {

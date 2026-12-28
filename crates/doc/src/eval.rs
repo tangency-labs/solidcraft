@@ -25291,7 +25291,7 @@ fn centered_extrude(
     region: &Region2,
     start: f64,
     end: f64,
-    sketch: Option<&SolvedSketch>,
+    curves: Option<&crate::config::ExactSketchCurves<'_>>,
     thin: Option<&crate::lineage::ThinWallRoles>,
     cap_roles: CapRoles,
     one_sided_direction: Option<crate::Direction>,
@@ -25299,7 +25299,8 @@ fn centered_extrude(
     // The faces' roles: the sketch curve under each side, the caps by where they lie.
     let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
     let (caps, cap_synonyms) = extrude_cap_names(cap_roles, lo, hi, one_sided_direction);
-    named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin })
+    let roles = crate::lineage::ProfileRoles { sketch: None, region: Some(region), caps, cap_synonyms, thin };
+    named_extrude(plane, region, start, end, roles, curves)
 }
 
 /// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
@@ -25319,7 +25320,14 @@ fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &
 
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
 /// to `end` along `plane`'s normal.
-fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: crate::lineage::ProfileRoles<'_>) -> Result<Vec<Traced>> {
+fn named_extrude(
+    plane: &Plane,
+    region: &Region2,
+    start: f64,
+    end: f64,
+    roles: crate::lineage::ProfileRoles<'_>,
+    curves: Option<&crate::config::ExactSketchCurves<'_>>,
+) -> Result<Vec<Traced>> {
     if !plane.origin.is_finite()
         || !plane.x.is_finite()
         || !plane.y.is_finite()
@@ -25329,30 +25337,28 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     {
         return Err(DocError::Invalid("extrude frame is not finite and orthonormal".into()));
     }
-    let sketch = roles.sketch;
     // Fit cap surfaces in their own coordinates. Fitting a distant world-space
     // wire can tilt an otherwise exact planar cap through numeric cancellation.
     // A side drawn in collinear pieces is one face (#1788), and so is a side along one ellipse
     // or spline, whatever pieces the profile holds it in.
-    let curves = sketch.map(crate::config::ExactSketchCurves::new);
     // A thin wall's offsets of one curve on one side are one wall too, where it says so.
     let thin = roles.thin;
     let offset_of =
         |s: &cad_values::Seg2| thin.and_then(|t| t.owners.iter().find(|(x, _, _)| x == s || x.reversed() == *s)).map(|(_, k, left)| (*k, *left));
     let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
-        curves.as_ref().is_some_and(|c| c.find_free_form(s).is_some_and(|id| c.find_free_form(t).is_some_and(|other| other == id)))
+        curves.is_some_and(|c| c.find_free_form(s).is_some_and(|id| c.find_free_form(t).is_some_and(|other| other == id)))
             || offset_of(s).is_some_and(|o| offset_of(t) == Some(o))
     };
     let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
     if *plane == Plane::XY {
-        return Ok(bodies.into_iter().map(|body| roles.tool(body, None)).collect());
+        return Ok(bodies.into_iter().map(|body| roles.tool_with_curves(body, None, curves)).collect());
     }
     let m = plane_frame(plane);
     bodies
         .into_iter()
         .map(|body| {
             let moved = kernel::transform_matrix(&body, m)?;
-            Ok(roles.tool(moved, Some(&body)))
+            Ok(roles.tool_with_curves(moved, Some(&body), curves))
         })
         .collect()
 }
@@ -25935,6 +25941,9 @@ fn feature_tools_with_constructor(
                 }
                 None => None,
             };
+            // Prepare the sketch once, only for a straight prism. All its regions and both
+            // the joins and face names use the same owners.
+            let curves = std::cell::LazyCell::new(|| crate::config::ExactSketchCurves::for_extrude(&ss, extent.whole_fit_splines && thin.is_none()));
             // From / To Object: where the face or point lies along the normal, measured over the
             // middle of the profiles. The points are in this feature's component frame, so the
             // model is seen from there: a target in another, moved component where it is shown.
@@ -26315,7 +26324,7 @@ fn feature_tools_with_constructor(
                     let pick = extent.from.ok_or_else(|| refusal("missing surface point"))?.0;
                     let mut out = Vec::new();
                     for region in &regions {
-                        for tool in centered_extrude(&ss.plane, region, start, far, Some(&ss), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
+                        for tool in centered_extrude(&ss.plane, region, start, far, Some(&curves), thin_roles.as_ref(), CapRoles::ByHeight, None)? {
                             let section = |body: &Body, h: f64| -> Result<Vec<Traced>> {
                                 kernel::face_split_if_on_face(&tool.body, body, fi, pick + n * h, &ss.plane, start, far)
                                     .map_err(|e| match e {
@@ -26484,7 +26493,7 @@ fn feature_tools_with_constructor(
                                     cap_synonyms: [s0, s1],
                                     thin: None,
                                 };
-                                out.extend(named_extrude(&ss.plane, r, base + reach.min(0.0), base + reach.max(0.0), roles)?);
+                                out.extend(named_extrude(&ss.plane, r, base + reach.min(0.0), base + reach.max(0.0), roles, Some(&curves))?);
                             } else {
                                 let roles = crate::lineage::ProfileRoles {
                                     sketch: Some(&ss),
@@ -26770,7 +26779,7 @@ fn feature_tools_with_constructor(
                         r,
                         pos_lo,
                         pos_hi,
-                        Some(&ss),
+                        Some(&curves),
                         thin_roles.as_ref(),
                         CapRoles::Named(["bottom_pos", "top_pos"]),
                         None,
@@ -26780,7 +26789,7 @@ fn feature_tools_with_constructor(
                         r,
                         neg_lo,
                         neg_hi,
-                        Some(&ss),
+                        Some(&curves),
                         thin_roles.as_ref(),
                         CapRoles::Named(["bottom_neg", "top_neg"]),
                         None,
@@ -26816,7 +26825,7 @@ fn feature_tools_with_constructor(
                         r,
                         run_lo + off,
                         run_hi + off,
-                        Some(&ss),
+                        Some(&curves),
                         thin_roles.as_ref(),
                         cap_roles,
                         extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none()),
@@ -26868,15 +26877,15 @@ fn feature_tools_with_constructor(
                 // Each side-two tool with the profile it stands on.
                 let mut second = Vec::new();
                 for r in &regions {
-                    let side = centered_extrude(&ss.plane, r, s_lo + off, s_hi + off, Some(&ss), thin_roles.as_ref(), CapRoles::TwoSided, None)
+                    let side = centered_extrude(&ss.plane, r, s_lo + off, s_hi + off, Some(&curves), thin_roles.as_ref(), CapRoles::TwoSided, None)
                         .map_err(|e| match e {
-                            // An internal error keeps its class, so the evaluator retries it.
-                            e @ DocError::Kernel(solidcraft_kernel::KernelError::Internal(_)) => e,
-                            e => DocError::Invalid(format!(
-                                "the second side of the extrude, {} mm thick, cannot be built (a distance this thin is too thin for the kernel): {e}",
-                                s_hi - s_lo
-                            )),
-                        })?;
+                        // An internal error keeps its class, so the evaluator retries it.
+                        e @ DocError::Kernel(solidcraft_kernel::KernelError::Internal(_)) => e,
+                        e => DocError::Invalid(format!(
+                            "the second side of the extrude, {} mm thick, cannot be built (a distance this thin is too thin for the kernel): {e}",
+                            s_hi - s_lo
+                        )),
+                    })?;
                     second.extend(side.into_iter().map(|t| (t, r)));
                 }
                 // A new body is one body for each profile: a profile's side two is fused with the
@@ -38637,10 +38646,11 @@ fn extrude_to_next(
             None => format!("{} of {}", crate::face_numbers::face(face), b.name),
         }
     };
+    let curves = crate::config::ExactSketchCurves::for_extrude(ss, extent.whole_fit_splines);
     let mut out = Vec::new();
     for (r, region) in regions.iter().enumerate() {
         let which = if regions.len() > 1 { format!("profile region {}", r + 1) } else { "the profile".to_string() };
-        for tool in centered_extrude(&ss.plane, region, start, far, Some(ss), None, CapRoles::ByHeight, None)? {
+        for tool in centered_extrude(&ss.plane, region, start, far, Some(&curves), None, CapRoles::ByHeight, None)? {
             let refused = |why: String| Err(DocError::Invalid(why));
             match kernel::extrude_to_next(&tool.body, &kernel_bodies, along)? {
                 kernel::ToNextEnd::Stopped { body, hit, inside } => {
