@@ -812,6 +812,68 @@ fn whole_boundaries_extrude_follows_sketch_trim_with_warning() {
     assert!((volume(&s) - 55_500.0).abs() < 1.0, "trimmed volume: {}", volume(&s));
 }
 
+/// Replaces each value equal to `from` within `v`, and counts them.
+fn rename(v: &mut Value, from: &Value, to: &Value) -> usize {
+    if v == from {
+        *v = to.clone();
+        return 1;
+    }
+    match v {
+        Value::Array(items) => items.iter_mut().map(|v| rename(v, from, to)).sum(),
+        Value::Object(map) => map.values_mut().map(|v| rename(v, from, to)).sum(),
+        _ => 0,
+    }
+}
+
+/// #15629: a design saved by an older release names a projected face's outline by more curves than
+/// the face gives now. The rectangle round the outline and the outline itself were both picked, so
+/// the outline is one profile's hole and the other's boundary: both are found again, as the
+/// projection's only loop with the curves that are left. With none left, the pick stays refused.
+#[test]
+fn whole_boundaries_follow_a_face_outline_projected_as_other_curves() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-10, -5, 0], "length": 20, "width": 10, "height": 5, "body_name": "A"}));
+    let link = run(&mut s, "sketch.create", json!({"plane": {"face": [0, 0, 5]}, "name": "S2"}))["projected"].clone();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-15, -10], "p1": [15, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sketch = s.doc.find_feature("S2").unwrap().id;
+    let state = s.model.state();
+    let profiles = &state.sketches.iter().find(|ss| ss.feature == sketch).unwrap().profiles;
+    let inner: Vec<String> = {
+        let mut ids: Vec<String> = profiles.iter().find(|p| p.hole_curves.is_empty()).unwrap().outer_curves.clone();
+        ids.sort();
+        ids
+    };
+    let mut outer = profiles.iter().find(|p| !p.hole_curves.is_empty()).unwrap().outer_curves.clone();
+    outer.sort();
+    let linked = s.doc.sketch(sketch).unwrap().curves.iter().filter(|c| c.link.as_deref() == link.as_str()).count();
+    assert_eq!((inner.len(), outer.len(), linked), (4, 4, 4));
+    let picks = |inner: &[String]| json!([{"outer": outer, "holes": [inner]}, {"outer": inner, "holes": []}]);
+    run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": 3, "operation": "new_body", "name": "E2", "body_name": "B"}));
+    run(&mut s, "timeline.edit", json!({"feature": "E2", "set": {"profiles": {"type": "whole_boundaries", "profiles": picks(&inner)}}}));
+    assert_eq!(result(&s, "E2"), (None, None));
+    // 20 x 10 x 5 and 30 x 20 x 3
+    assert!((volume(&s) - 2800.0).abs() < 1e-3, "{}", volume(&s));
+
+    let saved_with = |left: usize| {
+        let mut names: Vec<String> = inner.iter().take(left).cloned().chain((90..95).map(|n| format!("s{n}"))).collect();
+        names.sort();
+        let mut design: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        assert_eq!(rename(&mut design, &json!(inner), &json!(names)), 2);
+        crate::session_new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap())
+    };
+    for left in [1, 3] {
+        let opened = saved_with(left);
+        let (error, warning) = result(&opened, "E2");
+        assert_eq!(error, None, "{left} left");
+        let warning = warning.unwrap_or_default();
+        assert!(warning.contains("draws a picked profile's outline with other curves now"), "{left} left: {warning}");
+        assert!((volume(&opened) - 2800.0).abs() < 1e-3, "{left} left: {}", volume(&opened));
+    }
+    let (error, _) = result(&saved_with(0), "E2");
+    assert!(error.unwrap_or_default().contains("complete source profile in S2"));
+}
+
 /// The area of the hole of [`plate`] (radius 4) on the plate's side of its right edge, when the
 /// hole's centre is `h` inside that edge (negative: outside it).
 fn hole_area_inside(h: f64) -> f64 {

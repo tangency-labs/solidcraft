@@ -117,7 +117,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("trim")
         .key("T")
         .enabled(in_sketch)
-        .params(concat!("curve: id, at: [x,y] (the piece to remove: between the nearest crossings or points constrained onto the curve). Trimming a line, circle or arc that has offsets, or a piece of an offset's copy (from one curve, or from several lines and arcs), releases the offset first (offset_released: curve ids): each copy keeps following its source at the offset's distance, held by dimensions that keep the offset's parameter", sketch_target_doc!(), created_doc!())),
+        .params(concat!("curve: id, at: [x,y] (the piece to remove: between the nearest crossings or points constrained onto the curve). Trimming a line, circle or arc that has offsets, or a piece of an offset's copy (from one curve, or from several lines and arcs), releases the offset first (offset_released: curve ids): each copy keeps following its source at the offset's distance, held by dimensions that keep the offset's parameter. Cutting a curve of a sketch pattern releases the pattern (released_patterns: ids): the copies stay as ordinary geometry", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.trim.path", "Trim Along Path", crate::checked!("sketch.trim.path", trim_path))
         .in_sketch_part()
         .contract(&TRIM_PATH_CONTRACT)
@@ -125,7 +125,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("trim")
         .enabled(in_sketch)
         .params(concat!(
-            "points: [[x,y]…] (2…2000 positions: a path drawn across the sketch). Every piece the path crosses is removed as `sketch.trim` removes the piece at that crossing, in the order the path crosses them; a piece crossed again after it is gone is not trimmed twice; offset copies are trimmed as `sketch.trim` trims them, keeping their distance; projected geometry, infinite lines, offset copies trim can't release and pieces trim refuses are passed over (why in `skipped`). dry_run?: bool (report without changing the design). One undo step → trimmed: [each trim's result], removed: [[[x,y]…]] (each removed piece as a polyline)",
+            "points: [[x,y]…] (2…2000 positions: a path drawn across the sketch). Every piece the path crosses is removed as `sketch.trim` removes the piece at that crossing, in the order the path crosses them; a piece crossed again after it is gone is not trimmed twice; offset copies are trimmed as `sketch.trim` trims them, keeping their distance; projected geometry, infinite lines, offset copies trim can't release and pieces trim refuses are passed over (why in `skipped`). dry_run?: bool (report without changing the design). One undo step → trimmed: [each trim's result], removed: [[[x,y]…]] (each removed piece as a polyline), released_patterns: ids of the sketch patterns it releases, as `sketch.trim` does",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -152,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "such as a center rectangle's centre). ",
             "A circle needs two distinct boundaries or projected points. ",
             "A drawn 3D line or arc splits at the point of it over each place given, into lines or arcs of its circle; ",
-            "the new pieces are in created.wires",
+            "the new pieces are in created.wires. Breaking a circle of a sketch pattern releases the pattern (released_patterns: ids): the copies stay as ordinary geometry",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -952,6 +952,14 @@ fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, 
     }
 }
 
+/// The patterns of `before` that a command's edit released while copies of them stay (#39672).
+pub(super) fn released_patterns(s: &Session, p: &Value, cmd: &str, before: &[solidcraft_sketch::SketchPattern]) -> Result<Vec<String>> {
+    if before.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(before))
+}
+
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.trim";
     let pick = req_pick_point(cmd, p, "at")?;
@@ -962,14 +970,16 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
     {
         let (out, info) = super::sketch_3d::trim_drawn(s, p, cmd, wire, pick)?;
-        return reply(cmd, TrimResult { result: out, sketch: info, created: None, param_warnings: Vec::new() });
+        return reply(cmd, TrimResult { result: out, sketch: info, released_patterns: Vec::new(), created: None, param_warnings: Vec::new() });
     }
     let at = pick_to_plane(s, p, cmd, pick)?;
     if let Some(done) = trim_whole_projection(s, p, at, cmd)? {
         return Ok(done);
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut patterns = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let released = release_trim_offsets(sk, &mut TrimDoc::Edit(doc, sketch), ci, at, cmd)?;
@@ -992,7 +1002,8 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
         _ => None,
     };
-    reply(cmd, TrimResult { result: out.following(follows), sketch: info, created: None, param_warnings: Vec::new() })
+    let released_patterns = released_patterns(s, p, cmd, &patterns)?;
+    reply(cmd, TrimResult { result: out.following(follows), sketch: info, released_patterns, created: None, param_warnings: Vec::new() })
 }
 
 /// A trim of a projected curve that nothing crosses takes all of it, as Delete does (#8979): the
@@ -1020,7 +1031,8 @@ fn trim_whole_projection(s: &mut Session, p: &Value, at: Vec2, cmd: &str) -> Res
     let done = super::sketch::sketch_delete(s, &delete)?;
     let sketch = done.get("sketch").cloned().unwrap_or(Value::Null);
     let result = TrimOutcome::Deleted { deleted: id.to_string(), offset_released: Vec::new() };
-    reply(cmd, TrimResult { result, sketch, created: None, param_warnings: Vec::new() }).map(Some)
+    let released_patterns = crate::params::string_list_or_default(&done, "released_patterns");
+    reply(cmd, TrimResult { result, sketch, released_patterns, created: None, param_warnings: Vec::new() }).map(Some)
 }
 
 /// Which family of curve an offset Trim can release: lines, or circles and arcs (round).
@@ -1771,7 +1783,9 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     }
     let model_edit = !s.sheet_sketching();
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut patterns = Vec::new();
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let watch = connector_watch(sk, doc, sketch);
         let mut cuts = Vec::new();
         let before_ids = curve_ids(sk);
@@ -1793,7 +1807,8 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         }
         Ok(trims)
     })?;
-    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, dry_run: None, created: None, param_warnings: Vec::new() })
+    let released_patterns = released_patterns(s, p, cmd, &patterns)?;
+    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, released_patterns, dry_run: None, created: None, param_warnings: Vec::new() })
 }
 
 /// What a trim along a path did: each trim's result, each removed piece as a polyline, and why
@@ -1876,6 +1891,8 @@ fn trim_path_preview(s: &Session, p: &Value, path: &[Vec2]) -> Result<Option<Tri
         removed,
         skipped,
         sketch: info,
+        // A sketch with patterns is left to the scratch session ([`solve_reads_only`]).
+        released_patterns: Vec::new(),
         dry_run: Some(true),
         created: None,
         param_warnings: Vec::new(),
@@ -1937,10 +1954,15 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             None => vec![req_vec2(cmd, p, "at")?],
         };
         let (out, info) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
-        return reply(cmd, BreakResult { curves: out, sketch: info, created: None, follows: None, param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            BreakResult { curves: out, sketch: info, released_patterns: Vec::new(), created: None, follows: None, param_warnings: Vec::new() },
+        );
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut patterns = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let watch = connector_watch(sk, doc, sketch);
@@ -2122,7 +2144,8 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(ids_of(sk, &pieces))
     })?;
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
-    reply(cmd, BreakResult { curves: out, sketch: info, created: None, follows, param_warnings: Vec::new() })
+    let released_patterns = released_patterns(s, p, cmd, &patterns)?;
+    reply(cmd, BreakResult { curves: out, sketch: info, released_patterns, created: None, follows, param_warnings: Vec::new() })
 }
 
 /// The end of curve `ci` at `at` that another curve also ends at or passes through: Break there
@@ -5527,10 +5550,7 @@ fn offset_piece(sk: &Sketch, c: usize, forward: bool, d: f64) -> Option<Piece> {
             let (cc, pa, pb) = (sk.point(ci)?, sk.point(a)?, sk.point(b)?);
             let r = cc.dist(pa);
             // Walking counter-clockwise, left is toward the centre.
-            let nr = if forward { r - d } else { r + d };
-            if nr <= 1e-9 {
-                return None;
-            }
+            let nr = cad_geom::sketch::arc_copy_radius(r, forward, d)?;
             let at = |q: Vec2| cc + (q - cc).normalized().unwrap_or(Vec2::X) * nr;
             let (s, e) = if forward { (at(pa), at(pb)) } else { (at(pb), at(pa)) };
             Some(Piece::Arc(ci, cc, nr, s, e, forward))
@@ -5750,15 +5770,74 @@ fn offset_runs(d: f64, symmetric: bool, distance2: Option<f64>) -> Vec<f64> {
 /// A walked chain and its sources, piece for piece.
 type Walk = (Vec<(usize, bool)>, Vec<(String, bool)>);
 
+/// The walked chain without the arcs its offset at `d` uses up (#11251), and the sources beside
+/// them. A fillet whose radius is no larger than the distance has no copy; the copies of the two
+/// curves it joins cross before either gets to it, so they meet there in a corner. An arc stays,
+/// and the offset is refused as before, where a curve beside it has no copy either, where the
+/// two copies don't cross between their own ends, and where too little of the chain would be left.
+fn without_used_up_arcs(sk: &Sketch, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> (Walk, Vec<String>) {
+    let whole = || ((order.to_vec(), sources.to_vec()), Vec::new());
+    let n = order.len();
+    if n != sources.len() {
+        return whole();
+    }
+    let pieces: Vec<Option<Piece>> = order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect();
+    let ends = |p: &Piece| match p {
+        Piece::Line(a, b) => Some((*a, *b)),
+        Piece::Arc(_, _, _, s, e, _) => Some((*s, *e)),
+        Piece::Free(_) => None,
+    };
+    // How far along a copy a point lies: 0 where it starts, 1 where it ends.
+    let along = |p: &Piece, at: Vec2| match p {
+        Piece::Line(a, b) => cad_geom::sketch::along_segment(*a, *b, at),
+        Piece::Arc(_, c, _, s, e, ccw) => cad_geom::sketch::along_arc(*c, (*s, *e), *ccw, at),
+        Piece::Free(_) => None,
+    };
+    // For an arc without a copy, the pieces before and after it and how far along each they cross.
+    let used_up = |k: usize| -> Option<[(usize, f64); 2]> {
+        let arc = order.get(k).and_then(|(c, _)| sk.curves.get(*c)).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }));
+        if !arc || pieces.get(k)?.is_some() || (!closed && (k == 0 || k + 1 == n)) {
+            return None;
+        }
+        let (i, j) = ((k + n - 1) % n, (k + 1) % n);
+        if i == j {
+            return None;
+        }
+        let (x, y) = (pieces.get(i)?.as_ref()?, pieces.get(j)?.as_ref()?);
+        let (end, start) = (ends(x)?.1, ends(y)?.0);
+        // A distance of just the radius: the two copies end where the round had its centre.
+        if end.dist(start) < TOL * 10.0 {
+            return Some([(i, 1.0), (j, 0.0)]);
+        }
+        let guess = (end + start) * 0.5;
+        let at = intersections(&piece_shape(x), &piece_shape(y)).into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)))?;
+        let (last, first) = (along(x, at)?, along(y, at)?);
+        ((0.0..=1.0).contains(&last) && (0.0..=1.0).contains(&first)).then_some([(i, last), (j, first)])
+    };
+    let gone: Vec<Option<[(usize, f64); 2]>> = (0..n).map(used_up).collect();
+    // A piece cut at both ends has to have something left between the cuts.
+    let cut = |k: usize, side: usize| gone.iter().flatten().filter_map(|g| g.get(side)).find(|(i, _)| *i == k).map(|(_, t)| *t);
+    let eaten = (0..n).any(|k| matches!((cut(k, 1), cut(k, 0)), (Some(first), Some(last)) if first >= last));
+    let kept: Walk = order.iter().zip(sources).zip(&gone).filter(|(_, gone)| gone.is_none()).map(|((o, s), _)| (*o, s.clone())).unzip();
+    // A closed outline keeps three pieces, an open chain two.
+    if eaten || kept.0.len() < if closed { 3 } else { 2 } {
+        return whole();
+    }
+    let beside = gone.iter().flatten().flatten().filter_map(|(i, _)| sources.get(*i).map(|s| s.0.clone())).collect();
+    (kept, beside)
+}
+
 /// The walked chain without the straight pieces its offset at `d` has no room for (#32535). A
 /// line whose two neighbours' copies meet before its own copy starts is overrun: a short line
 /// across a corner, offset inward by more than it reaches. Its neighbours then meet at their own
 /// crossing and the line has no copy, as a corner is trimmed back to the crossing. A line is
 /// only left out when both neighbours keep a copy of their own and those copies cross, so an
 /// outline too small for the distance as a whole keeps all its pieces and is refused as before.
-/// One line goes at a time, and what is left is looked at again.
+/// One line goes at a time, and what is left is looked at again. The arcs the distance uses up go
+/// before any line ([`without_used_up_arcs`]), and a line beside one stays: the offset's refresh
+/// looks for one curve where it left something out.
 fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> Walk {
-    let (mut order, mut sources) = (order.to_vec(), sources.to_vec());
+    let ((mut order, mut sources), beside) = without_used_up_arcs(sk, order, sources, closed, d);
     if order.len() != sources.len() {
         return (order, sources);
     }
@@ -5795,6 +5874,7 @@ fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(Strin
         let gone = (0..n).find(|k| {
             let (Some(i), Some(j)) = (before(*k), after(*k)) else { return false };
             overrun(*k)
+                && sources.get(*k).is_some_and(|(id, _)| !beside.contains(id))
                 && !overrun(i)
                 && !overrun(j)
                 && i != j
@@ -5831,8 +5911,17 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         }
         return Ok(Side { distance: d, curves: created.curves, constraints: cons, association: Some(created.association), param: None });
     }
-    // The lines the offset has no room for go first: the offset is of what is left (#32535).
-    let (order, sources) = &without_overrun_lines(sk, order, sources, closed, d);
+    // The arcs and lines the offset has no room for go first: the offset is of what is left
+    // (#11251, #32535).
+    let (kept, kept_sources) = &without_overrun_lines(sk, order, sources, closed, d);
+    let is_arc = |curve: usize| sk.curves.get(curve).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }));
+    let left_out: Vec<String> = order
+        .iter()
+        .zip(sources)
+        .filter(|((curve, _), _)| is_arc(*curve) && !kept.iter().any(|(k, _)| k == curve))
+        .map(|(_, (id, _))| id.clone())
+        .collect();
+    let (order, sources) = (kept, kept_sources);
     let pieces: Vec<Piece> =
         order.iter().map(|(c, f)| offset_piece(sk, *c, *f, d)).collect::<Option<_>>().ok_or_else(|| bad(cmd, "the offset collapses an arc"))?;
     let n = pieces.len();
@@ -5974,6 +6063,7 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
             closed,
             free_ends: false,
             topology: None,
+            left_out,
         });
         sk.refresh_offsets()?;
     }
@@ -6291,6 +6381,7 @@ fn offset_group(
                 closed: true,
                 free_ends: false,
                 topology: None,
+                left_out: Vec::new(),
             });
             sides.push(Side { distance: r - nr, curves: outputs, constraints: Vec::new(), association: None, param: None });
         }
@@ -6385,8 +6476,8 @@ fn offset_group(
     for dd in runs {
         sides.push(offset_side(sk, cmd, &order, &sources, closed, convex, dd)?);
     }
-    // Every curve of the walk is spoken for, a short line the offset left out too (#32535): the
-    // offset keeps only the lines it copied as its sources, and a left-out line that was picked
+    // Every curve of the walk is spoken for, a short line or an arc the offset left out too (#32535, #11251): the
+    // offset keeps only the curves it copied as its sources, and a left-out one that was picked
     // would otherwise count as a pick nothing offset.
     let mut strays = strays;
     strays.extend(sources.into_iter().map(|(id, _)| id).filter(|id| ids.contains(id)));

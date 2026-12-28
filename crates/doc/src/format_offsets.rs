@@ -391,6 +391,7 @@ mod tests {
             closed: true,
             free_ends: false,
             topology: None,
+            left_out: Vec::new(),
         });
         let mut document = Document::new("legacy offset circles");
         let sketch_id =

@@ -3,7 +3,7 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
+use solidcraft_doc::{FeatureKind, PlaneRef, ProfileSel, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
     Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
@@ -15,6 +15,7 @@ use super::{CommandSpec, in_sketch};
 use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number_problem, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
+use crate::schema::parameters::WarnedFeature;
 use crate::schema::sketch::{
     AxisAlignParams, AxisAlignResult, CoincidentMade, CoincidentParams, CoincidentResult, CollinearParams, ConcentricParams, Constrained,
     ConstraintResult, EditParams, EditResult, EqualMade, EqualParams, EqualResult, ExitParams, FixOutcome, FixParams, FixResult,
@@ -139,7 +140,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH").icon("finish").enabled(super::has_sketch_edit).noundo()
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::FinishResult>)
-        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`"),
+        .params("restore_marker?: bool (default true); false transfers the temporary marker directly to another editor without rebuilding the intervening timeline. A model sketch reports features that worked before the edit and now fail in `failing`, and in `warnings` the features whose warning the edit gave, changed or ended, as {feature, warning}: the warning now, null when it ended"),
     CommandSpec::new("sketch.cancel", "Cancel Sketch", crate::checked!("sketch.cancel", cancel_sketch))
         .in_sketch_part()
         .at("SKETCH", "FINISH SKETCH")
@@ -423,7 +424,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection or text into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -603,6 +604,19 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
+    edit_solved_reading(s, id, strict, analysis, f, |out, _| out)
+}
+
+/// [`edit_solved`], with `read` making the reply from what `f` returned and the solved sketch: the
+/// place for whatever holds a point by its index, since points a rebuilt offset left go after it.
+fn edit_solved_reading<T, U>(
+    s: &mut Session,
+    id: u64,
+    strict: bool,
+    analysis: Analysis,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
+    read: impl FnOnce(T, &Sketch) -> U,
+) -> Result<(U, Option<SolveReport>)> {
     #[cfg(test)]
     design_copies::record();
     let mut doc = (*s.doc).clone();
@@ -614,7 +628,12 @@ pub(super) fn edit_solved<T>(
         .is_some_and(|(sketch, after, revision)| *sketch == id && std::sync::Arc::ptr_eq(after, &s.doc) && *revision == s.revision);
     let (mut sk, steps) = EditSteps::start(s, &doc, id, strict, fresh)?;
     let (out, left) = f(&mut sk, &mut doc)?;
-    let rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    let mut rep = steps.finish(&doc, &mut sk, left, analysis)?;
+    let out = read(out, &sk);
+    let gone = sk.drop_offset_leftovers();
+    if let Some(rep) = rep.as_mut() {
+        rep.forget_points(&gone);
+    }
     sketch_store::write(&mut doc, id, sk)?;
     s.set_doc(doc);
     Ok((out, rep))
@@ -1008,6 +1027,36 @@ fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
         return None;
     }
     Some(sk.radius(first)?.max(sk.radius(second)?))
+}
+
+/// Why a value edit that turns the solved sketch `before` over is refused, when a rounded corner
+/// has no room for the radius `asked` gives it (#41698): the corner and the radius it must stay
+/// below. `None` when the edit changes anything but radii or moves what the sketch projects, since
+/// the lines then move too.
+pub(crate) fn round_too_large(doc: &solidcraft_doc::Document, before: &Sketch, asked: &Sketch) -> Option<String> {
+    let was = before.driving_values();
+    let only_radii = asked
+        .constraints
+        .iter()
+        .filter(|c| !c.driven)
+        .all(|c| matches!(c.kind, ConstraintKind::Radius { .. } | ConstraintKind::Diameter { .. }) || was.get(&c.id).copied() == c.kind.value());
+    // Each projected point, and each projected curve with the numbers it has besides its points.
+    let projected = |sk: &Sketch| -> (Vec<_>, Vec<_>) {
+        let points = sk.points.iter().filter(|p| p.link.is_some()).map(|p| (p.id.clone(), p.pos.x, p.pos.y));
+        let curves = sk.curves.iter().filter(|c| c.link.is_some()).map(|c| (c.id.clone(), c.kind.clone()));
+        (points.collect(), curves.collect())
+    };
+    if !only_radii || projected(before) != projected(asked) {
+        return None;
+    }
+    let round = before.round_without_room(asked)?;
+    let shown = |v: f64| super::sketch_modify::length_shown(doc, v, || format!("{} mm", super::sketch_modify::plain_millimetres(v)));
+    Some(format!(
+        "the radius {} is too large for the rounded corner {}: with the lines beside it as they are, it must be smaller than {}",
+        shown(round.radius),
+        round.arc,
+        shown(round.largest)
+    ))
 }
 
 /// A solve moving some point further than this many times the sketch's size (and its largest
@@ -2034,7 +2083,8 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
+        let warned = continuing.map_or_else(|| Some(std::sync::Arc::new(WarnedFeature::before(&s.model.results))), |entry| entry.warned.clone());
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2067,6 +2117,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
+        warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         edit_redo_len: None,
@@ -4801,11 +4852,12 @@ fn same_coincident_cluster(sk: &Sketch, a: usize, b: usize) -> bool {
     false
 }
 
-/// Whether nothing holds the sketch point `p` where it is: not fixed, not projected, and with no
-/// Fix constraint on it.
+/// Whether nothing holds the sketch point `p` where it is: not fixed, itself or with a curve it
+/// belongs to, not projected, and with no Fix constraint on it.
 fn point_free(sk: &Sketch, p: usize) -> bool {
     sk.points.get(p).is_some_and(|pt| !pt.fixed && pt.link.is_none() && pt.exprs.is_none())
         && !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Fix { p: q } if q == p))
+        && !sk.curves.iter().any(|c| c.fixed && c.kind.uses(p))
 }
 
 /// Turn the line from `a` to `b` to horizontal (`horizontal`) or vertical, keeping its length and
@@ -7068,6 +7120,52 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
+/// The outer curves and holes of the letters "every profile" takes from `sketch`, when a letter
+/// there has a hole of its own and every profile is the default pick; otherwise none. Read before a
+/// text is broken off, for [`keep_letter_holes`].
+fn letter_loops(s: &Session, sketch: u64) -> Vec<(Vec<String>, Vec<Vec<String>>)> {
+    let st = s.model.state();
+    let Some(ss) = st.sketch(sketch) else { return Vec::new() };
+    let counters = solidcraft_sketch::text_counters(&ss.sketch, &ss.profiles);
+    if !counters.contains(&true) || solidcraft_doc::default_profile_selection(ss) != ProfileSel::All {
+        return Vec::new();
+    }
+    ss.profiles.iter().zip(counters).filter(|(_, counter)| !counter).map(|(p, _)| (p.outer_curves.clone(), p.hole_curves.clone())).collect()
+}
+
+/// A text of `sketch` becomes plain curves. "Every profile" leaves a letter's hole open only while
+/// the letter is a text, so a feature that takes every profile would fill the hole of an O. It
+/// takes the default pick instead, which leaves a loop inside another open whatever drew it; a
+/// feature that cannot hold that one takes the letters still whole, by their curves.
+fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u64, letters: &[(Vec<String>, Vec<Vec<String>>)], cmd: &str) {
+    let whole: Vec<(Vec<String>, Vec<Vec<String>>)> =
+        letters.iter().filter(|(outer, _)| outer.iter().all(|id| sk.curve_index(id).is_some())).cloned().collect();
+    if letters.is_empty() {
+        return;
+    }
+    let with = |kind: &FeatureKind, new: &ProfileSel| {
+        let mut kind = kind.clone();
+        let mut changed = false;
+        for (_, sel) in kind.profile_sels_mut().into_iter().filter(|(of, sel)| *of == sketch && **sel == ProfileSel::All) {
+            *sel = new.clone();
+            changed = true;
+        }
+        changed.then_some(kind)
+    };
+    for f in &mut doc.features {
+        let Some(kind) = with(&f.kind, &ProfileSel::DrawnMaterial) else { continue };
+        if super::features::check_drawn_material(&kind, cmd).is_ok() {
+            f.kind = kind;
+        } else if !whole.is_empty() {
+            let loops: Vec<Vec<String>> = whole.iter().map(|(outer, _)| outer.clone()).collect();
+            let holes: Vec<Vec<Vec<String>>> = whole.iter().map(|(_, holes)| holes.clone()).collect();
+            if let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops, sides: Vec::new(), holes, beside: Vec::new() }) {
+                f.kind = kind;
+            }
+        }
+    }
+}
+
 pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.delete";
     let ids = string_list(cmd, p, "entities")?;
@@ -7120,6 +7218,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let letters = if model_edit { sketch_store::target(s, p, cmd).ok().map(|id| (id, letter_loops(s, id))) } else { None };
     let mut patterns = Vec::new();
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
@@ -7208,7 +7307,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             sk.refresh_offsets()?;
         }
         sk.constraints.retain(|c| !cons.contains(&c.id));
-        let (kept, broken) =
+        let (kept, mut broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
         // The source edge's name of each curve of a link that stays, by curve id, while its names
         // stand one for one for its curves: the curves going take theirs with them (below).
@@ -7225,14 +7324,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         let pids: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect();
-        // Linked geometry from the model, by its entity count before the delete (#5098).
+        // Linked geometry (from the model, or a text's outlines), by its entity count before the
+        // delete (#5098).
         let size = |sk: &Sketch, id: &str| sk.link_curves(id).len() + sk.link_points(id).len();
-        let linked: Vec<(String, usize)> = sk
-            .links
-            .iter()
-            .filter(|l| !matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }))
-            .map(|l| (l.id.clone(), size(sk, &l.id)))
-            .collect();
+        let linked: Vec<(String, usize)> = sk.links.iter().map(|l| (l.id.clone(), size(sk, &l.id))).collect();
         // A 3D constraint held to a 2D curve or point goes with it: left behind, it would name
         // nothing and the sketch would not evaluate.
         let flat = |sk: &Sketch| {
@@ -7257,11 +7352,19 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 link.curve_edges = rest.unwrap_or_default();
             }
         }
-        // Part of a link deleted that its source edges cannot leave out: the rest is broken off
-        // where it is. Still linked, the next refresh would rebuild the whole link, deleted
-        // curves and all, as normal geometry.
+        // Part of a link deleted that its source cannot leave out (its edges, or a text's words):
+        // the rest is broken off where it is. Still linked, the next refresh would rebuild the
+        // whole link, deleted curves and all, as normal geometry.
         for (id, before) in &linked {
             if sk.link(id).is_some() && !kept.contains(id) && size(sk, id) < *before {
+                if preserve && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text) {
+                    broken.push((id.clone(), "part of a text cannot be left out of it".to_string()));
+                }
+                if let Some((sketch, loops)) = &letters
+                    && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text)
+                {
+                    keep_letter_holes(doc, sk, *sketch, loops, cmd);
+                }
                 sk.break_link(id)?;
             }
         }
@@ -7275,8 +7378,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What remained of these projections is normal geometry now, and why.
     let broken_links = broken.into_iter().map(|(link, why)| BrokenLink { link, why }).collect();
-    let released_patterns =
-        if patterns.is_empty() { Vec::new() } else { sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(&patterns) };
+    let released_patterns = super::sketch_modify::released_patterns(s, p, cmd, &patterns)?;
     reply(cmd, DeleteResult { deleted: n, sketch: info, broken_links, released_patterns, param_warnings: Vec::new() })
 }
 
@@ -7669,7 +7771,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::target(s, p, cmd)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
-    let (picked, rep) = edit_solved(s, id, false, Analysis::Freedom, |sk, _| {
+    let picks = |sk: &mut Sketch, _: &mut solidcraft_doc::Document| {
         if moves.len() > sk.points.len().max(1) {
             return Err(bad(cmd, "`moves` lists more moves than the sketch has points"));
         }
@@ -7731,16 +7833,16 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         Ok((picked, solved_before.map_or(Left::Unsolved, Left::MovedFrom)))
-    })?;
-    let solved = sketch_store::read(&s.doc, id).ok();
-    let moved: Vec<MovedPoint> = picked
-        .iter()
-        .map(|(q, to)| {
-            let point = solved.and_then(|sk| sk.points.get(*q)).map(|pt| pt.id.clone());
-            let at = solved.and_then(|sk| sk.point(*q));
-            MovedPoint { point, to: [to.x, to.y], at: at.map(|a| [a.x, a.y]), reached: at.is_some_and(|a| a.dist(*to) <= 1e-6) }
-        })
-        .collect();
+    };
+    let moved = |picked: Vec<(usize, Vec2)>, solved: &Sketch| -> Vec<MovedPoint> {
+        let moved = |(q, to): (usize, Vec2)| {
+            let point = solved.points.get(q).map(|pt| pt.id.clone());
+            let at = solved.point(q);
+            MovedPoint { point, to: [to.x, to.y], at: at.map(|a| [a.x, a.y]), reached: at.is_some_and(|a| a.dist(to) <= 1e-6) }
+        };
+        picked.into_iter().map(moved).collect()
+    };
+    let (moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -7795,7 +7897,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let analysis = if live { Analysis::Full } else { Analysis::Freedom };
-    let (d, rep) = edit_solved(s, id, false, analysis, |sk, doc| {
+    let step = |sk: &mut Sketch, doc: &mut solidcraft_doc::Document| {
         let r = p.get("entity").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`entity` must be a sketch point or curve"))?;
         let e = ent(sk, r).ok_or_else(|| bad(cmd, format!("unknown sketch entity `{r}`")))?;
         let with = match p.get("with") {
@@ -7826,11 +7928,11 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
         // A live frame's held solve is its only one; otherwise the sketch's own solve reports
         // its degrees of freedom.
         Ok((d, if live && last.is_some() { left } else { left.solve_again() }))
-    })?;
+    };
     // Lines retain the grabbed material point through rotation. Other entities report how the
     // moving point that got furthest toward `to` moved (`Dragged::at`).
-    let sk = sketch_store::read(&s.doc, id)?;
-    let at = d.at(sk, from, to);
+    let grabbed = |d: drag::Dragged, sk: &Sketch| (d.at(sk, from, to), d);
+    let ((at, d), rep) = edit_solved_reading(s, id, false, analysis, step, grabbed)?;
     let rep = rep.or_else(|| last.map(|ss| SolveReport { status: solidcraft_sketch::SolveStatus::Solved, failing: Vec::new(), ..ss.report.clone() }));
     let out = reply(
         cmd,
