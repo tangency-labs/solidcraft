@@ -189,14 +189,18 @@ fn leaning_plate([x0, x1]: [f64; 2], [y0, y1]: [f64; 2], lean: [f64; 2]) -> Body
     extrude(&sides, up, y1 - y0, 0.0, DraftCorner::default(), true).unwrap()
 }
 
-/// The volume a round `r` on the convex edge (0, 0) of a plate with leaning ends removes. The
+/// The volume a round `r` on the convex edge (0, 0) of a plate `length(x)` long removes. The
 /// top is flat for `a` and runs on into a round of radius `r1`, up from the flat where `hollow`
 /// (centre (a, r1)) and down where not (centre (a, -r1)). The ball touches the side x = 0 and
 /// that round, so its centre (r, c) lies `r1 + r` from the hollow round's axis and `r1 - r` from
 /// the other's, and it touches on the line between the two centres. The volume is the integral
 /// over x, from 0 to that contact, of the depth from the top to the ball times the plate's length
 /// there. Simpson's rule over the angle of the ball, `x = r (1 - cos u)`: it is smooth in `u`.
-fn removed_between_leaning_ends(a: f64, r1: f64, hollow: bool, r: f64, lean: [f64; 2]) -> f64 {
+fn removed_between_leaning_ends(
+    (a, r1, r): (f64, f64, f64),
+    hollow: bool,
+    length: impl Fn(f64) -> f64,
+) -> f64 {
     let side = if hollow { 1.0 } else { -1.0 };
     let apart = r1 + side * r;
     let c = side * (r1 - (det::powi(apart, 2) - det::powi(r - a, 2)).sqrt());
@@ -221,7 +225,7 @@ fn removed_between_leaning_ends(a: f64, r1: f64, hollow: bool, r: f64, lean: [f6
                 };
                 let u = from + h * f64::from(i);
                 let x = r * (1.0 - det::cos(u));
-                weight * depth(x) * (LENGTH + (lean[1] - lean[0]) * x) * r * det::sin(u)
+                weight * depth(x) * length(x) * r * det::sin(u)
             })
             .sum();
         sum * h / 3.0
@@ -273,12 +277,67 @@ fn a_convex_rollover_between_leaning_ends_takes_the_ball_s_volume() {
             let report = b.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{case}: {report}");
             let got = before - b.volume(1e-9).unwrap();
-            let want = removed_between_leaning_ends(a, r1, hollow, r, lean);
+            let length = |x: f64| LENGTH + (lean[1] - lean[0]) * x;
+            let want = removed_between_leaning_ends((a, r1, r), hollow, length);
             assert!(
                 (got - want).abs() < 1e-6,
                 "{case}: took {got}, by hand {want}"
             );
         }
+    }
+}
+
+/// The hollow round's own end cut back more steeply than the flat's: at the end the ball's
+/// contact lies past where the round stops. What was cut off there is not removed again, so the
+/// volume is that of the plate as long as it is after the cut.
+#[test]
+fn a_convex_rollover_onto_a_round_cut_back_at_its_end_takes_the_ball_s_volume() {
+    fixes();
+    let (a, r1, r) = (0.2, 3.0, 0.8);
+    for (lean, steep) in [(0.1, 0.3), (0.1, 4.0), (0.5, 1.0), (0.5, 30.0)] {
+        let plate = leaning_plate([0.0, 7.0], [-10.0, 0.0], [lean, 0.0]);
+        let wall = leaning_plate([a + r1, 7.0], [0.0, 10.0], [lean, 0.0]);
+        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        let e = edge_at(&b, [a + r1, 0.0, (LENGTH + lean * (a + r1)) / 2.0]);
+        blend(&b, Blend::Round, &[e], &[r1], &[], Corners::Filled).unwrap();
+        // past x = a the end lies at `lean a + steep (x - a)`, up to the plate's other end
+        let low = lean * a;
+        let far = a + (0.8 * LENGTH / steep).min(8.0);
+        let corners = [
+            [a, -11.0, low],
+            [far, -11.0, low + steep * (far - a)],
+            [8.0, -11.0, low + steep * (far - a)],
+            [8.0, -11.0, -5.0],
+            [a, -11.0, -5.0],
+        ];
+        let sides: Vec<Curve> = (0..5)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 5],
+            })
+            .collect();
+        let up = [0.0, 1.0, 0.0];
+        let wedge = extrude(&sides, up, 22.0, 0.0, DraftCorner::default(), true).unwrap();
+        let b = boolean(b, wedge, BooleanOp::Subtract).unwrap().unwrap();
+        let before = b.volume(1e-9).unwrap();
+        let e = edge_at(&b, [0.0, 0.0, LENGTH / 2.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("lean {lean} steep {steep}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "lean {lean} steep {steep}: {report}");
+        let got = before - b.volume(1e-9).unwrap();
+        let end = |x: f64| {
+            if x <= a {
+                lean * x
+            } else {
+                low + steep * (x.min(far) - a)
+            }
+        };
+        let want = removed_between_leaning_ends((a, r1, r), true, |x| LENGTH - end(x));
+        assert!(
+            (got - want).abs() < 1e-5,
+            "lean {lean} steep {steep}: took {got}, by hand {want}"
+        );
     }
 }
 
