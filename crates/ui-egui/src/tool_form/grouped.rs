@@ -21,10 +21,8 @@ impl SearchRowPainter for Rows<'_> {
         let t = Tokens::get();
         let detail =
             kit::paint_anchored(ui.painter(), rect.right_center(), Align2::RIGHT_CENTER, &row.detail, FontId::proportional(t.font_small), t.form_dim);
-        let galley = super::catalog::fitted(ui, &row.label, detail.left() - t.space_6 - rect.left(), ink);
-        let elided = galley.elided;
-        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
-        ui.painter().galley(egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0 - rise), galley, ink);
+        let label = rect.with_max_x(detail.left() - t.space_6);
+        let elided = kit::paint_text_elided(ui, label, &row.label, FontId::proportional(t.font_button), ink, false);
         if elided { SearchRowPaint::PaintedTruncated } else { SearchRowPaint::Painted }
     }
 }
