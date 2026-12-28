@@ -1674,6 +1674,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            // A print allowance on the diameter, whatever sizes it, and on a recess the screw's
+            // head sizes (#36051); empty for none. A modelled thread sets its own wall: none there.
+            // Below the section, which keeps its place.
+            if let Kind::Hole { opts, .. } = &mut d.kind
+                && !(opts.tapped && opts.modeled)
+            {
+                enter |= render(host, [Field::expr("allowance", "ui.hole_allowance", &mut opts.allowance, tr!("None"))]);
+            }
             // A blind hole deeper than its body goes right through: said here while the depth is set, not on the
             // finished hole.
             if let Some(note) = app.preview.hole_past_body.as_deref() {
@@ -2543,6 +2551,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 // How smoothly each end meets its section's extrusion (#20545).
                 crate::dialogs_surface::loft_continuity_rows(host, "lf", continuity, None);
             }
+            keep_circle_starts_row(host, &mut d.extra);
         }
         Kind::Sweep { operation, opts } => {
             crate::dialogs_sweep::orientation_row(host, opts, "sw");
@@ -2841,6 +2850,19 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         enter |= crate::loft_handles::rows(app, host, d);
     }
     enter
+}
+
+/// Keep circle start points, on a loft: ticked, the loft saves `keep_circle_starts: true` and each
+/// section circle keeps the start it was drawn from (circles drawn at different angles twist the
+/// walls); unticked, the default, each circle starts in line with the one before.
+fn keep_circle_starts_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
+    let mut keep = extra.get("keep_circle_starts").and_then(Value::as_bool).unwrap_or(false);
+    let before = keep;
+    render(host, [Field::toggle("lf_keep_circle_starts", "ui.loft_keep_circle_starts", &mut keep).with_help(tr!("ui.loft_keep_circle_starts_tip"))]);
+    if keep != before {
+        // Unticked is said as such: an edit that does not name the choice keeps the saved one.
+        extra.insert("keep_circle_starts".into(), json!(keep));
+    }
 }
 
 /// Keep as Surface (#21969), on a surface feature saved while a result that closed became a
