@@ -858,6 +858,62 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcraft#41119: a ball's poles are one point too, but curves run into them,
+    /// not lines, so each of their control points is what the map gives, bit for bit, as every other
+    /// one is. Taken once, as an apex is, they come out with other last digits at some of these
+    /// turns, and joins of turned ball parts depend on those digits.
+    #[test]
+    fn a_moved_balls_poles_are_taken_point_by_point() {
+        let corner = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            [1.0, 0.0, 1.0],
+            [corner, corner, corner],
+            [0.0, 1.0, 1.0],
+            [-corner, corner, corner],
+            [-1.0, 0.0, 1.0],
+        ];
+        // from pole to pole: the distance to the axis and the height, both times the weight
+        let half = [
+            [0.0, -1.0, 1.0],
+            [corner, -corner, corner],
+            [1.0, 0.0, 1.0],
+            [corner, corner, corner],
+            [0.0, 1.0, 1.0],
+        ];
+        let knots = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let radius = 6.0;
+        let net: Vec<Vec<[f64; 4]>> = circle
+            .iter()
+            .map(|&[x, y, w]| {
+                half.iter()
+                    .map(|&[r, z, v]| [radius * r * x, radius * r * y, radius * z * w, v * w])
+                    .collect()
+            })
+            .collect();
+        let mut other = 0;
+        for i in 1..=40 {
+            // turned about the x axis, by the angle whose half has this tangent
+            let half_tan = f64::from(i) / 41.0;
+            let below = 1.0 + half_tan * half_tan;
+            let (c, s) = ((1.0 - half_tan * half_tan) / below, 2.0 * half_tan / below);
+            let moved = |[x, y, z, w]: [f64; 4]| [x, c * y - s * z, s * y + c * z, w];
+            let got = moved_net(&knots, &knots, &net, moved).unwrap();
+            for (row, source) in got.iter().zip(&net) {
+                for (point, from) in row.iter().zip(source) {
+                    assert_eq!(*point, moved(*from), "turn {i}");
+                }
+                for (from, z) in [(source[0], -radius), (source[4], radius)] {
+                    let once = moved([0.0, 0.0, z, 1.0]).map(|a| a * from[3]);
+                    other += usize::from(once != moved(from));
+                }
+            }
+        }
+        assert!(
+            other > 0,
+            "a pole taken once has other last digits at some turn"
+        );
+    }
+
     #[test]
     fn direction_cosine_uses_unit_directions() {
         assert_eq!(
