@@ -453,6 +453,43 @@ pub fn trim_segments(c: &Curve) -> Result<Option<Vec<Vec<[f64; 3]>>>> {
     }
 }
 
+/// Bezier segments' homogeneous points, and how far a coordinate of them may be off.
+type BoundedSegments = (Vec<Vec<[f64; 3]>>, f64);
+
+/// [`trim_segments`] for a proof: polling as it goes, and with how far a coordinate of them may lie
+/// from the exact segments of the form. Inserting knots moves a coefficient by no more than
+/// `gamma_(16 p)` of the net's largest, as [`crate::query::distance_bound`] counts it, and by nothing
+/// where the form is one segment already (#39522 review). Pinned by
+/// `the_segments_of_a_trim_say_their_rounding_and_stop`.
+fn trim_segments_bounded(
+    c: &Curve,
+    poll: impl Fn() -> Result<()>,
+) -> Result<Option<BoundedSegments>> {
+    let Some(nurb) = trim_nurb(c) else {
+        return Ok(None);
+    };
+    let Some(segments) = nurb_segments(nurb, &poll)? else {
+        return Ok(None);
+    };
+    let mut off = 0.0;
+    if segments.len() > 1 {
+        let mut largest = 1.0_f64;
+        for (i, q) in nurb.cpts().iter().enumerate() {
+            if i % 1024 == 0 {
+                poll()?;
+            }
+            let w = if q.w == crate::nurbs::math::NOW {
+                1.0
+            } else {
+                q.w
+            };
+            largest = [q.x, q.y, w].iter().fold(largest, |m, x| m.max(x.abs()));
+        }
+        off = gamma(16 * (nurb.degree() + 1)) * largest;
+    }
+    Ok(Some((segments, off)))
+}
+
 /// The homogeneous control points of each Bézier segment of a NURBS form ([`trim_segments`]),
 /// polling once per segment after the extraction's own polls.
 fn nurb_segments(
@@ -4261,6 +4298,45 @@ mod tests {
         assert!(error.is_out_of_fuel(), "{error}");
     }
 
+    /// (#39522 review) The segments of a trim curve come with what inserting the knots may have moved
+    /// them by: nothing for one segment, and for 200 spans no less than the segments' ends are off the
+    /// middles of their control points, where a quadratic with even knots runs. And the extraction asks
+    /// whether to stop.
+    #[test]
+    fn the_segments_of_a_trim_say_their_rounding_and_stop() {
+        use crate::kernel::CancelToken;
+        use crate::nurbs::math::CPoint;
+        let at = |i: u32| [f64::from(i) / 3.0, f64::from(i % 7) / 11.0];
+        let spline = |spans: u32| {
+            let points = (0..spans + 2)
+                .map(at)
+                .map(|[x, y]| CPoint::new(x, y, 0.0, 1.0));
+            let knots = [0, 0].into_iter().chain(0..=spans).chain([spans; 2]);
+            let knots = knots.map(f64::from).collect();
+            let net = crate::nurbs::crv_basic::Curve::new(points.collect(), 2, knots).unwrap();
+            let net = crate::nurbs::b_spline_curve::BSplineCurve::from_nurb(net, 2, false);
+            Curve::from(net)
+        };
+        let (_, off) = trim_segments_bounded(&spline(1), || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(off, 0.0, "one segment, nothing inserted");
+        let long = spline(200);
+        let (segments, off) = trim_segments_bounded(&long, || Ok(())).unwrap().unwrap();
+        assert!(off > 0.0 && off < 1e-11, "{off:e}");
+        // two spans meet in the middle of the two control points about their knot
+        let ends = segments.iter().filter_map(|s| s.last()).take(199);
+        for (i, [x, y, _]) in (1..).zip(ends) {
+            let ([ax, ay], [bx, by]) = (at(i), at(i + 1));
+            assert!((x - 0.5 * (ax + bx)).abs() <= off && (y - 0.5 * (ay + by)).abs() <= off);
+        }
+        let mut k = Kernel::default();
+        k.set_cancel_token(CancelToken::after_polls(50));
+        let stopped = trim_segments_bounded(&long, || k.check_cancelled("trims"));
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
+    }
+
+    /// A long loop's trim curves are prepared one after another, and each preparation polls.
     #[test]
     fn trim_preparation_polls_inside_one_loop() {
         use crate::topology::trimming_tools::create_uv_trim_curves;

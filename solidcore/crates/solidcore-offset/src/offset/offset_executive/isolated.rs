@@ -96,6 +96,7 @@ pub(super) fn private_cavity(
         result_brep: attributes::result_key(EntityRef::Brep(BrepId::from_index(0))),
         merge_identities: Some(&attributes::SimpleIdentities),
     };
+    let mut passed_a_foot = false;
     let outcome: Result<Brep> = (|| {
         attributes::seed_attributes(source, private.original_key_of, private.attributes)?;
         attributes::clear_offset_roles_in_store(
@@ -115,13 +116,15 @@ pub(super) fn private_cavity(
             &mut private,
         );
         *grown |= executive.corner_grown_over_gap;
+        passed_a_foot = executive.round_ends.passed_a_foot;
         made
     })();
     source.set_key(saved_key);
     let mut cavity = outcome?;
     // (not upstream, solidcraft#34749 review) with a strip left out, the cavity has to keep the wall
-    // from it and from every face that stays
-    if !splits.closed.is_empty()
+    // from it and from every face that stays; and so with a foot in parts left out, which is found
+    // passed at points of its edges only (#40645 review)
+    if (!splits.closed.is_empty() || passed_a_foot)
         && !super::closing_strips::keeps_wall(kernel, source, &mut cavity, open, wall)?
     {
         let near = OffsetFailure::LoopGapUncertified { face: None };

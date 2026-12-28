@@ -63,8 +63,8 @@
 use super::own_inset::{apart_at_most, is_plane, keeps_off, Lines};
 use super::parts::{cos_of_sum, Cone, Hull, Leaf, Part};
 use super::{
-    boxes_apart, gap_along, surface_of, trim_segments, uv_classified, FacePieces, PiecesFor,
-    MAX_PAIRS,
+    boxes_apart, gap_along, surface_of, trim_segments_bounded, uv_classified, FacePieces,
+    PiecesFor, MAX_PAIRS,
 };
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::Curve;
@@ -105,11 +105,12 @@ const TRIM_HALVINGS: usize = 48;
 pub(super) type Box3 = ([f64; 3], [f64; 3]);
 
 /// A face's trim curves in its surface's parameters: the homogeneous control points of each of
-/// their Bezier segments. `None` where one has no such form.
-struct Trims(Option<Vec<Vec<[f64; 3]>>>);
+/// their Bezier segments, each with how far a coordinate may lie from the exact segment. `None` where
+/// one has no such form.
+struct Trims(Option<Vec<(Vec<[f64; 3]>, f64)>>);
 
 impl Trims {
-    fn of(b: &Brep, f: FaceId) -> Result<Self> {
+    fn of(k: &Kernel, b: &Brep, f: FaceId) -> Result<Self> {
         let Some(fu) = b.face(f)?.faceuse else {
             return Ok(Self(None));
         };
@@ -117,8 +118,9 @@ impl Trims {
         for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
             for eu in loopuse::edgeuses(b, lu, None, None)? {
                 let curve = eu1::uv_trim_curve(b, eu)?.0;
-                match curve.map(trim_segments).transpose()?.flatten() {
-                    Some(segments) => all.extend(segments),
+                let segments = curve.map(|c| trim_segments_bounded(c, || k.check_cancelled(OP)));
+                match segments.transpose()?.flatten() {
+                    Some((segments, off)) => all.extend(segments.into_iter().map(|s| (s, off))),
                     None => return Ok(Self(None)),
                 }
             }
@@ -137,7 +139,7 @@ impl Trims {
             return Ok(true);
         };
         let [u0, u1, v0, v1] = uv;
-        for segment in segments {
+        for (segment, off) in segments {
             let size = segment
                 .iter()
                 .flatten()
@@ -155,8 +157,8 @@ impl Trims {
                     }
                 }
                 // (each halving rounds once a degree, and a quotient of two so rounded is off by
-                // no more than this)
-                let err = gamma(3 * part.len() * level + 3) * size;
+                // no more than this; a halving moves no point by more than those it is made of are off)
+                let err = off * (1.0 + gamma(8)) + gamma(3 * part.len() * level + 3) * size;
                 let widen = err * (1.0 + size / least) / (least - err) + gamma(2) * size / least;
                 if widen.is_nan() || least <= err {
                     return Ok(true);
@@ -190,7 +192,7 @@ impl Grouped {
     fn of(k: &Kernel, b: &Brep, f: FaceId, surface: Surface, origin: Point3) -> Result<Self> {
         let face = FacePieces::of(k, b, f, surface, origin, PiecesFor::Wall)?;
         Ok(Self {
-            trims: Trims::of(b, f)?,
+            trims: Trims::of(k, b, f)?,
             all: Part::of(&face.pieces, face.weight_err)?,
             face,
         })
@@ -442,7 +444,7 @@ impl FaceClearance {
                 continue;
             }
             let by = if exact && *above > 0.0 {
-                beyond((&a, *above, *side), &s, gap, binomials)?
+                beyond(k, (&a, *above, *side), &s, gap, binomials)?
             } else {
                 Beyond::No
             };
@@ -473,7 +475,7 @@ impl FaceClearance {
                     inner = inner
                         && (*above <= 0.0
                             || *flat
-                            || leaf.has_regular_inset((*above, *side), binomials)?);
+                            || leaf.has_regular_inset(k, (*above, *side), binomials)?);
                     if !inner {
                         break;
                     }
@@ -569,12 +571,13 @@ fn between_nearest(apart: Vec3, sides: &[(Vec3, f64)]) -> Option<Vec3> {
 /// middles, or along the inset's own normal. A point of the inset is one of `a` and `above` times a
 /// unit vector within the cone of `a`'s normals.
 fn beyond(
+    k: &Kernel,
     (a, above, side): (&Part, f64, f64),
     s: &Part,
     gap: f64,
     binomials: &Binomials,
 ) -> Result<Beyond> {
-    let cone = a.cone(binomials)?;
+    let cone = a.cone(k, binomials)?;
     let up = cone.map_or_else(|| a.up(), |c| c.axis) * side;
     let apart = a.centre + up * above - s.centre;
     let Ok(between) = apart.unitize() else {
@@ -1438,7 +1441,10 @@ mod tests {
         let binomials = Binomials::new();
         let regular = |part: &Rc<Part>| {
             let each = part.leaves.iter();
-            let told = each.map(|l| l.has_regular_inset((0.1, 1.0), &binomials).unwrap());
+            let told = each.map(|l| {
+                l.has_regular_inset(&Kernel::default(), (0.1, 1.0), &binomials)
+                    .unwrap()
+            });
             told.collect::<Vec<_>>()
         };
         let at = |t3: f64, t: f64| {
@@ -1687,7 +1693,7 @@ mod tests {
             let [_, half] = part.halves(along_u).unwrap().unwrap();
             part = half;
         }
-        let cone = part.cone(&Binomials::new()).unwrap();
+        let cone = part.cone(&k, &Binomials::new()).unwrap();
         assert!(cone.is_some_and(|c| c.cos > 0.99), "{cone:?}");
     }
 
@@ -1709,7 +1715,7 @@ mod tests {
                 part = half;
             }
         }
-        let cone = part.cone(&Binomials::new()).unwrap().unwrap();
+        let cone = part.cone(&k, &Binomials::new()).unwrap().unwrap();
         let turn = ((1.0 - cone.cos) * (1.0 + cone.cos)).sqrt();
         assert!(turn < 1e-4, "{turn}");
     }

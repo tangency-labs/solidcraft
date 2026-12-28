@@ -6524,8 +6524,9 @@ fn shell_trying_splits(
     // (not upstream, solidcraft#34749) a strip whose inset closes along a part of its length is
     // split there (`closing_strips`), and the shell tried again; where that is refused too, as it is
     // where its cavity is not proved to keep the wall (`keeps_wall`), the first refusal stands
-    // ([`refused_beside_retry`])
-    if options.offset.extend_convex_edges {
+    // ([`refused_beside_retry`]). A failure that is no refusal is not hidden behind such a shell
+    // (#35649 review)
+    if options.offset.extend_convex_edges && !(refused.is_defect() || refused.is_port_failure()) {
         let tan_tol = tangency_tol_of(kernel, original, options, faces);
         let wall = -options.offset.distance;
         let closes = super::closing_strips::any(kernel, original, faces, wall, tan_tol);

@@ -1264,18 +1264,15 @@ impl Context {
     pub fn set_user_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
         self.settle_ended();
         let before = core::mem::replace(&mut self.user_notify_callback, callback);
-        self.keep_told(before, None);
+        self.keep_told(before, false);
     }
 
     /// The calls left here that only a panic keeps from being told stay those of the observer they were
-    /// made for: the user's (`user`) or the system's (`sys`), which a setter has just replaced. The
-    /// other one, `None` here, is left its own calls.
-    fn keep_told(&mut self, user: BoxedCallback, sys: BoxedCallback) {
+    /// made for: the user's or the system's (`of_sys`), `before`, which a setter has just replaced. The
+    /// other one is left its own calls. Where there was none before, nobody is told them in its place,
+    /// the new one neither.
+    fn keep_told(&mut self, before: BoxedCallback, of_sys: bool) {
         let here = Arc::downgrade(&self.identities.observers);
-        let of_sys = sys.is_some();
-        if user.is_none() && !of_sys {
-            return;
-        }
         let tag = Arc::new(());
         let mut left = Vec::new();
         for held in &mut self.late_notifications {
@@ -1286,7 +1283,7 @@ impl Context {
             let all = held.events.len();
             let [by_user, by_sys] = &mut held.told;
             let told = core::mem::replace(if of_sys { by_sys } else { by_user }, all);
-            if told < all {
+            if before.is_some() && told < all {
                 left.push(HeldCalls {
                     edits: held.edits.clone(),
                     since: held.since,
@@ -1298,6 +1295,11 @@ impl Context {
         }
         if !left.is_empty() {
             self.late_notifications.append(&mut left);
+            let (user, sys) = if of_sys {
+                (None, before)
+            } else {
+                (before, None)
+            };
             self.replaced_observers
                 .push(ReplacedObservers { tag, user, sys });
         }
@@ -1321,7 +1323,7 @@ impl Context {
     pub fn set_sys_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
         self.settle_ended();
         let before = core::mem::replace(&mut self.sys_notify_callback, callback);
-        self.keep_told(None, before);
+        self.keep_told(before, true);
     }
 
     /// Whether any notify observer (`user_notify_callback`, `sys_notify_callback`,
@@ -3286,9 +3288,11 @@ mod tests {
             let old = if alone { vec![] } else { vec![ObjectKey(1)] };
             assert_eq!(*before.lock().unwrap(), old, "{of_user} {alone}");
             assert_eq!(*stays.lock().unwrap(), [1, 2, 3].map(ObjectKey));
-            if !alone {
-                assert_eq!(*after.lock().unwrap(), [2, 3].map(ObjectKey));
-            }
+            assert_eq!(
+                *after.lock().unwrap(),
+                [2, 3].map(ObjectKey),
+                "{of_user} {alone}"
+            );
             assert!(context.late_notifications.is_empty() && context.replaced_observers.is_empty());
         }
     }
