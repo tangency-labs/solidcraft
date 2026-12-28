@@ -744,3 +744,62 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
     );
     assert_eq!(body.edits_now(), before + 1, "only the other edit was kept");
 }
+
+/// #41948: a chamfer that runs onto a round notes its width, and where that attempt is refused
+/// afterwards, the retry that builds in full must not be reported with the refused one's width.
+/// The part is an L 10 long whose 3 mm strip ends in a round of 2, so 1 mm of flat is left and a
+/// chamfer of 1.5 runs onto the round. The first attempt chamfers a copy so and is refused; the
+/// second builds without a chamfer. An attempt that builds keeps its width.
+#[test]
+fn a_refused_attempt_leaves_no_narrow_width_for_the_retry_that_builds() {
+    let find_edge = |body: &Body, q: Vec3| -> usize {
+        measure_body("find_strip_edge", body, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    };
+    let strip = crate::make_box([-10.0, -5.0, 0.0], [13.0, 5.0, 10.0]).unwrap();
+    let wall = crate::make_box([-10.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+    let part = crate::boolean::boolean(strip, wall, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let rim = find_edge(&part, Vec3::new(3.0, 0.0, 5.0));
+    blend(&part, Blend::Round, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    let foot = find_edge(&part, Vec3::new(0.0, 0.0, 5.0));
+    let rolled = || {
+        let copy = part.copy()?;
+        blend(&copy, Blend::Chamfer, &[foot], &[1.5], &[], Corners::Filled)
+    };
+    let _ = take_narrow_rim_chamfer();
+
+    let runs = std::cell::Cell::new(0);
+    let made = held_or_one_offset(
+        &part,
+        true,
+        || {
+            runs.set(runs.get() + 1);
+            if runs.get() == 1 {
+                rolled()?;
+                return Err(Error::Argument);
+            }
+            Ok(())
+        },
+        || Ok(None),
+    );
+    assert_eq!((made, runs.get()), (Ok(()), 2));
+    assert_eq!(take_narrow_rim_chamfer(), None);
+
+    held_or_one_offset(&part, true, || rolled().map(|_| ()), || Ok(None)).unwrap();
+    let [width, asked] = take_narrow_rim_chamfer().expect("the built chamfer's width");
+    assert!(
+        width < asked && (asked - 1.5).abs() < 1e-9,
+        "{width} of {asked}"
+    );
+}
