@@ -1,1 +1,0 @@
-blend: a round wider than the flat before a wall, whose ball rests on the sharp edge where the flat ends (a chamfered or a plain front), ends in that edge at every length instead of in a ledge at most of them (#39873)
