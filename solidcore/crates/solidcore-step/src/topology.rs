@@ -396,7 +396,9 @@ fn read_ahead(
     budget: usize,
 ) -> HashMap<u64, (R<Solid>, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    if threads < 2 {
+    // A shared total is spent in input order, as counted kernel work is. The caller reads
+    // missing items itself, so disabling read-ahead keeps its ordinary serial order.
+    if threads < 2 || solidcore_ops::fuel::current().counts_polls() {
         return HashMap::new();
     }
     let faces = |item: u64| -> usize {
@@ -445,7 +447,7 @@ fn read_ahead(
         // tens of microseconds over the kept pool as well)
         solidcore::among_workers(|| {
             solidcore_ops::session::certifying(certify, || {
-                solidcore_ops::fuel::within(fuel, || match &token {
+                solidcore_ops::fuel::within(fuel.clone(), || match &token {
                     Some(t) => solidcore_ops::cancel::within(t, read),
                     None => read(),
                 });

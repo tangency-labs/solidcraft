@@ -776,7 +776,7 @@ pub(crate) fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Opt
 /// Whether the whole blend is making its one extra closed-rim attempt. Its ordinary
 /// refusal routes already ran in the first attempt, so they are not repeated inside this one.
 fn in_closed_rim_retry() -> bool {
-    use solidcore::blend::fillet_executive::session::{closed_rim_joins, ClosedRimJoins};
+    use solidcore::blend::fillet_executive::session::{ClosedRimJoins, closed_rim_joins};
     closed_rim_joins() == ClosedRimJoins::Tight
 }
 

@@ -80,8 +80,8 @@ use solidcore::blend::fillet_executive::p3::{
 };
 pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    closed_rim_joins, not_noting_narrow_rims, runs_on_across_seams, with_closed_rim_joins,
-    ClosedRimJoins, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    closed_rim_input_size, closed_rim_joins, not_noting_narrow_rims, runs_on_across_seams,
+    with_closed_rim_joins, ClosedRimJoins, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -6048,6 +6048,15 @@ fn trimming_at_end_rims() -> bool {
         .is_ok_and(|state| state == EndRims::Trimmed)
 }
 
+// The extra attempt's whole work allowance per input vertex, edge and face: exact to
+// count, and the same for a mirrored, moved or turned body and for exchanged supports.
+// Of 200 nearly smooth closed spline rims, each second attempt that built took at most
+// 4,413 polls per entity, and those that refused up to 85,877. The next power of two above
+// three times the largest that built leaves room for harder rims and ends the hopeless
+// attempts early. It limits work only: a rim that runs out keeps its first refusal. The
+// first attempt is never counted here.
+const CLOSED_RIM_UNITS_PER_ENTITY: u64 = 16_384;
+
 /// `run`, a whole blend including its caller's ways past a refusal, with the plain Join at
 /// a closed edge. Only after all of it refuses, and only if a Join's end angle exceeded the
 /// section's intersection limit but met the tangency tolerance, try it once with that tighter
@@ -6055,7 +6064,9 @@ fn trimming_at_end_rims() -> bool {
 /// its note and its failure detail. `stops` identifies cancellation and exhausted fuel.
 ///
 /// The extra attempt never verifies smaller sizes, and is never made within a size search or
-/// another second attempt. Its nested blends belong to that one attempt.
+/// another second attempt. Its nested blends belong to that one attempt. One input-sized
+/// total fuel tank bounds all of its ops calls. Exhausting only that tank restores the first
+/// refusal; the caller's own cancellation and fuel exhaustion still stop immediately.
 ///
 /// # Errors
 /// Those of `run`.
@@ -6075,15 +6086,29 @@ pub fn then_with_closed_rim_corners<T, E: std::fmt::Debug>(
     {
         return run();
     }
-    let refused = match with_closed_rim_joins(ClosedRimJoins::Watching(false), &run) {
+    let input_size = std::cell::Cell::new(0_u64);
+    let refused = match with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+        let made = run();
+        input_size.set(closed_rim_input_size());
+        made
+    }) {
         (Err(e), ClosedRimJoins::Watching(true)) if !stops(&e) => e,
         (made, _) => return made,
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
-    let made = with_closed_rim_joins(ClosedRimJoins::Tight, || {
-        with_estimated_sizes(|| crate::attempts::run("ops.blend.closed_rim_corners", &run))
-    })
-    .0;
+    let units = input_size.get().saturating_mul(CLOSED_RIM_UNITS_PER_ENTITY);
+    let (made, ran_out) = crate::fuel::within_total(units, || {
+        with_closed_rim_joins(ClosedRimJoins::Tight, || {
+            with_estimated_sizes(|| crate::attempts::run("ops.blend.closed_rim_corners", &run))
+        })
+        .0
+    });
+    if ran_out {
+        // Even a swallowed ops error cannot turn an exhausted optional attempt into success.
+        crate::session::note_back(note);
+        crate::session::failure_back(failed);
+        return Err(refused);
+    }
     match made {
         Err(e) if !stops(&e) => {
             crate::session::note_back(note);

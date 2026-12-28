@@ -1168,7 +1168,14 @@ impl FilletCorner {
                                     Ok(false) => {
                                         // Observed where the plain Join is chosen: only
                                         // this angular band arms the whole blend's retry.
-                                        note_closed_rim_join();
+                                        let input_size = b
+                                            .vertex_list()
+                                            .len()
+                                            .saturating_add(b.edge_list().len())
+                                            .saturating_add(b.face_list().len());
+                                        note_closed_rim_join(
+                                            u64::try_from(input_size).unwrap_or(u64::MAX),
+                                        );
                                         join = state != ClosedRimJoins::Tight;
                                     }
                                     Err(e)

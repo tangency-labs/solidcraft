@@ -24,8 +24,13 @@
 //!   made inside it without imposing a limit of its own, keeping ordinary unlimited calls
 //!   outside it on their parallel path.
 //!   Work that starts threads hands them [`current`] and runs each [`within`] it.
+//!   [`within_total`] gives a whole attempt one shared tank across calls and worker threads.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use solidcore::kernel::CancelToken;
 
 /// The fuel the ops calls made [`within`] it run with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,23 +80,126 @@ pub fn default_limit(call: &str) -> Option<u64> {
 }
 
 thread_local! {
-    static CURRENT: Cell<Fuel> = const { Cell::new(Fuel::Default) };
+    static CURRENT: RefCell<Context> = const { RefCell::new(Context { fuel: Fuel::Default, totals: Vec::new() }) };
     static SPENT: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-/// Runs `f` with `fuel` over the ops calls it makes on this thread, putting back the fuel before
-/// after it, also on a panic. An inner scope replaces an outer one.
-pub fn within<R>(fuel: Fuel, f: impl FnOnce() -> R) -> R {
-    /// The fuel before, put back on drop.
-    struct Restore(Fuel);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0;
-            CURRENT.with(|c| c.set(previous));
+/// A per-call policy together with shared total budgets, captured by [`current`].
+/// Cloning it shares the tanks; it never grants another allowance to a worker.
+#[derive(Clone, Debug, Default)]
+pub struct Context {
+    fuel: Fuel,
+    totals: Vec<Arc<Total>>,
+}
+
+#[derive(Debug)]
+struct Total {
+    units: u64,
+    tank: CancelToken,
+    caller_stopped: AtomicBool,
+}
+
+impl Total {
+    fn remaining(&self) -> u64 {
+        self.units.saturating_sub(self.tank.polls().unwrap_or(0))
+    }
+}
+
+impl Context {
+    /// The per-call policy, without its enclosing totals.
+    #[must_use]
+    pub const fn policy(&self) -> Fuel {
+        self.fuel
+    }
+
+    /// Whether these settings require deterministic, serial work accounting.
+    #[must_use]
+    pub fn counts_polls(&self) -> bool {
+        !self.totals.is_empty()
+    }
+}
+
+impl From<Fuel> for Context {
+    fn from(fuel: Fuel) -> Self {
+        Self {
+            fuel,
+            totals: Vec::new(),
         }
     }
-    let _restore = Restore(CURRENT.with(|c| c.replace(fuel)));
+}
+
+/// Runs `f` with a per-call policy or captured [`Context`], restoring the enclosing state
+/// also on a panic. The per-call policy replaces the outer policy; total budgets accumulate,
+/// so neither `Fuel::Unlimited` nor a captured worker context can evade an enclosing total.
+pub fn within<R>(fuel: impl Into<Context>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Context>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(previous) = self.0.take() {
+                CURRENT.with(|c| c.replace(previous));
+            }
+        }
+    }
+    let mut next = fuel.into();
+    CURRENT.with(|c| {
+        for total in &c.borrow().totals {
+            if !next.totals.iter().any(|t| Arc::ptr_eq(t, total)) {
+                next.totals.push(Arc::clone(total));
+            }
+        }
+    });
+    let _restore = Restore(Some(CURRENT.with(|c| c.replace(next))));
     f()
+}
+
+/// Runs `f` with one deterministic budget across all of its ops calls, including workers
+/// running under [`current`]. Every kernel poll spends one unit from each enclosing tank;
+/// each call also retains its own per-call limit, so the smallest remaining allowance holds.
+/// No clock is read. Ordinary calls outside this scope keep their uncounted parallel path.
+///
+/// Returns the result and whether **this total alone** ran out. An enclosing total running
+/// out, the caller's per-call fuel running out (including a tie), or caller cancellation
+/// takes precedence: the boolean is false and the caller's stop must be passed on. A retry
+/// may therefore treat `true` as its own refusal without swallowing the caller's stop.
+/// A panic restores the outer settings; units already spent stay spent in outer tanks.
+pub fn within_total<R>(units: u64, f: impl FnOnce() -> R) -> (R, bool) {
+    let mut context = current();
+    let outer = context.totals.clone();
+    let total = Arc::new(Total {
+        units,
+        tank: CancelToken::with_fuel(units),
+        caller_stopped: AtomicBool::new(false),
+    });
+    context.totals.push(Arc::clone(&total));
+    let result = within(context, f);
+    let ran_out = total.tank.out_of_fuel().is_some()
+        && !total.caller_stopped.load(Ordering::Relaxed)
+        && !outer.iter().any(|t| t.tank.out_of_fuel().is_some())
+        && !crate::cancel::current().is_some_and(|t| t.is_explicitly_cancelled());
+    (result, ran_out)
+}
+
+/// Joins all active totals to the call's tank. The kernel polls every member of a joined
+/// token even after one stops, so ties with the caller's tank remain observable.
+pub(crate) fn with_totals(mut tank: Option<CancelToken>) -> Option<CancelToken> {
+    CURRENT.with(|c| {
+        for total in &c.borrow().totals {
+            tank = Some(match tank.take() {
+                Some(t) => t.either(&total.tank),
+                None => total.tank.clone(),
+            });
+        }
+    });
+    tank
+}
+
+/// A stop belonging to the caller, never to an optional retry's total.
+pub(crate) fn caller_stopped() {
+    CURRENT.with(|c| {
+        for total in &c.borrow().totals {
+            total.caller_stopped.store(true, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Runs `f` while counting the fuel units spent by the ops calls made on this thread, returning
@@ -152,15 +260,29 @@ pub fn singular_inversions() -> u64 {
     solidcore::surface::surface::p8::singular_inversions()
 }
 
-/// The fuel over this thread's ops calls, to hand to the threads its work starts.
+/// The policy and shared totals over this thread's calls, to hand to threads its work starts.
 #[must_use]
-pub fn current() -> Fuel {
-    CURRENT.with(Cell::get)
+pub fn current() -> Context {
+    CURRENT.with(|c| c.borrow().clone())
 }
 
-/// The work units `call` may spend on this thread now ([`current`]'s [`Fuel::limit`]).
+/// The caller's per-call allowance, independent of the optional total tanks.
+pub(crate) fn own_limit(call: &str) -> Option<u64> {
+    CURRENT.with(|c| c.borrow().fuel.limit(call))
+}
+
+/// The smaller of the per-call allowance and every enclosing total's remaining allowance.
 pub(crate) fn limit(call: &str) -> Option<u64> {
-    current().limit(call)
+    CURRENT.with(|c| {
+        let context = c.borrow();
+        context
+            .totals
+            .iter()
+            .fold(context.fuel.limit(call), |limit, t| {
+                let remaining = t.remaining();
+                Some(limit.map_or(remaining, |n| n.min(remaining)))
+            })
+    })
 }
 
 #[cfg(test)]
@@ -178,16 +300,16 @@ mod tests {
 
     #[test]
     fn scopes_set_and_restore() {
-        assert_eq!(current(), Fuel::Default);
+        assert_eq!(current().policy(), Fuel::Default);
         within(Fuel::Limit(7), || {
             assert_eq!(limit("any call"), Some(7));
             within(Fuel::Unlimited, || assert_eq!(limit("any call"), None));
-            assert_eq!(current(), Fuel::Limit(7));
+            assert_eq!(current().policy(), Fuel::Limit(7));
         });
-        assert_eq!(current(), Fuel::Default);
+        assert_eq!(current().policy(), Fuel::Default);
         let r = std::panic::catch_unwind(|| within(Fuel::Limit(1), || panic!("inside")));
         assert!(r.is_err());
-        assert_eq!(current(), Fuel::Default);
+        assert_eq!(current().policy(), Fuel::Default);
     }
 
     #[test]
@@ -233,5 +355,136 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert!(!is_counting());
+    }
+
+    fn poll_n(n: usize) -> crate::Result<()> {
+        crate::session::run("total fuel test", |k| {
+            for _ in 0..n {
+                k.check_cancelled("fuel::tests::poll_n")?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_total_is_spent_across_calls_and_not_reset_by_unlimited() {
+        let (result, ran_out) = within_total(5, || {
+            poll_n(3)?;
+            assert_eq!(limit("any call"), Some(2));
+            within(Fuel::Unlimited, || poll_n(3))
+        });
+        assert!(matches!(
+            result,
+            Err(crate::Error::OutOfFuel { limit: 5, .. })
+        ));
+        assert!(ran_out);
+        assert_eq!(limit("any call"), None);
+        // Neither counting nor a tank leaks into the first/plain path.
+        assert_eq!(
+            crate::session::run("after total", |k| Ok(k.cancel.is_none())),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn nested_totals_obey_the_smaller_remaining_allowance() {
+        let ((result, inner_out), outer_out) = within_total(8, || {
+            poll_n(2).unwrap();
+            let inner = within_total(3, || poll_n(4));
+            assert_eq!(limit("any call"), Some(2));
+            inner
+        });
+        assert!(result.is_err());
+        assert!(inner_out);
+        assert!(!outer_out);
+
+        let ((result, inner_out), outer_out) = within_total(3, || {
+            poll_n(2).unwrap();
+            within_total(8, || poll_n(2))
+        });
+        assert!(result.is_err());
+        assert!(!inner_out, "the enclosing budget is the caller's stop");
+        assert!(outer_out);
+    }
+
+    #[test]
+    fn a_callers_own_limit_and_a_tie_take_precedence_over_a_total() {
+        for own in [2, 3] {
+            let (result, ran_out) = within(Fuel::Limit(own), || {
+                within_total(3, || {
+                    assert_eq!(limit("any call"), Some(own));
+                    poll_n(4)
+                })
+            });
+            assert!(matches!(result, Err(crate::Error::OutOfFuel { limit, .. }) if limit == own));
+            assert!(!ran_out, "caller fuel must pass through even on a tie");
+        }
+    }
+
+    #[test]
+    fn a_callers_cancel_is_passed_on_even_when_the_total_runs_out() {
+        let token = CancelToken::after_polls(3);
+        let (result, ran_out) = crate::cancel::within(&token, || within_total(1, || poll_n(5)));
+        assert_eq!(result, Err(crate::Error::Cancelled));
+        assert!(!ran_out);
+
+        let token = CancelToken::new();
+        let (result, ran_out) = crate::cancel::within(&token, || {
+            within_total(1, || {
+                let result = poll_n(2);
+                token.cancel();
+                result
+            })
+        });
+        assert!(result.is_err());
+        assert!(
+            !ran_out,
+            "explicit cancellation also wins after the last call"
+        );
+    }
+
+    #[test]
+    fn totals_follow_workers_without_a_new_allowance() {
+        let (result, ran_out) = within_total(5, || {
+            poll_n(2)?;
+            let settings = current();
+            std::thread::spawn(move || within(settings, || poll_n(4)))
+                .join()
+                .unwrap()
+        });
+        assert!(matches!(
+            result,
+            Err(crate::Error::OutOfFuel { limit: 5, .. })
+        ));
+        assert!(ran_out);
+
+        let here = std::thread::current().id();
+        let (mapped, ran_out) = within_total(9, || {
+            crate::session::map_parallel(vec![2, 3, 4], |n| {
+                assert_eq!(std::thread::current().id(), here);
+                poll_n(n)
+            })
+        });
+        assert_eq!(mapped, Ok(vec![(), (), ()]));
+        assert!(!ran_out);
+    }
+
+    #[test]
+    fn a_total_panic_restores_the_outer_state_and_keeps_its_spending() {
+        let ((), ran_out) = within_total(9, || {
+            poll_n(2).unwrap();
+            let panicked = std::panic::catch_unwind(|| {
+                within_total(4, || {
+                    poll_n(3).unwrap();
+                    panic!("inside total");
+                })
+            });
+            assert!(panicked.is_err());
+            assert_eq!(limit("any call"), Some(4));
+            poll_n(4).unwrap();
+        });
+        assert!(!ran_out);
+        assert!(!current().counts_polls());
+        assert_eq!(current().policy(), Fuel::Default);
     }
 }

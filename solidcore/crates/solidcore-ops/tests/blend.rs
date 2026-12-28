@@ -769,7 +769,7 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
         let faces = copy.counts().unwrap()[0];
         SEEN.lock()
             .unwrap()
-            .push((faces, cancel::current().is_some(), fuel::current()));
+            .push((faces, cancel::current().is_some(), fuel::current().policy()));
     }
     // (each has the judge's signature, `fn(Body) -> Option<bool>`)
     #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
@@ -829,6 +829,266 @@ fn a_finish_judge_runs_as_the_blend_runs_and_never_refuses_a_valid_result() {
     assert!(matches!(made, Err(Error::Cancelled)), "{made:?}");
     assert_eq!(seen, vec![(7, true, Fuel::Default)]);
     assert_eq!(b.counts().unwrap()[0], 6, "the body as it was");
+}
+
+/// A clamped cubic with six spans. Reversing the controls after reflecting x preserves
+/// the extrusion's orientation while swapping the seam's ends.
+fn closed_budget_rim(sign: f64) -> (Body, usize) {
+    let mut points = [
+        [10.0, 0.0],
+        [9.97382, 6.0],
+        [0.0, 10.5],
+        [-7.2, 7.1],
+        [-10.5, 0.0],
+        [-7.0, -7.5],
+        [0.0, -10.0],
+        [9.97382, -6.0],
+        [10.0, 0.0],
+    ]
+    .map(|[x, y]| [sign * x, y, 0.0, 1.0]);
+    if sign < 0.0 {
+        points.reverse();
+    }
+    let body = extrude(
+        &[Curve::Nurbs {
+            degree: 3,
+            points: points.to_vec(),
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0, 6.0, 6.0,
+            ],
+        }],
+        [0.0, 0.0, 1.0],
+        9.5,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let picked = closed_budget_top(&body, 9.5);
+    (body, picked)
+}
+
+fn closed_budget_top(body: &Body, height: f64) -> usize {
+    let (k, raw) = common::kernel_copy(body);
+    let at = raw
+        .edge_list()
+        .iter()
+        .filter(|&&e| edge::is_closed(&raw, e).unwrap())
+        .map(|&e| {
+            edge::curve(&raw, e)
+                .unwrap()
+                .unwrap()
+                .evaluate_point(&k, raw.edge(e).unwrap().interval.evaluate(0.5))
+                .unwrap()
+        })
+        .find(|q| (q.z - height).abs() < 1e-9)
+        .unwrap();
+    edge_at(body, [at.x, at.y, at.z])
+}
+
+/// The seam angle is 2 atan((10-9.97382)/6), about 0.5 degrees: inside plain
+/// tangency, outside the section's intersection bound at R0.5. The unbudgeted `Tight`
+/// construction is the reference for bit preservation, not a source of expected volumes.
+/// Independently, the cubic's knot polygon encloses [-4,4]^2 and its control hull lies
+/// in [-10.5,10.5]^2. Height 9.5 gives 608 <= V0 <= 4189.5 mm^3. Its control polygon
+/// has length < 80 mm. A round is contained in the width-R tube of the rim; integrating
+/// 2 L s + pi s^2 over 0..R bounds its removal by L R^2 + pi R^3/3 < 21 mm^3.
+/// Thus 587 < V < 4189.5, without taking a volume from a run. Reflection and reversal
+/// preserve these bounds, the corner eligibility and the budget. The neighbouring
+/// tangent cylinder below checks a closed-form volume and that the plain path stays uncounted.
+#[test]
+fn a_closed_rim_retry_keeps_its_built_body_bits() {
+    use solidcore::blend::fillet_executive::session::{with_closed_rim_joins, ClosedRimJoins};
+    all_fixes();
+    for sign in [1.0, -1.0] {
+        let (body, picked) = closed_budget_rim(sign);
+        let plain = body.copy().unwrap();
+        let (first, watched) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+            blend(
+                &plain,
+                Blend::Round,
+                &[picked],
+                &[0.5],
+                &[],
+                Corners::Filled,
+            )
+        });
+        assert!(
+            first.is_err(),
+            "this fixture must reach the retry: {first:?}"
+        );
+        assert_eq!(watched, ClosedRimJoins::Watching(true));
+        let unbudgeted = body.copy().unwrap();
+        with_closed_rim_joins(ClosedRimJoins::Tight, || {
+            solidcore_ops::with_estimated_sizes(|| {
+                blend(
+                    &unbudgeted,
+                    Blend::Round,
+                    &[picked],
+                    &[0.5],
+                    &[],
+                    Corners::Filled,
+                )
+            })
+        })
+        .0
+        .unwrap();
+        let options = BlendOptions {
+            judge: Some(solidcore_ops::body::FinishJudge(|_| {
+                assert!(solidcore_ops::fuel::current().counts_polls());
+                None
+            })),
+            ..BlendOptions::default()
+        };
+        blend_with(
+            &body,
+            Blend::Round,
+            &[picked],
+            &[0.5],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        let volume = body.volume(1e-10).unwrap();
+        assert!((587.0..4189.5).contains(&volume), "{volume}");
+        assert_eq!(
+            volume.to_bits(),
+            unbudgeted.volume(1e-10).unwrap().to_bits()
+        );
+        assert_eq!(
+            format!("{:?}", body.to_record().unwrap().0),
+            format!("{:?}", unbudgeted.to_record().unwrap().0)
+        );
+    }
+
+    // A cylinder R2, H2: V0 = 8 pi. Chamfering its outer top rim by d removes
+    // integral_0^d pi (2 R s - s^2) ds = pi (R d^2 - d^3/3).
+    let body = make_cylinder([0.0; 3], 2.0, 2.0).unwrap();
+    let picked = edge_at(&body, [0.0, 2.0, 2.0]);
+    let d = 0.02_f64;
+    let options = BlendOptions {
+        judge: Some(solidcore_ops::body::FinishJudge(|_| {
+            assert!(!solidcore_ops::fuel::current().counts_polls());
+            Some(true)
+        })),
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &body,
+        Blend::Chamfer,
+        &[picked],
+        &[d],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .unwrap();
+    let expected = PI * (8.0 - 2.0 * d.powi(2) + d.powi(3) / 3.0);
+    assert!((body.volume(1e-10).unwrap() - expected).abs() < 1e-6);
+}
+
+/// The supplied refused near-smooth rim must keep the complete plain refusal, including
+/// the kernel's text and stable code, when its optional `Tight` attempt is refused or spent.
+#[test]
+fn a_budgeted_closed_rim_retry_keeps_the_first_refusal_and_text() {
+    use solidcore::blend::fillet_executive::session::{with_closed_rim_joins, ClosedRimJoins};
+    use solidcore_ops::session;
+    all_fixes();
+    let points = [
+        [40.0, 0.0],
+        [42.0363998, 28.1164195],
+        [-8.0187321, 41.573499],
+        [-34.2985843, 17.710145],
+        [-36.7500713, -17.2870498],
+        [-8.7563626, -39.2599536],
+        [38.0126757, -28.1199308],
+        [40.0, 0.0],
+    ];
+    let body = extrude(
+        &[Curve::Nurbs {
+            degree: 3,
+            points: points.map(|[x, y]| [x, y, 0.0, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0, 5.0],
+        }],
+        [0.0, 0.0, 1.0],
+        16.68042,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let picked = closed_budget_top(&body, 16.68042);
+    let plain = body.copy().unwrap();
+    let (first, watched) = with_closed_rim_joins(ClosedRimJoins::Watching(false), || {
+        blend(
+            &plain,
+            Blend::Round,
+            &[picked],
+            &[0.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_err()
+    });
+    assert_eq!(watched, ClosedRimJoins::Watching(true));
+    let words = first.to_string();
+    let code = session::take_failure_code();
+    let detail = session::take_failure_detail();
+    let stops = |e: &Error| {
+        matches!(
+            e,
+            Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
+        )
+    };
+    let saw_total = std::cell::Cell::new(false);
+    let actual = solidcore_ops::blend::then_with_closed_rim_corners(
+        || {
+            if solidcore::blend::fillet_executive::session::closed_rim_joins()
+                == ClosedRimJoins::Tight
+            {
+                saw_total.set(solidcore_ops::fuel::current().counts_polls());
+            }
+            blend(&body, Blend::Round, &[picked], &[0.5], &[], Corners::Filled)
+        },
+        stops,
+    )
+    .unwrap_err();
+    assert!(saw_total.get(), "the retry's calls must share a total");
+    assert_eq!(actual, first);
+    assert_eq!(actual.to_string(), words);
+    assert_eq!(session::take_failure_code(), code);
+    assert_eq!(session::take_failure_detail(), detail);
+
+    // Exercise exhaustion deterministically, independently of where the real Tight corner
+    // refuses: two separate ops calls in the same retry must spend the same total. This is
+    // deliberately a work-count fixture, not a timing assertion or a geometry expectation.
+    let actual = solidcore_ops::blend::then_with_closed_rim_corners(
+        || {
+            if solidcore::blend::fillet_executive::session::closed_rim_joins()
+                == ClosedRimJoins::Tight
+            {
+                session::run("first retry fuel call", |k| k.check_cancelled("retry fuel"))?;
+                assert!(solidcore_ops::fuel::current().counts_polls());
+                let spent = session::run("second retry fuel call", |k| {
+                    for _ in 0..10_000_000 {
+                        k.check_cancelled("retry fuel")?;
+                    }
+                    Ok(())
+                });
+                assert!(matches!(spent, Err(Error::OutOfFuel { .. })));
+                return spent;
+            }
+            blend(&body, Blend::Round, &[picked], &[0.5], &[], Corners::Filled).map(drop)
+        },
+        stops,
+    )
+    .unwrap_err();
+    assert_eq!(actual, first);
+    assert_eq!(actual.to_string(), words);
+    assert_eq!(session::take_failure_code(), code);
+    assert_eq!(session::take_failure_detail(), detail);
 }
 
 /// tangency-labs/solidcraft#31451: a refused round's size is judged as the caller keeps its build,

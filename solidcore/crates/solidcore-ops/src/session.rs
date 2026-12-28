@@ -220,7 +220,7 @@ pub fn certifying<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// calls run [`ThreadSettings::within`] them, as they would have here.
 pub(crate) struct ThreadSettings {
     stop: Option<CancelToken>,
-    fuel: crate::fuel::Fuel,
+    fuel: crate::fuel::Context,
     fixes: Option<UpstreamFixes>,
     certify: bool,
 }
@@ -239,7 +239,7 @@ impl ThreadSettings {
     /// Whether a poll of the stop is counted or observed: work polled on two threads at once
     /// would count its polls in another order, so it stays on one.
     pub(crate) fn counts_polls(&self) -> bool {
-        self.stop.as_ref().is_some_and(CancelToken::counts_polls)
+        self.fuel.counts_polls() || self.stop.as_ref().is_some_and(CancelToken::counts_polls)
     }
 
     /// `f`, its calls run with these settings, stopped also by `also`.
@@ -250,7 +250,7 @@ impl ThreadSettings {
         };
         Self {
             stop: Some(stop),
-            fuel: self.fuel,
+            fuel: self.fuel.clone(),
             fixes: self.fixes,
             certify: self.certify,
         }
@@ -260,7 +260,7 @@ impl ThreadSettings {
     /// `f`, its calls run with these settings.
     pub(crate) fn within<R>(&self, f: impl FnOnce() -> R) -> R {
         let run = || {
-            crate::fuel::within(self.fuel, || {
+            crate::fuel::within(self.fuel.clone(), || {
                 certifying(self.certify, || with_thread_fixes(self.fixes, f))
             })
         };
@@ -1263,7 +1263,8 @@ where
     let force_serial = PROFILES.with(|p| p.borrow().is_some());
     #[cfg(not(feature = "profile"))]
     let force_serial = false;
-    let force_serial = force_serial || crate::fuel::is_counting();
+    let force_serial =
+        force_serial || crate::fuel::is_counting() || crate::fuel::current().counts_polls();
     // a panic in `work` is the item's Error::Internal here as on the workers
     let guarded = |item: T| {
         catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
@@ -1307,7 +1308,7 @@ where
             certifying(certify, || {
                 reading_contacts(contacts.clone(), || {
                     holding_grazes(grazes.clone(), || {
-                        crate::fuel::within(fuel, || match &token {
+                        crate::fuel::within(fuel.clone(), || match &token {
                             Some(t) => crate::cancel::within(t, run_loop),
                             None => run_loop(),
                         });
@@ -2039,6 +2040,7 @@ fn run_work(
     // Cancelled already: refused before it waits for the kernel.
     let token = crate::cancel::current();
     if token.as_ref().is_some_and(CancelToken::is_cancelled) {
+        crate::fuel::caller_stopped();
         return Err(Error::Cancelled);
     }
     // A call whose polls are counted runs on a fresh kernel: the memos a pooled kernel holds of
@@ -2062,11 +2064,12 @@ fn run_work(
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
-    let tank = match fuel_limit {
+    let own_tank = match crate::fuel::own_limit(call) {
         Some(limit) => Some(CancelToken::with_fuel(limit)),
-        None if counting_fuel => Some(CancelToken::after_polls(u64::MAX)),
+        None if counting_fuel || fuel_limit.is_some() => Some(CancelToken::after_polls(u64::MAX)),
         None => None,
     };
+    let tank = crate::fuel::with_totals(own_tank.clone());
     k.cancel = match (&tank, &token) {
         (Some(t), Some(c)) => Some(t.either(c)),
         (Some(t), None) => Some(t.clone()),
@@ -2123,8 +2126,11 @@ fn run_work(
     let empty = EMPTY
         .with(Cell::take)
         .map_or_else(|| tank.as_ref().and_then(CancelToken::out_of_fuel), |e| e.0);
+    if stopped || own_tank.as_ref().is_some_and(|t| t.out_of_fuel().is_some()) {
+        crate::fuel::caller_stopped();
+    }
     if counting_fuel {
-        if let Some(spent) = tank.as_ref().and_then(CancelToken::polls) {
+        if let Some(spent) = own_tank.as_ref().and_then(CancelToken::polls) {
             crate::fuel::add_spent(spent);
         }
     }

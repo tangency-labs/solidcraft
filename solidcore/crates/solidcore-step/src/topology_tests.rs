@@ -11009,7 +11009,7 @@ fn solids_read_on_several_threads_are_read_under_the_callers_settings() {
     struct Seen(OnPatch, std::sync::Mutex<Vec<(std::thread::ThreadId, bool, Fuel)>>);
     impl Trims for Seen {
         fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
-            self.1.lock().unwrap().push((std::thread::current().id(), certifies(), fuel::current()));
+            self.1.lock().unwrap().push((std::thread::current().id(), certifies(), fuel::current().policy()));
             self.0.trims(face)
         }
     }
