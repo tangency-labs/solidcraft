@@ -134,7 +134,7 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             // end, and a recorded row has to stay the same view's. A name met twice is restored as the first.
             let mut listed = std::collections::HashSet::new();
             for name in state.saved_views.iter().filter(|name| listed.insert(name.as_str())) {
-                let mut a = action(slot.label, "camera", navigation(NavigationAction::SavedView { name: name.clone() }));
+                let mut a = action(slot.label, slot.icon, navigation(NavigationAction::SavedView { name: name.clone() }));
                 a.label = Text::User(name.clone());
                 rows.row(&saved_view_key(name), a)?;
             }

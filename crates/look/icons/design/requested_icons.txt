@@ -456,6 +456,7 @@ view_iso	false
 view_left	false
 view_right	false
 view_top	false
+views	false
 warning	false
 web	false
 wedge	false

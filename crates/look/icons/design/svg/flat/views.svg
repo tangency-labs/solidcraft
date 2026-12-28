@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Views</title>
+  <defs>
+    <mask id="views-lens" maskUnits="userSpaceOnUse" x="-32" y="-32" width="128" height="128">
+      <path d="M-32 -32L96 -32L96 96L-32 96Z" fill="white"/>
+      <circle cx="32" cy="35.5" r="12.5" fill="black"/>
+    </mask>
+  </defs>
+  <path d="M13 20.5L21 20.5L24 13.5Q24.5 12 27 12L37 12Q39.5 12 40 13.5L43 20.5L51 20.5Q55 20.5 55 24.5L55 47.5Q55 51.5 51 51.5L13 51.5Q9 51.5 9 47.5L9 24.5Q9 20.5 13 20.5Z" fill="currentColor" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" mask="url(#views-lens)"/>
+  <circle cx="32" cy="35.5" r="6.5" fill="currentColor"/>
+</svg>
