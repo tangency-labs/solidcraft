@@ -18,13 +18,18 @@ use solidcraft_sketch::ConstraintKind;
 
 use super::CommandSpec;
 use super::annotation::{PlaneNow, plane_now, reference_status, standard_of};
-use super::annotation_rules::{Asked, End, RULES, datums_of, element, fix, judge, named, shown_on, span};
-use crate::schema::annotation::{CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord, UncheckedResult};
+use super::annotation_coverage::{COMPARE, Recorder, checked, compare};
+use super::annotation_rules::{Asked, End, RULES, datums_of, element, fix, judge_recording, named, shown_on, span};
+use crate::schema::annotation::{
+    CheckCount, CheckFinding, CheckKind, CheckParams, CheckResult, CheckedRecord, CompareChecks, CoverageDiff, UncheckedResult,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CHECK: &str = "annotation.check";
 const CONTRACT: TypedContract<CheckParams> = TypedContract::new();
+
+const COMPARE_CONTRACT: TypedContract<CompareChecks> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotations", crate::checked!("annotation.check", check))
     .icon("inspect")
@@ -32,10 +37,15 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Annotatio
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<CheckResult>)
-    .params("component?: id (default: every component) → {findings: [{kind, object: {kind: plane|frame|datum|dimension|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces). The last five are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found) and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer.")];
+    .params("component?: id (default: every component), coverage?: bool (default: false) → {coverage?: report for annotation.check.compare, findings: [{kind, object: {kind: plane|frame|datum|dimension|bend_note, id}, plane?, component, why, fix}], counts: [{kind, count}], unchecked?: [{rule, object, plane, component, why}]}: what makes the model annotations wrong, in plane order (on each plane: the plane, its dimensions, datums, frames), then the dimensions of ordinary sketches that have a tolerance or are exact (sketch: the sketch's id, in place of plane), then the bend notes. kind is one of a closed list: lost, ambiguous, suppressed, failed, unmeasurable (a plane, frame, datum, dimension or bend note whose reference isn't found as one thing, depends on a suppressed or failed feature, or can't be worked out yet; a plane's dimensions, frames and datums are not listed again for their plane's status), missing_datum (a frame naming a datum letter no datum feature of its component has), invalid_frame (a frame whose grammar its component's standard or its pick refuses), duplicate_datum (a datum feature whose letters another of its component has too), other_component (a frame or datum feature on a face or edge of a body of another component than its plane's), not_a_size (a frame or datum feature on a plane dimension that measures no feature of size: one end at the centre of a circle or arc, a pattern's spacing, a length along an arc, or two faces that face the same way), shape_mismatch (a form tolerance on a shape it is not the form of, such as flatness on a hole's wall), self_datum (a frame naming its own feature as a datum), angle_mismatch (parallelism or perpendicularity whose first datum with a direction isn't at 0° or 90° to its feature), no_datum_axis (a runout with no datum that gives an axis), zone_shape (a diameter zone on the distance between two flat faces). The last five are read off the exact model and are the rules annotation.choices {plane, controls} answers by; unchecked lists each frame they couldn't judge (a free-form face, a datum not found) and why. fix says what fixes it and with which command. Lost records are kept, never deleted. Read-only: the same design always gives the same answer."),
+    CommandSpec::new(COMPARE, "Compare Annotation Checks", crate::checked!("annotation.check.compare", compare))
+        .icon("inspect").noundo().read_only().doc_only().contract(&COMPARE_CONTRACT).output(output_schema_for::<CoverageDiff>)
+        .params("before, after: two saved coverage objects from annotation.check → {incompatible, lost_coverage, newly_evaluated, changed_findings, unknown}. Compares only the reports. Missing baseline rows are unknown. No standards certification is implied."),
+];
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: CheckParams = crate::schema::read(CHECK, p)?;
+    let mut report = request.coverage.then(Recorder::default);
     let wanted = |component: u64| request.component.is_none_or(|c| c == component);
     let annotations = &s.doc.annotations;
     let gdt = annotations.findings(&s.doc.units);
@@ -54,13 +64,24 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
             fix,
         };
         let plane_status = s.doc.annotation_plane_status(&s.model, plane);
-        if let Some((kind, why)) = kind_of(plane_status, "what the plane lies on") {
+        let issue = kind_of(plane_status, "what the plane lies on");
+        if let Some(r) = &mut report {
+            r.plane(s, plane, issue.as_ref().map(|f| f.0))?;
+        }
+        if let Some((kind, why)) = issue {
             findings.push(on(kind, "plane", plane.id.into(), why, status_fix(kind, "plane")));
             // What is on a plane that isn't found reads as its plane does: listed once, for the plane.
             continue;
         }
         let now = plane_now(s, plane);
-        for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && now.is_lost(&c.id)) {
+        for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+            let lost = now.is_lost(&c.id);
+            if let Some(r) = &mut report {
+                r.dimension(s, plane.component, Some(plane.id), None, &c.id, checked(lost.then_some(CheckKind::Lost))?)?;
+            }
+            if !lost {
+                continue;
+            }
             let why = "what it measures is gone from the model".to_owned();
             findings.push(on(CheckKind::Lost, "dimension", c.id.clone().into(), why, status_fix(CheckKind::Lost, "dimension")));
         }
@@ -74,6 +95,9 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 )),
                 _ => None,
             }));
+            if let Some(r) = &mut report {
+                r.controls(s, plane, "datum", datum.id, &datum.controls, Some(&found))?;
+            }
             findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "datum", datum.id.into(), why, fix)));
         }
         for frame in &plane.frames {
@@ -104,7 +128,11 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                     datums: &named(known, frame.datums.iter().map(|d| d.identifier.as_str())),
                     named: true,
                 };
-                let verdict = judge(RULES, standard_of(s, plane.component), &asked);
+                let verdict = judge_recording(RULES, standard_of(s, plane.component), &asked, |rule, answer| {
+                    if let Some(r) = &mut report {
+                        r.observe(rule, answer);
+                    }
+                });
                 if found.is_empty() {
                     unchecked.extend(verdict.unchecked.into_iter().map(|(rule, why)| UncheckedResult {
                         rule,
@@ -116,13 +144,20 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 found.extend(verdict.mismatches.into_iter().map(|(kind, why)| (kind, why, fix(kind))));
             }
+            if let Some(r) = &mut report {
+                r.controls(s, plane, "frame", frame.id, &frame.controls, Some(&found))?;
+            }
             findings.extend(found.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
         }
     }
-    findings.extend(super::annotation_sketch::findings(s, request.component));
+    findings.extend(super::annotation_sketch::findings(s, request.component, report.as_mut())?);
     for note in s.doc.bend_notes.iter().filter(|n| wanted(n.component)) {
         let status = s.doc.bend_note_shown(&s.model, note).err().unwrap_or(Status::Ok);
-        if let Some((kind, why)) = kind_of(status, "its bend") {
+        let issue = kind_of(status, "its bend");
+        if let Some(r) = &mut report {
+            r.bend(s, note, issue.as_ref().map(|f| f.0))?;
+        }
+        if let Some((kind, why)) = issue {
             findings.push(CheckFinding {
                 kind,
                 object: CheckedRecord { kind: "bend_note".into(), id: serde_json::json!(note.id) },
@@ -139,7 +174,8 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|&kind| CheckCount { kind, count: findings.iter().filter(|f| f.kind == kind).count() })
         .filter(|count| count.count > 0)
         .collect();
-    serde_json::to_value(CheckResult { findings, counts, unchecked }).map_err(EngineError::from)
+    let coverage = report.map(|r| r.finish(s, request.component)).transpose()?;
+    serde_json::to_value(CheckResult { findings, counts, unchecked, coverage }).map_err(EngineError::from)
 }
 
 /// The finding a status makes, and why, when it is not ok. `what` names what the record depends on.

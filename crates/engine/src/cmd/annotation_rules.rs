@@ -58,7 +58,7 @@ const SAME_ANGLE: f64 = PARALLEL_ANGLE.to_degrees();
 /// The most datums a reason names.
 const MAX_NAMED: usize = 3;
 
-enum Answer {
+pub(super) enum Answer {
     Fits,
     Mismatch(String),
     Unchecked(String),
@@ -131,13 +131,22 @@ impl Verdict {
 
 /// What `rules` say about `asked` in `standard`.
 pub(crate) fn judge(rules: &[Rule], standard: Standard, asked: &Asked) -> Verdict {
+    judge_recording(rules, standard, asked, |_, _| {})
+}
+
+/// Observe even a successful check and a rule with no application, without judging twice.
+pub(super) fn judge_recording(rules: &[Rule], standard: Standard, asked: &Asked, mut record: impl FnMut(CheckKind, Option<&Answer>)) -> Verdict {
     let mut verdict = Verdict::default();
     for rule in rules {
-        match (rule.answer)(asked) {
-            None => {}
+        let answer = match (rule.answer)(asked) {
             Some(_) if !rule.standards.contains(&standard) => {
-                verdict.unchecked.push((rule.kind, format!("the rule for {} isn't checked for this standard yet", about(rule.kind))));
+                Some(Answer::Unchecked(format!("the rule for {} isn't checked for this standard yet", about(rule.kind))))
             }
+            answer => answer,
+        };
+        record(rule.kind, answer.as_ref());
+        match answer {
+            None => {}
             Some(Answer::Fits) => {}
             Some(Answer::Mismatch(why)) => verdict.mismatches.push((rule.kind, why)),
             Some(Answer::Unchecked(why)) => verdict.unchecked.push((rule.kind, why)),

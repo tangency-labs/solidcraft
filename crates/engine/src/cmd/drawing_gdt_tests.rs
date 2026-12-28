@@ -4246,3 +4246,121 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("mm").as_deref(), Some("⌀12 ±0.05"));
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
+
+/// A cylindrical wall on two placements of the same block. The ordinary reply stays empty.
+#[test]
+fn annotation_check_coverage_on_two_bores_is_opt_in() {
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name":"Private part"}));
+    let part = made["component"].as_u64().unwrap();
+    let first = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":80,"width":40,"height":30,"body_name":"Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius":6,"height":42,"base":[40,-1,15],"axis":"Y","operation":"cut","targets":["Box"],"name":"Hole"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component":part,"on":{"view":"front"}}))["plane"].as_u64().unwrap();
+    let frame = tolerance_on(&mut s, plane, json!({"face":[46,20,15]}), "cylindricity", 0.1, &[]);
+    run(&mut s, "component.activate", json!({"component":0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component":part,"translate":[200,0,0]}))["occurrence"].as_u64().unwrap();
+    let saved = (s.doc.to_json(), s.undo.len(), s.redo.len());
+    let ordinary = run(&mut s, "annotation.check", json!({}));
+    assert_eq!(ordinary, json!({"findings":[],"counts":[]}));
+    assert_eq!(run(&mut s, "annotation.check", json!({"coverage":false})), ordinary);
+    let mut result = run(&mut s, "annotation.check", json!({"coverage":true}));
+    let report = result.as_object_mut().unwrap().remove("coverage").unwrap();
+    assert_eq!(result, ordinary);
+    assert_eq!(report, run(&mut s, "annotation.check", json!({"coverage":true}))["coverage"]);
+    assert!(!report.to_string().contains("Private part"));
+    let rows = report["rows"].as_array().unwrap();
+    let shape: Vec<_> = rows.iter().filter(|r| r["key"]["rule"] == "shape_mismatch").collect();
+    assert_eq!(shape.len(), 2);
+    for id in [first, second] {
+        let row = shape.iter().find(|r| r["key"]["occurrence"] == json!([id])).unwrap();
+        assert_eq!(row["key"]["id"], frame.to_string());
+        assert_eq!(row["key"]["component"], part);
+        assert_eq!(row["outcome"], "evaluated");
+        assert!(row["key"]["target"].as_str().unwrap().starts_with("face:"));
+    }
+    assert!(rows.iter().any(|r| r["key"]["rule"] == "self_datum" && r["outcome"] == "not_applicable"));
+    let empty = run(&mut Session::default(), "annotation.check.compare", json!({"before":report,"after":report}));
+    assert!(empty.as_object().unwrap().values().all(|v| v == &json!([])));
+    assert_eq!(saved, (s.doc.to_json(), s.undo.len(), s.redo.len()));
+    run(&mut s, "timeline.delete", json!({"feature":"Hole"}));
+    let lost = run(&mut s, "annotation.check", json!({"coverage":true}));
+    assert_ne!(lost["coverage"]["design_sha256"], report["design_sha256"]);
+    assert!(
+        lost["coverage"]["rows"].as_array().unwrap().iter().any(|r| r["key"]["rule"] == "shape_mismatch" && r["outcome"]["unchecked"].is_string()),
+        "{lost}"
+    );
+}
+
+/// Two saved reports, independent of the installed rule list and of any open document.
+fn bore_reports() -> (Value, Value) {
+    let row = |path: [u64; 2]| {
+        json!({"key":{"component":3,"occurrence":path,"plane":7,"sketch":null,"kind":"frame","id":"9",
+        "target":"face:bore","rule":"shape_mismatch"},"revision":1,"outcome":"evaluated"})
+    };
+    let before = json!({"format":1,"design_sha256":"a".repeat(64),"scope":"all","checker_version":"1.0",
+        "standards":[{"component":3,"standard":"iso","edition":"ISO 1101:2017 + ISO 5459:2024"}],
+        "rows":[row([1,4]),row([2,4])]});
+    let mut after = before.clone();
+    after["checker_version"] = json!("2.0");
+    for r in after["rows"].as_array_mut().unwrap() {
+        r["revision"] = json!(2);
+    }
+    after["rows"][1]["outcome"] = json!({"unchecked":"insufficient geometry information"});
+    (before, after)
+}
+
+#[test]
+fn annotation_check_coverage_lost_with_zero_findings() {
+    let mut s = Session::default();
+    let (mut before, mut after) = bore_reports();
+    let compare = |s: &mut Session, a: &Value, b: &Value| run(s, "annotation.check.compare", json!({"before":a,"after":b}));
+    let diff = compare(&mut s, &before, &after);
+    assert_eq!(
+        diff,
+        json!({"incompatible":[],"lost_coverage":[{"key":before["rows"][1]["key"],"before":"evaluated",
+        "after":{"unchecked":"insufficient geometry information"}}],"newly_evaluated":[],"changed_findings":[],"unknown":[]})
+    );
+    before["rows"].as_array_mut().unwrap().reverse();
+    assert_eq!(compare(&mut s, &before, &after), diff);
+    after["rows"].as_array_mut().unwrap().reverse();
+    assert_eq!(compare(&mut s, &before, &after), diff);
+    let reverse = compare(&mut s, &after, &before);
+    assert_eq!(reverse["newly_evaluated"][0]["key"]["occurrence"], json!([2, 4]));
+    assert_eq!(reverse["changed_findings"], json!([]));
+    after["rows"][1]["outcome"] = json!({"finding":"not cylindrical"});
+    before["rows"].as_array_mut().unwrap().remove(0);
+    let missing = compare(&mut s, &before, &after);
+    assert_eq!(missing["unknown"][0]["key"]["occurrence"], json!([2, 4]));
+    assert_eq!(missing["changed_findings"][0]["key"]["occurrence"], json!([1, 4]));
+    assert_eq!(missing["newly_evaluated"], json!([]));
+    assert_eq!(missing["lost_coverage"], json!([]));
+    assert_eq!(compare(&mut s, &after, &before)["changed_findings"][0]["after"], "evaluated");
+}
+
+#[test]
+fn annotation_check_coverage_rejects_bad_evidence_before_comparing() {
+    let mut s = Session::default();
+    let (before, after) = bore_reports();
+    for (field, replacement, reason) in [
+        ("/design_sha256", json!("b".repeat(64)), "fingerprint"),
+        ("/standards/0/standard", json!("asme"), "standards"),
+        ("/standards/0/edition", json!("other"), "editions"),
+        ("/scope", json!("component:3"), "scopes"),
+        ("/format", json!(2), "format"),
+    ] {
+        let mut other = after.clone();
+        *other.pointer_mut(field).unwrap() = replacement;
+        let diff = run(&mut s, "annotation.check.compare", json!({"before":before,"after":other}));
+        assert!(diff["incompatible"][0].as_str().unwrap().contains(reason));
+        for group in ["lost_coverage", "changed_findings", "newly_evaluated", "unknown"] {
+            assert_eq!(diff[group], json!([]));
+        }
+    }
+    let mut bad = after.clone();
+    bad["rows"][0]["key"] = after["rows"][1]["key"].clone();
+    assert!(refused(&mut s, "annotation.check.compare", json!({"before":before,"after":bad})).contains("duplicate"));
+    let mut bad = after;
+    bad["rows"][1]["outcome"] = json!({"unchecked":""});
+    assert!(refused(&mut s, "annotation.check.compare", json!({"before":before,"after":bad})).contains("reason"));
+}

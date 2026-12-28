@@ -1,0 +1,312 @@
+//! Optional evidence from annotation.check (#42237). The rules run once on the component.
+//! Each active occurrence inherits that judgement. The comparator needs only the two reports.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
+use solidcraft_geom::gdt::Standard;
+
+use super::annotation::{json, standard_of};
+use super::annotation_rules::{Answer, RULES};
+use crate::params::bad;
+use crate::schema::annotation::{
+    CheckKind, CompareChecks, CoverageChange, CoverageDiff, CoverageKey, CoverageReport, CoverageRow, CoverageStandard, Outcome,
+};
+use crate::{Result, Session};
+
+pub(super) const COMPARE: &str = "annotation.check.compare";
+const CHECK: &str = "annotation.check";
+const FORMAT: u32 = 1;
+const MAX_ROWS: usize = 100_000;
+
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn target(kind: &str, reference: impl serde::Serialize) -> Result<String> {
+    Ok(format!("{kind}:{}", digest(serde_json::to_vec(&reference)?)))
+}
+
+fn name(kind: CheckKind) -> Result<String> {
+    json(kind)?.as_str().map(str::to_owned).ok_or_else(|| bad(CHECK, "expected a rule name"))
+}
+
+pub(super) fn checked(kind: Option<CheckKind>) -> Result<Outcome> {
+    kind.map_or(Ok(Outcome::Evaluated), |k| name(k).map(Outcome::Finding))
+}
+
+#[derive(Default)]
+pub(super) struct Recorder {
+    paths: BTreeMap<u64, Vec<Vec<u64>>>,
+    rows: Vec<CoverageRow>,
+    geometry: Vec<(CheckKind, Outcome)>,
+}
+
+impl Recorder {
+    /// Called by the judge before Fits and no application become silent in its ordinary reply.
+    pub(super) fn observe(&mut self, rule: CheckKind, answer: Option<&Answer>) {
+        let outcome = match answer {
+            Some(Answer::Fits) => Outcome::Evaluated,
+            Some(Answer::Mismatch(why)) => Outcome::Finding(why.clone()),
+            Some(Answer::Unchecked(why)) => Outcome::Unchecked(why.clone()),
+            None => Outcome::NotApplicable,
+        };
+        self.geometry.push((rule, outcome));
+    }
+
+    fn emit(&mut self, s: &Session, key: CoverageKey, outcome: Outcome) -> Result<()> {
+        let paths = match self.paths.entry(key.component) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(s.doc.component_placement_paths(key.component).ok_or_else(|| bad(CHECK, "cannot enumerate all annotation placements"))?)
+            }
+        };
+        if paths.len() > MAX_ROWS.saturating_sub(self.rows.len()) {
+            return Err(bad(CHECK, "too many coverage rows, check one component at a time"));
+        }
+        for path in paths {
+            let mut placed = key.clone();
+            placed.occurrence.clone_from(path);
+            self.rows.push(CoverageRow { key: placed, revision: 1, outcome: outcome.clone() });
+        }
+        Ok(())
+    }
+
+    pub(super) fn plane(&mut self, s: &Session, plane: &AnnotationPlane, status: Option<CheckKind>) -> Result<()> {
+        let key = CoverageKey {
+            component: plane.component,
+            occurrence: vec![],
+            plane: Some(plane.id),
+            sketch: None,
+            kind: "plane".into(),
+            id: plane.id.to_string(),
+            target: target("plane", &plane.on)?,
+            rule: "reference".into(),
+        };
+        self.emit(s, key, checked(status)?)?;
+        if status.is_some() {
+            for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+                self.dimension(s, plane.component, Some(plane.id), None, &c.id, blocked())?;
+            }
+            for d in &plane.datums {
+                self.controls(s, plane, "datum", d.id, &d.controls, None)?;
+            }
+            for f in &plane.frames {
+                self.controls(s, plane, "frame", f.id, &f.controls, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn dimension(
+        &mut self,
+        s: &Session,
+        component: u64,
+        plane: Option<u64>,
+        sketch: Option<u64>,
+        id: &str,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let key = CoverageKey {
+            component,
+            occurrence: vec![],
+            plane,
+            sketch,
+            kind: "dimension".into(),
+            id: id.into(),
+            target: target("constraint", &(plane, sketch, id))?,
+            rule: "reference".into(),
+        };
+        self.emit(s, key, outcome)
+    }
+
+    pub(super) fn bend(&mut self, s: &Session, note: &solidcraft_doc::bend_notes::BendNote, status: Option<CheckKind>) -> Result<()> {
+        let key = CoverageKey {
+            component: note.component,
+            occurrence: vec![],
+            plane: note.plane,
+            sketch: None,
+            kind: "bend_note".into(),
+            id: note.id.to_string(),
+            target: target("face", &note.face)?,
+            rule: "reference".into(),
+        };
+        self.emit(s, key, checked(status)?)
+    }
+
+    /// None means the check stopped at the plane. An empty list means the checks ran without findings.
+    pub(super) fn controls(
+        &mut self,
+        s: &Session,
+        plane: &AnnotationPlane,
+        kind: &str,
+        id: u64,
+        controls: &ModelControls,
+        findings: Option<&[(CheckKind, String, String)]>,
+    ) -> Result<()> {
+        use CheckKind::*;
+        let target = match controls {
+            ModelControls::Face { face, .. } => target("face", face)?,
+            ModelControls::Edge { edge, .. } => target("edge", edge)?,
+            ModelControls::Dimension { constraint } => target("constraint", &(Some(plane.id), None::<u64>, constraint))?,
+        };
+        let mut key = CoverageKey {
+            component: plane.component,
+            occurrence: vec![],
+            plane: Some(plane.id),
+            sketch: None,
+            kind: kind.into(),
+            id: id.to_string(),
+            target,
+            rule: "reference".into(),
+        };
+        let issues = findings.unwrap_or_default();
+        let status = issues.iter().map(|f| f.0).find(|k| matches!(k, Lost | Ambiguous | Suppressed | Failed | Unmeasurable));
+        self.emit(s, key.clone(), if findings.is_none() { blocked() } else { checked(status)? })?;
+        let local = match controls {
+            ModelControls::Face { face, .. } => face.path.is_empty(),
+            ModelControls::Edge { edge, .. } => edge.path.is_empty(),
+            ModelControls::Dimension { .. } => false,
+        };
+        let mut simple = |rule: CheckKind, applies: bool| -> Result<()> {
+            key.rule = name(rule)?;
+            let result = if findings.is_none() {
+                blocked()
+            } else if !applies {
+                Outcome::NotApplicable
+            } else if rule == NotASize && status.is_some() {
+                Outcome::Unchecked("the dimension could not be resolved".into())
+            } else {
+                checked(issues.iter().find(|f| f.0 == rule).map(|f| f.0))?
+            };
+            self.emit(s, key.clone(), result)
+        };
+        simple(OtherComponent, local)?;
+        simple(NotASize, matches!(controls, ModelControls::Dimension { .. }))?;
+        if kind == "datum" {
+            return simple(DuplicateDatum, true);
+        }
+        simple(InvalidFrame, true)?;
+        simple(MissingDatum, true)?;
+        let observed = std::mem::take(&mut self.geometry);
+        for rule in RULES {
+            key.rule = name(rule.kind)?;
+            let result = observed.iter().find(|r| r.0 == rule.kind).map_or_else(
+                || if findings.is_none() { blocked() } else { Outcome::Unchecked("the frame or its target could not be used".into()) },
+                |r| r.1.clone(),
+            );
+            self.emit(s, key.clone(), result)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, s: &Session, component: Option<u64>) -> Result<CoverageReport> {
+        let mut components = self.paths.into_keys().collect::<BTreeSet<_>>();
+        components.insert(component.unwrap_or(0));
+        let standards = components
+            .into_iter()
+            .map(|component| {
+                let standard = standard_of(s, component);
+                let edition = match standard {
+                    Standard::Iso1101_2017Iso5459_2024 => "ISO 1101:2017 + ISO 5459:2024",
+                    Standard::AsmeY14_5_2018 => "ASME Y14.5-2018",
+                };
+                CoverageStandard { component, standard: crate::schema::drawing_gdt::standard_word(standard).into(), edition: edition.into() }
+            })
+            .collect();
+        self.rows.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(CoverageReport {
+            format: FORMAT,
+            design_sha256: digest(s.doc.to_json_checked()?),
+            scope: component.map_or_else(|| "all".into(), |id| format!("component:{id}")),
+            checker_version: env!("CARGO_PKG_VERSION").into(),
+            standards,
+            rows: self.rows,
+        })
+    }
+}
+
+fn blocked() -> Outcome {
+    Outcome::Unchecked("the annotation plane could not be resolved".into())
+}
+
+pub(super) fn compare(_: &mut Session, params: &Value) -> Result<Value> {
+    let CompareChecks { mut before, mut after } = crate::schema::read(COMPARE, params)?;
+    let mut diff = CoverageDiff::default();
+    for report in [&mut before, &mut after] {
+        report.standards.sort_by_key(|s| s.component);
+    }
+    if before.format != FORMAT || after.format != FORMAT {
+        diff.incompatible.push("unsupported coverage report format".into());
+    }
+    if before.scope != after.scope {
+        diff.incompatible.push("different component scopes".into());
+    }
+    if before.standards != after.standards {
+        diff.incompatible.push("different component standards or editions".into());
+    }
+    if before.design_sha256 != after.design_sha256 {
+        diff.incompatible.push("different design fingerprints".into());
+    }
+    if !diff.incompatible.is_empty() {
+        return json(diff);
+    }
+    let old = index(before)?;
+    let mut new = index(after)?;
+    for (key, previous) in old {
+        let current = new.remove(&key);
+        let group = match (evaluated(&previous), current.as_ref()) {
+            (true, Some(now)) if evaluated(now) && now != &previous => &mut diff.changed_findings,
+            (true, now) if !now.is_some_and(evaluated) => &mut diff.lost_coverage,
+            (false, Some(now)) if evaluated(now) => &mut diff.newly_evaluated,
+            (false, None) => &mut diff.unknown,
+            _ => continue,
+        };
+        group.push(CoverageChange { key, before: Some(previous), after: current });
+    }
+    // A check missing from the older report has no known baseline.
+    diff.unknown.extend(new.into_iter().map(|(key, outcome)| CoverageChange { key, before: None, after: Some(outcome) }));
+    json(diff)
+}
+
+fn evaluated(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Evaluated | Outcome::Finding(_))
+}
+
+fn index(report: CoverageReport) -> Result<BTreeMap<CoverageKey, Outcome>> {
+    if report.checker_version.trim().is_empty()
+        || report.design_sha256.len() != 64
+        || !report.design_sha256.bytes().all(|c| c.is_ascii_hexdigit())
+        || report.rows.len() > MAX_ROWS
+        || report.standards.is_empty()
+        || report.standards.windows(2).any(|p| p[0].component == p[1].component)
+        || report.standards.iter().any(|s| s.standard.trim().is_empty() || s.edition.trim().is_empty())
+    {
+        return Err(bad(COMPARE, "invalid coverage header or report size"));
+    }
+    let scope = match report.scope.as_str() {
+        "all" => None,
+        word => Some(word.strip_prefix("component:").and_then(|id| id.parse::<u64>().ok()).ok_or_else(|| bad(COMPARE, "invalid scope"))?),
+    };
+    let mut rows = BTreeMap::new();
+    for row in report.rows {
+        let key = row.key;
+        if row.revision == 0
+            || key.rule.trim().is_empty()
+            || key.id.trim().is_empty()
+            || key.target.trim().is_empty()
+            || key.kind.trim().is_empty()
+            || scope.is_some_and(|id| key.component != id)
+            || report.standards.binary_search_by_key(&key.component, |s| s.component).is_err()
+            || matches!(&row.outcome, Outcome::Unchecked(why) | Outcome::Finding(why) if why.trim().is_empty())
+        {
+            return Err(bad(COMPARE, "invalid coverage row, rule revision or reason"));
+        }
+        if rows.insert(key, row.outcome).is_some() {
+            return Err(bad(COMPARE, "duplicate coverage row for the same requirement, occurrence and rule"));
+        }
+    }
+    Ok(rows)
+}

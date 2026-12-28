@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.annotation.check.compare": "Compare Annotation Checks"
+  },
+  "ar": {
+    "cmd.annotation.check.compare": "مقارنة فحوص التعليقات التوضيحية"
+  },
+  "de": {
+    "cmd.annotation.check.compare": "Anmerkungsprüfungen vergleichen"
+  },
+  "he": {
+    "cmd.annotation.check.compare": "השוואת בדיקות הערות"
+  },
+  "ja": {
+    "cmd.annotation.check.compare": "注記の検査結果を比較"
+  },
+  "ko": {
+    "cmd.annotation.check.compare": "주석 검사 비교"
+  },
+  "vi": {
+    "cmd.annotation.check.compare": "So sánh kiểm tra chú thích"
+  },
+  "zh": {
+    "cmd.annotation.check.compare": "比较注释检查结果"
+  }
+}

@@ -106,6 +106,44 @@ by rule. The five follow from the shapes alone and quote no clause of a standard
 Not covered yet: a datum on a hole's wall and a frame on the same hole's diameter
 dimension are told apart by what was picked, so `self_datum` doesn't list that pair.
 
+## Comparing checker runs on one design
+
+Run `annotation.check` with `{"coverage": true}` and keep the returned `coverage`
+object. Repeat on the same saved design with the next checker. Pass those two
+objects as `before` and `after` to `annotation.check.compare`. It reads neither
+the current model nor external files. Omitting `coverage` leaves the usual reply
+unchanged. Neither report certifies a design or contains supplier inspection results.
+
+Format 1 records the SHA-256 of the design's checked JSON, the component scope,
+the standard and edition per component, the checker version and a revision per
+rule. A different fingerprint, scope, standard, edition or unsupported format
+gives reasons in `incompatible` and no comparisons. Even an unrelated document
+edit can change the fingerprint. This comparison is for checker changes only.
+
+Each row names the record, its parent plane or sketch where present, its target,
+the component's full occurrence path and the rule. A face or edge is identified
+by a digest of its saved reference. A component check applies to each of its
+active placements, including repeated instances in subassemblies. The root path
+is empty. A report over 100,000 rows is refused. Use the same `component` filter
+in both runs for a smaller report.
+
+For example, the same bore can be checked at paths `[1,4]` and `[2,4]`. If
+`shape_mismatch` changes from `"evaluated"` to
+`{"unchecked":"insufficient geometry information"}` only at `[2,4]`, both runs
+can have zero findings. The comparison returns one entry in `lost_coverage`
+with that path and reason.
+
+- `lost_coverage` includes checks previously evaluated (with or without a finding)
+  that are now unchecked, not applicable or absent.
+- `newly_evaluated` requires an earlier explicit unchecked or not applicable row.
+- `changed_findings` compares two evaluated outcomes, including a finding that
+  appeared, changed or went away.
+- `unknown` includes rows with no earlier evidence. A missing row is null.
+  Rules missing from both reports cannot be detected by comparing runs.
+
+Rule revisions and checker versions may differ. Row order is immaterial.
+Duplicate keys are refused.
+
 ## Geometry and text
 
 `Frame::compartments` returns reading-order cells. `Frame::text` joins them with
