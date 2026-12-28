@@ -353,7 +353,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, threads: usize, mut 
                 budget -= faces;
                 read
             }
-            _ => read_with(ex, reader, item, context, &mut budget, trims, &HashSet::new(), false, &edge_partners, None),
+            _ => read_with(ex, reader, item, context, None, &mut budget, trims, &HashSet::new(), false, &edge_partners, None),
         };
         match read {
             Ok(mut s) => {
@@ -434,7 +434,7 @@ fn read_ahead(
                 // (one more than it lists, so that only a count that fell short leaves none)
                 let given = faces.saturating_add(1);
                 let (context, mut left) = (*context, given);
-                let solid = read_with(ex, reader, item, context, &mut left, trims, &HashSet::new(), false, edge_partners, None);
+                let solid = read_with(ex, reader, item, context, None, &mut left, trims, &HashSet::new(), false, edge_partners, None);
                 // (a cancelled kernel call may have ended as another failure)
                 if left > 0 && !solidcore_ops::cancel::is_cancelled() {
                     made.push((item, (solid, given.saturating_sub(left))));
@@ -471,14 +471,14 @@ fn read_ahead(_: &Exchange, _: &[u64], _: &Index, _: Option<&dyn Trims>, _: &Edg
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(&IntersectionTrims), &HashSet::new(), false, &EdgePartners::new(), None)
+    read_with(ex, &mut reader, item, context, None, &mut budget, Some(&IntersectionTrims), &HashSet::new(), false, &EdgePartners::new(), None)
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
 pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), None)
+    read_with(ex, &mut reader, item, context, None, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), None)
 }
 
 /// [`read_solid_with`], a solid read again at its features' tolerance read together with the
@@ -487,7 +487,16 @@ pub fn read_solid_with(ex: &Exchange, item: u64, context: units::Context, trims:
 pub fn read_solid_with_beside(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, beside: &dyn Beside) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), Some(beside))
+    read_with(ex, &mut reader, item, context, None, &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), Some(beside))
+}
+
+/// [`read_solid_with`] (with `beside`, [`read_solid_with_beside`]) read first at `from` mm, finer
+/// than the tolerance `context` states: a solid refused at that. What the file states still says
+/// which gaps its edges and vertices may have.
+pub fn read_solid_finer(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, beside: Option<&dyn Beside>, from: f64) -> R<Solid> {
+    let mut reader = Reader::new(ex, context.units);
+    let mut budget = MAX_FILE_FACES;
+    read_with(ex, &mut reader, item, context, Some(from), &mut budget, Some(trims), &HashSet::new(), false, &EdgePartners::new(), beside)
 }
 
 /// Work the caller of a read runs together with the read's own: this crate starts no threads
@@ -513,7 +522,7 @@ pub trait Beside: Sync {
 pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims, left_out: &HashSet<u64>) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), left_out, false, &EdgePartners::new(), None)
+    read_with(ex, &mut reader, item, context, None, &mut budget, Some(trims), left_out, false, &EdgePartners::new(), None)
 }
 
 /// [`read_solid_with`] as a surface model of open shells (`sheet`) with every face: what a solid
@@ -522,7 +531,7 @@ pub fn read_solid_without(ex: &Exchange, item: u64, context: units::Context, tri
 pub fn read_solid_as_sheets(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, Some(trims), &HashSet::new(), true, &EdgePartners::new(), None)
+    read_with(ex, &mut reader, item, context, None, &mut budget, Some(trims), &HashSet::new(), true, &EdgePartners::new(), None)
 }
 
 /// The file face a refusal of the reader names first (its "face #id"), if it names one.
@@ -732,11 +741,13 @@ fn unfixable_edge_gap(brep: &Brep, shortest: f64) -> Option<(f64, f64)> {
     None
 }
 
+/// Reads one solid, first at `from`, else at the tolerance `context` states.
 fn read_with<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
     item: u64,
     context: units::Context,
+    from: Option<f64>,
     budget: &mut usize,
     trims: Option<&dyn Trims>,
     left_out: &HashSet<u64>,
@@ -745,8 +756,10 @@ fn read_with<'a>(
     beside: Option<&dyn Beside>,
 ) -> R<Solid> {
     let stated = tolerance(&context);
+    let from = from.unwrap_or(stated);
+    let as_first = if from < stated { format!("at {from:.3e} mm") } else { "as stated".to_owned() };
     let before = *budget;
-    let (first, ahead) = first_and_fine_ahead(ex, reader, item, stated, budget, trims, left_out, sheets, edge_partners, beside);
+    let (first, ahead) = first_and_fine_ahead(ex, reader, item, from, stated, budget, trims, left_out, sheets, edge_partners, beside);
     let first = match first {
         Ok(solid) => solid,
         Err(why) => {
@@ -754,13 +767,13 @@ fn read_with<'a>(
             // refuses is measured in the file.
             let after = *budget;
             let mut refusal = why.clone();
-            let mut tried = stated;
+            let mut tried = from;
             for _ in 0..MAX_FINER_FACE_READS {
                 if solidcore_ops::cancel::is_cancelled() || !refusal.contains(NO_AREA) {
                     break;
                 }
                 let Some(size) = named_face(&refusal).and_then(|face| shortest_face_edge(ex, reader, face)) else { break };
-                let Some(fine) = resolving_tolerance(size, stated).filter(|fine| *fine < tried) else { break };
+                let Some(fine) = resolving_tolerance(size, from).filter(|fine| *fine < tried) else { break };
                 *budget = before;
                 match read_at(ex, reader, item, fine, stated, budget, trims, left_out, sheets, edge_partners) {
                     Ok(mut solid) => {
@@ -792,18 +805,18 @@ fn read_with<'a>(
             return Err(why);
         }
     };
-    let Some(fine) = feature_tolerance(&first.brep, stated) else { return Ok(first) };
+    let Some(fine) = feature_tolerance(&first.brep, from) else { return Ok(first) };
     let (smallest, what) = smallest_feature(&first.brep);
     // If an edge's true 3D curve already lies off one of its adjacent faces' surfaces by at least
     // `smallest` (measured directly via 3D surface projection, independent of pcurve fitting
     // error), no finer pcurve tolerance can reduce its gap below `smallest`, so `fine_read_holds`
     // is guaranteed to fail. That decides for the stated read only where it takes in every gap.
-    if stated_read_takes_in_every_gap(&first.brep, stated)
+    if stated_read_takes_in_every_gap(&first.brep, from)
         && let Some((widest, intrinsic_gap)) = unfixable_edge_gap(&first.brep, smallest)
     {
         let mut solid = first;
         solid.notes.push(format!(
-            "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its smallest feature), so it is read as stated"
+            "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; skipping the finer read at {fine:.3e} mm because an edge lies {intrinsic_gap:.3e} mm off its face (stated-read edge tolerance {widest:.3e} mm, at least its smallest feature), so it is read {as_first}"
         ));
         return Ok(solid);
     }
@@ -821,12 +834,12 @@ fn read_with<'a>(
     };
     match second {
         // Its edges' own gaps undo the finer read: as the file states it, with a note why.
-        Ok(solid) if !fine_read_holds(&solid.brep, smallest) && stated_read_takes_in_every_gap(&first.brep, stated) => {
+        Ok(solid) if !fine_read_holds(&solid.brep, smallest) && stated_read_takes_in_every_gap(&first.brep, from) => {
             *budget = after;
             let widest = solid.brep.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
             let mut solid = first;
             solid.notes.push(format!(
-                "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; read at {fine:.3e} mm, edges off their faces keep gaps up to {widest:.3e} mm, at least its smallest feature, so it is read as stated"
+                "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm; read at {fine:.3e} mm, edges off their faces keep gaps up to {widest:.3e} mm, at least its smallest feature, so it is read {as_first}"
             ));
             Ok(solid)
         }
@@ -840,7 +853,7 @@ fn read_with<'a>(
             *budget = after;
             let mut solid = first;
             solid.notes.push(format!(
-                "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm: reading it at {fine:.3e} mm failed ({why}), so it is read as stated"
+                "the file states a tolerance of {stated} mm, but the part has {what} {smallest:.3e} mm: reading it at {fine:.3e} mm failed ({why}), so it is read {as_first}"
             ));
             Ok(solid)
         }
@@ -862,6 +875,7 @@ fn first_and_fine_ahead<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
     item: u64,
+    from: f64,
     stated: f64,
     budget: &mut usize,
     trims: Option<&dyn Trims>,
@@ -871,7 +885,7 @@ fn first_and_fine_ahead<'a>(
     beside: Option<&dyn Beside>,
 ) -> (R<Solid>, Option<(f64, R<Solid>, usize)>) {
     let (Some(beside), Some(shared)) = (beside, trims) else {
-        return (read_at(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners), None);
+        return (read_at(ex, reader, item, from, stated, budget, trims, left_out, sheets, edge_partners), None);
     };
     let before = *budget;
     let units = reader.units();
@@ -888,11 +902,11 @@ fn first_and_fine_ahead<'a>(
                 let _ = sender.send(shortest);
             }
         };
-        first = Some(read_at_joined(ex, reader, item, stated, stated, budget, trims, left_out, sheets, edge_partners, Some(&joined), Some(beside)));
+        first = Some(read_at_joined(ex, reader, item, from, stated, budget, trims, left_out, sheets, edge_partners, Some(&joined), Some(beside)));
     };
     let mut there = || {
         let Some(shortest) = rx.take().and_then(|rx| rx.recv().ok()) else { return };
-        let Some(fine) = fine_for(shortest, stated) else { return };
+        let Some(fine) = fine_for(shortest, from) else { return };
         let read = || {
             let mut reader = Reader::new(ex, units);
             let mut left = before;

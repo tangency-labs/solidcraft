@@ -662,7 +662,7 @@ pub(super) fn smlib_part(ex: &Exchange, item: u64, units: Units, alone: bool) ->
 /// surface bodies (`closed_surface_models == true`) or keep the legacy solid reading (`false`)
 /// for designs saved before #35269.
 ///
-/// A solid refused at the tolerance its file states is read and made again at a quarter of it, up
+/// A solid refused at the tolerance it was read at is read and made again at a quarter of that, up
 /// to [`MAX_FINER_READS`] times (#43413). A file states one number for the whole solid, and one
 /// loose corner makes an exporter state a coarse one: SMLib then takes a narrow face, or an edge
 /// near a face's seam, for something else and refuses the face. The number of the first finer read
@@ -674,57 +674,63 @@ pub(super) fn smlib_part_mode(
     closed_surface_models: bool,
     alone: bool,
 ) -> std::result::Result<(Part, Vec<Note>), Failure> {
-    let refused = match smlib_part_at(ex, item, units, closed_surface_models, alone) {
+    let stated = solidcore_step::topology::tolerance(&units);
+    let (refused, first) = match smlib_part_from(ex, item, units, None, closed_surface_models, alone) {
         Ok((part, notes, _)) => return Ok((part, notes)),
-        Err(refused) => refused,
+        Err((refused, at)) => (refused, at.unwrap_or(stated)),
     };
-    // An edge only one face uses stays so at every tolerance.
-    if refused.msg.contains("shell is not closed") {
+    // An edge only one face uses stays so at every tolerance, and so does what the import does not
+    // read yet.
+    if ["shell is not closed", "not supported yet"].iter().any(|why| refused.msg.contains(why)) {
         return Err(refused);
     }
-    let stated = solidcore_step::topology::tolerance(&units);
-    let mut fine = stated;
+    let mut tried = first;
     for _ in 0..MAX_FINER_READS {
-        fine *= 0.25;
+        let fine = 0.25 * tried;
         if fine < FINEST_READ || solidcore_ops::cancel::is_cancelled() {
             break;
         }
-        let finer = Units { uncertainty: Some(fine), ..units };
-        if let Ok((part, mut notes, read)) = smlib_part_at(ex, item, finer, closed_surface_models, alone) {
-            // (a note of that read calls `fine` what the file states)
-            notes.retain(|n| !matches!(n, Note::Repaired(n) if n.starts_with("the file states a tolerance of ")));
-            notes.push(Note::Repaired(format!(
-                "the file states a tolerance of {stated} mm, but at it the solid cannot be made ({}): read at {read:.3e} mm",
-                refused.msg
-            )));
-            return Ok((part, notes));
+        match smlib_part_from(ex, item, units, Some(fine), closed_surface_models, alone) {
+            Ok((part, mut notes, read)) => {
+                notes.push(Note::Repaired(format!(
+                    "the file states a tolerance of {stated} mm, but read at {first:.3e} mm the solid cannot be made ({}): read at {read:.3e} mm",
+                    refused.msg
+                )));
+                return Ok((part, notes));
+            }
+            Err((_, at)) => tried = at.unwrap_or(fine).min(fine),
         }
     }
     Err(refused)
 }
 
-/// The most finer reads of a solid refused at the tolerance its file states, each at a quarter of
-/// the one before ([`smlib_part_mode`]).
+/// The most finer reads of a refused solid, each at a quarter of the tolerance refused before
+/// ([`smlib_part_mode`]).
 const MAX_FINER_READS: usize = 3;
 
 /// The finest tolerance a refused solid is read again at (mm).
 const FINEST_READ: f64 = 1e-5;
 
-/// [`smlib_part_mode`] at the tolerance `units` states, and the tolerance the solid was read at.
-fn smlib_part_at(
+/// [`smlib_part_mode`] in one read, first at `from` (else at the tolerance `units` states), and the
+/// tolerance the solid was read at in the end; a refusal of a solid that was read has it too.
+#[allow(clippy::type_complexity)]
+fn smlib_part_from(
     ex: &Exchange,
     item: u64,
     units: Units,
+    from: Option<f64>,
     closed_surface_models: bool,
     alone: bool,
-) -> std::result::Result<(Part, Vec<Note>, f64), Failure> {
+) -> std::result::Result<(Part, Vec<Note>, f64), (Failure, Option<f64>)> {
     let _span = solidcraft_profile::span("import", "step.read_solid").arg("item", format_args!("#{item}"));
-    let mut solid = if !reads_beside(alone) {
-        solidcore_step::topology::read_solid_with(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims)
-    } else {
-        solidcore_step::topology::read_solid_with_beside(ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims, &OnKernelThread)
+    let trims = &solidcraft_smlib::pcurves::SmlibImportTrims;
+    let beside = reads_beside(alone).then_some(&OnKernelThread as &dyn solidcore_step::topology::Beside);
+    let mut solid = match (from, beside) {
+        (Some(from), _) => solidcore_step::topology::read_solid_finer(ex, item, units, trims, beside, from),
+        (None, Some(beside)) => solidcore_step::topology::read_solid_with_beside(ex, item, units, trims, beside),
+        (None, None) => solidcore_step::topology::read_solid_with(ex, item, units, trims),
     }
-    .map_err(|msg| Failure { read: true, msg })?;
+    .map_err(|msg| (Failure { read: true, msg }, None))?;
     drop(_span);
     if !closed_surface_models
         && solid.sheet
@@ -737,8 +743,9 @@ fn smlib_part_at(
         }
         solid.sheet = false;
     }
-    let part = solid_part(&solid)?;
-    Ok((part, solid.notes.into_iter().map(Note::Repaired).collect(), solid.brep.tolerance))
+    let read = solid.brep.tolerance;
+    let part = solid_part(&solid).map_err(|refused| (refused, Some(read)))?;
+    Ok((part, solid.notes.into_iter().map(Note::Repaired).collect(), read))
 }
 
 /// The part SMLib makes of a solid (or sheet) record the reader made.
