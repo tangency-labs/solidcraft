@@ -474,7 +474,7 @@ pub fn filled_twice(k: &Kernel, b: &mut Brep, tolerance: f64) -> Result<Option<P
         };
         let pieces = pieces_of_material(k, b, &round, at)?;
         for (i, x) in pieces.iter().enumerate() {
-            if pieces.iter().skip(i + 1).any(|y| x.overlaps(y)) {
+            if pieces.iter().skip(i + 1).any(|y| x.overlaps(y, tolerance)) {
                 return Ok(Some(at));
             }
         }
@@ -487,17 +487,29 @@ pub fn filled_twice(k: &Kernel, b: &mut Brep, tolerance: f64) -> Result<Option<P
 struct Piece {
     from: f64,
     width: f64,
+    /// How far the shorter of its two faces goes away from the edge.
+    reach: f64,
 }
 
 impl Piece {
-    /// Whether the two share more than [`TWO_DIRECTIONS`] of the way round.
-    fn overlaps(&self, other: &Self) -> bool {
+    /// Whether the two share more of the way round than a gap of `tolerance` makes at the end of the
+    /// shorter one: at least [`ONE_DIRECTION`], which two walls that are one can differ by, and at
+    /// most [`TWO_DIRECTIONS`].
+    fn overlaps(&self, other: &Self, tolerance: f64) -> bool {
+        let gap = tolerance / self.reach.min(other.reach);
+        let least = if gap > ONE_DIRECTION && gap < TWO_DIRECTIONS {
+            gap
+        } else if gap <= ONE_DIRECTION {
+            ONE_DIRECTION
+        } else {
+            TWO_DIRECTIONS
+        };
         let part = |x: &Self, y: &Self| {
             let mut to_y = y.from - x.from;
             if to_y < 0.0 {
                 to_y += 2.0 * PI;
             }
-            x.width - to_y > TWO_DIRECTIONS
+            x.width - to_y > least
         };
         part(self, other) || part(other, self)
     }
@@ -550,10 +562,30 @@ fn pieces_of_material(
             pieces.push(Piece {
                 from: frame.angle(from.into),
                 width,
+                reach: reach_from(b, e, at, frame.axis)?,
             });
         }
     }
     Ok(pieces)
+}
+
+/// How far the shorter of the faces at edge `e` goes away from it: the farthest vertex of each from
+/// the line through `at` along `axis`. 0 for a face with no vertex off that line.
+fn reach_from(b: &Brep, e: EdgeId, at: Point3, axis: Vec3) -> Result<f64> {
+    let mut shorter = f64::INFINITY;
+    for f in edge::faces(b, e, None)? {
+        let mut far = 0.0_f64;
+        for side in face_edges(b, f)? {
+            for v in [edge::start_vertex(b, side)?, edge::end_vertex(b, side)?]
+                .into_iter()
+                .flatten()
+            {
+                far = far.max((vertex::point(b, v)? - at).project_to_plane(axis).length());
+            }
+        }
+        shorter = shorter.min(far);
+    }
+    Ok(shorter)
 }
 
 /// Whether two of the shells in `sets` touch at their free edges: an edge of each lies on the
@@ -1060,12 +1092,16 @@ mod tests {
         let piece = |from: f64, width: f64| Piece {
             from: from.to_radians(),
             width: width.to_radians(),
+            reach: 10.0,
         };
-        assert!(!piece(0.0, 90.0).overlaps(&piece(90.0, 270.0)));
-        assert!(piece(0.0, 90.0).overlaps(&piece(80.0, 100.0)));
-        assert!(piece(300.0, 90.0).overlaps(&piece(10.0, 20.0)));
-        assert!(piece(10.0, 20.0).overlaps(&piece(300.0, 90.0)));
-        assert!(!piece(300.0, 60.0).overlaps(&piece(0.0, 90.0)));
+        assert!(!piece(0.0, 90.0).overlaps(&piece(90.0, 270.0), 1e-4));
+        assert!(piece(0.0, 90.0).overlaps(&piece(80.0, 100.0), 1e-4));
+        assert!(piece(300.0, 90.0).overlaps(&piece(10.0, 20.0), 1e-4));
+        assert!(piece(10.0, 20.0).overlaps(&piece(300.0, 90.0), 1e-4));
+        assert!(!piece(300.0, 60.0).overlaps(&piece(0.0, 90.0), 1e-4));
+        // 0.3 degrees are 0.05 mm at the end of 10 mm: more than one tolerance, less than another
+        assert!(piece(0.0, 90.0).overlaps(&piece(89.7, 90.0), 1e-4));
+        assert!(!piece(0.0, 90.0).overlaps(&piece(89.7, 90.0), 0.1));
     }
 
     /// The parts `join_the_rest` gives `n` faces with the pairs `linked` joined before and the

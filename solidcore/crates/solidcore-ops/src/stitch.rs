@@ -2631,12 +2631,45 @@ mod tests {
         assert!((volume - 2200.0).abs() < 1e-6, "{volume}");
     }
 
+    /// Two blocks that share an edge, one turned a little into the other, are refused: sewn, they
+    /// would hold that wedge twice. Down to a tenth of a degree or so, where the wedge is far wider
+    /// at its end than the stitch's tolerance (#42975 review).
+    #[test]
+    fn two_blocks_turned_a_little_into_each_other_are_refused() {
+        all_fixes();
+        for wedge in [0.02_f64, 0.005, 0.002] {
+            let into = block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+            let (sin, cos) = (wedge.cos(), wedge.sin());
+            into.transform(&[
+                [cos, sin, 0.0, 0.0],
+                [-sin, cos, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let boxes = [block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]), into];
+            for last_first in [false, true] {
+                let sewn = stitch_at_requested_tolerance(taken_apart(&boxes, last_first), 1e-4);
+                assert!(
+                    sewn.is_err(),
+                    "{wedge}: {:?}",
+                    sewn.map(|(b, closed)| (b.volume(1e-6), closed))
+                );
+            }
+        }
+    }
+
     /// Whether [`touching_shells_sewn`] tells the solids in `loose` apart.
     fn told_apart(loose: &Body) -> bool {
         session::run("told_apart", |k| {
             let mut b = loose.lock();
-            match shells_apart(k, &mut b, 1e-4)? {
-                Shells::Apart(shells) => touching_shells_sewn(k, &mut b, shells, 1e-4, false),
+            let how = How {
+                requested: true,
+                apart: true,
+                ..How::construction(1e-4)
+            };
+            match shells_apart(k, &mut b, how.tolerance)? {
+                Shells::Apart(shells) => touching_shells_sewn(k, &mut b, shells, how),
                 Shells::Alone | Shells::Unclear => Ok(None),
             }
         })

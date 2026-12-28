@@ -5844,7 +5844,7 @@ mod imp {
     /// don't lie in each other (test 12) because two of its solids cut into each other: the check's
     /// own words say neither what is wrong nor where.
     fn refuse_solids_that_cross(made: &SmBrep, sew: Sew, check: &solidcraft_smlib::CheckReport) -> Result<()> {
-        if !matches!(sew, Sew::Requested | Sew::Copy) || !check.failed_tests().contains(&12) {
+        if !matches!(sew, Sew::Requested | Sew::Copy { .. }) || !check.failed_tests().contains(&12) {
             return Ok(());
         }
         match made.solids_that_cross().map_err(sm("stitch"))? {

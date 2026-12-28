@@ -64,7 +64,7 @@ pub(crate) fn solids_that_cross(body: &Body) -> Result<Option<[f64; 3]>> {
 }
 
 /// The stitch `sew` runs on a copy of `body`, after the checks both stitches share.
-fn stitch_by(body: &Body, tolerance: f64, sew: impl FnOnce(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
+fn stitch_by(body: &Body, tolerance: f64, sew: impl Fn(Body, f64) -> solidcore_ops::Result<(Body, bool)>) -> Result<(Body, bool)> {
     if !tolerance.is_finite() || !(tolerance > 0.0) || tolerance > 1e3 {
         return Err(Error::Argument);
     }
