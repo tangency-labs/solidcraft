@@ -395,6 +395,30 @@ pub fn parse_pair_id(id: &str) -> Option<u32> {
     id.strip_prefix("pair")?.parse::<u32>().ok().filter(|n| *n > 0 && pair_id(*n) == id)
 }
 
+/// Provenance of a custom frame section loaded from an external DXF or SolidCraft file.
+/// Kept for display and Edit Feature recall; the feature evaluates from its embedded `regions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ProfileSource {
+    /// Display file name (for example `"40x40-tslot.dxf"` or `"rails.scprt"`).
+    pub file_name: String,
+    /// Optional path to the source file on disk so Edit Feature can reload all available sections
+    /// without re-browsing; the feature still evaluates from its embedded `regions` if moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// Optional sketch name inside an external SolidCraft design or part file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch_name: Option<String>,
+    /// Optional DXF unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    /// Optional DXF layer allow-list active when the section was picked (`None` = all layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<String>>,
+    /// Selected enclosed area indices in the source file or sketch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<usize>,
+}
+
 /// Where a frame member's cross-section comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "source", rename_all = "snake_case")]
@@ -410,6 +434,14 @@ pub enum MemberProfile {
         #[serde(default = "crate::document::all_profiles")]
         #[walk(profiles_of = sketch)]
         profiles: crate::ProfileSel,
+    },
+    /// A custom section imported from an external DXF or SolidCraft design/part file, stored as
+    /// exact 2D regions in millimetres around its origin so the design stays self-contained.
+    Custom {
+        regions: Vec<Region2>,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ProfileSource>,
     },
 }
 
@@ -991,10 +1023,21 @@ const GL5: [(f64, f64); 5] = [
 ];
 
 /// The boundary integrals of one loop, as it runs (counter-clockwise positive): area, ∫x dA,
-/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem.
+/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem. A conic is its chord and the segment
+/// between them, whose moments are exact at any weight ([`cad_geom::conic_segment::moments`]):
+/// even steps of its parameter miss most of the arc of a conic of large weight.
 fn loop_moments(l: &Loop2) -> [f64; 6] {
     let mut m = [0.0; 6];
     for seg in &l.segs {
+        let seg = match *seg {
+            Seg2::Conic { a, apex, b, w } => {
+                for (acc, v) in m.iter_mut().zip(cad_geom::conic_segment::moments(a, apex, b, w)) {
+                    *acc += v;
+                }
+                Seg2::Line { a, b }
+            }
+            other => other,
+        };
         let pieces = match seg {
             Seg2::Line { .. } => 1,
             _ => 16,
@@ -1050,11 +1093,20 @@ fn extreme_points(l: &Loop2) -> Vec<Vec2> {
     out
 }
 
+/// The moments of the region loop `l` encloses, whichever way it runs: its boundary integrals taken
+/// counter-clockwise ([`cad_geom::profile::Loop2Geom::ccw`]), and turned over where their own area says that was
+/// clockwise after all. `ccw` goes by the loop's area with even steps of each curve's parameter, which
+/// can have the wrong sign for a thin loop along a conic of large weight; the area here is exact.
+fn enclosed_moments(l: &Loop2) -> [f64; 6] {
+    let m = loop_moments(&l.ccw());
+    if m[0] < 0.0 { m.map(|v| -v) } else { m }
+}
+
 /// The section properties of `region` (outer loop and holes, whichever way each runs).
 pub fn section(region: &Region2) -> Section {
-    let mut m = loop_moments(&region.outer.ccw());
+    let mut m = enclosed_moments(&region.outer);
     for hole in &region.holes {
-        for (acc, v) in m.iter_mut().zip(loop_moments(&hole.ccw())) {
+        for (acc, v) in m.iter_mut().zip(enclosed_moments(hole)) {
             *acc -= v;
         }
     }

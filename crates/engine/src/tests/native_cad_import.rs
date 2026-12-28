@@ -363,6 +363,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         least_face_piece_order: false,
         name_kept_by: None,
         section_face_order: false,
+        section_whole_sides: false,
         sheet_walls: Vec::new(),
         continuous_pipe_seat: false,
         plate_face_history: false,
@@ -378,6 +379,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         requested_kept_names: Vec::new(),
         split_names: Vec::new(),
         profile_frame: None,
+        added_by_open: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
             sketch: solidcraft_doc::sketch::Sketch::new(),

@@ -743,6 +743,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            keep_circle_starts: _,
             rails_leaning: _,
             measured_spacing: _,
             measured_ends: _,
@@ -836,6 +837,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            allowance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -1146,7 +1148,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             turns: _,
         } => {
             let profile_ok = match profile {
-                crate::frame::MemberProfile::Library { profile: _ } => true,
+                crate::frame::MemberProfile::Library { profile: _ } | crate::frame::MemberProfile::Custom { .. } => true,
                 crate::frame::MemberProfile::Sketch { sketch, profiles: _ } => own_sketch(doc, components, sketch.0, f.component),
             };
             let fit_ok = !*fit_ends || before.bodies.iter().all(|b| b.frame_member_line.is_none() || owned(doc, components, b, f.component));
@@ -1529,6 +1531,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         name_kept_by,
         section_face_order,
+        section_whole_sides,
         continuous_pipe_seat,
         plate_face_history,
         sheet_walls,
@@ -1540,6 +1543,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         link_threads,
         require_sheet_faces,
         profile_frame,
+        added_by_open,
         kind,
     } = a;
     *id == b.id
@@ -1564,11 +1568,13 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *added_by_open == b.added_by_open
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
+        && *section_whole_sides == b.section_whole_sides
         && *continuous_pipe_seat == b.continuous_pipe_seat
         && *plate_face_history == b.plate_face_history
         && *sheet_walls == b.sheet_walls

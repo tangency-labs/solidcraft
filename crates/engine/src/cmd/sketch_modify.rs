@@ -117,7 +117,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("trim")
         .key("T")
         .enabled(in_sketch)
-        .params(concat!("curve: id, at: [x,y] (the piece to remove: between the nearest crossings or points constrained onto the curve). Trimming a line, circle or arc that has offsets, or a piece of an offset's copy (from one curve, or from several lines and arcs), releases the offset first (offset_released: curve ids): each copy keeps following its source at the offset's distance, held by dimensions that keep the offset's parameter", sketch_target_doc!(), created_doc!())),
+        .params(concat!("curve: id, at: [x,y] (the piece to remove: between the nearest crossings or points constrained onto the curve). Trimming a line, circle or arc that has offsets, or a piece of an offset's copy (from one curve, or from several lines and arcs), releases the offset first (offset_released: curve ids): each copy keeps following its source at the offset's distance, held by dimensions that keep the offset's parameter. Cutting a curve of a sketch pattern releases the pattern (released_patterns: ids): the copies stay as ordinary geometry", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.trim.path", "Trim Along Path", crate::checked!("sketch.trim.path", trim_path))
         .in_sketch_part()
         .contract(&TRIM_PATH_CONTRACT)
@@ -125,7 +125,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("trim")
         .enabled(in_sketch)
         .params(concat!(
-            "points: [[x,y]…] (2…2000 positions: a path drawn across the sketch). Every piece the path crosses is removed as `sketch.trim` removes the piece at that crossing, in the order the path crosses them; a piece crossed again after it is gone is not trimmed twice; offset copies are trimmed as `sketch.trim` trims them, keeping their distance; projected geometry, infinite lines, offset copies trim can't release and pieces trim refuses are passed over (why in `skipped`). dry_run?: bool (report without changing the design). One undo step → trimmed: [each trim's result], removed: [[[x,y]…]] (each removed piece as a polyline)",
+            "points: [[x,y]…] (2…2000 positions: a path drawn across the sketch). Every piece the path crosses is removed as `sketch.trim` removes the piece at that crossing, in the order the path crosses them; a piece crossed again after it is gone is not trimmed twice; offset copies are trimmed as `sketch.trim` trims them, keeping their distance; projected geometry, infinite lines, offset copies trim can't release and pieces trim refuses are passed over (why in `skipped`). dry_run?: bool (report without changing the design). One undo step → trimmed: [each trim's result], removed: [[[x,y]…]] (each removed piece as a polyline), released_patterns: ids of the sketch patterns it releases, as `sketch.trim` does",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -152,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "such as a center rectangle's centre). ",
             "A circle needs two distinct boundaries or projected points. ",
             "A drawn 3D line or arc splits at the point of it over each place given, into lines or arcs of its circle; ",
-            "the new pieces are in created.wires",
+            "the new pieces are in created.wires. Breaking a circle of a sketch pattern releases the pattern (released_patterns: ids): the copies stay as ordinary geometry",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -952,6 +952,14 @@ fn follow_cut(doc: &mut solidcraft_doc::Document, watch: Option<(u64, Sketch)>, 
     }
 }
 
+/// The patterns of `before` that a command's edit released while copies of them stay (#39672).
+pub(super) fn released_patterns(s: &Session, p: &Value, cmd: &str, before: &[solidcraft_sketch::SketchPattern]) -> Result<Vec<String>> {
+    if before.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sketch_store::read_for_command(s, p, cmd)?.patterns_released_since(before))
+}
+
 fn trim(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.trim";
     let pick = req_pick_point(cmd, p, "at")?;
@@ -962,14 +970,16 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         && sketch_store::read(&s.doc, sketch_store::target(s, p, cmd)?)?.wire_index(wire).is_some()
     {
         let (out, info) = super::sketch_3d::trim_drawn(s, p, cmd, wire, pick)?;
-        return reply(cmd, TrimResult { result: out, sketch: info, created: None, param_warnings: Vec::new() });
+        return reply(cmd, TrimResult { result: out, sketch: info, released_patterns: Vec::new(), created: None, param_warnings: Vec::new() });
     }
     let at = pick_to_plane(s, p, cmd, pick)?;
     if let Some(done) = trim_whole_projection(s, p, at, cmd)? {
         return Ok(done);
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut patterns = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let released = release_trim_offsets(sk, &mut TrimDoc::Edit(doc, sketch), ci, at, cmd)?;
@@ -992,7 +1002,8 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
         _ => None,
     };
-    reply(cmd, TrimResult { result: out.following(follows), sketch: info, created: None, param_warnings: Vec::new() })
+    let released_patterns = released_patterns(s, p, cmd, &patterns)?;
+    reply(cmd, TrimResult { result: out.following(follows), sketch: info, released_patterns, created: None, param_warnings: Vec::new() })
 }
 
 /// A trim of a projected curve that nothing crosses takes all of it, as Delete does (#8979): the
@@ -1020,7 +1031,8 @@ fn trim_whole_projection(s: &mut Session, p: &Value, at: Vec2, cmd: &str) -> Res
     let done = super::sketch::sketch_delete(s, &delete)?;
     let sketch = done.get("sketch").cloned().unwrap_or(Value::Null);
     let result = TrimOutcome::Deleted { deleted: id.to_string(), offset_released: Vec::new() };
-    reply(cmd, TrimResult { result, sketch, created: None, param_warnings: Vec::new() }).map(Some)
+    let released_patterns = crate::params::string_list_or_default(&done, "released_patterns");
+    reply(cmd, TrimResult { result, sketch, released_patterns, created: None, param_warnings: Vec::new() }).map(Some)
 }
 
 /// Which family of curve an offset Trim can release: lines, or circles and arcs (round).
@@ -1771,7 +1783,9 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     }
     let model_edit = !s.sheet_sketching();
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut patterns = Vec::new();
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let watch = connector_watch(sk, doc, sketch);
         let mut cuts = Vec::new();
         let before_ids = curve_ids(sk);
@@ -1793,7 +1807,8 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         }
         Ok(trims)
     })?;
-    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, dry_run: None, created: None, param_warnings: Vec::new() })
+    let released_patterns = released_patterns(s, p, cmd, &patterns)?;
+    Ok(TrimPathResult { trimmed, removed, skipped, sketch: info, released_patterns, dry_run: None, created: None, param_warnings: Vec::new() })
 }
 
 /// What a trim along a path did: each trim's result, each removed piece as a polyline, and why
@@ -1876,6 +1891,8 @@ fn trim_path_preview(s: &Session, p: &Value, path: &[Vec2]) -> Result<Option<Tri
         removed,
         skipped,
         sketch: info,
+        // A sketch with patterns is left to the scratch session ([`solve_reads_only`]).
+        released_patterns: Vec::new(),
         dry_run: Some(true),
         created: None,
         param_warnings: Vec::new(),
@@ -1937,10 +1954,15 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             None => vec![req_vec2(cmd, p, "at")?],
         };
         let (out, info) = super::sketch_3d::break_drawn(s, p, cmd, wire, &at)?;
-        return reply(cmd, BreakResult { curves: out, sketch: info, created: None, follows: None, param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            BreakResult { curves: out, sketch: info, released_patterns: Vec::new(), created: None, follows: None, param_warnings: Vec::new() },
+        );
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut patterns = Vec::new();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        patterns.clone_from(&sk.patterns);
         let ci = live_curve_arg(sk, p, cmd)?;
         let ci = detach_linked(sk, ci, cmd)?;
         let watch = connector_watch(sk, doc, sketch);
@@ -2122,7 +2144,8 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(ids_of(sk, &pieces))
     })?;
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
-    reply(cmd, BreakResult { curves: out, sketch: info, created: None, follows, param_warnings: Vec::new() })
+    let released_patterns = released_patterns(s, p, cmd, &patterns)?;
+    reply(cmd, BreakResult { curves: out, sketch: info, released_patterns, created: None, follows, param_warnings: Vec::new() })
 }
 
 /// The end of curve `ci` at `at` that another curve also ends at or passes through: Break there
@@ -4070,7 +4093,9 @@ fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize);
     } else {
         let id = sk.fresh("corner")?;
         if let Some(pt) = sk.points.get_mut(c) {
-            pt.id = id.clone();
+            let old = std::mem::replace(&mut pt.id, id.clone());
+            // A pattern copy's corner, or the original's, stays in its pattern (#34813).
+            sk.rename_pattern_point(&old, &id);
         }
         Some(id)
     };
@@ -7326,6 +7351,13 @@ fn held_point_refusal(x: &solidcraft_sketch::SPoint, cmd: &str) -> crate::Engine
 /// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
 fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
     let mut pts = involved_points(sk, cs, ps);
+    // A rounded pattern original's sharp corner is on none of its curves, but its copies follow
+    // it: left behind, it would bend them (#34813).
+    for corner in sk.pattern_corners_of(cs) {
+        if !pts.contains(&corner) {
+            pts.push(corner);
+        }
+    }
     // A point the sketch holds fixed, or one it projects from a body or another sketch, follows
     // its source: it cannot move by itself. The refusal names the point and says which of the
     // two it is, so the user knows what to move instead (#16164). One the transform takes onto
@@ -7684,6 +7716,9 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok((ids, point_ids(sk, &copies), drawn_ids));
         }
         with_ellipse_axes(sk, &mut cs);
+        if z == 0.0 {
+            cs.extend(sk.pattern_rounds_of(&cs));
+        }
         let mut groups = groups;
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         let mut text_curves = Vec::new();
@@ -7797,14 +7832,22 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
+        // The rounds of a pattern's original go with its lines. A stretch can't keep them round,
+        // so there they keep their size and are fitted to the stretched corner below.
+        let mut rounds = sk.pattern_rounds_of(&cs);
+        if !stretched {
+            cs.append(&mut rounds);
+        }
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         let riding = riders(sk, &involved_points(sk, &cs, &ps));
         ps.extend(riding);
         let (mut ellipses, mut centres) = (Vec::new(), Vec::new());
         if stretched {
-            refuse_stretch(sk, &cs, &ps, &groups, cmd)?;
+            let corners = if rounds.is_empty() { Vec::new() } else { sk.pattern_corners_of(&[cs.as_slice(), rounds.as_slice()].concat()) };
+            refuse_stretch(sk, &cs, &ps, &groups, (&corners, &rounds), cmd)?;
             (ellipses, centres) = stretch_round_curves(sk, &cs, &mut released)?;
             ps.extend(centres.iter().copied());
+            ps.extend(corners);
         }
         // As Move does (#2980): what ties the picked geometry to what stays and no longer holds
         // after the turn is let go, else the solve drags the shape back and bends it (#15697).
@@ -7815,6 +7858,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
             text_curves.extend(super::sketch_create::transform_text(sk, cmd, &link, &f, ang, k, super::sketch_create::TextTarget::InPlace)?);
         }
         let axes = stretched_ellipse_axes(sk, &ellipses, &f, cmd)?;
+        let places = sk.pattern_round_places(&rounds);
         transform_in_place(sk, &cs, &ps, &f, k, cmd)?;
         place_stretched_ellipses(sk, axes);
         sk.scale_group_lengths(&groups, k)?;
@@ -7826,7 +7870,11 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
         let _ = rotate_axis_constraints(sk, doc, &moved, ang)?;
         sk.hold_added(&groups, &before);
         scale_dimensions(sk, doc, &cs, &moved, k)?;
+        if !places.is_empty() {
+            sk.settle_pattern_rounds(&places).map_err(|e| bad(cmd, e.to_string()))?;
+        }
         released.extend(release_broken(sk, &held));
+        sk.settle_pattern_rounds(&[]).map_err(|e| bad(cmd, e.to_string()))?;
         // An arc's centre or a fit spline's inner point that nothing uses any more goes with the
         // curve it was part of.
         if !centres.is_empty() {
@@ -7844,14 +7892,21 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A different width and height cannot keep a group's captured shape or a driving dimension
 /// inside the selection: refused, naming which, before anything changes. A circle left out of
-/// the selection keeps its radius wherever its centre goes, so its size is not inside.
-fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], cmd: &str) -> Result<()> {
+/// the selection keeps its radius wherever its centre goes, so its size is not inside. A pattern
+/// original's cut `corners` go along too, but its `rounds` there keep their size, and so do the
+/// dimensions on them.
+fn refuse_stretch(sk: &Sketch, cs: &[usize], ps: &[usize], groups: &[String], (corners, rounds): (&[usize], &[usize]), cmd: &str) -> Result<()> {
     let moving = involved_points(sk, cs, ps);
+    let fitted = involved_points(sk, rounds, &[]);
+    let inside = |pts: &[usize]| {
+        pts.iter().all(|q| moving.contains(q))
+            || (pts.iter().all(|q| moving.contains(q) || corners.contains(q)) && !pts.iter().any(|q| fitted.contains(q)))
+    };
     let unpicked_circle = |l: usize| !cs.contains(&l) && matches!(sk.curves.get(l).map(|x| &x.kind), Some(CurveKind::Circle { .. }));
     let dimension = sk.constraints.iter().find(|c| {
         let pts = sk.constraint_points(&c.kind);
         let kept = matches!(c.kind, ConstraintKind::Radius { c: l, .. } | ConstraintKind::Diameter { c: l, .. } if unpicked_circle(l));
-        !c.driven && c.kind.is_dimension() && !kept && !pts.is_empty() && pts.iter().all(|q| moving.contains(q))
+        !c.driven && c.kind.is_dimension() && !kept && !pts.is_empty() && inside(&pts)
     });
     let what = match (groups.first(), dimension) {
         (Some(g), _) => format!("the group `{g}` its shape"),
@@ -8143,6 +8198,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let (links, text_points) = take_texts(sk, &string_list(cmd, p, "entities")?, &mut cs, &mut ps);
         let mut groups = with_groups(sk, &mut cs, &mut ps, true);
         with_ellipse_axes(sk, &mut cs);
+        cs.extend(sk.pattern_rounds_of(&cs));
         groups.extend(with_groups(sk, &mut cs, &mut ps, true));
         // A constraint tying the selection to a point that stays (a fillet's virtual corner on
         // the curves' extensions, the sketch origin) is let go when the scale moves the selection
@@ -8162,6 +8218,7 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         let moved = [involved_points(sk, &cs, &ps), text_points].concat();
         scale_dimensions(sk, doc, &cs, &moved, k)?;
         release_broken(sk, &held);
+        sk.settle_pattern_rounds(&[]).map_err(|e| bad(cmd, e.to_string()))?;
         cs.extend(text_curves);
         Ok(ids_of(sk, &cs))
     })?;
