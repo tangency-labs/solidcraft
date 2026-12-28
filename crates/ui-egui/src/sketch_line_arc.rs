@@ -4,7 +4,15 @@
 //! the pointer still on it, and the chain draws arcs until the same again. While switched
 //! the tool is `sketch.arc.tangent`, so the arc is that command's and whatever asks which tool is
 //! out gets the true answer; [`LineChain`] is what makes it part of the chain.
+//!
+//! With the Line tool's option for it on (#41399), the way the pointer leaves the chain's last
+//! point says how an arc starts: straight on is tangent to the last line, sideways is square to
+//! it. Coming back onto the point drops that choice. Until the pointer has been on the point (a
+//! click snapped to the grid lands beside it, and the palette is far off), the start follows the
+//! pointer instead. `sketch.line.segment_kind` and the Sketch Palette's Draw row switch between
+//! arcs and lines, until switched again or the chain ends.
 
+use cad_geom::arc_start::ArcStart;
 use cad_values::Vec2;
 use egui::{Pos2, Stroke};
 use serde_json::{Value, json};
@@ -43,6 +51,55 @@ pub struct LineChain {
     back: Vec<((Vec2, Option<String>), Option<String>)>,
     /// A press on the last point is being dragged into an arc.
     drag: Option<ArcDrag>,
+    /// How the next arc leaves the last point.
+    leaving: Leaving,
+    /// The pointer and the view when `leaving` was last worked out.
+    seen: Option<Seen>,
+    /// The arcs were asked for by the Draw row or its command: they stay until that says lines, or
+    /// the option that shows the row is turned off.
+    asked: bool,
+}
+
+/// Where the pointer was (screen points), and in which view of the sketch.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    pointer: Pos2,
+    cam: crate::Camera,
+    rect: egui::Rect,
+}
+
+impl Seen {
+    fn new(proj: &Proj, pointer: Pos2) -> Self {
+        Seen { pointer, cam: proj.cam, rect: proj.rect }
+    }
+}
+
+/// How the next arc leaves the chain's last point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaving {
+    /// The pointer is on the point, and the way it leaves will say.
+    OnPoint,
+    /// The pointer hasn't been on the point: the start its place now gives, which moves with it.
+    Following(ArcStart),
+    /// The way the pointer left the point: it stays until the pointer comes back.
+    Chosen(ArcStart),
+}
+
+impl Default for Leaving {
+    /// Without the option this never changes: every arc is tangent.
+    fn default() -> Self {
+        Leaving::Following(ArcStart::Tangent)
+    }
+}
+
+impl Leaving {
+    /// The start an arc drawn now has. `None` on the point, where there is no arc.
+    fn start(self) -> Option<ArcStart> {
+        match self {
+            Leaving::OnPoint => None,
+            Leaving::Following(start) | Leaving::Chosen(start) => Some(start),
+        }
+    }
 }
 
 /// A press on the chain's last point that became a drag: the arc follows the pointer until the
@@ -65,7 +122,7 @@ impl LineChain {
     pub fn placed(&mut self, id: &str, start: (Vec2, Option<String>)) {
         let mut back = std::mem::take(&mut self.back);
         back.push((start, self.curve.take()));
-        *self = LineChain { curve: Some(id.to_string()), back, ..LineChain::default() };
+        *self = LineChain { curve: Some(id.to_string()), back, asked: self.asked, ..LineChain::default() };
     }
 }
 
@@ -106,8 +163,8 @@ pub fn rejoin(app: &SolveApp, t: &mut Tool) {
     t.pts = pts;
     t.lined.clear();
     crate::sketch_dims::reset(t);
-    let drag = t.chain.drag;
-    t.chain = LineChain { curve, back, drag, ..LineChain::default() };
+    let (drag, asked) = (t.chain.drag, t.chain.asked);
+    t.chain = LineChain { curve, back, drag, asked, ..LineChain::default() };
 }
 
 /// A drawing snap has no point id until the command materializes it. Keep its picked position
@@ -142,9 +199,98 @@ fn can_switch(t: &Tool) -> bool {
     (t.cmd == LINE || in_arc_mode(t)) && t.chain.curve.is_some() && t.pts.len() == 1 && !t.dims.iter().any(|b| b.locked)
 }
 
+/// Whether the chain can be switched between lines and arcs now: the option is on, and there is a
+/// segment to go on from.
+pub fn can_choose_next(app: &SolveApp) -> bool {
+    app.preferences.line_arc_by_direction
+        && app.session.active_sketch.is_some()
+        && app.tool.as_ref().is_some_and(can_switch)
+        && !dragging(app)
+        && !crate::sketch3d::active(app)
+        && app.dialog.is_none()
+        && !crate::dim_view::editing()
+}
+
+/// `sketch.line.segment_kind` has run: switches the tool, and its reply says whether it did.
+pub fn command_ran(app: &mut SolveApp, mut reply: Value) -> Value {
+    let arc = reply.get("kind").and_then(Value::as_str).map(|kind| kind == "arc");
+    let switched = choose_next(app, arc);
+    if let Some(reply) = reply.as_object_mut() {
+        reply.insert("switched".into(), json!(switched));
+    }
+    reply
+}
+
+/// The chain goes on with arcs, lines, or (`None`) the other of the two, until switched again.
+/// Whether that changed anything.
+fn choose_next(app: &mut SolveApp, arc: Option<bool>) -> bool {
+    if !can_choose_next(app) {
+        app.set_status(tr!(app, "ui.line_draw_none").to_string(), false);
+        return false;
+    }
+    let arcs = app.tool.as_ref().is_some_and(in_arc_mode);
+    let switched = arc != Some(arcs);
+    if switched {
+        switch(app);
+    }
+    // Arcs a rest or a drag began stay too, once asked for.
+    if let Some(t) = app.tool.as_mut() {
+        t.chain.back_to_lines = false;
+        t.chain.asked = arc.unwrap_or(!arcs);
+    }
+    switched
+}
+
+/// The pointer is at `p`: going from the last point to off it chooses how the next arc starts,
+/// and coming back drops that. Where the pointer hasn't been on the point, the start follows it.
+/// Only the pointer's own moves in a view that stays as it is count: a zoom, a pan or an orbit
+/// that takes the point away from the pointer, or brings it there, neither chooses nor drops.
+pub fn follow_direction(app: &mut SolveApp, proj: &Proj, p: Pos2) {
+    let Some((before, last)) = app.tool.as_ref().filter(|t| in_arc_mode(t)).map(|t| (t.chain.leaving, t.chain.seen)) else { return };
+    let by_direction = app.preferences.line_arc_by_direction;
+    let on = last_point_on_screen(app, proj).is_some_and(|point| on_point(point, p));
+    let still = last.is_some_and(|last| last.pointer == p);
+    let same_view = last.is_some_and(|last| last.cam == proj.cam && last.rect == proj.rect);
+    let start = || start_toward(app, proj, p).unwrap_or_default();
+    let leaving = match before {
+        _ if !by_direction => Leaving::default(),
+        Leaving::OnPoint if on => before,
+        // The view took the point away: `seen` keeps the old view, so the next move is no way off.
+        Leaving::OnPoint if still => return,
+        _ if still => before,
+        Leaving::Chosen(_) if !same_view => before,
+        _ if on => Leaving::OnPoint,
+        Leaving::Chosen(_) => before,
+        Leaving::OnPoint if same_view => Leaving::Chosen(start()),
+        Leaving::OnPoint | Leaving::Following(_) => Leaving::Following(start()),
+    };
+    if let Some(t) = app.tool.as_mut() {
+        t.chain.leaving = leaving;
+        t.chain.seen = by_direction.then(|| Seen::new(proj, p));
+    }
+}
+
+/// The arc start nearest to the way from the chain's last point to the pointer at `p`.
+fn start_toward(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<ArcStart> {
+    let to = crate::viewport::sketch_plane_cursor(app, proj, p)?;
+    let t = app.tool.as_ref()?;
+    let (start, curve) = (t.pts.first()?.1.as_deref()?, t.chain.curve.as_deref()?);
+    let state = crate::open_meshing::session_world(&app.session);
+    let ss = app.session.active_sketch.and_then(|s| state.sketch(s))?;
+    solidcraft_engine::cmd::arc_start_toward(&ss.sketch, curve, start, to)
+}
+
 /// Per frame, with `pointer` free over the view (nothing held, no camera move): notes where it has
-/// been against the chain's last point, and switches after a rest there.
+/// been against the chain's last point, and switches after a rest there. Arcs asked for by the Draw
+/// row take no notice of a rest, and end when the option that shows the row is turned off, which
+/// would leave nothing to go back to lines with.
 pub fn follow_pointer(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj, pointer: Option<Pos2>) {
+    if app.tool.as_ref().is_some_and(|t| in_arc_mode(t) && t.chain.asked) {
+        if !app.preferences.line_arc_by_direction && !dragging(app) {
+            switch(app);
+        }
+        return;
+    }
     if !app.preferences.line_hover_tangent_arc || !app.tool.as_ref().is_some_and(can_switch) {
         return;
     }
@@ -209,11 +355,18 @@ pub fn start_drag(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
     if lines {
         switch(app);
     }
+    let by_direction = app.preferences.line_arc_by_direction;
     if let Some(t) = app.tool.as_mut() {
         t.chain.drag = Some(ArcDrag { from: press, lines });
         t.chain.back_to_lines = false;
+        if by_direction {
+            // The press was on the point, so the drag leaves from it.
+            t.chain.leaving = Leaving::OnPoint;
+            t.chain.seen = Some(Seen::new(proj, press));
+        }
     }
-    app.set_tool_hint(tr!(app, "ui.line_arc_drag_hint").to_string());
+    let hint = if by_direction { tr!(app, "ui.line_arc_direction_hint") } else { tr!(app, "ui.line_arc_drag_hint") };
+    app.set_tool_hint(hint.to_string());
     true
 }
 
@@ -253,9 +406,14 @@ fn after_drag(app: &mut SolveApp, drag: ArcDrag) {
             t.chain.back_to_lines = false;
         }
     } else if let Some(t) = app.tool.as_ref() {
-        let hint = if in_arc_mode(t) { tr!(app, "ui.line_arc_hint").to_string() } else { crate::tools::hint(LINE) };
+        let hint = if in_arc_mode(t) { arc_hint(app) } else { crate::tools::hint(LINE) };
         app.set_tool_hint(hint);
     }
+}
+
+/// The status line's hint while the chain draws arcs.
+fn arc_hint(app: &SolveApp) -> String {
+    if app.preferences.line_arc_by_direction { tr!(app, "ui.line_arc_direction_hint").to_string() } else { tr!(app, "ui.line_arc_hint").to_string() }
 }
 
 /// Lines to tangent arcs, or back. The chain's point and curve go across; the pointer has to leave
@@ -269,7 +427,7 @@ fn switch(app: &mut SolveApp) {
     next.hover = old.hover.clone();
     next.chain = LineChain { curve: old.chain.curve.clone(), back_to_lines: !to_arc, back: old.chain.back.clone(), ..LineChain::default() };
     app.tool = Some(next);
-    let hint = if to_arc { tr!(app, "ui.line_arc_hint").to_string() } else { crate::tools::hint(LINE) };
+    let hint = if to_arc { arc_hint(app) } else { crate::tools::hint(LINE) };
     app.set_tool_hint(hint);
 }
 
@@ -312,10 +470,12 @@ pub fn closed(app: &SolveApp, t: &Tool) -> bool {
     start == end && (arc || segments.count() >= 3)
 }
 
-/// A click while drawing tangent arcs: the arc, by the tangent arc command, tangent to the chain's
-/// last curve, its end the chain's new last point.
+/// A click while drawing tangent arcs: the arc, by the tangent arc command, tangent (or, by
+/// direction, square) to the chain's last curve, its end the chain's new last point.
 pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String>)) {
     let (Some(start), Some(curve)) = (tool.pts.first().and_then(|p| p.1.clone()), tool.chain.curve.clone()) else { return };
+    // Still on the point: there is no arc yet, and the click draws nothing.
+    let Some(leaves) = tool.chain.leaving.start() else { return };
     // On an existing point the arc ends on that point, so an outline closes. The other snaps
     // (a midpoint, a place on a curve) name no point: their coordinates.
     let on_point = |id: &&String| {
@@ -324,7 +484,13 @@ pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String
     };
     let to = end.1.as_ref().filter(on_point).map_or_else(|| json!([end.0.x, end.0.y]), |id| json!(id));
     // A failure (the end straight ahead) has said why in the status line; the chain stays as it is.
-    let made = crate::tools::draw(app, tool, json!({"start": start, "curve": curve, "end": to}));
+    let mut params = json!({"start": start, "curve": curve, "end": to});
+    match leaves {
+        ArcStart::Tangent => {}
+        ArcStart::Left => params["direction"] = json!("left"),
+        ArcStart::Right => params["direction"] = json!("right"),
+    }
+    let made = crate::tools::draw(app, tool, params);
     if let Some(id) = made.as_ref().ok().and_then(|v| v["curves"].get(0)).and_then(Value::as_str) {
         let drawn_from = tool.pts.first().cloned();
         tool.pts = vec![(end.0, Some(format!("{id}.end")))];
@@ -344,7 +510,8 @@ pub fn place_arc(app: &mut SolveApp, tool: &mut Tool, end: &(Vec2, Option<String
 /// The arc a click would make with the pointer at `hover`, for the preview.
 pub fn preview_arc(sketch: &Sketch, t: &Tool, hover: Vec2) -> Option<Sketch> {
     let start = t.pts.first()?.1.as_deref()?;
-    solidcraft_engine::cmd::tangent_arc_preview(sketch, t.chain.curve.as_deref()?, start, hover)
+    let leaves = t.chain.leaving.start()?;
+    solidcraft_engine::cmd::tangent_arc_preview(sketch, t.chain.curve.as_deref()?, start, leaves, hover)
 }
 
 /// What the cursor says the next click makes (command, icon): while drawing tangent arcs, and just
@@ -361,7 +528,12 @@ fn shown_mode(t: &Tool) -> Option<(&'static str, &'static str)> {
 
 /// The words next to the cursor, in the interface language.
 pub(crate) fn shown_label(t: &Tool) -> Option<&'static str> {
-    shown_mode(t).map(|(command, _)| solidcraft_ui_text::tr_command(command, crate::command_label(command)))
+    let (command, _) = shown_mode(t)?;
+    Some(match t.chain.leaving.start() {
+        None if command == TANGENT_ARC => tr!("ui.arc"),
+        Some(ArcStart::Left | ArcStart::Right) if command == TANGENT_ARC => tr!("ui.line_arc_square"),
+        _ => solidcraft_ui_text::tr_command(command, crate::command_label(command)),
+    })
 }
 
 /// The label next to the cursor (below the point's coordinates).

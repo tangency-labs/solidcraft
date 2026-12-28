@@ -4538,8 +4538,8 @@ fn prune_removed_hidden_bodies(
         .features
         .iter()
         .filter(|f| f.id != feature)
-        .flat_map(|f| f.body_names.iter().map(String::as_str))
-        .chain(s.doc.feature(feature).into_iter().flat_map(|f| f.body_names.iter().map(String::as_str)))
+        .flat_map(|f| f.stored_body_names().map(String::as_str))
+        .chain(s.doc.feature(feature).into_iter().flat_map(|f| f.stored_body_names().map(String::as_str)))
         .chain(other_bodies.iter().map(String::as_str))
         .chain(s.doc.body_components.keys().map(String::as_str))
         .collect();
@@ -8042,7 +8042,7 @@ fn stale_body_names<'a>(
         .features
         .iter()
         .filter(|f| f.id != feature)
-        .flat_map(|f| f.body_names.iter().map(String::as_str))
+        .flat_map(|f| f.stored_body_names().map(String::as_str))
         .chain(other_bodies.iter().map(String::as_str))
         .chain(doc.body_components.keys().map(String::as_str))
         .collect();
@@ -8466,10 +8466,10 @@ fn linked_body_entries(s: &Session, feature_id: u64) -> Vec<(String, String)> {
         }
     };
     let source_names: Vec<String> = match &f.kind {
-        FeatureKind::Import { step, records, .. } => {
+        FeatureKind::Import { step, records, components, .. } => {
             let imp = match records {
                 Some(r) => solidcraft_kernel::records_import_shared(r).ok(),
-                None if !step.is_empty() => solidcraft_kernel::step_import_selection_shared_mode(step, None, f.closed_surface_models).ok(),
+                None if !step.is_empty() => solidcraft_kernel::step_import_of_design(step, None, None, f.closed_surface_models, components).ok(),
                 None => None,
             };
             imp.map(|imp| imp.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()

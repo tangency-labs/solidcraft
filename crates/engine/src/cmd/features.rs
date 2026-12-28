@@ -163,6 +163,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "centerline?: {sketch, curves: [ids in order]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
+            "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
             "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
@@ -1803,6 +1804,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let profile_frame = cross_component_profile_frame(s, &kind);
     // A Frame Member made now names its tube faces by what each was built from (#23812).
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
+    // ... and makes one wall of each smooth run of free-form section segments (#33294).
+    let section_whole_sides = section_face_order;
     // A Tab and Slot made now keeps its plates' face history (#26957).
     let plate_face_history = matches!(kind, FeatureKind::TabSlot { .. });
     let one_piece = solidcraft_doc::offset_face_names_one_piece(&s.model.state(), &kind, &face_names);
@@ -1812,6 +1815,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
+        f.section_whole_sides = section_whole_sides;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
         // A cut, a join or a split made now gives a body's name to its largest piece (#29302, #37253, #39553).
@@ -5387,7 +5391,7 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().new_object_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
     }
     Ok((target, tools, done))
 }
@@ -11268,6 +11272,10 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     }
     let (connectors, leave) = loft_shape_params(p, cmd, sections.len())?;
     let continuity = loft_continuity_param(p, cmd)?;
+    let keep_circle_starts = match p.get("keep_circle_starts") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`keep_circle_starts` must be true or false"))?,
+    };
     Ok(FeatureKind::Loft {
         sections,
         operation,
@@ -11279,6 +11287,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         connectors,
         leave,
         continuity,
+        keep_circle_starts,
         rails_leaning: false,
         measured_spacing: true,
         measured_ends: true,
@@ -11591,7 +11600,8 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         target_bodies,
         single_face_selection,
     };
-    let v = add_feature(s, p, kind)?;
+    let mut v = add_feature(s, p, kind)?;
+    append_thread_advice(s, &mut v);
     let st = s.model.state();
     let feature = v.get("feature").and_then(Value::as_u64).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no id".into()))?;
     let name = v.get("name").and_then(Value::as_str).ok_or_else(|| EngineError::Internal(cmd.into(), "the new feature has no name".into()))?;
@@ -11606,6 +11616,38 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))
+}
+
+/// A thread's `length` past the end of its shaft's face is cut to the face, which the reply says for
+/// a new thread and a redefined one (#9088), as a tapped hole's `thread_depth` does. It is advice for
+/// the call, not a warning the feature keeps, and a hole's thread gets none: a length longer than a
+/// wall the drill goes right through is nothing wrong (#34136).
+pub(super) fn append_thread_advice(s: &Session, reply: &mut Value) {
+    let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
+    let FeatureKind::Thread { length: Some(length), offset, .. } = &feature.kind else { return };
+    let vals = s.doc.evaluation_values();
+    let read = |e: &Expr| solidcraft_doc::Document::eval_as_features(&vals, e, Kind::Length).ok();
+    let Some(length) = read(length) else { return };
+    let offset = offset.as_ref().and_then(read).unwrap_or(0.0);
+    // The state right after the thread: a later cut can leave a shorter piece of it.
+    let Some(st) = s.model.result(feature.id).map(|result| &result.state) else { return };
+    let cosmetic = st.threads.iter().filter(|t| t.feature == feature.id);
+    let threads: Vec<_> = cosmetic.chain(st.modelled_threads.get(&feature.id).into_iter().flatten()).filter(|t| !t.internal).collect();
+    // A length within a thousandth of a pitch of the face's is the face's, as the thread takes it.
+    let short: Vec<f64> = threads.iter().filter(|t| length > t.end - t.start + t.pitch * 1e-3).map(|t| t.end - t.start).collect();
+    let Some(shortest) = short.iter().copied().reduce(f64::min) else { return };
+    let show = |v: f64| (v * 1e6).round() / 1e6;
+    let (length, face) = (show(length), show(shortest));
+    let past = if offset > 0.0 { " left past its offset" } else { "" };
+    let note = if threads.len() > 1 {
+        let (some, all) = (short.len(), threads.len());
+        format!(
+            "thread length {length} mm is longer than {some} of its {all} faces, the shortest {face} mm{past}; threaded along the whole face there"
+        )
+    } else {
+        format!("thread length {length} mm is longer than the {face} mm face{past}; threaded along the whole face")
+    };
+    append_reply_warning(reply, &note);
 }
 
 fn pipe(s: &mut Session, p: &Value) -> Result<Value> {

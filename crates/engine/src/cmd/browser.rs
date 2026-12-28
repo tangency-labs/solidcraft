@@ -3843,7 +3843,9 @@ fn copy_number(stored: &str, derived: &str) -> Option<String> {
 /// mesh's parts past the first (#36008).
 fn numbers_after(f: &solidcraft_doc::Feature, source: &str) -> bool {
     match &f.kind {
-        FeatureKind::Pattern { bodies, body_name_template: None, .. } => bodies.iter().any(|b| b.0 == source),
+        FeatureKind::Pattern { bodies, body_name_template: None, .. } => {
+            bodies.iter().any(|b| b.0 == source) || f.inactive_pattern_pieces.as_ref().is_some_and(|p| p.source() == source)
+        }
         FeatureKind::MeshConvert { body, .. } => body.0 == source,
         _ => false,
     }
@@ -3854,6 +3856,19 @@ fn numbers_after(f: &solidcraft_doc::Feature, source: &str) -> bool {
 fn join_piece_owner(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> Option<u64> {
     st.body(name).filter(|b| b.split_from.is_some())?;
     s.doc.features.iter().rev().map(|f| f.id).find(|&id| split_pieces(s, id).iter().any(|p| p == name))
+}
+
+/// The body names each feature holds: those stored in it, and those the pieces its join split off
+/// have now, which are stored only once such a piece is renamed.
+pub(super) fn held_body_names(s: &Session) -> Vec<(u64, Vec<String>)> {
+    let held = s.doc.features.iter().map(|f| {
+        let mut names: Vec<String> = f.stored_body_names().filter(|name| !name.is_empty()).cloned().collect();
+        names.extend(split_pieces(s, f.id));
+        names.sort_unstable();
+        names.dedup();
+        (f.id, names)
+    });
+    held.filter(|(_, names)| !names.is_empty()).collect()
 }
 
 /// The pieces join `fid` split off its targets, in the order its `split_names` names them
@@ -4002,8 +4017,10 @@ fn apply_body_renames(
             let start = solidcraft_doc::part_name_start(old);
             let short = (start != old.trim()).then(|| format!("{start} ("));
             [Some(format!("{old} (")), short].into_iter().flatten().filter_map(move |derived| {
-                let any =
-                    features.iter().any(|f| unbuilt.contains(&f.id) && numbers_after(f, old) && f.body_names.iter().any(|n| n.starts_with(&derived)));
+                let any = features.iter().any(|f| {
+                    let mut names = f.body_names.iter().chain(f.inactive_pattern_pieces.iter().flat_map(|p| p.names()));
+                    unbuilt.contains(&f.id) && numbers_after(f, old) && names.any(|n| n.starts_with(&derived))
+                });
                 any.then(|| (old.clone(), target.clone(), derived))
             })
         })
@@ -4142,7 +4159,9 @@ fn apply_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
+    let mut remapped_inactive: Vec<u64> = Vec::new();
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
+        let mut piece_renames: BTreeMap<String, String> = BTreeMap::new();
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
         // So do the solids of a mesh's parts past the first ([`numbers_after`]). A name asked for
@@ -4151,6 +4170,7 @@ fn apply_body_renames(
             // The renames of one call are simultaneous (A -> B with B -> C): each copy follows its
             // own source once, from the name it had before, so a copy of A ends as B's, not C's.
             let before = f.body_names.clone();
+            let before_pieces: Vec<String> = f.inactive_pattern_pieces.as_ref().map(|p| p.names().to_vec()).unwrap_or_default();
             let asked = f.requested_body_names.clone();
             let by_hand = |i: usize, stored: &String| asked.get(i).is_some_and(|name| name == stored);
             let converts = matches!(f.kind, FeatureKind::MeshConvert { .. });
@@ -4171,11 +4191,26 @@ fn apply_body_renames(
                             }
                         }
                     }
+                    let piece_derived: Vec<(usize, String)> = before_pieces
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, stored)| copy_number(stored, derived).map(|number| (i, format!("{target} ({number})"))))
+                        .collect();
+                    if piece_derived.iter().all(|(i, new)| before_pieces.get(*i) == Some(new) || !taken.contains(new)) {
+                        for (i, new) in piece_derived {
+                            if let Some(orig) = before_pieces.get(i)
+                                && orig != &new
+                            {
+                                piece_renames.insert(orig.clone(), new);
+                            }
+                        }
+                    }
                 }
             }
             for (orig, final_name) in before.iter().zip(&f.body_names) {
                 if orig != final_name {
                     renamed_copies.push((orig.clone(), final_name.clone()));
+                    piece_renames.entry(orig.clone()).or_insert_with(|| final_name.clone());
                 }
             }
         }
@@ -4190,6 +4225,9 @@ fn apply_body_renames(
         }
         if first_ref.values().all(|from| *from <= i) {
             remap_feature_bodies(f, cmd, renames, has_chain)?;
+            for (o, t) in renames {
+                piece_renames.entry(o.clone()).or_insert_with(|| t.clone());
+            }
         } else {
             let own: BTreeMap<String, String> = renames
                 .iter()
@@ -4198,7 +4236,16 @@ fn apply_body_renames(
                 .collect();
             if !own.is_empty() {
                 remap_feature_bodies(f, cmd, &own, has_chain)?;
+                for (o, t) in &own {
+                    piece_renames.entry(o.clone()).or_insert_with(|| t.clone());
+                }
             }
+        }
+        if !piece_renames.is_empty()
+            && let Some(pieces) = f.inactive_pattern_pieces.as_mut()
+            && std::sync::Arc::make_mut(pieces).remap_bodies(&piece_renames)
+        {
+            remapped_inactive.push(f.id);
         }
     }
     // A part whose name a body takes here, and that gets another one by it, takes what is kept for it
@@ -4215,6 +4262,9 @@ fn apply_body_renames(
         d.rename_canvas_bodies_batch(pairs, st);
     }
     d.note_body_renames(moved);
+    for id in remapped_inactive {
+        s.forget_noted_pattern(id);
+    }
     Ok(())
 }
 
@@ -5582,6 +5632,34 @@ mod tests {
             let n = s.doc.features.len();
             assert!(s.execute("body.repair", &p).is_err(), "{p}");
             assert_eq!(s.doc.features.len(), n, "{p}");
+        }
+    }
+
+    /// #40418: Repair Part with `patch_holes` on a 40 × 20 × 10 mm block whose missing top rises
+    /// slightly in the middle (`0.000015`, `0.001`, `0.01 mm`) closes smoothly at G0 near the rim
+    /// instead of building a 17 mm G1 dome (+46% volume).
+    #[test]
+    fn repair_part_closes_slightly_arched_top_on_planar_walls_without_dome() {
+        // Expected volumes derived from 8000 + 20 * (r^2 * asin(20 / r) - 20 * (r - rise)),
+        // r = (20^2 + rise^2) / (2 * rise).
+        let cases: [(f64, f64); 3] = [(0.000_015, 8_000.008_000_731_468), (0.001, 8_000.533_333_327_621), (0.01, 8_005.333_333_599_847)];
+        for (rise, want) in cases {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [40, 0], [40, 10]], "infer": false}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [0, 10], "end": [40, 10], "through": [20, 10.0 + rise]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": -20, "operation": "new", "body_name": "B"}));
+            run(&mut s, "surface.unstitch", json!({"body": "B", "faces": [[20, 10, 10.0 + rise]]}));
+            run(&mut s, "solid.remove", json!({"bodies": ["Body1"]}));
+            let v = run(&mut s, "body.repair", json!({"body": "B", "patch_holes": true}));
+            let done = &v["repair"];
+            assert_eq!(done["closed"], json!(true), "rise={rise}: {v}");
+            assert_eq!(done["modelling"], json!(true), "rise={rise}: {v}");
+            assert_eq!(done["holes"][0]["continuity"], json!("g0"), "rise={rise}: {v}");
+            assert_eq!(done["holes"][0]["patched"], json!(true), "rise={rise}: {v}");
+            let got = done["volume"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-3 * want, "rise={rise}: got {got:.6}, want {want:.6}");
         }
     }
 
