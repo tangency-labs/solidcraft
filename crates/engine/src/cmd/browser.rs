@@ -4256,6 +4256,9 @@ fn apply_body_renames(
     // Nor does the body go where that part was moved to: its own place comes along below.
     for name in &waiting {
         d.body_offsets.remove(name);
+        // Nor is it out of the mass, or of a given mass, for that part's sake.
+        d.massless_bodies.remove(name);
+        d.body_masses.remove(name);
     }
     let moved: Vec<(String, String)> = pairs.iter().chain(&renamed_copies).cloned().collect();
     d.rename_body_keys_batch(&moved);

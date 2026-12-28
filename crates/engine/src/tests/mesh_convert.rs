@@ -2482,6 +2482,70 @@ fn a_part_that_a_deferred_edit_adds_takes_the_first_ones_looks() {
     assert_eq!(s.doc.materials.get("Mesh (3)"), None);
 }
 
+/// #38132 review: a run of deferred edits whose last one changes nothing evaluates the ones before it,
+/// and the part they add has the first one's looks. So it has after an undo that goes back only part
+/// of the run, to a design stored before the part was built.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_part_of_a_deferred_run_has_its_looks_at_every_step_of_the_run() {
+    for unchanged in [true, false] {
+        let mut s = mesh_of_blocks(2);
+        let three = mesh_of_blocks(3);
+        let import = |s: &Session| s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::MeshImport { .. })).cloned().unwrap();
+        run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"X"}));
+        let other = s.doc.features.last().unwrap().id;
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        run(&mut s, "material.assign", json!({"bodies":["Mesh"],"material":"Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies":["Mesh"],"color":"#ffffff","name":"white"}));
+        let FeatureKind::MeshImport { meshes, .. } = import(&three).kind else { panic!("the import of the mesh") };
+        let id = import(&s).id;
+        let steps = s.undo.len();
+        s.set_defer_edit_refreshes(true);
+        run(&mut s, "timeline.edit", json!({"feature": id, "set": {"meshes": serde_json::to_value(&meshes).unwrap()}}));
+        s.set_defer_edit_refreshes(false);
+        run(&mut s, "timeline.edit", json!({"feature": other, "set": {"height": if unchanged { 10 } else { 12 }}}));
+        assert_no_errors(&s);
+        let has = |s: &Session| {
+            let look = s.doc.appearances.bodies.get("Mesh (3)").map(|l| l.name.clone());
+            (body_names(s).contains(&"Mesh (3)".to_string()), s.doc.materials.get("Mesh (3)").cloned(), look)
+        };
+        let built = (true, Some("Steel".to_string()), Some("white".to_string()));
+        assert_eq!(has(&s), built, "unchanged {unchanged}");
+        assert_eq!(s.undo.len(), steps + if unchanged { 1 } else { 2 });
+        if !unchanged {
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(has(&s), built, "between the two edits");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(has(&s), built, "the whole run again");
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(has(&s), (false, None, None), "before the run");
+    }
+}
+
+/// #38132 review: a body that takes the name of a part that is not built now keeps its own place in the
+/// mass: the part was left out of it, or had a mass given.
+#[test]
+#[cfg(feature = "mesh-convert")]
+fn a_body_that_takes_a_waiting_parts_name_keeps_its_own_mass_choice() {
+    for given in [None, Some(2.5)] {
+        let mut s = mesh_of_blocks(2);
+        run(&mut s, "solid.box", json!({"corner":[0,200,0],"length":10,"width":10,"height":10,"operation":"new_body","body_name":"Block"}));
+        run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct"}));
+        let id = s.doc.features.last().unwrap().id;
+        match given {
+            None => drop(s.doc_mut().massless_bodies.insert("Mesh (2)".into())),
+            Some(kg) => drop(s.doc_mut().body_masses.insert("Mesh (2)".into(), kg)),
+        }
+        run(&mut s, "timeline.suppress", json!({"feature": id, "suppressed": true}));
+        run(&mut s, "body.rename", json!({"body":"Block","name":"Mesh (2)"}));
+        assert!(body_names(&s).contains(&"Mesh (2)".to_string()));
+        assert!(!s.doc.massless_bodies.contains("Mesh (2)"), "in the mass as before");
+        assert_eq!(s.doc.body_masses.get("Mesh (2)"), None);
+    }
+}
+
 /// #38132 review: names exchanged between parts, in one edit, take nothing along: the material and
 /// appearance stay with the geometry, also where one name goes to a part after it and one is new, and
 /// where the conversion is suppressed as the names change.
