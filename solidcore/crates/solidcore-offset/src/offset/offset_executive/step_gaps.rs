@@ -2201,11 +2201,13 @@ impl OffsetExecutive {
         // ([`LoopGaps::BridgedPastTenTolerances`]); any other offset as traced
         // ([`OffsetEdges`](crate::kernel::OffsetEdges)), which grows none.
         let offset_edges = kernel.contact_readings().offset_edges();
+        // (the grown tolerance keeps to the limit, not the gap: a corner may have no more, #40645
+        // review)
         let gap_length = vertex_point.distance(gap_end);
         let grown = max2(2.0 * gap_length, b.tolerance());
         if self.loop_gaps == LoopGaps::PastTenTolerances
             && !offset_edges.are_as_traced()
-            && gap_length <= tolerance_gap(b)
+            && grown <= tolerance_gap(b)
             && ball_is_clear(kernel, b, v, grown, |w| self.are_copies(original, b, v, w))?
         {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
@@ -4781,7 +4783,7 @@ fn reversed(curve: Option<BSplineCurve>) -> Result<Option<BSplineCurve>> {
 /// merge refuses. 64 tolerances is 0.00064 mm at the B-rep's usual 0.00001 mm.
 const TOLERANCE_GAP_FACTOR: f64 = 64.0;
 
-/// The longest loop gap closed by a vertex's tolerance: [`TOLERANCE_GAP_FACTOR`] times the
+/// The largest tolerance a vertex is given to close a loop gap: [`TOLERANCE_GAP_FACTOR`] times the
 /// body's tolerance (6.4e-4 mm at 1e-5), never the loop's own working tolerance, which is ten
 /// times its edges' or the approximation's and would let a vertex swallow millimetres (#34749).
 /// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: by

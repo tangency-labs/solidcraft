@@ -3696,7 +3696,10 @@ fn one_band(
                 let Some(gap) = gap.filter(|gap| gap.is_finite()) else {
                     return Ok(None);
                 };
-                both += gap;
+                // (rounded up, as a bound: #35649 review; two that meet exactly stay at nought)
+                if gap > 0.0 {
+                    both = (Ivl::from(both) + Ivl::from(gap)).hi;
+                }
             }
             most = most.max(both);
         }
