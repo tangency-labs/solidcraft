@@ -405,6 +405,28 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
         return None;
     }
     state.chosen_revision = Some(epoch.instance);
+    if feature
+        && let Some(authored) = dims
+            .marks()
+            .find(|mark| mark.measurement.id == chosen && mark.binding().is_some_and(|binding| matches!(binding.authority, Authority::Linked { .. })))
+            .and_then(|mark| mark.field())
+    {
+        // A link controls the evaluated value, but its expression is still
+        // authored on this feature. Open that field's expression editor.
+        let mut authored = authored.clone();
+        let NodeKind::Value(value) = &mut authored.kind else { return None };
+        value.availability = Availability::Enabled;
+        if let Some(Access::Reveal(driver)) = dims.access() {
+            let visible = dims
+                .marks()
+                .find(|mark| mark.field().is_some_and(|node| node.id == driver.id) && !external.contains_key(&mark.measurement.id))
+                .map(|mark| mark.measurement.id.clone());
+            if let Some(id) = visible {
+                dims.activate(&id);
+            }
+        }
+        return Editor::open(&epoch, &authored).map(Box::new).map(Route::Edit);
+    }
     match dims.access()? {
         Access::ReadOnly => Some(Route::ReadOnly),
         Access::Edit(_) if !feature => Some(Route::Sketch),

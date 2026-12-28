@@ -8,7 +8,7 @@ use crate::viewport::Proj;
 use cad_geom::{affine, det, vector};
 use cad_values::Vec3;
 use egui::{Id, Painter, Pos2, Stroke};
-use solidcraft_manipulation::{Resolver, Sample, Snap, SpanMap};
+use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap, SpanMap};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion, Operation, TurnDomain};
 use solidcraft_ui_intent::{CanvasKind, InstanceEpoch, IntentSink, Node, NodeId, NodeKind, PointerPrecision, ValueData};
@@ -313,8 +313,8 @@ impl Index {
             span: target.span.clone(),
             zero: target.turn,
             sequence: 0,
-            mark: mark.clone(),
             last: target.initial,
+            mark: mark.clone(),
             operation,
             start,
             active: true,
@@ -369,7 +369,7 @@ impl Drag {
         self.active && self.view == index.view && index.targets.iter().any(|t| t.key == self.key && t.mark.is_some())
     }
 
-    fn resolve_sample(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, solidcraft_manipulation::ResolveError> {
+    fn resolve_sample(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, ResolveError> {
         if let Some(span) = &self.span {
             self.resolver.resolve_endpoint(sample, span.map, snap, |end| (span.nearest)(end))
         } else if self.zero.is_some() && matches!(self.operation.motion, Motion::Turn { domain: TurnDomain::Sweep, .. }) {
@@ -384,40 +384,42 @@ impl Drag {
             self.stop()?;
             return Err("capture lost".into());
         }
-        // A projected pivot may unproject a fraction off the axis.
-        // Never infer an arbitrary direction from that rounding error.
-        if point == self.mark.pivot() && matches!(self.operation.motion, Motion::Turn { .. }) {
-            if commit {
-                return Err(solidcraft_manipulation::ResolveError::Unavailable.to_string());
+        // A ray through the projected turn pivot can miss the axis by a
+        // rounding error and produce an arbitrary angle.
+        let resolved = if matches!(self.operation.motion, Motion::Turn { .. }) && point == self.mark.pivot() {
+            Err(ResolveError::Unavailable)
+        } else if let Some(value) = hover.and_then(|app| self.woken(index, app, point)) {
+            Ok(value)
+        } else {
+            self.resolve_sample(sample(&self.proj, point), snap)
+        };
+        let (value, mark) = match resolved {
+            Ok(value) => {
+                let display = match (&self.span, value) {
+                    (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(n).ok_or("invalid span")?),
+                    _ => value,
+                };
+                let Some(mark) = project(&self.proj, &self.operation, display, self.zero).filter(|m| m.grip().is_some()) else {
+                    self.stop()?;
+                    return Err("projection unavailable".into());
+                };
+                (value, Some(mark))
             }
-            return Ok(self.last);
-        }
-        let value = match hover.and_then(|app| self.woken(index, app, point)) {
-            Some(value) => value,
-            None => match self.resolve_sample(sample(&self.proj, point), snap) {
-                Ok(value) => value,
-                // On the axis there is no angle. Keep the last published
-                // value and capture, without creating an edit or sequence.
-                Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit && matches!(self.operation.motion, Motion::Turn { .. }) => {
-                    return Ok(self.last);
-                }
-                Err(error) => return Err(error.to_string()),
-            },
-        };
-        let display = match (&self.span, value) {
-            (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(n).ok_or("invalid span")?),
-            _ => value,
-        };
-        let Some(mark) = project(&self.proj, &self.operation, display, self.zero).filter(|m| m.grip().is_some()) else {
-            self.stop()?;
-            return Err("projection unavailable".into());
+            // A geometric miss consumes no live edit or sequence number.
+            Err(ResolveError::Unavailable) if !commit => return Ok(self.last),
+            // A release can preserve a live edit only if a sample was published.
+            Err(ResolveError::Unavailable) if self.sequence == 0 => return Err(ResolveError::Unavailable.to_string()),
+            Err(ResolveError::Unavailable) => (self.last, None),
+            Err(error) => return Err(error.to_string()),
         };
         let sequence = self.sequence.checked_add(1).ok_or("sequence overflow")?;
         let capture = self.capture;
         self.key.send(&self.sink, if commit { Edit::Commit { capture, sequence, value } } else { Edit::Update { capture, sequence, value } })?;
         self.active = !commit;
         self.last = value;
-        self.mark = mark;
+        if let Some(mark) = mark {
+            self.mark = mark;
+        }
         self.sequence = sequence;
         Ok(value)
     }

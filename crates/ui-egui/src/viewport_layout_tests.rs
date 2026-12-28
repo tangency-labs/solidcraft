@@ -1632,16 +1632,9 @@ fn gizmo_orbit_keeps_tracking_after_the_cursor_hits_the_window_edge() {
 }
 
 #[cfg(feature = "solidcore")]
-#[test]
-fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost_capture() {
-    use crate::viewport::Proj;
-    use crate::viewport_manipulation::{Index, Owner, Press};
-    use solidcraft_manipulation::Snap;
-    use solidcraft_ui_intent::manipulation::{Binding, Candidate, Datum, EditSession, Frame, ManipulationSet, Motion, Operation, TurnDomain};
-    use solidcraft_ui_intent::{
-        Availability, CommitPolicy, GroupPurpose, HostInstance, InstanceEpoch, IntentQueue, Node, NodeId, NodeKind, PointerPrecision, ValueData,
-        ValueNode, ValueType,
-    };
+fn viewport_manipulation_canvas() -> solidcraft_ui_intent::Node {
+    use solidcraft_ui_intent::manipulation::{Binding, Datum, Frame, ManipulationSet, Motion, Operation, TurnDomain};
+    use solidcraft_ui_intent::{Availability, CommitPolicy, GroupPurpose, Node, NodeId, NodeKind, ValueData, ValueNode, ValueType};
 
     let id = |s: &str| NodeId::new(s).unwrap();
     let node = |key: &str, kind| Node { id: id(key), kind, hints: Default::default() };
@@ -1691,7 +1684,20 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
             op("fixture/plane", Motion::Translate { offsets: [id("fixture/x"), id("fixture/y")], directions: [x, [0.0, 1.0, 0.0]] }),
         ],
     );
-    let canvas = node("fixture/view", set.canvas(group).unwrap());
+    node("fixture/view", set.canvas(group).unwrap())
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost_capture() {
+    use crate::viewport::Proj;
+    use crate::viewport_manipulation::{Index, Owner, Press};
+    use solidcraft_manipulation::Snap;
+    use solidcraft_ui_intent::manipulation::{Candidate, EditSession};
+    use solidcraft_ui_intent::{HostInstance, InstanceEpoch, IntentQueue, NodeId, PointerPrecision, ValueData};
+
+    let id = |s: &str| NodeId::new(s).unwrap();
+    let canvas = viewport_manipulation_canvas();
     let instance = InstanceEpoch { module: "fixture".into(), instance: 1 };
     let mut cam = Camera::default();
     cam.set_view(StandardView::Top);
@@ -1902,6 +1908,77 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
     assert!(drag.mark().pivot().distance(proj.on_screen_at([5.0, 3.0, 0.0]).unwrap()) < 0.01);
     drag.cancel().unwrap();
     assert_eq!(queue.drain().len(), 3);
+}
+
+#[cfg(feature = "solidcore")]
+#[test]
+fn viewport_manipulation_perspective_resumes_and_commits_across_unsolvable_samples() {
+    use crate::viewport::Proj;
+    use crate::viewport_manipulation::{Index, Owner, Press};
+    use solidcraft_manipulation::Snap;
+    use solidcraft_ui_intent::manipulation::Edit;
+    use solidcraft_ui_intent::{Act, HostInstance, InstanceEpoch, IntentQueue, Phase, PointerPrecision};
+    use solidcraft_ui_kit::manipulations::Mark;
+
+    let cam = Camera { yaw: std::f64::consts::FRAC_PI_2, pitch: 0.25, fov: 1.2, distance: 80.0, ..Camera::default() };
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 640.0));
+    let proj = Proj { cam, vp: cam.view_proj(1.0, 100.0), rect, bounds: None };
+    // The X vanishing point lies on the XY horizon. Higher rays miss the
+    // translation and turn planes and meet the span's line behind the eye.
+    let horizon = proj.to_screen(cam.eye() + Vec3::new(100.0, 0.0, 0.0)).unwrap();
+    let miss = horizon - vec2(0.0, 40.0);
+    assert!(rect.contains(miss));
+    let view = egui::Id::unique("perspective");
+    let mut index = Index::new(view, proj);
+    index.add(&InstanceEpoch { module: "fixture".into(), instance: 1 }, &viewport_manipulation_canvas()).unwrap();
+
+    let mut queue = IntentQueue::new();
+    let sink = queue.sink(HostInstance(1));
+    for (key, mark) in index.marks() {
+        let grab = mark.grip().unwrap();
+        let (first, next) = match mark {
+            Mark::Span { .. } => (proj.on_screen_at([16.0, 0.0, 0.0]).unwrap(), proj.on_screen_at([19.0, 0.0, 0.0]).unwrap()),
+            Mark::Plane { .. } => (proj.on_screen_at([6.0, 3.0, 0.0]).unwrap(), proj.on_screen_at([9.0, 5.0, 0.0]).unwrap()),
+            Mark::Turn { .. } => {
+                let radial = (grab - mark.pivot()).rot90();
+                (grab + radial * 0.25, grab + radial * 0.5)
+            }
+        };
+        let press = Press { view, point: grab, owner: Owner::Primary, precision: PointerPrecision::Fine };
+        let mut drag = index.begin(press, key, 1, &sink, |_| true).unwrap();
+        let initial = drag.update(&index, grab, Snap::Free).unwrap();
+        let first = drag.update(&index, first, Snap::Free).unwrap();
+        assert_ne!(first, initial);
+        let grip = drag.mark().grip();
+        if matches!(mark, Mark::Turn { .. }) {
+            assert_eq!(drag.update(&index, mark.pivot(), Snap::Free).unwrap(), first);
+        }
+        assert_eq!(drag.update(&index, miss, Snap::Free).unwrap(), first);
+        assert_eq!(drag.active_key(), Some(key));
+        assert_eq!(drag.mark().grip(), grip);
+        let resumed = drag.update(&index, next, Snap::Free).unwrap();
+        assert_ne!(resumed, first);
+        assert_eq!(drag.release(&index, miss, Snap::Free).unwrap(), resumed);
+        let messages = queue.drain();
+        assert_eq!(messages.len(), 5);
+        let Act::Canvas(data) = &messages.last().unwrap().intent.act else { panic!("expected canvas edit") };
+        assert!(matches!(serde_json::from_value::<Edit>(data.clone()).unwrap(),
+            Edit::Commit { sequence: 4, value, .. } if value == resumed));
+
+        let mut drag = index.begin(press, key, 2, &sink, |_| true).unwrap();
+        assert!(drag.update(&index, miss, Snap::Free).is_ok());
+        assert!(drag.release(&index, miss, Snap::Free).is_err());
+        let messages = queue.drain();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].intent.phase, Phase::Cancel);
+
+        let drag = index.begin(press, key, 3, &sink, |_| true).unwrap();
+        assert!(drag.release(&index, next, Snap::Step(0.0)).is_err());
+        let messages = queue.drain();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].intent.phase, Phase::Cancel);
+    }
+    assert_eq!(index.marks().count(), 3);
 }
 
 #[test]
