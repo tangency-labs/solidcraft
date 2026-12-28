@@ -10402,22 +10402,6 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         app.start("solid.press_pull");
         return;
     }
-    // A curved face added to flat ones opens Offset Face on them all, a fillet's round face too
-    // (reopening its fillet would lose the picks), and the offset keeps a distance already set.
-    if let Some(d) = app.dialog.as_ref().filter(|d| d.press_pull_adds_curved(&app.session, &sel)) {
-        let set = d.extrude_distance_as_offset(app);
-        let mut picks = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
-        picks.push(sel);
-        crate::dialogs::cancel(app);
-        app.session.selection = picks;
-        app.start("solid.offset_face");
-        if let Some(set) = set
-            && let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::OffsetFaces { distance }, .. }) = &mut app.dialog
-        {
-            *distance = set;
-        }
-        return;
-    }
     let sel = crate::dialogs_move::from_shown(app, sel);
     // To / From Object on the end of another sketch's curve: that sketch's point (#29553).
     let sel = crate::dialogs::followed_pick(app, sel);
