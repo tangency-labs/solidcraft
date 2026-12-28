@@ -161,9 +161,9 @@ enum EnvelopeParam {
 pub struct InsertStepKeys {
     // Optional in the type and required in the schema (`insert_step_schema`): left out, the
     // handler refuses the call with its own message.
-    /// The file to insert: `.step`, `.stp`, `.stpz` or `.step.gz` (a packed STEP file), `.igs`,
-    /// `.iges`, `.fcstd` or `.3dm` (any case), not blank and fewer than 4096 UTF-8 bytes; also
-    /// accepts files an installed importer reads.
+    /// The file to insert: `.step`, `.stp`, `.stpz` or `.step.gz` (a packed STEP file), `.stpx`
+    /// (STEP XML), `.igs`, `.iges`, `.fcstd` or `.3dm` (any case), not blank and fewer than 4096
+    /// UTF-8 bytes; also accepts files an installed importer reads.
     #[serde(default, deserialize_with = "path_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
@@ -406,8 +406,8 @@ pub struct StepInserted {
     /// absent when its solids came in alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
-    /// FreeCAD only, with `history: features` or `sketches`: the ids of the features the rebuild
-    /// added (with `sketches`, the sketches).
+    /// FreeCAD, with `history: features` or `sketches`: the ids of the features the rebuild added
+    /// (with `sketches`, the sketches). STEP XML with more than one part file: every Import feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub features_added: Option<Vec<u64>>,
     /// The program the file's header names as writing it.
