@@ -2584,7 +2584,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                 placed.push((Placed::Run { part: at, run: Run { edge, faces: Some(faces), size } }, joint, None));
             }
             FilletPick::Faces([p, q]) => {
-                let face = |point: [f64; 3]| -> Result<(usize, usize)> {
+                let on = |point: [f64; 3]| -> Result<(usize, usize)> {
                     for (at, part) in parts.iter().enumerate() {
                         if let Some(f) = part.face_within(point.into(), reach)? {
                             return Ok((at, f));
@@ -2592,7 +2592,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                     }
                     Err(FilletRefusal::NoFace { joint })
                 };
-                let ((a, f), (b, g)) = (face(p)?, face(q)?);
+                let ((a, f), (b, g)) = (on(p)?, on(q)?);
                 if a == b {
                     if f == g {
                         return Err(FilletRefusal::FacesApart { joint });
@@ -2633,6 +2633,14 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                 let picked = if weld.row.is_some() && read.joints > 1 { nearest_straight(&read.each, [p, q], reach) } else { None };
                 let on_line = picked.map_or_else(Vec::new, |one| openings::on_line(&read.each, one.ends, reach));
                 let laid_on_it = |length: f64| on_line.iter().any(|one| (length - one.length).abs() <= reach);
+                // a round foot cut once lies in two pieces that meet at its seam: one stretch, whose ends
+                // face no other
+                if let [cut, _, ..] = read.cut_short.as_slice() {
+                    let (count, length) = bead::stretches(&read.each, reach);
+                    if count == 1 && read.cut_short.iter().all(|c| c.ends == c.gaps) {
+                        cut_ends.push(([true; 2], FilletNotice::StopsAtPartEnd { joint, length, edge_length: cut.edge_length }));
+                    }
+                }
                 // an end at a gap in the joint is told as the gap, not as the part's end
                 for cut in read.cut_short.iter().filter(|c| picked.is_none() || laid_on_it(c.length)) {
                     let ends = [0, 1].map(|i| cut.ends[i] && !cut.gaps[i]);
@@ -2641,6 +2649,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                     }
                 }
                 let range = [read.range.least.0, read.range.most.0];
+                notices.extend(thinner_along(size, face, joint, read.angle, read.range.most));
                 let middle = match picked {
                     Some(one) => {
                         pieces.push((joint, on_line.clone()));
@@ -2683,6 +2692,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                 let range = run_range(p, run, angle);
                 let tee = range.iter().any(|a| outside(FILLET_T_DEGREES, a.to_degrees())) && run_is_tee(p, run);
                 let beta = run.faces.and_then(|[f, g]| tube_beta(p, f, p, g));
+                notices.extend(run_thinner(p, run, face, *joint, [angle, range[1]]));
                 (angle, range, tee, run_sides(p, run), beta)
             }
             _ => continue,
@@ -2727,7 +2737,8 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
             let joint = placed.first().map_or(1, |p| p.1);
             let reach = profiles::zone_tolerance()?;
             // (a joint's stretches beside an opening: one path over it, B14-6)
-            let path = opened.insert(openings::Paths::over(each, numbers.clone(), reach));
+            let on: Vec<Option<[(usize, usize); 2]>> = placed.iter().map(|(one, ..)| faces_of(one)).collect();
+            let path = opened.insert(openings::Paths::among(&parts, &on, each, numbers.clone(), reach));
             // one joint that is not a ring: laid from its saved end; a ring or several joints: over them
             match path.each.as_slice() {
                 [(ends, length, points)] if !closes(ends_of(*ends), reach) => {
@@ -2782,6 +2793,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
         Some(path) => path.on_pieces(groups, weld.row.is_some(), &mut notices)?,
         None => groups,
     };
+    let length = length.map(|length| length + opened.as_ref().map_or(0.0, openings::Paths::slits));
     // round a tube on a tube each joint stops past the fillet's angle or where a leg runs off
     // its face (#24180 W20); told where the weld's spans reach the stop, once per stop
     let stops: Vec<Option<f64>> = placed
@@ -2795,6 +2807,7 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     let mut stopped = Vec::new();
     let mut corners = Vec::new();
     let flat = std::cell::Cell::new(false);
+    let unproved = std::cell::RefCell::new(Vec::<ToeUnproved>::new());
     let mut groups = groups;
     // the one joint's faces and ends, where it is one stretch
     let straight = match (joints.as_slice(), reads.as_slice()) {
@@ -2805,7 +2818,6 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
         ([Placed::Run { part, run }], _) => run.faces.zip(edge_ends(parts[*part], run.edge)).map(|(on, ends)| (on.map(|f| (*part, f)), ends)),
         _ => None,
     };
-    let unproved = std::cell::RefCell::new(Vec::<ToeUnproved>::new());
     let build = |(shapes, group, along): &LaidGroup| {
         let _span = solidcraft_profile::span("weld", "fillet_bead_among");
         let among = |face: BeadFace| {
@@ -2839,7 +2851,39 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
         let (on, ends) = straight?;
         Some((laid_shortened(weld, &parts, on, ends, group, *shapes)?, Vec::new(), Vec::new()))
     };
-    let (made, short_ends) = shaped_or_square(&mut groups, build, shortened)?;
+    let asked = groups.clone();
+    let mut stops_told: Vec<FilletNotice> = Vec::new();
+    let (made, short_ends) = match shaped_or_square(&mut groups, build, shortened) {
+        // a hole or slot that comes to the joint between the places the kernel reads it at: the bead stops
+        // there and starts again past it, as a straight one laid directly does. Asked only of a bead refused,
+        // so no other changes; lengths are cut from the whole bead ([`crate::weld_build`]'s `lengths`)
+        Err(FilletRefusal::Kernel(why)) if weld.row.is_none() && !matches!(why, KernelError::Stopped(_)) => {
+            let mut got = Err(FilletRefusal::Kernel(why));
+            for short in openings::SHORT_OF {
+                let left = left_of_joints(&parts, &joints, &reads, short);
+                if left.iter().all(Option::is_none) {
+                    break;
+                }
+                let on: Vec<Option<Vec<[f64; 2]>>> = left.iter().map(|one| one.as_ref().map(|(_, left)| left.clone())).collect();
+                groups = openings::cut_to(&asked, &on);
+                unproved.borrow_mut().clear();
+                got = shaped_or_square(&mut groups, build, shortened);
+                if got.is_ok() {
+                    let laid = left.into_iter().zip(&numbers).filter_map(|(one, &joint)| one.map(|(length, left)| (joint, length, left)));
+                    stops_told.extend(laid.filter(|_| covers_whole(&weld.spans)).map(|(joint, length, left)| FilletNotice::StopsAtGap {
+                        joint,
+                        stretches: left.len(),
+                        length: left.iter().map(|[from, to]| (to - from) * length).sum(),
+                    }));
+                    break;
+                }
+            }
+            got?
+        }
+        made => made?,
+    };
+    let past_openings = !stops_told.is_empty();
+    notices.extend(stops_told);
     for (body, at, read) in made {
         // the first body's corners: the one `body` below
         if bodies.is_empty() {
@@ -2857,9 +2901,10 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
         notices.push(FilletNotice::ConvexBuiltFlat);
     }
     toe_notices(unproved.take(), &numbers, &mut notices);
-    match &opened {
-        Some(_) => hole_notices_each(&parts, &joints, &numbers, face, &groups, &mut notices),
-        None => hole_notices(&parts, &joints, &numbers, face, &spans, &mut notices),
+    if opened.is_some() || past_openings {
+        hole_notices_each(&parts, &joints, &numbers, face, &groups, &mut notices);
+    } else {
+        hole_notices(&parts, &joints, &numbers, face, &spans, &mut notices);
     }
     let reached = |at: f64| spans.is_empty() || spans.iter().any(|&[from, to]| from <= at && at <= to);
     for s in stopped {
@@ -2873,6 +2918,32 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
     let body = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)?;
     let (body, more) = rejoined(body, bodies.collect(), &groups);
     Ok(Fillet { body, notices, start, length, run: from.map(ends_of), more, sections, chained, course, corners, short_ends })
+}
+
+/// What openings leave of each of `joints` that is one straight stretch between two of `parts`
+/// ([`openings::left_by`], `short` of each opening), with the joint's length; `reads`: the joints between two
+/// parts as [`among`] read them, in order.
+fn left_of_joints(
+    parts: &[&Body],
+    joints: &[Placed],
+    reads: &[(usize, f64, [Vec3; 2], Vec<[f64; 3]>)],
+    short: f64,
+) -> Vec<Option<(f64, Vec<[f64; 2]>)>> {
+    let mut reads = reads.iter();
+    let left = |one: &Placed| {
+        if matches!(one, Placed::Run { .. }) {
+            return None;
+        }
+        let (stretches, length, ends, _) = reads.next()?;
+        let [(a, f), (b, g)] = faces_of(one)?;
+        let ends = ends_of(*ends);
+        if *stretches != 1 || (openings::far(ends[0], ends[1]) - length).abs() > crate::weld_build::TOUCH {
+            return None;
+        }
+        let left = openings::left_by([*parts.get(a)?, *parts.get(b)?], [f, g], ends, short)?;
+        Some((*length, left))
+    };
+    joints.iter().map(left).collect()
 }
 
 /// The width of a fillet's face, between its toes, at the angle `angle` (radians) between its

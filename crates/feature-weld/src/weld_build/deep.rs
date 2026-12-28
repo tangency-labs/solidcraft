@@ -33,6 +33,9 @@ pub(super) fn held_in_parts(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option
     let mut least: Option<(f64, &str, [f64; 2], f64)> = None;
     for (pair, on) in joints.iter().filter_map(|pick| joint_faces(pick, parts)) {
         let angle = std::f64::consts::PI - dot(on[0].2, on[1].2).clamp(-1.0, 1.0).det_acos();
+        // (beside a bar that only touches its face the legs are a right angle's: `lying_run`)
+        let round = on.iter().any(|&(part, face, _)| parts[part].1.planar_face(face).is_none());
+        let angle = if round && angle.det_cos() > 0.95 { std::f64::consts::FRAC_PI_2 } else { angle };
         let half = (angle / 2.0).det_cos();
         if half < 1e-6 {
             continue;
@@ -49,34 +52,20 @@ pub(super) fn held_in_parts(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option
             let legs = [legs[i], legs[1 - i]];
             // (no root at that s, smaller than the throat or not to be drawn: nothing comes out)
             let holds = |deep: f64| root_depth((legs, run_out), angle, face, deep).is_none_or(|d| d <= thick + 1e-6);
-            if holds(asked) {
-                continue;
-            }
-            let (mut fits, mut past) = (0.0, asked);
-            for _ in 0..50 {
-                let middle = 0.5 * (fits + past);
-                if holds(middle) {
-                    fits = middle;
-                } else {
-                    past = middle;
-                }
-            }
-            if least.is_none_or(|l| fits < l.0) {
+            let fits = deepest(asked, holds);
+            if fits < asked && least.is_none_or(|l| fits < l.0) {
                 least = Some((fits, name, legs, angle));
             }
         }
     }
     let (fits, name, legs, angle) = least?;
-    let fits = (10.0 * fits).floor() / 10.0;
     let mut held = s.clone();
-    let built = if root_depth((legs, run_out), angle, face, fits).is_some() {
-        held.size.insert("s".to_owned(), fits);
-        format!("it is built {fits:.2} mm deep, the deepest that stays inside")
-    } else {
-        held.size.remove("s");
-        "there is no room for any, and the weld is built without it".to_owned()
+    let built = root_depth((legs, run_out), angle, face, fits).map(|_| fits);
+    match built {
+        Some(deep) => held.size.insert("s".to_owned(), deep),
+        None => held.size.remove("s"),
     };
-    Some((held, WeldNotice::Curved(format!("A throat with penetration (s) of {asked:.2} mm would come out at the back of {name}: {built}."))))
+    Some((held, WeldNotice::PenetrationHeld { asked, built, part: name.to_owned() }))
 }
 
 /// The throat with penetration `asked` where it `holds`, else the deepest whole tenth of a mm that does.

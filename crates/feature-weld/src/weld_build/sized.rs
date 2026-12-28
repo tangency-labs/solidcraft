@@ -153,6 +153,16 @@ pub(super) fn each_alone(picks: &[FilletPick], parts: &[(&str, &Body)], size: Fi
 /// How the size built is named after the notice that it is not the one asked.
 const NAMED: &str = "The largest size that fits";
 
+/// Said beside [`WeldNotice::SizeReduced`] where only some of the weld's joints are that small ([`on_some`]).
+pub(crate) const ON_SOME: &str = "The weld's other joints have more room: their beads are larger, up to the size asked.";
+
+/// [`ON_SOME`], where the `shares` of the size asked that the joints are laid at are not all one. `leg` (mm): the leg
+/// asked; two that fit are each found to [`END_FIT`].
+pub(super) fn on_some(shares: impl IntoIterator<Item = f64>, leg: f64) -> Option<WeldNotice> {
+    let (least, most) = shares.into_iter().fold((f64::INFINITY, 0.0_f64), |(least, most), k| (least.min(k), most.max(k)));
+    ((most - least) * leg > 2.0 * END_FIT).then(|| WeldNotice::Curved(ON_SOME.to_owned()))
+}
+
 /// The smallest share of the size asked that `notices` tell of.
 pub(super) fn share_told(notices: &[WeldNotice]) -> f64 {
     notices.iter().filter_map(|n| if let WeldNotice::SizeReduced { share } = n { Some(*share) } else { None }).fold(1.0, f64::min)

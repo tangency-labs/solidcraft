@@ -16,8 +16,9 @@ use solidcraft_kernel::bead::{self, BeadFace, End, Size};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, affine, boolean, face_surface, half_space, profiles, union_all};
 
 use super::{
-    BuiltWeld, LyingRun, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, end_shapes, far_pick, fillet_faces, fillet_joints,
-    fillet_size, joint_faces, lying_of, over_round, picked, round_corners, runs_meeting, sections_told, sized, start_pick, vadd, vscale, vsub,
+    BuiltWeld, LyingRun, MARK_HEIGHT, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, cross, dot, end_shapes, far_pick, fillet_faces,
+    fillet_joints, fillet_leg, fillet_size, fitted, float_fill, heels, joint_faces, lying_of, over_round, picked, quick_fillet, round_corners,
+    runs_meeting, sections_told, sized, start_pick, vadd, vscale, vsub,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{ENDS_SHORTENED, FilletFace, FilletPick, FilletSize, Row, from_start, placed_sections, row_spans};
@@ -41,6 +42,79 @@ pub(super) fn lies(pick: &FilletPick, parts: &[(&str, &Body)]) -> bool {
     };
     let n = on[flat].2;
     dot(arr(axis.vec()), n).abs() < 1e-6 && dot(vsub(arr(origin), pair[flat]), n) > 0.95 * radius
+}
+
+/// The parts of such a joint ([`lies`]), its flat face's first; and beside each of the two places clicked the place where the
+/// two touch, and the one just past the round part's side on the flat face's plane, on the side picked.
+type Beside = ([usize; 2], Vec<[Vec3; 2]>);
+
+/// [`Beside`] of `pick`; `None` for any other joint.
+fn beside(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Beside> {
+    if !lies(pick, parts) {
+        return None;
+    }
+    let (pair, on) = joint_faces(pick, parts)?;
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, bar) = match (surface(0), surface(1)) {
+        (_, Some(FaceSurface::Cylinder { origin, axis, radius })) => (0, (origin, axis, radius)),
+        (Some(FaceSurface::Cylinder { origin, axis, radius }), _) => (1, (origin, axis, radius)),
+        _ => return None,
+    };
+    let bar = (Vec3::from(arr(bar.0)), Vec3::from(arr(bar.1.vec())), bar.2);
+    let plane = (Vec3::from(pair[flat]), Vec3::from(on[flat].2));
+    let at = |p: [f64; 3]| cad_geom::about_line::beside_bar(Vec3::from(p), bar, plane, 2.0 * MARK_HEIGHT);
+    Some(([on[flat].0, on[1 - flat].0], pair.into_iter().filter_map(at).collect()))
+}
+
+/// Whether the flat face of such a joint ([`lies`]) ends right beside the round one, on the side picked: nearer than the
+/// least size looked for ([`fitted::largest`]).
+fn ends_beside(pick: &FilletPick, parts: &[(&str, &Body)]) -> bool {
+    let Some(([flat, round], places)) = beside(pick, parts) else { return false };
+    let holds = |part: usize, p: Vec3| parts[part].1.face_within(p, TOUCH).ok().flatten().is_some();
+    // (at either place clicked; the two touch there)
+    places.into_iter().any(|[under, past]| holds(flat, under) && holds(round, under) && !holds(flat, past))
+}
+
+/// Whether no fillet of `s`, at any size, has room at the joint `pick` for that reason ([`ends_beside`]).
+fn no_room(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize) -> bool {
+    ends_beside(pick, parts)
+        && lying_of(pick, parts, size, (FilletFace::Flat, None)).is_none()
+        && fitted::largest(pick, parts, size, FilletFace::Flat, None).is_none()
+}
+
+/// `picks` without the joints that have no room for a bead of any size ([`no_room`]), on the other side with `far`, those counted in
+/// `left`: the others are built without them (W893). All of them where none has room.
+pub(super) fn with_room(s: &WeldSettings, parts: &[(&str, &Body)], picks: Vec<FilletPick>, far: bool, left: &mut usize) -> Result<Vec<FilletPick>> {
+    if picks.len() < 2 {
+        return Ok(picks);
+    }
+    let size = fillet_size(s)?;
+    let bare = |pick: &FilletPick| {
+        let side = if far { far_pick(pick, parts) } else { Some(*pick) };
+        side.is_some_and(|side| no_room(&side, parts, size))
+    };
+    let room: Vec<FilletPick> = picks.iter().copied().filter(|pick| !bare(pick)).collect();
+    if room.is_empty() {
+        return Ok(picks);
+    }
+    *left = picks.len() - room.len();
+    Ok(room)
+}
+
+/// The joint `pick` on each of its sides the fillet `s` welds: none for the other side of one that has none.
+fn sides(s: &WeldSettings, pick: &FilletPick, parts: &[(&str, &Body)]) -> Vec<FilletPick> {
+    let both = s.both_sides || s.all_around;
+    let near = (both || s.side != "other").then_some(*pick);
+    let far = if both || s.side == "other" { far_pick(pick, parts) } else { None };
+    near.into_iter().chain(far).collect()
+}
+
+/// Whether the fillet `s` is along one joint, with no room for a bead of any size ([`no_room`]) on any side it welds.
+pub(super) fn bare(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let (Ok(line), Ok(size)) = (picked(s, "line", parts), fillet_size(s)) else { return false };
+    let [one] = fillet_joints(&line, parts).0[..] else { return false };
+    let sides = sides(s, &one, parts);
+    !sides.is_empty() && sides.iter().all(|side| no_room(side, parts, size))
 }
 
 /// Whether every one of `picks` is such a joint ([`lies`]), on the other side with `far`.
@@ -89,6 +163,17 @@ pub(super) fn course(s: &WeldSettings, parts: &[(&str, &Body)], notices: &[WeldN
         lines[j][f] = p;
     }
     Some(lines)
+}
+
+/// The root of the bead of a fillet along one such joint, end to end. Read off the bead, a run no longer
+/// than about twice the bead's width gives no line, or one across it.
+pub(super) fn root(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]> {
+    if s.weld_type != "fillet" {
+        return None;
+    }
+    let found = fillet_joints(&picked(s, "line", parts).ok()?, parts).0;
+    let [pick] = found[..] else { return None };
+    root_at(s, parts, &pick).map(|(line, _)| line)
 }
 
 /// The root of a fillet's bead along such a joint, end to end, and the round face: its part and its place there.
@@ -224,8 +309,120 @@ pub(super) fn laid(
     Ok((BuiltWeld { bodies, notices }, chosen.and_then(|st| start_pick(parts, order, st))))
 }
 
+/// [`laid`], whole, for `picks` that are picked beside joints of another kind: each at the size that fits it (W855). With the
+/// share of `size` each has, for [`sizes_told`], and the picks that have no size that fits, not laid. `None` where none has one.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn laid_beside(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    order: &[usize],
+    picks: &[FilletPick],
+    size: FilletSize,
+    faces: (FilletFace, Option<FilletFace>),
+    ends: [End; 2],
+    start: Option<(&Body, usize)>,
+    second: bool,
+) -> Option<(BuiltWeld, Vec<(FilletPick, f64)>, Vec<FilletPick>)> {
+    let mut told: Vec<WeldNotice> = Vec::new();
+    let mut fits: Vec<(f64, (FilletFace, Option<FilletFace>))> = Vec::new();
+    let (mut own, mut rest): (Vec<FilletPick>, Vec<FilletPick>) = (Vec::new(), Vec::new());
+    for pick in picks {
+        let fit = if let Some(other) = faces.1 {
+            halves_fit(pick, parts, size, [faces.0, other]).map(|(_, share, [a, b], said)| (share, (a, Some(b)), said))
+        } else if lying_of(pick, parts, size, faces).is_some() {
+            Some((1.0, faces, Vec::new()))
+        } else {
+            fitted::largest(pick, parts, size, faces.0, None).map(|(_, share)| (share, faces, Vec::new()))
+        };
+        let Some((share, halves, said)) = fit else {
+            rest.push(*pick);
+            continue;
+        };
+        own.push(*pick);
+        fits.push((share, halves));
+        for notice in said {
+            if !told.contains(&notice) {
+                told.push(notice);
+            }
+        }
+    }
+    if own.is_empty() {
+        return None;
+    }
+    // (sizes a hair apart are one)
+    if sized::on_some(fits.iter().map(|fit| fit.0), fillet_leg(s).unwrap_or(0.0)).is_none()
+        && let Some(&least) = fits.iter().min_by(|a, b| a.0.total_cmp(&b.0))
+    {
+        fits.fill(least);
+    }
+    let sizes: Vec<FilletSize> = fits.iter().map(|fit| over_round::scaled(size, fit.0)).collect();
+    let halves: Vec<(FilletFace, Option<FilletFace>)> = fits.iter().map(|fit| fit.1).collect();
+    let (mut built, _) = laid(s, parts, order, &own, &sizes, &halves, ends, None, start, second).ok()?;
+    built.notices.extend(told);
+    Some((built, own.into_iter().zip(fits.iter().map(|fit| fit.0)).collect(), rest))
+}
+
+/// Tells in `notices` the smallest size of the joints `laid`, each with its share of the size asked, and which have more.
+pub(super) fn sizes_told(notices: &mut Vec<WeldNotice>, laid: &[(FilletPick, f64)], parts: &[(&str, &Body)], leg: f64) {
+    let share = laid.iter().map(|one| one.1).fold(1.0, f64::min);
+    if share >= 1.0 {
+        return;
+    }
+    notices.retain(|n| !matches!(n, WeldNotice::SizeReduced { .. }));
+    notices.push(WeldNotice::SizeReduced { share });
+    if let Some(on_some) = sized::on_some(laid.iter().map(|one| one.1), leg) {
+        notices.push(on_some);
+        notices.push(WeldNotice::RunSizes { runs: laid.iter().filter_map(|(pick, share)| heels::run_of(pick, *share, parts)).collect() });
+    }
+}
+
 fn in_words(words: &str) -> WeldNotice {
     WeldNotice::Curved(words.to_owned())
+}
+
+/// The fillet of `size` with the two halves `faces` on the joint `pick` ([`lies`]) as far as it fits (W841): its bead with a
+/// flat face, the share of `size` and the halves it is laid with, and what the user is told of these. Its legs are the
+/// longest that stay on both parts: a throat's grow by a concave half's dip, so of a narrow plate they run off at a throat that a
+/// flat face still has there. A half too high or deep for the legs is lowered, as on parts that meet in a corner. `None` where no flat
+/// one fits; halves that do not build come back as they are, for [`laid`] to refuse.
+pub(super) fn halves_fit(
+    pick: &FilletPick,
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    faces: [FilletFace; 2],
+) -> Option<(Body, f64, [FilletFace; 2], Vec<WeldNotice>)> {
+    // the bead with a flat face at the size `of`, else at the largest that fits, that size and its share
+    let flat = |of: FilletSize| {
+        let bead = |of: FilletSize| quick_fillet(pick, parts, of, FilletFace::Flat, None);
+        if let Some(bead) = bead(of) {
+            return Some((bead, of, 1.0));
+        }
+        let (fits, share) = fitted::largest(pick, parts, of, FilletFace::Flat, None)?;
+        Some((bead(fits)?, fits, share))
+    };
+    let first = flat(size)?;
+    if first.2 >= 1.0 && lying_of(pick, parts, size, (faces[0], Some(faces[1]))).is_some() {
+        return Some((first.0, 1.0, faces, Vec::new()));
+    }
+    let wedge = lying_of(pick, parts, first.1, (FilletFace::Flat, None))?.wedge;
+    let mut told = Vec::new();
+    let mut halves = float_fill::halves_that_fit(size, wedge, faces, &mut told);
+    let (bead, fits, mut share) = match size {
+        FilletSize::Legs(_) => first,
+        // (where no longer legs are found, the ones the flat face has)
+        FilletSize::Throat(_) => match legs_of_halves(size, wedge, halves).and_then(|legs| flat(FilletSize::Legs(legs))) {
+            Some(longer) => longer,
+            None => (first.0, FilletSize::Legs(legs_of_halves(first.1, wedge, [FilletFace::Flat; 2])?), 0.0),
+        },
+    };
+    if share < 1.0 {
+        told.clear();
+        halves = float_fill::halves_that_fit(fits, wedge, faces, &mut told);
+        if let FilletSize::Throat(a) = size {
+            share = (halves_sized(fits, wedge, halves)?.1 / a).min(1.0);
+        }
+    }
+    Some((bead, share, halves, told))
 }
 
 /// The equal or own legs of a face of two halves `faces` for `size`, between legs at the angle

@@ -47,9 +47,13 @@
 //! built where a sensible one exists, with a notice. Ends apart (one standing proud, or tilted):
 //! the cap stands on the lowest end and fills the step, cut away where it would run into a plate,
 //! while the step is less than the cap's height; a higher step is refused. A gap between plates is
-//! bridged while it is less than the cap's height. Plates reaching into each other, ends leaning
+//! bridged while it is less than the cap's height. A flat or concave face is a mark with no height
+//! of its own: it bridges what the cap a new weld opens with would ([`proposed_height`]), its foot
+//! filled down to the lowest end, as every face's is over a step within the tolerance. Plates reaching into each other, ends leaning
 //! and a stack whose width changes along the path (each piece takes the width at its start) give a
-//! notice. Past the standard's own limit for a proud end the notice names it (Q135).
+//! notice. Past the standard's own limit for a proud end the notice names it (Q135). Where the
+//! plates come to a point at an end of a piece (a mitre's outside corner, a sheet's sharp corner)
+//! nothing is wide there: the stack is read at the piece's other end, or half way along it.
 
 use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
@@ -64,6 +68,16 @@ use crate::weld_joints::{FoundJoint, JointKind};
 use crate::weld_seam::{Laid, SeamNotice, SeamPiece, SeamRefusal, Turn, add, corners, lay, scale, sub};
 use crate::weld_spot::positive;
 use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
+
+mod round;
+mod stack;
+
+pub(crate) use round::{lies_flat, round_joints};
+pub(crate) use stack::{sheet_at, stack_weld};
+
+mod ring;
+
+pub(crate) use ring::ring_weld;
 
 /// How thick a flush edge weld's mark is (Q169, the groove's seam mark, Q98).
 pub const FLUSH_MARK: f64 = 0.2;
@@ -88,8 +102,8 @@ pub enum EdgeRefusal {
     #[error("the end face of plate {plate} faces away from the first plate's: the ends must lie side by side")]
     EndNotSquare { plate: usize },
     /// The ray across the stack does not cross plate `plate`: it does not stand beside the others
-    /// at the path's start.
-    #[error("plate {plate} does not stand beside the others where the edge weld starts")]
+    /// somewhere along the path.
+    #[error("plate {plate} does not stand beside the others all along the edge weld")]
     NotAlongside { plate: usize },
     /// The plates' ends lie `step` apart: more than the cap's height can fill.
     #[error("the plates' ends lie {step:.2} mm apart, more than the cap fills: weld it as a fillet, or trim the plates level")]
@@ -770,23 +784,7 @@ impl EndSite {
     /// shape takes all of it.
     fn shape(&self, body: Option<Body>, sec: Section) -> Result<Option<Body>> {
         let Section { n, height, .. } = sec;
-        let (need, out, s, [lo, hi]) = (self.need, self.out, self.s, self.toes);
-        // in the plane of `out` and n at offset o: u along `out` from the end, z along n
-        let q = |o: f64, u: f64, z: f64| add(add(add(self.at, scale(s, o)), scale(out, u)), scale(n, z));
-        let margin = height + 1.0;
-        let (from, wide) = (lo - margin, hi - lo + 2.0 * margin);
-        // above the fall from the full height `need` back to the base at the end: a ramp, or a
-        // quarter round about the base `need` back
-        let fall = if self.end == EdgeEnd::Taper {
-            vec![line(q(from, -need, height), q(from, 0.0, 0.0))]
-        } else {
-            let mid = q(from, need * (FRAC_1_SQRT_2 - 1.0), height * FRAC_1_SQRT_2);
-            profiles::curve_pieces(&curve::arc_through([q(from, -need, height), mid, q(from, 0.0, 0.0)])?, [0.0, 1.0])?
-        };
-        let back =
-            [q(from, 0.0, 0.0), q(from, margin, 0.0), q(from, margin, height + margin), q(from, -need, height + margin), q(from, -need, height)];
-        let profile: Vec<Curve> = fall.into_iter().chain(back.windows(2).map(|w| line(w[0], w[1]))).collect();
-        let tool = profiles::extrude_curves(&profile, s, wide, true)?;
+        let tool = end_tool(self.end, [self.need, height], [self.at, self.out, self.s, n], self.toes, height + 1.0)?;
         Ok(match body {
             Some(b) => solidcraft_kernel::boolean(&b, &tool, BoolOp::Cut)?,
             None => None,
@@ -986,29 +984,115 @@ fn edge_weld_laid(
     }
     let left = |t: [f64; 3]| affine::apply_point(&quarter, t);
 
-    // the stack at the path's start: where each plate lies across, and where its end lies along n.
+    // the stack at a station: where each plate lies across, and where its end lies along n.
     // A first look just below the start finds the plates and the highest end; the stack is then
     // read below that by the cap's height (a plate whose end dips lower is refused as a step), and
     // each end is read at both sides of its plate's width.
-    let s0 = left(laid[0].tangents().0);
     let levels = |at: [f64; 3], s: [f64; 3], spans: &[(f64, f64)]| -> Result<(f64, f64)> {
         let (mut top, mut low) = (f64::NEG_INFINITY, f64::INFINITY);
         for (i, (p, &(lo, hi))) in plates.iter().zip(spans).enumerate() {
+            // (a plate the cap does not reach)
+            if hi - lo <= tol {
+                continue;
+            }
             let inset = ((hi - lo) / 100.0).min(0.01);
             for o in [lo + inset, hi - inset] {
-                let from = add(add(at, scale(s, o)), scale(n, far));
-                let Some(hit) = p.body.face_hits_by_ray(from, scale(n, -1.0))?.into_iter().next() else {
+                let Some(up) = end_height(p, add(at, scale(s, o)), n, far)? else {
                     return Err(EdgeRefusal::NotAlongside { plate: i });
                 };
-                top = top.max(far - hit.distance);
-                low = low.min(far - hit.distance);
+                top = top.max(up);
+                low = low.min(up);
             }
         }
         Ok((top, low))
     };
     let across_of = |sp: &[(f64, f64)]| [sp.iter().fold(f64::INFINITY, |m, s| m.min(s.0)), sp.iter().fold(f64::NEG_INFINITY, |m, s| m.max(s.1))];
-    let first_look = stack_at(plates, start, s0, n, far, tol, 10.0 * tol)?;
-    let (top0, _) = levels(start, s0, &first_look)?;
+    // where a cap `w` wide lies across a stack, and the gap it bridges: centred on the joint (the
+    // middle of the gap or overlap between the plates either side of the path, the one nearest it),
+    // moved in where it would pass the stack's side; a stack no wider is spanned whole
+    let cap_of = |spans: &[(f64, f64)], w: f64| -> ([f64; 2], f64) {
+        let whole = across_of(spans);
+        if w >= whole[1] - whole[0] - tol {
+            return (whole, 0.0);
+        }
+        let mut sorted = spans.to_vec();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let joint = sorted
+            .windows(2)
+            .map(|p| ((p[0].1 + p[1].0) / 2.0, (p[1].0 - p[0].1).max(0.0)))
+            .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+            .unwrap_or(((whole[0] + whole[1]) / 2.0, 0.0));
+        let lo = (joint.0 - w / 2.0).max(whole[0]).min(whole[1] - w);
+        ([lo, lo + w], joint.1)
+    };
+    let look = |at: [f64; 3], s: [f64; 3], depth: f64, w: Option<f64>| -> Result<Look> {
+        let spans = stack_at(plates, at, s, n, far, tol, depth)?;
+        // the ends under the cap only: farther off a plate may fall away over a bend or a chamfer
+        // (B31-3: a step of 1.04 at two return flanges' level mitre)
+        let [lo, hi] = w.map_or([f64::NEG_INFINITY, f64::INFINITY], |w| cap_of(&spans, w).0);
+        let under: Vec<(f64, f64)> = spans.iter().map(|&(a, b)| (a.max(lo), b.min(hi))).collect();
+        let (top, low) = levels(at, s, &under)?;
+        Ok(Look { spans, top, low, tip: None })
+    };
+    // the stack at end `e` (0 its start, 1 its end) of piece `i`. Where every plate's end comes as
+    // far as that but one has nothing below it there, the plates come to a point: they are as wide
+    // as at the piece's other end, or half way along it where that is a point too
+    let look_at = |i: usize, e: usize, depth: f64, w: Option<f64>| -> Result<Look> {
+        let piece = &laid[i];
+        let ((a, b), (t0, t1)) = (piece.ends(), piece.tangents());
+        let (at, s, out, other_at, other_s) = if e == 0 { (a, left(t0), scale(t0, -1.0), b, left(t1)) } else { (b, left(t1), t1, a, left(t0)) };
+        let own = look(at, s, depth, w);
+        if !matches!(own, Err(EdgeRefusal::NotAlongside { .. })) {
+            return own;
+        }
+        let comes_as_far = |p: &EdgePlate| {
+            let foremost = end_near(p, add(at, scale(out, far)))?;
+            if affine::distance_along([0.0; 3], out, sub(at, foremost)) <= MEET { end_near(p, at) } else { None }
+        };
+        let Some(tips) = plates.iter().map(comes_as_far).collect::<Option<Vec<_>>>() else {
+            return own;
+        };
+        let mut other = look(other_at, other_s, depth, w);
+        // shortcut: a bend whose two ends are both points stays refused, upgrade when one turns up
+        if matches!(other, Err(EdgeRefusal::NotAlongside { .. })) && matches!(piece, Laid::Line { .. }) {
+            other = look(scale(add(a, b), 0.5), s, depth, w);
+        }
+        let Ok(mut seen) = other else { return own };
+        // the ends' heights and the gap are the point's own: they can differ from the other end's
+        for &q in &tips {
+            let up = affine::distance_along([0.0; 3], n, sub(q, at));
+            seen.top = seen.top.max(up);
+            seen.low = seen.low.min(up);
+        }
+        // shortcut: the gap at a point is read between two plates; of three or more only the gaps
+        // read at the other place count, upgrade if such a stack opens towards its point
+        let across = match (plates, &tips[..]) {
+            ([first, _], &[_, q]) => end_near(first, q).map(|r| affine::distance_along([0.0; 3], s, sub(q, r)).abs()),
+            _ => None,
+        };
+        seen.tip = Some(across.unwrap_or(0.0));
+        Ok(seen)
+    };
+    let Look { spans: mut first_look, top: top0, .. } = look_at(0, 0, 10.0 * tol, None)?;
+    // melted, a first piece that narrows towards its start (From just inside a mitre's outside
+    // corner) takes the width its other end melts: the same weld whichever way the path runs
+    let melted = |spans: &[(f64, f64)]| spans.iter().map(|&(lo, hi)| (hi - lo).min(EDGE_MELT)).sum::<f64>();
+    if melt
+        && melted(&first_look) < EDGE_MELT * first_look.len() as f64 - tol
+        && let Ok(end) = look_at(0, 1, 10.0 * tol, None)
+        && melted(&end.spans) > melted(&first_look) + tol
+    {
+        first_look = end.spans;
+    }
+    // (nor is a plate with its end's side rounded, a rolled angle's toe, only as wide as the flat left
+    // on it: 1.5 of 5 mm, whose cap then stood on the rounding, told as a step of 0.76, B8-9)
+    let high = proposed_height(melted(&first_look));
+    if melt
+        && let Ok(deeper) = look_at(0, 0, (high - top0).max(10.0 * tol), None)
+        && melted(&deeper.spans) > melted(&first_look) + tol
+    {
+        first_look = deeper.spans;
+    }
     let rough = across_of(&first_look);
     // melted: the stack less what each plate has past EDGE_MELT; a stack no wider is spanned whole
     let width = if melt {
@@ -1028,15 +1112,7 @@ fn edge_weld_laid(
     // the stack at the path's start, at each further piece's start and at the path's end: where
     // each plate lies across (each piece takes its own width) and where its end lies along n
     let mut notices_early = Vec::new();
-    let mut stations = vec![(start, s0)];
-    for (i, piece) in laid.iter().enumerate() {
-        let (a, b) = piece.ends();
-        let (t0, t1) = piece.tangents();
-        if i > 0 {
-            stations.push((a, left(t0)));
-        }
-        stations.push((b, left(t1)));
-    }
+    let stations: Vec<(usize, usize)> = (0..laid.len()).flat_map(|i| [(i, 0), (i, 1)]).collect();
     let (mut top, mut low) = (f64::NEG_INFINITY, f64::INFINITY);
     let (mut gap, mut overlap) = (f64::NEG_INFINITY, 0.0_f64);
     let mut thinnest = f64::INFINITY;
@@ -1044,12 +1120,16 @@ fn edge_weld_laid(
     // the cap asked narrower than the stack: where it lies at each station, and the gap it bridges
     let mut narrowed = Vec::with_capacity(stations.len());
     let mut wider = 0.0_f64;
-    for &(at, s) in &stations {
-        let spans = stack_at(plates, at, s, n, far, tol, depth)?;
-        let (t, l) = levels(at, s, &spans)?;
+    for &(i, e) in &stations {
+        let Look { spans, top: t, low: l, tip } = look_at(i, e, depth, width)?;
         top = top.max(t);
         low = low.min(l);
         thinnest = spans.iter().fold(thinnest, |m, s| m.min(s.1 - s.0));
+        if let Some(opens) = tip {
+            gap = gap.max(opens);
+            // (as wide as read elsewhere is no thickness: across a mitre it is the bars' width)
+            thinnest = thinnest.min(EDGE_MELT);
+        }
         let mut sorted = spans.clone();
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
         for pair in sorted.windows(2) {
@@ -1060,22 +1140,10 @@ fn edge_weld_laid(
         reads_across.push(whole);
         if let Some(w) = width {
             let stack = whole[1] - whole[0];
-            if w >= stack - tol {
-                if w > stack + tol {
-                    wider = wider.max(stack);
-                }
-                narrowed.push((whole, 0.0));
-            } else {
-                // the joint: the middle of the gap (or overlap) between the plates either side of
-                // the path, the one nearest it
-                let joint = sorted
-                    .windows(2)
-                    .map(|p| ((p[0].1 + p[1].0) / 2.0, (p[1].0 - p[0].1).max(0.0)))
-                    .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
-                    .unwrap_or(((whole[0] + whole[1]) / 2.0, 0.0));
-                let lo = (joint.0 - w / 2.0).max(whole[0]).min(whole[1] - w);
-                narrowed.push(([lo, lo + w], joint.1));
+            if w > stack + tol {
+                wider = wider.max(stack);
             }
+            narrowed.push(cap_of(&spans, w));
         }
     }
     if let Some(w) = width {
@@ -1089,6 +1157,15 @@ fn edge_weld_laid(
     }
     // the cap's toes at each station: the whole stack, or the width asked
     let mut caps: Vec<[f64; 2]> = if width.is_some() { narrowed.iter().map(|&(c, _)| c).collect() } else { reads_across.clone() };
+    // over three or more plates the path is the cap's own middle, not one of their joints
+    if let Some(w) = width.filter(|_| plates.len() > 2) {
+        for (cap, whole) in caps.iter_mut().zip(&reads_across) {
+            if w < whole[1] - whole[0] - tol {
+                let lo = (-w / 2.0).max(whole[0]).min(whole[1] - w);
+                *cap = [lo, lo + w];
+            }
+        }
+    }
     // the stack can taper to nothing at one end of a piece (a mitre's corner): the width asked is
     // held where the stack is wider than it, at both ends of that piece
     if let Some(w) = width {
@@ -1105,19 +1182,7 @@ fn edge_weld_laid(
     }
     let first = caps[0];
     let face = face.unwrap_or(EdgeFace::Convex { height: proposed_height(first[1] - first[0]) });
-    let fills = match face {
-        EdgeFace::Convex { height } => height,
-        // a concave cap is a mark in its middle: it fills no gap and no step
-        EdgeFace::Flush | EdgeFace::Concave { .. } => 0.0,
-        // a crowned one fills what it stands above that mark in its middle
-        EdgeFace::Crowned { height, crown } => {
-            if crown >= 0.0 {
-                height
-            } else {
-                (height + crown - FLUSH_MARK).max(0.0)
-            }
-        }
-    };
+    let fills = fills(face, first[1] - first[0]);
     let sizes = Sizes { t: thinnest, reach: Some(fills), ..Sizes::default() };
     let band = |d: Deviation| settings.tolerance(Joint::Edge, d, sizes, level);
     let silent = |d: Deviation| band(d).map_or(tol, |b| b.silent.max(tol));
@@ -1136,15 +1201,15 @@ fn edge_weld_laid(
         notices.push(EdgeNotice::Tilt { degrees: tilt });
     }
     let step = top - low;
-    let base = if step <= silent(Deviation::Misalignment) {
-        top
-    } else if step < fills {
+    let within = step <= silent(Deviation::Misalignment);
+    if !within {
+        if step >= fills {
+            return Err(EdgeRefusal::EndsApart { step });
+        }
         let outside = band(Deviation::Misalignment).filter(|b| b.outside.is_some_and(|o| step > o)).map(|b| b.source);
         notices.push(EdgeNotice::Step { by: step, outside });
-        low
-    } else {
-        return Err(EdgeRefusal::EndsApart { step });
-    };
+    }
+    let (base, lift) = stands(face, [top, low], within);
 
     // the stations run start, end of piece 0, start of piece 1, its end, …: piece i starts at 2 i
     let across: Vec<[f64; 2]> = (0..laid.len()).map(|i| caps[2 * i]).collect();
@@ -1161,15 +1226,17 @@ fn edge_weld_laid(
         }
     }
     let mut drift = 0.0_f64;
-    for pair in reads_across.windows(2) {
+    // (the cap's own width: a melted or typed one stays as wide where a mitre's stack tapers away)
+    for pair in caps.windows(2) {
         drift = drift.max((pair[1][0] - pair[0][0]).abs()).max((pair[1][1] - pair[0][1]).abs());
     }
     if drift > silent(Deviation::Drift) {
         notices.push(EdgeNotice::Drift { by: drift });
     }
 
-    let lift = scale(n, base);
-    let weld = EdgeWeld { start: add(start, lift), path: path.iter().map(|p| moved(p, lift)).collect(), normal: n, across, face };
+    let face = if lift > 0.0 { lifted(face, lift)? } else { face };
+    let foot = scale(n, base);
+    let weld = EdgeWeld { start: add(start, foot), path: path.iter().map(|p| moved(p, foot)).collect(), normal: n, across, face };
     let mut edge = edge_weld_shaped(&weld, ends)?;
     // the cap stands on the lowest end: cut away where it runs into a plate's end above it
     if top - base > tol {
@@ -1199,6 +1266,48 @@ fn edge_weld_laid(
     }
     edge.notices.extend(notices);
     Ok(edge)
+}
+
+/// How wide a gap and how high a step between the plates' ends a cap `width` wide with `face`
+/// bridges: less than its height. A flat or concave face is a mark in its middle, with no height
+/// of its own there: it bridges what the convex cap a new weld opens with would (Q169).
+fn fills(face: EdgeFace, width: f64) -> f64 {
+    let opens = proposed_height(width);
+    match face {
+        EdgeFace::Convex { height } | EdgeFace::Blended { height, .. } => height,
+        EdgeFace::Flush | EdgeFace::Concave { .. } => opens,
+        EdgeFace::Crowned { height, crown } if crown > 0.0 => height,
+        EdgeFace::Crowned { height, crown } if crown < 0.0 => (height + crown - FLUSH_MARK).max(opens),
+        EdgeFace::Crowned { height, .. } => height.max(opens),
+    }
+}
+
+/// Where a cap with `face` stands on ends from `top` down to `low`, and how much higher it is made to
+/// fill the step up to its own face: on the highest end where they are level ([`MEET`]); on the
+/// lowest, filled up to the highest, where the step is `within` the tolerance (the weld counts as
+/// perfect, so its face stays whole on the highest) or the face is a mark, which the step would
+/// swallow; else on the lowest as it is.
+fn stands(face: EdgeFace, [top, low]: [f64; 2], within: bool) -> (f64, f64) {
+    let bulges = matches!(face, EdgeFace::Convex { .. } | EdgeFace::Blended { .. }) || matches!(face, EdgeFace::Crowned { crown, .. } if crown > 0.0);
+    if within && top - low <= MEET {
+        (top, 0.0)
+    } else if within || !bulges {
+        (low, top - low)
+    } else {
+        (low, 0.0)
+    }
+}
+
+/// `face` standing `by` higher on straight sides.
+fn lifted(face: EdgeFace, by: f64) -> Result<EdgeFace> {
+    let (height, shape) = cap_shape(face)?;
+    let crown = match shape {
+        Shape::Mark => 0.0,
+        Shape::Convex { rise } => rise,
+        Shape::Concave { dip } => -dip,
+        Shape::Blended => return Ok(EdgeFace::Blended { height: height + by, overlap: 0.0 }),
+    };
+    Ok(EdgeFace::Crowned { height: height + by, crown })
 }
 
 /// The edge weld along a flush joint [`find_joints`](crate::weld_joints::find_joints) found between
@@ -1329,6 +1438,41 @@ fn far_ends<'a>(plates: &[EdgePlate<'a>; 2], joint: &FoundJoint) -> Result<([Edg
     Ok((behind, depth))
 }
 
+/// The stack at one station of an edge weld's path.
+struct Look {
+    /// Where each plate lies across the path.
+    spans: Vec<(f64, f64)>,
+    /// How high the plates' ends stand there, the highest and the lowest.
+    top: f64,
+    low: f64,
+    /// Where the plates come to a point at the station, `spans` read elsewhere on the piece: the
+    /// gap between two of them at the point itself.
+    tip: Option<f64>,
+}
+
+/// The point of `p`'s end face nearest `at`.
+fn end_near(p: &EdgePlate, at: [f64; 3]) -> Option<[f64; 3]> {
+    p.body.closest_to_point(&[p.end], &[], at).ok().flatten().map(|c| c.to)
+}
+
+/// How high `p` stands at `c`, along unit `n` from it: its end face, where that lies over or under
+/// `c`, else the face a ray down from `far` above meets first.
+fn end_height(p: &EdgePlate, c: [f64; 3], n: [f64; 3], far: f64) -> Result<Option<f64>> {
+    let hits = p.body.face_hits_by_ray(add(c, scale(n, far)), scale(n, -1.0))?;
+    if let Some(hit) = hits.iter().find(|h| h.face == p.end) {
+        return Ok(Some(far - hit.distance));
+    }
+    // where the end runs into another leg of the plate (a notch's corner), the ray slides down
+    // that leg's side: it meets the leg's top, not the end it stops at
+    if let Some(q) = end_near(p, c) {
+        let up = affine::distance_along([0.0; 3], n, sub(q, c));
+        if apart(q, add(c, scale(n, up))) <= MEET {
+            return Ok(Some(up));
+        }
+    }
+    Ok(hits.first().map(|h| far - h.distance))
+}
+
 /// Where each of `plates` lies across the path at `at` (offsets along `s`, the path's left there):
 /// one ray across, `depth` below the path's plane, from beyond every plate; deeper where a plate's
 /// end lies lower than the ray, down to `far`.
@@ -1400,13 +1544,14 @@ fn line(start: [f64; 3], end: [f64; 3]) -> Curve {
 const MEET: f64 = 0.05;
 
 /// One run of an edge weld laid along a flush joint, for [`edge_welds_joined`]: its weld, the
-/// run's two ends (the joint's path) and the way out of the plates' ends there (the joint's
-/// `air`).
-#[derive(Debug)]
+/// run's two ends (the joint's path), the way out of the plates' ends there (the joint's
+/// `air`; along round ends, at the start) and the arc it turns along (the joint's `arc`).
+#[derive(Debug, Clone)]
 pub struct EdgeRun {
     pub edge: Edge,
     pub path: [[f64; 3]; 2],
     pub normal: [f64; 3],
+    pub arc: Option<solidcraft_kernel::RunArc>,
 }
 
 /// For each of the runs `paths` (their two ends), whether its start and its end are free: no
@@ -1482,7 +1627,9 @@ pub fn edge_welds_joined(runs: Vec<EdgeRun>, corners: impl Into<EdgeCorners>) ->
             }
         }
     }
-    let mut edges: Vec<Option<Edge>> = runs.into_iter().map(|r| Some(r.edge)).collect();
+    // a run round a whole disc or hole closes on itself
+    let rings: Vec<bool> = runs.iter().map(|r| round::whole_turn(r.arc, r.path)).collect();
+    let mut runs: Vec<Option<EdgeRun>> = runs.into_iter().map(Some).collect();
     let mut out = Vec::new();
     for (g, &first) in group.iter().enumerate() {
         if first != g {
@@ -1523,16 +1670,11 @@ fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize, corner: EdgeCorner) -
     const SQUARE: f64 = 1e-3;
     let dot = |u: [f64; 3], v: [f64; 3]| affine::distance_along([0.0; 3], u, v);
     let at = a.path[ea];
-    // each cap's own way up, how far its foot lies off the run, and the way out of its end
-    let (Some((na, lift)), Some((nb, _))) = (foot(&a.edge.body, a.normal, at)?, foot(&b.edge.body, b.normal, at)?) else {
-        return Ok(Meeting::Apart);
-    };
-    // both caps end square at the point (an end shaped back from it does not reach the other)
-    let (Some((out_a, end_a)), Some((out_b, end_b))) =
-        (way_out(&a.edge.body, na, at, a.path[1 - ea])?, way_out(&b.edge.body, nb, at, b.path[1 - eb])?)
-    else {
-        return Ok(Meeting::Apart);
-    };
+    // each cap's own way up, how far its foot lies off the run, and the way out of its end: both end
+    // square at the point (an end shaped back from it does not reach the other)
+    let (Some(ra), Some(rb)) = (round::run_end(a, ea)?, round::run_end(b, eb)?) else { return Ok(Meeting::Apart) };
+    let (na, lift, out_a, end_a) = (ra.up, ra.lift, ra.out, ra.face);
+    let (nb, out_b, end_b) = (rb.up, rb.out, rb.face);
     if dot(na, nb) > SAME {
         // on the same end faces: one weld only where the runs go on in line
         return Ok(if dot(out_a, out_b) < -SAME { Meeting::Touching } else { Meeting::Apart });

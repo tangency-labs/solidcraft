@@ -280,6 +280,11 @@ fn rooted(region: Region2, fit: &Fit, deep: f64) -> std::result::Result<Region2,
     Ok(Region2 { outer: Loop2 { segs: around }, holes: region.holes })
 }
 
+/// The fillet along the straight corner `pick` in `row`'s lengths, laid from `start`, or whole, its ends
+/// shaped as `ends`, and the start chosen afresh ([`super::fillet_side`]): the kernel's bead has no
+/// shaped end with a toe on a rounding (B8-11). `second`: the other side's row. `None` where no leg runs
+/// onto a rounding.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn laid(
     s: &WeldSettings,
     parts: &[(&str, &Body)],

@@ -1,18 +1,19 @@
 //! A part that a later Split Body cuts in two is still welded over both halves (hunt 28, W643). They are bodies of
 //! their own, each with the picked face or edge under its one name: the pick stays on the half that keeps the part's
-//! name. A pick made on one half since the cut is
+//! name, and the builder joins the halves again ([`WeldSettings::halves`]). A pick made on one half since the cut is
 //! named as that half's ([`name_half`]) and stays on it.
 
 use cad_values::Vec3;
 
-use super::{TOUCH, inside, saved_point_on};
+use super::{TOUCH, inside, kept};
 use crate::ModelBody;
 use crate::history_names::{Match, matches_read};
-use crate::name_lookup::{edge_pieces, face_pieces, faces_with_stem, locate_edge};
+use crate::name_lookup::{edge_pieces, face_pieces};
 use crate::naming;
-use crate::persistent_name::{EdgeName, FaceName, made_by};
+use crate::persistent_name::{FaceName, made_by};
 use crate::piece_names::strip_edge_number;
-use crate::weld::WeldPick;
+use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_build::one_in_halves;
 
 /// The faces of `part` (its edges, with `edge`) named `name`: the one of that very name, else its pieces.
 fn named(part: &ModelBody, name: &str, edge: bool) -> Vec<usize> {
@@ -89,6 +90,13 @@ pub(super) fn bodies_of<'a>(name: &str, parts: &[&'a ModelBody]) -> Vec<&'a Mode
     all
 }
 
+/// Whether `pick` was clicked on another of the bodies its weld goes on over ([`halves`], as `joined`) than the one it is on.
+pub(super) fn on_another(joined: &[Vec<String>], pick: &WeldPick, parts: &[&ModelBody]) -> bool {
+    let (Some(p), Some(on)) = (pick.edge.or(pick.face), pick.body.as_deref()) else { return false };
+    let mut others = joined.iter().filter(|own| own.iter().any(|name| name == on)).flatten().filter(|name| *name != on);
+    others.any(|name| parts.iter().any(|b| b.name == *name && kept::touches(b, Vec3::from(p))))
+}
+
 /// `part` and the bodies later cuts made of it that have its face or edge `name` too. A name that holds the cut
 /// ([`name_half`]) was picked after it, and means the one half.
 fn family<'a>(part: &'a ModelBody, name: &str, edge: bool, parts: &[&'a ModelBody]) -> Vec<&'a ModelBody> {
@@ -105,51 +113,46 @@ fn family<'a>(part: &'a ModelBody, name: &str, edge: bool, parts: &[&'a ModelBod
     all
 }
 
-/// The half `pick` is on since `part`, which it was picked on, was cut in two: where `part` has nothing left of its
-/// face or edge, the one that has; for a `place` (a spot's point), the one it lies on.
-// shortcut: a weld edited while its part is cut keeps that half's name, so such a pick is lost when the cut is taken out
-// again; find the whole part by the name then, when a design asks for it
-pub(super) fn home<'a>(pick: &WeldPick, place: bool, part: &'a ModelBody, parts: &[&'a ModelBody]) -> Option<&'a ModelBody> {
-    let name = pick.name.as_deref()?;
-    if part.body.is_mesh() {
-        return None;
-    }
-    let edge = pick.edge.is_some();
-    let holds = |b: &ModelBody| named(b, name, edge).into_iter().any(|i| saved_point_on(b, pick, i));
-    let left = match pick.edge {
-        Some(at) => locate_edge(part, name, Vec3::from(at)).is_ok() || !edge_pieces(part, name).is_empty(),
-        None => !faces_with_stem(part, name).is_empty(),
-    };
-    if left && (!place || holds(part)) {
-        return None;
-    }
-    family(part, name, edge, parts).into_iter().skip(1).find(|b| !left || holds(b))
-}
-
-/// Names `pick`, just named on a part cut in two, as the half's it was made on, by the cut beside it, as a piece of a
-/// split face is named: under the whole's name the weld would go on over the other half, which was there to be picked.
-pub(super) fn name_half(pick: &mut WeldPick, parts: &[&ModelBody]) {
-    let (Some(name), Some(on), Some(index)) = (pick.name.as_deref(), pick.body.as_deref(), pick.index) else { return };
-    let Some(part) = parts.iter().copied().find(|b| b.name == on && !b.body.is_mesh()) else { return };
-    let edge = pick.edge.is_some();
-    let cuts: std::collections::BTreeSet<String> =
-        parts.iter().filter(|b| b.name != on).filter_map(|b| cut_between(part, b, part, name, edge)).collect();
-    if cuts.is_empty() {
-        return;
-    }
-    let half = format!("#[{}]", cuts.into_iter().collect::<Vec<_>>().join(","));
-    let names: Vec<String> = if edge {
-        // (told on the first of its faces that the cut bounds)
-        let faces: Vec<String> = EdgeName::parse(name).map(|e| e.faces.iter().map(ToString::to_string).collect()).unwrap_or_default();
-        let told = |k: usize| {
-            let one = |(n, f): (usize, &String)| if n == k { format!("{f}{half}") } else { f.clone() };
-            faces.iter().enumerate().map(one).collect::<Vec<_>>().join("|")
+/// The parts of the weld `settings` that later cuts made bodies of ([`WeldSettings::halves`]): their names, the body
+/// picked first. Only where its face or edge is one again over all of them, no metal gone between. A weld with a pick on
+/// one of the others too (a plate cut and welded again) means the bodies as they are.
+pub fn halves(settings: &WeldSettings, parts: &[&ModelBody]) -> Vec<Vec<String>> {
+    let picks = || settings.picks.iter().filter(|(kind, _)| kind.as_str() != "start").flat_map(|(_, picks)| picks);
+    let mut all: Vec<Vec<&ModelBody>> = Vec::new();
+    let mut asked: Vec<(&str, &str)> = Vec::new();
+    for pick in picks().filter(|p| p.point.is_none()) {
+        let (Some(name), Some(on)) = (pick.name.as_deref(), pick.body.as_deref()) else { continue };
+        let Some(part) = parts.iter().copied().find(|b| b.name == on && !b.body.is_mesh()) else { continue };
+        if asked.contains(&(on, name)) {
+            continue;
+        }
+        asked.push((on, name));
+        let edge = pick.edge.is_some();
+        let own = family(part, name, edge, parts);
+        // (welded to another of them: a pick there that the first one could have as well)
+        let other = |p: &WeldPick| p.body.as_deref() != Some(on) && own.iter().any(|b| p.body.as_deref() == Some(b.name.as_str()));
+        let between = |p: &WeldPick| other(p) && p.name.as_deref().is_none_or(|n| !named(part, n, p.edge.is_some()).is_empty());
+        if own.len() < 2 || picks().any(between) {
+            continue;
+        }
+        let point = |b: &&ModelBody| {
+            let [at] = named(b, name, edge)[..] else { return None };
+            if edge { solidcraft_kernel::edge_middle(&b.body, at).ok().flatten() } else { inside(b, at) }
         };
-        (0..faces.len()).map(told).collect()
-    } else {
-        vec![format!("{name}{half}")]
-    };
-    if let Some(own) = names.into_iter().find(|own| named(part, own, edge) == [index]) {
-        pick.name = Some(own);
+        let points: Option<Vec<_>> = own.iter().map(|b| Some((&b.body, point(b)?))).collect();
+        if !points.is_some_and(|points| one_in_halves(&points, edge)) {
+            continue;
+        }
+        match all.iter_mut().find(|had| had.first().is_some_and(|b| b.name == on)) {
+            Some(had) => {
+                for b in own {
+                    if !had.iter().any(|h| h.name == b.name) {
+                        had.push(b);
+                    }
+                }
+            }
+            None => all.push(own),
+        }
     }
+    all.into_iter().map(|own| own.into_iter().map(|b| b.name.clone()).collect()).collect()
 }

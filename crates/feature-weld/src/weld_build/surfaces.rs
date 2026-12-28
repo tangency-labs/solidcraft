@@ -16,8 +16,12 @@ use cad_geom::sheet_side;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, BoolOp};
 
-use super::{PICK_SNAP, Picked, Result, TOUCH, WeldBuildRefusal, arr, beside, on_face, picked_as_saved, to_segment};
+use super::{
+    BuiltWeld, PICK_SNAP, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, WeldTask, arr, beside, build_with, on_face, other_side_added,
+    picked_as_saved, tacks_not_around, to_segment,
+};
 use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_fillet::FilletNotice;
 
 /// How thick (mm) the solid read for a surface is. No bead shows it, and what the builders tell of it is left out
 /// ([`of_thickness`]): it only keeps clear of what else stands behind the surface.
@@ -37,6 +41,8 @@ const KEPT: usize = 16;
 
 pub(super) const ONE_CORNER: &str =
     "the two surfaces meet at their edges here, with one corner between them: there is no other side to weld. Choose Arrow side";
+const NO_AROUND: WeldBuildRefusal =
+    WeldBuildRefusal::Picks("a surface has no thickness, so there are no ends to weld round: choose Both sides instead of All around");
 const TWO_WAYS: WeldBuildRefusal = WeldBuildRefusal::Picks("the joints picked lie on both sides of one surface: weld each of them on its own");
 
 /// Where an edge of one part runs along a face of another, one of the two a surface body.
@@ -56,6 +62,8 @@ struct Joint {
     runs: [bool; 2],
     /// Whether the arrow side is before the standing face.
     front: bool,
+    /// Whether the edge closes on itself (a tube's foot): it has no ends.
+    closed: bool,
 }
 
 /// The parts of a fillet with its surfaces read as solids behind the bead of one side.
@@ -68,6 +76,71 @@ impl Solids {
     fn parts<'a>(&'a self, parts: &[(&'a str, &'a Body)]) -> Vec<(&'a str, &'a Body)> {
         let made = |i: usize| self.made.iter().find(|(k, _)| *k == i).map(|(_, one)| one);
         parts.iter().enumerate().map(|(i, &(name, body))| (name, made(i).unwrap_or(body))).collect()
+    }
+}
+
+/// The fillet or tacks `s` where one of its parts is a surface body; `None` where none is, or its picks name no joint of one:
+/// it is built, or refused, as before.
+pub(super) fn fillet(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    task: Option<&WeldTask>,
+    curved: bool,
+) -> Option<Result<(BuiltWeld, Option<WeldPick>)>> {
+    // (tacks asked for all around where there is nothing to go round lie along the joint, and that is told, as on solids)
+    if s.weld_type == "tack" && s.all_around && no_ends(s, parts) {
+        let (mut built, start) = match fillet(&WeldSettings { all_around: false, ..s.clone() }, parts, task, curved)? {
+            Ok(built) => built,
+            Err(why) => return Some(Err(why)),
+        };
+        built.notices.push(tacks_not_around());
+        return Some(Ok((built, start)));
+    }
+    if let Some(joints) = joints(s, parts) {
+        return Some(laid(s, parts, &joints, task, curved));
+    }
+    if let Some(bend) = bend(s, parts) {
+        if s.side == "other" || s.both_sides || (s.all_around && !bend.closed) {
+            return Some(Err(WeldBuildRefusal::Picks(ONE_CORNER)));
+        }
+        if apart(s, parts).is_none() {
+            return Some(bend.solids(s, parts).and_then(|solids| on_solids(solids, parts, task, curved)));
+        }
+    }
+    if let Some(two) = apart(s, parts) {
+        let laid = two.with(parts, |s, parts| fillet(s, parts, task, curved))?;
+        return Some(laid.map(|(built, start)| (built, start.map(|pick| two.back(pick, parts)))));
+    }
+    let corners = corners(s, parts)?;
+    if s.all_around {
+        return Some(Err(NO_AROUND));
+    }
+    let mut all: Option<(BuiltWeld, Option<WeldPick>)> = None;
+    for Corner { asked, parts, crossing } in &corners {
+        let (more, start) = match on_sides(asked, |s, far| on_solids(crossing.solids(s, parts, far)?, parts, task, curved)) {
+            Ok(laid) => laid,
+            Err(why) => return Some(Err(why)),
+        };
+        match &mut all {
+            Some((built, _)) => add(built, more),
+            None => all = Some((more, start)),
+        }
+    }
+    all.map(Ok)
+}
+
+/// `more` beside `built`: each thing told once, and the weld as long as both.
+fn add(built: &mut BuiltWeld, more: BuiltWeld) {
+    built.bodies.extend(more.bodies);
+    for notice in more.notices {
+        let had = built.notices.iter().position(|own| matches!((own, &notice), (WeldNotice::PathLength { .. }, WeldNotice::PathLength { .. })));
+        if let (WeldNotice::PathLength { length }, Some(WeldNotice::PathLength { length: all })) =
+            (&notice, had.and_then(|at| built.notices.get_mut(at)))
+        {
+            *all += *length;
+        } else if !built.notices.contains(&notice) {
+            built.notices.push(notice);
+        }
     }
 }
 
@@ -88,6 +161,103 @@ pub(super) fn asked<R>(s: &WeldSettings, parts: &[(&str, &Body)], ask: impl FnOn
     };
     let solids = solids.ok()?;
     Some(ask(&solids.asked, &solids.parts(&parts)))
+}
+
+/// For a fillet `s` along a surface that stands on another part: why it has no other side, `None` within where it has.
+pub(super) fn stands(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Option<&'static str>> {
+    let Some(joints) = joints(s, parts) else {
+        if bend(s, parts).is_some() {
+            return Some(Some(ONE_CORNER));
+        }
+        return match apart(s, parts) {
+            Some(two) => two.with(parts, stands),
+            None => corners(s, parts).map(|_| None),
+        };
+    };
+    let mut own = joints.iter().filter(|j| parts[j.stand].1.is_surface()).peekable();
+    own.peek()?;
+    Some(own.any(|j| j.runs != [true; 2]).then_some(ONE_CORNER))
+}
+
+/// Whether the fillet `s` runs along the open edge of a surface: all around it there are no ends to weld.
+pub(super) fn no_ends(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    match joints(s, parts) {
+        Some(all) => all.iter().any(|j| parts[j.stand].1.is_surface() && !j.closed),
+        None => match (bend(s, parts), apart(s, parts)) {
+            (Some(bend), _) => !bend.closed,
+            (None, Some(two)) => two.with(parts, no_ends),
+            (None, None) => corners(s, parts).is_some(),
+        },
+    }
+}
+
+fn laid(s: &WeldSettings, parts: &[(&str, &Body)], joints: &[Joint], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let standing = joints.iter().any(|j| parts[j.stand].1.is_surface());
+    let one = |s: &WeldSettings, far: bool| on_solids(solids(s, parts, joints, far)?, parts, task, curved);
+    // (a solid standing on a surface has its own sides, ends and foot)
+    if !standing {
+        return one(s, false);
+    }
+    if s.all_around && joints.iter().any(|j| !j.closed) {
+        return Err(NO_AROUND);
+    }
+    on_sides(s, one)
+}
+
+/// The fillet asked of `solids`, told of the surfaces themselves.
+fn on_solids(mut solids: Solids, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    // (a surface has no inside to fuse into)
+    let deep = solids.asked.size.remove("s").is_some();
+    let (mut built, start) = build_with(&solids.asked, &solids.parts(parts), task, curved)?;
+    built.notices.retain(|n| !of_thickness(n));
+    if deep {
+        built.notices.push(WeldNotice::PenetrationNotDrawn);
+    }
+    let back = |pick: WeldPick| {
+        let on = solids.made.iter().map(|(i, _)| *i).find(|&i| pick.body.as_deref() == Some(parts[i].0));
+        on.map_or(pick.clone(), |i| beside::back(pick, parts, &[i]))
+    };
+    Ok((built, start.map(back)))
+}
+
+/// The side or sides `s` asks for, each laid by `one`: on the arrow side of the surfaces read for it, or on the far one.
+fn on_sides(s: &WeldSettings, one: impl Fn(&WeldSettings, bool) -> Result<(BuiltWeld, Option<WeldPick>)>) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    if !s.both_sides {
+        let far = s.side == "other";
+        return one(&WeldSettings { side: "arrow".to_owned(), ..s.clone() }, far);
+    }
+    let (near, far) = sides(s);
+    let (mut built, start) = one(&near, false)?;
+    let behind = if matches!(far.weld_type.as_str(), "fillet" | "tack") {
+        one(&far, true).map(|(far, _)| far)
+    } else {
+        Err(WeldBuildRefusal::NotBuiltYet("another type of weld on the other side of a surface: only a fillet or tacks lie on it"))
+    };
+    other_side_added(&mut built, behind, false);
+    Ok((built, start))
+}
+
+/// A fillet on both sides as two of one side, each on the arrow side of the surface read for it.
+fn sides(s: &WeldSettings) -> (WeldSettings, WeldSettings) {
+    if let Some((near, far)) = s.sides_apart() {
+        return (near, WeldSettings { side: "arrow".to_owned(), ..far });
+    }
+    let one = |other: bool| {
+        let mut one = WeldSettings { both_sides: false, side: "arrow".to_owned(), staggered: other && s.staggered, ..s.clone() };
+        one.sections.retain(|e| e.other_side == other);
+        for section in &mut one.sections {
+            section.other_side = false;
+        }
+        // (its lengths half a pitch on where staggered: `row_of`)
+        one.far_welded |= other;
+        one
+    };
+    (one(false), one(true))
+}
+
+/// Whether `n` measures how thick a part is: that of a solid read for a surface says nothing.
+fn of_thickness(n: &WeldNotice) -> bool {
+    matches!(n, WeldNotice::LargerThanParts { .. } | WeldNotice::Fillet(FilletNotice::LegUnderMinimum { .. } | FilletNotice::LegPastEdge { .. }))
 }
 
 /// The parts with each surface of `joints` a solid behind the bead, on the `far` side of the standing ones or the
@@ -236,6 +406,14 @@ impl Apart {
         parts[self.part].1 = one;
         parts.push((self.name.as_str(), two));
         ask(&self.asked, &parts)
+    }
+
+    /// A pick on one of the two, back on the body they are faces of.
+    fn back(&self, mut pick: WeldPick, parts: &[(&str, &Body)]) -> WeldPick {
+        if pick.body.as_deref() == Some(self.name.as_str()) {
+            pick.body = Some(parts[self.part].0.to_owned());
+        }
+        beside::back(pick, parts, &[self.part])
     }
 }
 
@@ -552,7 +730,8 @@ fn joint((stand, edge, foot): (usize, usize, [f64; 3]), line: &[Picked], parts: 
         _ => high >= -low,
     };
     let up = if base_front { n } else { n.map(|v| -v) };
-    own.get(edge).filter(|(_, points)| !points.is_empty())?;
+    let ends = own.get(edge).and_then(|(_, points)| Some([arr(*points.first()?), arr(*points.last()?)]))?;
+    let closed = to_segment(ends[0], [ends[1]; 2]) <= TOUCH;
     let floor = parts[base].1.edge_faces_and_points();
     let [behind, before] = sheet_side::reach(&points(&floor, &|f| f as usize == face), foot.into(), across.into())?;
     let runs = [before > TOUCH, -behind > TOUCH];
@@ -567,5 +746,5 @@ fn joint((stand, edge, foot): (usize, usize, [f64; 3]), line: &[Picked], parts: 
         _ if lean.abs() > LEANS => lean < 0.0,
         _ => clicked.unwrap_or(true),
     };
-    Some(Joint { stand, edge, foot, across, base, base_face: face, up, base_front, runs, front })
+    Some(Joint { stand, edge, foot, across, base, base_face: face, up, base_front, runs, front, closed })
 }

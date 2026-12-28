@@ -65,6 +65,17 @@ const SHARP_PIECES: usize = 3;
 /// The least (mm) a throat falls short by that shows in the notice of it, which has two decimals.
 const SHOWN: f64 = 0.005;
 
+thread_local!(static STRIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// What `build` makes with blended toes laid in flat strips, and told ([`IN_STRIPS`]), round every foot: for a
+/// length whose end the kernel cuts through no round face.
+pub(super) fn in_strips<R>(build: impl FnOnce() -> R) -> R {
+    let before = STRIPS.replace(true);
+    let made = build();
+    STRIPS.set(before);
+    made
+}
+
 /// Told where blended toes are not laid round ([`rounded`], [`bent`]).
 pub(super) const IN_STRIPS: &str =
     "Blended toes: here they are drawn with flat strips, on the sides and at the corners, not as smooth rounds. They run out as far as asked.";
@@ -476,6 +487,93 @@ fn ended(bead: &Body, foot: &Foot, plan: &Plan, ends: [End; 2]) -> Option<(Body,
     Some((whole, shorter))
 }
 
+/// [`along`] where others of `picks` run round an inside corner of the part (a channel's inside picked with its outside,
+/// W133): the bead round the corners outside, and those others built as the weld they are alone. `None` where either has none.
+pub(super) fn along_outside(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    picks: &[FilletPick],
+    size: FilletSize,
+    face: FilletFace,
+    run_out: Option<f64>,
+    level: Level,
+) -> Option<BuiltWeld> {
+    let [outside, others] = rows_apart(picks, parts, &asks(size, face, run_out, None))?;
+    let mut built = along(s, parts, &outside, size, face, run_out, level)?;
+    let named = others.iter().map(|pick| super::as_face_picks(&super::joint_picks(pick, parts)?, parts)).collect::<Option<Vec<_>>>()?;
+    let mut rest = s.clone();
+    rest.picks.retain(|kind, _| kind == "start");
+    rest.picks.insert("line".to_owned(), named.concat());
+    let (mut more, _) = super::fillet_side(&rest, parts, level, false, None, 0.0, false).ok()?;
+    // (each row's own path, for the lengths cut along it)
+    let courses = super::lengths::courses(&rest, parts, false, &more);
+    let long = |n: &WeldNotice| matches!(n, WeldNotice::PathLength { .. });
+    if !more.notices.iter().any(long) {
+        let run = |n: &WeldNotice| if let WeldNotice::PathCourse { points } = n { points.last().map(|p| p.0) } else { None };
+        more.notices.push(WeldNotice::PathLength { length: courses.iter().filter_map(run).sum() });
+    }
+    let own: Vec<usize> = (outside.len()..picks.len()).collect();
+    for notice in &mut more.notices {
+        if let WeldNotice::Fillet(notice) = notice {
+            super::corners::number(notice, &own);
+        }
+    }
+    super::gapped::one_path(&mut built, &mut more);
+    built.bodies.extend(more.bodies);
+    built.notices.extend(more.notices);
+    built.notices.extend(courses);
+    Some(built)
+}
+
+/// `picks` in the rows of foot edges that meet end to end: those of the rows [`along`] can take, and the others. `None` where
+/// either are none, or a pick is no foot's edge.
+fn rows_apart(picks: &[FilletPick], parts: &[(&str, &Body)], ask: &dyn Fn(f64) -> Ask) -> Option<[Vec<FilletPick>; 2]> {
+    let ends = |e: &FootEdge| [e.points.first().copied(), e.points.last().copied()];
+    let mut found: Vec<Vec<(FootEdge, FilletPick)>> = Vec::new();
+    for pick in picks {
+        let edge = foot_edge(pick, parts)?;
+        let at = ends(&edge);
+        let meets = |other: &FootEdge| other.part == edge.part && ends(other).iter().flatten().any(|&p| at.iter().flatten().any(|&q| near(p, q)));
+        let (met, mut left): (Vec<_>, Vec<_>) = found.into_iter().partition(|row| row.iter().any(|(other, _)| meets(other)));
+        let mut row: Vec<(FootEdge, FilletPick)> = met.into_iter().flatten().collect();
+        row.push((edge, *pick));
+        left.push(row);
+        found = left;
+    }
+    let rows = found.into_iter().map(|row| row.into_iter().map(|(_, pick)| pick).collect::<Vec<FilletPick>>());
+    let (outside, others): (Vec<_>, Vec<_>) = rows.partition(|row| end_to_end(row, parts, ask).is_some());
+    (!outside.is_empty() && !others.is_empty()).then(|| [outside.concat(), others.concat()])
+}
+
+/// Whether the fillet `s` laid whole is one bead round the corners of the leaning foot's edges picked ([`along`],
+/// [`along_outside`], asked before any other builder): its From/To and lengths are cut out of that bead. The builder that lays
+/// them itself makes a bead a side, the corners bare (W133).
+pub(super) fn laid_along(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let read = || -> Option<bool> {
+        let other = s.weld_type != "fillet" || s.side == "other" || s.all_around;
+        if other || super::end_shapes(s) != [End::Square; 2] {
+            return None;
+        }
+        let (face, None) = super::fillet_faces(s) else { return None };
+        let line = super::picked(s, "line", parts).ok()?;
+        let picks = super::fillet_joints(&line, parts).0;
+        if !super::corners::under_leaning_walls(&picks, parts) || !super::box_corner::vertices(&picks, parts).is_empty() {
+            return None;
+        }
+        let size = super::fillet_size(s).ok()?;
+        let run_out = s.blend_toes.then(|| s.overlap.unwrap_or(super::BLEND_OVERLAP));
+        let fits = |picks: &[FilletPick]| {
+            let size = wall_first(size, picks, parts);
+            let ask = asks(size, face, run_out, None);
+            let shares = if ask(1.0).bow == 0.0 { &SHARES[..1] } else { &SHARES[..] };
+            let fit = |foot: &Foot| shares.iter().any(|&k| fitted(s, foot, &ask(k)).is_some());
+            rows(picks, parts, size, &ask).is_some_and(|(feet, _)| feet.iter().all(fit))
+        };
+        Some(fits(&picks) || rows_apart(&picks, parts, &asks(size, face, run_out, None)).is_some_and(|[outside, _]| fits(&outside)))
+    };
+    read().unwrap_or(false)
+}
+
 /// The bead along the upright edges `picks` name, one body for each row of them that meets end to end, for a row
 /// the kernel's bead refuses (an angle lying on a plate, whose sides end where its bend starts: B3-2). `None`
 /// where it does not fit, and for blended toes and a face on each half.
@@ -690,8 +788,9 @@ fn every(s: &WeldSettings, parts: &[(&str, &Body)], feet: &[Foot], ask: &dyn Fn(
             ),
         })?;
         least = least.min(share);
-        let round = if ask(share).run_out.is_none() { None } else { rounded(foot, &plan, &ask(share)) };
-        let smooth = if round.is_some() { None } else { bent(foot, &plan, &ask(share)) };
+        let flat = STRIPS.get();
+        let round = if flat || ask(share).run_out.is_none() { None } else { rounded(foot, &plan, &ask(share)) };
+        let smooth = if flat || round.is_some() { None } else { bent(foot, &plan, &ask(share)) };
         let (bead, clear) = if let Some(bead) = round {
             (bead, clear_of(foot, &plan, &ask(share)))
         } else if let Some(bent) = smooth {

@@ -549,6 +549,7 @@ pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelStat
             // no concave face on a touching mitre (B18, AlexanderMech 18 Dec)
             WeldType::Butt => !(mitre && *face == Face::Concave),
             WeldType::Fillet => true,
+            WeldType::Edge => !*blended && !(mitre && *face == Face::Concave),
             _ => !*blended,
         })
         .collect();

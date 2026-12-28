@@ -11,7 +11,7 @@ use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::{Body, EdgeCurveKind, edge_circle};
 
-use super::{BuiltWeld, Picked, Result, TOUCH, curved, dot, lengths, vsub};
+use super::{BuiltWeld, Picked, Result, TOUCH, arr, curved, dot, lengths, to_segment, vsub};
 use crate::weld::WeldSettings;
 use crate::weld_contact::{ContactEdge, Root, contact_roots};
 
@@ -365,6 +365,26 @@ pub(super) fn lost_picks(line: &[Picked], parts: &[(&str, &Body)], roots: &[Root
         .collect()
 }
 
+/// Whether the stretch `ends` lies on the line through `near`, drawn on that many times its length: pieces past a notch
+/// are in line with it.
+fn in_line(ends: &[[f64; 3]; 2], near: [[f64; 3]; 2]) -> bool {
+    const ON: f64 = 1e5;
+    let through = [-ON, ON].map(|t| crate::weld_fillet::openings::between(near, t));
+    ends.iter().all(|&p| to_segment(p, through) <= TOUCH)
+}
+/// Of the `edges` of one wall of `body` on one flat face, those in line with the one nearest the click `at`: a bar
+/// lying with a flat side down meets the plate along both edges of its one round side, and the arrow side is the one
+/// clicked (W441). All of them where one is not straight (a post's foot, a ring in pieces).
+fn side_clicked(body: &Body, edges: Vec<(ContactEdge, bool)>, at: [f64; 3]) -> Vec<(ContactEdge, bool)> {
+    let line = |(e, _): &(ContactEdge, bool)| -> Option<[[f64; 3]; 2]> {
+        let curve = body.edge_curve(e.edge).filter(|c| matches!(c.kind(), EdgeCurveKind::Line))?;
+        let [a, b] = curve.interval();
+        Some([arr(curve.point(a)?), arr(curve.point(b)?)])
+    };
+    let Some(lines) = edges.iter().map(line).collect::<Option<Vec<_>>>() else { return edges };
+    let Some(&near) = lines.iter().min_by(|a, b| to_segment(at, **a).total_cmp(&to_segment(at, **b))) else { return edges };
+    edges.into_iter().zip(&lines).filter(|(_, ends)| in_line(ends, near)).map(|(edge, _)| edge).collect()
+}
 /// The contact edges the picks `line` name, with `all_around` every edge they run on into. `None`
 /// where a pick names none, or all of them are straight edges between flat faces of two parts,
 /// which another builder takes, unless `straight_too`; that one takes them too beside a bar picked that lies along
@@ -408,6 +428,8 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
     if pairs.is_empty() && !again {
         return None;
     }
+    let lies = |bar: &Picked, on: &Picked| bar.at.zip(on.at).is_some_and(|(at, q)| !super::lies_on(bar, at, &[(on, q)], parts).is_empty());
+    let mut lying = false;
     let mut paired = again;
     let mut further: Vec<(ContactEdge, bool)> = Vec::new();
     for (a, b) in pairs {
@@ -437,6 +459,11 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
                     .filter_map(|edge| seats.iter().find_map(|seat| candidate(rest.part, edge, Some(seat))))
                     .filter(|(e, _)| welds(e))
                     .collect();
+                let flat = parts.get(below.part)?.1.planar_face(below.index).is_some();
+                let edges = match rest.at {
+                    Some(at) if flat && !all_around => side_clicked(parts.get(rest.part)?.1, edges, at),
+                    _ => edges,
+                };
                 if edges.is_empty() {
                     return None;
                 }
@@ -444,6 +471,7 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
                 Some((edges, on))
             });
             paired |= edges.is_some();
+            lying |= edges.is_none() && (lies(a, b) || lies(b, a));
             if let Some((edges, on)) = edges {
                 seeds.extend(edges);
                 further.extend(on);
@@ -478,7 +506,7 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
                     let end = ordered.partition_point(|(q, _)| q.x <= p.x + TOUCH);
                     if let Some(near) = ordered.get(start..end) {
                         connected.extend(near.iter().filter_map(|&(q, other)| {
-                            let d = [p.x - q.x, p.y - q.y, p.z - q.z];
+                            let d = arr(p - q);
                             (other != vertex && dot(d, d) <= TOUCH * TOUCH).then_some(other)
                         }));
                     }
@@ -524,7 +552,7 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
     // All around pick takes the same path wherever it starts. A junction with multiple
     // owners needs joint trimming even when all of its roots are straight.
     let junction = all_around && seeds.first().zip(seeds.last()).is_some_and(|(a, b)| a.0.part != b.0.part);
-    (straight_too || junction || seeds.iter().any(|(_, curved)| *curved)).then(|| seeds.into_iter().map(|(edge, _)| edge).collect())
+    ((straight_too && !lying) || junction || seeds.iter().any(|(_, curved)| *curved)).then(|| seeds.into_iter().map(|(edge, _)| edge).collect())
 }
 
 /// Find the exterior fillet runs of every member in a local joint. A window

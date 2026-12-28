@@ -243,6 +243,31 @@ fn a_butt_joint_is_flush_on_both_faces_across_its_gap() {
 }
 
 #[test]
+fn two_thin_sheets_have_one_joint_on_each_pair_of_flush_faces() {
+    // 2 mm sheets face to face at x 2: their outer edges, x 0 and x 4, are 4 apart, within the
+    // reach, and read as a second joint 4 deep on the same faces (B23-6, B40-1). One on each of the
+    // four sides, at x 2.
+    let (a, b) = (cuboid([0.0, 0.0, 0.0], [2.0, 100.0, 40.0]), cuboid([2.0, 0.0, 0.0], [4.0, 100.0, 40.0]));
+    for parts in [[&a, &b], [&b, &a]] {
+        let joints = find_joints(parts, DEFAULT_REACH_MM).unwrap();
+        assert_eq!(joints.len(), 4, "{joints:?}");
+        for j in &joints {
+            assert_eq!(j.kind, JointKind::Flush);
+            j.gap.iter().for_each(|&g| close(g, 0.0));
+            j.path.iter().for_each(|p| close(p[0], 2.0));
+        }
+    }
+    // the same sheets bent round one corner: round the bend too, only the joint at radius 12
+    let joints = find_joints([&flanged(10.0, 12.0), &flanged(12.0, 14.0)], DEFAULT_REACH_MM).unwrap();
+    let flush: Vec<_> = joints.iter().filter(|j| j.kind == JointKind::Flush).collect();
+    assert!(flush.iter().any(|j| j.arc.is_some()), "{joints:?}");
+    for j in flush {
+        j.gap.iter().for_each(|&g| close(g, 0.0));
+        j.arc.iter().for_each(|arc| close(arc.radius, 12.0));
+    }
+}
+
+#[test]
 fn the_joints_move_and_turn_with_the_parts() {
     let (base, plate) = (cuboid(BASE.0, BASE.1), standing(0.5));
     let m = affine::rotation([7.0, -3.0, 11.0], [1.0, 2.0, 3.0], 37f64.to_radians()).unwrap();

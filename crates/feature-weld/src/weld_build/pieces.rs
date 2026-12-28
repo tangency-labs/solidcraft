@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use solidcraft_kernel::Body;
 
-use super::{OFF_JOINT, Picked, TOUCH, dot, face_at, find_joints, names_joint, on_face, vadd, vscale, vsub, vunit};
+use super::{OFF_JOINT, Picked, TOUCH, box_beyond, dot, face_at, find_joints, names_joint, on_face, vadd, vscale, vsub, vunit};
 use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind};
 
 /// Which of `faces` are pieces of one flat face of their part: another of them lies on its plane.
@@ -27,6 +27,14 @@ pub(super) fn split(faces: &[(&Picked, [f64; 3])], parts: &[(&str, &Body)]) -> V
 /// an edge: a web's foot runs on past a piece of the plate under it.
 pub(super) fn meet(a: &Picked, b: &Picked, parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]> {
     beside_joint(a, b, parts, TOUCH)
+}
+
+/// [`meet`] for two faces that each run on past the other along their corner: a box's side and the lower end wall lapped
+/// over its end, a floor and a wall that hangs down beside it, shorter (W740). `None` where a third part lies against either there.
+pub(super) fn lap(a: &Picked, b: &Picked, parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]> {
+    let covers = |body: &Body, q: [f64; 3]| !box_beyond(body, q, TOUCH) && matches!(body.face_within(q.into(), TOUCH), Ok(Some(_)));
+    let covered = |q: [f64; 3]| parts.iter().enumerate().any(|(k, (_, body))| k != a.part && k != b.part && covers(body, q));
+    meet(a, b, parts).filter(|pair| !pair.iter().any(|&q| covered(q)))
 }
 
 /// `pair`, the points `a` and `b` were picked at, moved beside the joint of the two where another part's

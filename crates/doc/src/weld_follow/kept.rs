@@ -45,6 +45,49 @@ pub(super) fn carried(mut pick: WeldPick, parts: &[&ModelBody]) -> WeldPick {
     pick
 }
 
+/// `pick` on the part that its own was joined into since: the one that has its face or edge, by its name, at its place. As it
+/// was where its part is still there, or no part has it.
+// shortcut: by the place clicked, or where the joined part has taken it since; a part moved after it was welded and only then
+// joined is not found, keep its frame with the pick when one asks
+pub(super) fn on_joined(mut pick: WeldPick, parts: &[&ModelBody]) -> WeldPick {
+    let (Some(was), Some(name), Some(at)) = (pick.body.as_deref(), pick.name.as_deref(), pick.edge.or(pick.face)) else { return pick };
+    if parts.iter().any(|b| b.name == was) {
+        return pick;
+    }
+    let on_edge = |b: &ModelBody, edge: usize, p: Vec3| {
+        point_closest(p, &b.body, Members::Edges(&[edge])).ok().flatten().is_some_and(|near| near.distance <= TOUCH)
+    };
+    // (whole, or the piece of it there: the other part may cover some of it. An edge between its own two faces alone: the foot
+    // of a stem joined to the plate it was welded to is another edge now, and its joint is gone)
+    let has = |b: &ModelBody, p: Vec3| {
+        if pick.edge.is_some() {
+            let whole = edge_names(b).iter().position(|n| n == name);
+            whole.into_iter().chain(edge_pieces(b, name)).any(|edge| on_edge(b, edge, p))
+        } else {
+            locate_on(b, name, p).is_some_and(|hit| on_face(b, hit.face, p))
+                || crate::name_lookup::face_pieces(b, name).into_iter().any(|face| on_face(b, face, p))
+        }
+    };
+    let clicked = pick.from_edges.as_ref().and_then(|from| from.at);
+    let there = |b: &&ModelBody| {
+        // (another placement of the body that is gone has all of it at the same place of its own, and nothing was joined to it)
+        let source = b.definition_name();
+        let copy = crate::document::renamed_placement(was, &[(source, source)].into()).is_some();
+        let taken = clicked.filter(|_| !copy).map(|at| crate::apply_point(&b.support_frame(), Vec3::from(at)));
+        let p = [Some(Vec3::from(at)), taken].into_iter().flatten().find(|&p| !b.body.is_mesh() && has(b, p))?;
+        Some((b.name.clone(), arr(p), local(b, p)))
+    };
+    let Some((part, now, own)) = parts.iter().find_map(there) else { return pick };
+    for p in [&mut pick.edge, &mut pick.face].into_iter().flatten() {
+        *p = now;
+    }
+    if let Some(from) = pick.from_edges.as_mut().filter(|from| from.at.is_some()) {
+        from.at = own;
+    }
+    pick.body = Some(part);
+    pick
+}
+
 /// How long edge `edge` of `part` is, where it is straight.
 pub(super) fn edge_length(part: &ModelBody, edge: usize) -> Option<f64> {
     part.body.edge_line(edge).map(|line| line.start.dist(line.end))
@@ -518,6 +561,22 @@ pub(super) fn follow_point(pick: &mut WeldPick, parts: &[&ModelBody]) -> Result<
     Ok(cut)
 }
 
+/// The corners of `settings` turned one by one where their parts have them now; how many were cut off. One whose part is
+/// gone stays: its weld tells that part.
+pub(super) fn follow_corners(settings: &mut WeldSettings, parts: &[&ModelBody]) -> usize {
+    let mut cut = 0;
+    for (corner, from) in settings.corners_at.iter_mut().zip(&settings.corners_from) {
+        let (point, from_edges) = (Some(corner.at), Some(from.clone()));
+        let pick = WeldPick { point, edge: None, face: None, body: None, index: None, name: None, from_edges, source: None };
+        let mut pick = carried(pick, parts);
+        if let (Ok(off), Some(at)) = (follow_point(&mut pick, parts), pick.point) {
+            corner.at = at;
+            cut += usize::from(off);
+        }
+    }
+    cut
+}
+
 /// What ties the point `at` to the first of `parts` it is a corner of, else the first it lies on.
 fn tied(at: [f64; 3], parts: &[&ModelBody]) -> Option<FromEdges> {
     let at = Vec3::from(at);
@@ -531,7 +590,7 @@ fn tied(at: [f64; 3], parts: &[&ModelBody]) -> Option<FromEdges> {
     Some(FromEdges { part: Some(part.name.clone()), on: Some(on), at: local(part, at), ..by })
 }
 
-/// Ties each fixed point of `settings` clicked just now to the part it is a corner
+/// Ties each fixed point of `settings` clicked just now, and each corner turned on its own, to the part it is a corner
 /// of, else the one it lies on, so it goes with that part: a part the weld is picked on first. Not a point its weld
 /// has as saved (`had`), nor one that was imported, which is a place in the world.
 // shortcut: a point of a sketch goes with the part it lies on, not with the sketch as that is changed; keep the sketch's
@@ -545,4 +604,11 @@ pub fn tie_points(settings: &mut WeldSettings, had: &[[f64; 3]], parts: &[&Model
             pick.from_edges = tied(p, &order);
         }
     }
+    // (a corner of the path that is on no part, as over a gap: beside the first part picked)
+    let beside = |at: [f64; 3]| {
+        let part = order.first()?;
+        Some(FromEdges { part: Some(part.name.clone()), at: local(part, Vec3::from(at)), ..FromEdges::default() })
+    };
+    let corners: Option<Vec<FromEdges>> = settings.corners_at.iter().map(|c| tied(c.at, &order).or_else(|| beside(c.at))).collect();
+    settings.corners_from = corners.unwrap_or_default();
 }

@@ -65,13 +65,13 @@ pub struct RingSection {
 /// One of the parts a section is split in.
 #[derive(Clone, Copy, Debug)]
 pub struct PassPlace {
-    /// Its layer, from the corner (from the second toe with `upright`), of how many.
+    /// Its layer, from the corner (from the second toe with `upright`).
     pub layer: usize,
     /// How many layers there are.
     pub layers: usize,
-    /// Its place in the layer, from the first toe (from the corner), of how many.
+    /// Its place in the layer, from the first toe (from the corner).
     pub at: u32,
-    /// How many parts the layer has.
+    /// How many places its layer has.
     pub of: u32,
     /// Whether the layers stand side by side from toe to toe.
     pub upright: bool,

@@ -11,14 +11,18 @@
 //! shortcut: straight joints, whole rings and curved roots; upgrade when a foot with corners, a tapered end, a face on each half or
 //! a bar lying on such a plate is asked for.
 
+use std::sync::OnceLock;
+
 use cad_geom::track::{self, Skin};
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
-use solidcraft_kernel::{Body, FaceSurface, extrude_planar_regions, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, extrude_planar_regions, face_surface, map_on_threads};
 use solidcraft_weld_curved::{Ends, Finish, Joint, Size, fillet_sewn_ended};
 
 use super::direct::{self, BESIDE};
-use super::{Ring, TOUCH, all_touch, arr, cross, curved, dot, toe_openings, vadd, vscale, vsub, vunit};
+use super::{BuiltWeld, Ring, TOUCH, WeldNotice, all_touch, arr, cross, curved, dot, picked, toe_openings, vadd, vscale, vsub, vunit};
+use crate::weld::WeldSettings;
+use crate::weld_contact::fillet_legs;
 use crate::weld_fillet::FilletFace;
 
 type P3 = [f64; 3];
@@ -28,10 +32,12 @@ const PLACES: u32 = 256;
 /// How thick a stand-in is, and how far it goes on past a leg (mm).
 const STAND_IN: f64 = 10.0;
 
-/// A plate's own edge: a point of it, the unit way out over it.
+/// A plate's own edge: a point of it, the unit way out over it and how far to both sides of the point it goes.
+#[derive(Clone, Copy)]
 struct Side {
     at: P3,
     out: P3,
+    half: f64,
 }
 
 impl Side {
@@ -51,7 +57,17 @@ impl Side {
 fn own_edges(plate: &Body, face: usize) -> Vec<Side> {
     let Some((skin, rim)) = rim_of(plate, face) else { return Vec::new() };
     let way = |out: [f64; 2]| vsub(skin.at(out), skin.at([0.0; 2]));
-    track::own_sides(&rim, 0.1 * TOUCH).into_iter().map(|(at, out)| Side { at: skin.at(at), out: way(out) }).collect()
+    track::own_sides(&rim, 0.1 * TOUCH).into_iter().map(|(at, out)| Side { at: skin.at(at), out: way(out), half: f64::INFINITY }).collect()
+}
+
+/// Every edge a leg may end at on flat face `face` of `plate`: its own edges and each side of its outline, both ways out
+/// ([`ending`] keeps the one into the air).
+fn all_edges(plate: &Body, face: usize) -> Vec<Side> {
+    let Some((skin, rim)) = rim_of(plate, face) else { return Vec::new() };
+    let way = |out: [f64; 2]| vsub(skin.at(out), skin.at([0.0; 2]));
+    let mut sides = own_edges(plate, face);
+    sides.extend(track::rim_sides(&rim, 0.1 * TOUCH).into_iter().map(|(at, out, half)| Side { at: skin.at(at), out: way(out), half }));
+    sides
 }
 
 /// Flat face `face` of `plate` and its outline on it, each edge as points.
@@ -350,4 +366,97 @@ pub(super) fn under_root(bodies: &[&Body], below: usize, face: usize, points: &[
     let spread = |i: usize| points.iter().map(|&p| skin.place(p)[i]).fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], v| [lo.min(v), hi.max(v)]);
     let ([u0, u1], [v0, v1], long) = (spread(0), spread(1), 4.0 * leg + STAND_IN);
     floor([origin, x, y, skin.off([0.0; 2])], [u0 - long, v0 - long], [u1 + long, v1 + long], &sides)
+}
+
+/// The places, one a flat face of `plate` at most, where the leg of `bead` ends at the face's own edge short of `least`. `own`: the
+/// edges of each face of the plate ([`all_edges`]), read once for all the beads of a weld. `deep`: how deep the bead's root is in
+/// the parts.
+fn ends_short(bead: &Body, plate: &Body, own: &[OnceLock<Vec<Side>>], bodies: &[&Body], (least, deep): (f64, f64)) -> Vec<P3> {
+    let edges: Vec<(Vec<u32>, Vec<P3>)> =
+        bead.edge_faces_and_points().into_iter().map(|(faces, points)| (faces, points.into_iter().map(arr).collect())).collect();
+    let mut places = Vec::new();
+    for (face, own) in own.iter().enumerate() {
+        let Some(skin @ Skin::Flat { .. }) = toe_openings::skin(plate, face) else { continue };
+        let on: Vec<(&[u32], Vec<[f64; 2]>)> =
+            edges.iter().filter_map(|(faces, points)| Some((faces.as_slice(), skin.drawn(points, super::END_FIT)?))).collect();
+        if on.is_empty() {
+            continue;
+        }
+        let lies = |side: &Side, at: [f64; 2]| {
+            let off = vsub(skin.at(at), side.at);
+            side.room(skin.at(at)).abs() <= super::END_FIT && dot(off, off).sqrt() <= side.half + super::END_FIT
+        };
+        let own = own.get_or_init(|| all_edges(plate, face)).iter().copied();
+        let met = own.filter(|side| on.iter().flat_map(|(_, line)| line).any(|&at| lies(side, at))).collect();
+        let sides = ending(bodies, met);
+        // (a toe along a rim lies on several sides, one after the other)
+        let ended = |at: [f64; 2]| sides.iter().any(|side| lies(side, at));
+        let along = on.iter().filter(|(_, line)| line.iter().all(|&at| ended(at)) && track::length(line) > 2.0 * TOUCH);
+        let short = along.filter_map(|(faces, line)| {
+            let (at, way) = track::along(line, 0.5 * track::length(line))?;
+            // (a square end flush with the plate's side is no toe: a weld shorter than its leg is not told)
+            if toe_openings::at_end(bead, faces, &skin, at) {
+                return None;
+            }
+            let (inward, long) = toe_openings::laid(bead, &skin, at, way)?;
+            // (nor is the seam up a foot's corner, which the bead goes round past the wall's end: a corner that is not
+            // square has no side square to the wall there)
+            let short = ended(at) && long < least - TOUCH && !toe_openings::runs_through(bead, &skin, at, inward, None, deep);
+            short.then_some((long, skin.at(at)))
+        });
+        places.extend(short.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| at));
+    }
+    places
+}
+
+/// Tells once where the leg of `built`'s beads on a plate ends at the plate's own edge short of the size asked.
+pub(super) fn told(s: &WeldSettings, parts: &[(&str, &Body)], built: &mut BuiltWeld) {
+    let smaller = |n: &WeldNotice| matches!(n, WeldNotice::SizeReduced { .. } | WeldNotice::LegCapped { .. });
+    if s.weld_type != "fillet" || built.notices.iter().any(smaller) {
+        return;
+    }
+    let Ok(size) = super::fillet_size(s) else { return };
+    let least = fillet_legs(size, super::fillet_face(s)).into_iter().fold(f64::INFINITY, f64::min);
+    let deep = s.size.get("s").copied().unwrap_or(0.0);
+    let bodies: Vec<&Body> = parts.iter().map(|(_, body)| *body).collect();
+    let mut places: Vec<String> = Vec::new();
+    for (name, plate) in parts {
+        let beads: Vec<&Body> = built.bodies.iter().filter(|bead| !super::boxes_beyond(bead, plate, TOUCH)).collect();
+        if beads.is_empty() {
+            continue;
+        }
+        let own: Vec<OnceLock<Vec<Side>>> = (0..plate.face_count()).map(|_| OnceLock::new()).collect();
+        // (side by side, the places in the beads' order)
+        let read = map_on_threads(&beads, 16, |bead| ends_short(bead, plate, &own, &bodies, (least, deep)));
+        for at in read.into_iter().flatten().flatten() {
+            let [x, y, z] = at.map(|v| (10.0 * v).round() / 10.0 + 0.0);
+            let place = format!("{name} near x {x:.1} mm, y {y:.1} mm, z {z:.1} mm");
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
+    }
+    if !places.is_empty() {
+        built.notices.push(WeldNotice::Curved(format!("{FOLLOWS} {}.", places.join("; "))));
+    }
+}
+
+/// How that notice starts; the plates and the places follow.
+pub(super) const FOLLOWS: &str = "The leg is shorter where the plate ends: it follows the edge there, and the rest has the size asked. The edge of";
+
+/// Whether a joint the fillet `s` picks is one of these: its lengths are then cut from its whole bead.
+pub(super) fn picked_so(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let of = |pick: &super::FilletPick| -> Option<bool> {
+        let (pair, on) = super::joint_faces(pick, parts)?;
+        let size = super::fillet_size(s).ok()?;
+        if let Some(ring) = super::ring_at(pair, on, parts) {
+            let bodies: Vec<&Body> = parts.iter().map(|(_, body)| *body).collect();
+            let legs = fillet_legs(size, super::fillet_face(s));
+            let (plate, face, _) = on[ring.flat];
+            let legs = [legs[1 - ring.flat], legs[ring.flat]];
+            return Some(round(&bodies, parts.get(plate)?.1, face, &ring, legs, super::fillet_face(s)).is_some());
+        }
+        Some(super::corner_with_openings(pair, on, parts, size, super::fillet_face(s), None, false)?.follow.is_some())
+    };
+    picked(s, "line", parts).is_ok_and(|line| super::fillet_joints(&line, parts).0.iter().any(|pick| of(pick) == Some(true)))
 }

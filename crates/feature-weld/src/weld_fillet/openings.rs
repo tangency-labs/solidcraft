@@ -5,11 +5,11 @@
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::bead::{self, Chain, End, JointRead};
 use solidcraft_kernel::points::point_distance;
-use solidcraft_kernel::{Body, affine};
+use solidcraft_kernel::{Body, FaceSurface, affine, face_surface};
 
 use super::{FilletNotice, FilletRefusal, Result, Stretches, ends_of};
-use crate::weld_build::TOUCH;
-use crate::weld_joints::FoundJoint;
+use crate::weld_build::{TOUCH, direct};
+use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint};
 
 /// The refusal of lengths that all lie over an opening.
 const OVER_OPENING: FilletRefusal = FilletRefusal::Invalid(
@@ -134,6 +134,43 @@ fn groups(pieces: &[JointRead], joints: &[usize], reach: f64) -> Vec<Vec<(usize,
     out
 }
 
+/// The run each of `pieces` is of, named by one of `joints` (the joint each is of): its joint's, one run
+/// with a joint past a slit no wider than a gap a fillet bridges, along one edge of a face both lie on (a
+/// web over two plates, B14-5), and with one past a notch of any width that cuts it, faces and all
+/// ([`notched`]). `on`: the two faces (part, face) of each. Two webs in line on one plate share no such
+/// edge, and stay two runs.
+fn past_slits(parts: &[&Body], on: &[Option<[(usize, usize); 2]>], pieces: &[JointRead], joints: &[usize], reach: f64) -> Vec<usize> {
+    let mut runs = joints.to_vec();
+    for (i, a) in pieces.iter().enumerate() {
+        for (k, b) in pieces.iter().enumerate().skip(i + 1) {
+            let (Some(&one), Some(&two)) = (runs.get(i), runs.get(k)) else { continue };
+            let slit = a.ends.iter().flat_map(|&p| b.ends.map(|q| far(p, q))).fold(f64::INFINITY, f64::min);
+            let (Some(Some(first)), Some(Some(second))) = (on.get(i), on.get(k)) else { continue };
+            if one == two {
+                continue;
+            }
+            let both = first.iter().filter(|face| second.contains(face));
+            let mut both = both.filter_map(|&(part, face)| Some((*parts.get(part)?, face)));
+            if (slit <= DEFAULT_REACH_MM && both.any(|(part, face)| one_edge(part, face, &[*a, *b], reach)))
+                || notched(parts, [first, second], &[*a, *b])
+            {
+                runs.iter_mut().filter(|run| **run == two).for_each(|run| *run = one);
+            }
+        }
+    }
+    runs
+}
+
+/// Whether both of `pieces` lie on one straight edge of face `face` of `part`, which so runs on between them.
+fn one_edge(part: &Body, face: usize, pieces: &[JointRead; 2], reach: f64) -> bool {
+    part.edge_faces_and_points().iter().filter(|(faces, _)| faces.contains(&(face as u32))).any(|(_, points)| {
+        let (Some(a), Some(b)) = (points.first(), points.last()) else { return false };
+        let [a, b] = [a, b].map(|p| [p.x, p.y, p.z]);
+        let within = |p: [f64; 3]| far(a, p) + far(p, b) <= far(a, b) + TOUCH;
+        along(pieces, [a, b], reach).len() == 2 && pieces.iter().flat_map(|piece| piece.ends).all(within)
+    })
+}
+
 /// Whether `pieces`, each between the two faces (part, face) `on` says, are one joint that a notch cuts in
 /// two, faces and all: a lap's edge, a web over a groove in its plate. They lie on one line, on flush faces of
 /// the same two parts, and one of the parts has a face that runs on past the notch beside them both (the
@@ -212,6 +249,65 @@ pub(crate) fn cut(pieces: &[JointRead], spans: &[[f64; 2]]) -> Vec<Vec<[f64; 2]>
     shared(pieces, &group, spans)
 }
 
+/// How far short of an opening a bead stops (mm) where the kernel refuses it right up to the opening: the rim
+/// of a round hole under the web leans in under the bead's last hundredths ([`left_by`]).
+pub(super) const SHORT_OF: [f64; 2] = [0.0, 0.05];
+
+/// A joint's own end that leans, or that the parts give a little short, is no opening (mm).
+const END_LEANS: f64 = 0.1;
+
+/// The stretches the openings in `parts` leave of the straight joint `ends` between their flat faces `faces`,
+/// as fractions of it, each `short` of an opening: those the kernel finds only when it proves the bead, its
+/// joints being read at a few places ([`direct::straight_runs_proved`]). `None` where nothing opens it, or
+/// nothing is left of it, or its faces are not flat.
+pub(super) fn left_by(parts: [&Body; 2], faces: [usize; 2], ends: [[f64; 3]; 2], short: f64) -> Option<Vec<[f64; 2]>> {
+    let normal = |i: usize| match face_surface(parts[i], faces[i]) {
+        Some(FaceSurface::Plane { normal, .. }) => {
+            let n = normal.vec();
+            Some([n.x, n.y, n.z])
+        }
+        _ => None,
+    };
+    let (n, m) = (normal(0)?, normal(1)?);
+    let o = [0.0; 3];
+    // the unit way out over the face of normal `n`, square to the joint
+    let out = |n: [f64; 3], m: [f64; 3]| affine::directed_unit(affine::parallelogram_point(m, n, o, -affine::distance_along(o, n, m), 0.0));
+    let [a, b] = ends;
+    let length = far(a, b);
+    let way = affine::directed_unit(affine::translated_point(b, a.map(|v| -v)))?;
+    let runs = direct::straight_runs_proved(parts, a, way, [out(n, m)?, out(m, n)?], [0.0, length])?;
+    let left: Vec<[f64; 2]> = runs
+        .iter()
+        .map(|&[from, to]| {
+            let start = if from <= END_LEANS { 0.0 } else { (from + short) / length };
+            [start, if to >= length - END_LEANS { 1.0 } else { (to - short) / length }]
+        })
+        .filter(|[from, to]| (to - from) * length > END_LEANS)
+        .collect();
+    (!left.is_empty() && left != [[0.0, 1.0]]).then_some(left)
+}
+
+/// The lengths `groups`, each joint's own cut to what is `left` of that joint ([`left_by`]; none: all of it).
+pub(super) fn cut_to(groups: &[Group], left: &[Option<Vec<[f64; 2]>>]) -> Vec<Group> {
+    let both = |own: &[[f64; 2]], left: &[[f64; 2]]| -> Vec<[f64; 2]> {
+        let each = own.iter().flat_map(|&[p, q]| left.iter().map(move |&[a, b]| [p.max(a), q.min(b)]));
+        each.filter(|[from, to]| to > from).collect()
+    };
+    let cut = |(shapes, spans, on_each): &Group| -> Group {
+        let own = |i: usize| match on_each.get(i) {
+            Some(own) => own.clone(),
+            // (the same spans on every joint; none: the whole of it)
+            None => (!spans.is_empty()).then(|| spans.clone()),
+        };
+        let on = left.iter().enumerate().map(|(i, left)| match (own(i), left) {
+            (Some(own), Some(left)) => Some(both(&own, left)),
+            (own, left) => own.or_else(|| left.clone()),
+        });
+        (*shapes, Vec::new(), on.collect())
+    };
+    groups.iter().map(cut).collect()
+}
+
 /// What the user is told where openings leave `laid` (its pieces) of the `asked` mm of lengths on joint
 /// `joint`: nothing where no opening cuts one of them.
 ///
@@ -274,6 +370,12 @@ impl Paths {
         Self::of_runs(each, joints, reach, |_, joints| joints.to_vec())
     }
 
+    /// [`Paths::over`] for joints among `parts`, each between the faces `on` says: one path over a slit
+    /// between two of them as well ([`past_slits`]).
+    pub(super) fn among(parts: &[&Body], on: &[Option<[(usize, usize); 2]>], each: Vec<Joint>, joints: Vec<usize>, reach: f64) -> Self {
+        Self::of_runs(each, joints, reach, |pieces, joints| past_slits(parts, on, pieces, joints, reach))
+    }
+
     /// [`Paths::over`], the pieces that may be one path named alike by `runs` (from the pieces and the
     /// joint each is of).
     fn of_runs(each: Vec<Joint>, joints: Vec<usize>, reach: f64, runs: impl Fn(&[JointRead], &[usize]) -> Vec<usize>) -> Self {
@@ -293,6 +395,16 @@ impl Paths {
     pub(super) fn numbers(&self) -> Vec<usize> {
         let of = |group: &Vec<(usize, bool)>| group.first().and_then(|&(i, _)| self.joints.get(i)).copied().unwrap_or(1);
         self.of.iter().map(of).collect()
+    }
+
+    /// How long the slits between two joints of one path are together.
+    pub(super) fn slits(&self) -> f64 {
+        let ends = |(i, back): (usize, bool)| self.pieces.get(i).map(|piece| turned(piece, back).ends);
+        let slit = |two: &[(usize, bool)]| -> Option<f64> {
+            let [a, b] = *two else { return None };
+            (self.joints.get(a.0) != self.joints.get(b.0)).then_some(far(ends(a)?[1], ends(b)?[0]))
+        };
+        self.of.iter().flat_map(|group| group.windows(2)).filter_map(slit).sum()
     }
 
     /// Whether a joint runs over an opening.

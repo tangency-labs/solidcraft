@@ -11,11 +11,13 @@ use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
 use cad_geom::about_line::arc_under;
 use cad_geom::det::DetMath;
+use cad_geom::ring_passes::{PassPlace, RingSection, length_in_half, nose, ramp, square_size};
 use cad_geom::round_toes::{RoundSkin, RunOut, rounded};
 use cad_geom::track::{self, Skin};
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2, Vec3};
-use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, SurfSpec, extrude_planar_regions, sew_touching_traced};
+use solidcraft_kernel::bead::End;
+use solidcraft_kernel::{Body, BoolOp, EdgeSpec, FaceSpec, FaceSurface, SurfSpec, extrude_planar_regions, profiles, sew_touching_traced};
 use solidcraft_weld_curved::ROOT_STRIPS;
 
 use super::{
@@ -23,7 +25,8 @@ use super::{
     fillet_size, float_fill, lying, picked, row_of, toe_openings, toe_runs, vadd, vscale, vsub, vunit,
 };
 use crate::weld::WeldSettings;
-use crate::weld_fillet::{FilletFace, FilletSize, PlacedSection, row_spans};
+use crate::weld_fillet::{ENDS_SHORTENED, FilletFace, FilletSize, PlacedSection, row_round};
+use crate::weld_passes::{auto_layout, check_layout, pass_limits};
 use crate::weld_tolerance::{Deviation, Joint, Sizes};
 
 /// The least angle two bars cross at (its sine, 15 degrees): nearer in line they lie side by side.
@@ -53,6 +56,12 @@ const PAST: f64 = 0.1;
 const TUCK: f64 = 0.02;
 /// How far over the face's middle, over its width, the outer side of the root's tube runs, in the air.
 const OVER: f64 = 0.25;
+
+/// A half of the ring that is not there.
+const NOT_ROUND: WeldBuildRefusal = WeldBuildRefusal::NotBuiltYet("a fillet round these bars");
+
+/// Where round the crossing the passes' tubes have their seams: away from the bead's own, along the bars.
+const PASS_SEAM: f64 = 0.3;
 
 /// The largest leg, over the thinner bar's radius. Up to a leg of the whole radius (the toe where the
 /// bar is widest) the collar lies in the bars past its toes; but the toe's curve, laid out by how far
@@ -373,6 +382,75 @@ impl Collar<'_> {
         self.place(r2 * cos, r1 * sin, self.on.gap * sin * sin)
     }
 
+    /// The bead's section at `t`, as its passes and its ends are laid out in it.
+    fn section(&self, t: f64) -> Option<RingSection> {
+        let bow = self.bows.iter().fold(0.0_f64, |high, &bow| high.max(bow));
+        Some(RingSection { toes: self.toes(t).map(Vec3::from), corner: self.corner(t).into(), out: self.out(t)?.into(), bow })
+    }
+
+    /// A tube all the way round the crossing with the outline of the pass at `place` for its section, open past the bead's
+    /// own sides.
+    fn pass_tube(&self, place: &PassPlace) -> Option<Body> {
+        let spare = self.runs.iter().flatten().fold(0.0_f64, |run, &r| run.max(r));
+        let around = |t: f64| self.section(t + PASS_SEAM)?.pass(place, spare);
+        if !(0..4 * PIECES).all(|k| around(TAU * k as f64 / (4 * PIECES) as f64).is_some()) {
+            return None;
+        }
+        let around = &around;
+        let mut rails: Vec<Box<dyn Fn(f64) -> [f64; 3] + '_>> = Vec::new();
+        // (the first again as the last: the outline is closed)
+        for k in (0..PassPlace::CORNERS).chain([0]) {
+            rails.push(Box::new(move |t| around(t).map_or(self.on.at, |points| arr(points[k]))));
+        }
+        Some(sew_touching_traced(&ruled(&rails).1).ok()?.0)
+    }
+
+    /// `beads` in the passes of `layout` (how many in each layer, the root's first), layers side by side with `upright`:
+    /// a later pass laps over the ones before it, and together they are the bead. `None` where the kernel does not cut them.
+    fn in_passes(&self, layout: &[u32], upright: bool, beads: &[Body]) -> Option<Vec<Body>> {
+        let layers = layout.len();
+        let places = layout.iter().enumerate().flat_map(|(layer, &of)| (0..of).map(move |at| PassPlace { layer, layers, at, of, upright }));
+        // (the first pass is what the others leave)
+        let tubes: Vec<Body> = places.skip(1).map(|place| self.pass_tube(&place)).collect::<Option<_>>()?;
+        let mut all = Vec::new();
+        for bead in beads {
+            let (mut rest, mut laid) = (Some(bead.clone()), Vec::new());
+            for tube in tubes.iter().rev() {
+                let Some(now) = rest.take() else { break };
+                let Some(pass) = solidcraft_kernel::boolean(&now, tube, BoolOp::Intersect).ok()? else {
+                    rest = Some(now);
+                    continue;
+                };
+                laid.push(pass);
+                rest = solidcraft_kernel::boolean(&now, tube, BoolOp::Cut).ok()?;
+            }
+            laid.extend(rest);
+            laid.reverse();
+            super::keep_passes(&laid);
+            all.extend(laid);
+        }
+        Some(all)
+    }
+
+    /// What a shaped `end` of a length takes off it: the length ends at `tip` and is whole from `inner` on (places round
+    /// the crossing); `sector` is the room over both. A taper is a flat ramp up from the corner, a round end a quarter of an
+    /// ellipsoid about the crossing.
+    fn end_off(&self, sector: &Body, [tip, inner]: [f64; 2], end: End) -> Option<Body> {
+        let (at, corner) = (self.section(tip)?, Vec3::from(self.corner(inner)));
+        if end == End::Taper {
+            let over = Plane::from_normal(at.corner, ramp(&at, corner)?)?;
+            return solidcraft_kernel::half_space(sector, &over, true).ok()?.0;
+        }
+        // (the face's middle in the middle: the sector ends in the plane through it)
+        let ([a, b], face) = (self.brims(inner), |v: f64| self.face(inner, v));
+        let whole = [a, face(0.25), face(0.5), face(0.75), b].map(Vec3::from);
+        let centre = vadd(self.on.at, vscale(self.on.out, 0.5 * self.on.gap));
+        let [x, y, z] = nose(centre.into(), self.on.out.into(), &whole, at.corner)?;
+        let row = |v: Vec3, w: f64| [v.x, v.y, v.z, w];
+        let ball = profiles::ball([0.0; 3], 1.0, Some(&[row(x, 0.0), row(y, 0.0), row(z, 0.0), row(centre.into(), 1.0)])).ok()?;
+        solidcraft_kernel::boolean(sector, &ball, BoolOp::Cut).ok()?
+    }
+
     /// A tube all the way round the crossing whose inner side is the root of a penetration `deep` and whose outer side
     /// runs in the air over the face: what is taken off the bars, so that the bead is cut off at what is left of them.
     fn tube(&self, deep: f64) -> Option<Body> {
@@ -586,7 +664,7 @@ pub(super) fn fillet_round(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<
         found.retain(|on| too_far(s, on).is_none());
     }
     let left = line.iter().filter(|p| !found.iter().any(|on| on.parts.contains(&p.part))).count();
-    let beads: Result<Vec<BuiltWeld>> = found.iter().map(|on| build(s, parts, on)).collect();
+    let beads: Result<Vec<BuiltWeld>> = found.iter().map(|on| build(s, parts, on, None)).collect();
     Some(beads.map(|beads| {
         let mut all = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
         for (k, bead) in beads.into_iter().enumerate() {
@@ -635,7 +713,7 @@ fn too_far(s: &WeldSettings, on: &Crossing) -> Option<WeldBuildRefusal> {
 }
 
 /// `half`: only the part of the ring that this plane's normal points out of, and whether it is the other side's.
-fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<BuiltWeld> {
+fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing, half: Option<&(Plane, bool)>) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "fillet_round_crossing");
     let [(_, _, r1), (_, _, r2)] = on.bars;
     if let Some(refusal) = too_far(s, on) {
@@ -772,7 +850,7 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<Bui
         if beads.is_empty() {
             return Err(WeldBuildRefusal::NotBuiltYet("a fillet round these bars"));
         }
-        lengths(s, &collar, &ends, beads)
+        lengths(s, &collar, &ends, beads, half)
     };
     // (no bead is refused for its root: laid without it, and told)
     let fused = deep.and_then(|deep| laid(deep, Some(&collar.tube(deep)?)).ok());
@@ -787,6 +865,29 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<Bui
         let name = parts[part].0;
         told.push(WeldNotice::Curved(format!("{name} ends beside the crossing: the bead stops level with its end.")));
     }
+    if let Some(leg) = leg
+        && let Some((layout, tell)) = passes_laid(s, &collar, leg)?
+    {
+        match collar.in_passes(&layout, s.passes_vertical, &built.bodies) {
+            Some(passes) => {
+                built.bodies = passes;
+                told.extend(tell);
+            }
+            None => told.push(WeldNotice::PassesNotShown),
+        }
+    }
+    if let Some((half, _)) = half {
+        let mut kept = Vec::new();
+        for bead in &built.bodies {
+            let piece = solidcraft_kernel::half_space(bead, half, false)?.0;
+            super::keep_of_bead(bead, piece.as_slice());
+            kept.extend(piece);
+        }
+        if kept.is_empty() {
+            return Err(NOT_ROUND);
+        }
+        built.bodies = kept;
+    }
     built.notices.extend(told.into_iter().chain(grown));
     Ok(built)
 }
@@ -794,7 +895,7 @@ fn build(s: &WeldSettings, parts: &[(&str, &Body)], on: &Crossing) -> Result<Bui
 /// `beads` whole, or their From/To and intermittent lengths, with what the Weld panel shows of them.
 /// Those of a `half` ([`build`]) lie along that half: the arrow side's on from along the first bar, the other side's back from
 /// there. The beads come out whole or cut to them, not yet to the half.
-fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>) -> Result<BuiltWeld> {
+fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>, half: Option<&(Plane, bool)>) -> Result<BuiltWeld> {
     const STEPS: usize = 144;
     // (past a bar's end the way round runs along that end)
     let middle = |k: usize| {
@@ -809,16 +910,34 @@ fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>
         }
     }
     let length = course.last().map_or(0.0, |c| c.0);
-    let mut notices = vec![WeldNotice::PathLength { length }];
-    if s.size.contains_key("s") {
-        notices.push(WeldNotice::PenetrationNotDrawn);
-    }
+    // where along the whole way round the path starts, how long it is, and whether it runs back
+    let (start, long, back) = match half {
+        None => (0.0, length, false),
+        Some((half, other)) => {
+            let middles: Vec<Vec3> = course.iter().map(|&(_, p)| p.into()).collect();
+            let in_half = |points: &[Vec3]| length_in_half(points, half.origin, half.normal());
+            let long = in_half(&middles);
+            let first = in_half(middles.get(..=STEPS / 2).unwrap_or_default()) > long / 2.0;
+            (if first { 0.0 } else { course.get(STEPS / 2).map_or(0.0, |c| c.0) }, long, *other)
+        }
+    };
+    let run_at = |along: f64| if back { start + long - along } else { start + along };
+    let mut notices = vec![WeldNotice::PathLength { length: long }];
     let Some(row) = row_of(s, 0.0, false) else {
-        notices.push(WeldNotice::AllAround);
+        if half.is_none() {
+            notices.extend([WeldNotice::AllAround, WeldNotice::PathCloses]);
+        }
         return Ok(BuiltWeld { bodies: beads, notices });
     };
     let mut told = Vec::new();
-    let laid = row_spans(&row, length, 1, &mut told)?;
+    let laid = row_round(&row, length, true, 1, &mut told)?;
+    // (a half has two ends)
+    let laid = if half.is_some() {
+        told.clear();
+        row_round(&row, long, false, 1, &mut told)?
+    } else {
+        laid
+    };
     // the point `run` along the middle of the face
     let at = |run: f64| {
         let k = course.partition_point(|c| c.0 < run).clamp(1, STEPS);
@@ -835,38 +954,128 @@ fn lengths(s: &WeldSettings, collar: &Collar, ends: &[WireEnd], beads: Vec<Body>
         let far = wide / (x * x + y * y).sqrt().max(1e-9);
         Vec2::new(x * far, y * far)
     };
+    // a wedge out from the crossing over the runs `from` to `to`, its rim in steps shorter than a twelfth of the way round;
+    // it may begin before the start or end past the end
+    let wedge = |from: f64, to: f64| -> Result<Body> {
+        let steps = ((to - from) / length * 24.0).ceil().max(1.0) as usize;
+        let on = |run: f64| at(if (0.0..=length).contains(&run) { run } else { run.rem_euclid(length) });
+        let mut rim = vec![Vec2::new(0.0, 0.0)];
+        rim.extend((0..=steps).map(|k| flat(on(from + (to - from) * k as f64 / steps as f64))));
+        let wedge = Region2 { outer: Loop2::polygon(&rim), holes: Vec::new() };
+        Ok(extrude_planar_regions(&frame, &[wedge], -tall, tall)?)
+    };
+    // the place round the crossing `run` along
+    let turn = |run: f64| {
+        let k = course.partition_point(|c| c.0 < run).clamp(1, STEPS);
+        let (from, to) = (course[k - 1].0, course[k].0);
+        TAU * ((k - 1) as f64 + ((run - from) / (to - from).max(1e-12)).clamp(0.0, 1.0)) / STEPS as f64
+    };
+    // `piece`, of the length `from` to `to`, with its shaped ends, and whether they are shorter than they would be with room
+    let shapes = super::end_shapes(s);
+    let shaped = |piece: &Body, [from, to]: [f64; 2], ends: [End; 2]| -> Option<(Body, bool)> {
+        let room = (to - from) / ends.iter().filter(|end| **end != End::Square).count().max(1) as f64;
+        let (mut piece, mut shorter) = (piece.clone(), false);
+        for (end, tip, way) in [(ends[0], from, 1.0), (ends[1], to, -1.0)] {
+            let section = collar.section(turn(tip))?;
+            // (a taper as long as the bead stands high, a round end as its toes lie from the corner, as on a straight joint)
+            let wanted = match end {
+                End::Square => continue,
+                End::Taper => section.high()?,
+                _ => section.reach(),
+            };
+            shorter |= wanted > room;
+            let long = wanted.min(room);
+            let inner = tip + way * long;
+            // (a little past the tip, and on over a taper's foot: the ramp alone ends it there)
+            let (before, past) = (tip - way * 0.1 * long, if end == End::Taper { inner + way * 0.5 * long } else { inner });
+            let off = collar.end_off(&wedge(before.min(past), before.max(past)).ok()?, [turn(tip), turn(inner)], end)?;
+            piece = solidcraft_kernel::boolean(&piece, &off, BoolOp::Cut).ok()??;
+        }
+        Some((piece, shorter))
+    };
+    let mut words: Vec<&str> = Vec::new();
     let mut bodies = Vec::new();
     for l in laid.iter().filter(|l| !l.skip) {
-        let [from, to] = l.span.map(|f| f * length);
-        if to - from > length - TOUCH {
+        let mut span = l.span.map(|f| run_at(f * long));
+        // (a length's own end shapes, else the weld's)
+        let mut ends = [l.ends[0].unwrap_or(shapes[0]), l.ends[1].unwrap_or(shapes[1])];
+        if back {
+            span.reverse();
+            ends.reverse();
+        }
+        let [from, to] = span;
+        // (a half with its ends shaped is not whole)
+        if to - from > long - TOUCH && (half.is_none() || ends == [End::Square; 2]) {
             bodies.extend(beads.iter().cloned());
             continue;
         }
-        // a wedge out from the crossing over the length, its rim in steps shorter than a twelfth of
-        // the way round
-        let steps = ((to - from) / length * 24.0).ceil().max(1.0) as usize;
-        let mut rim = vec![Vec2::new(0.0, 0.0)];
-        rim.extend((0..=steps).map(|k| flat(at(from + (to - from) * k as f64 / steps as f64))));
-        let wedge = Region2 { outer: Loop2::polygon(&rim), holes: Vec::new() };
-        let wedge = extrude_planar_regions(&frame, &[wedge], -tall, tall)?;
+        // (a square end where the ring is parted goes on past it, to be cut off there with the half)
+        let on_past = |end: End, at_end: bool| if half.is_some() && end == End::Square && at_end { 0.1 * long } else { 0.0 };
+        let before = on_past(ends[0], from <= start + TOUCH);
+        let after = on_past(ends[1], to >= start + long - TOUCH);
+        let wedge = wedge(from - before, to + after)?;
         for bead in &beads {
-            bodies.extend(solidcraft_kernel::boolean(bead, &wedge, BoolOp::Intersect)?);
+            let Some(piece) = solidcraft_kernel::boolean(bead, &wedge, BoolOp::Intersect)? else { continue };
+            if ends == [End::Square; 2] {
+                bodies.push(piece);
+                continue;
+            }
+            // (square where the kernel cuts no shaped ones, and told)
+            let (piece, word) = match shaped(&piece, [from, to], ends) {
+                Some((piece, shorter)) => (piece, shorter.then_some(ENDS_SHORTENED)),
+                None => (piece, Some(lying::ENDS_SQUARE)),
+            };
+            words.extend(word.filter(|word| !words.contains(word)));
+            bodies.push(piece);
         }
     }
+    notices.extend(words.into_iter().map(|word| WeldNotice::Curved(word.to_owned())));
     if s.extent.is_some() {
-        notices.push(WeldNotice::PathCourse { points: course.iter().step_by(4).copied().collect() });
+        const PLACES: u32 = 36;
+        let points = match half {
+            None => course.iter().step_by(4).copied().collect(),
+            Some(_) => (0..=PLACES).map(|k| long * f64::from(k) / f64::from(PLACES)).map(|along| (along, at(run_at(along)))).collect(),
+        };
+        notices.push(WeldNotice::PathCourse { points });
     }
     if s.spans.is_some() {
         let placed = laid.iter().map(|l| {
-            let along = l.span.map(|f| f * length);
-            PlacedSection { number: l.number, ends: along.map(at), skip: l.skip, other_side: false, along }
+            let along = l.span.map(|f| f * long);
+            PlacedSection { number: l.number, ends: along.map(|along| at(run_at(along))), skip: l.skip, other_side: false, along }
         });
-        notices.push(super::sections_told([at(0.0), at(length)], placed.collect(), false));
+        notices.push(super::sections_told([0.0, long].map(|along| at(run_at(along))), placed.collect(), false));
         notices.extend(told.into_iter().map(WeldNotice::Fillet));
     } else if !told.is_empty() {
-        notices.push(WeldNotice::ExtentPastEnd { length });
+        notices.push(WeldNotice::ExtentPastEnd { length: long });
     }
     Ok(BuiltWeld { bodies, notices })
+}
+
+/// The layout of the passes the bead of `collar` is laid in, and what the user is told of it, as [`super::passes_at`] has
+/// them, its section read as between flat faces square to each other, as its legs are; `leg` the longer one asked. None for
+/// one pass.
+fn passes_laid(s: &WeldSettings, collar: &Collar, leg: f64) -> Result<Option<(Vec<u32>, Vec<WeldNotice>)>> {
+    let mut tell = Vec::new();
+    let layout = if s.passes_shown && !s.passes.is_empty() {
+        s.passes.clone()
+    } else {
+        let limits = pass_limits(s.process.as_deref(), s.position.as_deref(), true);
+        let (high, wide, area) = square_size(collar.legs, collar.bows);
+        let size = if s.passes_vertical { (wide, high, area) } else { (high, wide, area) };
+        let Some(layout) = auto_layout(true, size.0, size.1, area, leg, limits.as_ref(), s.pass_height) else {
+            return Ok(None);
+        };
+        if let (None, Some(l)) = (s.pass_height, limits) {
+            tell.push(WeldNotice::PassesByThemselves { passes: layout.iter().sum(), limit: l.fillet, table: l.table });
+        }
+        layout
+    };
+    check_layout(&layout)?;
+    if layout.iter().sum::<u32>() <= 1 {
+        return Ok(None);
+    }
+    tell.push(WeldNotice::PassLayout { layout: layout.clone() });
+    Ok(Some((layout, tell)))
 }
 
 /// Whether the picks of a fillet name two crossing bars, for the weld type the clicks mean and for

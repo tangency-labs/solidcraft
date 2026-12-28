@@ -8341,6 +8341,15 @@ impl Document {
                 pick.body = Some(new.to_string());
             }
         }
+        // and so do the parts their clicks go with (W660)
+        for s in self.welds.iter_mut().map(|w| &mut w.settings) {
+            let kept = s.picks.values_mut().flatten().filter_map(|p| p.from_edges.as_mut()).chain(&mut s.corners_from);
+            for name in kept.flat_map(|from| [&mut from.part, &mut from.beside]).flatten() {
+                if let Some(&new) = renames.get(name.as_str()) {
+                    *name = new.to_string();
+                }
+            }
+        }
         // A saved intended contact's body side follows its body, also by a placed name (`KB (K:2)`
         // becomes `KC (K:2)`), so a body that later takes the old name is not paired in its place
         // (#32248). No body has the new name yet, so a side saved under it names a body that is

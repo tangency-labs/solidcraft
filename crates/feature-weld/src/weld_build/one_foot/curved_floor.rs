@@ -8,21 +8,22 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcraft_kernel::Body;
 use solidcraft_kernel::api::Vec3;
+use solidcraft_kernel::{Body, BoolOp};
 
-use super::super::meant::not_picked_long;
+use super::super::carried::grown;
+use super::super::edge_stack::not_picked_long;
 use super::super::one_face::along;
 use super::super::{
-    BuiltWeld, GAP_SLACK, NEIGHBOUR_REACH, OFF_JOINT, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, boxes_beyond, distances, dot,
-    fillet_leg_at, holds, in_plain_words, nearest_face_of, nearest_point, on_face, openings, picked_as_saved, run_length, to_segment, vadd, vscale,
-    vsub, vunit,
+    BuiltWeld, GAP_SLACK, NEIGHBOUR_REACH, OFF_JOINT, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, across_curved_gap, arr, boxes_beyond,
+    distances, dot, far_pick, fillet_joints, fillet_leg, fillet_leg_at, holds, in_plain_words, joint_faces, joint_picks, nearest_face_of,
+    nearest_point, on_face, openings, out_of_parts, picked, picked_as_saved, plate_thickness, run_length, to_segment, vadd, vscale, vsub, vunit,
 };
-use super::{NOT_ON_FOOT, Path, laid_told, long, off, over_another, pieces_of};
+use super::{NOT_ON_FOOT, Path, laid_told, long, off, over_another, picked_again, pieces_of};
 use crate::weld::{WeldPick, WeldSettings};
-use crate::weld_fillet::FilletNotice;
+use crate::weld_fillet::{FilletNotice, FilletPick};
 use crate::weld_fillet_apart::FilletRefusal;
-use crate::weld_joints::{DEFAULT_REACH_MM, GapLimit};
+use crate::weld_joints::{DEFAULT_REACH_MM, GapLimit, max_gap};
 use crate::weld_plug::inner_point;
 
 /// How far past a foot's rim the metal beside it is looked for (mm): beside a sharp corner, and past one rounded up to 20 mm.
@@ -278,11 +279,145 @@ pub(in crate::weld_build) fn over_curved(
     Some(Ok((all, None)))
 }
 
+/// The one joint of the fillet `s` that is not between two flat faces: its picks, the joint, the standing part and the other,
+/// and the feet it stands on there. `None` for any other fillet.
+fn on_feet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(Vec<Picked>, FilletPick, [usize; 2], Vec<Foot>)> {
+    if s.weld_type != "fillet" || s.path.is_some() || s.stretch.is_some() || s.contact.is_some() {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let [pick] = fillet_joints(&line, parts).0[..] else { return None };
+    let [(a, one, _), (b, two, _)] = joint_faces(&pick, parts)?.1;
+    if a == b || (parts[a].1.planar_face(one).is_some() && parts[b].1.planar_face(two).is_some()) {
+        return None;
+    }
+    let (order, feet) = [[a, b], [b, a]].into_iter().find_map(|order| Some((order, feet(&line, order, DEFAULT_REACH_MM, parts)?)))?;
+    Some((line, pick, order, feet))
+}
+
+/// Whether the fillet `s` is laid in lengths: a From/To, or intermittent on either side.
+fn in_lengths(s: &WeldSettings) -> bool {
+    s.extent.is_some() || s.spans.is_some()
+}
+
+/// The fillet `s`, `laid` on the feet that touch the floor, where others of the same part stand off it: only what touches was
+/// laid, whichever foot was clicked, and nothing was said of the others. Now each foot clicked, across its gap where it has one,
+/// and the others told (W617). `laid` as it is for any other weld.
+pub(super) fn beside_touching(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    laid: Result<(BuiltWeld, Option<WeldPick>)>,
+) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let Some((line, pick, order, feet)) = on_feet(s, parts).filter(|(.., feet)| feet.iter().any(Foot::touches)) else { return laid };
+    let meant = meant(s, parts, order[0], &feet);
+    let near = |(k, foot): (usize, &Foot)| !foot.touches() && (meant.contains(&k) || foot.gap <= DEFAULT_REACH_MM);
+    if !feet.iter().enumerate().any(near) {
+        return laid;
+    }
+    // (over a flat floor under a round wall such a row is laid on what touches)
+    if in_lengths(s) {
+        let short = feet.iter().filter(|foot| !foot.touches() && foot.gap <= DEFAULT_REACH_MM);
+        let told: Vec<WeldNotice> = short.map(|foot| super::short_told(foot.gap, long(&foot.under))).collect();
+        return laid.map(|(mut built, start)| {
+            tell(&mut built.notices, told);
+            (built, start)
+        });
+    }
+    let touched = meant.iter().any(|&k| feet[k].touches());
+    let (mut all, start) = if touched { laid? } else { (BuiltWeld { bodies: Vec::new(), notices: Vec::new() }, None) };
+    let far = !s.all_around && (s.both_sides || s.side == "other");
+    let one = WeldSettings { both_sides: false, side: "arrow".into(), ..s.clone() };
+    let behind = if far { far_pick(&pick, parts).and_then(|far| joint_picks(&far, parts)).map(Vec::from) } else { None };
+    let front = (s.both_sides || !far).then_some(line);
+    let mut whole = true;
+    for line in front.into_iter().chain(behind) {
+        match across_curved_gap(&one, parts, order, &line) {
+            Some(Ok((built, _))) => {
+                all.bodies.extend(built.bodies);
+                tell(&mut all.notices, built.notices);
+            }
+            Some(Err(why)) if all.bodies.is_empty() => return Err(why),
+            Some(Err(why)) => {
+                whole = false;
+                tell(&mut all.notices, [bare_told(&why)]);
+            }
+            None => whole = false,
+        }
+    }
+    if all.bodies.is_empty() {
+        return Err(NOT_ON_FOOT);
+    }
+    all.bodies = out_of_parts(std::mem::take(&mut all.bodies), parts);
+    // (its length: the feet that touch and the ones laid beside them; not known where one of those has no bead)
+    let off_too = meant.iter().any(|&k| !feet[k].touches());
+    if touched && off_too && !s.all_around {
+        all.notices.retain(|n| !of_the_path(n));
+        let refused = |n: &WeldNotice| matches!(n, WeldNotice::Curved(words) if words.starts_with(BARE));
+        if whole && !all.notices.iter().any(refused) {
+            let welded = feet.iter().enumerate().filter(|(k, foot)| foot.touches() || meant.contains(k)).map(|(_, foot)| long(&foot.under));
+            let welded: Vec<f64> = welded.collect();
+            let sides = if s.both_sides { 2 } else { 1 };
+            all.notices.extend((0..sides).map(|_| laid_told(1, welded.len(), welded.iter().sum())));
+        }
+    }
+    Ok((all, start))
+}
+
 /// The words before the reason why a foot clicked has no bead.
 const BARE: &str = "A foot clicked carries no bead:";
 
 fn bare_told(why: &WeldBuildRefusal) -> WeldNotice {
     WeldNotice::Curved(format!("{BARE} {}", in_plain_words(why)))
+}
+
+/// A fillet's settings and parts with every foot carried on to its curved floor ([`row_over_curved`]), and what is told of it.
+pub(in crate::weld_build) struct Row {
+    pub(in crate::weld_build) asked: WeldSettings,
+    pub(in crate::weld_build) told: Vec<WeldNotice>,
+    bodies: Vec<Body>,
+}
+
+impl Row {
+    /// The parts, named as `parts`.
+    pub(in crate::weld_build) fn parts<'a>(&'a self, parts: &[(&'a str, &Body)]) -> Vec<(&'a str, &'a Body)> {
+        parts.iter().zip(&self.bodies).map(|(&(name, _), body)| (name, body)).collect()
+    }
+}
+
+/// The fillet `s` in lengths on a part that stands on several feet over a curved floor, one of them or all a gap off it: those
+/// carried on to it, for the builder only, so that one row runs on past the openings as on parts that touch (W305). Its legs grow by
+/// the widest gap where the standard asks it. A foot past the gap allowed is left out and told. `None` for any other weld.
+pub(in crate::weld_build) fn row_over_curved(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Row> {
+    if !in_lengths(s) || s.all_around {
+        return None;
+    }
+    let (_, pick, [part, floor], feet) = on_feet(s, parts)?;
+    // (a round wall over a flat floor is closed up by its own builder)
+    let flat = |&(on, face, _): &(usize, usize, [f64; 3])| on == floor && parts[on].1.planar_face(face).is_some();
+    if joint_faces(&pick, parts)?.1.iter().any(flat) {
+        return None;
+    }
+    let thick = [part, floor].iter().filter_map(|&i| plate_thickness(parts[i].1)).reduce(f64::min);
+    let limit = max_gap(s, thick)?;
+    let (within, past): (Vec<&Foot>, Vec<&Foot>) = feet.iter().partition(|foot| foot.gap <= limit.mm + GAP_SLACK);
+    let apart: Vec<&Foot> = within.iter().copied().filter(|foot| !foot.touches()).collect();
+    if within.len() < 2 || apart.is_empty() {
+        return None;
+    }
+    let body = parts[part].1;
+    let on: Vec<Vec3> = apart.iter().map(|foot| inner_point(body, foot.face).map(Vec3::from)).collect::<Option<_>>()?;
+    // (as far as a fillet may bridge, less what then lies in the floor)
+    let down = solidcraft_kernel::offset_faces(body, &on, limit.mm + 1.0).ok()?;
+    let down = solidcraft_kernel::boolean(&down, parts[floor].1, BoolOp::Cut).ok().flatten()?;
+    let mut asked = s.clone();
+    for pick in asked.picks.values_mut().flatten().filter(|pick| pick.body.as_deref() == Some(parts[part].0)) {
+        *pick = picked_again(&down, pick, limit.mm + 1.0)?;
+    }
+    let gaps = apart.iter().fold([f64::INFINITY, 0.0], |[least, most], foot| [foot.gap.min(least), foot.gap.max(most)]);
+    let mut told: Vec<WeldNotice> = grown(&mut asked, gaps, thick.unwrap_or(f64::INFINITY), fillet_leg(s)?).into_iter().collect();
+    tell(&mut told, past.iter().filter(|foot| foot.gap <= NEIGHBOUR_REACH).map(|foot| super::short_told(foot.gap, long(&foot.under))));
+    let bodies = parts.iter().enumerate().map(|(i, &(_, body))| if i == part { down.clone() } else { body.clone() }).collect();
+    Some(Row { asked, told, bodies })
 }
 
 /// The joint the flat face `p`, clicked at `at`, makes with a curved floor that its foot touches or stands no further off than a fillet

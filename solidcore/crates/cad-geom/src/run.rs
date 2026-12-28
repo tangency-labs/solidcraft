@@ -316,6 +316,32 @@ pub fn across(run: [[f64; 3]; 2], air: [f64; 3]) -> Option<[f64; 3]> {
     normalized(cross(sub(run[1], run[0]), air))
 }
 
+/// Whether the run `other` lies beside `run` inside its overlap: along more than `tol` of it, and
+/// no farther across it (square to `run` and to `air`) than the parts reach into each other there
+/// (`gap`, the run's gap at its two ends, negative where they overlap). False for a run whose
+/// parts do not overlap at both its ends.
+#[must_use]
+pub fn in_overlap(
+    run: [[f64; 3]; 2],
+    gap: [f64; 2],
+    air: [f64; 3],
+    other: [[f64; 3]; 2],
+    tol: f64,
+) -> bool {
+    let way = sub(run[1], run[0]);
+    let (Some(along), Some(side)) = (normalized(way), across(run, air)) else {
+        return false;
+    };
+    let depth = (-gap[0]).min(-gap[1]);
+    let [s, e] = other.map(|p| dot(sub(p, run[0]), along));
+    let shared = s.max(e).min(dot(way, along)) - s.min(e).max(0.0);
+    depth > tol
+        && shared > tol
+        && other
+            .iter()
+            .all(|&p| dot(sub(p, run[0]), side).abs() <= depth + tol)
+}
+
 /// `runs` (each its two ends) joined end to end where one ends within `tol` of where another
 /// starts or ends: each chain as `(run, reversed)` in order along it, `reversed` when the run is
 /// walked from its second end to its first. Every run is in exactly one chain, the chains in the
@@ -371,30 +397,6 @@ pub fn joined(runs: &[[[f64; 3]; 2]], tol: f64) -> Vec<Vec<(usize, bool)>> {
     out
 }
 
-/// Whether `other` lies along `run` for more than `tol` of its length, no farther beside it than the two parts
-/// of `run` are sunk into each other all along (`gap`, below 0, at its two ends). `air`: the way out of the corner.
-#[must_use]
-pub fn in_overlap(
-    run: [[f64; 3]; 2],
-    gap: [f64; 2],
-    air: [f64; 3],
-    other: [[f64; 3]; 2],
-    tol: f64,
-) -> bool {
-    let way = sub(run[1], run[0]);
-    let (Some(along), Some(side)) = (normalized(way), across(run, air)) else {
-        return false;
-    };
-    let depth = (-gap[0]).min(-gap[1]);
-    let [s, e] = other.map(|p| dot(sub(p, run[0]), along));
-    let shared = s.max(e).min(dot(way, along)) - s.min(e).max(0.0);
-    depth > tol
-        && shared > tol
-        && other
-            .iter()
-            .all(|&p| dot(sub(p, run[0]), side).abs() <= depth + tol)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,6 +439,24 @@ mod tests {
 
     fn close(got: f64, want: f64) {
         assert!((got - want).abs() < 1e-9, "{got} against {want}");
+    }
+
+    /// Two sheets 2 thick at y 58 to 60 and 60 to 62: the run along the far edge y 58 overlaps 4,
+    /// and the joint at y 60 lies in it, also where only a piece of it does. A run past its end,
+    /// one 5 off, one square to it, and one beside a run that only touches do not.
+    #[test]
+    fn a_run_between_two_far_edges_lies_in_their_overlap() {
+        let run = |x: [f64; 2], y: f64| [[x[0], y, 12.0], [x[1], y, 12.0]];
+        let far = run([0.0, 100.0], 58.0);
+        let inside = |gap: f64, other| in_overlap(far, [gap; 2], [0.0, 0.0, 1.0], other, 1e-6);
+        assert!(inside(-4.0, run([0.0, 100.0], 60.0)));
+        assert!(inside(-4.0, run([90.0, 30.0], 60.0)));
+        assert!(!inside(-4.0, run([100.0, 200.0], 60.0)));
+        assert!(!inside(-4.0, run([0.0, 100.0], 63.0)));
+        assert!(!inside(-4.0, [[0.0, 58.0, 12.0], [0.0, 60.0, 12.0]]));
+        assert!(!inside(0.0, run([0.0, 100.0], 58.0)));
+        // a tab 3 thick pressed 0.3 into its slot: its other side is a joint of its own
+        assert!(!inside(-0.3, run([0.0, 100.0], 61.0)));
     }
 
     /// The face the run lies over is z = 0; the corner opens at α between it and a face rising

@@ -305,7 +305,6 @@ fn a_weld_laid_in_passes_by_itself_lists_its_passes() {
     assert_eq!((&weld["passes"], &weld["layer_count"], &weld["pass_total"]), (&json!([1, 2]), &json!(2), &json!(3)), "{list}");
 }
 
-/// A weld on the other side only is one side and one row, named `other`, with its own deposit.
 #[test]
 fn a_weld_on_the_other_side_alone_is_one_other_row() {
     let mut s = Session::default();

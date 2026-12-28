@@ -5,6 +5,7 @@
 //! the bead turns round the bend's end, from the one run's section to the other's, whatever their sizes
 //! (runs that meet go over smoothly, AlexanderMech 24 Dec): one body.
 
+use super::sized;
 use cad_geom::bend_end::{BendEnd, CornerSection, EndSection};
 use cad_geom::det::DetMath;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
@@ -87,6 +88,11 @@ fn heel(parts: &[(&str, &Body)], part: usize, g: usize, ends: [P3; 2], m: P3) ->
         face_at(parts, floor).filter(|(other, ..)| *other != part)?;
         Some(Heel { joint: FilletPick::Faces([on_bend, floor]), away, radius, inside })
     })
+}
+
+/// Whether one of `joints` is at the foot of a bent sheet that lies on a bend, which all around goes round.
+pub(super) fn lies_on_one(joints: &[FilletPick], parts: &[(&str, &Body)]) -> bool {
+    joints.iter().any(|joint| foot(joint, parts).is_some())
 }
 
 /// The foot of the joint `pick`, where a heel lies along one of its edges. `None` for any other joint, a
@@ -187,7 +193,7 @@ impl Foot {
 /// bead of it does not build (a bead a side then, as for any foot that is not closed).
 /// shortcut: whole beads with plain toes on the arrow side; upgrade when lengths or blended toes are
 /// asked for round a bend's heel.
-pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Option<BuiltWeld> {
+pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Option<std::result::Result<BuiltWeld, WeldNotice>> {
     if !s.all_around || s.side == "other" || s.blend_toes || s.spans.is_some() || s.extent.is_some() || s.stretch.is_some() {
         return None;
     }
@@ -204,6 +210,9 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
     let arrow = WeldSettings { both_sides: false, side: "arrow".to_owned(), ..s.clone() };
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
     let (mut open, mut bare) = (0, 0);
+    let leg = fillet_leg(s)?;
+    // (the share of the size asked that each row and each side alone is laid at)
+    let mut shares: Vec<f64> = Vec::new();
     for foot in &feet {
         let mut bodies = Vec::new();
         // the corners between upright sides are the kernel's; a side alone, and the heels, are prisms
@@ -216,6 +225,7 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
             }
             // (the kernel refuses such a row on some sheets, an angle's three sides: the foot's own bead then)
             let got = wrapped(&arrow, parts, level, &row).or_else(|| super::foot::upright(&arrow, parts, &row, level))?;
+            shares.push(sized::share_told(&got.notices));
             bodies.extend(got.bodies);
             built.notices.extend(got.notices);
         }
@@ -230,12 +240,19 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
         if got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. })) {
             return None;
         }
+        shares.push(sized::share_told(&got.notices));
         bodies.extend(got.bodies);
         built.notices.extend(got.notices);
-        let (bodies, left) = joined(foot, bodies, fillet_leg(s)?);
+        // (a side's end is looked for inside the smallest bead: at the leg asked, that place may lie past a sheet's edge)
+        let (bodies, left) = joined(foot, bodies, shares.iter().copied().fold(1.0, f64::min) * leg);
         built.bodies.extend(bodies);
         open += left;
         bare += foot.sides.iter().filter(|(_, side)| matches!(side, Side::Bare)).count();
+    }
+    if let Some(told) = sized::on_some(shares, leg)
+        && !built.notices.contains(&told)
+    {
+        built.notices.push(told);
     }
     // (one length for the whole weld; a course is one bead's, and they are joined)
     let length: f64 = built.notices.iter().filter_map(|n| if let WeldNotice::PathLength { length } = n { Some(*length) } else { None }).sum();
@@ -252,9 +269,13 @@ pub(super) fn around(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) ->
     if s.both_sides {
         built.notices.push(WeldNotice::OtherSideNotBuilt { why: super::NO_INSIDE.to_owned() });
     }
-    Some(built)
+    Some(Ok(built))
 }
 
+/// A run as [`WeldNotice::RunSizes`] names it: the picks of its `joint`, and the `share` of the size asked it has.
+pub(super) fn run_of(joint: &FilletPick, share: f64, parts: &[(&str, &Body)]) -> Option<(Vec<WeldPick>, f64)> {
+    Some((face_picks(std::slice::from_ref(joint), parts)?, share))
+}
 /// The faces of each of `joints`, as picks.
 pub(super) fn face_picks(joints: &[FilletPick], parts: &[(&str, &Body)]) -> Option<Vec<WeldPick>> {
     let mut picks = Vec::new();

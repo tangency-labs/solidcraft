@@ -276,6 +276,50 @@ pub(super) fn as_one_part<'p>(s: &WeldSettings, parts: &[(&'p str, &Body)]) -> O
     Some((parts[a].0, asked, one))
 }
 
+/// The fillet `s` on two faces of `one` ([`as_one_part`], called `name`) with its legs longer by the gap at the corner, and what
+/// the user is told: how far a face ends short of the other one's plane, where that is past what the standard takes untold. `None`
+/// where it is not, and past the standard's limit, where the legs stay as asked.
+/// shortcut: not for a corner picked by its edges; upgrade when one is asked for across such a gap.
+pub(super) fn over_its_gap(s: &WeldSettings, name: &str, one: &Body) -> Option<(WeldSettings, super::WeldNotice)> {
+    let line = picked(s, "line", &[(name, one)]).ok()?;
+    let [a, b] = line[..] else { return None };
+    if a.edge || b.edge {
+        return None;
+    }
+    let (na, nb) = (normal(one, a.index)?, normal(one, b.index)?);
+    let edges = one.edge_faces_and_points();
+    // how far face `f` reaches along `u`
+    let reach = |f: usize, u: P3| {
+        let of_face = edges.iter().filter(|(fs, _)| fs.contains(&(f as u32))).flat_map(|(_, ps)| ps);
+        of_face.map(|v| dot([v.x, v.y, v.z], u)).fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], t| [lo.min(t), hi.max(t)])
+    };
+    let gap = (reach(a.index, nb)[0] - dot(b.at?, nb)).max(reach(b.index, na)[0] - dot(a.at?, na));
+    // how thick the sheet is, and whether the face is its end
+    let sheet = |p: &Picked, n: P3, other: P3| -> Option<(f64, bool)> {
+        let [lo, hi] = reach(p.index, vunit(vsub(other, vscale(n, dot(other, n))))?);
+        let into = vscale(n, -1.0);
+        let behind = one.face_hits_by_ray(vadd(p.at?, vscale(into, TOUCH)), into).ok()?.first()?.distance + TOUCH;
+        Some(((hi - lo).min(behind), hi - lo < behind))
+    };
+    let ((ta, end_a), (tb, end_b)) = (sheet(&a, na, nb)?, sheet(&b, nb, na)?);
+    let corner = Family::of(&s.symbol_standard) == Family::Aws && end_a && end_b && ta.max(tb) <= AWS_SHEET_CORNER_MAX;
+    let asked = super::fillet_leg(s)?;
+    let sizes = Sizes { t: ta.min(tb), a: super::fillet_throat(s), reach: Some(asked), corner, ..Sizes::default() };
+    let band = s.tolerance(Joint::Fillet, Deviation::Gap, sizes, super::level(s))?;
+    if gap <= band.silent.max(TOUCH) + super::GAP_SLACK || band.refused_past.is_some_and(|past| gap > past + super::GAP_SLACK) {
+        return None;
+    }
+    let mut grown = s.clone();
+    let half = ((1.0 - dot(na, nb)) / 2.0).max(0.0).sqrt();
+    for (key, more) in [("z", gap), ("z1", gap), ("z2", gap), ("a", gap * half)] {
+        if let Some(size) = grown.size.get_mut(key) {
+            *size += more;
+        }
+    }
+    let told = FilletNotice::Gap { smallest: gap, largest: gap, band: band.silent, standard: band.source, asked, legs: asked + gap };
+    Some((grown, super::WeldNotice::FilletApart(told)))
+}
+
 /// Whether the two groove picks of `s` on `one` ([`as_one_part`]) name two sheets' square-cut ends round an
 /// open corner, neither end reaching past the other's. A bevelled end is a groove's.
 pub(super) fn open_corner(s: &WeldSettings, one: &Body) -> bool {

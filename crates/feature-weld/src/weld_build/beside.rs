@@ -544,6 +544,12 @@ fn over_pieces(parts: &[(&str, &Body)], pair: [[f64; 3]; 2]) -> Option<Vec<Stret
     Some(all)
 }
 
+/// The pieces of the face under the wall at the joint `pair` ([`over_pieces`]), each picked beside the wall.
+pub(super) fn pieces_under(parts: &[(&str, &Body)], pair: [[f64; 3]; 2]) -> Option<Vec<Picked>> {
+    let all = over_pieces(parts, pair).filter(|all| all.len() > 1)?;
+    Some(all.into_iter().map(|t| t.pair[1]).collect())
+}
+
 /// The joints of each of `sides`, round a foot and its wall first, on every piece of the face under it.
 pub(super) fn on_each_piece<'a>(parts: &[(&str, &Body)], sides: impl IntoIterator<Item = &'a FilletPick>) -> Vec<FilletPick> {
     let under = |side: &FilletPick| if let FilletPick::Faces(pair) = side { over_pieces(parts, *pair).unwrap_or_default() } else { Vec::new() };

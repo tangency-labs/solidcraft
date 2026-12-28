@@ -259,3 +259,50 @@ pub(super) fn heels_clicked(line: &[Picked], parts: &[(&str, &Body)]) -> [Vec<He
         once
     })
 }
+
+/// Whether `p` is a bend lying along another part, or an edge that stands for one: a fillet, not the butt weld a
+/// round face looking at a part over a gap reads as (B37-U3). Not a box section's rounded corner: a flare
+/// groove, a butt weld (W420).
+pub(super) fn names_heel(p: &Picked, parts: &[(&str, &Body)]) -> bool {
+    if p.edge {
+        return beside_edge(p, parts).is_some();
+    }
+    p.at.and_then(|at| lying(p.part, p.index, at, parts, &[])).is_some_and(|l| l.tangent) && !of_a_section(parts[p.part].1, p.index)
+}
+
+/// Whether the skin round `bend` closes on itself, flats and rounds along one axis: a box section's or a rounded
+/// bar's, where a folded sheet's ends at the sheet's edges.
+/// shortcut: a section with a slot cut along it or a split wall reads as a folded sheet; walk round the cut if
+/// a click on such a corner should propose the flare.
+fn of_a_section(body: &Body, bend: usize) -> bool {
+    let Some(axis) = axis_of(body, bend) else { return false };
+    let edges = body.edge_faces_and_points();
+    let mut skin = vec![bend];
+    let mut next = 0;
+    while let Some(&f) = skin.get(next) {
+        next += 1;
+        let along_it = match axis_of(body, f) {
+            Some(other) => dot(other, axis).abs() > 1.0 - 1e-6,
+            None => body.face_plane_normal(f).ok().flatten().is_some_and(|n| dot(n.value, axis).abs() < 1e-6),
+        };
+        if !along_it {
+            return false;
+        }
+        for (faces, points) in edges.iter().filter(|(faces, _)| faces.contains(&(f as u32))) {
+            let Some(last) = points.len().checked_sub(1) else { continue };
+            let middle = vscale(vadd(point(points[last / 2]), point(points[points.len() / 2])), 0.5);
+            let looks = |g: usize| body.face_normal_at(g, middle.into()).ok().flatten().map(point);
+            for g in faces.iter().map(|&g| g as usize).filter(|&g| g != f) {
+                let smooth = looks(f).zip(looks(g)).is_some_and(|(n, m)| dot(n, m) > 0.999);
+                // (smooth along its length, and not round its ends: a block with every edge rounded is no section)
+                if smooth != along(points, axis).is_some() {
+                    return false;
+                }
+                if smooth && !skin.contains(&g) {
+                    skin.push(g);
+                }
+            }
+        }
+    }
+    true
+}

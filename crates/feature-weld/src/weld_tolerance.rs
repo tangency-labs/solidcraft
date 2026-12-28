@@ -167,6 +167,8 @@ const ISO_10042_GAP: &str = "ISO 10042:2018 Table 1 row 3.2 (617)";
 const AWS_GAP: &str = "AWS D1.1:2025 7.21.1 (2000: 5.22.1)";
 /// AWS D1.1 7.21.1's 1/16 in (1.6 mm): a fillet's root opening up to it needs no larger leg.
 const AWS_FILLET_GAP_SILENT: f64 = 1.6;
+/// The thickest sheet (mm) of [`AWS_SHEET_CORNER_GAP`]: 11 gauge (D1.3 Table D.1).
+pub(crate) const AWS_SHEET_CORNER_MAX: f64 = 3.04;
 /// AWS D1.1 7.21.1's 3/16 in [5 mm]: the most root opening a fillet may have.
 const AWS_FILLET_GAP_MAX: f64 = 5.0;
 const ISO_5817_CONVEXITY: &str = "ISO 5817:2023 Table 1 row 1.10 (503)";
@@ -243,6 +245,7 @@ fn fillet_gap_iso(aluminium: bool, level: Level, t: f64, a: f64) -> f64 {
 pub fn throat_of_legs([z1, z2]: [f64; 2]) -> f64 {
     z1.min(z2) / std::f64::consts::SQRT_2
 }
+
 /// ISO 5817 row 1.10 (excessive convexity of a fillet, 503) at `level`, for a face `b` wide;
 /// ISO 10042 row 1.12 for `aluminium`: 1.5 mm in place of 1 mm, level D 0.3 b.
 fn convexity_iso(aluminium: bool, level: Level, b: f64) -> f64 {

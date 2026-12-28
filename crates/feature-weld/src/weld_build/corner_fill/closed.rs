@@ -262,3 +262,30 @@ fn mitred(bends: &[Carried]) -> Option<Body> {
     let all = rest.iter().try_fold(on(first)?, |all, c| op(&all, &on(c)?, BoolOp::Union))?;
     bends.iter().try_fold(all, |corner, c| op(&corner, &within(c, c.arm.radii[1], far, false)?, BoolOp::Intersect))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::super::arms_on;
+    use super::*;
+    use crate::weld_build::tests::bent_three_ways;
+    use crate::weld_motion_tests::block;
+
+    /// The box of `a_corner_three_bends_meet_at_is_filled_as_if_not_cut_f112`, cut out 1 past its bends of 5 / 6: 76.57
+    /// mm3 with the ball between them, 82.22 (integrated on a grid) with none made, and that is told.
+    #[test]
+    fn a_corner_whose_ball_is_refused_is_the_bends_carried_on_and_told_f112() {
+        let tray = bent_three_ways(6.0, &block([-1.0; 3], [7.0; 3]));
+        let edges = tray.edge_faces_and_points();
+        let k = 6.0 - 5.5 * std::f64::consts::FRAC_1_SQRT_2;
+        let arm = |at: P3| arms_on(&tray, &edges, tray.nearest_face(at.into()).unwrap().1).pop().unwrap();
+        let [p, q, g] = [[7.0, k, k], [k, 7.0, k], [k, k, 7.0]].map(arm);
+        let check = |made: Option<(Body, f64, bool)>, refused: bool, want: f64| {
+            let (fill, _, told) = made.unwrap();
+            let volume = fill.volume_at(1e-9).unwrap();
+            assert!(told == refused && (volume - want).abs() < 0.002 * want, "{volume}, want {want}; told {told}");
+        };
+        check(filled(&tray, &edges, [&p, &q, &g], Layer::Whole, |_| None), true, 82.22);
+        check(filled(&tray, &edges, [&p, &q, &g], Layer::Whole, rounded), false, 76.566);
+    }
+}

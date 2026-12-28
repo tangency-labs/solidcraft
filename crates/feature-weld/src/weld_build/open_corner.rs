@@ -4,7 +4,10 @@
 
 use solidcraft_kernel::{Body, PointClass};
 
-use super::{FilletPick, OFF_JOINT, Picked, TOUCH, box_beyond, dot, joint_faces, on_face, vadd, vscale, vsub, vunit};
+use super::{
+    DEFAULT_REACH_MM, FilletPick, OFF_JOINT, Picked, TOUCH, box_beyond, dot, faces_meet, joint_faces, on_face, picked, vadd, vscale, vsub, vunit,
+};
+use crate::weld::{WeldPick, WeldSettings};
 
 type P3 = [f64; 3];
 
@@ -108,4 +111,102 @@ pub(super) fn behind(pick: &FilletPick, parts: &[(&str, &Body)]) -> Option<Fille
     let (pair, on) = joint_faces(pick, parts)?;
     let [a, b] = other_corner(on.map(|(part, face, _)| (part, face)), vscale(vadd(pair[0], pair[1]), 0.5), parts, TOUCH)?;
     Some(FilletPick::Faces([a.at?, b.at?]))
+}
+
+/// `s` with its line picks swapped for the two faces `on`.
+fn on_faces(s: &WeldSettings, on: [Picked; 2], parts: &[(&str, &Body)]) -> WeldSettings {
+    let pick = |p: Picked| WeldPick {
+        point: None,
+        edge: None,
+        face: p.at,
+        body: Some(parts[p.part].0.to_owned()),
+        index: Some(p.index),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let mut moved = s.clone();
+    let line = moved.picks.entry("line".to_owned()).or_default();
+    line.retain(|p| p.point.is_some());
+    line.extend(on.map(pick));
+    moved
+}
+
+/// The other side of a fillet on the two faces of an open corner whose plates do not touch, as a weld of
+/// its own (by its edges: [`by_end_edges`]). `None` where they touch ([`behind`]), and for a weld in lengths, which
+/// that builder has not.
+pub(super) fn across_a_gap(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
+    if s.weld_type != "fillet" || s.all_around || s.spans.is_some() || s.extent.is_some() {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let [a, b] = line[..] else { return None };
+    if a.edge || b.edge {
+        return None;
+    }
+    let (faces, click) = ([(a.part, a.index), (b.part, b.index)], vscale(vadd(a.at?, b.at?), 0.5));
+    if other_corner(faces, click, parts, TOUCH).is_some() {
+        return None;
+    }
+    let mut far = on_faces(s, other_corner(faces, click, parts, DEFAULT_REACH_MM)?, parts);
+    (far.both_sides, far.side) = (false, "arrow".to_owned());
+    Some(far)
+}
+
+/// A fillet clicked on the outer edges or the outer faces of two plates at an open corner, as picked on
+/// their ends, whose corner it fills. `None` for every other weld.
+pub(super) fn by_outer_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
+    if s.weld_type != "fillet" {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let [a, b] = line[..] else { return None };
+    let (p, q) = (a.at?, b.at?);
+    if a.part == b.part || a.edge != b.edge {
+        return None;
+    }
+    let ends: Vec<[usize; 2]> = if a.edge {
+        let faces = |p: &Picked| parts[p.part].1.edge_faces_and_points().get(p.index).map_or(Vec::new(), |(faces, _)| faces.clone());
+        let of_b = faces(&b);
+        faces(&a).into_iter().flat_map(|f| of_b.iter().map(move |&g| [f as usize, g as usize])).collect()
+    } else {
+        if faces_meet((&a, p), (&b, q), parts).is_some() {
+            return None;
+        }
+        // the ends across the nearest two edges the faces have beside each other
+        let theirs = sides(parts[b.part].1, b.index);
+        let mut nearest: Option<(f64, [usize; 2])> = None;
+        for x in sides(parts[a.part].1, a.index) {
+            for y in theirs.iter().filter(|y| beside(&x, y).is_some()) {
+                let by = off(vsub(y.on, x.on), x.along);
+                if nearest.is_none_or(|(d, _)| dot(by, by) < d) {
+                    nearest = Some((dot(by, by), [x.face, y.face]));
+                }
+            }
+        }
+        nearest.map(|(_, ends)| ends).into_iter().collect()
+    };
+    // (an edge the ends share with the plates' insides is the inside corner's own)
+    let inside = |p: &Picked, inner: usize| {
+        if p.edge {
+            parts[p.part].1.edge_faces_and_points().get(p.index).is_some_and(|(faces, _)| faces.iter().any(|&f| f as usize == inner))
+        } else {
+            p.index == inner
+        }
+    };
+    let click = vscale(vadd(p, q), 0.5);
+    let mut found = ends.into_iter().filter_map(|[f, g]| {
+        let faces = [(a.part, f), (b.part, g)];
+        let [x, y] = other_corner(faces, click, parts, DEFAULT_REACH_MM)?;
+        if inside(&a, x.index) || inside(&b, y.index) {
+            return None;
+        }
+        // (back from the insides: the ends, each picked beside the joint)
+        other_corner([(a.part, x.index), (b.part, y.index)], click, parts, DEFAULT_REACH_MM).filter(|on| on[0].index == f && on[1].index == g)
+    });
+    let on = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some(on_faces(s, on, parts))
 }

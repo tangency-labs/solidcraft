@@ -39,6 +39,22 @@ pub(super) fn straight_runs(bodies: [&Body; 2], root: [f64; 3], along: [f64; 3],
     stretches([(bodies[0], a), (bodies[1], b)], Some(ends), LEAST)
 }
 
+/// How far off a joint between two parts the kernel asks whether an opening cuts it (mm): twice its fit
+/// tolerance (its `joint_cut`), nearer than [`BESIDE`].
+const ASKED_OFF: f64 = 0.02;
+
+/// [`straight_runs`] as the kernel's proof of a bead sees the joint: every opening that would refuse it.
+pub(crate) fn straight_runs_proved(
+    bodies: [&Body; 2],
+    root: [f64; 3],
+    along: [f64; 3],
+    ways: [[f64; 3]; 2],
+    ends: [f64; 2],
+) -> Option<Vec<[f64; 2]>> {
+    let [a, b] = ways.map(|way| Track::Straight { root, along, way, off: ASKED_OFF });
+    stretches_within([(bodies[0], a), (bodies[1], b)], Some(ends), ASKED_OFF, HAIR)
+}
+
 /// The arcs of `ring`, as angles from its `y`, that its flat part and its round one (`bodies`, in that
 /// order) both lie beside; one from an angle to itself a turn on where nothing opens it. And the slits
 /// ([`is_slit`]) the arcs run on over.

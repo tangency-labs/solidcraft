@@ -5,7 +5,7 @@
 
 use super::{
     BuiltWeld, MOST_JOINTS_ALONE, Picked, Result, TOUCH, WeldBuildRefusal, WeldNotice, arr, as_face_picks, boxes_beyond, build_any, corners, cross,
-    distance_within, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, openings, other_kinds, picked, vunit,
+    distance_within, faces_meet, fillet_joints, gapped, in_plain_words, joint_faces, joint_picks, lying, openings, other_kinds, picked, vunit, walls,
 };
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::{FilletPick, FilletRefusal};
@@ -28,6 +28,10 @@ pub(super) fn mended(
     if s.weld_type != "fillet" || s.all_around || s.stretch.is_some() || whole.as_ref().is_ok_and(|(built, _)| done(built)) {
         return whole;
     }
+    // (one bead over the notched corners its runs turn at stays one, at the size that fits: F7)
+    if whole.as_ref().is_ok_and(|(built, _)| built.bodies.len() == 1) && walls::turns_corners(s, parts) {
+        return whole;
+    }
     // (lengths that all lie over an opening of the joint: on a piece of it alone they would lie elsewhere)
     if matches!(&whole, Err(WeldBuildRefusal::Fillet(why)) if openings::over_opening(why)) {
         return whole;
@@ -37,7 +41,7 @@ pub(super) fn mended(
     if let Ok((built, _)) = &whole
         // (only picks that name nothing left out, or a joint too narrow for the size: told as such)
         && ((!reduced(built) && skipped(built) <= unread + nameless)
-            || built.notices.iter().any(|n| matches!(n, WeldNotice::JointsTooNarrow { .. })))
+            || built.notices.iter().any(|n| matches!(n, WeldNotice::JointsTooNarrow { fits, .. } if fits.is_none_or(|fits| fits > 0.0))))
     {
         return whole;
     }
@@ -47,9 +51,13 @@ pub(super) fn mended(
         Err(why) => matches!(why, WeldBuildRefusal::TooLarge { .. } | WeldBuildRefusal::LegTooLarge { .. }),
     };
     let mut made: Vec<(BuiltWeld, Option<WeldPick>)> = Vec::new();
-    let (mut left_out, mut why) = (unread + nameless, Vec::new());
+    let (mut left_out, mut bare, mut why) = (unread + nameless, 0, Vec::new());
     for (k, joint) in joints.iter().enumerate() {
         let Some(joint) = joint else { continue };
+        if lying::bare(joint, parts) {
+            bare += 1;
+            continue;
+        }
         match build_any(joint, parts, None, curved) {
             Ok((mut built, start)) => {
                 built.bodies = built.bodies.into_iter().flat_map(lumps).collect();
@@ -77,7 +85,10 @@ pub(super) fn mended(
         Ok(whole) if adding => whole,
         _ => (BuiltWeld { bodies: Vec::new(), notices: Vec::new() }, None),
     };
-    built.notices.retain(|n| !matches!(n, WeldNotice::PicksSkipped { .. }));
+    built.notices.retain(|n| !matches!(n, WeldNotice::PicksSkipped { .. } | WeldNotice::JointsTooNarrow { .. }));
+    if bare > 0 {
+        built.notices.push(WeldNotice::JointsTooNarrow { count: bare, fits: Some(0.0) });
+    }
     let mut open = false;
     for (mut one, own_start) in made {
         if adding && laid(&one.bodies, &built.bodies) {
@@ -228,6 +239,67 @@ fn gusset([a, b]: [&Picked; 2], p: &Picked, parts: &[(&str, &Body)]) -> Option<b
         return None;
     }
     Some(level)
+}
+
+/// What the user is told of the weld `s` where a part picked with two others is read as a gusset and the joint of those
+/// two is left out, though he may have meant it ([`behind`]): the third plate of a box corner, set in from the ends of
+/// both, looks the same, and so does a box's divider. `None` for every other weld.
+pub(super) fn level_told(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldNotice> {
+    if !matches!(s.weld_type.as_str(), "fillet" | "tack") || s.path.is_some() || s.contact.is_some() || s.stretch.is_some() {
+        return None;
+    }
+    let line = picked(s, "line", parts).ok()?;
+    let mut faces: Vec<(&Picked, [f64; 3])> = Vec::new();
+    for p in line.iter().filter(|p| !p.edge) {
+        if let Some(at) = p.at.filter(|_| !faces.iter().any(|(q, _)| (q.part, q.index) == (p.part, p.index))) {
+            faces.push((p, at));
+        }
+    }
+    let meets = |i: usize, j: usize| {
+        let (one, other) = (faces[i], faces[j]);
+        faces_meet(one, other, parts).is_some() || !super::faces_across(one.0, one.1, &[other], parts).is_empty()
+    };
+    let mut level = Vec::new();
+    for (i, &a) in faces.iter().enumerate() {
+        for (j, &b) in faces.iter().enumerate().skip(i + 1).filter(|(_, b)| beside(a.0, b.0, parts)) {
+            let third = (0..faces.len()).find(|&k| behind(&faces, [i, j], k, &meets, parts) == Some(true));
+            level.extend(third.map(|k| (a, b, faces[k].0)));
+        }
+    }
+    if level.is_empty() {
+        return None;
+    }
+    // (told only where the joint is left out: not where an edge picked names it as well)
+    let across = gapped::found(s, parts).map(|(_, across)| across);
+    let mut laid: Vec<[Picked; 2]> = fillet_joints(&line, parts).0.iter().filter_map(|joint| joint_picks(joint, parts)).collect();
+    laid.extend(across.iter().flatten().map(|(pair, _)| *pair));
+    let on = |pair: &[Picked; 2], q: &Picked| pair.iter().any(|p| (p.part, p.index) == (q.part, q.index));
+    level.retain(|&(a, b, _)| {
+        !laid.iter().any(|pair| on(pair, a.0) && on(pair, b.0))
+            && (faces_meet(a, b, parts).is_some()
+                || super::pieces::lap(a.0, b.0, parts).is_some()
+                || (across.is_some() && gapped::across(s, &[*a.0, *b.0], parts).is_some()))
+    });
+    let name = |p: &Picked| parts.get(p.part).map_or("", |(name, _)| *name);
+    let pairs: Vec<String> = level.iter().map(|(a, b, _)| format!("{} to {}", name(a.0), name(b.0))).collect();
+    let mut thirds: Vec<&str> = level.iter().map(|(_, _, p)| name(p)).collect();
+    thirds.sort_unstable();
+    thirds.dedup();
+    match &level[..] {
+        [] => None,
+        [(a, b, p)] => {
+            let [a, b, p] = [a.0, b.0, *p].map(name);
+            Some(WeldNotice::Curved(format!(
+                "1 of the joints, {a} to {b}, was left out: {p} is read as a gusset between them. To weld it too, pick the faces of {a} and {b} alone."
+            )))
+        }
+        _ => Some(WeldNotice::Curved(format!(
+            "{} of the joints, {}, were left out: {} is read as a gusset between the two parts of each. To weld them too, pick the two faces of each alone.",
+            level.len(),
+            pairs.join(" and "),
+            thirds.join(" or ")
+        ))),
+    }
 }
 
 /// Whether the corner of the flat faces `pair` runs on past the part of `other` at both of its ends.

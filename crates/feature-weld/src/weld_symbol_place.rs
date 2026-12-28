@@ -219,6 +219,10 @@ fn middle_piece(path: &[[f64; 3]]) -> Option<[[f64; 3]; 2]> {
 
 /// [`weld_tie`] without the prepared member.
 fn joint_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Option<Tie>> {
+    // partial penetration in a corner's cutout lies on the side clicked: the arrow points from there (w611)
+    if let Some((at, way)) = crate::weld_build::clicked_from(settings, parts) {
+        return Ok(Tie::new([at, at], way));
+    }
     let saved = || {
         let point = settings.picks.get(POINT_GROUP).into_iter().flatten().find_map(saved_point);
         let other = || settings.picks.iter().filter(|(group, _)| group.as_str() != POINT_GROUP).flat_map(|(_, p)| p).find_map(saved_point);

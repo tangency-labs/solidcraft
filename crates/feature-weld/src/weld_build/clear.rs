@@ -7,9 +7,15 @@
 //! bead has no face in it, so the bead lies wholly inside or wholly outside that part, and one point
 //! says which.
 
+use std::sync::OnceLock;
+
+use cad_geom::UnitVec3;
 use cad_geom::det::DetMath;
+use solidcraft_geom::bspline::CurveN;
 use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, PointClass, face_surface};
+use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Surface};
+use solidcraft_kernel::{Body, EdgeCurve, EdgeCurveKind, FaceSurface, PointClass, face_surface};
+use solidcraft_weld_curved::slack;
 
 use super::{arr, cross, dot, vadd, vscale, vsub, vunit};
 
@@ -18,6 +24,9 @@ type P3 = [f64; 3];
 /// How far two surfaces that only touch may read past each other (mm): the rounding of their
 /// numbers, a hundredth of the weld tools' 0.01 mm.
 const SLACK: f64 = 1e-4;
+/// How near (mm) the lines read along a part's edges run to them, where a bead is told clear of the
+/// part face by face ([`Patch`]): a tenth of the weld tools' 0.01 mm.
+const FINE: f64 = 1e-3;
 
 /// A circle, or the arc of one an edge runs along: its centre, its axis (the edge turns
 /// counter-clockwise about it), radius and angle, and the way to its start.
@@ -87,6 +96,14 @@ impl Line {
     fn off(&self, p: P3) -> f64 {
         let w = self.across(p);
         dot(w, w).sqrt()
+    }
+
+    /// The way out from the axis to where `points` come nearest it: to those within `near` of the
+    /// nearest. `None` for a point on the axis.
+    fn towards(&self, points: &[P3], near: f64) -> Option<P3> {
+        let nearest = points.iter().map(|&p| self.off(p)).fold(f64::INFINITY, f64::min);
+        let close = points.iter().filter(|&&p| self.off(p) <= nearest + near).filter_map(|&p| vunit(self.across(p)));
+        vunit(close.fold([0.0; 3], vadd))
     }
 
     /// Whether the axis through `p` along `way` is this one.
@@ -181,12 +198,123 @@ impl<'b> Skin<'b> {
     }
 }
 
+/// A flat or round face of a part. It runs in straight lines from edge to edge, so all of it lies
+/// between the points of its edges.
+struct Patch {
+    surface: FaceSurface,
+    rim: Vec<P3>,
+    /// The box of `rim`: its low corner and its high one.
+    room: [P3; 2],
+}
+
+impl Patch {
+    /// The faces of `part`: each flat or round one, and one that runs straight along one way in strips
+    /// ([`Patch::strips`]); `None` where it has another or an edge is not read.
+    fn all(part: &Body) -> Option<Vec<Self>> {
+        let (edges, mut lines) = (part.edge_faces_and_points(), part.edge_polylines(FINE).ok()?);
+        if edges.len() != lines.len() || lines.iter().any(Vec::is_empty) {
+            return None;
+        }
+        // (a polyline is halved only where its middle lies off it: an S whose middle does not is one line there)
+        for (e, line) in lines.iter_mut().enumerate() {
+            if !matches!(part.edge_curve_kind(e), EdgeCurveKind::Line | EdgeCurveKind::Circle { .. }) {
+                let run = [Run::of(part, e)?];
+                *line = stations(&run, FINE)?.into_iter().map(|t| run[0].curve.point(t)).collect::<Option<_>>()?;
+            }
+        }
+        let mut rims: Vec<Vec<P3>> = vec![Vec::new(); part.face_count()];
+        for ((on, _), line) in edges.iter().zip(&lines) {
+            for &f in on {
+                rims.get_mut(f as usize)?.extend(line.iter().map(|&p| arr(p)));
+            }
+        }
+        let mut all = Vec::with_capacity(rims.len());
+        for (f, rim) in rims.into_iter().enumerate() {
+            match face_surface(part, f) {
+                Some(surface @ (FaceSurface::Plane { .. } | FaceSurface::Cylinder { .. })) if !rim.is_empty() => {
+                    all.push(Self { surface, room: room_of(&rim), rim });
+                }
+                None => {
+                    let own = (0..edges.len()).filter(|&e| edges[e].0.contains(&(f as u32)));
+                    all.extend(Self::strips(part, f, &own.map(|e| lines[e].as_slice()).collect::<Vec<_>>())?);
+                }
+                Some(_) => return None,
+            }
+        }
+        Some(all)
+    }
+
+    /// Face `f` of `part`, neither flat nor round, in flat strips from one point of its edges `own` (the points along each)
+    /// to the next, where it is proved to run straight along a straight edge of it (a web's side along a curve); `None` for any other.
+    fn strips(part: &Body, f: usize, own: &[&[Vec3]]) -> Option<Vec<Self>> {
+        // (by its points, not its label: a swept wall's straight edge may be held as a spline. The proof is the kernel's)
+        let mut ways = own.iter().filter_map(|line| if let [p, q] = **line { vunit(vsub(arr(q), arr(p))) } else { None });
+        let way = ways.find(|&way| part.face_straying(f, way).ok().flatten().is_some_and(|by| by <= SLACK))?;
+        let levels: Vec<f64> = own.iter().flat_map(|line| line.iter()).map(|&p| dot(arr(p), way)).collect();
+        let (lo, hi) = (levels.iter().copied().fold(f64::INFINITY, f64::min), levels.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let at = |p: P3, level: f64| vadd(p, vscale(way, level - dot(p, way)));
+        let strip = |two: &[Vec3]| {
+            let (p, q) = (arr(two[0]), arr(two[1]));
+            let normal = UnitVec3::new(vunit(cross(way, vsub(q, p)))?.into())?;
+            let rim = vec![at(p, lo), at(p, hi), at(q, lo), at(q, hi)];
+            Some(Self { surface: FaceSurface::Plane { normal, point: p.into() }, room: room_of(&rim), rim })
+        };
+        // (none from an edge along the way: the edges it ends on have that place)
+        Some(own.iter().flat_map(|line| line.windows(2)).filter_map(strip).collect())
+    }
+
+    /// The way square to the face where `points` come nearest it.
+    fn way(&self, points: &[P3], near: f64) -> Option<P3> {
+        match self.surface {
+            FaceSurface::Plane { normal, .. } => Some(arr(normal.vec())),
+            FaceSurface::Cylinder { origin, axis, .. } => Line { at: arr(origin), way: arr(axis.vec()) }.towards(points, near),
+            _ => None,
+        }
+    }
+
+    /// Whether `points` lie within the cylinder the face is round (a bore's hollow), but for a dip of
+    /// `slack` that leaves their `middle` within it.
+    fn round_them(&self, points: &[P3], middle: P3, slack: f64) -> bool {
+        let FaceSurface::Cylinder { origin, axis, radius } = self.surface else { return false };
+        let line = Line { at: arr(origin), way: arr(axis.vec()) };
+        line.off(middle) <= radius && points.iter().all(|&p| line.off(p) <= radius + slack)
+    }
+}
+
+/// The box of `points`: its low corner and its high one.
+fn room_of(points: &[P3]) -> [P3; 2] {
+    points.iter().fold([[f64::INFINITY; 3], [f64::NEG_INFINITY; 3]], |[lo, hi], p| {
+        [std::array::from_fn(|k| lo[k].min(p[k])), std::array::from_fn(|k| hi[k].max(p[k]))]
+    })
+}
+
+/// Whether no face of `faces` comes between `points`, but for a dip of `slack` that leaves their
+/// `middle` clear: each face lies behind a plane they are all in front of, or is round them. What of
+/// the space between the points is left by those planes and rounds bulges nowhere inwards, so it lies
+/// all in the part or all out of it, as `middle` does.
+fn off_faces(faces: &[Patch], points: &[P3], middle: P3, slack: f64) -> bool {
+    let [lo, hi] = room_of(points);
+    let near: Vec<&Patch> = faces.iter().filter(|f| (0..3).all(|k| f.room[0][k] - FINE <= hi[k] && f.room[1][k] + FINE >= lo[k])).collect();
+    let ways: Vec<P3> = near.iter().filter_map(|f| f.way(points, 2.0 * slack)).flat_map(|w| [w, vscale(w, -1.0)]).collect();
+    near.iter().all(|f| {
+        f.round_them(points, middle, slack)
+            || ways.iter().any(|&w| {
+                let level = f.rim.iter().map(|&p| dot(p, w)).fold(f64::NEG_INFINITY, f64::max) + FINE;
+                dot(middle, w) >= level && points.iter().all(|&p| dot(p, w) >= level - slack)
+            })
+    })
+}
+
 /// The planes and the round skins the whole of a part lies under, for a bead whose own faces are not
 /// flat or round (a curved bead's are ruled between fitted curves): it is proved clear of the part cell
-/// by cell, each cell with the whole part behind one plane (W205).
+/// by cell, each cell with the whole part behind one plane (W205), or with no face of the part in it and
+/// itself out of the part (W654: over a tube's rounded corner, in a hole or a cope).
 pub(super) struct Under {
     planes: Vec<(P3, f64)>,
     rounds: Vec<(Line, f64)>,
+    part: Body,
+    /// Its faces, read the first time a cell has them on more than one side.
+    faces: OnceLock<Option<Vec<Patch>>>,
 }
 
 impl Under {
@@ -234,26 +362,45 @@ impl Under {
                 _ => {}
             }
         }
-        Some(Self { planes, rounds })
+        Some(Self { planes, rounds, part: part.clone(), faces: OnceLock::new() })
     }
 
     /// Whether a bead that lies in `cells` (each the corners of a piece of it) shares nothing with the
-    /// part: each cell has the whole part behind one plane, a face's or one that touches its round skin.
-    /// `slack`: how far (mm) a corner may read behind that plane.
+    /// part: each cell has the whole part behind one plane, a face's or one that touches its round skin,
+    /// or is told out of it face by face ([`Under::outside`]).
+    /// `slack`: how far (mm) a corner may read behind such a plane.
     pub(super) fn clear_of(&self, cells: &[Vec<Vec3>], slack: f64) -> bool {
-        !cells.is_empty() && cells.iter().all(|cell| self.out_of(cell, slack))
+        let left = cells.iter().filter(|cell| !self.out_of(cell, slack));
+        let left: Vec<Vec<P3>> = left.map(|cell| cell.iter().map(|&p| arr(p)).collect()).collect();
+        !cells.is_empty() && (left.is_empty() || self.outside(&left, slack))
+    }
+
+    /// Whether each of `cells` lies out of the part: no face of it comes into the cell, and the cell's
+    /// middle is outside. The kernel is asked about one middle of each run of cells with no face
+    /// between their middles (it takes a quarter of a millisecond a point).
+    fn outside(&self, cells: &[Vec<P3>], slack: f64) -> bool {
+        let Some(faces) = self.faces.get_or_init(|| Patch::all(&self.part)) else { return false };
+        let mut asked: Vec<Vec3> = Vec::new();
+        let mut last: Option<P3> = None;
+        for cell in cells {
+            let middle = vscale(cell.iter().fold([0.0; 3], |sum, &p| vadd(sum, p)), 1.0 / cell.len().max(1) as f64);
+            if !off_faces(faces, cell, middle, slack) {
+                return false;
+            }
+            if last.is_none_or(|from| !off_faces(faces, &[from, middle], vscale(vadd(from, middle), 0.5), 0.0)) {
+                asked.push(middle.into());
+            }
+            last = Some(middle);
+        }
+        self.part.classify_points(&asked).is_ok_and(|classes| classes.iter().all(|class| *class == PointClass::Outside))
     }
 
     fn out_of(&self, cell: &[Vec3], slack: f64) -> bool {
         self.planes.iter().any(|(n, level)| cell.iter().all(|p| dot(arr(*p), *n) >= level - slack))
             || self.rounds.iter().any(|(line, radius)| {
-                let across: Vec<P3> = cell.iter().map(|p| line.across(arr(*p))).collect();
-                let far = |w: &P3| dot(*w, *w).sqrt();
+                let cell: Vec<P3> = cell.iter().map(|p| arr(*p)).collect();
                 // touching the skin under the cell's nearest corners
-                let nearest = across.iter().map(far).fold(f64::INFINITY, f64::min);
-                let near = across.iter().filter(|w| far(w) <= nearest + 2.0 * slack).filter_map(|w| vunit(*w));
-                let Some(out) = vunit(near.fold([0.0; 3], vadd)) else { return false };
-                across.iter().all(|w| dot(*w, out) >= radius - slack)
+                line.towards(&cell, 2.0 * slack).is_some_and(|out| cell.iter().all(|&p| dot(line.across(p), out) >= radius - slack))
             })
     }
 }
@@ -261,7 +408,171 @@ impl Under {
 /// Whether `bead` is proved to share no volume with `part`; `false` where that is not proved.
 pub(super) fn clear(bead: &Body, part: &Body) -> bool {
     let _span = solidcraft_profile::span("weld", "bead_clear");
-    proved(bead, part).unwrap_or(false)
+    proved(bead, part).or_else(|| along_a_curve(bead, part)).unwrap_or(false)
+}
+
+/// The most points a curved edge is read at ([`stations`]).
+const MOST_POINTS: usize = 4096;
+
+/// What runs along a bead: an edge, or a row of the control points of a face's net (each with its weight).
+enum Along {
+    Edge(EdgeCurve),
+    Row(CurveN<4>),
+}
+
+impl Along {
+    fn interval(&self) -> [f64; 2] {
+        match self {
+            Self::Edge(curve) => curve.interval(),
+            Self::Row(row) => [row.knots.first(), row.knots.last()].map(|t| t.copied().unwrap_or(f64::NAN)),
+        }
+    }
+
+    fn point(&self, t: f64) -> Option<Vec3> {
+        match self {
+            Self::Edge(curve) => curve.point(t),
+            Self::Row(row) => row.eval(t).map(|([x, y, z, w], _)| Vec3::new(x / w, y / w, z / w)),
+        }
+    }
+}
+
+/// A curved edge or a row: its curve, and the parameters where it goes over from one formula to the next.
+struct Run {
+    curve: Along,
+    knots: Vec<f64>,
+}
+
+impl Run {
+    fn of(body: &Body, edge: usize) -> Option<Self> {
+        Some(Self { curve: Along::Edge(body.edge_curve(edge)?), knots: knots(body.edge_exact(edge)?.parameters()) })
+    }
+
+    /// The rows of face `f` of `body`, where its net runs along `sides` from the one to the other (a bead's convex or concave face): the
+    /// face's points at a parameter lie within its rows' there, no weight being negative. `None` for any other face.
+    fn rows(body: &Body, f: usize, sides: [&Self; 2]) -> Option<Vec<Self>> {
+        let exact = body.face_exact(f)?;
+        let Surface::RationalSpline { u_knots, v_knots, homogeneous } = exact.form.unwrap_or(exact.surface) else { return None };
+        if !homogeneous.iter().flatten().all(|h| h[3] > 0.0) {
+            return None;
+        }
+        // (the kernel turns a face over by exchanging its u and v: the joint may run along either)
+        let turned = (0..homogeneous.first()?.len()).map(|j| homogeneous.iter().map(|at| at.get(j).copied()).collect());
+        let turned = turned.collect::<Option<Vec<Vec<[f64; 4]>>>>()?;
+        [(v_knots, homogeneous), (u_knots, turned)].into_iter().find_map(|(knots, net)| {
+            let degree = knots.len().checked_sub(net.first()?.len() + 1)?;
+            let row = |ctrl| Self { curve: Along::Row(CurveN { degree, knots: knots.clone(), ctrl }), knots: knots.clone() };
+            let rows: Vec<Self> = net.into_iter().map(row).collect();
+            let on = |row: &Self, side: &Self| {
+                knots.windows(2).flat_map(|k| [k[0], 0.5 * (k[0] + k[1])]).all(|t| match (row.curve.point(t), side.curve.point(t)) {
+                    (Some(p), Some(q)) => {
+                        let by = vsub(arr(p), arr(q));
+                        dot(by, by).sqrt() <= SLACK
+                    }
+                    _ => false,
+                })
+            };
+            let ([a, b], first, last) = (sides, rows.first()?, rows.last()?);
+            ((on(first, a) && on(last, b)) || (on(first, b) && on(last, a))).then_some(rows)
+        })
+    }
+
+    /// Whether the edge runs along the line from its point at `a` to the one at `b`, by its points a quarter, half and three quarters
+    /// of the way, each within half of `off`: a cubic that is within that at the three is within `off` all along (a row's too, whose
+    /// weight hardly changes on the way).
+    fn straight(&self, a: f64, b: f64, off: f64) -> Option<bool> {
+        let at = |t: f64| self.curve.point(t).map(arr);
+        let (p, q) = (at(a)?, at(b)?);
+        for s in [0.25, 0.5, 0.75] {
+            let by = vsub(at(a + s * (b - a))?, vadd(p, vscale(vsub(q, p), s)));
+            if !(dot(by, by).sqrt() <= 0.5 * off) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
+/// The parameters at which `curve` goes over from one formula to the next.
+fn knots(curve: &RecordCurve) -> Vec<f64> {
+    match curve {
+        RecordCurve::Spline { knots, .. } | RecordCurve::RationalSpline { knots, .. } => knots.clone(),
+        RecordCurve::Polyline { points } => (0..points.len()).map(|k| k as f64).collect(),
+        // (it runs on its leader's parameter)
+        RecordCurve::SurfaceIntersection { leader, .. } => knots(leader),
+        RecordCurve::Line { .. } | RecordCurve::Circle { .. } | RecordCurve::Ellipse { .. } => Vec::new(),
+    }
+}
+
+/// The parameters between which each of `runs`, edges over one interval, runs straight to within `off` ([`Run::straight`]): their
+/// ends, every knot, and halves between those as needed.
+fn stations(runs: &[Run], off: f64) -> Option<Vec<f64>> {
+    let [from, to] = runs.first()?.curve.interval();
+    // (the nearest last)
+    let mut ahead: Vec<f64> = runs.iter().flat_map(|run| &run.knots).copied().filter(|t| *t > from && *t < to).collect();
+    ahead.push(to);
+    ahead.sort_by(|a, b| b.total_cmp(a));
+    ahead.dedup();
+    let mut done = vec![from];
+    while let (Some(&a), Some(&b)) = (done.last(), ahead.last()) {
+        if done.len() + ahead.len() > MOST_POINTS {
+            return None;
+        }
+        if runs.iter().map(|run| run.straight(a, b, off)).collect::<Option<Vec<_>>>()?.contains(&false) {
+            ahead.push(0.5 * (a + b));
+        } else {
+            done.push(b);
+            ahead.pop();
+        }
+    }
+    Some(done)
+}
+
+/// [`proved`] for a fillet along one curved edge, square at both ends, against a part whose faces run straight one way (a web
+/// along a curve): cell by cell, as a curved bead is ([`Under::clear_of`]). `None` for any other bead: the kernel's along one joint
+/// has two flat ends of three edges and three edges from the one to the other, at one place along the joint for one parameter.
+fn along_a_curve(bead: &Body, part: &Body) -> Option<bool> {
+    let edges = bead.edge_faces_and_points();
+    let sides = |f: usize| edges.iter().filter(|(on, _)| on.contains(&(f as u32))).count();
+    let caps: Vec<u32> = (0..bead.face_count()).filter(|&f| sides(f) == 3 && bead.planar_face(f).is_some()).map(|f| f as u32).collect();
+    let along: Vec<usize> = (0..edges.len()).filter(|&e| !edges[e].0.iter().any(|f| caps.contains(f))).collect();
+    if (bead.face_count(), caps.len(), along.len()) != (5, 2, 3) {
+        return None;
+    }
+    let mut runs: Vec<Run> = along.iter().map(|&e| Run::of(bead, e)).collect::<Option<_>>()?;
+    // (a convex or concave side lies within its rows; a side that is not flat is asked below whether it runs straight across)
+    let (across, mut round) = ([(0, 1), (1, 2), (2, 0)], Vec::new());
+    for (i, j) in across {
+        let f = *edges[along[i]].0.iter().find(|f| edges[along[j]].0.contains(f))? as usize;
+        if let Some(rows) = Run::rows(bead, f, [&runs[i], &runs[j]]) {
+            runs.extend(rows);
+        } else if bead.planar_face(f).is_none() {
+            round.push((i, j, f));
+        }
+    }
+    let [from, to] = runs.first()?.curve.interval();
+    if !runs.iter().map(|run| run.curve.interval()).all(|[a, b]| (a - from).abs().max((b - to).abs()) <= 1e-9 * (to - from)) {
+        return None;
+    }
+    // the bead's three corners at `t`, and its rows' points
+    let corners = |t: f64| runs.iter().map(|run| run.curve.point(t).map(arr)).collect::<Option<Vec<P3>>>();
+    let long = |v: P3| dot(v, v).sqrt();
+    let first = corners(from)?;
+    let slack = slack(across.iter().map(|&(i, j)| long(vsub(first[j], first[i]))).fold(f64::INFINITY, f64::min));
+    let read: Vec<Vec<P3>> = stations(&runs, 0.25 * slack)?.into_iter().map(corners).collect::<Option<_>>()?;
+    // (straight from corner to corner: the side runs straight along the way from the one to the other, the same way at every station)
+    let straight = |&(i, j, f): &(usize, usize, usize)| {
+        let way = vunit(vsub(first[j], first[i]))?;
+        let by = bead.face_straying(f, way).ok()??;
+        let aside = |s: &Vec<P3>| long(cross(vsub(s[j], s[i]), way));
+        Some(by <= SLACK && read.iter().all(|s| aside(s) <= slack))
+    };
+    if !round.iter().all(|side| straight(side) == Some(true)) {
+        return None;
+    }
+    let cells: Vec<Vec<Vec3>> = read.windows(2).map(|two| two.iter().flatten().map(|&p| p.into()).collect()).collect();
+    let under = Under { planes: Vec::new(), rounds: Vec::new(), part: part.clone(), faces: OnceLock::new() };
+    // (with the bow under twice `slack` in all, which is still no hundredth of the bead)
+    Some(under.clear_of(&cells, 1.5 * slack))
 }
 
 fn proved(bead: &Body, part: &Body) -> Option<bool> {

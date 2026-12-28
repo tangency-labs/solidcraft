@@ -6,7 +6,7 @@
 use cad_geom::track::{self, Track};
 use solidcraft_kernel::{Body, EdgeCurveKind};
 
-use super::{TOUCH, arr, direct, dot, vsub};
+use super::{DEFAULT_REACH_MM, TOUCH, arr, direct, dot, vsub};
 
 /// How far off its nearest place to the corner a face is asked whether it lies there (mm).
 const BESIDE: f64 = 2.0 * TOUCH;
@@ -123,4 +123,26 @@ pub(super) fn shared(sides: &[Side; 2], root: [f64; 3], along: [f64; 3], ends: [
     let both = a.iter().flat_map(|p| b.iter().map(move |q| [p[0].max(q[0]), p[1].min(q[1])]));
     let runs: Vec<[f64; 2]> = both.filter(|[from, to]| to - from > LEAST).collect();
     (!runs.is_empty()).then_some(runs)
+}
+
+/// Whether the flat `faces` of two parts (each its part, its face and a point of it) face each other across a
+/// slit at their corner: one ends there at a wall turned squarely to the other, a gap of touching or
+/// more off it (a tab in its slot, a web's foot over its plate). The parts may touch elsewhere, at the
+/// tab's shoulders: the joint is the gap builder's, no groove for a fillet to lie over.
+pub(super) fn across_a_slit(parts: &[(&str, &Body)], faces: [(usize, usize, [f64; 3]); 2]) -> bool {
+    let normal = |i: usize, f: usize| parts[i].1.face_plane_normal(f).ok().flatten().map(|n| n.value);
+    let [a, b] = faces;
+    [(a, b), (b, a)].into_iter().any(|((part, face, _), (other, over, at))| {
+        let (Some(n), Some(m), Ok(own)) = (normal(part, face), normal(other, over), u32::try_from(face)) else { return false };
+        let body = parts[part].1;
+        // (in front of the other face, no farther than joints are looked for)
+        let beside = |p: [f64; 3]| (TOUCH..=DEFAULT_REACH_MM).contains(&dot(vsub(p, at), m));
+        let turned = |f: u32| f != own && normal(part, f as usize).is_some_and(|k| dot(k, m) < -0.999);
+        // (an edge along the corner, not one across it)
+        dot(n, m).abs() < 0.999
+            && body
+                .edge_faces_and_points()
+                .iter()
+                .any(|(fs, points)| fs.contains(&own) && fs.iter().any(|&f| turned(f)) && points.len() > 1 && points.iter().all(|p| beside(arr(*p))))
+    })
 }

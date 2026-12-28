@@ -4,7 +4,10 @@
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface};
 
 use super::bowed::prism;
-use super::{ALIKE, Arm, Carried, Edges, P3, SAME, Side, TOUCH, along_sheet, arr, cross, dot, points_of, vadd, vscale, vsub, vunit};
+use super::{
+    ALIKE, Arm, Carried, Edges, P3, SAME, Side, TOUCH, all_arms, along_sheet, arr, base_of, cross, dot, near_round, points_of, vadd, vscale, vsub,
+    vunit,
+};
 
 /// A face looks along a bend, and is a wall's end, from this cosine on: 60 degrees and less aslant.
 const END: f64 = 0.5;
@@ -117,4 +120,20 @@ impl WallCut {
             None => Some(fill.clone()),
         }
     }
+}
+
+/// Where the walls of `body` start that end on the faces `ends` at one corner: a point there and the way down to the
+/// bend, for each. `None` for walls that stand on no two bends of one base.
+pub(in crate::weld_build) fn wall_feet(body: &Body, ends: [usize; 2]) -> Option<[(P3, P3); 2]> {
+    let edges = body.edge_faces_and_points();
+    if !near_round(body, &edges, &ends) {
+        return None;
+    }
+    let arms = all_arms(body, &edges);
+    let on = |f: usize| arms.iter().filter(move |arm| arm.faces.contains(&f));
+    let foot = |arm: &Arm, base: usize| Some((arm.origin, vscale(away_from_bend(arm, 1 - base)?, -1.0)));
+    on(ends[0]).flat_map(|p| on(ends[1]).map(move |q| (p, q))).find_map(|(p, q)| {
+        let [i, j] = base_of(p, q)?;
+        Some([foot(p, i)?, foot(q, j)?])
+    })
 }

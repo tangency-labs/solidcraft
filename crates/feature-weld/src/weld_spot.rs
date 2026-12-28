@@ -207,6 +207,15 @@ type Result<T> = std::result::Result<T, SpotRefusal>;
 fn fit_words(fits: &Option<f64>) -> String {
     fits.map(|f| format!("; at most {f} fits")).unwrap_or_default()
 }
+/// `v` cut down to a whole number of `parts` of 1, never up: a size said to fit does.
+pub fn cut_down(v: f64, parts: f64) -> f64 {
+    // (a millionth of a part: 7.8 worked out as 7.7999999999 is 7.8)
+    (v * parts + 1e-6).floor() / parts
+}
+/// A size in a refusal's words: to 0.01 mm, not a float's every digit.
+pub(crate) fn hundredth(v: &f64) -> f64 {
+    cut_down(*v, 100.0)
+}
 
 fn bad<T>(why: &'static str) -> Result<T> {
     Err(SpotRefusal::Invalid(why))

@@ -264,6 +264,20 @@ mod weld_tests {
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([60.0, 30.0]))).is_none());
         doc.welds[0].settings.extent = Some([100.0, 10.0]);
         assert!(place_taken(&doc.welds, &fillet(7.0, &|s| s.extent = Some([105.0, 200.0]))).is_some());
+        // the same faces, each time with the part welded to there: at another bearer it is another weld (W728); one that does
+        // not say which (an older design) may be there
+        doc.welds[0].settings.extent = None;
+        let at = |part: &'static str| {
+            fillet(7.0, &|s| {
+                for p in s.picks.values_mut().flatten() {
+                    p.from_edges = Some(crate::weld::FromEdges { beside: Some(part.into()), ..Default::default() });
+                }
+            })
+        };
+        assert!(place_taken(&doc.welds, &at("Near")).is_some());
+        doc.welds[0].settings = at("Near");
+        assert!(place_taken(&doc.welds, &at("Near")).is_some());
+        assert!(place_taken(&doc.welds, &at("Far")).is_none());
         // spots on one face at two points are two spots
         let spot = |x: f64| {
             let mut s = WeldSettings { weld_type: "spot".into(), ..WeldSettings::default() };

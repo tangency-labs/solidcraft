@@ -547,6 +547,26 @@ pub(crate) fn find_sunk_joints(parts: [&Body; 2], reach: f64, depth: f64) -> Res
     }
     Ok(without_far_edges(found, tol))
 }
+
+/// `found` less the flush joints read between the far edges of two sheets: thinner together than
+/// the reach, their outer faces, turned away from each other, read as an overlap as deep as both
+/// sheets beside the joint they really have (the same two flush faces, nearer each other). Kept, a
+/// weld with a pick on each sheet laid the same bead twice (B23-6, B40-1).
+fn without_far_edges(found: Vec<FoundJoint>, tol: f64) -> Vec<FoundJoint> {
+    let apart = |j: &FoundJoint| j.gap[0].abs().max(j.gap[1].abs());
+    let beside = |j: &FoundJoint, k: &FoundJoint| match (&j.arc, &k.arc) {
+        (None, None) => run::in_overlap(j.path, j.gap, j.air, k.path, tol),
+        // (round a bend the gap is the same all along)
+        (Some(a), Some(b)) => a.centre.iter().zip(&b.centre).all(|(p, q)| (p - q).abs() <= tol) && (a.radius - b.radius).abs() <= tol - j.gap[0],
+        _ => false,
+    };
+    let far = |j: &FoundJoint| {
+        j.kind == JointKind::Flush && found.iter().any(|k| k.kind == JointKind::Flush && k.faces == j.faces && apart(k) < apart(j) && beside(j, k))
+    };
+    let keep: Vec<bool> = found.iter().map(|j| !far(j)).collect();
+    found.into_iter().zip(keep).filter_map(|(j, keep)| keep.then_some(j)).collect()
+}
+
 /// Inside corner `joint` as the two parts make it, where its edge lies below the face it was found
 /// on. The kernel finds a corner by the faces' planes within the reach, so an edge on one side of a
 /// thin part is found on the face of its far side as well (two 5 mm bars mitred, a 2 mm lap):

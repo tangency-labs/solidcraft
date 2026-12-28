@@ -18,6 +18,7 @@
 mod halves;
 mod kept;
 mod pieces;
+use halves::halves;
 pub use kept::tie_points;
 
 use std::collections::BTreeMap;
@@ -86,7 +87,7 @@ pub fn follow_weld(settings: &WeldSettings, parts: &[&ModelBody]) -> FollowedWel
 /// [`follow_weld`], and the pick (as saved) whose face, edge or part was not found, when one was
 /// not.
 fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Option<Box<WeldPick>>) {
-    let (mut now, lost) = match follow_picks_dropping(settings, parts, true) {
+    let (mut now, lost, cut) = match follow_picks_dropping(settings, parts, true) {
         Ok(now) => now,
         Err((status, pick)) => return (FollowedWeld { settings: settings.clone(), status, built: None }, Some(pick)),
     };
@@ -102,6 +103,9 @@ fn follow(settings: &WeldSettings, parts: &[&ModelBody]) -> (FollowedWeld, Optio
         Ok(mut built) => {
             if let Some(why) = lost.first() {
                 built.notices.push(WeldNotice::JointsLost { count: lost.len(), why: why.clone() });
+            }
+            if cut > 0 {
+                built.notices.push(WeldNotice::ClickCutOff { count: cut });
             }
             FollowedWeld { settings: saved, status: WeldStatus::Built, built: Some(built) }
         }
@@ -342,14 +346,17 @@ fn sides_of_pieces(was: &WeldSettings, now: &mut WeldSettings) {
 /// [`follow_picks_from`]; with `drop`, a pick that is lost is left out where each pick of its
 /// group is a joint of its own (a fillet's edges, all of them edges, a spot's points, a plug's holes, a stud's
 /// rings) and another of the group is found (WW1: a frame member deleted lost the whole weld,
-/// the corners that still fit too): why each was lost, the rest followed.
+/// the corners that still fit too): why each was lost, the rest followed. Last, how many of the places clicked were
+/// cut off since ([`WeldNotice::ClickCutOff`]).
 fn follow_picks_dropping(
     settings: &WeldSettings,
     parts: &[&ModelBody],
     drop: bool,
-) -> Result<(WeldSettings, Vec<String>), (WeldStatus, Box<WeldPick>)> {
+) -> Result<(WeldSettings, Vec<String>, usize), (WeldStatus, Box<WeldPick>)> {
     let mut now = settings.clone();
     let mut lost = Vec::new();
+    let mut cut = kept::follow_corners(&mut now, parts);
+    let joined = halves(settings, parts);
     let kind_of = now.weld_type.clone();
     let seam = kind_of == "seam";
     for (kind, picks) in &mut now.picks {
@@ -364,14 +371,20 @@ fn follow_picks_dropping(
         let alone = drop && picks.len() > 1 && own;
         let mut kept = Vec::with_capacity(picks.len());
         let mut first = None;
-        for (mut pick, found) in on_pieces(&kind_of, kind, places, std::mem::take(picks), parts) {
+        let asked = std::mem::take(picks);
+        for (mut pick, found) in on_pieces(&kind_of, kind, places, asked, parts) {
             if found {
                 kept.push(pick);
                 continue;
             }
             let saved = pick.clone();
             match follow_pick(&mut pick, places, parts) {
-                Ok(_) => kept.push(pick),
+                Ok(off) => {
+                    // (on another half of a part cut in two since, which the weld goes on over: not cut off)
+                    let there = kind != "start" && halves::on_another(&joined, &saved, parts);
+                    cut += usize::from(off && !there);
+                    kept.push(pick);
+                }
                 Err(WeldStatus::Lost(why)) if alone => {
                     lost.push(why.clone());
                     if first.is_none() {
@@ -389,16 +402,19 @@ fn follow_picks_dropping(
         }
         *picks = kept;
     }
-    Ok((now, lost))
+    Ok((now, lost, cut))
 }
 
-/// `picks`, the group `kind` of a weld of type `weld_type`, each where its part has taken its click since
-/// ([`kept::carried`]), and on the pieces their edges and faces are in where no metal was taken (`true`: found already);
-/// a start or a backing face is one face. A fillet's picks and `places` stay to be found one by one.
+/// `picks`, the group `kind` of a weld of type `weld_type`, on the pieces their edges and faces are in since
+/// they were picked (`true`: found already): a fillet's on every one its joint runs along; any other's where no
+/// metal was taken; a start or a backing face is one face. `places` stay to be found one by one. Each click goes
+/// where its part has moved it first ([`kept::carried`]), one on a part joined into another on that one ([`kept::on_joined`]).
 fn on_pieces(weld_type: &str, kind: &str, places: bool, picks: Vec<WeldPick>, parts: &[&ModelBody]) -> Vec<(WeldPick, bool)> {
-    let picks: Vec<WeldPick> = picks.into_iter().map(|pick| kept::carried(pick, parts)).collect();
-    if places || (weld_type == "fillet" && kind == "line") {
-        picks.into_iter().map(|pick| (pick, false)).collect()
+    let picks: Vec<WeldPick> = picks.into_iter().map(|pick| kept::carried(kept::on_joined(pick, parts), parts)).collect();
+    if weld_type == "fillet" && kind == "line" {
+        pieces::spread(picks, parts)
+    } else if places {
+        picks.into_iter().map(|p| (p, false)).collect()
     } else {
         pieces::split(picks, parts, matches!(kind, "start" | "backing"))
     }
@@ -446,11 +462,7 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
         return Ok(false);
     };
     let fresh = pick.name.is_none();
-    let part = parts.iter().copied().find(|b| b.name == part_name).ok_or_else(|| WeldStatus::Lost(format!("part `{part_name}` is gone")))?;
-    // (of a part cut in two since, the half that has it: W643)
-    let part = halves::home(pick, place, part, parts).unwrap_or(part);
-    let part_name = part.name.as_str();
-    pick.body = Some(part_name.to_owned());
+    let part = parts.iter().find(|b| b.name == part_name).ok_or_else(|| WeldStatus::Lost(format!("part `{part_name}` is gone")))?;
     let what = if pick.edge.is_some() { "edge" } else { "face" };
     if pick.name.is_none() {
         // a pick saved before names: named from its part at its index, then followed as any other
@@ -469,7 +481,6 @@ fn follow_pick(pick: &mut WeldPick, place: bool, parts: &[&ModelBody]) -> Result
             return Ok(false);
         }
         pick.name = Some(name.clone());
-        halves::name_half(pick, parts);
     }
     let Some(name) = pick.name.clone() else {
         return Ok(false);

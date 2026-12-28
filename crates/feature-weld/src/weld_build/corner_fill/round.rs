@@ -16,9 +16,9 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface};
 use super::bends::all_arms;
 use super::relief::{self, Layer};
 use super::{
-    ALIKE, Arm, BuiltWeld, Carried, Click, Edges, GROUPS, P3, Picked, Result, SAME, Side, TOUCH, Turned, WeldPick, WeldSettings, arr, away, bowed,
-    cross, distance_within, dot, faces_picked, for_corner, laid_in, layers, missing_of, on_cutout, picked_as_saved, points_of, sheet, under_its_face,
-    vadd, vscale, vsub, vunit, wide_cut,
+    ALIKE, Arm, BuiltWeld, Carried, Click, Edges, GROUPS, P3, Picked, Result, SAME, Side, TOUCH, Turned, WeldPick, WeldSettings, arr, at_side, away,
+    bowed, cross, distance_within, dot, faces_picked, for_corner, laid_in, layers, missing_of, on_cutout, picked_as_saved, points_of, sheet,
+    side_laid, under_its_face, vadd, vscale, vsub, vunit, wide_cut,
 };
 
 /// Where a flat wall runs on into the round one: the way out of the corner there, square to the axis, and the way
@@ -537,6 +537,14 @@ pub(super) fn each<T>(
 ) -> Vec<T> {
     let Some((part, rounds)) = named(s, parts, rest) else { return Vec::new() };
     rounds.iter().map(|(round, clicks)| read(&for_corner(s, clicks), parts[part].1, &[&round.arm], Turned::In, clicks)).collect()
+}
+
+/// [`super::clicked_from`] for the first cutout that [`named`] finds.
+pub(super) fn clicked_from(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<(P3, P3)> {
+    let (part, rounds) = named(s, parts, None)?;
+    let (round, clicks) = rounds.first()?;
+    let (body, arms, at) = (parts[part].1, [&round.arm], on_cutout(clicks));
+    at_side(body, &arms, side_laid(&for_corner(s, clicks), body, &arms, Turned::In, &at)?, &at)
 }
 
 /// The weld whose picks are all of cutouts at corners with a rolled wall ([`named`]), each filled whole, on the side saved for

@@ -32,6 +32,15 @@ impl Whole {
         let whole = |i: usize| self.joined.iter().find(|(k, _)| *k == i).map(|(_, one)| one);
         parts.iter().enumerate().map(|(i, &(name, body))| (name, whole(i).unwrap_or(body))).collect()
     }
+
+    /// A pick on one of [`Whole::parts`], back on the piece of `parts` it lies on.
+    pub(super) fn back(&self, pick: WeldPick, parts: &[(&str, &Body)]) -> WeldPick {
+        let host = self.joined.iter().map(|(i, _)| *i).find(|&i| pick.body.as_deref() == Some(parts[i].0));
+        match host {
+            Some(i) => beside::back(pick, parts, &[i]),
+            None => pick,
+        }
+    }
 }
 
 /// Whether each pick of group `kind` is a place, or a face named by itself: it means the whole of its face.

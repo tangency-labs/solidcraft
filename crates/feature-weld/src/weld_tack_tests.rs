@@ -250,6 +250,20 @@ fn a_tack_on_a_butt_joint_is_half_a_dome() {
     near(vol(&tacks.bodies[0]), 2.0 * quarter(L), "the tack across the seam");
 }
 
+/// B39-10: a square cut along its diagonal, the line a hair off two of its corners by rounding,
+/// either way, leaves the three corners of half of it, no fourth beside one of them.
+#[test]
+fn a_section_cut_through_its_corners_has_no_side_of_no_length() {
+    let square = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    for off in [-1e-15, 0.0, 1e-15] {
+        for turn in [-1e-16, 1e-16] {
+            let half = clip_to_half_plane(&square, [k + turn, k - turn], [off, 0.0], 1e-5);
+            assert_eq!(half, [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]], "off {off}, turned {turn}");
+        }
+    }
+}
+
 /// Across a root gap the faces' planes miss the dome's axis (no `wedge`), so the ellipsoid is cut
 /// by the prism of the section between them: the tack is its slab between the two faces.
 #[test]

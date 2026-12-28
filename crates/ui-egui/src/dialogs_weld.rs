@@ -573,8 +573,17 @@ fn sheet_fillet_size(app: &SolveApp, state: &mut WeldDialog, items: &[Sel]) {
             Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body),
             _ => None,
         })
-        .filter_map(|picked| {
-            let b = world.bodies.iter().find(|b| &b.name == picked)?;
+        .collect();
+    picked.sort();
+    picked.dedup();
+    if let Some((_, read)) = state.sheet_seen.as_ref().filter(|(parts, _)| *parts == picked) {
+        return Some(*read);
+    }
+    if state.jobs.thickness.as_ref().is_none_or(|(parts, _)| *parts != picked) {
+        let world = crate::open_meshing::session_world(&app.session);
+        let model = app.session.model.state();
+        let (mut known, mut solids) = (None::<f64>, Vec::new());
+        for b in picked.iter().filter_map(|name| world.body(name)) {
             let name = b.source_name.as_deref().unwrap_or(&b.name);
             model.surface_sheets.iter().find(|s| s.body == name).map(|s| s.sheet.thickness)
         })

@@ -22,9 +22,9 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, extrude_planar_regions, face_
 use super::super::relief;
 use super::super::{Deviation, FACE_HEIGHT, GAP_SLACK, Joint, Sizes, edge_end_of, end_shapes, level};
 use super::{
-    ALIKE, Arm, BuiltWeld, Carried, Edges, GROUPS, P3, SAME, TOUCH, Turned, WeldNotice, WeldPick, WeldSettings, along_sheet, arr, base_of, bowed,
-    carried, closed, cross, dot, faces_picked, laid_in, lines, picked, points_of, relief_face, round, vadd, vscale, vsub, vunit, wants_passes,
-    within,
+    ALIKE, Arm, BuiltWeld, Carried, Edges, GROUPS, P3, Picked, SAME, TOUCH, Turned, WeldNotice, WeldPick, WeldSettings, all_arms, along_sheet, arr,
+    base_of, bowed, carried, closed, cross, dot, faces_picked, laid_in, lines, near_round, picked, points_of, relief_face, round, vadd, vscale, vsub,
+    vunit, wants_passes, within,
 };
 use crate::weld_edge::{EdgeEnd, EdgeNotice, FLUSH_MARK};
 use lean::Lean;
@@ -122,6 +122,15 @@ fn ends_of(body: &Body, edges: &Edges, c: &Carried, side: usize, (plan, [skin, o
     (0..body.face_count()).filter_map(end).filter(|e| e.stands < other + SAME).collect()
 }
 
+/// The seam over the corner between the bends `arms`, that the faces `named` may be on; an error where they are and it is not
+/// carried on as one weld with the corner. `None` where they name no wall's end there and there is no such seam either.
+fn over<'a>(body: &Body, edges: &Edges, arms: [&'a Arm; 2], named: &[usize]) -> Option<Result<Seam<'a>, ()>> {
+    match any_over(body, edges, arms, named)? {
+        Ok(seam) => Some(Ok(seam)),
+        Err(lean) => lean.is_none_or(|lean| lean.up).then_some(Err(())),
+    }
+}
+
 /// How thick a layer of the sheets, on their insides, a weld `deep` up from its root fills in the corner between the bends `arms`. `None`
 /// where no open seam runs up from it: there it lies on the side clicked.
 pub(super) fn from_root(body: &Body, arms: [&Arm; 2], deep: f64) -> Option<f64> {
@@ -195,6 +204,113 @@ const NO_END_AT_THE_FOOT: &str = "The weld closes to a point at the foot of this
 /// What is told of the ends of a weld `whole` that closes at the foot, `made` with them cut: a body left as it was has its rim square.
 fn ends_told(whole: &Body, made: &Body) -> WeldNotice {
     WeldNotice::Curved(if made.solid_id() == whole.solid_id() { NO_END_AT_THE_FOOT } else { AT_THE_RIM }.to_owned())
+}
+
+/// Whether the corner between `arms` has an open seam over it and is laid with that seam's face, clicked alone too.
+pub(super) fn is_under_one(s: &WeldSettings, body: &Body, edges: &Edges, arms: [&Arm; 2]) -> bool {
+    match any_over(body, edges, arms, &[]) {
+        Some(Ok(_)) => in_one(s) && !in_lengths(s) && !shaped(s),
+        Some(Err(Some(_))) => lean::takes(s, false),
+        _ => false,
+    }
+}
+
+/// The two walls' ends at an open seam that a weld is picked on, and on nothing else.
+struct Rip {
+    part: usize,
+    edges: Vec<(Vec<u32>, Vec<Vec3>)>,
+    /// The faces each pick is on.
+    faces: [Vec<usize>; 2],
+    /// The part's bends.
+    arms: Vec<Arm>,
+}
+
+impl Rip {
+    /// `None` where `s` is picked on no two such ends, or asks for what only the seam's own builder lays.
+    fn picked(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Self> {
+        let plain = !s.both_sides && s.side != "other" && !s.all_around && !s.add_fillet && s.root == "as_welded" && s.root_gap.is_none();
+        if !plain || !in_one(s) {
+            return None;
+        }
+        let line: Vec<Picked> = GROUPS.into_iter().filter_map(|group| picked(s, group, parts).ok()).flatten().collect();
+        let [a, b] = &line[..] else { return None };
+        // (an edge of a wall's end is on its inside too, where a fillet is the inside corner's)
+        if a.part != b.part || (s.weld_type == "fillet" && (a.edge || b.edge)) {
+            return None;
+        }
+        let body = parts.get(a.part)?.1;
+        let edges = body.edge_faces_and_points();
+        let faces = [a, b].map(|p| faces_picked(&edges, p));
+        if !near_round(body, &edges, &faces.concat()) {
+            return None;
+        }
+        let arms = all_arms(body, &edges);
+        // (one face can be a wall's end and its bend's: that is the corner's, but clicked on the walls over a wide cutout)
+        if arms.iter().any(|arm| arm.faces.iter().any(|f| faces.concat().contains(f))) && !super::walls_clicked(s, parts) {
+            return None;
+        }
+        Some(Self { part: a.part, edges, faces, arms })
+    }
+
+    fn pairs(&self) -> Vec<[&Arm; 2]> {
+        self.arms.iter().enumerate().flat_map(|(k, p)| self.arms.iter().skip(k + 1).map(move |q| [p, q])).collect()
+    }
+
+    /// Whether one pick is on each of the walls' `ends`.
+    fn both(&self, ends: &[End; 2]) -> bool {
+        let on = |pick: usize, end: usize| self.faces[pick].contains(&ends[end].face);
+        (on(0, 0) && on(1, 1)) || (on(0, 1) && on(1, 0))
+    }
+
+    /// The seam between them in `body`, their part, where [`Seam`] does not take it.
+    fn lean(&self, body: &Body) -> Option<Lean<'_>> {
+        let faces = self.faces.concat();
+        self.pairs().into_iter().find_map(|pair| any_over(body, &self.edges, pair, &faces)?.err().flatten().filter(|lean| self.both(&lean.ends)))
+    }
+}
+
+/// Whether `s` is picked on such ends alone, at a seam that [`Lean`] lays.
+fn lean_rip(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let whole = WeldSettings { extent: None, spans: None, ..s.clone() };
+    lean::takes(&whole, true) && Rip::picked(&whole, parts).is_some_and(|rip| parts.get(rip.part).is_some_and(|(_, body)| rip.lean(body).is_some()))
+}
+
+/// The weld `s` picked on the two walls' ends at the open seam over a corner between bends, and on nothing else: the seam's own part
+/// of the weld of both. `None` where they are no such ends, or it is asked for with what only the seam's own builder lays.
+pub(in crate::weld_build) fn rip_alone(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<super::Result<BuiltWeld>> {
+    if in_lengths(s) {
+        return None;
+    }
+    let rip = Rip::picked(s, parts)?;
+    let (part, edges) = (rip.part, &rip.edges);
+    let body = parts.get(part)?.1;
+    if let Some(lean) = rip.lean(body)
+        && let Some(built) = (Lean { corner: false, ..lean }).laid(s, (parts, part), || None)
+    {
+        return Some(Ok(built));
+    }
+    if shaped(s) && s.weld_type == "butt" {
+        return None;
+    }
+    let faces = rip.faces.concat();
+    let seam = rip.pairs().into_iter().filter_map(|pair| over(body, edges, pair, &faces)?.ok()).find(|seam| rip.both(&seam.ends))?;
+    // (a wall cut away over its bend: the seam starts farther up)
+    let down = seam.bends[0].down;
+    let from = |end: &End| points_of(edges, &[end.face]).iter().map(|&p| dot(vsub(seam.crossing, p), down)).fold(f64::INFINITY, f64::min);
+    if seam.ends.iter().any(|end| from(end) > SAME) {
+        return None;
+    }
+    let built = seam.laid(s, (parts, part), None)?;
+    let normals = [seam.bends[0].arm.w, seam.bends[1].arm.w];
+    // (a fillet on a seam too short for its ends is laid, square, as with the corner)
+    let square = (s.weld_type == "fillet").then(|| BuiltWeld { bodies: built.bodies.clone(), notices: built.notices.clone() });
+    Some(match (super::super::seam_face::ended(s, parts, built, vscale(down, -1.0), normals), square) {
+        (Err(why), Some(mut square)) => {
+            square.notices.push(WeldNotice::Curved(format!("The ends of this weld are drawn square: {why}.")));
+            Ok(square)
+        }
+        (ended, _) => ended,
+    })
 }
 
 /// The faces a cutout leaves under the walls where they start, level with the axes of the square bends `arms`: a cutout
@@ -594,6 +710,27 @@ fn faces_of(s: &WeldSettings, parts: &[(&str, &Body)], edges: &Edges, rest: &[(&
         Some(faces_picked(edges, picked(s, &group, parts).ok()?.get(at)?))
     };
     rest.iter().map(|&(_, pick)| faces(pick).unwrap_or_default()).collect()
+}
+
+/// Whether `s` is picked on one corner between bends and the walls' ends at the seam over it, and on nothing else: one weld along one
+/// path ([`Seam::course`]), which its lengths are cut from. So is the seam alone where [`Lean`] lays it.
+pub(in crate::weld_build) fn one_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    if !matches!(s.weld_type.as_str(), "fillet" | "edge" | "butt") || !(s.weld_type == "fillet" || in_one(s)) {
+        return false;
+    }
+    if lean_rip(s, parts) {
+        return true;
+    }
+    let Some(named) = super::named(s, parts) else { return false };
+    let ([corner], Some((_, body))) = (&named.corners[..], parts.get(named.part)) else { return false };
+    let faces = faces_of(s, parts, &named.edges, &named.rest);
+    let whole = WeldSettings { extent: None, spans: None, ..s.clone() };
+    let (up, ends) = match any_over(body, &named.edges, corner.bends.map(|k| &named.arms[k]), &faces.concat()) {
+        Some(Ok(seam)) => (seam.up, seam.ends),
+        Some(Err(Some(lean))) => (lean.up && lean::takes(&whole, true), lean.ends),
+        _ => return false,
+    };
+    up && faces.iter().all(|on| on.iter().any(|f| ends.iter().any(|end| end.face == *f)))
 }
 
 /// The corner of `part` (its place in the parts) between the bends `arms` and the seam over it as one weld, where picks in

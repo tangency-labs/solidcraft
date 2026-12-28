@@ -36,6 +36,19 @@ pub(super) fn lowered(
     lower(s, face, most)
 }
 
+/// [`lowered`] for a bead of `size` itself on a stretch of the joint `pick` alone, whatever size fits beside the
+/// rest of that joint.
+pub(super) fn lowered_alone(
+    s: &WeldSettings,
+    pick: &FilletPick,
+    parts: &[(&str, &Body)],
+    size: FilletSize,
+    face: FilletFace,
+) -> Option<(WeldSettings, WeldNotice)> {
+    let (most, _) = most(pick, parts, size, face, true)?;
+    lower(s, face, most)
+}
+
 /// The weld `s` with its `face` a little under the `most` that fits, and what the user is told. `None` where it
 /// fits as asked.
 fn lower(s: &WeldSettings, face: FilletFace, most: f64) -> Option<(WeldSettings, WeldNotice)> {
