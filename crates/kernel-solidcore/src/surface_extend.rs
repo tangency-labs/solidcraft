@@ -6640,22 +6640,23 @@ mod tests {
         assert!((bb.max.y - 15.0).abs() < 1e-6, "{bb:?}");
     }
 
-    /// Mutual Trim of the same wall and a bent sheet over the lower part of its edge: y = 15 from
-    /// x = 50 to 300 and x = 300 on to y = 40, z -8..20. The wall is extended up to the sheet as it is,
+    /// Mutual Trim of the same wall and a bent sheet over the whole height of its edge: y = 15 from
+    /// x = 50 to 300 and x = 300 on to y = 40, z -8..48. The wall is extended up to the sheet as it is,
     /// nearly a full turn at the longest, and ends on y = 15 all along: 40 × 100 (1 + asin 0.15). The
     /// sheet is cut where the wall's cylinder crosses it, x = √(100² − 15²), and keeps the part inside,
-    /// 28 (√9775 − 50). In either order.
+    /// 56 (√9775 − 50). In either order. (Up to a sheet over a part of the height the wall keeps a strip on
+    /// its other edge too: #43109.)
     #[test]
-    fn an_arc_wall_and_a_lower_bent_sheet_trim_each_other() {
+    fn an_arc_wall_and_a_bent_sheet_trim_each_other() {
         let wall = arc_wall();
         let chain = vec![
             Seg2::Line { a: Vec2::new(50.0, 15.0), b: Vec2::new(300.0, 15.0) },
             Seg2::Line { a: Vec2::new(300.0, 15.0), b: Vec2::new(300.0, 40.0) },
         ];
-        let bent = crate::extrude_sheet(&Plane::XY, &[chain], -8.0, 20.0).unwrap();
+        let bent = crate::extrude_sheet(&Plane::XY, &[chain], -8.0, 48.0).unwrap();
         #[allow(clippy::disallowed_methods)] // the test's closed form
         let (want, on_wall) = (4000.0 * (1.0 + 0.15f64.asin()), Vec3::new(100.0 * 0.5f64.cos(), -100.0 * 0.5f64.sin(), 20.0));
-        let want_bent = 28.0 * (9775f64.sqrt() - 50.0);
+        let want_bent = 56.0 * (9775f64.sqrt() - 50.0);
         let (on_wall, inside) = (TrimKeep::Side(on_wall), TrimKeep::Side(Vec3::new(60.0, 15.0, 5.0)));
         for swapped in [false, true] {
             let (tw, tb) = if swapped {
