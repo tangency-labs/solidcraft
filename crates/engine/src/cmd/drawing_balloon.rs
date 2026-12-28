@@ -47,7 +47,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<BalloonResult>)
         .params(
-            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); edge: the edge its arrow points at, a point on it [x, y, z] in the design's frame, {point} or \
+            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); give either face: {point, path} for a filled dot inside a visible face, or edge: the edge its arrow points at, a point on it [x, y, z] in the design's frame, {point} or \
              {body, index}, and `path` INSIDE it (not a top-level field), the occurrences its body is placed through, from the top (the part the \
              balloon numbers; at least one; a design of one part has none, so place it as a component first), e.g. \
              edge: {point: [40, 0, 0], path: [3]}; at: [x, y], the balloon's centre on paper in mm from the view's centre; parts_list?: the table it reads \
@@ -106,11 +106,30 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let record = s.drawing(ADD)?.clone();
     let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
-    let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|why| bad(ADD, why.to_string()))?;
-    check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
+    let (edge, surface, along) = match (request.edge, request.face) {
+        (Some(pick), None) => {
+            let edge = s.doc.edge_reference(&s.model, &pick.pick, &pick.path).map_err(|why| bad(ADD, why.to_string()))?;
+            check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
+            let along = leader_along(s, &edge, &pick.pick, request.at_edge, ADD)?;
+            (Some(edge), None, along)
+        }
+        (None, Some(pick)) => {
+            if p.get("at_edge").is_some() {
+                return Err(bad(ADD, "at_edge requires an edge"));
+            }
+            let EdgePick::Point(point) = pick.pick else { return Err(bad(ADD, "pick an interior point on the face")) };
+            let drawn = crate::drawing_view::drawn_view(s, &record, view).map_err(|e| bad(ADD, e.to_string()))?;
+            let mut sessions = crate::drawing_view::ViewSessions::new(s);
+            let from = sessions.of(&drawn).map_err(|e| bad(ADD, e.to_string()))?;
+            let surface = from.doc.balloon_surface(&from.model, point, &pick.path).map_err(|e| bad(ADD, e.to_string()))?;
+            check_drawn(s, &record, view, [Reference::Face(&surface.face)], ADD)?;
+            crate::drawing_scene::surface_visible(s, &record, view, &surface, point).map_err(|e| bad(ADD, e))?;
+            (None, Some(surface), None)
+        }
+        _ => return Err(bad(ADD, "give exactly one edge or face")),
+    };
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let along = leader_along(s, &edge, &request.edge.pick, request.at_edge, ADD)?;
-    let balloon = Balloon { id, view, edge, at: request.at, parts_list: request.parts_list.map(|list| list.0), along, tip: None };
+    let balloon = Balloon { id, view, edge, surface, at: request.at, parts_list: request.parts_list.map(|list| list.0), along, tip: None };
     s.edit_drawing(ADD, |d| {
         d.balloons.add([Arc::new(balloon)]);
         Ok(())
@@ -184,7 +203,18 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
     let now = read.into_iter().next().map(|r| r.status).ok_or_else(unknown)?;
     repair_reference(s, REPAIR, now, |s, copy| {
         let balloon = copy.balloons.index_of(id).and_then(|at| copy.balloons.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
-        Slot::Edge(&mut balloon.edge).take(s, REPAIR, &request.pick, None)
+        if let Some(edge) = &mut balloon.edge {
+            Slot::Edge(edge).take(s, REPAIR, &request.pick, None)
+        } else {
+            let crate::schema::drawing_dimension::PickParam::Face(EdgePick::Point(point)) = &request.pick else {
+                return Err(bad(REPAIR, "pick an interior point on the replacement face"));
+            };
+            let surface = s.doc.balloon_surface(&s.model, *point, balloon.occurrence()).map_err(|e| bad(REPAIR, e.to_string()))?;
+            crate::drawing_scene::surface_visible(s, copy, view, &surface, *point).map_err(|e| bad(REPAIR, e))?;
+            let balloon = copy.balloons.index_of(id).and_then(|at| copy.balloons.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
+            balloon.surface = Some(surface);
+            Ok(())
+        }
     })?;
     answer(s, REPAIR, id)
 }
@@ -202,12 +232,14 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         .read_on(d, &[(id, balloon.view)], solidcraft_doc::Document::resolve_balloons)
         .map_err(|e| bad(cmd, e.to_string()))?;
     let r = resolved.into_iter().next().ok_or_else(|| bad(cmd, format!("balloon {} wasn't read", ids::encode(id))))?;
+    let mut r = r;
+    crate::drawing_scene::check_surface(s, d, balloon, &mut r);
     let (status, why, candidates) = status_words(r.status);
     let row = balloon_rows(d, &[balloon], |source| s.source_design(d, source)).pop().unwrap_or(RowRead::NoList(Vec::new()));
     // Why it has no number, in the sheet's words, when no edit to the balloon gives it one.
     let lasting = matches!(row, RowRead::Unlisted { why: Unlisted::Reference, .. } | RowRead::Unread { .. });
     let mut warnings: Vec<String> = if lasting { crate::drawing_scene::row_why(&row).into_iter().collect() } else { Vec::new() };
-    warnings.extend(drawn_warning(s, d, balloon.view, [Reference::Edge(&balloon.edge)]));
+    warnings.extend(drawn_warning(s, d, balloon.view, balloon.reference()));
     let reply = BalloonResult {
         balloon: ids::encode(id),
         view: ids::encode(balloon.view),

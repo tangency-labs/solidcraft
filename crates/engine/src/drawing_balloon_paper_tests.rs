@@ -11,7 +11,8 @@ fn balloon(at: [f64; 2]) -> Balloon {
     Balloon {
         id: 7,
         view: 8,
-        edge: ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: vec![1] },
+        edge: Some(ModelEdge { body: "B".into(), origin_feature: 1, name: "e".into(), path: vec![1] }),
+        surface: None,
         at,
         parts_list: None,
         along: None,
@@ -132,4 +133,27 @@ fn hostile_places_and_arrows_never_panic() {
             }
         }
     }
+}
+
+/// A surface indicator needs a filled disc centred on the supplied tip, with its leader
+/// ending at the rim of the numbered circle.
+#[test]
+fn balloon_dot_is_centred_on_the_tip() {
+    let tip = Vec2::new(10.0, 20.0);
+    let on = balloon_group(&balloon([40.0, 20.0]), Some("1"), Some(tip), LINE_MM, EndStyle::Dot, &PaperFonts::new("", "en", true));
+    valid(&on);
+    let dots: Vec<_> = on
+        .group
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fill { region } => Some(&region.outer.segs),
+            _ => None,
+        })
+        .collect();
+    let diameter = solidcraft_geom::paper::annotate::DOT_PER_LINE_WIDTH * LINE_MM;
+    assert_eq!(dots, [&Loop2::circle(tip, diameter / 2.0).segs]);
+    let (_, line, ..) = parts(&on.group);
+    assert!(close(line[0], tip));
+    assert!(close(*line.last().unwrap(), Vec2::new(35.0, 20.0)));
 }

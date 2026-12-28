@@ -69,6 +69,24 @@ fn ends_at(reply: &Value, p: [f64; 3]) {
     assert!(point.iter().zip(p).all(|(a, b)| (a - b).abs() < 1e-9), "{reply}");
 }
 
+/// A surface dot needs a single persistent face, including the occurrence. The front
+/// face's interior moves with the bracket. Its bottom boundary also belongs to the base face.
+#[test]
+fn balloon_surface_pick_keeps_its_face_and_refuses_a_shared_edge() {
+    let (mut s, _, [_, bracket]) = placed();
+    let pick = |s: &Session, x, z| {
+        let point = EdgePick::Point(cad_values::Vec3::new(x, 0.0, z));
+        s.doc.face_reference(&s.model, &point, &[bracket])
+    };
+    let face = pick(&s, 40.0, 15.0).unwrap();
+    assert_eq!(face.path, [bracket]);
+    assert_eq!(face.body, "Box");
+    assert!(pick(&s, 40.0, 0.0).is_err());
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence": bracket, "space": "world", "move_grounded": true, "translate": [100, 0, 0]}));
+    assert!(pick(&s, 40.0, 15.0).is_err());
+    assert_eq!(pick(&s, 140.0, 15.0).unwrap(), face);
+}
+
 /// A balloon numbers the part its edge is placed through, saves the edge by name (any point on it
 /// picks the same record), and its arrow ends on the edge's middle, whatever point was picked. An
 /// add is one undo step.
@@ -228,7 +246,7 @@ fn inspect_says_where_a_balloon_stands_with_the_model() {
     ends_at(&whole, [40.0, 0.0, 0.0]);
     let mut d = (**s.drawing("test").unwrap()).clone();
     let b = d.balloons.first_mut().map(Arc::make_mut).unwrap();
-    b.edge.path = vec![999];
+    b.edge.as_mut().unwrap().path = vec![999];
     s.doc_mut().put_drawing(Arc::new(d));
     let gone = run(&mut s, INSPECT, json!({"balloon": id}));
     assert_eq!((gone["status"].as_str(), gone["occurrence"].clone()), (Some("lost"), json!([999])), "{gone}");
@@ -817,7 +835,7 @@ fn a_lost_balloon_keeps_its_circle_and_number() {
     assert_eq!(items_of(&on_sheet(&mut s, &balloon).0, "fill").len(), 1, "its arrowhead");
     let mut d = (**s.drawing("test").unwrap()).clone();
     let was = d.clone();
-    Arc::make_mut(d.balloons.first_mut().unwrap()).edge.name = "gone".into();
+    Arc::make_mut(d.balloons.first_mut().unwrap()).edge.as_mut().unwrap().name = "gone".into();
     s.doc_mut().put_drawing(Arc::new(d));
     let (group, word) = on_sheet(&mut s, &balloon);
     assert_eq!((&word["status"], &word["drawn"]), (&json!("lost"), &json!(true)), "{word}");
@@ -1296,4 +1314,84 @@ fn balloon_edit_moves_tip_and_along_and_resets_to_edge() {
     assert_eq!(read(&mut s, &balloon_str)["record"]["tip"], json!(target_view_tip));
     run(&mut s, "edit.undo", json!({}));
     assert!(read(&mut s, &balloon_str)["record"].get("tip").is_none());
+}
+
+#[test]
+fn surface_balloon_moves_reopens_and_draws_a_dot() {
+    let (mut s, view, [_, occurrence]) = placed();
+    let drawing = s.drawing("test").unwrap().id;
+    list(&mut s, json!({}));
+    let steps = s.undo.len();
+    let made = run(&mut s, ADD, json!({"view": ids::encode(view), "face": {"point": [40,0,15], "path": [occurrence]}, "at": [60,40]}));
+    let id = made["balloon"].as_str().unwrap();
+    assert_eq!(made["status"], "ok");
+    assert!(made["record"].get("edge").is_none());
+    assert_eq!(made["record"]["surface"]["face"]["path"], json!([occurrence]));
+    assert_eq!(s.undo.len(), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.drawing("test").unwrap().balloons.is_empty());
+    run(&mut s, "edit.redo", json!({}));
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence": occurrence, "move_grounded": true, "translate": [30,0,0]}));
+    ends_at(&read(&mut s, id), [70.0, 0.0, 15.0]);
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "dot.solidcraft");
+    let after = read(&mut opened, id);
+    ends_at(&after, [70.0, 0.0, 15.0]);
+    assert_eq!(after["record"], made["record"]);
+    let (group, state) = on_sheet(&mut opened, id);
+    assert_eq!(state["status"], "ok");
+    let fills = items_of(&group, "fill");
+    assert_eq!(fills.len(), 1);
+    let disc = &fills[0]["region"]["outer"]["segs"][0];
+    assert!(disc["radius"].as_f64().is_some_and(|r| r > 0.0), "{disc}");
+    let sheet = ids::encode(opened.drawing("test").unwrap().sheets[0].id);
+    let exported = run(&mut opened, "drawing.export", json!({"sheet": sheet, "format":"svg"}));
+    assert!(exported["svg"].as_str().is_some_and(|svg| svg.contains("<svg")));
+    assert_eq!(exported["out_of_date"].as_array().map_or(0, Vec::len), 0);
+}
+
+#[test]
+fn surface_balloon_refuses_back_face_shared_edge_and_insufficient_clearance() {
+    let (mut s, view, [_, occurrence]) = placed();
+    let before = (saved(&s), s.undo.len());
+    for point in [[40.0, 40.0, 15.0], [40.0, 0.0, 0.0], [0.1, 0.0, 10.0]] {
+        refused(&mut s, ADD, json!({"view": ids::encode(view), "face": {"point": point, "path": [occurrence]}, "at": [60,40]}));
+    }
+    assert_eq!((saved(&s), s.undo.len()), before);
+}
+
+/// An imported mesh beside the pick must leave the solid face usable. Its
+/// triangles cover the second pick, 20 mm to the right of the first one.
+#[test]
+fn a_mesh_body_only_hides_a_surface_balloon_behind_it() {
+    let (mut s, view, [_, occurrence]) = placed();
+    let folder = crate::tests::Folder::new("balloon-mesh-occlusion");
+    let path = folder.path("screen.stl");
+    let mut screen = Session::default();
+    run(&mut screen, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,-20,0]}));
+    run(&mut screen, "file.export", json!({"path":path}));
+    in_the_model(&mut s, "file.insert_mesh", json!({"path":path}));
+    let face = |x| json!({"view":ids::encode(view), "face":{"point":[x,0,5],"path":[occurrence]}, "at":[60,40]});
+    ends_at(&run(&mut s, ADD, face(5)), [5.0, 0.0, 5.0]);
+    let before = saved(&s);
+    assert!(refused(&mut s, ADD, face(25)).contains("occluded"));
+    assert_eq!(saved(&s), before);
+}
+
+/// The root cube spans [200, 210] in X and [0, 10] in Y and Z. Moving the
+/// bracket 20 mm behind it hides its dot without deleting the named face.
+#[test]
+fn a_surface_balloon_loses_its_leader_when_occluded_and_undo_restores_it() {
+    let (mut s, view, [_, occurrence]) = placed();
+    let made = run(&mut s, ADD, json!({"view": ids::encode(view), "face":{"point":[5,0,5],"path":[occurrence]}, "at":[60,40]}));
+    let id = made["balloon"].as_str().unwrap();
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence":occurrence,"move_grounded":true,"translate":[200,20,0]}));
+    let hidden = read(&mut s, id);
+    assert_eq!(hidden["status"], "unmeasurable");
+    assert!(hidden.get("point").is_none());
+    assert_eq!(hidden["record"], made["record"]);
+    let (group, _) = on_sheet(&mut s, id);
+    assert!(items_of(&group, "fill").is_empty());
+    in_the_model(&mut s, "edit.undo", json!({}));
+    ends_at(&read(&mut s, id), [5.0, 0.0, 5.0]);
+    assert_eq!(items_of(&on_sheet(&mut s, id).0, "fill").len(), 1);
 }
