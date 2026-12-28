@@ -1,0 +1,1 @@
+offset: a round that Move or Offset Faces puts back past the very short edge beside a rounded corner is split where its ball crosses the slanted tangent seam there (#41544)
