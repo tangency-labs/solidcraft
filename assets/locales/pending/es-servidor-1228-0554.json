@@ -5,7 +5,7 @@
     "move.zero_fields_hint": "Mantiene la vista previa y el pivote en su sitio. Empieza el siguiente movimiento y giro desde cero. Usa números sin parámetros.",
     "move.zero_fields_parameter": "Tras poner los campos a cero, introduce solo números. Para usar un parámetro, empieza un movimiento aparte.",
     "prefs.browser_open_to_pick": "Abrir las filas hasta lo seleccionado en la vista",
-    "sketch.pattern_released": "Se liberó la matriz del boceto: sus copias son ahora geometría normal y ya no siguen su cantidad ni su separación.",
+    "sketch.pattern_released": "Se liberó el patrón del boceto: sus copias son ahora geometría normal y ya no siguen su cantidad ni su separación.",
     "ui.extrude_extent_tip": "Determina dónde termina la extrusión.",
     "ui.extrude_location_tip": "Coloca la pared respecto a las curvas seleccionadas.",
     "ui.extrude_outside_tip": "Define cuánto se extiende la pared por fuera del perfil.",
