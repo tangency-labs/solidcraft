@@ -13410,6 +13410,36 @@ fn blend_running_out(
             };
             blended = next;
         }
+        // The overlap behind a concave round's supports is only a boolean aid. A slot
+        // opening at an end wall is not a band island and can leave air in that strip.
+        // Restore exactly the old void after the join, while keeping the added round on
+        // the air side of the supports. Trim only the actual run, including its end stops.
+        if let Some((frame, strip)) = p.backing_strip() {
+            let strip = crate::prism::extrude_in_frame(&frame, &strip, [prism.from, prism.to])?;
+            if let Some(void) =
+                crate::boolean::boolean(strip, out.copy()?, crate::BooleanOp::Subtract)?
+            {
+                // Beyond a slanted or rounded end the strip holds air that the round never
+                // filled. Cutting it away would change no shape but write the body anew,
+                // so an ordinary round is left exactly as it was built.
+                let untouched = matches!(
+                    crate::boolean::boolean(
+                        blended.copy()?,
+                        void.copy()?,
+                        crate::BooleanOp::Intersect
+                    ),
+                    Ok(None)
+                );
+                if !untouched {
+                    let Some(kept) =
+                        crate::boolean::boolean(blended, void, crate::BooleanOp::Subtract)?
+                    else {
+                        return Ok(None);
+                    };
+                    blended = kept;
+                }
+            }
+        }
         // The part as cut is kept unless it came apart and what came loose can be left
         // standing. A failure here leaves it so too, except a stop, or where all that stands
         // has to stay.

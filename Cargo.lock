@@ -6770,7 +6770,6 @@ dependencies = [
  "png",
  "serde_json",
  "solidcore-cadir",
- "solidcraft-color",
  "solidcraft-doc",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -6865,7 +6864,6 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-color",
  "solidcraft-derive",
- "solidcraft-feature-cam",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
@@ -6945,7 +6943,6 @@ dependencies = [
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
  "solidcraft-feature-route",
- "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
  "solidcraft-feature-weld",
  "solidcraft-geom",
@@ -7023,9 +7020,7 @@ dependencies = [
  "cad-values",
  "serde",
  "serde_json",
- "solidcraft-geom",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
@@ -7058,7 +7053,6 @@ version = "0.76.0"
 dependencies = [
  "cad-geom",
  "cad-values",
- "serde",
  "solidcraft-feature-holes",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
@@ -7115,9 +7109,7 @@ dependencies = [
  "cad-geom",
  "cad-values",
  "rayon",
- "serde",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
@@ -7132,7 +7124,6 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -7153,7 +7144,6 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-math",
  "thiserror 2.0.21",
 ]
@@ -7240,7 +7230,6 @@ dependencies = [
  "solidcraft-render",
  "solidcraft-viewport",
  "solidcraft-viewport-gpu",
- "thiserror 2.0.21",
  "wgpu",
 ]
 
@@ -7395,9 +7384,7 @@ dependencies = [
  "solidcraft-math",
  "solidcraft-profile",
  "solidcraft-smlib",
- "spade",
  "sysinfo",
- "thiserror 2.0.21",
  "web-time",
 ]
 
@@ -7406,7 +7393,6 @@ name = "solidcraft-look"
 version = "0.76.0"
 dependencies = [
  "egui",
- "log",
  "solidcraft-color",
  "solidcraft-theme",
  "solidcraft-ui-kit",
@@ -7507,7 +7493,6 @@ dependencies = [
  "solidcraft-color",
  "solidcraft-geom",
  "solidcraft-image-orientation",
- "solidcraft-kernel-api",
  "solidcraft-viewport",
  "sysinfo",
  "web-time",
@@ -7677,7 +7662,6 @@ dependencies = [
  "solidcraft-window-gpu",
  "syn 2.0.119",
  "tiny-skia",
- "web-time",
 ]
 
 [[package]]
