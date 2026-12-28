@@ -836,8 +836,11 @@ fn c1_pos_and_tangent(pv: &[Vec3]) -> Result<[Vec3; 2]> {
 /// feet on a rolled side are in the parameters of the edge's pipe, not of the face the trim
 /// curve lies on: dropped to that curve they came in one order or the other as the part was
 /// turned, and at some of a plate's four corners a round that rolled on its rim was refused.
+/// A second side rolled over a smooth edge has its feet on the face beyond, whose parameters its
+/// trim curve is not in either (a post's wall for the round of its top): upstream's order (#42616).
 fn c1_sides_to_sort_on(ops: &dyn FilletSolverOps) -> [usize; 2] {
-    if rolled_onto_edge(ops, 0) && !rolled_onto_edge(ops, 1) {
+    let second_on_its_face = matches!(ops.solver().rolled_faces, [_, None]);
+    if rolled_onto_edge(ops, 0) && second_on_its_face {
         [1, 0]
     } else {
         [0, 1]
