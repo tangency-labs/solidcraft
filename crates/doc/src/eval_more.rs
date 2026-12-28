@@ -4960,7 +4960,8 @@ impl CopiedSheets {
     }
 
     /// Reads what `f`'s copies changed since the last time back onto the sheets, and notes the
-    /// bodies whose sheets can't hold it.
+    /// bodies whose sheets can't hold it. Checking each step, that is weighed as the feature's own
+    /// changes are.
     pub(super) fn settle(
         &mut self,
         doc: &Document,
@@ -4969,7 +4970,7 @@ impl CopiedSheets {
         st: &mut ModelState,
         warning: &mut Option<String>,
     ) -> Result<()> {
-        absorb_sheet_cuts(doc, vals, &self.settled, st, f, kernel::Validation::EachFeature, true, warning)?;
+        absorb_sheet_cuts(doc, vals, &self.settled, st, f, EVAL_VALIDATION.get(), true, warning)?;
         for sk in &st.surface_sheets {
             let differs = self.settled.body(&sk.body).zip(st.body(&sk.body)).is_some_and(|(was, now)| !was.body.same_shape(&now.body));
             if differs && sk.altered_by.is_some() && !self.apart.contains(&sk.body) {
