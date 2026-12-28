@@ -2157,8 +2157,15 @@ pub fn rolled_edge_samples(
     Ok(out)
 }
 
-/// Whether any `(point, normal)` in `samples` meets `face` on `body` at an angle past half the
-/// kernel's angle tolerance from `face`'s outward normal at `point` (`0.25°`).
+/// The angle in radians from a face's normal past which a round beside the face has rolled off it
+/// ([`any_sample_tilted_from_face`]). A round rolls onto a sharp edge from the first hair past the
+/// face (tangency-labs/solidcraft#41435), so this only has to stand clear of the rounding of an
+/// exact fit's normals. At that angle a round is larger than its face by a ten-thousandth of its
+/// radius.
+const ROLLED_OFF_RAD: f64 = 1.0e-4;
+
+/// Whether any `(point, normal)` in `samples` meets `face` on `body` at an angle past
+/// [`ROLLED_OFF_RAD`] from `face`'s outward normal at `point`.
 ///
 /// # Errors
 /// Those of the topology and surface queries.
@@ -2168,7 +2175,7 @@ pub fn any_sample_tilted_from_face(
     face: FaceId,
     samples: &[(Point3, Vec3)],
 ) -> Result<bool> {
-    let cos_bound = crate::math::det::cos(0.25_f64.to_radians());
+    let cos_bound = crate::math::det::cos(ROLLED_OFF_RAD);
     for &(p, bn) in samples {
         if let Some(on) = face_normal_at(k, body, face, p, 1e-2)? {
             if bn.dot(on) < cos_bound {
