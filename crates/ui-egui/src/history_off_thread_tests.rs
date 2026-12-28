@@ -244,6 +244,81 @@ fn cancel_on_the_computing_toast_gives_up_on_the_move() {
     assert_eq!(marker(&h), Some(1));
 }
 
+/// A sketch being edited with three loose lines in it (12 degrees of freedom), and an Auto
+/// Constrain started from the ribbon that is held computing until the returned sender is used.
+fn auto_constraining() -> (Harness, std::sync::mpsc::Sender<()>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.operations_panel = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let (go, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"start": "sketch.auto_constrain"})).unwrap();
+    assert!(h.app.auto_constraining(), "it computes beside the window");
+    (h, go)
+}
+
+/// The constraints and dimensions of the design's only sketch.
+fn constraints(h: &Harness) -> usize {
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    solidcraft_engine::cmd::family_support::read_sketch(&h.app.session.doc, id).unwrap().constraints.len()
+}
+
+/// Auto Constrain solves the sketch up to thousands of times: the window goes on meanwhile, with
+/// the "Computing" toast and its Cancel, and the sketch being edited is no reason to wait (#40053).
+#[test]
+fn auto_constrain_computes_off_the_window_thread_and_lands_in_the_open_sketch() {
+    let (mut h, go) = auto_constraining();
+    h.frames(2);
+    assert_eq!(constraints(&h), 0, "the sketch is as it was while it computes");
+    assert!(crate::scenario::handle_at("toast:computing:cancel").is_some(), "the toast has a Cancel");
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    // One horizontal and one vertical line, then a dimension for each of the 10 freedoms left.
+    assert_eq!(constraints(&h), 12);
+    assert!(h.app.session.active_sketch.is_some(), "the sketch stays open");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(constraints(&h), 0, "one step to undo");
+}
+
+#[test]
+fn cancel_on_the_computing_toast_gives_up_on_auto_constrain() {
+    let (mut h, go) = auto_constraining();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "toast:computing:cancel"}})).unwrap();
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    assert!(!h.app.auto_constraining());
+    assert_eq!(constraints(&h), 0);
+    assert!(h.app.session.active_sketch.is_some(), "the sketch stays open");
+}
+
+/// Finish Sketch waits for the Auto Constrain it was asked after; Cancel Sketch gives it up.
+#[test]
+fn leaving_the_sketch_while_auto_constrain_computes() {
+    let (mut h, go) = auto_constraining();
+    h.app.finish_sketch();
+    assert!(h.app.session.active_sketch.is_some(), "Finish waits its turn");
+    // For the Auto Constrain, and for the Finish behind it.
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(constraints(&h), 12);
+
+    let (mut h, go) = auto_constraining();
+    h.app.cancel_sketch();
+    drop(go);
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none() && !h.app.auto_constraining());
+    assert!(h.app.session.doc.features.is_empty(), "the new sketch is gone");
+    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+}
+
 /// A feature edit applying has the dialog's own Cancel, so its toast has none.
 #[test]
 fn the_computing_toast_has_no_cancel_for_what_cannot_be_given_up() {

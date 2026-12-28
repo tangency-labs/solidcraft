@@ -362,6 +362,33 @@ fn auto_constrain_refuses_parameter_exhaustion_without_changing_the_design() {
     assert_eq!(s.doc.params.len(), solidcraft_doc::MAX_PARAMS - 1);
 }
 
+/// Three loose lines, 12 degrees of freedom: out of solves, Auto Constrain says it stopped, and
+/// run again it goes on from there (#40053).
+#[test]
+fn auto_constrain_says_when_it_stops_early_and_goes_on_when_run_again() {
+    let mut s = new_sketch();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b]}));
+    }
+    let id = s.active_sketch.unwrap();
+    let mut sk = crate::cmd::sketch_store::read(&s.doc, id).unwrap().clone();
+    let mut doc = (*s.doc).clone();
+    let mut dof = 12;
+    // The first solve is for the horizontal line, the next run's for the vertical one.
+    for left in [11, 10] {
+        let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, dof, 1).unwrap();
+        assert_eq!((r.dof, r.stopped, r.added.len()), (left, true, 1));
+        dof = r.dof;
+    }
+    // Three lengths in one solve, then seven more freedoms among the points' positions.
+    let r = super::run_auto(&mut sk, &mut doc, &json!({}), 0, dof, 100).unwrap();
+    assert_eq!((r.dof, r.stopped, r.added.len()), (0, false, 10));
+    // Relations alone leave freedom, but nothing untried.
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    assert_eq!(r["dof"], 10);
+    assert!(r.get("stopped").is_none(), "{r}");
+}
+
 #[test]
 fn auto_constrain_fully_constrains_a_rough_sketch() {
     let mut s = new_sketch();

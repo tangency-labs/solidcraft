@@ -344,7 +344,13 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     // The history's command computing, then those waiting their turn.
     if let Some(job) = &app.deferred {
         let key = format!("history:{}", job.serial);
-        rows.push(Row { steps: evaluation_steps(&job.progress), cancel: Some(Cancel::History), ..Row::new(key, command_name(&job.command.0)) });
+        // Auto Constrain counts what it has judged of what it may add.
+        let judged = job.progress.item().filter(|(_, _, total)| *total > 0).map(|(_, done, total)| (done, total));
+        rows.push(Row {
+            steps: judged.or_else(|| evaluation_steps(&job.progress)),
+            cancel: Some(Cancel::History),
+            ..Row::new(key, command_name(&job.command.0))
+        });
     }
     for (n, (id, _, serial)) in app.deferred_queue.iter().enumerate() {
         rows.push(Row { queued: true, cancel: Some(Cancel::HistoryQueued(n)), ..Row::new(format!("history:{serial}"), command_name(id)) });

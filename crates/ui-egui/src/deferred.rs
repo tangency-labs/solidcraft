@@ -18,7 +18,8 @@
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
-//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does.
+//! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
+//! Auto Constrain, whose time goes into solving the sketch and not into features (#40053).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -339,7 +340,13 @@ fn replaced_by_a_later_one(id: &str) -> bool {
 /// Commands whose worker hands back the finished result, taken as it is, rather than what it
 /// evaluated for the command to run again here (see the module notes).
 fn computes_whole(id: &str) -> bool {
-    id == crate::break_links::COMMAND
+    id == crate::break_links::COMMAND || auto_constrains(id)
+}
+
+/// The Auto Constrain commands: their time goes into solving the sketch, which running them again
+/// here would repeat on the window thread (#40053). They work on the sketch being edited.
+pub(crate) fn auto_constrains(id: &str) -> bool {
+    matches!(id, "sketch.auto_constrain" | "sketch.auto_constrain_from_datum" | "sketch.finish_auto_constrain")
 }
 
 impl DocJobs {
@@ -452,7 +459,12 @@ impl SolveApp {
         // while submitting its own next step, then puts it back to wait for that step.
         crate::timeline::stop_playback(self);
         // One computed whole goes behind those asked for before it that still wait to land.
-        let behind = computes_whole(id) && self.deferred_queue.iter().any(|(queued, _, asked)| computes_whole(queued) && *asked < serial);
+        // Auto Constrain goes past one that waits for the sketch to close.
+        let behind = computes_whole(id)
+            && self
+                .deferred_queue
+                .iter()
+                .any(|(queued, _, asked)| computes_whole(queued) && *asked < serial && (self.whole_waits(id) || !self.whole_waits(queued)));
         if self.deferred.is_some() || behind {
             if replaced_by_a_later_one(id) && self.deferred_queue.last().is_some_and(|(q, _, _)| q == id) {
                 self.deferred_queue.pop();
@@ -523,15 +535,26 @@ impl SolveApp {
         self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self)
     }
 
-    /// Whether a command computed whole waits before it lands, or starts from the queue: a file
-    /// operation runs, or the person is in a sketch or has just pressed a dialog's OK, which it
-    /// would end or make fail.
-    fn whole_waits(&self) -> bool {
-        self.file_operation_runs()
-            || self.session.active_sketch.is_some()
-            || self.session.active_sheet_sketch.is_some()
-            || self.applying.is_some()
-            || self.pending_feature_edit.is_some()
+    /// Whether `id`, a command computed whole, waits before it lands, or starts from the queue: a
+    /// file operation runs, or the person is in a sketch or has just pressed a dialog's OK, which
+    /// it would end or make fail. Auto Constrain works on that sketch and doesn't wait for it.
+    fn whole_waits(&self, id: &str) -> bool {
+        computes_whole(id)
+            && (self.file_operation_runs()
+                || (!auto_constrains(id) && (self.session.active_sketch.is_some() || self.session.active_sheet_sketch.is_some()))
+                || self.applying.is_some()
+                || self.pending_feature_edit.is_some())
+    }
+
+    /// Whether Auto Constrain computes, or waits its turn.
+    pub(crate) fn auto_constraining(&self) -> bool {
+        self.deferred.as_ref().is_some_and(|job| auto_constrains(&job.command.0)) || self.deferred_queue.iter().any(|(id, _, _)| auto_constrains(id))
+    }
+
+    /// Give up an Auto Constrain that computes or waits its turn: the sketch it is for closes.
+    pub(crate) fn drop_auto_constrain(&mut self) {
+        self.deferred.take_if(|job| auto_constrains(&job.command.0));
+        self.deferred_queue.retain(|(id, _, _)| !auto_constrains(id));
     }
 
     /// Since when a command, or a delete's check, has been computing off the window thread (ms),
@@ -695,11 +718,11 @@ impl SolveApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
-            let held = job.whole.is_some() && self.whole_waits();
+            let held = self.deferred.as_ref().is_some_and(|job| job.whole.is_some() && self.whole_waits(&job.command.0));
             if held {
                 // Something asked for since (Finish Sketch, an undo in the sketch) goes first, or
                 // the two would wait for each other; this one is then computed for what it leaves.
-                if self.file_operation_runs() || self.deferred_queue.iter().all(|(id, _, _)| computes_whole(id)) {
+                if self.file_operation_runs() || self.deferred_queue.iter().all(|(id, _, _)| self.whole_waits(id)) {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     return;
                 }
@@ -763,12 +786,12 @@ impl SolveApp {
             }
         }
         // One computed whole waits in the queue while it could not land; the others go past it.
-        let next = if self.whole_waits() { self.deferred_queue.iter().position(|(id, _, _)| !computes_whole(id)) } else { Some(0) };
+        let next = self.deferred_queue.iter().position(|(id, _, _)| !self.whole_waits(id));
         if self.deferred.is_none() && next.is_none() && !self.deferred_queue.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.deferred.is_none()
-            && let Some(next) = next.filter(|next| *next < self.deferred_queue.len())
+            && let Some(next) = next
         {
             let (id, params, serial) = self.deferred_queue.remove(next);
             let param_changes = (id == "parameters.change").then(|| params.clone());
