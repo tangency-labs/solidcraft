@@ -378,7 +378,7 @@ fn notched_rim(s: f64, up: f64) {
 
 /// How long the notched rim takes to be pulled back 5 and to be refused at 20, past the other rim,
 /// and the longest it names: 15, the height of the rim, less at most [`short_of`]. Printed, for a
-/// release build; not run with the others.
+/// release build, with what the distances between come to; not run with the others.
 #[test]
 #[ignore = "prints times: run it alone in a release build"]
 fn a_notched_rim_s_times() {
@@ -391,6 +391,10 @@ fn a_notched_rim_s_times() {
             "TIME notched size {s}: pulled back in {:?}",
             start.elapsed()
         );
+        for d in [8.0, 11.0, 14.0, 16.0] {
+            let made = shrink_trim(&mut k, &b, f, &[e], d * s).map(|_| "built");
+            println!("TIME notched size {s}: by {d} times it: {made:?}");
+        }
         let start = std::time::Instant::now();
         let l = longest(&mut k, &(b, f), &[e], 20.0 * s);
         println!(

@@ -19,6 +19,7 @@ use crate::intersect::api_intersectors::curve_crossings;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::certificate::{turns, Turns, MAX_TURN_PIECES};
 use crate::surface::extend::ExtendRefusal;
 use crate::topology::EdgeId;
 
@@ -110,14 +111,15 @@ const FOLD_HALVINGS: usize = 64;
 
 /// Where the plane curve `c` over `ivl`, moved `distance` to one side (its `left` about the
 /// plane's `normal`, or its right), folds: from the distance given on, at most `distance` and
-/// within [`FOLD_STEP`] of the radius of its tightest bend to that side, it bends somewhere about
-/// a centre within the distance ([`Curve::bends_within`]), where its offset runs against it.
-/// `None` where it is proved to bend about none within `distance`. A stretch within a thousandth
-/// of `tol` is no bend of its own.
+/// within [`FOLD_STEP`] of the radius of its tightest bend to that side, it turns somewhere on a
+/// radius within the distance ([`turns`]), where its offset runs against it. `None` where it is
+/// proved to turn on none within `distance`. A stretch within a thousandth of `tol` is no bend of
+/// its own.
 ///
 /// # Errors
 ///
-/// Those of [`Curve::bends_within`].
+/// `Unsupported` for a curve that is no line, conic or spline; `NotConverged` where [`turns`]
+/// doesn't tell; its errors.
 pub(super) fn folds_from(
     k: &Kernel,
     c: &Curve,
@@ -127,11 +129,24 @@ pub(super) fn folds_from(
     distance: f64,
     tol: f64,
 ) -> Result<Option<f64>> {
-    let folds = |d: f64| c.bends_within(k, ivl, normal, left, d, 1.0e-3 * tol);
+    let spline = c
+        .bspline_part(k)?
+        .ok_or_else(|| unsupported("an edge that is no line, conic or spline"))?;
+    let nurb = spline.nurb_ref()?;
+    let axis = if left { normal } else { -normal };
+    let over = [ivl.min(), ivl.max()];
+    let folds = |d: f64| match turns(k, nurb, over, axis, d, 1.0e-3 * tol)? {
+        Turns::Within => Ok(true),
+        Turns::Never => Ok(false),
+        Turns::Untold => Err(SolidError::NotConverged {
+            operation: OP,
+            iterations: u32::try_from(MAX_TURN_PIECES).unwrap_or(u32::MAX),
+        }),
+    };
     if !folds(distance)? {
         return Ok(None);
     }
-    // a curve that bends about a centre within a distance does so within any longer one
+    // a curve that turns on a radius within a distance does so within any longer one
     let (mut clear, mut from) = (0.0, distance);
     for _ in 0..FOLD_HALVINGS {
         if from - clear <= FOLD_STEP * from {
