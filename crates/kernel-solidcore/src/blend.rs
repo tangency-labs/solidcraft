@@ -7103,6 +7103,8 @@ mod tests {
     /// (3.0085 instead of 3.1058 mm² for the second), at some lengths and places and not at others.
     #[test]
     fn a_low_rib_s_top_and_foot_rounded_together_meet_at_its_far_edge() {
+        // as a new Fillet asks; with none held a round rolls past the far edge
+        let _overflow = fillet_overflow_scope(FilletOverflow::KeepEdges);
         // radius, width, height, and the section over the plate by hand
         for (r, w, h, section) in [(3.0, 2.5, 3.0, 7.611_874), (2.0, 1.5, 2.0, 3.105_779)] {
             for (x, length) in [(1.5, 8.0), (1.5, 18.0), (1.5, 20.0), (1.5, 21.0), (1.5, 30.0), (3.0, 20.0), (3.0, 19.0)] {
