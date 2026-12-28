@@ -16,11 +16,12 @@ use solidcore::surface::mid_joint::{
     joint_lines_counts, move_edge_onto_line as kernel_move_edge,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
     planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting,
-    sides_along as kernel_sides_along, sides_on_line as kernel_sides_on_line,
-    step_side as kernel_step_side, without_slits as kernel_without_slits, Along as KernelAlong,
-    Contact as KernelContact, Coverage, EdgeMove as KernelEdgeMove, Ellipse3,
-    JointCircle as KernelJointCircle, Line3, Meeting as KernelMeeting,
-    PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet, MOVE, SIDES, SLITS, STEP,
+    sewn_first as kernel_sewn_first, sides_along as kernel_sides_along,
+    sides_on_line as kernel_sides_on_line, step_side as kernel_step_side,
+    whole_outline as kernel_whole_outline, Along as KernelAlong, Contact as KernelContact,
+    Coverage, EdgeMove as KernelEdgeMove, Ellipse3, JointCircle as KernelJointCircle, Line3,
+    Meeting as KernelMeeting, PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
+    FIRST, MOVE, SIDES, STEP, WHOLE,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
@@ -270,20 +271,54 @@ pub fn step_side(
     })
 }
 
+/// A sheet's outline with nothing in it run along twice ([`whole_outline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Whole {
+    /// The outline's corners, in order.
+    pub outline: Vec<[f64; 3]>,
+    /// The holes its slits led in to, each its corners in order.
+    pub holes: Vec<Vec<[f64; 3]>>,
+}
+
 /// `polygon` without its slits (where the outline runs in along a line and straight back out, as
-/// both sides of a rib's foot moved onto its halfway plane leave it), or `None` when it has none
-/// ([`solidcore::surface::mid_joint::without_slits`]).
+/// both sides of a rib's foot moved onto its halfway plane leave it), one that leads in to a closed
+/// ring closed so that the ring is a hole (the slot the rib runs over), or `None` when it has none
+/// ([`solidcore::surface::mid_joint::whole_outline`]).
 ///
 /// # Errors
 /// [`crate::Error::Refused`], the kernel's refusal of fewer than three or too many corners, or a
-/// corner that is not finite.
-pub fn without_slits(polygon: &[[f64; 3]]) -> Result<Option<Vec<[f64; 3]>>> {
-    run("mid_joint::without_slits", |k| {
+/// corner that is not finite; [`crate::Error::Cancelled`] when the work is stopped.
+pub fn whole_outline(polygon: &[[f64; 3]]) -> Result<Option<Whole>> {
+    run("mid_joint::whole_outline", |k| {
         // The count first: nothing too large is copied before the kernel would refuse it.
-        corner_count(SLITS, polygon.len())?;
+        corner_count(WHOLE, polygon.len())?;
         let corners: Vec<Vec3> = polygon.iter().copied().map(vec).collect();
-        let whole = kernel_without_slits(k, &corners)?;
-        Ok(whole.map(|corners| corners.into_iter().map(array).collect()))
+        let arrays =
+            |points: Vec<Vec3>| -> Vec<[f64; 3]> { points.into_iter().map(array).collect() };
+        Ok(kernel_whole_outline(k, &corners)?.map(|whole| Whole {
+            outline: arrays(whole.outline),
+            holes: whole.holes.into_iter().map(arrays).collect(),
+        }))
+    })
+}
+
+/// The pairs of `sheets` (each its corners in order, and whether a side of it was moved in parts
+/// onto the sheets it stands on) to be sewn to each other before the rest: where the same three
+/// sheets end on one line in several pieces, the two that run on into each other there
+/// ([`solidcore::surface::mid_joint::sewn_first`]).
+///
+/// # Errors
+/// As [`whole_outline`].
+pub fn sewn_first(sheets: &[(&[[f64; 3]], bool)]) -> Result<Vec<[usize; 2]>> {
+    run("mid_joint::sewn_first", |k| {
+        for (corners, _) in sheets {
+            corner_count(FIRST, corners.len())?;
+        }
+        let sheets: Vec<(Vec<Vec3>, bool)> = sheets
+            .iter()
+            .map(|(corners, stood)| (corners.iter().copied().map(vec).collect(), *stood))
+            .collect();
+        kernel_sewn_first(k, &sheets)
     })
 }
 

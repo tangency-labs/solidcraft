@@ -3267,6 +3267,10 @@ pub struct Sheet {
     /// Whether the joints left nothing of the sheet (a wall no taller than the plate it stands
     /// in): it is not built, and the walls it joins hold its material.
     pub collapsed: bool,
+    /// Whether a side of the sheet was moved in parts onto the walls it stands on ([`Standing`]):
+    /// where they end on its line in several pieces, they are sewn to each other first
+    /// ([`joined_first`]).
+    pub stood: bool,
     /// The sheet's unit normal: toward the first face of its pair.
     pub normal: [f64; 3],
     /// The sheet's plane frame: the halfway plane, in the coordinates `holes` are read in.
@@ -3767,6 +3771,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     outline: Loop2::default(),
                     curved: true,
                     collapsed: false,
+                    stood: false,
                     normal: [0.0, 0.0, 0.0],
                     frame: Plane::XY,
                     holes: Vec::new(),
@@ -3851,6 +3856,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
                     outline: region.outer.clone(),
                     curved,
                     collapsed: false,
+                    stood: false,
                     holes,
                     notes,
                 },
@@ -4382,6 +4388,11 @@ fn distinct_corners(frame: &Frame, corners: &[[f64; 3]]) -> Result<Vec<Vec2>> {
     Ok(pts)
 }
 
+/// The `holes` a sheet's slits led in to (each its corners), in `frame`'s coordinates.
+fn rings(frame: &Frame, holes: &[Vec<[f64; 3]>]) -> Result<Vec<Loop2>> {
+    holes.iter().map(|ring| Ok(Loop2::polygon(&distinct_corners(frame, ring)?))).collect()
+}
+
 /// What [`split_at_steps`] did.
 struct Split {
     /// The pieces of each sheet cut, as ranges of the sheets built, in order.
@@ -4581,13 +4592,15 @@ fn merge_pieces(built: &mut Vec<(usize, Sheet)>, groups: Vec<Range<usize>>) -> R
 /// holes and notes; `None` when the joints left nothing of any. A rib that starts at the wall and
 /// stops inside the floor leaves a slit in its piece's outline, both sides of its foot on one
 /// line. A slit has no area, so its loop has no way round for the union to read: the sheet is
-/// made without it, as [`surface_bodies`] builds every sheet, and says so ([`RUNS_UNDER`]).
+/// made without it, as [`surface_bodies`] builds every sheet, and says so ([`RUNS_UNDER`]). A slot
+/// the slit leads in to is a hole.
 fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
     let Some((i, mut whole)) = pieces.iter().find(|(_, s)| !s.collapsed).cloned() else { return Ok(None) };
     let frame = frame_of(&whole.frame);
     let mut regions = Vec::new();
     whole.holes.clear();
     whole.notes.clear();
+    whole.stood = pieces.iter().any(|(_, s)| s.stood);
     for (_, s) in pieces {
         whole.holes.extend(s.holes.iter().cloned());
         if s.collapsed {
@@ -4596,12 +4609,13 @@ fn one_sheet(pieces: &[(usize, Sheet)]) -> Result<Option<Vec<(usize, Sheet)>>> {
         for note in &s.notes {
             say(&mut whole, note.clone());
         }
-        let open = ms::without_slits(&s.corners).map_err(ops_err("a slit in a sheet's outline"))?;
-        if open.is_some() {
+        let open = ms::whole_outline(&s.corners).map_err(ops_err("a slit in a sheet's outline"))?;
+        if let Some(open) = &open {
             say(&mut whole, RUNS_UNDER.to_string());
+            whole.holes.extend(rings(&frame, &open.holes)?);
         }
         // A joint that closed a side left its two corners in one place: no edge for the union.
-        let corners = distinct_corners(&frame, open.as_ref().unwrap_or(&s.corners))?;
+        let corners = distinct_corners(&frame, open.as_ref().map_or(&s.corners, |open| &open.outline))?;
         if corners.len() < 3 {
             continue;
         }
@@ -4906,6 +4920,7 @@ impl Standing<'_> {
             on.extend(made.parts);
             before.splice(k + 1..k + 1, made.cuts);
             sheet.corners = made.corners;
+            sheet.stood = true;
         }
         self.on.extend(on.into_iter().map(|side| (n, side)));
         self.left.extend(left.into_iter().map(|(wall, side, why)| ((i, wall, n, side), why)));
@@ -5889,7 +5904,7 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         }
         // A wall that starts at the sheet's edge and stops inside it ([`surface_bodies`]): the
         // sheet is whole under it, so the two have no edge in common to be sewn along.
-        if !s.curved && (s.notes.iter().any(|n| n == RUNS_UNDER) || matches!(ms::without_slits(&s.corners), Ok(Some(_)))) {
+        if !s.curved && (s.notes.iter().any(|n| n == RUNS_UNDER) || matches!(ms::whole_outline(&s.corners), Ok(Some(_)))) {
             out.push(format!(
                 "the sheet of faces {:?} runs on under a wall that starts at its edge and stops inside it: the two lie together there, but are not sewn",
                 s.faces
@@ -5953,9 +5968,9 @@ fn holes_within(region: Region2, faces: [usize; 2]) -> Result<Vec<Region2>> {
     planar_regions_boolean(std::slice::from_ref(&outline), &holes, BoolOp::Cut, slack).map_err(what)
 }
 
-/// The planar patches of the flat or curved `sheet`, its straight outline through `corners`: one,
-/// or several where its holes cut the outline.
-fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]]) -> Result<Vec<Body>> {
+/// The planar patches of the flat or curved `sheet`, its straight outline through `corners` and the
+/// holes `more` (each its corners) beside its own: one, or several where its holes cut the outline.
+fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]], more: &[Vec<[f64; 3]>]) -> Result<Vec<Body>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     // The sheet's own frame: its corners and holes are read in it.
     let plane = sheet.frame;
@@ -5966,9 +5981,10 @@ fn sheet_patches(sheet: &Sheet, corners: &[[f64; 3]]) -> Result<Vec<Body>> {
         return Err(bad(format!("the sheet of faces {:?} has fewer than three distinct corners", sheet.faces)));
     }
     let outer = if sheet.curved { sheet.outline.clone() } else { Loop2::polygon(&pts) };
-    let region = Region2 { outer, holes: sheet.holes.clone() };
+    let mut region = Region2 { outer, holes: sheet.holes.clone() };
+    region.holes.extend(rings(&frame, more)?);
     // A curved outline is never moved by a joint: its holes stay where the pair put them.
-    let regions = if sheet.curved || sheet.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
+    let regions = if sheet.curved || region.holes.is_empty() { vec![region] } else { holes_within(region, sheet.faces)? };
     regions.iter().map(|r| patch_region(&plane, r).map_err(|e| bad(format!("sheet of faces {:?}: {e}", sheet.faces)))).collect()
 }
 
@@ -6001,6 +6017,41 @@ enum Sew {
     OneWay,
 }
 
+/// `patches` (each with the sheet it is of) with those to be sewn before the rest sewn: where a wall
+/// that stands on others in parts ([`Sheet::stood`]) ends on a line with two of them in several
+/// pieces (a plate's two halves either side of a wall over a slot), those two, so that they are
+/// joined at every piece and the wall at none ([`ms::sewn_first`]). Left to one sewing, each piece
+/// joins the two it comes to first, and three sheets joined two and two in turn face no one way. The
+/// two made one take the place of the first. `outlines` holds the corners of each sheet that is one
+/// flat patch, by the patch's place.
+fn joined_first(patches: Vec<(usize, Body)>, outlines: &[(usize, Vec<[f64; 3]>, bool)]) -> Result<Vec<(usize, Body)>> {
+    if !outlines.iter().any(|(_, _, stood)| *stood) {
+        return Ok(patches);
+    }
+    let read: Vec<(&[[f64; 3]], bool)> = outlines.iter().map(|(_, corners, stood)| (corners.as_slice(), *stood)).collect();
+    let pairs = ms::sewn_first(&read).map_err(ops_err("which sheets are sewn first"))?;
+    // Where each patch is now, and what is there.
+    let mut place: Vec<usize> = (0..patches.len()).collect();
+    let mut held: Vec<Option<(usize, Body)>> = patches.into_iter().map(Some).collect();
+    for [a, b] in pairs {
+        let at = |n: usize| outlines.get(n).and_then(|(patch, ..)| place.get(*patch)).copied();
+        let (Some(a), Some(b)) = (at(a), at(b)) else { continue };
+        let (first, second) = (a.min(b), a.max(b));
+        if first == second {
+            continue;
+        }
+        let Some((_, with)) = held.get_mut(second).and_then(Option::take) else { continue };
+        if let Some(Some((_, body))) = held.get_mut(first) {
+            *body = stitch(&[&*body, &with], 0.0)
+                .map_err(|e| stop_or(e, |e| DocError::Invalid(format!("midsurface: sewing the sheets either side of a wall: {e}"))))?;
+        }
+        for p in place.iter_mut().filter(|p| **p == second) {
+            *p = first;
+        }
+    }
+    Ok(held.into_iter().flatten().collect())
+}
+
 /// [`surface_bodies`], sewn with `sew`; a body per sheet without.
 fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
@@ -6008,6 +6059,8 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
     // The patches with every slit left in, `None` where they do not build.
     let mut slit: Option<Vec<(usize, Body)>> = Some(Vec::new());
     let mut any_slit = false;
+    // The corners of each sheet that is one flat patch ([`joined_first`]).
+    let mut outlines: Vec<(usize, Vec<[f64; 3]>, bool)> = Vec::new();
     for (k, sheet) in sheets.iter().enumerate().filter(|(_, s)| !s.collapsed) {
         if let Some(made) = &sheet.body {
             patches.push((k, made.clone()));
@@ -6021,11 +6074,16 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
             return Err(bad("a sheet needs an outline: three corners at least, or a curved edge".into()));
         }
         // A wall that starts at the sheet's edge and stops inside it leaves a slit in the outline
-        // (both sides of its foot are on its halfway plane): the sheet runs on under it, whole.
-        let whole = if sheet.curved { None } else { ms::without_slits(&sheet.corners).map_err(ops_err("a slit in a sheet's outline"))? };
-        let made = sheet_patches(sheet, whole.as_ref().unwrap_or(&sheet.corners))?;
+        // (both sides of its foot are on its halfway plane): the sheet runs on under it, whole. A
+        // slot its foot runs over is a hole in it.
+        let whole = if sheet.curved { None } else { ms::whole_outline(&sheet.corners).map_err(ops_err("a slit in a sheet's outline"))? };
+        let corners = whole.as_ref().map_or(&sheet.corners, |whole| &whole.outline);
+        let made = sheet_patches(sheet, corners, whole.as_ref().map_or(&[][..], |whole| whole.holes.as_slice()))?;
+        if !sheet.curved && made.len() == 1 {
+            outlines.push((patches.len(), corners.clone(), sheet.stood));
+        }
         slit = slit.and_then(|mut slit| {
-            let with_slit = if whole.is_some() { sheet_patches(sheet, &sheet.corners).ok()? } else { made.clone() };
+            let with_slit = if whole.is_some() { sheet_patches(sheet, &sheet.corners, &[]).ok()? } else { made.clone() };
             slit.extend(with_slit.into_iter().map(|b| (k, b)));
             Some(slit)
         });
@@ -6035,7 +6093,8 @@ fn sewn_bodies(sheets: &[Sheet], sew: Option<Sew>) -> Result<Vec<Body>> {
     match (patches.as_slice(), sew) {
         ([], _) => Err(bad("no sheets to make a body of".into())),
         ([_], _) | (_, None) => Ok(patches.into_iter().map(|(_, b)| b).collect()),
-        (many, Some(sew)) => {
+        (_, Some(sew)) => {
+            let many = joined_first(patches, &outlines)?;
             let refs: Vec<&Body> = many.iter().map(|(_, b)| b).collect();
             // Up to 0.71.0 a slit stayed in the sheet, sewn to its wall, and the faces came in the
             // order that gave. A saved design picks a sheet by its number, so where the sheets
@@ -10324,6 +10383,7 @@ mod tests {
             outline: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0), Vec2::new(0.0, 20.0)]),
             curved: false,
             collapsed: false,
+            stood: false,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -10364,6 +10424,7 @@ mod tests {
             outline: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0), Vec2::new(0.0, 20.0)]),
             curved: false,
             collapsed: false,
+            stood: false,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -10397,6 +10458,7 @@ mod tests {
             outline: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]),
             curved: false,
             collapsed: false,
+            stood: false,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -10427,6 +10489,7 @@ mod tests {
             outline: Loop2::polygon(&before.iter().map(|c| Vec2::new(c[0], c[1])).collect::<Vec<_>>()),
             curved: false,
             collapsed: false,
+            stood: false,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: vec![],
@@ -10478,6 +10541,7 @@ mod tests {
                 outline: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(-10.0, 10.0)]),
                 curved: false,
                 collapsed: false,
+                stood: false,
                 normal: [0.0, 0.0, 1.0],
                 frame: Plane::XY,
                 holes: vec![],
@@ -10555,6 +10619,7 @@ mod tests {
             outline: Loop2::default(),
             curved: false,
             collapsed: false,
+            stood: false,
             normal: [0.0, 0.0, 1.0],
             frame: Plane::XY,
             holes: Vec::new(),

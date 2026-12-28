@@ -9,6 +9,10 @@
 //! along a wall's edge seen on the halfway plane is [`sides_along`]; which already lie on a
 //! line is [`sides_on_line`]; what a move did, or why it was not made, is [`EdgeMove`]. Two sides
 //! moved onto one line leave a slit in the outline: [`without_slits`] is the outline without it.
+//! Where a slot parts the wall's foot, the slit between the plate's end and the slot leads in to
+//! the slot's own ring: [`whole_outline`] closes that too, and the slot is a hole.
+//! Three sheets that end on one line in several pieces (the plate either side of a wall over a
+//! slot, and the wall) are to be sewn in one order all along it: [`sewn_first`].
 //! Where only parts of a side meet other walls (a wall that runs past the plate it stands on, one
 //! that ends on a lower one), [`step_side`] moves those parts and steps the outline between.
 //!
@@ -55,6 +59,12 @@ pub const STEP: &str = "surface::mid_joint::step_side";
 
 /// [`without_slits`]'s name in its refusals.
 pub const SLITS: &str = "surface::mid_joint::without_slits";
+
+/// [`whole_outline`]'s name in its refusals.
+pub const WHOLE: &str = "surface::mid_joint::whole_outline";
+
+/// [`sewn_first`]'s name in its refusals.
+pub const FIRST: &str = "surface::mid_joint::sewn_first";
 
 /// Why a line beside a polygon's plane is refused.
 const OUTSIDE: &str = "the line is not in the polygon's plane";
@@ -709,7 +719,7 @@ pub fn step_side(
 /// slit opened at goes with it where the side runs straight on through it (within the same
 /// tolerances), so that side is one edge again; any other corner stays, on a straight side too. The
 /// area is the same without them. An outline that is nothing but slits is no sheet: `None`, as it
-/// is. A slit leading in to a closed ring has no tip, and stays.
+/// is. A slit leading in to a closed ring has no tip, and stays: [`whole_outline`] closes it.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for fewer than three or more than [`MAX_CORNERS`] corners, or a
@@ -723,19 +733,8 @@ pub fn without_slits(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Vec<P
         });
     }
     let zone = kernel.tolerances.zone_tol_3d;
-    let sine = det::sin(kernel.tolerances.ang_tol_rad());
     let same = |a: Point3, b: Point3| (b - a).length() <= zone;
-    // Whether `a`, `b` and `c` lie on one line, and there whether `a` and `c` are to the same side
-    // of `b` (the outline turns straight back at it) or either side of it (it runs straight on).
-    let in_line = |a: Point3, b: Point3, c: Point3| {
-        let (Some((la, ua)), Some((lc, uc))) =
-            ((a - b).length_and_unit(), (c - b).length_and_unit())
-        else {
-            return None;
-        };
-        let across = ua.cross(uc).length();
-        (across <= sine && across * la.min(lc) <= zone).then(|| ua.dot(uc) > 0.0)
-    };
+    let in_line = |a: Point3, b: Point3, c: Point3| turns_back(kernel, a, b, c);
     let tip = |a: Point3, b: Point3, c: Point3| in_line(a, b, c) == Some(true);
     let mut found = false;
     // The corners kept, each with whether a tip beside it was left out: where a slit opened.
@@ -805,6 +804,310 @@ pub fn without_slits(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Vec<P
         })
         .collect();
     Ok((found && whole.len() >= 3).then_some(whole))
+}
+
+/// Whether `a`, `b` and `c` lie on one line (within the angular tolerance, the nearer of `a` and `c`
+/// within the zone tolerance of the line through the other), and there whether `a` and `c` are to
+/// the same side of `b`, so that an outline turns straight back at it, or either side of it, so
+/// that it runs straight on. `None` off one line, or where two of them are in one place.
+fn turns_back(kernel: &Kernel, a: Point3, b: Point3, c: Point3) -> Option<bool> {
+    let (la, ua) = (a - b).length_and_unit()?;
+    let (lc, uc) = (c - b).length_and_unit()?;
+    let across = ua.cross(uc).length();
+    let one_line = across <= det::sin(kernel.tolerances.ang_tol_rad())
+        && across * la.min(lc) <= kernel.tolerances.zone_tol_3d;
+    one_line.then(|| ua.dot(uc) > 0.0)
+}
+
+/// A sheet's outline with nothing in it run along twice ([`whole_outline`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Whole {
+    /// The outline's corners, in the order they had.
+    pub outline: Vec<Point3>,
+    /// The holes the slits led in to, each its corners in the order they had: the other way
+    /// round from the outline.
+    pub holes: Vec<Vec<Point3>>,
+}
+
+/// `polygon` without its slits ([`without_slits`]) and with every slit that leads in to a closed
+/// ring closed too, the ring a hole; `None` when it has neither. A rib over a slot in its plate,
+/// from the plate's end on, parts its foot in two: both its sides move onto one line, and the
+/// outline then runs in along it from the plate's end to the slot, round the slot, and back out.
+/// The two sides it runs in and out by lie on one another, so the sheet is all there without them,
+/// and the slot is a hole in it. The sides are read by their places alone: two that run opposite
+/// ways on one line (each end of their common stretch within the zone tolerance) along more than
+/// the zone tolerance. The corner such a stretch began at goes with it where the side runs
+/// straight on through it. The area is the same.
+///
+/// An outline that comes apart into two that go the same way round (a sheet with a neck of no
+/// width) is not one sheet with holes: only its slits are left out.
+///
+/// The kernel's cancel token is polled before each loop is searched.
+///
+/// # Errors
+/// As [`without_slits`]; [`SolidError::Cancelled`] when the kernel's cancel token is set.
+pub fn whole_outline(kernel: &Kernel, polygon: &[Point3]) -> Result<Option<Whole>> {
+    let open = without_slits(kernel, polygon)?;
+    let slits_only = open.clone().map(|outline| Whole {
+        outline,
+        holes: Vec::new(),
+    });
+    let zone = kernel.tolerances.zone_tol_3d;
+    let mut waiting = vec![open.unwrap_or_else(|| polygon.to_vec())];
+    let mut loops: Vec<Vec<Point3>> = Vec::new();
+    let mut parted = false;
+    // Each stretch closed leaves out more than the zone tolerance of two sides, and each loop is of
+    // the corners of the one it came from and the two the stretch ended at.
+    while let Some(ring) = waiting.pop() {
+        kernel.check_cancelled(WHOLE)?;
+        let Some(two) = parted_at_a_slit(kernel, &ring) else {
+            loops.push(ring);
+            continue;
+        };
+        parted = true;
+        for ring in two {
+            // Nothing but a slit: two corners, or no area.
+            if ring.len() < 3 {
+                continue;
+            }
+            let ring = without_slits(kernel, &ring)?.unwrap_or(ring);
+            let round: f64 = sides_of(&ring).map(|(a, b)| (b - a).length()).sum();
+            if turned_about(&ring).length() > 2.0 * zone * round {
+                waiting.push(ring);
+            }
+        }
+    }
+    if !parted {
+        return Ok(slits_only);
+    }
+    let whole = turned_about(polygon);
+    let (mut outlines, holes): (Vec<_>, Vec<_>) = loops
+        .into_iter()
+        .partition(|ring| turned_about(ring).dot(whole) > 0.0);
+    Ok(match (outlines.pop(), outlines.is_empty()) {
+        (Some(outline), true) => Some(Whole { outline, holes }),
+        _ => slits_only,
+    })
+}
+
+/// The sides of `ring`, each its two corners.
+fn sides_of(ring: &[Point3]) -> impl Iterator<Item = (Point3, Point3)> + '_ {
+    let ends = ring.iter().cycle().skip(1);
+    ring.iter().zip(ends).map(|(a, b)| (*a, *b))
+}
+
+/// Twice the area of `ring`, along the normal it turns left about: summed about its first corner,
+/// as [`read_sheet`] does, not the origin, far from which it would round away.
+fn turned_about(ring: &[Point3]) -> Vec3 {
+    let mut turn = Vec3::new(0.0, 0.0, 0.0);
+    if let Some(first) = ring.first() {
+        for (a, b) in sides_of(ring) {
+            turn += (a - *first).cross(b - *first);
+        }
+    }
+    turn
+}
+
+/// `ring` parted in two at the first stretch two of its sides run along opposite ways, without the
+/// stretch ([`whole_outline`]); `None` where no two do.
+fn parted_at_a_slit(kernel: &Kernel, ring: &[Point3]) -> Option<[Vec<Point3>; 2]> {
+    let zone = kernel.tolerances.zone_tol_3d;
+    let sine = det::sin(kernel.tolerances.ang_tol_rad());
+    // The sides in the order they begin along the axis the ring is longest in: two that share a
+    // stretch overlap there, so each is held against the few that begin before it ends.
+    let spread = |axis: fn(&Point3) -> f64| {
+        let (lo, hi) = ring.iter().map(axis).fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(lo, hi): (f64, f64), x| (lo.min(x), hi.max(x)),
+        );
+        hi - lo
+    };
+    let axes: [fn(&Point3) -> f64; 3] = [|p| p.x, |p| p.y, |p| p.z];
+    let axis = axes
+        .into_iter()
+        .max_by(|a, b| spread(*a).total_cmp(&spread(*b)))?;
+    let mut sides: Vec<(f64, f64, usize, Point3, Point3)> = sides_of(ring)
+        .enumerate()
+        .map(|(i, (a, b))| (axis(&a).min(axis(&b)), axis(&a).max(axis(&b)), i, a, b))
+        .collect();
+    sides.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.2.cmp(&y.2)));
+    for (at, (_, end, i, a, b)) in sides.iter().enumerate() {
+        let Some((length, u)) = (*b - *a).length_and_unit().filter(|(l, _)| *l > zone) else {
+            continue;
+        };
+        let later = sides.iter().skip(at + 1);
+        for (_, _, j, c, d) in later.take_while(|side| side.0 <= *end + zone) {
+            // Each end of the other side: how far along this one, and how far off its line.
+            let seen = |p: Point3| {
+                let along = (p - *a).dot(u);
+                (along, (p - *a) - (u * along))
+            };
+            let ((from, off_c), (to, off_d)) = (seen(*c), seen(*d));
+            let run = from - to;
+            if run <= zone || (off_c - off_d).length() > sine * run {
+                continue;
+            }
+            // The stretch both run along, from `near` to `far` on this side.
+            let (near, far) = (to.max(0.0), from.min(length));
+            let off = |x: f64| (off_d + ((off_c - off_d) * ((x - to) / run))).length();
+            if far - near <= zone || off(near) > zone || off(far) > zone {
+                continue;
+            }
+            // Out of the ring at `near`: from there along the other side's end on round to this
+            // side's start. The rest is the ring from this side's end to the other side's start.
+            let near = if to > 0.0 { *d } else { *a };
+            let far = if from < length { *c } else { *b };
+            let round = |at: Point3, first: usize, last: usize| {
+                let mut out = vec![at];
+                let n = ring.len();
+                let count = if last >= first {
+                    last - first
+                } else {
+                    last + n - first
+                } + 1;
+                out.extend(ring.iter().cycle().skip(first).take(count).copied());
+                without_corner(kernel, out, at)
+            };
+            let n = ring.len();
+            return Some([round(near, next(*j, n), *i), round(far, next(*i, n), *j)]);
+        }
+    }
+    None
+}
+
+/// `ring` with each corner once, and without the one at `at` where the side runs straight on
+/// through it.
+fn without_corner(kernel: &Kernel, ring: Vec<Point3>, at: Point3) -> Vec<Point3> {
+    let zone = kernel.tolerances.zone_tol_3d;
+    let same = |a: &Point3, b: &Point3| (*b - *a).length() <= zone;
+    let mut out: Vec<Point3> = Vec::new();
+    for corner in ring {
+        if !out.last().is_some_and(|last| same(last, &corner)) {
+            out.push(corner);
+        }
+    }
+    while out.len() > 1 && out.first().zip(out.last()).is_some_and(|(a, b)| same(a, b)) {
+        out.pop();
+    }
+    let n = out.len();
+    let straight = |i: usize| {
+        let (Some(a), Some(b), Some(c)) = (out.get(before(i, n)), out.get(i), out.get(next(i, n)))
+        else {
+            return false;
+        };
+        same(b, &at) && turns_back(kernel, *a, *b, *c) == Some(false)
+    };
+    let kept: Vec<bool> = (0..n).map(|i| !straight(i)).collect();
+    out.into_iter()
+        .zip(kept)
+        .filter_map(|(corner, keep)| keep.then_some(corner))
+        .collect()
+}
+
+/// A stretch of a line that a sheet has a side along: its ends along the line, and the unit
+/// direction from it into the sheet.
+type Stretch = (f64, f64, Vec3);
+
+/// The pairs of `sheets` (each its corners in order) to be sewn to each other before the rest, each
+/// two indices, the lower first. A sewing joins two edges at a time, so where three sheets end on
+/// one line it joins two of them and leaves the third beside them. Where the same three end on it
+/// in several pieces (a wall over a slot, and its plate either side) it chooses at each piece anew,
+/// and may join another two: the three then hang together in a ring that turns over, which no
+/// sheet can face one way round. Sewn first, the same two are joined at every piece.
+///
+/// Read for each sheet `stood` marks and each line its sides lie on: of the other sheets that have
+/// a side along two or more of the pieces, the two that leave the line most nearly in opposite
+/// directions (the plate that runs on under the wall).
+///
+/// The kernel's cancel token is polled before each sheet marked.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a sheet of fewer than three or more than [`MAX_CORNERS`]
+/// corners, or a corner that is not finite; [`SolidError::Cancelled`] when the token is set.
+pub fn sewn_first(kernel: &Kernel, sheets: &[(Vec<Point3>, bool)]) -> Result<Vec<[usize; 2]>> {
+    for (corners, _) in sheets {
+        corner_count(FIRST, corners.len())?;
+        if !corners.iter().all(|p| finite(*p)) {
+            return Err(SolidError::InvalidInput {
+                operation: FIRST,
+                reason: "corners must be finite",
+            });
+        }
+    }
+    let zone = kernel.tolerances.zone_tol_3d;
+    let mut out: Vec<[usize; 2]> = Vec::new();
+    for (w, (wall, _)) in sheets.iter().enumerate().filter(|(_, (_, stood))| *stood) {
+        kernel.check_cancelled(FIRST)?;
+        // The lines read already: a wall over a slot has several sides on one.
+        let mut read: Vec<(Point3, Vec3)> = Vec::new();
+        for (a, b) in sides_of(wall) {
+            let Some((_, u)) = (b - a).length_and_unit().filter(|(l, _)| *l > zone) else {
+                continue;
+            };
+            let off = |p: Point3, (on, u): (Point3, Vec3)| (p - on).cross(u).length();
+            if read
+                .iter()
+                .any(|line| off(a, *line).max(off(b, *line)) <= zone)
+            {
+                continue;
+            }
+            read.push((a, u));
+            let mine = on_the_line(wall, (a, u), zone);
+            // Each other sheet's sides along this one's.
+            let mut beside: Vec<(usize, Vec<Stretch>)> = Vec::new();
+            for (s, (corners, _)) in sheets.iter().enumerate().filter(|(s, _)| *s != w) {
+                let theirs = shared(&mine, &on_the_line(corners, (a, u), zone), zone);
+                if !theirs.is_empty() {
+                    beside.push((s, theirs));
+                }
+            }
+            let mut best: Option<(f64, [usize; 2])> = None;
+            for (at, (x, on_x)) in beside.iter().enumerate() {
+                for (y, on_y) in beside.iter().skip(at + 1) {
+                    let pieces = shared(on_x, on_y, zone).len();
+                    let (Some(p), Some(q)) = (on_x.first(), on_y.first()) else {
+                        continue;
+                    };
+                    let turn = p.2.dot(q.2);
+                    if pieces > 1 && best.is_none_or(|(least, _)| turn < least) {
+                        best = Some((turn, [*x, *y]));
+                    }
+                }
+            }
+            if let Some((_, pair)) = best.filter(|(_, pair)| !out.contains(pair)) {
+                out.push(pair);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The sides of `corners` along the line through `on` with the unit direction `u`, within `zone`.
+fn on_the_line(corners: &[Point3], (on, u): (Point3, Vec3), zone: f64) -> Vec<Stretch> {
+    let turn = turned_about(corners);
+    let off = |p: Point3| (p - on).cross(u).length();
+    sides_of(corners)
+        .filter(|(a, b)| off(*a).max(off(*b)) <= zone)
+        .filter_map(|(a, b)| {
+            let (from, to) = ((a - on).dot(u), (b - on).dot(u));
+            let (_, inward) = turn.cross(b - a).length_and_unit()?;
+            ((to - from).abs() > zone).then(|| (from.min(to), from.max(to), inward))
+        })
+        .collect()
+}
+
+/// The stretches of `theirs` that lie along those of `mine`, longer than `zone`.
+fn shared(mine: &[Stretch], theirs: &[Stretch], zone: f64) -> Vec<Stretch> {
+    let mut out = Vec::new();
+    for (from, to, _) in mine {
+        for (x, y, inward) in theirs {
+            let (lo, hi) = (from.max(*x), to.min(*y));
+            if hi - lo > zone {
+                out.push((lo, hi, *inward));
+            }
+        }
+    }
+    out
 }
 
 /// The first side of `polygon` (a planar outline, its plane spanned by the unit vectors `u` and
@@ -2324,6 +2627,210 @@ mod tests {
         assert_eq!(without_slits(&k, &flat).unwrap(), None);
         assert!(without_slits(&k, &plate[..2]).is_err());
         assert!(without_slits(&k, &[p(0.0, 0.0), p(1.0, f64::NAN), p(0.0, 1.0)]).is_err());
+    }
+
+    /// A plate 90 x 90 whose outline runs in from (0, 30) to a slot, round it and back out, and the
+    /// same with a second slot behind the first: closed, it is the square with a hole 10 x 20 for each
+    /// slot, whichever corner it starts at and either way round. Where the slot is only above the line,
+    /// its side on the line stays.
+    #[test]
+    fn a_slit_that_leads_in_to_a_ring_is_closed_and_the_ring_a_hole() {
+        let k = kernel();
+        // off the axes: turned by a 3, 4, 5 triangle's angle
+        let at = |c: &[(f64, f64)]| -> Vec<Point3> {
+            c.iter()
+                .map(|(x, y)| v(0.6 * x - 0.8 * y, 0.8 * x + 0.6 * y, 7.0))
+                .collect()
+        };
+        let square = at(&[(0.0, 0.0), (90.0, 0.0), (90.0, 90.0), (0.0, 90.0)]);
+        let one = at(&[
+            (0.0, 0.0),
+            (90.0, 0.0),
+            (90.0, 90.0),
+            (0.0, 90.0),
+            (0.0, 30.0),
+            (40.0, 30.0),
+            (40.0, 40.0),
+            (50.0, 40.0),
+            (50.0, 30.0),
+            (70.0, 30.0),
+            (50.0, 30.0),
+            (50.0, 20.0),
+            (40.0, 20.0),
+            (40.0, 30.0),
+            (0.0, 30.0),
+        ]);
+        let two = at(&[
+            (0.0, 0.0),
+            (90.0, 0.0),
+            (90.0, 90.0),
+            (0.0, 90.0),
+            (0.0, 30.0),
+            (20.0, 30.0),
+            (20.0, 40.0),
+            (30.0, 40.0),
+            (30.0, 30.0),
+            (40.0, 30.0),
+            (40.0, 40.0),
+            (50.0, 40.0),
+            (50.0, 20.0),
+            (40.0, 20.0),
+            (40.0, 30.0),
+            (30.0, 30.0),
+            (30.0, 20.0),
+            (20.0, 20.0),
+            (20.0, 30.0),
+            (0.0, 30.0),
+        ]);
+        let above = at(&[
+            (0.0, 0.0),
+            (90.0, 0.0),
+            (90.0, 90.0),
+            (0.0, 90.0),
+            (0.0, 30.0),
+            (40.0, 30.0),
+            (40.0, 40.0),
+            (50.0, 40.0),
+            (50.0, 30.0),
+            (70.0, 30.0),
+            (0.0, 30.0),
+        ]);
+        let slot = |x: f64, y: f64| at(&[(x, y), (x + 10.0, y), (x + 10.0, 40.0), (x, 40.0)]);
+        let cases = [
+            (one, vec![slot(40.0, 20.0)]),
+            (two, vec![slot(20.0, 20.0), slot(40.0, 20.0)]),
+            (above, vec![slot(40.0, 30.0)]),
+        ];
+        let same = |a: &[Point3], b: &[Point3]| {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|p| b.iter().any(|q| (*p - *q).length() < 1e-9))
+        };
+        for (polygon, holes) in cases {
+            for start in 0..polygon.len() {
+                for back in [false, true] {
+                    let mut ring = polygon.clone();
+                    ring.rotate_left(start);
+                    if back {
+                        ring.reverse();
+                    }
+                    let whole = whole_outline(&k, &ring).unwrap().unwrap();
+                    let said = format!("from {start}, back {back}: {whole:?}");
+                    assert!(same(&whole.outline, &square), "{said}");
+                    assert_eq!(whole.holes.len(), holes.len(), "{said}");
+                    for hole in &holes {
+                        assert!(whole.holes.iter().any(|h| same(h, hole)), "{said}");
+                    }
+                    let turn = turned_about(&whole.outline);
+                    assert!(whole.holes.iter().all(|h| turned_about(h).dot(turn) < 0.0));
+                }
+            }
+        }
+        // An outline without a slit has nothing to close; one with slits alone has no holes.
+        assert_eq!(whole_outline(&k, &square).unwrap(), None);
+        let slit = at(&[
+            (0.0, 0.0),
+            (50.0, 0.0),
+            (50.0, 40.0),
+            (50.0, 0.0),
+            (90.0, 0.0),
+            (90.0, 90.0),
+        ]);
+        let whole = whole_outline(&k, &slit).unwrap().unwrap();
+        assert!((area(&whole.outline) - 4050.0).abs() < 1e-9 && whole.holes.is_empty());
+        // Two squares joined by a neck of no width are no sheet with a hole: left as they are.
+        let neck = at(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 5.0),
+            (20.0, 5.0),
+            (20.0, 0.0),
+            (30.0, 0.0),
+            (30.0, 10.0),
+            (20.0, 10.0),
+            (20.0, 5.0),
+            (10.0, 5.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+        ]);
+        assert_eq!(whole_outline(&k, &neck).unwrap(), None);
+        // A slot a thousandth beside the line leaves a strip of plate there: nothing lies on itself.
+        let strip = at(&[
+            (0.0, 0.0),
+            (90.0, 0.0),
+            (90.0, 90.0),
+            (0.0, 90.0),
+            (0.0, 30.001),
+            (40.0, 30.001),
+            (40.0, 40.0),
+            (50.0, 40.0),
+            (50.0, 20.0),
+            (40.0, 20.0),
+            (40.0, 30.0),
+            (0.0, 30.0),
+        ]);
+        assert_eq!(whole_outline(&k, &strip).unwrap(), None);
+        assert!(whole_outline(&k, &square[..2]).is_err());
+    }
+
+    /// A plate's halves either side of y = 30, a slot in both, and the wall on that line in two parts:
+    /// the halves are sewn first, wherever they come among the sheets. Not without the slot, where the
+    /// three meet in one piece, nor where no wall was moved in parts. With the slot in the one half
+    /// alone the wall and the other half run past it, and the three still end there in two pieces.
+    #[test]
+    fn a_plates_halves_under_a_wall_over_a_slot_are_sewn_first() {
+        let k = kernel();
+        let flat = |c: &[(f64, f64)]| c.iter().map(|(x, y)| v(*x, *y, 2.0)).collect::<Vec<_>>();
+        let up = |c: &[(f64, f64)]| c.iter().map(|(x, z)| v(*x, 30.0, *z)).collect::<Vec<_>>();
+        let notched = |out: f64, far: f64| {
+            flat(&[
+                (0.0, 30.0),
+                (40.0, 30.0),
+                (40.0, out),
+                (50.0, out),
+                (50.0, 30.0),
+                (90.0, 30.0),
+                (90.0, far),
+                (0.0, far),
+            ])
+        };
+        let near = flat(&[(0.0, 30.0), (90.0, 30.0), (90.0, 0.0), (0.0, 0.0)]);
+        let far = flat(&[(0.0, 30.0), (90.0, 30.0), (90.0, 90.0), (0.0, 90.0)]);
+        let wall = up(&[(0.0, 2.0), (90.0, 2.0), (90.0, 24.0), (0.0, 24.0)]);
+        let over = up(&[
+            (0.0, 2.0),
+            (40.0, 2.0),
+            (40.0, 4.0),
+            (50.0, 4.0),
+            (50.0, 2.0),
+            (90.0, 2.0),
+            (90.0, 24.0),
+            (0.0, 24.0),
+        ]);
+        let first = |sheets: [(&Vec<Point3>, bool); 3]| {
+            sewn_first(&k, &sheets.map(|(corners, stood)| (corners.clone(), stood))).unwrap()
+        };
+        let (low, high) = (notched(20.0, 0.0), notched(40.0, 90.0));
+        assert_eq!(
+            first([(&low, false), (&high, false), (&over, true)]),
+            [[0, 1]]
+        );
+        assert_eq!(
+            first([(&over, true), (&low, false), (&high, false)]),
+            [[1, 2]]
+        );
+        assert_eq!(
+            first([(&low, false), (&over, true), (&high, false)]),
+            [[0, 2]]
+        );
+        assert_eq!(
+            first([(&near, false), (&wall, true), (&high, false)]),
+            [[0, 2]]
+        );
+        let none: [[usize; 2]; 0] = [];
+        assert_eq!(first([(&near, false), (&wall, true), (&far, false)]), none);
+        assert_eq!(first([(&low, false), (&high, false), (&over, false)]), none);
+        assert!(sewn_first(&k, &[(low[..2].to_vec(), true)]).is_err());
     }
 
     #[test]

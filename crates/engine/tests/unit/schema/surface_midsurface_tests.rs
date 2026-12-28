@@ -2094,6 +2094,85 @@ fn a_taller_wall_ending_on_a_lower_one_reaches_its_sheet_as_high_as_that_goes() 
     }
 }
 
+/// A slot through the 90 x 90 plate, 10 long from x = `x`, across the wall on y = 30.
+const fn slot_at(x: f64) -> Block {
+    ([x, 20.0, -1.0], [10.0, 20.0, 6.0])
+}
+
+/// A wall 4 thick and 20 high on y = 30, on the plate's top from x = `x0` to `x1`.
+const fn wall_on(x0: f64, x1: f64) -> Block {
+    ([x0, 28.0, 4.0], [x1 - x0, 4.0, 20.0])
+}
+
+/// `s` with `Part` turned `angle` degrees about `axis` through a point beside it.
+fn turned(mut s: Session, axis: [i32; 3], angle: i32) -> Session {
+    let turn = json!({"bodies": ["Part"], "axis": axis, "angle": format!("{angle} deg"), "origin": [3, -7, 11]});
+    s.execute("solid.move", &turn).unwrap_or_else(|e| panic!("{e}"));
+    s
+}
+
+/// Turns that leave no face of a part along an axis, or none but one.
+const TURNS: [([i32; 3], i32); 5] = [([1, 2, 3], 37), ([0, 0, 1], 30), ([1, 0, 0], 90), ([3, -1, 2], 115), ([0, 1, 0], 20)];
+
+/// A wall over a slot that stops on the plate: both sides of its foot go onto one line, where the
+/// plate's outline then runs in from the plate's end to the slot and back out. The plate's sheet is
+/// closed there and the slot is a hole in it: the plate less its slots, the wall's length by 20, and
+/// 2 more over the plate. With the wall past the plate's end or level with it, two slots, a slot
+/// open at the plate's side y = 0, and the wall ending inside the slot or at it; each as it is and turned.
+/// Without a slot it is 9840, as before.
+#[test]
+fn a_wall_over_a_slot_that_stops_on_the_plate_leaves_the_slot_a_hole() {
+    let open = ([40.0, -1.0, -1.0], [10.0, 41.0, 6.0]);
+    let cases: [(&str, &[Block], Block, f64); 8] = [
+        ("past the plate's end", &[slot_at(40.0)], wall_on(-10.0, 70.0), 7_900.0 + 80.0 * 20.0 + 60.0 * 2.0),
+        ("level with the plate's end", &[slot_at(40.0)], wall_on(0.0, 70.0), 7_900.0 + 70.0 * 20.0 + 60.0 * 2.0),
+        ("two slots", &[slot_at(20.0), slot_at(40.0)], wall_on(-10.0, 70.0), 7_700.0 + 80.0 * 20.0 + 50.0 * 2.0),
+        ("three slots, past the other end", &[slot_at(20.0), slot_at(40.0), slot_at(62.0)], wall_on(15.0, 100.0), 7_500.0 + 85.0 * 20.0 + 45.0 * 2.0),
+        ("a slot open at the plate's side", &[open], wall_on(-10.0, 70.0), 7_700.0 + 80.0 * 20.0 + 60.0 * 2.0),
+        ("ending inside the slot", &[slot_at(40.0)], wall_on(-10.0, 45.0), 7_900.0 + 55.0 * 20.0 + 40.0 * 2.0),
+        ("ending at the slot", &[slot_at(40.0)], wall_on(-10.0, 40.0), 7_900.0 + 50.0 * 20.0 + 40.0 * 2.0),
+        ("no slot", &[], wall_on(-10.0, 70.0), 9_840.0),
+    ];
+    for (what, slots, wall, want) in cases {
+        let part = || plate_with_walls([90.0, 90.0], slots, &[wall]);
+        assert_joined_whole(&mut part(), what, json!({}), want);
+        for (axis, angle) in TURNS {
+            assert_joined_whole(&mut turned(part(), axis, angle), &format!("{what}, turned {angle} about {axis:?}"), json!({}), want);
+        }
+    }
+}
+
+/// The plate's sheet over a slot under a wall is one face with the slot a hole: two loops.
+#[test]
+fn a_slot_under_a_wall_that_stops_on_the_plate_is_a_loop_of_its_own() {
+    let mut s = plate_with_walls([90.0, 90.0], &[slot_at(40.0)], &[wall_on(-10.0, 70.0)]);
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - 9_620.0).abs() < 1e-6, "{area}: {warning}");
+    assert!(warning.contains("runs on under a wall that starts at its edge"), "{warning}");
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap();
+    let mut loops: Vec<usize> = mid.body.record().faces.iter().map(|f| f.loops.len()).collect();
+    loops.sort_unstable();
+    assert_eq!(loops, [1, 2]);
+}
+
+/// A wall past both ends of the plate, over one, two and three slots: the two halves of the plate's
+/// sheet and the wall's end on one line in up to four pieces, and at every piece the halves are sewn to
+/// each other. Sewn piece by piece in the order they come, the three could be joined two and two in
+/// turn, which faces no one way, and the build was refused, for some turns of the part and not others.
+#[test]
+fn a_wall_over_slots_past_both_ends_is_sewn_the_same_way_at_every_piece() {
+    let slots = [slot_at(40.0), slot_at(20.0), slot_at(62.0)];
+    for (n, gone) in [(1, 1.0), (2, 2.0), (3, 3.0)] {
+        let part = || plate_with_walls([90.0, 90.0], &slots[..n], &[wall_on(-10.0, 100.0)]);
+        let want = 8_100.0 - 200.0 * gone + 110.0 * 20.0 + (90.0 - 10.0 * gone) * 2.0;
+        assert_joined_whole(&mut part(), &format!("{n} slots"), json!({}), want);
+        for (axis, angle) in TURNS {
+            assert_joined_whole(&mut turned(part(), axis, angle), &format!("{n} slots, turned {angle} about {axis:?}"), json!({}), want);
+        }
+    }
+}
+
 /// The step from the plate's sheet up to the rest of the wall runs along the plate's own end
 /// there, whatever its angle, so the two sheets end together. A plate whose end runs from (0, 0)
 /// to (45, 90) meets the wall's halfway plane y = 30 at x = 15: the wall from x = 0 to 90 is on it

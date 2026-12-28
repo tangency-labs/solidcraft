@@ -3,7 +3,8 @@
 //! [`drafted_thickness_gradient`], [`drafted_contact_offset`], [`inset`], [`facing_cylinders`],
 //! [`material_toward_axis`], [`round_directions`], [`wall_steps`], [`axial_range_in`]), the joints
 //! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
-//! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`step_side`], [`without_slits`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
+//! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`step_side`], [`whole_outline`],
+//! [`sewn_first`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
 //! [`onto_cylinder`], [`join_on_circles`]) and the
 //! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`corners_area`], [`onto_plane`],
 //! [`in_frame`], [`from_frame`]).
@@ -665,17 +666,41 @@ pub fn step_side(polygon: &[[f64; 3]], edge: usize, contacts: &[Contact]) -> Res
     }
 }
 
-/// `polygon` without its slits (where the outline runs in along a line and straight back out), or
-/// `None` when it has none.
+/// A sheet's outline with nothing in it run along twice ([`whole_outline`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Whole {
+    /// The outline's corners, in order.
+    pub outline: Vec<[f64; 3]>,
+    /// The holes its slits led in to, each its corners in order.
+    pub holes: Vec<Vec<[f64; 3]>>,
+}
+
+/// `polygon` without its slits (where the outline runs in along a line and straight back out), one
+/// that leads in to a closed ring closed so that the ring is a hole; `None` when it has none.
 ///
 /// # Errors
-/// [`MidRefused`]: a polygon the kernel refuses; always in the stub build.
-pub fn without_slits(polygon: &[[f64; 3]]) -> Result<Option<Vec<[f64; 3]>>> {
+/// [`MidRefused`]: a polygon the kernel refuses, or work stopped; always in the stub build.
+pub fn whole_outline(polygon: &[[f64; 3]]) -> Result<Option<Whole>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => mj::without_slits(polygon).map_err(refused),
+        Which::Solidcore => mj::whole_outline(polygon).map(|whole| whole.map(|w| Whole { outline: w.outline, holes: w.holes })).map_err(refused),
         #[cfg(not(feature = "solidcore"))]
-        Which::Stub => no_kernel("without_slits"),
+        Which::Stub => no_kernel("whole_outline"),
+    }
+}
+
+/// The pairs of `sheets` (each its corners in order, and whether a side of it was moved in parts
+/// onto the sheets it stands on) to be sewn to each other before the rest: where the same three
+/// sheets end on one line in several pieces, the two that run on into each other there.
+///
+/// # Errors
+/// [`MidRefused`]: a sheet the kernel refuses, or work stopped; always in the stub build.
+pub fn sewn_first(sheets: &[(&[[f64; 3]], bool)]) -> Result<Vec<[usize; 2]>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::sewn_first(sheets).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("sewn_first"),
     }
 }
 
@@ -996,6 +1021,8 @@ mod tests {
         assert!(said(sides_along(&[X, Y, Z], &Along::Segment([X, Y]), 1e-6).map(drop)));
         assert!(said(sides_on_line(&[X, Y, Z], &Line { point: X, direction: Z }).map(drop)));
         assert!(said(step_side(&[X, Y, Z], 0, &[]).map(drop)));
+        assert!(said(whole_outline(&[X, Y, Z]).map(drop)));
+        assert!(said(sewn_first(&[(&[X, Y, Z], true)]).map(drop)));
         assert!(said(plane_meets_cylinder(&p, X, Z, 1.0).map(drop)));
         assert!(said(ellipse_in_frame(&f, &Ellipse { centre: X, major: X, minor: Y }).map(drop)));
         assert!(said(along_axis_to_plane(&p, X, Z).map(drop)));
