@@ -723,6 +723,7 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use extend_crossing::extension_crossings;
 pub use kernel_case::traced_case;
+pub use offset_backend::rounds_left_on_edges;
 pub use rigor::with_rigor;
 pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
@@ -761,6 +762,7 @@ pub use step_in::LeftOut;
 pub use step_in::MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH;
 pub use step_in::MAX_BODIES as IMPORT_MAX_BODIES;
 pub use step_in::MAX_VISITS as IMPORT_MAX_VISITS;
+pub use step_in::PartShape;
 pub use step_in::ReadPmi;
 pub use step_in::StepImport;
 pub use step_in::StepMetadata;
@@ -794,6 +796,7 @@ pub use step_in::records::records_text;
 pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
 pub use step_in::step_import;
+pub use step_in::step_import_of_design;
 pub use step_in::step_import_selection_shared;
 pub use step_in::step_import_selection_shared_mode;
 pub use step_in::step_import_shared;
@@ -953,7 +956,9 @@ pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
 pub use surfaces::unstitch_edges;
-pub use surfaces::{check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_seams};
+pub use surfaces::{
+    check_round_picks, faces_crossed_from, rounded_parts, sewn_along_whole_edges, sewn_beside_shared_edge, sewn_seams, stitch_distance,
+};
 pub use surfaces::{loft_space_paired, loft_space_shown};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;

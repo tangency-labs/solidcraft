@@ -358,6 +358,19 @@ pub fn swept_through(plane: &Plane, from: &[Vec3], to: &[Vec3], tol: f64) -> boo
     touching.any(|&p| (p - first).len() > tol)
 }
 
+/// Orient a unit normal towards a unit direction and report whether it was flipped.
+/// Within `tol` of perpendicular in dot product, retain the previous orientation.
+#[must_use]
+pub fn normal_towards(normal: Vec3, dir: Vec3, tol: f64, was_flipped: bool) -> (Vec3, bool) {
+    let facing = normal.dot(dir);
+    let flip = if facing.abs() <= tol {
+        was_flipped
+    } else {
+        facing < 0.0
+    };
+    (if flip { -normal } else { normal }, flip)
+}
+
 /// Whether two cutting planes, each a point on it and its unit normal, are one cut as stored: the
 /// points within 1e-9 of each other, relative to how far from the origin they lie, and the
 /// normals within 1e-9. Planes copied from one another, or read back from a saved number, are;
@@ -1506,6 +1519,15 @@ mod gap_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_towards_keeps_either_side_at_the_grazing_limit() {
+        let n = Vec3::new(0.0, 0.8, 0.6);
+        assert_eq!(normal_towards(n, Vec3::Z, 0.6, true), (-n, true));
+        assert_eq!(normal_towards(n, -Vec3::Z, 0.6, false), (n, false));
+        assert_eq!(normal_towards(n, Vec3::Y, 0.6, true), (n, false));
+        assert_eq!(normal_towards(n, -Vec3::Y, 0.6, false), (-n, true));
+    }
 
     #[test]
     fn slab_depths_of_a_slab_on_a_plane_turned_and_leaning() {
