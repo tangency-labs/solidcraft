@@ -993,6 +993,23 @@ fn plane_redefinition_takes_an_offset_alone_and_keeps_the_plane() {
     assert!((at.origin.z + 40.0).abs() < 1e-9, "50 mm below the face at 10 mm: {at:?}");
     let FeatureKind::Sketch { plane: on, .. } = &h.app.session.doc.feature(sketch).unwrap().kind else { panic!("a sketch") };
     assert!(matches!(on, PlaneRef::Offset { base, .. } if matches!(**base, PlaneRef::Face { anchor: Some(_), .. })), "still on the face: {on:?}");
+    // Flip is not sent for a sketch that stays on its face, so it is grey there and says why; a
+    // plane it can be turned on enables it.
+    let flip_disabled = |h: &Harness| {
+        let tree = h.output.accesskit_update.as_ref().unwrap();
+        let flip = tree.nodes.iter().find(|(_, node)| node.role() == egui::accesskit::Role::ComboBox && node.label() == Some("Flip"));
+        flip.expect("the Flip choice").1.is_disabled()
+    };
+    let why = solidcraft_ui_text::tr!("sketch_panel.flip_on_face");
+    crate::browser::redefine_sketch(&mut h.app, sketch);
+    h.app.tree.redefine_draft.as_mut().unwrap().offset = "-20".into();
+    h.settle();
+    assert!(flip_disabled(&h), "no plane is picked: the sketch stays on its face");
+    assert!(h.widget(why).is_some(), "the panel says why Flip is grey");
+    h.step(&json!({"widget":"Use XY plane"})).unwrap();
+    h.settle();
+    assert!(!flip_disabled(&h), "XY is picked");
+    assert!(h.widget(why).is_none(), "and Flip has its usual hint");
 }
 
 /// Plane at Angle on a face whose history can't name it is refused as Create Sketch is, and its

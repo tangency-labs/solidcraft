@@ -1709,10 +1709,17 @@ fn camera_required(schema: &mut Schema) {
     require(schema, &["camera"]);
 }
 
-/// A sketch, and the plane or the offset it is given.
+/// A sketch, and the plane or the offset it is given. Alone, the offset can't be null: null is
+/// no offset, and with a plane that is 0.
 fn sketch_and_plane_or_offset_required(schema: &mut Schema) {
     require(schema, &["sketch"]);
-    schema.insert("anyOf".into(), json!([{"required": ["plane"]}, {"required": ["offset"]}]));
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {"required": ["plane"]},
+            {"required": ["offset"], "properties": {"offset": {"type": ["number", "string"]}}}
+        ]),
+    );
 }
 
 /// A named view, as `view.rename` and `view.delete` read `view`: text.

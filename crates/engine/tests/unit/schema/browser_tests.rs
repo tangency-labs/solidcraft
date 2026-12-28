@@ -1027,6 +1027,8 @@ fn sketch_redefine_takes_an_offset_without_a_plane() {
         (json!({"sketch": 3, "offset": 5}), true),
         (json!({"sketch": 3, "offset": "w / 2"}), true),
         (json!({"sketch": 3, "plane": "XZ", "offset": 5}), true),
+        (json!({"sketch": 3, "plane": "XZ", "offset": null}), true),
+        (json!({"sketch": 3, "offset": null}), false),
         (json!({"sketch": 3}), false),
         (json!({"offset": 5}), false),
     ] {

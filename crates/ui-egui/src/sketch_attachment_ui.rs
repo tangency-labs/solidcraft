@@ -100,22 +100,30 @@ impl Draft {
         self.error = None;
     }
 
+    /// Whether the sketch will be on a face: on the plane picked, else on the one it is on now. A
+    /// face already faces outward, so Flip is not offered there and not sent.
+    fn on_face(&self, doc: &Document) -> bool {
+        match &self.candidate {
+            Some(plane) => is_face(plane),
+            None => current_ref(doc, self.sketch).is_some_and(|plane| plane_face_anchor(plane).is_some()),
+        }
+    }
+
     pub fn commands(&self, doc: &Document) -> Option<Vec<(String, Value)>> {
         let offset = self.offset.trim();
         let mut params = json!({"sketch":self.sketch});
-        let on_face = match &self.candidate {
-            Some(plane) => {
-                params["plane"] = plane.clone();
-                is_face(plane)
-            }
+        match &self.candidate {
+            Some(plane) => params["plane"] = plane.clone(),
             // Only the offset is new: the sketch stays on its plane or face.
             None if offset.is_empty() => return None,
-            None => current_ref(doc, self.sketch).is_some_and(|plane| plane_face_anchor(plane).is_some()),
-        };
+            None => {}
+        }
         if let Some(path) = &self.author_path {
             params["author_path"] = json!(path);
         }
-        if !on_face && let Some(flip) = self.flip.param() {
+        if !self.on_face(doc)
+            && let Some(flip) = self.flip.param()
+        {
             params["flip"] = flip;
         }
         if !offset.is_empty() {
@@ -597,7 +605,7 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
     if draft.offset != before {
         draft.error = None;
     }
-    let on_face = draft.candidate.as_ref().is_some_and(is_face);
+    let on_face = draft.on_face(&app.session.doc);
     let options =
         [tr!("sketch_panel.flip_auto"), tr!("sketch_panel.flip_vertical"), tr!("sketch_panel.flip_horizontal"), tr!("sketch_panel.flip_off")];
     let mut chosen = Flip::ALL.iter().position(|flip| *flip == draft.flip).unwrap_or(0);
