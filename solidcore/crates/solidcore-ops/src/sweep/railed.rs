@@ -181,15 +181,7 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
-            Ok(made) => finish_closed(
-                k,
-                made.skin.brep,
-                if how.cap {
-                    Expect::SOLID
-                } else {
-                    Expect::FACES
-                },
-            ),
+            Ok(made) => super::finish_strengthened_loft(k, made.skin.brep, how.cap, how.ends),
             Err(e) => Ok(Err(refused(e))),
         }
     })
@@ -257,15 +249,7 @@ pub fn loft_rails_space(
             homogeneous_spacing: how.homogeneous_spacing,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
-            Ok(made) => finish_closed(
-                k,
-                made.skin.brep,
-                if how.cap {
-                    Expect::SOLID
-                } else {
-                    Expect::FACES
-                },
-            ),
+            Ok(made) => super::finish_strengthened_loft(k, made.skin.brep, how.cap, how.ends),
             Err(e) => Ok(Err(refused(e))),
         }
     })

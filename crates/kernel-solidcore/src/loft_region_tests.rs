@@ -86,6 +86,76 @@ fn loft_regions_refuse_missing_holes_and_hostile_sections() {
 }
 
 #[test]
+fn loft_end_refusals_keep_the_given_end_and_strength_and_pass_on_stops() {
+    use solidcore_ops::sweep::LoftEnd;
+
+    let square = LoftEnd::Square { weight: 2.2, order: 1, by_control_points: false };
+    for reversed in [false, true] {
+        for built_first in [false, true] {
+            let (ends, reason) = if built_first {
+                (
+                    [square, LoftEnd::Free],
+                    "the strength at the first section makes the loft's walls pass through a cap: lower the strength, or move the sections farther apart",
+                )
+            } else {
+                (
+                    [LoftEnd::Free, square],
+                    "the strength at the last section makes the loft's walls pass through a cap: lower the strength, or move the sections farther apart",
+                )
+            };
+            let error = crate::loft_shape::ends_refused(solidcore_ops::Error::Refused { operation: "loft", reason }, ends, reversed);
+            let which = if built_first != reversed { "first" } else { "last" };
+            assert!(matches!(&error, crate::KernelError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(&format!("strength at the {which} section")), "{message}");
+            assert!(message.contains(&format!("{which} section strength 2.2")), "{message}");
+            assert!(message.contains("lower the strength") && message.contains("farther apart"), "{message}");
+
+            for stopped in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "loft", spent: 10, limit: 10 }] {
+                let error = crate::loft_shape::ends_refused(stopped, ends, reversed);
+                assert!(matches!(&error, crate::KernelError::Stopped(_)), "{error}");
+                assert!(!error.to_string().contains("lower the strength"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_strengthened_loft_with_a_hole_refuses_a_wall_through_its_cap() {
+    use crate::continuity_order::Continuity;
+    use crate::loft_shape::{LoftLeave, LoftShape};
+
+    let ring = |r, h| Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![Loop2::circle(Vec2::ZERO, h)] };
+    let sections = [(Plane::XY, ring(20.0, 10.0)), (Plane::XY.offset(40.0), ring(30.0, 15.0))];
+    // For a first-end tangent, r = a + d u² and z = w L u + (40 - w L) u².
+    // Integrating π r² z' gives π[40(a² + ad + d²/3) - w L(ad/3 + 2d²/15)].
+    // Subtract the hole (a = 10, d = 5, L = √1625) from the outside
+    // (a = 20, d = 10, L = √1700). At w = 0.5 both z coordinates increase.
+    let want = PI * (19000.0 - 0.5 * (80.0 * 1700.0_f64.sqrt() - 20.0 * 1625.0_f64.sqrt()));
+    for reversed in [false, true] {
+        let given: Vec<_> = if reversed { sections.iter().rev().cloned().collect() } else { sections.to_vec() };
+        let end = usize::from(reversed);
+        let which = if reversed { "last" } else { "first" };
+        for joined in [false, true] {
+            let mut shape = LoftShape::default();
+            shape.continuity[end] = Continuity::G1;
+            shape.leave[end] = LoftLeave { angle: 0.0, strength: 0.5 };
+            // Region lofting turns the hole against the outline before building both walls.
+            let body = crate::loft_regions_shaped(&given, &[joined; 2], &shape).unwrap();
+            let volume = measure(&body).unwrap().volume;
+            assert!((volume - want).abs() < 1e-6 * want, "{volume} vs {want}");
+
+            shape.leave[end].strength = 2.2;
+            let error = crate::loft_regions_shaped(&given, &[joined; 2], &shape).unwrap_err();
+            assert!(matches!(&error, crate::KernelError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains(which) && message.contains("2.2"), "{message}");
+            assert!(message.contains("lower") && message.contains("farther apart"), "{message}");
+        }
+    }
+}
+
+#[test]
 fn loft_regions_bound_segments_after_matching() {
     // Each sketch fits the input budget, but independently resampling both holes
     // would exceed it in every section. Refuse before allocating the topology.

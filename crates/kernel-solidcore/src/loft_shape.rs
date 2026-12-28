@@ -252,6 +252,28 @@ pub(crate) fn leave_refused(e: &solidcore_ops::Error, reversed: bool) -> Option<
     Some(KernelError::Invalid(format!("loft: {reason}")))
 }
 
+/// A strengthened solid's refusal, with the strength values and end names in the user's
+/// section order. Stopped work keeps its own error so spacing fallbacks cannot swallow it.
+pub(crate) fn ends_refused(e: solidcore_ops::Error, ends: [OpsEnd; 2], reversed: bool) -> KernelError {
+    if crate::body::ops_stopped(&e) {
+        return crate::body::ops_failure("loft", e);
+    }
+    if let Some(KernelError::Invalid(mut reason)) = leave_refused(&e, reversed) {
+        for (i, end) in ends.into_iter().enumerate() {
+            let weight = match end {
+                OpsEnd::Free => continue,
+                OpsEnd::Square { weight, .. } | OpsEnd::Drafted { weight, .. } => weight,
+            };
+            if weight != 1.0 {
+                let which = if (i == 0) != reversed { "first" } else { "last" };
+                reason.push_str(&format!(" ({which} section strength {weight})"));
+            }
+        }
+        return KernelError::Invalid(reason);
+    }
+    crate::body::ops_failure("loft", e)
+}
+
 /// solidcore-ops' error in a loft section query, as the kernel's.
 fn query_error(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {

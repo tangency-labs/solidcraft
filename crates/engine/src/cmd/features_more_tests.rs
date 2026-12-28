@@ -12166,6 +12166,71 @@ fn a_loft_end_above_g0_takes_a_strength() {
     }
 }
 
+/// The small tangent end gives V = pi (76000/3 - 80 w sqrt(1700)). Reversing
+/// the supplied sections puts the same tangent at the user's last end. Mirroring the
+/// planes exercises the builder's canonical reversal independently of that input order.
+#[test]
+fn a_loft_strength_that_crosses_its_cap_is_refused_without_changing_the_design() {
+    for height in [40, -40] {
+        let mut base = Session::default();
+        for (name, z, radius) in [("Low", 0, 20), ("High", height, 30)] {
+            run(&mut base, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut base, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+            run(&mut base, "sketch.finish", json!({}));
+        }
+        for last in [false, true] {
+            let sections = if last { json!([{"sketch": "High"}, {"sketch": "Low"}]) } else { json!([{"sketch": "Low"}, {"sketch": "High"}]) };
+            let params = |strength| {
+                let continuity = if last { json!(["g0", "g1"]) } else { json!(["g1", "g0"]) };
+                let leave = if last { json!([null, {"strength": strength}]) } else { json!([{"strength": strength}, null]) };
+                json!({"sections": sections, "continuity": continuity, "leave": leave, "operation": "new"})
+            };
+            let mut good = base.scratch();
+            run(&mut good, "solid.loft", params(1.8));
+            let want = std::f64::consts::PI * (76000.0 / 3.0 - 80.0 * 1.8 * 1700.0_f64.sqrt());
+            assert!((volume(&mut good) - want).abs() < 0.01);
+            for strength in [2.0, 2.2, 2.95] {
+                let mut s = base.scratch();
+                let before = s.doc.to_json();
+                let bodies = s.model.state().bodies.len();
+                let message = s.execute("solid.loft", &params(strength)).unwrap_err().to_string();
+                assert!(message.contains(if last { "last section" } else { "first section" }), "{message}");
+                assert!(message.contains(&format!("strength {strength}")), "{message}");
+                assert!(message.contains("lower the strength") && message.contains("farther apart"), "{message}");
+                assert_eq!(s.doc.to_json(), before);
+                assert_eq!(s.model.state().bodies.len(), bodies);
+            }
+        }
+    }
+}
+
+/// Off-axis sections use a speed field around the circle, rather than the coaxial
+/// length sqrt(1700). The cap-crossing derivation is in the sweep regression.
+#[test]
+fn an_offset_loft_strength_that_crosses_the_cap_leaves_the_design_unchanged() {
+    let mut base = Session::default();
+    for (name, z, x, radius) in [("Low", 0, 0, 20), ("High", 40, 25, 30)] {
+        run(&mut base, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut base, "sketch.circle.center", json!({"center": [x, 0], "radius": radius}));
+        run(&mut base, "sketch.finish", json!({}));
+    }
+    let params = |strength| {
+        json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}],
+        "continuity": ["g1", "g0"], "leave": [{"strength": strength}, null], "operation": "new"})
+    };
+    let mut good = base.scratch();
+    run(&mut good, "solid.loft", params(1.4));
+    for strength in [1.7, 1.9] {
+        let mut s = base.scratch();
+        let before = s.doc.to_json();
+        let bodies = s.model.state().bodies.len();
+        let message = s.execute("solid.loft", &params(strength)).unwrap_err().to_string();
+        assert!(message.contains("first section") && message.contains(&format!("strength {strength}")), "{message}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.model.state().bodies.len(), bodies);
+    }
+}
+
 /// A loft with an end above g0 (#20545) shows no angle arrow at either end, which measures against
 /// the loft without a continuity. The end above g0 takes a strength (#33518), its arrow square to
 /// the section's plane as the loft leaves there; the end left at g0 takes none.

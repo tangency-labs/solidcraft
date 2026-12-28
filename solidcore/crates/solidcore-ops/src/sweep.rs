@@ -3600,7 +3600,9 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
 /// (an end section or its neighbour that does not span a unique plane, open sections when
 /// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
-/// plane); [`Error::Empty`], [`Error::NotSolid`].
+/// plane); [`Error::Empty`], [`Error::NotSolid`]. With a capped loft and a square or drafted
+/// end whose weight differs from 1, [`Error::Refused`] for a crossing found between its
+/// trimmed faces or within a face. Unit weights keep the existing acceptance unchanged.
 pub fn loft_with_ends(
     sections: &[Vec<Curve>],
     cap: bool,
@@ -3621,11 +3623,47 @@ pub fn loft_with_ends(
         }
         let counts: Vec<usize> = sections.iter().map(Vec::len).collect();
         match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
-            Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
+            Ok(Ok(b)) => finish_strengthened_loft(k, b, cap, ends),
             Ok(Err(e)) => Ok(Err(e)),
             Err(e) => Ok(Err(status(e))),
         }
     })
+}
+
+/// Whether an end's non-default strength needs the finished solid checked. Unit strengths
+/// retain the construction and acceptance of saved lofts, including closely spaced sections.
+fn strengthened_end(end: LoftEnd) -> bool {
+    match end {
+        LoftEnd::Free => false,
+        LoftEnd::Square { weight, .. } | LoftEnd::Drafted { weight, .. } => weight != 1.0,
+    }
+}
+
+/// Finish a solid with strengthened ends only after checking its trimmed faces for crossings.
+/// Shared edges are not crossings, but an adjacent wall can cross the interior of its cap.
+/// The queries return positive witnesses, not a certificate that every pair is disjoint:
+/// an unread pair is not evidence of a fold, and a cancellation is never a refusal.
+pub(crate) fn finish_strengthened_loft(
+    k: &mut Kernel,
+    b: Brep,
+    cap: bool,
+    ends: [LoftEnd; 2],
+) -> solidcore::Result<Out<Brep>> {
+    use solidcore::topology::brep::validation::crossing::first_loft_crossing;
+
+    let changed = ends.map(strengthened_end);
+    if cap && changed.iter().any(|changed| *changed) && first_loft_crossing(k, &b)?.is_some() {
+        let reason = match changed {
+            [true, true] => "the strengths at the first section and last section make the loft's walls pass through a cap or themselves: lower the strengths, or move the sections farther apart",
+            [true, false] => "the strength at the first section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
+            _ => "the strength at the last section makes the loft's walls pass through a cap or themselves: lower the strength, or move the sections farther apart",
+        };
+        return Ok(Err(Error::Refused {
+            operation: "loft",
+            reason,
+        }));
+    }
+    finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES })
 }
 
 /// The skin of [`loft_with_ends`] on the caller's kernel `k`, as the kernel made it (not yet
