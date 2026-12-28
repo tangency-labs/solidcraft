@@ -609,7 +609,7 @@ const SOLIDWORKS_FEATURES: &[&str] = &[
 /// A name SolidWorks gives a body by itself: the last feature that made it and that feature's
 /// number (`Chamfer8`, `Boss-Extrude1`), with the body's number behind it where one feature made
 /// several (`LPattern1[2]`), or `Sharp Edges`. A feature word alone, or with more words, is a
-/// name somebody chose (`Shell`, `Mirror bracket 2`).
+/// name somebody chose (`Chamfer`, `Mirror bracket 2`).
 fn solidworks_feature_name(n: &str) -> bool {
     let n = n.trim();
     let counted = n.strip_suffix(']').and_then(|n| n.rsplit_once('[')).filter(|(_, k)| !k.is_empty() && k.chars().all(|c| c.is_ascii_digit()));
@@ -5836,9 +5836,9 @@ ENDSEC;END-ISO",
         let before = |text: &str| names_with_solidworks_features(&step_import_feature(text.as_bytes(), "frame.step").unwrap().import, false);
         assert_eq!(before(&text), Some(names(&text, StepNames::Solid)));
         assert_eq!(before(&ours), None);
-        // A name of the user's own stays, and so does a made-up one where no part is named.
-        let chosen = text.replace("'Cut-Extrude3'", "'Shell'").replace("'Boss-Extrude1'", "'Fillet gauge 5'");
-        assert_eq!(names(&chosen, StepNames::Auto), ["Shell", "Fillet gauge 5", "Fillet gauge 5"]);
+        // A name of the user's own stays.
+        let chosen = text.replace("'Cut-Extrude3'", "'Mirror'").replace("'Boss-Extrude1'", "'Fillet gauge 5'");
+        assert_eq!(names(&chosen, StepNames::Auto), ["Mirror", "Fillet gauge 5", "Fillet gauge 5"]);
         for name in ["Chamfer8", "Fillet1", "Sharp Edges", "Boss-Extrude1", "Cut-Extrude12", "LPattern1[2]", "CirPattern3", " mirror2 "] {
             assert!(solidworks_feature_name(name), "{name:?}");
         }
