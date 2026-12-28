@@ -24,9 +24,9 @@ fn a_post_0_75_0_rounded_beside_a_rounded_rim_opens_and_changes() {
     let (mut s, said) = open("fillet-post-on-rounded-rim-0.75.0.sc");
     assert!(!said.contains("came out differently"), "{said}");
     let got = volume(&mut s);
-    assert!((got - 3391.177_744).abs() < 1e-3, "as saved: {got}");
+    assert!((got - 3_391.177_744).abs() < 1e-3, "as saved: {got}");
     for (name, text, want) in
-        [("R", "4.68 mm", 3396.021_599), ("R", "4.541 mm", 3387.594_9), ("R", "4.03 mm", 3356.186_394), ("H", "4 mm", 3279.217_4)]
+        [("R", "4.68 mm", 3_396.021_599), ("R", "4.541 mm", 3_387.594_9), ("R", "4.03 mm", 3_356.186_394), ("H", "4 mm", 3_279.217_4)]
     {
         run(&mut s, "parameters.change", json!({"name": name, "expression": text}));
         let got = volume(&mut s);
@@ -42,10 +42,10 @@ fn reduce_finds_the_largest_foot_round_a_post_takes() {
     let (mut s, said) = open("fillet-post-foot-reduced-0.76.0.sc");
     assert!(!said.contains("came out differently"), "{said}");
     let got = volume(&mut s);
-    assert!((got - 5132.738_078).abs() < 1e-3, "as saved: {got}");
+    assert!((got - 5_132.738_078).abs() < 1e-3, "as saved: {got}");
     for text in ["4.2 mm", "4.4 mm", "4.8 mm"] {
         run(&mut s, "parameters.change", json!({"name": "R", "expression": text}));
         let got = volume(&mut s);
-        assert!((got - 5177.300_251).abs() < 1e-3, "{text} asked for: {got}");
+        assert!((got - 5_177.300_251).abs() < 1e-3, "{text} asked for: {got}");
     }
 }
