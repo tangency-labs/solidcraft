@@ -2,6 +2,8 @@
 
 Each occurrence placement has a full path of occurrence IDs, from the design root to that placement. A child definition reused under several parent instances has a different full path in each parent. Names are labels; paths identify placements across rename and position capture.
 
+A placement named after its component (`Block:2`) follows the component's name. `occurrence.rename` gives one placement a name of its own, as a STEP import can: `component.rename` leaves that name alone, until the placement is named `Block:2` again. In the browser, **Rename** and F2 edit the name the row shows, so on such a row they rename the placement; **Rename Component** in its menu renames the component.
+
 Select a placement through `select.set`:
 
 ```json

@@ -3468,7 +3468,8 @@ fn occurrence_rows_inner(
         }
     }
     if rename_here {
-        start_inline_rename(app, crate::context_menu::RenameWhat::Component(placement.component), r.name_at());
+        let what = crate::context_menu::placement_rename(app, placement.component, placement.occurrence);
+        start_inline_rename(app, what, r.name_at());
     }
     inline_rename(app, rows.ui(), r.name_at(), &placement.label);
     if r.hovered {

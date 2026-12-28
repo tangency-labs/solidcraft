@@ -2675,8 +2675,8 @@ fn a_3d_point_is_held_on_a_planar_face_and_dimensioned_from_it() {
 }
 
 /// A 3D point held on the top face of a further placement of a part (`Block (Part:2)`, the box
-/// 30 up) keeps following that face once the part, then the body, is renamed (`Block (Panel:2)`,
-/// then `Lid (Panel:2)`): a taller box lifts it, in the session and in the reopened design.
+/// 30 up) keeps following that face once the part, then the body, then the placement is renamed
+/// (`Block (Panel:2)`, `Lid (Panel:2)`, then `Lid (Cover)`): a taller box lifts it, in the session and in the reopened design.
 #[test]
 fn a_3d_point_on_a_further_placements_face_follows_renames() {
     let mut s = Session::default();
@@ -2690,11 +2690,12 @@ fn a_3d_point_on_a_further_placements_face_follows_renames() {
     run(&mut s, "sketch.constraint.on_plane", json!({"point": q, "plane": {"face": [5, 5, 40], "body": "Block (Part:2)"}}));
     near(fit(&s, &q, 0), Vec3::new(5.0, 5.0, 40.0));
     run(&mut s, "sketch.finish", json!({}));
-    for (k, (cmd, p)) in
-        [("component.rename", json!({"component": "Part", "name": "Panel"})), ("body.rename", json!({"body": "Block", "name": "Lid"}))]
-            .into_iter()
-            .enumerate()
-    {
+    let renames = [
+        ("component.rename", json!({"component": "Part", "name": "Panel"})),
+        ("body.rename", json!({"body": "Block", "name": "Lid"})),
+        ("occurrence.rename", json!({"occurrence": "Panel:2", "name": "Cover"})),
+    ];
+    for (k, (cmd, p)) in renames.into_iter().enumerate() {
         run(&mut s, cmd, p.clone());
         let h = 15.0 + 5.0 * k as f64;
         run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
