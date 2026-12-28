@@ -10714,6 +10714,249 @@ fn bent_sheet_facing_its_axis() -> Body {
 /// The sign of the thickness that thickens [`bent_sheet`] towards its bend's axis.
 const BENT_INSIDE: f64 = -1.0;
 
+/// An L of two flats of length `l`, a quarter bend of radius `r`, and width `w`.
+/// Like `bent_sheet`, its normals face away from the bend's axis.
+fn quarter_bent_sheet(l: f64, r: f64, w: f64) -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    extrude(
+        &[
+            Curve::Line {
+                start: [r, 0.0, r + l],
+                end: [r, 0.0, r],
+            },
+            Curve::Arc {
+                center: [0.0, 0.0, r],
+                axis: [0.0, 1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: 0.0,
+                end: PI / 2.0,
+            },
+            Curve::Line {
+                start: [0.0; 3],
+                end: [-l, 0.0, 0.0],
+            },
+        ],
+        [0.0, 1.0, 0.0],
+        w,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap()
+}
+
+/// #42734: for s = |t|/2 >= R the outer section is two L*s strips and a quarter
+/// annulus pi*((R+s)^2-R^2)/4. The inner section is two L*s strips, minus their
+/// overlap (s-R)^2, plus the quarter disc pi*R^2/4. Their sum, times W, is the
+/// volume. For s < R it is two strips of width 2*s and the quarter annulus
+/// between R-s and R+s. The area also checks that the outer skin stays round.
+#[test]
+fn symmetric_thicken_keeps_the_outer_bend_when_the_inner_bend_collapses() {
+    all_fixes();
+    let (l, w) = (30.0, 20.0);
+    for (r, thickness) in [
+        (2.0, 4.0),
+        (2.0, 5.0),
+        (5.0, 10.0),
+        (5.0, 12.0),
+        // Neighbours below the collapse: both signs already gave the right wall.
+        (2.0, 3.0),
+        (2.0, 3.9),
+        (5.0, 8.0),
+    ] {
+        let s = thickness / 2.0;
+        let outer = r + s;
+        let (section, perimeter) = if s >= r {
+            (
+                4.0 * l * s + PI * outer * outer / 4.0 - (s - r) * (s - r),
+                4.0 * l + 2.0 * r + 2.0 * s + PI * outer / 2.0,
+            )
+        } else {
+            (4.0 * l * s + PI * r * s, 4.0 * l + PI * r + 4.0 * s)
+        };
+        for sign in [-1.0, 1.0] {
+            let sheet = quarter_bent_sheet(l, r, w);
+            thicken(&sheet, sign * thickness, true)
+                .unwrap_or_else(|e| panic!("R={r}, t={sign}*{thickness}: {e:?}"));
+            let got = volume(&sheet);
+            let want = w * section;
+            assert!(
+                rel(got, want) < 1e-9,
+                "R={r}, t={sign}*{thickness}: volume {got} against {want}"
+            );
+            let got_area = sheet.area(1e-8).unwrap();
+            let want_area = 2.0 * section + w * perimeter;
+            assert!(
+                rel(got_area, want_area) < 1e-9,
+                "R={r}, t={sign}*{thickness}: area {got_area} against {want_area}"
+            );
+            assert!(sheet.is_manifold_solid().unwrap());
+            assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
+            let report = sheet.check(crate::CheckLevel::All).unwrap();
+            assert!(
+                report.is_valid(),
+                "R={r}, t={sign}*{thickness}: {}",
+                report.text
+            );
+        }
+    }
+}
+
+/// A U channel: 30 mm uprights and a 32 mm floor, two R=2 quarter bends, W=20.
+/// With s=2.5 the straight strips have section 5*(30+32+30). Each bend adds
+/// pi*(2+2.5)^2/4 - (2.5-2)^2, as derived for the L above. Thus
+/// V = 20*(460 + 2*(81*pi/16 - 1/4)) = 9826.172512... mm^3, not 10000. The other thicknesses
+/// follow in the same way, 3 mm with the L's bend for s < R. Swept the other way, the same sheet
+/// faces the insides of its bends instead of away from them, which must not matter.
+#[test]
+fn symmetric_thicken_keeps_both_outer_bends_of_a_channel() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    for (thickness, sign, way) in [3.0, 4.0, 5.0, 6.0, 8.0].into_iter().flat_map(|t| {
+        [
+            (t, 1.0, 1.0),
+            (t, -1.0, 1.0),
+            (t, 1.0, -1.0),
+            (t, -1.0, -1.0),
+        ]
+    }) {
+        let t: f64 = sign * thickness;
+        let sheet = extrude(
+            &[
+                Curve::Line {
+                    start: [-2.0, 0.0, 32.0],
+                    end: [-2.0, 0.0, 2.0],
+                },
+                Curve::Arc {
+                    center: [0.0, 0.0, 2.0],
+                    axis: [0.0, -1.0, 0.0],
+                    reference: [-1.0, 0.0, 0.0],
+                    radius: 2.0,
+                    start: 0.0,
+                    end: PI / 2.0,
+                },
+                Curve::Line {
+                    start: [0.0; 3],
+                    end: [32.0, 0.0, 0.0],
+                },
+                Curve::Arc {
+                    center: [32.0, 0.0, 2.0],
+                    axis: [0.0, -1.0, 0.0],
+                    reference: [0.0, 0.0, -1.0],
+                    radius: 2.0,
+                    start: 0.0,
+                    end: PI / 2.0,
+                },
+                Curve::Line {
+                    start: [34.0, 0.0, 2.0],
+                    end: [34.0, 0.0, 32.0],
+                },
+            ],
+            [0.0, way, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap();
+        thicken(&sheet, t, true).unwrap_or_else(|e| panic!("channel t={t} swept {way}: {e:?}"));
+        let s = thickness / 2.0;
+        let bend = if s < 2.0 {
+            PI * 2.0 * s
+        } else {
+            PI * (2.0 + s) * (2.0 + s) / 4.0 - (s - 2.0) * (s - 2.0)
+        };
+        let want = 20.0 * (92.0 * thickness + 2.0 * bend);
+        let got = volume(&sheet);
+        assert!(
+            rel(got, want) < 1e-9,
+            "channel t={t} swept {way}: {got} against {want}"
+        );
+        assert!(sheet.is_manifold_solid().unwrap());
+        assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "channel t={t} swept {way}: {}",
+            report.text
+        );
+    }
+}
+
+/// A Z of flats 30, 28 and 30 mm long with quarter bends of radius 2 that turn opposite ways, 20 mm
+/// wide, 5 mm thick: each half-offset loses one of the bends, so neither moved sheet can carry
+/// the wall. Each bend adds what it does in the channel above, whichever way it turns:
+/// V = 20*(5*88 + 2*(81*pi/16 - 1/4)).
+#[test]
+fn symmetric_thicken_keeps_both_outer_bends_of_a_z() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let line = |start, end| Curve::Line { start, end };
+    let bend = |center, axis, reference| Curve::Arc {
+        center,
+        axis,
+        reference,
+        radius: 2.0,
+        start: 0.0,
+        end: PI / 2.0,
+    };
+    for t in [-5.0, 5.0] {
+        let sheet = extrude(
+            &[
+                line([-30.0, 0.0, 0.0], [0.0; 3]),
+                bend([0.0, 0.0, 2.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+                line([2.0, 0.0, 2.0], [2.0, 0.0, 30.0]),
+                bend([4.0, 0.0, 30.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]),
+                line([4.0, 0.0, 32.0], [34.0, 0.0, 32.0]),
+            ],
+            [0.0, 1.0, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap();
+        thicken(&sheet, t, true).unwrap_or_else(|e| panic!("t={t}: {e:?}"));
+        let want = 20.0 * (440.0 + 2.0 * (81.0 * PI / 16.0 - 0.25));
+        let got = volume(&sheet);
+        assert!(rel(got, want) < 1e-9, "t={t}: {got} against {want}");
+        assert!(sheet.is_manifold_solid().unwrap());
+        assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
+        let report = sheet.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t}: {}", report.text);
+    }
+}
+
+/// The unchanged one-sided wall: outside, 2*L*t plus a quarter annulus;
+/// inside and t >= R, 2*L*t minus the strips' overlap plus a quarter disc.
+#[test]
+fn symmetric_thicken_neighbour_one_sided_bends_keep_their_sections() {
+    all_fixes();
+    let (l, w) = (30.0, 20.0);
+    for (r, t) in [(2.0, 4.0), (2.0, 5.0), (5.0, 10.0), (5.0, 12.0)] {
+        for sign in [-1.0, 1.0] {
+            let sheet = quarter_bent_sheet(l, r, w);
+            thicken(&sheet, sign * t, false).unwrap();
+            let section = if sign > 0.0 {
+                2.0 * l * t + PI * ((r + t) * (r + t) - r * r) / 4.0
+            } else {
+                2.0 * l * t - (t - r) * (t - r) + PI * r * r / 4.0
+            };
+            let got = volume(&sheet);
+            let want = w * section;
+            assert!(
+                rel(got, want) < 1e-9,
+                "R={r}, t={sign}*{t}: {got} against {want}"
+            );
+            assert!(sheet.is_manifold_solid().unwrap());
+            assert_eq!(sheet.to_record().unwrap().0.shells.len(), 1);
+            let report = sheet.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "R={r}, t={sign}*{t}: {}", report.text);
+        }
+    }
+}
+
 /// #13704: [`bent_sheet`] thickened towards its bend's axis by the bend's radius R = 2 or
 /// more. The bend's offset is then the cylinder's axis or the cylinder turned inside out,
 /// no face of the solid: the floor's and the wall's offsets meet in a concave edge at
