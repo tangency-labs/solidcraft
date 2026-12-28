@@ -4292,6 +4292,83 @@ fn project_to_surface_leaves_out_curves_that_miss_and_keeps_only_the_near_side()
     assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len(), before);
 }
 
+/// Project to Surface onto several faces in one step (#41886). A stepped block, 20 high over
+/// x -20..0 and 10 high over x 0..20: the line x -15..15 above it lies on neither top alone, and
+/// gets its x -15..0 on the high one and its x 0..15 on the low one. A short line over the low
+/// top alone is not named as left out; one beside the block is.
+#[test]
+fn project_to_surface_lands_a_curve_on_every_face_it_runs_over() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 20, "corner": [-20, -20, 0], "operation": "join"}));
+    let block = s.model.state().bodies[0].name.clone();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50}))["sketch"].as_u64().unwrap();
+    for (id, from, to) in [("across", [-15, 0], [15, 0]), ("low", [5, 8], [12, 8]), ("beside", [30, 0], [40, 0])] {
+        run(&mut s, "sketch.line", json!({"points": [from, to], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 60}))["sketch"].as_u64().unwrap();
+    let curves = json!([{"sketch": src, "curve": "across"}, {"sketch": src, "curve": "low"}, {"sketch": src, "curve": "beside"}]);
+    // Each wire as x from, x to and z, all it holds on a level line.
+    let spans = |s: &Session| -> Vec<[f64; 3]> {
+        let st = s.model.state();
+        let wires = &st.sketch(target).unwrap().sketch.wires;
+        wires
+            .iter()
+            .map(|w| {
+                let (a, b) = (w.pts.first().unwrap(), w.pts.last().unwrap());
+                assert!(w.pts.iter().all(|p| (p.z - a.z).abs() < 1e-6), "{:?}", w.pts);
+                [a.x.min(b.x), a.x.max(b.x), a.z]
+            })
+            .collect()
+    };
+    let same = |got: Vec<[f64; 3]>, want: &[[f64; 3]]| {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?}");
+    };
+
+    let high = json!({"face": [-10, 5, 20], "body": block});
+    // The low top twice in the same words counts once.
+    let faces = json!([high, {"face": [10, 5, 10]}, {"face": [10, 5, 10]}]);
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "faces": faces}));
+    assert_eq!(r["links"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["warning"], "1 of 3 curves miss the faces and were left out: beside", "{r}");
+    same(spans(&s), &[[-15.0, 0.0, 20.0], [0.0, 15.0, 10.0], [5.0, 12.0, 10.0]]);
+    // One step to undo.
+    let together = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    same(spans(&s), &[]);
+    // The sketch is the one that a call for each curve and face makes.
+    for (curve, face) in [(0, json!([-10, 5, 20])), (0, json!([10, 5, 10])), (1, json!([10, 5, 10]))] {
+        run(&mut s, "sketch.project_to_surface", json!({"curves": [curves[curve]], "face": face, "body": block}));
+    }
+    assert_eq!(s.doc.to_json(), together);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+
+    // `face` and `faces` together, `face` first.
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [curves[0]], "face": [10, 5, 10], "body": block, "faces": [high]}));
+    assert!(r.get("skipped").is_none(), "{r}");
+    same(spans(&s), &[[0.0, 15.0, 10.0], [-15.0, 0.0, 20.0]]);
+
+    // Refused, adding nothing: a curve that misses every face, and lists that are not faces.
+    let before = spans(&s).len();
+    let error = |s: &mut Session, p: Value| s.execute("sketch.project_to_surface", &p).unwrap_err().to_string();
+    let e = error(&mut s, json!({"curves": [curves[2]], "faces": faces}));
+    assert!(e.contains("no curve on the face"), "{e}");
+    for bad in [json!([]), json!([[10, 5, 10]]), json!([{"edge": [10, 5, 10]}]), json!(5), json!(vec![high.clone(); 101])] {
+        let e = error(&mut s, json!({"curves": curves, "faces": bad}));
+        assert!(e.contains("`faces` must list 1…100 faces"), "{e}");
+    }
+    let many: Vec<Value> = (0..100).map(|i| json!({"face": [10.0 + 0.01 * f64::from(i), 5, 10]})).collect();
+    let e = error(&mut s, json!({"curves": vec![curves[0].clone(); 11], "faces": many}));
+    assert!(e.contains("11 curves onto 100 faces"), "{e}");
+    assert_eq!(spans(&s).len(), before);
+}
+
 /// Project to Surface past the edge of a circle over it: radius 8 about (0, 50) in front of a
 /// cylinder of radius 20, and of a box's flat side at y = 20, both 50 high. Without `past_edge` it
 /// stops at z = 50; with it the whole circle is one closed curve on the surface continued, z 42
