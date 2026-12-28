@@ -447,8 +447,10 @@ fn fitted_pieces(
     // Every region must reach the face: one that misses it would leave its letter out. Each is
     // worked out alone, so they are made beside each other; a text or a pattern has hundreds.
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    let made = solidcraft_kernel::map_on_threads(prisms, threads, |prism| {
-        fitted_piece(body, face, at, plane, prism, prism_heights, slab, prisms.len() == 1)
+    let numbered: Vec<(usize, &Body)> = prisms.iter().enumerate().collect();
+    let made = solidcraft_kernel::map_on_threads(&numbered, threads, |(i, prism)| {
+        let region = regions.get(*i).filter(|_| regions.len() == prisms.len());
+        fitted_piece(body, face, at, plane, region, prism, prism_heights, slab, prisms.len() == 1)
     });
     let mut pieces = Vec::new();
     let mut missed = Vec::new();
@@ -468,13 +470,15 @@ fn fitted_pieces(
 }
 
 /// The part of one prism of [`fitted_pieces`] that `slab` keeps; `None` where its profile misses
-/// the face. `alone`: there is no other prism.
+/// the face. `region`: the profile the prism was made of, where that is known. `alone`: there is
+/// no other prism.
 #[allow(clippy::too_many_arguments)]
 fn fitted_piece(
     body: &Body,
     face: usize,
     at: Vec3,
     plane: &Plane,
+    region: Option<&Region2>,
     prism: &Body,
     prism_heights: Option<(f64, f64)>,
     slab: &Body,
@@ -492,8 +496,8 @@ fn fitted_piece(
     // the crossing nearest the pick alone separates the prism's ends, it is the one raised; the
     // others are the far side, which the profile only reaches through the body (#34357). `None`
     // for an intersection in one patch.
-    if let Some(patch) = nearest_projected_patch(body, face, at, piece.lumps()?)?
-        && patch_separates_ends(prism, &patch, plane, start, end)?
+    if let Some((patch, others)) = nearest_projected_patch(body, face, at, piece.lumps()?)?
+        && patch_separates_ends(prism, region, &patch, &others, slab, plane, start, end)?
     {
         return Ok(Some(patch));
     }
@@ -517,8 +521,9 @@ pub fn emboss_project_face(body: &Body, face: usize, at: Vec3, plane: &Plane, re
     guard("emboss", || apply_pieces(body, pieces, depth))
 }
 
-/// Resolve separate crossings by distance to the exact picked face point.
-fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body>) -> Result<Option<Body>> {
+/// Resolve separate crossings by distance to the exact picked face point: the nearest, and the
+/// others.
+fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body>) -> Result<Option<(Body, Vec<Body>)>> {
     if patches.len() < 2 {
         return Ok(None);
     }
@@ -532,15 +537,62 @@ fn nearest_projected_patch(body: &Body, face: usize, at: Vec3, patches: Vec<Body
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
     let [(first, patch), (second, next_patch), ..] = ranked.as_slice() else { return Ok(None) };
     let tol = body.tolerance().max(patch.tolerance()).max(next_patch.tolerance());
-    Ok((second - first > tol).then(|| patch.clone()))
+    Ok((second - first > tol).then(|| (patch.clone(), ranked.iter().skip(1).map(|(_, other)| other.clone()).collect())))
 }
 
 /// Does cutting the prism with just this patch leave one part against each original cap?
-fn patch_separates_ends(prism: &Body, patch: &Body, plane: &Plane, start: f64, end: f64) -> Result<bool> {
-    let Some(rest) = solidcraft_kernel::boolean(prism, patch, solidcraft_kernel::BoolOp::Cut)? else { return Ok(false) };
+///
+/// Where the `others` the slab makes lie clear above or below the patch, a prism of the same
+/// profile that ends between them is cut with the slab instead, which is the same question: the
+/// ends left off are whole prisms on its caps. The patch's own walls lie on the prism's, all of
+/// them, and a web round hundreds of holes takes many minutes to cut with those.
+#[allow(clippy::too_many_arguments)]
+fn patch_separates_ends(
+    prism: &Body,
+    region: Option<&Region2>,
+    patch: &Body,
+    others: &[Body],
+    slab: &Body,
+    plane: &Plane,
+    start: f64,
+    end: f64,
+) -> Result<bool> {
+    use solidcraft_kernel::BoolOp::Cut;
+    let short = match (region, room_beside(patch, others, plane, start, end)?) {
+        (Some(region), Some((from, to))) => {
+            let made = solidcraft_kernel::extrude(plane, std::slice::from_ref(region), from, to)?;
+            <[Body; 1]>::try_from(made).ok().map(|[short]| (short, from, to))
+        }
+        _ => None,
+    };
+    let (rest, start, end) = match &short {
+        Some((short, from, to)) => (solidcraft_kernel::boolean(short, slab, Cut)?, *from, *to),
+        None => (solidcraft_kernel::boolean(prism, patch, Cut)?, start, end),
+    };
+    let Some(rest) = rest else { return Ok(false) };
     let parts = rest.lumps()?;
     let has_cap = |part, h| solidcraft_kernel::splitface::has_cap_at(part, plane, h, end - start);
     Ok(matches!(parts.as_slice(), [a, b] if (has_cap(a, start) && has_cap(b, end)) || (has_cap(b, start) && has_cap(a, end))))
+}
+
+/// The heights over `plane`, within `start..end`, that hold `patch` and none of the `others`, each
+/// halfway to the next of those; `None` where one of them is not clear above or below the patch.
+fn room_beside(patch: &Body, others: &[Body], plane: &Plane, start: f64, end: f64) -> Result<Option<(f64, f64)>> {
+    let heights = |b: &Body| Ok::<_, KernelError>(span(b.exact_bounds()?, plane.origin, plane.normal()));
+    let (low, high) = heights(patch)?;
+    let clear = 1e-3 * (end - start);
+    let (mut from, mut to) = (start, end);
+    for other in others {
+        let (l, h) = heights(other)?;
+        if h + clear < low {
+            from = from.max(f64::midpoint(h, low));
+        } else if high + clear < l {
+            to = to.min(f64::midpoint(high, l));
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(Some((from, to)))
 }
 
 /// The heights of a box's corners above `o` along `dir`: lowest and highest.
