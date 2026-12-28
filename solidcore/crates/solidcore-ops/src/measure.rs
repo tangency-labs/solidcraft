@@ -108,7 +108,7 @@ fn read_else_make<T>(
 
 /// Unit density over every material region, with no per-entity mass attribute (the attribute
 /// store is empty): the request [`Body::mass_properties`] measures.
-fn centroidal_properties(
+pub(crate) fn centroidal_properties(
     measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<EstimatedMassProperties>,
 ) -> solidcore::Result<EstimatedMassProperties> {
     let store = AttributeStore::default();

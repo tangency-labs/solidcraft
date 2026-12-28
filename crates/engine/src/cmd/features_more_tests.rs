@@ -12220,7 +12220,8 @@ fn an_offset_loft_strength_that_crosses_the_cap_leaves_the_design_unchanged() {
     };
     let mut good = base.scratch();
     run(&mut good, "solid.loft", params(1.4));
-    for strength in [1.7, 1.9] {
+    assert!(volume(&mut good) > 0.0);
+    for strength in [1.7, 1.8, 1.9, 2.0, 2.2, 2.95] {
         let mut s = base.scratch();
         let before = s.doc.to_json();
         let bodies = s.model.state().bodies.len();

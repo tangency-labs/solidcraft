@@ -746,15 +746,171 @@ pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Fa
 /// This searches for witnesses on the exact trimmed surfaces, never on a mesh or cutting grid.
 /// No witness is not a certificate of disjointness; unread intersections remain undecided.
 ///
+/// A wall that comes through its cap on one side only crosses it in an arc that begins and ends
+/// on the edge the two share, where intersecting the faces need not give the arc apart from that
+/// edge. So each curved wall is also asked line by line where it meets a flat cap
+/// ([`wall_through_cap`]).
+///
 /// # Errors
 ///
 /// Cancellation, topology or copying failures, as in [`faces_through_others`].
 pub fn first_loft_crossing(k: &Kernel, b: &Brep) -> Result<Option<FaceCrossing>> {
     let found = faces_through_others_at_sine(k, b, b.face_list(), crate::math::EFF_ZERO_RAD)?;
-    match found.crossings.into_iter().next() {
-        Some(crossing) => Ok(Some(crossing)),
-        None => first_self_crossing(k, b, b.face_list()),
+    if let Some(crossing) = found.crossings.into_iter().next() {
+        return Ok(Some(crossing));
     }
+    if let Some(crossing) = first_wall_through_cap(k, b, crate::math::EFF_ZERO_RAD)? {
+        return Ok(Some(crossing));
+    }
+    first_self_crossing(k, b, b.face_list())
+}
+
+/// The first point at which a curved face of `b` passes through a planar one, by
+/// [`wall_through_cap`] for each pair whose boxes do not settle it.
+fn first_wall_through_cap(k: &Kernel, b: &Brep, minimum_sine: f64) -> Result<Option<FaceCrossing>> {
+    let (mut caps, mut walls) = (Vec::new(), Vec::new());
+    for &f in b.face_list() {
+        let bbox = face_box(k, b, f)?;
+        match face_plane(b, f)? {
+            Some(plane) => caps.push((f, bbox, plane)),
+            None => walls.push((f, bbox)),
+        }
+    }
+    let mut copy: Option<Brep> = None;
+    for (wall, wall_box) in &walls {
+        for (cap, cap_box, plane) in &caps {
+            let reach = 4.0 * fp2::tolerance(b, *wall)?.max(fp2::tolerance(b, *cap)?);
+            if let (Some(x), Some(y)) = (wall_box, cap_box) {
+                if x.are_disjoint(y, reach) || on_one_side(Some(plane), x, reach) {
+                    continue;
+                }
+            }
+            let copy = match &mut copy {
+                Some(c) => c,
+                None => copy.insert(b.clone_for_trial_keeping_definitions()?),
+            };
+            if let Some(at) = wall_through_cap(k, copy, *wall, (*cap, *plane), minimum_sine)? {
+                return Ok(Some(FaceCrossing {
+                    face: *wall,
+                    through: *cap,
+                    at,
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The steps the lines of [`wall_through_cap`] divide a wall into.
+const WALL_LINES: u32 = 32;
+
+/// A point where face `wall` passes through the planar face `cap`, inside both: the wall's own
+/// parameter lines, exact curves on it, are intersected with the cap, evenly spaced both ways
+/// and then closer about the line that reaches farthest to each side of the cap's plane. Two
+/// faces that share an edge meet along it as well, and a line crosses that edge at its end,
+/// apart from where it comes through the cap.
+fn wall_through_cap(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: FaceId,
+    (cap, plane): (FaceId, (Point3, Vec3)),
+    minimum_sine: f64,
+) -> Result<Option<Point3>> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let domain = fp2::uv_domain(b, wall)?;
+    for way in [SurfParamType::U, SurfParamType::V] {
+        let across = match way {
+            SurfParamType::U => domain.u_interval(),
+            _ => domain.v_interval(),
+        };
+        let step = across.length() / f64::from(WALL_LINES);
+        let mut farthest = [(across.min(), 0.0_f64); 2];
+        for i in 0..=WALL_LINES {
+            let line = across.min() + step * f64::from(i);
+            let (at, reach) = line_through_cap(k, b, wall, (cap, plane), way, line, minimum_sine)?;
+            if at.is_some() {
+                return Ok(at);
+            }
+            for (best, reach) in farthest.iter_mut().zip(reach) {
+                if i == 0 || reach > best.1 {
+                    *best = (line, reach);
+                }
+            }
+        }
+        for (near, _) in farthest {
+            for i in 1..2 * WALL_LINES {
+                let line = near + step * (f64::from(i) / f64::from(WALL_LINES) - 1.0);
+                if i == WALL_LINES || line <= across.min() || line >= across.max() {
+                    continue;
+                }
+                let (at, _) = line_through_cap(k, b, wall, (cap, plane), way, line, minimum_sine)?;
+                if at.is_some() {
+                    return Ok(at);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Where the line of face `wall` at the fixed parameter `line` (of `way`) passes through the
+/// planar face `cap`, inside both, and how far it reaches to each side of the cap's plane at a
+/// few points between its ends. The reach only says where to look closer; it decides nothing.
+/// A line that cannot be read gives no point.
+fn line_through_cap(
+    k: &Kernel,
+    b: &mut Brep,
+    wall: FaceId,
+    (cap, (origin, normal)): (FaceId, (Point3, Vec3)),
+    way: crate::nurbs::b_spline_surface::SurfParamType,
+    line: f64,
+    minimum_sine: f64,
+) -> Result<(Option<Point3>, [f64; 2])> {
+    const PARTS: u32 = 9;
+    k.check_cancelled(OP)?;
+    let mut reach = [f64::NEG_INFINITY; 2];
+    let tol = fp2::tolerance(b, wall)?.max(fp2::tolerance(b, cap)?);
+    let domain = fp2::uv_domain(b, wall)?;
+    let made = match fp2::surface(b, wall)? {
+        Some(s) => s.create_iso_parametric_curve(k, way, line, 0.0, Some(&domain), false),
+        None => return Ok((None, reach)),
+    };
+    let curve = match made {
+        Ok(made) => made.curve,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok((None, reach)),
+    };
+    let along = curve.natural_interval();
+    for i in 1..PARTS {
+        let t = along.min() + along.length() * f64::from(i) / f64::from(PARTS);
+        if let Some(&p) = curve.evaluate(k, t, 0, false, false)?.first() {
+            let height = (p - origin).dot(normal);
+            reach = [reach[0].max(height), reach[1].max(-height)];
+        }
+    }
+    // A line in the cap's plane (its own rim, or a section level with it) touches the cap.
+    if reach.iter().all(|r| *r <= tol) {
+        return Ok((None, reach));
+    }
+    let hits = match crate::intersect::api_intersectors::intersect_curve_face_within(
+        k, &curve, b, cap, tol,
+    ) {
+        Ok(hits) => hits.points,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok((None, reach)),
+    };
+    for at in hits {
+        let (Some(n), Some(m)) = (
+            own_normal_inside(k, b, cap, at)?,
+            own_normal_inside(k, b, wall, at)?,
+        ) else {
+            continue;
+        };
+        if n.cross(m).length() > minimum_sine {
+            return Ok((Some(at), reach));
+        }
+    }
+    Ok((None, reach))
 }
 
 fn faces_through_others_at_sine(

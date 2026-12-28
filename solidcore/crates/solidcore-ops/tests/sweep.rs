@@ -3747,7 +3747,8 @@ fn a_strengthened_offset_loft_is_checked_against_the_cap_interior() {
     ];
     let valid = loft_with_ends(&sections, true, [square_end(1.4), LoftEnd::Free], false).unwrap();
     assert!(valid.is_manifold_solid().unwrap());
-    for weight in [1.7, 1.9] {
+    assert!(valid.volume(1e-8).unwrap() > 0.0);
+    for weight in [1.7, 1.8, 1.9, 2.0, 2.2, 2.95] {
         let error = loft_with_ends(&sections, true, [square_end(weight), LoftEnd::Free], false)
             .unwrap_err();
         assert!(
