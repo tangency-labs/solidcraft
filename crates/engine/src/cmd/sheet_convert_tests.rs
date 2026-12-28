@@ -3107,7 +3107,8 @@ fn a_hem_beside_a_notch_asks_when_its_name_and_its_point_are_on_different_pieces
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
         // The rim's face, by its name and a point on the left piece as it was saved, before the hem.
         assert_eq!(design["features"].as_array_mut().unwrap().pop().unwrap()["type"], "sheet_hem");
-        let rim = solidcraft_doc::naming::locate_face(&open(&design).model.state(), "F3:far:F1:-y", Vec3::new(20.0, 0.5, 30.0));
+        let saved_at = cad_values::Vec3::new(20.0, 0.5, 30.0);
+        let rim = solidcraft_doc::naming::locate_face(&open(&design).model.state(), "F3:far:F1:-y", saved_at);
         (errors, volume(&mut s), rim.map(|hit| hit.point.x))
     };
     let (errors, got, rim) = at(0.0, 40.0, "120");
