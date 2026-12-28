@@ -145,7 +145,7 @@
 
 pub mod edge_form;
 
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::topology::TopologyFailure;
 use crate::error::{ignore_status, EntityRef, Failure, Result, SolidError};
 use crate::geom::a_object;
@@ -696,7 +696,17 @@ pub(crate) fn create_trimmed_nurbs_curve_in_interval(
     };
     let mut copy = Curve::from(base);
     let status = copy.trim(k, &mut ivl, TrimMode::Notify);
-    trimmed_nurbs_result(status, copy)
+    let trimmed = trimmed_nurbs_result(status, copy)?;
+    let (CurveKind::Line(line), Some(cut)) = (c.kind(), &trimmed) else {
+        return Ok(trimmed);
+    };
+    // Not upstream (tangency-labs/solidcraft#41741): a line's piece takes its ends from the line's
+    // own point and direction. The B-spline of an unbounded line ends `INFINITE_PARAMETER` lengths
+    // away on either side, and the piece cut out of that lies beside the line by the rounding of
+    // those far points: up to 4e-9 mm for an edge of 50 mm.
+    let mut line = line.clone();
+    line.trim(&cut.natural_interval(), TrimMode::Notify)?;
+    Ok(Some(Curve::from(line.base_with_nurb()?.into_owned())))
 }
 
 /// A failed trim has no curve; control errors leave before the copy is selected.
@@ -4538,5 +4548,31 @@ mod tests {
                 .unwrap()
                 .is_topological
         );
+    }
+
+    /// tangency-labs/solidcraft#41741: the trimmed copy of an edge on an unbounded line, as every
+    /// line read from a record is, ends where the line does. Cut out of the far-reaching line's
+    /// B-spline it lay 1.8e-9 off here. Its ends are a point plus at most 40 along a unit vector: a
+    /// few roundings of numbers under 64, each within 2^-48.
+    #[test]
+    fn a_trimmed_copy_of_an_unbounded_line_lies_on_it() {
+        use crate::curve::line::Line;
+
+        let k = Kernel::default();
+        let (sin, cos) = (det::sin(37.0 * PI / 180.0), det::cos(37.0 * PI / 180.0));
+        let from = Point3::new(30.0 * cos, -30.0 * sin, -30.0);
+        let to = Point3::new(60.0 * cos, -60.0 * sin, -30.0);
+        let (mut b, e, _, _) = wire();
+        b.edge_mut(e).unwrap().curve = Some(C::from(Line::create_canonical(from, to - from)));
+        for (lo, hi) in [(0.0, 1.0), (0.25, 0.75), (-0.25, 1.0)] {
+            b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(lo, hi);
+            let cut = create_trimmed_nurbs_curve(&k, &b, e).unwrap().unwrap();
+            let over = cut.natural_interval();
+            for (t, at) in [(over.min(), lo), (over.max(), hi)] {
+                let off = cut.evaluate_point(&k, t).unwrap();
+                let off = off.distance(from + (to - from) * at);
+                assert!(off < 1e-13, "{lo} to {hi}: {off} off at {at}");
+            }
+        }
     }
 }
