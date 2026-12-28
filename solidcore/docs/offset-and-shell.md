@@ -607,20 +607,20 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
-  Where nothing cuts the curve, and it stays within the tolerance of a neighbour's offset over a
-  stretch, comes up to it and turns back (`touch_between`), the curve ends at that touch, the one
-  nearest the old vertex's drop onto it and within the offset distance of the drop
-  (`touch_at_vertex`). The solve may give the stretch as one range, or only the two crossings of
-  a dip, or the one place a curve comes near; the touch is then looked for beside that point
-  (`touch_beside`). A curve seen to leave the tolerance over the offset on one side and under it
-  on the other passes through and has no touch, however often it turns between; it is measured at
-  eight places in each doubling of the way out, which is no proof for what lies between them. The
-  two crossings are no corner, nor is the place where the extension of another
-  neighbour stops, one on the plane of one of the edge's faces
-  (`a_post_barely_proud_of_a_blocks_side_shells`, `solidcore-ops/src/offset/tests.rs`). Under a
-  sloping top the touch lies the distance times the tangent of the slope along the curve from the
-  drop; past 45 degrees the end is found as without a touch (`a_post_barely_proud_of_a_side_under_a_sloping_top_shells`).
-  A neighbour one of the edge's own faces runs into smoothly at the vertex is no touch
+  Where the curve stays within the tolerance of a neighbour's offset over a stretch, comes up to
+  it and turns back (`touch_between`), and the edge's two faces carry the old vertex to that
+  touch (`carried_onto`), the curve ends there. The two places where such a dip crosses the
+  offset are no corner, nor is the place where the extension of another neighbour stops, one on
+  the plane of one of the edge's faces (`a_post_barely_proud_of_a_blocks_side_shells`,
+  `solidcore-ops/src/offset/tests.rs`). Under a sloping top the faces carry the vertex past the
+  touch, by the distance times the sine of the slope. Where they carry it to none, the curve ends
+  at the touch nearest the old vertex's drop onto it, which lies the distance times the tangent of
+  the slope along the curve from the drop; past 45 degrees the end is found as anywhere else
+  (`touch_at_vertex`; `a_post_barely_proud_of_a_side_under_a_sloping_top_shells`, in the same
+  tests). Where the neighbour's stretches hold none, it is looked for beside the places the solve
+  gives: one crossing of a dip alone, or where the curve comes near the offset without reaching it
+  (`touch_beside`). A neighbour
+  one of the edge's own faces runs into smoothly at the vertex is not looked at there
   (`runs_on_smoothly`): two lofts tangent at the end of the crease between them have offsets that
   part there too, and the corner is where the three offsets meet
   (`hood_corner_thickened_out_is_a_checked_solid_of_its_volume`,
@@ -628,7 +628,8 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   A dip the curve solve gives only as its two crossings holds such a touch too, as deep as the
   tolerance and no deeper. The merge of the offset faces keeps to the same corner: where two
   edges share an end within the tolerance and their bend brings them across each other further
-  on, that crossing splits neither (`crosses_beside_a_touch` in the kernel's `edge_touch.rs`;
+  on, that crossing splits neither (`crosses_beside_a_touch` in the kernel's `edge_touch.rs`, which
+  takes ends their vertices hold together for shared too, as fitted curves give them;
   `a_post_that_parts_a_blocks_top_shells_with_one_part_open`, in the same tests).
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
@@ -773,8 +774,10 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   Where a sharp inward shell of a solid is then refused because a merged vertex reaches another
   one (`BooleanFailure::MergedVertexReaches`), it is offset once more with every gap past the
   edges' own tolerance closed (`LoopGaps::PastTolerance`, `run_shell_offset`); where that makes no
-  solid, the first refusal stands. Test: the engine's
-  `a_shell_beside_a_slight_turn_builds_at_every_wall`.
+  solid, the first refusal stands. The app makes the shell every other way first, with those gaps
+  left open (`session::settling_narrow_gaps`, `GapClosing`). Tests: the engine's
+  `a_shell_beside_a_slight_turn_builds_at_every_wall` and
+  `a_thin_shell_of_an_off_centre_reducer_builds`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
 with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
