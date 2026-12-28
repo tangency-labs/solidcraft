@@ -1052,6 +1052,18 @@ impl ContactReadings {
         !self.all_over
     }
 
+    /// `ask`, a question whose answer places no face: that such a pair was in doubt in it is not
+    /// noted, as the operation comes out the same with [`Self::along_all_over`] (#42255).
+    pub(crate) fn only_asking<R>(&self, ask: impl FnOnce() -> R) -> R {
+        let noted = self.along_in_part();
+        let answer = ask();
+        if !noted {
+            self.given
+                .fetch_and(!(Note::AlongInPart as u32), Ordering::Relaxed);
+        }
+        answer
+    }
+
     /// Whether some such pair was in doubt, so an operation that failed with these may succeed
     /// with [`Self::along_all_over`].
     #[must_use]
@@ -1557,6 +1569,7 @@ pub struct WorkCounters {
     meeting_target_reads: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
+    crossings_outside_a_face: Cell<u64>,
     cylinder_rings: Cell<u64>,
     mates_worked_ahead: Cell<u64>,
     apart_unions: Cell<u64>,
@@ -2237,6 +2250,15 @@ impl WorkCounters {
         self.booleans.get()
     }
 
+    /// Stretches of a crossing a face's classification left out because they run outside the
+    /// face, though one end read as inside
+    /// (`intersect::curve_class::p7`'s `classify_face_interval`, #37969). A difference or an
+    /// intersection that left one out is asked for slivers. Not the fork's.
+    #[must_use]
+    pub fn crossings_outside_a_face(&self) -> u64 {
+        self.crossings_outside_a_face.get()
+    }
+
     /// Whole cylinder walls moved by a ring and committed
     /// (`topology::brep::local_operation::offset_complete_cylinder`, #27064): the ring's
     /// Boolean ran and its result passed the local operation's final gate; a call that is then
@@ -2546,6 +2568,7 @@ impl WorkCounters {
         self.meeting_target_reads.set(0);
         self.shells.set(0);
         self.booleans.set(0);
+        self.crossings_outside_a_face.set(0);
         self.cylinder_rings.set(0);
         self.mates_worked_ahead.set(0);
         self.apart_unions.set(0);
@@ -2719,6 +2742,13 @@ impl WorkCounters {
     /// Counts one boolean of two B-reps.
     pub(crate) fn add_boolean(&self) {
         self.booleans.set(self.booleans.get().saturating_add(1));
+    }
+
+    /// Counts one stretch of a crossing left out for running outside a face
+    /// ([`WorkCounters::crossings_outside_a_face`]).
+    pub(crate) fn add_crossing_outside_a_face(&self) {
+        self.crossings_outside_a_face
+            .set(self.crossings_outside_a_face.get().saturating_add(1));
     }
 
     /// Counts one cylinder wall moved by a ring and committed.
@@ -3125,6 +3155,7 @@ impl WorkCounters {
             meeting_target_reads,
             shells,
             booleans,
+            crossings_outside_a_face,
             cylinder_rings,
             mates_worked_ahead,
             apart_unions,
@@ -3234,6 +3265,7 @@ impl WorkCounters {
             meeting_target_reads,
             shells,
             booleans,
+            crossings_outside_a_face,
             cylinder_rings,
             mates_worked_ahead,
             apart_unions,
@@ -4951,6 +4983,17 @@ mod tests {
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// #42255: a doubt met while only asking is no doubt of the operation; one met before stays.
+    #[test]
+    fn a_doubt_met_while_only_asking_is_not_noted() {
+        let readings = ContactReadings::default();
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(!readings.along_in_part());
+        assert!(readings.coincides_in_part());
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(readings.along_in_part());
     }
 
     #[test]
