@@ -451,6 +451,17 @@ fn mutual_trim_extension_gap(locale: Locale, text: &str) -> Option<String> {
     changed.then(|| parts.join("; "))
 }
 
+/// A Shell's note of a wall that runs out thin beside its opening (`doc::thin_wall_notice`),
+/// wherever it stands in `text`.
+fn thin_wall_beside_round(locale: Locale, text: &str) -> Option<String> {
+    let id = "diagnostic.shell_thin_beside_round";
+    let english = Locale::new(&ENGLISH).text(id);
+    let (start, end) = english.split_once("{point}")?;
+    let (before, from) = text.split_once(start)?;
+    let (point, after) = from.split_once(end)?;
+    Some(format!("{before}{}{after}", locale.format(id, &[("point", point)])))
+}
+
 /// Each Boundary Surface note of a side that turns back over itself (`doc::boundary_notice`) in
 /// `text`, wherever it stands: one side of a surface can have one and the next another.
 fn boundary_turns_back(locale: Locale, text: &str) -> Option<String> {
@@ -830,6 +841,9 @@ impl LocaleNames for Locale {
             return message;
         }
         if let Some(message) = boundary_turns_back(self, text) {
+            return message;
+        }
+        if let Some(message) = thin_wall_beside_round(self, text) {
             return message;
         }
         if let Some(message) = curve_pick_error(self, text) {
@@ -1918,6 +1932,24 @@ mod tests {
                 );
                 assert_eq!(translated, expected, "{language} {key}");
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+            }
+        }
+    }
+
+    /// #42475: the note of a wall that runs out thin beside a Shell's opening keeps the place it
+    /// names and what stands round it, in every complete language.
+    #[test]
+    fn a_shells_thin_wall_note_is_translated_with_its_place() {
+        install();
+        let note = solidcraft_engine::doc::thin_wall_notice([-12.5, 0.0, 7.1234].into());
+        for (before, after) in [("", ""), ("Shell1: ", "; another warning")] {
+            let message = format!("{before}{note}{after}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "he", "ja", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let said = locale.format("diagnostic.shell_thin_beside_round", &[("point", "[-12.500, 0.000, 7.123]")]);
+                assert_eq!(locale.diagnostic(&message), format!("{before}{said}{after}"), "{language}");
+                assert!(!said.contains("runs out thin") && said.contains("7.123"), "{language}: {said}");
             }
         }
     }
