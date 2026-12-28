@@ -51,10 +51,11 @@ fn drafted_region(r: &Region2, chords: Chords) -> Result<NumberedRegion> {
 
 /// `build` with a profile's weighted pieces in chords that keep to their bound, and where that is
 /// refused and there is such a piece (`weighted`) in the coarser ones a sketch curve is drawn in:
-/// many short sides closing at once can stop a wall that fewer of them build.
-fn in_either_chords<T>(weighted: bool, build: impl Fn(Chords) -> Result<T>) -> Result<T> {
+/// many short sides closing at once can stop a wall that fewer of them build. Stopped work is passed
+/// on, not tried again.
+pub(crate) fn in_either_chords<T>(weighted: bool, build: impl Fn(Chords) -> Result<T>) -> Result<T> {
     match build(chord_points) {
-        Err(_) if weighted => build(even_chord_points),
+        Err(e) if weighted && !matches!(e, KernelError::Stopped(_)) => build(even_chord_points),
         made => made,
     }
 }

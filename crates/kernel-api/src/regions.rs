@@ -98,9 +98,12 @@ pub trait Regions: Backend {
     /// to 1) is how far apart a loop's segments may end and still close it.
     fn region_boolean(&self, a: &[Region2], b: &[Region2], op: BoolOp, tolerance: f64) -> Result<Vec<Region2>, Self::Error>;
 
-    /// Each segment of `lp` moved `distance` to its right (outward for a region's outer loop and
-    /// its holes alike), each as a segment of the same kind; `None` for a line the offset
-    /// swallows, whose neighbours then meet at one point.
+    /// The segments of `lp` moved `distance` to their right (outward for a region's outer loop and
+    /// its holes alike), in order. A line, an arc or a free curve comes back as one segment of the
+    /// same kind, and a weighted spline piece ([`Seg2::Rational`]) as the moved lines of its
+    /// chords, so there can be more of them than `lp` has and they do not pair up by index. `None`
+    /// is a line the offset swallows, one of those chords included, whose neighbours then meet at
+    /// one point.
     fn offset_loop(&self, lp: &Loop2, distance: f64) -> Result<Vec<Option<Seg2>>, Self::Error>;
 
     /// Where `p` lies against `region`, decided exactly: [`RegionPlace::Boundary`] only on a

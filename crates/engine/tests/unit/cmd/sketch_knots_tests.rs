@@ -828,3 +828,23 @@ fn a_weighted_profiles_coped_member_keeps_its_gap() {
     let got = volume_of(&mut s, "V");
     assert!((got - 6618.86).abs() < 3.0, "{got}");
 }
+
+/// #34064 (review): a two-sided extrusion with one side of no length is the other side alone, and
+/// straight it is exact whatever taper the empty side is given: one wall for the weighted curve, so
+/// 4 faces, and ten times the area under it, 70.8034364 by the trapezium rule taken to its limit
+/// (in 24 even chords it is 0.25 less).
+#[test]
+fn a_weighted_profiles_straight_side_alone_is_exact() {
+    for params in [json!({"distance": 10, "distance2": 0, "taper": 0, "taper2": 3}), json!({"distance": 0, "distance2": 10, "taper": 3, "taper2": 0})]
+    {
+        let mut s = weighted_dome([1.0, 2.0, 2.0, 1.0], 0.0);
+        let mut all = params.clone();
+        all["sketch"] = json!("Prof");
+        all["body_name"] = json!("T");
+        run(&mut s, "solid.extrude", all);
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["T"]}));
+        assert_eq!(m["bodies"][0]["faces"], 4, "{params}: {m}");
+        let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - 708.034364).abs() < 1e-4, "{params}: {got}");
+    }
+}

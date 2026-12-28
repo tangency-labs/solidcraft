@@ -26431,8 +26431,9 @@ fn feature_tools_with_constructor(
                         let name = (other != 0.0).then_some(name);
                         let mut out = Vec::new();
                         for (k, r) in regions.iter().enumerate() {
-                            if taper == 0.0 && !drafted_in_chords(r) {
-                                // An undrafted side is a straight prism, its caps low then high.
+                            if taper == 0.0 && (other == 0.0 || !drafted_in_chords(r)) {
+                                // An undrafted side is a straight prism, its caps low then high. (In
+                                // chords only beside a side that is drafted in them.)
                                 let ((c0, s0), (c1, s1)) = if reach > 0.0 { (start.clone(), far.clone()) } else { (far.clone(), start.clone()) };
                                 let roles = crate::lineage::ProfileRoles {
                                     sketch: Some(&ss),

@@ -748,24 +748,6 @@ fn conic_moments(s: &Seg2, chord: &impl Fn(Point2, Point2) -> (f64, f64)) -> Opt
     Some((x + region * c.x, y + region * c.y))
 }
 
-/// A rational piece's first moments `∫ ½ x² dy` and `−∫ ½ y² dx`, settled as its [`length`] is, or
-/// `None` when the segment is not one or they do not settle (then the caller integrates).
-fn rational_moments(s: &Seg2) -> Option<(f64, f64)> {
-    use cad_geom::profile::{piece_integral, Seg2Geom as _};
-    let r = rational(s)?;
-    let size = controls(s).iter().map(|q| len(*q)).fold(0.0, f64::max);
-    let scale = size * size * size;
-    let x = piece_integral(&r, scale, |s, t| {
-        let (p, d) = (s.point_at(t), s.derivative(t));
-        0.5 * p.x * p.x * d.y
-    })?;
-    let y = piece_integral(&r, scale, |s, t| {
-        let (p, d) = (s.point_at(t), s.derivative(t));
-        -0.5 * p.y * p.y * d.x
-    })?;
-    Some((x, y))
-}
-
 /// A loop's centroid by area; with no area, the mean of its vertices.
 pub(super) fn centroid(segs: &[Seg2]) -> Point2 {
     let (local, o) = about_start(segs);
@@ -786,7 +768,10 @@ pub(super) fn centroid(segs: &[Seg2]) -> Point2 {
             // Exact: a high weight crowds the arc into a sliver of its parameter range.
             sx += x;
             sy += y;
-        } else if let Some((x, y)) = rational_moments(s) {
+        } else if let Some([x, y]) =
+            rational(s).and_then(|r| cad_geom::profile::rational_first_moments(&r))
+        {
+            // Settled as its [`length`] is (else the caller's own sum, below).
             sx += x;
             sy += y;
         } else {

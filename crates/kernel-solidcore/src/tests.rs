@@ -8048,3 +8048,21 @@ fn a_weighted_spline_loop_offsets_to_its_distance() {
         assert!((got - area).abs() < 0.05, "{weights:?} {d}: {got} for {area}");
     }
 }
+
+/// A weighted profile whose finer chords are refused is built from the coarser ones, and one whose
+/// build was stopped is not built again (the review).
+#[test]
+fn stopped_work_is_not_tried_again_in_other_chords() {
+    let tries = |weighted: bool, error: KernelError| {
+        let tried = Cell::new(0);
+        let made: Result<()> = crate::build::in_either_chords(weighted, |_| {
+            tried.set(tried.get() + 1);
+            Err(error.clone())
+        });
+        assert_eq!(made.unwrap_err().to_string(), error.to_string());
+        tried.get()
+    };
+    assert_eq!(tries(true, KernelError::Failed("walls".into())), 2);
+    assert_eq!(tries(false, KernelError::Failed("walls".into())), 1);
+    assert_eq!(tries(true, KernelError::Stopped("walls: cancelled".into())), 1);
+}

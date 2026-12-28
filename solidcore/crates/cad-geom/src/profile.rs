@@ -1734,6 +1734,23 @@ pub fn piece_integral(seg: &Seg2, scale: f64, f: impl Fn(&Seg2, f64) -> f64) -> 
     integrate_pieces(seg, scale, INTEGRAL_BUDGET, f)
 }
 
+/// The first moments ∫x dA = ∫ ½ x² dy and ∫y dA = −∫ ½ y² dx of [`rational_moments`] alone, for a
+/// caller the others are nothing to: one of them that does not settle refuses these too. `None` for
+/// another kind of segment, or where one of the two does not settle.
+pub fn rational_first_moments(seg: &Seg2) -> Option<[f64; 2]> {
+    if !matches!(seg, Seg2::Rational { .. }) {
+        return None;
+    }
+    let r = reach(seg);
+    let term = |f: fn(Vec2, Vec2) -> f64| {
+        piece_integral(seg, r * r * r, |s, t| f(s.point_at(t), s.derivative(t)))
+    };
+    Some([
+        term(|p, d| 0.5 * p.x * p.x * d.y)?,
+        term(|p, d| -0.5 * p.y * p.y * d.x)?,
+    ])
+}
+
 /// A rational piece's share of its loop's boundary integrals (counter-clockwise positive): area,
 /// ∫x dA, ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA by Green's theorem, each settled as [`piece_integral`]
 /// does however far apart the weights are. `None` for another kind of segment, or where one does
@@ -1746,11 +1763,13 @@ pub fn rational_moments(seg: &Seg2) -> Option<[f64; 6]> {
     let term = |scale: f64, f: fn(Vec2, Vec2) -> f64| {
         piece_integral(seg, scale, |s, t| f(s.point_at(t), s.derivative(t)))
     };
-    let (r2, r3, r4) = (r * r, r * r * r, r * r * r * r);
+    let (r2, r4) = (r * r, r * r * r * r);
+    let area = term(r2, |p, d| p.x * d.y)?;
+    let [x, y] = rational_first_moments(seg)?;
     Some([
-        term(r2, |p, d| p.x * d.y)?,
-        term(r3, |p, d| 0.5 * p.x * p.x * d.y)?,
-        term(r3, |p, d| -0.5 * p.y * p.y * d.x)?,
+        area,
+        x,
+        y,
         term(r4, |p, d| p.x * p.x * p.x * d.y / 3.0)?,
         term(r4, |p, d| -p.y * p.y * p.y * d.x / 3.0)?,
         term(r4, |p, d| 0.5 * p.x * p.x * p.y * d.y)?,
