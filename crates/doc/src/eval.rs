@@ -16420,25 +16420,18 @@ pub(crate) fn selected_profiles<'a>(ss: &'a SolvedSketch, sel: &ProfileSel) -> R
         // "All" means what was drawn: projected reference geometry (a face's auto-projected
         // edges) only counts when the drawn curves alone make no profile. Text is drawn, and
         // its letters keep their counters as holes (the counters are not filled in).
-        ProfileSel::All => {
-            let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-            let chosen = if drawn.is_empty() { ps.clone() } else { drawn };
-            solidcraft_sketch::without_text_counters(&ss.sketch, chosen).into_iter().map(Cow::Owned).collect()
+        // The default pick also keeps nested holes open on every rebuild (#33362).
+        ProfileSel::All | ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => {
+            crate::profile_refs::drawn_pick(ss, sel)?.profiles.into_iter().map(Cow::Owned).collect()
         }
-        // What a feature left without `profiles` takes, worked out from the sketch as it is now,
-        // so it follows an outline drawn again with new curves (#33362).
-        ProfileSel::DrawnMaterial | ProfileSel::DrawnMaterialFilled => match crate::profile_refs::drawn_pick(ss, sel) {
-            crate::profile_refs::DrawnPick::Every => return selected_profiles(ss, &ProfileSel::All),
-            // The drawn material as it is: projected references neither add to it nor cut it, and
-            // its holes stay open whether or not curve ids name its pieces.
-            crate::profile_refs::DrawnPick::Material(material) => material.into_iter().map(Cow::Owned).collect(),
-        },
         ProfileSel::Indices { indices } => {
             // A design file may list a profile more than once; it is still one profile.
             let mut seen = std::collections::BTreeSet::new();
             let mut v = Vec::new();
             for i in indices.iter().filter(|i| seen.insert(**i)) {
-                v.push(Cow::Borrowed(ps.get(*i).ok_or_else(|| DocError::Unknown(format!("profile {i} of {}", ss.name)))?));
+                let profile = ps.get(*i).ok_or_else(|| DocError::Unknown(format!("profile {i} of {}", ss.name)))?;
+                crate::profile_refs::check_profile_boundary(ss, profile)?;
+                v.push(Cow::Borrowed(profile));
             }
             v
         }

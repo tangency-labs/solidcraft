@@ -1,0 +1,1 @@
+sketch: rebuild a saved cut when a spline crossing gives another region the same curve IDs (#31524)

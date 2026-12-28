@@ -20,7 +20,7 @@ use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::model::{Curve, CurveKind, Sketch};
-use crate::profiles::{ENDPOINT_JOIN_TOL, find_profiles};
+use crate::profiles::{ENDPOINT_JOIN_TOL, bridges, find_profiles};
 use crate::wire::{WireArc, WireSpace};
 
 /// A closed loop of sketch curves lying in a plane of its own, with the ids of the curves
@@ -435,19 +435,7 @@ fn add_spanning_plane(ids: &[usize], pts: &[Vec3], candidates: &mut Vec<Candidat
 /// edges plus the pairs of cycle edges meeting at a node.
 fn add_cycle_planes(edges: &[Edge3], pts: &[Vec3], candidates: &mut Vec<Candidate>) {
     let n = pts.len();
-    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
-    for (i, e) in edges.iter().enumerate() {
-        if e.a == e.b {
-            continue;
-        }
-        if let Some(l) = adj.get_mut(e.a) {
-            l.push((e.b, i));
-        }
-        if let Some(l) = adj.get_mut(e.b) {
-            l.push((e.a, i));
-        }
-    }
-    let bridge = bridges(&adj, edges.len());
+    let bridge = bridges(n, edges.iter().map(|e| Some((e.a, e.b))));
     // Neighbours over cycle edges only, and the pieces they connect.
     let mut near: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut parent: Vec<usize> = (0..n).collect();
@@ -494,72 +482,6 @@ fn add_cycle_planes(edges: &[Edge3], pts: &[Vec3], candidates: &mut Vec<Candidat
             }
         }
     }
-}
-
-/// Which edges are bridges (on no cycle): an iterative depth-first search with low-links, so a
-/// long chain cannot overflow the stack. Parallel edges are told apart by their index.
-fn bridges(adj: &[Vec<(usize, usize)>], edge_count: usize) -> Vec<bool> {
-    let n = adj.len();
-    let mut bridge = vec![false; edge_count];
-    let mut disc = vec![usize::MAX; n];
-    let mut low = vec![0usize; n];
-    let mut clock = 0usize;
-    for root in 0..n {
-        if disc.get(root).copied() != Some(usize::MAX) {
-            continue;
-        }
-        // (node, edge it was reached by, next neighbour to look at)
-        let mut stack: Vec<(usize, usize, usize)> = vec![(root, usize::MAX, 0)];
-        if let Some(d) = disc.get_mut(root) {
-            *d = clock;
-        }
-        if let Some(l) = low.get_mut(root) {
-            *l = clock;
-        }
-        clock += 1;
-        while let Some(&(v, via, k)) = stack.last() {
-            if let Some(&(w, ei)) = adj.get(v).and_then(|l| l.get(k)) {
-                if let Some(top) = stack.last_mut() {
-                    top.2 += 1;
-                }
-                if ei == via {
-                    continue;
-                }
-                match disc.get(w).copied() {
-                    Some(usize::MAX) => {
-                        if let Some(d) = disc.get_mut(w) {
-                            *d = clock;
-                        }
-                        if let Some(l) = low.get_mut(w) {
-                            *l = clock;
-                        }
-                        clock += 1;
-                        stack.push((w, ei, 0));
-                    }
-                    Some(dw) => {
-                        if let Some(l) = low.get_mut(v) {
-                            *l = (*l).min(dw);
-                        }
-                    }
-                    None => {}
-                }
-            } else {
-                stack.pop();
-                if let Some(&(p, _, _)) = stack.last() {
-                    let lv = low.get(v).copied().unwrap_or(0);
-                    if let Some(l) = low.get_mut(p) {
-                        *l = (*l).min(lv);
-                    }
-                    if lv > disc.get(p).copied().unwrap_or(0)
-                        && let Some(b) = bridge.get_mut(via)
-                    {
-                        *b = true;
-                    }
-                }
-            }
-        }
-    }
-    bridge
 }
 
 /// The list with repeats dropped, order kept (a wire of several segments bounds one loop edge).

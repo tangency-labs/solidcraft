@@ -1,0 +1,1 @@
+sketch: keep the selected side of a spline when another curve divides a region with the same boundary IDs (#31524)

@@ -2814,9 +2814,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let kept_current = kept.as_ref().is_some_and(|k| k.model.is_some() && k.current);
     // The file's cache from another build is used below only when this build kept no model for
     // the design, or did not take it: it is read then (#29815).
-    if !kept_current {
-        read_stale(&mut file.stale, &mut unread);
-    }
+    let read_ok = kept_current || read_stale(&mut file.stale, &mut unread);
     // Leap before you look: in a window, the model another build computed for this design (its
     // file's cache, else one an earlier build kept here) is the design's model at once, and this
     // build rebuilds it beside the window when the window is idle ([`stale_model_taken`]).
@@ -2866,17 +2864,16 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if s.answers_import_checks() && !settle_opened_imports(&mut opened, &s.stop_token()) {
         linked.push(IMPORT_CHECK_WAIT_STOPPED.to_string());
     }
+    // Even a kept model can need the file's names for pieces of a join or faces of a round.
+    let needs_names = opened.doc.pieces_named_before || opened.doc.rounds_named_before;
+    let read_ok = read_ok && ((kept_taken && !needs_names) || read_stale(&mut file.stale, &mut unread));
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
-    let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, kept) };
+    let keep = if rebuild { None } else { OpenedEvaluation::settle(&mut opened, kept.filter(|_| read_ok)) };
     let mut opened = opened.located_with(Some(path), checked.chain.clone());
-    if !kept_taken {
-        read_stale(&mut file.stale, &mut unread);
-    }
     // The pieces a join of an older design split a body into, named as that design has them, and the
     // faces of its rounds, named as today. One taken as saved is looked at when its rebuild ends.
-    if !rebuild && (opened.doc.pieces_named_before || opened.doc.rounds_named_before) {
-        read_stale(&mut file.stale, &mut unread);
+    if !rebuild && needs_names {
         linked.extend(super::piece_names::settle_pieces(&mut opened, file.stale.as_ref()));
     }
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
@@ -3272,13 +3269,14 @@ fn read_design(s: &mut Session, path: &str, verify: bool, show: bool) -> Result<
 }
 
 /// Read another build's model cache the open left unread into `stale`, as reading the file at
-/// once would have given it (#29815).
-fn read_stale(stale: &mut Option<solidcraft_doc::SavedModel>, unread: &mut Option<solidcraft_io::UnreadStale>) {
-    if let Some(unread) = unread.take() {
-        #[cfg(test)]
-        STALE_READS.with(|n| n.set(n.get() + 1));
-        *stale = unread.read();
-    }
+/// once would have given it (#29815). A failed read returns false: do not keep an uncompared
+/// rebuild for the next open, which may be able to read the saved body.
+fn read_stale(stale: &mut Option<solidcraft_doc::SavedModel>, unread: &mut Option<solidcraft_io::UnreadStale>) -> bool {
+    let Some(unread) = unread.take() else { return true };
+    #[cfg(test)]
+    STALE_READS.with(|n| n.set(n.get() + 1));
+    *stale = unread.read();
+    stale.is_some()
 }
 
 #[cfg(test)]

@@ -403,6 +403,16 @@ pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     }
 }
 
+/// Signed turns around `p`, positive counterclockwise. None on or within rounding of the loop.
+pub fn loop_winding(lp: &Loop2, p: Vec2) -> Option<i64> {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.loop_winding(lp, p),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
 /// Where the closed loop `a` lies against `b`, two loops within `tol` of each other counting as
 /// meeting: `None` where the kernel cannot decide.
 pub fn loop_placement(a: &Loop2, b: &Loop2, tol: f64) -> Option<LoopPlacement> {

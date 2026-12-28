@@ -1308,6 +1308,8 @@ pub struct PlayPreview {
 pub(crate) struct SketchEntry {
     pub(crate) sketch: u64,
     pub(crate) doc: Arc<Document>,
+    /// A drag can pass through a position where the selected spline face disappears.
+    pub(crate) initial_sketch: Option<(Arc<solidcraft_doc::SolvedSketch>, Arc<Document>)>,
     /// Features that worked at entry. Each new edit owns one set, shared with its snapshots and workers.
     pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
     /// The features' warnings when Edit Sketch opened the sketch, by id, for Finish to say which

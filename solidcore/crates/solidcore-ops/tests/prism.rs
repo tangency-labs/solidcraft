@@ -2104,6 +2104,26 @@ fn a_drilled_box_moved_is_the_prism_it_was() {
 }
 
 #[test]
+fn loop_winding_counts_turns_in_both_directions() {
+    use solidcore_ops::prism::loop_winding;
+    let a = v(0.0, 0.0);
+    let b = v(2.0, 0.0);
+    let c = v(2.0, 2.0);
+    let d = v(0.0, 2.0);
+    for (points, turns) in [
+        ([a, b, c, d, a, b, c, d], 2),
+        ([a, d, c, b, a, d, c, b], -2),
+        ([a, b, c, d, a, d, c, b], 0),
+    ] {
+        let lp = Loop2::polygon(&points);
+        assert_eq!(loop_winding(&lp, v(1.0, 1.0)), Some(turns));
+        assert_eq!(loop_holds(&lp, v(1.0, 1.0)), Some(false));
+        assert_eq!(loop_winding(&lp, v(-1.0, 0.0)), Some(0));
+        assert_eq!(loop_winding(&lp, v(1.0, 0.0)), None);
+    }
+}
+
+#[test]
 fn loop_holds_a_point_on_an_edge_line_off_the_loop() {
     let sq = Loop2::polygon(&[v(0.0, 0.0), v(10.0, 0.0), v(10.0, 10.0), v(0.0, 10.0)]);
     assert_eq!(loop_holds(&sq, v(-1.0, 0.0)), Some(false));

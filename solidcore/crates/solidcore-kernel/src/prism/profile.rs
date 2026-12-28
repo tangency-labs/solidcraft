@@ -1120,34 +1120,46 @@ impl Loop2 {
     /// a span cannot be decided (`p` on or within rounding of the loop).
     #[must_use]
     pub fn holds(&self, p: Point2) -> Option<bool> {
+        Some(self.winding(p)? % 2 != 0)
+    }
+
+    /// Signed turns around `p`, positive counterclockwise. The same half-open
+    /// rule and boundary uncertainty as [`Self::holds`] apply.
+    #[must_use]
+    pub fn winding(&self, p: Point2) -> Option<i64> {
         let mut spans: Vec<Vec<H2>> = Vec::new();
         for s in &self.segs {
             spans.extend(s.spans()?);
         }
-        spans_hold(&spans, p)
+        spans_winding(&spans, p)
     }
 }
 
 /// [`Loop2::holds`] for a loop given as its Bézier spans in order, the straight joins between
 /// them included.
 pub fn spans_hold(spans: &[Vec<H2>], p: Point2) -> Option<bool> {
+    Some(spans_winding(spans, p)? % 2 != 0)
+}
+
+fn spans_winding(spans: &[Vec<H2>], p: Point2) -> Option<i64> {
     let ends = |c: &[H2]| Some((point_of(*c.first()?), point_of(*c.last()?)));
-    let mut odd = false;
+    let mut count = 0i64;
     for (here, next) in spans.iter().zip(spans.iter().cycle().skip(1)) {
-        odd ^= crossings_odd(here.clone(), p)?;
+        count = count.checked_add(signed_crossings(here.clone(), p)?)?;
         let (_, end) = ends(here)?;
         let (start, _) = ends(next)?;
         if end != start {
-            odd ^= crossings_odd(vec![[end.x, end.y, 1.0], [start.x, start.y, 1.0]], p)?;
+            let join = vec![[end.x, end.y, 1.0], [start.x, start.y, 1.0]];
+            count = count.checked_add(signed_crossings(join, p)?)?;
         }
     }
-    Some(odd)
+    Some(count)
 }
 
-/// Whether the ray from `p` along +x crosses `span` an odd number of times by the half-open
-/// rule ([`Loop2::holds`]): a point is above the ray when its `y > p.y`.
-fn crossings_odd(span: Vec<H2>, p: Point2) -> Option<bool> {
-    let mut odd = false;
+/// Upward crossings of the ray from `p` along +x minus downward crossings.
+/// As in [`Loop2::holds`], a point is above the ray when its `y > p.y`.
+fn signed_crossings(span: Vec<H2>, p: Point2) -> Option<i64> {
+    let mut count = 0i64;
     let mut todo = vec![(span, 0u32)];
     while let Some((c, depth)) = todo.pop() {
         if c.iter()
@@ -1169,12 +1181,10 @@ fn crossings_odd(span: Vec<H2>, p: Point2) -> Option<bool> {
         {
             continue;
         }
-        // wholly right of p: the span is connected and never meets the line x = p.x, so its
-        // crossings of the ray are its passages between above and below, odd exactly when its
-        // ends are on opposite sides. The ends are the points the neighbouring spans and joins
-        // share, so a level shared end is classified once and the count telescopes round the loop.
+        // Wholly right of p, opposite crossings cancel. The two ends give
+        // the net count even when the span crosses the ray several times.
         if pts.iter().all(|q| q.x > p.x + margin) {
-            odd ^= (first.y > p.y) != (last.y > p.y);
+            count = count.checked_add(i64::from(last.y > p.y) - i64::from(first.y > p.y))?;
             continue;
         }
         if depth >= 48 {
@@ -1184,7 +1194,7 @@ fn crossings_odd(span: Vec<H2>, p: Point2) -> Option<bool> {
         todo.push((l, depth + 1));
         todo.push((r, depth + 1));
     }
-    Some(odd)
+    Some(count)
 }
 
 /// Most halvings of one boundary span in [`regions_overlap`].

@@ -60,6 +60,48 @@ fn an_extrude_lists_the_profile_its_rebuild_finds() {
     assert!((volume - distance * sliver.area).abs() < 1e-3 * volume, "{volume} mm³ from {} mm² by {distance} mm", sliver.area);
 }
 
+fn plate_with_unresolved_spline_hole() -> solidcraft_doc::Document {
+    let mut doc = solidcraft_io::read_design(include_bytes!("../../engine/src/tests/fixtures/crossing-splines-0.69.0.sc")).unwrap();
+    let sketch = doc.sketch_mut(2).unwrap();
+    // The cut selects the square. Bring the two splines in its hole close enough
+    // to lose the boundary. The separate circle still encloses a valid profile.
+    sketch.points.iter_mut().find(|p| p.id == "p2").unwrap().pos.x = 7.0000001;
+    sketch.add_circle(cad_values::Vec2::new(45., 15.), 1., None, None).unwrap();
+    doc
+}
+
+#[test]
+fn an_unresolved_cut_does_not_claim_other_profiles_in_a_partial_snapshot() {
+    let design = open(&bytes(&plate_with_unresolved_spline_hole())).unwrap();
+    let cut = FeatureId(3);
+    assert!(matches!(design.snapshot(&Options::default()), Err(Error::Evaluation(f)) if f.len() == 1 && f[0].id == cut));
+    let partial = design.snapshot(&Options::default().with_failures_allowed(true)).unwrap();
+    assert_eq!(partial.failures.len(), 1);
+    assert_eq!(partial.failures[0].feature, cut);
+    let suppressed = design.snapshot(&Options::default().with_edits(vec![Edit::Suppress(cut)])).unwrap();
+    assert!(suppressed.failures.is_empty());
+    for (snapshot, is_suppressed) in [(&partial, false), (&suppressed, true)] {
+        assert!((volume(&snapshot.bodies[0]) - 100_000.).abs() < 1e-6);
+        let feature = snapshot.features.iter().find(|f| f.id == cut).unwrap();
+        assert_eq!(feature.suppressed, is_suppressed);
+        let FeatureKind::Extrude { sketch: Some(sketch), .. } = &feature.kind else { panic!("{:?}", feature.kind) };
+        assert_eq!(sketch.id, FeatureId(2));
+        assert!(sketch.profiles.is_empty(), "{:?}", sketch.profiles.iter().map(|p| p.area).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_cut_can_select_a_disc_beside_an_unresolved_spline_hole() {
+    let mut doc = plate_with_unresolved_spline_hole();
+    let solidcraft_doc::FeatureKind::Extrude { profiles, .. } = &mut doc.feature_mut(3).unwrap().kind else { panic!("expected a cut") };
+    *profiles = solidcraft_doc::ProfileSel::Points { points: vec![cad_values::Vec2::new(45., 15.)] };
+    let s = snap(&doc);
+    let cut = s.features.iter().find(|f| f.id == FeatureId(3)).unwrap();
+    let FeatureKind::Extrude { sketch: Some(sketch), .. } = &cut.kind else { panic!("{:?}", cut.kind) };
+    assert_eq!(sketch.profiles.len(), 1);
+    assert!((sketch.profiles[0].area - PI).abs() < 1e-9);
+}
+
 /// A cylinder's axis is its expressions evaluated and normalized, as the model builds it (#18836).
 #[test]
 fn a_cylinder_axis_is_its_expressions_evaluated() {

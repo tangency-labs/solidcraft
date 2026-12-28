@@ -1,0 +1,1 @@
+sketch: keep the profile above crossing splines that share a tangent at their end (#31524)

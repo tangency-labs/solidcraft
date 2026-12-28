@@ -1163,6 +1163,13 @@ pub fn loop_holds(lp: &Loop2, p: Vec2) -> Option<bool> {
     convert::loop2(lp).holds(convert::vec2(p))
 }
 
+/// Signed turns around `p`, positive counterclockwise. Returns `None` on
+/// the loop or within rounding of it, as [`loop_holds`] does.
+#[must_use]
+pub fn loop_winding(lp: &Loop2, p: Vec2) -> Option<i64> {
+    convert::loop2(lp).winding(convert::vec2(p))
+}
+
 /// The certified lower bound of how far `region`'s outer loop reaches from `from` along the plane
 /// direction `d`, taken exactly ([`solidcore::prism::reach::region_reach_lower`]: line ends, arc
 /// supporting circles, free-form control hulls, outward rounding). `None` for a value that is not

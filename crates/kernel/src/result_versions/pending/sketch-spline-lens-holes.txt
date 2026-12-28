@@ -1,0 +1,1 @@
+sketch: keep a thin hole between two splines when their chords miss the region (#31524)

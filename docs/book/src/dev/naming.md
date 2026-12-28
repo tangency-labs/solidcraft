@@ -142,8 +142,9 @@ that point for every face.
 
 ### Profiles picked by their curves
 
-A profile picked by a point or an index is stored by the curve ids of its outer loop
-(`ProfileSel::Curves`), so it follows dimension and parameter edits exactly. Editing the outline
+For `ProfileSel::Curves`, SolidCraft saves the curve IDs of the outer loop.
+After a dimension or parameter change, SolidCraft uses these IDs to find the profile.
+Editing the outline
 itself can leave no profile bounded by exactly those curves; the feature then falls back to the
 best match and warns, instead of failing and taking its body and everything after it along
 (`profile_refs::fallback_loop`):
@@ -156,11 +157,26 @@ best match and warns, instead of failing and taking its body and everything afte
    fewest curves the loop did not have, and a tie left after that is an error, as is a loop
    that matches nothing.
 
+If the search cannot resolve a spline of the saved loop, `fallback_loop` stops before step 2.
+If you replace one spline, the other spline can still identify the unresolved pair.
+For `ProfileSel::Curves`, SolidCraft rejects the selection if `unresolved_boundary`
+is `true` for a selected profile or a piece from step 1.
+
+For `All`, `DrawnMaterial`, and `DrawnMaterialFilled`, SolidCraft first uses
+only the drawn curves. If these curves give no profile, SolidCraft also
+uses projected curves. SolidCraft rejects the selection if `unresolved_curves`
+is not empty in the first or second search.
+
+For `All`, `profile_selection_indices` gives all profile indices in the solved sketch.
+For `DrawnMaterial` and `DrawnMaterialFilled`, it gives only the indices of
+pieces in the selected regions. If projected curves cut a drawn profile,
+each list can include the indices of pieces with `unresolved_boundary` set to `true`.
+
 A line, arc or circle listed twice (the pieces a circle was cut into when the pick was saved) is
 one curve to a pick, so a line that ends on a circle and gives it more arcs changes nothing; the
 outputs of an analytic offset take step 1 only, never step 2 (#9368). Loops of free-form offset
 curves, loops with a free curve and an analytic offset's output, and graph-span multisets of free
-curves keep their exact meaning. The one exception is a multiset whose other spans all still match
+curves keep their exact meaning. One exception is a multiset whose other spans all still match
 one profile exactly and that lost only free curves it named once, which are still drawn (not
 offset outputs) with an end on that profile's loop: a hairline spline piece the profile search no
 longer puts in the loop (#25597). It falls back to that profile, with a note. A pick of a region
@@ -171,10 +187,38 @@ flattened into keeps the pick, and the pick falls back as a loop of lines, arcs 
 each make one stretch of its loop, three curves or more, is still found after such a change: by
 the order of those curves round the loop, when exactly one profile has that order (also a loop
 with an offset's output, which only older versions saved span by span). The region
-across a free curve, bounded by the same curves the other way round, never stands for it. Any
-other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
-after such a change it is an error until the profile is picked again. Commands still check a pick with the exact rule, so a curve list that names no profile is
-refused when given.
+across a free curve, bounded by the same curves the other way round, never stands for it.
+
+Without recorded side data, `rebuilt_spans` can find the pieces of a profile after a spline
+intersection. The curve IDs must identify one profile before the cuts. If a curve ID occurs
+two or more times, the span counts must also agree. Together, the pieces must have the same
+holes as the initial profile.
+
+A different profile can have the same span counts. For paired splines, SolidCraft can
+record the side of each curve in the outer loop to distinguish the selected profile
+from the adjacent profile.
+
+For **Extrude** with one selected profile, SolidCraft can compare profiles before
+and after you move one or more middle control points of cubic splines.
+If control points move in different groups, the outer loop of each selected
+profile must include splines of only one of these groups.
+Each group must contain two or more cubic splines with the same endpoints.
+Each spline must have four control points.
+The endpoints must not move.
+
+The selection must be one loop in `Curves` or one profile in `WholeBoundaries`.
+SolidCraft uses curve sides and hole IDs to identify one region.
+For a region at one end of two splines, SolidCraft can use the endpoint as an
+alternative to interior points.
+For this method, **Thin Extrude** must be off.
+
+Any other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
+after such a change it is an error until the profile is picked again.
+
+Each new list of curve IDs must identify one profile. For **Extrude** or **Revolve**,
+`timeline.redefine` can keep the selection that SolidCraft found again after a spline cut.
+Use the same sketch ID, the same saved `profiles` object and `"exact_regions": true`.
+
 A sketch on such an extrude's cap falls back the same way: its certificate names the loop, and
 the cap of the same solid extrude at the same end, from the same sketch and on the same body,
 that shares the most (at least half) of its curves stands for it, unless the exact cap is still

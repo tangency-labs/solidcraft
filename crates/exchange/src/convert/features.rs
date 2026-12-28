@@ -97,9 +97,9 @@ fn curves(segs: &[Seg2]) -> Vec<SketchCurve> {
 }
 
 fn sketch(ss: &SolvedSketch, sel: &solidcraft_doc::ProfileSel) -> Sketch {
-    // A saved feature's pick, read as its rebuild reads it.
-    let indices =
-        solidcraft_doc::profile_selection_indices_lenient(ss, sel).map_or_else(|_| (0..ss.profiles.len()).collect(), |(indices, _)| indices);
+    // Keep the sketch even when the rebuild cannot resolve the saved pick.
+    // In that case no profile can be attributed to this feature.
+    let indices = solidcraft_doc::profile_selection_indices_lenient(ss, sel).map(|(indices, _)| indices).unwrap_or_default();
     let profiles = indices
         .into_iter()
         .filter_map(|i| {

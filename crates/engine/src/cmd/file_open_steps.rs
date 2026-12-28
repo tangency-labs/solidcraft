@@ -95,10 +95,9 @@ impl OpenSteps {
         let reused = kept.is_some() && saved.is_some();
         // The file's cache from another build is neither taken, shown nor compared with a kept
         // model taken: it is read only otherwise (#29815).
-        // Or for the names it has the pieces of the design's joins under (#37253).
-        if !reused || doc.pieces_named_before || doc.rounds_named_before {
-            super::read_stale(&mut file.stale, &mut unread);
-        }
+        // Even a kept model can need the file's names for pieces of a join (#37253) or faces of a round.
+        let needs_names = doc.pieces_named_before || doc.rounds_named_before;
+        let read_ok = (reused && !needs_names) || super::read_stale(&mut file.stale, &mut unread);
         let names = if reused { file.stale.take() } else { None };
         // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
         let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken();
@@ -156,7 +155,7 @@ impl OpenSteps {
             provisional,
             stale,
             // Settlement can update a model this build kept with old cap names.
-            kept: kept.filter(|_| !kept_stale),
+            kept: kept.filter(|_| !kept_stale && read_ok),
             taken,
             kept_stale,
             names,
