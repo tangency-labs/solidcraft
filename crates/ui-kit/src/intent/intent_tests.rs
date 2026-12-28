@@ -843,7 +843,13 @@ fn viewport_manipulation_hints_keep_gap_and_yield_to_focused_values() {
     assert!(placement.place(view, pivot, cursor, size, &[view]).is_none());
     assert!(placement.place(first, pivot, cursor, size, &[]).is_none());
     let t = solidcraft_theme::Tokens::get();
-    let mark = manipulations::Mark::Span { pivot, end: pivot, axis: vec2(1.0, 0.0), color: t.manipulator };
+    let mark = manipulations::Mark::Span {
+        pivot,
+        end: pivot,
+        axis: vec2(1.0, 0.0),
+        ink: manipulations::SpanInk::Neutral,
+        style: manipulations::SpanStyle::themed(&t),
+    };
     let grip = mark.grip().unwrap();
     assert!(pivot.distance(grip) >= t.space_24);
     let near = grip + vec2(t.space_16, 0.0);
@@ -863,7 +869,7 @@ fn viewport_manipulation_hints_keep_gap_and_yield_to_focused_values() {
 fn viewport_manipulation_marks_survive_a_scaled_view_without_hover() {
     use crate::test_support::{raster, textures_update};
     use egui::{Rect, Stroke, pos2, vec2};
-    use manipulations::{Mark, Placement};
+    use manipulations::{Mark, Placement, SpanInk, SpanStyle};
     use solidcraft_theme::Tokens;
     use std::collections::HashMap;
 
@@ -872,7 +878,7 @@ fn viewport_manipulation_marks_survive_a_scaled_view_without_hover() {
     let turn = pos2(258.0, 132.0);
     let arc = (0..=32).map(|i| turn + egui::Vec2::angled(-std::f32::consts::FRAC_PI_2 * i as f32 / 32.0) * 80.0).collect();
     let marks = [
-        Mark::Span { pivot: pos2(36.0, 106.0), end: pos2(148.0, 106.0), axis: vec2(1.0, 0.0), color: t.axis_x },
+        Mark::Span { pivot: pos2(36.0, 106.0), end: pos2(148.0, 106.0), axis: vec2(1.0, 0.0), ink: SpanInk::WorldX, style: SpanStyle::themed(&t) },
         Mark::Turn { pivot: turn, arc, color: t.axis_z },
         Mark::Plane { pivot: pos2(464.0, 118.0), axes: [vec2(1.0, 0.0), vec2(0.0, -1.0)], colors: [t.axis_x, t.axis_y] },
     ];
@@ -918,6 +924,72 @@ fn viewport_manipulation_marks_survive_a_scaled_view_without_hover() {
             }
         }
     }
+}
+
+#[test]
+fn viewport_span_style_changes_ink_and_casing_independently() {
+    use egui::{Color32, Rect, Shape, pos2, vec2};
+    use manipulations::{Mark, SpanHead, SpanInk, SpanStyle};
+
+    let t = solidcraft_theme::Tokens::get();
+    let default = SpanStyle::themed(&t);
+    let colors = [Color32::GOLD, Color32::GREEN, Color32::RED];
+    let custom = SpanStyle { scale: 1.5, head: SpanHead::Triangle, border_width: 2.0, arrow_colors: Some(colors), ..default };
+    let pivot = pos2(30.0, 50.0);
+    let end = pivot + vec2(4.0, 0.0);
+    let mark = |style| Mark::Span { pivot, end, axis: vec2(1.0, 0.0), ink: SpanInk::Neutral, style };
+    let base = mark(default);
+    let enlarged = mark(custom);
+    assert_eq!(base.grip().unwrap(), pivot + vec2(t.space_24, 0.0));
+    assert_eq!(enlarged.grip().unwrap(), pivot + vec2(t.space_24 * 1.5, 0.0));
+    let reduced = mark(SpanStyle { scale: 0.5, ..default });
+    for precision in [PointerPrecision::Fine, PointerPrecision::Coarse] {
+        let minimum = base.grip_radius(precision);
+        assert_eq!(reduced.grip_radius(precision), minimum);
+        assert!(enlarged.hit(enlarged.grip().unwrap() + vec2(0.0, minimum), precision));
+    }
+
+    let cx = context();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(180.0, 110.0));
+    let grip = enlarged.grip().unwrap();
+    let blocker = enlarged.grip_bounds(PointerPrecision::Fine).unwrap();
+    let label = manipulations::Placement::default().place(rect, pivot, grip, vec2(28.0, 14.0), &[blocker]).unwrap();
+    assert!(!label.intersects(blocker));
+    let paint = |style, moving| {
+        let output = cx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+            mark(style).paint(ui.painter(), false, moving);
+        });
+        output.shapes.into_iter().map(|shape| shape.shape).collect::<Vec<_>>()
+    };
+    let shaft = |shapes: &[Shape]| {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::LineSegment { points, stroke } if points[0] == pivot => Some(*stroke),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let base_shapes = paint(default, None);
+    assert!(base_shapes.iter().any(|s| matches!(s, Shape::Path(path) if path.points.len() == 3 && !path.closed)));
+    let base_shaft = shaft(&base_shapes);
+    assert_eq!(base_shaft.len(), 2);
+    assert_eq!(base_shaft[0].color, t.span_outline);
+    assert_eq!(base_shaft[1].color, t.span_neutral[0]);
+
+    let opaque = paint(custom, None);
+    assert!(opaque.iter().any(|s| matches!(s, Shape::Path(path) if path.closed && path.fill == colors[0])));
+    let opaque = shaft(&opaque);
+    let faded = shaft(&paint(SpanStyle { border_opacity: 0.4, ..custom }, None));
+    let thick = shaft(&paint(SpanStyle { border_width: 4.0, ..custom }, None));
+    assert_eq!(faded[0].width, opaque[0].width);
+    assert_eq!(faded[0].color, custom.border_color.gamma_multiply(0.4));
+    assert_eq!(thick[0].color, opaque[0].color);
+    assert!(thick[0].width > opaque[0].width);
+    assert_eq!(opaque[1], faded[1]);
+    assert_eq!(opaque[1], thick[1]);
+    let moving = Some(enlarged.grip().unwrap() + vec2(8.0, 0.0));
+    assert_eq!(shaft(&paint(custom, moving)).last().unwrap().color, colors[2]);
 }
 
 #[test]

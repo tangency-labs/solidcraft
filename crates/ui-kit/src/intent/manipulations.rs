@@ -8,9 +8,120 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub enum Mark {
-    Span { pivot: Pos2, end: Pos2, axis: Vec2, color: Color32 },
+    Span { pivot: Pos2, end: Pos2, axis: Vec2, ink: SpanInk, style: SpanStyle },
     Turn { pivot: Pos2, arc: Vec<Pos2>, color: Color32 },
     Plane { pivot: Pos2, axes: [Vec2; 2], colors: [Color32; 2] },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SpanInk {
+    Neutral,
+    WorldX,
+    WorldY,
+    WorldZ,
+}
+
+impl SpanInk {
+    fn colors(self, t: &Tokens) -> [Color32; 3] {
+        match self {
+            Self::Neutral => t.span_neutral,
+            Self::WorldX => t.span_axes[0],
+            Self::WorldY => t.span_axes[1],
+            Self::WorldZ => t.span_axes[2],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SpanState {
+    Idle,
+    Hover,
+    Drag,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SpanHead {
+    Chevron,
+    Triangle,
+}
+
+/// View-local styling. A mark copies it when a gesture begins.
+#[derive(Clone, Copy, Debug)]
+pub struct SpanStyle {
+    pub scale: f32,
+    pub head: SpanHead,
+    pub border_width: f32,
+    pub border_opacity: f32,
+    pub border_color: Color32,
+    /// Optional ink for idle, hover and drag.
+    pub arrow_colors: Option<[Color32; 3]>,
+}
+
+impl SpanStyle {
+    pub fn themed(t: &Tokens) -> Self {
+        Self {
+            scale: 1.0,
+            head: SpanHead::Chevron,
+            border_width: t.space_10 * 0.145,
+            border_opacity: 1.0,
+            border_color: t.span_outline,
+            arrow_colors: None,
+        }
+    }
+
+    fn scale(self) -> f32 {
+        if self.scale.is_finite() && self.scale > 0.0 { self.scale } else { 1.0 }
+    }
+
+    fn border_width(self) -> f32 {
+        if self.border_width.is_finite() { self.border_width.max(0.0) } else { 0.0 }
+    }
+
+    fn head_length(self, t: &Tokens, short: bool, state: SpanState) -> f32 {
+        let length = if short { t.space_8 } else { t.space_10 };
+        length * self.scale() * (1.0 + state as f32 * 0.06)
+    }
+
+    fn min_reach(self, t: &Tokens) -> f32 {
+        t.space_24 * self.scale().max(1.0)
+    }
+}
+
+fn span_arrow(p: &Painter, [pivot, end, tip]: [Pos2; 3], ink: SpanInk, style: SpanStyle, state: SpanState) {
+    let t = Tokens::get();
+    let Some(dir) = direction(tip - pivot) else { return };
+    let scale = style.scale();
+    let short = separation(pivot, end) < (t.space_10 + t.space_3) * scale;
+    let head = style.head_length(&t, short, state).min(separation(pivot, tip));
+    let back = tip - dir * head;
+    let wing = dir.rot90() * (head * 0.56);
+    let points = [back + wing, tip, back - wing];
+    let color = style.arrow_colors.unwrap_or_else(|| ink.colors(&t))[state as usize];
+    let width = t.space_10 * [0.23, 0.295, 0.345][state as usize] * scale;
+    let opacity = if style.border_opacity.is_finite() { style.border_opacity.clamp(0.0, 1.0) } else { 1.0 };
+    let border = style.border_width() * scale;
+    let neck = if short { tip - dir * (t.space_10 * 0.5 * scale) } else { pivot };
+    if short {
+        // The extra reach is a guide. Keep the measured stroke at its true length.
+        let guide = Stroke::new(t.space_10 * 0.13 * scale, color);
+        p.extend(crate::dashed_line(&[end, neck], p.clip_rect(), guide, t.space_2 * scale, t.space_3 * scale));
+    }
+    let draw = |color, casing: f32| {
+        // Paint the entire casing before the ink so the join has no seam.
+        let stroke = Stroke::new(width + 2.0 * casing, color);
+        if short && end != pivot {
+            p.line_segment([pivot, end], stroke);
+        }
+        p.line_segment([neck, tip], stroke);
+        match style.head {
+            SpanHead::Chevron => p.add(Shape::line(points.to_vec(), Stroke::new(width + 2.0 * casing, color))),
+            SpanHead::Triangle => p.add(Shape::convex_polygon(points.to_vec(), color, Stroke::new(2.0 * casing, color))),
+        };
+    };
+    if border > 0.0 && opacity > 0.0 {
+        draw(style.border_color.gamma_multiply(opacity), border);
+    }
+    draw(color, 0.0);
 }
 
 fn components(v: Vec2) -> [f64; 3] {
@@ -60,7 +171,7 @@ impl Mark {
     pub fn grip(&self) -> Option<Pos2> {
         let t = Tokens::get();
         let grip = match self {
-            Self::Span { pivot, end, axis, .. } => *pivot + direction(*axis)? * separation(*pivot, *end).max(t.space_24),
+            Self::Span { pivot, end, axis, style, .. } => *pivot + direction(*axis)? * separation(*pivot, *end).max(style.min_reach(&t)),
             Self::Turn { arc, .. } => *arc.last()?,
             Self::Plane { pivot, axes: [u, v], .. } => *pivot + (*u + *v) * t.space_14,
         };
@@ -68,8 +179,23 @@ impl Mark {
     }
 
     pub fn hit(&self, point: Pos2, precision: PointerPrecision) -> bool {
+        self.grip().is_some_and(|p| separation(p, point) <= self.grip_radius(precision))
+    }
+
+    /// The same footprint can reserve room for values and exact-entry boxes.
+    pub fn grip_radius(&self, precision: PointerPrecision) -> f32 {
         let radius = hit_radius(precision);
-        self.grip().is_some_and(|p| separation(p, point) <= radius)
+        match self {
+            Self::Span { style, .. } => {
+                let default = SpanStyle::themed(&Tokens::get());
+                radius.max((radius + (style.border_width() - default.border_width).max(0.0)) * style.scale())
+            }
+            _ => radius,
+        }
+    }
+
+    pub fn grip_bounds(&self, precision: PointerPrecision) -> Option<Rect> {
+        Some(Rect::from_center_size(self.grip()?, Vec2::splat(self.grip_radius(precision) * 2.0)))
     }
 
     /// The captured mark stays in its original frame. Only the grip tracks travel.
@@ -86,13 +212,20 @@ impl Mark {
             p.line_segment([start, grip], travel);
         }
         match self {
-            Self::Span { pivot, axis, color, .. } => {
+            Self::Span { pivot, end, axis, ink, style } => {
                 if hover && moving.is_none() {
                     let Some(dir) = direction(*axis) else { return };
                     let range = dir * p.clip_rect().size().length();
                     p.extend(crate::dashed_line(&[*pivot - range, *pivot + range], p.clip_rect(), travel, t.space_2, t.space_4));
                 }
-                arrow(p, *pivot, grip, highlight(*color));
+                let state = if moving.is_some() {
+                    SpanState::Drag
+                } else if hover {
+                    SpanState::Hover
+                } else {
+                    SpanState::Idle
+                };
+                span_arrow(p, [*pivot, *end, grip], *ink, *style, state);
             }
             Self::Turn { arc, color, .. } => {
                 let color = highlight(*color);
@@ -280,13 +413,22 @@ impl Overlay {
         labels: &[Label<'_>],
         editor: Option<&mut Editor>,
     ) -> OverlayResponse {
-        let mut occupied = Vec::new();
-        if let Some((grip, precision)) = active
-            && grip.is_finite()
-        {
-            let radius = hit_radius(precision);
-            occupied.push(Rect::from_center_size(grip, Vec2::splat(radius * 2.0)));
-        }
+        let bounds = active
+            .filter(|(grip, _)| grip.is_finite())
+            .map(|(grip, precision)| Rect::from_center_size(grip, Vec2::splat(hit_radius(precision) * 2.0)));
+        self.show_with_grip_bounds(ui, instance, bounds, labels, editor)
+    }
+
+    /// Use the captured mark's bounds when its style changes the grip footprint.
+    pub fn show_with_grip_bounds(
+        &mut self,
+        ui: &mut Ui,
+        instance: &InstanceEpoch,
+        active: Option<Rect>,
+        labels: &[Label<'_>],
+        editor: Option<&mut Editor>,
+    ) -> OverlayResponse {
+        let mut occupied: Vec<_> = active.filter(|bounds| bounds.is_finite() && bounds.is_positive()).into_iter().collect();
         let mut result = OverlayResponse::default();
         let mut previous = std::mem::take(&mut self.placements);
         if let Some(edit) = editor {

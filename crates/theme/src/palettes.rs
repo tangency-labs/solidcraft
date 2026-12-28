@@ -211,6 +211,13 @@ impl Tokens {
             // Halfway from the edge colour to the body's: about half the edges' contrast.
             isoparm: Color32::from_rgb(108, 115, 125),
             manipulator: Color32::from_rgb(40, 110, 220),
+            span_neutral: [Color32::WHITE, Color32::from_rgb(160, 255, 240), Color32::from_rgb(80, 242, 201)],
+            span_axes: [
+                [Color32::from_rgb(255, 147, 131), Color32::from_rgb(255, 193, 181), Color32::from_rgb(255, 128, 106)],
+                [Color32::from_rgb(153, 230, 152), Color32::from_rgb(198, 255, 196), Color32::from_rgb(121, 239, 148)],
+                [Color32::from_rgb(137, 202, 255), Color32::from_rgb(188, 226, 255), Color32::from_rgb(102, 186, 255)],
+            ],
+            span_outline: Color32::from_rgb(17, 38, 48),
             joint_manipulator: Color32::from_rgb(235, 157, 0),
             joint_axis: Color32::from_rgb(0, 95, 110),
             preview_add: Color32::from_rgb(112, 160, 226),

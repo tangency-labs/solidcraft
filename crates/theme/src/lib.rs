@@ -1286,6 +1286,11 @@ pub struct Tokens {
     pub isoparm: Color32,
     /// Command manipulators (direction arrows, handles).
     pub manipulator: Color32,
+    /// Straight span ink in idle, hover and drag order.
+    pub span_neutral: [Color32; 3],
+    /// Straight span ink by world X, Y and Z, in idle, hover and drag order.
+    pub span_axes: [[Color32; 3]; 3],
+    pub span_outline: Color32,
     /// Allowed assembly motion, separate from the selected face's blue.
     pub joint_manipulator: Color32,
     /// Assembly Move axis and centre, distinct from its draggable amber arrows.
@@ -1703,6 +1708,9 @@ impl Tokens {
             body_edge: view.body_edge,
             isoparm: view.isoparm,
             manipulator: view.manipulator,
+            span_neutral: view.span_neutral,
+            span_axes: view.span_axes,
+            span_outline: view.span_outline,
             joint_manipulator: view.joint_manipulator,
             joint_axis: view.joint_axis,
             preview_add: view.preview_add,
@@ -1866,6 +1874,7 @@ impl Tokens {
         t.figure_axis_x = t.axis_x;
         t.figure_axis_y = t.axis_y;
         t.figure_axis_z = t.axis_z;
+        t.span_axes = t.axes().map(|ink| [ink, ink.lerp_to_gamma(Color32::WHITE, 0.4), ink]);
         // Match SketchState::ink: fully constrained, under constrained, and conflicting.
         t.figure_ok = t.sketch_fixed;
         t.figure_warn = t.sketch;

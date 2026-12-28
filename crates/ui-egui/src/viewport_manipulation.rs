@@ -12,7 +12,7 @@ use solidcraft_manipulation::{ResolveError, Resolver, Sample, Snap};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion, Operation, TurnDomain};
 use solidcraft_ui_intent::{CanvasKind, InstanceEpoch, IntentSink, Node, NodeId, NodeKind, PointerPrecision, ValueData};
-use solidcraft_ui_kit::manipulations::Mark;
+use solidcraft_ui_kit::manipulations::{Mark, SpanInk, SpanStyle};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,16 +36,22 @@ struct Target {
     mark: Mark,
 }
 
-fn project(proj: &Proj, op: &Operation, initial: Candidate) -> Option<Mark> {
+fn project(proj: &Proj, op: &Operation, initial: Candidate, span_style: SpanStyle) -> Option<Mark> {
     let origin = op.datum.origin_mm;
     let screen = |p| proj.on_screen_at(p).filter(|p| p.is_finite());
     let center = Vec3::new(origin[0], origin[1], origin[2]);
     let t = Tokens::get();
-    let color = |dir: [f64; 3]| match (&op.datum.frame, dir.map(f64::abs)) {
-        (Frame::World, [_, 0.0, 0.0]) => t.axis_x,
-        (Frame::World, [0.0, _, 0.0]) => t.axis_y,
-        (Frame::World, [0.0, 0.0, _]) => t.axis_z,
-        _ => t.manipulator,
+    let ink = |dir: [f64; 3]| match (&op.datum.frame, dir.map(f64::abs)) {
+        (Frame::World, [_, 0.0, 0.0]) => SpanInk::WorldX,
+        (Frame::World, [0.0, _, 0.0]) => SpanInk::WorldY,
+        (Frame::World, [0.0, 0.0, _]) => SpanInk::WorldZ,
+        _ => SpanInk::Neutral,
+    };
+    let color = |dir| match ink(dir) {
+        SpanInk::WorldX => t.axis_x,
+        SpanInk::WorldY => t.axis_y,
+        SpanInk::WorldZ => t.axis_z,
+        SpanInk::Neutral => t.manipulator,
     };
     let direction = |base, dir| {
         let v = screen(affine::translated_point(base, dir))? - screen(base)?;
@@ -58,7 +64,7 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate) -> Option<Mark> {
             let pivot = screen(origin)?;
             let end = screen(affine::translated_point(origin, vector::scaled(u, n)))?;
             let axis = direction(origin, u)? * if n < 0.0 { -1.0 } else { 1.0 };
-            Some(Mark::Span { pivot, end, axis, color: color(*dir) })
+            Some(Mark::Span { pivot, end, axis, ink: ink(*dir), style: span_style })
         }
         (Motion::Translate { directions: [u, v], .. }, Candidate::Translate([x, y])) => {
             let (a, b) = (affine::directed_unit(*u)?, affine::directed_unit(*v)?);
@@ -116,12 +122,17 @@ impl From<&crate::navigation::CameraInput> for Owner {
 pub struct Index {
     view: Id,
     proj: Proj,
+    span_style: SpanStyle,
     targets: Vec<Target>,
 }
 
 impl Index {
     pub fn new(view: Id, proj: Proj) -> Self {
-        Self { view, proj, targets: Vec::new() }
+        Self::with_span_style(view, proj, SpanStyle::themed(&Tokens::get()))
+    }
+
+    pub fn with_span_style(view: Id, proj: Proj, span_style: SpanStyle) -> Self {
+        Self { view, proj, span_style, targets: Vec::new() }
     }
 
     /// The canonical fallback stays available even when a projection is singular.
@@ -156,7 +167,7 @@ impl Index {
                     (Candidate::Translate([x, field(b)?.0]), r)
                 }
             };
-            if let Some(mark) = project(&self.proj, op, initial) {
+            if let Some(mark) = project(&self.proj, op, initial, self.span_style) {
                 let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
                 self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, mark });
             }
@@ -210,6 +221,7 @@ impl Index {
         Ok(Drag {
             view: self.view,
             proj: self.proj,
+            span_style: self.span_style,
             key: key.clone(),
             sink: sink.clone(),
             capture,
@@ -243,6 +255,7 @@ fn sample(proj: &Proj, point: Pos2) -> Sample {
 pub struct Drag {
     view: Id,
     proj: Proj,
+    span_style: SpanStyle,
     key: Key,
     sink: IntentSink,
     capture: Capture,
@@ -286,7 +299,7 @@ impl Drag {
         let (value, mark) = match resolved {
             Ok(value) => {
                 // Project the same absolute value that goes to the reducer.
-                let Some(mark) = project(&self.proj, &self.operation, value).filter(|m| m.grip().is_some()) else {
+                let Some(mark) = project(&self.proj, &self.operation, value, self.span_style).filter(|m| m.grip().is_some()) else {
                     self.stop()?;
                     return Err("projection unavailable".into());
                 };
