@@ -7723,6 +7723,15 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
     Ok(())
 }
 
+/// How the picked bodies meet the mirror plane. A plane through a body can put the
+/// reflected material inside the original. A plane at its boundary cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MirrorContact {
+    Apart,
+    Touching,
+    Crossing,
+}
+
 impl Session {
     /// Whether mirroring bodies (`solid.mirror`'s parameters, `bodies` and `plane`) leaves a
     /// copy overlapping or touching the body it was made from: the Mirror dialog then joins it
@@ -7735,6 +7744,12 @@ impl Session {
     /// is an axis unless it is one already. `None` when there is no body to mirror or it cannot be
     /// checked (a feature mirrored, a missing body, a mesh body).
     pub fn mirror_meets(&self, p: &Value) -> Result<Option<bool>> {
+        Ok(self.mirror_contact(p)?.map(|contact| contact != MirrorContact::Apart))
+    }
+
+    /// Distinguish a touching copy from one that can fill a cut in its source.
+    /// With several picks, a crossing takes precedence over a touch.
+    pub fn mirror_contact(&self, p: &Value) -> Result<Option<MirrorContact>> {
         let cmd = "solid.mirror";
         let sources = string_list(cmd, p, "bodies")?;
         if sources.is_empty() {
@@ -7778,6 +7793,7 @@ impl Session {
                 world
             }
         };
+        let mut contact = MirrorContact::Apart;
         for (k, name) in resolved.bodies.iter().enumerate() {
             let (b, mut body_world) = match resolved.placements.get(k) {
                 Some(path) => {
@@ -7833,11 +7849,14 @@ impl Session {
                 }
             };
             let tol = 2.0 * b.body.tolerance();
+            if low < level - tol && high > level + tol {
+                return Ok(Some(MirrorContact::Crossing));
+            }
             if low <= level + tol && high >= level - tol {
-                return Ok(Some(true));
+                contact = MirrorContact::Touching;
             }
         }
-        Ok(Some(false))
+        Ok(Some(contact))
     }
 }
 

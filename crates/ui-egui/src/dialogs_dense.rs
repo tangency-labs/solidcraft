@@ -7,6 +7,100 @@ use crate::ui_kit;
 use crate::ui_kit::parse_number;
 use solidcraft_engine::kernel::Continuity;
 
+#[derive(Clone, Debug)]
+pub(super) struct MirrorCut {
+    pub(super) body: String,
+    features: Vec<Sel>,
+}
+
+pub(super) fn selected_mirror_cut(d: &Dialog) -> Option<&MirrorCut> {
+    let cut = d.mirror_cut.as_ref()?;
+    let picked = sels(d, 0);
+    // Removing the optional draft or picking it first must not broaden a cut to
+    // hidden bodies. Unrelated feature selections have their own target scope.
+    (picked.contains(cut.features.first()?) && picked.iter().all(|f| cut.features.contains(f))).then_some(cut)
+}
+
+/// Only suggest the last modelling step, ignoring sketches and construction geometry
+/// such as the midplane just made for Mirror. Include a Draft only if every picked face
+/// belongs to that cut. Never guess from a face's position or a feature's display name.
+fn last_cut(s: &Session, body: &str) -> Option<MirrorCut> {
+    use solidcraft_engine::doc::persistent_name;
+    let mut steps = s
+        .model
+        .results
+        .iter()
+        .rev()
+        .filter(|r| !r.skipped && !r.stale && r.error.is_none())
+        .filter_map(|r| s.doc.feature(r.id))
+        .filter(|f| !f.kind.is_construction() && !matches!(f.kind, FeatureKind::Sketch { .. }));
+    let last = steps.next()?;
+    let cut = if let FeatureKind::Draft { faces, body: target, .. } = &last.kind {
+        let prior = steps.next()?;
+        if target.as_ref().is_some_and(|b| b.0 != body)
+            || faces.is_empty()
+            || last.face_names.len() != faces.len()
+            || !last.face_names.iter().all(|n| persistent_name::made_by(n) == Some(prior.id) && !persistent_name::is_copy(n))
+        {
+            return None;
+        }
+        prior
+    } else {
+        last
+    };
+    // A source's explicit targets take priority over the mirror's participants. Never
+    // offer a single-body shortcut for a cut that deliberately names other targets.
+    if cut.component != s.active_component
+        || last.component != cut.component
+        || cut.has_feature_body_inputs()
+        || cut.participants.iter().any(|n| n != body)
+    {
+        return None;
+    }
+    match &cut.kind {
+        FeatureKind::Extrude { operation: Operation::Cut, targets, .. } | FeatureKind::Revolve { operation: Operation::Cut, targets, .. }
+            if targets.iter().all(|n| n.0 == body) => {}
+        FeatureKind::Box { operation: Operation::Cut, .. } | FeatureKind::Cylinder { operation: Operation::Cut, .. } | FeatureKind::Hole { .. } => {}
+        _ => return None,
+    }
+    let state = s.model.state();
+    if !state.feature_has_body(cut.id, body) || !state.feature_has_body(last.id, body) {
+        return None;
+    }
+    let mut features = vec![Sel::Feature { id: cut.id }];
+    if last.id != cut.id {
+        features.push(Sel::Feature { id: last.id });
+    }
+    Some(MirrorCut { body: body.to_owned(), features })
+}
+
+/// Join across a full body can fill its recess. Offer a feature replay in the same
+/// dialog with the same plane, without replacing any feature picks the user set aside.
+fn offer_mirror_cut(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
+    if d.editing.is_some() || !d.other_objects[1].is_empty() {
+        return;
+    }
+    let [Sel::Body { name }] = sels(d, 0) else { return };
+    let Ok(cmds) = preview_commands(app, d) else { return };
+    // A crossing Join has a whole-result preview. A touching half or a separate
+    // copy has only a ghost. Ignore any result left over from earlier picks.
+    if app.preview.evaluated_for(&cmds, app.session.revision).is_none() {
+        return;
+    }
+    let Some(cut) = last_cut(&app.session, name) else { return };
+    let names = pattern_features(&app.session, &cut.features).join(" + ");
+    let note = tr!("mirror.cut_offer", features = &names, body = &cut.body);
+    let mut use_cut = false;
+    host.show([Field::hint("mirror_cut_note", &note), Field::action("mirror_cut", tr!("mirror.cut"), true, &mut use_cut)]);
+    if use_cut {
+        d.set_pattern_object_type(&app.session, 1);
+        if let Some(objects) = d.inputs.first_mut() {
+            objects.items.clone_from(&cut.features);
+            d.mirror_cut = Some(cut);
+        }
+    }
+}
+
 /// The command whose icon and label head a dialog of `kind`, when it has one.
 pub(super) fn command(kind: &Kind) -> Option<&'static str> {
     match kind {
@@ -2346,6 +2440,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 if let Some(note) = crate::preview::mirror_ok_note(app, d) {
                     host.note([Field::hint("mirror_operation_set", note).target("dialog:mirror_operation_set")]);
                 }
+                if selected == 1 {
+                    offer_mirror_cut(app, d, host);
+                }
+            } else if let Some(cut) = selected_mirror_cut(d) {
+                let note = tr!("mirror.cut_target", body = &cut.body);
+                host.show([Field::hint("mirror_cut_target", &note)]);
             }
         }
         Kind::AnglePlane { angle, direction_only, through_axis } => {
