@@ -168,9 +168,10 @@ impl Kind {
 pub enum Size {
     /// A fillet's leg.
     Leg(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
-    /// A fillet's throat.
+    /// A fillet's throat. Not drawn to AWS A2.4.
     Throat(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
-    /// A fillet's: ISO deep penetration needs both the total and nominal throat dimensions.
+    /// A fillet's: ISO deep penetration needs both the total and nominal throat dimensions, the
+    /// total the larger. Not drawn to AWS A2.4.
     DeepPenetrationThroat {
         #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
         total_mm: f64,
@@ -225,14 +226,15 @@ pub enum Contour {
 }
 
 /// Centre-to-centre pitch, never the clear gap between elements. A weld laid in lengths needs a
-/// `length_mm` shorter than the pitch; spots in series are a count and a pitch, with no length. On
-/// both sides the two match (chain), never a staggered arrangement.
+/// `length_mm` at least 1e-6 mm shorter than the pitch; spots in series are a count and a pitch,
+/// with no length. On both sides the two match (chain), never a staggered arrangement. Not with
+/// `all_round`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
-    /// Number of elements when specified. An omitted ISO count covers the joint length.
+    /// Number of elements when specified, at least 2. An omitted ISO count covers the joint length.
     /// No AWS callout with a count is drawn. This count never repeats geometry here.
-    #[schemars(range(min = 2))]
+    #[schemars(range(min = MIN_COUNT))]
     pub count: Option<u16>,
     #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
     pub pitch_mm: f64,
@@ -259,7 +261,7 @@ pub struct WeldSide {
     /// A groove weld's included angle in degrees, written outside its sign (ISO 2553:2019 6.3,
     /// Table 8). Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = MIN_ANGLE_DEG), extend("exclusiveMaximum" = 360.0))]
+    #[schemars(range(min = MIN_ANGLE_DEG), extend("exclusiveMaximum" = MAX_ANGLE_DEG))]
     pub angle_deg: Option<f64>,
 }
 
@@ -270,7 +272,7 @@ impl WeldSide {
             require(self.kind.is_butt(), "a root gap belongs to a groove weld")?;
         }
         if let Some(angle) = self.angle_deg {
-            require(angle.is_finite() && (MIN_ANGLE_DEG..360.0).contains(&angle), "an included angle must be from 0.1 to under 360 degrees")?;
+            require(angle.is_finite() && (MIN_ANGLE_DEG..MAX_ANGLE_DEG).contains(&angle), "an included angle must be from 0.1 to under 360 degrees")?;
             require(self.kind.is_butt(), "an included angle belongs to a groove weld")?;
         }
         if let Some(size) = self.size {
@@ -303,7 +305,7 @@ impl WeldSide {
                 !matches!(self.kind, Kind::Stud | Kind::Surfacing | Kind::BackingRun | Kind::BackingStrip),
                 "intermittent lengths are for welds laid along a joint",
             )?;
-            require(i.count.is_none_or(|n| n >= 2), "intermittent count must be at least two")?;
+            require(i.count.is_none_or(|n| n >= MIN_COUNT), "intermittent count must be at least two")?;
             dimension(i.pitch_mm)?;
             if self.kind.is_spot() {
                 require(i.count.is_some() && self.length_mm.is_none(), "spots in series are a count and a spacing, with no length")?;
@@ -327,11 +329,17 @@ pub struct Weld {
     pub other_side: Option<WeldSide>,
     pub all_round: bool,
     pub field: bool,
+    /// One plain line that is not blank, at most 512 bytes of UTF-8.
+    #[schemars(length(min = 1, max = MAX_TAIL_BYTES))]
     pub tail: Option<String>,
 }
 
 /// The smallest included angle a symbol writes, in degrees: one that still shows at a tenth.
 const MIN_ANGLE_DEG: f64 = 0.1;
+/// An included angle is under this, in degrees.
+const MAX_ANGLE_DEG: f64 = 360.0;
+/// The fewest elements an intermittent weld counts.
+const MIN_COUNT: u16 = 2;
 
 fn dimension(value: f64) -> Result<()> {
     require(value.is_finite() && (MIN_DIMENSION_MM..=MAX_DIMENSION_MM).contains(&value), "dimension must be finite and between 1e-6 and 100000 mm")
