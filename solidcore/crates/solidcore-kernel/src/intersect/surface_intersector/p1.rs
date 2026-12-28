@@ -648,6 +648,9 @@ pub struct SurfaceIntersector<'s> {
     pub(super) trace_knot_lines: [Option<KnotLines>; 2],
     /// The departing side of a knot crossing, kept until the tracer accepts the arriving point.
     pub(super) knot_departure: Option<(TsectId, TsectPnt)>,
+    /// Where the step tried now runs over a `C0` knot line within the tolerance of the trace's
+    /// start ([`SurfaceIntersector::start_as_past_the_line`]).
+    pub(super) start_past_line: Option<[Point2; 2]>,
     /// The start points put on a `C0` knot line
     /// ([`SurfaceIntersector::put_starts_on_knot_lines`]), of those not traced yet.
     pub(super) knot_line_starts: Vec<TsectId>,
@@ -711,6 +714,10 @@ pub struct SurfaceIntersector<'s> {
     /// [`Self::last_through_parameter`] is not that point: upstream records it only while
     /// clipping an extension of an arc ([`Self::doing_extension_clipping`]).
     pub traced_end_parameter: Option<f64>,
+    /// Not upstream (tangency-labs/solidcraft#41804): the last `DoPointIntersection`'s trace came
+    /// to where it could not go on, off the domains' sides: no step however small gave a good
+    /// point, it stalled or it failed.
+    pub trace_broke_off: bool,
     /// Not upstream (#30537): the trace is running the extension back from its start (the
     /// second pass of `DoPointIntersection`), for [`Self::on_extension`].
     pub extending_back: bool,
@@ -954,6 +961,7 @@ impl<'s> SurfaceIntersector<'s> {
             surfaces: [surface1, surface2],
             trace_knot_lines,
             knot_departure: None,
+            start_past_line: None,
             knot_line_starts: Vec::new(),
             uv_domains: [surf1_uv_domain, surf2_uv_domain],
             closed_u: [closed_u0, closed_u1],
@@ -972,6 +980,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_closes_at: None,
             extension_left_closure: false,
             extension_closed: false,
+            trace_broke_off: false,
             traced_end_parameter: None,
             extending_back: false,
             curve_is_closed: false,

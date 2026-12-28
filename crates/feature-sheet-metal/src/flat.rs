@@ -117,6 +117,8 @@ pub use flange_profile::{ProfileFrame, anchor_past_outer_sharp, edge_fractions, 
 pub use fold::{Bent, Fold, fold, round_axis, same_axis};
 pub use holes::{Circle, note_beside, same_circle};
 pub use layout::{crossings, curve_through, develop};
+#[cfg(feature = "test-support")]
+pub use layout::{folds_so_far, the_flat_fails_from_now_on};
 pub use meet::{join_stretches, overlap_across, rip_gap_limit, shared_edge_ways, shared_sides, zone_middle, zones_cross};
 pub use perforation::{HoleBend, HoleRefusal, cut_holes, flat_hole_masses, hole_masses};
 pub use refusal::{CornerTailRefusal, JointRefusal, PanelRefusal, Refusal, RuleRefusal};
