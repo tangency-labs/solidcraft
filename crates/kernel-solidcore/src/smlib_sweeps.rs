@@ -146,7 +146,7 @@ mod imp {
     use solidcore_record::{Loop2, Vec2};
 
     use super::*;
-    use crate::history::FaceProv;
+    use crate::history::{FaceOrigin, FaceProv};
     use crate::record;
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
@@ -656,6 +656,8 @@ mod imp {
     enum Role {
         Start,
         End,
+        /// The start cap and the end cap, side by side in one plane, are one face.
+        Ends,
         /// A wall, swept from these pieces.
         Wall(BTreeSet<usize>),
         Unknown,
@@ -873,6 +875,7 @@ mod imp {
             .map(|r| match r {
                 Role::Start => record::cap(false),
                 Role::End => record::cap(true),
+                Role::Ends => FaceProv { origins: vec![FaceOrigin::Cap { end: false }, FaceOrigin::Cap { end: true }], ..record::cap(false) },
                 Role::Wall(set) => record::profile(set.iter().filter_map(|i| pieces.get(*i)).flat_map(|x| x.numbers.iter())),
                 Role::Unknown => record::generated(Vec::new()),
             })
@@ -1015,7 +1018,6 @@ mod imp {
         from: f64,
         distance: f64,
     ) -> Result<Vec<Option<crate::FaceSource>>> {
-        use crate::history::FaceOrigin;
         let base = plane.offset(from);
         let pieces = &broken_at_seams(&base, pieces)?;
         let top = plane.offset(from + distance);
@@ -1337,16 +1339,27 @@ mod imp {
         inside.extend(segment_seeds(plane, pieces, path, 0..path.len(), translate));
         // Of two walls back to back only what one has past the other is left, which need not hold
         // the middle of its stretch: a wall is known where it meets the path's end too.
-        if !translate && doubled_at(plane, pieces, path)?.is_some() {
-            inside.extend(seeds(plane, pieces, |q| apply(&last, q)));
+        let doubled = !translate && doubled_at(plane, pieces, path)?.is_some();
+        let at_end = || seeds(plane, pieces, |q| apply(&last, q));
+        if doubled {
+            inside.extend(at_end());
         }
         let start = path.first().map(crate::PathSeg::start);
         let end = path.last().map(seg_ends).transpose()?.map(|(_, b)| b);
-        let roles = match (start, end) {
+        let mut roles = match (start, end) {
             // Round a closed path there are no caps, and the start holds seams only.
             (Some(a), Some(b)) if a.dist(b) <= 1e-6 => roles(&body, &plane.offset(body.size().max(1e-9) * 10.0), None, &[], &inside, false)?,
             _ => roles(&body, plane, Some(&placed(plane, &last)), &seeds(plane, pieces, |q| q), &inside, false)?,
         };
+        // Two stretches of one length that touch end in one plane, and their caps in one face.
+        if doubled && roles.contains(&Role::Start) && !roles.contains(&Role::End) {
+            let ends = self::roles(&body, &placed(plane, &last), None, &at_end(), &[], false)?;
+            for (role, end) in roles.iter_mut().zip(ends) {
+                if *role == Role::Start && end == Role::Start {
+                    *role = Role::Ends;
+                }
+            }
+        }
         with_history(body, &roles, pieces)
     }
 

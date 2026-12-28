@@ -2138,8 +2138,9 @@ fn bounds_one_solid(what: &str, b: &Body, flat: f64, round: f64, caps: bool) {
     close(m.volume, 8.0 * flat, 1e-7 * flat, what);
     close(m.area, 2.0 * flat + 8.0 * round, 1e-7 * flat, what);
     let o = origins(b);
-    assert_eq!(o.contains(&cap(false)) && o.contains(&cap(true)), caps, "{what}: {o:?}");
-    assert!(o.iter().all(|o| *o == cap(false) || *o == cap(true) || o.contains("Profile")), "{what}: {o:?}");
+    let end = |end: bool| o.iter().any(|o| o.contains(cap(end).trim_matches(['[', ']'])));
+    assert_eq!([end(false), end(true)], [caps; 2], "{what}: {o:?}");
+    assert!(o.iter().all(|o| o.contains("Cap") || o.contains("Profile")), "{what}: {o:?}");
 }
 
 #[test]
@@ -2151,6 +2152,8 @@ fn a_sweep_whose_legs_touch_bounds_one_solid() {
     let half_disc = 0.5 * PI * 30.0 * 30.0;
     let even = bar_swept(-30.0, 0.0, &u(30.0, 30.0)).unwrap();
     bounds_one_solid("legs of one length", &even, half_disc + 60.0 * 30.0, 30.0 * PI + 2.0 * 30.0 + 60.0, true);
+    // Their caps lie side by side in one plane and are one face, which answers to both names.
+    assert!(origins(&even).contains(&"[Cap { end: false }, Cap { end: true }]".to_string()), "{:?}", origins(&even));
     // Legs of two lengths: what one has past the other keeps its wall on x = 0.
     for (down, up) in [(30.0, 12.0), (12.0, 30.0)] {
         let b = bar_swept(-30.0, 0.0, &u(down, up)).unwrap();
