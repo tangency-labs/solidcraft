@@ -88,6 +88,7 @@ mod hem;
 mod hollow;
 mod leaning;
 mod lengths;
+mod let_in;
 mod lying;
 mod lying_ring;
 mod meant;
@@ -4001,6 +4002,8 @@ struct Asked {
     joints: std::collections::HashMap<Vec<(usize, usize, bool, Option<[u64; 3]>)>, (Vec<FilletPick>, usize)>,
     corners: std::collections::HashMap<[u64; 3], Option<[[f64; 3]; 2]>>,
     holes: std::collections::HashMap<(usize, usize), Option<std::rc::Rc<Vec<crate::weld_plug::PlugHole>>>>,
+    /// The room a wall of a part looks into, empty ([`opening`]).
+    openings: std::collections::HashMap<(usize, usize), Option<std::rc::Rc<Body>>>,
     faces: std::collections::HashMap<[u64; 3], Option<(usize, usize, [f64; 3])>>,
     /// A fillet's faces, put at the joint they mean ([`one_face::near_the_joint`]).
     near: std::collections::HashMap<Vec<(usize, usize, Option<[u64; 3]>)>, Vec<Picked>>,
@@ -5942,7 +5945,10 @@ pub fn no_other_side(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<&'stat
             if !slots::slots_of(parts, &tops, slot_of).0.is_empty() {
                 return Some(NO_SLOT_BACK);
             }
-            let (pair, joints, _) = joints_between(s, parts, Some(JointKind::Flush), "").ok()?;
+            if let_in::capped(s, parts, &tops).is_some() {
+                return Some(NO_SLOT_BACK);
+            }
+            let (pair, joints, ..) = edge_joints(s, parts, "").ok()?;
             let ends = crate::weld_edge::free_ends(&joints.iter().map(|j| j.path).collect::<Vec<_>>());
             if !joints.is_empty() && ends.iter().all(|e| !e[0] && !e[1]) {
                 return Some(NO_BACK_ALL_AROUND);
@@ -12053,9 +12059,14 @@ fn slot_at_wall(parts: &[(&str, &Body)], p: &Picked) -> Option<(TabInSlot, usize
 }
 
 /// Whether the point of `body` nearest `v` lies out along `n` from it, within a pick's reach: past
-/// the end of a tab shorter than its slot too, however slant.
+/// the end of a tab shorter than its slot too, however slant. Any gap counts, narrower than [`TOUCH`] too.
 fn lies_ahead(body: &Body, v: [f64; 3], n: [f64; 3]) -> bool {
-    !box_beyond(body, v, NEIGHBOUR_REACH) && nearest_point(body, v).is_some_and(|(_, w)| dot(n, vsub(w, v)) > TOUCH)
+    !box_beyond(body, v, NEIGHBOUR_REACH) && nearest_point(body, v).is_some_and(|(_, w)| dot(n, vsub(w, v)) > least_length())
+}
+
+/// The kernel's zone tolerance: two lengths no farther apart are one.
+fn least_length() -> f64 {
+    solidcraft_kernel::profiles::zone_tolerance().unwrap_or(TOUCH)
 }
 
 /// The weld a wall `p` of a slot with a tab standing in it means (W140): where their tops are level,
@@ -12068,14 +12079,15 @@ fn tabbed_slot_wall(parts: &[(&str, &Body)], p: &Picked) -> Option<&'static str>
     let of_slot = |h: &crate::weld_plug::PlugHole| {
         h.standing && h.faces.contains(&p.index) && h.faces.iter().any(|&f| body.planar_face(f).is_some()) && dot(n, h.up).abs() < SQUARE_FACE
     };
-    let stands = |o: usize| crate::weld_plug::plug_holes(body, parts[o].1).ok()?.into_iter().find(of_slot).map(|h| h.up);
-    let up = (0..parts.len()).filter(|&o| o != p.part && lies_ahead(parts[o].1, v, n)).find_map(stands)?;
+    let stands = |o: usize| holes_over(parts, p.part, o)?.iter().find(|h| of_slot(h)).map(|h| (h.up, is_bore_round(body, h, parts[o].1)));
+    let (up, bore) = (0..parts.len()).filter(|&o| o != p.part && lies_ahead(parts[o].1, v, n)).find_map(stands)?;
     // (level at the top: a tab level with the plate's underside alone stands in the slot, its top lower)
     let edges = body.edge_faces_and_points();
     let mut of_wall = edges.iter().enumerate().filter(|(_, (fs, _))| fs.contains(&(p.index as u32)));
     let slot = |index: usize| slot_at_edge(parts, &Picked { index, edge: true, ..*p });
     let level = of_wall.any(|(index, _)| slot(index).is_some_and(|(slot, _)| dot(slot.normal(), up) > 0.0));
-    Some(if level { "butt" } else { "plug" })
+    // (a lid down in a tube: the tube's inside is no plug's hole, W510)
+    if level { Some("butt") } else { (!bore).then_some("plug") }
 }
 
 /// The tab through a slot whose gap's edge `p` is, read with the part across the gap.
@@ -12085,7 +12097,12 @@ fn slot_at_edge(parts: &[(&str, &Body)], p: &Picked) -> Option<(TabInSlot, usize
     let edges = body.edge_faces_and_points();
     let (faces, points) = edges.get(p.index)?;
     let faces: Vec<usize> = faces.iter().map(|&f| f as usize).collect();
-    (0..parts.len()).filter(|&o| o != p.part && distance_within(parts[o].1, q, NEIGHBOUR_REACH) <= NEIGHBOUR_REACH).find_map(|o| {
+    // (of several tabs in the slot the one nearest the click)
+    let far = |o: usize| distance_within(parts[o].1, q, NEIGHBOUR_REACH);
+    let mut others: Vec<(f64, usize)> =
+        (0..parts.len()).filter(|&o| o != p.part).map(|o| (far(o), o)).filter(|(d, _)| *d <= NEIGHBOUR_REACH).collect();
+    others.sort_by(|a, b| a.0.total_cmp(&b.0));
+    others.into_iter().find_map(|(_, o)| {
         let (slot, mine) = tab_in_slot_by_edge(body, &faces, points, q, parts[o].1).ok()??;
         Some((slot, if mine { p.part } else { o }))
     })
@@ -12152,13 +12169,47 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
             return Err(WeldBuildRefusal::NotBuiltYet("a butt weld's added fillet from the saved weld"));
         }
         let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
-        let body = match (s.face.as_str(), slot_groove(&slot, depth)?) {
-            ("flat" | "concave", Some(body)) => body,
-            ("flat" | "concave", None) => slot_cap(&slot, parts[plate].1, None, Some(EdgeFace::Flush), corner_of(s))?,
-            // the cap `h` high where typed, else the edge weld's own height for its width
-            (face, _) => {
-                let height = s.size.get("h").copied().filter(|_| face == "convex");
-                slot_groove_capped(&slot, parts[plate].1, depth, height.map(|height| EdgeFace::Convex { height }), corner_of(s))?
+        if s.face == "concave" && !s.blend_toes {
+            return Err(WeldBuildRefusal::WrongJoint(touching::NO_HOLLOW_ROUND_A_TAB));
+        }
+        let mut bodies = Vec::new();
+        // a partial fill's face lies between the slot's walls, the slot open over it: how many could not be laid
+        // there, and what is told of the others
+        let faced = s.blend_toes || s.face == "convex";
+        let plain = s.face == "flat" && !s.blend_toes;
+        let (mut faces, mut flat, mut sunk) = (0, 0, Vec::new());
+        for tab in slots::once(&tabs) {
+            // (a slot with several tabs in it is filled once, with a face round each)
+            let plate = parts[tab.1].1;
+            let around = slots::tabs_in(parts, tab);
+            let Some(slot) = around.first() else { continue };
+            let mut made = slot_groove(slot, depth)?;
+            let filled = made.is_some();
+            let low = depth.filter(|d| filled && *d < slot.thickness() - 1e-6);
+            let mut caps = Vec::new();
+            for (k, slot) in around.iter().enumerate() {
+                faces += 1;
+                made = Some(match (made, low) {
+                    (Some(body), _) if filled && plain => body,
+                    (Some(body), Some(deep)) => {
+                        let asked = s.size.get("h").copied().filter(|_| faced);
+                        let asked = if s.blend_toes { asked.or(Some(FACE_HEIGHT)) } else { asked };
+                        crown_in_slot((slot, plate), (&body, deep), asked, s.blend_toes, &mut sunk).unwrap_or_else(|| {
+                            flat += 1;
+                            body
+                        })
+                    }
+                    (body, _) => {
+                        let face = face_round_a_tab(s);
+                        match body.filter(|_| k > 0) {
+                            Some(body) => {
+                                caps.push(slot_cap(slot, plate, None, face, corner_of(s))?);
+                                body
+                            }
+                            None => slot_groove_capped(slot, plate, depth, face, corner_of(s))?,
+                        }
+                    }
+                });
             }
             for body in made.into_iter().chain(caps) {
                 slots::lay(&mut bodies, body);
@@ -15164,7 +15215,32 @@ fn holes_over(parts: &[(&str, &Body)], top: usize, below: usize) -> Option<std::
         |a, found| {
             a.holes.insert((top, below), found);
         },
-        || crate::weld_plug::plug_holes(parts[top].1, parts[below].1).ok().map(std::rc::Rc::new),
+        || {
+            let mut holes = crate::weld_plug::plug_holes(parts[top].1, parts[below].1).ok()?;
+            // (what stands in a bore stays read as it was)
+            holes.retain(|h| h.standing || !is_bore(parts[top].1, h));
+            Some(std::rc::Rc::new(holes))
+        },
+    )
+}
+
+/// [`holes_over`], but for a tube's bore with a part down in it ([`is_bore_round`]): that is the tube's inside, and what
+/// is left of it round that part no gap to fill.
+fn gaps_over(parts: &[(&str, &Body)], top: usize, below: usize) -> Option<std::rc::Rc<Vec<crate::weld_plug::PlugHole>>> {
+    let holes = holes_over(parts, top, below)?;
+    let bore = |h: &crate::weld_plug::PlugHole| h.standing && is_bore_round(parts[top].1, h, parts[below].1);
+    if holes.iter().any(bore) { Some(std::rc::Rc::new(holes.iter().filter(|h| !bore(h)).cloned().collect())) } else { Some(holes) }
+}
+
+/// The room face `wall` of part `top` looks into, empty ([`crate::weld_plug::opening`]), read once ([`Asked`]).
+fn opening(parts: &[(&str, &Body)], top: usize, wall: usize) -> Option<std::rc::Rc<Body>> {
+    kept(
+        parts,
+        |a| a.openings.get(&(top, wall)).cloned(),
+        |a, found| {
+            a.openings.insert((top, wall), found);
+        },
+        || crate::weld_plug::opening(parts[top].1, wall).map(std::rc::Rc::new),
     )
 }
 
@@ -15184,12 +15260,20 @@ fn plug_site(hole: &[Picked], area: &[Picked], parts: &[(&str, &Body)]) -> Resul
         let others: Vec<usize> = named_parts.iter().copied().filter(|&i| i != top).collect();
         let picked_below = !others.is_empty();
         // (a part whose box is farther off than the reach below is under none of the holes)
-        let beside = |i: &usize| *i != top && !boxes_beyond(body, parts[*i].1, BELOW_REACH);
-        let candidates: Vec<usize> = if picked_below { others } else { (0..parts.len()).filter(beside).collect() };
-        let mut best: Option<(f64, usize, usize)> = None;
+        let beside = |i: &usize| *i != top && !boxes_beyond(body, parts[*i].1, NEIGHBOUR_REACH);
+        let mut candidates: Vec<usize> = if picked_below { others } else { (0..parts.len()).filter(beside).collect() };
+        // (of many, those near the hole whose wall is clicked: each is read with two cuts, the plate's opening with one)
+        if !picked_below
+            && candidates.len() > 2
+            && let [(faces, _)] = &own[..]
+            && let Some(room) = faces.iter().find_map(|&f| opening(parts, top, f))
+        {
+            candidates.retain(|&i| !boxes_beyond(&room, parts[i].1, NEIGHBOUR_REACH));
+        }
+        let mut best: Option<(f64, f64, usize, usize)> = None;
         for below in candidates {
             // (a part that cannot be read, a mesh say, has no hole over it)
-            let Ok(holes) = crate::weld_plug::plug_holes(body, parts[below].1) else { continue };
+            let Some(holes) = gaps_over(parts, top, below) else { continue };
             let through: Vec<[f64; 3]> = all.iter().filter(|p| p.part == below).filter_map(|p| p.at).collect();
             let Some(k) = hole_named(body, &holes, &own, &through)? else { continue };
             let Some(&wall) = holes[k].faces.first() else { continue };
@@ -15258,8 +15342,105 @@ fn plug_site(hole: &[Picked], area: &[Picked], parts: &[(&str, &Body)]) -> Resul
             if covered(body, q, holes[k].up) {
                 continue;
             }
-            if let Some(&wall) = best.and_then(|(_, k)| holes[k].faces.first()) {
-                return Ok(Some((top, p.part, wall)));
+            let level = dot(vsub(holes[k].at, q), holes[k].up);
+            if lowest.is_none_or(|(l, ..)| level < l) {
+                lowest = Some((level, top, wall));
+            }
+        }
+        if let Some((_, top, wall)) = lowest {
+            return Ok(Some(tab_in_hole(parts, (top, p.part, wall))));
+        }
+        // (clicked beside the holes it stands in and through no other)
+        if let Some((site, _)) = gap {
+            return Ok(Some(site));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the part below of a plug's `site`, its top part, the part below and a face of the hole, stands in that hole.
+fn stands_in(parts: &[(&str, &Body)], (top, below, wall): (usize, usize, usize)) -> bool {
+    gaps_over(parts, top, below).is_some_and(|holes| holes.iter().any(|h| h.standing && h.faces.contains(&wall)))
+}
+
+/// `site` with the part that stands in its hole, where the part below only lies under it: a tab on a base, or up
+/// through two plates.
+fn tab_in_hole(parts: &[(&str, &Body)], site: (usize, usize, usize)) -> (usize, usize, usize) {
+    let (top, below, wall) = site;
+    let mut near: Vec<usize> = (0..parts.len()).filter(|&i| i != top && i != below && !boxes_beyond(parts[top].1, parts[i].1, 0.0)).collect();
+    if near.len() > 1
+        && let Some(room) = opening(parts, top, wall)
+    {
+        near.retain(|&i| !boxes_beyond(&room, parts[i].1, 0.0));
+    }
+    std::iter::once(below).chain(near).map(|i| (top, i, wall)).find(|&site| stands_in(parts, site)).unwrap_or(site)
+}
+
+/// How far the point `q`, moved along the hole `h` of `body` to its middle, is from the opening there: 0 in it, against a wall
+/// too, else from its walls.
+fn off_opening(body: &Body, h: &crate::weld_plug::PlugHole, q: [f64; 3]) -> f64 {
+    let level = |f: usize| body.face_square_level(f, h.up.into(), h.at.into()).ok().flatten().map(|l| l.level);
+    let Some(deep) = level(h.ends[0]) else { return f64::INFINITY };
+    let level_with = vadd(q, vscale(h.up, 0.5 * deep - dot(vsub(q, h.at), h.up)));
+    let off = body.closest_to_point(&h.faces, &[], level_with).ok().flatten().map_or(f64::INFINITY, |c| c.distance);
+    if off <= TOUCH || walled_by(body, &h.faces, h.up, level_with) { 0.0 } else { off }
+}
+
+/// Whether another part shuts the gap round the part `p` was clicked on, in the hole `h` of part `top`, at the end that
+/// click looks out of: the cap plate on a tube, a part in the tube clicked through its vent hole. That click means the
+/// cap's hole. Asked over the outline of the part's end: shut all round, or for a tube's bore at any of it. A click on
+/// the part's side is in no end, and what lies at an end past the plate shuts nothing in it.
+fn gap_shut(parts: &[(&str, &Body)], p: &Picked, top: usize, h: &crate::weld_plug::PlugHole) -> bool {
+    let (body, plate) = (parts[p.part].1, parts[top].1);
+    let named = faces_named(std::slice::from_ref(p), p.part, body);
+    let square = |b: &Body, f: usize, up: [f64; 3]| b.face_square_level(f, up.into(), h.at.into()).ok().flatten().map(|l| l.level);
+    let Some((face, out)) = named.iter().flat_map(|(faces, _)| faces).find_map(|&f| {
+        square(body, f, h.up)?;
+        Some((f, body.face_plane_normal(f).ok().flatten()?.value))
+    }) else {
+        return false;
+    };
+    let end = h.ends.iter().filter_map(|&f| square(plate, f, out)).fold(0.0, f64::max);
+    if square(body, face, out).is_some_and(|level| level > end + TOUCH) {
+        return false;
+    }
+    let shut = |q: [f64; 3]| {
+        let from = vadd(q, vscale(out, (end - dot(vsub(q, h.at), out)).max(0.0) - TOUCH));
+        (0..parts.len()).filter(|&i| i != p.part && i != top && !box_beyond(parts[i].1, from, NEIGHBOUR_REACH)).any(|i| {
+            let met = parts[i].1.face_hits_by_ray(from, out).ok().and_then(|hits| hits.first().map(|hit| hit.distance));
+            met.is_some_and(|far| far <= BELOW_REACH + TOUCH)
+        })
+    };
+    let edges = body.edge_faces_and_points();
+    let mut points = edges.iter().filter(|(fs, _)| fs.contains(&(face as u32))).flat_map(|(_, pts)| pts).map(|p| [p.x, p.y, p.z]);
+    if is_bore(plate, h) { points.any(shut) } else { points.all(shut) }
+}
+
+/// The gap round the part `p` was clicked on nearest the point `q` clicked, of all the holes it stands in (two plates on
+/// each other, a tube's two walls, a tab in each of two plates), as a plug's site: one click fills one gap (AlexanderMech, 24
+/// Dec). The nearest along the part; then the one `q` lies in, moved along it, or is nearest to; of two over each other
+/// the upper one, always; then the nearest across it. One that is shut there is none ([`gap_shut`]). With it, whether `q`
+/// lies in it so.
+fn gap_at(parts: &[(&str, &Body)], p: &Picked, q: [f64; 3]) -> Option<((usize, usize, usize), bool)> {
+    let (post, least) = (p.part, least_length());
+    let mut best: Option<([f64; 4], (usize, usize, usize))> = None;
+    for top in (0..parts.len()).filter(|&i| i != post && !boxes_beyond(parts[i].1, parts[post].1, 0.0)) {
+        let Some(holes) = gaps_over(parts, top, post) else { continue };
+        let body = parts[top].1;
+        for h in holes.iter().filter(|h| h.standing && !gap_shut(parts, p, top, h)) {
+            let Some(&wall) = h.faces.first() else { continue };
+            let Some(deep) = body.face_square_level(h.ends[0], h.up.into(), h.at.into()).ok().flatten().map(|l| l.level) else { continue };
+            let level = dot(vsub(q, h.at), h.up);
+            let along = (-level).max(level - deep).max(0.0);
+            let across = body.closest_to_point(&h.faces, &[], q).ok().flatten().map_or(f64::INFINITY, |c| c.distance);
+            let out = off_opening(body, h, q);
+            let middle = vadd(h.at, vscale(h.up, 0.5 * deep));
+            let low = -dot(middle, solidcraft_kernel::affine::canonical_axis_direction(h.up));
+            let off = [along, out, low, across];
+            // (told apart by the first of the four that differs)
+            let nearer = |than: &[f64; 4]| off.iter().zip(than).find(|(a, b)| (*a - *b).abs() > least).is_some_and(|(a, b)| a < b);
+            if best.as_ref().is_none_or(|(than, _)| nearer(than)) {
+                best = Some((off, (top, post, wall)));
             }
         }
     }
@@ -16954,7 +17135,7 @@ fn fillet_runs(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])],
 /// part near it ([`crate::weld_plug::plug_holes`]): where a plug or slot weld goes.
 fn hole_wall(parts: &[(&str, &Body)], part: usize, face: usize, at: [f64; 3]) -> bool {
     let near = |&o: &usize| o != part && distance_within(parts[o].1, at, NEIGHBOUR_REACH) <= NEIGHBOUR_REACH;
-    let holed = |o: usize| holes_over(parts, part, o).is_some_and(|holes| holes.iter().any(|h| h.faces.contains(&face)));
+    let holed = |o: usize| gaps_over(parts, part, o).is_some_and(|holes| holes.iter().any(|h| h.faces.contains(&face)));
     (0..parts.len()).filter(near).any(holed)
 }
 

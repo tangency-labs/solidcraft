@@ -360,6 +360,23 @@ fn beside_a_stop(beads: &[Bead], own: &[OwnGap], legs: f64, zone: f64) -> Result
     Ok((sizes, held))
 }
 
+/// `beads` and the corner pieces between them as one body. None where the kernel does not join them in
+/// this order.
+fn one_body(beads: &[Bead], zone: f64) -> Result<Option<Body>> {
+    let mut wraps = Vec::new();
+    for (i, a) in beads.iter().enumerate() {
+        for b in beads.iter().skip(i + 1) {
+            wraps.extend(wrap(a, b, zone)?);
+        }
+    }
+    let all: Vec<&Body> = beads.iter().map(|b| &b.body).chain(wraps.iter()).collect();
+    match all[..] {
+        [] => Err(FilletRefusal::Invalid("a fillet between two parts needs a joint")),
+        [one] => Ok(Some(one.clone())),
+        _ => Ok(union_all(&all).ok()),
+    }
+}
+
 /// The end shapes of `beads`: square where one ends at another's end, else `ends`, the first free end
 /// of each run of beads the start's shape and its other one the last end's.
 fn free_ends(beads: &[Bead], ends: [End; 2], zone: f64) -> Vec<[End; 2]> {
@@ -1035,18 +1052,3 @@ fn thickness(body: &Body, face: usize, [n, other]: [[f64; 3]; 2], joint: &FoundJ
 #[cfg(test)]
 #[path = "weld_fillet_apart_tests.rs"]
 mod tests;
-
-fn one_body(beads: &[Bead], zone: f64) -> Result<Option<Body>> {
-    let mut wraps = Vec::new();
-    for (i, a) in beads.iter().enumerate() {
-        for b in beads.iter().skip(i + 1) {
-            wraps.extend(wrap(a, b, zone)?);
-        }
-    }
-    let all: Vec<&Body> = beads.iter().map(|b| &b.body).chain(wraps.iter()).collect();
-    match all[..] {
-        [] => Err(FilletRefusal::Invalid("a fillet between two parts needs a joint")),
-        [one] => Ok(Some(one.clone())),
-        _ => Ok(union_all(&all).ok()),
-    }
-}

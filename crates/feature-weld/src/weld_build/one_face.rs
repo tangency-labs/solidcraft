@@ -10,7 +10,7 @@ use solidcraft_kernel::api::Vec3;
 
 use super::{
     OFF_JOINT, Picked, TOUCH, arr, bar_beside, boxes_beyond, crossing, distance, dot, edge_as_faces, face_at, faces_meet, find_joints, joint_face,
-    kept, on_face, to_segment, vadd, vscale, vsub,
+    kept, let_in, on_face, to_segment, vadd, vscale, vsub,
 };
 use crate::weld_joints::{DEFAULT_REACH_MM, JointKind};
 
@@ -23,7 +23,7 @@ const FLAT_AGAINST: f64 = 0.9;
 /// one face alone, or the flat faces of two parts lying on each other (a pad's top and its plate's). Any
 /// other picks, and those that mean none, as they are.
 pub(super) fn near_the_joint(line: Vec<Picked>, parts: &[(&str, &Body)]) -> Vec<Picked> {
-    if !matches!(line.len(), 1 | 2) || line.iter().any(|p| p.edge || p.at.is_none()) {
+    if line.is_empty() || line.iter().any(|p| p.edge || p.at.is_none()) {
         return line;
     }
     let key: Vec<(usize, usize, Option<[u64; 3]>)> = line.iter().map(|p| (p.part, p.index, p.at.map(|a| a.map(f64::to_bits)))).collect();
@@ -34,7 +34,7 @@ pub(super) fn near_the_joint(line: Vec<Picked>, parts: &[(&str, &Body)]) -> Vec<
         |a, found| {
             a.near.insert(again, found);
         },
-        || moved(&line, parts).map_or_else(|| line.clone(), Vec::from),
+        || let_in::by_rims(&line, parts).or_else(|| moved(&line, parts).map(Vec::from)).unwrap_or_else(|| line.clone()),
     )
 }
 

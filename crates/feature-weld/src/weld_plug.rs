@@ -38,8 +38,21 @@
 //! bottom face, and [`Plug::gap`] names the gap for a notice (AlexanderMech, 26 Nov).
 //!
 //! Where nothing lies under the hole but the part below stands in it (a tab through its slot,
-//! reaching out past the bottom face, or no deeper than the plate), there is no floor: the fill is the clearance round the
-//! part, through the plate, flush or partly (AlexanderMech, 19 Dec, F12).
+//! reaching out past the bottom face, or no deeper than the plate), there is no floor and no loop gives the
+//! fill: the `standing` module takes the room the plate leaves round the part, closed all round by its metal,
+//! and the fill is that room less the part, through the plate, flush or partly (AlexanderMech, 19 Dec, F12). The
+//! shoulders of a tab, against the plate at the slot's ends, are no floor either. So is a hole over a floor
+//! filled where another part stands in it (a loose post on the base), and one the part below reaches up into (a post in
+//! one with its foot). What the `held` module finds in a fill read another way, a mesh too, keeps it from being laid.
+//!
+//! A floor that ends under the hole (a slot over a part's edge) is refused by [`plug_weld`], as it
+//! may be the next plate's hole in a stack; [`plug_on_floor`] welds over the floor that is there:
+//! the fill straight above it (W130). A through hole with no part under it is filled shut by
+//! [`shut_weld`] (W135): either end may be its top, so the end the click is nearer to is. A hole over
+//! several parts is filled over them all, by the `floors` module.
+//!
+//! A hole in a curved plate (a sleeve on a tube, two rolled plates) has no two flat ends to read: the
+//! `curved` module finds and fills it, flush and to the full depth (B24-9).
 //!
 //! # Not covered
 //!
@@ -434,21 +447,13 @@ fn checked(top: &Body, wall: usize, style: &PlugStyle) -> Result<()> {
     Ok(())
 }
 
-    let hole = find_hole(top, below, wall, tol)?;
-    // (a part standing in the hole is no floor: the fill goes through the plate round it)
-    let gap = if hole.standing { 0.0 } else { floor_under(top, below, &hole, tol)? };
-
-    // the fill by the walls: the hole's faces and two caps, sewn
-    let others: Vec<usize> = (0..top.face_count()).filter(|f| !hole.faces.contains(f)).collect();
-    let walls = solidcraft_kernel::remove_faces(top, &others)?;
-    let bottom_cap = profiles::planar_faces(&curves(top, &hole.bottom_loop)?)?;
-    let top_cap = profiles::planar_faces(&curves(top, &hole.top_loop)?)?;
-    let sewn = solidcraft_kernel::stitch(&[&walls, &bottom_cap, &top_cap], tol)?;
-    if sewn.open_edge_count()? > 0 {
-        return Err(PlugRefusal::NotClosed);
-    }
-    // the clearance round a part standing in the hole (F12 ruling, 19 Dec)
-    let mut fill = if hole.standing { solidcraft_kernel::boolean(&sewn, below, BoolOp::Cut)?.ok_or(PlugRefusal::NotClosed)? } else { sewn };
+/// `hole` of `top` filled in `style`: the whole of it, then what `trim` leaves of that, then the depth and
+/// the face.
+fn filled(top: &Body, hole: &Hole, style: &PlugStyle, tol: f64, trim: impl FnOnce(Body) -> Result<Body>) -> Result<Body> {
+    let mut fill = trim(match &hole.room {
+        Some(room) => room.clone(),
+        None => sewn(top, hole, tol)?,
+    })?;
 
     let thickness = hole.thickness;
     let level = match style.fill {
@@ -492,8 +497,110 @@ fn checked(top: &Body, wall: usize, style: &PlugStyle) -> Result<()> {
             let dished = domed(&tool, low, depth, shape)?;
             solidcraft_kernel::boolean(&fill, &dished, BoolOp::Cut)?.ok_or(PlugRefusal::NotClosed)?
         }
+    })
+}
+
+/// `hole` of `top`, read empty over the part under it, filled in `style`: what `trim` leaves of the whole of it, less
+/// those of `others` that stand in it. Where one does, the room it stands in is the hole, no loop read. Refused where
+/// `below`, the part under it, reaches up into what is left all the same.
+fn filled_among(
+    [top, below]: [&Body; 2],
+    hole: Hole,
+    others: &[&Body],
+    wall: usize,
+    style: &PlugStyle,
+    tol: f64,
+    trim: impl FnOnce(Body) -> Result<Body>,
+) -> Result<Body> {
+    let (stood, unread) = stood_in(top, others, wall, tol);
+    let hole = match stood {
+        Some((_, stood)) => stood.facing(hole.up),
+        None => hole,
     };
-    Ok(Plug { body, gap: (gap > tol).then_some(gap) })
+    filled(top, &hole, style, tol, |whole| {
+        let whole = trim(whole)?;
+        if hole.room.is_some() {
+            return left_round(whole, others, &hole, tol);
+        }
+        let whole = empty(whole, others, unread, tol)?;
+        let [_, high] = levels_along_direction(below, v3(hole.at), v3(hole.up))?;
+        if high > TOUCH && held::floor_reaches(&whole, below, hole.up)? { Err(PlugRefusal::Held) } else { Ok(whole) }
+    })
+}
+
+/// The hole of `top` with wall `wall` that one of `others` stands in, and which of them that is; where none is found,
+/// what kept the kernel from reading one of them, for [`empty`].
+fn stood_in(top: &Body, others: &[&Body], wall: usize, tol: f64) -> (Option<(usize, Hole)>, Option<PlugRefusal>) {
+    let near: Vec<(usize, &Body)> = others.iter().copied().enumerate().filter(|(_, other)| !apart(top, other).unwrap_or(false)).collect();
+    // (of several, those near the opening of `wall` alone: a plate has a bolt in each of its holes, and reading one takes
+    // two cuts, the opening one)
+    let opening = if near.len() > 1 { opening(top, wall) } else { None };
+    let mut unread = None;
+    for (i, other) in near {
+        if opening.as_ref().is_some_and(|room| apart(room, other).unwrap_or(false)) {
+            continue;
+        }
+        match standing::holes(top, other, Some(wall), tol).map(|holes| holes.into_iter().next()) {
+            Ok(Some(hole)) => return (Some((i, hole)), None),
+            Ok(None) => {}
+            Err(why) => unread = unread.or(Some(why)),
+        }
+    }
+    (None, unread)
+}
+
+/// `fill`, a hole in which none of `others` was found to stand, once none of them holds room of it. One that does is
+/// refused, never filled round another way: with `unread`, what kept the kernel from reading a part there, if anything
+/// did. That tells nothing where it was in another hole.
+fn empty(fill: Body, others: &[&Body], unread: Option<PlugRefusal>, tol: f64) -> Result<Body> {
+    for other in others {
+        match apart(&fill, other) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(why) => return Err(unread.unwrap_or(why)),
+        }
+        match held::holds_room(&fill, other, tol) {
+            Ok(false) => {}
+            Ok(true) => return Err(unread.unwrap_or(PlugRefusal::Held)),
+            Err(why) => return Err(unread.unwrap_or(why)),
+        }
+    }
+    Ok(fill)
+}
+
+/// What the `parts` that stand in `hole` leave of its room, `room`. The inside of a pipe among them stays open. Refused
+/// where a mesh stands there too: it cannot be cut out.
+fn left_round(room: Body, parts: &[&Body], hole: &Hole, tol: f64) -> Result<Body> {
+    let mut fill = room;
+    for &part in parts {
+        if apart(&fill, part)? {
+            continue;
+        }
+        if part.is_mesh() {
+            if held::holds_room(&fill, part, tol)? {
+                return Err(PlugRefusal::Held);
+            }
+            continue;
+        }
+        let hollows = standing::hollows(part, hole.up, hole.at, hole.thickness, tol)?;
+        for tool in std::iter::once(part).chain(&hollows) {
+            fill = solidcraft_kernel::boolean(&fill, tool, BoolOp::Cut)?.ok_or(PlugRefusal::NotClosed)?;
+        }
+    }
+    Ok(fill)
+}
+
+/// `hole` of `top` filled by its walls: its faces and two caps, sewn.
+fn sewn(top: &Body, hole: &Hole, tol: f64) -> Result<Body> {
+    let others: Vec<usize> = (0..top.face_count()).filter(|f| !hole.faces.contains(f)).collect();
+    let walls = solidcraft_kernel::remove_faces(top, &others)?;
+    let bottom_cap = profiles::planar_faces(&curves(top, &hole.bottom_loop)?)?;
+    let top_cap = profiles::planar_faces(&curves(top, &hole.top_loop)?)?;
+    let sewn = solidcraft_kernel::stitch(&[&walls, &bottom_cap, &top_cap], tol)?;
+    if sewn.open_edge_count()? > 0 {
+        return Err(PlugRefusal::NotClosed);
+    }
+    Ok(sewn)
 }
 
 /// A closed hole of the top part over the part below, for a weld tool to match its picks against
@@ -738,9 +845,27 @@ struct Hole {
     /// The way up, out of the part below, and a point of the bottom loop.
     up: [f64; 3],
     at: [f64; 3],
-    /// The part below stands in the hole (a tab in its slot) rather than under it: the fill is the
-    /// clearance round it, through the plate.
-    standing: bool,
+    /// Where the part below stands in the hole (a tab in its slot) rather than under it: the room it stands
+    /// in, through the plate. The fill is what the part leaves of it, and no loop is read.
+    room: Option<Body>,
+}
+
+impl Hole {
+    /// This hole with its top at the end that looks along `up`.
+    fn facing(self, up: [f64; 3]) -> Hole {
+        if affine::distance_along([0.0; 3], up, self.up) >= 0.0 {
+            return self;
+        }
+        Hole {
+            bottom: self.top,
+            bottom_loop: self.top_loop,
+            top: self.bottom,
+            top_loop: self.bottom_loop,
+            up: self.up.map(|v| -v),
+            at: affine::parallelogram_point(self.at, self.up, [0.0; 3], self.thickness, 0.0),
+            ..self
+        }
+    }
 }
 
 /// The hole of the top part `t` that face `picked` belongs to, opening onto a face that faces the
@@ -781,9 +906,22 @@ fn shut_hole(t: &Body, picked: usize, from: Option<[f64; 3]>, tol: f64) -> Resul
 
 /// The holes of the top part `t` over the part below `b`, as [`find_hole`] reads them. With
 /// `picked`: the one that face belongs to, and what keeps it from being a plug's hole is the
-/// error. With none: every hole closed all round with a flat top; the others are passed over.
-fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec<Hole>> {
-    let mut found = Vec::new();
+/// error where no other face of the part gives it one: a tube's end is a face with the bore in it, and
+/// a hole drilled through the tube's wall opens onto the bore too (B24-2). With none: every hole closed all round with a flat top; the others are passed over.
+/// With no `b`: whatever lies under them, a hole through the part once from each end.
+fn holes_over(t: &Body, b: Option<&Body>, picked: Option<usize>, tol: f64) -> Result<Vec<Hole>> {
+    // the holes the part below stands in first, read from the room round it. One the kernel cannot read is told
+    // where its face is picked, never read another way, and hides no other hole
+    let read = b.map_or(Ok(Vec::new()), |b| standing::holes(t, b, picked, tol));
+    let missed = read.is_err();
+    let (mut found, mut unread) = match read {
+        Ok(found) => (found, None),
+        Err(why) => (Vec::new(), picked.map(|_| why)),
+    };
+    if picked.is_some() && !found.is_empty() {
+        return Ok(found);
+    }
+    let mut refused: Option<PlugRefusal> = None;
     let n = t.face_count();
     let face_edges: Vec<Vec<usize>> = (0..n).map(|f| face_loops(t, f).concat()).collect();
     let across = |edges: &[usize], not: usize| -> Vec<usize> {
@@ -799,21 +937,57 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
         let Some((outer_loop, inner)) = loops.split_first() else { continue };
         // the stops of this bottom face's way up, found once for all its loops
         let mut stop: Option<Vec<bool>> = None;
+        // whether the part below lies wholly under this bottom face, asked once and only where it is needed
+        let mut all_under: Option<bool> = None;
         for bottom_loop in inner {
             let up = down.map(|v| -v);
-            // the loop must face the part below: the first point of it with the part below under it
-            let mut under = None;
-            for &e in bottom_loop {
-                let p = edge_middle(t, e)?;
-                if !hits_below(b, p, up, tol)?.is_empty() {
-                    under = Some(p);
-                    break;
+            // the loop must face the part below: the point of it nearest above that part, so a
+            // step down in the part below is not read as the floor (W130)
+            let mut under: Option<(f64, [f64; 3])> = None;
+            if let Some(b) = b {
+                for &e in bottom_loop {
+                    let p = edge_middle(t, e)?;
+                    let Some(d) = hits_below(b, p, up, tol)?.first().map(|h| h.distance) else { continue };
+                    if under.is_none_or(|(least, _)| d < least) {
+                        under = Some((d, p));
+                    }
+                    if d <= tol {
+                        break;
+                    }
                 }
             }
-            // none: maybe a part stands in the hole (a tab in its slot, F12), checked once its top is
-            // found; until then a hole that fails is passed over, as before
-            let standing = under.is_none();
-            let Some(at) = under.or(bottom_loop.first().and_then(|&e| edge_middle(t, e).ok())) else { continue };
+            // (a round rim is one edge: where its middle lies over another part, all along it)
+            if under.is_none()
+                && let (Some(b), Some(&first)) = (b, bottom_loop.first())
+                && *all_under.get_or_insert_with(|| {
+                    edge_middle(t, first).is_ok_and(|on| levels_along_direction(b, v3(on), v3(up)).is_ok_and(|[_, high]| high <= TOUCH))
+                })
+            {
+                'rim: for &e in bottom_loop {
+                    for k in [0, 1, 2, 3, 5, 6, 7] {
+                        let p: [f64; 3] = solidcraft_kernel::datum::point_along_edge(t, e, f64::from(k) / 8.0)?.0.into();
+                        let Some(d) = hits_below(b, p, up, tol)?.first().map(|h| h.distance) else { continue };
+                        if under.is_none_or(|(least, _)| d < least) {
+                            under = Some((d, p));
+                        }
+                        if d <= tol {
+                            break 'rim;
+                        }
+                    }
+                }
+            }
+            // (a part narrower than those points lie apart, a bar across a slot)
+            if under.is_none()
+                && all_under == Some(true)
+                && let Some(b) = b
+            {
+                under = rim_over(t, b, bottom_loop, up, tol).unwrap_or(None);
+            }
+            // (nothing under it: no hole over the part below)
+            if b.is_some() && under.is_none() {
+                continue;
+            }
+            let Some(at) = under.map(|(_, p)| p).or(bottom_loop.first().and_then(|&e| edge_middle(t, e).ok())) else { continue };
             // A flat face square to the weld with a hole in it is a stop: the top, or a step inside
             // the hole (a counterbore's). The part's outside is everything reached from the faces
             // round the bottom face without crossing a stop; the hole is everything reached from
@@ -863,11 +1037,13 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
             if picked.is_some_and(|p| !faces.contains(&p)) {
                 continue;
             }
+            // (the part below stands in it: found above)
+            if found.iter().any(|h| h.room.is_some() && h.faces.iter().any(|f| faces.contains(f))) {
+                continue;
+            }
             if faces.iter().any(|f| outside.contains(f)) {
-                match picked {
-                    Some(face) if !standing => return Err(PlugRefusal::NotAHole { face }),
-                    _ => continue,
-                }
+                refused = refused.or(picked.map(|face| PlugRefusal::NotAHole { face }));
+                continue;
             }
             let [top] = stops[..] else {
                 refused = refused.or(picked.map(|_| PlugRefusal::NoTopFace));
@@ -881,15 +1057,25 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
             if thickness <= tol {
                 continue;
             }
-            // (a kernel failure there reads as not standing, so it hides no other hole)
-            if standing && !stands_in(t, b, bottom_loop, up, at, thickness, tol).unwrap_or(false) {
-                continue;
-            }
-            let top_loop = face_edges
+            let top_loop: Vec<usize> = face_edges
                 .get(top)
                 .map_or(Vec::new(), |es| es.iter().copied().filter(|&e| edge_faces(t, e).iter().any(|g| faces.contains(g))).collect());
-            found.push(Hole { bottom, bottom_loop: bottom_loop.clone(), faces, top, top_loop, thickness, up, at, standing });
-            if picked.is_some() {
+            let hole = Hole { bottom, bottom_loop: bottom_loop.clone(), faces, top, top_loop, thickness, up, at, room: None };
+            // (what the kernel could not read was in another hole where the part holds nothing of this one)
+            if let (Some(b), Some(why)) = (b, unread.take()) {
+                empty(sewn(t, &hole, tol)?, &[b], Some(why), tol)?;
+            }
+            // (asked for all the holes, one a part reaches up into that was missed above is not listed as an empty one)
+            if picked.is_none()
+                && let Some(b) = b
+                && levels_along_direction(b, v3(at), v3(up))?[1] > TOUCH
+                && let Ok(fill) = sewn(t, &hole, tol)
+                && (held::floor_reaches(&fill, b, up)? || (missed && held::holds_room(&fill, b, tol)?))
+            {
+                continue;
+            }
+            found.push(hole);
+            if picked.is_some() && b.is_some() {
                 return Ok(found);
             }
         }
@@ -901,45 +1087,60 @@ fn holes_over(t: &Body, b: &Body, picked: Option<usize>, tol: f64) -> Result<Vec
     }
 }
 
-/// Whether `b` stands in the hole whose bottom loop is `bottom_loop` (a tab in its slot, F12): it
-/// reaches out past the bottom face, down, or no higher than the plate, and shares volume with the hole's prism up to the top
-/// face. shortcut: a failed intersection reads as no shared volume, like weld_build's shared
-/// volume; upgrade if a tab is ever missed so.
-fn stands_in(t: &Body, b: &Body, bottom_loop: &[usize], up: [f64; 3], at: [f64; 3], thickness: f64, tol: f64) -> Result<bool> {
-    let bounds = b.exact_bounds()?;
-    let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
-    // the lowest and highest corners of the box round `b` along `up`, from the bottom face
-    let low: f64 = (0..3).map(|i| ((if up[i] > 0.0 { lo[i] } else { hi[i] }) - at[i]) * up[i]).sum();
-    let high: f64 = (0..3).map(|i| ((if up[i] > 0.0 { hi[i] } else { lo[i] }) - at[i]) * up[i]).sum();
-    // a tab proud of the top too is read from the side it reaches farther out of, so its slot is
-    // listed once (TS05)
-    if high - thickness > tol - low {
-        return Ok(false);
+/// How far under the rim `rim` of a hole of `t` the part `b`, all of it under the hole, lies at its highest there, within
+/// [`NEIGHBOUR_REACH`], and the point of the rim over it: the middle of the stretch of the rim that runs over `b`, however
+/// short. `None` where none does.
+fn rim_over(t: &Body, b: &Body, rim: &[usize], up: [f64; 3], tol: f64) -> Result<Option<(f64, [f64; 3])>> {
+    let Some(&first) = rim.first() else { return Ok(None) };
+    let at = edge_middle(t, first)?;
+    let column = profiles::extrude_curves(&curves(t, rim)?, up.map(|v| -v), NEIGHBOUR_REACH, true)?;
+    if apart(&column, b)? {
+        return Ok(None);
     }
-    let prism = profiles::extrude_curves(&curves(t, bottom_loop)?, up, thickness, true)?;
-    // a part beside the hole, not in it: no need to cut the two (a large model's every part that
-    // reaches lower than the plate was cut with every slot, 20 s a click)
-    let hole = prism.exact_bounds()?;
-    let (from, to): ([f64; 3], [f64; 3]) = (hole.min.into(), hole.max.into());
-    if (0..3).any(|i| lo[i] >= to[i] || hi[i] <= from[i]) {
-        return Ok(false);
+    let Some(held) = solidcraft_kernel::boolean(&column, b, BoolOp::Intersect)? else { return Ok(None) };
+    let mut edges: Vec<usize> = (0..held.face_count()).flat_map(|f| face_loops(&held, f).concat()).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    let mut best: Option<(f64, [f64; 3])> = None;
+    for e in edges {
+        let q = edge_middle(&held, e)?;
+        let p = affine::parallelogram_point(q, up, [0.0; 3], -affine::distance_along(at, up, q), 0.0);
+        if t.closest_to_point(&[], rim, p)?.is_none_or(|c| c.distance > tol) {
+            continue;
+        }
+        let Some(d) = hits_below(b, p, up, tol)?.first().map(|h| h.distance) else { continue };
+        if best.is_none_or(|(least, _)| d < least) {
+            best = Some((d, p));
+        }
     }
-    // the hole's middle inside both: the part stands in it, told without cutting the two (one that
-    // reaches below the plate; a plug weld made a body does not, and is told by the cut below: W140)
-    let middle: [f64; 3] = std::array::from_fn(|i| f64::midpoint(from[i], to[i]));
-    if low < -tol && [&prism, b].iter().all(|body| matches!(body.classify_point(v3(middle)), Ok(PointClass::Inside))) {
-        return Ok(true);
-    }
-    let common = solidcraft_kernel::boolean(&prism, b, BoolOp::Intersect).ok().flatten();
-    let shares = common.is_some_and(|c| c.volume_at(1e-9).unwrap_or(0.0) > tol);
-    // (a part no deeper than the plate that leaves nothing of the hole, a plug weld made a body, is
-    // no tab: W140)
-    Ok(shares && (low < -tol || matches!(solidcraft_kernel::boolean(&prism, b, BoolOp::Cut), Ok(Some(_)))))
+    Ok(best)
 }
 
-/// The gap under the hole, once the floor is found flat, square and holding the whole bottom loop.
-fn floor_under(t: &Body, b: &Body, hole: &Hole, tol: f64) -> Result<f64> {
-    let down = hole.up.map(|v| -v);
+/// Whether the boxes of `a` and `b` share no room, so the bodies share none.
+fn apart(a: &Body, b: &Body) -> Result<bool> {
+    let (a, b) = (a.exact_bounds()?, b.exact_bounds()?);
+    let [a_lo, a_hi, b_lo, b_hi]: [[f64; 3]; 4] = [a.min, a.max, b.min, b.max].map(Into::into);
+    Ok((0..3).any(|i| a_lo[i] >= b_hi[i] || b_lo[i] >= a_hi[i]))
+}
+
+/// What of `fill` stands over record face `floor` of `b`: in the prism of the floor's outer loop,
+/// `height` up from it, and out of those of its holes.
+fn over_floor(fill: Body, b: &Body, floor: usize, up: [f64; 3], height: f64) -> Result<Body> {
+    let mut kept = fill;
+    for (i, edges) in face_loops(b, floor).iter().enumerate() {
+        let prism = profiles::extrude_curves(&curves(b, edges)?, up, height, true)?;
+        let op = if i == 0 { BoolOp::Intersect } else { BoolOp::Cut };
+        // (a hole of the floor elsewhere under the plate takes nothing)
+        if i > 0 && apart(&kept, &prism)? {
+            continue;
+        }
+        kept = solidcraft_kernel::boolean(&kept, &prism, op)?.ok_or(PlugRefusal::FloorShort { face: floor })?;
+    }
+    Ok(kept)
+}
+
+/// The floor under the hole, a record face of `b` flat, square and facing up, and the gap down to it.
+fn floor_at(b: &Body, hole: &Hole, tol: f64) -> Result<(usize, f64)> {
     let first = hits_below(b, hole.at, hole.up, tol)?;
     let Some(hit) = first.first() else {
         return Err(PlugRefusal::NotAHole { face: hole.bottom });
@@ -991,18 +1192,12 @@ fn above(fill: &Body, up: [f64; 3], at: [f64; 3], depth: f64) -> Result<Body> {
     // the box's edges added up are at least its diagonal: no point of the fill is farther from
     // the square's middle than that plus the depth
     let reach = reach_of(fill)? + depth;
-    // the kernel chooses a direction itself when x runs along up
-    let [_, u] = affine::orthonormal_axes(up, [1.0, 0.0, 0.0])?;
-    let w = affine::apply_point(&affine::rotation([0.0; 3], up, FRAC_PI_2)?, u);
-    let corner = |a: f64, b: f64| std::array::from_fn(|i| at[i] + up[i] * depth + (u[i] * a + w[i] * b) * reach);
-    let square = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
-    let sides: Vec<Curve> = (0..4).map(|i| Curve::Line { start: square[i], end: square[(i + 1) % 4] }).collect();
-    Ok(profiles::extrude_curves(&sides, up, reach, true)?)
+    block(std::array::from_fn(|i| at[i] + up[i] * depth), up, reach, reach)
 }
 
 /// A block standing on the plane through `centre` square to `up`, `height` high, its sides `half` out from
 /// `centre`.
-pub(crate) fn block(centre: [f64; 3], up: [f64; 3], half: f64, height: f64) -> Result<Body> {
+fn block(centre: [f64; 3], up: [f64; 3], half: f64, height: f64) -> Result<Body> {
     // the kernel chooses a direction itself when x runs along up
     let [_, u] = affine::orthonormal_axes(up, [1.0, 0.0, 0.0])?;
     let w = affine::apply_point(&affine::rotation([0.0; 3], up, FRAC_PI_2)?, u);

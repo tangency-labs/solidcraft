@@ -71,6 +71,28 @@ pub(crate) fn face_at(b: &Body, n: [f64; 3], p: [f64; 3]) -> usize {
     (0..b.face_count()).filter(level).min_by(|f, g| off(f).total_cmp(&off(g))).unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
 }
 
+/// Runs the cases of a table one after another and fails at its end with all that came out wrong, so that one does
+/// not hide the next.
+#[derive(Default)]
+pub(crate) struct Cases {
+    run: usize,
+    wrong: Vec<String>,
+}
+
+impl Cases {
+    pub(crate) fn case(&mut self, what: &str, check: impl FnOnce()) {
+        self.run += 1;
+        if let Err(why) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
+            let text = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+            self.wrong.push(format!("{what}: {}", text.unwrap_or_default()));
+        }
+    }
+
+    pub(crate) fn done(self) {
+        assert!(self.wrong.is_empty(), "{} of {} cases came out wrong:\n{}", self.wrong.len(), self.run, self.wrong.join("\n"));
+    }
+}
+
 /// The lower (1.5) and upper (1.0) sheet, here or moved.
 pub(crate) fn sheets(there: bool) -> [Body; 2] {
     let [lower, upper] = [sheet(0.0, 1.5), sheet(1.5, 1.0)];

@@ -82,6 +82,77 @@ fn the_butt_weld_fills_the_clearance_round_the_tab_through_the_plate() {
     assert!(matches!(slot_groove(&slot, Some(0.0)), Err(SlotRefusal::Invalid(_))));
 }
 
+/// W521: the slot is the room the plate leaves round the tab: a second slot 1 mm beside it is not in the fill, and
+/// in a notch that runs out at the plate's side the tab is in no slot.
+#[test]
+fn a_slot_is_read_beside_another_and_never_from_an_open_notch_w521() {
+    let ([plate, tab], _) = flush_tab(0.3);
+    let less = |a: [f64; 3], b: [f64; 3]| boolean(&plate, &cuboid(a, b), BoolOp::Cut).unwrap().unwrap();
+    let top = |b: &Body, p: [f64; 3]| b.face_hits_by_ray(p, [0.0, 0.0, -1.0]).unwrap()[0].face;
+    let t = top(&tab, [0.0, 0.0, 5.0]);
+    let two = less([-10.3, 4.3, -7.0], [10.3, 9.0, 1.0]);
+    let slot = tab_in_slot(&two, top(&two, [20.0, 0.0, 5.0]), BESIDE, &tab, t).unwrap().expect("a tab in a slot");
+    let body = slot_groove(&slot, None).unwrap().expect("a clearance to fill");
+    close(body.volume_at(1e-9).unwrap(), (20.6 * 6.6 - 120.0) * 6.0, "the fill");
+    let notched = less([-31.0, -3.3, -7.0], [0.0, 3.3, 1.0]);
+    assert!(tab_in_slot(&notched, top(&notched, [20.0, 0.0, 5.0]), BESIDE, &tab, t).unwrap().is_none(), "open at the side");
+}
+
+/// W570: the butt weld round a flush tab, through the plate's 6 and 2 deep, by hand the slot's area less the tab's: a
+/// tab 20 x 6 c clear, (20 + 2c)(6 + 2c) - 120; turned 5 degrees in 24 x 12, 168; a pin r 10 in r 10.5, 10.25 pi, and in a
+/// square of 22, 484 - 100 pi; a post 14 x 14 in r 12, 144 pi - 196; an L of legs 30 x 8 round one of 28 x 6, 416 - 300,
+/// and round a tab 20 x 6 in one of its legs, 416 - 120. The same turned, moved and read back.
+#[test]
+fn every_flush_tab_s_slot_is_filled_through_and_partly_w570() {
+    use crate::weld_motion_tests::{Cases, UP, at as moved_point, dir, face_at, moved_read_back};
+    let bar = |x: f64, y: f64, at: [f64; 2], z: [f64; 2]| cuboid([at[0] - x / 2.0, at[1] - y / 2.0, z[0]], [at[0] + x / 2.0, at[1] + y / 2.0, z[1]]);
+    let rod = |r: f64, z: [f64; 2]| solidcraft_kernel::cylinder([0.0, 0.0, z[0]].into(), UP.into(), r, z[1] - z[0]).unwrap();
+    // an L, its outer corner at (a, a), its legs up to b, c - a wide
+    let ell = |[a, b, c]: [f64; 3], z: [f64; 2]| {
+        let points = [[a, a], [b, a], [b, c], [c, c], [c, b], [a, b]];
+        let at = |i: usize| [points[i % 6][0], points[i % 6][1], z[0]];
+        let sides: Vec<_> = (0..6).map(|i| profiles::ProfileCurve::Line { start: at(i), end: at(i + 1) }).collect();
+        profiles::extrude_curves(&sides, UP, z[1] - z[0], true).unwrap()
+    };
+    let (through, up, o) = ([-7.0, 1.0], [-40.0, 0.0], [0.0; 2]);
+    let turned = |b: &Body, degrees: f64| solidcraft_kernel::transform(b, Vec3::ZERO, Vec3::ZERO, UP.into(), degrees.to_radians()).unwrap();
+    let rows: Vec<(&str, Body, Body, [f64; 2], f64)> = vec![
+        ("0.05 clear", bar(20.1, 6.1, o, through), bar(20.0, 6.0, o, up), o, 2.61),
+        ("0.1 clear", bar(20.2, 6.2, o, through), bar(20.0, 6.0, o, up), o, 5.24),
+        ("0.3 clear", bar(20.6, 6.6, o, through), bar(20.0, 6.0, o, up), o, 15.96),
+        ("1 clear", bar(22.0, 8.0, o, through), bar(20.0, 6.0, o, up), o, 56.0),
+        ("5 clear", bar(30.0, 16.0, o, through), bar(20.0, 6.0, o, up), o, 360.0),
+        ("against one side", bar(20.6, 6.6, o, through), bar(20.0, 6.0, [0.0, 0.3], up), o, 15.96),
+        ("in a corner", bar(20.6, 6.6, o, through), bar(20.0, 6.0, [0.3, 0.3], up), o, 15.96),
+        ("turned 5 degrees", bar(24.0, 12.0, o, through), turned(&bar(20.0, 6.0, o, up), 5.0), o, 168.0),
+        ("no deeper than the plate", bar(20.6, 6.6, o, through), bar(20.0, 6.0, o, [-6.0, 0.0]), o, 15.96),
+        ("a pin", rod(10.5, through), rod(10.0, up), o, PI * 10.25),
+        ("a pin in a square", bar(22.0, 22.0, o, through), rod(10.0, up), o, 484.0 - PI * 100.0),
+        ("a post in a round hole", rod(12.0, through), bar(14.0, 14.0, o, up), o, PI * 144.0 - 196.0),
+        ("an L in an L", ell([-15.0, 15.0, -7.0], through), ell([-14.0, 14.0, -8.0], up), [-11.0, -11.0], 116.0),
+        ("a tab in one leg of an L", ell([-15.0, 15.0, -7.0], through), bar(20.0, 6.0, [4.0, -11.0], up), [4.0, -11.0], 296.0),
+    ];
+    let mut cases = Cases::default();
+    for (what, slot, tab, on, area) in &rows {
+        for there in [false, true] {
+            cases.case(&format!("{what}, moved {there}"), || {
+                let plate = boolean(&cuboid([-30.0, -30.0, -6.0], [30.0, 30.0, 0.0]), slot, BoolOp::Cut).unwrap().unwrap();
+                let [plate, tab] = if there { [moved_read_back(&plate), moved_read_back(tab)] } else { [plate, tab.clone()] };
+                let (n, p, q) = (dir(UP, there), moved_point([25.0, 25.0, 0.0], there), moved_point([on[0], on[1], 0.0], there));
+                let slot = tab_in_slot(&plate, face_at(&plate, n, p), p, &tab, face_at(&tab, n, q)).unwrap().expect("a tab in a slot");
+                close(slot.depth, 6.0, "how deep it is filled");
+                for (depth, deep) in [(None, 6.0), (Some(2.0), 2.0)] {
+                    let fill = slot_groove(&slot, depth).unwrap().expect("a clearance to fill");
+                    let (got, want) = (fill.volume_at(1e-9).unwrap(), area * deep);
+                    assert!((got - want).abs() < 1e-6 * want, "{deep} deep: {got} against {want}");
+                    assert_eq!(fill.lumps().unwrap().len(), 1, "{deep} deep: one piece");
+                }
+            });
+        }
+    }
+    cases.done();
+}
+
 /// A part standing on the plate's top over the slot is no tab: its face in the top's plane faces
 /// the other way.
 #[test]

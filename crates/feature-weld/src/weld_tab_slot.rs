@@ -2,8 +2,9 @@
 //! welds offered, the user's choice). The butt weld fills the clearance round the tab through the
 //! plate ([`slot_groove`]); the edge weld caps it on top, the clearance left open below
 //! ([`slot_cap`]). Either runs all round the slot, whichever of its seams was picked. Both are read
-//! from the two top faces picked ([`tab_in_slot`]): the plate's top face has a hole round the tab's
-//! top face, in one plane. Every read and every body is a kernel call; nothing writes to a part.
+//! from the two top faces picked ([`tab_in_slot`]): the tab's top lies in the plane of the plate's, and the
+//! plate's metal closes the room round it on every side. Every read and every body is a kernel call; nothing
+//! writes to a part.
 //!
 //! | Rust            | What it is                                                          |
 //! |-----------------|---------------------------------------------------------------------|
@@ -84,6 +85,13 @@ pub struct TabInSlot {
     tab: Region2,
     /// How thick the plate is beside the tab.
     depth: f64,
+    /// The walls a lid lies between, run on through the box's open corners ([`lid_between_walls`]): what
+    /// the cap reads beside it in place of the box. None round a slot.
+    walls: Option<Body>,
+    /// The holes in the tab's top: a tube's bore, no clearance to fill.
+    bores: Vec<Loop2>,
+    /// The tops of the other tabs in the slot, once asked for ([`TabInSlot::tabs`]).
+    others: Vec<Region2>,
 }
 
 impl TabInSlot {
@@ -100,6 +108,85 @@ impl TabInSlot {
     /// The slot's rim on the plate's top face, in that face's plane: what the weld runs round.
     pub(crate) fn rim(&self) -> (&Plane, &Loop2) {
         (&self.plane, &self.hole.outer)
+    }
+
+    /// How far `p`, a point of the top plane, is from the slot's rim there. None where the rim is free-form
+    /// all round.
+    pub(crate) fn rim_distance(&self, p: [f64; 3]) -> Option<f64> {
+        let along = |way: Vec3| affine::distance_along(self.plane.origin.into(), way.into(), p);
+        let v = Vec2::new(along(self.plane.x), along(self.plane.y));
+        self.hole.outer.segs.iter().filter_map(|seg| affine::segment_distance(seg, v)).min_by(f64::total_cmp)
+    }
+
+    /// How thick the metal of `plate` across from the tab is past the gap, at the middle of each of its sides, the
+    /// widest: what a box's walls all are round a lid. None where a side is not straight or has none beside it.
+    pub(crate) fn widest_wall(&self, plate: &Body) -> Option<f64> {
+        let (sides, tab_left) = sides_of(self).ok()?;
+        sides.iter().try_fold(0.0_f64, |widest, side| {
+            let Side::Line { .. } = side else { return None };
+            let middle = Side::Line { a: side.at(0.4).ok()?, b: side.at(0.6).ok()? };
+            Some(widest.max(gap_beside(self, plate, &middle, tab_left).ok()?.1))
+        })
+    }
+
+    /// Whether `other`, of the same slot, is read round the same tab: its outline lies within `reach` of this one's (a
+    /// free-form side, which gives no distance, is taken to).
+    pub(crate) fn same_tab(&self, other: &TabInSlot, reach: f64) -> bool {
+        let along = |way: Vec3, p: [f64; 3]| affine::distance_along(self.plane.origin.into(), way.into(), p);
+        other.tab.outer.segs.iter().flat_map(|seg| [0.0, 0.5].map(|t| other.world(seg.point_at(t)))).all(|p| {
+            let v = Vec2::new(along(self.plane.x, p), along(self.plane.y, p));
+            self.tab.outer.segs.iter().any(|seg| affine::segment_distance(seg, v).is_none_or(|d| d <= reach))
+        })
+    }
+
+    /// The tabs of `parts`, all but the plate, that stand flush in the slot, this one first, each with the others
+    /// beside it. What runs all round this tab, a weld made a body, is none.
+    pub(crate) fn tabs(&self, parts: &[&Body]) -> Vec<TabInSlot> {
+        let Ok(zone) = zone() else { return vec![self.clone()] };
+        let outline = |r: &Region2| Region2 { outer: r.outer.clone(), holes: Vec::new() };
+        let mut tops = vec![Region2 { outer: self.tab.outer.clone(), holes: self.bores.clone() }];
+        for part in parts {
+            // (a part the kernel cannot read there is no tab)
+            for face in planar_faces_on(part, &self.plane, zone).unwrap_or_default() {
+                if affine::distance_along([0.0; 3], self.normal, face.outward.into()) > 0.0 {
+                    tops.extend(face.regions.into_iter().filter(|r| {
+                        regions_overlap(r, &self.hole, zone) == Some(true) && regions_overlap(&outline(r), &self.tab, zone) != Some(true)
+                    }));
+                }
+            }
+        }
+        let tab = |k: usize| {
+            let mut others = tops.clone();
+            let own = others.remove(k);
+            TabInSlot { tab: outline(&own), bores: own.holes, others, ..self.clone() }
+        };
+        (0..tops.len()).map(tab).collect()
+    }
+
+    /// What a face laid round the tab lies beside: the plate, or the walls a lid lies between, and the other tabs.
+    fn beside<'a>(&'a self, plate: &'a Body) -> Result<Cow<'a, Body>> {
+        let walls = self.walls.as_ref().unwrap_or(plate);
+        if self.others.is_empty() {
+            return Ok(Cow::Borrowed(walls));
+        }
+        let tabs = self.under(&self.others, [0.0, self.depth])?;
+        let both = boolean(walls, &tabs, BoolOp::Union)?.ok_or(SlotRefusal::Invalid("a plate and its tabs that join to nothing"))?;
+        Ok(Cow::Owned(both))
+    }
+
+    /// `regions` of the top plane as a solid, from `top` under it to `bottom`.
+    fn under(&self, regions: &[Region2], [top, bottom]: [f64; 2]) -> Result<Body> {
+        // into the plate: against the outward normal, whichever way the face's plane is turned
+        let [plane_normal, _] = affine::frame_axes(self.plane.y.into(), self.plane.x.into())?;
+        let (start, end) = if affine::distance_along([0.0; 3], plane_normal, self.normal) >= 0.0 { (-bottom, -top) } else { (top, bottom) };
+        Ok(extrude_planar_regions(&self.plane, regions, start, end)?)
+    }
+
+    /// The slot less all that stands in it, as regions of the top plane.
+    fn clearance(&self) -> Result<Vec<Region2>> {
+        let mut stands = vec![self.tab.clone()];
+        stands.extend(self.others.iter().map(|r| Region2 { outer: r.outer.clone(), holes: Vec::new() }));
+        Ok(planar_regions_boolean(std::slice::from_ref(&self.hole), &stands, BoolOp::Cut, zone()?)?)
     }
 
     /// Whether each of `points`, in the top plane, lies on the slot's rim (a free-form stretch of it,
@@ -123,8 +210,8 @@ fn zone() -> Result<f64> {
 }
 
 /// Whether `plate`'s face `plate_top` and `tab`'s face `tab_top` are the tops of a tab through a
-/// slot in the plate, flush: the plate's face planar, the tab's lying in its plane, and a hole of
-/// the plate's face sharing area with it. The plate's thickness is read down from `at`, a point of
+/// slot in the plate, flush: the plate's face planar, the tab's lying in its plane, and the plate's metal
+/// all round the tab there, that face round the room it leaves. The plate's thickness is read down from `at`, a point of
 /// the plate's face beside the tab (a pick on it). None when they are not.
 ///
 /// # Errors
@@ -138,7 +225,7 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
     let regions = |b: &Body, f: usize| -> Result<Option<([f64; 3], Vec<Region2>)>> {
         Ok(planar_faces_on(b, &plane, zone)?.into_iter().find(|p| p.face == f).map(|p| (p.outward.into(), p.regions)))
     };
-    let (Some((outward, top)), Some((tab_outward, tab_regions))) = (regions(plate, plate_top)?, regions(tab, tab_top)?) else {
+    let (Some((outward, _)), Some((tab_outward, tab_regions))) = (regions(plate, plate_top)?, regions(tab, tab_top)?) else {
         return Ok(None);
     };
     // both tops face the same way: a part standing on the plate's top (facing down) is no tab
@@ -149,19 +236,16 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
     let [tab_region] = &tab_regions[..] else {
         return Ok(None);
     };
-    // the face's holes as regions of their own: each region's outer loop filled, less the face
-    let mut hole = None;
-    for r in top.iter().filter(|r| !r.holes.is_empty()) {
-        let filled = Region2 { outer: r.outer.clone(), holes: Vec::new() };
-        let holes = planar_regions_boolean(&[filled], std::slice::from_ref(r), BoolOp::Cut, zone)?;
-        hole = holes.into_iter().find(|h| regions_overlap(h, tab_region, zone) == Some(true));
-        if hole.is_some() {
-            break;
-        }
-    }
-    let Some(hole) = hole else {
+    let Some(hole) = room_round(plate, &plane, outward, tab, tab_top, tab_region)? else {
         return Ok(None);
     };
+    // (another flat face of the plate in that plane may be the one round the tab)
+    let on_rim = hole.outer.segs.first().map(|seg| seg.point_at(0.0));
+    let on_rim = on_rim.map(|v| affine::parallelogram_point(plane.origin.into(), plane.x.into(), plane.y.into(), v.x, v.y));
+    let Some(on_rim) = on_rim else { return Ok(None) };
+    if plate.closest_to_point(&[plate_top], &[], on_rim)?.is_none_or(|c| c.distance > 10.0 * zone) {
+        return Ok(None);
+    }
 
     // the plate's thickness: a ray down from just over the face at `at`
     let normal = outward;
@@ -197,10 +281,29 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
     let depth = tab_depth()?.map_or(depth, |t| depth.min(t));
     // (a pipe's end by its outline: its bore is no clearance to fill)
     let tab = Region2 { outer: tab_region.outer.clone(), holes: Vec::new() };
-    Ok(Some(TabInSlot { plane, normal, hole, tab, depth }))
+    Ok(Some(TabInSlot { plane, normal, hole, tab, depth, walls: None, bores: tab_region.holes.clone(), others: Vec::new() }))
 }
 
-/// How far off the slot's edge the plate's thickness is read when the gap's edge was picked (mm).
+/// The slot a tab whose top is its face `tab_top`, `top` in `plane`, stands in, as a region of the plane: the
+/// room `plate` leaves round the tab just under its top, `up` the way out of it ([`open_room`]). None where that
+/// is open at a side, or the tab's top lies on the plate's metal.
+fn room_round(plate: &Body, plane: &Plane, up: [f64; 3], tab: &Body, tab_top: usize, top: &Region2) -> Result<Option<Region2>> {
+    let zone = zone()?;
+    let on = inner_point(tab, tab_top).ok_or(SlotRefusal::Invalid("a tab's top with no point the kernel can find"))?;
+    let under = |by: f64| affine::parallelogram_point(on, up, [0.0; 3], -by, 0.0);
+    let across = |way: Vec2| affine::region_extent_along(top, way, zone).map_or(0.0, |(from, to)| to - from);
+    let near = across(Vec2::new(1.0, 0.0)) + across(Vec2::new(0.0, 1.0));
+    let room = open_room(plate, up, under(OFF_EDGE), OFF_EDGE, under(0.5 * OFF_EDGE), near).map_err(|why| match why {
+        PlugRefusal::Kernel(why) => SlotRefusal::Kernel(why),
+        why => SlotRefusal::Kernel(KernelError::Failed(why.to_string())),
+    })?;
+    let Some(room) = room else { return Ok(None) };
+    let tops = planar_faces_on(&room, plane, zone)?;
+    Ok(tops.into_iter().flat_map(|f| f.regions).find(|r| regions_overlap(r, top, zone) == Some(true)))
+}
+
+/// How far off the slot's edge the plate's thickness is read when the gap's edge was picked, and how deep the
+/// room round a tab is read under its top (mm).
 const OFF_EDGE: f64 = 0.05;
 
 /// The tab through a slot whose gap's edge was picked (pg2, 12 Dec): `edge_part`'s edge, whose
@@ -299,19 +402,15 @@ pub fn slot_groove_capped(
 /// # Errors
 /// [`SlotRefusal::Invalid`] for a depth that is not a size; the kernel's failure.
 pub fn slot_groove(slot: &TabInSlot, depth: Option<f64>) -> Result<Option<Body>> {
-    let zone = zone()?;
     let d = depth.map_or(slot.depth, |d| d.min(slot.depth));
     if !(d.is_finite() && d > 0.0) {
         return Err(SlotRefusal::Invalid("a penetration depth that is not finite and positive"));
     }
-    let ring = planar_regions_boolean(std::slice::from_ref(&slot.hole), std::slice::from_ref(&slot.tab), BoolOp::Cut, zone)?;
+    let ring = slot.clearance()?;
     if ring.is_empty() {
         return Ok(None);
     }
-    // into the plate: against the outward normal, whichever way the face's plane is turned
-    let [plane_normal, _] = affine::frame_axes(slot.plane.y.into(), slot.plane.x.into())?;
-    let (start, end) = if affine::distance_along([0.0; 3], plane_normal, slot.normal) >= 0.0 { (-d, 0.0) } else { (0.0, d) };
-    Ok(Some(extrude_planar_regions(&slot.plane, &ring, start, end)?))
+    slot.under(&ring, [slot.depth - d, slot.depth]).map(Some)
 }
 
 /// The edge weld round `slot`: a cap `width` wide over the clearance on top, the clearance left
@@ -883,25 +982,37 @@ fn cap_laid(
     // and its middle, just under the top (a slot wall that tapers is widest at an end)
     // (and the plate's material across beside it, the narrowest: a box's rim round a let-in lid is
     // a wall's thickness, however tall the wall below it)
-    let gap_beside = |a: Vec2, b: Vec2| -> Result<(f64, f64)> {
-        let no_length = SlotRefusal::Invalid("the tab's top has a side of no length");
-        let wa = world(a);
-        let side = affine::parallelogram_point(world(b), wa, o, -1.0, 0.0);
-        let along = affine::directed_unit(side).ok_or(no_length.clone())?;
-        let len = affine::distance_along(o, along, side);
-        if !(len.is_finite() && len > zone) {
-            return Err(no_length);
+    let read = sides.iter().map(|side| gap_beside(slot, plate, side, tab_left)).collect::<Result<Vec<_>>>()?;
+    // (the gap towards another tab in the slot is that side's own and asks for no wider cap: where the cap is wide
+    // enough it lies across it, one strip with that tab's, else as far out as towards the plate)
+    let mut towards = vec![false; sides.len()];
+    if !slot.others.is_empty() {
+        for (side, (towards, (gap, _))) in sides.iter().zip(towards.iter_mut().zip(&read)) {
+            *towards = gap[0] < gap_beside(slot, walls, side, tab_left)?.0[0] - zone;
         }
         if towards.iter().all(|t| *t) {
             towards.fill(false);
         }
-        Ok((widest.max(0.0), wall))
+    }
+    let to_plate: Vec<bool> = towards.iter().map(|t| !t).collect();
+    let mut gaps: Vec<f64> = read.iter().zip(&to_plate).map(|((gap, _), to_plate)| gap[usize::from(*to_plate)]).collect();
+    let asked = width;
+    // the tab's own wall beside its outline, a box section's: no toe lies past it, over the bore
+    let own = slot.bores.iter().filter_map(|bore| affine::loop_distance(&slot.tab.outer, bore, zone)).fold(f64::INFINITY, f64::min);
+    if own <= zone {
+        return Err(SlotRefusal::Invalid("a tab with no wall beside its sides"));
+    }
+    let toe = |of: &[bool]| {
+        let wall = read.iter().zip(of).filter(|(_, of)| **of).map(|(side, _)| side.1).fold(f64::INFINITY, f64::min);
+        (slot.depth.min(wall) / 2.0 + run_out(face)).min(wall).min(own)
     };
-    let sides = (0..n).map(|i| gap_beside(corners[i], corners[(i + 1) % n])).collect::<Result<Vec<(f64, f64)>>>()?;
-    let gaps: Vec<f64> = sides.iter().map(|s| s.0).collect();
-    let widest = gaps.iter().copied().fold(0.0, f64::max);
-    let wall = sides.iter().map(|s| s.1).fold(f64::INFINITY, f64::min);
-    let width = width.unwrap_or(widest + slot.depth.min(wall));
+    let widest = |of: &[bool]| gaps.iter().zip(of).filter(|(_, of)| **of).map(|(gap, _)| *gap).fold(0.0, f64::max);
+    let alone = asked.unwrap_or(widest(&to_plate) + 2.0 * toe(&to_plate));
+    // the sides the cap lies right across the gap of
+    let over: Vec<bool> = gaps.iter().zip(&to_plate).map(|(gap, to_plate)| *to_plate || gap + 2.0 * zone < alone).collect();
+    // (round sides take one gap all round)
+    let widest = widest(if curved { &over } else { &to_plate });
+    let mut width = asked.unwrap_or(widest + 2.0 * toe(&over));
     if !(width.is_finite() && width > 0.0) {
         return Err(SlotRefusal::Invalid("a cap width that is not finite and positive"));
     }

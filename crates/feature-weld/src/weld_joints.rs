@@ -42,13 +42,14 @@
 //! round the same corner, with their [`FoundJoint::arc`]); tubes and pipes are not yet, and a mesh
 //! part has no joints.
 
+use crate::weld_build::on_mitre;
 use cad_geom::run;
 use cad_values::Vec3;
 use solidcraft_kernel::{Body, Contact, ContactKind, Result, RunArc, open_stretches_among};
 
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_groove::MARK_HEIGHT;
-use crate::weld_tab_slot::tab_in_slot;
+use crate::weld_tab_slot::{lid_between_walls, tab_in_slot};
 
 mod cut_open;
 
@@ -360,7 +361,10 @@ pub fn welds_on_joints(template: &WeldSettings, joints: &[PickedJoint], parts: &
             out.not_applied.push((i, NotApplied::NoPointOnFace));
             continue;
         };
-        if matches!(template.weld_type.as_str(), "butt" | "edge") && welded_round_slot(&out, group, &picks, [*first.0, *second.0], faces) {
+        if matches!(template.weld_type.as_str(), "butt" | "edge")
+            && (welded_round_slot(&out, group, &picks, [*first.0, *second.0], faces)
+                || down_a_lid_s_corner(joints, picked, [*first.0, *second.0], faces))
+        {
             out.not_applied.push((i, NotApplied::SameSlot));
             continue;
         }
@@ -412,6 +416,18 @@ fn ring_cut(joint: &FoundJoint, picks: &[WeldPick], parts: [(&str, &Body); 2], b
 /// covers no other. `parts` the two parts, `faces` their faces, part 0's first, as `picks` holds
 /// them.
 fn welded_round_slot(out: &JointWelds, group: &str, picks: &[WeldPick], parts: [&Body; 2], faces: [PartFace; 2]) -> bool {
+    // a lid between a folded box's walls has a rim of its own on each side: the lid's top alone is the
+    // same (W419)
+    let on_lid = |k: usize| {
+        let shares = |p: &Vec<WeldPick>| {
+            p.len() == picks.len() && p.iter().zip(picks).enumerate().all(|(i, (a, b))| a.body == b.body && (i != k || a.index == b.index))
+        };
+        out.welds.iter().filter_map(|(_, w)| w.picks.get(group)).any(shares)
+            && lid_between_walls(parts[1 - k], parts[k], faces[k].face).ok().flatten().is_some()
+    };
+    if (0..2).any(on_lid) {
+        return true;
+    }
     let same = |p: &&Vec<WeldPick>| p.len() == picks.len() && p.iter().zip(picks).all(|(a, b)| a.body == b.body && a.index == b.index);
     out.welds.iter().filter_map(|(_, w)| w.picks.get(group).filter(same)).any(|earlier| {
         let [Some(a), Some(b)] = [0, 1].map(|k| earlier.get(k).and_then(|p| p.face)) else {
@@ -419,6 +435,25 @@ fn welded_round_slot(out: &JointWelds, group: &str, picks: &[WeldPick], parts: [
         };
         let at = [a, b];
         (0..2).any(|k| tab_in_slot(parts[k], faces[k].face, at[k], parts[1 - k], faces[1 - k].face).ok().flatten().is_some())
+    })
+}
+
+/// Whether `picked` runs down a corner of a lid let in flush between the other part's walls, where the lid's
+/// side is level with a wall's end: it lies in the gap that the weld round the lid's top fills, corners
+/// included (W419), and one of `joints` is that top's. `parts` and `faces` as [`welded_round_slot`] takes them.
+fn down_a_lid_s_corner(joints: &[PickedJoint], picked: &PickedJoint, parts: [&Body; 2], faces: [PartFace; 2]) -> bool {
+    (0..2).any(|k| {
+        let side = faces[k].face;
+        let on_top = |top: usize| {
+            joints.iter().any(|j| {
+                j.parts == picked.parts && j.joint.kind == JointKind::Flush && j.joint.faces.iter().any(|f| f.part == faces[k].part && f.face == top)
+            })
+        };
+        parts[k].edge_faces_and_points().iter().filter(|(of, _)| of.contains(&(side as u32))).any(|(of, _)| {
+            of.iter()
+                .map(|&f| f as usize)
+                .any(|top| top != side && on_top(top) && lid_between_walls(parts[1 - k], parts[k], top).ok().flatten().is_some())
+        })
     })
 }
 
@@ -536,6 +571,20 @@ fn in_a_part(picked: &PickedJoint, parts: &[&Body], middle: [f64; 3], leg: Optio
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Whether two faces, each a body and its face, meet in a corner a fillet can lie in: on one body they share
+/// an edge, on two they make an inside corner no farther apart than [`DEFAULT_REACH_MM`]. False where the
+/// kernel cannot say.
+pub fn faces_in_corner([(a, f), (b, g)]: [(&Body, usize); 2]) -> bool {
+    if a.same(b) {
+        return a.edge_faces_and_points().iter().any(|(faces, _)| faces.contains(&(f as u32)) && faces.contains(&(g as u32)));
+    }
+    let named = |j: &FoundJoint| {
+        let on = j.faces.map(|p| (p.part, p.face));
+        j.kind == JointKind::InsideCorner && (on == [(0, f), (1, g)] || on == [(1, g), (0, f)])
+    };
+    find_joints([a, b], DEFAULT_REACH_MM).is_ok_and(|joints| joints.iter().any(named))
 }
 
 /// The joints between `parts[0]` and `parts[1]`, as placed, no farther apart than `reach` mm.
@@ -799,18 +848,3 @@ fn tolerance(parts: &[&Body]) -> f64 {
 #[cfg(test)]
 #[path = "weld_joints_tests.rs"]
 mod tests;
-
-fn without_far_edges(found: Vec<FoundJoint>, tol: f64) -> Vec<FoundJoint> {
-    let apart = |j: &FoundJoint| j.gap[0].abs().max(j.gap[1].abs());
-    let beside = |j: &FoundJoint, k: &FoundJoint| match (&j.arc, &k.arc) {
-        (None, None) => run::in_overlap(j.path, j.gap, j.air, k.path, tol),
-        // (round a bend the gap is the same all along)
-        (Some(a), Some(b)) => a.centre.iter().zip(&b.centre).all(|(p, q)| (p - q).abs() <= tol) && (a.radius - b.radius).abs() <= tol - j.gap[0],
-        _ => false,
-    };
-    let far = |j: &FoundJoint| {
-        j.kind == JointKind::Flush && found.iter().any(|k| k.kind == JointKind::Flush && k.faces == j.faces && apart(k) < apart(j) && beside(j, k))
-    };
-    let keep: Vec<bool> = found.iter().map(|j| !far(j)).collect();
-    found.into_iter().zip(keep).filter_map(|(j, keep)| keep.then_some(j)).collect()
-}

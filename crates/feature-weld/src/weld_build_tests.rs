@@ -9369,6 +9369,60 @@ fn a_fillet_round_a_tab_through_a_slot_builds_one_ring_from_its_record() {
     assert_eq!(bodies[0].lumps().unwrap().len(), 1);
 }
 
+/// B7-9: a 20 x 2 tab 3 proud of a slot 0.2 clear in a 3 mm plate, its sides and the plate picked in pairs
+/// round it: the kernel joined the beads from any side but the first (+y, +x, -y, -x), which was refused in its
+/// words. Legs 2: 2 mm2 along 44 mm and turned a whole turn about the corners, its centroid 2/3 out, 96.378 mm3.
+/// B37-12: the slot's wall clicked alone, on a tab with shoulders too, is the side of the tab across it (it
+/// laid a scrap at the slot's end): 2 mm2 along 20 mm.
+#[test]
+fn four_pairs_round_a_tab_and_the_slot_s_wall_alone_build_w419() {
+    let slot = block([-10.2, -1.2, -1.0], [10.2, 1.2, 4.0]);
+    let plate = solidcraft_kernel::boolean(&block([-50.0, -40.0, 0.0], [50.0, 40.0, 3.0]), &slot, BoolOp::Cut).unwrap().unwrap();
+    let plain = block([-10.0, -1.0, -30.0], [10.0, 1.0, 6.0]);
+    let sheet = block([-30.0, -1.0, -30.0], [30.0, 1.0, 0.0]);
+    let shouldered = solidcraft_kernel::boolean(&sheet, &block([-10.0, -1.0, -1.0], [10.0, 1.0, 6.0]), BoolOp::Union).unwrap().unwrap();
+    let fillet = |line: Vec<WeldPick>| saved("fillet", &[("z", 2.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+    let sides = [
+        ([0.0, 1.0, 4.5], [0.0, 1.0, 0.0], [0.0, 8.0, 3.0]),
+        ([10.0, 0.0, 4.5], [1.0, 0.0, 0.0], [15.0, 0.0, 3.0]),
+        ([0.0, -1.0, 4.5], [0.0, -1.0, 0.0], [0.0, -8.0, 3.0]),
+        ([-10.0, 0.0, 4.5], [-1.0, 0.0, 0.0], [-15.0, 0.0, 3.0]),
+    ];
+    let pairs = |k: usize| {
+        let (t, n, p) = sides[k];
+        [face("tab", face_at(&plain, n, t), t), face("plate", face_at(&plate, UP, p), p)]
+    };
+    let ring = 2.0 * 44.0 + TAU * 2.0 * 2.0 / 3.0;
+    for first in 0..4 {
+        let line = (0..4).flat_map(|k| pairs((first + k) % 4)).collect();
+        let bodies = built(&fillet(line), &[("tab", &plain), ("plate", &plate)]);
+        let v = volume_of(&bodies);
+        assert!(bodies.len() == 1 && (v - ring).abs() < 1e-3 * ring, "from side {first}: {} bodies, {v} against {ring}", bodies.len());
+    }
+    let wall = plate.face_hits_by_ray([0.0, 0.0, 2.0], [0.0, 1.0, 0.0]).unwrap()[0];
+    for (what, tab) in [("plain", &plain), ("with shoulders", &shouldered)] {
+        let bodies = built(&fillet(vec![face("plate", wall.face, wall.point)]), &[("tab", tab), ("plate", &plate)]);
+        let (v, (lo, hi)) = (volume_of(&bodies), span_of(&bodies));
+        assert!((v - 40.0).abs() < 0.04 && lo[1] > 0.99 && lo[2] > 2.99 && hi[0] - lo[0] < 20.01, "{what}: {v}, {lo:?} to {hi:?}");
+    }
+}
+
+/// W750: the rim of a slot 0.2 clear round a tab with shoulders, clicked at its middle or 0.5 from the tab's end: legs 2
+/// along the tab's 20 mm on the plate's top, 40 mm3, not a scrap between the slot's wall and a shoulder's top.
+#[test]
+fn a_slot_s_rim_beside_a_tab_with_shoulders_is_the_tab_s_w750() {
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 3.0], [-10.2, -1.2, -1.0], [10.2, 1.2, 4.0]);
+    let (sheet, tab) = (block([-30.0, -1.0, -30.0], [30.0, 1.0, 0.0]), block([-10.0, -1.0, -1.0], [10.0, 1.0, 6.0]));
+    let tab = solidcraft_kernel::boolean(&sheet, &tab, BoolOp::Union).unwrap().unwrap();
+    for x in [0.0, -9.5] {
+        let line = vec![rim_pick("plate", &plate, [x, 1.2, 3.0])];
+        let s = saved("fillet", &[("z", 2.0)], vec![("line", line)], |s| (s.face, s.size_by_leg) = ("flat".into(), true));
+        let bodies = built(&s, &[("tab", &tab), ("plate", &plate)]);
+        let (v, (lo, hi)) = (volume_of(&bodies), span_of(&bodies));
+        assert!((v - 40.0).abs() < 0.04 && lo[1] > 0.99 && lo[2] > 2.99, "clicked at {x}: {v}, {lo:?} to {hi:?}");
+    }
+}
+
 /// W92 (guide TS06): the slot's four top edges picked, the tab touching the slot or 0.3 clear of
 /// it all round: one closed fillet, the tab's corners wrapped, as its faces picked give it, and
 /// the same with All around ticked. By hand: the legs-2.5 triangle, area 3.125, along 52 mm, and
@@ -25183,6 +25237,915 @@ fn the_plate_and_the_tab_in_its_slot_picked_are_a_slot_weld() {
         }
         assert!(tie.side[2] > 0.999, "{:?}", tie.side);
     }
+}
+
+/// W140: other tabs in a slot, their tops 2 below the plate's: one no deeper than the plate, one half
+/// as long as its slot, two in two slots clicked before the plate; the slot's wall clicked alone. All
+/// a slot weld, the slot less the tab in it. Flush with the plate, the wall alone is the butt weld that
+/// fills the gap all round.
+#[test]
+fn every_tab_in_a_slot_is_welded_round_from_the_plate_the_tab_or_the_slot_s_wall() {
+    let slotted = |middles: &[f64]| {
+        middles.iter().fold(block([-50.0, -45.0, 34.0], [50.0, 45.0, 40.0]), |plate, y| {
+            solidcraft_kernel::boolean(&plate, &block([-20.3, y - 3.3, 33.0], [20.3, y + 3.3, 41.0]), BoolOp::Cut).unwrap().unwrap()
+        })
+    };
+    let tab = |half: f64, y: f64, z: [f64; 2]| block([-half, y - 3.0, z[0]], [half, y + 3.0, z[1]]);
+    let slot = 40.6 * 6.6 * 6.0;
+    let check = |what: &str, parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64; 3])], kind: &str, count: usize, want: f64| {
+        assert_eq!(super::weld_type_for(parts, picks), Some(kind), "{what}");
+        let group = if kind == "plug" { "hole" } else { "groove" };
+        let picks = picks.iter().map(|&(part, index, _, at)| face(part, index, at)).collect();
+        let s = saved(kind, &[("h", 1.0)], vec![(group, picks)], |s| s.face = "flat".into());
+        let beads = build_weld(&s, parts).unwrap_or_else(|e| panic!("{what}: {e}")).bodies;
+        let got = volume_of(&beads);
+        assert!(beads.len() == count && (got - want).abs() <= 1e-6 * want, "{what}: {} bodies, {got} against {want}", beads.len());
+    };
+    let top = |name: &'static str, body: &Body, p: [f64; 3]| (name, face_at(body, UP, p), false, p);
+    let one = slotted(&[0.0]);
+    let on_plate = top("plate", &one, [-35.0, 10.0, 40.0]);
+    let wall = one.face_hits_by_ray([15.0, 0.0, 37.0], [0.0, -1.0, 0.0]).unwrap()[0];
+    let wall = ("plate", wall.face, false, wall.point);
+    for (what, tab, held) in [
+        ("no deeper than the plate", tab(20.0, 0.0, [34.0, 38.0]), 40.0 * 6.0 * 4.0),
+        ("half as long as the slot", tab(10.0, 0.0, [0.0, 38.0]), 20.0 * 6.0 * 4.0),
+    ] {
+        let parts = [("plate", &one), ("tab", &tab)];
+        let on_tab = top("tab", &tab, [5.0, 0.0, 38.0]);
+        for picks in [vec![on_plate, on_tab], vec![on_tab, on_plate], vec![wall], vec![wall, on_tab]] {
+            check(&format!("{what}: {picks:?}"), &parts, &picks, "plug", 1, slot - held);
+        }
+    }
+    let flush = tab(20.0, 0.0, [0.0, 40.0]);
+    check("flush, by the wall", &[("plate", &one), ("tab", &flush)], &[wall], "butt", 1, slot - 40.0 * 6.0 * 6.0);
+    let two = slotted(&[-20.0, 20.0]);
+    let (a, b) = (tab(20.0, -20.0, [0.0, 38.0]), tab(20.0, 20.0, [0.0, 38.0]));
+    let picks = [top("a", &a, [0.0, -20.0, 38.0]), top("b", &b, [0.0, 20.0, 38.0]), top("plate", &two, [-35.0, 0.0, 40.0])];
+    check("two tabs first", &[("a", &a), ("b", &b), ("plate", &two)], &picks, "plug", 2, 2.0 * (slot - 40.0 * 6.0 * 4.0));
+}
+
+/// A plate 3 thick with three slots 20.4 x 2.4, `clear` 0.2 each way, and a tab 20 x 2 flush in each: one
+/// sheet with its shoulder under the plate, or three strips. Also the name and body each tab is of.
+fn three_tabs(clear: f64, one_sheet: bool) -> (Body, Vec<(&'static str, Body)>) {
+    let xs = [-50.0, 0.0, 50.0];
+    let plate = xs.iter().fold(block([-90.0, -40.0, 0.0], [90.0, 40.0, 3.0]), |plate, x| {
+        let slot = block([x - 10.0 - clear, -1.0 - clear, -1.0], [x + 10.0 + clear, 1.0 + clear, 4.0]);
+        solidcraft_kernel::boolean(&plate, &slot, BoolOp::Cut).unwrap().unwrap()
+    });
+    let strip = |x: f64, z: f64| block([x - 10.0, -1.0, z], [x + 10.0, 1.0, 3.0]);
+    let tabs = if one_sheet {
+        let sheet = xs.iter().fold(block([-80.0, -1.0, -30.0], [80.0, 1.0, 0.0]), |sheet, x| {
+            solidcraft_kernel::boolean(&sheet, &strip(*x, -5.0), BoolOp::Union).unwrap().unwrap()
+        });
+        vec![("sheet", sheet)]
+    } else {
+        ["one", "two", "three"].into_iter().zip(xs).map(|(name, x)| (name, strip(x, -30.0))).collect()
+    };
+    (plate, tabs)
+}
+
+/// The picks that name all three tabs of [`three_tabs`], by what is clicked: the slots' rims, the tabs'
+/// rims, their tops, those with the plate's top after or before them, the slots' walls.
+fn three_tab_picks(plate: &Body, tabs: &[(&'static str, Body)], clear: f64) -> Vec<(&'static str, Vec<WeldPick>)> {
+    let xs = [-50.0, 0.0, 50.0];
+    let tab = |k: usize| tabs.get(k).unwrap_or(&tabs[0]);
+    let edge = |name: &str, body: &Body, p: [f64; 3]| edge_pick(name, body.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p);
+    let each = |pick: &dyn Fn(usize, f64) -> WeldPick| xs.iter().enumerate().map(|(k, &x)| pick(k, x)).collect::<Vec<_>>();
+    let tops = each(&|k, x| face(tab(k).0, face_at(&tab(k).1, UP, [x, 0.0, 3.0]), [x, 0.0, 3.0]));
+    let on_plate = vec![face("plate", face_at(plate, UP, [25.0, 20.0, 3.0]), [25.0, 20.0, 3.0])];
+    vec![
+        ("slot rims", each(&|_, x| edge("plate", plate, [x, 1.0 + clear, 3.0]))),
+        ("tab rims", each(&|k, x| edge(tab(k).0, &tab(k).1, [x, 1.0, 3.0]))),
+        ("tops, plate", [tops.clone(), on_plate.clone()].concat()),
+        ("plate, tops", [on_plate, tops.clone()].concat()),
+        ("tops", tops),
+        ("walls", each(&|_, x| face("plate", face_at(plate, [0.0, -1.0, 0.0], [x, 1.0 + clear, 1.5]), [x, 1.0 + clear, 1.5]))),
+    ]
+}
+
+/// B7-4, B7-6: three flush tabs picked in one weld are each welded all round. By hand: a fill is
+/// (20.4 x 2.4 - 20 x 2) x 3 = 26.88 mm3; a flat cap 1.2 wide, 0.5 past the gap each way, is 0.2 thick between
+/// 21.4 x 3.4 and 19 x 1, 10.752 mm3.
+#[test]
+fn every_flush_tab_picked_is_welded_round_w418() {
+    for one_sheet in [true, false] {
+        let (plate, tabs) = three_tabs(0.2, one_sheet);
+        let parts: Vec<(&str, &Body)> = [("plate", &plate)].into_iter().chain(tabs.iter().map(|(n, b)| (*n, b))).collect();
+        for (what, picks) in three_tab_picks(&plate, &tabs, 0.2) {
+            for (kind, group, size, want) in [("butt", "groove", None, 26.88), ("edge", "line", Some(("w", 1.2)), 10.752)] {
+                let s = saved(kind, size.as_slice(), vec![(group, picks.clone())], |s| s.face = "flat".into());
+                let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{kind}, {what}, one sheet {one_sheet}: {e}"));
+                let v = volume_of(&got.bodies);
+                assert_eq!(got.bodies.len(), 3, "{kind}, {what}, one sheet {one_sheet}");
+                assert!((v - 3.0 * want).abs() < 1e-3 * want, "{kind}, {what}, one sheet {one_sheet}: {v} against {}", 3.0 * want);
+                let skipped = got.notices.iter().any(|n| matches!(n, WeldNotice::PicksSkipped { .. }));
+                assert!(!skipped, "{kind}, {what}: {:?}", got.notices);
+                if kind == "edge" {
+                    assert!(super::no_other_side(&s, &parts).is_some(), "{what}: capped on top only");
+                }
+            }
+        }
+    }
+}
+
+/// W521: two tabs 15 x 6 flush in one slot 40.6 x 6.6 through a plate 6 thick, both picked: one weld round both,
+/// (40.6 x 6.6 - 2 x 15 x 6) x 6 = 527.76 mm3. Read round each and joined, it filled the tabs' places too.
+#[test]
+fn two_tabs_in_one_slot_get_one_weld_round_both_w521() {
+    let slot = block([-20.3, -3.3, -1.0], [20.3, 3.3, 7.0]);
+    let plate = solidcraft_kernel::boolean(&block([-40.0, -20.0, 0.0], [40.0, 20.0, 6.0]), &slot, BoolOp::Cut).unwrap().unwrap();
+    let (a, b) = (block([-20.0, -3.0, -30.0], [-5.0, 3.0, 6.0]), block([5.0, -3.0, -30.0], [20.0, 3.0, 6.0]));
+    let parts = [("plate", &plate), ("a", &a), ("b", &b)];
+    let rim = |name: &str, body: &Body, p: [f64; 3]| edge_pick(name, body.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p);
+    let picks = vec![rim("a", &a, [-12.5, 3.0, 6.0]), rim("b", &b, [12.5, 3.0, 6.0])];
+    let s = saved("butt", &[], vec![("groove", picks)], |s| s.face = "flat".into());
+    let beads = built(&s, &parts);
+    assert_eq!(beads.len(), 1, "one weld in the slot");
+    let v = volume_of(&beads);
+    assert!((v - 527.76).abs() < 1e-3, "{v}");
+}
+
+/// W521: two tabs 20 x 6, 1 apart and 0.3 clear in one slot 41.6 x 6.6 in a plate 3 thick. The edge weld on both, flat,
+/// goes round each, 4 wide: 1.85 on a tab and 2.15 out from it, 1.5 and 2.5 between the two, where the caps are one:
+/// (45.3 x 10.3 - 2 x 16.65 x 2.3) x 0.2 = 78 mm3; on one tab alone (24.65 x 10.3 - 16.65 x 2.3) x 0.2 = 43.12. The butt
+/// weld, whichever tab is clicked, is one body: (41.6 x 6.6 - 240) x 3 = 103.68 mm3 in the slot and a cap round both.
+#[test]
+fn a_cap_on_two_tabs_in_one_slot_goes_round_both_w521() {
+    let plate = block_less([-40.0, -20.0, 0.0], [40.0, 20.0, 3.0], [-20.8, -3.3, -1.0], [20.8, 3.3, 4.0]);
+    let (a, b) = (block([-20.5, -3.0, -30.0], [-0.5, 3.0, 3.0]), block([0.5, -3.0, -30.0], [20.5, 3.0, 3.0]));
+    let parts = [("plate", &plate), ("a", &a), ("b", &b)];
+    let rim = |name: &str, body: &Body, p: [f64; 3]| edge_pick(name, body.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p);
+    let (on_a, on_b) = (rim("a", &a, [-10.5, 3.0, 3.0]), rim("b", &b, [10.5, 3.0, 3.0]));
+    for (what, picks, want) in [("both", vec![on_a.clone(), on_b.clone()], 78.0), ("one", vec![on_b.clone()], 43.12)] {
+        let beads = built(&saved("edge", &[("w", 4.0)], vec![("line", picks)], |s| s.face = "flat".into()), &parts);
+        let v = volume_of(&beads);
+        assert!(beads.len() == 1 && (v - want).abs() < 1e-3, "{what}: {} bodies, {v} against {want}", beads.len());
+    }
+    let on_plate = |x: f64| rim("plate", &plate, [x, 3.3, 3.0]);
+    let clicks = [("both", vec![on_a.clone(), on_b.clone()]), ("a", vec![on_a]), ("b", vec![on_b]), ("the slot", vec![on_plate(12.0)])];
+    for (what, picks) in clicks {
+        let beads = built(&saved("butt", &[], vec![("groove", picks)], |s| s.face = "standard".into()), &parts);
+        assert_eq!(beads.len(), 1, "{what}: one weld in the slot");
+        let below = solidcraft_kernel::boolean(&beads[0], &block([-40.0, -20.0, -1.0], [40.0, 20.0, 3.0]), BoolOp::Intersect).unwrap().unwrap();
+        let v = below.volume_at(1e-9).unwrap();
+        assert!((v - 103.68).abs() < 1e-3, "{what}: {v} in the slot");
+        for q in [[-10.5, 3.15, 3.2], [0.0, 0.0, 3.2], [10.5, -3.15, 3.2]] {
+            assert_eq!(beads[0].classify_point(q.into()).unwrap(), solidcraft_kernel::PointClass::Inside, "{what}: the cap at {q:?}");
+        }
+    }
+}
+
+/// W521: two tabs 15 x 6, 10 apart and 0.3 clear in one slot 40.6 x 6.6 in a plate 6 thick: each cap has the size of one on a
+/// tab alone. The butt weld's is 0.3 + 2 x 3 = 6.3 wide and a quarter as high, 1.575: 3 past the slot, and 3.3 out
+/// towards the other tab, the fill flat in the 3.4 between the two; 527.76 mm3 of it lie in the slot. The edge weld 4
+/// wide, flat, is a ring on each, 1.85 on the tab and 2.15 out: (19.3 x 10.3 - 11.3 x 2.3) x 0.2 = 34.56 mm3.
+#[test]
+fn a_cap_on_two_tabs_far_apart_is_each_tab_s_own_w521() {
+    let plate = block_less([-40.0, -20.0, 0.0], [40.0, 20.0, 6.0], [-20.3, -3.3, -1.0], [20.3, 3.3, 7.0]);
+    let (a, b) = (block([-20.0, -3.0, -30.0], [-5.0, 3.0, 6.0]), block([5.0, -3.0, -30.0], [20.0, 3.0, 6.0]));
+    let parts = [("plate", &plate), ("a", &a), ("b", &b)];
+    let rim = |name: &str, body: &Body, p: [f64; 3]| edge_pick(name, body.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p);
+    let (on_a, on_b) = (rim("a", &a, [-12.5, 3.0, 6.0]), rim("b", &b, [12.5, 3.0, 6.0]));
+    for (what, picks) in [("both", vec![on_a.clone(), on_b.clone()]), ("a", vec![on_a.clone()]), ("b", vec![on_b.clone()])] {
+        let beads = built(&saved("butt", &[], vec![("groove", picks)], |s| s.face = "standard".into()), &parts);
+        assert_eq!(beads.len(), 1, "{what}: one weld in the slot");
+        let (lo, hi) = span_of(&beads);
+        assert!((hi[2] - 7.575).abs() < 1e-3 && (lo[0] + 23.3).abs() < 1e-3 && (hi[0] - 23.3).abs() < 1e-3, "{what}: {lo:?} to {hi:?}");
+        let below = solidcraft_kernel::boolean(&beads[0], &block([-40.0, -20.0, -1.0], [40.0, 20.0, 6.0]), BoolOp::Intersect).unwrap().unwrap();
+        let v = below.volume_at(1e-9).unwrap();
+        assert!((v - 527.76).abs() < 1e-3, "{what}: {v} in the slot");
+        // (the crest of each cap, 0.15 out from the tab's edge, and the fill between the two)
+        for (q, held) in [([-20.15, 0.0, 7.5], true), ([-4.85, 0.0, 7.5], true), ([4.85, 0.0, 7.5], true), ([0.0, 0.0, 6.05], false)] {
+            let inside = beads[0].classify_point(q.into()).unwrap() == solidcraft_kernel::PointClass::Inside;
+            assert_eq!(inside, held, "{what}: the cap at {q:?}");
+        }
+    }
+    for (what, picks, want) in [("both", vec![on_a.clone(), on_b], 2), ("one", vec![on_a], 1)] {
+        let beads = built(&saved("edge", &[("w", 4.0)], vec![("line", picks)], |s| s.face = "flat".into()), &parts);
+        let v = volume_of(&beads);
+        assert!(beads.len() == want && (v - 34.56 * want as f64).abs() < 1e-3, "{what}: {} rings, {v}", beads.len());
+    }
+}
+
+/// W570 (AlexanderMech, 24 Dec): a post 20 x 6 up through two plates, touching or 5 apart: one click fills one gap, the
+/// nearest to it along the post, the upper where both are as near. By hand (20.6 x 6.6 - 120) x 6 = 95.76 mm3 in the upper
+/// plate and (24 x 10 - 120) x 10 = 1200 in the lower.
+#[test]
+fn a_post_through_two_plates_fills_the_gap_nearest_the_click_w521() {
+    let upper = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0], [-10.3, -3.3, -1.0], [10.3, 3.3, 7.0]);
+    let post = block([-10.0, -3.0, -35.0], [10.0, 3.0, 6.0]);
+    for z in [0.0, -5.0] {
+        let lower = block_less([-50.0, -40.0, z - 10.0], [50.0, 40.0, z], [-12.0, -5.0, z - 11.0], [12.0, 5.0, z + 1.0]);
+        let on = |name: &str, body: &Body, n: [f64; 3], q: [f64; 3]| vec![face(name, face_at(body, n, q), q)];
+        let (x, y, down) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]);
+        let (up_gap, low_gap) = ((95.76, 6.0), (1200.0, z));
+        for (what, pick, (want, top)) in [
+            ("the post's top", on("post", &post, UP, [4.0, 1.0, 6.0]), up_gap),
+            ("low on its side", on("post", &post, y, [4.0, 3.0, z - 4.0]), low_gap),
+            ("lower still", on("post", &post, y, [4.0, 3.0, -30.0]), low_gap),
+            ("from below", on("post", &post, down, [4.0, 1.0, -35.0]), low_gap),
+            ("halfway", on("post", &post, y, [4.0, 3.0, 0.5 * z]), up_gap),
+            ("the upper wall", on("upper", &upper, x, [10.3, 1.0, 3.0]), up_gap),
+            ("the lower wall", on("lower", &lower, x, [12.0, 1.0, z - 5.0]), low_gap),
+        ] {
+            for parts in [[("upper", &upper), ("lower", &lower), ("post", &post)], [("post", &post), ("lower", &lower), ("upper", &upper)]] {
+                plug_built(&format!("plates {z} apart, {what}, {} first", parts[0].0), &parts, pick.clone(), (1, want), &[], top);
+            }
+        }
+        // the tighter slot in the lower plate: halfway is the upper gap all the same, (24 x 10 - 120) x 6 = 720 mm3, not
+        // the lower's 15.96 x 10 = 159.6, which a click under that plate's top fills
+        let upper = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0], [-12.0, -5.0, -1.0], [12.0, 5.0, 7.0]);
+        let lower = block_less([-50.0, -40.0, z - 10.0], [50.0, 40.0, z], [-10.3, -3.3, z - 11.0], [10.3, 3.3, z + 1.0]);
+        for (what, at, want, top) in [("halfway", 0.5 * z, 720.0, 6.0), ("low on its side", z - 4.0, 159.6, z)] {
+            for parts in [[("upper", &upper), ("lower", &lower), ("post", &post)], [("post", &post), ("lower", &lower), ("upper", &upper)]] {
+                let pick = on("post", &post, y, [4.0, 3.0, at]);
+                plug_built(&format!("the lower slot tighter, plates {z} apart, {what}, {} first", parts[0].0), &parts, pick, (1, want), &[], top);
+            }
+        }
+    }
+}
+
+/// W637: one sheet with a tab 20 x 6 in each of two plates side by side, 6 and 10 thick, each 0.3 clear in its slot: a click on
+/// a tab fills the gap round that one, 15.96 mm2 by its plate's thickness, whichever plate reaches higher.
+#[test]
+fn a_click_on_one_of_two_tabs_fills_the_gap_round_that_one_w637() {
+    let made = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    let sheet = block([-50.0, -3.0, -20.0], [50.0, 3.0, -10.0]);
+    let sheet = made(&made(&sheet, &block([-40.0, -3.0, -11.0], [-20.0, 3.0, 6.0])), &block([20.0, -3.0, -11.0], [40.0, 3.0, 10.0]));
+    let thin = block_less([-60.0, -40.0, 0.0], [-1.0, 40.0, 6.0], [-40.3, -3.3, -1.0], [-19.7, 3.3, 7.0]);
+    let thick = block_less([1.0, -40.0, 0.0], [60.0, 40.0, 10.0], [19.7, -3.3, -1.0], [40.3, 3.3, 11.0]);
+    let (y, x) = ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+    for (what, n, q, want, top) in [
+        ("the thin one's tab", y, [-30.0, 3.0, 3.0], 95.76, 6.0),
+        ("the thin one's tab, its end", x, [-20.0, 1.0, 3.0], 95.76, 6.0),
+        ("the thin one's tab, its top", UP, [-30.0, 1.0, 6.0], 95.76, 6.0),
+        ("the thick one's tab", y, [30.0, 3.0, 3.0], 159.6, 10.0),
+        ("the thick one's tab, its top", UP, [30.0, 1.0, 10.0], 159.6, 10.0),
+    ] {
+        for parts in [[("thin", &thin), ("thick", &thick), ("sheet", &sheet)], [("sheet", &sheet), ("thick", &thick), ("thin", &thin)]] {
+            let pick = vec![face("sheet", face_at(&sheet, n, q), q)];
+            plug_built(&format!("{what}, {} first", parts[0].0), &parts, pick, (1, want), &[], top);
+        }
+    }
+}
+
+/// W637: a post 20 x 20 that is one body with its foot, in a hole 26 x 26 through 10 of plate, the foot 30 below: 2760 mm3 by the
+/// hole's wall, the plate, the post's top or side, and the foot seen through the gap; so too 30 proud, by the wall. Touching
+/// the plate, with a second hole 24 x 24 beside the post: that one is filled by its wall and by the foot seen through it,
+/// 5760, and the post's own, 24 x 24 too, by the post, 1760.
+#[test]
+fn a_post_with_its_foot_is_filled_round_by_every_click_w637() {
+    let column = |z: f64, x: f64, top: f64| {
+        let foot = block([-50.0, -40.0, z - 5.0], [50.0, 40.0, z]);
+        solidcraft_kernel::boolean(&foot, &block([x - 10.0, -10.0, z - 1.0], [x + 10.0, 10.0, top]), BoolOp::Union).unwrap().unwrap()
+    };
+    let on = |name: &str, body: &Body, n: [f64; 3], q: [f64; 3]| vec![face(name, face_at(body, n, q), q)];
+    let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 10.0], [-13.0, -13.0, -1.0], [13.0, 13.0, 11.0]);
+    let (flush, proud) = (column(-30.0, 0.0, 10.0), column(-30.0, 0.0, 40.0));
+    for (what, post, pick) in [
+        ("the wall", &flush, on("plate", &plate, x, [13.0, 1.0, 5.0])),
+        ("the plate", &flush, on("plate", &plate, UP, [30.0, 1.0, 10.0])),
+        ("the post's top", &flush, on("post", &flush, UP, [4.0, 1.0, 10.0])),
+        ("the post's side", &flush, on("post", &flush, y, [4.0, 10.0, -15.0])),
+        ("the foot", &flush, on("post", &flush, UP, [11.5, 1.0, -30.0])),
+        ("the wall, the post proud", &proud, on("plate", &plate, x, [13.0, 1.0, 5.0])),
+    ] {
+        for parts in [[("plate", &plate), ("post", post)], [("post", post), ("plate", &plate)]] {
+            plug_built(&format!("{what}, {} first", parts[0].0), &parts, pick.clone(), (1, 2760.0), &[], 10.0);
+        }
+    }
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 10.0], [-37.0, -12.0, -1.0], [-13.0, 12.0, 11.0]);
+    let plate = solidcraft_kernel::boolean(&plate, &block([13.0, -12.0, -1.0], [37.0, 12.0, 11.0]), BoolOp::Cut).unwrap().unwrap();
+    let post = column(0.0, -25.0, 10.0);
+    for (what, pick, want) in [
+        ("the empty hole's wall", on("plate", &plate, x, [37.0, 1.0, 5.0]), 5760.0),
+        ("the foot through the empty hole", on("post", &post, UP, [25.0, 1.0, 0.0]), 5760.0),
+        ("the post's top", on("post", &post, UP, [-25.0, 1.0, 10.0]), 1760.0),
+    ] {
+        plug_built(what, &[("plate", &plate), ("post", &post)], pick, (1, want), &[], 10.0);
+    }
+}
+
+/// W637: the end of a post close to another part shuts no gap where it lies past the plate: a tab 20 x 6 flush in its slot,
+/// 0.3 clear in 10 of plate, clicked at the edge of its foot, 30 below on a base; one 10 proud, clicked at the edge of its
+/// top, 1 under a shelf. 159.6 mm3 each.
+#[test]
+fn a_post_s_end_past_the_plate_and_near_another_part_leaves_its_gap_open_w637() {
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 10.0], [-10.3, -3.3, -1.0], [10.3, 3.3, 11.0]);
+    let (base, shelf) = (block([-50.0, -40.0, -38.0], [50.0, 40.0, -30.0]), block([-50.0, -40.0, 21.0], [50.0, 40.0, 26.0]));
+    for (what, top, near, z) in [("its foot on a base", 10.0, &base, -30.0), ("its top under a shelf", 20.0, &shelf, 20.0)] {
+        let post = block([-10.0, -3.0, -30.0], [10.0, 3.0, top]);
+        let pick = rim_pick("post", &post, [10.0, 1.0, z]);
+        plug_built(what, &[("plate", &plate), ("post", &post), ("near", near)], vec![pick], (1, 159.6), &[], 10.0);
+    }
+}
+
+/// W637: a tube on a base with a seat 40 x 40 x 20 in it, 100 high, its walls 4: a plug by the tube's inner wall, its end or the
+/// seat is told to be the tube's inside, not laid round and over the seat. A collar r 20, 30 high, on a shaft r 6 through its
+/// bore r 8 standing on the base goes by its height (AlexanderMech, 24 Dec): no higher than the post r 6 in it, it is filled round
+/// that, 28 pi x 30 = 840 pi; with the post 0.04 lower it is as high, 841.44 pi; standing 2 or 14 higher than the post it is
+/// a tube with a seat too, told so.
+#[test]
+fn a_ring_higher_than_the_part_in_it_is_a_tube_and_one_no_higher_is_filled_w637() {
+    let base = block([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]);
+    let tube = block_less([20.0, 20.0, 10.0], [80.0, 80.0, 110.0], [24.0, 24.0, 9.0], [76.0, 76.0, 111.0]);
+    let seat = block([30.0, 30.0, 10.0], [70.0, 70.0, 30.0]);
+    let (end, top) = ([22.0, 50.0, 110.0], [50.0, 50.0, 30.0]);
+    for (what, pick) in [
+        ("the wall", pick_by_ray("tube", &tube, [50.0, 50.0, 60.0], [1.0, 0.0, 0.0])),
+        ("the end", face("tube", face_at(&tube, UP, end), end)),
+        ("the seat", face("seat", face_at(&seat, UP, top), top)),
+    ] {
+        let s = saved("plug", &[], vec![("hole", vec![pick])], |s| s.face = "flat".into());
+        let why = build_weld(&s, &[("base", &base), ("tube", &tube), ("seat", &seat)]).err().unwrap_or_else(|| panic!("{what}: built"));
+        assert!(why.to_string().contains("fillet weld") && why.to_string().contains("tube's inside"), "{what}: {why}");
+    }
+    let round = |r: f64, z: [f64; 2]| solidcraft_kernel::cylinder([0.0, 0.0, z[0]].into(), UP.into(), r, z[1] - z[0]).unwrap();
+    let collar = solidcraft_kernel::boolean(&round(20.0, [0.0, 30.0]), &round(8.0, [-1.0, 31.0]), BoolOp::Cut).unwrap().unwrap();
+    let wall = pick_by_ray("collar", &collar, [7.0, 0.0, 15.0], [1.0, 0.0, 0.0]);
+    let base = block([-50.0, -50.0, -8.0], [50.0, 50.0, 0.0]);
+    for (high, want) in [(40.0, Some(840.0)), (30.0, Some(840.0)), (29.96, Some(841.44)), (28.0, None), (16.0, None)] {
+        let (what, post) = (format!("a collar 30 high, the post {high}"), round(6.0, [0.0, high]));
+        let parts = [("collar", &collar), ("post", &post), ("base", &base)];
+        if let Some(want) = want {
+            plug_built(&what, &parts, vec![wall.clone()], (1, std::f64::consts::PI * want), &[], 30.0);
+            continue;
+        }
+        let s = saved("plug", &[], vec![("hole", vec![wall.clone()])], |s| s.face = "flat".into());
+        let why = build_weld(&s, &parts).err().unwrap_or_else(|| panic!("{what}: built")).to_string();
+        assert!(why.contains("tube's inside"), "{what}: {why}");
+    }
+}
+
+/// W637: a slot 30 x 10 through 6 over two plates side by side, the right one 2 lower: the weld goes down to that one, but not
+/// through what lies on it there without a flat top, a mesh or a round bar: it ends over it, 1800 mm3, that gap of 2 told.
+#[test]
+fn a_slot_is_not_filled_down_through_what_lies_on_the_lower_plate_w637() {
+    use solidcraft_kernel::api::Vec3;
+    let top = block_less([-40.0, -30.0, 0.0], [40.0, 30.0, 6.0], [-15.0, -5.0, -1.0], [15.0, 5.0, 7.0]);
+    let (left, right) = (block([-40.0, -30.0, -8.0], [0.0, 30.0, 0.0]), block([0.0, -30.0, -10.0], [40.0, 30.0, -2.0]));
+    let corners = [Vec3::new(6.0, -2.0, -2.0), Vec3::new(10.0, -2.0, -2.0), Vec3::new(6.0, 2.0, -2.0), Vec3::new(6.0, -2.0, -0.5)];
+    let scan = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+    let bar = solidcraft_kernel::cylinder([8.0, -4.0, -1.2].into(), [0.0, 1.0, 0.0].into(), 0.75, 8.0).unwrap();
+    let wall = pick_by_ray("top", &top, [3.0, 0.0, 3.0], [0.0, 1.0, 0.0]);
+    for (what, lying) in [("a mesh", &scan), ("a round bar", &bar)] {
+        let parts = [("left", &left), ("right", &right), ("top", &top), ("lying", lying)];
+        let rest = plug_built(what, &parts, vec![wall.clone()], (1, 1800.0), &[2.0], 6.0);
+        assert!(rest.is_empty(), "{what}: {rest:?}");
+    }
+}
+
+/// W637: a pin on the underside of an upper plate, in the wider hole of the lower one, r 7 through 6 over r 11 through 10 on a base: the
+/// upper hole's wall and the lower's leave the pin r 1.2 out of the lower hole alike. 0.5 apart: 294 pi and (121 - 1.44) x 10 pi;
+/// touching, the two are not taken as one body with the pin in it: the upper hole alone, the lower told as left open.
+#[test]
+fn a_pin_of_a_plate_filled_already_is_left_out_of_the_next_one_w637() {
+    let round = |x: f64, r: f64, z: [f64; 2]| solidcraft_kernel::cylinder([x, 0.0, z[0]].into(), UP.into(), r, z[1] - z[0]).unwrap();
+    let made = |a: &Body, b: &Body, op: BoolOp| solidcraft_kernel::boolean(a, b, op).unwrap().unwrap();
+    let pi = std::f64::consts::PI;
+    let base = block([-40.0, -30.0, -10.0], [40.0, 30.0, 0.0]);
+    let lower = made(&block([-40.0, -30.0, 0.0], [40.0, 30.0, 10.0]), &round(0.0, 11.0, [-1.0, 11.0]), BoolOp::Cut);
+    for gap in [0.5, 0.0] {
+        let z = 10.0 + gap;
+        let upper = made(&block([-40.0, -30.0, z], [40.0, 30.0, z + 6.0]), &round(0.0, 7.0, [z - 1.0, z + 7.0]), BoolOp::Cut);
+        let upper = made(&upper, &round(9.0, 1.2, [0.0, z + 1.0]), BoolOp::Union);
+        let parts = [("base", &base), ("lower", &lower), ("upper", &upper)];
+        let wall = pick_by_ray("upper", &upper, [0.0, 0.0, z + 3.0], [1.0, 0.0, 0.0]);
+        let s = saved("plug", &[], vec![("hole", vec![wall])], |s| s.face = "flat".into());
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{gap} apart: {e}"));
+        let (v, want) = (volume_of(&got.bodies), pi * if gap > 0.0 { 294.0 + 1195.6 } else { 294.0 });
+        assert!((v - want).abs() < 1e-6 * want, "{gap} apart: {v} against {want}");
+        let open = got.notices.iter().any(|n| n.text().is_some_and(|t| t.contains("left open")));
+        assert_eq!(open, gap <= 0.0, "{gap} apart: {:?}", got.notices);
+    }
+}
+
+/// W637: a loose tab 20 x 6 on a base, 14 proud of the plate 6 thick that lies on that base: its weld is laid from above. By
+/// hand as round any tab there: convex 0.1 high 96.913317 mm3, its crest at 6.1; 2 deep 31.92, from the base up.
+#[test]
+fn a_weld_round_a_loose_tab_on_a_base_has_its_face_above_w637() {
+    let [plate, _] = tab_up_to(6.0);
+    let (tab, base) = (block([-10.0, -3.0, 0.0], [10.0, 3.0, 20.0]), block([-50.0, -40.0, -8.0], [50.0, 40.0, 0.0]));
+    let wall = face("plate", face_at(&plate, SLOT_WALLS[0].0, SLOT_WALLS[0].1), SLOT_WALLS[0].1);
+    for (look, size, want, high) in [("convex", ("h", 0.1), 96.913_317, 6.1), ("flat", ("s", 2.0), 31.92, 2.0)] {
+        let s = saved("plug", &[size], vec![("hole", vec![wall.clone()])], |s| s.face = look.into());
+        for parts in [[("plate", &plate), ("tab", &tab), ("base", &base)], [("base", &base), ("tab", &tab), ("plate", &plate)]] {
+            let beads = built(&s, &parts);
+            let ((lo, hi), v) = (span_of(&beads), volume_of(&beads));
+            assert!((v - want).abs() < 5e-3 && lo[2].abs() < 1e-3 && (hi[2] - high).abs() < 1e-3, "{look}: {v}, z {} to {}", lo[2], hi[2]);
+            let (at, up) = super::plug_mouth(&s, &parts).unwrap();
+            assert!((at[2] - 6.0).abs() < 1e-6 && up[2] > 0.999, "{look}: the symbol at {at:?}, {up:?}");
+        }
+    }
+}
+
+/// W637: a seat 0.2 clear in a tube's end, flush with it, means their gap by its top; under a cap plate, the seat clicked through
+/// the cap's vent, it does not.
+#[test]
+fn a_seat_seen_through_a_vent_does_not_mean_the_gap_under_the_cap_w637() {
+    let tube = block_less([0.0, 0.0, 0.0], [60.0, 60.0, 100.0], [4.0, 4.0, -1.0], [56.0, 56.0, 101.0]);
+    let seat = block([4.2, 4.2, 90.0], [55.8, 55.8, 100.0]);
+    let vent = solidcraft_kernel::cylinder([30.0, 30.0, 99.0].into(), UP.into(), 6.0, 7.0).unwrap();
+    let cap = solidcraft_kernel::boolean(&block([0.0, 0.0, 100.0], [60.0, 60.0, 105.0]), &vent, BoolOp::Cut).unwrap().unwrap();
+    let q = [31.0, 30.0, 100.0];
+    let pick = super::Picked { part: 0, index: face_at(&seat, UP, q), at: Some(q), edge: false };
+    let parts = [("seat", &seat), ("tube", &tube), ("cap", &cap)];
+    assert!(super::slots::slot_at_top(&parts[..2], &pick).is_some(), "open");
+    assert!(super::slots::slot_at_top(&parts, &pick).is_none(), "under the cap");
+}
+
+/// W637: a scanned post, a mesh, in a plate's hole over a base is told, not filled through.
+#[test]
+fn a_mesh_post_in_a_hole_over_a_base_is_told_w637() {
+    use solidcraft_kernel::api::Vec3;
+    let base = block([-50.0, -40.0, -8.0], [50.0, 40.0, 0.0]);
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 10.0], [-12.0, -12.0, -1.0], [12.0, 12.0, 11.0]);
+    let corners = [Vec3::new(-5.0, -5.0, 0.0), Vec3::new(5.0, -5.0, 0.0), Vec3::new(-5.0, 5.0, 0.0), Vec3::new(-5.0, -5.0, 9.0)];
+    let scan = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+    let wall = pick_by_ray("plate", &plate, [8.0, 0.0, 5.0], [1.0, 0.0, 0.0]);
+    let s = saved("plug", &[], vec![("hole", vec![wall])], |s| s.face = "flat".into());
+    let parts = [("plate", &plate), ("base", &base), ("scan", &scan)];
+    let why = build_weld(&s, &parts).err().expect("filled through the scan").to_string();
+    assert!(why.contains("another part stands in the hole"), "{why}");
+    assert!((volume_of(&built(&s, &parts[..2])) - 5760.0).abs() < 1e-3, "with no scan");
+}
+
+/// W637: two pins r 5, 30 apart in one slot 40.6 x 10.6 in a plate 6 thick, an edge weld with no width asked: the ring on each
+/// goes by its own gap, the widest to the plate 5.3 root 2 - 5 = 2.4953, melted 2 in on the pin and 2 out past it, r 3 to 9.4953:
+/// pi (90.1613 - 9) x 0.2 = 50.9952 mm3 flat, on both or on one. By the 20 between the two it was 28.6 wide.
+#[test]
+fn the_ring_on_each_of_two_pins_in_a_slot_goes_by_the_gap_to_the_plate_w637() {
+    let plate = block_less([-40.0, -20.0, 0.0], [40.0, 20.0, 6.0], [-20.3, -5.3, -1.0], [20.3, 5.3, 7.0]);
+    let pin = |x: f64| solidcraft_kernel::cylinder([x, 0.0, -30.0].into(), UP.into(), 5.0, 36.0).unwrap();
+    let (a, b) = (pin(-15.0), pin(15.0));
+    let parts = [("plate", &plate), ("a", &a), ("b", &b)];
+    let (on_a, on_b) = (rim_pick("a", &a, [-15.0, 5.0, 6.0]), rim_pick("b", &b, [15.0, 5.0, 6.0]));
+    for (what, picks, want) in [("both", vec![on_a.clone(), on_b], 2), ("one", vec![on_a], 1)] {
+        let beads = built(&saved("edge", &[], vec![("line", picks)], |s| s.face = "flat".into()), &parts);
+        let v = volume_of(&beads);
+        assert!(beads.len() == want && (v - 50.9952 * want as f64).abs() < 1e-2, "{what}: {} rings, {v}", beads.len());
+    }
+}
+
+/// W521: a slot 20.6 x 6.6 whose end is 8 off the edge of a plate 10 thick, a tab flush in it: that outer edge clicked alone
+/// is none of the slot's, its own rim there is.
+#[test]
+fn a_plate_s_outer_edge_does_not_mean_a_slot_near_it_w521() {
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 10.0], [21.4, -3.3, -1.0], [42.0, 3.3, 11.0]);
+    let tab = block([21.7, -3.0, -30.0], [41.7, 3.0, 10.0]);
+    let parts = [("plate", &plate), ("tab", &tab)];
+    for (x, means) in [(50.0, false), (42.0, true)] {
+        let (index, _) = plate.nearest_edge([x, 0.0, 10.0].into(), 1e-6).unwrap().unwrap();
+        let pick = super::Picked { part: 0, index, at: Some([x, 0.0, 10.0]), edge: true };
+        assert_eq!(super::let_in::between_walls(&parts, &[pick]).is_some(), means, "the edge at x {x}");
+    }
+}
+
+/// W521: a hole that opens into a hollow behind it is filled and no more than it. A seat 40 x 40 x 10 in a tube 60 x 60 x 4,
+/// its top 3 under the tube's end, clicked through the vent hole r 6 of the cap plate, 5 thick: the vent, 565.487 mm3, 3 over
+/// the seat; so too with a post right through the tube. Not the tube's bore round it, 1,336,000 mm3. A post 16 x 16 up through
+/// the 20 x 20 drain of a tray, its floor 5 thick and its walls 50 high: (400 - 256) x 5 = 720 mm3, up to the floor and
+/// not to the tray's rim.
+#[test]
+fn a_hole_before_a_hollow_is_filled_alone_w521() {
+    let tube = block_less([0.0, 0.0, 0.0], [60.0, 60.0, 500.0], [4.0, 4.0, -1.0], [56.0, 56.0, 501.0]);
+    let vent = solidcraft_kernel::cylinder([30.0, 30.0, 499.0].into(), UP.into(), 6.0, 7.0).unwrap();
+    let cap = solidcraft_kernel::boolean(&block([0.0, 0.0, 500.0], [60.0, 60.0, 505.0]), &vent, BoolOp::Cut).unwrap().unwrap();
+    for low in [487.0, -100.0] {
+        let seat = block([10.0, 10.0, low], [50.0, 50.0, 497.0]);
+        let q = [30.0, 30.0, 497.0];
+        let parts = [("tube", &tube), ("seat", &seat), ("cap", &cap)];
+        let on_seat = vec![face("seat", face_at(&seat, UP, q), q)];
+        plug_built(&format!("a seat from {low}"), &parts, on_seat, (1, std::f64::consts::PI * 180.0), &[3.0], 505.0);
+    }
+    let tray = block_less([0.0, 0.0, 0.0], [200.0, 200.0, 50.0], [5.0, 5.0, 5.0], [195.0, 195.0, 51.0]);
+    let tray = solidcraft_kernel::boolean(&tray, &block([50.0, 50.0, -1.0], [70.0, 70.0, 6.0]), BoolOp::Cut).unwrap().unwrap();
+    for top in [5.0, 30.0] {
+        let post = block([52.0, 52.0, -40.0], [68.0, 68.0, top]);
+        let wall = pick_by_ray("tray", &tray, [51.0, 51.0, 2.5], [-1.0, 0.0, 0.0]);
+        plug_built(&format!("a post up to {top}"), &[("tray", &tray), ("post", &post)], vec![wall], (1, 720.0), &[], 5.0);
+    }
+}
+
+/// W521: a loose post 10 x 10 in the slots of two plates 10 thick on a base, 20 x 20 in the lower and 24 x 24 in the upper. It
+/// stands 6 high in the lower: the upper wall clicked fills both slots round it, 4000 + 5760 - 600 = 9160 mm3, the lower
+/// wall its own slot, 4000 - 600 = 3400. Both slots 20 x 20, the plates 1 apart and the post hung in the upper alone, from 1
+/// over its underside: the lower wall clicked fills both, 4000 - 900 = 3100 and 4000 mm3.
+#[test]
+fn a_loose_post_in_a_stack_is_filled_round_in_whichever_plate_it_is_w521() {
+    let plate = |z: f64, half: f64| block_less([-50.0, -40.0, z], [50.0, 40.0, z + 10.0], [-half, -half, z - 1.0], [half, half, z + 11.0]);
+    let base = block([-50.0, -40.0, -8.0], [50.0, 40.0, 0.0]);
+    let on = |name: &str, body: &Body, q: [f64; 3]| vec![face(name, face_at(body, [1.0, 0.0, 0.0], q), q)];
+    let (lower, upper) = (plate(0.0, 10.0), plate(10.0, 12.0));
+    let post = block([-5.0, -5.0, 0.0], [5.0, 5.0, 6.0]);
+    let by = [
+        ("the upper wall", on("upper", &upper, [12.0, 1.0, 15.0]), 9160.0, 20.0),
+        ("the lower wall", on("lower", &lower, [10.0, 1.0, 5.0]), 3400.0, 10.0),
+    ];
+    for (what, pick, want, top) in by {
+        for parts in [
+            [("base", &base), ("lower", &lower), ("upper", &upper), ("post", &post)],
+            [("post", &post), ("upper", &upper), ("lower", &lower), ("base", &base)],
+        ] {
+            plug_built(&format!("{what}, {} first", parts[0].0), &parts, pick.clone(), (1, want), &[], top);
+        }
+    }
+    let (upper, post) = (plate(11.0, 10.0), block([-5.0, -5.0, 12.0], [5.0, 5.0, 30.0]));
+    let parts = [("base", &base), ("lower", &lower), ("upper", &upper), ("post", &post)];
+    plug_built("a post hung in the upper plate", &parts, on("lower", &lower, [10.0, 1.0, 5.0]), (2, 7100.0), &[1.0], 21.0);
+}
+
+/// W570: a plate 100 x 80 x 6 on z = 0 with a slot 20.6 x 6.6, and a tab 20 x 6 up through it to `top`: the gap round
+/// it is 15.96 mm2, 95.76 mm3 through the plate.
+fn tab_up_to(top: f64) -> [Body; 2] {
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0], [-10.3, -3.3, -1.0], [10.3, 3.3, 7.0]);
+    [plate, block([-10.0, -3.0, -20.0], [10.0, 3.0, top])]
+}
+
+fn rim_pick(name: &str, body: &Body, p: [f64; 3]) -> WeldPick {
+    edge_pick(name, body.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p)
+}
+
+/// The weld type a click on `picks` proposes.
+fn proposed(parts: &[(&str, &Body)], picks: &[WeldPick]) -> Option<&'static str> {
+    let told: Vec<(&str, usize, bool, [f64; 3])> =
+        picks.iter().map(|p| (p.body.as_deref().unwrap(), p.index.unwrap(), p.edge.is_some(), p.edge.or(p.face).unwrap())).collect();
+    super::weld_type_for(parts, &told)
+}
+
+/// The slot's four walls of [`tab_up_to`], each as its normal's way and a point of it.
+const SLOT_WALLS: [([f64; 3], [f64; 3]); 4] = [
+    ([1.0, 0.0, 0.0], [10.3, 1.0, 3.0]),
+    ([1.0, 0.0, 0.0], [-10.3, 1.0, 3.0]),
+    ([0.0, 1.0, 0.0], [4.0, 3.3, 3.0]),
+    ([0.0, 1.0, 0.0], [4.0, -3.3, 3.0]),
+];
+
+/// W570: a tab 2 below the plate's top is one plug weld, the gap's 95.76 mm3 and 20 x 6 x 2 over the tab, whatever is
+/// clicked, its symbol at the slot's middle on top; one 3 proud is 95.76 by the slot's walls and edges.
+#[test]
+fn a_tab_below_or_above_the_top_is_plugged_round_whatever_is_clicked_w570() {
+    let mut cases = crate::weld_motion_tests::Cases::default();
+    for (top, want) in [(4.0, 335.76), (9.0, 95.76)] {
+        let [plate, tab] = tab_up_to(top);
+        let parts = [("plate", &plate), ("tab", &tab)];
+        let walls = SLOT_WALLS.map(|(n, p)| face("plate", face_at(&plate, n, p), p));
+        let rims = [[10.3, 1.0, 6.0], [4.0, -3.3, 6.0], [4.0, 3.3, 0.0]].map(|p| rim_pick("plate", &plate, p));
+        let on_tab = face("tab", face_at(&tab, UP, [4.0, 1.0, top]), [4.0, 1.0, top]);
+        let on_plate = face("plate", face_at(&plate, UP, [30.0, 8.0, 6.0]), [30.0, 8.0, 6.0]);
+        let mut rows = vec![
+            ("a wall, the tab's top".to_owned(), vec![walls[0].clone(), on_tab.clone()], false),
+            ("the tab's top, a wall".to_owned(), vec![on_tab.clone(), walls[2].clone()], false),
+            ("two walls".to_owned(), walls[..2].to_vec(), false),
+        ];
+        if top < 6.0 {
+            rows.push(("the plate's top, the tab's".to_owned(), vec![on_plate.clone(), on_tab.clone()], true));
+            rows.push(("the tab's top, the plate's".to_owned(), vec![on_tab.clone(), on_plate], true));
+            rows.push(("the tab's top alone".to_owned(), vec![on_tab], false));
+        }
+        rows.extend(walls.into_iter().enumerate().map(|(k, pick)| (format!("wall {k}"), vec![pick], true)));
+        rows.extend(rims.into_iter().enumerate().map(|(k, pick)| (format!("slot edge {k}"), vec![pick], false)));
+        for (what, picks, proposes) in rows {
+            let what = format!("the tab up to {top}, {what}");
+            cases.case(&what, || {
+                assert!(!proposes || proposed(&parts, &picks) == Some("plug"), "proposed: {:?}", proposed(&parts, &picks));
+                plug_built(&what, &parts, picks, (1, want), &[], 6.0);
+            });
+        }
+    }
+    cases.done();
+}
+
+/// W570: every face and depth of the butt, edge and plug weld round a flush tab. By hand: the gap is 95.76 mm3
+/// through the 6 mm plate, 31.92 2 deep. A cap is as wide as the gap and the plate, 6.3, so 3 past the slot, a quarter as
+/// high where none is asked; blended toes run on by their overlap; the plate's 6 below any cap is the fill alone. Between
+/// the walls a convex face goes 53.2 round the tab: 0.1 high 1.153317 mm3, half a circle over the 0.3 gap, 0.15 high,
+/// 1.880243 mm3. An edge weld 3 wide goes 1.35 past the gap: flat, (23.3 x 9.3 - 17.3 x 3.3) x 0.2 = 31.92 mm3.
+#[test]
+fn every_face_and_depth_round_a_flush_tab_w570() {
+    type Edit = fn(&mut WeldSettings);
+    type Sizes = &'static [(&'static str, f64)];
+    // the weld, its sizes, its face, the volume where it is worked out, how far it goes in z and in x
+    type Row = (&'static str, Sizes, &'static str, Edit, Option<f64>, [f64; 2], f64);
+    let [plate, tab] = tab_up_to(6.0);
+    let parts = [("plate", &plate), ("tab", &tab)];
+    let (p, q) = ([25.0, 8.0, 6.0], [4.0, 1.0, 6.0]);
+    let tops = vec![face("plate", face_at(&plate, UP, p), p), face("tab", face_at(&tab, UP, q), q)];
+    let wall = vec![face("plate", face_at(&plate, SLOT_WALLS[0].0, SLOT_WALLS[0].1), SLOT_WALLS[0].1)];
+    let flat: Edit = |s| s.face = "flat".into();
+    let convex: Edit = |s| s.face = "convex".into();
+    let partly_flat: Edit = |s| (s.face, s.penetration) = ("flat".into(), "partial".into());
+    let partly_convex: Edit = |s| (s.face, s.penetration) = ("convex".into(), "partial".into());
+    let blended: Edit = |s| (s.face, s.blend_toes) = ("convex".into(), true);
+    let blended_short: Edit = |s| (s.face, s.blend_toes, s.overlap) = ("convex".into(), true, Some(0.5));
+    let standard: Edit = |s| s.face = "standard".into();
+    let rows: [Row; 19] = [
+        ("butt", &[("h", 1.0)], "flat", flat, Some(95.76), [0.0, 6.0], 10.3),
+        ("butt", &[("h", 1.0)], "no finish given", standard, None, [0.0, 7.575], 13.3),
+        ("butt", &[("h", 1.0)], "convex", convex, None, [0.0, 7.0], 13.3),
+        ("butt", &[("h", 0.5)], "convex", convex, None, [0.0, 6.5], 13.3),
+        ("butt", &[("h", 1.0)], "blended", blended, None, [0.0, 7.0], 15.3),
+        ("butt", &[("h", 1.0)], "blended, 0.5 out", blended_short, None, [0.0, 7.0], 13.8),
+        ("butt", &[("h", 1.0), ("s", 2.0)], "flat, partial", partly_flat, Some(31.92), [0.0, 2.0], 10.3),
+        ("butt", &[("h", 1.0), ("s", 6.0)], "flat, partial to the top", partly_flat, Some(95.76), [0.0, 6.0], 10.3),
+        ("butt", &[("h", 0.1), ("s", 2.0)], "convex, partial", partly_convex, Some(33.073_317), [0.0, 2.1], 10.3),
+        ("butt", &[("h", 1.0), ("s", 2.0)], "convex, partial, too high", partly_convex, Some(33.800_243), [0.0, 2.15], 10.3),
+        ("edge", &[("w", 3.0)], "flat", flat, Some(31.92), [6.0, 6.2], 11.65),
+        ("edge", &[("w", 3.0)], "convex", convex, None, [6.0, 6.75], 11.65),
+        ("edge", &[("w", 3.0), ("h", 0.5)], "convex", convex, None, [6.0, 6.5], 11.65),
+        ("plug", &[], "flat", flat, Some(95.76), [0.0, 6.0], 10.3),
+        ("plug", &[("s", 2.0)], "flat", flat, Some(31.92), [0.0, 2.0], 10.3),
+        ("plug", &[("s", 9.0)], "flat, past the top", flat, Some(95.76), [0.0, 6.0], 10.3),
+        ("plug", &[("h", 0.1)], "convex", convex, Some(96.913_317), [0.0, 6.1], 10.3),
+        ("plug", &[("h", 0.1), ("s", 2.0)], "convex", convex, Some(33.073_317), [0.0, 2.1], 10.3),
+        ("plug", &[("h", 1.0)], "convex, too high", convex, Some(97.640_243), [0.0, 6.15], 10.3),
+    ];
+    let group = |kind: &str| match kind {
+        "butt" => ("groove", tops.clone()),
+        "edge" => ("line", tops.clone()),
+        _ => ("hole", wall.clone()),
+    };
+    let mut cases = crate::weld_motion_tests::Cases::default();
+    for (kind, size, look, edit, want, z, x) in rows {
+        cases.case(&format!("{kind}, {look}, {size:?}"), || {
+            let got = build_weld(&saved(kind, size, vec![group(kind)], edit), &parts).unwrap_or_else(|e| panic!("refused: {e}"));
+            let ((lo, hi), v) = (span_of(&got.bodies), volume_of(&got.bodies));
+            assert_eq!(got.bodies.len(), 1, "bodies");
+            assert_eq!(got.bodies[0].lumps().unwrap().len(), 1, "pieces");
+            assert!((lo[2] - z[0]).abs() < 1e-3 && (hi[2] - z[1]).abs() < 1e-3, "z {} to {}, not {z:?}", lo[2], hi[2]);
+            assert!((lo[0] + x).abs() < 1e-3 && (hi[0] - x).abs() < 1e-3, "x {} to {}, not {x} each way", lo[0], hi[0]);
+            assert!(want.is_none_or(|want| (v - want).abs() < 5e-3), "{v} against {want:?}");
+            if kind == "butt" && want.is_none() {
+                let below = solidcraft_kernel::boolean(&got.bodies[0], &block([-50.0, -40.0, -1.0], [50.0, 40.0, 6.0]), BoolOp::Intersect);
+                let below = below.unwrap().unwrap().volume_at(1e-9).unwrap();
+                assert!((below - 95.76).abs() < 1e-3 && v > below + 1.0, "{below} in the slot, {v} in all");
+            }
+            let lowered = got.notices.iter().any(|n| matches!(n, WeldNotice::FaceHeightReduced { height, .. } if (height - 0.15).abs() < 1e-6));
+            assert_eq!(lowered, look.contains("too high"), "{:?}", got.notices);
+        });
+    }
+    let concave = |kind: &str| build_weld(&saved(kind, &[("h", 0.1)], vec![group(kind)], |s| s.face = "concave".into()), &parts).map(|b| b.notices);
+    cases.case("butt, concave", || {
+        let why = concave("butt").unwrap_err();
+        assert!(matches!(why, WeldBuildRefusal::WrongJoint(_)) && why.to_string().contains("concave"), "{why}");
+    });
+    cases.case("plug, concave", || {
+        use crate::weld_plug::PlugRefusal;
+        let why = concave("plug").unwrap_err();
+        let of_the_ring = matches!(why, WeldBuildRefusal::Plug(PlugRefusal::Dome(solidcraft_kernel::DomeRefusal::Holes)));
+        assert!(of_the_ring, "{why}");
+    });
+    // the tab 2 below the top: the face is over the whole slot, 335.76 mm3 flat, 15.96 x 5 + 120 = 199.8 5 deep
+    let [plate, tab] = tab_up_to(4.0);
+    let parts = [("plate", &plate), ("tab", &tab)];
+    let concave: Edit = |s| s.face = "concave".into();
+    let rows: [(&str, Sizes, Edit, [f64; 2], f64); 4] = [
+        ("flat", &[], flat, [335.76, 335.77], 6.0),
+        ("flat, 5 deep", &[("s", 5.0)], flat, [199.8, 199.81], 5.0),
+        ("convex", &[("h", 1.0)], convex, [336.0, 335.76 + 20.6 * 6.6], 7.0),
+        ("concave", &[("h", 1.0)], concave, [335.76 - 20.6 * 6.6, 335.0], 6.0),
+    ];
+    for (look, size, edit, [least, most], top) in rows {
+        cases.case(&format!("plug over a tab 2 below the top, {look}"), || {
+            let beads = built(&saved("plug", size, vec![group("plug")], edit), &parts);
+            let ((lo, hi), v) = (span_of(&beads), volume_of(&beads));
+            assert!(beads.len() == 1 && v > least - 1e-3 && v < most, "{v} in {} bodies", beads.len());
+            assert!(near2([lo[2], hi[2]], [0.0, top]), "z {} to {}", lo[2], hi[2]);
+        });
+    }
+    cases.done();
+}
+
+/// W570: two and three tabs in one slot are one butt weld round them all, whichever is clicked: (40.6 x 6.6 -
+/// 2 x 90) x 6 = 527.76 mm3 and (60.6 x 6.6 - 3 x 90) x 6 = 779.76, three separate tabs or one comb. Two slots with a tab
+/// each are two. Of two plates on each other with the tab up through both, the upper gap is filled, and by the plug
+/// weld too where the lower plate's slot is wider. Beside a slot with a tab, one with a base under it stays a plug
+/// on that base: 815.76 mm3, told how far under it the base lies. A post by a tray's wall, off its drain, is no plug.
+#[test]
+fn several_tabs_several_plates_and_a_part_under_the_hole_w570() {
+    let cut = |plate: &Body, tool: &Body| solidcraft_kernel::boolean(plate, tool, BoolOp::Cut).unwrap().unwrap();
+    let tab = |x: f64, z: f64| block([x - 7.5, -3.0, z], [x + 7.5, 3.0, 6.0]);
+    let butt = |parts: &[(&str, &Body)], picks: Vec<WeldPick>, count: usize, want: f64| {
+        let beads = built(&saved("butt", &[], vec![("groove", picks)], |s| s.face = "flat".into()), parts);
+        let v = volume_of(&beads);
+        assert!(beads.len() == count && (v - want).abs() < 1e-3, "{v} in {} bodies, not {want} in {count}", beads.len());
+        let (lo, hi) = span_of(&beads);
+        assert!(near2([lo[2], hi[2]], [0.0, 6.0]), "z {} to {}", lo[2], hi[2]);
+    };
+    let mut cases = crate::weld_motion_tests::Cases::default();
+
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0], [-20.3, -3.3, -1.0], [20.3, 3.3, 7.0]);
+    let (a, b) = (tab(-12.5, -20.0), tab(12.5, -20.0));
+    let parts = [("plate", &plate), ("a", &a), ("b", &b)];
+    let top = |name: &str, body: &Body, p: [f64; 3]| face(name, face_at(body, UP, p), p);
+    let on_plate = top("plate", &plate, [0.0, 10.0, 6.0]);
+    let (on_a, on_b) = (top("a", &a, [-12.5, 0.0, 6.0]), top("b", &b, [12.5, 0.0, 6.0]));
+    cases.case("two tabs, one's edge", || butt(&parts, vec![rim_pick("a", &a, [-12.5, 3.0, 6.0])], 1, 527.76));
+    cases.case("two tabs, the slot's edge", || butt(&parts, vec![rim_pick("plate", &plate, [-12.5, 3.3, 6.0])], 1, 527.76));
+    cases.case("two tabs, both tops, the plate's", || butt(&parts, vec![on_a.clone(), on_b.clone(), on_plate.clone()], 1, 527.76));
+    cases.case("two tabs, the plate's top, one's", || butt(&parts, vec![on_plate, on_b], 1, 527.76));
+
+    let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0], [-30.3, -3.3, -1.0], [30.3, 3.3, 7.0]);
+    let tabs = [-22.5, 0.0, 22.5].map(|x| tab(x, -20.0));
+    let names = ["a", "b", "c"];
+    let parts: Vec<(&str, &Body)> = [("plate", &plate)].into_iter().chain(names.into_iter().zip(&tabs)).collect();
+    let edges: Vec<WeldPick> = names.into_iter().zip(&tabs).zip([-22.5, 0.0, 22.5]).map(|((n, b), x)| rim_pick(n, b, [x, 3.0, 6.0])).collect();
+    cases.case("three tabs, the middle one's edge", || butt(&parts, vec![edges[1].clone()], 1, 779.76));
+    cases.case("three tabs, an edge of each", || butt(&parts, edges.clone(), 1, 779.76));
+    cases.case("a comb of three tabs", || {
+        let comb = tabs.iter().fold(block([-30.0, -3.0, -40.0], [30.0, 3.0, -10.0]), |comb, tab| {
+            solidcraft_kernel::boolean(&comb, tab, BoolOp::Union).unwrap().unwrap()
+        });
+        butt(&[("plate", &plate), ("comb", &comb)], vec![rim_pick("comb", &comb, [0.0, 3.0, 6.0])], 1, 779.76);
+    });
+
+    let two = [-20.0, 20.0]
+        .iter()
+        .fold(block([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0]), |plate, y| cut(&plate, &block([-10.3, y - 3.3, -1.0], [10.3, y + 3.3, 7.0])));
+    let far = |y: f64, z: [f64; 2]| block([-10.0, y - 3.0, z[0]], [10.0, y + 3.0, z[1]]);
+    let (a, b) = (far(-20.0, [-20.0, 6.0]), far(20.0, [-20.0, 6.0]));
+    cases.case("two slots with a tab each", || {
+        let picks = vec![rim_pick("a", &a, [0.0, -17.0, 6.0]), rim_pick("b", &b, [0.0, 23.0, 6.0])];
+        butt(&[("plate", &two), ("a", &a), ("b", &b)], picks, 2, 191.52);
+    });
+    for (what, under, gaps) in [("touching", 0.0, vec![]), ("1.5 under it", -1.5, vec![1.5])] {
+        cases.case(&format!("a tab in one slot, a base {what} the other"), || {
+            let base = block([-30.0, 10.0, under - 5.0], [30.0, 30.0, under]);
+            let q = [10.3, 20.0, 3.0];
+            let wall = vec![face("plate", face_at(&two, [1.0, 0.0, 0.0], q), q)];
+            plug_built(what, &[("plate", &two), ("a", &a), ("base", &base)], wall, (1, 815.76), &gaps, 6.0);
+        });
+    }
+
+    let [upper, tab] = tab_up_to(6.0);
+    let lower = |x: f64, y: f64| block_less([-50.0, -40.0, -10.0], [50.0, 40.0, 0.0], [-x, -y, -11.0], [x, y, 1.0]);
+    for (what, [x, y]) in [("as wide", [10.3, 3.3]), ("wider", [12.0, 5.0])] {
+        cases.case(&format!("two plates, the lower slot {what}"), || {
+            let lower = lower(x, y);
+            butt(&[("upper", &upper), ("lower", &lower), ("tab", &tab)], vec![rim_pick("upper", &upper, [4.0, 3.3, 6.0])], 1, 95.76);
+        });
+    }
+    cases.case("two plates, a plug in the upper one", || {
+        let lower = lower(12.0, 5.0);
+        let q = [10.3, 1.0, 3.0];
+        let wall = vec![face("upper", face_at(&upper, [1.0, 0.0, 0.0], q), q)];
+        plug_built("the upper plate", &[("upper", &upper), ("lower", &lower), ("tab", &tab)], wall, (1, 95.76), &[], 6.0);
+    });
+
+    cases.case("a post by a tray's wall, off its drain", || {
+        let tray = block_less([0.0, 0.0, 0.0], [200.0, 200.0, 50.0], [5.0, 5.0, 5.0], [195.0, 195.0, 51.0]);
+        let tray = cut(&tray, &block([50.0, 50.0, -1.0], [70.0, 70.0, 6.0]));
+        let post = block([10.0, 100.0, 5.0], [50.0, 140.0, 30.0]);
+        let wall = pick_by_ray("tray", &tray, [7.0, 120.0, 20.0], [-1.0, 0.0, 0.0]);
+        let parts = [("tray", &tray), ("post", &post)];
+        assert_ne!(proposed(&parts, std::slice::from_ref(&wall)), Some("plug"));
+        let why = build_weld(&saved("plug", &[], vec![("hole", vec![wall])], |s| s.face = "flat".into()), &parts).err();
+        let why = why.expect("a plug by the tray's wall").to_string();
+        assert!(why.contains("no hole"), "{why}");
+        // (with the post in the drain that hole is a plug's, and proposed)
+        let post = block([52.0, 52.0, -40.0], [68.0, 68.0, 30.0]);
+        let wall = pick_by_ray("tray", &tray, [51.0, 51.0, 2.5], [-1.0, 0.0, 0.0]);
+        assert_eq!(proposed(&[("tray", &tray), ("post", &post)], &[wall]), Some("plug"));
+    });
+    cases.done();
+}
+
+/// W570: From/To and intermittent lengths run round the slot: its rim is 2 (20.6 + 6.6) = 54.4 long.
+#[test]
+fn from_to_and_lengths_follow_a_butt_weld_round_a_flush_tab_w570() {
+    let [plate, tab] = tab_up_to(6.0);
+    let parts = [("plate", &plate), ("tab", &tab)];
+    let pick = rim_pick("plate", &plate, [4.0, 3.3, 6.0]);
+    let mut cases = crate::weld_motion_tests::Cases::default();
+    cases.case("flat", || {
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![pick.clone()])], |s| s.face = "flat".into());
+        lengths_follow("flat", &s, &parts, Some(54.4), [0.12, 4.0]);
+    });
+    cases.case("flat, 2 deep", || {
+        let edit = |s: &mut WeldSettings| (s.face, s.penetration) = ("flat".into(), "partial".into());
+        let s = saved("butt", &[("h", 1.0), ("s", 2.0)], vec![("groove", vec![pick.clone()])], edit);
+        lengths_follow("flat, 2 deep", &s, &parts, Some(54.4), [0.12, 4.0]);
+    });
+    // (the cap goes 3 past the slot, so round a corner farther than the fill)
+    cases.case("convex", || {
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![pick.clone()])], |s| s.face = "convex".into());
+        lengths_follow("convex", &s, &parts, Some(54.4), [0.15, 8.0]);
+    });
+    cases.done();
+}
+
+/// W570: welds round a part standing in a hole that were wrong. A tab on a base,
+/// the plate over both, is filled round: 95.76 mm3, not the slot with the tab in it; two tabs 2 below the top in one slot
+/// are both left out, 40.6 x 6.6 x 6 - 2 x 90 x 4 = 887.76; a pipe r 10, bore r 8, in a hole r 10.5 is not filled inside,
+/// 10.25 pi x 6 = 193.208; the lower of two plates, its slot 24 x 10 under one of 20.6 x 6.6, is filled round the tab when
+/// its own wall is clicked, (240 - 120) x 10 = 1200; a flush tab only 0.05 clear is one butt weld by its slot's long
+/// wall too, (20.1 x 6.1 - 120) x 6 = 15.66.
+#[test]
+fn a_tab_on_a_base_two_tabs_a_pipe_and_a_tight_slot_w570() {
+    let mut cases = crate::weld_motion_tests::Cases::default();
+    let [plate, tab] = tab_up_to(6.0);
+    let on = |name: &str, body: &Body, q: [f64; 3]| vec![face(name, face_at(body, [1.0, 0.0, 0.0], q), q)];
+    cases.case("a tab standing on a base", || {
+        let (base, tab) = (block([-50.0, -40.0, -8.0], [50.0, 40.0, 0.0]), block([-10.0, -3.0, 0.0], [10.0, 3.0, 6.0]));
+        let wall = on("plate", &plate, [10.3, 1.0, 3.0]);
+        plug_built("on a base", &[("plate", &plate), ("base", &base), ("tab", &tab)], wall, (1, 95.76), &[], 6.0);
+    });
+    cases.case("two tabs below the top", || {
+        let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0], [-20.3, -3.3, -1.0], [20.3, 3.3, 7.0]);
+        let (a, b) = (block([-20.0, -3.0, -20.0], [-5.0, 3.0, 4.0]), block([5.0, -3.0, -20.0], [20.0, 3.0, 4.0]));
+        let wall = on("plate", &plate, [20.3, 1.0, 3.0]);
+        plug_built("two tabs", &[("plate", &plate), ("a", &a), ("b", &b)], wall, (1, 887.76), &[], 6.0);
+    });
+    cases.case("a pipe", || {
+        let round = |r: f64, z: [f64; 2]| solidcraft_kernel::cylinder([0.0, 0.0, z[0]].into(), UP.into(), r, z[1] - z[0]).unwrap();
+        let less = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+        let plate = less(&block([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0]), &round(10.5, [-1.0, 7.0]));
+        let pipe = less(&round(10.0, [-20.0, 6.0]), &round(8.0, [-21.0, 7.0]));
+        let wall = pick_by_ray("plate", &plate, [0.0, 0.0, 3.0], [1.0, 0.0, 0.0]);
+        plug_built("a pipe", &[("plate", &plate), ("pipe", &pipe)], vec![wall], (1, std::f64::consts::PI * 61.5), &[], 6.0);
+    });
+    cases.case("the lower of two plates", || {
+        let lower = block_less([-50.0, -40.0, -10.0], [50.0, 40.0, 0.0], [-12.0, -5.0, -11.0], [12.0, 5.0, 1.0]);
+        let wall = on("lower", &lower, [12.0, 1.0, -5.0]);
+        plug_built("the lower plate", &[("upper", &plate), ("lower", &lower), ("tab", &tab)], wall, (1, 1200.0), &[], 0.0);
+    });
+    cases.case("0.05 clear, by the slot's long wall", || {
+        let plate = block_less([-50.0, -40.0, 0.0], [50.0, 40.0, 6.0], [-10.05, -3.05, -1.0], [10.05, 3.05, 7.0]);
+        let q = [4.0, 3.05, 3.0];
+        let wall = vec![face("plate", face_at(&plate, [0.0, 1.0, 0.0], q), q)];
+        let s = saved("butt", &[], vec![("groove", wall)], |s| s.face = "flat".into());
+        let v = volume_of(&built(&s, &[("plate", &plate), ("tab", &tab)]));
+        assert!((v - 15.66).abs() < 1e-3, "{v}");
+    });
+    cases.done();
+}
+
+/// B7-5: three plugs in three slots, whichever way they are picked (the three strips; a shoulder under the
+/// plate is B7-7).
+#[test]
+fn every_tab_s_slot_picked_is_plugged_w418() {
+    let (plate, tabs) = three_tabs(0.2, false);
+    let parts: Vec<(&str, &Body)> = [("plate", &plate)].into_iter().chain(tabs.iter().map(|(n, b)| (*n, b))).collect();
+    for (what, picks) in three_tab_picks(&plate, &tabs, 0.2).into_iter().filter(|(what, _)| *what != "tab rims") {
+        let s = saved("plug", &[], vec![("hole", picks)], |s| s.face = "flat".into());
+        let beads = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{what}: {e}")).bodies;
+        let v = volume_of(&beads);
+        assert!(beads.len() == 3 && (v - 80.64).abs() < 1e-3, "{what}: {} plugs, {v}", beads.len());
+    }
+}
+
+/// B37-11: one tab's top clicked alone is the cap round it, not one side of four, and only round it; tabs
+/// that fill their slots are found too, clicked off their middle (1.2 wide with no gap, 0.6 each way: 0.2 x
+/// (21.2 x 3.2 - 18.8 x 0.8) = 10.56 mm3). An edge that is no tab's, picked with a rim, is told.
+#[test]
+fn a_tab_s_top_alone_is_capped_all_round_w418() {
+    for (clear, want) in [(0.2, 10.752), (0.0, 10.56)] {
+        for one_sheet in [true, false] {
+            let (plate, tabs) = three_tabs(clear, one_sheet);
+            let parts: Vec<(&str, &Body)> = [("plate", &plate)].into_iter().chain(tabs.iter().map(|(n, b)| (*n, b))).collect();
+            let (name, tab) = &tabs[0];
+            let q = [-40.5, 0.0, 3.0];
+            let s = saved("edge", &[("w", 1.2)], vec![("area", vec![face(name, face_at(tab, UP, q), q)])], |s| s.face = "flat".into());
+            let beads = built(&s, &parts);
+            let (lo, hi) = span_of(&beads);
+            let v = volume_of(&beads);
+            assert_eq!(beads.len(), 1, "clear {clear}, one sheet {one_sheet}");
+            assert!((v - want).abs() < 1e-3 * want, "clear {clear}, one sheet {one_sheet}: {v} against {want}");
+            assert!(lo[0] < -60.0 && hi[0] > -40.0 && hi[0] < -30.0, "round the first tab: {lo:?} {hi:?}");
+        }
+    }
+    let (plate, tabs) = three_tabs(0.2, false);
+    let parts: Vec<(&str, &Body)> = [("plate", &plate)].into_iter().chain(tabs.iter().map(|(n, b)| (*n, b))).collect();
+    let edge = |p: [f64; 3]| edge_pick("plate", plate.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p);
+    let picks = vec![edge([0.0, 1.2, 3.0]), edge([90.0, 0.0, 3.0])];
+    let s = saved("butt", &[], vec![("groove", picks)], |s| s.face = "flat".into());
+    let got = build_weld(&s, &parts).unwrap();
+    assert_eq!(got.bodies.len(), 1);
+    assert!(got.notices.contains(&WeldNotice::PicksSkipped { count: 1 }), "{:?}", got.notices);
+}
+
+/// B7-U4, B7-U5: round a flush tab 20 x 2 in its slot, 0.2 clear in a plate 3 thick: blended toes run out 2
+/// past a convex cap's 1.5, over the plate too, 1 high; a concave face is refused.
+#[test]
+fn a_butt_weld_round_a_flush_tab_takes_blended_toes_and_no_hollow_w451() {
+    let (plate, tabs) = three_tabs(0.2, false);
+    let (name, tab) = &tabs[1];
+    let rim = plate.nearest_edge([0.0, 1.2, 3.0].into(), 1e-3).unwrap().unwrap().0;
+    let weld = |kind: &str, blended: bool| {
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![edge_pick("plate", rim, [0.0, 1.2, 3.0])])], |s| {
+            (s.face, s.blend_toes) = (kind.into(), blended);
+        });
+        build_weld(&s, &[("plate", &plate), (*name, tab)])
+    };
+    for (blended, reach) in [(false, 11.7), (true, 13.7)] {
+        let got = weld("convex", blended).unwrap_or_else(|e| panic!("blended {blended}: {e}"));
+        assert_eq!(got.bodies.len(), 1, "blended {blended}");
+        let (lo, hi) = span_of(&got.bodies);
+        assert!((hi[0] - reach).abs() < 1e-3 && (lo[0] + reach).abs() < 1e-3, "blended {blended}: x {} to {}, not {reach}", lo[0], hi[0]);
+        assert!((hi[2] - 4.0).abs() < 1e-3 && lo[2].abs() < 1e-6, "blended {blended}: z {} to {}", lo[2], hi[2]);
+    }
+    assert!(matches!(weld("concave", false), Err(WeldBuildRefusal::WrongJoint(_))));
 }
 
 /// Guide BF12: square butt plates touching over a rib under the seam get the seam mark on top
