@@ -289,6 +289,31 @@ fn public_scale_lofts_name_rails_passing_round_sections() {
     }
 }
 
+/// Rails that cross at one point keep their loft. One runs along the squares' lower side from
+/// corner to corner, the other from its middle to a quarter: at 0.4 of the height both are at
+/// (-2, -10, 16) and guide that point of the section, so every section stays where it is and the
+/// loft is the plain prism, 20 · 20 · 40. The same second rail bent 2 mm outwards passes the first
+/// 0.96 mm away and is refused.
+#[test]
+fn scale_rails_that_cross_at_one_point_keep_the_prism() {
+    let sections = [(at(0.0), square(10.0)), (at(40.0), square(10.0))];
+    let along = vec![Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 40.0)];
+    let rails = [along.clone(), vec![Vec3::new(0.0, -10.0, 0.0), Vec3::new(-5.0, -10.0, 40.0)]];
+    for order in [rails.clone(), [rails[1].clone(), rails[0].clone()]] {
+        let v = volume(&loft_with_rails(&sections, &order, RailFit::Scale).unwrap());
+        assert!(close(v, 16_000.0, 1e-7), "volume {v} vs 16000");
+    }
+    let sheet: Vec<_> = sections.iter().map(|(plane, shape)| (*plane, shape.segs.clone())).collect();
+    let area = measure(&loft_sheet_with_rails(&sheet, &rails, RailFit::Scale).unwrap()).area;
+    assert!(close(area, 3200.0, 1e-7), "area {area} vs 3200");
+
+    let bent = (0..=40).map(|i| f64::from(i) / 40.0).map(|f| Vec3::new(-5.0 * f, -10.0 - 4.0 * f * (1.0 - f), 40.0 * f)).collect();
+    match loft_with_rails(&sections, &[along, bent], RailFit::Scale) {
+        Err(KernelError::Invalid(m)) => assert!(m.contains("guide rails pass each other round the sections"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Three squares going down are lofted last first; the rails pass each other between the first two
 /// as they are given, and the refusal says those two.
 #[test]

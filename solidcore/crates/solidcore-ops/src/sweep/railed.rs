@@ -111,14 +111,15 @@ impl RailLoft {
     }
 }
 
-/// Whether two rails' guided wire parameters pass each other in a span of a scale loft, asked
-/// before its stations are made ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
+/// Where two rails' guided wire parameters pass each other in a span of a scale loft, as
+/// fractions of the span, asked before its stations are made. Unless the rails themselves are at
+/// one point there, the loft has no scale at that height ([`solidcore::sweep::loft_rails::scale_rails_pass`]).
 /// `ends[r]` is rail `r`'s parameter on the first and last sections, after pairing their
 /// `curves` curves; `closed` says whether each section closes.
 ///
 /// # Errors
 /// [`Error::Refused`] for a count or parameter out of range; cancellation keeps its status.
-pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<bool> {
+pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<Vec<f64>> {
     crate::session::run("scale_rails_pass", |k| {
         k.check_cancelled("sweep::loft_rails")?;
         Ok(kernel_scale_rails_pass(ends, curves, closed).map_err(refused))

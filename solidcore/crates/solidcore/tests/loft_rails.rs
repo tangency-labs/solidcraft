@@ -173,6 +173,70 @@ fn scale_rails_on_their_own_side_keep_the_square_prism() {
     }
 }
 
+/// Rails that cross at the height where both guide the same point of the section keep the scale
+/// finite on both sides, and loft. The guided parameters are f and 1/2 - f/4: they meet at
+/// f = 0.4, where both straight rails are at (-2, -10, 16).
+#[test]
+fn scale_rails_that_cross_at_one_point_still_build() {
+    let mut k = Kernel::default();
+    let (lower, upper) = (scale_square(0.0), scale_square(40.0));
+    let sections = scale_sections(&lower, &upper);
+    // From (x0, -10) to (x1, -10), leaving that side by 4 f (1 - f) times half of `out`.
+    let rail = |x0: f64, x1: f64, out: f64| {
+        spline(
+            2,
+            &[
+                Point3::new(x0, -10.0, 0.0),
+                Point3::new(0.5 * (x0 + x1), -10.0 - out, 20.0),
+                Point3::new(x1, -10.0, 40.0),
+            ],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+    };
+    // Straight, every map is the identity: a 20 by 20 by 40 prism with walls of 3200. Bent out
+    // alike, the rails only slide each section sideways: the same volume.
+    for (out, cap, want) in [
+        (0.0, false, 3200.0),
+        (0.0, true, 16_000.0),
+        (2.0, true, 16_000.0),
+    ] {
+        let (a, b) = (rail(-10.0, 10.0, out), rail(0.0, -5.0, out));
+        let opts = RailLoftOptions {
+            closed: true,
+            cap,
+            ..RailLoftOptions::new(1e-6)
+        };
+        for rails in [[&a, &b], [&b, &a]] {
+            let mut made = loft_rails(&mut k, &sections, &rails, &opts).unwrap();
+            let got = if cap {
+                brep_volume_default(&k, &mut made.skin.brep, 1e-9).unwrap()
+            } else {
+                brep_area(&k, &mut made.skin.brep, 1e-9).unwrap()
+            };
+            // 80 mm of perimeter over 40 mm, each wall within 1e-6 mm of its rails
+            assert!(
+                (got - want).abs() < 0.01,
+                "out = {out}, cap = {cap}: {got} vs {want}"
+            );
+        }
+    }
+    // Bent on its own, the second rail passes the first 0.96 mm away.
+    let (a, b) = (rail(-10.0, 10.0, 0.0), rail(0.0, -5.0, 2.0));
+    let opts = RailLoftOptions {
+        closed: true,
+        cap: true,
+        ..RailLoftOptions::new(1e-6)
+    };
+    match loft_rails(&mut k, &sections, &[&a, &b], &opts) {
+        Err(e) => assert!(
+            e.to_string()
+                .contains("guide rails pass each other round the sections"),
+            "{e}"
+        ),
+        Ok(_) => panic!("rails that pass 0.96 mm apart built"),
+    }
+}
+
 #[test]
 fn a_genuine_quarter_turn_scale_loft_still_builds() {
     let mut k = Kernel::default();

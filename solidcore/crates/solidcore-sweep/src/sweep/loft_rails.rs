@@ -81,9 +81,11 @@
 //! section at its middle, or two rails meeting
 //! (the station shrinks to nothing, within `1e-6` of the loft's size, SolidCraft's convention);
 //! a tolerance not finite and positive.
-//! Two rails whose guided points pass each other round a section are refused before stations
-//! are made: the scale fit would divide by their vanishing chord, whether or not a station
-//! happened to stand there ([`scale_rails_pass`]).
+//! Two rails whose guided points pass each other round a section while the rails themselves are
+//! apart are refused before stations are made: the scale fit would divide by the guided points'
+//! vanishing chord, whether or not a station happened to stand there ([`scale_rails_pass`]).
+//! Rails that cross at that height, at one point within the loft's tolerance, keep the scale
+//! finite on both sides of it, and are lofted.
 //!
 //! **One profile along two rails ([`sweep_two_rails`]).** The two-rail sweep (Piegl and
 //! Tiller, *The NURBS Book*, 2nd ed., §10.4: a sweep as a skin through placed sections): an open
@@ -1186,8 +1188,9 @@ fn interpolate_g(g0: f64, g1: f64, f: f64, n: usize, closed: bool) -> f64 {
     (g0 + f * d).rem_euclid(n)
 }
 
-/// Whether two rails' guided points pass each other in one span of a scale loft, which makes its
-/// fit singular.
+/// Where two rails' guided points pass each other in one span of a scale loft, as fractions of
+/// the span: empty when they keep their order. The fit is singular there unless the rails
+/// themselves are at one point too.
 /// `ends[r]` is rail `r`'s wire parameter on the first and last sections, each with `curves`
 /// curves. The parameters are those used by the station fit, after section pairing.
 ///
@@ -1195,19 +1198,22 @@ fn interpolate_g(g0: f64, g1: f64, f: f64, n: usize, closed: bool) -> f64 {
 /// the chord `r` between their rail targets: its complex multiplier is `r / a`. If the guided
 /// parameters meet, `a` vanishes and this fit is singular. Inside a smooth section piece the
 /// chord changes direction by half a turn through that zero; at a corner its one-sided
-/// directions differ, but it still vanishes. A large positive scale with no passing is `false`.
+/// directions differ, but it still vanishes. Where `r` vanishes with it, as for two rails that
+/// cross there, `r / a` stays finite on both sides: that is the caller's to ask, of the rails'
+/// points at the fractions returned. A large positive scale with no passing gives none.
 ///
 /// The station interpolates *wire parameters*, not distances along the rails. Each lifted
 /// parameter is affine in the span fraction even for curved rails and rational sections.
 /// Their difference therefore meets a multiple of `curves` exactly when its two ends
 /// straddle that multiple (zero alone on an open wire). Compare the lifts as (whole laps,
 /// parameter) pairs: integer comparisons and comparisons of the supplied finite doubles
-/// give an exact predicate, without adding a lap in floating point or sampling the span.
+/// decide exactly whether they pass, without adding a lap in floating point or sampling the
+/// span. The fraction itself is rounded.
 ///
 /// # Errors
 ///
 /// `InvalidInput` for a count or parameter outside its range.
-pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<bool> {
+pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Result<Vec<f64>> {
     if !(1..=MAX_CURVES).contains(&curves) {
         return Err(invalid("a rail span's section curve count"));
     }
@@ -1237,18 +1243,28 @@ pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Res
         }
     };
     let compare = |a: (i32, f64), b: (i32, f64)| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1));
+    let apart = |a: (i32, f64), b: (i32, f64)| (f64::from(a.0 - b.0) * n + (a.1 - b.1)).abs();
     let (al, bl) = (lap(a0, a1), lap(b0, b1));
+    let mut passes = Vec::new();
     // Each shorter-way lift moves by at most half a lap. The difference starts within
     // one lap of zero and ends within two, so these are all possible whole-lap crossings.
     let laps = if closed { -2..=2 } else { 0..=0 };
     for offset in laps {
-        let start = compare(lift(a0, 0), lift(b0, offset));
-        let end = compare(lift(a1, al), lift(b1, bl + offset));
-        if start.is_eq() || end.is_eq() || start != end {
-            return Ok(true);
+        let (a_start, b_start) = (lift(a0, 0), lift(b0, offset));
+        let (a_end, b_end) = (lift(a1, al), lift(b1, bl + offset));
+        let (start, end) = (compare(a_start, b_start), compare(a_end, b_end));
+        if start.is_eq() {
+            passes.push(0.0);
+        } else if end.is_eq() {
+            passes.push(1.0);
+        } else if start != end {
+            let (before, after) = (apart(a_start, b_start), apart(a_end, b_end));
+            let whole = before + after;
+            // gaps too small to survive the lap's rounding leave no fraction of their own
+            passes.push(if whole > 0.0 { before / whole } else { 0.5 });
         }
     }
-    Ok(false)
+    Ok(passes)
 }
 
 /// The point at wire parameter `g` of a station's curves.
@@ -1263,6 +1279,18 @@ fn wire_point(curves: &[(Plain, NurbCurve)], g: f64) -> Result<Point3> {
 
 /// A station's curves, and per rail its parameter and point there.
 pub(crate) type StationAt = (Vec<Plain>, Vec<(f64, Point3)>);
+
+/// A station of the plain loft at loft parameter `v`, before the rails move it: its curves and
+/// its plane's normal, and per rail the point it guides with the rail's point there, its wire
+/// parameter, and the rail's crossing.
+struct Guided {
+    v: f64,
+    station: Vec<(Plain, NurbCurve)>,
+    normal: Vec3,
+    pairs: Vec<(Point3, Point3)>,
+    gs: Vec<f64>,
+    hits: Vec<(f64, Point3)>,
+}
 
 /// An affine move: `x` goes to `to + m (x - from)`.
 struct Affine {
@@ -1629,10 +1657,13 @@ impl<'a> Loft<'a> {
         loft.anchors = loft.anchor_rails(k, &planar_hits)?;
         if opts.fit == RailFit::Scale {
             if let [a, b] = loft.anchors.as_slice() {
-                for (a, b) in a.windows(2).zip(b.windows(2)) {
+                for (i, (a, b)) in a.windows(2).zip(b.windows(2)).enumerate() {
                     k.check_cancelled(OP)?;
-                    if let ([a0, a1], [b0, b1]) = (a, b) {
-                        if scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, opts.closed)? {
+                    let ([a0, a1], [b0, b1]) = (a, b) else {
+                        continue;
+                    };
+                    for f in scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, opts.closed)? {
+                        if !loft.rails_cross(k, i, f)? {
                             return Err(invalid(
                                 "the two guide rails pass each other round the sections: the loft's scale fit would turn over",
                             ));
@@ -1643,6 +1674,17 @@ impl<'a> Loft<'a> {
         }
         loft.centred = loft.guided_at_the_middles()?;
         Ok(loft)
+    }
+
+    /// Whether two rails are at one point, within the loft's tolerance, `f` of the way across
+    /// span `i`.
+    fn rails_cross(&self, k: &Kernel, i: usize, f: f64) -> Result<bool> {
+        let guided = self.guided(k, i, f)?;
+        let reach = k.tolerances.zone_tol_3d.max(self.tolerance);
+        Ok(match guided.pairs.as_slice() {
+            [(_, a), (_, b)] => a.distance(*b) <= reach,
+            _ => false,
+        })
     }
 
     /// Whether there is one rail and, at every section, the point it guides is the section's
@@ -1757,9 +1799,9 @@ impl<'a> Loft<'a> {
         Ok((centroid(&self.plain(v)?)?, d))
     }
 
-    /// The station `f` of the way across span `i`, at loft parameter `v`, and per rail the
-    /// point it lands on (the rail's crossing, nudged) and that crossing's rail parameter.
-    fn station(&self, k: &Kernel, i: usize, f: f64) -> Result<StationAt> {
+    /// The plain loft's station `f` of the way across span `i`, before the rails move it, and
+    /// where each rail crosses its plane.
+    fn guided(&self, k: &Kernel, i: usize, f: f64) -> Result<Guided> {
         let (Some(&v0), Some(&v1), Some(&n0), Some(&n1)) = (
             self.along.get(i),
             self.along.get(i + 1),
@@ -1770,7 +1812,6 @@ impl<'a> Loft<'a> {
         };
         let v = v0 + f * (v1 - v0);
         let station = self.plain(v)?;
-        let (mid, dir) = self.middle(v)?;
         let normal = (n0 + (n1 - n0) * f)
             .unitize()
             .map_err(|_| invalid("section planes turning through each other"))?;
@@ -1791,6 +1832,28 @@ impl<'a> Loft<'a> {
             pairs.push((anchor, target));
             hits.push((t, hit));
         }
+        Ok(Guided {
+            v,
+            station,
+            normal,
+            pairs,
+            gs,
+            hits,
+        })
+    }
+
+    /// The station `f` of the way across span `i`, and per rail the point it lands on (the
+    /// rail's crossing, nudged) and that crossing's rail parameter.
+    fn station(&self, k: &Kernel, i: usize, f: f64) -> Result<StationAt> {
+        let Guided {
+            v,
+            station,
+            normal,
+            pairs,
+            gs,
+            hits,
+        } = self.guided(k, i, f)?;
+        let (mid, dir) = self.middle(v)?;
         let moved = if pairs.len() >= 3 {
             let plains: Vec<Plain> = station.iter().map(|(c, _)| c.clone()).collect();
             warp_station(
@@ -2636,31 +2699,44 @@ mod tests {
 
     #[test]
     fn scale_rail_passing_is_decided_over_the_whole_span() {
+        let pass =
+            |ends, curves, closed| -> Vec<f64> { scale_rails_pass(ends, curves, closed).unwrap() };
+        let at = |found: Vec<f64>, want: f64| {
+            assert!(
+                matches!(found.as_slice(), [f] if (f - want).abs() < 1e-14),
+                "{found:?} vs {want}"
+            );
+        };
         for closed in [false, true] {
             // Square: g_a = 1.5 f, g_b = 1. They meet at f = 2/3, off a dyadic grid.
-            assert!(scale_rails_pass([[0.0, 1.5], [1.0, 1.0]], 4, closed).unwrap());
-            assert!(scale_rails_pass([[1.0, 1.0], [0.0, 1.5]], 4, closed).unwrap());
+            at(pass([[0.0, 1.5], [1.0, 1.0]], 4, closed), 2.0 / 3.0);
+            at(pass([[1.0, 1.0], [0.0, 1.5]], 4, closed), 2.0 / 3.0);
+            // g_a = f and g_b = 0.5 - 0.25 f meet at f = 0.4.
+            at(pass([[0.0, 1.0], [0.5, 0.25]], 4, closed), 0.4);
             // An arbitrarily small positive gap is not passing. No length/scale cutoff.
             let before = 1.0 - f64::EPSILON;
-            assert!(!scale_rails_pass([[0.0, before], [1.0, 1.0]], 4, closed).unwrap());
+            assert!(pass([[0.0, before], [1.0, 1.0]], 4, closed).is_empty());
             // Both points really travel a quarter of the square, keeping their order.
-            assert!(!scale_rails_pass([[0.0, 1.0], [1.0, 2.0]], 4, closed).unwrap());
+            assert!(pass([[0.0, 1.0], [1.0, 2.0]], 4, closed).is_empty());
         }
-        // A single rational circle has one wire parameter range, not four edges.
-        assert!(scale_rails_pass([[0.0, 0.3], [0.25, 0.25]], 1, true).unwrap());
-        // A crossing through the closed wire's seam: the unwrapped ends exchange order.
-        assert!(scale_rails_pass([[3.5, 0.5], [0.5, 3.5]], 4, true).unwrap());
+        // A single rational circle has one wire parameter range, not four edges: 0.3 f = 0.25.
+        at(pass([[0.0, 0.3], [0.25, 0.25]], 1, true), 5.0 / 6.0);
+        // A crossing through the closed wire's seam: the unwrapped ends exchange order, one a
+        // lap behind the other halfway up.
+        at(pass([[3.5, 0.5], [0.5, 3.5]], 4, true), 0.5);
         // Both cross the seam together, keeping a positive gap.
-        assert!(!scale_rails_pass([[3.5, 0.5], [3.75, 0.75]], 4, true).unwrap());
+        assert!(pass([[3.5, 0.5], [3.75, 0.75]], 4, true).is_empty());
         // The positive gap survives even when adding a lap in doubles would lose it.
-        assert!(!scale_rails_pass([[3.5, 0.0], [3.75, 1e-20]], 4, true).unwrap());
+        assert!(pass([[3.5, 0.0], [3.75, 1e-20]], 4, true).is_empty());
         assert!(scale_rails_pass([[0.0, f64::NAN], [1.0, 1.0]], 4, true).is_err());
         assert!(scale_rails_pass([[0.0, 0.0], [1.0, 1.0]], 0, true).is_err());
     }
 
     #[test]
     fn a_quarter_turn_similarity_keeps_its_map() {
-        assert!(!scale_rails_pass([[0.0, 0.0], [1.0, 1.0]], 4, true).unwrap());
+        assert!(scale_rails_pass([[0.0, 0.0], [1.0, 1.0]], 4, true)
+            .unwrap()
+            .is_empty());
         let pairs = [(Point3::ZERO, Point3::ZERO), (Vec3::X, Vec3::Y)];
         let map = station_map(&pairs, &[], Point3::ZERO, Vec3::Z, RailFit::Scale, 1.0).unwrap();
         // Multiplication by i: (x, y, z) -> (-y, x, z), exactly a quarter turn.
