@@ -6663,45 +6663,41 @@ fn an_open_shell_the_sewing_leaves_open_is_read_as_a_sheet_with_all_its_faces() 
 /// them, the face at x = 10 that divides it: loose faces of one CLOSED_SHELL, each with vertices
 /// and edges of its own. The second value is the dividing face's entity.
 fn box_with_a_dividing_face(place: Option<usize>) -> (String, Option<u64>) {
-    type Face = ([[f64; 3]; 4], [f64; 3]);
+    // The corners, the direction of the edge from each to the next, and the normal.
+    type Face = ([[f64; 3]; 4], [[f64; 3]; 4], [f64; 3]);
+    let [east, north, up] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let [west, south, down] = [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
     // A half from x = `a` to `b`: its four sides and its end at `end`, corners counter-clockwise
     // seen from outside.
     let half = |a: f64, b: f64, end: f64| -> Vec<Face> {
         let end_face = if end == a {
-            ([[a, 0.0, 0.0], [a, 0.0, 10.0], [a, 10.0, 10.0], [a, 10.0, 0.0]], [-1.0, 0.0, 0.0])
+            ([[a, 0.0, 0.0], [a, 0.0, 10.0], [a, 10.0, 10.0], [a, 10.0, 0.0]], [up, north, down, south], west)
         } else {
-            ([[b, 0.0, 0.0], [b, 10.0, 0.0], [b, 10.0, 10.0], [b, 0.0, 10.0]], [1.0, 0.0, 0.0])
+            ([[b, 0.0, 0.0], [b, 10.0, 0.0], [b, 10.0, 10.0], [b, 0.0, 10.0]], [north, up, south, down], east)
         };
         vec![
             end_face,
-            ([[a, 0.0, 0.0], [b, 0.0, 0.0], [b, 0.0, 10.0], [a, 0.0, 10.0]], [0.0, -1.0, 0.0]),
-            ([[a, 10.0, 0.0], [a, 10.0, 10.0], [b, 10.0, 10.0], [b, 10.0, 0.0]], [0.0, 1.0, 0.0]),
-            ([[a, 0.0, 0.0], [a, 10.0, 0.0], [b, 10.0, 0.0], [b, 0.0, 0.0]], [0.0, 0.0, -1.0]),
-            ([[a, 0.0, 10.0], [b, 0.0, 10.0], [b, 10.0, 10.0], [a, 10.0, 10.0]], [0.0, 0.0, 1.0]),
+            ([[a, 0.0, 0.0], [b, 0.0, 0.0], [b, 0.0, 10.0], [a, 0.0, 10.0]], [east, up, west, down], south),
+            ([[a, 10.0, 0.0], [a, 10.0, 10.0], [b, 10.0, 10.0], [b, 10.0, 0.0]], [up, east, down, west], north),
+            ([[a, 0.0, 0.0], [a, 10.0, 0.0], [b, 10.0, 0.0], [b, 0.0, 0.0]], [north, east, south, west], down),
+            ([[a, 0.0, 10.0], [b, 0.0, 10.0], [b, 10.0, 10.0], [a, 10.0, 10.0]], [east, north, west, south], up),
         ]
     };
     let mut faces = half(0.0, 10.0, 0.0);
     faces.extend(half(10.0, 20.0, 20.0));
     if let Some(at) = place {
-        faces.insert(at, ([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 10.0]], [1.0, 0.0, 0.0]));
+        faces.insert(at, ([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 10.0, 10.0], [10.0, 0.0, 10.0]], [north, up, south, down], east));
     }
     let list = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
     let mut t = String::from(HEAD);
     let mut used = Vec::new();
-    for (i, (corners, normal)) in faces.iter().enumerate() {
-        // Face i's entities are #(100 (i + 1)) on.
-        let id = 100 * (i + 1);
-        let along = |k: usize| {
-            let (p, q) = (corners[k], corners[(k + 1) % 4]);
-            let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
-            // (an edge runs along one axis, so its length is its one step)
-            let length = d.iter().map(|c| c.abs()).sum::<f64>();
-            d.map(|c| c / length)
-        };
+    for (i, (corners, along, normal)) in faces.iter().enumerate() {
+        // Face i's entities are #(1000 (i + 1)) on.
+        let id = 1000 * (i + 1);
         for (k, corner) in corners.iter().enumerate() {
             let (point, vertex, next) = (id + k, id + 10 + k, id + 10 + (k + 1) % 4);
             t += &format!("#{point}=CARTESIAN_POINT('',{});\n#{vertex}=VERTEX_POINT('',#{point});\n", list(*corner));
-            t += &format!("#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n", id + 20 + k, list(along(k)), id + 30 + k, id + 20 + k);
+            t += &format!("#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n", id + 20 + k, list(along[k]), id + 30 + k, id + 20 + k);
             t += &format!(
                 "#{}=LINE('',#{point},#{});\n#{}=EDGE_CURVE('',#{vertex},#{next},#{},.T.);\n",
                 id + 40 + k,
@@ -6717,11 +6713,11 @@ fn box_with_a_dividing_face(place: Option<usize>) -> (String, Option<u64>) {
         t += &format!("#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id + 75, id + 71, id + 74);
         used.push(format!("#{}", id + 75));
     }
-    t += &format!("#20=CLOSED_SHELL('',({}));\n#21=MANIFOLD_SOLID_BREP('Halves',#20);\n", used.join(","));
-    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
-    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Halves',(#21),#10);\n";
+    t += &format!("#100=CLOSED_SHELL('',({}));\n#101=MANIFOLD_SOLID_BREP('Halves',#100);\n", used.join(","));
+    t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
     t += TAIL;
-    (t, place.map(|at| 100 * (at as u64 + 1) + 75))
+    (t, place.map(|at| 1000 * (at as u64 + 1) + 75))
 }
 
 /// #41762: a face that divides a solid in two was dropped by the sewing that closes the solid,
@@ -6738,7 +6734,7 @@ fn a_dividing_face_of_a_solid_is_kept_or_named_wherever_it_stands() {
         assert_eq!(imp.bodies.len(), 1, "place {place}: {:?}", imp.warnings);
         let made = &imp.bodies[0];
         let m = measure(&made.body).unwrap();
-        let named = format!("left out: face #{divider}: ");
+        let named = format!("left out: face #{divider}: the solid's other faces close without it");
         let lost = imp.report.issues.iter().filter(|i| i.kind == IssueKind::FaceLeftOut).collect::<Vec<_>>();
         if made.closed {
             solids += 1;
@@ -6750,6 +6746,17 @@ fn a_dividing_face_of_a_solid_is_kept_or_named_wherever_it_stands() {
         }
     }
     assert!(solids > 0, "a place where the other faces are sewn into the solid");
+    // The solid placed twice, once at twice its size: 8 · 2000 = 16 000 mm³. Each copy names the
+    // face. (The scaled one is a body of its own and lost the note.)
+    let (t, divider) = box_with_a_dividing_face(Some(10));
+    let named = format!("left out: face #{}: the solid's other faces close without it", divider.unwrap());
+    let imp = step_import(&with_scaled_instance(&t, (2.0, 2.0, 2.0))).unwrap();
+    assert_eq!(imp.bodies.len(), 2, "{:?}", imp.warnings);
+    for (made, volume) in imp.bodies.iter().zip([2000.0, 16_000.0]) {
+        let m = measure(&made.body).unwrap();
+        assert!(made.closed && rel(m.volume, volume) < 1e-9, "{} mm³, not {volume}", m.volume);
+        assert_eq!(m.notes.iter().filter(|n| n.contains(&named)).count(), 1, "{volume} mm³: {:?}", m.notes);
+    }
     // The same faces without the dividing one: a solid, with nothing left out.
     let imp = step_import(&box_with_a_dividing_face(None).0).unwrap();
     assert!(imp.bodies[0].closed, "{:?}", imp.warnings);

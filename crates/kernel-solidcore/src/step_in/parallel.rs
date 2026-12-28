@@ -600,7 +600,11 @@ pub(super) fn placed(body: &Body, m: &M4) -> crate::Result<Body> {
     if *m == IDENTITY {
         return Ok(body.clone());
     }
-    let moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    let mut moved = crate::ops::transform_matrix(body, *m)?.without_history();
+    // A scaled copy is a new body, with no note of what the read left out.
+    if let Some(note) = body.import_note.as_deref() {
+        moved = moved.with_import_note(note.to_owned());
+    }
     // A move keeps which shell encloses the others: a part whose SMLib form has that order proven
     // gives its copy the form at once, on this worker, rather than have it proven again by casting
     // rays when the copy is first sent to SMLib.
