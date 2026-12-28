@@ -2438,6 +2438,75 @@ fn a_thread_of_some_length_starts_at_the_only_free_end() {
     assert!((z0 - 29.0).abs() < 1e-6 && (z1 - 35.0).abs() < 1e-6, "{th}");
 }
 
+/// #9088: a thread longer than its shaft's face runs the whole face, and the reply says so, as a
+/// tapped hole's does: a new thread and a redefined one, cosmetic and modelled. The feature keeps no
+/// warning. A length that fits gets no note, and nor does one longer than a plate a hole goes right
+/// through (#34136).
+#[test]
+fn a_thread_longer_than_its_shafts_face_says_so_in_the_reply() {
+    let note = |r: &Value| r["warning"].as_str().filter(|w| w.contains("thread length")).map(str::to_string);
+    let shaft = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+        run(&mut s, "parameters.add", json!({"name": "l", "expression": "50 mm"}));
+        s
+    };
+    let whole = "thread length 50 mm is longer than the 20 mm face; threaded along the whole face";
+    for (extra, run_mm, said) in [
+        (json!({"length": 50}), 20.0, Some(whole)),
+        (json!({"length": "l"}), 20.0, Some(whole)),
+        (json!({"length": 50, "modeled": true}), 20.0, Some(whole)),
+        // 5 mm in from the end at 0, 15 mm of the face are left.
+        (
+            json!({"length": 30, "offset": 5}),
+            15.0,
+            Some("thread length 30 mm is longer than the 15 mm face left past its offset; threaded along the whole face"),
+        ),
+        (json!({"length": 15, "offset": 5}), 15.0, None),
+        (json!({"length": 20}), 20.0, None),
+        (json!({"length": 12}), 12.0, None),
+        (json!({}), 20.0, None),
+    ] {
+        let mut p = json!({"face": [4, 0, 10], "designation": "M8", "from": [4, 0, 0]});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        let check = |s: &Session, reply: &Value, how: &str| {
+            assert_eq!(note(reply).as_deref(), said, "{how} {p}");
+            let id = s.doc.find_feature("T").map(|f| f.id).unwrap();
+            let result = s.model.result(id).unwrap();
+            assert!(result.error.is_none() && result.warning.is_none(), "{how} {p}: {:?} {:?}", result.error, result.warning);
+            let of_feature = result.state.threads.iter().chain(result.state.modelled_threads.values().flatten());
+            let runs: Vec<f64> = of_feature.map(|t| t.end - t.start).collect();
+            assert!(runs.len() == 1 && (runs[0] - run_mm).abs() < 1e-9, "{how} {p}: {runs:?}");
+        };
+        let mut s = shaft();
+        let mut named = p.clone();
+        named["name"] = json!("T");
+        let made = run(&mut s, "solid.thread", named);
+        check(&s, &made, "solid.thread");
+
+        let mut s = shaft();
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "designation": "M8", "length": 6, "from": [4, 0, 0], "name": "T"}));
+        let edited = run(&mut s, "timeline.redefine", json!({"feature": "T", "command": "solid.thread", "params": p.clone()}));
+        check(&s, &edited, "timeline.redefine");
+    }
+
+    // One of two shafts is shorter than the thread.
+    let mut s = shaft();
+    run(&mut s, "solid.cylinder", json!({"base": [30, 0, 0], "radius": 4, "height": 60, "body_name": "Long"}));
+    let both = json!([{"body": "Shaft", "point": [4, 0, 5]}, {"body": "Long", "point": [34, 0, 5]}]);
+    let made = run(&mut s, "solid.thread", json!({"faces": both, "designation": "M8", "length": 50}));
+    let said = note(&made).unwrap_or_default();
+    assert!(said.contains("thread length 50 mm is longer than 1 of its 2 faces, the shortest 20 mm"), "{made}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "diameter": 6.8}));
+    let made = run(&mut s, "solid.thread", json!({"face": [3.4, 0, 5], "designation": "M8", "length": 50, "from": [3.4, 0, 10]}));
+    assert_eq!(note(&made), None, "{made}");
+}
+
 /// A 6 mm shaft's z=2 and z=4 picks lie exactly one third from their nearest end, so a 4 mm
 /// thread runs from that end: 0..4 for the z=2 pick and 2..6, from the top, for the z=4 pick.
 /// The reply gives the span along the axis, lower end first.
@@ -7810,4 +7879,49 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
     let reply = run(&mut s, "solid.thread", json!({"face":[10,0,5],"from":[10,0,0],"designation":"M20","length":5}));
     assert_eq!(reply["thread"]["designation"], "M20");
     assert_eq!(s.model.state().threads.len(), 1);
+}
+
+/// The exact volume and the face count of every body, each closed.
+fn exact_size(s: &mut Session) -> (f64, u64) {
+    let measured = run(s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert!(bodies.iter().all(|b| b["closed"] == json!(true)), "{measured}");
+    (bodies.iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum(), bodies.iter().map(|b| b["faces"].as_u64().unwrap()).sum())
+}
+
+/// A block with `cuts` made in it in their order.
+fn block_cut(size: [f64; 3], cuts: &[&Value]) -> (f64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": [0, 0, 0], "body_name": "A"}));
+    for cut in cuts {
+        let made = run(&mut s, "solid.hole", (*cut).clone());
+        assert!(made["warning"].is_null(), "{made}");
+    }
+    exact_size(&mut s)
+}
+
+/// #40892: a modelled thread that breaks into a counterbore or a countersink made before it has
+/// all its turns, from the top face down, as when the thread is made first.
+///
+/// The counterbore's part by calculation: the block with the thread alone, 14304.4460 mm³, and with
+/// the counterbored hole alone, 14154.9558 mm³, less the block's 14400 mm³, and the volume both
+/// cuts take away, 15.640 mm³ (integrated over the thread alone in the block), is 14075.042 mm³,
+/// within 0.02 mm³. Without the turns above the counterbore's floor it is 3.78 mm³ more.
+#[test]
+fn a_modelled_thread_that_breaks_into_a_counterbore_or_countersink_keeps_every_turn() {
+    let counterbore = json!({"position": [51.3, 22.8, 8], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 2});
+    let thread = json!({"position": [48.9, 19, 8], "direction": [0, 0, -1], "thread": "M5x0.8", "modeled": true, "depth": 6});
+    let block = [60.0, 30.0, 8.0];
+    let (volume, faces) = block_cut(block, &[&counterbore, &thread]);
+    assert!((volume - 14075.042).abs() < 0.02, "{volume}");
+    assert_eq!(faces, 42);
+
+    let countersink = json!({"position": [40, 25, 16], "diameter": 5, "type": "countersink", "cs_diameter": 9});
+    let thread =
+        json!({"position": [37.81855717713672, 20.924041681938064, 16], "direction": [0, 0, -1], "thread": "M6x1", "modeled": true, "depth": 5});
+    let block = [80.0, 50.0, 16.0];
+    let (volume, faces) = block_cut(block, &[&countersink, &thread]);
+    let (other_order, _) = block_cut(block, &[&thread, &countersink]);
+    assert!((volume - other_order).abs() < 2e-3, "{volume} with the countersink first, {other_order} with the thread first");
+    assert_eq!(faces, 30);
 }
