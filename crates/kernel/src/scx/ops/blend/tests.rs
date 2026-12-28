@@ -959,3 +959,30 @@ fn an_older_fillet_with_a_grooves_rim_and_a_wide_round_says_that_its_shape_chang
         }
     }
 }
+
+/// A pattern's or mirror's copy of an older fillet (decision 214) rolls past every edge, as copies did, and
+/// names the edges where keeping them would have changed it: the 3 mm wide bar's far edge, alone or not,
+/// and the 0.2 high step's foot. Where the round fits its faces it says nothing.
+#[test]
+fn a_copy_of_an_older_fillet_rolls_past_and_names_the_edges() {
+    let bar = box_solid(Vec3::ZERO, Vec3::new(3.0, 20.0, 40.0)).unwrap();
+    let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 20.0)).unwrap();
+    let step = box_solid(Vec3::new(0.0, 0.0, 20.0), Vec3::new(10.0, 10.0, 20.2)).unwrap();
+    let part = crate::boolean(&block, &step, crate::BoolOp::Union).unwrap().unwrap();
+    let (top, other) = (Vec3::new(0.0, 10.0, 40.0), Vec3::new(3.0, 10.0, 0.0));
+    let past = 20.0 * wide_round(5.0, 3.0).1;
+    for (body, picks, sizes, want, names) in [
+        (&bar, vec![top], vec![5.0], past, Some("beside the edge at (0.000, 10.000, 40.000).")),
+        (&bar, vec![top, other], vec![5.0, 1.0], past + 20.0 * QUARTER, Some("beside the edge at (0.000, 10.000, 40.000).")),
+        (&bar, vec![top, other], vec![1.0, 1.0], 40.0 * QUARTER, None),
+        (&part, vec![Vec3::new(10.0, 2.0, 20.2)], vec![1.0], 10.0 * wide_round(1.0, 0.2).1, Some("beside the edge at (10.000, 5.000, 20.200).")),
+    ] {
+        let (got, said) = taken(body, &picks, &sizes, FilletOverflow::CopyRollsPast).unwrap();
+        assert!((got - want).abs() < 1e-6, "{sizes:?}: {got}, not {want}");
+        match (said.as_slice(), names) {
+            ([], None) => {}
+            ([one], Some(names)) => assert!(one.contains("its copy still rolls past that edge") && one.contains(names), "{one}"),
+            other => panic!("{other:?}"),
+        }
+    }
+}

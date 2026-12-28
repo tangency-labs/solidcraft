@@ -23519,3 +23519,26 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
         }
     }
 }
+
+/// A copy of a fillet that keeps its edges, refused after it kept one, is built rolling past, which is
+/// noted (decision 214), as the fillet itself is; refused both ways, it gives the first refusal; refused
+/// where nothing was kept, it isn't asked again. A bar 3 wide rounded 5 keeps its far edge.
+#[test]
+fn a_copied_fillet_refused_keeping_an_edge_rolls_past_it() {
+    let bar = kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 20.0, 40.0)).unwrap();
+    let mut doc = Document::new("a bar");
+    let fillet = round_of_every_edge(&mut doc, &bar, "5");
+    let mut kind = doc.feature(fillet).unwrap().kind.clone();
+    let FeatureKind::Fillet { overflow, .. } = &mut kind else { panic!("{kind:?}") };
+    *overflow = crate::FilletOverflow::KeepEdges;
+    for (r, both, want) in [(5.0, false, Ok(2)), (5.0, true, Err(1)), (1.0, false, Err(1))] {
+        let (asked, rolled) = (std::cell::Cell::new(0_u32), std::cell::Cell::new(false));
+        let made = crate::eval::copied_blend(&kind, &rolled, || {
+            asked.set(asked.get() + 1);
+            kernel::fillet_each(&bar, &[Vec3::new(0.0, 10.0, 40.0)], &[r], kernel::FilletTurn::Mitre)?;
+            if asked.get() == 1 || both { Err(DocError::Invalid(format!("refusal {}", asked.get()))) } else { Ok(asked.get()) }
+        });
+        assert_eq!(made.map_err(|e| e.to_string()), want.map_err(|n| DocError::Invalid(format!("refusal {n}")).to_string()), "{r} {both}");
+        assert_eq!((asked.get(), rolled.get()), (if r == 5.0 { 2 } else { 1 }, want.is_ok()), "{r} {both}");
+    }
+}

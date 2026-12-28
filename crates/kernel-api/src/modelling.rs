@@ -83,6 +83,10 @@ pub enum FilletOverflow {
     /// As [`FilletOverflow::KeepEdges`] read before behaviour decision 214, for a fillet saved then: a
     /// blend of one edge keeps an outside far edge, and one of several edges rolls past it.
     KeepAlone,
+    /// As [`FilletOverflow::RollPast`], for a pattern's or mirror's copy of a fillet saved before
+    /// behaviour decision 214: its copies rolled past whatever the fillet kept, and still do, saying so where
+    /// keeping an edge would have changed them.
+    CopyRollsPast,
     /// The round rolls past the far edge on the face continued and is trimmed where it meets
     /// the face beyond, swallowing the edge (how fillets were built before #30466).
     RollPast,

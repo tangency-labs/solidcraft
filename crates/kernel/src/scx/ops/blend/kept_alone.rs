@@ -28,6 +28,10 @@ const ASK_TO_KEEP: &str = "To keep the edge, turn Keep Edges off and on again in
 /// The feature notice of an older fillet whose old shape no setting gives.
 const NOT_AS_SAVED: &str = "This fillet is from before a fillet of several edges could keep the far edge of a face it is wider than. It can't be built as it was, because another of its rounds keeps a groove's rim or a wall's foot, so its shape changed: it now keeps that far edge";
 
+/// The feature notice of a copy of an older fillet: an older build gave every copy so.
+const COPY_ROLLS_PAST: &str =
+    "The copied fillet is from before copies could keep the far edge of a face it is wider than, so its copy still rolls past that edge";
+
 /// The most edges a notice names.
 const NAMED: usize = 3;
 
@@ -40,6 +44,8 @@ pub(super) enum Note {
     /// Built keeping the far edge beside these, which it was not: rolling past gives up another
     /// edge that was kept.
     Changed(Vec<EdgeId>),
+    /// A copy of an older fillet built rolling past the far edges beside these, as every copy was.
+    CopyRolledPast(Vec<EdgeId>),
 }
 
 /// The blend of `asks` on `brep` under `opts`, by the older rule where this thread's
@@ -50,6 +56,7 @@ pub(super) fn blend_by_rule(brep: &Brep, asks: &[BlendAsk], opts: &BlendOptions)
         let (said, edges, then) = match &note {
             Note::RolledPast(edges) => (ROLLS_PAST_AS_SAVED, edges, ASK_TO_KEEP),
             Note::Changed(edges) => (NOT_AS_SAVED, edges, "Check it."),
+            Note::CopyRolledPast(edges) => (COPY_ROLLS_PAST, edges, ASK_TO_KEEP),
         };
         let places = places(brep, None, edges);
         let beside = match edges.len() {
@@ -69,6 +76,21 @@ pub(super) fn blend_by_rule(brep: &Brep, asks: &[BlendAsk], opts: &BlendOptions)
 /// scx's refusal: of the blend rolling past, where the older rule asks for that.
 pub(super) fn chosen(brep: &Brep, asks: &[BlendAsk], opts: &BlendOptions) -> Result<(Blended, Option<Note>), InsertError> {
     let blend = |opts: &BlendOptions| crate::scx::with_cx(|cx| scx_blend::blend_with(brep, asks, opts, cx));
+    if super::overflow_held() == Some(FilletOverflow::CopyRollsPast) {
+        let past = blend(opts)?;
+        let keeping = BlendOptions { edge_overflow: EdgeOverflow::KeepEdges, ..opts.clone() };
+        let edges = match blend(&keeping) {
+            Err(e) if e.kind() == ErrorKind::Cancelled => return Err(e),
+            // No round keeps the edge: rolling past is what the fillet itself does there.
+            Err(_) => Vec::new(),
+            Ok(kept) => {
+                let on_edge = kept.made.iter().filter(|m| matches!(m.blend(), MadeBlend::OnEdge(_)));
+                on_edge.map(scx_blend::MadeFace::edge).collect::<BTreeSet<_>>().into_iter().collect()
+            }
+        };
+        let note = (!edges.is_empty()).then_some(Note::CopyRolledPast(edges));
+        return Ok((past, note));
+    }
     let kept = blend(opts);
     let picked: BTreeSet<EdgeId> = asks.iter().flat_map(|a| a.edges.iter().copied()).collect();
     if super::overflow_held() != Some(FilletOverflow::KeepAlone) || opts.edge_overflow != EdgeOverflow::KeepEdges || picked.len() < 2 {

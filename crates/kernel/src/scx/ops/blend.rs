@@ -143,7 +143,7 @@ pub(crate) fn scoped_options(opts: &BlendOptions) -> std::borrow::Cow<'_, BlendO
         // Riding a sharp edge part way (main's #35264) is not in scx yet (PF8066): it keeps edges.
         // What an older fillet of several edges does is decided at its blend ([`blend_by_rule`]).
         Some(FilletOverflow::KeepEdges | FilletOverflow::KeepAlone | FilletOverflow::RideEdges) => scx_blend::EdgeOverflow::KeepEdges,
-        Some(FilletOverflow::RollPast) | None => scx_blend::EdgeOverflow::RollPast,
+        Some(FilletOverflow::RollPast | FilletOverflow::CopyRollsPast) | None => scx_blend::EdgeOverflow::RollPast,
     };
     let voids = if voids_kept() { scx_blend::Voids::Keep } else { opts.voids };
     let surface_extension = round_end();
