@@ -4569,6 +4569,15 @@ impl<'target> FilletSession<'target> {
         self.executive.keep_edges = keep;
     }
 
+    /// Not upstream (tangency-labs/solidcraft#41793): whether the round, asked to keep the edges
+    /// ([`Self::keeps_edges`]), takes material past a far edge of its faces all the same, no ball
+    /// ending on it ([`crate::blend::fillet_outline::RoundEnd::PastRim`]). Decided by
+    /// [`Self::create_corners`].
+    #[must_use]
+    pub fn rolled_past_a_rim(&self) -> bool {
+        self.executive.rolled_past_a_rim
+    }
+
     /// Not upstream (tangency-labs/solidcraft#34108): whether an Nx1 End whose two side edges
     /// lie on two faces meeting at the vertex along a straight notch edge is built split along
     /// the notch's line, each part of its cap on its own face. Off (the default): the End keeps

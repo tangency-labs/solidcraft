@@ -130,6 +130,7 @@ use crate::nurbs::knots::Side;
 use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
+use crate::surface::extend::AxisRun;
 use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -145,7 +146,7 @@ use crate::topology::edge::{self, NotificationStores, NotifyEnv, NotifyState};
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face, p3 as face3};
 use crate::topology::topology;
-use crate::topology::topology_traverser::face_edges;
+use crate::topology::topology_traverser::{face_edges, has_lamina_edge};
 use crate::topology::trimming_tools::iso_curve_seam;
 use crate::topology::{loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
@@ -238,6 +239,17 @@ pub struct EliminatedBand {
     pub pairs: Vec<(EdgeId, EdgeId)>,
 }
 
+/// A face of a local operation's input whose corners go round the axis its surface turns about
+/// ([`OffsetExecutive::grown_walls`]).
+pub(super) struct GrownWall {
+    face: FaceId,
+    /// The offset faces made of it.
+    made: Vec<FaceId>,
+    /// The margin its surface is extended by.
+    margin: f64,
+    runs: Vec<AxisRun>,
+}
+
 /// Topological offset state. Original ids and result ids belong to separate B-reps.
 /// Geometry-creator parameters are an immutable scalar snapshot; this executive does
 /// not retain a creator reference or implement its offset-geometry algorithms.
@@ -293,6 +305,10 @@ pub struct OffsetExecutive {
     /// (not upstream, #37378) whether such skins are taken out ([`Self::set_drop_swallowed`]).
     drop_swallowed: bool,
     faceuse_extension_reaches: BTreeMap<FaceuseId, f64>,
+    /// Not upstream (solidcraft#39040): in a local operation, where the corners of each original
+    /// face use go round the axis its face's surface turns about
+    /// ([`super::reach::LocalReach::runs`]), for the extension to hold.
+    faceuse_extension_runs: BTreeMap<FaceuseId, Vec<AxisRun>>,
     /// Not upstream: the edge bounds the local operation's reaches have found, each edge's
     /// taken again from here for its other face ([`super::reach::EdgeBounds`]); forgotten
     /// when the local surfaces are set and when the relations are cleared.
@@ -347,6 +363,10 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#33240): the original vertices at the floor end of a foot corner's
+    /// patch that is taken out, each with the point of the offset where its mitre meets the
+    /// floor's (`foot_corner`), which only touches the mated faces there.
+    pub(super) known_ends: BTreeMap<VertexId, crate::math::Point3>,
     /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
     /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
     pub(super) closed_ends: BTreeSet<EdgeId>,
@@ -620,6 +640,7 @@ impl OffsetExecutive {
             skin_swallowed: false,
             drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
+            faceuse_extension_runs: BTreeMap::new(),
             edge_bounds: super::reach::EdgeBounds::default(),
             covered_recesses: Vec::new(),
             left_recesses: Vec::new(),
@@ -636,6 +657,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            known_ends: BTreeMap::new(),
             closed_ends: BTreeSet::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
@@ -1265,6 +1287,7 @@ impl OffsetExecutive {
         self.blend_to_faces.remove_all();
         self.extension_reaches.clear();
         self.faceuse_extension_reaches.clear();
+        self.faceuse_extension_runs.clear();
         self.edge_bounds.clear();
         self.covered_recesses.clear();
         self.left_recesses.clear();
@@ -1310,10 +1333,11 @@ impl OffsetExecutive {
         // surfaces of their own, and the move takes the offset's place: the margin is the
         // reach of the new surfaces' meetings and the largest move beside the face, and
         // at least the body's tolerance.
+        let mut runs = Vec::new();
         let reach = if let Some(thread) = &self.thread_reach {
             thread.margin(face)
         } else if self.local_faces.is_empty() {
-            super::reach::extension_reach(
+            let margin = super::reach::extension_reach(
                 kernel,
                 original,
                 faceuse,
@@ -1321,7 +1345,20 @@ impl OffsetExecutive {
                 &self.shell_faces,
                 self.tangency_tol_radians,
             )?
-            .map_or(0.0, |reach| reach + self.offset_distance.abs())
+            .map_or(0.0, |reach| reach + self.offset_distance.abs());
+            // (solidcraft#33240) mated across a foot corner's patch, further on than any
+            // neighbour's offset meets it
+            if kernel.foot_corners.mitred() {
+                margin.max(super::foot_corner::mitre_margin(
+                    kernel,
+                    original,
+                    face,
+                    self.offset_distance,
+                    &self.shell_faces,
+                )?)
+            } else {
+                margin
+            }
         } else {
             // the moved faces' new surfaces, and the copies the others keep
             let (mut moved, mut kept) = (Vec::new(), Vec::new());
@@ -1363,6 +1400,7 @@ impl OffsetExecutive {
                 0.0
             };
             found.map_or(0.0, |r| {
+                runs = r.runs;
                 (r.reach + r.shift + spare).max(original.tolerance())
             })
         };
@@ -1370,6 +1408,7 @@ impl OffsetExecutive {
         let (primary, mate) = crate::topology::face::p2::faceuses(original, face)?;
         for faceuse in [Some(faceuse), primary, mate].into_iter().flatten() {
             self.faceuse_extension_reaches.insert(faceuse, reach);
+            self.faceuse_extension_runs.insert(faceuse, runs.clone());
         }
         Ok(())
     }
@@ -1584,6 +1623,89 @@ impl OffsetExecutive {
         }
     }
 
+    /// The runs round its axis the surface of offset face `face` is extended to hold: those of
+    /// the original face use it was made from.
+    pub(super) fn offset_extension_runs(&self, face: FaceId) -> Vec<AxisRun> {
+        self.faceuse_to_faces
+            .firsts(face)
+            .iter()
+            .filter_map(|faceuse| self.faceuse_extension_runs.get(faceuse))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// The faces of the local operation's input whose corners go round the axis their surface
+    /// turns about, for [`Self::closed_wall_lost`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn grown_walls(&self, original: &Brep) -> Result<Vec<GrownWall>> {
+        let mut walls: Vec<GrownWall> = Vec::new();
+        for (&faceuse, runs) in &self.faceuse_extension_runs {
+            let Some(face) = original.faceuse(faceuse)?.face.filter(|_| !runs.is_empty()) else {
+                continue;
+            };
+            // (either use of the face may be the one its offset face was made from)
+            let made = self.faceuse_to_faces.seconds(faceuse);
+            if let Some(wall) = walls.iter_mut().find(|w| w.face == face) {
+                wall.made.extend(made);
+                continue;
+            }
+            let margin = self.faceuse_extension_reaches.get(&faceuse);
+            walls.push(GrownWall {
+                face,
+                made,
+                margin: margin.copied().unwrap_or_default(),
+                runs: runs.clone(),
+            });
+        }
+        Ok(walls)
+    }
+
+    /// Whether one of `walls` whose two ends meet round its axis is gone from `result`: a wall that
+    /// grew to a whole turn, as a disc's where the plate's side it ended on comes to touch the
+    /// disc from inside (solidcraft#39040). Its corners fell into one, and it was taken for a wall
+    /// that shrank to nothing: the body would be the plate without the disc.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries.
+    pub(super) fn closed_wall_lost(
+        &self,
+        kernel: &Kernel,
+        walls: &[GrownWall],
+        result: &Brep,
+    ) -> Result<bool> {
+        let left = crate::topology::brep::p1::faces(result, None)?;
+        let gone = |w: &&GrownWall| !w.made.iter().any(|f| left.contains(f));
+        Ok(walls.iter().filter(gone).any(|w| {
+            let given = self.local_faces.iter().position(|f| *f == w.face);
+            given
+                .and_then(|i| self.local_surfaces.get(i))
+                .is_some_and(|s| super::reach::takes_the_open_turn(kernel, s, w.margin, &w.runs))
+        }))
+    }
+
+    /// [`Self::get_create_extended_surface`] of offset face `face`'s surface `base`, holding the
+    /// runs round its axis too ([`Self::offset_extension_runs`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::get_create_extended_surface`].
+    pub(super) fn extended_offset_face(
+        &mut self,
+        kernel: &Kernel,
+        base_key: u64,
+        face: FaceId,
+        base: &Surface,
+        margin: f64,
+    ) -> Result<&Surface> {
+        let runs = self.offset_extension_runs(face);
+        self.create_extended_surface(kernel, base_key, base, margin, &runs)
+    }
+
     /// Synchronizes mapped edge ranges, splitting offset edges at the other side's
     /// breaks with `MakeVertexSplitEdge`. `notifications` and `curve_ref` identify the
     /// offset B-rep's entities and edge curves for the split's notifications.
@@ -1715,6 +1837,18 @@ impl OffsetExecutive {
         base: &Surface,
         margin: f64,
     ) -> Result<&Surface> {
+        self.create_extended_surface(kernel, base_key, base, margin, &[])
+    }
+
+    /// [`Self::get_create_extended_surface`], the extension holding `runs` round its axis.
+    fn create_extended_surface(
+        &mut self,
+        kernel: &Kernel,
+        base_key: u64,
+        base: &Surface,
+        margin: f64,
+        runs: &[AxisRun],
+    ) -> Result<&Surface> {
         if !(margin.is_finite() && margin >= 0.0) {
             return Err(SolidError::invalid_input(
                 "offset::offset_executive::p1::get_create_extended_surface",
@@ -1744,7 +1878,7 @@ impl OffsetExecutive {
                     )?
                 } else {
                     // (a margin of zero: the base itself)
-                    extension_of(kernel, base, margin, round)?
+                    extension_of(kernel, base, margin, round, runs)?
                 };
                 Ok(entry.insert(extension))
             }
@@ -2145,6 +2279,13 @@ impl OffsetExecutive {
         }
         if at_joins.is_empty() {
             return Ok(());
+        }
+        // (solidcraft#43041) a face here with an edge no other face has: the inset is open
+        for &f in &at_joins {
+            if has_lamina_edge(result, f)? {
+                kernel.open_insets.note();
+                break;
+            }
         }
         let wall = self.offset_distance.abs();
         let tol = result.tolerance().max(original.tolerance());
@@ -6462,8 +6603,8 @@ fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
 /// (a blend as its net; an offset of a blend keeping its own definition when it reaches
 /// `margin`, else its net) extended `margin` past every side
 /// ([`super::reach::carried_on_by_margin`], `round` its flag, the executive's
-/// `carries_round`). It reads nothing but its arguments, so a worker making a mate's
-/// intersection ahead makes the same one.
+/// `carries_round`), far enough round its axis to hold `runs`. It reads nothing but its
+/// arguments, so a worker making a mate's intersection ahead makes the same one.
 ///
 /// # Errors
 ///
@@ -6473,6 +6614,7 @@ pub(super) fn extension_of(
     base: &Surface,
     margin: f64,
     round: &super::reach::Rounds,
+    runs: &[AxisRun],
 ) -> Result<Surface> {
     if margin == 0.0 {
         return Ok(base.clone());
@@ -6486,14 +6628,14 @@ pub(super) fn extension_of(
         }
         _ => base,
     };
-    let refused = match super::reach::carried_on_by_margin(kernel, base, margin, round) {
+    let refused = match super::reach::carried_on_by_margin(kernel, base, margin, round, runs) {
         // (work given up, a cancel or a proof's budget spent, never becomes another surface)
         Err(e) if !e.is_unported_or_cancelled() => e,
         made => return made,
     };
     // the offset of a blend, as the offset of its net
     match offset_of_net(kernel, base)? {
-        Some(net) => super::reach::carried_on_by_margin(kernel, &net, margin, round),
+        Some(net) => super::reach::carried_on_by_margin(kernel, &net, margin, round, runs),
         None => Err(refused),
     }
 }
