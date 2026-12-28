@@ -14255,6 +14255,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::frame_rate::paint(app, ui, &painter, overlay_rect);
     }
 
+    // The model above is painted where the parts stand now, and the pointer may move a dragged part
+    // on below. The joints' marks and handles are painted after that, so they keep to where the
+    // parts are in this frame's picture instead of running a frame ahead of them (#32129).
+    let marker_frames = crate::dialogs_assembly::world_frames(&app.session);
+    crate::joint_handles::painted(app);
+
     // ---- interaction ----
     // Form mode: the cage takes the pointer, as it did in the Form's own view. The design's
     // picking, selection and menus wait for Finish or Cancel: the rest of this view's input sees
@@ -15887,9 +15893,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::ref_images::show(app, ui, &painter, &proj);
     crate::browser_canvas::paint_marks(app, &painter, &proj);
     crate::point_clouds::show(app, &painter, &proj);
-    crate::dialogs_assembly::origins(app, &painter, &proj);
+    crate::dialogs_assembly::origins(app, &painter, &proj, &marker_frames);
     if !crate::joint_handles::visible(app) {
-        crate::dialogs_assembly::joint_glyphs(app, &painter, &proj);
+        crate::dialogs_assembly::joint_glyphs(app, &painter, &proj, &marker_frames);
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
     paint_lost_sources(app, &painter, &proj);

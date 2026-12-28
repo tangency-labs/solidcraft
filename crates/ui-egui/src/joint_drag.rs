@@ -1150,6 +1150,58 @@ mod tests {
         play(h);
     }
 
+    /// Where the glyph of joint `name` belongs on the screen for the placements shown now.
+    fn glyph_due(h: &Harness, name: &str) -> egui::Pos2 {
+        let s = &h.app.session;
+        let id = s.doc.assembly.joints.iter().find(|j| j.name == name).expect("the joint").id;
+        let (_, frame) = crate::dialogs_assembly::joint_frames_world(s).into_iter().find(|(j, _)| *j == id).expect("its frame");
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.expect("laid out"));
+        proj.to_screen(apply_point(&frame, Vec3::ZERO)).expect("on screen")
+    }
+
+    /// #32129: a joint's mark on a dragged part is drawn where the frame draws the part. The view
+    /// paints the model, then the pointer moves the part on, then the marks are painted: they were
+    /// painted where the part goes next, a frame ahead of it. The arm turned about its hinge, with
+    /// contact sets off and on, and a loose arm slid along.
+    #[test]
+    fn a_dragged_parts_joint_marks_stay_on_it() {
+        for (contact, loose) in [(false, false), (true, false), (false, true)] {
+            let (mut h, _, a, b) = hinged_arm();
+            if loose {
+                run(&mut h, "joint.delete", json!({"joint": "Hinge"}));
+            }
+            run(&mut h, "component.create", json!({"name": "Tip"}));
+            run(&mut h, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [40, -2, 10]}));
+            run(&mut h, "component.activate", json!({"component": "root"}));
+            let at = |o: &str| json!({"occurrence": o, "point": [42, 0, 10], "z": [0, 0, 1]});
+            run(&mut h, "joint.create", json!({"type": "rigid", "a": at("Arm"), "b": at("Tip"), "flip": true, "name": "Cap"}));
+            run(&mut h, "contact.enable_sets", json!({"enabled": contact}));
+            h.frames(3);
+            let case = format!("contact sets {contact}, loose {loose}");
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            h.frame_with(vec![egui::Event::PointerMoved(a)]);
+            h.frame_with(vec![button(a, true)]);
+            let start = glyph_due(&h, "Cap");
+            let mut moved = 0;
+            for k in 1..=12 {
+                let painted = glyph_due(&h, "Cap");
+                h.frame_with(vec![egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))]);
+                let mark = crate::scenario::handle_at("joint-glyph:Cap").expect("the glyph is drawn");
+                assert!(mark.distance(painted) < 0.01, "{case}, step {k}: the mark is at {mark:?}, the part's joint is drawn at {painted:?}");
+                if glyph_due(&h, "Cap").distance(painted) > 1.0 {
+                    moved += 1;
+                }
+            }
+            assert!(moved > 6, "{case}: the part moved in only {moved} of 12 frames");
+            // The pointer still, the next frame draws both where the drag took them.
+            h.frame();
+            let (mark, due) = (crate::scenario::handle_at("joint-glyph:Cap").expect("drawn"), glyph_due(&h, "Cap"));
+            assert!(mark.distance(due) < 0.01 && due.distance(start) > 50.0, "{case}: {mark:?}, {due:?}, from {start:?}");
+            release(&mut h, b);
+        }
+    }
+
     /// #38737: a joint whose value an expression sets stays under a drag, and the status line names
     /// the joint and the expression, once a drag, with contact sets on too.
     #[test]

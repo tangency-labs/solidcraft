@@ -39,7 +39,7 @@ pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | P
 mod markers;
 #[path = "dialogs_trace.rs"]
 mod trace;
-pub use markers::{joint_frames_world, origins_world};
+pub use markers::{WorldFrames, joint_frames_world, origins_world, world_frames};
 pub(crate) use trace::stop_text;
 pub use trace::{TraceForm, picked_point};
 
@@ -6207,22 +6207,23 @@ pub fn origin_drawn(s: &Session, name: &str) -> bool {
     s.joint_origin_drawn(name)
 }
 
-/// Named joint origins in the viewport: a small triad where each sits.
-pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+/// Named joint origins in the viewport: a small triad where each sits in `frames`
+/// ([`world_frames`]).
+pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj, frames: &WorldFrames) {
     let t = Tokens::get();
     let len = app.cam.half_height() * 2.0 * 0.04;
-    for (name, m) in origins_world(&app.session) {
-        if !origin_drawn(&app.session, &name) {
+    for (name, m) in &frames.origins {
+        if !origin_drawn(&app.session, name) {
             continue;
         }
-        let at = solidcraft_engine::doc::apply_point(&m, Vec3::ZERO);
+        let at = solidcraft_engine::doc::apply_point(m, Vec3::ZERO);
         let Some(c) = proj.to_screen(at) else { continue };
         for (axis, col) in [(Vec3::X, t.axis_x), (Vec3::Y, t.axis_y), (Vec3::Z, t.axis_z)] {
-            if let Some(tip) = proj.to_screen(at + solidcraft_engine::doc::apply_vector(&m, axis) * len) {
+            if let Some(tip) = proj.to_screen(at + solidcraft_engine::doc::apply_vector(m, axis) * len) {
                 painter.line_segment([c, tip], Stroke::new(2.0, col));
             }
         }
-        let picked = app.session.selection.iter().any(|s| matches!(s, Sel::JointOrigin { name: n } if *n == name));
+        let picked = app.session.selection.iter().any(|s| matches!(s, Sel::JointOrigin { name: n } if n == name));
         let rim = if picked { Stroke::new(2.5, t.sel_edge) } else { Stroke::new(1.5, t.text) };
         painter.circle(c, 4.5, t.panel, rim);
     }
@@ -6361,6 +6362,11 @@ pub(crate) struct JointGlyph {
 /// same projection and joints (#31636): the last plan is kept with what it was made from, and
 /// handed out again while all of that is unchanged.
 pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
+    joint_glyph_plan_at(app, proj, &world_frames(&app.session))
+}
+
+/// [`joint_glyph_plan`] with the joints standing where `frames` has them.
+fn joint_glyph_plan_at(app: &SolveApp, proj: &Proj, frames: &std::sync::Arc<WorldFrames>) -> Vec<JointGlyph> {
     // Sizing joint markers needs the bounds of every occurrence. Wait until
     // the editable design lands and background open meshing finishes so this
     // draw never tessellates pending parts on the window thread.
@@ -6376,8 +6382,7 @@ pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
         revision: s.revision,
         design: std::sync::Arc::as_ptr(&s.doc),
         model: std::sync::Arc::as_ptr(&s.model.state()),
-        pending: s.pending_moves.clone(),
-        drag: s.drag_moves().clone(),
+        frames: frames.clone(),
         vp: proj.vp,
         rect: proj.rect,
         half_height: app.cam.half_height(),
@@ -6389,20 +6394,19 @@ pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
     }
     #[cfg(test)]
     GLYPH_PLANS_MADE.with(|n| n.set(n.get() + 1));
-    let plan = plan_joint_glyphs(app, proj, key.drawn.clone());
+    let plan = plan_joint_glyphs(app, proj, frames, key.drawn.clone());
     GLYPH_PLAN.set(Some((key, plan.clone())));
     plan
 }
 
-/// What a joint glyph plan is made from ([`joint_glyph_plan`]): the design and its revision, the
-/// moves shown, the projection, the view's height, the mark style and the joints drawn.
+/// What a joint glyph plan is made from ([`joint_glyph_plan`]): the design and its revision, where
+/// the joints stand, the projection, the view's height, the mark style and the joints drawn.
 #[derive(PartialEq)]
 struct GlyphPlanKey {
     revision: u64,
     design: *const solidcraft_engine::doc::Document,
     model: *const solidcraft_engine::doc::ModelState,
-    pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
-    drag: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    frames: std::sync::Arc<WorldFrames>,
     vp: solidcraft_viewport::Mat4,
     rect: egui::Rect,
     half_height: f64,
@@ -6422,8 +6426,7 @@ thread_local! {
 }
 
 /// [`joint_glyph_plan`] made afresh, for the joints `drawn`.
-fn plan_joint_glyphs(app: &SolveApp, proj: &Proj, drawn: Vec<(u64, bool)>) -> Vec<JointGlyph> {
-    let frames = joint_frames_world(&app.session);
+fn plan_joint_glyphs(app: &SolveApp, proj: &Proj, frames: &WorldFrames, drawn: Vec<(u64, bool)>) -> Vec<JointGlyph> {
     let sizes = occurrence_sizes(&app.session);
     let view_len = app.cam.half_height() * 2.0 * GLYPH_VIEW_SHARE;
     let badge = crate::joint_symbols::badge_reach(app.preferences.joint_symbols);
@@ -6434,8 +6437,8 @@ fn plan_joint_glyphs(app: &SolveApp, proj: &Proj, drawn: Vec<(u64, bool)>) -> Ve
     for j in &app.session.doc.assembly.joints {
         joints.entry(j.id).or_insert(j);
     }
-    let mut frame_of = std::collections::HashMap::with_capacity(frames.len());
-    for (f, m) in &frames {
+    let mut frame_of = std::collections::HashMap::with_capacity(frames.joints.len());
+    for (f, m) in &frames.joints {
         frame_of.entry(*f).or_insert(m);
     }
     let mut plan = Vec::new();
@@ -6536,9 +6539,10 @@ pub(crate) fn joint_glyph_tip(app: &SolveApp, id: u64) -> Option<String> {
 /// don't let their parts move draw quiet, a joint with a limit has a mark on its rim, and a picked
 /// joint's badge is larger and filled.
 /// Clicking a glyph picks its joint before the face, edge or vertex under it, and a right-click
-/// opens the joint's menu; hovering one names the joint and its type.
-pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let plan = joint_glyph_plan(app, proj);
+/// opens the joint's menu; hovering one names the joint and its type. Each stands where `frames`
+/// ([`world_frames`]) has its joint.
+pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, frames: &std::sync::Arc<WorldFrames>) {
+    let plan = joint_glyph_plan_at(app, proj, frames);
     if plan.is_empty() {
         return;
     }
@@ -6562,11 +6566,10 @@ pub fn joint_glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let style = app.preferences.joint_symbols;
     let rings = style == RING_AND_AXIS;
     let bright = (app.preferences.highlight_moving_joints && !rings).then(|| crate::joint_symbols::bright(&app.session));
-    let frames = joint_frames_world(&app.session);
     // Back to front, so the glyphs drawn first in the plan end up on top.
     for g in plan.iter().rev() {
         let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == g.id) else { continue };
-        let Some((_, m)) = frames.iter().find(|(f, _)| *f == g.id) else { continue };
+        let Some((_, m)) = frames.joints.iter().find(|(f, _)| *f == g.id) else { continue };
         crate::scenario::publish_handle(&format!("joint-glyph:{}", j.name), g.centre);
         let (stroke, rim) = glyph_strokes(app, g.id, g.picked, j.suppressed);
         let screen = |x: f64, y: f64, z: f64| proj.to_screen(solidcraft_engine::doc::apply_point(m, Vec3::new(x, y, z)));
