@@ -344,16 +344,15 @@ fn step_with_hole([width, wall, high]: [f64; 3], [x, y, radius]: [f64; 3]) -> Se
 /// #38792: both long edges of a low step rounded, the hole's mouth where the foot's round touches the
 /// top one. The hole stops the round, and with the floor carried on it stops it too. With the wall
 /// carried on instead, the round was kept only as high as the flat wall, `high` less `r`: 72.312 and
-/// 6.545 mm³ too little, and 2.252 too much where the ball on the taller wall also stands further out.
-/// None is the part asked for, so the fillet is refused and the part stays as it was, with both edges
-/// picked at once and with the top one rounded before.
+/// 6.545 mm³ too little. None is the part asked for, so the fillet is refused and the part stays as it
+/// was, with both edges picked at once and with the top one rounded before.
 #[test]
 fn a_low_step_s_rounds_the_hole_stops_are_refused_not_cut_short() {
     for (step, hole, r) in [
         ([20.0, 8.114, 7.728], [17.0, 9.562, 0.6], 7.307),
         ([20.0, 8.114, 7.728], [17.0, 8.914, 0.3], 7.307),
-        ([13.958055, 7.800868, 2.912008], [18.147398, 8.152621612, 0.073098], 2.672721),
-        ([9.25858, 5.237359, 2.461561], [14.922623, 5.381040663, 0.041934], 1.870414),
+        // the first step of the next test, its hole 0.11 nearer the wall
+        ([13.958055, 7.800868, 2.912008], [18.147398, 8.042974612, 0.073098], 2.672721),
     ] {
         let [width, wall, high] = step;
         let (foot, top) = ([2.0, wall, 0.0], [2.0, wall, high]);
@@ -372,40 +371,52 @@ fn a_low_step_s_rounds_the_hole_stops_are_refused_not_cut_short() {
     }
 }
 
-/// The first part of the test above with its hole 0.8 from the wall instead of 0.848, where the
-/// rounds are built: the section by hand times the length, less the hole's column. The two circles'
-/// centres are 2 r apart and they touch halfway.
+/// Two low steps whose hole's mouth reaches over the line where the rounds touch, and the first part of
+/// the test above with its hole 0.8 from the wall instead of 0.848: the rounds are built whole, with
+/// both edges picked at once and with the top one rounded before. By hand: the section times the
+/// length, less the hole's column. The two circles' centres are 2 r apart and they touch halfway.
 #[test]
-fn a_low_step_s_rounds_past_a_wide_hole_are_whole() {
-    let (r, high, wall) = (7.307_f64, 7.728_f64, 8.114_f64);
-    let top_y = wall + r;
-    let foot_y = top_y - (4.0 * r * r - (2.0 * r - high) * (2.0 * r - high)).sqrt();
-    // over the block's underside
-    let height = |y: f64| {
-        10.0 + if y < foot_y {
-            0.0
-        } else if y < (foot_y + top_y) / 2.0 {
-            r - (r * r - (y - foot_y) * (y - foot_y)).sqrt()
-        } else if y < top_y {
-            high - r + (r * r - (top_y - y) * (top_y - y)).sqrt()
-        } else {
-            high
+fn a_low_step_s_rounds_past_a_hole_are_whole() {
+    for (step, hole, r) in [
+        ([13.958055, 7.800868, 2.912008], [18.147398, 8.152621612, 0.073098], 2.672721_f64),
+        ([9.25858, 5.237359, 2.461561], [14.922623, 5.381040663, 0.041934], 1.870414),
+        ([20.0, 8.114, 7.728], [17.0, 9.514, 0.6], 7.307),
+    ] {
+        let [width, wall, high] = step;
+        let top_y = wall + r;
+        let foot_y = top_y - (4.0 * r * r - (2.0 * r - high) * (2.0 * r - high)).sqrt();
+        // over the block's underside
+        let height = |y: f64| {
+            10.0 + if y < foot_y {
+                0.0
+            } else if y < (foot_y + top_y) / 2.0 {
+                r - (r * r - (y - foot_y) * (y - foot_y)).sqrt()
+            } else if y < top_y {
+                high - r + (r * r - (top_y - y) * (top_y - y)).sqrt()
+            } else {
+                high
+            }
+        };
+        let strips = 200_000_u32;
+        let part = |i: u32| (f64::from(i) + 0.5) / f64::from(strips);
+        let section: f64 = (0..strips).map(|i| height(width * part(i)) * width / f64::from(strips)).sum();
+        let column: f64 = (0..strips)
+            .map(|i| {
+                let across = hole[2] * (2.0 * part(i) - 1.0);
+                height(hole[1] + across) * 2.0 * (hole[2] * hole[2] - across * across).sqrt() * 2.0 * hole[2] / f64::from(strips)
+            })
+            .sum();
+        let expected = 30.0 * section - column;
+        let (foot, top) = ([2.0, wall, 0.0], [2.0, wall, high]);
+        for picks in [vec![vec![foot, top]], vec![vec![top], vec![foot]]] {
+            let mut s = step_with_hole(step, hole);
+            for edges in &picks {
+                run(&mut s, "solid.fillet", json!({"edges": edges, "radius": r}));
+            }
+            let built = volume(&mut s);
+            assert!((built - expected).abs() < 1e-4, "{step:?}, {picks:?}: {built} against {expected}");
         }
-    };
-    let strips = 200_000_u32;
-    let part = |i: u32| (f64::from(i) + 0.5) / f64::from(strips);
-    let section: f64 = (0..strips).map(|i| height(20.0 * part(i)) * 20.0 / f64::from(strips)).sum();
-    let hole = [17.0, 9.514, 0.6];
-    let column: f64 = (0..strips)
-        .map(|i| {
-            let across = hole[2] * (2.0 * part(i) - 1.0);
-            height(hole[1] + across) * 2.0 * (hole[2] * hole[2] - across * across).sqrt() * 2.0 * hole[2] / f64::from(strips)
-        })
-        .sum();
-    let mut s = step_with_hole([20.0, wall, high], hole);
-    run(&mut s, "solid.fillet", json!({"edges": [[2, wall, 0], [2, wall, high]], "radius": r}));
-    let (built, expected) = (volume(&mut s), 30.0 * section - column);
-    assert!((built - expected).abs() < 1e-4, "{built} against {expected}");
+    }
 }
 
 /// The same with the floor for the wall: a step cut out of a block, its floor 5 deep and rounded by 3

@@ -6496,6 +6496,49 @@ fn a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner() {
     }
 }
 
+/// A foot's round a little larger than its post or wall is high, wider than the ledge it stands on:
+/// beside the whole floor the ball hangs past the top edge by a few degrees, but resting on the
+/// ledge's rim it touches the wall below the top, and rolls on the rim alone. By hand: the section
+/// between the wall, the ledge and the ball, turned about the post's axis (Pappus) or along the wall.
+#[test]
+fn a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim() {
+    fixes();
+    for (q, ledge, height, r) in [
+        (7.0, 2.5, 4.0, 4.0),
+        (7.0, 2.5, 4.0, 4.1),
+        (7.0, 2.5, 4.0, 4.3),
+        (6.0, 2.0, 5.0, 5.5),
+        (70.0, 25.0, 40.0, 41.0),
+    ] {
+        let (area, moment) = rim_section(ledge, r);
+        let reach = (r * r - (r - ledge) * (r - ledge)).sqrt();
+        assert!(reach < height, "the ball touches the wall below its top");
+        let base = make_cylinder([0.0, 0.0, -9.0], q + ledge, 9.0).unwrap();
+        let post = make_cylinder([0.0; 3], q, height).unwrap();
+        let post = boolean(base, post, BooleanOp::Union).unwrap().unwrap();
+        let block = make_box([0.0, -20.0, -9.0], [30.0, 20.0 + ledge, 9.0]).unwrap();
+        let wall = make_box([0.0, -20.0, 0.0], [30.0, 20.0, height]).unwrap();
+        let wall = boolean(block, wall, BooleanOp::Union).unwrap().unwrap();
+        for (b, at, added) in [
+            (post, [q, 0.0, 0.0], 2.0 * PI * (q * area + moment)),
+            (wall, [15.0, 0.0, 0.0], 30.0 * area),
+        ] {
+            let case = format!("post {q}, ledge {ledge}, height {height}, r {r}, edge at {at:?}");
+            let want = b.volume(1e-10).unwrap() + added;
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let volume = b.volume(1e-10).unwrap();
+            assert!(
+                (volume - want).abs() < 1e-8 * want,
+                "{case}: volume {volume}, expected {want}"
+            );
+        }
+    }
+}
+
 /// An outline in the xy plane swept `height` up.
 fn upright(outline: &[[f64; 2]; 4], height: f64) -> Body {
     use solidcore::curve::curve::Curve as KCurve;
