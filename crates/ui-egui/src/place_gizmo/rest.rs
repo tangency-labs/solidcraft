@@ -279,7 +279,7 @@ impl Description {
         let tolerance = solidcraft_kernel::query::Query::of(&first.face.body).tolerance();
         let attachment = draft.attachment.as_ref().and_then(|id| {
             let at = attachment_point(app, id)?;
-            (point.distance(at.into()) <= tolerance).then(|| (id.clone(), at))
+            (cad_geom::vector::box_far_distance(at, at, (*point).into()) <= tolerance).then(|| (id.clone(), at))
         });
         let height = crate::length_input::eval(&app.session.doc, &draft.height, ValueKind::Length).ok().filter(|n| *n >= MIN_HEIGHT && n.is_finite());
         let heading = (!round).then(|| angle(d, normal));
