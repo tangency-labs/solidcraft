@@ -30090,3 +30090,97 @@ fn a_shell_leaves_no_straight_side_solid_under_an_opening_near_by() {
         assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
     }
 }
+
+/// solidcraft#43217: the straight side of a tank that runs on smoothly into a dome or a round, used
+/// up by the wall. The floor's inset passes the dome's then, and the two meet in one circle.
+///
+/// - A cylinder of radius 18 and height 6 under a half ball of the same radius: inset by t from 6
+///   on, the hollow is the ball of radius 18 - t about (0, 0, 6) above z = t. Cut flat at z = 16 it
+///   runs out through the opening; closed it ends in the ball's top.
+/// - A cylinder of radius 30 with its top edge rounded 12, the side 3 high: the round's inset is an
+///   arc of radius 12 - t about r = 18, z = 3, cut by z = t. Above it the hollow goes on straight,
+///   with radius 18, to the open top at z = 15.
+/// - A cone, r = 20 - 3 z / 4, whose top edge at z = 10 is rounded 9: the round's arc is about
+///   r = 8, z = 1 and meets the cone at z = 6.4, r = 15.2. The floor's inset passes that point's
+///   image, 6.4 - 0.6 t, at t = 4.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_past_the_straight_side_under_a_dome_or_a_round_keeps_its_hollow() {
+    all_fixes();
+    let sound = |b: &Body, want: f64, what: &str| {
+        assert!(rel(volume(b), want) < 1e-9, "{what}: {} {want}", volume(b));
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{what}"
+        );
+    };
+    let joined = |a, b, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    // the straight side under the cut, the ball, and how high above its middle the tank ends
+    let dome = |top: f64| {
+        let ball = make_sphere([0.0, 0.0, 6.0], 18.0).unwrap();
+        let below = make_box([-30.0, -30.0, -30.0], [60.0, 60.0, 30.0]).unwrap();
+        let above = make_box([-30.0, -30.0, 6.0 + top], [60.0, 60.0, 30.0]).unwrap();
+        let side = make_cylinder([0.0; 3], 18.0, 6.0).unwrap();
+        let b = joined(side, ball, crate::BooleanOp::Union);
+        let b = joined(b, below, crate::BooleanOp::Subtract);
+        if top < 18.0 {
+            joined(b, above, crate::BooleanOp::Subtract)
+        } else {
+            b
+        }
+    };
+    for (top, open_at, walls) in [
+        (10.0, true, &[5.5, 6.0, 6.05, 6.4, 7.9][..]),
+        (18.0, false, &[5.5, 6.4, 9.0, 11.0][..]),
+    ] {
+        for &t in walls {
+            let what = format!("dome cut {top} above its middle, wall {t}");
+            let b = dome(top);
+            let whole = 1944.0 * PI + turned_arc(0.0, 18.0, 0.0, top);
+            sound(&b, whole, &what);
+            let o = order(&b);
+            let open: Vec<usize> = if open_at {
+                vec![through(&b, &o, [1.0, 2.0, 16.0])]
+            } else {
+                Vec::new()
+            };
+            shell(&b, &o, &open, -t).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let r = 18.0 - t;
+            let side = PI * r * r * (6.0 - t).max(0.0);
+            let hollow = side + turned_arc(0.0, r, (t - 6.0).max(0.0), top.min(r));
+            sound(&b, whole - hollow, &what);
+        }
+    }
+
+    for t in [2.5, 3.1, 5.0, 7.0] {
+        let what = format!("round, wall {t}");
+        let b = make_cylinder([0.0; 3], 30.0, 15.0).unwrap();
+        let rim = edge_at(&b, [0.0, 30.0, 15.0]);
+        blend(&b, Blend::Round, &[rim], &[12.0], &[], Corners::Filled).unwrap();
+        let whole = 2700.0 * PI + turned_arc(18.0, 12.0, 0.0, 12.0);
+        let o = order(&b);
+        let open = through(&b, &o, [3.0, 4.0, 15.0]);
+        shell(&b, &o, &[open], -t).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let arc = 12.0 - t;
+        let side = PI * (30.0 - t) * (30.0 - t) * (3.0 - t).max(0.0);
+        let hollow = side + turned_arc(18.0, arc, (t - 3.0).max(0.0), arc) + 324.0 * PI * t;
+        sound(&b, whole - hollow, &what);
+    }
+
+    for t in [4.1, 4.5, 4.9] {
+        let what = format!("cone, wall {t}");
+        let b = crate::make_cone([0.0; 3], 20.0, 12.5, 10.0).unwrap();
+        let rim = edge_at(&b, [0.0, 12.5, 10.0]);
+        blend(&b, Blend::Round, &[rim], &[9.0], &[], Corners::Filled).unwrap();
+        let cone = PI * 6.4 / 3.0 * (400.0 + 20.0 * 15.2 + 15.2 * 15.2);
+        let whole = cone + turned_arc(8.0, 9.0, 5.4, 9.0);
+        sound(&b, whole, &what);
+        let o = order(&b);
+        let open = through(&b, &o, [3.0, 4.0, 10.0]);
+        shell(&b, &o, &[open], -t).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let arc = 9.0 - t;
+        let hollow = turned_arc(8.0, arc, t - 1.0, arc) + 64.0 * PI * t;
+        sound(&b, whole - hollow, &what);
+    }
+}
