@@ -167,10 +167,6 @@ pub struct WeldSection {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub skip: bool,
 }
-/// Whether `sections` skip, move or resize any length of a row: it is then not one length every pitch.
-pub fn edits_row(sections: &[WeldSection]) -> bool {
-    sections.iter().any(|s| s.skip || s.start.is_some() || s.length.is_some())
-}
 /// A floating weld's path (T79): curves of one sketch, by id, chained end to end from the first
 /// one's start, and closed contours of it. The weld is built along them as they are drawn now, so
 /// it follows the sketch.
@@ -657,6 +653,30 @@ impl Default for WeldSettings {
     }
 }
 impl WeldSettings {
+    /// Why this weld's row of lengths is not one length every pitch, all alike: what AWS's
+    /// length-pitch, which has no count, says of it. None where it is, or the weld has no row.
+    pub fn uneven_row(&self) -> Option<&'static str> {
+        let row = self.spans.as_ref()?;
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-5;
+        let from = self.extent.map_or(0.0, |[from, _]| from);
+        let edited = |s: &WeldSection| {
+            let start = from + f64::from(s.number.saturating_sub(1)) * row.pitch_mm;
+            s.skip || s.start.is_some_and(|v| !near(v, start)) || s.length.is_some_and(|v| !near(v, row.length_mm))
+        };
+        let whole = f64::from(row.count.saturating_sub(1)) * row.pitch_mm + row.length_mm;
+        if self.staggered && self.both_sides {
+            Some("AWS length-pitch on both sides cannot say that the lengths are staggered")
+        } else if self.weld_type == "fillet" && self.size.contains_key("s") {
+            Some("the AWS callout of a fillet in lengths cannot say its deep penetration")
+        } else if self.sections.iter().any(|s| s.number <= row.count && edited(s)) {
+            Some("AWS length-pitch cannot say that single lengths are skipped, moved or resized")
+        } else if self.extent.is_some_and(|[_, length]| length < whole - 1e-5) {
+            Some("AWS length-pitch cannot say that From/To cuts the row short")
+        } else {
+            None
+        }
+    }
+
     /// The other side's weld (`other_side`) as settings of its own: a weld on the other side
     /// alone, with the arrow side's picks. Where the two types read their joint from different
     /// pick groups (a fillet's `line`, a groove weld's `groove`), the arrow side's group names the

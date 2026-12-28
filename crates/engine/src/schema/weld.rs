@@ -409,14 +409,37 @@ mod tests {
             let lengths: Vec<_> = drawn.text.iter().filter(|t| matches!(t.role, TextRole::Length(_))).map(|t| t.text.as_str()).collect();
             assert_eq!(lengths, ["8-15"], "made in the AWS design: {made_there}");
         }
-        // one length left out: the row is not 8 every 15, so it has no AWS callout to switch to
-        let mut s = Session::default();
-        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"},"size_by_leg":true,"spans":row,"sections":[{"number":2,"skip":true}]}));
-        s.execute("weld.create", &p).unwrap();
-        let before = s.doc.clone();
-        let refused = s.execute("weld.standard", &aws);
-        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("skipped, moved or resized")), "{refused:?}");
-        assert_eq!(s.doc, before);
+        // a row that is not 8 every 15, all alike, has no AWS callout to switch to; one with a length
+        // set to what it was, or From/To round the whole row (2 × 15 + 8 = 38), has
+        let both = json!({"both_sides":true,"staggered":true});
+        for (more, why) in [
+            (json!({"sections":[{"number":2,"skip":true}]}), Some("skipped, moved or resized")),
+            (json!({"extent":[0, 35]}), Some("From/To")),
+            (both, Some("staggered")),
+            (json!({"size":{"z1":4,"z2":5,"s":5}}), Some("deep penetration")),
+            (json!({"sections":[{"number":2,"start":15,"length":8}]}), None),
+            (json!({"extent":[0, 38]}), None),
+        ] {
+            let mut s = Session::default();
+            let mut p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"},"size_by_leg":true,"spans":row}));
+            p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            if why == Some("staggered") {
+                // the symbol of the same row not staggered, given with it
+                p["staggered"] = json!(false);
+                p["symbol"] = serde_json::to_value(s.weld_settings(&p).unwrap().symbol().unwrap()).unwrap();
+                p["staggered"] = json!(true);
+            }
+            s.execute("weld.create", &p).unwrap();
+            let before = s.doc.clone();
+            let switched = s.execute("weld.standard", &aws);
+            match why {
+                Some(why) => {
+                    assert!(switched.as_ref().is_err_and(|e| e.to_string().contains(why)), "{more}: {switched:?}");
+                    assert_eq!(s.doc, before, "{more}");
+                }
+                None => assert!(switched.is_ok(), "{more}: {switched:?}"),
+            }
+        }
     }
     /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
     /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or

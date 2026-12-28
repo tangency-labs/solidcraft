@@ -494,22 +494,20 @@ pub struct Drawing {
 }
 
 impl Weld {
-    /// [`Self::draw`] for a weld on the model, whose row has single lengths skipped, moved or
-    /// resized where `edited_row` ([`crate::weld::edits_row`]). AWS's length-pitch, with no count,
-    /// says that every length is alike along the row, so such a row has no AWS callout.
+    /// [`Self::draw`] for a weld on the model, whose row of lengths is `uneven`, and why
+    /// ([`crate::weld::WeldSettings::uneven_row`]): AWS's length-pitch would be wrong for it.
     pub fn draw_for_weld(
         &self,
-        edited_row: bool,
+        uneven: Option<&'static str>,
         convention: Convention,
         style: Style,
         format_number: impl Fn(f64) -> Result<(String, f64)>,
         measure: impl FnMut(&str, f64) -> f64,
     ) -> Result<Drawing> {
         let in_lengths = [&self.arrow_side, &self.other_side].into_iter().flatten().any(|side| side.intermittent.is_some());
-        require(
-            !(edited_row && in_lengths && convention == Convention::AwsA2_4_2020),
-            "AWS length-pitch cannot say that single lengths are skipped, moved or resized",
-        )?;
+        if let Some(why) = uneven.filter(|_| in_lengths && convention == Convention::AwsA2_4_2020) {
+            return Err(Invalid(why));
+        }
         self.draw(convention, style, format_number, measure)
     }
 

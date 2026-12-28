@@ -2135,6 +2135,23 @@ fn an_aws_welds_edited_row_shows_no_length_and_pitch() {
             assert_eq!(crate::model_weld_symbols::drawn_rect(id).is_some(), shown, "{standard} {edit:?}");
         }
     }
+    // the plain row edited in the panel: a length skipped there, while the leg's box holds a sum,
+    // which the panel does not read, leaves no 8-15 on the model either
+    let weld = &mut h.app.session.doc_mut().welds[0];
+    weld.settings.symbol_standard = "aws_a2_4_2020".into();
+    weld.settings.sections.clear();
+    weld.symbol = weld.settings.symbol().ok();
+    for skip in [false, true] {
+        crate::dialogs_weld::edit(&mut h.app, id);
+        let Some(crate::dialogs::Kind::Weld(state)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the Weld panel") };
+        state.panel.size.z = "2 mm + 2 mm".into();
+        if skip {
+            state.panel.sections = vec![WeldSection { number: 2, skip: true, ..Default::default() }];
+        }
+        h.frames(3);
+        assert_eq!(crate::model_weld_symbols::drawn_rect(id).is_some(), !skip, "a length skipped in the panel: {skip}");
+        h.app.dialog = None;
+    }
 }
 
 /// RFC 0025 §4.6 (S1W): a weld's symbol is drawn on the model at its joint, from the weld's own

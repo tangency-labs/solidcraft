@@ -3,11 +3,26 @@ use super::*;
 use egui::{FontId, vec2};
 use solidcraft_feature_weld::symbol_drawing as weld;
 
+/// The panel's row of lengths; None with none, or while one of its boxes holds no number.
+fn spans(state: &WeldPanelState) -> Option<solidcraft_engine::doc::weld::WeldSpans> {
+    let ((count, length_mm), pitch_mm) =
+        state.span_count_value().zip(state.mm(&state.span_length)).zip(state.span_pitch_value()).filter(|_| state.spans)?;
+    Some(solidcraft_engine::doc::weld::WeldSpans { count, length_mm, pitch_mm })
+}
+
+/// Why the panel's row of lengths is not one length every pitch
+/// ([`solidcraft_engine::doc::weld::WeldSettings::uneven_row`]), also while a size box holds no number.
+pub(crate) fn uneven_row(state: &WeldPanelState) -> Option<&'static str> {
+    let mut settings = settings(state, true).or_else(|_| settings(state, false)).ok()?;
+    settings.spans = spans(state);
+    settings.uneven_row()
+}
+
 /// The weld's settings as the symbol needs them. With `sized` off the sizes are left out (a
 /// placeholder where one is required), for the symbol's bare shape while a size box holds no
 /// number.
 fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engine::doc::weld::WeldSettings> {
-    use solidcraft_engine::doc::weld::{ROOTS, WeldPath, WeldSettings, WeldSpans};
+    use solidcraft_engine::doc::weld::{ROOTS, WeldPath, WeldSettings};
     let typ = state.weld_type.info().label.strip_prefix("ui.weld.type.").ok_or(weld::Invalid("unknown panel type"))?;
     // the settings' sizes are mm; the boxes are in the panel's unit (item 18)
     let number = |text: &str, what: &'static str| state.mm(text).ok_or(weld::Invalid(what));
@@ -67,15 +82,7 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
             WeldType::Plug => {}
         }
     }
-    let spans = if state.spans && sized {
-        state.span_count_value().zip(state.mm(&state.span_length)).zip(state.span_pitch_value()).map(|((count, length_mm), pitch_mm)| WeldSpans {
-            count,
-            length_mm,
-            pitch_mm,
-        })
-    } else {
-        None
-    };
+    let spans = if sized { spans(state) } else { None };
     let kept = |text: &str| (!text.trim().is_empty()).then(|| text.trim().to_owned());
     // the other side's own weld, its symbol and sizes its own
     let other_side = match state.other.as_deref().filter(|_| state.both_sides) {
@@ -124,6 +131,10 @@ fn settings(state: &WeldPanelState, sized: bool) -> weld::Result<solidcraft_engi
         face2: Some(face_name(state.face2).into()),
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
+        sections: state.sections.clone(),
+        // (a length that is no number yet covers nothing)
+        extent: (state.extent && state.extent_built())
+            .then(|| [state.mm(&state.extent_start).unwrap_or(0.0), state.mm(&state.extent_length).unwrap_or(0.0)]),
         staggered: state.staggered_shown() && state.staggered,
         both_sides: state.both_sides,
         all_around: state.all_around,
@@ -218,9 +229,8 @@ pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &
 fn drawing_at(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &Tokens, h: f64) -> weld::Result<weld::Drawing> {
     let width = (h / 9.0).max(1.25).min(h / 4.0);
     let convention = convention(state);
-    let edited = solidcraft_engine::doc::weld::edits_row(&state.sections);
     let mut drawing = for_convention(record, convention).draw_for_weld(
-        edited,
+        uneven_row(state),
         convention,
         weld::Style { height_mm: h, width_mm: width },
         format_number,
