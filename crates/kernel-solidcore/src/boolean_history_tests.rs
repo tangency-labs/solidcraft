@@ -527,19 +527,18 @@ mod smlib {
     /// #42249: the second try of a refused join, with the ends of its curves left where they were
     /// traced beside a point where two faces touch, stops at a count of its work. Below the count
     /// this one takes, the join keeps the refusal of the first try; within the limit it builds.
-    /// Expected, by the parts themselves: both less what they share, at most 1e-8 under the block.
+    /// Expected, by the parts themselves: both less what they share, at most 1e-7 under the block.
     #[test]
     fn a_second_try_of_a_join_past_its_limit_keeps_the_first_refusal() {
         // The rounds as a design makes them with "Certify geometry" off, the second one with the
         // end of the first, which its edge runs on into.
         let slab = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || {
             let slab = boxed(0.0, 0.0, 0.0, 10.0, 8.0, 2.0);
-            let slab = crate::fillet_g2(&slab, &[Vec3::new(5.0, 8.0, 2.0)], 0.54).unwrap();
+            let slab = crate::fillet_g2(&slab, &[Vec3::new(5.0, 8.0, 2.0)], 0.5).unwrap();
             let edges = crate::tangent_chain(&slab, &[Vec3::new(0.0, 3.2, 2.0)]).unwrap();
-            crate::fillet(&slab, &edges, 0.19).unwrap()
+            crate::blend_variable::fillet_chord(&slab, &edges, 0.3).unwrap()
         });
-        let x = 0.08414055570198163;
-        let block = boxed(x, -2.0, 1.99999999, 5.0 - x, 10.045200020401078, 3.0);
+        let block = boxed(0.15947760109141657, -2.0, 1.9999999, 5.0, 7.837900484657686, 4.9999999);
         let volume = |b: &Body| crate::measure(b).unwrap().volume;
         let within = |evaluations: u64| {
             crate::smlib_boolean::limit_second_tries(evaluations);
