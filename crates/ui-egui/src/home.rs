@@ -2000,7 +2000,7 @@ mod tests {
             true
         })
         .unwrap();
-        assert!(picture.rgba.chunks_exact(4).any(|p| p[3] != 0));
+        assert!(picture.rgba.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
     }
 
     use super::*;
