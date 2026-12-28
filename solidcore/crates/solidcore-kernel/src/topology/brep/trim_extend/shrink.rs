@@ -708,12 +708,12 @@ fn side_met(
         let to = found.as_ref().map_or(far, |c| c.on_neighbour);
         // a neighbour the picked edge runs on smoothly into is met, or passed, only where it
         // bends the way the edge moves: up to the cut, or all of it
-        if passed == 0 && along <= SMOOTH {
-            if bends_along(k, u, before, to, (v, step), along, tol)? != Some(true) {
-                return Err(unsupported(
-                    "it runs on smoothly into the edge next to it, which never meets the moved edge",
-                ));
-            }
+        if passed == 0
+            && along <= SMOOTH
+            && bends_along(k, u, before, to, (v, step), along, tol)? != Some(true) {
+            return Err(unsupported(
+                "it runs on smoothly into the edge next to it, which never meets the moved edge",
+            ));
         }
         if straight && dips(k, u, before, to, (v, step), passed > 0, tol)? {
             return Ok(None);
