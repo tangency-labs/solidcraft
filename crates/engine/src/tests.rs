@@ -1941,6 +1941,117 @@ fn a_piece_split_off_by_an_edit_in_the_open_sketch_keeps_the_bodys_material() {
     assert_eq!(s.doc.materials.get("blk (1)").map(String::as_str), Some("Steel"));
 }
 
+/// A steel, red bar and a round cut beside it, moved into the bar by the sketch `Slot`; `Free` is another sketch.
+fn bar_with_a_cut_beside_it() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 12, "height": 6, "body_name": "Bar"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Bar"], "material": "Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Bar"], "color": "#d01c1c"}));
+    for (name, center) in [("Slot", [30, 60]), ("Free", [0, 200])] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": center, "radius": 9, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "direction": "symmetric", "operation": "new", "body_name": "Tool"}));
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Tool"], "operation": "cut"}));
+    assert_eq!(s.model.state().bodies.len(), 1);
+    s
+}
+
+/// The ways to move the circle of [`bar_with_a_cut_beside_it`] that leave the later features to be evaluated after
+/// the change: the sketch left without Finish Sketch, or a live drag.
+const LATE_WAYS: [&str; 7] =
+    ["another command", "another sketch", "dragged", "dragged, then another command", "dragged in the open sketch", "dragged, sketch left", "window"];
+
+fn move_slot_late(s: &mut Session, way: &str, from: [f64; 2], to: [f64; 2]) {
+    let block = json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Other"});
+    if matches!(way, "another command" | "another sketch" | "dragged, sketch left" | "window") {
+        run(s, "sketch.edit", json!({"sketch": "Slot"}));
+    } else if way == "dragged in the open sketch" {
+        run(s, "sketch.edit", json!({"sketch": "Slot", "restore_marker": false}));
+    }
+    if way.starts_with("dragged") {
+        let half = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
+        for (from, to) in [(from, half), (half, to)] {
+            run(s, "sketch.drag", json!({"sketch": "Slot", "entity": "c.center", "from": from, "to": to, "live": true}));
+        }
+    } else {
+        run(s, "sketch.move_point", json!({"sketch": "Slot", "point": "c.center", "to": to}));
+    }
+    match way {
+        "another command" | "dragged, then another command" | "dragged, sketch left" => {
+            run(s, "solid.box", block);
+        }
+        "another sketch" => {
+            run(s, "sketch.edit", json!({"sketch": "Free"}));
+            run(s, "sketch.finish", json!({}));
+        }
+        "window" => {
+            let combine = s.doc.features.last().unwrap().id;
+            s.prepare_feature_edit_start(combine).unwrap();
+            let ready = s.ahead().refresh_sketch_model(solidcraft_doc::display_quality::DisplayQuality::Normal).unwrap();
+            assert!(s.accept_refreshed_sketch_model(ready));
+        }
+        _ => {
+            let steps = s.undo.len();
+            run(s, "sketch.drag_end", json!({"sketch": "Slot"}));
+            assert_eq!(s.undo.len(), steps, "{way}: the end of the drag is no step of its own");
+        }
+    }
+    if way == "dragged in the open sketch" {
+        run(s, "sketch.finish", json!({}));
+    }
+}
+
+/// #43198: a piece that a changed sketch splits off is made of what its body was, in its colour, also where the
+/// change is evaluated only after it. Undo takes that back, Redo brings it again.
+#[test]
+fn a_piece_split_off_by_a_sketch_left_or_dragged_keeps_the_bodys_material_and_colour() {
+    for way in LATE_WAYS {
+        let mut s = bar_with_a_cut_beside_it();
+        move_slot_late(&mut s, way, [30.0, 60.0], [30.0, 6.0]);
+        let check = |s: &Session, when: &str| {
+            assert!(s.model.state().body("Bar (1)").is_some(), "{way}, {when}");
+            assert_eq!(s.doc.body_material("Bar (1)"), "Steel", "{way}, {when}");
+            assert!(s.doc.appearances.bodies.contains_key("Bar (1)"), "{way}, {when}");
+            assert_eq!(s.doc.appearances.bodies.get("Bar (1)"), s.doc.appearances.bodies.get("Bar"), "{way}, {when}");
+        };
+        check(&s, "changed");
+        let mut undone = 0;
+        while s.model.state().body("Bar (1)").is_some() {
+            check(&s, "undoing");
+            run(&mut s, "edit.undo", json!({}));
+            undone += 1;
+            assert!(undone < 5, "{way}");
+        }
+        assert!(!s.doc.materials.contains_key("Bar (1)") && !s.doc.appearances.bodies.contains_key("Bar (1)"), "{way}, undone");
+        for _ in 0..undone {
+            run(&mut s, "edit.redo", json!({}));
+        }
+        check(&s, "redone");
+    }
+}
+
+/// #43198: only a piece the change splits off takes the body's material. One that was there before keeps the
+/// Default it has, as in a design an earlier version made, and one that comes back what was chosen for it.
+#[test]
+fn a_piece_that_was_there_before_a_sketch_is_left_or_dragged_keeps_its_material() {
+    for way in LATE_WAYS {
+        let mut s = bar_with_a_cut_beside_it();
+        run(&mut s, "sketch.move_point", json!({"sketch": "Slot", "point": "c.center", "to": [30, 6]}));
+        run(&mut s, "material.assign", json!({"bodies": ["Bar (1)"], "material": solidcraft_doc::DEFAULT_MATERIAL}));
+        move_slot_late(&mut s, way, [30.0, 6.0], [34.0, 6.0]);
+        assert!(s.model.state().body("Bar (1)").is_some(), "{way}");
+        assert_eq!(s.doc.body_material("Bar (1)"), solidcraft_doc::DEFAULT_MATERIAL, "{way}");
+
+        run(&mut s, "material.assign", json!({"bodies": ["Bar (1)"], "material": "Brass"}));
+        run(&mut s, "sketch.move_point", json!({"sketch": "Slot", "point": "c.center", "to": [30, 60]}));
+        assert!(s.model.state().body("Bar (1)").is_none(), "{way}");
+        move_slot_late(&mut s, way, [30.0, 60.0], [30.0, 6.0]);
+        assert_eq!(s.doc.body_material("Bar (1)"), "Brass", "{way}");
+    }
+}
+
 /// In an active configuration whose row gives a piece the default material and no appearance, an
 /// edit that brings the piece back copies neither from the body over them.
 #[test]

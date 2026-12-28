@@ -327,7 +327,11 @@ impl Session {
                 domain: SketchDomain::Model,
             };
             let before = self.doc.clone();
+            // The later features are evaluated only after this, for the command that finishes the sketch.
+            let opened = self.sketch_entry.as_ref().filter(|entry| entry.sketch == sketch);
+            let opened = opened.and_then(|entry| Some((entry.doc.clone(), entry.model.clone()?)));
             crate::cmd::finish_model_edit(self, true, false)?;
+            self.looks_before = opened.or(self.looks_before.take());
             self.sketch_finish_pending |= !Arc::ptr_eq(&before, &self.doc) || self.model.is_stale();
             self.publish_sketch_finish(event.clone());
             event.sequence = self.sketch_finish_sequence;
@@ -449,6 +453,7 @@ impl Session {
         self.sketch_finish_pending = false;
         self.evaluations = self.evaluations.saturating_add(usize::from(prepared.evaluated));
         self.revision = self.revision.saturating_add(1);
+        self.settle_late_looks();
         true
     }
 }
