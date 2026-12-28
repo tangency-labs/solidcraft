@@ -2,41 +2,49 @@
   "en": {
     "prefs.plugin_slot_context": "Context menu: {name}",
     "prefs.plugin_place_open_sketch": "Open sketch",
-    "prefs.plugin_place_sketch_entity": "Sketch point or curve"
+    "prefs.plugin_place_sketch_entity": "Sketch point or curve",
+    "ui.plugin_entry_changed": "This plugin has changed: its command no longer goes in this menu"
   },
   "ar": {
     "prefs.plugin_slot_context": "القائمة السياقية: {name}",
     "prefs.plugin_place_open_sketch": "الرسم المفتوح",
-    "prefs.plugin_place_sketch_entity": "نقطة أو منحنى في الرسم"
+    "prefs.plugin_place_sketch_entity": "نقطة أو منحنى في الرسم",
+    "ui.plugin_entry_changed": "تغيّرت هذه الإضافة: لم يعد أمرها موجودًا في هذه القائمة"
   },
   "de": {
     "prefs.plugin_slot_context": "Kontextmenü: {name}",
     "prefs.plugin_place_open_sketch": "Offene Skizze",
-    "prefs.plugin_place_sketch_entity": "Skizzenpunkt oder -kurve"
+    "prefs.plugin_place_sketch_entity": "Skizzenpunkt oder -kurve",
+    "ui.plugin_entry_changed": "Diese Erweiterung wurde geändert: Ihr Befehl gehört nicht mehr in dieses Menü"
   },
   "he": {
     "prefs.plugin_slot_context": "תפריט הקשר: {name}",
     "prefs.plugin_place_open_sketch": "סקיצה פתוחה",
-    "prefs.plugin_place_sketch_entity": "נקודה או עקומה בסקיצה"
+    "prefs.plugin_place_sketch_entity": "נקודה או עקומה בסקיצה",
+    "ui.plugin_entry_changed": "התוסף הזה השתנה: הפקודה שלו כבר לא שייכת לתפריט הזה"
   },
   "ja": {
     "prefs.plugin_slot_context": "コンテキスト メニュー: {name}",
     "prefs.plugin_place_open_sketch": "編集中のスケッチ",
-    "prefs.plugin_place_sketch_entity": "スケッチの点または曲線"
+    "prefs.plugin_place_sketch_entity": "スケッチの点または曲線",
+    "ui.plugin_entry_changed": "このプラグインは変更されました。コマンドはこのメニューの対象ではなくなりました"
   },
   "ko": {
     "prefs.plugin_slot_context": "컨텍스트 메뉴: {name}",
     "prefs.plugin_place_open_sketch": "열려 있는 스케치",
-    "prefs.plugin_place_sketch_entity": "스케치 점 또는 곡선"
+    "prefs.plugin_place_sketch_entity": "스케치 점 또는 곡선",
+    "ui.plugin_entry_changed": "이 플러그인이 변경되어 해당 명령이 더 이상 이 메뉴에 속하지 않습니다"
   },
   "vi": {
     "prefs.plugin_slot_context": "Menu ngữ cảnh: {name}",
     "prefs.plugin_place_open_sketch": "Bản phác thảo đang mở",
-    "prefs.plugin_place_sketch_entity": "Điểm hoặc đường cong phác thảo"
+    "prefs.plugin_place_sketch_entity": "Điểm hoặc đường cong phác thảo",
+    "ui.plugin_entry_changed": "Plugin này đã thay đổi: lệnh của nó không còn thuộc menu này"
   },
   "zh": {
     "prefs.plugin_slot_context": "上下文菜单：{name}",
     "prefs.plugin_place_open_sketch": "打开的草图",
-    "prefs.plugin_place_sketch_entity": "草图点或曲线"
+    "prefs.plugin_place_sketch_entity": "草图点或曲线",
+    "ui.plugin_entry_changed": "此插件已更改：其命令不再属于此菜单"
   }
 }

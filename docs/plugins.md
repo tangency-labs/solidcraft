@@ -434,7 +434,7 @@ items. The host draws each slot item with the plugin's name,
 a plugin badge and the entry's label (see [Button and menu labels](#button-and-menu-labels)).
 Plugins declare placement in their manifests and supply no widget, menu or ribbon code.
 
-| Declared slot | Placement (names ignore case) |
+| Declared slot | Placement (`menu` and `ribbon` names ignore case) |
 |---|---|
 | `menu` named `File` or `Help` | The existing File or Help menu; each item includes the plugin's name |
 | Any other `menu` name | No host menu item; the entry remains in the Plugins menu |
@@ -449,14 +449,15 @@ For example, `{"kind":"menu","name":"File"}` places an entry in File;
 
 ### Context menu entries
 
-A `context` slot puts a command entry in the menu a right-click opens. Its `name` is the place:
+A `context` slot puts a command entry in the menu a right-click opens. Its `name` is the place,
+written exactly as here, in lower case; any other name makes the manifest invalid:
 
 | `name` | The menu of | What `selection.get` reports (`kind`) |
 |---|---|---|
 | `body` | A body, in the Browser, or in the view while bodies are what a click selects | `body` |
 | `face` | A face | `face` |
 | `edge` | An edge | `edge` |
-| `sketch` | A sketch that is not open: its curves, points and profiles in the view, or its row in the Browser or History | `external_sketch_curve`, `external_sketch_point`, `placed_sketch_point` or `profile`, with the sketch's id in `sketch`; or `feature`, with it in `id` |
+| `sketch` | A sketch that is not open: its curves, points and profiles in the view, or its row in the Browser or History | `external_sketch_curve`, `external_sketch_point`, `placed_sketch_point` or `profile`, with the sketch's id in `sketch`; `sketch_point`, with an `id` of `<sketch id>:<point>`, for a point of a 3D curve; or `feature`, with it in `id` |
 | `open_sketch` | The sketch being edited, with none of its points, curves or dimensions selected | Nothing, or something else, such as the `profile` that a click inside a closed shape selects |
 | `sketch_entity` | A point, midpoint or curve of the sketch being edited | `sketch_curve`, `sketch_point` or `sketch_midpoint`; `external_sketch_curve` for a brush stroke |
 | `sketch_dimension` | A dimension of the sketch being edited | `sketch_constraint` |
@@ -473,6 +474,10 @@ of it. The entry reads what was clicked with `selection.get`, which can hold sev
 several kinds: a menu opened on a selected face and edge offers both the `face` and the `edge`
 entries. After Select All in a design with more than 10,000 bodies, `selection.get` lists none of
 them, so no `body` entry is offered.
+A right-click on empty space keeps the selection, and the menu is about it. A plane, an axis and a
+section's cut face are not selected by a right-click, so a menu opened on one offers no plugin
+entries, unless it belongs to what is selected. The entries also go when the selection changes while
+the menu is open.
 The Drawing and Render workspaces' menus offer no plugin entries.
 
 The rows are the last ones of the menu, with the entry's [icon](#icons-and-pictures) and the plugin's

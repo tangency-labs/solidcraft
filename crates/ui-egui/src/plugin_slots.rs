@@ -8,9 +8,7 @@ use std::sync::mpsc::Receiver;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError};
 
-use solidcraft_engine::plugin::ContextPlace;
-#[cfg(not(target_arch = "wasm32"))]
-use solidcraft_engine::plugin::UiSlot;
+use solidcraft_engine::plugin::{ContextPlace, UiSlot};
 
 use crate::{SolveApp, plugins, ui_kit};
 
@@ -406,19 +404,33 @@ pub(crate) fn export_slots(app: &SolveApp) -> Vec<(String, String)> {
 
 /// Open the same input-schema dialog as the Plugins menu, resolving the namespaced entry id.
 pub(crate) fn begin(app: &mut SolveApp, command: &str) {
-    if solidcraft_engine::find_command(command).is_some() {
-        return;
+    if solidcraft_engine::find_command(command).is_none() {
+        begin_if(app, command, |_| true);
     }
+}
+
+/// [`begin`] from a context menu about `places`. The menu's rows come from the last scan and the
+/// package is read again here: one replaced since runs only when its entry still goes in that menu.
+pub(crate) fn begin_in_context(app: &mut SolveApp, command: &str, places: &[ContextPlace]) {
+    let goes_here = |slot: &UiSlot| matches!(slot, UiSlot::Context { name, .. } if places.contains(name));
+    if !begin_if(app, command, |entry| entry.slots.iter().any(goes_here)) {
+        app.set_status(tr!(app, "ui.plugin_entry_changed").to_owned(), true);
+    }
+}
+
+/// Opens the dialog of the entry `command` names, as its package is on disk now, when it is
+/// `wanted`; false when there is none.
+fn begin_if(app: &mut SolveApp, command: &str, wanted: impl Fn(&solidcraft_engine::plugin::Entry) -> bool) -> bool {
     app.plugin_menu.listed = crate::plugin_menu::list(app, app.session.plugin_state.plugins_dir().as_deref());
     let entry = app.plugin_menu.listed.iter().enumerate().find_map(|(p, plugin)| {
         if plugin.disabled {
             return None;
         }
-        plugin.entries.iter().position(|entry| format!("{}.{}", plugin.id, entry.name) == command).map(|e| (p, e))
+        plugin.entries.iter().position(|entry| format!("{}.{}", plugin.id, entry.name) == command && wanted(entry)).map(|e| (p, e))
     });
-    if let Some((p, e)) = entry {
-        crate::plugin_menu::open_entry(app, p, e);
-    }
+    let Some((p, e)) = entry else { return false };
+    crate::plugin_menu::open_entry(app, p, e);
+    true
 }
 
 pub(crate) struct RibbonGroup {
