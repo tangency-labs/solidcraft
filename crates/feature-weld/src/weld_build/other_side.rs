@@ -368,9 +368,6 @@ pub(super) fn as_behind<'a>(told: impl Iterator<Item = &'a mut WeldNotice>) {
         if let WeldNotice::Sections { sections, .. } = notice {
             sections.iter_mut().for_each(|p| p.other_side = true);
         }
-        if let WeldNotice::Pieces { pieces, .. } = notice {
-            pieces.iter_mut().for_each(|p| p.placed.other_side = true);
-        }
     }
 }
 

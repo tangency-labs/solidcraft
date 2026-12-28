@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use solidcraft_doc::ModelState;
 use solidcraft_doc::weld::{WeldPath, WeldPick, WeldSettings};
-use solidcraft_doc::weld_build::{feet_together, studs_by_size, welds_of_type};
+use solidcraft_doc::weld_build::{feet_together, studs_by_size, weld_type_for, welds_of_type};
 use solidcraft_doc::weld_path::{PathPick, chained_path, connected_runs};
 use solidcraft_kernel::Body;
 
@@ -120,20 +120,41 @@ fn click<'a>(group: &str, pick: &'a WeldPick, state: &ModelState) -> Option<(&'a
     Some(if group == "start" { ("", 0, false, at) } else { (name.as_str(), index, !face, at) })
 }
 
+/// The type of weld the clicks of the request `one` name, where it is not the fillet, edge or butt weld asked.
+fn other_type(s: &Session, one: &Value) -> Option<&'static str> {
+    let (settings, state) = s.weld_preview_plan(one).ok()??;
+    let parts: Vec<(&str, &Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    let picks = settings.picks.iter().flat_map(|(group, picks)| picks.iter().map(move |p| (group.as_str(), p)));
+    let clicks: Vec<_> = picks.map(|(group, pick)| click(group, pick, &state)).collect::<Option<_>>()?;
+    let asked = settings.weld_type.as_str();
+    weld_type_for(&parts, &clicks).filter(|kind| ["fillet", "edge", "butt"].contains(&asked) && *kind != asked)
+}
+
 /// The welds of `p` on its several `joints`, each made by `make`: the first one's reply, with the ids of all and
-/// each note under its weld's number. All or none: a refusal ends the command, which leaves the design as it was.
+/// each note under its weld's number. All or none: a refusal ends the command, which leaves the design as it was. But a joint
+/// whose clicks name another type of weld is left out and told (#24180 W7: what it cannot weld is left out with the reason, SY26).
 pub(super) fn each(s: &mut Session, cmd: &str, p: &Value, joints: Vec<Value>, make: fn(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
     let count = joints.len();
     let (mut first, mut all, mut notes) = (None, Vec::new(), Vec::new());
+    let (mut left, mut refused) = (Vec::new(), None);
     for (k, joint) in (1_usize..).zip(joints) {
         let mut one = p.clone();
         if let (Some(one), Value::Object(joint)) = (one.as_object_mut(), joint) {
             one.extend(joint);
         }
-        let made = make(s, &one).map_err(|e| {
-            let why = if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() };
-            bad(cmd, format!("no weld is made: the one on joint {k} of {count} is refused, {why}"))
-        })?;
+        let had = s.doc.welds.len();
+        let made = match make(s, &one) {
+            Ok(made) => made,
+            Err(e) => {
+                let why = if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() };
+                let why = bad(cmd, format!("no weld is made: the one on joint {k} of {count} is refused, {why}"));
+                // (left out only where nothing of it is in the design)
+                let Some(kind) = other_type(s, &one).filter(|_| s.doc.welds.len() == had) else { return Err(why) };
+                left.push(format!("joint {k} of {count} has no weld: this type does not fit there. Make a weld of type {kind} on it"));
+                refused = refused.or(Some(why));
+                continue;
+            }
+        };
         let number = made["number"].as_str().unwrap_or_default();
         let told = made["notes"].as_array().into_iter().flatten().filter_map(Value::as_str);
         if let Some(own) = made["all"].as_array() {
@@ -146,8 +167,9 @@ pub(super) fn each(s: &mut Session, cmd: &str, p: &Value, joints: Vec<Value>, ma
         }
         first = first.or(Some(made));
     }
-    let mut first = first.ok_or_else(|| bad(cmd, super::NO_PLACE))?;
+    let mut first = first.ok_or_else(|| refused.unwrap_or_else(|| bad(cmd, super::NO_PLACE)))?;
     first["all"] = json!(all);
+    notes.extend(left);
     if !notes.is_empty() {
         first["notes"] = json!(notes);
     }

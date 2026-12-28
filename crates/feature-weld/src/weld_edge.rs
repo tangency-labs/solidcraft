@@ -1787,7 +1787,58 @@ enum Meeting {
 /// # Errors
 /// The errors of the kernel calls that read the caps.
 pub fn edge_welds_joined(runs: Vec<EdgeRun>, corners: impl Into<EdgeCorners>) -> Result<Vec<(Edge, bool)>> {
-    joined_by(runs, &corners.into(), &united)
+    let mut corners = corners.into();
+    let Some(home) = far_off(&runs) else { return joined_by(runs, &corners, &united) };
+    let to = scale(home, -1.0);
+    let near = |run: EdgeRun| -> Result<EdgeRun> {
+        Ok(EdgeRun {
+            edge: carried(run.edge, to)?,
+            path: run.path.map(|p| add(p, to)),
+            normal: run.normal,
+            arc: run.arc.map(|arc| solidcraft_kernel::RunArc { centre: add(arc.centre, to), ..arc }),
+        })
+    };
+    for (at, _) in &mut corners.at {
+        *at = add(*at, to);
+    }
+    let runs = runs.into_iter().map(near).collect::<Result<Vec<_>>>()?;
+    let welds = joined_by(runs, &corners, &united)?;
+    welds.into_iter().map(|(edge, closed)| Ok((carried(edge, home)?, closed))).collect()
+}
+
+/// [`home_of`] `runs`, if any of them meet. The kernel refuses a union far off that it makes near the origin (ED19: four
+/// half round caps and their turns at x 5400), so such runs are joined there. None: joined where they are.
+fn far_off(runs: &[EdgeRun]) -> Option<[f64; 3]> {
+    let paths: Vec<[[f64; 3]; 2]> = runs.iter().map(|r| r.path).collect();
+    if free_ends(&paths).iter().all(|free| *free == [true, true]) {
+        return None;
+    }
+    home_of(&paths.concat())
+}
+
+/// Where `points` lie, in whole mm (so that points move there and back without rounding), if that is farther from the
+/// origin than they are apart.
+pub(crate) fn home_of(points: &[[f64; 3]]) -> Option<[f64; 3]> {
+    let of = |k: usize, pick: fn(f64, f64) -> f64, from: f64| points.iter().fold(from, |m, p| pick(m, p[k]));
+    let low = [0, 1, 2].map(|k| of(k, f64::min, f64::INFINITY));
+    let long = [0, 1, 2].map(|k| of(k, f64::max, f64::NEG_INFINITY) - low[k]);
+    let most = |v: [f64; 3]| v.into_iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    (most(low) > most(long)).then(|| low.map(f64::round)).filter(|home| most(*home) > 0.0)
+}
+
+/// `body` moved by `by`; its faces and edges keep their order.
+pub(crate) fn moved_body(body: &Body, by: [f64; 3]) -> Result<Body> {
+    Ok(solidcraft_kernel::transform_matrix(body, affine::translation(by)?)?)
+}
+
+/// `edge` moved by `by`, the points its notices name with it; its faces keep their order.
+fn carried(edge: Edge, by: [f64; 3]) -> Result<Edge> {
+    let notices = edge.notices.into_iter().map(|n| match n {
+        EdgeNotice::Corner { at, rounds, corner } => EdgeNotice::Corner { at: add(at, by), rounds, corner },
+        EdgeNotice::Sharp { at, slope } => EdgeNotice::Sharp { at: add(at, by), slope },
+        n => n,
+    });
+    Ok(Edge { body: moved_body(&edge.body, by)?, notices: notices.collect() })
 }
 
 /// `bodies` as one. (A one-call union the kernel refuses is tried two at a time, as a cornered cap's pieces are.)

@@ -174,6 +174,7 @@ pub use sheet_surface_convert::SurfaceBendLine;
 pub use sheet_surface_convert::SurfaceConversion;
 pub use sheet_surface_convert::SurfaceSheet;
 pub use sheet_surface_convert::convert_surfaces;
+pub use sheet_surface_convert::flat_and_thick;
 pub use sheet_surface_convert::measure_sheet_body;
 pub use sheet_surface_convert::recognized_gap;
 pub use sheet_surface_cuts::Countersink;

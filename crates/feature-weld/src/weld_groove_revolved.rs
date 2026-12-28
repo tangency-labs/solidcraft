@@ -53,7 +53,7 @@ pub enum RevolvedRefusal {
     /// Face `face` of a part (a groove face or its outer face) is not turned about the axis the
     /// first of the faces' axes gives, within the zone tolerance, and no other face's axis holds
     /// them all ([`common_axis`]): tubes off one axis, or a face of another shape.
-    #[error("{part}: one of its faces at the groove is not round about the joint's axis")]
+    #[error("{part}: one of its faces at the groove is not turned about the joint's axis")]
     NotAboutTheAxis { part: JointPart, face: usize },
     /// The faces give no axis: every one is a plane or a sphere.
     #[error("the faces give no axis for the joint")]

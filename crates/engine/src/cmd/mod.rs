@@ -471,6 +471,9 @@ pub mod state;
 mod surface;
 mod surface_analysis;
 pub use surface_analysis::ThicknessJob;
+pub use weld_on::outline::{
+    WeldPartAsked, WeldPartDim, WeldPartGhost, WeldPartGhosts, WeldPartInk, WeldPartOutline, WeldPartTop, weld_part_ghosts, weld_part_outline,
+};
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;

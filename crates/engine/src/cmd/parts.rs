@@ -3691,7 +3691,7 @@ fn resize_weld_on(s: &mut Session, comp: u64, p: &Value) -> Result<Value> {
 
 /// A placement renamed to `{name}:{k}` that meets another component's placement of that name takes the
 /// first free number, as `add_occurrence` does (a name lookup takes the first match).
-fn free_placement_names(d: &mut solidcraft_doc::Document, comp: u64, name: &str) {
+pub(super) fn free_placement_names(d: &mut solidcraft_doc::Document, comp: u64, name: &str) {
     let mut taken: std::collections::HashSet<String> = d.occurrences.iter().filter(|o| o.component != comp).map(|o| o.name.clone()).collect();
     for i in 0..d.occurrences.len() {
         if d.occurrences[i].component != comp {

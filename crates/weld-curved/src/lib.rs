@@ -237,6 +237,19 @@ impl Cover {
         body.classify_points(&[p]).is_ok_and(|classes| classes.first().is_some_and(|class| *class != PointClass::Outside))
     }
 
+    /// Whether the part holds any of `points` ([`Cover::holds`]), in one call: the kernel makes the part's search
+    /// structures again for each.
+    fn holds_any(&self, points: &[Vec3]) -> bool {
+        let near: Vec<Vec3> = points.iter().copied().filter(|p| self.near(*p)).collect();
+        if near.is_empty() {
+            return false;
+        }
+        let body = self.skin().as_ref().unwrap_or(&self.body);
+        // (one place that cannot be told fails them all: then each by itself)
+        body.classify_points(&near)
+            .map_or_else(|_| near.iter().any(|p| self.holds(*p)), |classes| classes.iter().any(|class| *class != PointClass::Outside))
+    }
+
     /// Where the part is ([`hull_of`]).
     fn hull(&self) -> Option<Hull> {
         self.place().hull

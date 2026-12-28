@@ -18,7 +18,6 @@ pub fn run_on(a: (&WeldSettings, &BuiltWeld), b: (&WeldSettings, &BuiltWeld), pa
             && s.path.is_none()
             && s.extent.is_none()
             && s.spans.is_none()
-            && !s.pieces_left_out()
             && s.stretch.is_none()
             && s.contact.is_none()
     };

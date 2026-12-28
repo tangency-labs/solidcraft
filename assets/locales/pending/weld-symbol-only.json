@@ -15,7 +15,7 @@
     "ui.weld.symbol_only.none": "None",
     "ui.weld.symbol_only.not_shown": "Not shown",
     "ui.weld.symbol_only.other": "Symbol only: other side",
-    "ui.weld.symbol_only.pitch": "Pitch, centre to centre",
+    "ui.weld.symbol_only.pitch": "Pitch, center to center",
     "ui.weld.symbol_only.show": "Set values on the symbol alone",
     "ui.weld.symbol_only.shown": "Shown",
     "ui.weld.symbol_only.sign": "Sign",
@@ -148,5 +148,8 @@
     "ui.weld.symbol_only.tail": "尾部",
     "ui.weld.symbol_only.toes_blended": "焊趾平滑过渡",
     "ui.weld.symbol_only.unread": "仅在符号上：“{text}”不是数字。请输入数字；输入短横线则不标出；留空则使用实际生成的值。"
+  },
+  "en-GB": {
+    "ui.weld.symbol_only.pitch": "Pitch, centre to centre"
   }
 }

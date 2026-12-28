@@ -455,6 +455,18 @@ mod weld_tests {
         let refused = s.execute("weld.create", &long).unwrap_err().to_string();
         assert!(refused.contains("pick 24 in `line` is not on face"), "{refused}");
         assert_eq!(s.doc, saved);
+        // a click off its part is refused before the joints are read: by its number among all the clicks, not among those of
+        // the joint they are split into
+        let mut apart = crate::tests::tee_weld(&mut s, 3, json!({}));
+        let mut other = crate::tests::tee_weld(&mut s, 4, json!({}));
+        let far = other["picks"]["line"].as_array_mut().unwrap();
+        far[0]["face"][1] = json!(1000.0);
+        let count = apart["picks"]["line"].as_array().unwrap().len();
+        apart["picks"]["line"].as_array_mut().unwrap().append(far);
+        let saved = s.doc.clone();
+        let refused = s.execute("weld.create", &apart).unwrap_err().to_string();
+        assert!(refused.contains(&format!("pick {} in `line` is not on face", count + 1)) && !refused.contains("on joint"), "{refused}");
+        assert_eq!(s.doc, saved);
     }
     /// SY20, SY21 (weld test guide): a weld picked by one edge, as weld.create takes it with no
     /// name, is saved named, so a move of its part finds it again (it was "lost": "edge 9 is not
@@ -1847,6 +1859,74 @@ mod weld_tests {
         let made = s.execute("weld.like", &behind).unwrap();
         assert_eq!((ids(&s).len(), &made["all"]), (3, &json!(ids(&s)[1..])), "{made}");
         assert!(s.doc.welds.iter().all(|w| w.settings.size["a"] == 4.0 && w.settings.face == "flat"));
+    }
+    /// SY26: one weld.create for fillets with four clicks: a web's foot, the end of a plate in a 2 mm gap, a stud's foot and the wall of a
+    /// hole. What takes a fillet has one, and each click that takes none is told with the weld that goes there (#24180 W7); all of it was
+    /// refused. The same with each click in a group of its own.
+    #[test]
+    fn a_click_that_takes_no_fillet_is_told_and_the_others_are_welded_sy26() {
+        for groups in [["line"; 4], ["line", "groove", "ring", "hole"]] {
+            let mut s = Session::default();
+            let boxes = [
+                ("Plate A", [90, 120, 8], [0, 0, 0]),
+                ("Plate B", [90, 120, 8], [92, 0, 0]),
+                ("Web", [182, 8, 40], [0, 55, 8]),
+                ("Cover", [60, 45, 5], [110, 70, 8]),
+            ];
+            for (name, size, corner) in boxes {
+                let solid = json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"operation":"new","body_name":name});
+                s.execute("solid.box", &solid).unwrap();
+            }
+            let stud = json!({"base":[30,25,8],"diameter":10,"height":30,"axis":[0,0,1],"operation":"new","body_name":"Stud"});
+            s.execute("solid.cylinder", &stud).unwrap();
+            let hole = json!({"base":[140,92,7],"diameter":14,"height":10,"axis":[0,0,1],"operation":"cut","targets":["Cover"]});
+            s.execute("solid.cylinder", &hole).unwrap();
+            let world = s.world_state().unwrap();
+            let edge = |name: &str, at: [f64; 3]| {
+                let (index, _) = world.body(name).unwrap().body.nearest_edge(at.into(), 1e-6).unwrap().unwrap();
+                json!({"body":name,"index":index,"edge":at})
+            };
+            let face = |name: &str, at: [f64; 3]| {
+                let (_, index) = world.body(name).unwrap().body.nearest_face(at.into()).unwrap();
+                json!({"body":name,"index":index,"face":at})
+            };
+            let (foot, gap) = (edge("Web", [91.0, 55.0, 8.0]), face("Plate A", [90.0, 10.0, 4.0]));
+            let clicks = [foot, gap, edge("Stud", [25.0, 25.0, 8.0]), face("Cover", [147.0, 92.0, 11.0])];
+            let mut picks = json!({});
+            for (group, click) in groups.into_iter().zip(clicks) {
+                match picks[group].as_array_mut() {
+                    Some(own) => own.push(click),
+                    None => picks[group] = json!([click]),
+                }
+            }
+            let made = s.execute("weld.create", &json!({"weld_type":"fillet","picks":picks})).unwrap_or_else(|e| panic!("{groups:?}: {e}"));
+            let notes = made["notes"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            let left: Vec<&str> = notes.filter(|n| n.contains("has no weld")).collect();
+            assert!(left.iter().any(|n| n.contains("Make a weld of type butt")), "{groups:?}, the gap: {made}");
+            assert_eq!(s.doc.welds.len() + left.len(), 4, "{groups:?}, no click dropped: {made}");
+            assert!(s.doc.welds.len() >= 2 && s.doc.welds.iter().all(|w| w.settings.weld_type == "fillet"), "{groups:?}: {made}");
+        }
+    }
+    /// TA16: three tacks round two pipes 2 mm apart, the end face of one given as a point: read as the joint clicked, in `line`.
+    #[test]
+    fn tacks_in_a_row_take_a_face_given_as_a_point_ta16() {
+        let mut s = Session::default();
+        for (name, x) in [("A", -40), ("B", 2)] {
+            let solid = |from: i32, d: i32, h: i32| json!({"base":[from,0,0],"diameter":d,"height":h,"axis":[1,0,0]});
+            let mut pipe = solid(x, 40, 40);
+            (pipe["operation"], pipe["body_name"]) = (json!("new"), json!(name));
+            s.execute("solid.cylinder", &pipe).unwrap();
+            let mut bore = solid(x - 1, 32, 42);
+            (bore["operation"], bore["targets"]) = (json!("cut"), json!([name]));
+            s.execute("solid.cylinder", &bore).unwrap();
+        }
+        let (_, index) = s.world_state().unwrap().body("A").unwrap().body.nearest_face([0.0, 0.0, 18.0].into()).unwrap();
+        let point = json!([{"body":"A","index":index,"face":[0.0, 0.0, 18.0]}]);
+        let tacks = json!({"weld_type":"tack","tack_mode":"count","size":{"l":"15","n":"3"},"picks":{"point":point}});
+        s.execute("weld.create", &tacks).unwrap();
+        assert_eq!(s.doc.welds[0].settings.picks.keys().collect::<Vec<_>>(), ["line"]);
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        assert_eq!(r["welds"][0]["status"], "built", "{r}");
     }
     /// Ruling of 27 Dec ("these should become 2 different welds"): a web 12 thick on a plate 12 thick that is 40 wide in front of it for
     /// 60 and then 4 for 40, one click at the web's foot, legs of 8. Two welds in one undo step, each with its own number and symbol: 8

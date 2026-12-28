@@ -171,6 +171,26 @@ pub(super) fn read(picks: [&BentPick<'_>; 2], zone: f64, tol: f64) -> Result<Opt
     Ok(Some(ToeSection { whole: walls.clone(), walls, toe, across: ends[0].1, zone, tol, told, smooth: true }))
 }
 
+/// A groove along a free curve shut at its root (a bevel over a root face that touches): the wall that runs on past the other
+/// one's end lies against that plate from there on and is no side of the groove, so it ends there too, at that very point.
+/// Square ends, whose toes touch, stay as they are.
+pub(super) fn shut_at_root(read: &mut ToeSection) {
+    let slack = read.tol + FREE_CURVE_TOL;
+    let toe = |wall: &[Seg2]| wall.first().map(|s| ends_of(s).0.x);
+    let [left, right] = &read.walls;
+    if !read.smooth || toe(left).zip(toe(right)).is_none_or(|(l, r)| (l - r).abs() <= slack) {
+        return;
+    }
+    for [short, long] in [[0, 1], [1, 0]] {
+        let Some(root) = read.walls[short].last().map(|s| ends_of(s).1) else { return };
+        if let Some(Seg2::Line { a, b }) = read.walls[long].last_mut()
+            && cad_geom::section_points::runs_down_past(*a, *b, root, slack)
+        {
+            *b = root;
+        }
+    }
+}
+
 /// Which stretch of a run lies beside another one, mm along it, and how long the whole is.
 struct Beside {
     from: f64,

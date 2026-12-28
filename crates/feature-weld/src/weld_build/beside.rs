@@ -329,7 +329,7 @@ fn stands_on(body: &Body, faces: &[u32], up: [f64; 3]) -> bool {
 }
 
 /// Whether the box of `body` comes within the widest gap joints are looked for in of the box of `foot`.
-fn is_near(body: &Body, foot: &[[f64; 3]]) -> bool {
+pub(super) fn is_near(body: &Body, foot: &[[f64; 3]]) -> bool {
     let Ok(b) = body.exact_bounds() else { return false };
     let (lo, hi): ([f64; 3], [f64; 3]) = (b.min.into(), b.max.into());
     (0..3).all(|k| foot.iter().any(|p| p[k] <= hi[k] + DEFAULT_REACH_MM) && foot.iter().any(|p| p[k] >= lo[k] - DEFAULT_REACH_MM))

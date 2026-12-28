@@ -8,9 +8,11 @@ use serde_json::Value;
 use solidcraft_doc::weld::{MeltedSpots, OnPart, OnPartWhat, Outside, Under, WeldPick, WeldSettings};
 use solidcraft_doc::weld_build::{TOUCH, WeldNotice};
 use solidcraft_doc::{Mat, ModelState, apply_point, mat_inverse};
-use solidcraft_kernel::Body;
+use solidcraft_feature_weld::symbol_drawing::{Kind, Weld};
 use solidcraft_kernel::query::Query;
+use solidcraft_kernel::{Body, EdgeCurveKind};
 
+use super::build::Ends;
 use super::{LeftOut, Made, Seat, Solid, WeldKind, What};
 use crate::params::bad;
 use crate::{Result, Session};
@@ -79,7 +81,7 @@ pub(crate) fn lay(s: &mut Session, comp: u64, seats: &[Seat], k: &WeldKind, m: &
     settings.process = process(s, comp, k, settings.process.as_deref());
     settings.on_part = Some(on_part(s, comp, k, m, settings.process.as_deref().unwrap_or_default()));
     settings.validate().map_err(|why| bad(CMD, why))?;
-    let symbol = settings.symbol().ok().or_else(|| saved.as_ref().and_then(|weld| weld.symbol.clone()));
+    let symbol = settings.symbol().ok().map(|symbol| sign(symbol, m)).or_else(|| saved.as_ref().and_then(|weld| weld.symbol.clone()));
     // The saved picks name faces of the part as it was before it was built again. Taken out first, so that the weld
     // is built and named afresh: else a foot of the same size at the same place would keep its old name, which no
     // face has any more, and the weld would be lost at the next change.
@@ -121,6 +123,14 @@ pub(crate) fn lay(s: &mut Session, comp: u64, seats: &[Seat], k: &WeldKind, m: &
     Ok(Laid { id, number, notes, left_out })
 }
 
+/// `symbol`, a stud weld's, for the part it holds: a flat bar has no diameter to tell.
+fn sign(mut symbol: Weld, m: &Made) -> Weld {
+    if let Some(side) = symbol.arrow_side.as_mut().filter(|side| side.kind == Kind::Stud && matches!(m.solid, Solid::Block(_))) {
+        side.size = None;
+    }
+    symbol
+}
+
 /// A pick of member `index` of part `body`, with no point yet.
 fn pick(body: &str, index: usize) -> WeldPick {
     WeldPick { point: None, edge: None, face: None, body: Some(body.to_owned()), index: Some(index), name: None, from_edges: None, source: None }
@@ -143,11 +153,12 @@ fn feet(s: &Session, comp: u64, world: &ModelState) -> Result<Vec<Foot>> {
 
 /// The outer edge of the foot of `body`, a part placed by `frame`, and its middle: of the edges that lie in the
 /// part's plane z = 0, on the plate, the one reaching farthest from its axis (a bore, a pilot or a shank through
-/// that plane lies within it). Of the sides of a square, a hexagon or a tab, the first.
+/// that plane lies within it). Of the sides of a square, a hexagon or a tab, the first. A foot with a straight side is told by one,
+/// also where its round ends or corners reach farther: an arc would be read as a round foot.
 fn foot_edge(body: &Body, frame: &Mat) -> Result<Option<(usize, Vec3)>> {
     let Some(to_part) = mat_inverse(frame) else { return Ok(None) };
     let query = Query::of(body);
-    let mut widest: Option<(f64, usize)> = None;
+    let mut widest: Option<(f64, usize, bool)> = None;
     for edge in 0..body.edge_count() {
         let Some(points) = query.edge_points(edge, SAG).filter(|points| !points.is_empty()) else { continue };
         let points: Vec<Vec3> = points.into_iter().map(|(_, p)| apply_point(&to_part, p)).collect();
@@ -155,11 +166,12 @@ fn foot_edge(body: &Body, frame: &Mat) -> Result<Option<(usize, Vec3)>> {
             continue;
         }
         let reach = points.into_iter().map(|p| cad_geom::vector::length(p.into())).fold(0.0, f64::max);
-        if widest.is_none_or(|(most, _)| reach > most + SAG) {
-            widest = Some((reach, edge));
+        let straight = matches!(body.edge_curve_kind(edge), EdgeCurveKind::Line);
+        if widest.is_none_or(|(most, _, was)| (straight && !was) || (straight == was && reach > most + SAG)) {
+            widest = Some((reach, edge, straight));
         }
     }
-    let Some((_, edge)) = widest else { return Ok(None) };
+    let Some((_, edge, _)) = widest else { return Ok(None) };
     let middle = solidcraft_kernel::edge_middle(body, edge).map_err(|e| bad(CMD, e.to_string()))?;
     Ok(middle.map(|at| (edge, at)))
 }
@@ -204,19 +216,26 @@ fn on_part(s: &Session, comp: u64, k: &WeldKind, m: &Made, process: &str) -> OnP
         What::Tab => OnPartWhat::Tab,
         What::Pin => OnPartWhat::Pin,
     };
-    let typed = s.doc.weld_parts.get(&comp).is_some_and(|part| !part.typed.is_empty());
+    // (a listed screw welded on its head is still that size of the standard)
+    let typed = s.doc.weld_parts.get(&comp).is_some_and(|part| part.typed.iter().any(|(key, v)| key != "under" || *v != 0.0));
     let size = s.doc.parts.get(&comp).map(|part| part.size.as_str()).filter(|size| !size.is_empty() && *size != "typed");
     let by = if typed { "typed" } else { k.standard };
     let name: Vec<&str> = size.into_iter().chain([by]).filter(|word| !word.is_empty()).collect();
     let (outside, under) = look(k.what, m, process);
-    OnPart { what, name: name.join(" "), outside, under }
+    // (of a kind with no standard and one size without a name)
+    let name = if name.is_empty() { k.name.to_owned() } else { name.join(" ") };
+    OnPart { what, name, outside, under }
 }
 
 /// How the weld of a part looks: what stands round its foot and what is melted under it (AlexanderMech, 26 Dec 2026).
 ///
-/// The spots of an M8, 2.6 wide and 1.1 thick, the layer of 0.3 and the rings are sizes to draw by. No standard gives them.
-fn look(what: What, m: &Made, process: &str) -> (Outside, Option<Under>) {
+/// The spots of an M8, 2.6 wide and 1.1 thick, the layer of 0.3, the rings and the leg of an arc weld, 0.15 of the foot between 3 and
+/// 8, are sizes to draw by. No standard gives them.
+pub(super) fn look(what: What, m: &Made, process: &str) -> (Outside, Option<Under>) {
     let high = foot_height(m);
+    if process.starts_with('1') {
+        return (Outside::Ring([(0.15 * m.foot).clamp(3.0, 8.0).min(high); 2]), None);
+    }
     let [wide, up] = if process == "784" { [0.075, 0.15] } else { [0.025, 0.05] };
     let ring = match m.collar {
         Some([outer, up]) if outer > m.foot => [(outer - m.foot) / 2.0, up.min(high)],
@@ -225,6 +244,13 @@ fn look(what: What, m: &Made, process: &str) -> (Outside, Option<Under>) {
     let layer = Some(Under::Layer((high / 2.0).min(0.3)));
     match (what, &m.solid) {
         (What::Nut, Solid::Prism { sides, flange: None, .. }) => (Outside::None, Some(spots(m, if *sides == 4 { 4 } else { 3 }, high))),
+        // (two projections, four from M8 on; no ring is built round straight sides and arcs)
+        (_, Solid::Oval { bore, .. }) => (Outside::None, Some(spots(m, if *bore < 8.0 { 2 } else { 4 }, high))),
+        // (a spot in each of its tabs, one where it has one tab)
+        (What::Nut, Solid::Slab(slab)) => (Outside::None, Some(spots(m, if slab.ends == Ends::Arcs { 1 } else { 2 }, high))),
+        // (two projections on its upright leg)
+        (What::Nut, Solid::Tab(_)) => (Outside::None, Some(spots(m, 2, high))),
+        (_, Solid::Block(_) | Solid::Slab(_)) => (Outside::Ring(ring), None),
         (What::Nut | What::Screw, _) => (Outside::Ring(ring), Some(spots(m, 3, high))),
         (What::Tab, _) => (Outside::Ring(ring), layer),
         (What::Stud | What::Pin, _) if matches!(process, "784" | "786") => (Outside::Ring(ring), layer),
@@ -240,13 +266,18 @@ fn foot_height(m: &Made) -> f64 {
             tops.fold(f64::INFINITY, f64::min)
         }
         Solid::Prism { h, flange, .. } => flange.map_or(*h, |flange| flange[1]),
-        Solid::Tab(dims) => dims.get("t").copied().unwrap_or(f64::INFINITY),
+        Solid::Oval { flange, .. } => flange[2],
+        Solid::Tab(tab) => tab.t,
+        Solid::Block(block) => block.size[2],
+        Solid::Slab(slab) => slab.size[2],
     }
 }
 
 /// `count` spots melted under the foot of `m`, halfway between its outside and what stands in its middle: a pilot, a
-/// bore, a screw's shank. They take at most half the room there, and half their thickness lies in a foot `high`.
+/// bore, a screw's shank; of a plate with its thread at one end halfway from that to the other end. They take at most half the room there, and half their thickness lies in a foot `high`.
 fn spots(m: &Made, count: u32, high: f64) -> Under {
+    // how far the middle of the foot lies from the thread
+    let mut off = 0.0;
     let (outer, inner) = match &m.solid {
         Solid::Prism { sides, af, bore, flange, pilot, .. } => {
             let outer = flange.map_or_else(|| cad_geom::point_layout::across_corners(*af, *sides), |flange| flange[0]);
@@ -255,13 +286,22 @@ fn spots(m: &Made, count: u32, high: f64) -> Under {
         // (under its head the shank goes down through the plate: the outline begins with it)
         Solid::Turned { outline, .. } => {
             let shank = outline.get(1).filter(|p| p[1] < -TOUCH).map_or(0.0, |p| 2.0 * p[0]);
-            (m.foot, shank)
+            // (a nut without a pilot has its thread there)
+            let thread = m.thread.filter(|_| m.inside).map_or(0.0, |(d, _)| d);
+            (m.foot, shank.max(thread))
         }
-        Solid::Tab(_) => (m.foot, 0.0),
+        // (within its straight sides, so within its outline whichever way they lie)
+        Solid::Oval { flange, bore, .. } => (flange[1], *bore),
+        Solid::Slab(slab) => {
+            off = slab.middle;
+            (slab.size[0] + 2.0 * off, slab.pilot.map_or(slab.bore, |pilot| pilot[0]))
+        }
+        Solid::Tab(tab) => (tab.wide.min(tab.foot[1] - tab.foot[0]), 0.0),
+        Solid::Block(_) => (m.foot, 0.0),
     };
     let d = m.thread.map_or(m.foot / 2.0, |(d, _)| d);
     let size = [(0.325 * d).min((outer - inner) / 2.0), (0.1375 * d).min(high)];
-    Under::Spots(MeltedSpots { count, circle: (outer + inner) / 2.0, size })
+    Under::Spots(MeltedSpots { count, circle: (outer + inner) / 2.0 - 2.0 * off, size })
 }
 
 #[cfg(test)]
@@ -420,7 +460,7 @@ mod tests {
     /// The looks by hand. DIN 929 M8, 14 across flats, pilot 10.5: 14 x 2 / sqrt 3 = 16.166 across the corners, so spots
     /// on (16.166 + 10.5) / 2 = 13.333; 0.325 x 8 = 2.6 wide, under the room of 5.666 / 2 = 2.833; 0.1375 x 8 = 1.1 thick.
     /// DIN 928 M8: 14 x sqrt 2 = 19.799, bore 8: circle 13.899. ISO 21670 M8, flange 22.5: ring 0.5625 out, 1.125 up;
-    /// circle (22.5 + 8) / 2 = 15.25. Tab, foot 9.3 long: ring 0.2325, 0.465. PT M8, flange 9: 0.225, 0.45. PS M8 by 784:
+    /// circle (22.5 + 8) / 2 = 15.25. Tab, flat foot 8 x 8: ring 0.2, 0.4. PT M8, flange 9: 0.225, 0.45. PS M8 by 784:
     /// 0.675 out and 1.35 up, cut to the flange's 1.05 or 1.1. Screw M6, head 12 x 3, under its head: (12 + 6) / 2 = 9,
     /// 1.95 wide; on its head (12 + 0) / 2 = 6. An FD stud M8 has the collar of its table, 11 x 4, and nothing under it.
     #[test]
@@ -444,8 +484,12 @@ mod tests {
         assert!(outside == Outside::None && spots(under, 4, [13.899, 2.6, 1.1]), "{outside:?} {under:?}");
         let (outside, under) = of("nut_flanged", Some("M8"), &[], None);
         assert!(ring(outside, [0.5625, 1.125]) && spots(under, 3, [15.25, 2.6, 1.1]), "{outside:?} {under:?}");
+        // oval flange: circle (9 + 4) / 2 = 6.5, 0.325 x 4 = 1.3 wide, 0.55 thick; M12 (20.5 + 12) / 2 = 16.25, 0.325 x 12 = 3.9
+        let (outside, under) = of("nut_flange_oval", Some("M4"), &[], None);
+        assert!(outside == Outside::None && spots(under, 2, [6.5, 1.3, 0.55]), "{outside:?} {under:?}");
+        assert!(spots(of("nut_flange_oval", Some("M12"), &[], None).1, 4, [16.25, 3.9, 1.65]));
         let (outside, under) = of("earth_tab", Some("6.3"), &[], None);
-        assert!(ring(outside, [0.2325, 0.465]) && under == Some(Under::Layer(0.3)), "{outside:?} {under:?}");
+        assert!(ring(outside, [0.2, 0.4]) && under == Some(Under::Layer(0.3)), "{outside:?} {under:?}");
         let (outside, under) = of("stud_pt", Some("M8"), &[], None);
         assert!(ring(outside, [0.225, 0.45]) && under == Some(Under::Layer(0.3)), "{outside:?} {under:?}");
         let (outside, under) = of("stud_ps", Some("M8"), &[], None);
@@ -457,6 +501,24 @@ mod tests {
         let on_head = [screw[0], screw[1], screw[2], screw[3], ("under", 0.0)];
         assert!(spots(of("screw_weld", None, &on_head, Some(16.0)).1, 3, [6.0, 1.95, 0.825]));
         assert_eq!(of("stud_fd", Some("M8"), &[], None), (Outside::Collar([11.0, 4.0]), None));
+        // a closed nut's screw comes from below: circle (23 + 8) / 2; a flat stud's collar goes round it, (18 - 15) / 2 = 1.5 out
+        assert!(spots(of("nut_closed", Some("M8"), &[], None).1, 3, [15.5, 2.6, 1.1]));
+        let (outside, under) = of("stud_flat", Some("15x3"), &[], None);
+        assert!(ring(outside, [1.5, 4.0]) && under.is_none(), "{outside:?} {under:?}");
+        // nuts of plate: two tabs M8, 38 long, pilot 9.2: (38 + 9.2) / 2 = 23.6; one tab M8, 25 long, the thread 7.14 from its end: its
+        // projection halfway from the pilot, 4.6 out, to the far end, 17.86 out, is 11.23 from the thread and 11.23 - 5.36 = 5.87 from the
+        // middle. Corner nut M8: its upright leg is flat for 25.4 - 5.4 = 20 and 16.1 wide: 16.1 / 2 = 8.05
+        for (id, count, circle) in [("nut_tab_double", 2, 23.6), ("nut_tab_single", 1, 11.74), ("nut_angle", 2, 8.05)] {
+            let (outside, under) = of(id, Some("M8"), &[], None);
+            assert!(outside == Outside::None && spots(under, count, [circle, 2.6, 1.1]), "{id}: {outside:?} {under:?}");
+        }
+        // arc welds: 0.15 x 50 = 7.5; 0.15 x 9 = 1.35, so the least, 3; on a plate 3 thick no more than that
+        for (id, size, leg) in
+            [("boss_blind", "M12 50x50", 7.5), ("boss_thread", "M4 9x6", 3.0), ("plate_clamp", "M6 light 1", 3.0), ("plate_threaded", "150 M10", 8.0)]
+        {
+            let (outside, under) = of(id, Some(size), &[], None);
+            assert!(ring(outside, [leg; 2]) && under.is_none(), "{id}: {outside:?} {under:?}");
+        }
     }
 
     fn radius_of_two(r: &[f64]) -> bool {

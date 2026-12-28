@@ -97,10 +97,14 @@ impl Part<'_> {
             let Some(way) = vunit(out).filter(|_| dot(vsub(q, p), axis).abs() > TOUCH && ps.iter().all(on_line)) else { continue };
             for g in fs.iter().filter(|&&g| g != c).map(|&g| g as usize) {
                 lines.push((way, g));
-                if let Some(FaceSurface::Plane { normal, .. }) = face_surface(self.body, g)
-                    && dot(arr(normal.vec()), way).abs() > 1.0 - ALIKE
-                {
-                    flats.push((way, g));
+                // (its way out is its plane's: a folded part's bends stop a hair off their angle, and read off their edges the bases of two
+                // bends lay 1e-10 askew, which the kernel refused to join, SM10 and SM11)
+                if let Some(FaceSurface::Plane { normal, .. }) = face_surface(self.body, g) {
+                    let normal = arr(normal.vec());
+                    let along = dot(normal, way);
+                    if along.abs() > 1.0 - ALIKE {
+                        flats.push((vscale(normal, along.signum()), g));
+                    }
                 }
             }
         }
@@ -237,5 +241,30 @@ impl Part<'_> {
         let inner = if inside.0 == SHARP { *sides.iter().flat_map(|s| &s.inner).next()? } else { inside.0 as usize };
         let skins = [inner, outside.0 as usize];
         Some(Arm { face, faces, flat, end, origin, w, radii: [inside.3, outside.3], skins, sides: sides.clone() })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::weld_build::tests::{SM10, SM11, bent_a_hair_off};
+
+    /// The bends of SM10 and SM11 stop 1.5e-11 and 7.8e-11 off their angle: each sheet's way out is still its plane's own, to the last digits.
+    #[test]
+    fn a_sheet_s_way_out_is_its_plane_s_where_its_bend_stops_a_hair_off_sm11() {
+        for tray in [&SM10, &SM11] {
+            let part = bent_a_hair_off(tray);
+            let arms = all_arms(&part, &part.edge_faces_and_points());
+            assert!(arms.len() >= 2, "{}", arms.len());
+            for side in arms.iter().flat_map(|arm| &arm.sides) {
+                assert!(!side.outer.is_empty());
+                for &face in &side.outer {
+                    let Some(FaceSurface::Plane { normal, .. }) = face_surface(&part, face) else { panic!("face {face} is not flat") };
+                    let off = cross(arr(normal.vec()), side.out);
+                    assert!(dot(off, off).sqrt() < 1e-13, "face {face}: {off:?}");
+                }
+            }
+        }
     }
 }

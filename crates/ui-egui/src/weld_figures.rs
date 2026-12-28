@@ -83,6 +83,12 @@ pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
         rows: p.rows_separate(),
         smooth_edges: p.smooth_edges_built(),
         mitre: p.mitre_joint && matches!(p.weld_type, crate::weld_panel::WeldType::Butt | crate::weld_panel::WeldType::Edge),
+        // (not to scale: a tip-ignition collar is a twentieth of the stud high)
+        stud_collar: match p.process.as_str() {
+            "784" | "785" => [6.0, 4.0],
+            "786" => [3.0, 2.0],
+            _ => [9.0, 8.0],
+        },
         values,
         shown,
         highlight: None,
@@ -795,8 +801,9 @@ impl Drawing<'_> {
         self.part(pos2(14.0, 84.0), pos2(162.0, 100.0));
         self.part(pos2(78.0, 20.0), pos2(98.0, 84.0));
         // the weld shows as a collar round the stud's foot
+        let [out, up] = self.state.stud_collar;
         for (x, way) in [(98.0, 1.0), (78.0, -1.0)] {
-            let collar = [pos2(x, 84.0), pos2(x, 76.0), pos2(x + 9.0 * way, 84.0)];
+            let collar = [pos2(x, 84.0), pos2(x, 84.0 - up), pos2(x + out * way, 84.0)];
             self.fill(&collar, t.accent);
             self.outline(&collar);
         }

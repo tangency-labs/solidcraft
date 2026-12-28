@@ -122,7 +122,7 @@ pub enum FloatRefusal {
     /// Arc `piece` turns tighter than the section reaches toward its centre: its `radius` is no
     /// more than `reach`, so the section would cross the arc's axis.
     #[error(
-        "the path has a bend of radius {radius:.2} mm, tighter than the weld reaches toward its centre ({reach:.2} mm): make the weld smaller or the bend wider"
+        "the path has a bend of radius {radius:.2} mm, tighter than the weld reaches toward its center ({reach:.2} mm): make the weld smaller or the bend wider"
     )]
     ArcTighterThanSection { piece: usize, radius: f64, reach: f64 },
     /// The section cannot be filled as asked ([`FillFailure`]); `fit` is the nearest size that

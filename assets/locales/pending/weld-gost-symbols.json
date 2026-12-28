@@ -1,9 +1,12 @@
 {
   "en": {
     "ui.weld.joint_standard": "Joint standard",
-    "ui.weld.joint_texts.hint": "The symbol starts with the number of the joint's standard and the weld's code in it; a process code can follow the code. Take both from that standard: the app cannot check that they fit this weld. It adds the leg, the diameter, the lengths and their pitch, in mm. The pitch is centre to centre: GOST 2.312-72 does not say where it is measured from. A groove's shape, depth and gap are in the code. The sign to take the reinforcement off comes with a finishing, chosen on a groove's flat face.",
+    "ui.weld.joint_texts.hint": "The symbol starts with the number of the joint's standard and the weld's code in it; a process code can follow the code. Take both from that standard: the app cannot check that they fit this weld. It adds the leg, the diameter, the lengths and their pitch, in mm. The pitch is center to center: GOST 2.312-72 does not say where it is measured from. A groove's shape, depth and gap are in the code. The sign to take the reinforcement off comes with a finishing, chosen on a groove's flat face.",
     "ui.weld.standard.gost_2_312": "GOST 2.312-72",
     "ui.weld.tail_in_lists": "This standard's symbol has no tail: these are kept with the weld and shown in the weld list.",
     "ui.weld.weld_code": "Weld code"
+  },
+  "en-GB": {
+    "ui.weld.joint_texts.hint": "The symbol starts with the number of the joint's standard and the weld's code in it; a process code can follow the code. Take both from that standard: the app cannot check that they fit this weld. It adds the leg, the diameter, the lengths and their pitch, in mm. The pitch is centre to centre: GOST 2.312-72 does not say where it is measured from. A groove's shape, depth and gap are in the code. The sign to take the reinforcement off comes with a finishing, chosen on a groove's flat face."
   }
 }

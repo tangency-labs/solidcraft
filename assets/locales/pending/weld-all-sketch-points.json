@@ -1,6 +1,6 @@
 {
   "en": {
-    "ui.weld.all_points.none": "All points of this sketch: the sketch shows no points of its own. The ends and centres of its curves do not count, nor do points hidden with the sketch or with Show Points off.",
+    "ui.weld.all_points.none": "All points of this sketch: the sketch shows no points of its own. The ends and centers of its curves do not count, nor do points hidden with the sketch or with Show Points off.",
     "ui.weld.all_points.picked": "All points of this sketch: they are all picked already."
   },
   "ar": {
@@ -22,5 +22,8 @@
   "zh": {
     "ui.weld.all_points.none": "此草图的所有点：草图没有显示自己的点。其曲线的端点和圆心不计入，随草图隐藏或因关闭点显示而隐藏的点也不计入。",
     "ui.weld.all_points.picked": "此草图的所有点：均已选中。"
+  },
+  "en-GB": {
+    "ui.weld.all_points.none": "All points of this sketch: the sketch shows no points of its own. The ends and centres of its curves do not count, nor do points hidden with the sketch or with Show Points off."
   }
 }

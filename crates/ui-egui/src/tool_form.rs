@@ -3,6 +3,7 @@
 mod accessory;
 mod catalog;
 pub(crate) mod draft_id;
+mod drawing;
 mod geometry_pick;
 pub(crate) mod groups;
 pub(crate) mod host;
@@ -21,6 +22,7 @@ mod report;
 pub(crate) use report::filter_claimed_escape;
 pub(crate) mod shaft_figure;
 mod sketch_controls;
+mod tiles;
 pub(crate) use solidcraft_ui_intent::form::{Accessory, CatalogItem, Content, Control, Element, Field, Numeric, PaletteItem, Report, Swatch};
 
 use crate::ui_kit as kit;
@@ -226,8 +228,14 @@ fn show(
             }
             entered
         }
-        Element::Choice { label, selected, options, targets, picked } => {
-            if let Some(targets) = targets {
+        Element::Choice { label, selected, options, targets, picked, typed } => {
+            if let Some(typed) = typed {
+                let (response, escaped) = kit::row(ui, label, |ui| kit::dropdown_typed(ui, id, selected, options, typed.value, typed.expression));
+                if escaped {
+                    report::claim_escape(ui.ctx());
+                }
+                *control_rect = Some(response.rect);
+            } else if let Some(targets) = targets {
                 let response = kit::row(ui, label, |ui| {
                     ui.scope(|ui| {
                         kit::segmented(ui, selected, options, kit::Segments { targets, compact: true, proportional: true, ..Default::default() })

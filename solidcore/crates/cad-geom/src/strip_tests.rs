@@ -358,8 +358,9 @@ fn a_hole_in_a_face_leaves_its_long_sides() {
     assert_eq!(placed, [0, 1, 2, 3, 4]);
 }
 
-#[test]
-fn a_ring_s_places_go_once_round_and_do_not_jump_inside_a_triangle() {
+/// Three closed faces of 48 pieces round Z between the circles `at` (radius, height): 0 from the
+/// first to the second, 1 on to the third, 2 back to the first.
+fn ring(at: [(f64, f64); 3]) -> Mesh {
     let n = 48;
     let circle = |r: f64, z: f64| -> Vec<Vec3> {
         (0..=n)
@@ -369,8 +370,8 @@ fn a_ring_s_places_go_once_round_and_do_not_jump_inside_a_triangle() {
             })
             .collect()
     };
-    // a fillet round a tube of 40: three closed faces; the second loop of each drawn backwards
-    let rings = [circle(20., 0.), circle(26., 0.), circle(20., 6.)];
+    // (the second loop of each drawn backwards)
+    let rings = at.map(|(r, z)| circle(r, z));
     let mut mesh = Mesh {
         edges: rings
             .iter()
@@ -389,6 +390,86 @@ fn a_ring_s_places_go_once_round_and_do_not_jump_inside_a_triangle() {
             mesh.push_triangle([first, first + 2, first + 3], f as u32);
         }
     }
+    mesh
+}
+
+/// A fillet round a tube of 40 with a deep root under it (s 6 a 3): it turns so little from its
+/// face onto the root that the bead is drawn with no line there, a seam to the mesh. With the root
+/// left out the face still runs once round between its toes: it was laid out flat from over it, as
+/// wide as the whole ring, with its ripples straight across the tube.
+#[test]
+fn a_ring_over_a_deep_root_runs_round_between_its_toes() {
+    let mut mesh = ring([(23., -3.), (26., 0.), (20., 6.)]);
+    mesh.seams = vec![true; 3];
+    let root = |p: &Vec3| p.x.det_hypot(p.y) + p.z < 25.;
+    let found = strips_without(&mesh, |points| points.iter().all(root));
+    let widths: Vec<(u32, f64)> = found.widths.iter().map(|(f, w)| (*f, *w)).collect();
+    assert!(
+        matches!(widths[..], [(1, w)] if (w - 8.485).abs() < 0.05),
+        "{widths:?}"
+    );
+    let round = std::f64::consts::TAU * 23.;
+    let all = places(&mesh, &found, 1);
+    let far = all.iter().fold(0f64, |far, (_, s, _)| far.max(*s));
+    assert!((far - round).abs() < 0.05 * round, "{far} of {round}");
+}
+
+/// A surfacing layer's rows, 5 apart and 40 long, the first and last cut in half by its rim: one
+/// way along, one width, each row's middle at its crown.
+#[test]
+fn rows_side_by_side_have_one_way_and_one_width() {
+    let mut mesh = Mesh::default();
+    let height = |y: f64| {
+        let off = y - 5. * (y / 5.).round();
+        -0.1 * off * off
+    };
+    for (f, w) in [0, 2, 6, 8].windows(2).enumerate() {
+        for k in w[0]..w[1] {
+            let [y0, y1] = [k, k + 1].map(|k| 1.25 * f64::from(k));
+            let first = mesh.positions.len() as u32;
+            let at = [(0., y0), (40., y0), (40., y1), (0., y1)];
+            mesh.positions.extend(at.map(|(x, y)| v(x, y, height(y))));
+            mesh.push_triangle([first, first + 1, first + 2], f as u32);
+            mesh.push_triangle([first, first + 2, first + 3], f as u32);
+        }
+    }
+    for (f, y) in [(0, 2.5), (1, 7.5)] {
+        let z = height(y);
+        mesh.edges.push(vec![v(0., y, z), v(40., y, z)]);
+        mesh.edge_faces.push(vec![f, f + 1]);
+    }
+    let found = rows(&mesh).unwrap();
+    for f in 0..3 {
+        assert!((found.widths[&f] - 5.).abs() < 1e-9);
+        for (p, s, x) in places(&mesh, &found, f) {
+            let want = (p.y - 5. * f64::from(f)) / 2.5;
+            let off = (s - p.x).abs().max((x - want).abs());
+            assert!(off < 1e-4, "{p:?} at {s}, {x}");
+        }
+    }
+    // a smooth layer 60 long and 20 wide: one way, along its long edges
+    let flat = quads(
+        &[
+            v(0., 0., 3.),
+            v(20., 0., 3.),
+            v(20., 60., 3.),
+            v(0., 60., 3.),
+        ],
+        &[&[0, 1, 2, 3]],
+    );
+    let found = rows(&flat).unwrap();
+    assert!((found.widths[&0] - 20.).abs() < 1e-9);
+    for (p, s, x) in places(&flat, &found, 0) {
+        assert!((s - p.y).abs() < 1e-4, "{p:?} at {s}");
+        assert!((x.abs() - 1.).abs() < 1e-4, "{p:?} at {x}");
+    }
+}
+
+#[test]
+fn a_ring_s_places_go_once_round_and_do_not_jump_inside_a_triangle() {
+    let n = 48;
+    // a fillet round a tube of 40
+    let mesh = ring([(20., 0.), (26., 0.), (20., 6.)]);
     let found = strips(&mesh);
     assert_eq!(found.widths.len(), 3);
     let round = std::f64::consts::TAU * 23.;
@@ -960,4 +1041,222 @@ fn a_filled_slot_s_top_runs_along_the_slot() {
             assert_eq!(p.y == q.y, (x - y).abs() < 1e-6, "{p:?} {x}, {q:?} {y}");
         }
     }
+}
+
+/// The corners of a section at x = 0 and at x = `long`, as a prism: its two ends, then its sides.
+fn prism(section: &[(f64, f64)], long: f64) -> Mesh {
+    let n = section.len();
+    let at = |x: f64| section.iter().map(move |(y, z)| v(x, *y, *z));
+    let corners: Vec<Vec3> = at(0.).chain(at(long)).collect();
+    let mut faces: Vec<Vec<usize>> = vec![(0..n).collect(), (n..2 * n).collect()];
+    faces.extend((0..n).map(|k| vec![k, (k + 1) % n, (k + 1) % n + n, k + n]));
+    let faces: Vec<&[usize]> = faces.iter().map(Vec::as_slice).collect();
+    quads(&corners, &faces)
+}
+
+/// Three fillets of legs 6 that meet in an inside corner, 70, 50 and 60 long: each one's face runs
+/// along its own, whatever way the L-shaped walls under them were taken.
+#[test]
+fn three_beads_in_a_corner_each_run_along_their_own() {
+    let c = [
+        v(0., 0., 0.),
+        v(70., 0., 0.),
+        v(70., 6., 0.),
+        v(70., 0., 6.),
+        v(0., 50., 0.),
+        v(6., 50., 0.),
+        v(0., 50., 6.),
+        v(0., 0., 60.),
+        v(6., 0., 60.),
+        v(0., 6., 60.),
+        v(6., 6., 0.),
+        v(6., 0., 6.),
+        v(0., 6., 6.),
+        v(3., 3., 3.),
+    ];
+    let faces: [&[usize]; 9] = [
+        &[2, 3, 11, 13, 10],
+        &[6, 5, 10, 13, 12],
+        &[8, 9, 12, 13, 11],
+        &[0, 1, 2, 10, 5, 4],
+        &[0, 7, 8, 11, 3, 1],
+        &[0, 4, 6, 12, 9, 7],
+        &[1, 3, 2],
+        &[4, 5, 6],
+        &[7, 9, 8],
+    ];
+    let normals = [
+        v(0., 1., 1.),
+        v(1., 0., 1.),
+        v(1., 1., 0.),
+        v(0., 0., -1.),
+        v(0., -1., 0.),
+        v(-1., 0., 0.),
+        Vec3::X,
+        Vec3::Y,
+        Vec3::Z,
+    ];
+    let found = strips(&lit(quads(&c, &faces), |f| normals[f as usize]));
+    for f in 0..3 {
+        let width = found.widths[&f];
+        assert!((width - 72f64.sqrt()).abs() < 1e-3, "face {f}: {width}");
+    }
+}
+
+/// A pass's face runs smoothly into the round of the pass that the ones beside it hide, whose far
+/// side lies close to its own: it is as wide as it is, not as that gap.
+#[test]
+fn a_face_that_goes_on_round_under_itself_keeps_its_own_width() {
+    let mesh = prism(
+        &[(10., 0.), (0., 0.), (-2., -2.), (5., -4.), (11., -3.)],
+        80.,
+    );
+    let mesh = lit(mesh, |f| match f {
+        0 => v(-1., 0., 0.),
+        1 => Vec3::X,
+        6 => Vec3::Y,
+        _ => Vec3::Z,
+    });
+    let found = strips(&mesh);
+    assert!((found.widths[&2] - 10.).abs() < 1e-6, "{:?}", found.widths);
+}
+
+#[test]
+fn faces_end_to_end_have_one_width() {
+    let c = [
+        v(0., 0., 0.),
+        v(0., -6., 0.),
+        v(0., 0., 6.),
+        v(60., 0., 0.),
+        v(66., -6., 0.),
+        v(60., 0., 6.),
+        v(60., 40., 0.),
+        v(72., 40., 0.),
+        v(60., 40., 12.),
+    ];
+    let faces: [&[usize]; 8] = [
+        &[0, 2, 1],
+        &[6, 7, 8],
+        &[0, 1, 4, 3],
+        &[0, 3, 5, 2],
+        &[1, 4, 5, 2],
+        &[3, 4, 7, 6],
+        &[3, 6, 8, 5],
+        &[4, 7, 8, 5],
+    ];
+    let widths = strips(&quads(&c, &faces)).widths;
+    assert!((widths[&4] - widths[&7]).abs() < 1e-9, "{widths:?}");
+    assert!((9.0..12.0).contains(&widths[&4]), "{widths:?}");
+}
+
+#[test]
+fn an_l_shaped_top_runs_along_both_its_legs() {
+    let l = [
+        (0., 0.),
+        (50., 0.),
+        (50., 14.),
+        (14., 14.),
+        (14., 45.),
+        (0., 45.),
+    ];
+    let mut mesh = prism(&l, 8.);
+    // (laid flat: the prism's end is the slot's top)
+    for p in mesh
+        .positions
+        .iter_mut()
+        .chain(mesh.edges.iter_mut().flatten())
+    {
+        *p = v(p.y, p.z, p.x);
+    }
+    let top = places(&mesh, &strips(&mesh), 1);
+    let at = |x: f64, y: f64| top.iter().find(|(p, ..)| p.x == x && p.y == y).unwrap().1;
+    assert!((at(0., 45.) - at(14., 45.)).abs() < 1., "{top:?}");
+    assert!((at(14., 45.) - at(14., 14.)).abs() > 25., "{top:?}");
+}
+
+#[test]
+fn an_end_wider_than_the_edge_it_goes_on_from_is_not_cut_off_at_its_sides() {
+    let section = [
+        (-3., 0.),
+        (3., 0.),
+        (6., -3.),
+        (2.5, -6.),
+        (-2.5, -6.),
+        (-6., -3.),
+    ];
+    let mesh = prism(&section, 60.);
+    let found = strips(&mesh);
+    for (p, _, x) in places(&mesh, &found, 0) {
+        let mm = x.abs() * found.widths[&0] / 2.;
+        assert!((mm - p.y.abs()).abs() < 1e-5, "{p:?} at {mm}");
+    }
+}
+
+#[test]
+fn an_end_that_stands_out_a_little_keeps_the_width_of_the_face_it_goes_on_from() {
+    // as a fillet with a throat 4, 6 with its penetration: 8 from toe to toe, 8.6 at its widest
+    let section = [
+        (-4., 0.),
+        (4., 0.),
+        (4.3, -1.7),
+        (2., -6.),
+        (-2., -6.),
+        (-4.3, -1.7),
+    ];
+    let mesh = prism(&section, 100.);
+    // (the ends are 0 and 1, the face 2, the root's sides the others)
+    let found = without(&mesh, &(3..8).collect());
+    assert_eq!(found.widths.len(), 3);
+    assert!(
+        found.widths.values().all(|w| (w - 8.).abs() < 1e-9),
+        "{:?}",
+        found.widths
+    );
+    for (p, _, x) in places(&mesh, &found, 0) {
+        let want = (p.y.abs() / 4.).min(1.);
+        assert!((x.abs() - want).abs() < 1e-5, "{p:?} at {x}");
+    }
+}
+
+#[test]
+fn a_line_goes_on_past_its_end_only_where_nothing_of_it_is_nearer() {
+    // round a flange: its two ends point at each other's side
+    let line = Rail::new(vec![
+        v(10., 0., 0.),
+        v(40., 0., 0.),
+        v(40., -10., 0.),
+        v(-40., -10., 0.),
+        v(-40., 0., 0.),
+        v(-10., 0., 0.),
+    ]);
+    assert!((line.foot(v(-30., 0., 0.), true).0 - 140.).abs() < 1e-9);
+    assert!((line.foot(v(5., 1., 0.), true).0 + 5.).abs() < 1e-9);
+}
+
+#[test]
+fn a_corner_of_a_side_is_read_where_its_triangle_lies() {
+    // round an outside corner: the inner side turns at 0, the outer goes round it 8 off
+    let mut outer = vec![v(-20., -8., 0.)];
+    outer.extend((0..=8).map(|k| {
+        let a = std::f64::consts::PI * f64::from(k) / 16.;
+        v(8. * a.det_sin(), -8. * a.det_cos(), 0.)
+    }));
+    outer.push(v(8., 20., 0.));
+    let inner = vec![v(-20., 0., 0.), v(0., 0., 0.), v(0., 20., 0.)];
+    let strip = Strip::new(inner, outer, false, false).unwrap();
+    for near in [
+        [v(0., 0., 0.), v(-20., 0., 0.), v(0., -2., 0.)],
+        [v(0., 0., 0.), v(0., 20., 0.), v(2., 0., 0.)],
+    ] {
+        let [corner, _, beside] = strip.within(near, near.map(|p| strip.raw(p)));
+        assert!((corner[0] - beside[0]).abs() < 0.2, "{corner:?} {beside:?}");
+    }
+}
+
+#[test]
+fn places_grow_as_on_the_edge_beside_but_never_far_faster() {
+    assert_eq!(
+        [1.2, -0.8, 9.2, -40., 0.1].map(pace),
+        [1.2, -0.8, 1., -1., 1.]
+    );
 }

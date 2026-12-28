@@ -1007,7 +1007,6 @@ fn show_preview(state: &mut WeldDialog, built: Result<solidcraft_engine::weld_be
             });
             state.panel.joint_paths = built.joint_paths;
             state.panel.section_runs = built.sections;
-            state.panel.pieces = built.pieces;
             state.panel.no_corners = !built.beads.is_empty() && built.corners.is_empty();
             state.panel.preview_corners = built.corners;
             (built.beads, built.course)
@@ -1553,7 +1552,6 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                     && settings.extent.is_none()
                     && settings.limits.is_none()
                     && settings.spans.is_none()
-                    && !settings.pieces_left_out()
                     && !counting;
                 // curved beads take seconds: Done need not wait for them
                 let slow = may && solidcraft_engine::weld_beads::weld_goes_curved(&settings, &world);
@@ -2419,7 +2417,7 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "to":p.limit_sent(true),
         // the row's lengths set on their own (6d), with the row they belong to; the tacks or
         // spots left out (pg2-4)
-        "sections":p.with_pieces_off(((p.in_rows(false) || p.in_rows(true) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p))),
+        "sections":((p.in_rows(false) || p.in_rows(true) || p.instances_built()) && !p.sections.is_empty()).then(|| sections_sent(p)),
         "both_sides":both_sides,
         // staggered: a fillet's, an edge or a butt weld's intermittent lengths on both sides only (6b)
         "staggered":p.staggered_shown() && p.staggered,
@@ -2903,7 +2901,6 @@ pub(crate) fn like(app: &mut SolveApp, id: u64) {
         let p = &mut state.panel;
         p.number = next_number(app);
         p.extent = false;
-        p.piece_off.clear();
         p.clear_by_hand();
         p.sections.clear();
         p.depths.clear();
@@ -3102,10 +3099,10 @@ fn opened_with(app: &SolveApp, s: &solidcraft_engine::doc::weld::WeldSettings) -
     p.last_end = ["square", "tapered", "rounded"].iter().position(|e| *e == s.last_end.as_deref().unwrap_or(&s.ends)).unwrap_or(p.ends);
     p.sections = s.sections.clone();
     p.depths = s.depths.iter().map(|d| [d.at, d.depth].map(|mm| p.shown(mm))).collect();
-    p.take_pieces(s);
     if let Some(process) = &s.process {
         p.process = process.clone();
     }
+    p.of_weld_on_part = s.on_part.is_some();
     // the Multiple passes section as saved (pg2 group 5b)
     p.passes_shown = s.passes_shown;
     p.passes_layout = s.passes.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");

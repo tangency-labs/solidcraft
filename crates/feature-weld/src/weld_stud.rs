@@ -35,7 +35,7 @@
 //! it similar to the short-cycle process, for studs of 3 to 10 mm.
 
 use cad_geom::det::DetMath;
-use cad_geom::foot_outline::FootOutline;
+use cad_geom::foot_outline::{FootOutline, FootSide};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, TAU};
 
 use cad_values::Vec3;
@@ -53,7 +53,7 @@ use crate::weld_surfacing::whole_face;
 use crate::weld_tolerance::{Deviation, Joint, Level, Sizes};
 
 mod melted;
-use melted::{FootWeld, Shape};
+use melted::{FootWeld, Oval, Shape};
 
 /// Why a stud weld is refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -411,7 +411,8 @@ fn circles(body: &Body, faces: &[usize]) -> Result<Vec<(usize, [f64; 3], f64)>> 
 }
 
 /// The weld of the weld-on part `settings` tell of (W207) whose foot has straight sides, a tab's or a nut's, its corners
-/// sharp or rounded, `edge` of `part` a side or a rounding, standing on record face `face` of `base`; as
+/// sharp or rounded, or two sides with arcs about its middle between them ([`Oval`]),
+/// `edge` of `part` a side or a rounding, standing on record face `face` of `base`; as
 /// [`stud_site_from_edge`] otherwise.
 ///
 /// # Errors
@@ -439,13 +440,25 @@ pub(crate) fn part_site_from_side(
     }
     let (_, foot, down) = foot.ok_or(StudRefusal::FootShape)?;
     let (mut sides, mut arcs, mut picked, mut on_arc) = (Vec::new(), Vec::new(), None, None);
+    let tab = settings.on_part.as_ref().is_some_and(|part| part.what == OnPartWhat::Tab);
+    // (the middles of the sides its bends rise from)
+    let mut bends: Vec<[f64; 3]> = Vec::new();
     for e in part.rim_edges(&[foot])? {
         // (its other loops, a bore's rim, are no part of the outline)
-        if let Some(RecordCurve::Line { start, end }) = part.edge_exact(e).map(|exact| exact.curve) {
+        // (its ends, not its curve's: that one may be longer or shorter than the edge)
+        if let Some(line) = part.edge_line(e) {
+            let [start, end]: [[f64; 3]; 2] = [line.start.into(), line.end.into()];
             if e == edge {
                 picked = Some(sides.len());
             }
             sides.push([start, end]);
+            if tab {
+                for f in beside(part, e) {
+                    if part.face_plane_normal(f)?.is_none() {
+                        bends.push(scale(add(start, end), 0.5));
+                    }
+                }
+            }
         } else if let Some(arc) = edge_circle(part, e) {
             let ends: [[f64; 3]; 2] = [arc.start.into(), arc.end.into()];
             if e == edge {
@@ -459,8 +472,13 @@ pub(crate) fn part_site_from_side(
     // (a rounding picked: the side it starts from)
     let touches = |p: [f64; 3]| sides.iter().position(|side: &[[f64; 3]; 2]| side.iter().any(|q| len(sub(*q, p)) <= tol));
     let first = picked.or_else(|| on_arc.and_then(touches)).ok_or(StudRefusal::FootShape)?;
+    if let Some(oval) = Oval::read(&sides, &arcs, first, tol) {
+        return on_face(base, face, oval.middle, axis, Shape::Oval(oval), process, None, settings, level);
+    }
     let outline = FootOutline::rounded(&sides, &arcs, first, axis, tol).ok_or(StudRefusal::FootShape)?;
-    on_face(base, face, outline.middle, axis, Shape::Straight(&outline), process, None, settings, level)
+    let bare = |side: &FootSide| bends.iter().any(|at| len(sub(*at, scale(add(side.ends[0], side.ends[1]), 0.5))) <= tol);
+    let bare: Vec<bool> = outline.sides().ok_or(StudRefusal::FootShape)?.iter().map(bare).collect();
+    on_face(base, face, outline.middle, axis, Shape::Straight(&outline, &bare), process, None, settings, level)
 }
 
 /// The stud weld on the stud whose round side is record face `side` of `stud`, standing on record
@@ -539,6 +557,21 @@ fn hole_round(base: &Body, face: usize, middle: [f64; 3], tol: f64) -> Result<Op
     Ok(Some((rims.iter().filter_map(own).collect(), len(sub(middle, centre)) + radius)))
 }
 
+/// The widest hole of the flat face `face` of `base` that lies wholly under the foot `oval` about `foot`, but not about its middle: its
+/// edges, and the way from it to that middle.
+fn hole_aside(base: &Body, face: usize, foot: [f64; 3], oval: &Oval, tol: f64) -> Result<Option<(Vec<usize>, [f64; 3])>> {
+    let (half, reach) = (len(oval.out), len(add(oval.out, oval.along)));
+    let rims = circles(base, &[face])?;
+    // (within the arcs of its ends, and within its straight sides)
+    let covered = |(_, at, r): &&(usize, [f64; 3], f64)| {
+        let off = sub(foot, *at);
+        len(off) > tol && len(off) + r <= reach + tol && dot(off, oval.out).abs() / half + r <= half + tol
+    };
+    let Some(&(_, centre, radius)) = rims.iter().filter(covered).max_by(|a, b| a.2.total_cmp(&b.2)) else { return Ok(None) };
+    let own = |(e, at, r): &(usize, [f64; 3], f64)| (len(sub(*at, centre)) <= tol && (r - radius).abs() <= tol).then_some(*e);
+    Ok(Some((rims.iter().filter_map(own).collect(), sub(foot, centre))))
+}
+
 /// The way from `foot`, square to the unit axis `a`, to the place clicked beside it on the face it stands on (`area`), or
 /// any way where none is: where the first of the spots melted under a round foot lies.
 fn towards_click(settings: &WeldSettings, foot: [f64; 3], a: [f64; 3]) -> Result<[f64; 3]> {
@@ -579,6 +612,9 @@ fn on_face(
         Outside::Ring([wide, height]) => Some(StudCollar { outer: diameter + 2.0 * wide, height }),
         Outside::None => None,
     });
+    if collar.is_some() && matches!(shape, Shape::Oval(_)) {
+        return Err(StudRefusal::FootShape);
+    }
     // how far the weld reaches up from the face: with nothing outside, what is melted there
     let reach = match (collar, under) {
         (Some(collar), _) => collar.height,
@@ -625,7 +661,14 @@ fn on_face(
     let over = add(foot, scale(n, 10.0 * tol));
     let on_it = |p: [f64; 3]| -> Result<bool> { Ok(base.face_hits_by_ray(p, scale(n, -1.0))?.first().is_some_and(|h| h.face == face)) };
     let mut hole: (Vec<usize>, f64) = (Vec::new(), 0.0);
-    if round.is_none() && !on_it(over)? {
+    // (one projection is that of a nut with its thread at one end and the projection at the other: its hole lies off its middle)
+    let aside = match (shape, under) {
+        (Shape::Oval(oval), Some(Under::Spots(spots))) if spots.count == 1 && round.is_none() => hole_aside(base, face, foot, &oval, tol)?,
+        _ => None,
+    };
+    if let Some((edges, _)) = &aside {
+        hole.0.clone_from(edges);
+    } else if round.is_none() && !on_it(over)? {
         // (a nut stands over the hole in its sheet, and so does a screw put through it)
         let holed = part.is_some_and(|part| matches!(part.what, OnPartWhat::Nut | OnPartWhat::Screw));
         let found = if holed { hole_round(base, face, foot, tol)? } else { None };
@@ -648,25 +691,47 @@ fn on_face(
             _ => Ok(()),
         }
     };
+    let corner_on_it = |corner: [f64; 3]| -> Result<()> {
+        // (just inside the corner, which may lie on the very edge of the face)
+        if !on_it(add(add(corner, scale(sub(foot, corner), 1e-3)), scale(n, 10.0 * tol)))? {
+            return Err(StudRefusal::FootOffFace);
+        }
+        room(corner, wide)
+    };
     // (a foot with straight sides, on the face)
     let mut outline: Option<FootOutline> = None;
     match shape {
         Shape::Round { .. } => room(foot, collar.map_or(diameter, |collar| collar.outer) / 2.0)?,
-        Shape::Straight(there) => {
+        Shape::Straight(there, _) => {
             room(foot, there.inner + wide)?;
             let corners: Vec<[f64; 3]> = there.corners.iter().map(|p| add(*p, scale(n, above))).collect();
             let tips = there.tips().ok_or(StudRefusal::FootShape)?;
             for corner in tips.iter().map(|p| add(*p, scale(n, above))) {
-                // (just inside the corner, which may lie on the very edge of the face)
-                if !on_it(add(add(corner, scale(sub(foot, corner), 1e-3)), scale(n, 10.0 * tol)))? {
-                    return Err(StudRefusal::FootOffFace);
-                }
-                room(corner, wide)?;
+                corner_on_it(corner)?;
             }
             outline = Some(FootOutline { corners, up: a, middle: foot, ..there.clone() });
         }
+        Shape::Oval(oval) => {
+            room(foot, shape.inner())?;
+            for corner in oval.corners(foot) {
+                corner_on_it(corner)?;
+            }
+            // an edge may still cut off an end between its corners: its place nearest the middle then lies within the foot
+            if room(foot, diameter / 2.0).is_err() {
+                for &edge in &rim {
+                    let Some(near) = base.closest_to_point(&[], &[edge], foot)? else { continue };
+                    let between = dot(sub(near.to, foot), oval.out).abs() < dot(oval.out, oval.out);
+                    if between && diameter / 2.0 > near.distance + slack {
+                        return Err(StudRefusal::CollarPastEdge { fits: 2.0 * near.distance });
+                    }
+                }
+            }
+        }
     }
-    let shape = outline.as_ref().map_or(shape, Shape::Straight);
+    let shape = match (&outline, shape) {
+        (Some(outline), Shape::Straight(_, bare)) => Shape::Straight(outline, bare),
+        _ => shape,
+    };
     let (body, melted) = match (&round, collar) {
         (Some((round, _)), Some(collar)) if outline.is_none() => (on_round(&StudWeld { at: foot, axis: a, diameter, collar }, round, n)?, 0.0),
         (Some(_), _) => return Err(StudRefusal::NeedsFlat),
@@ -675,10 +740,11 @@ fn on_face(
             if let Some(collar) = collar {
                 checked(&StudWeld { at: foot, axis: a, diameter, collar })?;
             }
-            // the first spot under the first corner, or on the side clicked
-            let u = match outline.as_ref().and_then(|outline| outline.corners.first()) {
-                Some(corner) => affine::orthonormal_axes(a, sub(*corner, foot))?[1],
-                None => towards_click(settings, foot, a)?,
+            // the first spot under the first corner or a round end, or on the side clicked
+            let u = match (outline.as_ref().and_then(|outline| outline.corners.first()), shape) {
+                (Some(corner), _) => affine::orthonormal_axes(a, sub(*corner, foot))?[1],
+                (None, Shape::Oval(oval)) => affine::orthonormal_axes(a, aside.as_ref().map_or(oval.along, |(_, way)| *way))?[1],
+                (None, _) => towards_click(settings, foot, a)?,
             };
             let v = affine::apply_point(&affine::rotation([0.0; 3], a, FRAC_PI_2)?, u);
             FootWeld { at: foot, axes: [a, u, v], shape, collar, under, hole: hole.1 }.body()?

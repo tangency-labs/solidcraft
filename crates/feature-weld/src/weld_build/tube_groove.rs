@@ -216,6 +216,10 @@ impl Foot {
 
     fn read(on: [usize; 2], parts: &[(&str, &Body)]) -> Option<Self> {
         let [tube, base] = on.map(|i| parts[i].1);
+        // (a plate is no tube: the least one of flat faces has three walls outside, three inside and two ends)
+        if tube.face_count() < 8 && (0..tube.face_count()).all(|f| tube.planar_face(f).is_some()) {
+            return None;
+        }
         let edges = tube.edge_faces_and_points();
         let straight = along(tube, &edges).and_then(|way| Self::read_along(on, parts, &edges, way, false));
         // (a hopper has no way along it but the one off the plate)

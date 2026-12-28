@@ -463,13 +463,17 @@ pub(super) fn on_curves(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
 }
 
 /// The picks tacks round a curve are read from: one round face clicked far up is read at its foot (B6-U1),
-/// and a pipe's end clicked in the gap may come as a groove pick (guide TA16).
+/// and a pipe's end clicked in the gap may come as a groove pick or, alone, as an area one (guide TA16).
 pub(super) fn line(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Picked>> {
+    let groove = picked(s, "groove", parts).ok()?;
     let mut line = picked(s, "line", parts).ok()?;
+    if line.is_empty() && groove.is_empty() {
+        line = picked(s, "area", parts).ok()?;
+    }
     if matches!(line[..], [p] if !p.edge && parts[p.part].1.planar_face(p.index).is_none()) {
         line = one_face::near_the_joint(line, parts);
     }
-    line.extend(picked(s, "groove", parts).ok()?);
+    line.extend(groove);
     Some(line)
 }
 

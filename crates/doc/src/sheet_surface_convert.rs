@@ -1314,6 +1314,25 @@ pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_
     }
 }
 
+/// Whether [`measure_sheet_body`] can give `mb` neither a bend nor a thickness under `thick`, told from its faces alone: every one
+/// is a plane, and none faces back at another nearer than that behind it. False where that is not known. Measuring lays the faces
+/// over each other by some kernel booleans; a weld asks this of every part it is picked on, most of them thick plates.
+pub fn flat_and_thick(mb: &ModelBody, thick: f64) -> bool {
+    let b = &mb.body;
+    if b.is_mesh() {
+        return false;
+    }
+    let (q, size) = (Query::of(b), b.size());
+    if !(size.is_finite() && size > 0.0) {
+        return false;
+    }
+    let tol = (size * 1e-6).max(1e-6);
+    let plane = |f: usize| Shape::of(b, &q, f, false, tol).ok().filter(|shape| matches!(shape, Shape::Plane { .. }));
+    let Some(planes) = (0..q.record().faces.len()).map(plane).collect::<Option<Vec<Shape>>>() else { return false };
+    let thin = |f: &Shape, g: &Shape| level_of(f, g, tol).is_some_and(|(depth, same)| !same && depth > 0.0 && depth < thick + tol);
+    !planes.iter().any(|f| planes.iter().any(|g| thin(f, g)))
+}
+
 /// The gap `rule` can have where `mb`'s flanges stand apart at a corner without cutting them back
 /// (#24293): the least over the corners Recognize closes, read as [`convert_surfaces`] closes them
 /// (see [`SurfaceConversion::own_gap`]). `None` where it closes none, or the body does not convert
@@ -6155,6 +6174,27 @@ mod tests {
                 SurfaceSheet::converted("ConeSheet", "T1", &conv, 2).unwrap_or_else(|e| panic!("converted sheet {deg}° outward={outward}: {e}"));
             assert!(solid.validity().is_empty(), "sheet {deg}° outward={outward}: {:?}", solid.validity());
             assert_eq!(sheet.regions.len(), 1, "sheet {deg}° outward={outward}: expected 1 flat region");
+        }
+    }
+
+    /// Plates of 10 and 5 are told from their faces to be no sheet under 4.24; ones of 4 and 2 are left to be measured.
+    #[test]
+    fn a_thick_plate_is_told_by_its_faces_and_a_thin_one_is_measured() {
+        use cad_values::{Plane, Vec3};
+        use solidcraft_kernel::extrude;
+
+        use super::{flat_and_thick, measure_sheet_body};
+        use crate::{IDENTITY, ModelBody};
+
+        let floor = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+        let corners = [Vec2::new(0.0, 0.0), Vec2::new(120.0, 0.0), Vec2::new(120.0, 90.0), Vec2::new(0.0, 90.0)];
+        let outline = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+        for (thick, told) in [(10.0, true), (5.0, true), (4.0, false), (2.0, false)] {
+            let body = extrude(&floor, std::slice::from_ref(&outline), 0.0, thick).unwrap().remove(0);
+            let mb = ModelBody::new("Plate".into(), body, 1);
+            assert_eq!(flat_and_thick(&mb, 4.24), told, "{thick}");
+            let read = measure_sheet_body(&mb, None, &[], &IDENTITY).unwrap();
+            assert!((read.thickness - thick).abs() < 1e-9 && !read.folded, "{thick}: {read:?}");
         }
     }
 

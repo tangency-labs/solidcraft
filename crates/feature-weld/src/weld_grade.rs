@@ -32,10 +32,9 @@ pub enum Grade {
 /// How a groove's note calls plates out of line (ISO 6520-1 no. 507).
 const MISALIGNED: &str = "linear misalignment";
 
-/// How the notes of what the user asked for himself begin: a depth that changes along the joint (W25), and pieces of
-/// the path left out (W33). shortcut: known by their words; by the notice once each has a kind of its own.
+/// How the note of what the user asked for himself begins: a depth that changes along the joint (W25).
+/// shortcut: known by its words; by the notice once it has a kind of its own.
 const DEPTH_ALONG: &str = "the depth changes along the joint:";
-const PIECES_LEFT_OUT: &str = "Pieces of the path are left out:";
 
 /// How far the plates of a groove's note `text` are out of line, in mm, and their sizes: how thick, and whether they are the
 /// walls of a tube or a hollow section, which have a row of their own. `None` for another note. shortcut: read back from the note's words, to 0.01 mm; carry the numbers in the notice when what is saved
@@ -205,7 +204,6 @@ impl WeldNotice {
             Self::PassesNotShown => !settings.passes_shown,
             Self::SpotRule(rule) => rule.unchecked(),
             Self::Groove(n) => n.text.starts_with(DEPTH_ALONG),
-            Self::Curved(words) => words.starts_with(PIECES_LEFT_OUT),
             _ => false,
         }
     }
@@ -290,20 +288,16 @@ mod tests {
         assert_eq!(of(&[WeldNotice::FilletApart(bare)]), Grade::Fault);
     }
 
-    /// What the user asked for himself is information, in words but no notice: a depth that changes along the joint, pieces
-    /// of the path left out, passes not drawn that nobody asked for. Passes asked for and pieces that could not be left out are
-    /// not as asked.
+    /// What the user asked for himself is information, in words but no notice: a depth that changes along the joint,
+    /// passes not drawn that nobody asked for. Passes asked for are not as asked.
     #[test]
     fn what_the_user_asked_for_is_information_w69() {
         let s = weld("iso2553_2019_a", None);
         let depths = WeldNote { text: "the depth changes along the joint: 6.00 mm at 20.00 mm, 2.00 mm at 80.00 mm".into(), warning: false };
-        let no_circle = "Pieces of the path are left out: the weld does not run all the way round, so its symbol has no circle.";
-        for asked in [WeldNotice::Groove(depths), WeldNotice::Curved(no_circle.into()), WeldNotice::PassesNotShown] {
+        for asked in [WeldNotice::Groove(depths), WeldNotice::PassesNotShown] {
             assert!(asked.grade(&s) == Grade::Ok && !asked.to_string().is_empty(), "{asked:?}");
         }
         assert_eq!(WeldNotice::PassesNotShown.grade(&WeldSettings { passes_shown: true, ..s.clone() }), Grade::Notice);
-        let whole = "The pieces left out could not be cut from this weld: it is built whole.";
-        assert_eq!(WeldNotice::Curved(whole.into()).grade(&s), Grade::Notice);
     }
 
     /// A row says the value, the limit it is past and whose limit that is: a throat of 2.8 under EN 1993-1-8's 3, a

@@ -56,14 +56,30 @@ impl Foot {
                 let corners = point_layout::across_corners(*af, *sides);
                 flange.map_or((*af, corners, *pilot), |f| (f[0], corners.max(f[0]), *pilot))
             }
-            Solid::Tab(d) => {
-                let of = |key: &str| d.get(key).copied().unwrap_or(m.foot);
-                let (w, l) = (of("foot_w"), of("foot_l"));
-                (w.min(l), point_layout::diagonal(w, l), None)
+            Solid::Oval { flange: [long, wide, _], .. } => (*wide, *long, None),
+            // (its flat foot, which does not lie even about the place it is welded at)
+            Solid::Tab(tab) => {
+                let [short, far] = [-tab.foot[0], tab.foot[1]].map(|reach| 2.0 * reach);
+                let (short, far) = (short.min(far), short.max(far));
+                (tab.wide.min(short), point_layout::diagonal(tab.wide, far), None)
+            }
+            Solid::Block(block) => {
+                let [long, wide, _] = block.size;
+                (long.min(wide), point_layout::diagonal(long, wide), None)
+            }
+            // (about its thread, which may lie near one end)
+            Solid::Slab(slab) => {
+                let [long, wide, _] = slab.size;
+                let off = 2.0 * slab.middle.abs();
+                (wide.min(long - off), point_layout::diagonal(long + off, wide), slab.pilot)
             }
         };
         let bore = match &m.solid {
             Solid::Prism { bore, .. } if k.what == What::Nut => m.thread.map_or(*bore, |(d, _)| bore.max(d)),
+            Solid::Turned { bore: Some([bore, _]), .. } | Solid::Oval { bore, .. } if k.what == What::Nut => *bore,
+            Solid::Slab(slab) if k.what == What::Nut => slab.bore,
+            // (a closed nut's screw comes up through the sheet)
+            Solid::Turned { .. } if k.what == What::Nut => m.thread.map_or(0.0, |(d, _)| d),
             _ => 0.0,
         };
         // (the weld of the others is built on flat faces only)
@@ -80,7 +96,8 @@ impl Foot {
             reach: m.collar.map_or(round, |c| round.max(c[0])) / 2.0,
             sink,
             through: bore,
-            over_hole: k.what == What::Nut || sink.is_some(),
+            // (a corner nut's thread is in its other leg)
+            over_hole: (k.what == What::Nut && !matches!(m.solid, Solid::Tab(_))) || sink.is_some(),
             on_round,
         }
     }
@@ -477,6 +494,82 @@ pub(crate) fn seats(s: &Session, k: &WeldKind, m: &Made, at: &[Vec3], layout: Op
     Ok((seats, left_out))
 }
 
+/// One place a part would be put at, for the preview at the pointer.
+pub(super) struct Hovered {
+    pub at: Vec3,
+    /// The way out of the material there.
+    pub up: Vec3,
+    /// It can stand there.
+    pub fits: bool,
+}
+
+/// The preview's places, the middle they are set out from, and the points of the face's two nearest edges with how far they are.
+pub(super) struct Hover {
+    pub places: Vec<Hovered>,
+    pub at: Vec3,
+    pub edges: Vec<(Vec3, f64)>,
+}
+
+/// The most places of a layout the preview looks at.
+// shortcut: a larger grid shows its first 200, raise it when each no longer asks the body three times
+const PREVIEWED: usize = 200;
+
+/// What [`seats`] would do with a click at `q` on `face` of `body`, after the clicks `picked`. A face the part does not go on
+/// gives one place that does not fit; `None` only where there is no such face.
+pub(super) fn hover(
+    world: &ModelState,
+    (k, m): (&WeldKind, &Made),
+    (body, face): (&str, usize),
+    q: Vec3,
+    picked: &[Vec3],
+    layout: Option<&Layout>,
+) -> Option<Hover> {
+    let part = world.body(body)?;
+    let foot = Foot::of(k, m);
+    let mut flats = Flats { world, read: Vec::new() };
+    let Ok((i, p)) = flats.click(q, &foot, matches!(layout, Some(Layout::Circle(_)))) else {
+        let up = part.body.face_normal_at(face, q).ok().flatten()?;
+        return Some(Hover { places: vec![Hovered { at: q, up, fits: false }], at: q, edges: Vec::new() });
+    };
+    let middle = |flat: &Flat, p: Vec3| foot.hole(flat, p).map_or(p, |h| h.middle);
+    let mut taken: Vec<(usize, Vec3)> = Vec::new();
+    for (n, other) in (1..).zip(picked) {
+        if let Ok((on, p)) = flats.click(*other, &foot, false)
+            && on == i
+        {
+            taken.push((n, middle(&flats.read[i], p)));
+        }
+    }
+    let flat = &flats.read[i];
+    let set = layout.map(|layout| set_out(&foot, flat, p, layout));
+    let refused = matches!(set, Some(Err(_)));
+    let asked = set.and_then(Told::ok).unwrap_or_else(|| vec![p]);
+    let mut places = Vec::new();
+    for (n, p) in (picked.len() + 1..).zip(asked.into_iter().take(PREVIEWED)) {
+        let stood = if refused { None } else { stand(&foot, flat, p, &taken).ok() };
+        taken.extend(stood.iter().map(|(at, _)| (n, *at)));
+        let at = middle(flat, p);
+        places.push(Hovered { at, up: flat.up(at), fits: stood.is_some() });
+    }
+    let at = middle(flat, p);
+    Some(Hover { places, at, edges: nearest_edges(flat, at) })
+}
+
+/// The point of the edge of `flat` nearest `at`, and of the nearest one that lies another way, each with its distance. The
+/// rims of its holes are no edges to measure from.
+fn nearest_edges(flat: &Flat, at: Vec3) -> Vec<(Vec3, f64)> {
+    let outer = flat.rim.iter().filter(|e| !flat.holes.iter().any(|h| h.edges.contains(e)));
+    let near = |e: &usize| flat.part.body.closest_to_point(&[], &[*e], at.into()).ok().flatten();
+    let mut all: Vec<(Vec3, f64)> = outer.filter_map(near).filter(|c| c.distance > TOUCH).map(|c| (c.to.into(), c.distance)).collect();
+    all.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let way = |to: Vec3| towards(at, to, 1.0) - at;
+    let Some(&first) = all.first() else { return all };
+    // (the next piece of the same edge lies the same way, the edge across from it the opposite one: two ways are two from 30 degrees on)
+    let other = |to: Vec3| way(to).dist(way(first.0)) > 0.5 && way(to).dist(-way(first.0)) > 0.5;
+    let second = all.iter().find(|(to, _)| other(*to)).copied();
+    [Some(first), second].into_iter().flatten().collect()
+}
+
 /// What the user should know of `seats`: a nut on a face without a hole has nothing to screw through.
 pub(crate) fn notes(s: &Session, k: &WeldKind, _m: &Made, seats: &[Seat]) -> Vec<String> {
     let Some(world) = s.world_state().ok().filter(|_| k.what == What::Nut) else { return Vec::new() };
@@ -659,5 +752,38 @@ mod tests {
         refused(&s, &nut(false), at(0.0, 11.0), "6.00 mm");
         let (seats, _) = seat(&s, &nut(false), &[at(0.0, 18.0)], None).unwrap();
         assert!(seats[0].at.dist(at(0.0, 18.0)) < 1e-9);
+    }
+
+    fn hovered(s: &Session, m: &Made, body: &str, q: Vec3, picked: &[Vec3], layout: Option<&Layout>) -> Option<Hover> {
+        let world = s.world_state().unwrap();
+        let part = world.body(body)?;
+        let face = part.body.faces_within(q, 0.01).unwrap().first()?.0;
+        hover(&world, (of(m), m), (body, face), q, picked, layout)
+    }
+
+    /// Off the plate there is nothing. At (40, 18) the stud of 9 stands, 10 from the plate's right edge and 12 from its upper one;
+    /// 3 from the edge its foot hangs over. A place clicked 5 beside it takes its room (foot 9), as in the command.
+    #[test]
+    fn weld_on_the_preview_is_red_where_the_foot_hangs_over() {
+        let s = plate();
+        assert!(hovered(&s, &stud(), "Plate", at(60.0, 0.0), &[], None).is_none());
+        assert!(hovered(&s, &stud(), "No such body", at(0.0, 0.0), &[], None).is_none());
+        let there = hovered(&s, &stud(), "Plate", at(40.0, 18.0), &[], None).unwrap();
+        assert!(there.places.len() == 1 && there.places[0].fits && there.places[0].up.dist(Vec3::Z) < 1e-9);
+        let far: Vec<f64> = there.edges.iter().map(|e| e.1).collect();
+        assert!(far.len() == 2 && (far[0] - 10.0).abs() < 1e-6 && (far[1] - 12.0).abs() < 1e-6, "{far:?}");
+        assert!(!hovered(&s, &stud(), "Plate", at(47.0, 20.0), &[], None).unwrap().places[0].fits);
+        assert!(!hovered(&s, &stud(), "Plate", at(0.0, 18.0), &[at(5.0, 18.0)], None).unwrap().places[0].fits);
+        // a nut is drawn to the hole it covers
+        let nut = hovered(&s, &nut(true), "Plate", at(-23.0, 0.0), &[], None).unwrap();
+        assert!(nut.places[0].fits && nut.at.dist(at(-30.0, 0.0)) < 1e-6);
+    }
+
+    /// The preview's places are the command's: five of six fit, the sixth hangs past the edge.
+    #[test]
+    fn weld_on_the_preview_shows_a_whole_row() {
+        let s = plate();
+        let there = hovered(&s, &stud(), "Plate", at(-40.0, 20.0), &[], Some(&row(6))).unwrap();
+        assert_eq!(there.places.iter().map(|p| p.fits).collect::<Vec<_>>(), [true, true, true, true, true, false]);
     }
 }

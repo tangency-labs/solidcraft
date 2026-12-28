@@ -210,10 +210,6 @@ fn remarks(notices: &[WeldNotice]) -> usize {
 /// shortcut: where the foot clicked is short of room too, the size stays the one that fits both; upgrade when
 /// each is to have its own.
 pub(super) fn freed(s: &WeldSettings, parts: &[(&str, &Body)], laid: Result<(BuiltWeld, Option<WeldPick>)>) -> Result<(BuiltWeld, Option<WeldPick>)> {
-    // (every piece of the path left out: nothing to lay on any foot)
-    if laid.as_ref().is_err_and(super::lengths::all_left_out) {
-        return laid;
-    }
     let laid = curved_floor::beside_touching(s, parts, laid);
     let said = laid.as_ref().map_or(usize::MAX, |(built, _)| remarks(&built.notices));
     // (across a gap a foot clicked may be missing in it)
@@ -221,38 +217,10 @@ pub(super) fn freed(s: &WeldSettings, parts: &[(&str, &Body)], laid: Result<(Bui
     if on_whole_joint(s) || (said == 0 && !short) {
         return laid;
     }
-    if s.pieces_left_out() {
-        return freed_in_pieces(s, parts, laid, short);
-    }
     match alone(s, parts, short).or_else(|| if short { lifted(s, parts) } else { None }) {
         Some(own) if short || laid.is_err() || (remarks(&own.notices) < said && !own.notices.iter().any(cut_down)) => Ok((own, None)),
         _ => laid,
     }
-}
-
-/// [`freed`] for a fillet with pieces of its path left out, which [`alone`] does not know: on the feet clicked where none
-/// of those pieces is; whole, and told so, where the joint refuses it for another foot (W33). `short`: as [`freed`] has it.
-fn freed_in_pieces(
-    s: &WeldSettings,
-    parts: &[(&str, &Body)],
-    laid: Result<(BuiltWeld, Option<WeldPick>)>,
-    short: bool,
-) -> Result<(BuiltWeld, Option<WeldPick>)> {
-    use super::lengths;
-    let whole = WeldSettings { sections: Vec::new(), ..s.clone() };
-    let own = alone(&whole, parts, short).or_else(|| if short { lifted(&whole, parts) } else { None });
-    let Some(mut own) = own else { return laid };
-    let Ok((built, start)) = laid else {
-        own.notices.push(lengths::not_left_out());
-        return Ok((own, None));
-    };
-    let better = short || (remarks(&own.notices) < remarks(&built.notices) && !own.notices.iter().any(cut_down));
-    if !better || lengths::left_out_on(&built.notices, &own.bodies) {
-        return Ok((built, start));
-    }
-    own.notices.extend(built.notices.into_iter().filter(|n| matches!(n, WeldNotice::Pieces { .. })));
-    lengths::still_there(&mut own.notices, &own.bodies);
-    Ok((own, start))
 }
 
 /// Whether the fillet `s` built whole leaves out a foot clicked: one that starts within the standard's limit and ends further
@@ -604,7 +572,6 @@ pub(super) fn only_clicked(s: &WeldSettings, parts: &[(&str, &Body)], built: &mu
         return Err(asked.iter().find_map(|(named, foot)| refusal(s, parts, named, *foot)).unwrap_or(NOT_ON_FOOT));
     }
     built.bodies = left;
-    super::lengths::still_there(&mut built.notices, &built.bodies);
     // (one of several feet clicked that has none; up to 5 mm off the gap builder says so)
     // (it names one foot of the joint, which with some left bare need not be the one clicked)
     let told_one = || built.notices.iter().any(|n| matches!(n, WeldNotice::Curved(words) if words.contains(NO_BEAD_ON)));

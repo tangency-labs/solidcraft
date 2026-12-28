@@ -107,13 +107,7 @@ mod tests {
         for sections in [json!([{"number":2,"skip":true},{"number":2}]), json!([{"number":0}]), json!([{"number":1,"ends":"pointy"}])] {
             assert!(saved(json!({"weld_type":"fillet","spans":row,"sections":sections})).is_err(), "{sections}");
         }
-        // without a row, a piece of the path left out (W33), with nothing else set on it
-        let piece = |kind: &str, section: serde_json::Value| saved(json!({"weld_type":kind,"sections":[section]}));
-        assert!(piece("fillet", json!({"number":1,"skip":true})).unwrap().pieces_left_out());
-        for section in [json!({"number":1}), json!({"number":1,"skip":true,"length":"5 mm"}), json!({"number":1,"skip":true,"ends":"tapered"})] {
-            assert!(piece("fillet", section.clone()).is_err(), "{section}");
-        }
-        assert!(piece("surfacing", json!({"number":1,"skip":true})).is_err());
+        assert!(saved(json!({"weld_type":"fillet","sections":[{"number":1,"skip":true}]})).is_err());
         // a partial butt weld's depths along the joint (W25): the first is its size s, over four times each change
         let deep = |s: &str, end: &str| {
             let depths = json!([{"at":0,"depth":"8 mm"},{"at":end,"depth":4}]);
@@ -2107,10 +2101,7 @@ pub struct WeldCreateParams {
     #[serde(default)]
     pub to: Option<WeldLimitParams>,
     /// Lengths of the intermittent row (spans) set on their own or left out, each by its number
-    /// in the row (1 the first from the weld's start). Without spans: the pieces of the weld's path,
-    /// each flat and each bend from corner to corner, that are not welded, each {number, skip: true}
-    /// with its number from the path's start (fillet, butt, edge and seam welds on parts).
-    /// Omitted: the row as laid, the whole path.
+    /// in the row (1 the first from the weld's start). Omitted: the row as laid.
     #[serde(default)]
     pub sections: Option<Vec<WeldSectionParams>>,
     /// A partial penetration butt weld's depth at two or more places along a straight joint between two
@@ -2452,8 +2443,7 @@ pub struct WeldDepthParams {
     pub depth: LengthExpr,
 }
 /// One length of an intermittent row set on its own; start and length accept length expressions
-/// in mm, the start from the path's start. Without a row, a piece of the path left out: number,
-/// other_side and skip alone.
+/// in mm, the start from the path's start.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WeldSectionParams {

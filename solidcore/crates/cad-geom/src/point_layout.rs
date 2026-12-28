@@ -220,9 +220,57 @@ pub fn diagonal(a: f64, b: f64) -> f64 {
     a.det_hypot(b)
 }
 
+/// The corners of the smallest convex outline round `points` in a plane, in order round it. Fewer than three where the
+/// points lie on one line; a point that is not finite is left out.
+#[must_use]
+pub fn convex_round(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let finite = |p: &[f64; 2]| p[0].is_finite() && p[1].is_finite();
+    let mut points: Vec<[f64; 2]> = points.iter().copied().filter(finite).collect();
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    points.dedup();
+    let half = |points: &mut dyn Iterator<Item = [f64; 2]>| {
+        let mut half: Vec<[f64; 2]> = Vec::new();
+        for p in points {
+            while let [.., a, b] = half.as_slice() {
+                if (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) > 0.0 {
+                    break;
+                }
+                half.pop();
+            }
+            half.push(p);
+        }
+        // (the last one begins the other half)
+        half.pop();
+        half
+    };
+    let mut round = half(&mut points.iter().copied());
+    round.extend(half(&mut points.iter().rev().copied()));
+    round
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A square with its middle, a point on a side and a corner twice: its four corners, once round.
+    #[test]
+    fn a_convex_outline_has_the_outer_corners_only() {
+        let square = [
+            [0.0, 0.0],
+            [2.0, 2.0],
+            [1.0, 1.0],
+            [2.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 2.0],
+            [2.0, 2.0],
+        ];
+        assert_eq!(
+            convex_round(&square),
+            [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
+        );
+        assert!(convex_round(&[[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]).len() < 3);
+        assert!(convex_round(&[[f64::NAN, 0.0]]).is_empty());
+    }
 
     fn near(a: Vec3, b: Vec3) -> bool {
         a.dist(b) < 1e-9

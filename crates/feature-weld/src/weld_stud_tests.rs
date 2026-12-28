@@ -399,6 +399,49 @@ fn a_tab_with_rounded_corners_has_its_ring_and_layer_w909b() {
     }
 }
 
+/// A strip 4 wide and 0.8 thick, flat on the plate for 10 and bent up beside it, 1 outside and 0.2 inside: the ring of the first tab
+/// goes round the three other sides only, 24 x 0.1258018 + 2 x 0.0241733 = 3.0675898, and ends where the bend begins. Bent up at both
+/// ends it is two runs, 20 x 0.1258018 = 2.516036. The layer under the flat part has 12 as before.
+#[test]
+fn a_bent_tab_has_no_ring_at_its_bends() {
+    let plate = box_solid(Vec3::new(-15.0, -15.0, -4.0), Vec3::new(15.0, 15.0, 0.0)).unwrap();
+    let s = on_part(OnPartWhat::Tab, Outside::Ring([0.3, 0.6]), Some(Under::Layer(0.3)));
+    let half = 0.5_f64.sqrt();
+    let p = |x: f64, z: f64| [x, -2.0, z];
+    let round = |way: f64, r: f64, up: bool| {
+        let on = [p(way * 5.0, 1.0 - r), p(way * (5.0 + r * half), 1.0 - r * half), p(way * (5.0 + r), 1.0)];
+        let [a, b, c] = if up { on } else { [on[2], on[1], on[0]] };
+        profiles::curve_pieces(&curve::arc_through([a, b, c]).unwrap(), [0.0, 1.0]).unwrap()
+    };
+    for (both, ring) in [(false, 3.067_589_8), (true, 2.516_036)] {
+        let mut rim = vec![line(p(-5.0, 0.0), p(5.0, 0.0))];
+        rim.extend(round(1.0, 1.0, true));
+        rim.extend([line(p(6.0, 1.0), p(6.0, 8.0)), line(p(6.0, 8.0), p(5.2, 8.0)), line(p(5.2, 8.0), p(5.2, 1.0))]);
+        rim.extend(round(1.0, 0.2, false));
+        rim.push(line(p(5.0, 0.8), p(-5.0, 0.8)));
+        if both {
+            rim.extend(round(-1.0, 0.2, true));
+            rim.extend([line(p(-5.2, 1.0), p(-5.2, 8.0)), line(p(-5.2, 8.0), p(-6.0, 8.0)), line(p(-6.0, 8.0), p(-6.0, 1.0))]);
+            rim.extend(round(-1.0, 1.0, false));
+        } else {
+            rim.push(line(p(-5.0, 0.8), p(-5.0, 0.0)));
+        }
+        let tab = profiles::extrude_curves(&rim, [0.0, 1.0, 0.0], 4.0, true).unwrap();
+        let edges = tab.edges(0.01).unwrap();
+        // (picked by a long side, and by the one a bend rises from)
+        for (x, y) in [(0.0, -2.0), (5.0, 0.0)] {
+            let edge = edges.iter().find(|e| e.mid.z.abs() < 1e-6 && (e.mid.x - x).abs() < 1e-6 && (e.mid.y - y).abs() < 1e-6).unwrap().index;
+            let got = part_site_from_side(&tab, edge, &plate, top(&plate), StudProcess::TipIgnition, &s, Level::C).unwrap();
+            check(&got.body, "a bent tab's ring");
+            close(volume(&got.body), 12.0 + ring, 1e-5, "a bent tab's ring and layer");
+            let bb = got.body.exact_bounds().unwrap();
+            let low = if both { -5.0 } else { -5.3 };
+            let off = [bb.min.x - low, bb.max.x - 5.0, bb.min.y + 2.3, bb.max.y - 2.3, bb.max.z - 0.6];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{bb:?}");
+        }
+    }
+}
+
 /// A hexagon nut 14 across flats (its corners 14 / 2 / cos 30° = 8.0829 out) over a hole of 11: nothing outside, three
 /// spots 2.6 across and 1.1 thick on a circle of 13.33. They would reach 5.365 in, over the hole of radius 5.5: held off
 /// it they are 2.465 across on 13.465, each pi / 6 x 2.465² x 1.1 = 3.499654 mm3, 10.498963 together, all of it melted
@@ -440,6 +483,45 @@ fn a_nut_over_its_hole_has_three_melted_spots_and_nothing_outside_w909() {
         assert!((bb.min.z + 0.55).abs() < 1e-4 && (bb.max.z - 0.55).abs() < 1e-4, "{bb:?}");
     }
     assert!(matches!(site(&plate(7.0)), Err(StudRefusal::HoleTooWide { .. })));
+}
+
+/// A nut on a flange 26 long, its ends arcs about its middle, and 18 wide, its corners at the root of 13² - 9² = 9.3808315: four spots
+/// 2.6 across and 1.1 thick on a circle of 13, 4 x pi / 6 x 2.6² x 1.1 = 15.573922 mm3, reach 6.5 + 1.3 = 7.8 out, within the 9 of its
+/// sides. The plate's end 12.8 from the middle (0.1 over is let pass) cuts the round end off between its corners,
+/// 9.3808 out: refused, and at 13.1 not. A ring round this foot is refused.
+#[test]
+fn a_nut_with_an_oval_flange_has_its_spots_inside_its_foot() {
+    let half = 88.0_f64.sqrt();
+    let p = |x: f64, y: f64| [x, y, 0.0];
+    let round = |ends: [[f64; 3]; 3]| profiles::curve_pieces(&curve::arc_through(ends).unwrap(), [0.0, 1.0]).unwrap();
+    let mut rim = vec![line(p(-half, -9.0), p(half, -9.0))];
+    rim.extend(round([p(half, -9.0), p(13.0, 0.0), p(half, 9.0)]));
+    rim.push(line(p(half, 9.0), p(-half, 9.0)));
+    rim.extend(round([p(-half, 9.0), p(-13.0, 0.0), p(-half, -9.0)]));
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let bore = cylinder(Vec3::new(0.0, 0.0, -1.0), up, 4.0, 10.0).unwrap();
+    let nut = boolean(&profiles::extrude_curves(&rim, [0.0, 0.0, 1.0], 1.8, true).unwrap(), &bore, BoolOp::Cut).unwrap().unwrap();
+    let edges = nut.edges(0.01).unwrap();
+    let spots = crate::weld::MeltedSpots { count: 4, circle: 13.0, size: [2.6, 1.1] };
+    let site = |end: f64, side: f64, outside: Outside| {
+        let plate = box_solid(Vec3::new(-30.0, -30.0, -2.0), Vec3::new(end, 30.0, 0.0)).unwrap();
+        let top = plate.face_hits_by_ray([-20.0, 0.0, 100.0], [0.0, 0.0, -1.0]).unwrap()[0].face;
+        let edge = edges.iter().find(|e| e.mid.z.abs() < 1e-6 && e.mid.x.abs() < 1e-6 && (e.mid.y - side).abs() < 1e-6).unwrap().index;
+        let s = on_part(OnPartWhat::Nut, outside, Some(Under::Spots(spots)));
+        part_site_from_side(&nut, edge, &plate, top, StudProcess::TipIgnition, &s, Level::C)
+    };
+    for side in [-9.0, 9.0] {
+        let got = site(30.0, side, Outside::None).unwrap();
+        close(volume(&got.body), 15.573_922, 1e-5, "four spots");
+        let bb = got.body.exact_bounds().unwrap();
+        assert!([bb.min.x + 7.8, bb.max.x - 7.8, bb.min.y + 7.8, bb.max.y - 7.8].iter().all(|d| d.abs() < 1e-4), "{bb:?}");
+        let (at, [inner, outer, _]) = told_foot(&got);
+        assert!(len(at) < 1e-6 && (inner - 9.0).abs() < 1e-6 && (outer - 13.0).abs() < 1e-6, "{:?}", got.notices);
+    }
+    assert!(site(13.1, 9.0, Outside::None).is_ok());
+    assert!(matches!(site(12.8, 9.0, Outside::None), Err(StudRefusal::CollarPastEdge { fits }) if (fits - 25.6).abs() < 1e-6));
+    assert!(matches!(site(9.0, 9.0, Outside::None), Err(StudRefusal::FootOffFace | StudRefusal::CollarPastEdge { .. })));
+    assert!(matches!(site(30.0, 9.0, Outside::Ring([0.5, 1.0])), Err(StudRefusal::FootShape)));
 }
 
 #[test]

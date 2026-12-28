@@ -106,8 +106,12 @@ fn over(part: &str, state: &ModelState) -> Option<crate::Mat> {
 
 /// Saves with each place of `settings` that is a sketch's point on `state` which one it is, the sketch of the weld's path
 /// first; one on a part in a further place of its component also where that part's first place has it. Not with an
-/// imported one, which is a place in the world.
+/// imported one, which is a place in the world. Nor the picks of a weld-on part's weld: they lie beside the part, on a sketch's point only by
+/// chance, and the part goes with its own.
 pub fn tie_sketch_points(settings: &mut WeldSettings, state: &ModelState) {
+    if settings.on_part.is_some() {
+        return;
+    }
     let own = settings.path.as_ref().map(|path| path.sketch);
     let (first, others): (Vec<&SolvedSketch>, Vec<&SolvedSketch>) = state.sketches.iter().map(|ss| &**ss).partition(|ss| Some(ss.feature) == own);
     let find = |at: Vec3| first.iter().chain(&others).find_map(|ss| Some((ss.feature, point_of(ss, at)?)));

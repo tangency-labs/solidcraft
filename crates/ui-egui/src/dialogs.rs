@@ -1199,6 +1199,9 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         prepared.coalesce_undo("Move/Copy");
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
+    } else if matches!(d.kind, Kind::WeldPart(_)) {
+        // (one edit for each part picked)
+        prepared.coalesce_undo("Weld-on Parts");
     }
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
     app.big_operation = true;
@@ -3052,6 +3055,10 @@ impl Dialog {
         // (what a weld runs from and to is no pick of its joint)
         if let Kind::Weld(state) = &self.kind {
             items.extend(state.panel.limits_lit().cloned());
+        }
+        // (the placed parts taken from the panel's list: lit as long as it is open)
+        if let Kind::WeldPart(k) = &self.kind {
+            items.extend(k.lit().iter().cloned());
         }
         items
     }
@@ -8541,6 +8548,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         let _ = app.session.execute("select.clear", &json!({}));
     }
+    if applied && let Kind::WeldPart(k) = &d.kind {
+        crate::dialogs_weld_part::remember(app, k);
+    }
     if applied && d.editing.is_none() {
         remember(app, &d);
         crate::hole_presets::remember_last(app, &d);
@@ -10873,6 +10883,9 @@ pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value
     }
     if let Kind::EndPlate(k) = &d.kind {
         crate::dialogs_end_plate::preview(app, k, &mut cmds);
+    }
+    if matches!(d.kind, Kind::WeldPart(_)) {
+        crate::dialogs_weld_part::preview(&mut cmds);
     }
     if matches!(d.kind, Kind::Part(_)) {
         for (_, p) in &mut cmds {

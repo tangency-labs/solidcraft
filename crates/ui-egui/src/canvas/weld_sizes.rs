@@ -9,7 +9,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_theme::Tokens;
 
 /// An arrow for each size of the previewed weld that has a box in the panel now and a place in the view: a fillet's
-/// throat, its leg, or its two legs, the second in the second arrow colour; a face's height, a depth, a diameter.
+/// throat, its leg, or its two legs, the second in the second arrow colour; a face's height, a depth, a stud's diameter.
 /// Each stands where the size is measured from with its head where it ends, so a small one is not drawn past the
 /// bead. A drag writes the box, as typing in it does, and only where the size really changes: the preview is built
 /// again for a new size alone. While the other side's own weld is edited they are that weld's, on its side.

@@ -12,6 +12,7 @@ use solidcraft_doc::{Document, Mat, ModelBody, ModelState, apply_point, apply_ve
 
 use solidcraft_doc::weld_follow::sketch_point_went;
 
+use super::place_sketch::{self, Drawn};
 use super::{Made, Seat, WeldKind};
 use crate::cmd::{joints, parts};
 use crate::params::bad;
@@ -183,6 +184,13 @@ pub(super) fn welded_seats(s: &Session, comp: u64, weld: u64) -> Vec<Seat> {
     .collect()
 }
 
+/// The placements of `comp`, each with its foot's seat in `weld`; `None` for one that is not welded.
+pub(super) fn seats_of(s: &Session, comp: u64, weld: u64) -> Vec<(u64, Option<Seat>)> {
+    let feet = welded_seats(s, comp, weld);
+    let seat = |p: &Standing| feet.iter().find(|seat| seat.at.dist(p.at) < TOUCH).cloned();
+    standing(s, comp).into_iter().map(|p| (p.occurrence, seat(&p))).collect()
+}
+
 /// A seat as a joint takes it.
 struct Spot {
     /// The part it is on: the occurrences from the design down to it.
@@ -191,6 +199,16 @@ struct Spot {
     up: Vec3,
     /// The middle is a hole's.
     hole: bool,
+}
+
+/// The placement of a new part on `seat`, turned as its joint will turn it; `None` where the seat gives none.
+///
+/// # Errors
+/// A seat whose face is gone.
+pub(super) fn pose(s: &Session, seat: &Seat) -> Result<Option<Mat>> {
+    let Some(spot) = spots(s, std::slice::from_ref(seat))?.pop() else { return Ok(None) };
+    let world = s.world_state()?;
+    Ok(world.body(&seat.body).and_then(|part| super::outline::seated(&part.source_transform, spot.up, spot.middle)))
 }
 
 /// Each of `seats` with the middle of its foot, the way out of its face and the placement that face is on.
@@ -291,16 +309,22 @@ fn put(s: &mut Session, comp: u64, spots: &[Spot]) -> Result<(Vec<u64>, Vec<u64>
         }
         Ok(())
     })?;
-    let gone: BTreeSet<u64> = free.collect();
-    if !gone.is_empty() {
-        s.doc_mut().remove_pattern_seeds(&gone)?;
-        let joints = s.doc_mut().remove_occurrences(&gone);
-        s.visibility.hidden_joints.retain(|h| !joints.contains(h));
-        for occurrence in gone {
-            s.clear_pending_move(occurrence);
-        }
-    }
+    take_out(s, &free.collect())?;
     Ok(seated.into_iter().flatten().unzip())
+}
+
+/// Takes the placements `gone` out of the design, with the joints that seat them.
+pub(super) fn take_out(s: &mut Session, gone: &BTreeSet<u64>) -> Result<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    s.doc_mut().remove_pattern_seeds(gone)?;
+    let joints = s.doc_mut().remove_occurrences(gone);
+    s.visibility.hidden_joints.retain(|h| !joints.contains(h));
+    for occurrence in gone {
+        s.clear_pending_move(*occurrence);
+    }
+    Ok(())
 }
 
 /// Takes away the joints that seat placement `occurrence`; it stays where it is.
@@ -330,10 +354,12 @@ fn foot(s: &Session, occurrence: u64) -> Value {
 /// A weld-on part with its weld as it was before something was deleted.
 pub(crate) struct Welded {
     comp: u64,
-    weld: u64,
+    weld: Option<u64>,
     /// How often the part was placed.
     placed: usize,
     seats: Vec<Seat>,
+    /// The points it stands at that were made for weld-on parts.
+    points: Vec<Drawn>,
 }
 
 fn placed(s: &Session, comp: u64) -> usize {
@@ -342,11 +368,33 @@ fn placed(s: &Session, comp: u64) -> usize {
 
 /// The weld-on parts and their welds, to hand to [`refit`] after placements were deleted.
 pub(crate) fn welded(s: &Session) -> Vec<Welded> {
-    let held = s.doc.weld_parts.iter().filter_map(|(comp, record)| Some((*comp, record.weld?)));
-    held.map(|(comp, weld)| Welded { comp, weld, placed: placed(s, comp), seats: welded_seats(s, comp, weld) }).collect()
+    let state = s.model.state();
+    let part = |(&comp, record): (&u64, &solidcraft_doc::weld_on::WeldPart)| {
+        let seats = record.weld.map(|weld| welded_seats(s, comp, weld)).unwrap_or_default();
+        Welded { comp, weld: record.weld, placed: placed(s, comp), seats, points: place_sketch::drawn_at(&state, &record.at) }
+    };
+    s.doc.weld_parts.iter().map(part).collect()
 }
 
-/// Takes the feet of deleted placements out of their welds: each weld whose part is placed fewer times than in `was` is
+/// Of the points `w` stood at those no part stands at any more: all with the part itself, else that of each placement that went.
+/// A row, a grid or a circle keeps the one it is set out from.
+fn left(s: &Session, w: &mut Welded) -> Vec<Drawn> {
+    let mut points = std::mem::take(&mut w.points);
+    // (another part may stand at one of them: in the middle of a circle)
+    let others = s.doc.weld_parts.iter().filter(|(comp, _)| **comp != w.comp).flat_map(|(_, record)| &record.at);
+    let others: Vec<Vec3> = if points.is_empty() { Vec::new() } else { others.map(|at| Vec3::from(*at)).collect() };
+    points.retain(|point| others.iter().all(|at| at.dist(point.at) >= TOUCH));
+    let Some(record) = s.doc.weld_parts.get(&w.comp) else { return points };
+    if points.is_empty() || record.layout.is_some() || placed(s, w.comp) >= w.placed {
+        return Vec::new();
+    }
+    let stand = origins(s, w.comp);
+    let (stays, gone): (Vec<Drawn>, Vec<Drawn>) = points.into_iter().partition(|point| stand.iter().any(|at| at.dist(point.at) < TOUCH));
+    // (none stands at its point: the plate was moved, and which one went is not known)
+    if stays.is_empty() { Vec::new() } else { gone }
+}
+
+/// Takes the feet of deleted placements out of their welds, and their points out of the sketch made for them: each weld whose part is placed fewer times than in `was` is
 /// laid anew round the feet that are left, and goes with its last one. It keeps its id, number and look.
 ///
 /// (Needed for the feet that stay too: a component's first placement gives its bodies their plain names, so with it
@@ -354,14 +402,15 @@ pub(crate) fn welded(s: &Session) -> Vec<Welded> {
 ///
 /// # Errors
 /// The model cannot be placed.
-pub(crate) fn refit(s: &mut Session, was: Vec<Welded>) -> Result<()> {
-    let holds = |w: &Welded| s.doc.weld_parts.get(&w.comp).is_some_and(|record| record.weld == Some(w.weld));
+pub(crate) fn refit(s: &mut Session, mut was: Vec<Welded>) -> Result<()> {
+    let points: Vec<Drawn> = was.iter_mut().flat_map(|w| left(s, w)).collect();
+    let holds = |w: &Welded| w.weld.is_some() && s.doc.weld_parts.get(&w.comp).is_some_and(|record| record.weld == w.weld);
     let fewer: Vec<Welded> = was.into_iter().filter(|w| holds(w) && placed(s, w.comp) < w.placed).collect();
-    if fewer.is_empty() {
-        return Ok(());
+    if !fewer.is_empty() {
+        s.refresh();
+        lay_again(s, fewer)?;
     }
-    s.refresh();
-    lay_again(s, fewer)
+    if points.is_empty() { Ok(()) } else { place_sketch::take_out(s, points) }
 }
 
 /// [`refit`] for the copies of a pattern that went since `before`, however it came to make fewer (edited, or a parameter
@@ -379,7 +428,8 @@ pub(crate) fn trim(s: &mut Session, before: &Document) -> Result<()> {
         let ring = s.weld_to_edit(*weld).and_then(|(mut now, _)| now.picks.remove("ring")).unwrap_or_default();
         ring.iter().filter_map(|p| p.body.as_ref()).any(|body| !there.contains(body))
     });
-    let lost: Vec<Welded> = lost.map(|(comp, weld)| Welded { comp, weld, placed: 0, seats: welded_seats(s, comp, weld) }).collect();
+    let part = |(comp, weld)| Welded { comp, weld: Some(weld), placed: 0, seats: welded_seats(s, comp, weld), points: Vec::new() };
+    let lost: Vec<Welded> = lost.map(part).collect();
     if lost.is_empty() { Ok(()) } else { lay_again(s, lost) }
 }
 
@@ -591,9 +641,9 @@ fn lay_again(s: &mut Session, parts: Vec<Welded>) -> Result<()> {
     for part in parts {
         let world = s.world_state()?;
         let seats: Vec<Seat> = part.seats.into_iter().filter_map(|seat| on_host(&world, seat)).collect();
-        let laid = built(s, part.comp).and_then(|(k, m)| super::weld::lay(s, part.comp, &seats, k, &m, Some(part.weld)));
+        let laid = built(s, part.comp).and_then(|(k, m)| super::weld::lay(s, part.comp, &seats, k, &m, part.weld));
         if laid.is_err() {
-            crate::cmd::weld::remove(s, &[part.weld]);
+            crate::cmd::weld::remove(s, &part.weld.into_iter().collect::<Vec<_>>());
         }
     }
     s.refresh();

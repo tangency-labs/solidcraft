@@ -17,6 +17,7 @@ use super::{
     dot, keep_clear, picked, picked_as_saved, relief_face, relief_half, vadd, vscale, vsub, vunit, wants_passes,
 };
 use crate::weld::{WeldPick, WeldSettings};
+use crate::weld_edge::{home_of, moved_body};
 use bends::{all_arms, near_round};
 use cad_geom::ball_corner::BallCorner;
 use cad_geom::bend_corner::{BendSkin, crease};
@@ -81,6 +82,67 @@ impl Arm {
     fn thinned(&self, layer: relief::Layer) -> Self {
         Self { radii: layer.of(self.radii), ..self.clone() }
     }
+
+    /// It on the part moved by `by`.
+    fn moved(&self, by: P3) -> Self {
+        Self { origin: vadd(self.origin, by), end: self.end.iter().map(|&at| vadd(at, by)).collect(), ..self.clone() }
+    }
+}
+
+/// Where a corner is made: the parts, the edges of the one it is in and its two bends, all moved by `by` from where they lie.
+struct Place<'a> {
+    parts: &'a [(&'a str, &'a Body)],
+    edges: &'a Edges,
+    arms: [&'a Arm; 2],
+    by: P3,
+}
+
+impl Place<'_> {
+    /// `s` with its picks clicked here. (They are read by their faces' and edges' numbers, which stay: how the app finds those
+    /// again, [`WeldPick::from_edges`], is not read in a build.)
+    fn settings(&self, s: &WeldSettings) -> WeldSettings {
+        let mut s = s.clone();
+        for pick in s.picks.values_mut().flatten() {
+            for at in [&mut pick.point, &mut pick.edge, &mut pick.face].into_iter().flatten() {
+                *at = vadd(*at, self.by);
+            }
+        }
+        s
+    }
+
+    fn clicks(&self, clicks: &[P3]) -> Vec<P3> {
+        clicks.iter().map(|&at| vadd(at, self.by)).collect()
+    }
+}
+
+/// What `lay` makes in the corner between the bends `arms` of `parts[part]`, made near the origin where the corner lies farther off
+/// than it is large ([`home_of`]) and moved back: the kernel refused what is inside both bends of SM10, their ends 1e-10 off, 14 m
+/// off the origin, and not near it. What it gives beside the weld must name no place.
+fn near_the_origin<T>(
+    (parts, part): (&[(&str, &Body)], usize),
+    edges: &Edges,
+    arms: [&Arm; 2],
+    lay: impl FnOnce(&Place) -> Option<(BuiltWeld, T)>,
+) -> Option<(BuiltWeld, T)> {
+    let Some(home) = home_of(&arms.map(|arm| arm.end.as_slice()).concat()) else {
+        return lay(&Place { parts, edges, arms, by: [0.0; 3] });
+    };
+    let by = vscale(home, -1.0);
+    let bodies = parts.iter().map(|(_, body)| moved_body(body, by).ok()).collect::<Option<Vec<Body>>>()?;
+    let near: Vec<(&str, &Body)> = parts.iter().zip(&bodies).map(|(&(name, _), body)| (name, body)).collect();
+    let there = |points: &[Vec3]| points.iter().map(|&at| Vec3::from(vadd(arr(at), by))).collect::<Vec<Vec3>>();
+    let round: Vec<(Vec<u32>, Vec<Vec3>)> = edges.iter().map(|(faces, points)| (faces.clone(), there(points))).collect();
+    let [p, q] = arms.map(|arm| arm.moved(by));
+    let (built, more) = lay(&Place { parts: &near, edges: &round, arms: [&p, &q], by })?;
+    let bodies = built.bodies.iter().map(|body| moved_body(body, home).ok()).collect::<Option<Vec<Body>>>()?;
+    // (of all that is told of a corner only the path names places)
+    let back = |notice: WeldNotice| match notice {
+        WeldNotice::PathCourse { points } => WeldNotice::PathCourse { points: points.into_iter().map(|(on, at)| (on, vadd(at, home))).collect() },
+        notice => notice,
+    };
+    let clear: Vec<bool> = (0..parts.len()).map(|k| k == part).collect();
+    keep_clear(&bodies, parts, &clear);
+    Some((BuiltWeld { bodies, notices: built.notices.into_iter().map(back).collect() }, more))
 }
 
 /// An [`Arm`] with the base known: its section's directions, square to `w`, and how much of it is carried on.
@@ -965,8 +1027,14 @@ fn layers(s: &WeldSettings, body: &Body, arms: &[&Arm], turned: Turned, clicks: 
     relief::layers(s, sheet, inner, turned == Turned::In)
 }
 
-/// [`corner`] in each layer the weld is asked in ([`layers`]).
+/// [`corner`] in each layer the weld is asked in ([`layers`]), made [`near_the_origin`].
 fn corner_in_layers(s: &WeldSettings, parts: &[(&str, &Body)], part: usize, edges: &Edges, pair: [&Arm; 2], clicks: &[P3]) -> Option<BuiltWeld> {
+    let lay = |at: &Place| Some((corner_in_layers_at(&at.settings(s), at, part, &at.clicks(clicks))?, ()));
+    near_the_origin((parts, part), edges, pair, lay).map(|(built, ())| built)
+}
+
+fn corner_in_layers_at(s: &WeldSettings, at: &Place, part: usize, clicks: &[P3]) -> Option<BuiltWeld> {
+    let Place { parts, edges, arms: pair, .. } = *at;
     let body = parts[part].1;
     let (_, turned, _) = carried(body, edges, pair)?;
     // (the side is read for a partial depth alone)
@@ -1348,17 +1416,18 @@ pub(super) fn picked_corners(s: &WeldSettings, parts: &[(&str, &Body)], task: Op
         one.corner_sides = for_corner(s, &picks_on(s, parts, &edges, &arms, corner_picked)).corner_sides;
         // (one face can be the end of both: a round cutout's wall)
         let clicks = clicks_on(s, parts, &edges, &arms, corner_picked);
-        let filled = |own: &WeldSettings| {
-            if p.face == q.face { corner_in_layers(own, parts, part, &edges, [p, q], &clicks) } else { corner_fill(own, parts, &clicks) }
+        let filled = |own: &WeldSettings, at: &Place| {
+            let (own, clicks) = (at.settings(own), at.clicks(&clicks));
+            if p.face == q.face { corner_in_layers(&own, at.parts, part, at.edges, at.arms, &clicks) } else { corner_fill(&own, at.parts, &clicks) }
         };
         // (its walls' ends picked too, in any order: one weld runs on up the seam between them, W822)
-        let flush = || filled(&WeldSettings { face: "flat".into(), blend_toes: false, ..one.clone() });
+        let flush = |at: &Place| filled(&WeldSettings { face: "flat".into(), blend_toes: false, ..one.clone() }, at);
         let fill = match seam::run_on(s, (parts, part), &edges, [p, q], &rest, flush, &mut built.notices) {
             Some((fill, left)) => {
                 rest = left;
                 fill
             }
-            None => filled(&one)?,
+            None => filled(&one, &Place { parts, edges: &edges, arms: [p, q], by: [0.0; 3] })?,
         };
         built.bodies.extend(fill.bodies);
         tell(&mut built.notices, fill.notices);

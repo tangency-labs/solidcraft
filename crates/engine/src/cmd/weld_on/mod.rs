@@ -1,4 +1,4 @@
-//! Weld-on parts: studs, weld nuts, earthing parts and pins, each placed together with its weld.
+//! Weld-on parts: studs, weld nuts and screws, earthing parts, pins, bosses and plates, each placed together with its weld.
 //!
 //! The part is a standard part, its weld one ordinary weld record round the feet of all its placements.
 //! Part frame: z = 0 on the plate, +z away from it.
@@ -14,7 +14,9 @@ use crate::schema::{TypedContract, output_schema_for};
 pub(crate) mod build;
 pub(crate) mod keep;
 pub(crate) mod library;
+pub(crate) mod outline;
 pub(crate) mod place;
+pub(crate) mod place_sketch;
 pub(crate) mod seat;
 pub(crate) mod small;
 pub(crate) mod studs;
@@ -34,32 +36,35 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("weld_part")
         .contract(&PLACE)
         .output(output_schema_for::<WeldPartPlaced>)
-        .params("kind: as weld.part.library lists it; size? or typed?: {key: mm} (both: the size with these dimensions changed); length?: mm; at: [[x,y,z], ...] on a flat face, for a stud or pin on a round one too (tube, bar), a sketch point on a face, a hole's rim or wall; layout?: \"single\" | {row: {count, pitch, along?}} | {grid: {count: [a,b], pitch: [p,q], along?}} | {circle: {count, diameter, start_deg?}} (along: [x,y,z], default: the face's longest straight edge; on a round face along it, or across for a row round it, its pitch measured on the face), with exactly one at: the first part of a row or grid, the middle of a circle; thread_name?: an inch or other thread's name, with typed and no size; process?: ISO 4063 number; material?; name? → component, occurrences, joints, weld, number, left_out: [{place, why}], notes; one component and one weld, one undo step"),
+        .params("kind: as weld.part.library lists it; size? or typed?: {key: mm} (both: the size with these dimensions changed); length?: mm; at: [[x,y,z], ...] on a flat face, for a stud or pin on a round one too (tube, bar), a sketch point on a face, a hole's rim or wall; layout?: \"single\" | {row: {count, pitch, along?}} | {grid: {count: [a,b], pitch: [p,q], along?}} | {circle: {count, diameter, start_deg?}} (along: [x,y,z], default: the face's longest straight edge; on a round face along it, or across for a row round it, its pitch measured on the face), with exactly one at: the first part of a row or grid, the middle of a circle; thread_name?: an inch or other thread's name, with typed and no size; process?: ISO 4063 number; material?: one of the kind's materials (default the first), a metal of the design, or a new name, made like material_like? (one of the kind's); symbol?: bool (default true; false: built without its weld symbol); sketch?: true (each bare place on a flat face gets a point, with dimensions to the plate's edges, in one sketch on that face that all weld-on parts share, and the part follows it; a hole's rim, a round face and a sketch point need none) | the id or name of the sketch to put the points in (default false: no sketch); name? → component, occurrences, joints, weld, number, left_out: [{place, why}], notes; one component and one weld, one undo step"),
     CommandSpec::new("weld.part.edit", "Edit Weld-on Part", crate::checked!("weld.part.edit", place::edit))
         .begins_edit()
         .icon("weld_part")
         .contract(&EDIT)
         .output(output_schema_for::<WeldPartPlaced>)
-        .params("component: id|name of a weld-on part; any of size, typed, thread_name, length, process, material, layout, as weld.part.place takes them (layout \"single\": back to one part) → the same reply; its weld keeps its id and number, and a deleted weld is made again"),
+        .params("component: id|name of a weld-on part; occurrences?: [id, ...], some of its placements: they become a part of their own with its own weld, and the change is made to it (component in the reply); any of size, typed, thread_name, length, process, material, material_like, symbol, layout, as weld.part.place takes them (layout \"single\": back to one part) → the same reply; its weld keeps its id and number, and a deleted weld is made again"),
     CommandSpec::new("weld.part.library", "Weld-on Parts Library", crate::checked!("weld.part.library", library::library))
         .icon("library")
         .noundo()
         .read_only()
         .contract(&LIBRARY)
         .output(output_schema_for::<WeldPartLibrary>)
-        .params("kind? → groups, kinds: [{id, group, what, name, label, standard, source, one_maker, processes, keys, proposed, sizes: [{size, dims, lengths, default_length?}]}], all in mm"),
+        .params("kind? → groups, kinds: [{id, group, what, name, label, standard, source, one_maker, processes, materials, keys, proposed, sizes: [{size, dims, lengths, default_length?}]}], all in mm"),
 ];
 
 /// Dimensions by key, mm.
 pub(crate) type Dims = BTreeMap<String, f64>;
 
-/// The four buttons a kind is found under.
+/// The buttons a kind is found under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Group {
     Stud,
     Nut,
+    Screw,
     Earthing,
     Pin,
+    Boss,
+    Plate,
 }
 
 /// What the part is to its weld and symbol.
@@ -83,6 +88,17 @@ pub(crate) struct Row {
     pub lengths: &'static [f64],
 }
 
+/// Steel with a coat of copper. The design makes it a material of its own at its first use.
+pub(crate) const COPPER_PLATED: &str = "Copper-plated Steel";
+/// ISO 13918:2017 Table 2: every type comes in steel and in austenitic stainless steel.
+pub(crate) const STEELS: &[&str] = &["Steel", "Stainless Steel"];
+/// Its short-cycle types: in steel they are supplied copper plated unless said otherwise (5.3.2).
+pub(crate) const SHORT_CYCLE: &[&str] = &[COPPER_PLATED, "Steel", "Stainless Steel"];
+/// Its tip ignition types: the same, and aluminium and brass.
+pub(crate) const TIP_IGNITION: &[&str] = &[COPPER_PLATED, "Steel", "Stainless Steel", "Aluminum", "Brass"];
+/// Makers' parts sold with one coat or another: copper plated on request.
+pub(crate) const STEELS_OR_PLATED: &[&str] = &["Steel", COPPER_PLATED, "Stainless Steel"];
+
 /// One kind of weld-on part with its table.
 #[derive(Debug)]
 pub(crate) struct WeldKind {
@@ -104,9 +120,11 @@ pub(crate) struct WeldKind {
     pub what: What,
     /// The welding processes it allows (ISO 4063), the usual one first.
     pub processes: &'static [&'static str],
+    /// The metals it comes in, the usual one first.
+    pub materials: &'static [&'static str],
     /// The dimensions that can be typed.
     pub keys: &'static [&'static str],
-    /// The dimensions no source gives.
+    /// The dimensions no source gives; `len`: its listed lengths.
     pub proposed: &'static [&'static str],
     /// The listed sizes.
     pub rows: &'static [Row],
@@ -119,8 +137,15 @@ pub(crate) enum Solid {
     Turned { outline: Vec<[f64; 2]>, bore: Option<[f64; 2]> },
     /// A prism of `sides` sides, `af` across flats; flange and pilot as [diameter, height].
     Prism { sides: u32, af: f64, h: f64, bore: f64, flange: Option<[f64; 2]>, pilot: Option<[f64; 2]> },
-    /// A bent earth tab, by its dimensions.
-    Tab(Dims),
+    /// A round nut on a flange with two straight sides and two round ends about its middle: the flange as [length, width, height],
+    /// its length along y; the nut's outside, the whole height and the bore.
+    Oval { flange: [f64; 3], od: f64, h: f64, bore: f64 },
+    /// A bent earth tab.
+    Tab(build::Tab),
+    /// A flat bar on its end, or a plate with bosses.
+    Block(build::Block),
+    /// A flat plate threaded right through.
+    Slab(build::Slab),
 }
 
 /// A part worked out from its dimensions, ready to be built.
@@ -173,10 +198,10 @@ pub(crate) fn kind(id: &str) -> Option<&'static WeldKind> {
     kinds().find(|k| k.id.eq_ignore_ascii_case(id.trim()))
 }
 
-/// The length a size opens with: its own, else the listed one nearest 2.5 d, as for the standard screws.
+/// The length a size opens with: its own, else the listed one nearest 2.5 d, as for the standard screws, or 2.5 times a flat bar's width.
 pub(crate) fn default_length(row: &Row) -> Option<f64> {
     let dim = |key: &str| row.dims.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-    let near = dim("d").unwrap_or(0.0) * 2.5;
+    let near = dim("d").or_else(|| dim("width")).unwrap_or(0.0) * 2.5;
     dim("len").or_else(|| row.lengths.iter().copied().min_by(|a: &f64, b: &f64| (a - near).abs().total_cmp(&(b - near).abs())))
 }
 
@@ -260,6 +285,7 @@ mod tests {
         group: Group::Stud,
         what: What::Stud,
         processes: &["783"],
+        materials: STEELS,
         keys: &["d", "plain"],
         proposed: &[],
         rows: &[
@@ -286,11 +312,11 @@ mod tests {
         }
     }
 
-    /// No size of a weld screw is listed: its thread and head and its length are typed, pitch and `under` only where wanted.
+    /// A weld screw of no listed size: its thread and head and its length are typed, `under` only where wanted.
     #[test]
-    fn a_weld_screw_is_all_typed() {
+    fn a_weld_screw_may_be_all_typed() {
         let screw = kind("screw_weld").unwrap();
-        let mut typed: Dims = [("d", 6.0), ("head_d", 12.0), ("head_h", 3.0)].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
+        let mut typed: Dims = [("d", 6.0), ("pitch", 1.0), ("head_d", 12.0), ("head_h", 3.0)].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
         assert_eq!(dims(screw, None, &typed, Some(16.0)).unwrap()["len"], 16.0);
         assert!(dims(screw, None, &typed, None).is_err(), "no length");
         typed.insert("under".into(), 0.0);
@@ -304,7 +330,7 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for k in kinds() {
             assert!(seen.insert(k.id), "{} twice", k.id);
-            assert!(!k.processes.is_empty(), "{}", k.id);
+            assert!(!k.processes.is_empty() && !k.materials.is_empty(), "{}", k.id);
             for row in k.rows {
                 dims(k, Some(row.size), &Dims::new(), None).unwrap_or_else(|why| panic!("{} {}: {why}", k.id, row.size));
             }

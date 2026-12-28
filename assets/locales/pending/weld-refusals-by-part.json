@@ -94,7 +94,7 @@
     "ui.weld.notice.said_below_unread": "the part below could not be measured against the hole",
     "ui.weld.notice.said_edges_unread": "how far the edges of {name} lie from {weld} was not found",
     "ui.weld.notice.said_first_part": "the first part",
-    "ui.weld.notice.said_on_axis": "{part}: one of its faces at the groove is not round about the joint's axis",
+    "ui.weld.notice.said_on_axis": "{part}: one of its faces at the groove is not turned about the joint's axis",
     "ui.weld.notice.said_on_axis_section": "{part}: one of its faces at the groove gives no section through the joint's axis",
     "ui.weld.notice.said_on_axis_unsure": "{part}: one of its faces at the groove could not be shown to be round about an axis",
     "ui.weld.notice.said_on_backing": "the backing strip does not lie under the groove's root all along the joint",

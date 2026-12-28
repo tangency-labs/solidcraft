@@ -9,9 +9,8 @@ use solidcraft_kernel::{Body, PathSeg, affine};
 use super::size_arrows::{SizeArrows, middle, plane_at, size_arrows};
 use super::{
     FACE_HEIGHT, FilletFace, FilletSize, SpotPlace, TOUCH, Up, WeldNotice, arr, arrow_up, bent_sides, corner_fill, cross, distance_within,
-    fillet_face, fillet_size, fixed, holes_over, leaning, left_out, mitre, mitre_picked, named, nearest_point, on_face, openings, other_plate,
-    picked, plate_sides, plug_mouth, read_plate, relief, relief_run, run_length, spot_places, stack, t_cut_one_face, to_segment, vadd, vscale, vsub,
-    vunit, whole_depth,
+    fillet_face, fillet_size, fixed, holes_over, leaning, mitre, mitre_picked, named, nearest_point, on_face, openings, other_plate, picked,
+    plate_sides, plug_mouth, read_plate, relief, relief_run, run_length, stack, t_cut_one_face, to_segment, vadd, vscale, vsub, vunit, whole_depth,
 };
 use crate::up_to;
 use crate::weld::{FLARE_GROOVES, WeldSettings};
@@ -50,7 +49,7 @@ pub enum SizesShown {
     Seam(Seam),
     /// A box corner's cutout, filled.
     Corner(CornerFilled),
-    /// A place clicked: a spot's, a stud's or a plug's, whose arrows are known already.
+    /// A place clicked: a stud's or a plug's, whose arrows are known already.
     Place(Vec<SizeArrow>),
 }
 
@@ -105,7 +104,7 @@ pub fn sizes_shown(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<SizesSho
             turned.or_else(|| seam(s, parts)).or_else(|| cut_groove(s, parts)).map(SizesShown::Seam)
         }
         "plug" => plug(s, parts).map(SizesShown::Place),
-        "spot" | "stud" => diameter(s, parts).map(|d| SizesShown::Place(vec![d])),
+        "stud" => diameter(s, parts).map(|d| SizesShown::Place(vec![d])),
         _ => None,
     }
 }
@@ -148,14 +147,9 @@ pub fn sizes_on_path(s: &WeldSettings, path: &FloatPath) -> Option<SizesShown> {
     Some(SizesShown::Seam(Seam { tie: Tie::new(stretch, side)?, aside: [0.0; 3], paired: true, turn: None }))
 }
 
-/// The diameter of the first spot laid, or of the first stud placed by a click, in the face it lies on.
+/// The diameter of the first stud placed by a click, in the face it lies on.
 fn diameter(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<SizeArrow> {
-    let (part, face, at) = if s.weld_type == "spot" {
-        let skipped = left_out(s);
-        (1u32..).zip(spot_places(s, parts).ok()?.2).find(|(n, _)| !skipped.contains(n))?.1
-    } else {
-        stud_place(s, parts)?
-    };
+    let (part, face, at) = stud_place(s, parts)?;
     let normal = parts.get(part)?.1.face_normal_at(face, at.into()).ok().flatten()?;
     let way = arr(Plane::from_normal(Vec3::from(at), normal)?.x);
     Some(SizeArrow { letter: "d", base: at, way, per_size: 0.5 })

@@ -1923,7 +1923,7 @@ fn a_weld_command_s_refusals_are_told_in_the_user_s_language_h117() {
             texts.push((id.to_owned(), text.to_owned()));
         }
     });
-    assert_eq!(texts.len(), 99);
+    assert_eq!(texts.len(), 103);
     for (id, text) in &texts {
         let names = text.split('{').skip(1).filter_map(|part| part.split_once('}').map(|(name, _)| name));
         let values: Vec<(&str, &str)> = names.map(|name| (name, "1.5 mm")).collect();
@@ -7422,52 +7422,6 @@ fn layers_stay_offered_while_the_preview_is_refused_w582() {
         dialog.panel.pass_height = typed.into();
         assert_eq!(params(&dialog).unwrap()["pass_height"], sent, "{typed}");
     }
-}
-
-/// W33: the pieces the preview tells reach the panel; one not ticked is sent as a section without a row,
-/// goes on being listed while the weld is refused, and Edit Weld brings it back. A row of lengths, another
-/// type and a path of one piece have none, and the other side's go with Both alone.
-#[test]
-fn weld_pieces_not_ticked_are_sent_saved_and_brought_back_w33() {
-    use crate::weld_panel::WeldType;
-    use solidcraft_engine::doc::weld_build::JointPiece;
-    use solidcraft_engine::doc::weld_fillet::PlacedSection;
-    let piece = |number: u32, other_side| {
-        let along = [0.0, 1.0].map(|k| 40.0 * (f64::from(number) - 1.0 + k));
-        let placed = PlacedSection { number, ends: along.map(|x| [x, 0.0, 0.0]), skip: false, other_side, along };
-        JointPiece { placed, middle: [20.0, 0.0, 0.0], bend: number == 2 }
-    };
-    let told = |pieces| Ok(solidcraft_engine::weld_beads::WeldPreview { pieces, ..Default::default() });
-    let mut dialog = WeldDialog::default();
-    show_preview(&mut dialog, told(vec![piece(1, false)]));
-    assert!(dialog.panel.pieces_in_view().is_empty(), "one piece: nothing to leave out");
-    show_preview(&mut dialog, told(vec![piece(1, false), piece(2, false), piece(1, true), piece(2, true)]));
-    let numbers = |dialog: &WeldDialog| dialog.panel.pieces_in_view().into_iter().map(|p| p.0).collect::<Vec<_>>();
-    assert_eq!(numbers(&dialog), [(false, 1), (false, 2)]);
-    assert!(params(&dialog).unwrap().get("sections").is_none());
-    dialog.panel.weld_piece(false, 2, false);
-    dialog.panel.weld_piece(true, 1, false);
-    assert_eq!(params(&dialog).unwrap()["sections"], json!([{"number":2,"skip":true}]));
-    dialog.panel.both_sides = true;
-    assert_eq!(numbers(&dialog), [(false, 1), (false, 2), (true, 1), (true, 2)]);
-    assert_eq!(params(&dialog).unwrap()["sections"], json!([{"number":2,"skip":true},{"number":1,"other_side":true,"skip":true}]));
-    show_preview(&mut dialog, Err("refused".into()));
-    assert_eq!(numbers(&dialog).len(), 4, "still there to be ticked");
-    dialog.panel.both_sides = false;
-
-    let mut app = app();
-    saved_unplaced(&mut app.session, &params(&dialog).unwrap());
-    let id = app.session.doc.welds[0].id;
-    edit(&mut app, id);
-    let Kind::Weld(state) = &app.dialog.as_ref().expect("Edit Weld opens the Weld panel").kind else { panic!() };
-    assert!(state.panel.sections.is_empty() && state.panel.piece_off == [(false, 2)], "{:?}", state.panel.piece_off);
-
-    dialog.panel.spans = true;
-    dialog.panel.span_count = "2".into();
-    assert!(numbers(&dialog).is_empty() && params(&dialog).unwrap().get("sections").is_none(), "its row's lengths are left out one by one");
-    dialog.panel.spans = false;
-    dialog.panel.pick_type(WeldType::Butt);
-    assert!(params(&dialog).unwrap().get("sections").is_none());
 }
 
 /// pg2 W2: the corners the preview tells reach the panel; a click turns a corner the other way,

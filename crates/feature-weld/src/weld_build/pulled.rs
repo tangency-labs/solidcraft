@@ -4,8 +4,8 @@
 use solidcraft_kernel::Body;
 
 use super::{
-    DoubleGroove, WeldNotice, comes_out, dot, fillet_joints, fillet_leg_at, joint_faces, picked, standing_first, two_largest, vadd, vscale, vsub,
-    vunit,
+    DoubleGroove, TOUCH, WeldNotice, arr, comes_out, cross, dot, fillet_joints, fillet_leg_at, joint_faces, on_face, picked, standing_first,
+    two_largest, vadd, vscale, vsub, vunit,
 };
 use crate::weld::WeldSettings;
 use crate::weld_groove::GroovePick;
@@ -96,6 +96,9 @@ fn of_fillet(s: &WeldSettings, parts: &[(&str, &Body)], smaller: bool) -> Vec<We
         let [stands, floor] = standing_first(pair, on, parts);
         let side = |i: usize| rolled_side(parts[on[i].0].1, on[i].1, pair[i], on[i].2, on[1 - i].2);
         if let (Some(t), Some(_)) = (side(stands), side(floor)) {
+            // (read again only where it would be told)
+            let (part, face, n) = on[stands];
+            let t = if heavy(t) { along_the_joint(parts[part].1, (face, pair[stands], n), on[floor].2, t) } else { t };
             thickest = Some(thickest.map_or(t, |most| most.max(t)));
         }
     }
@@ -106,6 +109,23 @@ fn of_fillet(s: &WeldSettings, parts: &[(&str, &Body)], smaller: bool) -> Vec<We
         branch.or_else(|| pull(Looked::LegOnFace, leg?, inches)).into_iter().collect()
     };
     in_unit(look, s.inches)
+}
+
+/// How thick `body` is behind most of its flat face `face`, `t` behind the point `at`: the middle one of that and of
+/// [`rolled_side`] a quarter in from each end of the face along the joint. Behind the middle of an I section's flange
+/// stands its web, and the section read as deep as it is high (FJ29). A round face keeps `t`.
+fn along_the_joint(body: &Body, (face, at, n): (usize, [f64; 3], [f64; 3]), other: [f64; 3], t: f64) -> f64 {
+    let Some(along) = body.planar_face(face).and_then(|_| vunit(cross(n, other))) else { return t };
+    let edges = body.edge_faces_and_points();
+    let own = edges.iter().filter(|(faces, _)| faces.contains(&(face as u32))).flat_map(|(_, points)| points);
+    let [from, to] = own.map(|p| dot(vsub(arr(*p), at), along)).fold([f64::INFINITY, f64::NEG_INFINITY], |[from, to], d| [from.min(d), to.max(d)]);
+    let there = |share: f64| {
+        let (p, n) = on_face(body, face, vadd(at, vscale(along, from + share * (to - from))), TOUCH)?;
+        rolled_side(body, face, p, n, other)
+    };
+    let mut read: Vec<f64> = [0.25, 0.75].into_iter().filter_map(there).chain([t]).collect();
+    read.sort_by(f64::total_cmp);
+    read.get((read.len() - 1) / 2).copied().unwrap_or(t)
 }
 
 /// How thick `body` is behind the point `at` of its face `face` with the outward normal `n`, where that face is a side of
@@ -147,5 +167,26 @@ mod tests {
         let side = |at: [f64; 3], n: [f64; 3], other: [f64; 3]| rolled_side(&plate, plate.nearest_face(at.into()).unwrap().1, at, n, other);
         assert_eq!(side([100.0, 20.0, 5.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), None);
         assert!(side([50.0, 20.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]).is_some_and(|t| (t - 10.0).abs() < 1e-3));
+    }
+
+    /// FJ29: an I section 80 x 80, flanges 8, web 6 (x 37 to 43), 80 long. Behind the middle of a flange's outer face the line in
+    /// runs through the web to the far flange, 80; a quarter in from its ends, x 20 and 60, the flange is 8 thick: 8, 8, 80,
+    /// the middle one 8. A bar 40 thick is 40 at all three.
+    #[test]
+    fn an_i_section_is_as_thick_as_its_flange_fj29() {
+        use crate::weld_motion_tests::block;
+        let join = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+        let web = block([37.0, 8.0, 0.0], [43.0, 72.0, 80.0]);
+        let flanges = [0.0, 72.0].map(|y| block([0.0, y, 0.0], [80.0, y + 8.0, 80.0]));
+        let section = join(&join(&flanges[0], &web), &flanges[1]);
+        let bar = block([0.0; 3], [80.0, 40.0, 80.0]);
+        let (at, n, up) = ([40.0, 0.0, 5.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0]);
+        for (body, straight_in, want) in [(&section, 80.0, 8.0), (&bar, 40.0, 40.0)] {
+            let face = body.nearest_face(at.into()).unwrap().1;
+            let t = rolled_side(body, face, at, n, up).unwrap();
+            assert!((t - straight_in).abs() < 1e-3, "{t}");
+            let t = along_the_joint(body, (face, at, n), up, t);
+            assert!((t - want).abs() < 1e-3, "{t}, not {want}");
+        }
     }
 }

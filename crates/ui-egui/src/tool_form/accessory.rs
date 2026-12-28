@@ -277,6 +277,23 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         }
         Accessory::Checked { label, value, hint, flagged } => return kit::checked_expr_row(ui, label, value, hint, flagged),
         Accessory::WeldSize(section) => super::weld::size(ui, section),
+        Accessory::Drawing(drawing) => super::drawing::show(ui, drawing),
+        Accessory::Tiles { tiles, views, chosen } => super::tiles::show(ui, id, &tiles, views, chosen),
+        Accessory::Buttons { buttons, selected, chosen } => {
+            ui.horizontal_wrapped(|ui| {
+                let t = solidcraft_theme::Tokens::get();
+                ui.spacing_mut().item_spacing = egui::vec2(t.space_4, t.space_4);
+                for (index, (key, caption)) in buttons.iter().enumerate() {
+                    let on = selected == Some(index);
+                    let response = kit::button(ui, caption.as_str(), if on { kit::Button::SmallSelected } else { kit::Button::Normal });
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, caption));
+                    super::visible_target(ui, &format!("dialog:{id}:{key}"), response.rect);
+                    if response.clicked() {
+                        *chosen = Some(index);
+                    }
+                }
+            });
+        }
         Accessory::WeldTexture { label, pattern, note } => super::weld::texture_row(ui, label, pattern, note),
         Accessory::SpotLooks { labels, selected, off } => super::weld::spot_looks(ui, labels, selected, off),
         Accessory::GroupHeading(label) => {

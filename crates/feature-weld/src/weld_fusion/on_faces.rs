@@ -3,7 +3,7 @@
 //! root end on the faces themselves, by a layer over each, and the zone between those.
 //! Through several clicks each run is one, straight as seen from the seam's start, and they are joined at the clicks (H120).
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use cad_geom::over_face::{self, Place};
 use cad_geom::round_dome::level_rim;
@@ -11,10 +11,10 @@ use cad_geom::slant::{dome_section, zone_section};
 use solidcraft_kernel::api::{Plane as Frame, Region2, Vec3};
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, affine, boolean, face_surface, loft_regions, profiles, thicken, transform_matrix};
 
-use super::{Fusion, FusionRefusal, FusionWeld, Kind, Plane, Result, Sizes, bad, checked, run_on};
+use super::{Fusion, FusionRefusal, FusionWeld, Kind, Plane, Result, Sizes, TOUCH, bad, checked, run_on};
 use crate::weld_repeat;
 use crate::weld_seam::{SeamPiece, SeamSite, add, column, column_reach, face_sheet, lay, len, scale, sub};
-use crate::weld_spot::{SpotPiece, SpotSide, SpotZone};
+use crate::weld_spot::{SpotPiece, SpotSheet, SpotSide, SpotSite, SpotZone, mark_slab};
 use crate::weld_surfacing::whole_face;
 
 /// How many steps a run is read in, for how much its face turns.
@@ -286,5 +286,83 @@ fn one_run(sheets: &[&Body], site: &SeamSite, weld: &FusionWeld) -> Result<Fusio
         let root = cut(&run.dome(cap, &flat, tol)?, floor, BoolOp::Intersect)?;
         pieces.push(SpotPiece { body: root, zone: SpotZone::Core, side: SpotSide::Upper });
     }
+    Ok(Fusion { pieces, notices: Vec::new() })
+}
+
+/// The fusion spot `weld` on `site` of its `sheets`, of which the first outer face is of any form: the seam's sections at its one place,
+/// turned once round the way out of the face there, and ended as a seam's are.
+///
+/// # Errors
+/// A weld too wide for how a face curves; a kernel call that failed.
+pub(super) fn fusion_spot_on_faces(sheets: &[&Body], site: &SpotSite, weld: &FusionWeld) -> Result<Fusion> {
+    const EMPTY: FusionRefusal = FusionRefusal::Invalid("a fusion spot's piece that came out empty");
+    let (tol, u) = (profiles::zone_tolerance()?, weld.normal);
+    let flat = checked(weld, tol)?;
+    let Sizes { t1, t2, cap: (a, h), zone: (top, bottom, deep), .. } = flat;
+    let [_, way] = affine::orthonormal_axes(u, [1.0, 0.0, 0.0])?;
+    // the spot's place on a face it crosses at `at`: twice, for a run's ends tell how the face falls away along it
+    let run = |sheet: usize, face: usize, at: [f64; 3]| -> Result<Run<'_>> {
+        let Some(&body) = sheets.get(sheet) else { return bad("a sheet of the site not in the list") };
+        Ok(Run { body, face, places: read(body, face, &[at, at], way, (u, weld.width))? })
+    };
+    let on_spot = |refused| match refused {
+        FusionRefusal::Invalid(_) => FusionRefusal::Invalid("a fusion spot too wide for how its sheet curves"),
+        other => other,
+    };
+    let Some(first) = site.sheets.first() else { return bad("fewer than two sheets") };
+    let over = run(first.sheet, first.near, add(weld.start, scale(u, -t1)))?;
+    let cap = over.cap((a, h)).map_err(on_spot)?;
+    let below = match flat.root {
+        None => None,
+        Some(root) => {
+            let at = add(weld.start, scale(u, t2));
+            // the last of the sheets it joins, not of all under it
+            let ends = |s: &&SpotSheet| {
+                let off = sheets.get(s.sheet).and_then(|b| b.closest_to_point(&[s.far], &[], at).ok().flatten());
+                off.is_some_and(|c| c.distance <= TOUCH)
+            };
+            let Some(last) = site.sheets.iter().skip(1).find(ends) else {
+                return bad("a fusion weld that melts through round sheets apart along it is not built yet");
+            };
+            let run = run(last.sheet, last.far, at)?;
+            let cap = run.cap(root).map_err(on_spot)?;
+            Some((run, cap, root.0))
+        }
+    };
+    // the solid `profile` turns out round the way out of the face of `run`, and the layer over that face
+    let spun = |run: &Run, profile: &dyn Fn(Plane) -> Result<Vec<profiles::ProfileCurve>>| -> Result<Body> {
+        let (place, along) = &run.places[0];
+        let (at, out): ([f64; 3], [f64; 3]) = (place.at.into(), place.out.into());
+        let side: [f64; 3] = place.section(*along, place.out).x.into();
+        Ok(profiles::revolve_curves(&profile(Plane { origin: at, side, up: out })?, at, out, TAU, true, None)?)
+    };
+    let dome = |run: &Run, cap: &Cap| {
+        let high = cap.h + cap.under;
+        spun(run, &|plane| flat.dome(plane, (level_rim(cap.balls[0], high), high), -cap.under, 1.0, false, tol))
+    };
+    let layer = |run: &Run, half: f64, high: f64| -> Result<Body> {
+        let place = &run.places[0].0;
+        let slab = mark_slab(&face_sheet(run.body, run.face, tol)?, place.at.into(), place.out.into(), half, high);
+        Ok(slab.map_err(|_| FusionRefusal::Invalid("a fusion spot's part of a face that came out empty"))??)
+    };
+    let cut = |body: &Body, by: &Body, op: BoolOp| -> Result<Body> { boolean(body, by, op)?.ok_or(EMPTY) };
+
+    let skin = layer(&over, a + 2.0 * cap.under, 3.0 * cap.under)?;
+    let mut pieces = vec![SpotPiece { body: cut(&dome(&over, &cap)?, &skin, BoolOp::Intersect)?, zone: SpotZone::Core, side: SpotSide::Lower }];
+    // how far the zone runs on past its depth: to below the last face everywhere
+    let past = below.as_ref().map_or(0.0, |(_, cap, _)| cap.under);
+    let slope = (top - bottom) / (t1 + deep);
+    let zone = (top + slope * cap.under, run_on(bottom, slope, past), t1 + deep + past);
+    let own = Sizes { top: -cap.under, zone, ..flat };
+    let through = spun(&over, &|plane| own.profile(Kind::Zone, Plane { up: scale(plane.up, -1.0), ..plane }, false, tol))?;
+    let mut through = cut(&through, &skin, BoolOp::Cut)?;
+    let mut root = None;
+    if let Some((run, cap, half)) = &below {
+        let floor = layer(run, half + 2.0 * cap.under, 3.0 * cap.under + past)?;
+        through = cut(&through, &floor, BoolOp::Cut)?;
+        root = Some(SpotPiece { body: cut(&dome(run, cap)?, &floor, BoolOp::Intersect)?, zone: SpotZone::Core, side: SpotSide::Upper });
+    }
+    pieces.push(SpotPiece { body: through, zone: SpotZone::Inside, side: SpotSide::Through });
+    pieces.extend(root);
     Ok(Fusion { pieces, notices: Vec::new() })
 }

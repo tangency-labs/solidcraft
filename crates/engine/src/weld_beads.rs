@@ -33,6 +33,8 @@ pub use shared::{CornerNeighbour, preview_corners};
 pub struct Course {
     /// The path the texture runs along, where the bead's faces do not tell it ([`run_of`]).
     run: Option<cad_geom::strip::Course>,
+    /// Whether it is a surfacing layer, whose bead rows all run one way ([`cad_geom::strip::rows`]).
+    rows: bool,
     /// The parts a deep fillet's root is fused into, each with its box ([`fused_into`]).
     parts: Vec<(Aabb3, Body)>,
 }
@@ -43,6 +45,11 @@ pub struct Course {
 pub fn along(mesh: &solidcraft_geom::Mesh, course: &Course) -> Strips {
     if let Some(run) = &course.run {
         return cad_geom::strip::along(mesh, run);
+    }
+    if course.rows
+        && let Some(rows) = cad_geom::strip::rows(mesh)
+    {
+        return rows;
     }
     let in_a_part = |p: Vec3| {
         course.parts.iter().any(|(bounds, part)| {
@@ -738,6 +745,33 @@ fn parts_of<'a>(model: &'a ModelState, on: &'a BTreeSet<String>) -> impl Iterato
     model.bodies.iter().filter(move |b| on.contains(&b.name))
 }
 
+/// Those of `points` still to be asked about at `part`, once the ones near a place well off it are told by that one: with
+/// no face within `d` of a place, all within `d` of it lie on the same side of the part's skin. `None` where one lies in
+/// the part or within `reach` of its faces. (A slanting tube's box holds a whole frame: 15 s for the bead round another
+/// tube's foot, each place asked of the kernel.)
+fn left_to_ask(part: &Body, mut points: Vec<Vec3>, reach: f64) -> Option<Vec<Vec3>> {
+    use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::PointClass;
+    // (a bead of few edges is asked about in one call sooner; one close along a part is, after so many places)
+    const MANY: usize = 100;
+    const PLACES: usize = 8;
+    for _ in 0..PLACES {
+        if points.len() < MANY {
+            break;
+        }
+        let Some((p, (d, _))) = points.first().and_then(|p| Some((*p, part.nearest_face(*p)?))) else { break };
+        if d <= reach {
+            return None;
+        }
+        match part.classify_point(p) {
+            Ok(PointClass::Inside) => return None,
+            Ok(PointClass::Outside) => points.retain(|q| (*q - p).len() >= d - reach),
+            _ => break,
+        }
+    }
+    Some(points)
+}
+
 /// The parts of `model` that the beads of a weld touch, by name, besides the parts its picks name:
 /// every weld ties every part its beads touch (18 Dec), a spot picked on its top sheet the sheet
 /// under it, a fillet the third part its bead runs onto. A part touches where a point along a
@@ -765,6 +799,13 @@ fn touched(settings: &WeldSettings, model: &ModelState, beads: &Result<Vec<Model
             // (a place outside a part's box is on no face of it nor in it; the kernel reads the part once for all the others)
             let room = part.body.exact_bounds().ok().map(|b| b.inflated(2.0 * reach));
             let near: Vec<Vec3> = points.iter().copied().filter(|p| room.is_none_or(|b| b.contains(*p))).collect();
+            let Some(near) = left_to_ask(&part.body, near, reach) else {
+                out.insert(part.name.clone());
+                continue;
+            };
+            if near.is_empty() {
+                continue;
+            }
             let on_a_face = part
                 .body
                 .points_within_faces(&near, reach)
@@ -919,7 +960,7 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
             let up = apply_point(&m, run.up) - apply_point(&m, Vec3::ZERO);
             cad_geom::strip::Course { path: run.path.iter().map(|p| apply_point(&m, *p)).collect(), up, half: run.half }
         });
-        Arc::new(Course { run, parts: fused_into(&built.settings, now) })
+        Arc::new(Course { run, rows: c.rows, parts: fused_into(&built.settings, now) })
     });
     let mut carried = Built {
         model: now.clone(),
@@ -957,7 +998,8 @@ fn run_of(settings: &WeldSettings, model: &ModelState) -> Option<cad_geom::strip
 /// The [`Course`] of the weld `settings` on `model`; none where its beads tell all of it themselves.
 fn course(settings: &WeldSettings, model: &ModelState) -> Option<Arc<Course>> {
     let (run, parts) = (run_of(settings, model), fused_into(settings, model));
-    (run.is_some() || !parts.is_empty()).then(|| Arc::new(Course { run, parts }))
+    let rows = settings.weld_type == "surfacing";
+    (run.is_some() || rows || !parts.is_empty()).then(|| Arc::new(Course { run, rows, parts }))
 }
 
 /// The parts of `model` the root of the fillet `settings` may lie in, each with its box: those at
@@ -977,7 +1019,8 @@ fn fused_into(settings: &WeldSettings, model: &ModelState) -> Vec<(Aabb3, Body)>
 /// opens with, which no part needs longer than it is thick. A thick plate, a tube of thick wall and a
 /// machined part are no sheet.
 pub fn sheet_solid(b: &ModelBody, legs: f64) -> Option<f64> {
-    if b.is_surface() {
+    // (a thick plate is told by its faces: measuring it is a kernel boolean or two a face)
+    if b.is_surface() || solidcraft_doc::flat_and_thick(b, legs) {
         return None;
     }
     let read = solidcraft_doc::measure_sheet_body(b, None, &[], &solidcraft_doc::IDENTITY).ok()?;
@@ -1308,9 +1351,6 @@ pub struct WeldPreview {
     /// The lengths of an intermittent row in space, one entry per side built, with the run they
     /// are laid along from the end they are measured from (6d, picked and dragged in the view).
     pub sections: Vec<([[f64; 3]; 2], Vec<solidcraft_doc::weld_fillet::PlacedSection>)>,
-    /// The pieces of the path of each side that has several, its flats and bends (W33), for the Weld panel to
-    /// list and leave out.
-    pub pieces: Vec<solidcraft_doc::weld_build::JointPiece>,
     /// The path's corners the Weld panel draws to be clicked (pg2 W2): each one's point, how it
     /// turns (one of [`solidcraft_doc::weld::CORNERS`]), whether it can turn another way, and
     /// whether rounded is one of its ways (W128).
@@ -1442,12 +1482,6 @@ fn preview_of(built: Result<BuiltWeld, WeldBuildRefusal>, settings: &WeldSetting
                     _ => None,
                 })
                 .collect(),
-            pieces: built
-                .notices
-                .iter()
-                .filter_map(|n| if let WeldNotice::Pieces { pieces, .. } = n { Some(pieces.iter().copied()) } else { None })
-                .flatten()
-                .collect(),
             corners: built
                 .notices
                 .iter()
@@ -1578,8 +1612,16 @@ pub fn weld_stand_in_for(task: &WeldTask, settings: &WeldSettings, world: &Model
 /// `ask`, the Weld panel's questions about one weld on the model `world` and its build, with what
 /// they read of the parts kept between them ([`solidcraft_doc::weld_build::asked_once`]).
 pub fn asked_once<R>(world: &ModelState, ask: impl FnOnce() -> R) -> R {
+    measure_boxes(world);
     let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
     solidcraft_doc::weld_build::asked_once(&parts, ask)
+}
+
+/// Measures side by side the box of each part of `world` that has none yet: a weld asks each part's in turn whether it is
+/// near, a second in a design of a thousand just opened. The kernel keeps it with the body.
+fn measure_boxes(world: &ModelState) {
+    let unread: Vec<&Body> = world.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && b.cached_measure_bits().1.is_none()).collect();
+    solidcraft_kernel::map_on_threads(&unread, 16, |body| body.exact_bounds().is_ok());
 }
 
 /// Whether a fillet weld of `settings` goes round with no corner on its path (a ring, a round part
@@ -4130,6 +4172,26 @@ fn stem_welded() -> (Session, u64, Arc<ModelState>) {
     s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":picks})).unwrap();
     let (id, world) = (s.doc.welds[0].id, s.world_state().unwrap());
     (s, id, world)
+}
+
+/// Places in a part's box: those far off it are told by one, those close along it are left to ask, and none that
+/// lies in it or on it is let go.
+#[test]
+fn places_off_a_part_are_told_by_the_nearest_face_w849b() {
+    let rod = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 50.0).unwrap();
+    let row = |x: f64, y: f64| -> Vec<Vec3> { (0..200).map(|k| Vec3::new(x, y, 0.25 * f64::from(k))).collect() };
+    // 60 mm off the rod, 50 mm long: one place tells them all
+    assert_eq!(left_to_ask(&rod, row(70.0, 0.0), 0.01).map(|left| left.len()), Some(0));
+    // in the corner of its box, 2.73 mm off: only places off it are let go, the rest is asked as before
+    let left = left_to_ask(&rod, row(9.0, 9.0), 0.01).unwrap();
+    assert!(!left.is_empty() && left.len() < 200, "{}", left.len());
+    // in it, on it, and one in it at the end of a row beside it
+    assert!(left_to_ask(&rod, row(5.0, 0.0), 0.01).is_none() && left_to_ask(&rod, row(10.0, 0.0), 0.01).is_none());
+    let inside = Vec3::new(5.0, 5.0, 25.0);
+    let mixed: Vec<Vec3> = row(9.0, 9.0).into_iter().chain([inside]).collect();
+    assert!(left_to_ask(&rod, mixed, 0.01).is_none_or(|left| left.contains(&inside)));
+    // few places are left to the one call
+    assert_eq!(left_to_ask(&rod, vec![inside], 0.01).map(|left| left.len()), Some(1));
 }
 
 /// Each side's paths stand at its own place, one or several, whichever side has several: 200 on the one,

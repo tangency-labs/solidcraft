@@ -278,6 +278,16 @@ fn plug_and_stud_sketches_follow_what_has_a_box() {
 }
 
 #[test]
+fn each_stud_process_has_its_own_collar_in_the_sketch() {
+    let drawn = |process: &str| {
+        let state = from_panel(&WeldPanelState { process: process.into(), ..panel(WeldType::Stud) });
+        corners(&paint(&Context::default(), &Tokens::light(), SizeFigure::Stud, &state, 176.).1)
+    };
+    let [arc, short, tip] = ["78", "784", "786"].map(drawn);
+    assert!(arc != short && short != tip && arc != tip);
+}
+
+#[test]
 fn the_size_being_typed_is_drawn_stronger() {
     let state = from_panel(&panel(WeldType::Fillet));
     let strong = FigureState { highlight: Some("a"), ..state.clone() };

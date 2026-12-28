@@ -39,15 +39,11 @@ Pass that object to `weld.create`. It returns `{"id":42,"number":"W1"}`
 (the identity varies). `weld.delete` takes `{"id":42}`; both commands are
 undoable. They never open the form.
 
-A fillet, butt, edge or seam weld runs along its path in pieces: each flat and each bend
-from corner to corner, numbered from the path's start (a square post's foot has 4, a rounded
-box section's 8). `"sections":[{"number":2,"skip":true}]` without `spans` leaves piece 2 out:
-the weld stops square at its ends and that side stays bare. With `spans`, `sections` are the
-lengths of the intermittent row instead.
-
 Picks on joints that do not connect, or sketch curves that do not meet, make a
 weld each, as in the panel: all of them or none, in one undo step. The reply then
-has every id in `all`. An edit (`replace`) stays one weld.
+has every id in `all`. An edit (`replace`) stays one weld. Only a joint whose picks
+name another type of weld than the fillet, butt or edge weld asked (a gap's face
+among a fillet's edges) is left out: `notes` says which one, and the type to make.
 
 A plate that steps back at an end of a fillet's joint, where the size asked does not
 fit on the narrow part, makes a weld for each part of the joint, also by an edit:
@@ -429,7 +425,7 @@ carry the same `id`, and `side_count` says how many rows the weld has.
 - `deposited_length_mm` is the length laid. For an intermittent weld it is the sum of its lengths as
   they are laid on each side: those left out are not counted, those set on their own count as set,
   and one running past the joint's end counts up to it. For a From/To it is that stretch, no
-  further than the joint's end; pieces of the path left out are not counted; for any other weld it is that side's joint length. It is not the
+  further than the joint's end; for any other weld it is that side's joint length. It is not the
   travel summed over passes. In the CSV it is that row's side. In the JSON the weld's value is the
   sum of its sides when every side's length is known. It is `null` / empty where it is not known: a
   weld that does not build, a side that is not laid, lengths the builder could not lay as set, or
@@ -513,16 +509,21 @@ lists what became of every row.
 
 ## Weld-on Parts
 
-**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earthing part or pin together with
+**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earthing part, pin, boss or pipe clamp plate together with
 its weld, in one undo step. The part is a standard part: it has its row in the bill of materials and counts in the
 mass. Its weld is an ordinary weld in the Welds folder.
 
-1. Choose the type and the kind, then a listed size or **Typed**, and the length.
+1. Find the part: type a name, a standard or a size, or pick a group, and click its picture. Then set a listed size or
+   **Custom**, and the length. **Change part** goes back to the pictures.
 2. Click the places: flat faces, the rim or wall of holes, or sketch points on a face. Studs and pins go on a tube or a
    round bar too, and a row of them runs along it, or round it with a direction across it.
 3. Or click one place and arrange a row, a grid or a circle from it. Without a direction, a row runs along the
    longest straight edge of the face.
 4. **OK** places the parts. **Apply** places them and keeps the panel for the next ones.
+
+Clicks on a bare flat face become points in one sketch on that face, with dimensions to the plate's edges or, on a round
+plate, to its centre. All weld-on parts on the face share that sketch, also one of your own that a part stands in already.
+Change a dimension there to move a part. Scripts ask for the points with `sketch: true`, or with a sketch's name.
 
 The lines at the bottom say which process welds the part, where its sizes come from and which of them are in no
 source. A place where the part does not fit is left out, with the reason. No hole is drilled: a nut on a plate
@@ -540,7 +541,8 @@ follows and keeps its number. Deleting the part deletes its weld. With the weld 
 | Flanged nut, weld screw | a thin ring, and three melted spots |
 | Square nut, hexagon nut | nothing outside; four or three melted spots, under the corners |
 
-The sizes of rings, layers and spots are drawing sizes, not taken from a standard. The nut tables (ISO 21670,
+The sizes of rings, layers and spots are drawing sizes, not taken from a standard. A locking nut's squeezed thread, and the
+sleeve and the paper of an insulated cup head pin, are shown in the pictures only: no source gives their sizes. The nut tables (ISO 21670,
 DIN 928, DIN 929) were gathered from suppliers and not read in the standards.
 
 In the **Weld** panel, type Stud welds a stud that is there already. A click on a bare plate opens Weld-on Parts.

@@ -237,6 +237,8 @@ pub(crate) fn bent_groove_weld_as_asked(
     let mut read = toe_section(picks, false)?;
     if let Some(gap) = gap {
         read.walls = opened(picks, &read, gap)?;
+    } else if strip.is_none() {
+        free_curve::shut_at_root(&mut read);
     }
     if level {
         crate::weld_groove::level_ends(&mut read.walls, read.tol);

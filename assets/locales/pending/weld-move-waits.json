@@ -4,7 +4,7 @@
     "ui.weld.after_wait": "{name} is waiting for a weld to finish. Do this once it is done, or cancel it.",
     "ui.weld.drag_later": "A weld is still being worked out. Drag the part once it is done.",
     "ui.weld.move_waits": "{name} waits for {weld} to finish ({seconds} s)",
-    "ui.weld.ok_cut_off": "The design you left had an OK that was not done yet. It was cancelled: press OK again there.",
+    "ui.weld.ok_cut_off": "The design you left had an OK that was not done yet. It was canceled: press OK again there.",
     "ui.weld.ok_held": "an OK in it is still waiting",
     "ui.weld.ok_waits": "A move is waiting for a weld to finish. This is applied after it.",
     "ui.weld.waits_for": "waits for {weld}"
@@ -68,5 +68,8 @@
     "ui.weld.ok_held": "其中的“确定”仍在等待",
     "ui.weld.ok_waits": "有移动正在等待焊缝完成。此操作将在其后应用。",
     "ui.weld.waits_for": "等待 {weld}"
+  },
+  "en-GB": {
+    "ui.weld.ok_cut_off": "The design you left had an OK that was not done yet. It was cancelled: press OK again there."
   }
 }

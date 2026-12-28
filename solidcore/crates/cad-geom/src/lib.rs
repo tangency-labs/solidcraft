@@ -19,7 +19,6 @@ pub mod arc_fit;
 pub mod ball_corner;
 pub mod bend_corner;
 pub mod bend_end;
-pub mod bends;
 pub mod beside_arc;
 pub mod bezier;
 pub mod blend_groups;

@@ -89,9 +89,21 @@ pub struct WeldPartPlaceParams {
     /// The welding process, ISO 4063 (default: the kind's first).
     #[serde(default)]
     pub process: Option<String>,
-    /// Physical material (default: "Steel").
+    /// One of the kind's `materials` (default: the first), a material of the design that is no wood, polymer or glass, or
+    /// a name the design does not know: a material of that name is then made, as `material_like`.
     #[serde(default)]
     pub material: Option<String>,
+    /// Which of the kind's `materials` a new one takes its density and look from (default: the first).
+    #[serde(default)]
+    pub material_like: Option<String>,
+    /// Whether the weld shows its symbol (default: true).
+    #[serde(default)]
+    pub symbol: Option<bool>,
+    /// true: each bare place on a flat face gets a point in the sketch on that face, one for all weld-on parts there, made where
+    /// there is none, and the part follows it. A sketch's id or name: the points go into that one. Default: no sketch.
+    #[serde(default)]
+    #[schemars(schema_with = "sketch_schema")]
+    pub sketch: Option<serde_json::Value>,
     /// The component's name (default: the part's).
     #[serde(default)]
     pub name: Option<String>,
@@ -104,6 +116,11 @@ pub struct WeldPartEditParams {
     /// The part's component, by id or name.
     #[schemars(schema_with = "component_schema")]
     pub component: serde_json::Value,
+    /// Only these of its placements: they become a part of their own, with a weld of their own set as the old one, and the rest of
+    /// the change is made to that part, whose component the reply gives (default, or all of them named: the part itself).
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 1000))]
+    pub occurrences: Option<Vec<u64>>,
     /// The new size.
     #[serde(default)]
     pub size: Option<String>,
@@ -120,9 +137,15 @@ pub struct WeldPartEditParams {
     /// The new welding process, ISO 4063.
     #[serde(default)]
     pub process: Option<String>,
-    /// The new material.
+    /// The new material, as `weld.part.place` takes it.
     #[serde(default)]
     pub material: Option<String>,
+    /// Which of the kind's `materials` a new one takes its density and look from (default: the first).
+    #[serde(default)]
+    pub material_like: Option<String>,
+    /// Whether the weld shows its symbol (default: as it is).
+    #[serde(default)]
+    pub symbol: Option<bool>,
     /// The new layout; left out or null: as it is.
     #[serde(default)]
     pub layout: Option<WeldPartLayout>,
@@ -130,6 +153,13 @@ pub struct WeldPartEditParams {
 
 fn component_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({"description": "The part's component, by id or name.", "type": ["number", "string"]})
+}
+
+fn sketch_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "description": "true: each bare place on a flat face gets a point in the sketch on that face, one for all weld-on parts there, made where there is none, and the part follows it. A sketch's id or name: the points go into that one. Default: no sketch.",
+        "type": ["boolean", "number", "string", "null"]
+    })
 }
 
 /// List the weld-on parts with their sizes, or one kind.
@@ -191,7 +221,7 @@ pub struct WeldPartSize {
 pub struct WeldPartKind {
     /// Its id, as `weld.part.place` takes it.
     pub id: &'static str,
-    /// stud, nut, earthing or pin.
+    /// stud, nut, screw, earthing, pin, boss or plate.
     pub group: &'static str,
     /// stud, nut, screw, tab or pin.
     pub what: &'static str,
@@ -199,7 +229,7 @@ pub struct WeldPartKind {
     pub name: &'static str,
     /// The name in full.
     pub label: &'static str,
-    /// The standard or the maker's series; empty where there is none.
+    /// The standard; empty where there is none.
     pub standard: &'static str,
     /// Where the sizes were read.
     pub source: &'static str,
@@ -207,9 +237,11 @@ pub struct WeldPartKind {
     pub one_maker: bool,
     /// The welding processes it allows, ISO 4063, the usual one first.
     pub processes: Vec<&'static str>,
+    /// The metals it comes in, the usual one first.
+    pub materials: Vec<&'static str>,
     /// The dimensions that can be typed.
     pub keys: Vec<&'static str>,
-    /// The dimensions no source gives.
+    /// The dimensions no source gives; `len`: its listed lengths.
     pub proposed: Vec<&'static str>,
     /// The listed sizes; none where every dimension is typed.
     pub sizes: Vec<WeldPartSize>,

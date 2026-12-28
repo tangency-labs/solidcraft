@@ -10,7 +10,7 @@ use super::{
 use crate::weld_edge::FLUSH_MARK;
 use crate::weld_plug::{
     PlugFace, PlugFill, PlugHole, PlugRefusal, PlugStyle, curved_openings, fill_over_gap, floors_under, gap_below, holes_either_way, is_bore,
-    past_widest, plug_among, plug_holes, plug_on_floor, runs_on, shut_weld, through_holes, under_least,
+    open_beside, past_widest, plug_among, plug_holes, plug_on_floor, runs_on, shut_weld, through_holes, under_least,
 };
 use crate::weld_tolerance::{Deviation, Family, Joint, Level, Sizes, tolerance};
 
@@ -643,9 +643,24 @@ fn fill_down(parts: &[(&str, &Body)], site: PlugSite, style: &PlugStyle, spill: 
         return Ok(stack);
     }
     let p = plug_on_floor(parts[top].1, parts[below].1, &beside(parts, &[top], below), wall, style)?;
-    let told = spill.unread.then(|| laid_over_one(parts[below].0)).into_iter().collect();
+    // (PL20, PL28; shortcut: through one plate only, a slot through more that runs past its floor is not told; tell it at the end of
+    // [`plug_through`] too where that is asked for)
+    let told = if spill.unread { vec![laid_over_one(parts[below].0)] } else { open_over_one(parts, site) };
     let gaps = p.gap.into_iter().collect();
     Ok(Stack { bodies: vec![p.body], gaps, tilt: p.tilt, through: vec![top], on: vec![below], left: Vec::new(), wide: Vec::new(), told, shut: false })
+}
+
+/// Told of each stretch of the hole of `site` that stays open, its weld standing on the one part under it.
+fn open_over_one(parts: &[(&str, &Body)], (top, below, wall): PlugSite) -> Vec<String> {
+    let near: Vec<usize> = (0..parts.len()).filter(|i| *i != top && !boxes_beyond(parts[top].1, parts[*i].1, NEIGHBOUR_REACH)).collect();
+    let Some(on) = near.iter().position(|i| *i == below) else { return Vec::new() };
+    let bodies: Vec<&Body> = near.iter().map(|&i| parts[i].1).collect();
+    open_beside(parts[top].1, &bodies, on, wall, NEIGHBOUR_REACH).unwrap_or_default().into_iter().map(left_open).collect()
+}
+
+/// Told of a stretch of a hole with no part under it.
+fn left_open([width, length]: [f64; 2]) -> String {
+    format!("No part lies under {width:.2} mm by {length:.2} mm of the hole, between the parts there or beside them: the weld is left open there.")
 }
 
 /// Told where only the part `name` of those under a hole has its weld.
@@ -687,9 +702,7 @@ fn on_floors(
         format!("The parts under the hole lie {width:.2} mm apart: the weld runs on over that gap (up to {bridge:.2} mm, AWS D1.1:2025 7.21.1.1).")
     };
     let open = |([width, length], under): &([f64; 2], Option<f64>)| match under {
-        None => format!(
-            "No part lies under {width:.2} mm by {length:.2} mm of the hole, between the parts there or beside them: the weld is left open there."
-        ),
+        None => left_open([*width, *length]),
         Some(under) => format!(
             "The next part under {width:.2} mm by {length:.2} mm of the hole lies {under:.2} mm down, too deep to weld down to: the weld is left \
              open there."

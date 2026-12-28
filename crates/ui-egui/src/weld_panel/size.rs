@@ -20,7 +20,7 @@ pub(in crate::weld_panel) fn leg_hint(state: &WeldPanelState) -> Option<String> 
 }
 
 /// A number as size text: three decimals at most, no trailing zeros.
-pub(super) fn tidy(value: f64) -> String {
+fn tidy(value: f64) -> String {
     let text = format!("{value:.3}");
     if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text }
 }
@@ -66,8 +66,8 @@ impl WeldPanelState {
             WeldType::Fillet => &["a", "z", "z1", "z2", "h"],
             WeldType::Butt | WeldType::Plug => &["s", "h"],
             WeldType::Edge => &["h"],
-            WeldType::Spot | WeldType::Stud => &["d"],
-            WeldType::Seam | WeldType::Surfacing | WeldType::Tack | WeldType::Interface => &[],
+            WeldType::Stud => &["d"],
+            WeldType::Spot | WeldType::Seam | WeldType::Surfacing | WeldType::Tack | WeldType::Interface => &[],
         };
         let letters: Vec<&'static str> = self.size_letters().into_iter().filter(|letter| drawn.contains(letter)).collect();
         let empty = stand_ins(self, &letters);

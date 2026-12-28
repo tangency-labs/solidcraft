@@ -1890,8 +1890,9 @@ fn only_the_size_that_is_set_has_an_arrow_w63() {
     assert_eq!(state.size.z1, "0.25");
 }
 
-/// W63: a curved face's height, a partial depth and a diameter have an arrow where they have a box, an empty box's at
-/// the size it is built with; a drag writes that box alone. A full, flat butt weld has none, nor a stud picked by its part.
+/// W63: a curved face's height, a partial depth and a stud's diameter have an arrow where they have a box, an empty box's at
+/// the size it is built with; a drag writes that box alone. A full, flat butt weld has none, nor a spot, nor a
+/// stud picked by its part.
 #[test]
 fn heights_depths_and_diameters_have_an_arrow_with_their_box_w63() {
     let letters = |state: &WeldPanelState| state.arrow_sizes().into_iter().map(|(letter, _)| letter).collect::<Vec<_>>();
@@ -1905,10 +1906,12 @@ fn heights_depths_and_diameters_have_an_arrow_with_their_box_w63() {
     (state.face, state.partial_penetration) = (Face::Flat, false);
     assert!(letters(&state).is_empty());
     state.weld_type = WeldType::Spot;
+    assert!(letters(&state).is_empty());
+    state.weld_type = WeldType::Stud;
     assert_eq!(state.arrow_sizes(), [("d", "5.0".to_owned())]);
     state.size_dragged("d", 6.0);
     assert_eq!((state.size.d.as_str(), state.size.h.as_str(), state.size.s.as_str()), ("6", "1.5", "4"));
-    (state.weld_type, state.stud_picked) = (WeldType::Stud, true);
+    state.stud_picked = true;
     assert!(letters(&state).is_empty());
 }
 

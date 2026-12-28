@@ -105,6 +105,10 @@ type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     // (which joints the picks lie on, the type and the bead read the same faces and parts: each once, on the world held here)
     let world = s.world_state();
+    // (before any joint is read: on curved tubes that took 20 s, for a weld then refused)
+    if let Ok(world) = &world {
+        clicks_on_parts(s, p, world)?;
+    }
     let mut make = || {
         let joints = each_joint::of_create(s, p);
         if joints.is_empty() { create_one(s, p) } else { each_joint::each(s, "weld.create", p, joints, create_one) }
@@ -113,6 +117,52 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(world) => crate::weld_beads::asked_once(&world, make),
         Err(_) => make(),
     }
+}
+
+/// Refuses weld.create's `p` where a click of a new weld is not on its part, in [`pick_on_part`]'s words. `Ok` too where
+/// `p` cannot be read, and for an edit, whose lost joints are set aside first: [`create_parsed`] asks those.
+fn clicks_on_parts(s: &Session, p: &Value, world: &solidcraft_doc::ModelState) -> Result<()> {
+    if p.get("replace").is_some_and(|old| !old.is_null()) || !fuse_of(p).is_empty() {
+        return Ok(());
+    }
+    let mut p = p.clone();
+    if let Some(raw) = p.as_object_mut() {
+        raw.remove("replace");
+        raw.remove("fuse");
+    }
+    let Ok((mut settings, _)) = settings_from(s, "weld.create", &p) else { return Ok(()) };
+    solidcraft_doc::weld_follow::snap_picks(&mut settings, world);
+    for (group, picks) in &settings.picks {
+        // (a pick with no point is an edge or a face by the group it ends up in)
+        for (n, pick) in picks.iter().enumerate().filter(|(_, pick)| pick.edge.is_some() || pick.face.is_some()) {
+            pick_on_part(world, group, n, pick)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuses `pick`, number `n` of `group`, where its part, its face or edge, or its point there does not exist on `state`.
+fn pick_on_part(state: &solidcraft_doc::ModelState, group: &str, n: usize, pick: &WeldPick) -> Result<()> {
+    const CMD: &str = "weld.create";
+    let Some(name) = &pick.body else { return Ok(()) };
+    let body = state.body(name).ok_or_else(|| bad(CMD, "picked body does not exist"))?;
+    if body.body.is_mesh() {
+        return Err(bad(CMD, "a weld topology pick requires an exact body"));
+    }
+    let exact = &body.body;
+    let face = pick.face.is_some() || (pick.edge.is_none() && ["groove", "area", "backing"].contains(&group));
+    let count = if face { exact.face_count() } else { exact.edge_count() };
+    let Some(index) = pick.index.filter(|index| *index < count) else {
+        return Err(bad(CMD, "picked topology index does not exist"));
+    };
+    // every point must lie on what its index names, as the weld's first follow
+    // checks it: one off it (a long list running past an edge's end, part 35) is
+    // refused here, never saved to go "lost" at once
+    let what = if pick.edge.is_some() { "edge" } else { "face" };
+    if (pick.edge.is_some() || pick.face.is_some()) && !solidcraft_doc::weld_follow::saved_point_on(body, pick, index) {
+        return Err(bad(CMD, format!("pick {} in `{group}` is not on {what} {index} of part `{name}`: pick on the {what} itself", n + 1)));
+    }
+    Ok(())
 }
 
 /// One weld of weld.create's `p`, whatever its picks lie on.
@@ -820,28 +870,7 @@ pub(super) fn create_parsed(
         }
         for (group, picks) in &settings.picks {
             for (n, pick) in picks.iter().enumerate() {
-                if let Some(name) = &pick.body {
-                    let body = state.body(name).ok_or_else(|| bad(CMD, "picked body does not exist"))?;
-                    if body.body.is_mesh() {
-                        return Err(bad(CMD, "a weld topology pick requires an exact body"));
-                    }
-                    let exact = &body.body;
-                    let face = pick.face.is_some() || (pick.edge.is_none() && ["groove", "area", "backing"].contains(&group.as_str()));
-                    let count = if face { exact.face_count() } else { exact.edge_count() };
-                    let Some(index) = pick.index.filter(|index| *index < count) else {
-                        return Err(bad(CMD, "picked topology index does not exist"));
-                    };
-                    // every point must lie on what its index names, as the weld's first follow
-                    // checks it: one off it (a long list running past an edge's end, part 35) is
-                    // refused here, never saved to go "lost" at once
-                    let what = if pick.edge.is_some() { "edge" } else { "face" };
-                    if (pick.edge.is_some() || pick.face.is_some()) && !solidcraft_doc::weld_follow::saved_point_on(body, pick, index) {
-                        return Err(bad(
-                            CMD,
-                            format!("pick {} in `{group}` is not on {what} {index} of part `{name}`: pick on the {what} itself", n + 1),
-                        ));
-                    }
-                }
+                pick_on_part(&state, group, n, pick)?;
             }
         }
     }
@@ -1405,6 +1434,23 @@ pub(super) fn exact_coordinates(cmd: &str, item: &mut Value) -> Result<()> {
     }
     Ok(())
 }
+/// A fillet's clicks, and those of tacks laid in a row, belong in `line`, as the Weld panel puts them: a face or an edge given in
+/// another group alone was no place for the weld (SY26, TA16).
+fn clicks_on_the_line(settings: &mut WeldSettings) {
+    let (own, others): (&[&str], &[&str]) = match settings.weld_type.as_str() {
+        "fillet" => (&["line"], &["groove", "area", "ring", "hole", "point"]),
+        "tack" if settings.tack_mode != "points" => (&["line", "groove", "area"], &["point"]),
+        _ => return,
+    };
+    let of = |groups: &[&str]| -> Vec<WeldPick> { groups.iter().filter_map(|group| settings.picks.get(*group)).flatten().cloned().collect() };
+    let clicks = of(others);
+    if settings.path.is_some() || !of(own).is_empty() || clicks.is_empty() || clicks.iter().any(|p| p.edge.is_none() && p.face.is_none()) {
+        return;
+    }
+    settings.picks.retain(|group, _| !others.contains(&group.as_str()));
+    settings.picks.insert("line".to_owned(), clicks);
+}
+
 /// The weld settings `p` describes (weld.create's parameters), its expressions evaluated and
 /// validated, and the symbol it gives or its settings build.
 /// `expr` as a length in millimetres, every bare number in it in the design's unit (an inch
@@ -1524,6 +1570,7 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
     let limits = super::weld_limits::read(s, cmd, &mut raw)?;
     let mut settings: WeldSettings = serde_json::from_value(Value::Object(raw)).map_err(|e| bad(cmd, e.to_string()))?;
     settings.validate().map_err(|e| bad(cmd, e))?;
+    clicks_on_the_line(&mut settings);
     // (checked and named on the model by `parse`)
     settings.limits = limits;
     if let Some(from) = angle_from {

@@ -288,8 +288,6 @@ fn in_place_of(mut old: WeldPanelState, mut new: WeldPanelState, editing: bool) 
         extent_length: old.extent_length,
         limits: old.limits,
         corners_at: old.corners_at,
-        pieces: old.pieces,
-        piece_off: old.piece_off,
         stud_picked: old.stud_picked,
         mitre_joint: old.mitre_joint,
         hollow_joint: old.hollow_joint,

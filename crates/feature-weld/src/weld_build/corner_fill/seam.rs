@@ -22,9 +22,9 @@ use solidcraft_kernel::{Body, BoolOp, FaceSurface, extrude_planar_regions, face_
 use super::super::relief;
 use super::super::{Deviation, FACE_HEIGHT, GAP_SLACK, Joint, Sizes, edge_end_of, end_shapes, level};
 use super::{
-    ALIKE, Arm, BuiltWeld, Carried, Edges, GROUPS, P3, Picked, SAME, TOUCH, Turned, WeldNotice, WeldPick, WeldSettings, all_arms, along_sheet, arr,
-    base_of, bowed, carried, closed, cross, dot, faces_picked, laid_in, lines, near_round, picked, points_of, relief_face, round, vadd, vscale, vsub,
-    vunit, wants_passes, within,
+    ALIKE, Arm, BuiltWeld, Carried, Edges, GROUPS, P3, Picked, Place, SAME, TOUCH, Turned, WeldNotice, WeldPick, WeldSettings, all_arms, along_sheet,
+    arr, base_of, bowed, carried, closed, cross, dot, faces_picked, laid_in, lines, near_round, near_the_origin, picked, points_of, relief_face,
+    round, vadd, vscale, vsub, vunit, wants_passes, within,
 };
 use crate::weld_edge::{EdgeEnd, EdgeNotice, FLUSH_MARK};
 use lean::Lean;
@@ -753,29 +753,41 @@ pub(in crate::weld_build) fn once(s: &WeldSettings, parts: &[(&str, &Body)]) -> 
 /// The corner of `part` (its place in the parts) between the bends `arms` and the seam over it as one weld, where picks in
 /// `rest` lie on its walls' ends there, and the picks left; where none does, the corner's part of that weld alone. `flush` fills
 /// the corner alone, flush. `None` where there is no such seam, or it is a weld of its own: told where it is picked and the two
-/// do not run into each other.
+/// do not run into each other. It is made [`near_the_origin`].
 pub(super) fn run_on<'a>(
     s: &WeldSettings,
-    on: (&[(&str, &Body)], usize),
+    (parts, part): (&[(&str, &Body)], usize),
     edges: &Edges,
     arms: [&Arm; 2],
     rest: &[(&'static str, &'a WeldPick)],
-    flush: impl Fn() -> Option<BuiltWeld>,
+    flush: impl Fn(&Place) -> Option<BuiltWeld>,
     notices: &mut Vec<WeldNotice>,
 ) -> Option<(BuiltWeld, Rest<'a>)> {
-    let (parts, part) = on;
     let named = faces_of(s, parts, edges, rest);
+    let lay = |at: &Place| laid_at(&at.settings(s), at, part, &named.concat(), || flush(at), notices);
+    let (weld, ends) = near_the_origin((parts, part), edges, arms, lay)?;
     // the picks on none of the faces of the walls' ends
-    let beside = |ends: [usize; 2]| -> Rest<'a> {
-        rest.iter().zip(&named).filter(|(_, faces)| !faces.iter().any(|f| ends.contains(f))).map(|(pick, _)| *pick).collect()
-    };
-    let seam = match any_over(parts.get(part)?.1, edges, arms, &named.concat())? {
+    let beside = rest.iter().zip(&named).filter(|(_, faces)| !faces.iter().any(|f| ends.contains(f))).map(|(pick, _)| *pick).collect();
+    Some((weld, beside))
+}
+
+/// The weld of [`run_on`] with the picks left on the faces `named`, and the faces of the walls' ends it runs on between.
+fn laid_at(
+    s: &WeldSettings,
+    at: &Place,
+    part: usize,
+    named: &[usize],
+    flush: impl Fn() -> Option<BuiltWeld>,
+    notices: &mut Vec<WeldNotice>,
+) -> Option<(BuiltWeld, [usize; 2])> {
+    let on = (at.parts, part);
+    let seam = match any_over(at.parts.get(part)?.1, at.edges, at.arms, named)? {
         Ok(seam) => Ok(seam),
         Err(lean) => {
             if let Some(lean) = &lean
                 && let Some(weld) = lean.laid(s, on, &flush)
             {
-                return Some((weld, beside(if lean.up { [lean.ends[0].face, lean.ends[1].face] } else { [usize::MAX; 2] })));
+                return Some((weld, if lean.up { [lean.ends[0].face, lean.ends[1].face] } else { [usize::MAX; 2] }));
             }
             if lean.is_some_and(|lean| !lean.up) {
                 if lean::takes(s, false) {
@@ -802,5 +814,5 @@ pub(super) fn run_on<'a>(
         }
         return None;
     };
-    Some((weld, beside(ends)))
+    Some((weld, ends))
 }

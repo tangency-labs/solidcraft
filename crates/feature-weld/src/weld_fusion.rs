@@ -214,11 +214,11 @@ fn straight(weld: &FusionWeld) -> Option<(affine::Matrix, [f64; 3])> {
 
 /// The fusion spot `weld` on `site`, the site of its `sheets`, flat ([`crate::weld_spot::spot_site`]) or
 /// curved ([`crate::weld_spot::spot_site_curved`]): [`fusion_weld`]'s where the first sheet's outer face
-/// is flat; on a round one the same cap and zone, both ending on that face as it curves.
+/// is flat; on a round one, or one of any other form (a dished head's), the same cap and zone, both ending on that face as it curves.
 ///
 /// # Errors
-/// [`fusion_weld`]'s; [`FusionRefusal::Invalid`] for a first sheet neither flat nor round there, or a weld
-/// too wide for how it curves; [`FusionRefusal::TooWideForHollow`] for one too wide for the inside of a round sheet.
+/// [`fusion_weld`]'s; [`FusionRefusal::Invalid`] for a weld too wide for how the first sheet curves;
+/// [`FusionRefusal::TooWideForHollow`] for one too wide for the inside of a round sheet.
 pub fn fusion_spot_on(sheets: &[&Body], site: &SpotSite, weld: &FusionWeld) -> Result<Fusion> {
     let Some((top, body)) = site.sheets.first().and_then(|s| Some((s, *sheets.get(s.sheet)?))) else {
         return bad("a sheet of the site not in the list");
@@ -233,7 +233,7 @@ pub fn fusion_spot_on(sheets: &[&Body], site: &SpotSite, weld: &FusionWeld) -> R
             let far = Far::under(sheets, &site.sheets, weld, tol)?;
             Ok(Fusion { pieces: on_round(weld, &round, on, far.as_ref(), tol)?, notices: Vec::new() })
         }
-        None => bad("a fusion spot on a sheet that is neither flat nor round (a cylinder) there is not built yet"),
+        None => on_faces::fusion_spot_on_faces(sheets, site, weld),
     }
 }
 

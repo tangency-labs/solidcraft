@@ -982,10 +982,16 @@ fn picked_body<'a>(sheets: &[&'a Body], picked: usize, face: usize, point: [f64;
 /// other rays do: past the kernel's reach at a ray's end (its 0.001 curve tolerance).
 const RAY_BACK: f64 = 0.01;
 
+/// How many times the zone tolerance apart two pieces of one round face may be met by a line through the seam between
+/// them: the kernel tells one crossing by as much.
+const SEAM: f64 = 2.0;
+
 /// Where the line from `point`, on a face of the stack, along unit `normal` meets the faces of `b`,
 /// nearest first, each distance measured from the point. A point on a face is on it only to within
 /// rounding, and whether a ray started there meets that face is then left to the kernel's solve of
 /// the ray's end, which finds it or not by where the point is: the ray starts [`RAY_BACK`] outside.
+/// A round face parted along the line it closes on ([`whole_face`]) is met once there, not once a piece (SP17: a
+/// sheet clicked on that line read as 0 thick).
 ///
 /// # Errors
 /// The kernel's.
@@ -995,6 +1001,7 @@ pub(crate) fn hits_from(b: &Body, point: [f64; 3], normal: [f64; 3], tol: f64) -
         hit.distance -= RAY_BACK;
     }
     hits.retain(|hit| hit.distance >= -tol);
+    hits.dedup_by(|next, hit| next.distance - hit.distance <= SEAM * tol && one_skin(b, hit.face, next.face));
     Ok(hits)
 }
 
@@ -1369,8 +1376,10 @@ pub(crate) fn own_wall(b: &Body, face: Option<usize>, at: [f64; 3], u: [f64; 3],
     let Some(own) = levels.iter().copied().min_by(|a, b| a.abs().total_cmp(&b.abs())) else {
         return whole;
     };
-    let before = levels.iter().copied().filter(|&l| l < own).fold(f64::NEG_INFINITY, f64::max);
-    let after = levels.iter().copied().filter(|&l| l > own).fold(f64::INFINITY, f64::min);
+    // (the pieces of a round face are both met on the seam between them, a last digit apart)
+    let seam = SEAM * profiles::zone_tolerance().unwrap_or(0.0);
+    let before = levels.iter().copied().filter(|&l| l < own - seam).fold(f64::NEG_INFINITY, f64::max);
+    let after = levels.iter().copied().filter(|&l| l > own + seam).fold(f64::INFINITY, f64::min);
     [if before.is_finite() { (before + own) / 2.0 } else { low }, if after.is_finite() { (own + after) / 2.0 } else { high }]
 }
 
@@ -1394,8 +1403,8 @@ fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<Option<B
 
 /// Whether face `face` of `b` is single-valued within `r` of the line through `at`, a point on it,
 /// along unit `u` by its surface alone, as [`single_valued`] proves it from the face's footprint: a
-/// plane, or a cylinder that the line runs straight out from the axis of, its normals within an eighth
-/// of a turn of the line (nearer the quarter turn the kernel's proof decides); a whole tube's far side
+/// plane, or a cylinder or a ball that the line runs straight out from the axis or the middle of, its normals within an
+/// eighth of a turn of the line (nearer the quarter turn the kernel's proof decides); a whole tube's far side
 /// is not in the footprint. The caller checks the face's edges, as for [`single_valued`]. False where
 /// the surface does not say.
 pub(crate) fn told_by_surface(b: &Body, face: usize, at: [f64; 3], u: [f64; 3], r: f64, tol: f64) -> Result<bool> {
@@ -1408,6 +1417,11 @@ pub(crate) fn told_by_surface(b: &Body, face: usize, at: [f64; 3], u: [f64; 3], 
             let middle = along(origin, axis, affine::distance_along(origin, axis, at));
             let on_line = along(at, u, affine::distance_along(at, u, middle));
             Ok(r <= FRAC_1_SQRT_2 * radius && lean(axis) <= SQUARE && len(sub(middle, on_line)) <= tol)
+        }
+        Some(FaceSurface::Sphere { center, radius }) => {
+            let center: [f64; 3] = center.into();
+            let on_line = along(at, u, affine::distance_along(at, u, center));
+            Ok(r <= FRAC_1_SQRT_2 * radius && len(sub(center, on_line)) <= tol)
         }
         _ => Ok(false),
     }

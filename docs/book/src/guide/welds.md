@@ -51,8 +51,6 @@ Fillet, butt, edge, surfacing and tack welds can also follow the lines of a sket
   every joint shape a fillet, butt, edge or seam weld is laid on.
 - With From/To on, **From** and **To** also take a face, a corner or a plane, each with an offset. The weld then ends there when the
   parts change.
-- **Pieces** lists the flats and bends of the path with a tick each. Untick one, there or by its number in the view, and it stays
-  bare.
 - **Ends**: Square, Tapered or Rounded, and the last end can differ from the first.
 - At a corner of the path the panel lets you choose how the weld goes round it. In the view, click the corner itself to change
   that corner alone.
@@ -60,7 +58,7 @@ Fillet, butt, edge, surfacing and tack welds can also follow the lines of a sket
   long or ring projections.
 - In the root of a butt weld you can ask for a backing run, a melt-through or a backing strip, and mark a consumable insert or a
   spacer.
-- The arrows in the view change a size too: drag the one at the throat, leg, height, depth or diameter.
+- The arrows in the view change a size too: drag the one at the throat, leg, height or depth, or a stud's diameter.
 - **Personal presets** keeps the panel's settings under a name (**Save new**) and fills them in again when you choose it. Presets are in your
   profile, for all designs.
 - **Fillet on top** adds a fillet over the groove of a T joint: one weld with one symbol.
@@ -147,13 +145,17 @@ number and a remark as well. Weld Check shows a rejected weld red and a repaired
 
 ## Weld-on Parts
 
-**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earthing part or pin together with its weld. The part is a
+**WELDMENTS → CREATE → Weld-on Parts** places a stud, weld nut, weld screw, earthing part, pin, boss or pipe clamp plate together with its weld. The part is a
 standard part with a row in the bill of materials.
 
-1. Choose the kind, then a listed size or **Typed**, and the length.
+1. Find the part: type a name, a standard or a size, or pick a group, and click its picture. Then set a listed size or **Custom**, and the
+   length.
 2. Click the places: flat faces, the rim or wall of a hole, or sketch points on a face. Or click one place and arrange a row, a grid or a
    circle from it.
 3. **OK** places the parts. A place where the part does not fit is left out, with the reason.
+
+Clicks on a bare flat face become points in one sketch on that face, with dimensions to the plate's edges. All weld-on parts on the face
+share it. Change a dimension there to move a part.
 
 Double-click the part to change it: its weld follows. Deleting the part deletes its weld.
 

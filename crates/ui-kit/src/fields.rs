@@ -1498,13 +1498,71 @@ fn dropdown_arrow(ui: &Ui, rect: egui::Rect, _visuals: &egui::style::WidgetVisua
 
 /// Native dropdown with kit arrow and scenario option handles. Tokens: `text_dim; scope control/font tokens`.
 pub fn dropdown(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> Response {
-    dropdown_indexed(ui, id, selected, options, false)
+    dropdown_indexed(ui, id, selected, options, false, "")
 }
 
 /// Close after keyboard or accessibility selection, return focus to the trigger, and keep
 /// the Enter that picked the option from submitting the enclosing form.
 pub fn dropdown_with_keyboard_close(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str]) -> Response {
-    dropdown_indexed(ui, id, selected, options, true)
+    dropdown_indexed(ui, id, selected, options, true, "")
+}
+
+/// [`dropdown_with_keyboard_close`] whose box takes a typed value too: a double click, F2 or Enter turns it into an editor,
+/// Enter or leaving it takes the text, Escape leaves the value as it was. A typed option selects that option; any other text
+/// goes to `value` and `selected` goes past the options, where `value` is what the box shows. Also returns whether Escape
+/// was used up here. Tokens: `same as dropdown and field`.
+pub fn dropdown_typed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], value: &mut String, expression: bool) -> (Response, bool) {
+    let trigger = ui.make_persistent_id(egui::IdSalt::new(id));
+    let typing = trigger.with("typing");
+    let field = typing.with("field");
+    if let Some(mut draft) = ui.data(|data| data.get_temp::<String>(typing)) {
+        let mut response = buffered_field(ui, field, &mut draft, expression);
+        if response.has_focus() {
+            ui.data_mut(|data| data.insert_temp(typing, draft));
+            return (response, false);
+        }
+        ui.data_mut(|data| data.remove::<String>(typing));
+        ui.ctx().request_repaint();
+        // (the row went out of sight while typed in: that text belongs to no value any more)
+        if !response.lost_focus() {
+            return (response, false);
+        }
+        let escaped = ui.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        });
+        let text = draft.trim();
+        if escaped {
+            ui.memory_mut(|memory| memory.request_focus(trigger));
+        } else if !text.is_empty() {
+            let named = |option: &&str| option.eq_ignore_ascii_case(text) || solidcraft_ui_text::tr_label(option).eq_ignore_ascii_case(text);
+            *selected = options.iter().position(named).unwrap_or(options.len());
+            if *selected == options.len() {
+                *value = text.to_owned();
+            }
+            response.mark_changed();
+        }
+        return (response, escaped);
+    }
+    let shown = options.get(*selected).map_or(value.as_str(), |option| solidcraft_ui_text::tr_label(option)).to_owned();
+    // (before the list is drawn, which opens on Enter)
+    let ready = ui.is_enabled() && ui.memory(|memory| memory.has_focus(trigger)) && !egui::ComboBox::is_open(ui.ctx(), trigger);
+    let keyed = ready
+        && ui
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F2) || input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let response = dropdown_indexed(ui, id, selected, options, true, value);
+    if keyed || (ui.is_enabled() && response.double_clicked()) {
+        use egui::text::{CCursor, CCursorRange};
+        // (the first of the two clicks opened the list)
+        egui::Popup::close_id(ui.ctx(), trigger.with("popup"));
+        let mut state = egui::TextEdit::load_state(ui.ctx(), field).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(shown.chars().count()))));
+        state.store(ui.ctx(), field);
+        ui.data_mut(|data| data.insert_temp(typing, shown));
+        ui.memory_mut(|memory| memory.request_focus(field));
+        ui.ctx().request_repaint();
+    }
+    (response, false)
 }
 
 /// In a card that grows ([`super::Panel::grow_label`]), note how much wider the dropdown drawn at
@@ -1530,9 +1588,10 @@ fn note_choice_width<'a>(ui: &Ui, trigger: &Response, options: impl Iterator<Ite
     });
 }
 
-fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool) -> Response {
+/// `other` is shown while `selected` is past the options.
+fn dropdown_indexed(ui: &mut Ui, id: &str, selected: &mut usize, options: &[&str], close_on_keyboard: bool, other: &str) -> Response {
     let before = *selected;
-    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or("");
+    let text = options.get(*selected).copied().map(solidcraft_ui_text::tr_label).unwrap_or(other);
     let row = label(ui).to_string();
     let mut restore_focus = false;
     let mut trigger = dropdown_menu(ui, id, text, |ui| {

@@ -12,6 +12,7 @@
 //!
 //! A body with no strip at all (a dome) is laid out flat from its curved faces, and the bodies of a
 //! sweep made in pieces, whose path the caller knows, are placed along that path ([`along`]).
+//! Sweeps laid side by side as one layer have one way along and one width ([`rows`]).
 //!
 //! Presentation only: nothing is decided about a model from it.
 
@@ -34,6 +35,9 @@ const FLAT: f64 = 0.999;
 /// The cosine between two faces' normals on the edge they share from which they run smoothly into
 /// each other: about 18 degrees.
 const SMOOTH: f64 = 0.95;
+/// How far a sweep's end stands out past the sides of the edge it goes on from, over half that edge,
+/// up to which it keeps that face's width and is cut off there ([`ends`]).
+const STANDS_OUT: f64 = 0.1;
 /// Most edges of a face looked at, and most for which an end may be several edges.
 const MOST_EDGES: usize = 64;
 const MOST_FOR_SPLIT_ENDS: usize = 14;
@@ -45,10 +49,24 @@ const RING: f64 = 0.1;
 const LONGER: f64 = 0.05;
 /// Segments of a side looked at together.
 const BLOCK: usize = 16;
-/// What each corner inside a long side takes off how well the face's sides fit.
+/// What each corner inside a long side or an end takes off how well the face's sides fit.
 const CORNER_COST: f64 = 0.8;
+/// The cosine between two faces' normals from which the edge they share is as sharp as a toe: about
+/// 107 degrees. A sweep's end turns less.
+const AS_A_TOE: f64 = -0.3;
+/// How much wider a face is over its surface than straight across from which it curls round under
+/// itself; one half round is 1.6 times as wide.
+const CURLED: f64 = 2.0;
+/// How far inside a triangle its corner is read that lies at a corner of a side ([`Strip::within`]).
+const INSIDE: f64 = 0.01;
 /// How well a face's sides must fit for a run to start from it, over how well the best does.
 const LONG_ENOUGH: f64 = 0.3;
+/// How long an edge's ends are apart over its length from which it is straight, and the cosine from
+/// which two such run the same way ([`rows`]).
+const STRAIGHT: f64 = 0.9999;
+/// The cosine between a row's normal and its layer's from which they lie on one face ([`rows`]):
+/// about 45 degrees, more than the half of a row at the layer's rim leans.
+const ONE_LAYER: f64 = 0.7;
 /// Two lengths or widths alike within this share are taken as one ([`most`]).
 const ALIKE: f64 = 1.0e-3;
 
@@ -96,7 +114,12 @@ pub fn strips_without(mesh: &Mesh, out: impl Fn(&[Vec3]) -> bool) -> Strips {
     if faces.is_empty() {
         return strips(mesh);
     }
-    let kept = |f: &u32| !faces.contains_key(f);
+    without(mesh, &faces.into_keys().collect())
+}
+
+/// The strips of `mesh` as if its faces `out` were not there.
+fn without(mesh: &Mesh, out: &BTreeSet<u32>) -> Strips {
+    let kept = |f: &u32| !out.contains(f);
     let mut left = Mesh {
         positions: mesh.positions.clone(),
         normals: mesh.normals.clone(),
@@ -108,12 +131,15 @@ pub fn strips_without(mesh: &Mesh, out: impl Fn(&[Vec3]) -> bool) -> Strips {
             left.tri_face.push(*f);
         }
     }
-    for (e, (points, beside)) in mesh.edges.iter().zip(&mesh.edge_faces).enumerate() {
-        let beside: Vec<u32> = beside.iter().copied().filter(kept).collect();
+    for (e, (points, all)) in mesh.edges.iter().zip(&mesh.edge_faces).enumerate() {
+        let beside: Vec<u32> = all.iter().copied().filter(kept).collect();
         if !beside.is_empty() {
+            // (an edge to a face taken out is a side of the one left, though the mesh hides it as
+            // a seam: a ring that lost its sides so was laid out as a dome)
+            let whole = beside.len() == all.len();
             left.edges.push(points.clone());
             left.edge_faces.push(beside);
-            left.seams.push(mesh.seams.get(e) == Some(&true));
+            left.seams.push(whole && mesh.seams.get(e) == Some(&true));
         }
     }
     let mut found = strips(&left);
@@ -131,6 +157,133 @@ pub fn strips_without(mesh: &Mesh, out: impl Fn(&[Vec3]) -> bool) -> Strips {
     found
 }
 
+/// The strips of a layer of straight sweeps laid side by side: all count along one way from one
+/// start, and are as wide as the widest of them shows, those cut off at the layer's rim or at a
+/// hole too. The way is that of the straight edges between its curved faces, by their length; the
+/// faces along those are the rows, and the others (the walls round the layer) are laid out by
+/// themselves. A smooth layer, with no such rows, is laid out flat ([`flat_layer`]). `None` for
+/// one that is neither, or whose rows lie on faces that lean apart.
+#[must_use]
+pub fn rows(mesh: &Mesh) -> Option<Strips> {
+    let mut faces: BTreeMap<u32, (Vec3, f64)> = BTreeMap::new();
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let [a, b, c] = mesh.tri(t)?;
+        let twice = (b - a).cross(c - a);
+        let (sum, area) = faces.entry(*f).or_insert((Vec3::ZERO, 0.0));
+        *sum += twice;
+        *area += twice.len();
+    }
+    let curved = |f: &u32| {
+        faces
+            .get(f)
+            .is_some_and(|(sum, area)| sum.len() <= FLAT * area)
+    };
+    let mut ways: Vec<(f64, Vec3, BTreeSet<u32>)> = Vec::new();
+    for (points, beside) in mesh.edges.iter().zip(&mesh.edge_faces) {
+        let (&[f, g], Some(a), Some(b)) = (beside.as_slice(), points.first(), points.last()) else {
+            continue;
+        };
+        let (l, Some(dir)) = (a.dist(*b), (*b - *a).normalized()) else {
+            continue;
+        };
+        if f == g || !curved(&f) || !curved(&g) || l < STRAIGHT * length(points) {
+            continue;
+        }
+        if let Some((run, _, on)) = ways
+            .iter_mut()
+            .find(|(_, way, _)| way.dot(dir).abs() > STRAIGHT)
+        {
+            *run += l;
+            on.extend([f, g]);
+        } else {
+            ways.push((l, dir, BTreeSet::from([f, g])));
+        }
+    }
+    let longest = most(ways.into_iter().map(|(run, dir, on)| (run, (dir, on))));
+    let Some((_, (dir, on))) = longest else {
+        return flat_layer(mesh, &faces);
+    };
+    let normals = || on.iter().filter_map(|f| faces.get(f)?.0.normalized());
+    let up = normals().fold(Vec3::ZERO, |sum, n| sum + n).normalized()?;
+    if normals().any(|n| n.dot(up) < ONE_LAYER) {
+        return None;
+    }
+    let side = up.cross(dir).normalized()?;
+    let mut reach: BTreeMap<u32, [f64; 2]> = BTreeMap::new();
+    let mut start = f64::INFINITY;
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        if on.contains(f) {
+            let [low, high] = reach
+                .entry(*f)
+                .or_insert([f64::INFINITY, f64::NEG_INFINITY]);
+            for p in mesh.tri(t)? {
+                *low = low.min(p.dot(side));
+                *high = high.max(p.dot(side));
+                start = start.min(p.dot(dir));
+            }
+        }
+    }
+    let wide = |[low, high]: [f64; 2]| (high - low, f64::midpoint(low, high));
+    let (width, middle) = most(reach.values().map(|r| wide(*r)))?;
+    if width <= SAME_POINT {
+        return None;
+    }
+    let mut found = without(mesh, &on);
+    let tris = mesh.triangles.iter().zip(&mesh.tri_face);
+    for (slot, (t, f)) in found.corners.iter_mut().zip(tris) {
+        let Some(r) = reach.get(f) else { continue };
+        let own = middle + ((wide(*r).1 - middle) / width).round() * width;
+        let place = |p: Vec3| {
+            let across = (2.0 * (p.dot(side) - own) / width).clamp(-1.0, 1.0);
+            [(p.dot(dir) - start) as f32, across as f32]
+        };
+        *slot = mesh.tri(t).map(|t| t.map(place));
+    }
+    found.widths.extend(on.into_iter().map(|f| (f, width)));
+    found.length = None;
+    Some(found)
+}
+
+/// A layer whose largest face is flat, seen square to that face: all of it along its longest
+/// straight edge, and across that as wide as it is. `faces`: the sum of each one's normals, twice
+/// its area long where it is flat, and that. `None` where the largest is not flat.
+fn flat_layer(mesh: &Mesh, faces: &BTreeMap<u32, (Vec3, f64)>) -> Option<Strips> {
+    let (area, sum) = most(faces.values().map(|(sum, area)| (*area, *sum)))?;
+    let up = sum.normalized().filter(|_| sum.len() > FLAT * area)?;
+    let edges = mesh.edges.iter().filter_map(|points| {
+        let (a, b) = (points.first()?, points.last()?);
+        let (l, dir) = (a.dist(*b), (*b - *a).normalized()?);
+        (l >= STRAIGHT * length(points) && dir.dot(up).abs() < 0.01).then_some((l, dir))
+    });
+    let seed = if up.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+    // (a round layer has none: any way does)
+    let dir = most(edges).map_or(seed, |(_, dir)| dir);
+    let side = up.cross(dir).normalized()?;
+    let dir = side.cross(up);
+    let extent = |axis: Vec3| {
+        let at = mesh.triangles.iter().filter_map(|t| mesh.tri(t));
+        let ends = (f64::INFINITY, f64::NEG_INFINITY);
+        at.flatten()
+            .map(|p| p.dot(axis))
+            .fold(ends, |(lo, hi), x| (lo.min(x), hi.max(x)))
+    };
+    let ((start, _), (low, high)) = (extent(dir), extent(side));
+    let width = high - low;
+    if !width.is_finite() || width <= SAME_POINT {
+        return None;
+    }
+    let place = |p: Vec3| {
+        let across = 2.0 * (p.dot(side) - low) / width - 1.0;
+        [(p.dot(dir) - start) as f32, across as f32]
+    };
+    let tris = mesh.triangles.iter();
+    Some(Strips {
+        corners: tris.map(|t| Some(mesh.tri(t)?.map(place))).collect(),
+        widths: faces.keys().map(|f| (*f, width)).collect(),
+        length: None,
+    })
+}
+
 /// The strips of `mesh`.
 ///
 /// shortcut: a face of more than [`MOST_EDGES`] edges is left out; search its ends by their
@@ -138,7 +291,7 @@ pub fn strips_without(mesh: &Mesh, out: impl Fn(&[Vec3]) -> bool) -> Strips {
 #[must_use]
 pub fn strips(mesh: &Mesh) -> Strips {
     if let Some((whole, patch_of)) = patches(mesh)
-        && let Some(mut out) = laid_out(&whole)
+        && let Some(mut out) = laid_out(&whole, true)
     {
         out.widths = patch_of
             .iter()
@@ -146,7 +299,7 @@ pub fn strips(mesh: &Mesh) -> Strips {
             .collect();
         return out;
     }
-    laid_out(mesh).unwrap_or_else(|| dome(mesh))
+    laid_out(mesh, false).unwrap_or_else(|| dome(mesh))
 }
 
 /// `mesh` with the faces that run smoothly into each other as one, and the face each of its faces
@@ -249,20 +402,37 @@ fn whole_sides(sides: &[(Vec<Vec3>, Vec<u32>)]) -> Vec<(Vec<Vec3>, Vec<u32>)> {
     out
 }
 
-/// The strips of `mesh`, each face by itself; `None` where it has none.
-fn laid_out(mesh: &Mesh) -> Option<Strips> {
+/// The strips of `mesh`, each face by itself; `None` where it has none, and for faces made one
+/// (`whole`) where one curls round under itself ([`CURLED`]): a pass's face and the round of the
+/// pass below it, whose sides lie close together. That was drawn as a far narrower face.
+fn laid_out(mesh: &Mesh, whole: bool) -> Option<Strips> {
     let faces = outlines(mesh);
     let found = follow(mesh, &faces);
     if found.is_empty() {
         return None;
     }
+    if whole {
+        let mut areas: BTreeMap<u32, f64> = BTreeMap::new();
+        for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+            let Some([a, b, c]) = mesh.tri(t) else {
+                continue;
+            };
+            *areas.entry(*f).or_default() += (b - a).cross(c - a).len() / 2.0;
+        }
+        let curls = |(f, (strip, _)): (&u32, &(Strip, Cut))| {
+            let area = areas.get(f).copied().unwrap_or(0.0);
+            area > CURLED * strip.width * strip.round()
+        };
+        if found.iter().any(curls) {
+            return None;
+        }
+    }
     let spans = side_by_side(mesh, &found);
     let mut out = Strips {
         corners: Vec::with_capacity(mesh.triangles.len()),
-        widths: spans.iter().map(|(f, s)| (*f, s.width)).collect(),
+        widths: one_width(&found, &spans),
         length: None,
     };
-    let mut least = f64::INFINITY;
     // a vertex of several triangles of a face is placed once
     let mut raws: HashMap<(u32, u32), [f64; 2]> = HashMap::new();
     let mut placed: Vec<Option<[[f64; 2]; 3]>> = mesh
@@ -273,13 +443,14 @@ fn laid_out(mesh: &Mesh) -> Option<Strips> {
             let ((strip, _), span) = (found.get(f)?, spans.get(f)?);
             let [a, b, c] = mesh.tri(t)?;
             let mut raw = |v: u32, p: Vec3| *raws.entry((v, *f)).or_insert_with(|| strip.raw(p));
-            let at = strip.corners([raw(t[0], a), raw(t[1], b), raw(t[2], c)]);
-            let at = at.map(|[s, x]| [s, span.a + (span.b - span.a) * f64::midpoint(x, 1.0)]);
-            least = at.iter().map(|c| c[0]).fold(least, f64::min);
-            Some(at)
+            let read = [raw(t[0], a), raw(t[1], b), raw(t[2], c)];
+            let at = strip.corners(strip.within([a, b, c], read));
+            Some(at.map(|[s, x]| [s, span.a + (span.b - span.a) * f64::midpoint(x, 1.0)]))
         })
         .collect();
     ends(mesh, &mut placed, &mut out.widths);
+    let all = placed.iter().flatten().flatten().map(|c| c[0]);
+    let least = all.fold(f64::INFINITY, f64::min);
     // faces alike but for rounding have one width: a texture repeats by it, and would step where
     // they meet
     let mut kept: Vec<f64> = Vec::new();
@@ -300,7 +471,10 @@ fn laid_out(mesh: &Mesh) -> Option<Strips> {
 }
 
 /// Place the flat faces left over, a sweep's square ends: each goes on from the edge it shares with
-/// a face already placed, down from it and across as that face is.
+/// a face already placed, down from it and across as that face is. It is as wide as that face too,
+/// so that what repeats by the width meets at the edge: the round root of a deep fillet stands out
+/// a little past its toes, and is cut off there. One that stands out farther ([`STANDS_OUT`]) is as
+/// wide as all of it needs: cut off, what runs over its triangles would bend.
 fn ends(mesh: &Mesh, placed: &mut [Option<[[f64; 2]; 3]>], widths: &mut BTreeMap<u32, f64>) {
     let left: BTreeSet<u32> = mesh
         .tri_face
@@ -372,20 +546,31 @@ fn ends(mesh: &Mesh, placed: &mut [Option<[[f64; 2]; 3]>], widths: &mut BTreeMap
             continue;
         };
         let l = a.dist(b);
+        let off = |p: Vec3| p - (a + dir * (p - a).dot(dir));
+        let Some(way) = off(middle).normalized() else {
+            continue;
+        };
         let place = |p: Vec3| {
             let t = (p - a).dot(dir);
-            let down = (p - (a + dir * t)).len();
+            let down = off(p).dot(way);
             let on = |f: f64, e: f64| f + (e - f) * t / l;
             let ([f0, f1], [e0, e1]) = (from, to);
-            [on(f0, e0) + down, on(f1, e1).clamp(-1.0, 1.0)]
+            [on(f0, e0) + down, on(f1, e1)]
         };
         let tris = mesh.triangles.iter().zip(&mesh.tri_face).enumerate();
-        more.extend(
-            tris.filter(|(_, (_, f))| **f == face)
-                .filter_map(|(i, (t, _))| Some((i, mesh.tri(t)?.map(place)))),
-        );
+        let mut laid: Vec<(usize, [[f64; 2]; 3])> = tris
+            .filter(|(_, (_, f))| **f == face)
+            .filter_map(|(i, (t, _))| Some((i, mesh.tri(t)?.map(place))))
+            .collect();
+        let far = laid.iter().flat_map(|(_, at)| at).map(|c| c[1].abs());
+        let far = far.fold(1.0, f64::max);
+        let far = if far <= 1.0 + STANDS_OUT { 1.0 } else { far };
+        for c in laid.iter_mut().flat_map(|(_, at)| at) {
+            c[1] = (c[1] / far).clamp(-1.0, 1.0);
+        }
+        more.extend(laid);
         if let Some(width) = widths.get(&beside).copied() {
-            widths.insert(face, width);
+            widths.insert(face, width * far);
         }
     }
     for (i, at) in more {
@@ -612,6 +797,8 @@ struct Strip {
     from: f64,
     per: f64,
     width: f64,
+    /// Where a side turns a corner ([`Strip::within`]).
+    kinks: Vec<Vec3>,
 }
 
 fn length(points: &[Vec3]) -> f64 {
@@ -712,13 +899,13 @@ impl Rail {
     }
 
     /// The length along it of its nearest point to `p`, and that point; with `past`, it goes on
-    /// straight past its ends.
+    /// straight past an end that is its nearest point (never where another stretch of it is nearer:
+    /// a line round a flange went on from its end over its own far side).
     fn foot(&self, p: Vec3, past: bool) -> (f64, Vec3) {
         let (mut best, mut least) = ((0.0, p), f64::INFINITY);
         let last = self.points.len().saturating_sub(2);
         for (n, (from, middle, reach)) in self.blocks.iter().enumerate() {
-            let end = past && (n == 0 || n + 1 == self.blocks.len());
-            if !end && p.dist(*middle) - reach >= least {
+            if p.dist(*middle) - reach >= least {
                 continue;
             }
             let mut run = *from;
@@ -729,18 +916,14 @@ impl Rail {
                 if l <= 0.0 {
                     continue;
                 }
-                let mut t = (p - *a).dot(ab) / (l * l);
-                if !(past && i == 0) {
-                    t = t.max(0.0);
-                }
-                if !(past && i == last) {
-                    t = t.min(1.0);
-                }
-                let on = *a + ab * t;
-                let d = p.dist(on);
+                let t = (p - *a).dot(ab) / (l * l);
+                let on = t.clamp(0.0, 1.0);
+                let d = p.dist(*a + ab * on);
                 if d < least {
                     least = d;
-                    best = (run + t * l, on);
+                    let beyond = past && ((i == 0 && t < 0.0) || (i == last && t > 1.0));
+                    let t = if beyond { t } else { on };
+                    best = (run + t * l, *a + ab * t);
                 }
                 run += l;
             }
@@ -835,7 +1018,9 @@ impl Strip {
             // far along each is
             (la / lb, 0.0)
         };
+        let kinks = [&a, &b].into_iter().flat_map(|r| kinks(&r.points, closed));
         Some(Strip {
+            kinks: kinks.collect(),
             shift,
             middle: f64::midpoint(1.0, 1.0 / scale),
             centre: if tip { None } else { midway(&a, &b, closed) },
@@ -875,6 +1060,21 @@ impl Strip {
         }
         let w = f64::midpoint(across, 1.0);
         [(a * (1.0 - w) + b * w) * self.middle, across]
+    }
+
+    /// The raw places of the corners of triangle `tri` ([`Strip::raw`]), one at a corner of a side
+    /// read from just within the triangle: all of the bend of the middle line beside it is as near,
+    /// and what it was read at leant the ripples of every triangle there.
+    fn within(&self, tri: [Vec3; 3], mut raw: [[f64; 2]; 3]) -> [[f64; 2]; 3] {
+        let [a, b, c] = tri;
+        for (p, r) in tri.iter().zip(&mut raw) {
+            if self.kinks.iter().any(|k| k.dist(*p) <= SAME_POINT) {
+                let middle = (a + b + c) * (1.0 / 3.0);
+                let t = (INSIDE / p.dist(middle).max(INSIDE)).min(0.5);
+                r[0] = self.raw(p.lerp(middle, t))[0];
+            }
+        }
+        raw
     }
 
     fn place(&self, p: Vec3) -> f64 {
@@ -1004,6 +1204,26 @@ fn turns(a: &Side, b: &Side) -> bool {
         (next - first).normalized()
     };
     matches!((leaving(), entering()), (Some(out), Some(into)) if out.dot(into) < CORNER)
+}
+
+/// The points where a side turns a corner.
+fn kinks(points: &[Vec3], closed: bool) -> Vec<Vec3> {
+    let turns = |p: Vec3, q: Vec3, r: Vec3| {
+        let ways = ((q - p).normalized(), (r - q).normalized());
+        matches!(ways, (Some(out), Some(into)) if out.dot(into) < CORNER)
+    };
+    let inner = points.windows(3).filter_map(|w| match w {
+        [p, q, r] if turns(*p, *q, *r) => Some(*q),
+        _ => None,
+    });
+    let mut out: Vec<Vec3> = inner.collect();
+    if closed
+        && let ([first, second, ..], [.., before, _]) = (points, points)
+        && turns(*before, *first, *second)
+    {
+        out.push(*first);
+    }
+    out
 }
 
 /// The points of `pieces` end to end, each shared end once.
@@ -1191,7 +1411,9 @@ impl Way {
                 .filter(|(p, q)| turns(p, q))
                 .count()
         };
-        let corners = turned(at, self.a) + turned(bt, self.b);
+        // (an end that turns a corner is one too: a leg of an L is no end of the other)
+        let ends = turned(self.from, self.start) + turned(at + self.a, self.end);
+        let corners = turned(at, self.a) + turned(bt, self.b) + ends;
         let cost = (0..corners).fold(1.0, |c, _| c * CORNER_COST);
         (la > 0.0 && lb > 0.0)
             .then(|| la.min(lb) * la.min(lb) / (la.max(lb) * apart.max(1.0e-9)) * cost)
@@ -1247,14 +1469,18 @@ fn best(
 /// The strip of a face with an edge that runs along a strip already found, its places matched to
 /// that edge's. `None`: no such edge, or none it can follow.
 fn beside(mesh: &Mesh, outline: &Outline, edges: &Known) -> Option<(Strip, Cut)> {
+    // the longest: a short one's places say little of how fast they grow
     let along = |pieces: &[Side]| {
-        pieces
-            .iter()
-            .flat_map(|s| &s.edges)
-            .find_map(|e| match edges.get(e) {
-                Some(Edge::Along([p, q])) if (q - p).abs() > 1.0e-9 => Some((*e, [*p, *q])),
+        let known = pieces.iter().flat_map(|s| &s.edges).filter_map(|e| {
+            let points = mesh.edges.get(*e)?;
+            match edges.get(e) {
+                Some(Edge::Along([p, q])) if (q - p).abs() > 1.0e-9 => {
+                    Some((length(points), (*e, [*p, *q])))
+                }
                 _ => None,
-            })
+            }
+        });
+        most(known).map(|(_, at)| at)
     };
     match outline {
         Outline::Ring(sides) => {
@@ -1262,7 +1488,7 @@ fn beside(mesh: &Mesh, outline: &Outline, edges: &Known) -> Option<(Strip, Cut)>
             let (mut strip, cut) = ring_strip(sides)?;
             let [start, end] = strip.span(mesh.edges.get(edge)?)?;
             if (end - start).abs() > 1.0e-9 {
-                strip.per = (to - from) / (end - start);
+                strip.per = pace((to - from) / (end - start));
                 strip.from = from - strip.per * start;
             }
             Some((strip, cut))
@@ -1278,6 +1504,17 @@ fn beside(mesh: &Mesh, outline: &Outline, edges: &Known) -> Option<(Strip, Cut)>
     }
 }
 
+/// How fast places grow along a face beside another: as on the edge they share, round a bend faster
+/// or slower than its own length; never by more than twice, which no bend asks for but an edge read
+/// at a corner did (nine times, and the ripples were as fine as hairs).
+fn pace(r: f64) -> f64 {
+    if (0.5..=2.0).contains(&r.abs()) {
+        r
+    } else {
+        r.signum()
+    }
+}
+
 /// `strip` with its places those of the known edge `at`.
 fn fitted(mut strip: Strip, mesh: &Mesh, (edge, [from, to]): (usize, [f64; 2])) -> Strip {
     let ends = mesh
@@ -1289,7 +1526,7 @@ fn fitted(mut strip: Strip, mesh: &Mesh, (edge, [from, to]): (usize, [f64; 2])) 
     };
     let (rp, rq) = (strip.raw(p)[0], strip.raw(q)[0]);
     if (rq - rp).abs() > 1.0e-9 {
-        strip.per = (to - from) / (rq - rp);
+        strip.per = pace((to - from) / (rq - rp));
         strip.from = from - strip.per * rp;
     }
     strip
@@ -1481,7 +1718,9 @@ fn mark(mesh: &Mesh, cut: &Cut, strip: &Strip, edges: &mut Known) {
         };
         let way = if last { strip.per } else { -strip.per };
         for e in group {
-            let Some(points) = mesh.edges.get(*e) else {
+            // (the sweep does not go on over a toe: the wall under a bead, taken the wrong way,
+            // would turn the bead's own face)
+            let Some(points) = mesh.edges.get(*e).filter(|_| !as_a_toe(mesh, *e)) else {
                 continue;
             };
             let middle = point_at(points, length(points) * 0.5);
@@ -1500,10 +1739,47 @@ struct Span {
     a: f64,
     b: f64,
     width: f64,
+    /// The first of those faces.
+    first: u32,
+}
+
+/// The width of each strip: one for all that follow each other end to end, the mean by their
+/// length, so that a texture sized by it does not change from piece to piece of a bead.
+fn one_width(
+    found: &BTreeMap<u32, (Strip, Cut)>,
+    spans: &BTreeMap<u32, Span>,
+) -> BTreeMap<u32, f64> {
+    let mut run: BTreeMap<u32, u32> = spans.iter().map(|(f, s)| (*f, s.first)).collect();
+    let mut met: BTreeMap<usize, u32> = BTreeMap::new();
+    for (f, (_, cut)) in found {
+        for e in cut.start.iter().chain(&cut.end) {
+            let Some(g) = met.insert(*e, *f) else {
+                continue;
+            };
+            if let (Some(p), Some(q)) = (run.get(f).copied(), run.get(&g).copied()) {
+                for r in run.values_mut().filter(|r| **r == p.max(q)) {
+                    *r = p.min(q);
+                }
+            }
+        }
+    }
+    let mut sums: BTreeMap<u32, [f64; 2]> = BTreeMap::new();
+    for (f, r) in &run {
+        if let (Some((strip, _)), Some(span)) = (found.get(f), spans.get(f)) {
+            let [sum, long] = sums.entry(*r).or_default();
+            *sum += span.width * strip.round();
+            *long += strip.round();
+        }
+    }
+    let mean = |r: &u32| sums.get(r).map(|[sum, long]| sum / long);
+    run.iter()
+        .filter_map(|(f, r)| Some((*f, mean(r)?)))
+        .collect()
 }
 
 /// Each strip's span ([`Span`]). Faces that run smoothly into each other all the way round have
-/// no outer sides: each keeps its own.
+/// no outer sides, and those that curl round under themselves ([`CURLED`]) none to see: each keeps
+/// its own.
 fn side_by_side(mesh: &Mesh, found: &BTreeMap<u32, (Strip, Cut)>) -> BTreeMap<u32, Span> {
     // per edge along the sweep, the strips it is a side of: `false` their first, `true` their second
     let mut beside: BTreeMap<usize, Vec<(u32, bool)>> = BTreeMap::new();
@@ -1554,6 +1830,18 @@ fn side_by_side(mesh: &Mesh, found: &BTreeMap<u32, (Strip, Cut)>) -> BTreeMap<u3
             .flatten()
             .copied()
             .fold(f64::NEG_INFINITY, f64::max);
+        let rail = |x: f64| {
+            let ([a, _], (strip, _)) = at
+                .iter()
+                .find_map(|(f, at)| Some((at, found.get(f).filter(|_| at.contains(&x))?)))?;
+            Some(if *a == x { &strip.a } else { &strip.b })
+        };
+        if at.len() > 1
+            && let (Some(a), Some(b)) = (rail(low), rail(high))
+            && let Some(p) = point_at(&a.points, a.length * 0.5)
+        {
+            round |= CURLED * b.nearest(p, false).1 < high - low;
+        }
         for (f, [a, b]) in at {
             let place = |x: f64| 2.0 * (x - low) / (high - low).max(1.0e-9) - 1.0;
             let span = if round {
@@ -1561,12 +1849,14 @@ fn side_by_side(mesh: &Mesh, found: &BTreeMap<u32, (Strip, Cut)>) -> BTreeMap<u3
                     a: -1.0,
                     b: 1.0,
                     width: width(f),
+                    first: f,
                 }
             } else {
                 Span {
                     a: place(a),
                     b: place(b),
                     width: high - low,
+                    first: *first,
                 }
             };
             out.insert(f, span);
@@ -1591,14 +1881,31 @@ fn runs_smoothly(mesh: &Mesh, e: usize, f: u32, g: u32) -> bool {
 
 /// Whether two faces, given by their vertices, have one normal at `p`, which is on both.
 fn one_normal(mesh: &Mesh, p: Vec3, f: &BTreeSet<u32>, g: &BTreeSet<u32>) -> bool {
-    let normal = |own: &BTreeSet<u32>| {
-        let at = own
-            .iter()
-            .filter_map(|v| Some((mesh.positions.get(*v as usize)?.dist(p), *v)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))?;
-        mesh.normals.get(at.1 as usize)?.normalized()
-    };
+    let normal = |own: &BTreeSet<u32>| normal_at(mesh, p, own.iter().copied());
     matches!((normal(f), normal(g)), (Some(m), Some(n)) if m.dot(n) > SMOOTH)
+}
+
+/// The normal at the one of the vertices `own` nearest to `p`.
+fn normal_at(mesh: &Mesh, p: Vec3, own: impl Iterator<Item = u32>) -> Option<Vec3> {
+    let (_, v) = own
+        .filter_map(|v| Some((mesh.positions.get(v as usize)?.dist(p), v)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    mesh.normals.get(v as usize)?.normalized()
+}
+
+/// Whether the two faces that share edge `e` meet on it as sharply as at a toe ([`AS_A_TOE`]).
+fn as_a_toe(mesh: &Mesh, e: usize) -> bool {
+    let (Some(&[f, g]), Some(points)) =
+        (mesh.edge_faces.get(e).map(Vec::as_slice), mesh.edges.get(e))
+    else {
+        return false;
+    };
+    let normal = |face: u32| {
+        let own = mesh.triangles.iter().zip(&mesh.tri_face);
+        let own = own.filter(|(_, of)| **of == face).flat_map(|(t, _)| *t);
+        normal_at(mesh, *points.get(points.len() / 2)?, own)
+    };
+    matches!((normal(f), normal(g)), (Some(m), Some(n)) if m.dot(n) < AS_A_TOE)
 }
 
 /// The mean normal of face `face`, and whether the face is flat.

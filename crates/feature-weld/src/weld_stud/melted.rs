@@ -14,15 +14,47 @@ use super::{Result, StudCollar, StudRefusal, bad, collar_body, collar_profile, l
 use crate::weld::Under;
 use crate::weld_repeat;
 use crate::weld_rolled::dot;
-use crate::weld_seam::{add, scale, sub};
+use crate::weld_seam::{add, len, scale, sub};
 
 /// The foot of a stud or a weld-on part.
 #[derive(Clone, Copy)]
 pub(super) enum Shape<'a> {
     /// Round, of this diameter, with a hole this wide in its middle (0: none).
     Round { diameter: f64, bore: f64 },
-    /// With straight sides, their corners sharp or rounded.
-    Straight(&'a FootOutline),
+    /// With straight sides, their corners sharp or rounded, and which of its sides have no ring: a tab's, where it bends up.
+    Straight(&'a FootOutline, &'a [bool]),
+    /// Between two straight sides, its ends round. Only spots are melted under it, and nothing is built outside it.
+    Oval(Oval),
+}
+
+/// A foot with two straight sides across from each other and between them arcs about its middle: a nut's oval flange.
+#[derive(Clone, Copy)]
+pub(super) struct Oval {
+    pub middle: [f64; 3],
+    /// From the middle square to a straight side, and from there along that side to its end.
+    pub out: [f64; 3],
+    pub along: [f64; 3],
+}
+
+impl Oval {
+    /// The foot that side `first` of `sides` belongs to, `arcs` each by its two ends and its middle; `None` for any other shape.
+    pub(super) fn read(sides: &[[[f64; 3]; 2]], arcs: &[([[f64; 3]; 2], [f64; 3])], first: usize, tol: f64) -> Option<Self> {
+        let near = |p: [f64; 3], q: [f64; 3]| len(sub(p, q)) <= tol;
+        let [from, to] = *sides.get(first)?;
+        // the arcs at both its ends turn about one middle, and across it lies another such side
+        let about = |end: [f64; 3]| arcs.iter().find(|(ends, _)| ends.iter().any(|p| near(*p, end))).map(|(_, about)| *about);
+        let middle = about(from).filter(|middle| about(to).is_some_and(|other| near(*middle, other)))?;
+        let [a, b] = [from, to].map(|p| sub(scale(middle, 2.0), p));
+        let across = sides.iter().any(|[p, q]| (near(*p, a) && near(*q, b)) || (near(*p, b) && near(*q, a)));
+        let half = scale(add(from, to), 0.5);
+        let oval = Self { middle, out: sub(half, middle), along: sub(to, half) };
+        (across && len(oval.out) > tol).then_some(oval)
+    }
+
+    /// Its four corners, with its middle at `at`.
+    pub(super) fn corners(&self, at: [f64; 3]) -> [[f64; 3]; 4] {
+        [[1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0]].map(|[x, y]| add(at, add(scale(self.out, x), scale(self.along, y))))
+    }
 }
 
 impl Shape<'_> {
@@ -30,7 +62,8 @@ impl Shape<'_> {
     pub(super) fn diameter(self) -> f64 {
         match self {
             Self::Round { diameter, .. } => diameter,
-            Self::Straight(outline) => 2.0 * outline.outer,
+            Self::Straight(outline, _) => 2.0 * outline.outer,
+            Self::Oval(oval) => 2.0 * len(add(oval.out, oval.along)),
         }
     }
 
@@ -38,7 +71,8 @@ impl Shape<'_> {
     pub(super) fn inner(self) -> f64 {
         match self {
             Self::Round { diameter, .. } => diameter / 2.0,
-            Self::Straight(outline) => outline.inner,
+            Self::Straight(outline, _) => outline.inner,
+            Self::Oval(oval) => len(oval.out),
         }
     }
 }
@@ -74,10 +108,12 @@ impl FootWeld<'_> {
         }
         match self.shape {
             Shape::Round { diameter, bore } => sizes.extend([diameter, bore]),
-            Shape::Straight(outline) => {
+            Shape::Straight(outline, bare) => {
                 sizes.extend(outline.corners.iter().flat_map(|p| [u, v].map(|way| dot(sub(*p, self.at), way))));
                 sizes.extend(&outline.rounds);
+                sizes.extend(bare.iter().map(|bare| f64::from(u8::from(*bare))));
             }
+            Shape::Oval(_) => sizes.extend([self.shape.diameter(), self.shape.inner(), 0.0]),
         }
         let melted = self.melted()?;
         let body = weld_repeat::body("weld-on foot", &sizes, &weld_repeat::frame([u, v, a], self.at), || one(self.pieces()?))?;
@@ -88,7 +124,7 @@ impl FootWeld<'_> {
     fn inside(&self) -> f64 {
         match self.shape {
             Shape::Round { bore, .. } => self.hole.max(bore / 2.0),
-            Shape::Straight(_) => self.hole,
+            Shape::Straight(..) | Shape::Oval(_) => self.hole,
         }
     }
 
@@ -112,7 +148,8 @@ impl FootWeld<'_> {
                 let [down, up] = self.halves(thick);
                 let area = match self.shape {
                     Shape::Round { diameter, .. } => PI * diameter * diameter / 4.0,
-                    Shape::Straight(outline) => outline.area,
+                    Shape::Straight(outline, _) => outline.area,
+                    Shape::Oval(_) => return Err(StudRefusal::FootShape),
                 };
                 (area - PI * self.inside() * self.inside()) * (down + up)
             }
@@ -135,11 +172,11 @@ impl FootWeld<'_> {
             (Shape::Round { diameter, .. }, Some(collar)) => {
                 pieces.push(collar_body(self.at, [a, u], [diameter / 2.0, collar.outer / 2.0, collar.height], 0.0)?);
             }
-            (Shape::Straight(outline), Some(collar)) => pieces.push(along(outline, collar)?),
-            (_, None) => {}
+            // (after the layer: the runs of a ring that is open lie apart until it joins them)
+            (Shape::Straight(..) | Shape::Oval(_), Some(_)) | (_, None) => {}
         }
         match (self.under, self.shape) {
-            (Some(Under::Layer(thick)), Shape::Straight(outline)) => pieces.push(self.slab(outline, self.halves(thick))?),
+            (Some(Under::Layer(thick)), Shape::Straight(outline, _)) => pieces.push(self.slab(outline, self.halves(thick))?),
             (Some(Under::Spots(spots)), _) => {
                 let [circle, across] = self.spots(spots.circle, spots.size[0])?;
                 if apart_round(circle, spots.count) <= across {
@@ -150,6 +187,9 @@ impl FootWeld<'_> {
                 }
             }
             _ => {}
+        }
+        if let (Shape::Straight(outline, bare), Some(collar)) = (self.shape, self.collar) {
+            pieces.extend(along(outline, bare, collar)?);
         }
         Ok(pieces)
     }
@@ -200,8 +240,8 @@ fn sides(outline: &FootOutline) -> Result<Vec<FootSide>> {
 
 /// The ring along the sides of `outline` and round its corners: its section drawn along each side and turned round each
 /// corner, or about the middle of the arc that rounds it, the pieces' ends taken off and the rest sewn into one body (as a
-/// bead round a foot with corners is).
-fn along(outline: &FootOutline, collar: StudCollar) -> Result<Body> {
+/// bead round a foot with corners is). A side that is `bare` has none: each run of the others is a body with flat ends.
+fn along(outline: &FootOutline, bare: &[bool], collar: StudCollar) -> Result<Vec<Body>> {
     let a = outline.up;
     let (wide, height) = (collar.outer / 2.0 - outline.outer, collar.height);
     let section = |at: [f64; 3], out: [f64; 3]| -> Result<Vec<Curve>> {
@@ -211,27 +251,52 @@ fn along(outline: &FootOutline, collar: StudCollar) -> Result<Body> {
         profile.push(line(p(0.0, height), p(0.0, 0.0)));
         Ok(profile)
     };
-    // a piece without its two ends, the flat faces across the way the ring runs there
-    let open = |piece: Body, ways: [[f64; 3]; 2]| -> Result<Body> {
+    // a piece without those of its ends, the flat faces across the way the ring runs there, that look `ways`
+    let open = |piece: Body, ways: &[[f64; 3]]| -> Result<Body> {
+        if ways.is_empty() {
+            return Ok(piece);
+        }
         let mut ends = Vec::new();
         for face in 0..piece.face_count() {
             if let Some(n) = piece.face_plane_normal(face)?
-                && ways.iter().any(|way| dot(n.value, *way).abs() > 1.0 - 1e-9)
+                && ways.iter().any(|way| dot(n.value, *way) > 1.0 - 1e-9)
             {
                 ends.push(face);
             }
         }
-        if ends.len() == 2 { Ok(remove_faces(&piece, &ends)?) } else { bad("a ring whose section makes no ring round this foot") }
+        if ends.len() == ways.len() { Ok(remove_faces(&piece, &ends)?) } else { bad("a ring whose section makes no ring round this foot") }
     };
     let sides = sides(outline)?;
-    let mut skins = Vec::with_capacity(2 * sides.len());
-    for (i, side) in sides.iter().enumerate() {
+    let has = |i: usize| !bare.get(i % sides.len()).copied().unwrap_or(false);
+    // (round once, from the side after a bare one, so that no run is cut where the list begins)
+    let first = (0..sides.len()).find(|i| !has(*i)).map_or(0, |i| i + 1);
+    let mut runs = Vec::new();
+    let mut skins: Vec<Body> = Vec::new();
+    for i in (first..first + sides.len()).map(|i| i % sides.len()).filter(|i| has(*i)) {
+        let side = &sides[i];
+        let [before, after] = [has(i + sides.len() - 1), has(i + 1)];
         let next = sides[(i + 1) % sides.len()].along;
         let [from, to] = side.ends;
         let straight = profiles::extrude_curves(&section(from, side.out)?, side.along, side.length, true)?;
-        skins.push(open(straight, [side.along; 2])?);
-        let corner = profiles::revolve_curves(&section(to, side.out)?, side.about, a, side.turn, true, None)?;
-        skins.push(open(corner, [side.along, next])?);
+        let joined: Vec<_> = [(before, scale(side.along, -1.0)), (after, side.along)].into_iter().filter(|(on, _)| *on).map(|(_, way)| way).collect();
+        skins.push(open(straight, &joined)?);
+        if after {
+            let corner = profiles::revolve_curves(&section(to, side.out)?, side.about, a, side.turn, true, None)?;
+            skins.push(open(corner, &[scale(side.along, -1.0), next])?);
+        } else {
+            runs.push(sewn(&std::mem::take(&mut skins))?);
+        }
+    }
+    if !skins.is_empty() {
+        runs.push(sewn(&skins)?);
+    }
+    Ok(runs)
+}
+
+/// The pieces of a ring or of a run of one as one closed body.
+fn sewn(skins: &[Body]) -> Result<Body> {
+    if let [whole] = skins {
+        return Ok(whole.clone());
     }
     let ring = stitch(&skins.iter().collect::<Vec<_>>(), 0.0)?;
     if ring.open_edge_count()? == 0 { Ok(ring) } else { bad("a ring that does not close round the foot") }

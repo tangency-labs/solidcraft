@@ -796,6 +796,55 @@ fn a_spot_in_each_place_of_a_component_goes_with_its_sketch_point_w969i() {
     }
 }
 
+/// A spot clicked on the sheet's face exactly at a sketch's point: the design is saved and opens again, and the spot still
+/// goes with the point, dragged from x 60 to x 70.
+#[test]
+fn a_spot_clicked_on_a_face_at_a_sketch_point_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("spot.sc");
+    let mut s = Session::default();
+    for (name, z) in [("Low", -2), ("Top", -1)] {
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 1, "corner": [0, 0, z], "operation": "new", "body_name": name}));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.point", json!({"point": [60, 20], "id": "spot"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let at = [60.0, 20.0, 0.0];
+    let index = s.world_state().unwrap().body("Top").unwrap().body.face_within(at.into(), 1e-6).unwrap().unwrap();
+    let pick = json!([{"body": "Top", "index": index, "face": at}]);
+    run(&mut s, "weld.create", json!({"weld_type": "spot", "size": {"d": 5}, "picks": {"point": pick}}));
+    run(&mut s, "file.save", json!({"path": file.to_str().unwrap()}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": file.to_str().unwrap()}));
+    let pick = &s.doc.welds[0].settings.picks["point"][0];
+    let tie = pick.from_edges.as_ref().and_then(|from| from.sketch.clone()).unwrap_or_else(|| panic!("{pick:?}"));
+    run(&mut s, "sketch.edit", json!({"sketch": tie.sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": "spot", "from": [60, 20], "to": [70, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let at = s.weld_to_edit(s.doc.welds[0].id).unwrap().0.picks["point"][0].face.unwrap();
+    assert!((at[0] - 70.0).abs() < 1e-3 && (at[1] - 20.0).abs() < 1e-3, "{at:?}");
+}
+
+/// ST21: a stud's weld picks its plate a little beside the stud. Another sketch point just there is not the stud's: its pick is not tied to it.
+#[test]
+fn a_stud_is_not_tied_to_a_sketch_point_beside_it_st21() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 100, "height": 10, "corner": [-100, -50, -10], "body_name": "Plate"}));
+    let stud = json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[10, 5, 0]], "layout": "single"});
+    run(&mut s, "weld.part.place", stud.clone());
+    let beside = s.doc.welds[0].settings.picks["area"][0].face.unwrap();
+    assert!(cad_geom::det::hypot(beside[0] - 10.0, beside[1] - 5.0) > 1.0, "{beside:?}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.welds.is_empty());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.point", json!({"point": [beside[0], beside[1]], "id": "other"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "weld.part.place", stud);
+    let pick = &s.doc.welds[0].settings.picks["area"][0];
+    assert_eq!(pick.face, Some(beside));
+    assert!(pick.from_edges.as_ref().is_none_or(|from| from.sketch.is_none()), "{pick:?}");
+}
+
 /// Plate and stem at y = 100 mirrored about y = 0: the bead in front of the stem's face at y = 96
 /// comes out behind its copy's face at y = -96, between that and the plate's edge.
 #[test]

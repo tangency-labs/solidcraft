@@ -584,7 +584,34 @@ fn a_weld_on_part_is_named_in_the_tail_and_the_lists_w908() {
     assert_eq!(symbol.tail.as_deref(), Some("783/M8 ISO 13918/C"));
     assert_eq!((stud.kind_id(), stud.kind_name("Stud")), ("stud", "Stud M8".to_owned()));
     assert_eq!(stud.told_of_part("Stud 2 leans: the collar"), "Stud 2 leans: the collar");
-    assert_eq!(of(OnPartWhat::Tab, "", "784", Outside::Usual).told_of_part("a stud"), "an earth tab");
+    let tab = of(OnPartWhat::Tab, "6.3", "786", Outside::Usual);
+    assert_eq!(tab.told_of_part("a stud"), "an earth tab");
+    let symbol = tab.symbol().unwrap();
+    let side = symbol.arrow_side.as_ref().unwrap();
+    assert_eq!((side.kind, side.size), (Kind::Stud, None), "a tab has no diameter");
+    assert_eq!(symbol.tail.as_deref(), Some("786/earth tab 6.3/C"));
+}
+
+/// A boss arc welded round its foot has a fillet's sign with its leg, all round, in a row of them too; by stud welding (786) it keeps the
+/// stud's.
+#[test]
+fn a_weld_on_part_arc_welded_round_its_foot_has_a_fillet_s_sign() {
+    use crate::weld::{OnPart, OnPartWhat, Outside, WeldSettings};
+    let of = |process: &str| WeldSettings {
+        weld_type: "stud".into(),
+        size: [("d".to_owned(), 25.0)].into(),
+        process: Some(process.into()),
+        spots_grouped: true,
+        on_part: Some(OnPart { what: OnPartWhat::Stud, name: "M8 25x25".into(), outside: Outside::Ring([3.75; 2]), under: None }),
+        ..WeldSettings::default()
+    };
+    let symbol = of("135").symbol().unwrap();
+    let side = symbol.arrow_side.as_ref().unwrap();
+    assert_eq!((side.kind, side.size, symbol.all_round), (Kind::Fillet, Some(Size::Leg(3.75)), true));
+    assert!(side.intermittent.is_none() && side.contour.is_none());
+    let symbol = of("786").symbol().unwrap();
+    let side = symbol.arrow_side.as_ref().unwrap();
+    assert_eq!((side.kind, side.size), (Kind::Stud, Some(Size::Nominal(25.0))));
 }
 
 #[test]

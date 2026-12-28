@@ -184,8 +184,7 @@ impl WeldSpans {
 }
 /// One length of a weld's intermittent row set on its own (6d), named by its number in the row
 /// (1: the first from the weld's start). What it leaves unset follows the row; an edit whose
-/// length the row no longer has is kept and told, not built. Of a weld that is not intermittent, a piece
-/// of its path left out ([`WeldSettings::pieces_left_out`]).
+/// length the row no longer has is kept and told, not built.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WeldSection {
@@ -383,10 +382,10 @@ impl FromEdges {
             _ => false,
         };
         // (a tack on a sketch alone goes with no part)
-        let sketch = self.sketch.as_ref().is_none_or(|s| point && named(&s.point) && s.at.iter().all(measured));
+        let sketch = self.sketch.as_ref().is_none_or(|s| (face || point) && named(&s.point) && s.at.iter().all(measured));
         edges
             && sketch
-            && (self.part.is_some() == point || self.sketch.is_some())
+            && (self.part.is_some() == point || (point && self.sketch.is_some()))
             && self.edges.iter().chain(&self.part).chain(&self.on).chain(&self.beside).all(named)
             && self.round.len() <= 2
             && self.round.iter().all(|c| named(&c.edge) && c.axis.iter().flatten().all(measured))
@@ -738,8 +737,8 @@ pub struct WeldSettings {
     /// build, never saved.
     #[serde(skip)]
     pub other_extent: Option<[f64; 2]>,
-    /// Lengths of the intermittent row (`spans`) set on their own or left out (6d); without a row, the
-    /// pieces of the path left out ([`WeldSettings::pieces_left_out`]). Left out of the file when empty.
+    /// Lengths of the intermittent row (`spans`) set on their own or left out (6d). Left out of the
+    /// file when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<WeldSection>,
     /// The depths of a partial penetration butt weld between plates at places along its joint, in order from
@@ -964,14 +963,6 @@ impl WeldSettings {
     /// where that side is continuous.
     pub fn spans_of(&self, other: bool) -> Option<&WeldSpans> {
         self.other_row().filter(|_| other).unwrap_or(self.spans.as_ref())
-    }
-
-    /// Whether the weld leaves out pieces of its path (W33): a fillet, butt, edge or seam weld that is not
-    /// intermittent and has `sections`, each a flat or a bend of the path that is not welded, by its
-    /// number from the path's start.
-    pub fn pieces_left_out(&self) -> bool {
-        matches!(self.weld_type.as_str(), "fillet" | "butt" | "edge" | "seam")
-            && self.sections.iter().any(|section| section.skip && self.spans_of(section.other_side).is_none())
     }
 
     /// A weld on both sides whose other side is a weld of its own (`other_side`), as two one-sided
@@ -1199,7 +1190,7 @@ impl WeldSettings {
     /// starts, not on one laid in lengths or From/To (ISO 2553:2019 4.5.2 a, 4.5.3). `all_around`
     /// still says which way those run.
     pub(crate) fn circled(&self) -> bool {
-        self.all_around && self.spans.is_none() && self.spans_of(true).is_none() && self.extent.is_none() && !self.pieces_left_out()
+        self.all_around && self.spans.is_none() && self.spans_of(true).is_none() && self.extent.is_none()
     }
 
     /// How long the weld is along its joint where that is one length and not all of it: its From/To's,
@@ -1273,6 +1264,11 @@ impl WeldSettings {
         let resistance = self.process.as_deref().is_none_or(|p| p.starts_with('2'));
         // (a nut or a screw on its projections is joined by spots, whatever they are saved as: W207)
         let on_spots = self.on_part.as_ref().is_some_and(|part| part.what.on_spots());
+        // (a boss or a plate arc welded round its foot has a fillet there, its leg the ring's)
+        let arc_leg = self.on_part.as_ref().and_then(|part| match part.outside {
+            Outside::Ring([leg, _]) if self.process.as_deref().is_some_and(|p| p.starts_with('1')) => Some(leg),
+            _ => None,
+        });
         // a groove welded from both sides carries its single shape on each side
         let (kind, double) = match (self.weld_type.as_str(), self.groove.as_str()) {
             ("fillet", _) => (Kind::Fillet, false),
@@ -1295,12 +1291,15 @@ impl WeldSettings {
             ("stud", _) if on_spots => (if resistance { Kind::ResistanceSpot } else { Kind::Spot }, false),
             ("spot", _) => (if resistance { Kind::ResistanceSpot } else { Kind::Spot }, false),
             ("seam", _) => (if resistance { Kind::ResistanceSeam } else { Kind::Seam }, false),
+            ("stud", _) if arc_leg.is_some() => (Kind::Fillet, false),
             ("stud", _) => (Kind::Stud, false),
             ("surfacing", _) => (Kind::Surfacing, false),
             _ => return Err(Invalid("unsupported weld type or groove shape")),
         };
         let butt = self.weld_type == "butt";
-        let size = if kind == Kind::Fillet {
+        let size = if let Some(leg) = arc_leg {
+            Some(Size::Leg(leg))
+        } else if kind == Kind::Fillet {
             let equal = self.size.get(if self.size_by_leg { "z" } else { "a" }).copied();
             if self.size.contains_key("z1") || self.size.contains_key("z2") {
                 // a leg left out takes the equal size, as a leg
@@ -1338,6 +1337,8 @@ impl WeldSettings {
                 "spot" if crate::weld_projected::long(self) => "",
                 // (a nut's thread is in the tail: its foot is no spot's diameter)
                 "stud" if on_spots => "",
+                // (nor has a tab a diameter: `d` is the circle round its foot, and its size is in the tail)
+                "stud" if self.on_part.as_ref().is_some_and(|part| part.what == OnPartWhat::Tab) => "",
                 "spot" | "stud" => "d",
                 "seam" => "w",
                 "surfacing" => "t",
@@ -1350,6 +1351,7 @@ impl WeldSettings {
         // 5.7, 5.9); spots and studs in series are counted, not laid in lengths (5.8, 5.11)
         let spans = self.spans.as_ref().filter(|s| {
             !matches!(kind, Kind::Spot | Kind::ResistanceSpot | Kind::Stud | Kind::Surfacing)
+                && arc_leg.is_none()
                 && (2..=10000).contains(&s.count)
                 && dimension(s.length_mm)
                 && dimension(s.pitch_mm)
@@ -1367,7 +1369,7 @@ impl WeldSettings {
             // a fillet's, a groove's, an edge weld's or a plug's. ISO 2553 gives a weld face one
             // contour: halves of different shapes show none
             contour: match self.face.as_str() {
-                _ if !(kind == Kind::Fillet || butt || matches!(kind, Kind::Edge | Kind::Plug)) => None,
+                _ if arc_leg.is_some() || !(kind == Kind::Fillet || butt || matches!(kind, Kind::Edge | Kind::Plug)) => None,
                 _ if self.halves_differ() => None,
                 // ISO 2553:2019 Table 3 No. 4, over a fillet's or a groove's face, or an edge weld's
                 // on a mitre
@@ -1447,7 +1449,8 @@ impl WeldSettings {
             (Some(side), backing)
         };
         let tail = self.symbol_tail(order.map(str::to_owned).or_else(|| crate::weld_projected::note(self, mm_per_unit)));
-        let mut symbol = Weld { arrow_side, other_side, all_round: self.circled(), field: self.field_weld, tail };
+        let all_round = self.circled() || arc_leg.is_some();
+        let mut symbol = Weld { arrow_side, other_side, all_round, field: self.field_weld, tail };
         // a floating groove has no plates drawn to read its gap and angle from
         if let Some(dims) = self.float_groove() {
             symbol.mark_groove(Some(dims.gap), [dims.included, None]);
@@ -1746,15 +1749,9 @@ impl WeldSettings {
         if self.extent.is_some_and(|[from, length]| !(from.is_finite() && (0.0..=MAX_DIMENSION_MM).contains(&from) && dimension(length))) {
             return Err("a weld's From/To is a start of 0 or more and a positive length, finite".into());
         }
-        // (a tack's or a spot's are the tacks or spots left out, pg2-4; without spans the pieces of the
-        // path left out, W33: nothing else is set on one)
-        let has_pieces = matches!(self.weld_type.as_str(), "fillet" | "butt" | "edge" | "seam") && self.path.is_none();
-        let piece =
-            |e: &WeldSection| has_pieces && *e == WeldSection { number: e.number, other_side: e.other_side, skip: true, ..WeldSection::default() };
-        if self.sections.iter().any(|section| self.spans_of(section.other_side).is_none() && !piece(section))
-            && !matches!(self.weld_type.as_str(), "tack" | "spot")
-        {
-            return Err("sections are lengths of an intermittent weld: give it spans; without spans each is a piece of the path (a flat or a bend) of a fillet, butt, edge or seam weld on parts, left out with skip alone".into());
+        // (a tack's or a spot's are the tacks or spots left out, pg2-4)
+        if self.sections.iter().any(|section| self.spans_of(section.other_side).is_none()) && !matches!(self.weld_type.as_str(), "tack" | "spot") {
+            return Err("sections are lengths of an intermittent weld: give it spans".into());
         }
         for (k, section) in self.sections.iter().enumerate() {
             let shapes = [section.ends.as_deref(), section.last_end.as_deref()];

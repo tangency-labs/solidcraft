@@ -1,8 +1,8 @@
 {
   "en": {
     "prefs.process_textures": "Show process texture on weld beads",
-    "prefs.process_textures_help": "Ripples and colours of each weld's process, drawn on its bead. The shape stays the same.",
-    "prefs.weld_bead_colour": "Standard weld bead colour",
+    "prefs.process_textures_help": "Ripples and colors of each weld's process, drawn on its bead. The shape stays the same.",
+    "prefs.weld_bead_colour": "Standard weld bead color",
     "ui.weld.process.114": "114 · Self-shielded flux-cored",
     "ui.weld.process.24": "24 · Flash",
     "ui.weld.process.25": "25 · Resistance butt",
@@ -96,5 +96,9 @@
     "ui.weld.process.71": "71 · 铝热焊",
     "ui.weld.process.72": "72 · 电渣焊",
     "ui.weld.process.group.other": "其他"
+  },
+  "en-GB": {
+    "prefs.process_textures_help": "Ripples and colours of each weld's process, drawn on its bead. The shape stays the same.",
+    "prefs.weld_bead_colour": "Standard weld bead colour"
   }
 }

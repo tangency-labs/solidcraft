@@ -10,6 +10,7 @@ use super::{
     Picked, PlateRead, TOUCH, Up, WeldNotice, arr, arrow_up, dot, faces_beside, from_axis, on_face, opens_to_a_side, read_plate, vscale, vunit,
 };
 use crate::weld_groove::WeldNote;
+use crate::weld_mitre::{flat_side_longer, square_beside};
 
 /// Told of the other side alone where the two parts have none at one level ([`opposite`], [`round_opposite`]).
 const NO_LEVEL_BACK: &str =
@@ -333,13 +334,22 @@ fn touching(bodies: [&Body; 2], groove: &[Picked], pair: [usize; 2], sides: [Pla
     if other_side && dot(n, m) > ALIKE && (named(0, oa) || named(1, ob)) {
         return across(bodies, [ga, gb], n, sides);
     }
-    if dot(n, m) > -ALIKE {
+    // (a thick bar's mitre, longer across its top than up its corner: the bars' outer sides, larger than their tops, look round
+    // that corner, which no butt joint's do; it is welded on the top and below, as a flat bar's is, FT11)
+    let square = || {
+        let beside = faces_beside(bodies[0], &[ga]).into_iter().filter(|&f| square_beside(bodies[0], ga, f));
+        let upper = |n: &[f64; 3]| [2, 0, 1].into_iter().map(|k| n[k]).find(|v| v.abs() > 0.1).is_some_and(|v| v > 0.0);
+        beside.filter_map(|f| normal(bodies[0], f)).find(upper)
+    };
+    let top = if dot(n, m).abs() <= ALIKE && flat_side_longer(bodies[0], ga) { square() } else { None };
+    if dot(n, m) > -ALIKE && top.is_none() {
         return (sides, None);
     }
     let up = match (named(0, oa), named(1, ob)) {
         (true, true) => return (sides, None),
         (true, false) => n,
         (false, true) => m,
+        (false, false) if top.is_some() => top.unwrap_or(n),
         // (neither clicked: the upper one)
         (false, false) => match [2, 0, 1].into_iter().find(|&k| n[k].abs() > 0.1) {
             Some(k) if n[k] < 0.0 => m,

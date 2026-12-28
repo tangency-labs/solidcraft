@@ -77,7 +77,7 @@ mod floors;
 mod held;
 mod standing;
 
-pub(crate) use floors::floors_under;
+pub(crate) use floors::{floors_under, open_beside};
 pub(crate) use standing::{inner_point, open_room, opening, walled_by};
 
 pub use curved::{CurvedOpening, openings as curved_openings};
