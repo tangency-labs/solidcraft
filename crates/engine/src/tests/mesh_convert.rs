@@ -1673,7 +1673,7 @@ fn parts_stand_where_they_did_whatever_names_an_edit_gives_them() {
                 assert_no_errors(s);
                 let world = s.world_state().unwrap();
                 let state = s.model.state();
-            let parts = state.bodies.iter().filter(|b| b.feature == id).map(|b| &b.name);
+                let parts = state.bodies.iter().filter(|b| b.feature == id).map(|b| &b.name);
                 let low = |name: &String| world.bodies.iter().find(|b| b.definition_name() == *name).unwrap().mesh().bounds().min.x.round();
                 assert_eq!(parts.map(low).collect::<Vec<_>>(), [7., 130., 67.], "{names}, suppressed {suppressed}: {:?}", body_names(s));
             }
