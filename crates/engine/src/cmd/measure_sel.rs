@@ -12,6 +12,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
+use crate::cut_face::StandIns;
 use crate::params::bad;
 use crate::schema::inspect::{
     EnclosedArea, MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing,
@@ -683,7 +684,12 @@ pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>
 /// `inspect.measure` gives it (length, area, volume, radius…), its direction where it has one
 /// (a planar face's normal, a straight edge's direction) and, for an edge, whether it is a line,
 /// a circle, an arc or another curve.
-pub(super) fn resolve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
+pub(super) fn resolve(s: &Session, st: &std::sync::Arc<solidcraft_doc::ModelState>, sel: &Sel) -> Option<(Value, Option<Vec3>)> {
+    if matches!(sel, Sel::CutFace { .. }) {
+        let mut cuts = StandIns::new(st.clone());
+        let face = cuts.stand_in(s, sel.clone()).ok()?;
+        return resolve(s, &cuts.world(), &face);
+    }
     let item = describe(s, st, sel)?;
     let mut json = item.json;
     if matches!(sel, Sel::Edge { .. }) {
@@ -1065,6 +1071,26 @@ fn exact_closest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> std::re
     found.map_err(|e| e.to_string())
 }
 
+/// The farthest point of a whole B-rep body from a vertex, a construction point or a point cloud's
+/// point, on the body's exact edges and faces (#34560), from the first item to the second. `None`
+/// for any other pair, for a mesh body, whose triangles are its geometry, and where the kernel's
+/// search can't answer: the display mesh's farthest point stands then.
+fn exact_farthest(st: &solidcraft_doc::ModelState, a: &Item, b: &Item) -> Option<solidcraft_kernel::BodyDistance> {
+    let from = |p: Vec3, body: &str| {
+        solidcraft_kernel::point_farthest(p, &st.body(body)?.body).unwrap_or_else(|e| {
+            log::warn!("measure: the farthest point of '{body}' is read from its display mesh: {e}");
+            None
+        })
+    };
+    match (&a.exact, &b.exact) {
+        (Some(Exact::Point(p)), Some(Exact::Body { body })) => from(*p, body),
+        (Some(Exact::Body { body }), Some(Exact::Point(p))) => {
+            from(*p, body).map(|d| solidcraft_kernel::BodyDistance { from: d.to, to: d.from, ..d })
+        }
+        _ => None,
+    }
+}
+
 /// A forced failure of [`exact_closest`], for the measure tests: no geometry the tests can build
 /// makes the kernel's solve fail, so a test asks for it. Compiled only for tests.
 #[cfg(test)]
@@ -1196,10 +1222,15 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     }
     let st = s.world_state()?;
     let mut sels = Vec::new();
+    // A section's cut face is measured as the flat sheet it is.
+    let mut cuts = StandIns::new(st.clone());
     for value in list {
         let sel = match value.get("type").and_then(Value::as_str) {
             Some(kind @ ("face" | "edge")) => resolve_pick(&st, kind == "face", value).map_err(|e| bad(cmd, e))?,
-            _ => serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?,
+            _ => {
+                let sel = serde_json::from_value::<Sel>(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+                cuts.stand_in(s, sel).map_err(|e| bad(cmd, e))?
+            }
         };
         let duplicate = sels.iter().any(|x| match (x, &sel) {
             (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. })
@@ -1219,7 +1250,7 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, MEASURE_ITEM_COUNT));
     }
-    let world = s.world_state()?;
+    let world = cuts.world();
     let mut described = Vec::new();
     for x in &sels {
         // Nothing finds the exact distance from a spline or a conic to another item yet.
@@ -1323,7 +1354,22 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         // kernel's solve can't answer for face pairs, measurement fails; existing edge paths
         // retain their marked approximate result.
         match exact_closest(&world, a, b) {
-            Ok(Some(e)) => out.set_closest(e.distance, e.from, e.to),
+            Ok(Some(e)) => {
+                out.set_closest(e.distance, e.from, e.to);
+                // Two edges whose search stopped before it proved them no nearer (#42337), such as
+                // two that run side by side at one distance.
+                if e.unproved > 0.0 {
+                    out.closest_exact = Some(false);
+                    out.closest_note = Some(if e.unproved.is_finite() {
+                        format!(
+                            "approximate: the search along the edges stopped before it could prove this closest; the true distance is at most {:.3e} mm less",
+                            e.unproved
+                        )
+                    } else {
+                        "approximate: these edges' curves can't be searched to prove this closest".into()
+                    });
+                }
+            }
             Ok(None) => {}
             Err(e) => {
                 if matches!((&a.exact, &b.exact), (Some(Exact::Faces { .. }), Some(Exact::Faces { .. }))) {
@@ -1346,7 +1392,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             .filter(|(d, p, q, _)| d.is_finite() && p.is_finite() && q.is_finite())
         {
             out.set_closest(d, p, q);
-            if !exact {
+            if exact {
+                out.closest_exact = None;
+                out.closest_note = None;
+            } else {
                 out.closest_exact = Some(false);
                 out.closest_note = Some("approximate, from the display mesh".into());
             }
@@ -1406,7 +1455,12 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         let (far, max) = match off_datum {
             Some((d, p, q)) => (Some((p, q)), Some(d)),
             None if is_axis(0) || is_axis(1) => (None, None),
-            None => (far, max),
+            // A point is farthest from a B-rep body where the body's exact edges and faces are,
+            // not the vertices of its display mesh (#34560).
+            None => match exact_farthest(&world, a, b) {
+                Some(e) => (Some((e.from, e.to)), Some(e.distance)),
+                None => (far, max),
+            },
         };
         if let (Some((p, q)), Some(d)) = (far, max) {
             out.max = Some(d);
