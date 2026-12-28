@@ -4,6 +4,8 @@
 
 use solidcraft_ui_text::{Catalog, Locale};
 
+mod mesh_messages;
+
 /// A catalog's JSON, for the tests that read it (the catalogs' coverage and wording). The app
 /// reads every catalog but English from its table (`build.rs`, `numbered_tables`), embedded
 /// deflated and inflated when it is first read, so outside tests the JSON is left out of the
@@ -893,6 +895,9 @@ impl LocaleNames for Locale {
         if let Some(message) = shared_edge_note(self, text) {
             return message;
         }
+        if let Some(message) = mesh_messages::translate(self, text) {
+            return message;
+        }
         for id in [
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",
@@ -993,6 +998,7 @@ pub fn tr_engine_error(error: &str) -> String {
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
+        .or_else(|| mesh_messages::translate(locale, text))
     {
         return message;
     }
