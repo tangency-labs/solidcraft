@@ -4128,8 +4128,8 @@ fn move_within(distance: f64, allowed: f64) -> bool {
 ///   over the remaining ones;
 /// * an edge whose exact curve cannot be found or checked keeps its marched curve rather
 ///   than fail the shell: a grown copy refused, the intersection failing, the edge's
-///   trimmed curve not built, no line or conic through its three points, or the piece
-///   failing its validity check ([`exact_edge`]).
+///   trimmed curve not built, no line or conic through its three points, a conic that cannot
+///   be cut to the edge, or the piece failing its validity check ([`exact_edge`]).
 ///
 /// # Errors
 ///
@@ -4216,7 +4216,8 @@ pub fn make_edges_on_analytics_exact(
 /// The exact curve [`make_edges_on_analytics_exact`] gives the edge `e`, or `None` where it
 /// keeps its marched curve: the edge is outside the pass, or its exact curve cannot be
 /// found or checked (a grown copy refused, the intersection or the trimmed curve failing,
-/// no line or conic through its three points, the piece failing its validity check).
+/// no line or conic through its three points, a conic that cannot be cut to the edge, the
+/// piece failing its validity check).
 ///
 /// # Errors
 ///
@@ -4306,8 +4307,18 @@ fn exact_edge(
         ) => return Err(err),
         Ok(None) | Err(_) => return Ok(None),
     };
-    let Some(mut found) = exact_piece(k, &trimmed, &exact.curves_3d, tol, None)? else {
-        return Ok(None);
+    let mut found = match exact_piece(k, &trimmed, &exact.curves_3d, tol, None) {
+        Ok(Some(found)) => found,
+        Err(
+            err @ (SolidError::Unported { .. }
+            | SolidError::Cancelled { .. }
+            | SolidError::OutOfFuel { .. }
+            | SolidError::NotConverged { .. }),
+        ) => return Err(err),
+        // (solidcraft#42394) also where the conic cannot be cut to the edge: a plane that all but
+        // runs along a cylinder's axis meets it in an ellipse hundreds of metres long, whose angles
+        // don't resolve the ends of a short edge
+        Ok(None) | Err(_) => return Ok(None),
     };
     // The piece runs as the edge does (exact_piece may give it end to start).
     run_as(k, &mut found, &trimmed, OP_ANALYTICS_EXACT)?;
