@@ -249,7 +249,10 @@ fn fit_hint(old: &BTreeMap<String, Figures>, new: &BTreeMap<String, Figures>) ->
     }
     let moved: Vec<&String> = new
         .iter()
-        .filter(|(name, f)| solid(f) && old.get(*name).is_none_or(|o| !solid(o) || !same_opt(o.volume, f.volume) || !same_com(o.com, f.com) || !same_box(o.bbox, f.bbox)))
+        .filter(|(name, f)| {
+            solid(f)
+                && old.get(*name).is_none_or(|o| !solid(o) || !same_opt(o.volume, f.volume) || !same_com(o.com, f.com) || !same_box(o.bbox, f.bbox))
+        })
         .map(|(name, _)| name)
         .collect();
     let (n, call) = match moved.len() {
