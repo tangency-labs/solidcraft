@@ -12081,7 +12081,8 @@ mod tests {
         let (one, two) = (json!([10, 0, 5]), json!([20, 10, 5]));
         run(&mut s, "surface.offset", json!({"body": "L", "faces": [one, two], "distance": [2, 4], "body_name": "O", "name": "Off"}));
         let names = |s: &Session| s.doc.find_feature("Off").unwrap().param_names.clone();
-        run(&mut s, "parameters.rename", json!({"name": names(&s)[0], "new_name": "overall"}));
+        let first = names(&s)[0].clone();
+        run(&mut s, "parameters.rename", json!({"name": first, "new_name": "overall"}));
         let made = names(&s);
         assert_eq!(made[0], "overall");
         run(&mut s, "parameters.change", json!({"name": made[2], "expression": "overall * 2"}));
