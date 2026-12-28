@@ -2875,28 +2875,33 @@ mod tests {
 
     /// #42085: the line a rename leaves under the table, with its Undo button, fits the window:
     /// the window keeps its width, Undo shows its whole label and OK stays on a 1280x720 screen.
+    /// On a larger screen the line stays one row high instead of taking the height left below.
     #[test]
     fn a_rename_keeps_the_window_width_and_ok_on_a_small_screen() {
-        let mut h = crate::scenario::Harness::new();
-        h.app.home.open = false;
-        h.call("ui.resize", json!({"width": 1280, "height": 720}));
-        h.app.run("parameters.add", json!({"name": "Depth", "expression": "10 mm"})).unwrap();
-        h.app.start("parameters.change");
-        h.frames(30);
-        let bounds = || crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
-        let before = bounds();
-        h.run(&json!([{"click":{"handle":"param:name:Depth"},"double":true}, {"key":"A","cmd":true}, {"text":"y"}, {"key":"Enter"}])).unwrap();
-        h.frames(6);
-        assert!(h.app.session.doc.param("y").is_some(), "the rename ran");
-        let after = bounds();
-        assert!((after.width() - before.width()).abs() < 1.0, "the window keeps its width: {before:?} -> {after:?}");
-        assert!(after.right() <= 1280.0, "the window stays on screen: {after:?}");
-        let ok = crate::scenario::rect_of("dialog:ok").unwrap();
-        assert!(ok.right() <= 1280.0, "OK stays on screen: {ok:?}");
-        let undo = crate::scenario::rect_of("params:named_toast:undo").unwrap();
-        assert!(undo.right() <= after.right(), "Undo stays inside the window: {undo:?} in {after:?}");
-        let label = h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Undo" && !t.galley.elided));
-        assert!(label, "Undo shows its whole label");
+        for (width, height) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width": width, "height": height}));
+            h.app.run("parameters.add", json!({"name": "Depth", "expression": "10 mm"})).unwrap();
+            h.app.start("parameters.change");
+            h.frames(30);
+            let bounds = || crate::scenario::rect_of("dialog:header").unwrap().union(crate::scenario::rect_of("dialog:footer").unwrap());
+            let before = bounds();
+            h.run(&json!([{"click":{"handle":"param:name:Depth"},"double":true}, {"key":"A","cmd":true}, {"text":"y"}, {"key":"Enter"}])).unwrap();
+            h.frames(6);
+            assert!(h.app.session.doc.param("y").is_some(), "the rename ran at {width}x{height}");
+            let after = bounds();
+            assert!((after.width() - before.width()).abs() < 1.0, "the window keeps its width at {width}x{height}: {before:?} -> {after:?}");
+            assert!(after.right() <= width, "the window stays on screen: {after:?}");
+            let ok = crate::scenario::rect_of("dialog:ok").unwrap();
+            assert!(ok.right() <= width, "OK stays on screen: {ok:?}");
+            let undo = crate::scenario::rect_of("params:named_toast:undo").unwrap();
+            assert!(undo.right() <= after.right(), "Undo stays inside the window: {undo:?} in {after:?}");
+            let label = h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Undo" && !t.galley.elided));
+            assert!(label, "Undo shows its whole label at {width}x{height}");
+            let key = crate::scenario::rect_of("params:key:toggle").unwrap();
+            assert!(key.top() - undo.bottom() < 24.0, "the line is one row high at {width}x{height}: {undo:?}, {key:?}");
+        }
     }
 
     #[test]
