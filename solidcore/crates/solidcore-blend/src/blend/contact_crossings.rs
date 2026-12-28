@@ -379,48 +379,52 @@ fn crossings_and_roll(
                 .zip(before.iter().zip(contacts.iter()))
                 .enumerate()
             {
-                if was.face == now.face {
-                    continue;
-                }
-                if !side
-                    .seams
-                    .iter()
-                    .any(|(_, fs)| fs.contains(&was.face) && fs.contains(&now.face))
-                {
-                    return Ok((None, rolled));
-                }
-                // the crossing: the last parameter whose contact is still on the earlier face
-                let (mut lo, mut hi) = (tp, t);
-                for _ in 0..BISECTIONS {
-                    let mid = 0.5 * (lo + hi);
-                    let Some(at) = ball(b, mid)? else {
-                        return Ok((None, rolled));
-                    };
-                    let on = at.get(rail).map(|c| c.face);
-                    if on == Some(was.face) {
-                        lo = mid;
-                    } else {
-                        hi = mid;
+                // the contact may cross more than one face between two stations, each at a seam
+                let (mut from, mut start) = (was.face, tp);
+                for _ in 0..side.faces.len() {
+                    if from == now.face {
+                        break;
                     }
+                    // the crossing: the last parameter whose contact is still on that face, and
+                    // the face it is on next
+                    let (mut lo, mut hi, mut next) = (start, t, now.face);
+                    for _ in 0..BISECTIONS {
+                        let mid = 0.5 * (lo + hi);
+                        let Some(at) = ball(b, mid)? else {
+                            return Ok((None, rolled));
+                        };
+                        match at.get(rail).map(|c| c.face) {
+                            Some(on) if on != from => (hi, next) = (mid, on),
+                            _ => lo = mid,
+                        }
+                    }
+                    // a face holds a contact up to the tolerance past its edge: the crossing is
+                    // where the contact is on the seam
+                    let shared: Vec<EdgeId> = side
+                        .seams
+                        .iter()
+                        .filter(|(_, fs)| fs.contains(&from) && fs.contains(&next))
+                        .map(|&(g, _)| g)
+                        .collect();
+                    if shared.is_empty() {
+                        return Ok((None, rolled));
+                    }
+                    let left = hi;
+                    if let Some(on) = crossing_on_seam(k, b, &ball, rail, &shared, (start, t))? {
+                        (lo, hi) = (on, on);
+                    }
+                    // the seam's turn where the contact crosses it, not only where the tangency
+                    // test samples it: the two faces' normals at the last contact on the earlier
+                    // face, within the Join's budget
+                    if !seam_within_budget_at(k, b, &ball, lo, rail, from, next, budget_deg)? {
+                        return Ok((None, rolled));
+                    }
+                    out.push((0.5 * (lo + hi), from, next));
+                    (from, start) = (next, left);
                 }
-                // a face holds a contact up to the tolerance past its edge: the crossing is where
-                // the contact is on the seam
-                let shared: Vec<EdgeId> = side
-                    .seams
-                    .iter()
-                    .filter(|(_, fs)| fs.contains(&was.face) && fs.contains(&now.face))
-                    .map(|&(g, _)| g)
-                    .collect();
-                if let Some(on) = crossing_on_seam(k, b, &ball, rail, &shared, (tp, t))? {
-                    (lo, hi) = (on, on);
-                }
-                // the seam's turn where the contact crosses it, not only where the tangency
-                // test samples it: the two faces' normals at the last contact on the earlier
-                // face, within the Join's budget
-                if !seam_within_budget_at(k, b, &ball, lo, rail, was.face, now.face, budget_deg)? {
+                if from != now.face {
                     return Ok((None, rolled));
                 }
-                out.push((0.5 * (lo + hi), was.face, now.face));
             }
         }
         previous = Some((t, contacts));
