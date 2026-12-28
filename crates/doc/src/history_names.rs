@@ -1194,10 +1194,12 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
         least.unwrap_or(first)
     });
     let (mut aliases, mut synonyms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    // Earlier names are those of the face it is, or of pieces of it joined again. Pieces that each
-    // took part of the place of one and are one face now stay a part of it: others may be left.
+    // Earlier names are those of the face it is, of pieces of it joined again, or of a round whose
+    // name stays one of its own. Pieces that each took part of the place of one and are one face now
+    // stay a part of it: others may be left.
     let mut earlier: BTreeMap<String, bool> = BTreeMap::new();
-    for (named, alone) in names.iter().filter(|n| descends(&n.name, &name)).flat_map(|n| &n.earlier) {
+    let is_it = |n: &&Named| descends(&n.name, &name) || twins && twin_blends(&n.name, &name);
+    for (named, alone) in names.iter().filter(is_it).flat_map(|n| &n.earlier) {
         *earlier.entry(named.clone()).or_insert(true) &= *alone;
     }
     // The former name of the face whose name it takes, when only one face has it (see `FaceInfo::former`).
