@@ -1,5 +1,26 @@
 {
+  "ar": {
+    "ui.sheet_page.waiting_for_update": "بانتظار التحديث"
+  },
+  "de": {
+    "ui.sheet_page.waiting_for_update": "Wartet auf Aktualisierung"
+  },
   "en": {
     "ui.sheet_page.waiting_for_update": "Waiting for update"
+  },
+  "he": {
+    "ui.sheet_page.waiting_for_update": "ממתין לעדכון"
+  },
+  "ja": {
+    "ui.sheet_page.waiting_for_update": "更新待ち"
+  },
+  "ko": {
+    "ui.sheet_page.waiting_for_update": "업데이트 대기 중"
+  },
+  "vi": {
+    "ui.sheet_page.waiting_for_update": "Đang chờ cập nhật"
+  },
+  "zh": {
+    "ui.sheet_page.waiting_for_update": "等待更新"
   }
 }
