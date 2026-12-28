@@ -23,8 +23,8 @@
 //! the build's own joining makes them, with each line's ends, and the ones it does not make, with
 //! why. Every decision is made on
 //! the exact faces: the overlap is an exact region boolean, "is anything in between?" an exact
-//! ray, a rim's width the exact points of its edges against the wall (solidcore's
-//! `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
+//! ray. A rim is checked against its walls at edge points and, on a flat face, an interior point
+//! (solidcore's `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
 //! areas, projections) is
 //! solidcore's (through `solidcraft_kernel::midsurface`); this module chooses and
 //! sequences.
@@ -349,7 +349,7 @@ pub struct Leftover {
     pub face: usize,
     /// Why it is in no pair.
     pub reason: Reason,
-    /// For a rim: for the points of its edges, the sets of pairs (indices into
+    /// For a rim: for the points checked on it, the sets of pairs (indices into
     /// [`Analysis::pairs`]) whose walls hold them, each set once. The rim is covered when every
     /// set has a built pair: a rim two walls share is not covered by one of them alone.
     held_by: Vec<Vec<usize>>,
@@ -1814,7 +1814,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     for face in (0..n).filter(|f| !in_pair(*f)) {
         let flat = flats.get(face).and_then(Option::as_ref);
         let round = rounds.faces.get(face).and_then(Option::as_ref);
-        let (rim, held_by) = rim_of(body, &q, face, &pairs, tol)?;
+        let (rim, held_by) = rim_of(body, &q, face, flat, &pairs, tol)?;
         let near = nearest.get(face).copied().unwrap_or_default();
         let read = near != Nearest::default() || unchecked.get(face).is_some_and(Option::is_some);
         let reason = if !rim.is_empty() {
@@ -2127,9 +2127,9 @@ fn rivalries(pairs: &mut [Pair], tol: f64) -> Result<Vec<(usize, Vec<usize>)>> {
 }
 
 /// The pairs (indices) whose walls hold face `face`, when it borders them and every point of its
-/// edges lies in one of them: the face is no wider than those walls, their rim. With them, the
+/// edges we check, plus an interior point on a flat face, lies in one of them. With them, the
 /// distinct sets of those pairs that hold each point (see [`Leftover`]). Empty otherwise.
-fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
+fn rim_of(body: &Body, q: &Query, face: usize, flat: Option<&Flat>, pairs: &[Pair], tol: f64) -> Result<(Vec<usize>, Vec<Vec<usize>>)> {
     let none = || (Vec::new(), Vec::new());
     let edges = face_edges(q, face);
     let mut near: Vec<usize> = Vec::new();
@@ -2146,10 +2146,14 @@ fn rim_of(body: &Body, q: &Query, face: usize, pairs: &[Pair], tol: f64) -> Resu
         return Ok(none());
     }
     // The edges' exact points: their ends and seven between (an arc's bulge shows).
-    let Some(points) = edge_points(q, face) else { return Ok(none()) };
+    let Some(mut points) = edge_points(q, face) else { return Ok(none()) };
     if points.is_empty() {
         return Ok(none());
     }
+    // A tray's walls hold every edge of its floor, but leave the middle uncovered.
+    // Use an interior point verified on the exact trimmed face so a polyline scan
+    // cannot miss a thin curved rim (like a narrow tube end) and drop it.
+    points.extend(inside_point(body, q, face, flat, None, tol).filter(|&p| q.face_contains(face, vec3(p), tol)));
     let slack = tol * 100.0;
     // A freeform wall's material is read on its two faces by the kernel, all the points at once
     // first: a wall that holds them all is asked no more. A point it cannot read is not held;
@@ -4734,7 +4738,7 @@ fn join_flat(
         let runs_along = |i: usize| sheets_of.get(i).map_or(none, Vec::as_slice).iter().any(|n| !sides_of(*n).is_empty());
         // The pairs holding a face. A face in several (a skin split by the walls behind it): the
         // ones whose sheets run along the edge meet there, whatever the pairs' order; the others
-        // cover another part of the face. When none does, each is tried, and says so.
+        // cover another part of the face. When none does, keep all candidates for now.
         let owners = |f: &usize| -> Vec<usize> {
             let all = pairs_of.get(*f).cloned().unwrap_or_default();
             if all.len() < 2 {
@@ -4744,8 +4748,37 @@ fn join_flat(
             if along.is_empty() { all } else { along }
         };
         let (side_a, side_b) = (owners(fa), owners(fb));
+        // At an outside corner no sheet may reach the edge. If a face is shared (a divided
+        // tray's bottom), use the edges between the inside faces to tell which pairs meet,
+        // including across a single unpaired face (an internal round or chamfer) that borders
+        // both inside faces and neither outside face `fa` nor `fb`. Only drop a candidate when
+        // one of its pairs already has an inside-face mate across this edge.
+        let inside = |i: usize, face: &usize| pairs.get(i).filter(|p| p.is_flat())?.faces.into_iter().find(|f| f != face);
+        let meet_inside = |(a, b)| {
+            let (Some(x), Some(y)) = (inside(a, fa), inside(b, fb)) else { return false };
+            let Some(neighbours) = borders.get(x) else { return false };
+            if neighbours.contains(&y) {
+                return true;
+            }
+            neighbours.iter().any(|&bridge| {
+                bridge != *fa
+                    && bridge != *fb
+                    && pairs_of.get(bridge).is_some_and(Vec::is_empty)
+                    && borders.get(bridge).is_some_and(|nb| nb.contains(&y) && !nb.contains(fa) && !nb.contains(fb))
+            })
+        };
+        let candidates = side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib)));
+        let by_inside = on_edge.is_empty() && (side_a.len() > 1 || side_b.len() > 1);
+        let keep_candidate = |(ia, ib): (usize, usize)| {
+            if !by_inside || meet_inside((ia, ib)) {
+                return true;
+            }
+            let a_has_mate = side_b.iter().any(|&b| b != ia && meet_inside((ia, b)));
+            let b_has_mate = side_a.iter().any(|&a| a != ib && meet_inside((a, ib)));
+            !a_has_mate && !b_has_mate
+        };
         // The two pairs meeting, and whether only the pieces of a cut sheet do.
-        let mut meeting: Vec<(usize, usize, bool)> = side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib, false))).collect();
+        let mut meeting: Vec<(usize, usize, bool)> = candidates.filter(|&pair| keep_candidate(pair)).map(|(ia, ib)| (ia, ib, false)).collect();
         // A wall whose foot is another edge end for end (its other face starts and stops with it)
         // is no owner of this one, though it runs beside a piece of the floor cut here for it: a
         // wall thicker on one side, then on the other. Each such wall meets its pieces.
@@ -5242,7 +5275,7 @@ impl Completeness {
 /// Where each face of the analysed body went when `built` (pairs of `analysis`) are built.
 pub fn completeness(analysis: &Analysis, built: &[Pair]) -> Completeness {
     let built_index = |i: &usize| analysis.pairs.get(*i).is_some_and(|p| built.iter().any(|b| b.faces == p.faces));
-    // A rim is covered when every point of its edges lies in a built wall: a rim two walls share
+    // A rim is covered when every point checked lies in a built wall: a rim two walls share
     // (an L bracket's end) is not covered by one of them alone.
     let rim_covered = |l: &Leftover| !l.held_by.is_empty() && l.held_by.iter().all(|set| set.iter().any(built_index));
     let mut c = Completeness { faces: analysis.faces, ..Completeness::default() };
@@ -5268,7 +5301,11 @@ pub fn completeness(analysis: &Analysis, built: &[Pair]) -> Completeness {
             }
             Some(Reason::Rim { .. }) => c.reported.push((f, "the rim of a wall that was not built".to_string())),
             Some(Reason::NotPlanar) => c.reported.push((f, "curved, neither a plane nor a cylinder: not covered".to_string())),
-            Some(Reason::OutOfRange { gap }) => c.reported.push((f, format!("its facing face is past the thickness limit ({gap:.3} mm away)"))),
+            Some(Reason::OutOfRange { gap }) => {
+                let at_least = (gap * 1000.0 - 1e-6).ceil().max(0.0) / 1000.0;
+                c.reported
+                    .push((f, format!("its facing face is past the thickness limit. To check it, set max_thickness to at least {at_least:.3} mm")));
+            }
             Some(Reason::TooThin { gap }) => {
                 c.reported.push((f, format!("its facing face is nearer than the thinnest wall asked for ({gap:.3} mm away)")));
             }
@@ -7955,6 +7992,39 @@ mod tests {
     }
 
     #[test]
+    fn a_trays_floor_past_the_thickness_limit_is_not_a_rim() {
+        let part = cut(&cuboid([0.0; 3], [102.0, 82.0, 22.5]), &cuboid([2.0, 2.0, 2.5], [100.0, 80.0, 23.5]));
+        let limit = suggested_max_thickness(&part, 0.0).unwrap().unwrap();
+        assert!((limit - 2.25).abs() < 1e-6);
+        let a = analyze(&part, &opts(limit)).unwrap();
+        let chosen = confident(&a);
+        let built = sheets(&part, &chosen).unwrap();
+        let c = completeness(&a, &chosen);
+        assert_eq!((c.paired.len(), c.rims.len(), c.reported.len()), (8, 1, 2), "{c:?}");
+        assert_eq!(a.leftovers.iter().filter(|l| matches!(l.reason, Reason::OutOfRange { gap } if (gap - 2.5).abs() < 1e-6)).count(), 2);
+        let notes = report_chosen(&a, &chosen, &built);
+        assert!(notes.iter().any(|n| n.contains("max_thickness to at least 2.500 mm")), "{notes:?}");
+        // Floor 100 x 80, wall perimeter 360 and height 20 plus half the floor thickness.
+        let full = analyze(&part, &opts(3.0)).unwrap();
+        let all = sheets(&part, &confident(&full)).unwrap();
+        assert!((sheet_area(&all) - 15650.0).abs() < 1e-6);
+        assert!(report(&full, &all).is_empty());
+
+        // A very thin annular end rim (0.199 / 0.200 mm tube, 0.2 mm long) must stay a covered
+        // rim even when a coarse 2D polyline interior scan lands in the bore.
+        let tube = cut(
+            &solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 0.200, 0.2).unwrap(),
+            &solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -0.1), Vec3::Z, 0.199, 0.4).unwrap(),
+        );
+        let ta = analyze(&tube, &opts(0.01)).unwrap();
+        let tchosen = confident(&ta);
+        let tbuilt = sheets(&tube, &tchosen).unwrap();
+        let tc = completeness(&ta, &tchosen);
+        assert_eq!((tc.paired.len(), tc.rims.len(), tc.reported.len()), (2, 2, 0), "{tc:?}");
+        assert!(report_chosen(&ta, &tchosen, &tbuilt).is_empty());
+    }
+
+    #[test]
     fn an_open_trays_walls_meet_each_other_and_its_floor_in_corners() {
         // Halfway planes: the floor's z = 1, the walls' x = 1, x = 59, y = 1 and y = 39. Every two
         // walls meet in an L: the floor and each wall along its foot on z = 1, and each two walls
@@ -7985,22 +8055,86 @@ mod tests {
     }
 
     #[test]
+    fn a_divided_tray_has_no_joints_across_the_divider() {
+        // The floor and both long walls each have one outside face and two inside faces.
+        let mut part = cuboid([-1.0, -1.0, -2.5], [101.0, 81.0, 0.0]);
+        for (lo, hi) in [
+            ([-1.0, -1.0, 0.0], [101.0, 1.0, 20.0]),
+            ([-1.0, 79.0, 0.0], [101.0, 81.0, 20.0]),
+            ([-1.0, -1.0, 0.0], [1.0, 81.0, 20.0]),
+            ([99.0, -1.0, 0.0], [101.0, 81.0, 20.0]),
+            ([49.0, 0.0, 0.0], [51.0, 80.0, 20.0]),
+        ] {
+            part = union(&part, &cuboid(lo, hi));
+        }
+        let a = analyze(&part, &opts(3.0)).unwrap();
+        let chosen = confident(&a);
+        let built = sheets(&part, &chosen).unwrap();
+        let m = solidcraft_kernel::measure(&surface_body(&built).unwrap()).unwrap();
+        // Floor 100 x 80, perimeter 360 and divider 80 from z = -1.25 to 20.
+        assert!((m.area - 17350.0).abs() < 1e-6, "{m:?}");
+        assert_eq!(m.shells, 1);
+        let notes = report_chosen(&a, &chosen, &built);
+        assert!(notes.is_empty(), "{notes:?}");
+        // Eight corners and three tees where the divider meets the floor and long walls.
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!((listed.len(), made_count(&listed)), (11, 11), "{listed:?}");
+    }
+
+    #[test]
+    fn a_split_wall_with_an_internal_fillet_still_reports_its_open_floor_joint() {
+        // A rib splits the west wall but not the floor, and a 4 mm fillet runs along the inside
+        // corner between the floor and the west wall's north half. The real gap between the
+        // north half and the floor past the fillet must stay listed, while the false joint
+        // between the north half and the south wall across the rib stays gone.
+        let mut part = cuboid([-1.0, -1.0, -2.5], [101.0, 81.0, 0.0]);
+        for (lo, hi) in [
+            ([-1.0, -1.0, 0.0], [101.0, 1.0, 20.0]),
+            ([-1.0, 79.0, 0.0], [101.0, 81.0, 20.0]),
+            ([-1.0, -1.0, 0.0], [1.0, 81.0, 20.0]),
+            ([99.0, -1.0, 0.0], [101.0, 81.0, 20.0]),
+            ([0.0, 38.5, 0.0], [60.0, 41.5, 20.0]),
+        ] {
+            part = union(&part, &cuboid(lo, hi));
+        }
+        let part = solidcraft_kernel::fillet(&part, &[Vec3::new(1.0, 60.0, 0.0)], 4.0).unwrap();
+        let a = analyze(&part, &opts(3.5)).unwrap();
+        let chosen = confident(&a);
+        let built = sheets(&part, &chosen).unwrap();
+        let listed = flat_joints_as_built(&part, &a);
+
+        let floor = pairs_where(&a, |p| p.mid.outward[2].abs() > 0.5);
+        let south = pairs_where(&a, |p| p.mid.outward[1].abs() > 0.5 && p.mid.point[1].abs() < 1.0);
+        let west = pairs_where(&a, |p| p.mid.outward[0].abs() > 0.5 && p.mid.point[0].abs() < 1.0);
+        assert_eq!((floor.len(), south.len(), west.len()), (1, 1, 2), "{:?}", a.pairs);
+        // The north half of the west wall is shorter in z because of the 4 mm floor fillet.
+        let west_north = west.iter().copied().min_by(|&i, &j| a.pairs[i].overlap_area.total_cmp(&a.pairs[j].overlap_area)).unwrap();
+        let floor_id = floor[0];
+        let south_id = south[0];
+
+        let open: Vec<&FlatJoint> = listed.iter().filter(|j| matches!(j.kind, FlatJointKind::Open(_))).collect();
+        assert_eq!(open.len(), 1, "expected only the filleted floor gap to be open: {open:?}");
+        assert!(open[0].pairs.contains(&west_north) && open[0].pairs.contains(&floor_id), "{open:?}");
+        assert!(
+            !listed.iter().any(|j| j.pairs.contains(&west_north) && j.pairs.contains(&south_id)),
+            "false joint between north half of west wall and south wall across rib: {listed:?}"
+        );
+        assert_eq!(not_made(&built).len(), 1, "{:?}", not_made(&built));
+    }
+
+    #[test]
     fn a_rib_stopping_short_of_the_opposite_wall_is_a_tee_to_the_floor_and_to_its_wall() {
         // The tray with a rib 3 thick on y = 20 from its x = 0 wall to x = 40, short of the far
         // wall (x = 58 inside), as tall as the walls. The rib cuts the x = 0 wall's inside in two,
         // so that wall is two pairs. The rib stands on the floor in a T on y = 20, z = 1 from the
         // wall's halfway plane x = 1 to its free end x = 40, and on the wall in a T on x = 1,
         // y = 20 from z = 1 to 20; its end at x = 40 meets nothing. The eight corners stay.
-        // The build also says two joints were not made: each half of the x = 0 wall with the y
-        // wall at its far end (the halves share the wall's outside, whose corner edge meets each y
-        // wall, and only the half next to it runs along it). Each y wall's sheet ends on the line
-        // its halfway plane meets the x = 0 wall's in, which both halves share, so it is joined
-        // to both halves. Listed as the build says them.
+        // Each half of the west wall meets just the end wall on its side of the rib.
         let part = union(&tray(), &cuboid([2.0, 18.5, 0.0], [40.0, 21.5, 20.0]));
         let a = analyze(&part, &opts(5.0)).unwrap();
         assert_eq!(a.pairs.len(), 7, "{:?}", a.pairs);
         let listed = flat_joints_as_built(&part, &a);
-        assert_eq!((listed.len(), made_count(&listed)), (12, 10), "{listed:?}");
+        assert_eq!((listed.len(), made_count(&listed)), (10, 10), "{listed:?}");
         let floor = pairs_where(&a, |p| p.mid.outward[2].abs() > 0.5);
         let rib = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9);
         let west = pairs_where(&a, |p| p.mid.outward[0].abs() > 0.5 && (p.mid.point[0] - 1.0).abs() < 1e-9);
@@ -8009,9 +8143,12 @@ mod tests {
         assert_eq!(made_between(&listed, [1.0, 20.0, 1.0], [1.0, 20.0, 20.0]), (WallsMeet::Tee, sorted([west.clone(), rib].concat())));
         // The floor's corner with the split wall: both halves on it.
         assert_eq!(made_between(&listed, [1.0, 1.0, 1.0], [1.0, 39.0, 1.0]), (WallsMeet::Corner, sorted([floor, west.clone()].concat())));
-        let open: Vec<&FlatJoint> = listed.iter().filter(|j| matches!(j.kind, FlatJointKind::Open(_))).collect();
-        assert!(open.iter().all(|j| j.pairs.iter().any(|p| west.contains(p))), "{open:?}");
-        assert!(open.iter().all(|j| matches!(&j.kind, FlatJointKind::Open(why) if why.starts_with("no edge of the first pair's sheet"))), "{open:?}");
+        for y in [1.0, 39.0] {
+            let (meet, corner) = made_between(&listed, [1.0, y, 1.0], [1.0, y, 20.0]);
+            assert_eq!(meet, WallsMeet::Corner);
+            assert_eq!(corner.iter().filter(|i| west.contains(i)).count(), 1, "{corner:?}");
+        }
+        assert!(not_made(&sheets(&part, &a.pairs).unwrap()).is_empty());
     }
 
     #[test]

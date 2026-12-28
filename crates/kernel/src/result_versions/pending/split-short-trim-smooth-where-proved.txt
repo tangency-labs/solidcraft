@@ -1,0 +1,1 @@
+split: a short trim span near a face boundary keeps its tangents again where that is proved and leaves no kink (#35013)
