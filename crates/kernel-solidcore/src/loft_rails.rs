@@ -539,7 +539,9 @@ fn railed_ending(
                 if matches!(pairs.as_slice(), [(_, p), (_, q)] if p.dist(*q) <= tol) {
                     continue;
                 }
-                let (one, other) = (given(i).min(given(i + 1)), given(i).max(given(i + 1)));
+                // Their numbers as given, the lower first: `reversed` runs through them last given first.
+                let one = if reversed { count - i - 1 } else { i + 1 };
+                let other = one + 1;
                 return Err(KernelError::Invalid(format!(
                     "the two guide rails pass each other round the sections between sections {one} and {other}: each has to end on its own side \
                      of the other, or cross it at one point"
