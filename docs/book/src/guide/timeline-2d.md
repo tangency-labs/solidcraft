@@ -176,7 +176,7 @@ You can put features in named groups:
    - `Shift + Click` selects a range of features.
    - `Cmd + Click` (macOS) or `Ctrl + Click` (Windows, Linux) adds a feature to the selection or
      takes it out.
-2. **Make a group**: Right-click neighbouring features and choose **New Folder**, which earlier versions call **Group
+2. **Make a group**: Right-click a selection of neighbouring features and choose **Group
    Selection**.
 3. **Fold and open**:
    - An open group shows a bracket with its name over its steps in the group row. When the name is

@@ -51,9 +51,7 @@ pub(crate) enum Operand {
     /// (see [`GrownFace`]), after the faces of `body` (a body of the model before the feature, by
     /// name) it was grown from where it was, as a shell's inner wall is after the face it offsets.
     /// Empty where not known.
-    /// `unnamed_before` lists the faces builds before named from geometry (see
-    /// `HoleRecord::unnamed_before`): that name stays a former name of each.
-    Grown { body: Option<String>, faces: Vec<Option<GrownFace>>, unnamed_before: Vec<usize> },
+    Grown { body: Option<String>, faces: Vec<Option<GrownFace>> },
 }
 
 /// A face a feature grew (see [`Operand::Grown`]): `F<feature>:<role>`, and `:<name>` after it,
@@ -113,16 +111,6 @@ impl Drop for CopiedBlendNames {
     }
 }
 
-/// The pieces a feature split faces into (see [`Traced::with_pieces`]), by face of the body.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SplitPieces {
-    /// Each piece's role in the feature (`in`, `out`, `+`, …), `None` for a face it did not split.
-    pub(crate) roles: Vec<Option<String>>,
-    /// Faces it did not split, each with a piece that a split line along the edge they already
-    /// met at parts from it (see [`Traced::with_parted`]).
-    pub(crate) parted: Vec<[usize; 2]>,
-}
-
 /// The history of a body over operands that can be named.
 #[derive(Clone, Debug)]
 pub(crate) struct Lineage {
@@ -138,7 +126,7 @@ pub(crate) struct Lineage {
     /// piece's role in the feature (`in`, `out`, `+`, …, see [`Traced::with_pieces`]), `None` for
     /// a face it did not split. Only the feature's own step has them: a later step's lineage reads
     /// the names they gave.
-    pub(crate) pieces: Option<Arc<SplitPieces>>,
+    pub(crate) pieces: Option<Arc<Vec<Option<String>>>>,
 }
 
 impl Lineage {
@@ -489,19 +477,7 @@ impl Traced {
             && pieces.len() == self.body.face_count()
             && pieces.iter().any(Option::is_some)
         {
-            lineage.pieces = Some(Arc::new(SplitPieces { roles: pieces, parted: Vec::new() }));
-        }
-        self
-    }
-
-    /// This body, split into pieces ([`Traced::with_pieces`]), with the faces the split left alone
-    /// that one of its lines parts from a piece all the same: the line runs along the edge the two
-    /// already met at, a cylinder's seam, and cut nothing there. Each is given with that piece.
-    pub(crate) fn with_parted(mut self, parted: Vec<[usize; 2]>) -> Traced {
-        if !parted.is_empty()
-            && let Some(pieces) = self.lineage.as_mut().and_then(|lineage| lineage.pieces.as_mut())
-        {
-            Arc::make_mut(pieces).parted = parted;
+            lineage.pieces = Some(Arc::new(pieces));
         }
         self
     }
@@ -1207,16 +1183,6 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
         *shared_part.entry(&x.part).or_default() += 1;
     }
     let grown_at = usize::from(first.is_some());
-    let unnamed_before: Vec<usize> = parts
-        .iter()
-        .enumerate()
-        .filter(|(_, x)| {
-            let Some(SheetPart::Hole { feature, curve }) = x.as_ref().map(|x| &x.part) else { return false };
-            let mut records = sheet.holes.iter().filter(|h| h.feature == *feature && h.segs.iter().any(|(_, c, _)| c == curve)).peekable();
-            records.peek().is_some() && records.all(|h| h.unnamed_before)
-        })
-        .map(|(i, _)| i)
-        .collect();
     let mut faces = Vec::with_capacity(parts.len());
     let mut grown: Vec<Option<GrownFace>> = vec![None; parts.len()];
     for (i, x) in parts.iter().enumerate() {
@@ -1273,12 +1239,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     // tells apart pieces nothing around them may (a round panel's, whose rims are all one curve's).
     let cap_pieces = crate::sheet::fold_cap_roles(sheet);
     let Some(first) = first else {
-        return Some(Lineage {
-            history,
-            operands: vec![Arc::new(Operand::Grown { body: None, faces: grown, unnamed_before })],
-            cap_pieces,
-            pieces: None,
-        });
+        return Some(Lineage { history, operands: vec![Arc::new(Operand::Grown { body: None, faces: grown })], cap_pieces, pieces: None });
     };
     // A face grown from faces of the body as the feature found it is named after their names;
     // where the feature made that body so far, after the faces of the model before them.
@@ -1315,7 +1276,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     }
     history.substitute(0, &first.history).ok()?;
     let mut operands = first.operands.clone();
-    operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown, unnamed_before }));
+    operands.push(Arc::new(Operand::Grown { body: body_name, faces: grown }));
     (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces, pieces: None })
 }
 

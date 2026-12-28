@@ -29,7 +29,7 @@ use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::api::BackendError;
-use crate::api::body_values::{BodyGap, Penetration};
+use crate::api::body_values::Penetration;
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
 use crate::{KernelError, Result, guard};
@@ -800,20 +800,6 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
 }
 
-/// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is
-/// `p`. `None` for a mesh body, and for a body with an edge or a face the kernel can't bound (an
-/// offset surface).
-///
-/// # Errors
-///
-/// [`KernelError::Failed`] for a B-rep body the kernel can't take or a search it refuses.
-pub fn point_farthest(p: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
-    let Some(form) = exact_body(b)? else { return Ok(None) };
-    let (ops, _) = &*form;
-    let found = ops.farthest_from_point([p.x, p.y, p.z]).map_err(|e| failed(&e))?;
-    Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
-}
-
 /// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
 /// measures them one by one. All of it is one kernel call, so the body is copied once and not for
 /// each face and point (#38879). `None` for a mesh body.
@@ -874,51 +860,6 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
     };
     let ((ops_a, _), (ops_b, _)) = (&*form_a, &*form_b);
     ops_a.interiors_disjoint(ops_b).ok().flatten()
-}
-
-/// Find the gap between two placed solids to an absolute precision in millimetres.
-/// The returned points are in world coordinates. A gap within the precision of zero
-/// can be reported as zero, including when the two solids overlap.
-pub fn solid_gap_at(
-    (a, frame_a): (&Body, &[[f64; 4]; 4]),
-    (b, frame_b): (&Body, &[[f64; 4]; 4]),
-    precision: f64,
-    cutoff: f64,
-    remaining: &mut usize,
-) -> Result<BodyGap> {
-    guard("solid_gap_at", || {
-        if a.is_mesh() || b.is_mesh() {
-            return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
-        }
-        let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
-            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?;
-        if cutoff.is_finite()
-            && placement
-                .boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance()))
-                .map_err(|e| KernelError::Failed(format!("measure: {e}")))?
-        {
-            return Ok(BodyGap::Apart);
-        }
-        if *remaining == 0 || !placement.can_measure() {
-            return Ok(BodyGap::WorkLimit);
-        }
-        let [local_a, local_b] = placement.frames();
-        let a = crate::transform_matrix(a, local_a)?;
-        let b = crate::transform_matrix(b, local_b)?;
-        let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {
-            return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
-        };
-        match a.0.solid_gap(&b.0, &placement, remaining) {
-            Ok(Some(gap)) => {
-                let (distance, error, witness) = gap.into_parts();
-                Ok(BodyGap::Within { distance, error, at: witness.map(Vec3::from) })
-            }
-            Ok(None) => Ok(BodyGap::Apart),
-            Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => Ok(BodyGap::WorkLimit),
-            Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("gap measurement cancelled".into())),
-            Err(e) => Err(failed(&e)),
-        }
-    })
 }
 
 /// Bound the penetration of two placed solids. The box check distinguishes

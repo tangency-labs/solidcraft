@@ -19,10 +19,8 @@ const CARD: &str = "drawing:center_line";
 
 /// What the card shows, borrowed from the tool's draft.
 pub(crate) struct Rows<'a> {
-    /// How many holes, or edges, are picked.
+    /// How many holes are picked.
     pub(crate) holes: usize,
-    /// The picks are straight edges, not holes.
-    pub(crate) edges: bool,
     /// What they are on the sheet, or why the last hole was refused.
     pub(crate) result: &'a str,
     /// The last hole was refused: the result line says why.
@@ -36,7 +34,7 @@ pub(crate) struct Rows<'a> {
 /// answer: Apply, Ok (Finish), Cancel (Escape or the close button), or none while the card stays
 /// open.
 pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -> Option<Action> {
-    let Rows { holes, edges, result, refused, overshoot, clear } = rows;
+    let Rows { holes, result, refused, overshoot, clear } = rows;
     // Labels are keys or English labels: the card's footer translates them, as a feature form's.
     let actions = ToolActions {
         accept: None,
@@ -46,8 +44,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -
         applying: false,
     };
     let card = Card { key: CARD, command: "drawing.center_line.add", title: tr!("ui.drawing_panel.center_line"), actions };
-    let count_key = if edges { "ui.drawing_centre_line_tool.edges" } else { "ui.drawing_centre_line_tool.holes" };
-    let count = solidcraft_ui_text::format(count_key, &[("count", &holes.to_string())]);
+    let count = solidcraft_ui_text::format("ui.drawing_centre_line_tool.holes", &[("count", &holes.to_string())]);
     let text = if holes == 0 { tr!("dialog.select") } else { count.as_str() };
     drawing_tool_panel::show(app, ctx, card, |_, body| {
         // The tool picks from the sheet while it is in hand, so the selector is always waiting.
@@ -57,7 +54,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, rows: Rows<'_>) -
             text,
             active: true,
             filled: holes > 0,
-            tip: tr!("ui.drawing_centre_line_tool.pick_any"),
+            tip: tr!("ui.drawing_centre_line_tool.pick"),
             clear_tip: "",
             handles: ["dialog:Holes", "dialog:Holes:clear"],
             pick: &mut pick,

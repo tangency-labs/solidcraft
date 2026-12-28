@@ -45,10 +45,6 @@ meshes are written first and the `.xml` last.
   [collision shapes](urdf.md#collision-shapes) of its own. Then the mesh is only drawn
   (`contype="0" conaffinity="0"`), and each shape is a geom that collides (`group="3"`): a `box`,
   `cylinder` or `sphere`, or the mesh of the bodies that collide as theirs.
-- **Flat sheets:** MuJoCo refuses a mesh without volume, so a component that is only a flat
-  surface gets `inertia="shell"` on its `<mesh>`. That needs MuJoCo 3.3.0 or later; every other
-  mesh is written without it. MuJoCo takes no mesh with fewer than four corners, so it still
-  refuses a model with a component that is only a flat triangle.
 - **Colour:** the first body's colour, as the geom's `rgba`.
 - **Frames** ([Frames](urdf.md#frames)) are `site`s of their part's body.
 
@@ -82,8 +78,8 @@ match.
 
 - **Limits of one value** (a joint held at 20°, say) are a `joint` constraint that holds the joint
   there: MuJoCo leaves a joint whose `range` is one value free.
-- **Dynamics** ([Joint dynamics](urdf.md#joint-dynamics)): the damping, friction and armature
-  saved for a joint's value are its `damping`, `frictionloss` and `armature`. A ball joint has one of each: those of its
+- **Dynamics** ([Joint dynamics](urdf.md#joint-dynamics)): the damping and friction saved for a
+  joint's value are its `damping` and `frictionloss`. A ball joint has one of each: those of its
   last value, with a warning if the others differ. The effort saved is the joint's motor's limit
   (below). MJCF has no velocity limit, so a saved velocity is not written.
 

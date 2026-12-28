@@ -152,6 +152,8 @@ fn style_bytes(s: &CloudStyle) -> [u8; STYLE_SIZE as usize] {
 pub(super) struct CloudPipes {
     layout: wgpu::BindGroupLayout,
     pipes: [wgpu::RenderPipeline; 3],
+    /// `None` when the device refused it: the segments are then not drawn.
+    bead: Option<wgpu::Buffer>,
 }
 
 impl CloudPipes {
@@ -194,7 +196,16 @@ impl CloudPipes {
                 cache: None,
             })
         };
-        CloudPipes { pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)], layout }
+        let indices: Vec<u8> = bead_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
+        // A refused buffer leaves the segment clouds undrawn rather than panicking (#11427).
+        let bead = crate::buffer_init(device, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX)
+            .inspect_err(|e| log::warn!("point cloud line segments are not drawn: {e}"))
+            .ok();
+        CloudPipes {
+            pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)],
+            layout,
+            bead,
+        }
     }
 }
 
@@ -206,30 +217,16 @@ struct Uploaded {
     bind: wgpu::BindGroup,
 }
 
-/// The clouds on the GPU, by id, and the bead every segment is drawn as.
+/// The clouds on the GPU, by id.
 #[derive(Default)]
-pub(super) struct CloudDraws {
-    clouds: std::collections::HashMap<u128, Uploaded>,
-    /// Made with the first cloud, and written through the queue: a buffer mapped while the
-    /// viewport's pipelines compile makes Safari wait for them, and after 15 s it gives an empty one.
-    bead: Option<wgpu::Buffer>,
-}
+pub(super) struct CloudDraws(std::collections::HashMap<u128, Uploaded>);
 
 impl CloudDraws {
     /// Upload new or changed clouds, drop removed ones, and write every style.
     pub(super) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipes: &CloudPipes, clouds: &[GpuCloud]) {
-        self.clouds.retain(|id, _| clouds.iter().any(|c| c.id == *id));
-        if self.bead.is_none() && !clouds.is_empty() {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            let indices: Vec<u8> = bead_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
-            // Not the scene's `buffer_write`: a refusal there would refuse every cloud after it too.
-            // Without a bead only the segments are left out, and the next frame asks again.
-            self.bead = crate::buffer_write(device, queue, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX)
-                .inspect_err(|e| WARNED.call_once(|| log::warn!("point cloud line segments are not drawn: {e}")))
-                .ok();
-        }
+        self.0.retain(|id, _| clouds.iter().any(|c| c.id == *id));
         for c in clouds {
-            if self.clouds.get(&c.id).is_none_or(|u| u.version != c.version) {
+            if self.0.get(&c.id).is_none_or(|u| u.version != c.version) {
                 let style = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sc_cloud_style"),
                     size: STYLE_SIZE,
@@ -242,20 +239,20 @@ impl CloudDraws {
                     entries: &[wgpu::BindGroupEntry { binding: 3, resource: style.as_entire_binding() }],
                 });
                 let kinds = [&c.dots, &c.segments, &c.triangles].map(|bytes| upload(device, "sc_cloud", bytes, CELL_SIZE));
-                self.clouds.insert(c.id, Uploaded { version: c.version, kinds, style, bind });
+                self.0.insert(c.id, Uploaded { version: c.version, kinds, style, bind });
             }
-            if let Some(u) = self.clouds.get(&c.id) {
+            if let Some(u) = self.0.get(&c.id) {
                 queue.write_buffer(&u.style, 0, &style_bytes(&c.style));
             }
         }
     }
 
     pub(super) fn paint(&self, pass: &mut wgpu::RenderPass<'_>, pipes: &CloudPipes, tally: &Tally) {
-        for u in self.clouds.values() {
+        for u in self.0.values() {
             pass.set_bind_group(1, &u.bind, &[]);
             for (pipe, (kind, vertices)) in pipes.pipes.iter().zip(DRAWS) {
                 let Some(Some(batch)) = u.kinds.get(kind) else { continue };
-                let bead = self.bead.as_ref();
+                let bead = pipes.bead.as_ref();
                 if kind == 1 && bead.is_none() {
                     continue;
                 }

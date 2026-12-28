@@ -21,11 +21,6 @@ The check compares every expected body's volume and bounding box with a referenc
 it](#how-we-tuned-it), point 2); it does not check where each feature sits, so a hole of the right size in
 the wrong place would still pass.
 
-Run `python docs/scx-hybrid/hole_spacing.py` from the repository root with the same CLI as scx to
-check this limitation separately. Both plates pass the body check. Each hole centre is within
-0.05 mm of its target, but the second plate's 40.08 mm spacing exceeds the 40.00 ± 0.05 mm limit.
-This headless control measures the two openings on the CAD body and leaves the 23 task scores intact.
-
 Same model, same tasks, same checker; only the MCP server changed. Edits to an existing design gained the
 most: 12.6 calls and 74 cents per task on the plain MCP, 23 cents on v13.
 

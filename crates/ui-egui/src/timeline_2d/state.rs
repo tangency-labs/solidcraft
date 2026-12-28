@@ -248,6 +248,22 @@ impl Timeline2DState {
         }
     }
 
+    /// Checks if the current selection set is contiguous in timeline order.
+    pub fn is_selection_adjacent(&self, timeline_order: &[u64]) -> bool {
+        if self.selected_features.len() < 2 {
+            return false;
+        }
+        let mut indices: Vec<usize> = self.selected_features.iter().filter_map(|id| timeline_order.iter().position(|f| f == id)).collect();
+        indices.sort_unstable();
+
+        for w in indices.windows(2) {
+            if w[1] != w[0] + 1 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The hover tooltip of a group card: its name and size, its steps, whether it is rolled back,
     /// its features and how to open it, in the reader's language.
     pub fn format_group_tooltip(

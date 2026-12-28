@@ -4,7 +4,7 @@ with the parametric steps sent over MCP.
 
 --story pi (default, the 0.8 README demo): a case for a Raspberry Pi 4, from a sketch dimensioned
 with the board's parameters to standoffs patterned on its mounting holes, the rim rounded in one
-pick, port cut-outs, vent slots, "Pi 4" engraved in DejaVu Sans Bold when available, a PETG material with its
+pick, port cut-outs, vent slots, "Pi 4" engraved in DejaVu Sans Bold, a PETG material with its
 mass in Properties and a height change in the Parameters dialog. Camera moves orbit about the
 model under the pointer.
 --story pi-0.6: the 0.6 README demo, with a colour instead of the rim, text and material.
@@ -117,14 +117,8 @@ class Demo:
         dialog = self.ui("ui.inspect").get("dialog") or ""
         if "error: Some(" in dialog:
             raise RuntimeError(f"the previous UI operation was refused: {dialog}")
-        shown = {h["name"] for h in self.ui("ui.handles")}
-        if panel and panel.startswith("family:") and panel in shown:
-            # A family's main button repeats the last variant chosen by the user.
-            self.click(self.at(handle=panel), settle=0.3)
-        elif panel and f"toolbar:{command}" not in shown:
-            if panel.startswith("family:"):
-                self.click(self.at(handle="panel:SKETCH:CREATE"), settle=0.3)
-                panel = "create_" + panel
+        handles = self.ui("ui.handles")
+        if panel and not any(h["name"] == f"toolbar:{command}" for h in handles):
             self.click(self.at(handle=panel), settle=0.3)
         self.click(self.at(handle=f"toolbar:{command}"), settle=0.35)
 
@@ -208,7 +202,7 @@ class Demo:
 def datum_sketch(d, base, offset):
     """Create a parametric datum in the real dialog, then select its browser row."""
     d.ui("ui.set", {"showOrigin": True})
-    d.tool("construct.plane.offset", panel="panel:MODEL:CONSTRUCT")
+    d.tool("construct.plane.offset", panel="panel:SOLID:CONSTRUCT")
     d.click(d.at(plane=base), settle=0.3)
     d.type(offset)
     names = [h["name"] for h in d.ui("ui.handles") if h["name"].startswith("timeline:")]
@@ -276,7 +270,7 @@ def build_box(d, params):
     d.view("home", 0.5)
 
     d.caption("Shell: open the top face, wall thickness", "UI click")
-    d.tool("solid.shell", panel="panel:MODEL:MODIFY")
+    d.tool("solid.shell", panel="panel:SOLID:MODIFY")
     d.click(d.at(world=[0, 0, 30]), settle=0.3)
     d.type("wall")
 
@@ -305,7 +299,7 @@ def run_v2(d):
     d.tool("sketch.create")
     d.click(d.at(world=[6, -9, 2]), settle=0.9)
     d.settle_camera()
-    d.tool("sketch.circle.center", panel="family:Circle")
+    d.tool("sketch.circle.center")
     for x, y in [(-30, -20), (30, -20), (30, 20), (-30, 20)]:
         d.click(d.at(world=[x, y, 2]), dur=0.3, settle=0.1)
         d.click(d.at(world=[x + 3.5, y, 2]), dur=0.2, settle=0.15)
@@ -344,7 +338,7 @@ def run_v3(d):
     d.tool("sketch.create")
     d.click(d.at(world=[6, -9, 2]), settle=0.9)
     d.settle_camera()
-    d.tool("sketch.circle.center", panel="family:Circle")
+    d.tool("sketch.circle.center")
     d.click(d.at(world=[-30, 20, 2]), dur=0.3, settle=0.1)
     d.click(d.at(world=[-26.5, 20, 2]), dur=0.2, settle=0.15)
     d.key("Escape")
@@ -369,7 +363,7 @@ def run_v3(d):
     standoff = d.ui("ui.handles", {"prefix": "timeline:"})[-1]["name"]
 
     d.caption("Rectangular Pattern: 2 × 2, spaced width − 2·inset by depth − 2·inset", "UI click")
-    d.tool("solid.pattern.rectangular", panel="panel:MODEL:CREATE")
+    d.tool("solid.pattern.rectangular", panel="panel:SOLID:CREATE")
     d.click(d.at(handle="dialog:Object Type"), settle=0.25)
     d.click(d.at(handle="dialog:Object Type:Features"), settle=0.25)
     d.click(d.at(handle=standoff), settle=0.25)
@@ -391,7 +385,7 @@ def run_v3(d):
     d.key("Escape")
 
     d.caption("Parameters dialog: width 80 → 100 mm", "UI click")
-    d.tool("parameters.change", panel="panel:MODEL:CONFIGURE")
+    d.tool("parameters.change", panel="panel:SOLID:MODIFY")
     d.wait(0.3)
     # Original framing: move the dialog aside and pan the model beside it.
     title = d.at(handle="params:title")
@@ -413,9 +407,7 @@ def run_v3(d):
 
 def sketch_dimension(d, line_at, place_at, value):
     """Sketch Dimension (D) in the real tool: pick a line, place the value, type an expression."""
-    # Pressing D again closes Dimension when it stayed active after the last value.
-    if d.ui("ui.inspect").get("tool") != "sketch.dimension":
-        d.key("D")
+    d.key("D")
     d.click(d.at(sketch=line_at), settle=0.15)
     d.click(d.at(sketch=place_at), dur=0.3, settle=0.3)
     d.ui("ui.key", {"key": "A", "cmd": True})
@@ -459,7 +451,7 @@ def extrude(d, loops, distance, operation="cut"):
 def pattern(d, feature, rows):
     """Rectangular Pattern of one feature in the real dialog. `rows` is [(edge world point,
     quantity, spacing), …] for Direction and Direction 2."""
-    d.tool("solid.pattern.rectangular", panel="panel:MODEL:CREATE")
+    d.tool("solid.pattern.rectangular", panel="panel:SOLID:CREATE")
     d.click(d.at(handle="dialog:Object Type"), settle=0.25)
     d.click(d.at(handle="dialog:Object Type:Features"), settle=0.25)
     d.click(d.at(handle=feature), settle=0.25)
@@ -497,17 +489,12 @@ def colour(d):
         raise RuntimeError("the Appearance dialog did not close")
 
 
-def sketch_on_face(d, point):
-    # Pick the face before Create Sketch shows the origin planes over the case.
-    d.click(d.at(world=point), settle=0.9)
-    d.tool("sketch.create")
-    d.settle_camera()
-
-
 def engrave(d):
-    """0.8: "Pi 4" in DejaVu Sans Bold when available, engraved 0.6 mm into the floor behind the vents."""
+    """0.8: "Pi 4" in DejaVu Sans Bold, engraved 0.6 mm into the floor behind the vents."""
     d.caption("Engrave “Pi 4” in the floor")
-    sketch_on_face(d, [-5, 22.5, 2])
+    d.tool("sketch.create")
+    d.click(d.at(world=[-5, 18, 2]), settle=0.9)
+    d.settle_camera()
     d.tool("sketch.text", panel="panel:SKETCH:CREATE")
     d.click(d.at(world=[-9, 20, 2]), settle=0.4)
     d.ui("ui.text", {"text": "Pi 4"})
@@ -515,16 +502,9 @@ def engrave(d):
     d.ui("ui.key", {"key": "Enter"})
     d.wait(0.4)
     d.settle_camera()
+    d.caption("Font: DejaVu Sans Bold, 6 mm")
     link = next(l["id"] for l in inspect_sketch(d)["links"] if l["kind"] == "text")
-    font = "DejaVu Sans Bold"
-    try:
-        d.execute("sketch.edit_text", {"link": link, "font": font, "height": 6})
-    except RuntimeError as error:
-        if f"unknown font `{font}`" not in str(error):
-            raise
-        font = ""  # SolidCraft's built-in font
-        d.execute("sketch.edit_text", {"link": link, "font": font, "height": 6})
-    d.caption(f"Font: {font or 'built-in'}, 6 mm")
+    d.execute("sketch.edit_text", {"link": link, "font": "DejaVu Sans Bold", "height": 6})
     # Centre it on the free floor between the vents and the back wall.
     sk = inspect_sketch(d)
     pts = [c[k] for c in sk["curves"] if c.get("link") == link for k in ("start_at", "end_at") if k in c]
@@ -547,14 +527,7 @@ def material(d):
     """0.8: a PETG physical material defined in the design and assigned to the case over MCP,
     then the mass it gives in Properties (the body's browser menu)."""
     d.caption("PETG: a material of its own, 1.27 g/cm³")
-    # A new design can inherit the material from an earlier demo run.
-    listing = json.loads(d.mcp.tool("execute", {"command": "material.list", "params": {}}))
-    materials = listing.get("result", listing)["materials"]
-    petg = next((m for m in materials if m["name"] == "PETG"), None)
-    if petg is None:
-        d.execute("material.create", {"name": "PETG", "density_g_cm3": 1.27, "color": "#2a8696"})
-    elif petg["density_g_cm3"] != 1.27 or petg.get("appearance", {}).get("color") != "#2a8696":
-        raise RuntimeError("the existing PETG material differs from the demo's density or colour")
+    d.execute("material.create", {"name": "PETG", "density_g_cm3": 1.27, "color": "#2a8696"})
     d.execute("material.assign", {"bodies": ["Body1"], "material": "PETG"})
     d.wait(0.6)
     d.caption("Properties: material and mass")
@@ -632,7 +605,7 @@ def run_pi(d, release="0.8"):
     d.view("home", 0.4)
 
     d.caption("Shell it, open on top")
-    d.tool("solid.shell", panel="panel:MODEL:MODIFY")
+    d.tool("solid.shell", panel="panel:SOLID:MODIFY")
     d.click(d.at(world=[0, 0, H]), settle=0.3)
     d.type("wall")
 
@@ -645,18 +618,20 @@ def run_pi(d, release="0.8"):
 
     d.caption("A standoff with an M2.5 hole")
     hx, hy = HOLE
-    sketch_on_face(d, [-5, 18, 2])
+    d.tool("sketch.create")
+    d.click(d.at(world=[-5, 18, 2]), settle=0.9)
+    d.settle_camera()
     # Zoom in on the hole (zoom goes to the pointer) so the 2.5 mm circle is drawn at a size.
     at = d.at(world=[hx, hy, 2])
     d.glide(at, 0.3)
     for _ in range(3):
         d.ui("ui.scroll", {"x": at[0], "y": at[1], "delta": 250})
         d.settle_camera()
-    d.tool("sketch.circle.center", panel="family:Circle")
+    d.tool("sketch.circle.center")
     d.click(d.at(world=[hx, hy, 2]), dur=0.3, settle=0.1)
     d.click(d.at(world=[hx + 3, hy, 2]), dur=0.2, settle=0.15)
     d.key("Escape")
-    d.tool("sketch.circle.center", panel="family:Circle")
+    d.tool("sketch.circle.center")
     d.click(d.at(world=[hx, hy, 2]), dur=0.2, settle=0.1)
     d.click(d.at(world=[hx + 1.25, hy, 2]), dur=0.2, settle=0.15)
     d.key("Escape")
@@ -685,7 +660,9 @@ def run_pi(d, release="0.8"):
 
     d.caption("Cut the side ports")
     d.view("home", 0.4)
-    sketch_on_face(d, [10, -D, 16])
+    d.tool("sketch.create")
+    d.click(d.at(world=[10, -D, 16]), settle=0.9)
+    d.settle_camera()
     ports = [(-31.3, 5, 2), (-16.5, 4, 2), (-3, 4, 2)]  # USB-C, 2x micro-HDMI: centre x, half w, half h
     loops = [rectangle(d, [x, -D, 9.5], [hw, 0, hh]) for x, hw, hh in ports]
     d.tool("sketch.finish")
@@ -693,14 +670,18 @@ def run_pi(d, release="0.8"):
     extrude(d, loops, "-wall")
 
     d.caption("Open the end for USB and Ethernet")
-    sketch_on_face(d, [W, 0, 4])
+    d.tool("sketch.create")
+    d.click(d.at(world=[W, 0, 4]), settle=0.9)
+    d.settle_camera()
     loop = rectangle(d, [W, 0, 15], [0, 25, 7])
     d.tool("sketch.finish")
     d.view("home", 0.4)
     extrude(d, [loop], "-wall")
 
     d.caption("Vent slots in the floor")
-    sketch_on_face(d, [-5, 18, 2])
+    d.tool("sketch.create")
+    d.click(d.at(world=[-5, 18, 2]), settle=0.9)
+    d.settle_camera()
     loop = rectangle(d, [-8, -14, 2], [-14, 2.5, 0])
     d.tool("sketch.finish")
     d.view("home", 0.4)
@@ -714,7 +695,7 @@ def run_pi(d, release="0.8"):
         colour(d)
 
     d.caption("Change a parameter: height 24 → 32 mm")
-    d.tool("parameters.change", panel="panel:MODEL:CONFIGURE")
+    d.tool("parameters.change", panel="panel:SOLID:CONFIGURE")
     d.wait(0.3)
     vp = d.ui("ui.inspect").get("viewport") or [250, 126, 1350, 800]
     d.drag((vp[0] + vp[2] * 0.55, vp[1] + vp[3] * 0.7), (vp[0] + vp[2] * 0.55 + 260, vp[1] + vp[3] * 0.7 - 60), button="middle", steps=25)

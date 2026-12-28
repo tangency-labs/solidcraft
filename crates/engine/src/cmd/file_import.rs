@@ -461,7 +461,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     let links = (!f.link_faces.is_empty()).then(|| by_new_index(&slots, &f.link_faces));
     let threads = (!f.link_threads.is_empty()).then(|| by_new_index(&slots, &f.link_threads));
     let unchanged = names == f.body_names
-        && links.as_ref().is_none_or(|l| *l == *f.link_faces)
+        && links.as_ref().is_none_or(|l| *l == f.link_faces)
         && threads.as_ref().is_none_or(|t| *t == f.link_threads)
         && matches!(&f.kind, FeatureKind::Import { components, skip: stored, .. } if *components == tree && *stored == skip);
     if unchanged {
@@ -469,7 +469,7 @@ pub(crate) fn realign_import(f: &mut solidcraft_doc::Feature, imp: &StepImport) 
     }
     f.body_names = names;
     if let Some(links) = links {
-        f.link_faces = links.into();
+        f.link_faces = links;
     }
     if let Some(threads) = threads {
         f.link_threads = threads;
@@ -651,12 +651,11 @@ pub(crate) fn component_name(path: &str, name: Option<&str>) -> String {
 }
 
 /// The name a component made from the file at `path` takes: the file's name without its
-/// extension (`B.sc` → "B", a Creo `plate.prt.3` → "plate", a packed `plate.step.gz` → "plate"),
-/// or `None` when that is empty. A component inserted from or extracted to a design file is named
-/// after the file, not the name stored inside it: a copy of `A.sc` saved as `B.sc` comes in as "B".
+/// extension (`B.sc` → "B", a Creo `plate.prt.3` → "plate"), or `None` when that is empty. A component inserted from or
+/// extracted to a design file is named after the file, not the name stored inside it: a copy
+/// of `A.sc` saved as `B.sc` comes in as "B".
 pub(crate) fn file_stem_name(path: &std::path::Path) -> Option<String> {
-    let path = path.to_string_lossy();
-    let path = solidcraft_io::creo_unversioned(solidcraft_io::step_package::unpacked_name(&path));
+    let path = solidcraft_io::creo_unversioned(&path.to_string_lossy());
     std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().trim().to_string()).filter(|s| !s.is_empty())
 }
 

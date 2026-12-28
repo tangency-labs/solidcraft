@@ -91,12 +91,9 @@ const MAX_EXACT_WORK: usize = 16_384;
 /// cell identical? Asked this way the proof stops at the first cell that is not, runs the exact
 /// point witness on nets of up to [`MAX_RAW_WITNESS_KNOTS_BOOLEAN`] knots, spends at most `budget`
 /// units of exact work ([`MAX_EXACT_WORK`]), and stops once `cancelled` returns `true`.
-/// `direction_tests` is told how many directions its proof tests
-/// ([`crate::kernel::WorkCounters::coincidence_direction_tests`]).
 pub(super) struct BooleanQuestion<'a> {
     pub(super) cancelled: &'a dyn Fn() -> bool,
     pub(super) budget: usize,
-    pub(super) direction_tests: &'a dyn Fn(u64),
 }
 
 /// The exact work one coincidence check may still do, and its caller's cancellation: unlimited
@@ -104,7 +101,6 @@ pub(super) struct BooleanQuestion<'a> {
 pub(super) struct ExactWork<'a> {
     left: core::cell::Cell<usize>,
     cancelled: &'a dyn Fn() -> bool,
-    direction_tests: &'a dyn Fn(u64),
 }
 
 impl ExactWork<'_> {
@@ -115,12 +111,6 @@ impl ExactWork<'_> {
         }
         self.left.set(self.left.get().checked_sub(units)?);
         Some(())
-    }
-
-    /// Counts `n` tests of a direction against a direction. Counted only: the budget is of
-    /// exact work, and these are floating intervals.
-    fn count_direction_tests(&self, n: u64) {
-        (self.direction_tests)(n);
     }
 }
 
@@ -1062,11 +1052,9 @@ fn certify_bspline_coincidence_inner(
     // floating-point disprove filter).
     let mut exact_pair: Option<(ExactNet, ExactNet)> = None;
     let never = || false;
-    let uncounted = |_: u64| {};
     let work = ExactWork {
         left: core::cell::Cell::new(question.map_or(usize::MAX, |q| q.budget)),
         cancelled: question.map_or(&never, |q| q.cancelled),
-        direction_tests: question.map_or(&uncounted, |q| q.direction_tests),
     };
     // The boolean's question is whether every cell is identical, so the first cell that is not
     // answers it. The other callers keep the whole proof: surface intersection wants the
@@ -1351,19 +1339,16 @@ pub fn certify_nurbs_full_coincidence(
 /// [`certify_nurbs_full_coincidence`] asked as the boolean's question ([`BooleanQuestion`]): it
 /// stops at the first cell that is not identical, within [`MAX_EXACT_WORK`], and answers `None`
 /// (not certified) once `cancelled` returns `true`, which it polls before each unit of exact work.
-/// `direction_tests` is told how many directions the proof tests.
 #[must_use]
 pub fn certify_nurbs_full_coincidence_cancellable(
     a: &NurbSurface,
     b: &NurbSurface,
     whole_surface: bool,
     cancelled: &dyn Fn() -> bool,
-    direction_tests: &dyn Fn(u64),
 ) -> Option<bool> {
     let question = BooleanQuestion {
         cancelled,
         budget: MAX_EXACT_WORK,
-        direction_tests,
     };
     full_coincidence_map(a, b, whole_surface, Some(&question)).map(|_| true)
 }
@@ -4117,7 +4102,6 @@ mod tests {
             let work = ExactWork {
                 left: core::cell::Cell::new(MAX_EXACT_WORK),
                 cancelled: &|| cancel,
-                direction_tests: &|_| {},
             };
             let cert =
                 exact_certify_with_map(&na, &ea, b_ex, &identity, Some((b_fp, pad)), &work, stop);
@@ -4155,7 +4139,7 @@ mod tests {
         assert_eq!(witness(MAX_RAW_WITNESS_KNOTS_BOOLEAN), Some(true));
         assert_eq!(witness(MAX_RAW_WITNESS_KNOTS), None);
         assert_eq!(
-            certify_nurbs_full_coincidence_cancellable(&a, &b, true, &|| false, &|_| {}),
+            certify_nurbs_full_coincidence_cancellable(&a, &b, true, &|| false),
             None
         );
     }
@@ -4185,12 +4169,10 @@ mod tests {
         let limited = BooleanQuestion {
             cancelled: &|| false,
             budget: 100,
-            direction_tests: &|_| {},
         };
         let ample = BooleanQuestion {
             cancelled: &|| false,
             budget: MAX_EXACT_WORK,
-            direction_tests: &|_| {},
         };
         let ask = |question| {
             certify_bspline_coincidence_inner(&net, &net, false, Some(true), question)

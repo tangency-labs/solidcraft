@@ -144,13 +144,6 @@ impl Bent {
         (self.frame.point(Vec3::new(0.0, w.sign * w.sheet, -w.setback)), self.frame.x * -w.sign)
     }
 
-    /// The `a` anchor's frame in space: `x` along the joint, `y` toward the material and `z`
-    /// toward the `b` panel.
-    #[must_use]
-    pub fn frame(&self) -> Rigid3 {
-        self.frame
-    }
-
     /// How far the bend turns, in radians.
     pub fn angle(&self) -> f64 {
         self.angle
@@ -272,8 +265,6 @@ impl Fold {
 /// pieces lies in space; every other panel goes where the bends and seams that join it to that
 /// one put it. A rip holds nothing: a piece goes where its root puts it.
 pub fn fold(sheet: &Sheet, dev: &Development, roots: &[Rigid3]) -> Result<Fold, Refusal> {
-    #[cfg(feature = "test-support")]
-    super::layout::FOLDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     super::layout::check_rule(sheet)?;
     if roots.len() != dev.pieces.len() {
         return Err(Refusal::Roots(dev.pieces.len()));

@@ -11,7 +11,6 @@
 #![forbid(unsafe_code)]
 
 pub mod faceted_exchange;
-pub mod feature_simplify;
 pub mod mesh_cut;
 pub mod mesh_reduce;
 

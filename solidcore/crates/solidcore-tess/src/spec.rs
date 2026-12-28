@@ -182,7 +182,6 @@ pub fn mesh_with_planar(
             PlanarFaces::Compact => Planar::Compact,
         },
         curved,
-        inside: &[],
         size_at: field
             .as_ref()
             .map(|f| f as &(dyn Fn(solidcore::Vec3) -> f64 + Sync)),

@@ -340,5 +340,5 @@ pub fn body_with_history(finished: Finished, assembly: &Assembly, from: &Body, f
         })
         .collect();
     let body = Body::from_record(finished.record)?;
-    Ok(crate::record::attach(body, &crate::record::counts(&[from]), faces, &edges).unchecked_as_in(&[from]))
+    Ok(crate::record::attach(body, &crate::record::counts(&[from]), faces, &edges))
 }

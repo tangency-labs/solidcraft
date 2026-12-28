@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/reconstruct-shaft-and-round-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: the mesh of a shaft with a round at its end in two rows, 64 round, made a solid by Convert Mesh with Reconstruct and saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |

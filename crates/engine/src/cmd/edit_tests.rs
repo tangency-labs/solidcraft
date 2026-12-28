@@ -1,8 +1,6 @@
 //! Edit Feature must replace the selections as well as the numerical definition; the selection
 //! commands (`select.set`, `selection.get`).
 
-use std::sync::Arc;
-
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
@@ -1497,58 +1495,6 @@ fn folder_names(s: &Session, id: ObjectId) -> Vec<String> {
     folder.features.iter().map(|feature| s.doc.feature(*feature).unwrap().name.clone()).collect()
 }
 
-/// #33865: features moved into a folder they are not next to go to its end, or to its start when
-/// they stand before it, in one undo step; a folder moves with what it holds. Where the end would
-/// break a feature they go to the start, and where both would, the command refuses.
-#[test]
-fn features_moved_into_a_folder_go_next_to_what_it_holds() {
-    let mut s = boxes(&["A", "B", "C", "D", "E"]);
-    let folder = new_folder(&mut s, json!({"name": "Mid", "features": ["B", "C"]}));
-    let before = s.doc.clone();
-    run(&mut s, "timeline.move_to_group", json!({"features": ["E"], "group": folder}));
-    assert_eq!(feature_names(&s), ["A", "B", "C", "E", "D"]);
-    assert_eq!(folder_names(&s, folder), ["B", "C", "E"]);
-    run(&mut s, "edit.undo", json!({}));
-    assert_eq!(s.doc, before, "one undo step");
-
-    let mut s = boxes(&["A", "B", "C", "D"]);
-    let folder = new_folder(&mut s, json!({"name": "Last", "features": ["C", "D"]}));
-    run(&mut s, "timeline.move_to_group", json!({"features": ["A"], "group": folder}));
-    assert_eq!(feature_names(&s), ["B", "A", "C", "D"], "from before the folder: to its start");
-    assert_eq!(folder_names(&s, folder), ["A", "C", "D"]);
-
-    // An empty folder: the features go next to each other. A folder goes with what it holds.
-    let mut s = boxes(&["A", "B", "C", "D"]);
-    let empty = new_folder(&mut s, json!({"name": "Empty"}));
-    run(&mut s, "timeline.move_to_group", json!({"features": ["A", "C"], "group": empty}));
-    assert_eq!(feature_names(&s), ["B", "A", "C", "D"]);
-    let first = new_folder(&mut s, json!({"name": "First", "features": ["B"]}));
-    let last = new_folder(&mut s, json!({"name": "End", "features": ["D"]}));
-    run(&mut s, "timeline.move_to_group", json!({"groups": [last], "group": first}));
-    assert_eq!(feature_names(&s), ["B", "D", "A", "C"]);
-    assert_eq!(s.doc.timeline_groups.iter().find(|group| group.id == last).unwrap().parent, Some(first));
-
-    // Behind the history marker, a feature that joins an active folder becomes active with it.
-    let mut s = boxes(&["A", "B", "C", "D"]);
-    let folder = new_folder(&mut s, json!({"name": "Front", "features": ["A"]}));
-    run(&mut s, "timeline.roll_to", json!({"position": 2}));
-    run(&mut s, "timeline.move_to_group", json!({"features": ["D"], "group": folder}));
-    assert_eq!(feature_names(&s), ["A", "D", "B", "C"]);
-    assert_eq!(s.doc.marker, Some(3), "B stays active and C stays rolled back");
-}
-
-/// #33865: a fillet can't join a folder that stands before its box, and nothing changes.
-#[test]
-fn a_feature_moved_into_a_folder_before_what_it_needs_is_refused() {
-    let mut s = boxes(&["A", "B", "C"]);
-    let folder = new_folder(&mut s, json!({"name": "Front", "features": ["A"]}));
-    run(&mut s, "solid.fillet", json!({"edges": [[50, 5, 10]], "radius": 1, "name": "Round"}));
-    let before = s.doc.clone();
-    let error = s.execute("timeline.move_to_group", &json!({"features": ["Round"], "group": folder})).unwrap_err().to_string();
-    assert!(error.contains("Round"), "{error}");
-    assert_eq!(s.doc, before);
-}
-
 /// #36205: features taken out of the middle of a folder go right after it, as `timeline.move_many`
 /// with `after` puts them, instead of being refused because the folder would be in two pieces.
 #[test]
@@ -1928,55 +1874,6 @@ fn component_delete_names_the_features_it_leaves_failing() {
     let failing: Vec<&str> = reply["failing"].as_array().unwrap().iter().map(|f| f["feature"].as_str().unwrap()).collect();
     assert_eq!(failing, ["OnPart", "SkP", "Extrude1"], "{reply}");
     assert!(reply["failing"].as_array().unwrap().iter().all(|f| f["error"].as_str().is_some_and(|e| !e.is_empty())), "{reply}");
-}
-
-/// `component.delete` takes a list: the components go together with one evaluation of the design,
-/// as one does, and leave it as deleting them one at a time does; one undo brings them all back.
-/// A call for each evaluated a large design again every time. A list with an entry that can't go
-/// deletes nothing.
-#[test]
-fn component_delete_takes_a_list_and_evaluates_the_design_once() {
-    // Four parts with a box each, the last one inside the third.
-    let design = || {
-        let mut s = Session::default();
-        let mut parts = Vec::new();
-        for i in 0..4 {
-            if i < 3 {
-                run(&mut s, "component.activate", json!({"component": 0}));
-            }
-            parts.push(run(&mut s, "component.create", json!({"name": format!("Part {i}")}))["component"].as_u64().unwrap());
-            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [i * 10, 0, 0]}));
-        }
-        run(&mut s, "component.activate", json!({"component": 0}));
-        (s, parts)
-    };
-    let (mut one, parts) = design();
-    let before = one.evaluation_count();
-    run(&mut one, "component.delete", json!({"component": parts[0]}));
-    let for_one = one.evaluation_count() - before;
-
-    let (mut together, parts) = design();
-    let (whole, undo) = (together.doc.clone(), together.undo.len());
-    for refused in [json!({"components": [parts[0], "Nope"]}), json!({"components": [parts[0], 0]}), json!({"components": []})] {
-        assert!(together.execute("component.delete", &refused).is_err(), "{refused}");
-        assert!(*together.doc == *whole && together.undo.len() == undo, "{refused}: a refused delete changes nothing");
-    }
-    let before = together.evaluation_count();
-    let reply = run(&mut together, "component.delete", json!({"components": [parts[0], "Part 2", parts[3], parts[0]]}));
-    assert_eq!(together.evaluation_count() - before, for_one, "three components, one evaluation");
-    let mut deleted: Vec<u64> = reply["deleted"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
-    deleted.sort_unstable();
-    assert_eq!(deleted, [parts[0], parts[2], parts[3]], "{reply}");
-    assert_eq!(reply["features"].as_array().map(Vec::len), Some(3), "{reply}");
-
-    let (mut apart, parts) = design();
-    for c in [parts[0], parts[2]] {
-        run(&mut apart, "component.delete", json!({"component": c}));
-    }
-    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
-    assert_eq!(together.undo.len(), undo + 1, "one undo step");
-    run(&mut together, "edit.undo", json!({}));
-    assert!(*together.doc == *whole, "one undo brings them all back");
 }
 
 /// #24529: deleting a component takes the timeline folders it leaves empty, a folder holding
@@ -3876,63 +3773,6 @@ fn redefining_an_edge_flange_after_its_edges_moved_finds_them_where_they_are() {
     );
     let want = volume(&mut s);
     assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
-}
-
-/// An Edge Flange's saved points sent again by `timeline.edit` after an earlier change mean the edges
-/// the flange is on, as they do for its window (#31498). On a 100 × 60 base flange, a lip on the far
-/// edge picked at (70, 60): with the sketch then 70 wide and 80 deep, that point lies on the right
-/// edge. The lip stays on the far edge. It moved to the right edge, and where no edge lay at the
-/// saved point the edit was refused ("pick a free edge of the sheet").
-#[test]
-fn editing_an_edge_flange_with_its_saved_points_keeps_it_on_its_edge() {
-    let base = |width: &str, depth: &str| {
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
-        run(&mut s, "parameters.add", json!({"name":"W","expression":width}));
-        run(&mut s, "parameters.add", json!({"name":"D","expression":depth}));
-        run(
-            &mut s,
-            "sketch.draw.dimensioned",
-            json!({"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[100,60]},"dimensions":{"width":"W","height":"D"}}),
-        );
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "sheet.flange", json!({"sketch":"Base","body_name":"Panel"}));
-        s
-    };
-    let lip = |s: &mut Session, at: Value| {
-        run(s, "sheet.flange", json!({"edges":[at],"height":10,"angle":"90 deg","body":"Panel","name":"Lip"}));
-    };
-    let shape = |s: &mut Session| {
-        let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
-        (body["volume_mm3"].as_f64().unwrap(), body["bbox"].clone())
-    };
-    for (width, depth) in [("70", "80"), ("100", "80")] {
-        let mut s = base("100", "60");
-        lip(&mut s, json!([70, 60, 2]));
-        run(&mut s, "parameters.change", json!({"name":"W","expression":width}));
-        run(&mut s, "parameters.change", json!({"name":"D","expression":depth}));
-        let names = s.doc.find_feature("Lip").unwrap().edge_names.clone();
-        let before = shape(&mut s);
-        // Alone, and with a new height, as a script re-sends the definition it read.
-        run(&mut s, "timeline.edit", json!({"feature":"Lip","set":{"edges":[{"point":[70,60,2]}]}}));
-        assert_eq!(s.doc.find_feature("Lip").unwrap().edge_names, names, "{width} x {depth}");
-        assert_eq!(shape(&mut s), before, "{width} x {depth}");
-        run(&mut s, "timeline.edit", json!({"feature":"Lip","set":{"edges":[{"point":[70,60,2]}],"height":"12 mm"}}));
-        assert_eq!(s.doc.find_feature("Lip").unwrap().edge_names, names, "{width} x {depth}");
-        // The same as a lip made 12 high on the far edge where it is now.
-        let mut fresh = base(width, depth);
-        lip(&mut fresh, json!([35, depth.parse::<f64>().unwrap(), 2]));
-        run(&mut fresh, "timeline.edit", json!({"feature":"Lip","set":{"height":"12 mm"}}));
-        let (got, want) = (shape(&mut s), shape(&mut fresh));
-        assert!((got.0 - want.0).abs() < 1e-6 * want.0, "{got:?} vs {want:?}");
-        assert_eq!(got.1, want.1, "{width} x {depth}");
-    }
-    // A point the edit moved is its own pick: the right edge.
-    let mut s = base("100", "60");
-    lip(&mut s, json!([70, 60, 2]));
-    let names = s.doc.find_feature("Lip").unwrap().edge_names.clone();
-    run(&mut s, "timeline.edit", json!({"feature":"Lip","set":{"edges":[{"point":[100,30,2]}]}}));
-    assert_ne!(s.doc.find_feature("Lip").unwrap().edge_names, names);
 }
 
 /// A name follows the material it was given to, not the order of the input list: deleting one of two
@@ -7377,31 +7217,6 @@ fn inspecting_a_linked_designs_feature_leaves_out_its_face_names_and_threads() {
     // timeline.edit's unknown-field message does not offer them as fields to set.
     let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"bogus": 1}})).unwrap_err().to_string();
     assert!(e.contains("unknown field `bogus`") && !e.contains("link_faces") && !e.contains("link_threads"), "{e}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Every edit copies the design for its undo step and compares the two. A linked design's face
-/// names are shared by those copies, not copied and compared name by name: a sketch line in a
-/// design of large linked parts took its time from their face count (#37069).
-#[test]
-fn a_sketch_edit_shares_a_linked_designs_face_names() {
-    let dir = std::env::temp_dir().join(format!("solidcraft-share-link-faces-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("Plate.sc");
-    let mut part = Session::default();
-    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Plate"}));
-    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
-
-    let mut s = Session::default();
-    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Plate"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY"}));
-    let before = s.doc.clone();
-    run(&mut s, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
-    assert!(!Arc::ptr_eq(&before, &s.doc), "the line is a new design");
-    let names = |doc: &solidcraft_doc::Document| doc.find_feature("Plate").unwrap().link_faces.clone();
-    assert_eq!(names(&s.doc).iter().map(Vec::len).sum::<usize>(), 6, "one name for each face of the box");
-    assert!(Arc::ptr_eq(&names(&before), &names(&s.doc)), "both designs hold the same names");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

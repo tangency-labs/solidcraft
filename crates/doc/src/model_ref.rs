@@ -49,9 +49,6 @@ pub enum EdgeEnd {
     /// The middle of one named straight edge, halfway between its ends (#32542): a dimension's
     /// end dropped on an edge's midpoint.
     Midpoint,
-    /// The centre of a slot, halfway between the centres of its two round ends, which are the two
-    /// edges named (#38838).
-    SlotCentre,
 }
 
 /// Which outermost point of a circle or an arc a point is, along the direction its dimension
@@ -173,8 +170,7 @@ impl From<ModelLine> for AngleArm {
 
 /// A point of one body: a corner, the end its named edges share, with `centre` the centre of the
 /// circle or arc its one named edge is, with `end_of_first` midpoint the middle of its one named
-/// straight edge or slot centre the middle of the slot whose round ends its two named edges are, or
-/// with `extreme` that circle's or arc's outermost point along the direction its
+/// straight edge, or with `extreme` that circle's or arc's outermost point along the direction its
 /// dimension measures.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -191,7 +187,6 @@ pub struct BodyPoint {
     /// whose vertices have no other edge): which end of the first named edge it is. Without it
     /// such a corner reads ambiguous, as it did before it was saved. Of a corner of one named edge,
     /// [`EdgeEnd::Alone`]: the end of it no other edge reaches, or [`EdgeEnd::Midpoint`]: its middle.
-    /// With [`EdgeEnd::SlotCentre`], no corner: the middle between the centres of the two arcs named.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_of_first")]
     pub end_of_first: Option<EdgeEnd>,
     /// The outermost point of the circle or arc its one named edge is, the least or the farthest
@@ -244,44 +239,15 @@ pub struct CrossingPoint {
     pub crossing: EdgeCrossing,
 }
 
-/// A drawing's centre annotation as a point of a chain or a set, by its id: saved as a distance
-/// between centres saves the same ends (`{"mark": id}`, `{"line_end": {"line": id, "end": 0}}`,
-/// `{"circle": id}`), and found again through the annotation's own references each time.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum CentrePoint {
-    /// A centre mark's centre.
-    Mark(#[serde(with = "crate::ids")] u64),
-    /// One of a centre line's own ends, `end` 0 for `a` and 1 for `b`.
-    LineEnd {
-        #[serde(with = "crate::ids")]
-        line: u64,
-        end: u8,
-    },
-    /// A pitch circle's centre.
-    Circle(#[serde(with = "crate::ids")] u64),
-}
-
-impl CentrePoint {
-    /// The centre annotation it is, by id.
-    pub fn annotation(&self) -> u64 {
-        match self {
-            CentrePoint::Mark(id) | CentrePoint::LineEnd { line: id, .. } | CentrePoint::Circle(id) => *id,
-        }
-    }
-}
-
 /// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), the virtual sharp
-/// where two named lines intersect ([`IntersectionPoint`]), where a named edge crosses a section's
-/// cutting plane ([`CrossingPoint`]), or, in a drawing's chain or set only, a centre annotation's
-/// point ([`CentrePoint`]).
+/// where two named lines intersect ([`IntersectionPoint`]), or where a named edge crosses a
+/// section's cutting plane ([`CrossingPoint`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ModelPoint {
     Body(BodyPoint),
     Intersection(IntersectionPoint),
     Crossing(CrossingPoint),
-    Centre(CentrePoint),
 }
 
 impl ModelPoint {
@@ -302,22 +268,12 @@ impl ModelPoint {
     }
 
     /// The underlying model references this point depends on: one for a corner or centre, two
-    /// (one per line) for a line intersection, the edge for a crossing. A centre annotation's are
-    /// the annotation's.
+    /// (one per line) for a line intersection, the edge for a crossing.
     pub fn references(&self) -> Vec<Reference<'_>> {
         match self {
             ModelPoint::Body(point) => vec![Reference::Point(point)],
             ModelPoint::Intersection(point) => vec![point.intersection.a.reference(), point.intersection.b.reference()],
             ModelPoint::Crossing(point) => vec![Reference::Edge(&point.crossing.edge)],
-            ModelPoint::Centre(_) => Vec::new(),
-        }
-    }
-
-    /// The centre annotation it is, by id, if it is one.
-    pub fn annotation(&self) -> Option<u64> {
-        match self {
-            ModelPoint::Centre(point) => Some(point.annotation()),
-            ModelPoint::Body(_) | ModelPoint::Intersection(_) | ModelPoint::Crossing(_) => None,
         }
     }
 }

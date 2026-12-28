@@ -75,9 +75,7 @@ pub(super) fn clip_with_limits(
     for family in families {
         budget.work(1)?;
         let frame = Frame::new(family.origin, Vec2::from_angle(family.angle))?;
-        let mut prepared_family =
-            region.prepare_family(frame, family.delta_y > 0.0, &mut budget)?;
-        let (low, high) = prepared_family.normal_bounds();
+        let (low, high) = region.normal_bounds(&frame, &mut budget)?;
         let a = finite(low / family.delta_y)?;
         let b = finite(high / family.delta_y)?;
         // Include neighbouring indices when projection/division rounds onto an integer.
@@ -102,7 +100,7 @@ pub(super) fn clip_with_limits(
                 }
             }
             previous_offset = Some(rounded_offset);
-            let clipped = prepared_family.clip_parameter(offset, &mut budget)?;
+            let clipped = region.clip_parameter(&frame, offset, &mut budget)?;
             if clipped.spans().is_empty() {
                 continue;
             }

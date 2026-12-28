@@ -191,28 +191,6 @@ pub enum Unknown {
     Differs,
 }
 
-/// The bodies that add to a mass and have no material it can be worked out with (#22084): the mass then
-/// counts them at the default density, which says nothing of a real part.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Unmade {
-    /// The first few by name ([`Unmade::NAMED`]), each with the material assigned to it, when there is one: the
-    /// design hasn't got it, or it has no usable density.
-    pub bodies: Vec<(String, Option<String>)>,
-    /// How many more there are.
-    pub more: usize,
-    /// The materials assigned to all of them, each once; none when one of them has none at all.
-    pub materials: Option<Vec<String>>,
-}
-
-impl Unmade {
-    /// How many bodies are named.
-    pub const NAMED: usize = 3;
-
-    pub fn is_empty(&self) -> bool {
-        self.bodies.is_empty()
-    }
-}
-
 /// A value of a row typed in by hand for its component, in place of the one worked out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Static {
@@ -476,8 +454,6 @@ pub struct Tree<'a> {
     weighed: BTreeMap<(u64, Holds), Weighed>,
     /// The materials of what one of each definition stands for, each once, in body order.
     made_of: BTreeMap<(u64, Holds), Vec<String>>,
-    /// Every body here that has no material to weigh it by, with the one assigned to it ([`Unmade`]), once asked.
-    unmade: Option<HashMap<&'a str, Option<&'a str>>>,
     /// What one placement of each definition with a quantity counts: `None` when it doesn't
     /// evaluate.
     amounts: HashMap<u64, Option<Amount>>,
@@ -499,9 +475,8 @@ type Weighed = Option<(f64, usize)>;
 type FaceOverrides<'a> = HashMap<&'a str, Vec<&'a crate::appearance::FaceLook>>;
 
 /// Whether `copy` is physically and visually the same part as `seed` for bill-of-materials
-/// counting: same material (and therefore density), same mass given or left out (`body.mass`), same
-/// body and face appearance overrides, same body-offset volume scale, and same sheet perforations and
-/// press-in hardware.
+/// counting: same material (and therefore density), same body and face appearance overrides, same
+/// body-offset volume scale, and same sheet perforations and press-in hardware.
 fn same_copy_as_seed<'a>(
     doc: &'a Document,
     creators: &crate::document::BodyCreators<'a>,
@@ -512,9 +487,6 @@ fn same_copy_as_seed<'a>(
 ) -> bool {
     // Material determines both the listed material name and `Document::density`.
     if doc.body_material_with(&copy.name, creators) != doc.body_material_with(&seed.name, creators) {
-        return false;
-    }
-    if doc.adds_mass(&copy.name) != doc.adds_mass(&seed.name) || doc.body_mass(&copy.name) != doc.body_mass(&seed.name) {
         return false;
     }
     if doc.appearances.bodies.get(&copy.name) != doc.appearances.bodies.get(&seed.name) {
@@ -591,7 +563,7 @@ fn its_own_mirror_image<'a>(doc: &Document, seeds: impl Iterator<Item = &'a Mode
 /// what one part is. A mirror image is the other hand of the part, so it counts only when the part is
 /// its own mirror image ([`its_own_mirror_image`]); an image of an image is the part's own hand again.
 /// Left as they are: a part whose bodies were copied unevenly or given a per-copy override (material,
-/// mass, appearance, offset scale, or sheet extras), a handed part's mirror images (a left and a right
+/// appearance, offset scale, or sheet extras), a handed part's mirror images (a left and a right
 /// bracket are two parts), copies the part's own features made (a part of several bodies), copies
 /// that joined another component, and components that place others.
 fn copied_parts<'a>(
@@ -767,7 +739,6 @@ impl<'a> Tree<'a> {
             assemblies_off,
             weighed: BTreeMap::new(),
             made_of: BTreeMap::new(),
-            unmade: None,
             amounts,
             sheets: &state.surface_sheets,
         }
@@ -1261,7 +1232,7 @@ impl<'a> Tree<'a> {
         body.volume()
             .map(|v| (v - holes) * scale)
             .filter(|v| if open { *v == 0.0 } else { *v >= 0.0 })
-            .map(|v| (self.doc.body_mass(&body.name).map_or(v * self.doc.density(&body.name) / 1000.0, |kg| kg * 1000.0), 1))
+            .map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
     }
 }
 
@@ -1462,58 +1433,6 @@ impl Tree<'_> {
         self.warm_volumes(&[(id, Holds::All)]);
         let mass = agree(&[self.weigh(id, Holds::All, 0)?]);
         Ok((mass, self.made_of(id, Holds::All, 0)?))
-    }
-
-    /// The bodies in component `id` (0: the design) that have no material to weigh them by: those its mass
-    /// counts ([`Tree::component`]).
-    pub fn unmade_in(&mut self, id: u64) -> Unmade {
-        self.unmade(&[id], Holds::All)
-    }
-
-    /// The bodies `row` stands for that have no material to weigh them by.
-    pub fn unmade_in_row(&mut self, row: &Row) -> Unmade {
-        self.unmade(&row.components, row.stands_for)
-    }
-
-    /// The bodies the masses of `components` count as `holds` says that have no material, each once, a
-    /// component's own before those of what it holds.
-    fn unmade(&mut self, components: &[u64], holds: Holds) -> Unmade {
-        let doc = self.doc;
-        let all = self.bodies.values().flatten().map(|body| body.name.as_str());
-        let unmade = self.unmade.take().unwrap_or_else(|| {
-            let creators = crate::document::BodyCreators::indexed(doc);
-            let counts = all.filter(|body| doc.adds_mass(body) && doc.body_material_with(body, &creators) == crate::DEFAULT_MATERIAL);
-            let assigned =
-                |body: &&str| doc.resolved_body_material_with(body, &creators).filter(|m| !m.eq_ignore_ascii_case(crate::DEFAULT_MATERIAL));
-            counts.map(|body| (body, assigned(&body))).collect()
-        });
-        let mut out = Unmade { materials: Some(Vec::new()), ..Unmade::default() };
-        let mut seen: HashSet<u64> = HashSet::new();
-        // Read from the last: what each holds goes on in its own order.
-        let mut next: Vec<u64> = if unmade.is_empty() { Vec::new() } else { components.iter().rev().copied().collect() };
-        while let Some(id) = next.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            for body in self.own_bodies(id) {
-                let Some(assigned) = unmade.get(body.name.as_str()) else { continue };
-                match (assigned, &mut out.materials) {
-                    (Some(material), Some(materials)) => push_once(materials, (*material).to_string()),
-                    (None, materials) => *materials = None,
-                    (Some(_), None) => {}
-                }
-                if out.bodies.len() < Unmade::NAMED {
-                    out.bodies.push((body.name.clone(), assigned.map(str::to_string)));
-                } else {
-                    out.more += 1;
-                }
-            }
-            if holds != Holds::Own {
-                next.extend(self.adding(id, holds).iter().rev().map(|member| member.component));
-            }
-        }
-        self.unmade = Some(unmade);
-        out
     }
 }
 

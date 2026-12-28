@@ -1700,6 +1700,19 @@ impl Body {
         refused("a tessellation plan")
     }
 
+    /// [`Body::mesh_plan_and_mesh`], finer within a box.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it plans no face.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        _t: &MeshTolerance,
+        _finer: &MeshTolerance,
+        _within: &cad_geom::Aabb3,
+    ) -> Result<(Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        refused("a tessellation plan")
+    }
+
     /// The display plan a GPU viewport evaluates at `t`: none in the stub build, whose faces are
     /// numbered canonically rather than as the holding kernel's plan numbers them, so the viewport
     /// draws the body's mesh, as the solidcore build does for such a body.
@@ -2110,17 +2123,6 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
-/// Stub of the bounded gap query between placed B-rep bodies.
-pub fn solid_gap_at(
-    _a: (&Body, &[[f64; 4]; 4]),
-    _b: (&Body, &[[f64; 4]; 4]),
-    _precision: f64,
-    _cutoff: f64,
-    _remaining: &mut usize,
-) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
-    refused("the gap between solids")
-}
-
 /// [`body_distance`] once its mesh query has found `m` (`DistanceShape::mesh_closest`).
 ///
 /// # Errors
@@ -2413,14 +2415,6 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
     refused("closest point")
 }
 
-/// The point of `b` farthest from `p`.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn point_farthest(_p: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
-    refused("farthest point")
-}
-
 /// The points of `body`'s members `to` and of the segment closest to each other.
 ///
 /// # Errors
@@ -2442,14 +2436,6 @@ pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_
 /// # Errors
 /// Always, in the stub build.
 pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<Region2>> {
-    refused("plane section")
-}
-
-/// The regions where `plane` cuts `body`, kept to what every one of `half_spaces` keeps.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn plane_section_regions_within(_body: &Body, _plane: &Plane, _half_spaces: &[(Vec3, Vec3)], _tolerance: f64) -> Result<Vec<Region2>> {
     refused("plane section")
 }
 
@@ -2629,20 +2615,6 @@ impl Body {
     /// # Errors
     /// None in the stub build.
     pub fn with_rounds_of(self, _before: &Body, _edges: Vec<(usize, f64)>, _turn: crate::FilletTurn) -> Result<Body> {
-        Ok(self)
-    }
-
-    /// The body a move carried this one's rounds from: none known, in the stub build.
-    #[must_use]
-    pub fn rounds_moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
-        None
-    }
-
-    /// The same body: the stub knows no rounds to carry with a move.
-    ///
-    /// # Errors
-    /// None in the stub build.
-    pub fn with_rounds_moved_from(self, _from: &Body, _matrix: [[f64; 4]; 4]) -> Result<Body> {
         Ok(self)
     }
 

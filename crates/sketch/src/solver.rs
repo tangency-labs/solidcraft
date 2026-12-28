@@ -1895,7 +1895,6 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
     let _jacobian_timer = profiling::timer(Phase::Jacobian);
     let mut j = Mat::zeros(r.len(), lay.n);
     let mut row = 0;
-    let mut base = Vec::new();
     let mut plus = Vec::new();
     let mut minus = Vec::new();
     for (b, vars) in blocks {
@@ -1908,9 +1907,9 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
             row += 1;
             continue;
         }
-        base.clear();
-        block_residuals(&State { sk, lay, x }, b, &mut base);
-        let rows = base.len();
+        plus.clear();
+        block_residuals(&State { sk, lay, x }, b, &mut plus);
+        let rows = plus.len();
         for &v in vars {
             let Some(x0) = x.get(v).copied() else { continue };
             let opening = distance_opening_slope(&State { sk, lay, x }, b, v);
@@ -1929,7 +1928,7 @@ fn system(sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f6
                 *xv = x0;
             }
             for k in 0..rows {
-                let d = difference_quotient(b, k, &base, &plus, &minus, h);
+                let d = (plus.get(k).copied().unwrap_or(0.0) - minus.get(k).copied().unwrap_or(0.0)) / (2.0 * h);
                 j.set(row + k, v, if k == 0 { opening.unwrap_or(d) } else { d });
             }
         }
@@ -1957,7 +1956,6 @@ fn local_system(
     let (r, _, owner) = system(sk, lay, blocks, x, false);
     let mut j = Mat::zeros(r.len(), ncols);
     let mut row = 0;
-    let mut base = Vec::new();
     let mut plus = Vec::new();
     let mut minus = Vec::new();
     for (b, vars) in blocks {
@@ -1970,9 +1968,9 @@ fn local_system(
             row += 1;
             continue;
         }
-        base.clear();
-        block_residuals(&State { sk, lay, x }, b, &mut base);
-        let rows = base.len();
+        plus.clear();
+        block_residuals(&State { sk, lay, x }, b, &mut plus);
+        let rows = plus.len();
         for &v in vars {
             let Some(c) = col.get(v).copied().filter(|c| *c < ncols) else { continue };
             let Some(x0) = x.get(v).copied() else { continue };
@@ -1992,7 +1990,7 @@ fn local_system(
                 *xv = x0;
             }
             for k in 0..rows {
-                let d = difference_quotient(b, k, &base, &plus, &minus, h);
+                let d = (plus.get(k).copied().unwrap_or(0.0) - minus.get(k).copied().unwrap_or(0.0)) / (2.0 * h);
                 j.set(row + k, c, if k == 0 { opening.unwrap_or(d) } else { d });
             }
         }
@@ -2052,7 +2050,6 @@ impl SparseSystem {
     fn fill(&mut self, sk: &Sketch, lay: &Layout, blocks: &[(Block, Vec<usize>)], x: &mut [f64], r: &[f64], g: &mut [f64]) -> bool {
         let _memo = spline_memo::open();
         self.normal.clear();
-        let mut base = Vec::new();
         let mut plus = Vec::new();
         let mut minus = Vec::new();
         let mut row = 0;
@@ -2071,9 +2068,9 @@ impl SparseSystem {
                 }
                 1
             } else {
-                base.clear();
-                block_residuals(&State { sk, lay, x }, b, &mut base);
-                let rows = base.len();
+                plus.clear();
+                block_residuals(&State { sk, lay, x }, b, &mut plus);
+                let rows = plus.len();
                 self.jac.clear();
                 self.jac.resize(rows * m, 0.0);
                 for (i, &(v, _)) in cols.vars.iter().enumerate() {
@@ -2094,7 +2091,7 @@ impl SparseSystem {
                         *xv = x0;
                     }
                     for k in 0..rows {
-                        let d = difference_quotient(b, k, &base, &plus, &minus, h);
+                        let d = (plus.get(k).copied().unwrap_or(0.0) - minus.get(k).copied().unwrap_or(0.0)) / (2.0 * h);
                         if let Some(slot) = self.jac.get_mut(k * m + i) {
                             *slot = if k == 0 { opening.unwrap_or(d) } else { d };
                         }
@@ -2153,23 +2150,6 @@ fn direction_difference_step(s: &State<'_>, block: &Block<'_>, variable: usize, 
     }
     // Keep both samples representable when the sketch is far from its origin.
     step.max(value.abs() * f64::EPSILON * 8.0)
-}
-
-/// The difference quotient for row `k` of `block`, from its residuals `base` at the pose and
-/// `plus` / `minus` a step `h` either way. Central, except where an arc length's two samples
-/// straddle the jump of its sweep from nothing to a full turn: an arc closed to almost nothing
-/// (a length of 0 saved before #35313) reads as a whole circle on one side. A smooth arc length
-/// moves at most about 2 + 2π per unit a point moves, so samples more than `40 h` apart (over
-/// twice that) can only be that jump; the side that stays near the pose gives the slope (#40435).
-fn difference_quotient(block: &Block<'_>, k: usize, base: &[f64], plus: &[f64], minus: &[f64], h: f64) -> f64 {
-    let (p, m) = (plus.get(k).copied().unwrap_or(0.0), minus.get(k).copied().unwrap_or(0.0));
-    let central = (p - m) / (2.0 * h);
-    if !matches!(block, Block::User(_, ConstraintKind::ArcLength { .. })) || (p - m).abs() <= 40.0 * h {
-        return central;
-    }
-    let Some(&r0) = base.get(k) else { return central };
-    let (up, down) = (p - r0, r0 - m);
-    if up.abs() <= down.abs() { up / h } else { down / h }
 }
 
 fn max_abs(v: &[f64]) -> f64 {
@@ -2973,7 +2953,7 @@ fn accumulate(sk: &Sketch, lay: &Layout, b: &Block, unit: &[usize], x: &mut [f64
         if let Some(xv) = x.get_mut(v) {
             *xv = x0;
         }
-        *dk = (0..plus.len().min(minus.len())).map(|k| difference_quotient(b, k, &r, &plus, &minus, h)).collect();
+        *dk = plus.iter().zip(&minus).map(|(p, m)| (p - m) / (2.0 * h)).collect();
     }
     let [d0, d1] = &d;
     for k in 0..r.len() {

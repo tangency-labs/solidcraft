@@ -11,8 +11,7 @@ import os
 import sys
 from contextlib import closing
 
-from ._daemon import ENDED, connect_daemon, serve, session_file
-from ._mcp import SolidCraftError
+from ._daemon import Remote, daemon_running, serve, session_file
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -37,33 +36,17 @@ def main(argv: list[str] | None = None) -> int:
             mcp.insert(0, "--headless")
         if not allowed:
             mcp += ["--allow-path", os.getcwd()]
-        try:
-            serve(mcp)
-        except SolidCraftError as exc:
-            print(f"solidcraft-session: {exc}", file=sys.stderr)
-            return 1
+        serve(mcp)
         return 0
-    if op in ("stop", "status"):
-        try:
-            remote = connect_daemon()
-        except SolidCraftError as exc:
-            print(f"solidcraft-session: {exc}", file=sys.stderr)
-            return 1
-        if remote is None:
-            if op == "stop":
-                return 0
-            print(f"not running ({session_file()})")
-            return 1
-        with closing(remote):
-            if op == "stop":
-                try:
-                    remote.stop()
-                except SolidCraftError as exc:
-                    print(f"solidcraft-session: {exc}", file=sys.stderr)
-                    return 1
-                return 0
-            print(f"{ENDED if remote.ended else 'running'} ({session_file()})")
-            return 1 if remote.ended else 0
+    if op == "stop":
+        if daemon_running():
+            with closing(Remote()) as remote:
+                remote.stop()
+        return 0
+    if op == "status":
+        up = daemon_running()
+        print(f"{'running' if up else 'not running'} ({session_file()})")
+        return 0 if up else 1
     print(__doc__, file=sys.stderr)
     return 2
 

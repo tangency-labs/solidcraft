@@ -13,7 +13,7 @@ use solidcraft_theme::Tokens;
 const APP_ELEMENTS: &[Element] = &[
     element!("navigation_mapping", |ui, _| {
         let app = crate::test_support::sample_app();
-        let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
+        let rows = crate::prefs::navigation::mapping_rows(&app);
         settings_mouse_mapping(ui, &rows, |_| {});
     }),
     element!("history_icons", |ui, _| history_example(ui, false)),
@@ -66,7 +66,7 @@ fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns(
     let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_mapping").unwrap();
     check_elements(std::slice::from_ref(fixture), crate::fonts::test_context);
     let app = crate::test_support::sample_app();
-    let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
+    let rows = crate::prefs::navigation::mapping_rows(&app);
     assert!(rows.len() >= 3);
     for index in 0..rows.len() {
         assert!(crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:{index}")).is_some());
@@ -293,14 +293,14 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
             ("FormFeature", Some("form")),
             ("ExtrudeFeature", None),
         ] {
-            for (surface, side) in [("history_names", 18), ("history_icons", 19)] {
+            for (surface, side) in [("history_names", 15), ("history_icons", 19)] {
                 cases.push((surface, "extrude", kind, "MODEL", ramp, side));
             }
         }
         // Surface feature names without the Surface prefix use the same alias rule
         // as the browser's timeline::icon_of assignments.
-        cases.push(("history_names", "surface_extrude", "ExtrudeFeature", "MODEL", Some("surface"), 18));
-        cases.push(("history_names", "continuity", "MatchFeature", "MODEL", Some("surface"), 18));
+        cases.push(("history_names", "surface_extrude", "ExtrudeFeature", "MODEL", Some("surface"), 15));
+        cases.push(("history_names", "continuity", "MatchFeature", "MODEL", Some("surface"), 15));
         let mut dominant_accents: std::collections::HashMap<&str, std::collections::HashSet<egui::Color32>> = std::collections::HashMap::new();
         for (surface, icon, kind, tab, ramp, side) in cases {
             let ctx = crate::fonts::test_context();

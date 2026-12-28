@@ -52,8 +52,7 @@ pub enum BlendRefusal {
     /// [`crate::blend::fillet_law::FilletLaw::corner_parameters`] tells a corner inside the
     /// edge. The round's two ends there are two touch circles of the one ball at the
     /// edge's vertex, and a round closing on itself is joined there in one section, which
-    /// builds only where they nearly coincide (`blend_refusal::law_corner_where_it_closes`); on a
-    /// circular rim the vertex is moved off the corner first (`blend::closed_rim`).
+    /// builds only where they nearly coincide (`blend_refusal::law_corner_where_it_closes`).
     LawCornerWhereItCloses {
         /// The closed edge.
         edge: EdgeId,

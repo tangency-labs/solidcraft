@@ -131,17 +131,13 @@ fn coord(s: &Session, v: f64) -> String {
 }
 
 /// Where a pick is in the world: a vertex, or a point on an edge or face, where it was picked; a
-/// sketch point where its sketch puts it. One picked across sketches names its sketch in its id,
-/// `<sketch>:<point>`; one without a sketch is the open sketch's.
+/// sketch point where its sketch puts it (one without a sketch is the open sketch's).
 pub(crate) fn world_point(s: &Session, sel: &Sel) -> Option<Vec3> {
     let (sketch, id) = match sel {
         Sel::Vertex { point, .. } | Sel::Face { point, .. } | Sel::Edge { point, .. } => return Some(*point),
         Sel::PlacedSketchPoint { sketch, id, path } => return s.world_state().ok()?.placed_sketch_point(*sketch, path, id).map(|(p, _)| p),
-        Sel::ExternalSketchPoint { sketch, id } => (*sketch, id.as_str()),
-        Sel::SketchPoint { id } => match id.split_once(':') {
-            Some((sketch, point)) => (sketch.parse().ok()?, point),
-            None => (s.active_sketch?, id.as_str()),
-        },
+        Sel::ExternalSketchPoint { sketch, id } => (*sketch, id),
+        Sel::SketchPoint { id } => (s.active_sketch?, id),
         _ => return None,
     };
     let st = s.world_state().ok()?;

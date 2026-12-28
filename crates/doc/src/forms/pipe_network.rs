@@ -85,8 +85,7 @@ impl Network {
                 }
             })
             .collect();
-        let geometry = kernel::pipe_geometry().map_err(|error| bad(&error.to_string()))?;
-        let built = self.source.build(geometry, &parameters, settings.section_density, [settings.start, settings.end])?;
+        let built = self.source.build(kernel::pipe_geometry().map_err(|error| bad(&error.to_string()))?, &parameters, settings.section_density)?;
         let segments = self
             .chains
             .iter()
@@ -98,7 +97,6 @@ impl Network {
                 samples: parameters.samples,
                 path: segment.path,
                 faces: segment.faces.collect(),
-                closed: chain.closed,
             })
             .collect();
         Ok(BuiltPipe { cage: built.cage, segments })

@@ -4,9 +4,9 @@
   "calls": [],
   "case": "cov-timeline-move-to-group-non-contiguous-refused",
   "expected": {
-    "method": "Notch goes next to Round in folder R, before the sketch it cuts with, on either side of Round: a cut cannot stand before its sketch",
+    "method": "folder R would hold Round and Notch with the sketch between them: not one contiguous run",
     "outcome": "refused",
-    "refusal": "moving the selected features there breaks Notch (unknown sketch `NotchSketch` (it must come earlier in the timeline))",
+    "refusal": "timeline folder `R` must contain one contiguous run of features",
     "source": "invariants",
     "sources": [],
     "what": "timeline.move_to_group of a cut into a folder its sketch is outside of"
@@ -14,7 +14,7 @@
   "expressible": false,
   "operation_expressible": false,
   "outcome": {
-    "engine_error": "step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: moving the selected features there breaks Notch (unknown sketch `NotchSketch` (it must come earlier in the timeline))",
+    "engine_error": "step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: timeline folder `R` must contain one contiguous run of features",
     "ran": false
   },
   "result": [],
@@ -22,7 +22,7 @@
     "error": null,
     "known_failing": null,
     "measured": null,
-    "refused_with": "step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: moving the selected features there breaks Notch (unknown sketch `NotchSketch` (it must come earlier in the timeline))",
+    "refused_with": "step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: timeline folder `R` must contain one contiguous run of features",
     "status": "pass"
   },
   "sources": [],
@@ -44,6 +44,6 @@
   "ungraded": [],
   "what": "timeline.move_to_group of a cut into a folder its sketch is outside of",
   "why_not": [
-    "the failure is SolidCraft's, not a kernel operation's: step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: moving the selected features there breaks Notch (unknown sketch `NotchSketch` (it must come earlier in the timeline))"
+    "the failure is SolidCraft's, not a kernel operation's: step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: timeline folder `R` must contain one contiguous run of features"
   ]
 }

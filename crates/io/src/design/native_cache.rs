@@ -4,8 +4,8 @@
 //! cache to the exact document, and to the source, platform and geometry kernel that computed it
 //! (docs/design-container.md).
 use super::*;
+use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
-use solidcraft_format::container::sha256;
 
 const FORMAT: &str = "solidcraft-model-cache/10";
 // Only caches with drafted or separate walls need a reader that understands them. A reader
@@ -62,7 +62,7 @@ fn build() -> String {
 /// that source as it was (only the interface or the commands changed) reads the caches of the
 /// build before it; one that changed it (a kernel fix, the codec) evaluates the design again.
 pub(super) fn evaluation() -> String {
-    format!("{}/{}-{}", crate::evaluation_source(), std::env::consts::ARCH, std::env::consts::OS)
+    format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
 }
 
 pub(super) fn identity() -> Value {
@@ -155,10 +155,7 @@ impl std::io::Write for ByteCount {
 /// Checks cancellation in 1 MiB chunks so a cancelled save does not stall here.
 pub(super) fn deflated_len(bytes: &[u8], entry: &str) -> Result<usize> {
     use std::io::Write as _;
-    let level = deflate_level(entry, bytes.len());
-    if deflate::in_pieces(bytes.len()) {
-        return Ok(deflate::deflated(bytes, level)?.iter().fold(0, |n, piece| n.saturating_add(piece.len())));
-    }
+    let level = u32::try_from(part_level(entry, bytes.len()).clamp(0, 9)).unwrap_or(1);
     let mut encoder = flate2::write::DeflateEncoder::new(ByteCount(0), flate2::Compression::new(level));
     for piece in bytes.chunks(1 << 20) {
         if crate::safe_write::cancelled() {
@@ -654,7 +651,7 @@ impl Encoded {
             let detail = match res {
                 Some(Ok(bytes)) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(sha256(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(Sha256::digest(&bytes)).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
@@ -904,7 +901,8 @@ fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     {
         return None;
     }
-    let ours = is("evaluation", &evaluation()) && source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source")));
+    let ours =
+        is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
 }
 
@@ -1047,7 +1045,7 @@ thread_local! {
 /// build trusts no cache (its source could not be hashed) or its kernel keeps none.
 pub fn import_store_identity() -> Option<String> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
-    if !source_trusted(crate::evaluation_source(), cfg!(any(test, feature = "trust-unknown-source"))) {
+    if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
         return None;
     }
     Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())

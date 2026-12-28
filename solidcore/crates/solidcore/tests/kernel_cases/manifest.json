@@ -547,7 +547,7 @@
     {
       "case": "history/cov-timeline-move-to-group-non-contiguous-refused",
       "why": [
-        "the failure is SolidCraft's, not a kernel operation's: step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: moving the selected features there breaks Notch (unknown sketch `NotchSketch` (it must come earlier in the timeline))"
+        "the failure is SolidCraft's, not a kernel operation's: step 8 (timeline.move_to_group): invalid parameters for `timeline.move_to_group`: timeline folder `R` must contain one contiguous run of features"
       ]
     },
     {

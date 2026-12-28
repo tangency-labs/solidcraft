@@ -37,7 +37,7 @@ use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
-    CheckedLinearSweepProfile, CornerRefusal, OffsetCornerType, TaperExtrude, create_rotational_sweep, create_taper_extrude_matching,
+    CheckedLinearSweepProfile, CornerRefusal, OffsetCornerType, TaperExtrude, create_rotational_sweep, create_taper_extrude_along,
 };
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
@@ -48,7 +48,7 @@ use solidcore::topology::brep::p8::{FaceBuildEnv, create_planar_faces_with_3d_cu
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{Brep, FaceId};
 use solidcore::{EntityRef, SolidError};
-use solidcore_ops::sweep::{ClosingPart as KPart, EdgeMatching, skin_with_round_walls};
+use solidcore_ops::sweep::{ClosingPart as KPart, skin_with_round_walls};
 
 use super::blend::status;
 use super::{Body, run};
@@ -280,8 +280,7 @@ pub(crate) fn planar_faces(loops: &[Profile]) -> Result<Body> {
 /// drafted ([`solidcore_ops::sweep::extrude`]). A straight extrusion's runs of arcs on one
 /// circle are one arc first, as the fork's capi joins them (7dee48f), so that a circle drawn in
 /// pieces sweeps one wall ([`solidcore_ops::sweep::join_circle_runs`], at the model's zone
-/// tolerance). A capped one's arcs stay apart where its loops touch
-/// ([`solidcore_ops::sweep::join_circle_runs_of_region`]).
+/// tolerance).
 pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
     if !distance.is_finite() || !(distance > 1e-9 && distance < MAX_COORD) || !draft.is_finite() || draft.abs() >= PI / 2.0 - 1e-6 {
         return Err(Error::Argument);
@@ -290,14 +289,12 @@ pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, d
         return Err(Error::Argument);
     }
     if draft != 0.0 {
-        return drafted_keeping_cap(profile, direction, distance, draft, corner, cap);
+        return drafted(profile, direction, distance, draft, corner, cap);
     }
     const CALL: &str = "smlib_extrude";
     let curves = ops_curves(profile);
     let tol = super::call::ops_as(CALL, &[], sweep_error, solidcore_ops::sweep::zone_tolerance)?;
-    let curves = super::call::ops_as(CALL, &[], sweep_error, || {
-        if cap { solidcore_ops::sweep::join_circle_runs_of_region(&curves, tol) } else { solidcore_ops::sweep::join_circle_runs(&curves, tol) }
-    })?;
+    let curves = super::call::ops_as(CALL, &[], sweep_error, || solidcore_ops::sweep::join_circle_runs(&curves, tol))?;
     super::call::ops_as(CALL, &[], sweep_error, || {
         solidcore_ops::sweep::extrude(&curves, direction, distance, 0.0, solidcore_ops::sweep::DraftCorner::default(), cap)
     })
@@ -307,29 +304,7 @@ pub(crate) fn extrude(profile: &[Profile], direction: [f64; 3], distance: f64, d
 /// direction used only for the side the taper goes (the sign of its dot with the profile's
 /// normal), as the capi takes it; still smlib's own, since solidcore-ops' drafted extrusion
 /// asks the profile to be square to the direction.
-fn drafted_keeping_cap(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
-    let build = |matching| drafted(profile, direction, distance, draft, corner, cap, matching);
-    if !cap || corner == DraftCorner::Round {
-        return build(EdgeMatching::Wide);
-    }
-    // Judged as the application keeps the solid, whose record's tolerances take up gaps the solid
-    // as made still shows: only one its own check refuses is built the other way.
-    solidcore_ops::sweep::narrowest_cap_kept(build, |made| match made {
-        Ok(body) => body.copy().ok().and_then(super::blend::judged_as_kept) == Some(true),
-        Err(e) => matches!(e, Error::Argument | Error::Corner { .. } | Error::NotExact | Error::Cancelled(_) | Error::Unported(_)),
-    })
-}
-
-/// [`drafted_keeping_cap`] with its walls' edges matched one way ([`EdgeMatching`]).
-fn drafted(
-    profile: &[Profile],
-    direction: [f64; 3],
-    distance: f64,
-    draft: f64,
-    corner: DraftCorner,
-    cap: bool,
-    matching: EdgeMatching,
-) -> Result<Body> {
+fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, corner: DraftCorner, cap: bool) -> Result<Body> {
     making("smlib_extrude", |k| {
         let Some(dir) = unit(direction) else { return Ok(Err(Error::Argument)) };
         let curves = match parse(k, profile) {
@@ -361,12 +336,10 @@ fn drafted(
             DraftCorner::Tangent => OffsetCornerType::LinearExtension,
             DraftCorner::Round => OffsetCornerType::FilletCorner,
         };
-        match create_taper_extrude_matching(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule, matching) {
+        match create_taper_extrude_along(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule) {
             Ok(TaperExtrude::Solid(r)) => finish(r, cap),
             Ok(TaperExtrude::Refused(r)) => {
-                let build = |height: f64, angle: f64| {
-                    create_taper_extrude_matching(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule, matching).ok()
-                };
+                let build = |height: f64, angle: f64| create_taper_extrude_along(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule).ok();
                 let (r, closing) = first_closing(r, height, angle, build);
                 Ok(Err(corner_refused(r.reason, Some([r.corner.x, r.corner.y, r.corner.z]), closing)))
             }

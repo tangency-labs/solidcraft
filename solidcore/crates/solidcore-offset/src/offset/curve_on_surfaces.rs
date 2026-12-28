@@ -28,14 +28,6 @@
 //! without it ([`bend_low`]): the halvings and the result are those of the check without
 //! the early reject.
 //!
-//! **Hulls.** `C''` and the net's second partials are enclosed apart, so where they cancel the
-//! bound above sees it only to the width of the two boxes, and where the curve bends inside a
-//! flat face not at all: the more segments, the larger the part. So on a net (not an
-//! offset of one) the difference itself is bounded first (module `hull`): a curve on a flat
-//! face by its control points' distances from the face, a segment along any other net by the
-//! Bernstein coefficients of `C - S(w)`. What that does not prove goes on as before, with every
-//! segment it had.
-//!
 //! **Offsets.** For an offset `O = S + d n` of a B-spline net (`n = N / |N|`,
 //! `N = S_u x S_v`), `S` is replaced by `O`: its point by the net's point plus `d N / |N|`
 //! (enclosed by interval division, `|N|` proved at least twice `EFF_ZERO`, where the offset
@@ -104,7 +96,6 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 
 mod analytic;
-mod hull;
 
 use analytic::{on_analytic, Analytic, Local, Path};
 
@@ -420,12 +411,6 @@ impl<'a> CheckedPath<'a> {
         }
         match (&self.nurbs, &self.segment_curve, Checked::of(k, s)) {
             (Some(cn), _, Some(c)) => {
-                // a flat face by the curve's control points first, as above
-                let mut left = *budget;
-                if c.offset.is_none() && hull::on_flat(k, cn, &c.net, interval, tol, &mut left)? {
-                    *budget = left;
-                    return Ok((true, false));
-                }
                 let mut feet = Feet::new(solve, tol);
                 let proved = on_surface(k, cn, self.curve, s, &c, interval, &mut feet, budget)?;
                 Ok((proved, feet.seeded))
@@ -1007,20 +992,6 @@ fn bend_low(c2: f64, twist: IV3, a: f64, b: f64, wa: Point2, wb: Point2) -> f64 
     }
 }
 
-/// The curve's knots inside `interval` and the interval's ends, ascending: between two
-/// neighbours the curve is one polynomial piece.
-fn knot_spans(cn: &NurbsCurve, interval: Extent1d) -> Vec<f64> {
-    let (lo, hi) = (interval.min(), interval.max());
-    let mut cuts = vec![lo];
-    for &u in &cn.u {
-        if u > lo && u < hi && cuts.last().is_some_and(|&l| u > l) {
-            cuts.push(u);
-        }
-    }
-    cuts.push(hi);
-    cuts
-}
-
 /// Whether the curve is proved within `feet.tol` of one surface over `interval`, within
 /// the segment `budget`.
 #[allow(clippy::too_many_arguments)] // the curve both ways, the surface both ways, the budget
@@ -1046,7 +1017,16 @@ fn on_surface(
             .entry((t.to_bits(), w.x.to_bits(), w.y.to_bits()))
             .or_insert_with(|| gap_at(cn, c, t, w))
     };
-    for span in knot_spans(cn, interval).windows(2) {
+    // the knot spans inside the interval
+    let (lo, hi) = (interval.min(), interval.max());
+    let mut cuts = vec![lo];
+    for &u in &cn.u {
+        if u > lo && u < hi && cuts.last().is_some_and(|&l| u > l) {
+            cuts.push(u);
+        }
+    }
+    cuts.push(hi);
+    for span in cuts.windows(2) {
         let [a0, b0] = span else { continue };
         // each segment with a lower bound of `|C''|` over an interval holding it, where the
         // net's second partials are constant (`bend_low`): over the first segments from the
@@ -1099,14 +1079,6 @@ fn on_surface(
                                 // a piece `bend_low` already puts over `tol` fails `bend`
                                 // too
                                 (Some(ga), Some(gb)) => {
-                                    // the difference itself first (`hull`): where the
-                                    // curve runs along the net it needs no halving
-                                    if c.offset.is_none()
-                                        && hull::along(cn, &c.net, *ta, *tb, *pa, *pb)
-                                            .is_some_and(|e| e <= tol)
-                                    {
-                                        return true;
-                                    }
                                     let m = ga.max(gb);
                                     let low = twist
                                         .zip(bend_over([known, None], *ta, *tb))
@@ -1330,188 +1302,6 @@ mod tests {
         assert!(curve_on_surfaces(&k, &c, ivl, [&s, &s], 1e-6).expect("check"));
         let (s, c) = folded_and_polyline(1e-3);
         assert!(!curve_on_surfaces(&k, &c, ivl, [&s, &s], 1e-6).expect("check"));
-    }
-
-    /// A circle of radius `r` about the point 7 up the axis `z = x X y` from `at`, the flat net
-    /// it lies in (its border 5% outside the circle's box) and the net of the cylinder it is
-    /// a section of, all as a kernel's extended offset faces are stored.
-    fn rim_on_nets(at: Point3, x: Point3, y: Point3, r: f64) -> (Curve, Surface, Surface) {
-        let z = x.cross(y);
-        let h = 0.5_f64.sqrt();
-        let k01 = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
-        // the square about the circle, corner and mid-side by turns: a quarter each arc
-        let square = [
-            (1.0, 0.0),
-            (1.0, 1.0),
-            (0.0, 1.0),
-            (-1.0, 1.0),
-            (-1.0, 0.0),
-            (-1.0, -1.0),
-            (0.0, -1.0),
-            (1.0, -1.0),
-            (1.0, 0.0),
-        ];
-        let row = |up: f64| -> Vec<CPoint> {
-            let point = |(i, (a, b)): (usize, (f64, f64))| {
-                let w = if i % 2 == 0 { 1.0 } else { h };
-                let p = at + x * (a * r) + y * (b * r) + z * up;
-                CPoint::new(p.x * w, p.y * w, p.z * w, w)
-            };
-            square.into_iter().enumerate().map(point).collect()
-        };
-        let circle = BSplineCurve::from_data(3, 8, 11, 2, &row(7.0), &k01).expect("circle");
-        let (low, high) = (row(-3.0 - r), row(20.0 + r));
-        let wall: Vec<Vec<CPoint>> = low.into_iter().zip(high).map(|(a, b)| vec![a, b]).collect();
-        let v = [0.0, 0.0, 1.0, 1.0];
-        let wall = BSplineSurface::from_data(8, 1, 2, 1, 11, 3, &wall, &k01, &v).expect("wall");
-        let corner = |a: f64, b: f64| {
-            let p = at + x * (a * 1.05 * r) + y * (b * 1.05 * r) + z * 7.0;
-            CPoint::new(p.x, p.y, p.z, 1.0)
-        };
-        let flat = [
-            vec![corner(-1.0, -1.0), corner(-1.0, 1.0)],
-            vec![corner(1.0, -1.0), corner(1.0, 1.0)],
-        ];
-        let flat = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &flat, &v, &v).expect("flat");
-        (
-            Curve::from(circle),
-            Surface::from(flat),
-            Surface::from(wall),
-        )
-    }
-
-    /// The rim between a flat face and a cylinder, both B-spline nets, takes few segments to
-    /// prove on each whatever its size, at the origin and far out, square to the world or
-    /// leaning. A 20 m one took 16,000 on the cylinder and ran out of them on the flat face.
-    /// The distance is held: a rim 0.9 of it off is proved, one 1.1 of it off is not.
-    #[test]
-    fn a_rim_on_nets_takes_few_segments_at_every_size() {
-        let k = Kernel::default();
-        let tol = 1e-5;
-        let third = 1.0 / 3.0;
-        let square = (Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0));
-        let leaning = (
-            Point3::new(2.0 * third, -2.0 * third, third),
-            Point3::new(third, 2.0 * third, 2.0 * third),
-        );
-        for (x, y) in [square, leaning] {
-            for far in [0.0, 10_000.0] {
-                for r in [8.0, 200.0, 20_000.0] {
-                    let at = Point3::new(far, -far, 0.3 * far);
-                    let (_, flat, wall) = rim_on_nets(at, x, y, r);
-                    let on = |c: &Curve, s: &Surface| {
-                        let path = CheckedPath::of(c, c.natural_interval()).expect("path");
-                        let mut budget = MAX_SEGMENTS;
-                        let (proved, _) = path
-                            .on(&k, s, tol, Solve::Seeded, &mut budget)
-                            .expect("check");
-                        (proved, MAX_SEGMENTS - budget)
-                    };
-                    let row = format!("{x:?} {far} out, radius {r}");
-                    let z = x.cross(y);
-                    for (s, off) in [(&flat, z), (&wall, x)] {
-                        for (f, proved) in [(0.0, true), (0.9, true), (1.1, false)] {
-                            let (rim, _, _) = rim_on_nets(at + off * (f * tol), x, y, r);
-                            let (got, used) = on(&rim, s);
-                            assert_eq!(got, proved, "{row}: {f} off, {used} segments");
-                            assert!(used <= 128, "{row}: {f} off, {used} segments");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// A flat face ends at its border: a circle reaching past it is not proved, and one that
-    /// stays inside is, though its control points lie outside.
-    #[test]
-    fn a_circle_past_a_flat_nets_border_is_not_proved() {
-        let k = Kernel::default();
-        // (the square to the world [-1.05 r, 1.05 r]^2, the circle's own control square turned)
-        let (x, y) = (Point3::new(1.0, 0.0, 0.0), Point3::new(0.0, 1.0, 0.0));
-        let turned = (Point3::new(0.6, 0.8, 0.0), Point3::new(-0.8, 0.6, 0.0));
-        let (_, flat, _) = rim_on_nets(Point3::ZERO, x, y, 100.0);
-        for (r, proved) in [(100.0, true), (104.99, true), (105.01, false)] {
-            let (rim, _, _) = rim_on_nets(Point3::ZERO, turned.0, turned.1, r);
-            let ivl = rim.natural_interval();
-            let got = curve_on_surfaces(&k, &rim, ivl, [&flat, &flat], 1e-6).expect("check");
-            assert_eq!(got, proved, "radius {r}");
-        }
-    }
-
-    /// The bound along a line of a net's parameters is never below the distance it bounds, on
-    /// bent rational nets and curves, and is rounding only for a curve of the net itself.
-    #[test]
-    fn the_bound_along_a_net_holds() {
-        let mut seed = 7_u64;
-        let mut rnd = || {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            (seed >> 33) as f64 / f64::from(1_u32 << 31)
-        };
-        let u = [0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0];
-        let v = [0.0, 0.0, 0.0, 0.7, 1.0, 1.0, 1.0];
-        let mut met = 0;
-        for _ in 0..40 {
-            let mut points: Vec<[f64; 4]> = Vec::new();
-            for i in 0..5 {
-                for j in 0..4 {
-                    let w = 0.5 + rnd();
-                    let p = [
-                        10.0 * f64::from(i) + rnd(),
-                        9.0 * f64::from(j) + rnd(),
-                        5.0 * rnd(),
-                    ];
-                    points.push([p[0] * w, p[1] * w, p[2] * w, w]);
-                }
-            }
-            let net = Nurbs {
-                p: 3,
-                q: 2,
-                nu: 5,
-                nv: 4,
-                u: u.to_vec(),
-                v: v.to_vec(),
-                pw: points.concat(),
-            };
-            // the net's first border curve (v = 0), and that curve bent off it
-            for bent in [0.0, 1.0] {
-                let mut pw: Vec<f64> = Vec::new();
-                for p in points.iter().step_by(4) {
-                    let d = bent * rnd() * p[3];
-                    pw.extend_from_slice(&[p[0], p[1] + d, p[2] - d, p[3]]);
-                }
-                let cn = NurbsCurve {
-                    p: 3,
-                    n: 5,
-                    u: u.to_vec(),
-                    pw,
-                };
-                let (a, b) = (0.4 + 0.3 * rnd(), 0.75 + 0.25 * rnd());
-                let turn = bent * 0.2;
-                let wa = Point2::new(a + turn * (rnd() - 0.5).max(0.0), turn * rnd());
-                let wb = Point2::new(b - turn * rnd(), turn * rnd());
-                let bound = hull::along(&cn, &net, a, b, wa, wb).expect("one piece");
-                if bent == 0.0 {
-                    assert!(bound < 1e-11, "{bound}");
-                }
-                for i in 0..=32 {
-                    let f = f64::from(i) / 32.0;
-                    let at = |p: f64, q: f64| Ivl::from(p + f * (q - p));
-                    let c = curve_derivs_over(&cn, at(a, b), 0, None).expect("curve")[0];
-                    let s = partials_over(&net, at(wa.x, wb.x), at(wa.y, wb.y), 0)
-                        .expect("net")
-                        .expect("weights")
-                        .at(0, 0);
-                    let least = norm_down(sub(c, s));
-                    // (`f`'s own rounding moves the two points along by a few ulps)
-                    assert!(least <= bound + 1e-11, "{least} past {bound}");
-                    met += usize::from(least > 0.05 * bound);
-                }
-            }
-        }
-        assert!(met > 1000, "{met}");
     }
 
     /// `bend_low` never exceeds `bend` on nets with constant second partials (a flat

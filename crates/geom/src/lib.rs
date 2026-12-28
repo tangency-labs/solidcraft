@@ -18,7 +18,6 @@ mod bvh;
 pub mod catmull_rom;
 pub mod cell;
 pub mod compare;
-pub mod date;
 pub mod dimension_gap;
 pub mod drawing_arrange;
 pub mod drawing_break;
@@ -31,11 +30,7 @@ pub mod env;
 pub mod fill {
     pub use solidcore_nurbs::fill::*;
 }
-/// The fill of a general loop: `solidcore_nurbs::fill_general`, moved there from here, under its
-/// old path while callers move.
-pub mod fill_general {
-    pub use solidcore_nurbs::fill_general::*;
-}
+pub mod fill_general;
 pub mod fill_iso;
 pub mod fill_matched;
 mod fill_solve;
@@ -118,7 +113,6 @@ pub use solidcraft_math::cubic_cleanup_chord;
 pub use solidcraft_math::cubic_cleanup_corners;
 pub use solidcraft_math::cubic_cleanup_corners_for_diagonal;
 pub use solidcraft_math::cubic_widest_placement;
-pub use solidcraft_math::quadratic_cleanup_chord;
 pub use solidcraft_math::regions_apart;
 
 /// The geometry traits of the record's plain data ([`cad_values::Vec3`],

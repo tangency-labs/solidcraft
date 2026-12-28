@@ -18,6 +18,19 @@ impl ModelBody {
         self.mesh_placement.as_deref().map_or(&self.body, PlacedMesh::body)
     }
 
+    /// A box round what is drawn of [`ModelBody::reference_body`]: of its triangles once they are
+    /// made, worked out once, and of its edges ([`Body::outline_bounds`]) until then. A dome reaches
+    /// past its edges, so a view of its middle needs the first.
+    pub fn reference_bounds(&self) -> solidcraft_geom::Aabb3 {
+        let Some(placed) = self.mesh_placement.as_deref() else {
+            return if self.reference_ready() { self.mesh_bounds() } else { self.outline_bounds() };
+        };
+        match placed.mesh.get() {
+            Some(mesh) => *placed.bounds.get_or_init(|| mesh.bounds()),
+            None => placed.body.outline_bounds(),
+        }
+    }
+
     fn reference_cell(&self) -> &OnceLock<Arc<Mesh>> {
         self.mesh_placement.as_deref().map_or(&self.mesh, |placed| &placed.mesh)
     }
@@ -64,6 +77,8 @@ pub(super) type RunningOnCell = Arc<std::sync::Mutex<Option<(Body, Arc<kernel::R
 pub(super) struct PlacedMesh {
     body: Body,
     mesh: Arc<OnceLock<Arc<Mesh>>>,
+    /// The box of `mesh`, unmoved ([`ModelBody::reference_bounds`]).
+    bounds: OnceLock<solidcraft_geom::Aabb3>,
     /// The definition's display plans and their meshes by display quality (its own cells):
     /// each placement draws them moved, so a part is planned once however often it is placed.
     plans: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
@@ -121,6 +136,7 @@ impl PlacedMesh {
             Some(original) => Self {
                 body: original.body.clone(),
                 mesh: original.mesh.clone(),
+                bounds: OnceLock::new(),
                 plans: original.plans.clone(),
                 plan_meshes: original.plan_meshes.clone(),
                 running_on: original.running_on.clone(),
@@ -131,6 +147,7 @@ impl PlacedMesh {
             None => Self {
                 body: source.body.clone(),
                 mesh: source.mesh.clone(),
+                bounds: OnceLock::new(),
                 plans: source.plan.clone(),
                 plan_meshes: source.plan_mesh.clone(),
                 running_on: source.running_on.clone(),

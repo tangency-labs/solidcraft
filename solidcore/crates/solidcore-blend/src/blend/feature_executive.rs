@@ -973,21 +973,18 @@ impl<'a> FeatureExecutive<'a> {
             // root round): `ext_surface_rebuild`'s `manifold_xor` punches a hole out of shrinking
             // neighbours, so this branch handles that geometric class directly without attempting
             // and catching the growing-neighbour patch builder.
-            let shrinks = trim_neighbours::has_shrinking_neighbour(k, self.base, feature)?;
-            if shrinks != trim_neighbours::Shrinks::No {
+            if trim_neighbours::has_shrinking_neighbour(k, self.base, feature)? {
                 if trim_neighbours::remove(k, self.base, feature, pending)? {
                     off += 1;
-                    continue;
-                }
-                if shrinks == trim_neighbours::Shrinks::InsideEdge {
+                } else {
                     untouched.push(i);
                     kept.push(KeptFeature {
                         feature: i,
                         open_loop: open_loop_edge(feature),
                         limit: None,
                     });
-                    continue;
                 }
+                continue;
             }
             // Partition cuts the selected faces out even when no patch can be built.
             // Only a batch with a joint patch needs the original arena ids put back here.
@@ -2905,7 +2902,7 @@ fn trim_patches(
             // Compare with every face that should be done already
             for &this_face in faces {
                 // Classify point from patch against face in pBrep
-                if point_in_face(k, source, this_face, ppt, tol, Some(puv))? {
+                if point_in_face(k, source, this_face, ppt, tol, puv)? {
                     delete_face = true;
                     break;
                 }
@@ -2919,7 +2916,7 @@ fn trim_patches(
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => continue,
                     };
-                if point_in_face(k, patch, pf, tpt, tol, Some(tuv))? {
+                if point_in_face(k, patch, pf, tpt, tol, tuv)? {
                     delete_face = true;
                     break;
                 }
@@ -2943,11 +2940,11 @@ fn point_in_face(
     f: FaceId,
     pt: Point3,
     tol: f64,
-    uv: Option<crate::geom::vector2d::Point2>,
+    uv: crate::geom::vector2d::Point2,
 ) -> Result<bool> {
     let mut pc = PointClassification::new(tol);
     let opts = crate::query::face::p1::Point3dClassifyOptions {
-        guess_uv: uv,
+        guess_uv: Some(uv),
         ..Default::default()
     };
     ignore_status(crate::query::face::p1::point_3d_classify(

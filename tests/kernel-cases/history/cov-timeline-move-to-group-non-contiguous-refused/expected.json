@@ -2,7 +2,7 @@
  "sources": [],
  "what": "timeline.move_to_group of a cut into a folder its sketch is outside of",
  "source": "invariants",
- "method": "Notch goes next to Round in folder R, before the sketch it cuts with, on either side of Round: a cut cannot stand before its sketch",
+ "method": "folder R would hold Round and Notch with the sketch between them: not one contiguous run",
  "outcome": "refused",
- "refusal": "moving the selected features there breaks Notch (unknown sketch `NotchSketch` (it must come earlier in the timeline))"
+ "refusal": "timeline folder `R` must contain one contiguous run of features"
 }

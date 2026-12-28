@@ -67,18 +67,19 @@ impl Cone {
             let theta = self.semi_angle_deg().to_radians();
             let old = height;
             let high = widen(&mut height, rows.at, distance * det::cos(theta));
-            // not past the apex, proved: the radius at the moved end above its rounding (`base +
+            // not past the apex, proved: the radius at both ends above its rounding (`base +
             // tan h`: the product and sum's, gamma_8, and the tangent's own error from the
-            // angle's rounding to radians, (1 + tan^2) |d theta| |h|, d theta a few ulps of it).
-            // The other end stays where it was, at the apex of a cone that runs to its point.
+            // angle's rounding to radians, (1 + tan^2) |d theta| |h|, d theta a few ulps of it)
             let tan = det::tan(theta);
             let rounding = |h: f64| {
                 gamma(8) * (self.radius(0.0).abs() + (tan * h).abs())
                     + (1.0 + tan * tan) * gamma(4) * theta.abs() * h.abs()
             };
-            let moved = if high { height[1] } else { height[0] };
-            let radius = self.radius(moved);
-            if radius.is_nan() || radius <= rounding(moved) {
+            let past = height.iter().any(|&h| {
+                let r = self.radius(h);
+                r.is_nan() || r <= rounding(h)
+            });
+            if past {
                 // the slant length from the side to where the radius meets twice its rounding,
                 // the radius shrinking by |sin(theta)| per unit of slant (theta < 0 narrows upward)
                 let end = if high { old[1] } else { old[0] };
@@ -272,42 +273,6 @@ mod tests {
             .continued(&k(), &dom, s, 10f64.sqrt() * (1.0 - 1e-9))
             .unwrap();
         assert!(d.radius(step_box(&d).min().y) > 0.0);
-    }
-
-    #[test]
-    fn a_cone_to_its_point_grows_at_the_other_end_only() {
-        // radius 0 at the origin to 2 at height 6, and the same upside down
-        for (bot, top, pointed_high) in [(0.0, 2.0, false), (2.0, 0.0, true)] {
-            for swap in [false, true] {
-                let (c, dom) = cone(bot, top, 6.0, [0.0, 90.0], [0.0, 6.0], swap);
-                let open = side_of(&c, &dom, true, !pointed_high);
-                // a slant of 40^(1/2) from the point to the rim: by a little, and past that
-                for distance in [0.5, 10.0] {
-                    let d = c.continued(&k(), &dom, open, distance).unwrap();
-                    let dh = distance * 3.0 / 10f64.sqrt();
-                    let b = step_box(&d);
-                    let want = if pointed_high {
-                        [-dh, 6.0]
-                    } else {
-                        [0.0, 6.0 + dh]
-                    };
-                    assert!((b.min().y - want[0]).abs() < 1e-12, "{b:?} {want:?}");
-                    assert!((b.max().y - want[1]).abs() < 1e-12, "{b:?} {want:?}");
-                    let rim = if pointed_high { b.min().y } else { b.max().y };
-                    assert!((d.radius(rim) - (2.0 + dh / 3.0)).abs() < 1e-12);
-                }
-                // past its point there is nothing, however short, and no length is named
-                let point = side_of(&c, &dom, true, pointed_high);
-                match c.continued(&k(), &dom, point, 1e-3).unwrap_err() {
-                    SolidError::ExtendRefused {
-                        refusal: ExtendRefusal::PastApex,
-                        distance: None,
-                        ..
-                    } => {}
-                    e => panic!("{e:?}"),
-                }
-            }
-        }
     }
 
     #[test]

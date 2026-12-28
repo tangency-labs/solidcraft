@@ -150,12 +150,6 @@ pub(crate) struct Stars {
     clean_edges: Vec<bool>,
     clean_edges_overflow: HashSet<EdgeId>,
     clean_edges_count: usize,
-    /// The edges whose radial order this check found, or knew, to need nothing past their own
-    /// digests ([`radial_order_apart`]).
-    radial_apart: HashSet<EdgeId>,
-    /// The edges with a use that has no UV trim. A check builds the trim on its own copy, so
-    /// what it measures with it is not in the edge's digest.
-    untrimmed: HashSet<EdgeId>,
     clean_vertices: Vec<bool>,
     clean_vertices_overflow: HashSet<VertexId>,
     clean_vertices_count: usize,
@@ -204,12 +198,10 @@ impl Stars {
         let salt = body_salt(b, salt);
         let parts = Parts::of(b);
         let mut scratch_eus = Vec::new();
-        let mut lacks_trims = false;
         for f in b.face_list().iter().copied() {
             if let Some(mut d) = face_digest_with(b, f, salt, &parts, &mut scratch_eus) {
                 if !trims_present(f) {
                     d.geometry = d.tolerances;
-                    lacks_trims = true;
                 }
                 out.faces.push((f, d));
             }
@@ -226,9 +218,6 @@ impl Stars {
         for e in b.edge_list().iter().copied() {
             if let Some(d) = edge_digest(b, e, salt, &parts) {
                 out.edges.push((e, d));
-                if lacks_trims && !uses_have_trims(b, e) {
-                    out.untrimmed.insert(e);
-                }
             }
         }
         let mut ring = Ring::default();
@@ -311,9 +300,6 @@ impl Stars {
                 if inserted {
                     self.clean_edges_count += 1;
                 }
-                if clean.contains(&apart(d)) {
-                    self.radial_apart.insert(e);
-                }
             }
         }
         for &(v, d) in &self.vertices {
@@ -333,8 +319,7 @@ impl Stars {
     }
 
     /// The keys a pass of this check keeps: each digest at this check's level and at every
-    /// lower one (see the module documentation), and the edges' radial orders told apart by
-    /// their own digests.
+    /// lower one (see the module documentation).
     fn all(&self) -> impl Iterator<Item = ContentId> + '_ {
         self.faces
             .iter()
@@ -342,12 +327,6 @@ impl Stars {
             .chain(self.edges.iter().map(|&(_, d)| d))
             .chain(self.vertices.iter().map(|&(_, d)| d))
             .flat_map(move |d| (0..=self.level).map(move |l| at_level(d, l)))
-            .chain(
-                self.edges
-                    .iter()
-                    .filter(|(e, _)| self.radial_apart.contains(e))
-                    .map(|&(_, d)| apart(d)),
-            )
     }
 }
 
@@ -390,15 +369,6 @@ fn at_level(d: ContentId, level: u8) -> ContentId {
     out.tag(0x1E7E);
     out.hashed(&d);
     out.hashed(&level);
-    out.finish()
-}
-
-/// The clean-set key of the radial order round an edge of digest `d`, told apart by the
-/// binormals alone. It holds no level: the walk is the same at every one.
-fn apart(d: ContentId) -> ContentId {
-    let mut out = Digest::new();
-    out.tag(0xAFA7);
-    out.hashed(&d);
     out.finish()
 }
 
@@ -518,29 +488,6 @@ pub(crate) fn edge_clean(k: &Kernel, e: EdgeId) -> bool {
         .current
         .as_ref()
         .is_some_and(|s| s.is_edge_clean(e))
-}
-
-/// Whether the radial order round edge `e` was measured on a body found valid before, with no
-/// two neighbouring faces' binormals tied. Such a walk reads those binormals alone, and they
-/// read the edge's curve, its uses' trims and the faces' surfaces, all in `e`'s own digest: so
-/// it is as clean as the edge, whatever became of the rest of the faces' boundaries.
-pub(crate) fn radial_order_apart(k: &Kernel, e: EdgeId) -> bool {
-    k.check_memo
-        .borrow()
-        .current
-        .as_ref()
-        .is_some_and(|s| s.is_edge_clean(e) && s.radial_apart.contains(&e))
-}
-
-/// Notes that the running check measured the radial order round edge `e` with no two
-/// neighbouring faces' binormals tied ([`radial_order_apart`]). Kept if the check passes; not
-/// where the check itself built a trim it measured with, which `e`'s digest does not hold.
-pub(crate) fn note_radial_order_apart(k: &Kernel, e: EdgeId) {
-    if let Some(current) = k.check_memo.borrow_mut().current.as_mut() {
-        if !current.untrimmed.contains(&e) {
-            current.radial_apart.insert(e);
-        }
-    }
 }
 
 /// Whether vertex `v`'s geometric tests passed on a body before.
@@ -1082,14 +1029,6 @@ pub(crate) fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
     Some(d.finish())
 }
 
-/// Whether every use of edge `e` has a UV trim, its own or its mate's.
-fn uses_have_trims(b: &Brep, e: EdgeId) -> bool {
-    b.edge(e).is_ok_and(|edge| {
-        let has = |&eu: &EdgeuseId| matches!(eu1::uv_trim_curve(b, eu), Ok((Some(_), _)));
-        edge.edgeuses.iter().all(has)
-    })
-}
-
 /// Edge use `eu`'s UV trim and whether it holds the trim itself (or reads its mate's).
 fn trim_id(b: &Brep, eu: EdgeuseId) -> Option<ContentId> {
     let mut d = Digest::new();
@@ -1193,16 +1132,6 @@ pub(crate) fn update_salt(k: &Kernel, b: &Brep, level: u8) -> Option<ContentId> 
     // (the update's own level: its pair digests are level by level, as before)
     d.hashed(&level);
     Some(body_salt(b, d.finish()))
-}
-
-/// [`update_salt`] with the rounding `room` the update leaves over each vertex gap (#36333): the
-/// pairs' tests compare their gaps with it too, and it comes from the whole body.
-pub(crate) fn update_salt_with_room(salt: ContentId, room: f64) -> ContentId {
-    let mut d = Digest::new();
-    d.tag(0x0BD8);
-    d.hashed(&salt);
-    d.f64(room);
-    d.finish()
 }
 
 /// The digest of everything the tolerance update reads for edge use `eu` and its mate on face
@@ -1403,83 +1332,5 @@ mod tests {
         }
         end(&k, true, None);
         let _ = &mut drilled;
-    }
-
-    /// The edges of `b` whose own digests are clean, those whose radial order needs nothing
-    /// more ([`radial_order_apart`]), and the faces whose digests are clean, after a check of
-    /// `b` at level 2.
-    fn known_after(k: &mut Kernel, b: &mut Brep) -> [usize; 3] {
-        use crate::topology::brep::validation::{check_brep, CheckLevel};
-        let before = salt(k, false).unwrap();
-        let check = check_brep(k, b, CheckLevel::Level2).unwrap();
-        assert_eq!(check.lines(), Vec::<String>::new());
-        known(k, b, before)
-    }
-
-    fn known(k: &Kernel, b: &Brep, salt: ContentId) -> [usize; 3] {
-        begin(k, Stars::of(b, salt, 2, |_| true));
-        let edges = b.edge_list().iter();
-        let clean = edges.clone().filter(|&&e| edge_clean(k, e)).count();
-        let apart = edges.filter(|&&e| radial_order_apart(k, e)).count();
-        let faces = b.face_list().iter();
-        let faces = faces.filter(|&&f| face_clean(k, f)).count();
-        end(k, false, None);
-        [clean, apart, faces]
-    }
-
-    /// A second hole through a plate changes the plate's top and bottom, so their digests are
-    /// new, but round the 12 edges of the plate and the first hole's edges nothing changed: the
-    /// radial order of each is known, with no binormal evaluated again.
-    #[test]
-    fn a_hole_elsewhere_leaves_the_radial_orders_known() {
-        use crate::boolean::api_brep::boolean_difference;
-        use crate::primitive::api_primitives::{create_box, create_cylinder};
-        let mut k = Kernel::default();
-        let plate = create_box(&mut k, Vec3::ZERO, 40.0, 20.0, 5.0).unwrap();
-        let pin = create_cylinder(&mut k, Vec3::new(10.0, 10.0, -1.0), 3.0, 7.0).unwrap();
-        let mut one = boolean_difference(&mut k, plate, pin).unwrap();
-        let edges = one.edge_list().len();
-        assert_eq!(known_after(&mut k, &mut one), [edges, edges, 7]);
-        let pin = create_cylinder(&mut k, Vec3::new(30.0, 10.0, -1.0), 3.0, 7.0).unwrap();
-        let mut two = boolean_difference(&mut k, one, pin).unwrap();
-        let salt = salt(&k, false).unwrap();
-        let [clean, apart, faces] = known(&k, &two, salt);
-        assert_eq!([clean, apart], [edges, edges]);
-        // the four sides and the first hole's wall, not the top and the bottom
-        assert_eq!(faces, 5);
-        let edges = two.edge_list().len();
-        assert_eq!(known_after(&mut k, &mut two), [edges, edges, 8]);
-    }
-
-    /// A check builds the UV trims a body lacks on its own copy. What it measured with one is
-    /// not told by the digest of the edge, which was taken without it.
-    #[test]
-    fn a_radial_order_measured_with_a_built_trim_is_not_kept() {
-        use crate::primitive::api_primitives::create_box;
-        let mut k = Kernel::default();
-        let mut b = create_box(&mut k, Vec3::ZERO, 40.0, 20.0, 5.0).unwrap();
-        let uses = b.edge(b.edge_list()[0]).unwrap().edgeuses.clone();
-        for eu in uses {
-            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
-        }
-        let [clean, apart, _] = known_after(&mut k, &mut b);
-        assert_eq!([clean, apart], [12, 11]);
-    }
-
-    /// The radial order round an edge where a cylinder touches a plane is read by a step into
-    /// the faces, which reads their other boundaries too: the edge's own digest does not make
-    /// it known.
-    #[test]
-    fn a_tied_radial_order_is_not_known_by_its_edge_alone() {
-        use crate::boolean::api_brep::boolean_difference;
-        use crate::primitive::api_primitives::{create_box, create_cylinder};
-        let mut k = Kernel::default();
-        let block = create_box(&mut k, Vec3::new(20.0, 5.0, 5.0), 15.0, 15.0, 27.5).unwrap();
-        let pin = create_cylinder(&mut k, Vec3::new(25.0, 12.5, 22.5), 5.0, 25.0).unwrap();
-        let mut cut = boolean_difference(&mut k, block, pin).unwrap();
-        let edges = cut.edge_list().len();
-        let [clean, apart, _] = known_after(&mut k, &mut cut);
-        assert_eq!(clean, edges);
-        assert!(apart < edges, "{apart} of {edges}");
     }
 }

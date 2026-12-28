@@ -55,9 +55,7 @@ use solidcraft_doc::drawing::balloon::Balloon;
 use solidcraft_doc::drawing::centre_circle::CentreCircle;
 use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
-use solidcraft_doc::drawing::dimension::{
-    AngleLine, CentreEnd, CentrePoint, Dimension, DimensionKind, LabelKind, MAX_DECIMALS, ModelPoint, Reference, reading_label,
-};
+use solidcraft_doc::drawing::dimension::{Dimension, LabelKind, MAX_DECIMALS, Reference, reading_label};
 use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
 use solidcraft_doc::drawing::gdt::{AxisPick, Controls, FeatureFrame};
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
@@ -75,7 +73,7 @@ use solidcraft_doc::drawing_view::{
     ViewConfiguration, ViewDirection, ViewOverrides,
 };
 use solidcraft_doc::ids;
-use solidcraft_geom::cell::{PaperText, Projection};
+use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_detail::MIN_WINDOW_MM;
 use solidcraft_geom::drawing_sheet::{DrawingBorderProfile, Sheet};
 use solidcraft_geom::drawing_view::{Invalid, NamedView, PRESETS, ProjectedSide, Scale};
@@ -850,15 +848,15 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         name: (!view.name.is_empty()).then(|| view.name.clone()),
         label: view.label.as_ref().map(|label| LabelResult {
             letter: label.letter.clone(),
-            words: crate::paper_words::resolve(&d.language, &label.words).into_owned(),
-            scale_words: crate::paper_words::resolve(&d.language, &label.scale_words).into_owned(),
+            words: label.words.clone(),
+            scale_words: label.scale_words.clone(),
             name: label.name.clone(),
             show_letter: label.show_letter,
             show_scale: label.show_scale,
             shown: label.shown,
             offset: label.offset,
             needed: view.needs_letter(),
-            text: d.label_text(view.id, &|words| crate::paper_words::resolve(&d.language, words)),
+            text: d.label_text(view.id),
             box_mm: crate::drawing_scene::label_box(s, &mut sessions, d, view.id, &placed)
                 .map(|label| BoxResult { min: label.min.into(), max: label.max.into() }),
         }),
@@ -1218,16 +1216,17 @@ fn turned_apart(d: &mut Drawing, id: u64) -> Result<()> {
     Ok(())
 }
 
-/// `parts` typed over `label`, each part only when given: words given are typed text from then on.
+/// `parts` typed over `label`, each part only when given.
 fn type_over(label: &mut ViewLabel, parts: &LabelSet) {
-    for (text, given) in [(&mut label.letter, &parts.letter), (&mut label.name, &parts.name)] {
+    let texts = [
+        (&mut label.letter, &parts.letter),
+        (&mut label.words, &parts.words),
+        (&mut label.scale_words, &parts.scale_words),
+        (&mut label.name, &parts.name),
+    ];
+    for (text, given) in texts {
         if let Some(given) = given {
             text.clone_from(given);
-        }
-    }
-    for (words, given) in [(&mut label.words, &parts.words), (&mut label.scale_words, &parts.scale_words)] {
-        if let Some(given) = given {
-            *words = PaperText::typed(given);
         }
     }
     for (flag, given) in [(&mut label.show_letter, parts.show_letter), (&mut label.show_scale, parts.show_scale), (&mut label.shown, parts.shown)] {
@@ -1692,10 +1691,6 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
                         overlays: Some(resolved.overlays.value.clone()).filter(|overlays| !overlays.is_empty()),
                         configuration: Some(resolved.configuration.value).filter(|row| *row != ViewConfiguration::Active),
                     };
-                    // Its automatic marks keep the kinds its parents gave them, as their own.
-                    if let Some(rule) = view.centre_marks.as_mut().filter(|rule| rule.kinds.is_none()) {
-                        rule.kinds = d.inherited_kinds(*old);
-                    }
                 }
                 ViewKind::Projected { parent, side } => view.kind = ViewKind::Projected { parent: copy_of(*parent).unwrap_or(*parent), side: *side },
                 ViewKind::Section { parent, line } => {
@@ -1734,60 +1729,13 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             }
             d.give_letter(*copy).map_err(|e| bad(COPY, e.to_string()))?;
         }
-        // A dimension, a note's leader or a placed symbol copied names the copies of the centre annotations
-        // it names, made with it.
-        let renamed = |originals: &[u64], copies: &[u64], id: &mut u64| match originals.iter().position(|c| c == id) {
-            Some(at) => copies.get(at).map(|copy| *id = *copy),
-            None => Some(()),
-        };
-        let renamed_end = |end: &mut CentreEnd| match end {
-            CentreEnd::Mark(mark) => renamed(&marked, &mark_copies, mark),
-            CentreEnd::LineEnd { line, .. } | CentreEnd::Line(line) => renamed(&lined, &line_copies, line),
-            CentreEnd::Circle(circle) => renamed(&circled, &circle_copies, circle),
-            CentreEnd::Point(_) | CentreEnd::Edge(_) => Some(()),
-        };
         let copied: Vec<Arc<Dimension>> = measured
             .iter()
             .zip(&dimension_copies)
             .filter_map(|(old, new)| {
                 let original = d.dimension(*old)?;
-                // A chain's or a set's centre point, as a distance between centres names the same end.
-                let renamed_point = |point: &mut ModelPoint| match point {
-                    ModelPoint::Centre(CentrePoint::Mark(mark)) => renamed(&marked, &mark_copies, mark),
-                    ModelPoint::Centre(CentrePoint::LineEnd { line, .. }) => renamed(&lined, &line_copies, line),
-                    ModelPoint::Centre(CentrePoint::Circle(circle)) => renamed(&circled, &circle_copies, circle),
-                    ModelPoint::Body(_) | ModelPoint::Intersection(_) | ModelPoint::Crossing(_) => Some(()),
-                };
-                let mut kind = original.kind.clone();
-                match &mut kind {
-                    DimensionKind::Pitch { circle, .. } => renamed(&circled, &circle_copies, circle)?,
-                    DimensionKind::Centres { a, b, .. } => {
-                        renamed_end(a)?;
-                        renamed_end(b)?;
-                    }
-                    DimensionKind::CentreAngle { a, b, .. } => {
-                        for line in [a, b] {
-                            match line {
-                                AngleLine::Line(line) => renamed(&lined, &line_copies, line)?,
-                                AngleLine::Radius { circle, .. } => renamed(&circled, &circle_copies, circle)?,
-                                AngleLine::Edge(_) => {}
-                            }
-                        }
-                    }
-                    DimensionKind::Chain { points, .. } => {
-                        for point in points {
-                            renamed_point(point)?;
-                        }
-                    }
-                    DimensionKind::Baseline { origin, targets, .. } | DimensionKind::Ordinate { origin, targets, .. } => {
-                        for point in std::iter::once(origin).chain(targets) {
-                            renamed_point(point)?;
-                        }
-                    }
-                    _ => {}
-                }
                 // A copy shows no model dimension: its original still does, and each shows once.
-                Some(Arc::new(Dimension { id: *new, view: copy_of(original.view)?, kind, from_model: None, ..original.clone() }))
+                Some(Arc::new(Dimension { id: *new, view: copy_of(original.view)?, from_model: None, ..original.clone() }))
             })
             .collect();
         d.add_dimensions(copied);
@@ -1805,9 +1753,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             .zip(&note_copies)
             .filter_map(|(old, new)| {
                 let original = d.notes.by_id(*old)?;
-                let mut note = Note { id: *new, anchor: original.anchor.on_view(copy_of(original.anchor.view()?)?), ..original.clone() };
-                note.centre_ends_mut().try_for_each(renamed_end)?;
-                Some(Arc::new(note))
+                Some(Arc::new(Note { id: *new, anchor: original.anchor.on_view(copy_of(original.anchor.view()?)?), ..original.clone() }))
             })
             .collect();
         d.notes.add(copied);
@@ -1852,9 +1798,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             .zip(&placed_copies)
             .filter_map(|(old, new)| {
                 let original = d.placed_symbols.by_id(*old)?;
-                let mut anchor = original.anchor.on_view(copy_of(original.anchor.view()?)?);
-                anchor.centre_mut().map_or(Some(()), renamed_end)?;
-                Some(Arc::new(PlacedSymbol { id: *new, anchor, ..original.clone() }))
+                Some(Arc::new(PlacedSymbol { id: *new, anchor: original.anchor.on_view(copy_of(original.anchor.view()?)?), ..original.clone() }))
             })
             .collect();
         d.placed_symbols.add(copied);
@@ -1976,7 +1920,6 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit_drawing(BASE, |d| {
         d.add_views([Arc::new(view)]);
-        super::drawing_auto_mark::start_new_views(d, &[id]);
         Ok(())
     })?;
     created(s, BASE, id, fitted)
@@ -2030,7 +1973,6 @@ fn projected(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.edit_drawing(PROJECTED, |d| {
         d.add_views([Arc::new(view)]);
-        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(PROJECTED, e.to_string()))
     })?;
     let mut reply = created(s, PROJECTED, id, false)?;
@@ -2121,7 +2063,6 @@ fn auxiliary(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit_drawing(AUXILIARY, |d| {
         d.add_views([Arc::new(view)]);
-        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(AUXILIARY, e.to_string()))
     })?;
     created(s, AUXILIARY, id, false)
@@ -2199,7 +2140,6 @@ fn along_reference(
     }
     s.edit_drawing(AUXILIARY, |d| {
         d.add_views([Arc::new(view)]);
-        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(AUXILIARY, e.to_string()))
     })?;
     created(s, AUXILIARY, id, false)
@@ -2494,9 +2434,6 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         outside: outside_results(outside),
         param_warnings: Vec::new(),
     };
-    // The main view first, so its children start as it does.
-    let mut chosen = chosen;
-    super::drawing_auto_mark::start_new_views(&mut chosen, made);
     Ok((chosen, reply))
 }
 
@@ -3065,7 +3002,6 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.edit_drawing(DETAIL, |d| {
         d.add_views([Arc::new(view)]);
-        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(DETAIL, e.to_string()))?;
         d.name_detail(id);
         Ok(())
@@ -3146,7 +3082,6 @@ fn section(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit_drawing(SECTION, |d| {
         d.add_views([Arc::new(view)]);
-        super::drawing_auto_mark::start_new_views(d, &[id]);
         d.give_letter(id).map_err(|e| bad(SECTION, e.to_string()))
     })?;
     let Some(bounds) = bounds else { return created(s, SECTION, id, false) };

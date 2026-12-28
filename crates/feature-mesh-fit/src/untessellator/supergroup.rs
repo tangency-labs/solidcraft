@@ -361,13 +361,10 @@ pub(crate) struct Chords<'a> {
 }
 
 impl<'a> Chords<'a> {
-    /// Of the cylinders and cones among `groups` that hold their own facets exactly, each of more than one flat's. A
-    /// flat end cut into triangles from its rim can still be with the cone beside it: its long sides are no steps.
+    /// Of the cylinders and cones among `groups` that hold their own facets exactly, each of more than one flat's.
     pub(crate) fn of(mesh: &'a Mesh, groups: &[Group]) -> Chords<'a> {
         let most = groups.iter().fold(RoundStep::default(), |most, g| match g.fit.map(|f| f.surface) {
-            Some(s) if s.kind() != Kind::Plane && g.max_deviation <= mesh.exact() && g.tris.len() > 2 => {
-                most.most(step(&super::refine::without_flat_ends(&g.tris, mesh, &s), mesh, &s))
-            }
+            Some(s) if s.kind() != Kind::Plane && g.max_deviation <= mesh.exact() && g.tris.len() > 2 => most.most(step(&g.tris, mesh, &s)),
             _ => most,
         });
         Chords { mesh, most }

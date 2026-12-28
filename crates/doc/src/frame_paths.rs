@@ -126,7 +126,7 @@ struct Layout {
     description: String,
     at: Vec2,
     turn: f64,
-    turns: super::Turns,
+    turns: BTreeMap<String, f64>,
     centre: Vec2,
 }
 
@@ -153,14 +153,10 @@ fn layout(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
     Ok(Layout { paths, regions, description, at, turn, turns, centre })
 }
 
-fn member_plane(a: Vec3, b: Vec3, turn: f64, at: Vec2, centre: Vec2, own: Option<(f64, Vec2)>) -> Option<Plane> {
+fn member_plane(a: Vec3, b: Vec3, turn: f64, at: Vec2, centre: Vec2, own: Option<f64>) -> Option<Plane> {
     let (x, y) = frame::member_axes(b - a, turn, frame::UpAxis::Z)?;
-    let (t, shift) = own.unwrap_or((0.0, Vec2::ZERO));
-    let at = at - shift;
     let origin = a - x * at.x - y * at.y;
-    if t == 0.0 {
-        return Plane::new(origin, x, y);
-    }
+    let Some(t) = own else { return Plane::new(origin, x, y) };
     let pivot = origin + x * centre.x + y * centre.y;
     let (x, y) = frame::member_axes(b - a, turn + t.rem_euclid(std::f64::consts::TAU), frame::UpAxis::Z)?;
     Plane::new(pivot - x * centre.x - y * centre.y, x, y)
@@ -196,11 +192,11 @@ pub(super) fn member_section(
     Ok((plane, length, region, [true, true]))
 }
 
-pub(super) fn member_stand(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<super::Stand> {
+pub(super) fn member_pivot(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<Vec3> {
     let FeatureKind::FrameMember { continuous, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
-    let Layout { paths, regions, at, turn, turns, centre, .. } = layout(doc, vals, f, st)?;
+    let Layout { paths, at, turn, centre, .. } = layout(doc, vals, f, st)?;
     let keys = path_keys(&paths, *continuous);
     let path = keys
         .iter()
@@ -214,10 +210,9 @@ pub(super) fn member_stand(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
         return Err(DocError::Invalid("not supported yet: rotation on curved frame members".into()));
     }
     let data = piece.geometry;
-    let plane = member_plane(data.a, data.b, turn, at, centre, turns.get(line).map(|(_, shift)| (0.0, *shift)))
-        .ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
-    let origin = plane.origin + plane.x * centre.x + plane.y * centre.y + (data.b - data.a) * 0.5;
-    Ok((Plane { origin, ..plane }, regions, centre))
+    let plane =
+        member_plane(data.a, data.b, turn, at, centre, None).ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
+    Ok(plane.origin + plane.x * centre.x + plane.y * centre.y + (data.b - data.a) * 0.5)
 }
 
 /// Path identities in the same order evaluate emits them; no later cut pieces.

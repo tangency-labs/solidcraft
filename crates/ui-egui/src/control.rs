@@ -24,12 +24,11 @@
 //! - `ui.click {x, y, button?, shift?}`, `ui.move {x, y}`: real
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
-//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, threads?, labels?}`:
+//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, labels?}`:
 //!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
 //!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
 //!   which), in the window's theme, with the section the viewport shows (no window needed); the
-//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says;
-//!   cosmetic thread marks unless `threads` is false
+//!   ground grid and the origin's axes as the window shows them, unless `grid` or `axes` says
 //! - `ui.icon_audit {reset?, stop?}`: collect/drain requested icon names, resolved masters and placeholder flags;
 //! - `ui.panel_fixture {enabled?, preset?, translucency_percent?, reduced_motion?}`: opt-in synthetic content in the real panel host;
 //!   `{}` observes the current host, probe and Session without ticking or model commands
@@ -476,20 +475,8 @@ fn form_validation_refusal(app: &SolveApp, steps: &[Value]) -> Option<&'static s
 /// step runs as `engine.execute` runs it; the first failure stops the batch and, with
 /// `rollback` (the default), the design goes back to its checkpoint. Step failures are part of
 /// the reply; refusals (`engine.batch unavailable: …`) come before anything runs, so the client
-/// can send the steps one by one instead. A dry run (`discard`) leaves the user's library picks as
-/// they were: its client puts back only the design.
+/// can send the steps one by one instead.
 fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
-    let held = q.discard.then(|| crate::library_picks::Held::of(&app.preferences));
-    let outcome = checked_batch(app, q);
-    if let Some(held) = held {
-        held.put_back(&mut app.preferences);
-        crate::library_picks::sync(&mut app.session, &app.preferences);
-    }
-    outcome
-}
-
-/// [`batch`], its picks held.
-fn checked_batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
     let steps = &q.commands;
     if steps.len() > MAX_BATCH {
         return err(format!("engine.batch: commands must be an array of at most {MAX_BATCH} steps"));
@@ -964,8 +951,6 @@ struct ViewLook {
     plain_cap: bool,
     one_hatch: bool,
     guides: solidcraft_engine::view::Guides,
-    /// Draw the marks of cosmetic threads, as the viewport does.
-    threads: bool,
 }
 
 impl ViewLook {
@@ -999,7 +984,7 @@ impl ViewLook {
             palette.background_middle = middle.map(|[r, g, b]| solidcraft_viewport::Rgb(r, g, b));
         }
         let one_hatch = preferences.section_hatch == crate::prefs::SectionHatch::One;
-        ViewLook { palette, section, plain_cap, one_hatch, guides, threads: true }
+        ViewLook { palette, section, plain_cap, one_hatch, guides }
     }
 
     /// `session` seen by `cam` in this look.
@@ -1011,7 +996,7 @@ impl ViewLook {
             solidcraft_engine::view::world_curve_parts,
             &self.palette,
             self.guides,
-            self.threads,
+            true,
         )
         .map_err(|e| e.to_string())?;
         scene.plain_cap = self.plain_cap;
@@ -1256,28 +1241,7 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     true
 }
 
-/// Add the design's revision right before and right after a command ran to its reply
-/// (`revisions`, beside `ok`): a client that sends several commands sees whether anyone else
-/// changed the design in between, also while its command waited or computed.
-pub(crate) fn say_revisions(reply: &mut Value, before: u64, after: u64) {
-    if let Value::Object(o) = reply {
-        o.insert("revisions".into(), json!({"before": before, "after": after}));
-    }
-}
-
 fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
-    if !matches!(req.method.as_str(), "engine.execute" | "command") {
-        return run_request(app, ctx, req);
-    }
-    let before = app.session.design_revision();
-    let mut out = run_request(app, ctx, req);
-    if let Outcome::Done(reply) = &mut out {
-        say_revisions(reply, before, app.session.design_revision());
-    }
-    out
-}
-
-fn run_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     let level = match request_param_check(&req.method, &req.params) {
         Ok(level) => level,
         Err(e) => return err(e),
@@ -1486,11 +1450,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         // What is selected, described for an agent (the MCP server adds it to every reply).
         "document.selection" => ok(document_selection(app, in_chat_turn)),
         // A host that keeps the files itself (an editing embed, #8517).
-        "document.export" => {
-            // As a save, it has the part where a release still computing puts it.
-            crate::joint_drag::land(app);
-            wrap(crate::documents::export(&mut app.session))
-        }
+        "document.export" => wrap(crate::documents::export(&mut app.session)),
         "document.import" => wrap(crate::documents::import(app, p)),
         "document.saved" => wrap(crate::documents::saved(&mut app.session, p)),
         "document.close" => wrap(crate::documents::close_clean(app, p)),
@@ -2444,7 +2404,7 @@ struct ModelRender {
 }
 
 impl ModelRender {
-    fn draw(mut self, session: &solidcraft_engine::Session) -> Outcome {
+    fn draw(self, session: &solidcraft_engine::Session) -> Outcome {
         // A path outside the request's folders is refused before anything is drawn.
         if let Some(Err(e)) = self.q.path.as_deref().map(vfs::check) {
             return err(e);
@@ -2456,12 +2416,6 @@ impl ModelRender {
             Err(e) => return err(e.to_string()),
         };
         let session = shown.as_ref().unwrap_or(session);
-        if self.q.fit == Some(true) {
-            match solidcraft_engine::view::picture_fit(session, self.cam) {
-                Ok(cam) => self.cam = cam,
-                Err(e) => return err(e.to_string()),
-            }
-        }
         let scene = match self.look.scene(session, &self.cam) {
             Ok(scene) => scene,
             Err(e) => return err(e),
@@ -2482,9 +2436,7 @@ fn model_render(app: &SolveApp, q: params::Render) -> ModelRender {
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
         ladder: shown.ladder,
     };
-    let mut look = ViewLook::of(app, guides);
-    look.threads = q.threads.unwrap_or(true);
-    ModelRender { look, cam: app.cam, q }
+    ModelRender { look: ViewLook::of(app, guides), cam: app.cam, q }
 }
 
 /// A background design tab's [`ModelRender`].
@@ -2496,9 +2448,7 @@ fn model_render_for(session: &solidcraft_engine::Session, cam: &Camera, bg: &Bac
         viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
         ladder: crate::prefs::grid_ladder(bg.preferences, &session.doc.units),
     };
-    let mut look = ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides);
-    look.threads = q.threads.unwrap_or(true);
-    ModelRender { look, cam: *cam, q }
+    ModelRender { look: ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides), cam: *cam, q }
 }
 
 /// A `ui.render` to draw on a worker beside the window (`control_job`): drawn as the window
@@ -2612,10 +2562,8 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if q.force {
         if !q.ask {
             // An explicit noninteractive discard also drops the recovery copies at shutdown.
-            app.take_release();
             app.session.discard_unsaved();
             for slot in app.docs.background_mut() {
-                slot.jobs.take_release();
                 slot.session.discard_unsaved();
             }
         }
@@ -2780,13 +2728,10 @@ pub(crate) struct BackgroundSavedEvent {
     pub(crate) disk: Option<Value>,
 }
 
-/// Window-wide configuration and shared collectors passed to background-tab tool execution
-/// without borrowing the foreground tab's session, camera, or UI state. All of the configuration
-/// is only read, except the user's libraries and library picks ([`crate::library_picks::keep`]).
+/// Window-wide read-only configuration and shared collectors passed to background-tab tool
+/// execution without borrowing the foreground tab's session, camera, or UI state.
 pub(crate) struct BackgroundContext<'a> {
-    pub(crate) preferences: &'a mut crate::prefs::Prefs,
-    /// The user's libraries, which each command reads and a library write updates.
-    pub(crate) library_places: &'a mut crate::library_places::Places,
+    pub(crate) preferences: &'a crate::prefs::Prefs,
     pub(crate) policy: &'a crate::policy::Policy,
     pub(crate) keymap: &'a crate::keymap::Keymap,
     pub(crate) viewport_dark: bool,
@@ -2806,9 +2751,6 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) saved_events: Vec<BackgroundSavedEvent>,
     pub(crate) saved_recent_paths: Vec<String>,
     pub(crate) revoked_plugins: Vec<String>,
-    /// A look was starred, or its star taken away: the Render library lists its favourites again
-    /// once the pass ends.
-    pub(crate) starred_look: bool,
     /// While an agent's batch runs on this tab: the answers of the readings it starts with,
     /// computed ahead on a copy ([`crate::control_job::ReadAnswers`]), which those steps take
     /// rather than computing them on the window thread.
@@ -2870,14 +2812,6 @@ pub(crate) fn handle_background_slot(
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
-    // A change or a save takes the design with the part where a release still computing puts it;
-    // one its scope refuses leaves the release computing.
-    if !crate::control_job::is_read_only_request(req)
-        && request_scope_for_control(&slot.session, req).is_ok()
-        && let Err(e) = crate::joint_drag::land_behind(slot)
-    {
-        log::warn!("a dragged part went back: {e}");
-    }
     let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
     let background = session.background_checks();
     session.set_background_checks(false);
@@ -2941,7 +2875,6 @@ fn handle_background_request(
         &p_owned
     };
     let mut run = |session: &mut solidcraft_engine::Session| {
-        let before = matches!(req.method.as_str(), "engine.execute" | "command").then(|| session.design_revision());
         let own = session.param_check;
         if let Some(level) = level {
             session.param_check = level;
@@ -2952,9 +2885,6 @@ fn handle_background_request(
             && let Value::Object(o) = &mut reply
         {
             o.insert("param_check".into(), json!(level.name()));
-        }
-        if let Some(before) = before {
-            say_revisions(&mut reply, before, session.design_revision());
         }
         reply
     };
@@ -3149,8 +3079,6 @@ fn execute_background(
     session.view_up_axis = cam.up;
     crate::print_face_ui::sync(session, bg.preferences);
     crate::dialogs_library::sync(session, bg.preferences);
-    crate::library_picks::sync(session, bg.preferences);
-    crate::library_places::give(session, bg.library_places);
 
     let fit_command = !matches!(id, "view.fit" | "view.home" | "view.navigate" | "select.mode");
     let history_may_fit = session.undo.len() <= 2 || matches!(id, "edit.undo" | "edit.restore_checkpoint" | "sketch.finish");
@@ -3162,18 +3090,6 @@ fn execute_background(
     let result = match bg.read_answers.as_ref().and_then(|answers| answers.take(session, id, &params)) {
         Some(reply) => Ok(reply),
         None => session.execute(id, &params).map_err(|e| e.to_string()),
-    };
-    // The user's libraries and library picks, as the window's own commands keep them.
-    let result = match result {
-        Ok(v) if crate::library_places::writes(id) => {
-            crate::library_places::adopt(session, bg.library_places);
-            Ok(v)
-        }
-        Ok(v) if crate::library_picks::takes(id) => crate::library_picks::keep(bg.preferences, id, &v).map(|starred_look| {
-            bg.starred_look |= starred_look;
-            v
-        }),
-        result => result,
     };
     *big_operation |= crate::now_ms() - t0 >= crate::recovery_ui::BIG_OPERATION_MS;
     // A line of the log, as the shown design's commands have.
@@ -3276,14 +3192,9 @@ fn batch_background(
         }
     }
     let answers = bg.read_answers.clone();
-    let held = q.discard.then(|| crate::library_picks::Held::of(bg.preferences));
-    let reply = batch_on(session, &q, answers.as_deref(), |session, id, params| {
+    ok(batch_on(session, &q, answers.as_deref(), |session, id, params| {
         execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
-    });
-    if let Some(held) = held {
-        held.put_back(bg.preferences);
-    }
-    ok(reply)
+    }))
 }
 
 /// The steps of a batch run on `session`, each by `run`, as the window runs them: a background
@@ -5093,7 +5004,7 @@ pub(crate) mod tests {
     #[test]
     fn touchpad_automation_moves_with_modifiers_and_releases_without_buttons() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.navigation.nav = "touchpad".into();
+        h.app.preferences.nav = "touchpad".into();
         h.call("ui.move", json!({"x":800,"y":500}));
         let before = h.app.cam;
         h.call("ui.move", json!({"x":800,"y":500,"shift":true}));
@@ -5212,7 +5123,7 @@ pub(crate) mod tests {
     #[test]
     fn touchpad_drag_positioning_releases_previous_motion_modifiers() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.navigation.nav = "touchpad".into();
+        h.app.preferences.nav = "touchpad".into();
         h.call("ui.move", json!({"x":800,"y":500}));
         for modifier in ["shift", "alt"] {
             let mut params = json!({"x":800,"y":500});
@@ -5233,8 +5144,8 @@ pub(crate) mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
         h.settle();
-        h.app.preferences.navigation.choose_preset(crate::prefs::nav_preset("fusion"));
-        h.app.preferences.navigation.nav_drag_keeps_mode = false;
+        crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("fusion"));
+        h.app.preferences.nav_drag_keeps_mode = false;
         let before = h.app.cam;
         h.call("ui.drag", json!({"x0":640,"y0":400,"x1":760,"y1":400,"button":"middle","shift":true,"chord_tap":"right","steps":10}));
         h.frames(5);
@@ -5431,30 +5342,6 @@ pub(crate) mod tests {
         let (fresh, revision) = now(&mut h);
         assert!(fresh != id && fresh != other, "{fresh}");
         assert!(revision > other_revision, "{revision} after {other_revision}");
-    }
-
-    /// #41617: a command's reply says the revision the design had right before and right after it,
-    /// so a client sees that a person changed the design between two of its commands.
-    #[test]
-    fn a_commands_reply_says_the_revisions_around_it() {
-        fn run(h: &mut crate::scenario::Harness, command: &str, params: Value) -> (u64, u64) {
-            let r = h.call("engine.execute", json!({"command": command, "params": params}));
-            (r["revisions"]["before"].as_u64().expect("before"), r["revisions"]["after"].as_u64().expect("after"))
-        }
-        let cube = |x: i32| json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "operation": "new"});
-        let mut h = crate::scenario::Harness::new();
-        let first = run(&mut h, "solid.box", cube(0));
-        assert!(first.1 > first.0, "{first:?}");
-        assert_eq!(h.call("document.revision", json!({}))["result"]["revision"], first.1);
-        // A read, and a command that fails, leave it.
-        assert_eq!(run(&mut h, "inspect.measure", json!({})), (first.1, first.1));
-        assert_eq!(run(&mut h, "solid.extrude", json!({"sketch": "none", "distance": 1})), (first.1, first.1));
-        // The person at the window makes a box: the next command starts from another revision.
-        h.app.session.execute("solid.box", &cube(20)).expect("the person's box");
-        let second = run(&mut h, "solid.box", cube(40));
-        assert!(second.0 > first.1 && second.1 > second.0, "{first:?} {second:?}");
-        // Only a single command's reply has them.
-        assert!(h.call("document.inspect", json!({})).get("revisions").is_none());
     }
 
     /// The Assistant bridge (#23624) answers on the control channel, reads as a read where it only
@@ -5965,41 +5852,6 @@ pub(crate) mod tests {
         std::fs::read(path).unwrap()
     }
 
-    /// `ui.render`'s `fit` frames what the picture shows, with `isolate` that body alone: the same
-    /// picture as a fitted one of a design that shows nothing else. The window's view stays.
-    #[test]
-    fn a_fitted_model_render_frames_the_bodies_it_shows() {
-        if !crate::gpu::test_picture_renderer() {
-            return;
-        }
-        let mut s = solidcraft_engine_app::session();
-        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Near"})).unwrap();
-        let far = json!({"length": 10, "width": 10, "height": 10, "corner": [900, 0, 0], "operation": "new", "body_name": "Far"});
-        s.execute("solid.box", &far).unwrap();
-        let mut app = SolveApp::new(s, Services::default());
-        app.fit_view();
-        let dir = std::env::temp_dir().join(format!("solidcraft-render-fit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("fit.png");
-        let picture = |app: &mut SolveApp, extra: Value| {
-            let mut p = json!({"path": path.to_string_lossy(), "width": 200, "height": 140, "grid": false, "axes": false});
-            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            let (req, _rx) = ControlRequest::new("ui.render", p);
-            match handle(app, &crate::fonts::test_context(), &req) {
-                Outcome::Done(v) => assert_eq!(v["ok"], true, "{v}"),
-                Outcome::Screenshot { .. } | Outcome::Deferred => panic!("ui.render took a screenshot"),
-            }
-            std::fs::read(&path).unwrap()
-        };
-        let view = json!(app.cam);
-        let fitted = picture(&mut app, json!({"isolate": ["Far"], "fit": true}));
-        assert_eq!(json!(app.cam), view, "the window's view stays");
-        assert_ne!(fitted, picture(&mut app, json!({"isolate": ["Far"]})), "unfitted, it is a speck in the design's view");
-        app.session.execute("browser.visibility", &json!({"visible": true, "isolate": true, "items": ["Far"]})).unwrap();
-        assert_eq!(fitted, picture(&mut app, json!({"fit": true})), "as if the design showed nothing else");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// `ui.render` draws in the window's theme (#974): its background is the viewport's, light
     /// or dark, and with the 3D view in the other theme's colours, the view's (#4146).
     #[test]
@@ -6164,31 +6016,6 @@ pub(crate) mod tests {
         app.ui.show_grid = true;
         app.set_origin_shown(true);
         same("both-on-again", shot(&mut app, json!({})), &all);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A model render draws the marks of a cosmetic thread, as the window does, and
-    /// `threads: false` leaves them out of that render.
-    #[test]
-    fn model_render_draws_thread_marks_unless_asked_not_to() {
-        if !crate::gpu::test_picture_renderer() {
-            return;
-        }
-        let mut s = solidcraft_engine_app::session();
-        s.execute("solid.cylinder", &json!({"diameter": 6.35, "height": 20, "base": [0, 0, 0]})).unwrap();
-        let mut app = SolveApp::new(s, Services::default());
-        app.cam.set_view(solidcraft_viewport::StandardView::Front);
-        app.cam.target = cad_values::Vec3::new(0.0, 0.0, 10.0);
-        app.cam.distance = 40.0;
-        let dir = std::env::temp_dir().join(format!("solidcraft-render-threads-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("shot.png");
-        let smooth = render_with(&mut app, &path, json!({})).0;
-        app.session.execute("solid.thread", &json!({"face": [3.175, 0, 10], "series": "acme", "designation": "1/4-16 ACME"})).unwrap();
-        let marked = render_with(&mut app, &path, json!({})).0;
-        assert!(marked != smooth, "the marks are drawn by default");
-        assert!(render_with(&mut app, &path, json!({"threads": true})).0 == marked, "`threads: true` is the default");
-        assert!(render_with(&mut app, &path, json!({"threads": false})).0 == smooth, "`threads: false` leaves the marks out");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

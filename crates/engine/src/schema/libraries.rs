@@ -661,8 +661,7 @@ pub struct UpdatedCopy {
 #[serde(deny_unknown_fields)]
 pub struct LibraryEntryFavoriteParams {
     /// The entry's id, `<library id>/<entry id>`. Only an entry the session's libraries can use is
-    /// starred. Any material's star can be taken away; an appearance's only while its entry can be
-    /// read, since it is kept by the look.
+    /// starred; any star can be taken away.
     pub entry: String,
     /// true to star it, false to take the star away.
     pub favorite: bool,

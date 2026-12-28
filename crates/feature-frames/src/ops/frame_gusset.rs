@@ -128,7 +128,6 @@ pub fn support(frames: &SupportFrames, faces: &[Vec<Vec<Seg2>>]) -> Result<Suppo
 /// underlying planar Boolean's error. No document state is modified.
 pub fn prepare(supports: [&Support; 2], dimensions: Dimensions, placement: Placement) -> Result<Prepared> {
     let plan = geometry::plan(supports.map(|s| &s.0), dimensions, placement)?;
-    let profile = plan.profile?;
     for (support, contact) in supports.into_iter().zip(&plan.contacts) {
         if !covered(support, contact)? {
             let fits =
@@ -136,7 +135,7 @@ pub fn prepare(supports: [&Support; 2], dimensions: Dimensions, placement: Place
             return Err(GussetFailure::Refused(format!("gusset contact must fit entirely on both selected faces; {fits}")));
         }
     }
-    Ok(Prepared { plane: plan.plane, profile, start: plan.start, end: plan.end })
+    Ok(Prepared { plane: plan.plane, profile: plan.profile, start: plan.start, end: plan.end })
 }
 
 /// Whether the support's material covers the whole contact strip.
@@ -161,13 +160,12 @@ fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement
         return None;
     }
     let shortest = wanted.relief + wanted.clip + FIT_STEP;
-    let faces = supports.map(|s| &s.0);
-    let lies = |side: usize, contacts: &[geometry::Contact; 2]| {
-        supports.get(side).zip(contacts.get(side)).is_some_and(|(support, contact)| covered(support, contact).unwrap_or(false))
+    let fits = |side: usize, d: Dimensions| {
+        geometry::plan(supports.map(|s| &s.0), d, placement)
+            .ok()
+            .and_then(|plan| Some(covered(supports.get(side)?, plan.contacts.get(side)?).unwrap_or(false)))
+            .unwrap_or(false)
     };
-    // Only the contact strips are searched: two short legs whose outline a large clipping would use
-    // up are no reason to stop.
-    let fits = |side: usize, d: Dimensions| geometry::plan(faces, d, placement).is_ok_and(|plan| lies(side, &plan.contacts));
     let with_leg = |side: usize, d: Dimensions, leg: f64| if side == 0 { Dimensions { leg1: leg, ..d } } else { Dimensions { leg2: leg, ..d } };
     // The thickness first, at the shortest legs: a plate thicker than the face fits with no leg.
     let mut best = wanted;
@@ -178,8 +176,7 @@ fn largest_fit(supports: [&Support; 2], wanted: Dimensions, placement: Placement
     best.leg1 = largest(shortest, wanted.leg1, |leg| fits(0, with_leg(0, legs, leg)))?;
     best.leg2 = largest(shortest, wanted.leg2, |leg| fits(1, with_leg(1, legs, leg)))?;
     // Only what builds together is suggested.
-    let plan = geometry::plan(faces, best, placement).ok()?;
-    if plan.profile.is_err() || ![0, 1].into_iter().all(|side| lies(side, &plan.contacts)) {
+    if ![0, 1].into_iter().all(|side| fits(side, best)) {
         return None;
     }
     let sizes: Vec<String> =
@@ -222,7 +219,7 @@ pub fn support_pick(plane: &Plane, at: Vec3) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::panic)]
+    #![allow(clippy::unwrap_used)]
     use super::*;
     use cad_values::Vec2;
 
@@ -246,24 +243,5 @@ mod tests {
         assert!(support(&nan, &[vec![square]]).is_err());
         let bad = SupportData { frames: nan, ..data };
         assert!(Support::from_data(&bad).is_err());
-    }
-
-    /// Two faces that almost lie in one plane, 200 mm long each: the outline of the shortest legs is
-    /// a sliver that no plate is made of, and the search still goes on to the leg that fits.
-    #[test]
-    fn a_large_clipping_on_a_nearly_flat_joint_still_names_the_leg_that_fits() {
-        let p = Vec2::new;
-        let face = |plane: Plane, y: f64| {
-            let frames = SupportFrames { plane, source: plane, to_source: IDENTITY, to_author: IDENTITY, tolerance: 1e-6 };
-            let corners = [p(0.0, y), p(200.0, y), p(200.0, y + 40.0), p(0.0, y + 40.0)];
-            let border = (0..4).map(|k| Seg2::Line { a: corners[k], b: corners[(k + 1) % 4] }).collect();
-            support(&frames, &[vec![border]]).unwrap()
-        };
-        let tilted = Plane { origin: Vec3::ZERO, x: Vec3::new(-0.999998555003132, 0.0, 0.0016999975435053243), y: Vec3::new(0.0, -1.0, 0.0) };
-        let (first, second) = (face(Plane::XY, 0.0), face(tilted, -40.0));
-        let sizes = |leg1: f64| Dimensions { leg1, leg2: 100.02, thickness: 10.0, relief: 0.0, clip: 100.0, offset: 0.0 };
-        let Err(GussetFailure::Refused(said)) = prepare([&first, &second], sizes(400.0), Placement::Center) else { panic!("too long") };
-        assert!(said.ends_with("the largest that fits here: First Leg 300 mm"), "{said}");
-        assert!(prepare([&first, &second], sizes(300.0), Placement::Center).is_ok());
     }
 }

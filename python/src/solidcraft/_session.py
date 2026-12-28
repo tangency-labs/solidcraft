@@ -221,17 +221,13 @@ def session(report: bool | None = None) -> Session:
     """The session daemon's design when one runs (``solidcraft-session serve``), else a headless
     one. ``report`` (default: ``$SOLIDCRAFT_REPORT``, on with a daemon) prints what changed when
     the script ends."""
-    from ._daemon import ENDED, connect_daemon
+    from ._daemon import Remote, daemon_running
 
     if report is None:
         env = os.environ.get("SOLIDCRAFT_REPORT")
         report = env.strip().lower() in ("1", "true", "yes", "on") if env is not None else None
-    remote = connect_daemon()
-    if remote is not None:
-        if remote.ended:
-            remote.close()
-            raise SolidCraftError(ENDED)
-        s = Session(remote, report=True if report is None else report, owns=False)
+    if daemon_running():
+        s = Session(Remote(), report=True if report is None else report, owns=False)
     else:
         s = headless(report=bool(report))
     atexit.register(s.close)

@@ -338,12 +338,7 @@ pub struct ItemResult {
     pub kind: String,
     /// Its id; a dimension's constraint id.
     pub id: Value,
-    /// The annotation plane it is on.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plane: Option<u64>,
-    /// The sketch it is in, for a dimension of an ordinary sketch.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sketch: Option<u64>,
+    pub plane: u64,
     pub component: u64,
     /// The record as saved.
     pub record: Value,
@@ -522,12 +517,9 @@ pub struct CheckedRecord {
 pub struct CheckFinding {
     pub kind: CheckKind,
     pub object: CheckedRecord,
-    /// The plane it is on (none for a bend note on no plane, or a dimension of an ordinary sketch).
+    /// The plane it is on (none for a bend note on no plane).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
-    /// The sketch it is in, for a dimension of an ordinary sketch.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sketch: Option<u64>,
     pub component: u64,
     /// What is wrong.
     pub why: String,

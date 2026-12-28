@@ -56,14 +56,12 @@ pub fn command() -> Command {
 /// binary's: a session in a test process opens designs and STEP files through the engine, which
 /// otherwise keeps them in the real per-user data folder.
 pub fn session() -> solidcraft_engine::Session {
-    solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_engine::use_import_cache_dir(kept_here().join("imports"));
     solidcraft_engine_app::session()
 }
 
 /// The engine app's `session_new(doc)`, with this process's imports kept as in [`session`].
 pub fn session_new(doc: solidcraft_engine::doc::Document) -> solidcraft_engine::Session {
-    solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_engine::use_import_cache_dir(kept_here().join("imports"));
     solidcraft_engine_app::session_new(doc)
 }
@@ -75,7 +73,6 @@ pub fn session_opened_at(
     saved: Option<&solidcraft_engine::doc::SavedModel>,
     path: Option<&str>,
 ) -> solidcraft_engine::Session {
-    solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_engine::use_import_cache_dir(kept_here().join("imports"));
     solidcraft_engine_app::session_opened_at(doc, saved, path)
 }

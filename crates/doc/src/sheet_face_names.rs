@@ -316,15 +316,7 @@ pub(crate) fn ranked(made: Vec<Option<(SheetPart, Option<f64>)>>) -> Vec<Option<
 fn hole_at(sheet: &Sheet, dev: &Development, holes: &[HoleRecord], run: [Vec2; 3]) -> Option<(SheetPart, f64)> {
     let small = sheet.thickness * 1e-3;
     let mut found: Option<(SheetPart, f64)> = None;
-    let mut late = false;
-    // The records builds always had first: a wall one of them names keeps that name.
-    for h in holes.iter().filter(|h| !h.unnamed_before).chain(holes.iter().filter(|h| h.unnamed_before)) {
-        if h.unnamed_before && !late {
-            if found.is_some() {
-                break;
-            }
-            late = true;
-        }
+    for h in holes {
         // The hole's chart is its panel's (by key), which a fold's pieces keep.
         let Some(Some(at)) = sheet.panels.iter().position(|p| p.name == h.panel).and_then(|k| dev.placements.get(k)) else { continue };
         let back = at.inverse();
@@ -735,7 +727,7 @@ impl SurfaceSheet {
                 }
             })
             .collect();
-        self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None, unnamed_before: false });
+        self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None });
     }
 }
 

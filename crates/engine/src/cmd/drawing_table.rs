@@ -161,26 +161,25 @@ fn add_with(s: &mut Session, p: &Value, first: Option<(u64, crate::schema::drawi
     let mut table = SheetTable { id, sheet, table: kind.default_table(), place: kind.default_place(), kind };
     apply(s, &record, &mut table, request.set, ADD)?;
     // The first row is part of the table's size: it is cleared of the others with the row in it.
-    let add_first = |d: &mut Drawing| -> Result<Vec<String>> {
+    let add_first = |d: &mut Drawing| -> Result<()> {
         if let Some((row, set)) = &first {
-            let format = d.dates;
             let record = Arc::make_mut(&mut d.revisions);
             record.add(None, *row).map_err(|e| bad(REVISION_TABLE, e.to_string()))?;
-            return super::drawing_revision::apply(record, *row, set, format, REVISION_TABLE);
+            super::drawing_revision::apply(record, *row, set, REVISION_TABLE)?;
         }
-        Ok(Vec::new())
+        Ok(())
     };
-    let mut warnings = if overridden { named_rows(s, &record, &mut table, ADD)? } else { Vec::new() };
+    let warnings = if overridden { named_rows(s, &record, &mut table, ADD)? } else { Vec::new() };
     if !has_place {
         let mut with_first = record.clone();
         add_first(Arc::make_mut(&mut with_first))?;
         clear_default_place(s, &with_first, &mut table);
     }
     let list = listed(&table);
-    warnings.extend(s.edit_drawing(ADD, |d| {
+    s.edit_drawing(ADD, |d| {
         d.tables.add([Arc::new(table)]);
         add_first(d)
-    })?);
+    })?;
     answer(s, ADD, id, list, warnings)
 }
 
@@ -321,7 +320,6 @@ fn warning_word(warning: Warning) -> &'static str {
         Warning::Height => "height",
         Warning::Width => "width",
         Warning::Clipped => "clipped",
-        Warning::TooLong => "too_long",
     }
 }
 

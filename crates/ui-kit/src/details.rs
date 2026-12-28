@@ -287,8 +287,7 @@ pub fn details(ui: &mut Ui, id: &str, description: &Details, max_height: f32, fo
             .show(ui, |ui| {
                 if !description.settings.is_empty() {
                     heading(ui, solidcraft_ui_text::tr_by_id("ui.details_settings"));
-                    let labels: Vec<&str> = description.settings.iter().filter(|field| !field.stacked).map(|field| field.label.as_str()).collect();
-                    super::fitted_form(ui, &labels, |ui| {
+                    super::settings_form(ui, t.form_label_width, |ui| {
                         for field in &description.settings {
                             ui.push_id(&field.id, |ui| {
                                 if let Some(event) = setting(ui, field, focus == Some(field.id.as_str())) {

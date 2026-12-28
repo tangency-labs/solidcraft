@@ -1739,12 +1739,7 @@ impl Surface {
                 // tori and cones, were refused with one (solidcraft#38250).
                 let cut_back = match self.kind() {
                     SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => true,
-                    SurfaceKind::Sphere(s) => {
-                        if !s.poles_in {
-                            k.contact_readings().kept_short().note();
-                        }
-                        s.poles_in
-                    }
+                    SurfaceKind::Sphere(s) => s.poles_in,
                     _ => false,
                 };
                 if !cut_back {

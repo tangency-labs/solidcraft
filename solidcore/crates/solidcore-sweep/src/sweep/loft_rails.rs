@@ -231,12 +231,6 @@ pub struct RailLoftOptions {
     /// The most wires, sections and stations together, the loft is skinned through: a
     /// resource bound ([`DEFAULT_MAX_WIRES`]).
     pub max_wires: usize,
-    /// How the skin leaves its first section and arrives at its last
-    /// ([`crate::sweep::skin_ends`]): free, the skin through the wires as it runs; square (or
-    /// drafted) to a planar section, conditioned on the skin through the sections and the
-    /// stations, so the guided edges are certified against the rails with the ends' bend in
-    /// the first and last spans.
-    pub ends: [SkinEnd; 2],
     /// Whether stations warped along three or more rails lean where their guided points lie
     /// across the loft's direction, as they did before that was mended (the walls beside such a
     /// section then tilt off it): for a caller that keeps the shape of a loft it made
@@ -259,7 +253,6 @@ impl RailLoftOptions {
             cap: false,
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
-            ends: [SkinEnd::Free; 2],
             leaning_warp: false,
             homogeneous_spacing: false,
         }
@@ -2353,8 +2346,7 @@ fn skin_and_certify(
 /// The skin through the wires, which guide `rails` rails. Warped wires (three or more rails)
 /// come started alike, so each keeps its start: moved to the start nearest the wire before, as the
 /// skin moves a planar wire whose plane turns, the walls would twist off the rails. One or two
-/// rails, and [`RailLoftOptions::leaning_warp`], keep the skin they had. Its ends are as `opts`
-/// says.
+/// rails, and [`RailLoftOptions::leaning_warp`], keep the skin they had.
 fn skin_of(
     k: &mut Kernel,
     wires: &[Wire],
@@ -2371,17 +2363,15 @@ fn skin_of(
         homogeneous_spacing: opts.homogeneous_spacing,
         ..starts
     };
-    skin_through(k, &curves, opts.degree, opts.cap, opts.ends, starts)
+    skin_through(k, &curves, opts.degree, opts.cap, starts)
 }
 
-/// The skin through wires of plain curves, in order, of `degree` across them, capped or not;
-/// with an end not free, the skin with those ends ([`create_skin_primitive_with_ends`]).
+/// The skin through wires of plain curves, in order, of `degree` across them, capped or not.
 fn skin_through(
     k: &mut Kernel,
     wires: &[&[Plain]],
     degree: usize,
     cap: bool,
-    ends: [SkinEnd; 2],
     starts: SkinStarts,
 ) -> Result<SkinPrimitive> {
     let mut curves = Vec::new();
@@ -2393,7 +2383,7 @@ fn skin_through(
         }
     }
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, ends, starts)
+    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, [SkinEnd::Free; 2], starts)
 }
 
 /// Per rail the largest bound between it and the skin over all spans between neighbouring
@@ -2445,56 +2435,42 @@ fn certify(
             else {
                 continue;
             };
-            // the span's surfaces: every one both ends lie on, each of which must hold the
-            // rail (a rail along an edge between two faces lies on both; a flat wall's plane
-            // runs past its face, so the bound on it alone says nothing of the edge), or,
-            // with none, the one both ends lie nearest at once
-            let both: Vec<(usize, Point2, Point2, f64)> = fa
-                .iter()
-                .zip(fb)
-                .enumerate()
-                .filter_map(|(si, (a, b))| {
-                    let ((uva, da), (uvb, db)) = (a.as_ref()?, b.as_ref()?);
-                    Some((si, *uva, *uvb, da.max(*db)))
-                })
-                .collect();
-            let nearest = both
-                .iter()
-                .copied()
-                .min_by(|p, q| p.3.total_cmp(&q.3))
-                .ok_or_else(|| unsupported("a rail point with no foot on the loft"))?;
-            let on: Vec<_> = both.iter().copied().filter(|p| p.3 <= tol).collect();
-            let on = if on.is_empty() { vec![nearest] } else { on };
-            let mut bound = 0.0_f64;
-            for (si, uva, uvb, _) in on {
-                let surf = surfaces.get(si).ok_or_else(|| invalid("a skin surface"))?;
-                let slot = patches
-                    .get_mut(si)
-                    .ok_or_else(|| invalid("a skin surface"))?;
-                if slot.is_none() {
-                    *slot = Some(BezierPatches::of(k, surf)?);
+            // the span's surface: the one both ends lie nearest at once (the least of the larger
+            // of their two distances; a rail along an edge between two faces lies on both, and
+            // either serves: the bound holds on any)
+            let mut pick: Option<(usize, Point2, Point2, f64)> = None;
+            for (si, (a, b)) in fa.iter().zip(fb).enumerate() {
+                if let (Some((uva, da)), Some((uvb, db))) = (a, b) {
+                    let far = da.max(*db);
+                    if pick.is_none_or(|p| far < p.3) {
+                        pick = Some((si, *uva, *uvb, far));
+                    }
                 }
-                let patches = slot
-                    .as_ref()
-                    .ok_or_else(|| invalid("a skin surface's patches"))?;
-                let spans = certificate::RailSpans::about(&nurb, qa)?;
-                let here = certificate::span_bound(
-                    k,
-                    surf,
-                    patches,
-                    rail,
-                    &spans,
-                    qa,
-                    certificate::Node { t: ta, uv: uva },
-                    certificate::Node { t: tb, uv: uvb },
-                    tol,
-                )?;
-                bound = if here.is_finite() {
-                    bound.max(here)
-                } else {
-                    f64::INFINITY
-                };
             }
+            let (si, uva, uvb, _) =
+                pick.ok_or_else(|| unsupported("a rail point with no foot on the loft"))?;
+            let surf = surfaces.get(si).ok_or_else(|| invalid("a skin surface"))?;
+            let slot = patches
+                .get_mut(si)
+                .ok_or_else(|| invalid("a skin surface"))?;
+            if slot.is_none() {
+                *slot = Some(BezierPatches::of(k, surf)?);
+            }
+            let patches = slot
+                .as_ref()
+                .ok_or_else(|| invalid("a skin surface's patches"))?;
+            let spans = certificate::RailSpans::about(&nurb, qa)?;
+            let bound = certificate::span_bound(
+                k,
+                surf,
+                patches,
+                rail,
+                &spans,
+                qa,
+                certificate::Node { t: ta, uv: uva },
+                certificate::Node { t: tb, uv: uvb },
+                tol,
+            )?;
             worst = worst.max(bound);
             if bound > tol && !failing.contains(&j) {
                 failing.push(j);

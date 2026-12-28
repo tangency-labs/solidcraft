@@ -30,7 +30,10 @@
 //! | [`Region2`] (a planar profile) | [`kp::Region2`] | [`region2`] | [`record_region2`] |
 //! | [`BlendDefinition`](solidcore_record::brep::blend::BlendDefinition) (a face's blend) | `FaceDefinition` | [`blend::blend`] | [`blend::record_blend`] |
 //!
-//! [`brep`] converts the record's B-rep to the kernel's body and back.
+//! [`brep`] converts the record's B-rep to the kernel's body and back; [`cell_grid`] the cell
+//! grid's spec and plan; [`develop`] a sheet metal part's surfaces and its flat pattern; [`frame`]
+//! frame-stock pieces, members and gusset supports; [`shaft_spline`] a shaft spline's numbers,
+//! plan and outlines.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_methods)]

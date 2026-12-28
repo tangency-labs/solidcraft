@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcraft_engine::Session;
 use solidcraft_engine::io::library::{self, Libraries, Place, PlaceEdit, PlaceRow, Scanned};
 use solidcraft_engine::io::vfs;
 
@@ -109,16 +108,10 @@ pub fn sync_rows(app: &mut SolveApp) {
     if !places.current.as_ref().is_some_and(|c| c.my_library() == mine.as_ref() && c.rows() == rows) {
         places.rebuild(mine, rows.to_vec());
     }
-    give(&mut app.session, places);
-}
-
-/// Give `session` the libraries as they are now. A design in a background tab is given them
-/// before each of its commands, as the shown one is every frame.
-pub fn give(session: &mut Session, places: &Places) {
     if let Some(current) = &places.current
-        && !Arc::ptr_eq(&session.libraries, current)
+        && !Arc::ptr_eq(&app.session.libraries, current)
     {
-        session.libraries = Arc::clone(current);
+        app.session.libraries = Arc::clone(current);
     }
 }
 
@@ -298,8 +291,9 @@ pub fn write_names(id: &str, params: &Value) -> Option<String> {
 /// After a library write: take the session's libraries as they are, so the next frame keeps the
 /// write. Only a scanned place can be written, and a place being scanned has no scan in the set, so
 /// no scan still running can bring the old files back.
-pub fn adopt(session: &Session, places: &mut Places) {
-    let fresh = Arc::clone(&session.libraries);
+pub fn adopt(app: &mut SolveApp) {
+    let fresh = Arc::clone(&app.session.libraries);
+    let places = &mut app.library_places;
     // A check may have listed the place before the write: its answer is out of date.
     #[cfg(not(target_arch = "wasm32"))]
     places.checking.clear();

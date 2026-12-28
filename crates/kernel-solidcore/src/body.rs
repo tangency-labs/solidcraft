@@ -392,10 +392,9 @@ pub struct Body {
     pub(crate) unchecked: Option<std::sync::Arc<crate::validation::Unchecked>>,
     /// The constant-radius rounds that made this body from another, when they did
     /// ([`crate::blend_corner::Rounds`]): a later round at a corner where they meet blends them
-    /// again with it. A move that keeps lengths carries them ([`crate::blend_corner::moved_rounds`]);
-    /// anything else that makes a body leaves them out, and so does every new history: the rounds
-    /// are over the body its history is over, unless they carry their own step.
-    pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::RoundsOf>>,
+    /// again with it. Anything else that makes a body leaves it out, and so does every new
+    /// history: the rounds are over the body its history is over.
+    pub(crate) rounds: Option<std::sync::Arc<crate::blend_corner::Rounds>>,
     /// What is known of this record ([`crate::validation::Known`]): SMLib's check of it and the
     /// heals tried on it that kept nothing, made once and shared by clones, which share the
     /// record. A body made of another record starts with nothing known.
@@ -539,14 +538,6 @@ impl WeakBodyIdentity {
 /// Heap bytes a record curve holds: kernel-api's plain read.
 pub use solidcraft_kernel_api::brep_values::record_curve_heap_bytes;
 
-/// A body's kernel forms as they were kept ([`Body::held_kernel_forms`]): held, so a release of
-/// the body's forms meanwhile frees neither, and [`Body::restore_kernel_forms`] keeps them again.
-#[derive(Clone, Default)]
-pub(crate) struct HeldKernelForms {
-    smlib: Option<std::sync::Arc<solidcraft_smlib::Brep>>,
-    ops: Option<std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>>,
-}
-
 /// A body's kernel forms ([`Body::kernel_forms`]) without the body: what lets them go once the
 /// body is only kept somewhere to find its result again. It keeps neither the body nor its forms.
 #[derive(Clone, Debug)]
@@ -608,6 +599,21 @@ pub(crate) struct MeshMemo {
     meshes: bool,
     /// Plans are kept ([`Body::keeping_plans`]).
     pub(crate) plans: Option<Remembered<MadePlan>>,
+}
+
+/// A display plan solidcore-tess makes, its faces in trouble named in the log.
+fn planned(make: impl FnOnce() -> solidcore_tess::Result<(solidcore_tess::TessPlan, solidcore_tess::PlanStats)>) -> Result<solidcore_tess::TessPlan> {
+    let (plan, stats) = guard("mesh", || make().map_err(crate::tess_error))?;
+    // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
+    // it is reported, never silent.
+    for f in &stats.lenient {
+        log::warn!("display plan: face {} filled leniently in (u, v), a defect in its pcurves or seams: {}", f.face, f.reason);
+    }
+    // A face no method plans is left out (no triangles; `unmeshed_faces` counts it) and named.
+    for f in &stats.unmeshed {
+        log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
+    }
+    Ok(plan)
 }
 
 /// A display plan a body made: solidcore-tess's plan, which the body evaluates, and the plain
@@ -2137,24 +2143,6 @@ impl Body {
         }
     }
 
-    /// The body's kernel forms kept now, held whatever lets them go meanwhile, for work that runs
-    /// on the body later and must see the forms it has now ([`Body::restore_kernel_forms`]).
-    pub(crate) fn held_kernel_forms(&self) -> HeldKernelForms {
-        HeldKernelForms { smlib: self.smlib.get(), ops: self.ops.get() }
-    }
-
-    /// Keeps the forms `held` ([`Body::held_kernel_forms`]) again where the body let them go
-    /// since: a form made again from the record is not always the form the body had (an import's
-    /// part keeps the form SMLib made of the file).
-    pub(crate) fn restore_kernel_forms(&self, held: &HeldKernelForms) {
-        if let Some(form) = &held.smlib {
-            self.smlib.restore(form);
-        }
-        if let Some(form) = &held.ops {
-            self.ops.restore(form);
-        }
-    }
-
     /// The body's kernel forms, to let go later without keeping the body ([`KernelForms`]).
     pub fn kernel_forms(&self) -> KernelForms {
         KernelForms { smlib: std::sync::Arc::downgrade(&self.smlib), ops: std::sync::Arc::downgrade(&self.ops) }
@@ -2345,19 +2333,16 @@ impl Body {
     /// radius), turning at sharp side edges as `turn` says, made it from `before`
     /// ([`crate::blend_corner::Rounds`]).
     pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
-        let rounds = crate::blend_corner::Rounds { before: before.clone(), edges, turn, step: None };
-        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::RoundsOf::Made(Box::new(rounds))));
+        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::Rounds { before: before.clone(), edges, turn }));
         self
     }
 
     /// The constant-radius rounds that made this body, when they did: the body they were made
     /// on, each edge they rounded (its index in that body's edge order) with its radius, and how
     /// they turn at sharp side edges. A later round at a corner where they meet blends them again
-    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]). The rounds
-    /// of a body this one is a moved or mirrored copy of are not given: they are not over this
-    /// body's history; a saved model keeps the body moved instead ([`Body::rounds_moved_from`]).
+    /// with it, so a saved model keeps this with the body ([`Body::with_rounds_of`]).
     pub fn rounds(&self) -> Option<(&Body, &[(usize, f64)], crate::FilletTurn)> {
-        self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::made).map(|r| (&r.before, r.edges.as_slice(), r.turn))
+        self.rounds.as_deref().map(|r| (&r.before, r.edges.as_slice(), r.turn))
     }
 
     /// This body as the rounds of `edges` (turning as `turn` says) made it from `before`, as
@@ -2376,41 +2361,6 @@ impl Body {
             .check_counts((self.face_count(), self.edge_count()), &[(before.face_count(), before.edge_count())])
             .map_err(crate::history::history_failed)?;
         Ok(self.with_rounds(before, edges, turn))
-    }
-
-    /// The body this one is a moved or mirrored copy of, and the matrix that moved it, where the
-    /// move carried that body's rounds ([`crate::blend_corner::moved_rounds`]): a saved model keeps
-    /// them so ([`Body::with_rounds_moved_from`]), the rounds themselves being over `from`.
-    pub fn rounds_moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
-        self.rounds.as_deref().and_then(crate::blend_corner::RoundsOf::moved_from)
-    }
-
-    /// This body as `from` moved by `matrix`, carrying `from`'s rounds, as
-    /// [`Body::rounds_moved_from`] gave them (read back from a saved model). Refused unless
-    /// `from` has rounds, the matrix keeps lengths, and this body's history is over `from`.
-    pub fn with_rounds_moved_from(self, from: &Body, matrix: [[f64; 4]; 4]) -> Result<Body> {
-        let bad = |what: &str| KernelError::Invalid(format!("moved rounds: {what}"));
-        if from.rounds.is_none() {
-            return Err(bad("the body moved has no rounds"));
-        }
-        if matrix.iter().flatten().any(|x| !x.is_finite()) || !crate::placement::keeps_lengths(&matrix) {
-            return Err(bad("a matrix that does not keep lengths"));
-        }
-        let history = self.history().filter(|h| h.operands == 1).ok_or_else(|| bad("the body has no history over the body moved"))?;
-        history
-            .check_counts((self.face_count(), self.edge_count()), &[(from.face_count(), from.edge_count())])
-            .map_err(crate::history::history_failed)?;
-        // The rounds are moved only when first asked for, and only over a history that takes each
-        // face and edge of `from` to one of this body's: one that doesn't is refused now, not left
-        // to give the copy no rounds then.
-        if crate::blend_corner::renumbering(history, (from.face_count(), from.edge_count())).is_none() {
-            return Err(bad("the body's history is not one face and edge for each of the body moved"));
-        }
-        let moved = crate::blend_corner::moved_rounds(from, self, matrix);
-        if moved.rounds.is_none() {
-            return Err(bad("the move carries no rounds"));
-        }
-        Ok(moved)
     }
 
     /// This body with no history: an operation whose history is not known.
@@ -4217,6 +4167,24 @@ impl Body {
         Ok((MadePlan::into_data(made), mesh))
     }
 
+    /// [`Body::mesh_plan_and_mesh`] of a plan made to `finer` within a box, in the body's own
+    /// place, and to `t` elsewhere: one closed mesh ([`solidcore_tess::plan_finer_in`]). Made for
+    /// a view close up on a part of the body, and never kept.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        t: &MeshTolerance,
+        finer: &MeshTolerance,
+        within: &Aabb3,
+    ) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        self.has_a_plan()?;
+        let made = crate::profile::timed(crate::profile::Kind::Tessellate, "mesh_plan", || {
+            planned(|| solidcore_tess::plan_finer_in(&self.record, t, self.size(), finer, within))
+        });
+        let made = std::sync::Arc::new(MadePlan::new(made?));
+        let mesh = self.mesh_of_made(&made)?;
+        Ok((MadePlan::into_data(made), mesh))
+    }
+
     /// The plan [`Body::mesh_plan_shared`] hands out, in solidcore-tess's form: the one kept
     /// ([`Body::keeping_plans`]) or a new one.
     fn made_plan(&self, t: &MeshTolerance) -> Result<std::sync::Arc<MadePlan>> {
@@ -4243,7 +4211,8 @@ impl Body {
         Ok(result)
     }
 
-    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcore_tess::TessPlan> {
+    /// Refuses a body no plan is made of.
+    fn has_a_plan(&self) -> Result<()> {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
         }
@@ -4252,6 +4221,11 @@ impl Body {
         if let Some(h) = self.held_body() {
             return Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend())));
         }
+        Ok(())
+    }
+
+    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcore_tess::TessPlan> {
+        self.has_a_plan()?;
         // A placed copy is planned as its original, moved (as `Body::mesh` shows the original's
         // mesh): the part is planned once for every copy.
         if let Some((shared, m)) = self.display_of.as_deref()
@@ -4260,17 +4234,7 @@ impl Body {
             return Ok(remembered(&shared.plans, t, || shared.original.mesh_plan_untimed(t).map(MadePlan::new))?.plan.transformed(m));
         }
         let size = self.size();
-        let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
-        // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
-        // it is reported, never silent.
-        for f in &stats.lenient {
-            log::warn!("display plan: face {} filled leniently in (u, v), a defect in its pcurves or seams: {}", f.face, f.reason);
-        }
-        // A face no method plans is left out (no triangles; `unmeshed_faces` counts it) and named.
-        for f in &stats.unmeshed {
-            log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
-        }
-        Ok(plan)
+        planned(|| solidcore_tess::plan(&self.record, t, size))
     }
 
     /// The display plan a GPU viewport evaluates at `t` ([`solidcraft_kernel_api::DisplayPlan`]): solidcore's
@@ -7256,7 +7220,7 @@ fn record_edge_bounds(record: &Brep) -> Option<Aabb3> {
 }
 
 /// Grows `b` by a box holding `c` at parameters within `interval` ([`record_edge_bounds`]).
-pub(crate) fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
+fn edge_curve_bounds(c: &Curve, [t0, t1]: [f64; 2], b: &mut Aabb3) -> Option<()> {
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
     }

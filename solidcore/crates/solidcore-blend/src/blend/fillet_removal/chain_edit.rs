@@ -185,17 +185,14 @@ fn side_parameter(
         let span = line.natural_interval();
         (line, span)
     } else if matches!(curve.kind(), CurveKind::Ellipse(c) if c.is_circle()) {
-        // the surface whose circle it is: a ball's or a tube's, or, where an end cap meets one, a
-        // cylinder's or a cone's
         let mut support = None;
         for f in edge::faces(b, e, None)? {
-            match face_surface(b, f)?.kind() {
-                SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
-                    support = Some(f);
-                    break;
-                }
-                SurfaceKind::Cone(_) => support = support.or(Some(f)),
-                _ => {}
+            if matches!(
+                face_surface(b, f)?.kind(),
+                SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
+            ) {
+                support = Some(f);
+                break;
             }
         }
         RingFilletRemoval::extend_circular_seam(

@@ -13,6 +13,7 @@ use crate::hash::BitsMap;
 use solidcore::Vec3;
 
 use super::rot3;
+use super::size::ChordAt;
 use solidcore::math::det;
 
 type Sides = BitsMap<(u32, u32), Vec<u32>>;
@@ -35,19 +36,19 @@ pub(crate) struct Refinement {
 }
 
 impl Refinement {
-    pub(crate) fn flip(&mut self, s: &super::poles::Face, tol: f64, poles: &Poles, uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
-        flip_with_pos(s, tol, poles, &self.pos, uv, tris, self.sides.take());
+    pub(crate) fn flip(&mut self, s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, uv: &[[f64; 2]], tris: &mut [[u32; 3]]) {
+        flip_with_pos(s, chord, poles, &self.pos, uv, tris, self.sides.take());
     }
 
     /// Whether actual samples on triangles affected by a displaced held node miss the chord
     /// tolerance. Only those triangles need probing before deciding to measure the whole mesh.
-    pub(crate) fn boundary_has_residual(&self, s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &[[f64; 2]], tris: &[[u32; 3]]) -> bool {
+    pub(crate) fn boundary_has_residual(&self, s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, fixed: &[Vec3], uv: &[[f64; 2]], tris: &[[u32; 3]]) -> bool {
         if !self.displaced.contains(&true) {
             return false;
         }
         let at = |i: u32| fixed.get(i as usize).copied().or_else(|| point_at(s, *uv.get(i as usize)?));
         tris.iter().filter(|t| t.iter().any(|&i| self.displaced.get(i as usize) == Some(&true))).any(|t| {
-            triangle_sag(s, poles, uv, t, &at).into_iter().any(|d| d.is_none_or(|d| d > tol))
+            past(s, chord, poles, uv, t, &at)
         })
     }
 }
@@ -59,10 +60,12 @@ pub(crate) struct RefineLimits {
     pub(crate) seam_periods: [Option<f64>; 2],
 }
 
-/// Split triangles whose curvature takes them farther than `tol` from the surface, adding
-/// at most the point limit. For the curvature comparison use the surface point at each corner's
+/// Split triangles whose curvature takes them farther than `chord` from the surface, adding
+/// at most the point limit; in the box of a plan finer there, those that turn more than its facet
+/// angle too ([`ChordAt::turn_over`]). For the curvature comparison use the surface point at each corner's
 /// parameters where it evaluates. Held positions still determine side lengths and shape.
-pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec3], uv: &mut Vec<[f64; 2]>, tris: &mut Vec<[u32; 3]>, limits: RefineLimits) -> Refinement {
+pub(crate) fn refine(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, fixed: &[Vec3], uv: &mut Vec<[f64; 2]>, tris: &mut Vec<[u32; 3]>, limits: RefineLimits) -> Refinement {
+    let tol = chord.finest();
     let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).map_or(Vec3::ZERO, |d| d.0);
     if !(tol.is_finite() && tol > 0.0) || tris.is_empty() {
         let pos = uv.iter().enumerate().map(|(i, q)| fixed.get(i).copied().unwrap_or_else(|| at(*q))).collect();
@@ -109,6 +112,14 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         split_side(tris, &mut sides, edge, vertex);
     }
     let mut queue: Vec<u32> = (0..tris.len() as u32).rev().collect();
+    // Where the tolerance depends on the place, what is held to the finest first: what the limit on
+    // points then leaves undivided lies out of the view the finer tolerance is for.
+    if chord.varies() {
+        queue.sort_by_cached_key(|&ti| {
+            let [Some(a), Some(b), Some(c)] = tris.get(ti as usize)?.map(|i| pos.get(i as usize).copied()) else { return None };
+            Some(chord.over([a, b, c]) <= tol)
+        });
+    }
     while let Some(ti) = queue.pop() {
         if uv.len() >= limit {
             return Refinement { capped: true, pos, displaced, sides: None };
@@ -150,21 +161,29 @@ pub(crate) fn refine(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[V
         if flat_in_uv(qa, qb, qc) {
             continue;
         }
+        let tol = chord.over([pa, pb, pc]);
+        // The side that turns most of those that turn more than the facet angle, where the lines the
+        // triangle was made from do not hold it. Halving a side halves its turn.
+        let turned = || {
+            let turn = chord.turn_over([pa, pb, pc])?;
+            let over = inner.iter().filter_map(|&(sag, _, e)| {
+                let angle = side_turn(s, q(e.0)?, q(e.1)?)?;
+                turn.exceeds(angle, sag).then_some((angle, e))
+            });
+            over.max_by(|x, y| x.0.total_cmp(&y.0)).map(|(_, e)| e)
+        };
         let worst = inner.iter().max_by(|x, y| x.0.total_cmp(&y.0)).copied();
-        let split = match worst {
-            Some((sag, _, e)) if sag > tol => e,
+        let by_sag = match worst {
+            Some((sag, _, e)) if sag > tol => Some(e),
             Some((sag, _, e)) if sag > 0.25 * tol => {
                 let centroid = mean(&[qa, qb, qc]);
                 let [a, b, c] = t;
                 let center = (surface_corner(a, pa) + surface_corner(b, pb) + surface_corner(c, pc)) * (1.0 / 3.0);
-                if off(centroid, center) > tol {
-                    e
-                } else {
-                    continue;
-                }
+                (off(centroid, center) > tol).then_some(e)
             }
-            _ => continue,
+            _ => None,
         };
+        let Some(split) = by_sag.or_else(turned) else { continue };
         // Splitting a triangle's shorter side leaves a child with its long side and a wider
         // angle, and where the long side's middle lies on the surface (a section with an
         // inflection) the children flatten toward it without end. So a triangle flattened onto its
@@ -276,6 +295,16 @@ fn overlapping_seam_edges(
     split
 }
 
+/// How much the surface's normal turns from `a` to `b`: `None` where either end has none (a pole).
+fn side_turn(s: &super::poles::Face, a: [f64; 2], b: [f64; 2]) -> Option<f64> {
+    let normal = |q: [f64; 2]| {
+        let (_, su, sv) = s.derivs(q[0], q[1]).map(crate::vec::k3)?;
+        su.cross(sv).normalized()
+    };
+    let (a, b) = (normal(a)?, normal(b)?);
+    Some(det::atan2(a.cross(b).len(), a.dot(b)))
+}
+
 /// Finite surface point at `q`, which may lack a regular normal at a pole.
 fn point_at(s: &super::poles::Face, q: [f64; 2]) -> Option<Vec3> {
     s.derivs(q[0], q[1]).map(crate::vec::k3).map(|(p, _, _)| p).filter(|p| p.is_finite())
@@ -297,6 +326,20 @@ pub(crate) fn worst(s: &super::poles::Face, poles: &Poles, fixed: &[Vec3], uv: &
         }
     }
     (worst, unmeasured)
+}
+
+/// Whether a middle of triangle `t` lies farther from the surface than `chord` allows there, or
+/// cannot be measured.
+fn past(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, uv: &[[f64; 2]], t: &[u32; 3], at: &impl Fn(u32) -> Option<Vec3>) -> bool {
+    let [Some(a), Some(b), Some(c)] = t.map(at) else { return true };
+    let tol = chord.over([a, b, c]);
+    triangle_sag(s, poles, uv, t, at).into_iter().any(|d| d.is_none_or(|d| d > tol))
+}
+
+/// Whether any triangle is [`past`] the tolerance of its own place.
+pub(crate) fn any_past(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, fixed: &[Vec3], uv: &[[f64; 2]], tris: &[[u32; 3]]) -> bool {
+    let at = |i: u32| fixed.get(i as usize).copied().or_else(|| point_at(s, *uv.get(i as usize)?));
+    tris.iter().any(|t| past(s, chord, poles, uv, t, &at))
 }
 
 fn triangle_sag(s: &super::poles::Face, poles: &Poles, uv: &[[f64; 2]], t: &[u32; 3], at: &impl Fn(u32) -> Option<Vec3>) -> [Option<f64>; 4] {
@@ -468,7 +511,8 @@ pub(crate) fn flip(s: &super::poles::Face, tol: f64, poles: &Poles, fixed: &[Vec
 }
 
 /// [`flip`] reusing the evaluated 3D vertex positions `pos` already computed by [`refine`].
-fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos: &[Vec3], uv: &[[f64; 2]], tris: &mut [[u32; 3]], sides: Option<Sides>) {
+fn flip_with_pos(s: &super::poles::Face, chord: impl ChordAt, poles: &Poles, pos: &[Vec3], uv: &[[f64; 2]], tris: &mut [[u32; 3]], sides: Option<Sides>) {
+    let tol = chord.finest();
     if !(tol.is_finite() && tol > 0.0) || tris.len() < 2 {
         return;
     }
@@ -590,8 +634,15 @@ fn flip_with_pos(s: &super::poles::Face, tol: f64, poles: &Poles, pos: &[Vec3], 
         else {
             continue;
         };
+        let tol = chord.over([pa, pb, pc]).min(chord.over([pb, pa, pd]));
         let allowed = tol.max(off(mean(&[qa, qb]), (pa + pb) * 0.5)).max(ma.off).max(mb.off);
-        if off(mean(&[qc, qd]), (pc + pd) * 0.5) > allowed || m1.off > allowed || m2.off > allowed {
+        let across = off(mean(&[qc, qd]), (pc + pd) * 0.5);
+        if across > allowed || m1.off > allowed || m2.off > allowed {
+            continue;
+        }
+        // Nor a side that turns more than the facet angle that was held ([`refine`]).
+        let turn = chord.turn_over([pa, pb, pc]).or_else(|| chord.turn_over([pb, pa, pd]));
+        if turn.is_some_and(|t| side_turn(s, qc, qd).is_some_and(|angle| t.exceeds(angle, across))) {
             continue;
         }
         budget -= 1;

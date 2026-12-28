@@ -473,18 +473,7 @@ struct Reader {
     pub(super) closed_surface_models: bool,
 }
 
-/// Whether a file of `solid_items` solids read by `workers` workers has one solid with workers
-/// to spare for its own read: solids of a file of several already share the workers out.
-fn alone(workers: usize, solid_items: usize) -> bool {
-    workers > 1 && solid_items == 1
-}
-
 impl Reader {
-    /// The file's one solid, with workers to spare for its own read ([`parallel::Job::alone`]).
-    fn alone(&self) -> bool {
-        alone(self.workers, self.solid_items)
-    }
-
     fn new(ex: Arc<Exchange>, workers: usize) -> Self {
         Self {
             ex,
@@ -1380,7 +1369,7 @@ impl Reader {
                 }
             };
             sources.push((i, item, placement, Some(jobs.len())));
-            jobs.push(parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), alone: self.alone() });
+            jobs.push(parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item) });
         }
         // A persistent queue can supply each result just as it is published. Without one,
         // prepare this window together so its independent parts still share the workers.
@@ -1415,10 +1404,7 @@ impl Reader {
                             None => continue,
                         },
                     };
-                    parallel::prepare(
-                        &ex,
-                        &parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item), alone: self.alone() },
-                    )
+                    parallel::prepare(&ex, &parallel::Job { source, placement, check_mesh: !self.unmeshed_checked.contains(&item) })
                 }
             };
             let Some(e) = ex.get(item) else { continue };
@@ -2362,18 +2348,16 @@ fn step_import_selection_with_workers(
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    crate::validation::reading(|| {
-        LiveReading::with_selection_mode_options(
-            text,
-            workers.max(1),
-            cfg!(target_arch = "wasm32"),
-            body_index,
-            Some(key),
-            stored,
-            closed_surface_models,
-        )?
-        .finish_shared()
-    })
+    LiveReading::with_selection_mode_options(
+        text,
+        workers.max(1),
+        cfg!(target_arch = "wasm32"),
+        body_index,
+        Some(key),
+        stored,
+        closed_surface_models,
+    )?
+    .finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2545,9 +2529,6 @@ struct LiveReading {
     single: bool,
     /// Heal the parts the checks fail ([`crate::heals_tolerance_defects`] when the read began).
     heal: bool,
-    /// The parts' checks wait for this thread to run them after the read
-    /// ([`ImportChecks::defer_on_this_thread`], the browser's page): not in the steps either.
-    defer: bool,
     /// Installed import store and key to populate once checks end.
     stored: Option<(Arc<dyn ImportStore>, String)>,
 }
@@ -2594,9 +2575,7 @@ impl StepReading {
     /// watch cancelled the import).
     ///
     /// With no worker threads, the steps after the last conversion check the parts in SMLib, one
-    /// part a step ([`checks`]); with them, or when the checks wait for this thread to run them
-    /// later ([`ImportChecks::defer_on_this_thread`]), [`Self::finish_shared`] leaves the checks
-    /// running.
+    /// part a step ([`checks`]); with them, [`Self::finish_shared`] leaves the checks running.
     pub fn step(&mut self) -> bool {
         match &mut self.state {
             ReadingState::Cached(_) => false,
@@ -2779,7 +2758,6 @@ impl LiveReading {
             small: text.len() <= KEEP_SMALL_BYTES,
             single,
             heal: crate::heals_tolerance_defects(),
-            defer: checks::defers(),
             stored,
         })
     }
@@ -2788,14 +2766,13 @@ impl LiveReading {
     /// watch cancelled the import).
     ///
     /// With no worker threads, the steps after the last conversion check the parts in SMLib, one
-    /// part a step ([`checks`]); with them, or when the checks wait for this thread to run them
-    /// later, [`Self::finish_shared`] leaves the checks running.
+    /// part a step ([`checks`]); with them, [`Self::finish_shared`] leaves the checks running.
     fn step(&mut self) -> bool {
         let _span = solidcraft_profile::span("import", "step.convert_batch");
         if self.rd.convert_next(self.single) {
             return true;
         }
-        if !self.single || self.defer || self.rd.cancelled || self.rd.watch.as_ref().is_some_and(|w| w.cancelled()) {
+        if !self.single || self.rd.cancelled || self.rd.watch.as_ref().is_some_and(|w| w.cancelled()) {
             return false;
         }
         let Some(job) = self.rd.check_jobs.get(self.rd.check_outcomes.len()) else { return false };
@@ -2888,7 +2865,7 @@ impl LiveReading {
                 uses: rd.uses.clone(),
             }
         };
-        report.checks = if self.single && !self.defer {
+        report.checks = if self.single {
             let checks = checks::ImportChecks::ran(&jobs, std::mem::take(&mut rd.check_outcomes), &heals);
             // The heal runs here, under the caller's token: a heal it stopped stops the import
             // too, so no stopped run is kept for the next read of the same text (#7167).

@@ -12,7 +12,6 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AddParams>(),
         &[
-            "alternate_unit",
             "decimals",
             "dry_run",
             "first_end",
@@ -37,7 +36,6 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<DimensionSet>(),
         &[
-            "alternate_unit",
             "decimals",
             "diameter",
             "direction",
@@ -61,7 +59,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<TargetsSet>(), &["add", "remove"]);
 }
 
-/// A repair's slot is one of six words, or a chain's point or a set's target by its number: the
+/// A repair's slot is one of five words, or a chain's point or a set's target by its number: the
 /// last point a chain or the last target a set may have is taken, one past both, a negative number
 /// and another word are refused.
 #[test]

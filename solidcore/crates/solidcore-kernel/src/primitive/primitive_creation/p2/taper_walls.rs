@@ -1052,21 +1052,6 @@ fn straight_bspline(input: &Curve, tol: f64) -> bool {
     })
 }
 
-/// Runs a line wall's far edge `top` over `[0, 1]` where its own parameters, kept from the
-/// whole line, start too far along it (#32256). A parameter `t` rounds by up to
-/// `f64::EPSILON |t|`, so by that over the edge's length of the edge. A trim is a line from
-/// its parameter 0, and that of a cap no wider than the edge then misses its own ends by more
-/// than the `EFF_ZERO` that [`Line::assert_valid`](crate::curve::line::Line::assert_valid)
-/// allows. The edge's points stay, and so does any edge that rounds less.
-fn from_its_start(top: &mut BSplineCurve) -> Result<()> {
-    let own = top.natural_interval();
-    let furthest = max2(own.min().abs(), own.max().abs());
-    if f64::EPSILON * furthest > EFF_ZERO * own.length() {
-        top.edit_parameterization(&Extent1d::from_min_max(0.0, 1.0))?;
-    }
-    Ok(())
-}
-
 /// The line or circle among `inputs` that the profile's segment `c` is (its copy,
 /// split at tangent breaks, is a plain B-spline; a line or a circle has none, so it is
 /// the one with the same ends and middle), or `None` (`sm_DraftInput`). A straight
@@ -1160,9 +1145,6 @@ pub(super) struct WallsInput<'a> {
     pub side: OffsetDirection,
     /// The B-rep's tolerance.
     pub tol: f64,
-    /// The walls' edges are matched within the tolerance itself
-    /// ([`super::taper::EdgeMatching::Exact`]).
-    pub exact: bool,
 }
 
 /// One profile segment `pc`, run along `sense`, as its wall reads it: an arc of a circle
@@ -3050,7 +3032,7 @@ fn walls_closing_at_apexes(
         // cap, as where the walls close lower; a section left open would pinch the far cap,
         // and is refused there
         let far_end = round.is_none() && (1.0 - f_event) * input.height.abs() <= tol;
-        let mut f = if round.is_some() {
+        let f = if round.is_some() {
             top
         } else if far_end {
             1.0
@@ -3115,51 +3097,12 @@ fn walls_closing_at_apexes(
                 ) else {
                     return sections.refuse(TaperCornerRefusal::Apart, at(&sections.ins, wa)?);
                 };
-                // where one ends before the other (`Some(true)`: `wa`), it alone closes there, and
-                // the other goes on (solidcraft#39691)
-                let early = (ea.distance(eb) > tol).then(|| ea.distance(apex) < eb.distance(apex));
-                let c = if early == Some(false) {
-                    wa
-                } else {
-                    at(&prev, wa)?
-                };
-                let d = if early == Some(true) {
-                    wb
-                } else {
-                    at(&next, wb)?
-                };
-                if let Some(first) = early {
-                    let (joint, on, other) = if first {
-                        (at(&sections.ins, wa)?, c, d)
-                    } else {
-                        (at(&sections.outs, wb)?, d, c)
-                    };
-                    let smooth = at_ref(&sections.pieces, joint)?.kind == PieceKind::Ruling;
-                    if !(smooth && sections.grows(on)?) {
-                        // they close where the rest of the section is open: refused where they
-                        // meet, at its height (as `walls_meet`)
-                        return Ok(refuse_closing_at(apex + f * h, f, ClosingPart::Strip));
-                    }
-                    // it goes on smoothly into a round (a slot's side into its end), which
-                    // touches the other wall at that height but for rounding, and crosses it from
-                    // there on
-                    let (round, wall) = (sections.wall(on)?, sections.wall(other)?);
-                    let left = |f: f64| round_contact(round, wall, moves, f, n).map(|(g, _)| g);
-                    if let (Some(g0), Some(g1)) = (left(f_cur), left(f)) {
-                        if g1 > 0.0 {
-                            let touch = f + (f - f_cur) * (g1 / (g0 - g1));
-                            if !(g0 > g1 && touch <= 1.0 && within(f, touch)) {
-                                return Ok(refuse_closing_at(apex + f * h, f, ClosingPart::Strip));
-                            }
-                            f = touch;
-                        }
-                    }
+                if ea.distance(eb) > tol {
+                    // they close where the rest of the section is open: refused where they
+                    // meet, at its height (as `walls_meet`)
+                    return Ok(refuse_closing_at(apex + f * h, f, ClosingPart::Strip));
                 }
-                let end = match early {
-                    Some(true) => ea,
-                    Some(false) => eb,
-                    None => 0.5 * (ea + eb),
-                };
+                let end = 0.5 * (ea + eb);
                 sections.pieces.push(Piece {
                     a: at(&sections.wall_of, wa)?,
                     b: at(&sections.wall_of, wb)?,
@@ -3173,14 +3116,12 @@ fn walls_closing_at_apexes(
                     toward: None,
                 });
                 sections.end(sections.pieces.len() - 1, f, end)?;
-                if d != wb {
-                    sections.end(at(&sections.outs, wb)?, f, end)?;
-                    *live.get_mut(wb).ok_or_else(|| defect(WALL_INDEX))? = false;
-                }
-                if c != wa {
-                    sections.end(at(&sections.ins, wa)?, f, end)?;
-                    *live.get_mut(wa).ok_or_else(|| defect(WALL_INDEX))? = false;
-                }
+                sections.end(at(&sections.ins, wa)?, f, end)?;
+                sections.end(at(&sections.outs, wb)?, f, end)?;
+                let c = at(&prev, wa)?;
+                let d = at(&next, wb)?;
+                *live.get_mut(wa).ok_or_else(|| defect(WALL_INDEX))? = false;
+                *live.get_mut(wb).ok_or_else(|| defect(WALL_INDEX))? = false;
                 set(&mut next, c, d)?;
                 set(&mut prev, d, c)?;
                 // the walls left close at its far end with them: the section shrinks
@@ -3489,16 +3430,12 @@ fn walls_closing_at_apexes(
                 let tx1 = param(w, end.x - h, 1.0, seam_near(w, end, n, h, near1))?;
                 let mut top = high.copy();
                 top.trim(k, &mut Extent1d::from_min_max(tx0, tx1), TrimMode::Notify)?;
-                let on_wall = top.natural_interval();
-                if input.exact && !w.arc {
-                    from_its_start(&mut top)?;
-                }
                 let top_now = top.natural_interval();
                 let pc_top = iso_pcurve(
                     u1,
-                    v0 + (on_wall.min() - w.lo) * v_scale,
+                    v0 + (top_now.min() - w.lo) * v_scale,
                     u1,
-                    v0 + (on_wall.max() - w.lo) * v_scale,
+                    v0 + (top_now.max() - w.lo) * v_scale,
                     top_now.min(),
                     top_now.max(),
                 )?;
@@ -3634,14 +3571,7 @@ fn walls_closing_at_apexes(
         };
         // the loop runs clockwise in (u, v): opposite to the surface's normal
         let (curves, surface, domain) = face;
-        a.face_with_curves(
-            target,
-            curves,
-            surface,
-            domain,
-            OrientType::Opposite,
-            input.exact,
-        )?;
+        a.face_with_curves(target, curves, surface, domain, OrientType::Opposite)?;
     }
     Ok(Ok(far_curves))
 }

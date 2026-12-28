@@ -284,15 +284,6 @@ fn graze_lies_on_output(point: Point3, touches: &[Point3], kept_ends: &[Point3],
         .any(|q| q.distance(point) <= tol)
 }
 
-/// The part of an ellipse [`Plane::runs_inside_between_corners`] reads: its centre, its two half
-/// axes and their lengths.
-struct CornerEllipse {
-    center: Point3,
-    x: Vec3,
-    y: Vec3,
-    radii: [f64; 2],
-}
-
 impl Plane {
     // ---- new surfaces -----------------------------------------------------------------
 
@@ -1588,75 +1579,6 @@ impl Plane {
         )
     }
 
-    /// Whether an ellipse in this plane that crosses no side of `uv_domain` still runs inside it
-    /// between corners it passes within `contact_tol` (not upstream, #41364): a point at a quarter,
-    /// a half or three quarters of one of the stretches of `interval` (degrees) between those
-    /// corners lies inside the domain, farther than `contact_tol` from its sides.
-    fn runs_inside_between_corners(
-        &self,
-        uv_domain: &Extent2d,
-        ellipse: &CornerEllipse,
-        interval: &Extent1d,
-        contact_tol: f64,
-    ) -> bool {
-        let CornerEllipse {
-            center,
-            x,
-            y,
-            radii: [radius_x, radius_y],
-        } = *ellipse;
-        let at = |degrees: f64| {
-            let t = degrees * (PI / 180.0);
-            center + det::cos(t) * x + det::sin(t) * y
-        };
-        let (min, max) = (uv_domain.min(), uv_domain.max());
-        let corners = [
-            Point2::new(min.x, min.y),
-            Point2::new(max.x, min.y),
-            Point2::new(max.x, max.y),
-            Point2::new(min.x, max.y),
-        ];
-        let size = center.max_dimension() + max2(radius_x, radius_y);
-        let mut cuts = Vec::with_capacity(6);
-        for corner in corners {
-            let p = self.evaluate_point_fast(corner);
-            let from_center = p - center;
-            let dx = from_center.dot(x) / radius_x;
-            let dy = from_center.dot(y) / radius_y;
-            let start = det::atan2(radius_x / radius_y * dy, dx);
-            let foot = foot_angle(dx, dy, radius_x, radius_y, start) * (180.0 / PI);
-            if within_contact_tol(at(foot).distance(p), contact_tol, size) {
-                let found = interval.contains_periodic_value(foot, 360.0, -1.0);
-                cuts.push(found.periodic_value.max(interval.min()).min(interval.max()));
-            }
-        }
-        if cuts.is_empty() {
-            return false;
-        }
-        cuts.extend([interval.min(), interval.max()]);
-        cuts.sort_by(f64::total_cmp);
-        let stretches = cuts.iter().zip(cuts.iter().skip(1));
-        let mut samples = stretches.flat_map(|(a, b)| [0.25, 0.5, 0.75].map(|f| a + f * (b - a)));
-        samples.any(|degrees| {
-            let p = at(degrees);
-            let uv = self.project_point_to_uv_domain(p);
-            let depth = [
-                Point2::new(min.x, uv.y),
-                Point2::new(max.x, uv.y),
-                Point2::new(uv.x, min.y),
-                Point2::new(uv.x, max.y),
-            ];
-            uv_domain.contains_point(uv, 0.0)
-                && depth.iter().all(|&side| {
-                    !within_contact_tol(
-                        self.evaluate_point_fast(side).distance(p),
-                        contact_tol,
-                        size,
-                    )
-                })
-        })
-    }
-
     /// [`Plane::make_new_plane_ellipse`] where an ellipse overlapping a side of the domain
     /// past touching by up to `contact_tol` (not proved past it, `within_contact_tol`)
     /// touches that side at one point, as it does by less than half `tol` (upstream's
@@ -1899,21 +1821,6 @@ impl Plane {
                 tangent_inside = uv_domain.contains_point(circle_uv, 0.0);
             }
 
-            // Not upstream (#41364): an ellipse through a corner of the domain, within the contact,
-            // may leave it there with no crossing on either side: a touch of the one side lies
-            // past the corner, as does the crossing of the other. One point then does not
-            // speak for the whole ellipse, but one of each stretch between such corners does.
-            if !tangent_inside && contact_tol > 0.0 {
-                let ellipse = CornerEllipse {
-                    center,
-                    x: radius_x * x_axis,
-                    y: radius_y * y_axis,
-                    radii: [radius_x, radius_y],
-                };
-                tangent_inside =
-                    self.runs_inside_between_corners(uv_domain, &ellipse, anal_ivl, contact_tol);
-            }
-
             // and the circle is in the plane
             if tangent_inside {
                 // build 1 full circle or ellipse
@@ -2148,7 +2055,6 @@ pub(crate) fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq
                 PlaneOwner::of(this)?,
                 uv_domain,
                 approx_tol_3d,
-                &mut Vec::new(),
             )?;
             core::mem::swap(&mut x.surface1_uv_curves, &mut x.surface2_uv_curves);
             need_nurb_intersection = x.needs_more_intersections;
@@ -3223,50 +3129,6 @@ mod tests {
             .unwrap();
         assert_eq!(curves.len(), 1);
         assert!(!curves[0].is_degenerate(&k, tolerance, None).unwrap());
-    }
-
-    /// #41364: a circle through both top corners of the domain, 1e-7 past them, runs inside below
-    /// them; one through a corner that only passes it by has no part in the domain.
-    #[test]
-    fn a_circle_through_two_corners_is_kept_between_them() {
-        let k = Kernel::default();
-        let domain = Extent2d::from_bounds(-5.0, 0.0, 5.0, 5.0);
-        let mut p = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y, Vec2::new(1.0, 1.0), &domain);
-        p.make_nurb().unwrap();
-        let circle = |center: Point3, radius: f64, contact: f64| {
-            let turn = Extent1d::from_min_max(125.0, 485.0);
-            p.make_new_plane_ellipse_in_contact(
-                &k,
-                &domain,
-                center,
-                radius,
-                radius,
-                Vec3::X,
-                Vec3::Y,
-                &turn,
-                1e-5,
-                contact,
-            )
-            .unwrap()
-        };
-        for (y, over) in [(5.0001, 1e-7), (5.002, 1e-6), (5.0, 1e-7)] {
-            let kept = circle(Point3::new(0.0, y, 0.0), 5.0 + over, 1e-5);
-            assert_eq!(kept.len(), 1, "centre {y}, {over} wider");
-            // its lowest point, to the depth an arc of a tenth of a degree has
-            let lowest = (0..=3600)
-                .map(|t| kept[0].evaluate_point(&k, f64::from(t) / 3600.0).unwrap().y)
-                .fold(f64::INFINITY, f64::min);
-            assert!(
-                (lowest - (y - 5.0 - over)).abs() < 1e-5,
-                "centre {y}: {lowest}"
-            );
-        }
-        // past the corner (5, 5) alone, on its outside
-        let beside = circle(Point3::new(10.0, 10.0, 0.0), 50.0_f64.sqrt() + 1e-7, 1e-5);
-        assert!(beside.iter().all(|c| {
-            let ends = [0.0, 0.3, 0.6].map(|t| c.evaluate_point(&k, t).unwrap());
-            ends[0].distance(ends[1]) < 1e-2 && ends[0].distance(ends[2]) < 1e-2
-        }));
     }
 
     #[test]

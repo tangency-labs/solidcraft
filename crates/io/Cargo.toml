@@ -83,6 +83,10 @@ ruzstd = { workspace = true }
 # MIT OR Apache-2.0.
 unicode-normalization = { workspace = true, default-features = false }
 
+# The model cache's key (build.rs).
+[build-dependencies]
+sha2 = { workspace = true }
+
 # A plain fsync where a network share refuses Apple's full flush (src/safe_write.rs); already in
 # the tree through tempfile.
 [target.'cfg(target_vendor = "apple")'.dependencies]
@@ -100,11 +104,6 @@ sysinfo = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 trash = { workspace = true }
-
-# How many names a backup has before it is written in place (src/safe_write.rs), safe API; already
-# in the tree through same-file.
-[target.'cfg(windows)'.dependencies]
-winapi-util = { workspace = true }
 
 [dev-dependencies]
 solidcraft-sketch = { workspace = true }

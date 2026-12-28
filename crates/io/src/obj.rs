@@ -178,7 +178,7 @@ fn beside(name: &str) -> std::result::Result<&str, String> {
 fn library_colors(bytes: &[u8], colors: &mut std::collections::HashMap<String, [f32; 3]>) {
     let text = String::from_utf8_lossy(crate::without_byte_order_mark(bytes));
     let mut material = None;
-    for line in crate::text_lines(&text).map(str::trim) {
+    for line in text.lines().map(str::trim) {
         match line.split_once(char::is_whitespace) {
             Some(("newmtl", _)) => material = Some(named(line, "newmtl").to_string()),
             Some(("Kd", values)) => {
@@ -201,9 +201,7 @@ fn library_colors(bytes: &[u8], colors: &mut std::collections::HashMap<String, [
 /// Meshes of an OBJ file and what could not be read. `load` reads the material libraries it names,
 /// by their file names.
 pub fn read_obj(bytes: &[u8], default_name: &str, load: crate::Loader<'_>) -> Result<(Vec<MeshObject>, Vec<String>)> {
-    // A byte order mark, as Windows editors write, is no part of the first line: left on, that line
-    // is not read, and when it is a vertex every face names the wrong corners.
-    let text = String::from_utf8_lossy(crate::without_byte_order_mark(bytes));
+    let text = String::from_utf8_lossy(bytes);
     let mut verts: Vec<Vec3> = Vec::new();
     // Objects: name, polygons as vertex indices into `verts`, and the fan diagonals
     // (file-vertex pairs) their splits add inside a face.
@@ -764,19 +762,6 @@ mod tests {
         assert_eq!(objs[0].triangles.len(), 1);
     }
 
-    /// A byte order mark in front of the first line is no part of it. Left on a first vertex, the
-    /// vertex is lost and each face takes the corners one further on.
-    #[test]
-    fn a_byte_order_mark_does_not_lose_the_first_line() {
-        let src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 9 9 9\nf 1 2 3\n";
-        let (objs, warnings) = read_obj(format!("\u{feff}{src}").as_bytes(), "x").unwrap();
-        assert!(warnings.is_empty(), "{warnings:?}");
-        assert_eq!(objs[0].positions, [Vec3::ZERO, Vec3::X, Vec3::Y]);
-        assert_eq!(objs[0].triangles, [[0, 1, 2]]);
-        let (objs, _) = read_obj("\u{feff}o Plate\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".as_bytes(), "x").unwrap();
-        assert_eq!(objs[0].name, "Plate");
-    }
-
     #[test]
     fn hostile_obj_never_panics() {
         for src in [
@@ -803,18 +788,6 @@ mod tests {
             assert!(warnings.is_empty(), "{text:?}: {warnings:?}");
             assert_eq!(objects.len(), 1, "{text:?}");
             assert_eq!((objects[0].positions.len(), objects[0].triangles.len()), (3, 1), "{text:?}");
-        }
-    }
-
-    /// A material library with classic Mac line ends colours the bodies as one with line feeds does.
-    #[test]
-    fn a_material_library_with_carriage_return_line_ends_is_read() {
-        let obj = "mtllib a.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl red\nf 1 2 3\n";
-        let mtl = "newmtl grey\nKd 0.5 0.5 0.5\nnewmtl red\nKd 1 0 0\n";
-        for end in ["\n", "\r\n", "\r"] {
-            let (objects, warnings) = super::read_obj(obj.as_bytes(), "x", &mut |_| Ok(mtl.replace('\n', end).into_bytes())).unwrap();
-            assert_eq!(objects.first().and_then(|o| o.color), Some([1.0, 0.0, 0.0]), "{end:?}");
-            assert!(warnings.is_empty(), "{end:?}: {warnings:?}");
         }
     }
 }

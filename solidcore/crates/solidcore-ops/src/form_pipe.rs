@@ -5,7 +5,6 @@ use solidcore::form_pipe as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
-pub use kernel::sweep::End;
 pub use kernel::{JOIN_TOLERANCE, MAX_PATHS, MAX_PATH_SAMPLES};
 
 /// Portable network geometry, independent of application source identities.
@@ -118,27 +117,21 @@ pub struct Sweep {
     pub ends: [Vec<usize>; 2],
     /// Path tangents at the two ends, both in the sweep direction.
     pub tangents: [Vec3; 2],
-    /// Cage edges that stay sharp: the rims of flat ends.
-    pub sharp_edges: Vec<[usize; 2]>,
-    /// Cage points to crease: the tips of pointed ends. How sharp is the caller's choice.
-    pub sharp_points: Vec<usize>,
 }
 
-/// Sweep a sampled path and finish each end of an open one as `ends` says.
+/// Sweep a sampled path with optional caps on the open ends.
 pub fn sweep(
     points: &[Vec3],
     radius: f64,
     density: usize,
     closed: bool,
-    ends: [End; 2],
+    caps: [bool; 2],
 ) -> solidcore::Result<Sweep> {
-    let sweep = kernel::sweep::tube(&path(points)?, radius, density, closed, ends)?;
+    let sweep = kernel::sweep::tube(&path(points)?, radius, density, closed, caps)?;
     Ok(Sweep {
         cage: record_cage(sweep.cage),
         ends: sweep.ends,
         tangents: sweep.tangents.map(record_vec3),
-        sharp_edges: sweep.sharp_edges,
-        sharp_points: sweep.sharp_points,
     })
 }
 
