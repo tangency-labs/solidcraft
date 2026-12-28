@@ -1395,7 +1395,16 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
         "erase_and_fill" => c.erase_and_fill_with_map(&args.faces).map(renumbered),
         "weld" => c.weld_with_map(&args.vertices).map(renumbered),
         "unweld" => c.unweld_with_map(&args.faces).map(renumbered),
-        "thicken" => c.thicken(args.distance, args.sharp).map(unchanged),
+        // The copy is solved for: back on its partners' images, so that symmetry is found again.
+        "thicken" => c
+            .thicken(args.distance, args.sharp)
+            .and_then(|mut thick| {
+                if let Some(symmetry) = &form.symmetry {
+                    symmetry.align_copy(&mut thick, c.points.len())?;
+                }
+                Ok(thick)
+            })
+            .map(unchanged),
         "subdivide" => c.refined(1).map(unchanged),
         "crease" => c.with_creases(&args.edges, &args.vertices, args.distance).map(unchanged),
         "uncrease" => c.with_creases(&args.edges, &args.vertices, 0.0).map(unchanged),
@@ -5577,6 +5586,75 @@ mod tests {
         s.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), original);
         assert!(s.doc.features.is_empty());
+    }
+    /// A mirrored sheet symmetric only to rounding, 6 x 4 faces 2 mm wide with each coordinate up
+    /// to 5e-7 mm off: Thicken solves for the copy, which can land farther from its partner's
+    /// image than symmetry tolerates; the Form takes it with its symmetry kept.
+    #[test]
+    fn thickening_a_sheet_symmetric_to_rounding_keeps_its_symmetry() {
+        let mut seed = 7_u64;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((seed >> 11) as f64 / (1_u64 << 53) as f64 - 0.5) * 1e-6
+        };
+        for case in 0..40 {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[12,8,1],"segments":[6,4,1],"levels":1})).unwrap();
+            s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+            let form = s.forms_prototype.as_mut().unwrap();
+            let mut cage = form.cage.clone();
+            for p in &mut cage.points {
+                let z = if case % 2 == 0 { 0.02 * (p.x * p.x + p.y * p.y) } else { 0.8 * (1.5 * p.x).det_cos() * (1.25 * p.y).det_cos() };
+                *p = solidcraft_kernel::api::Vec3::new(p.x + jitter(), p.y + jitter(), z + jitter());
+            }
+            form.replace_cage(cage, None).unwrap();
+            s.execute("form.prototype.topology", &json!({"tool":"thicken","distance":2.0,"sharp":true}))
+                .unwrap_or_else(|error| panic!("case {case}: {error}"));
+            let f = s.forms_prototype.as_ref().unwrap();
+            assert_eq!(f.cage.points.len(), 70);
+            f.symmetry.as_ref().unwrap().validate_reflection(&f.cage).unwrap();
+        }
+    }
+    /// A wavy sheet of 4 x 2 faces, 54 x 35 mm, thickened by -1 mm (#40710). At point 4 its rim
+    /// bends by 22°, and that point is a corner of both skins: a crease ends there and the rim is
+    /// sharp, by Sharp rims or by its own creases, or the point is sharp itself. Left smooth, the
+    /// wall's edge there bowed along itself until the walls beside it folded and Finish refused
+    /// them. That edge is now as sharp as the corner, and the body closes.
+    #[test]
+    fn a_thickened_sheet_with_a_crease_to_its_rim_finishes() {
+        let positions = [
+            [-27.3454, -18.0461, 0.6843],
+            [-12.9397, -17.3319, 4.4173],
+            [-13.0516, -0.1371, -4.9088],
+            [-26.9521, -0.2922, -0.7605],
+            [-0.1731, -17.3149, -2.2211],
+            [0.3246, 0.4046, 2.4683],
+            [13.5414, -18.2668, -3.6445],
+            [13.6234, 0.2969, 4.0501],
+            [26.5529, -17.0196, 3.4891],
+            [27.2308, 0.4121, -3.8774],
+            [-13.0243, 18.1248, 4.4173],
+            [-26.4899, 17.4612, 0.6843],
+            [-0.486, 18.087, -2.2211],
+            [13.4973, 17.3993, -3.6445],
+            [26.9207, 17.2215, 3.4891],
+        ];
+        for (mut crease, sharp) in [
+            (json!({"edges": [[4, 5]]}), true),
+            (json!({"edges": [[4, 5], [1, 4], [4, 6]]}), false),
+            (json!({"vertices": [4]}), true),
+            (json!({"vertices": [4]}), false),
+        ] {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[53.63,35.26,1],"segments":[4,2,1],"levels":1})).unwrap();
+            s.execute("form.prototype.set_vertices", &json!({"vertices":(0..15).collect::<Vec<_>>(),"positions":positions})).unwrap();
+            crease["tool"] = json!("crease");
+            crease["distance"] = json!(10);
+            s.execute("form.prototype.topology", &crease).unwrap();
+            s.execute("form.prototype.topology", &json!({"tool":"thicken","distance":-1,"sharp":sharp})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap();
+            assert_eq!(s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["closed"], true, "{crease}");
+        }
     }
     #[test]
     fn computed_form_actions_adopt_the_edit_and_cannot_overwrite_a_newer_form() {
@@ -10474,5 +10552,58 @@ mod tests {
         assert!(!state.bodies[0].body.is_surface());
         let Some(crate::doc::FeatureKind::Form { definition, .. }) = s.doc.feature(form).map(|f| &f.kind) else { panic!("Form") };
         assert!((definition.cage.points[0] - moved).len() < 1e-9, "the Form keeps the edited cage");
+    }
+
+    /// A saved and reopened Form can still be edited under later features: a hole through its own
+    /// faces and a fillet on the hole's rim follow the changed cage. Where the hole misses the
+    /// changed Form, the fillet's error names the lost edge; with the cage back, both build again.
+    #[test]
+    fn a_reopened_form_edited_under_a_hole_and_a_fillet_keeps_both_or_names_the_lost_edge() {
+        let volume = |s: &Session| {
+            assert_eq!(s.model.state().bodies.len(), 1);
+            crate::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume
+        };
+        // A box Form 40 x 40 mm and this high, centred on the origin, with a hole along Z clear of
+        // its seams and the hole's upper rim filleted.
+        let build = |height: f64| {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,height],"segments":[2,2,2]})).unwrap();
+            let form = s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+            s.execute("solid.hole", &json!({"position":[6,4,60],"direction":[0,0,-1],"depth":200,"diameter":6})).unwrap();
+            let edges = s.execute("model.edges", &json!({"body":s.model.state().bodies[0].name})).unwrap()["edges"].as_array().unwrap().clone();
+            let rims: Vec<_> =
+                edges.iter().filter(|e| e["name"].as_str().unwrap().contains(":bore:") && e["mid"][2].as_f64().unwrap() > 0.0).collect();
+            assert_eq!(rims.len(), 1, "the bore's upper rim: {edges:?}");
+            let drilled = volume(&s);
+            s.execute("solid.fillet", &json!({"edges":[rims[0]["mid"]],"radius":1})).unwrap();
+            assert!(volume(&s) < drilled, "the fillet rounds the rim");
+            (s, form, rims[0]["name"].as_str().unwrap().to_owned())
+        };
+        let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        let (first, form, rim) = build(20.0);
+        let before = volume(&first);
+        let mut s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design(first.doc.as_ref()).unwrap()).unwrap());
+        assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+        let edit = |s: &mut Session, change: &dyn Fn([f64; 3]) -> [f64; 3]| {
+            s.execute("form.edit", &json!({"feature":form})).unwrap();
+            let moved: Vec<_> = s.forms_prototype.as_ref().unwrap().control_positions().iter().map(|p| change([p.x, p.y, p.z])).collect();
+            s.execute("form.prototype.set_vertices", &json!({"vertices":(0..moved.len()).collect::<Vec<_>>(),"positions":moved})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        };
+        // Half as high again: the same part as one drawn 30 mm high from the start.
+        edit(&mut s, &|[x, y, z]| [x, y, 1.5 * z]);
+        assert!(errors(&s).is_empty(), "the hole and the fillet build on the edited Form: {:?}", errors(&s));
+        let (after, drawn) = (volume(&s), volume(&build(30.0).0));
+        assert!((after - drawn).abs() < 1e-6 * drawn, "{after} {drawn}");
+        // Back to 20 mm high and out from under the hole: it cuts nothing, and the fillet's edge is gone.
+        edit(&mut s, &|[x, y, z]| [x + 100.0, y, z / 1.5]);
+        let lost = errors(&s);
+        assert_eq!(lost.iter().map(|e| crate::doc::reselect_parts(e)).collect::<Vec<_>>(), [Some(("Fillet1", rim.as_str()))]);
+        let warnings: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+        assert!(warnings.iter().any(|w| w.starts_with("the hole removes no material")), "{warnings:?}");
+        // And back.
+        edit(&mut s, &|[x, y, z]| [x - 100.0, y, z]);
+        assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+        assert!((volume(&s) - before).abs() < 1e-6 * before, "{} {before}", volume(&s));
     }
 }
