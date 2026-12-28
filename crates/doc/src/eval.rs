@@ -200,6 +200,9 @@ pub struct ModelBody {
     pub split_from: Option<String>,
     /// Parent body and join that separated this piece through separate touching.
     pub(crate) separated_from: Option<(String, u64)>,
+    /// For a body a pattern or mirror of features made: the body it is a copy of, so it can take
+    /// that body's material and look (#41598). `None` where the evaluation does not tell one body.
+    pub copied_from: Option<String>,
     /// Material a cut that keeps what it removes took from a body (`Feature::keep_removed`,
     /// #29393): its name is stored in its feature's `kept_names`, not in its `body_names`.
     pub kept_removed: bool,
@@ -652,6 +655,7 @@ impl ModelBody {
             transferred: false,
             split_from: None,
             separated_from: None,
+            copied_from: None,
             kept_removed: false,
             imported: None,
             envelope: false,
@@ -3001,6 +3005,11 @@ impl ModelState {
                 && let Some(old) = olds().find(|old| old.feature == b.feature)
             {
                 b.frame_member_line = old.frame_member_line.clone();
+            }
+            if b.copied_from.is_none()
+                && let Some(old) = olds().find(|old| old.feature == b.feature)
+            {
+                b.copied_from.clone_from(&old.copied_from);
             }
             let kept = olds().find(|x| x.body.same(&b.body));
             match kept {
@@ -15547,6 +15556,9 @@ impl Model {
                     for b in st.bodies.iter_mut().filter(|b| b.name == old) {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
+                    }
+                    for from in st.bodies.iter_mut().filter_map(|b| b.copied_from.as_mut()).filter(|from| from.as_str() == old) {
+                        *from = new.to_string();
                     }
                     for t in st.threads.iter_mut().chain(st.modelled_threads.values_mut().flatten()).filter(|t| t.body == old) {
                         t.body = new.to_string();
@@ -33944,6 +33956,59 @@ fn copies_of_itself(st: &ModelState, pattern: u64, seed: &ModelBody, src: &Featu
     Ok(copies)
 }
 
+/// Notes on each body pattern or mirror `f` of features made which body it is a copy of
+/// ([`ModelBody::copied_from`], #41598), while its history is here (a cached result has none): the
+/// body its own line of descent starts at ([`crate::lineage::Lineage::own_sources`]), not one it
+/// was only cut by or joined to. A copy of a feature is of the body the feature made, when it
+/// made one. A piece that a pattern's Join left has every joined copy in its history: it is of
+/// a body only when all of them are.
+fn note_copied_from(st: &mut ModelState, f: &Feature) {
+    use crate::lineage::{Lineage, Made, Operand};
+    let joined = matches!(f.kind, FeatureKind::Pattern { join: true, .. });
+    // The one body each feature made, `None` for a feature that made several.
+    let mut made_by: std::collections::HashMap<u64, Option<&str>> = std::collections::HashMap::new();
+    for b in st.bodies.iter().filter(|b| b.feature != f.id && b.split_from.is_none()) {
+        made_by.entry(b.feature).and_modify(|only| *only = None).or_insert(Some(b.name.as_str()));
+    }
+    let source = |operand: &Operand| match operand {
+        Operand::Copy { body, .. } | Operand::Body(body) => Some(body.clone()),
+        Operand::CopiedTool { source: Some(name), .. } => Some(name.clone()),
+        Operand::CopiedTool { feature, source: None, .. } => made_by.get(feature).copied().flatten().map(str::to_string),
+        _ => None,
+    };
+    // Every body in the history of `lineage` when they are one and the same.
+    let only_source = |lineage: &Lineage| {
+        let mut found: Option<String> = None;
+        let mut open = vec![lineage];
+        while let Some(lineage) = open.pop() {
+            for operand in &lineage.operands {
+                if let Operand::Stage(stage) = operand.as_ref() {
+                    open.push(&stage.lineage);
+                    continue;
+                }
+                let name = source(operand)?;
+                if found.as_ref().is_some_and(|other| *other != name) {
+                    return None;
+                }
+                found = Some(name);
+            }
+        }
+        found
+    };
+    let noted: Vec<Option<String>> = st
+        .bodies
+        .iter()
+        .map(|b| match &b.made {
+            Made::Traced(lineage) if b.feature == f.id && joined => only_source(lineage),
+            Made::Traced(lineage) if b.feature == f.id => lineage.own_sources().into_iter().find_map(source),
+            _ => None,
+        })
+        .collect();
+    for (b, from) in st.bodies.iter_mut().zip(noted).filter(|(b, _)| b.feature == f.id) {
+        b.copied_from = from.filter(|from| *from != b.name);
+    }
+}
+
 /// New bodies built by replaying `seed`'s creator, grouped by pattern instance. Names and
 /// positions alone cannot distinguish a copy from an unrelated coincident body.
 fn replayed_face_owners(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<(usize, usize)> {
@@ -42423,7 +42488,11 @@ fn eval_feature_kind(
                     replay(doc, vals, f, st, features, &mats, Some(pattern), history, warning, sources)?;
                 }
                 warn_unlisted_pattern_sources(doc, f, features, warning);
-                return if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) };
+                if *join {
+                    join_pattern_copies(doc, st, f, features, bodies, before)?;
+                }
+                note_copied_from(st, f);
+                return Ok(());
             }
             // Bodies: each copy is a new body named after its source. Unresolved/missing bodies
             // (other than bodies of suppressed features) and placements that no longer show their
@@ -42439,6 +42508,7 @@ fn eval_feature_kind(
             if bodies.is_empty() {
                 replay(doc, vals, f, st, features, &[m], None, history, warning, sources)?;
                 warn_unlisted_pattern_sources(doc, f, features, warning);
+                note_copied_from(st, f);
                 return Ok(());
             }
             let mut output = 0;
