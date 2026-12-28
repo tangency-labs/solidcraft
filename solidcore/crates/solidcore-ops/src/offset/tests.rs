@@ -289,6 +289,7 @@ fn a_cut_sphere_notched_through_its_rim_shells_past_the_notch() {
 /// #22792: the same just after the grown notch breaks through, with a thick wall, and
 /// turned, far from the origin, large and small.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
 fn a_notched_ball_shells_at_any_wall_size_and_place() {
     all_fixes();
     for (wall, turned, size, shift) in [
@@ -329,6 +330,7 @@ fn placed(turned: bool, size: f64, shift: f64) -> [[f64; 4]; 4] {
 /// A cylinder of radius `r` from z = 0 to `height`, its top edge chamfered by `chamfer` where
 /// that is not zero, with a modelled 60 degree thread of pitch `pitch` cut from end to end the
 /// way the app cuts one: its root, a quarter of the pitch wide, at `r - 5 sqrt(3)/16 pitch`.
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
 fn threaded(r: f64, pitch: f64, height: f64, chamfer: f64) -> Body {
     use crate::sweep::{screw_sweep_faces_with, Curve, ScrewSweepOptions, ScrewWalls};
     let bolt = make_cylinder([0.0; 3], r, height).unwrap();
@@ -373,6 +375,7 @@ fn threaded(r: f64, pitch: f64, height: f64, chamfer: f64) -> Body {
         .unwrap()
 }
 
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
 fn thread_root(r: f64, pitch: f64) -> f64 {
     r - 5.0 * 3f64.sqrt() / 16.0 * pitch
 }
@@ -380,6 +383,7 @@ fn thread_root(r: f64, pitch: f64) -> f64 {
 /// The room inside a threaded cylinder ([`threaded`]) from `from` up to a wall of `t` under its
 /// top, where the wall takes the whole thread: the root's cylinder less the wall, cut by the
 /// chamfer's cone moved in by the wall.
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
 fn threaded_room(r: f64, height: f64, chamfer: f64, root: f64, t: f64, from: f64) -> f64 {
     let (top, radius) = (height - t, root - t);
     // the cone's radius, moved in, at the height `top`: it grows by 1 for each 1 down
@@ -427,6 +431,7 @@ fn a_plate_with_a_small_threaded_boss_shells() {
 /// inside the thread, past its root and into the room inside; turned, far from the origin, large
 /// and small; and with a wall that leaves a thin room inside.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
 fn threaded_bosses_and_chamfered_rods_shell_at_any_size_and_place() {
     all_fixes();
     let (r, pitch, height) = (5.0, 1.5, 12.0);
