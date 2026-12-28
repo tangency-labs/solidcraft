@@ -125,6 +125,17 @@ union leaves such a copy apart. Left as copies, the other operand's edge along t
 to one copy only, the face sets flood across the other, and a union filling a notch beside the line
 lost a solid to the outside (refused by the leak check of §8).
 
+**A solid folded onto one surface.** Where a face of one operand stands out of a face of the other
+by a hair, the pieces kept on the two sides of the hair bound a lens: a rod's round end, cut across
+by a cylinder a billionth of a millimetre thinner, leaves one 3e-4 wide and 1e-9 thick. Merging
+two faces that run off to the same side of their edge gives the one less the other, which is right
+for a tongue on a larger face; two that cover each other have no boundary left, and the lens became
+the whole ball. Such a pair is never merged (`folds_back` and `only_meet_each_other`,
+`topology/edge.rs`). A solid whose faces all fold back onto one of them, on its surface within the
+clean-up's tolerance (a tenth of the smaller face tolerance), holds no material and is dropped
+before the clean-up (`hairline_solids`, `merge/p4.rs`). A thicker lens stays a solid of its
+own.
+
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
