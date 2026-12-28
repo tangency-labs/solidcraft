@@ -202,7 +202,8 @@ impl Cached {
     /// to the layer (`dialogs_move::drawn_as_layer`), so a change of the move builds no triangles
     /// (#17804).
     fn rest_scenes(&self, colors: Colors, copy: bool, fits: &[bool]) -> (GpuScene, GpuScene) {
-        let (mut still, mut moving) = (GpuScene::default(), GpuScene::default());
+        let (mut still, mut moving) =
+            (GpuScene { origin: colors.origin, ..Default::default() }, GpuScene { origin: colors.origin, ..Default::default() });
         let removed = still.color(colors.removed);
         for (mesh, look) in self.meshes.iter().zip(&self.looks) {
             draw(&mut moving, mesh, look, &IDENTITY, colors, Some(self.hidden_edges));
@@ -498,7 +499,7 @@ impl MovePreview {
         if cache.triangles > MAX_TRIANGLES && SCRATCH_BESIDE_WINDOW {
             return None;
         }
-        let mut scene = GpuScene::default();
+        let mut scene = GpuScene { origin: colors.origin, ..Default::default() };
         let removed = scene.color(colors.removed);
         let mut boxes = Vec::with_capacity(motions.len());
         for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
@@ -528,7 +529,7 @@ fn ghost(scene: &mut GpuScene, mesh: &Mesh, removed: crate::gpu::PaletteIndex) {
     for t in &mesh.triangles {
         for k in t {
             if let (Some(p), Some(n)) = (mesh.positions.get(*k as usize), mesh.normals.get(*k as usize)) {
-                scene.ghost_tri(p.to_f32(), n.to_f32(), removed);
+                scene.ghost_tri(solidcraft_viewport_gpu::view::at_origin(scene.origin, *p), n.to_f32(), removed);
             }
         }
     }
@@ -557,7 +558,7 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
                 let p = apply_point(m, *p);
                 bounds.add(p);
                 if !wireframe {
-                    scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                    scene.tri(solidcraft_viewport_gpu::view::at_origin(scene.origin, p), apply_vector(m, *n).to_f32(), colour);
                 }
             }
         }
@@ -571,7 +572,13 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
             continue;
         }
         for w in e.windows(2) {
-            scene.line(apply_point(m, w[0]).to_f32(), apply_point(m, w[1]).to_f32(), edge, 1.3, false);
+            scene.line(
+                solidcraft_viewport_gpu::view::at_origin(scene.origin, apply_point(m, w[0])),
+                solidcraft_viewport_gpu::view::at_origin(scene.origin, apply_point(m, w[1])),
+                edge,
+                1.3,
+                false,
+            );
         }
     }
     if let Some(hidden_edges) = outline {

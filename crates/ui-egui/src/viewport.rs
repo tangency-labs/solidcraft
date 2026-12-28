@@ -119,6 +119,7 @@ pub(crate) struct ViewScenes {
     hl_made: u64,
     hover_body: Option<String>,
     scene_target: Option<u64>,
+    render_origin: Vec3,
     drag: Option<drag_layer::DragLayer>,
     scene_world: Option<drag_layer::SceneWorld>,
     moving_slot: SceneSlot,
@@ -195,6 +196,7 @@ impl ViewScenes {
         std::mem::swap(&mut self.hl_key, &mut vp.hl_key);
         std::mem::swap(&mut self.hover_body, &mut vp.hover_body);
         std::mem::swap(&mut self.scene_target, &mut vp.scene_target);
+        std::mem::swap(&mut self.render_origin, &mut vp.render_origin);
         std::mem::swap(&mut self.drag, &mut vp.drag);
         std::mem::swap(&mut self.scene_world, &mut vp.scene_world);
         std::mem::swap(&mut self.moving_slot, &mut vp.moving_slot);
@@ -460,6 +462,8 @@ pub struct ViewportState {
     pub(crate) sketch_scenes_built: u64,
     /// The GPU target that last received this view's scene uploads.
     scene_target: Option<u64>,
+    /// World point subtracted in `f64` from scene coordinates before narrowing to `f32`.
+    pub(crate) render_origin: Vec3,
     /// Ground geometry is reused independently of the camera-dependent sketch/grid scene.
     shadow: std::sync::Mutex<Option<ShadowGeometry>>,
     pub(crate) sketch_slot: SceneSlot,
@@ -1558,6 +1562,7 @@ fn view_keys(
     // How bodies are drawn: from their plans on the GPU, or built here (until the evaluation
     // shader has compiled, #4860).
     app.viewport.gpu.is_some_and(|g| g.tess).hash(&mut h);
+    solidcraft_viewport_gpu::view::origin_bits(render_origin(app)).hash(&mut h);
     // The section's planes (their cut outlines are part of the model scene).
     for c in section_planes(app) {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
@@ -3218,6 +3223,8 @@ fn model_plan_class(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
 /// (held, so no other mesh can take their addresses while the block is kept).
 #[derive(Clone)]
 pub(crate) struct CachedBlock {
+    /// Normalised bit pattern of the render origin this block's bytes were built with.
+    origin: [u64; 3],
     bytes: std::sync::Arc<crate::gpu::BlockBytes>,
     meshes: Vec<std::sync::Arc<solidcraft_engine::geom::Mesh>>,
     /// Each body's share of the block: its vertices, its opaque runs of them (whole-body
@@ -3634,6 +3641,8 @@ struct BodyDraw {
     /// ([`Mesh::triangle_sides`](solidcraft_engine::geom::Mesh::triangle_sides)), so its
     /// triangles show on the model. `None` for a body not set to show them and any other body.
     triangle_edge: Option<crate::gpu::PaletteIndex>,
+    /// World point subtracted in `f64` from vertex and edge positions before narrowing to `f32`.
+    origin: Vec3,
 }
 
 impl BodyDraw {
@@ -3642,6 +3651,7 @@ impl BodyDraw {
     fn key(&self, shaded: bool, edges: bool, hidden_edges: bool, markers: bool) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (std::sync::Arc::as_ptr(&self.mesh) as usize).hash(&mut h);
+        solidcraft_viewport_gpu::view::origin_bits(self.origin).hash(&mut h);
         self.place.iter().flatten().flatten().for_each(|v| v.to_bits().hash(&mut h));
         (
             self.faded,
@@ -3684,7 +3694,10 @@ impl BodyDraw {
         if shaded && !self.on_gpu {
             let corner = |k: u32| {
                 let i = k as usize;
-                (m.positions.get(i).copied().unwrap_or(Vec3::ZERO).to_f32(), m.normals.get(i).copied().unwrap_or(Vec3::ZERO).to_f32())
+                (
+                    solidcraft_viewport_gpu::view::at_origin(self.origin, m.positions.get(i).copied().unwrap_or(Vec3::ZERO)),
+                    m.normals.get(i).copied().unwrap_or(Vec3::ZERO).to_f32(),
+                )
             };
             // Exactly three vertices per triangle, in mesh order: a class change regenerates the
             // runs without touching the vertices (see `reindex_block`).
@@ -3706,7 +3719,7 @@ impl BodyDraw {
             }
         }
         let placed = |p: Vec3| self.place.as_ref().map_or(p, |m| solidcraft_engine::doc::apply_point(m, p));
-        let at = |p: Vec3| placed(p).to_f32();
+        let at = |p: Vec3| solidcraft_viewport_gpu::view::at_origin(self.origin, placed(p));
         // A placed copy's edges: its part's simplified once for every copy that keeps distances
         // (most do). A body drawn from its own mesh simplifies its own: nothing would share them.
         let shared = (edges && !self.edges_shared && self.edge_tol > 0.0 && self.place.as_ref().is_some_and(keeps_distances))
@@ -3743,7 +3756,7 @@ impl BodyDraw {
                 // Simplified where it stands (a placement that scales), to the view's tolerance.
                 let simplified = crate::edge_detail::simplify(&e.iter().map(|p| placed(*p)).collect::<Vec<_>>(), self.edge_tol);
                 for w in simplified.windows(2) {
-                    emit(w[0].to_f32(), w[1].to_f32());
+                    emit(solidcraft_viewport_gpu::view::at_origin(self.origin, w[0]), solidcraft_viewport_gpu::view::at_origin(self.origin, w[1]));
                 }
             } else {
                 for w in e.windows(2) {
@@ -3832,7 +3845,10 @@ fn push_block(
     shaded: bool,
     build: impl Fn(&BodyDraw, &mut crate::gpu::BlockBuilder),
 ) {
-    let same = |c: &CachedBlock| c.meshes.len() == draws.len() && c.meshes.iter().zip(draws).all(|(m, d)| std::sync::Arc::ptr_eq(m, &d.mesh));
+    let origin = solidcraft_viewport_gpu::view::origin_bits(draws.first().map_or(Vec3::ZERO, |d| d.origin));
+    let same = |c: &CachedBlock| {
+        c.origin == origin && c.meshes.len() == draws.len() && c.meshes.iter().zip(draws).all(|(m, d)| std::sync::Arc::ptr_eq(m, &d.mesh))
+    };
     let classes_same = |c: &CachedBlock| {
         c.ranges.len() == draws.len()
             && c.ranges.iter().zip(draws).all(|(r, d)| std::sync::Arc::ptr_eq(&r.face_classes, &d.face_classes) || r.face_classes == d.face_classes)
@@ -3899,7 +3915,8 @@ fn build_block(draws: &[BodyDraw], shaded: bool, build: &impl Fn(&BodyDraw, &mut
             lines,
         })
         .collect();
-    CachedBlock { bytes: builder.freeze(), meshes: draws.iter().map(|d| d.mesh.clone()).collect(), ranges }
+    let origin = solidcraft_viewport_gpu::view::origin_bits(draws.first().map_or(Vec3::ZERO, |d| d.origin));
+    CachedBlock { origin, bytes: builder.freeze(), meshes: draws.iter().map(|d| d.mesh.clone()).collect(), ranges }
 }
 
 /// Keep a block's vertex, line and hidden artifacts and regenerate only the class runs (an
@@ -3956,7 +3973,7 @@ fn reindex_block(block: CachedBlock, draws: &[BodyDraw]) -> CachedBlock {
         lines: old.lines.clone(),
         hidden: old.hidden.clone(),
     });
-    CachedBlock { bytes, meshes: draws.iter().map(|d| d.mesh.clone()).collect(), ranges }
+    CachedBlock { origin: block.origin, bytes, meshes: draws.iter().map(|d| d.mesh.clone()).collect(), ranges }
 }
 
 /// The model scene's instanced meshes: imported reference meshes, shared triangles drawn more
@@ -3984,6 +4001,8 @@ struct Instances {
     edges: Option<SharedEdgesCache>,
     /// The parts the design being opened made ahead ([`WarmedParts`]).
     warmed: Option<WarmedParts>,
+    /// World point subtracted in `f64` from placement translations before narrowing to `f32`.
+    origin: Vec3,
 }
 
 impl Instances {
@@ -3992,7 +4011,7 @@ impl Instances {
     ///
     /// A scene of only some of the bodies (`whole` false: a drag's layer and the model beside
     /// it) leaves the kept triangles of the others where they are.
-    fn new(app: &SolveApp, shown: &[&solidcraft_engine::doc::ModelBody], shaded: bool, whole: bool, edges: bool) -> Instances {
+    fn new(app: &SolveApp, shown: &[&solidcraft_engine::doc::ModelBody], shaded: bool, whole: bool, edges: bool, origin: Vec3) -> Instances {
         let kept = app.viewport.instanced_tris.lock().map(|mut k| if whole { std::mem::take(&mut *k) } else { k.clone() }).unwrap_or_default();
         let mut candidates = std::collections::HashMap::new();
         if shaded {
@@ -4028,6 +4047,7 @@ impl Instances {
             waiting: Vec::new(),
             edges,
             warmed: crate::open_meshing::warmed_parts(app),
+            origin,
         }
     }
 
@@ -4121,6 +4141,7 @@ impl Instances {
     ) -> Option<()> {
         let mesh = mesh.clone();
         let wants_levels = levels;
+        let m = solidcraft_viewport::shift_placement(*m, self.origin);
         let rows = [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32]);
         let key = std::sync::Arc::as_ptr(&mesh) as usize;
         let at = match self.by_mesh.get(&(key, look)).copied() {
@@ -4753,7 +4774,13 @@ fn section_outlines(sc: &mut GpuScene, app: &SolveApp, st: &solidcraft_engine::d
             let own = index.segments(&mesh, cut.origin, cut.normal);
             let creases = solidcraft_engine::view::section_creases(&own, &planes, i, index.nudge());
             for (a, c) in own.into_iter().filter_map(|(a, c)| solidcraft_engine::view::outline_part(a, c, &planes, i)).chain(creases) {
-                sc.line(a.to_f32(), c.to_f32(), col, 1.8, false);
+                sc.line(
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, a),
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, c),
+                    col,
+                    1.8,
+                    false,
+                );
                 segments.push((a, c));
             }
         }
@@ -4791,7 +4818,13 @@ fn isocurves(sc: &mut GpuScene, app: &SolveApp) {
         for line in iso.iter().flat_map(|lines| lines.iter()) {
             for w in line.points.windows(2) {
                 if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
-                    sc.line(a.to_f32(), b.to_f32(), col, 1.4, false);
+                    sc.line(
+                        solidcraft_viewport_gpu::view::at_origin(sc.origin, *a),
+                        solidcraft_viewport_gpu::view::at_origin(sc.origin, *b),
+                        col,
+                        1.4,
+                        false,
+                    );
                 }
             }
         }
@@ -4812,11 +4845,18 @@ fn control_nets(sc: &mut GpuScene, app: &SolveApp) {
     let col = sc.color(c4(Tokens::get().surface_accent));
     for net in &nets {
         for [a, b] in &net.segments {
-            sc.line(a.to_f32(), b.to_f32(), col, NET_LINE_PX, true);
+            sc.line(
+                solidcraft_viewport_gpu::view::at_origin(sc.origin, *a),
+                solidcraft_viewport_gpu::view::at_origin(sc.origin, *b),
+                col,
+                NET_LINE_PX,
+                true,
+            );
         }
         // A marker is a line from the point to itself, its ends capped square.
         for p in &net.points {
-            sc.line(p.to_f32(), p.to_f32(), col, NET_POINT_PX, true);
+            let p = solidcraft_viewport_gpu::view::at_origin(sc.origin, *p);
+            sc.line(p, p, col, NET_POINT_PX, true);
         }
     }
 }
@@ -4834,7 +4874,13 @@ fn continuity_seams(sc: &mut GpuScene, app: &SolveApp) {
         let width = seam_width(seam.order);
         for w in seam.points.windows(2) {
             if let (Some(a), Some(b)) = (w.first(), w.get(1)) {
-                sc.line(a.to_f32(), b.to_f32(), col, width, true);
+                sc.line(
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, *a),
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, *b),
+                    col,
+                    width,
+                    true,
+                );
             }
         }
     }
@@ -5108,7 +5154,9 @@ fn body_scene(
     // Each repeated part's faces as its copies in one look draw them, worked out for the first
     // copy: the copies share the part's slots ([`CopyLook`]), so the rest would write the same.
     let mut copy_looks: std::collections::HashMap<(usize, u64, bool, crate::gpu::PaletteIndex, u32), CopyLook> = std::collections::HashMap::new();
+    let origin = render_origin(app);
     let mut sc = GpuScene::with_palette(crate::gpu::Palette::with_stable(arena.entries()).with_motions(arena.motions()));
+    sc.origin = origin;
     let mut made: std::collections::HashMap<u64, CachedBlock> = std::collections::HashMap::new();
     // The whole scene's blocks' draws, in `sc.blocks` order, kept so a camera move patches the
     // blocks whose bodies' edges changed ([`patch_edge_steps`]).
@@ -5118,7 +5166,7 @@ fn body_scene(
     // Bodies drawn from the same triangles more than once (a part placed by many occurrences)
     // are drawn as instances of them: one copy of the triangles on the GPU, and none moved on
     // the CPU.
-    let mut instances = Instances::new(app, &shown, shaded, whole, edges);
+    let mut instances = Instances::new(app, &shown, shaded, whole, edges, origin);
     let mut edge_placements = std::collections::HashMap::new();
     sc.instanced_hidden_edges = hidden_edges && instances.edges.is_some();
     // Shared edges already have moving levels. Only defer ordinary shaded outlines
@@ -5153,7 +5201,9 @@ fn body_scene(
         {
             let mesh = shown_mesh(app, b, &active_bodies);
             for ([a, c], sizes) in app.viewport.thread_strokes.of(&mut thread_markings, b, &mesh).iter() {
-                sc.hatch_line(*a, *c, slots.edge, *sizes);
+                let shift =
+                    |p: [f32; 3]| solidcraft_viewport_gpu::view::at_origin(sc.origin, Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])));
+                sc.hatch_line(shift(*a), shift(*c), slots.edge, *sizes);
             }
         }
         // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
@@ -5192,7 +5242,7 @@ fn body_scene(
         // Its texture: a picture over each face that runs along the bead, as a decal lies on a
         // face, one picture per look the scene's beads share ([`crate::gpu::GpuImage::tiled`]).
         if let Some(((look, own), strips, mesh)) = &bead {
-            bead_images(&app.viewport.bead_tiles, &mut bead_pictures, mesh, strips, slots.motion, |f| {
+            bead_images(&app.viewport.bead_tiles, &mut bead_pictures, mesh, strips, slots.motion, origin, |f| {
                 // widths and lengths measured on the mesh, to 0.1 mm: beads alike share a picture
                 let measured = |mm: f64| (mm * 10.0).round().max(1.0) / 10.0;
                 let width = measured(*strips.widths.get(&f)?);
@@ -5232,7 +5282,7 @@ fn body_scene(
                     let pbr = look.map_or(body_pbr, |l| l.pbr.filter(|_| finishes && opacity * display >= 0.999));
                     let mut material = finish(color, pbr);
                     if brushed(&material) {
-                        material.turn = turn_axis(&b.body, f);
+                        material.turn = turn_axis(&b.body, f, origin);
                         material.sphere = matches!(
                             solidcraft_engine::kernel::face_surface(&b.body, f),
                             Some(solidcraft_engine::kernel::FaceSurface::Sphere { .. })
@@ -5372,6 +5422,7 @@ fn body_scene(
                 running_on: running_on.clone(),
                 values: None,
                 triangle_edge,
+                origin,
             },
             None => BodyDraw {
                 name,
@@ -5398,6 +5449,7 @@ fn body_scene(
                 running_on,
                 values: thickness.map(|m| m.values.clone()),
                 triangle_edge,
+                origin,
             },
         };
         sc.defer_block_edges &= !wire && triangle_edge.is_none() && body.mesh.triangle_count() > 0;
@@ -5476,6 +5528,7 @@ fn bead_images(
     mesh: &solidcraft_engine::geom::Mesh,
     strips: &solidcraft_engine::weld_beads::Strips,
     motion: u32,
+    origin: Vec3,
     look: impl Fn(u32) -> Option<([f32; 12], [u8; 3], u8)>,
 ) {
     type Tile = Option<((u64, u8), std::sync::Arc<bead_texture::BeadTile>)>;
@@ -5490,7 +5543,7 @@ fn bead_images(
         });
         let Some((key, tile)) = tile.clone() else { continue };
         let corner = |k: usize| {
-            let p = mesh.positions.get(*t.get(k)? as usize)?.to_f32();
+            let p = solidcraft_viewport_gpu::view::at_origin(origin, *mesh.positions.get(*t.get(k)? as usize)?);
             let [s, t] = tile.uv(places[k]);
             Some([p[0], p[1], p[2], s, t])
         };
@@ -5544,7 +5597,7 @@ fn brushed(m: &crate::gpu::Material) -> bool {
 /// cone's or torus's, or for a flat face bounded only by circles about one centre (a lug's end, a
 /// boss's top) the normal through that centre, or for a sphere its centre and world Z (rings of
 /// latitude, one groove direction all over). `None` for other faces.
-fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f32; 3]; 2]> {
+fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize, origin: Vec3) -> Option<[[f32; 3]; 2]> {
     use solidcraft_engine::geom::Vec3Geom;
     use solidcraft_engine::kernel::{FaceSurface, edge_circle, face_edge_indices, face_surface};
     let (at, along) = match face_surface(body, face)? {
@@ -5567,9 +5620,9 @@ fn turn_axis(body: &solidcraft_engine::kernel::Body, face: usize) -> Option<[[f3
             }
             (centre?, normal)
         }
-        FaceSurface::Sphere { center, .. } => return Some([center.to_f32(), [0.0, 0.0, 1.0]]),
+        FaceSurface::Sphere { center, .. } => return Some([solidcraft_viewport_gpu::view::at_origin(origin, center), [0.0, 0.0, 1.0]]),
     };
-    Some([at.to_f32(), along.to_f32()])
+    Some([solidcraft_viewport_gpu::view::at_origin(origin, at), along.to_f32()])
 }
 
 /// The colour of a measured seam whose highest order met is `order`, from the theme's
@@ -5680,7 +5733,8 @@ fn refresh_wireframe(app: &mut SolveApp, proj: &Proj, model_key: u64) {
 /// View-dependent geometry: grid, sketch feedback and the ground shadow's visibility.
 pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let tk = Tokens::get();
-    let mut sc = GpuScene::default();
+    let render_origin = render_origin(app);
+    let mut sc = GpuScene { origin: render_origin, ..Default::default() };
     // The last scene's sizes are this one's best guess: the lists are filled in one go instead of
     // growing (and copying) through many reallocations.
     if let Some(sizes) = app.viewport.sketch_slot.lock().ok().and_then(|slot| slot.as_ref().map(GpuScene::capacity_hint)) {
@@ -5706,7 +5760,13 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             if shown != faint.0 {
                 faint = (shown, if shown < 1.0 { sc.color(at_display(c4(wire_ink()), shown)) } else { color });
             }
-            sc.line(a.to_f32(), b.to_f32(), faint.1, 1.3, false);
+            sc.line(
+                solidcraft_viewport_gpu::view::at_origin(render_origin, a),
+                solidcraft_viewport_gpu::view::at_origin(render_origin, b),
+                faint.1,
+                1.3,
+                false,
+            );
         }
     }
     let mut fill_budget = 131_072;
@@ -5731,7 +5791,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let slant = app.cam.back().dot(n);
             let ext = grid_ext(app.cam.half_height(), major, slant);
             let far_reach = solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), c, n);
-            (c, u, v, slant, ext, far_reach, Box::new(|p| p.to_f32()))
+            (c, u, v, slant, ext, far_reach, Box::new(move |p| solidcraft_viewport_gpu::view::at_origin(render_origin, p)))
         } else {
             let tf = app.cam.to_frame(app.cam.target);
             // On the ground (XY) unless the Grid follows the view preference is on (#1470); then on
@@ -5759,7 +5819,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             // The far plane cuts the ground, and the grid's plane is the camera's frame's.
             let far_reach =
                 solidcraft_engine::view::grid_far_reach(&proj.cam, picture_far(app, &proj.cam), app.cam.from_frame(c), app.cam.from_frame(n));
-            (c, u, v, slant, ext, far_reach, Box::new(|p| app.cam.from_frame(p).to_f32()))
+            let cam = app.cam;
+            (c, u, v, slant, ext, far_reach, Box::new(move |p| solidcraft_viewport_gpu::view::at_origin(render_origin, cam.from_frame(p))))
         };
         // The grid fades out with the distance from the middle of the view (#4214): it used to
         // stop at a fixed distance, so its edge showed as a cut across the picture. Each line is
@@ -5833,7 +5894,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let host_names = std::cell::OnceCell::new();
     let ink_edit = crate::brush_3d::stroke_edit(app);
     for (sid, ss, failed, frames) in shown {
-        let at = |m: &solidcraft_engine::doc::Mat, p: Vec3| solidcraft_engine::doc::apply_point(m, p).to_f32();
+        let at = |m: &solidcraft_engine::doc::Mat, p: Vec3| {
+            solidcraft_viewport_gpu::view::at_origin(render_origin, solidcraft_engine::doc::apply_point(m, p))
+        };
         let active = crate::sketch_view::active_sketch(app) == Some(sid);
         // Selecting a browser row reveals its ink even if the sketch's eye is off.
         let sketch_selected = ink_sketches.contains(&sid);
@@ -5990,7 +6053,13 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     let warning = sc.color(c4(tk.warning));
     for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
         for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15], 0.0) {
-            sc.line(a.to_f32(), b.to_f32(), warning, 1.5, true);
+            sc.line(
+                solidcraft_viewport_gpu::view::at_origin(render_origin, a),
+                solidcraft_viewport_gpu::view::at_origin(render_origin, b),
+                warning,
+                1.5,
+                true,
+            );
         }
     }
     sc
@@ -6309,8 +6378,16 @@ fn ground_ao(app: &SolveApp, bounds: solidcraft_engine::geom::Aabb3) -> Option<s
     if app.ui.visual_style == 2 {
         return None;
     }
+    let origin = render_origin(app);
+    let shift = if origin == Vec3::ZERO { Vec3::ZERO } else { app.cam.to_frame(origin) };
+    let z = ground_height(app, bounds) - shift.z;
     let radius = (bounds.diagonal() * 0.04).clamp(1e-4, 1e6) as f32;
-    solidcraft_viewport_gpu::view::GroundAo::new(solidcraft_engine::render::view_bounds(&bounds), ground_height(app, bounds), app.cam.up, radius)
+    let bounds = if shift == Vec3::ZERO || bounds.is_empty() {
+        bounds
+    } else {
+        solidcraft_engine::geom::Aabb3 { min: bounds.min - shift, max: bounds.max - shift }
+    };
+    solidcraft_viewport_gpu::view::GroundAo::new(solidcraft_engine::render::view_bounds(&bounds), z, app.cam.up, radius)
 }
 
 /// The box around `corners` in the camera's Z-up frame.
@@ -6338,6 +6415,8 @@ fn ground_shadow(sc: &mut GpuScene, app: &SolveApp, framed: Vec<solidcraft_engin
     if all.is_empty() {
         return;
     }
+    let origin = render_origin(app);
+    let shift = if origin == Vec3::ZERO { Vec3::ZERO } else { app.cam.to_frame(origin) };
     // Every ellipse lies on the lowest body's ground, so none floats beside a lower body.
     let z = ground_height(app, all);
     let dark = if solidcraft_theme::viewport_dark() { 150 } else { 80 };
@@ -6346,14 +6425,19 @@ fn ground_shadow(sc: &mut GpuScene, app: &SolveApp, framed: Vec<solidcraft_engin
         if !(rx > 0.0 && ry > 0.0) {
             continue;
         }
-        let at = |r: f64, a: f64| app.cam.from_frame(Vec3::new(c.x + rx * r * a.det_cos(), c.y + ry * r * a.det_sin(), z)).to_f32();
+        let at = |r: f64, a: f64| {
+            solidcraft_viewport_gpu::view::at_origin(origin, app.cam.from_frame(Vec3::new(c.x + rx * r * a.det_cos(), c.y + ry * r * a.det_sin(), z)))
+        };
         shadow_ellipse(sc, dark, at);
     }
+    let shifted_all =
+        if shift == Vec3::ZERO || all.is_empty() { all } else { solidcraft_engine::geom::Aabb3 { min: all.min - shift, max: all.max - shift } };
+    let shifted_cam = app.cam.shifted(origin);
     if app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected
         && let Some(mut projection) = solidcraft_viewport_gpu::view::ground_shadow::Projection::new(
-            solidcraft_engine::render::view_bounds(&all),
-            z,
-            &app.cam,
+            solidcraft_engine::render::view_bounds(&shifted_all),
+            z - shift.z,
+            &shifted_cam,
             dark as f32 / 255.0 * 0.8,
             Vec::new(),
         )
@@ -9925,7 +10009,7 @@ fn bounds_of(app: &SolveApp, items: impl Iterator<Item = Sel>) -> Option<solidcr
 /// The section as the shader's clip plane (normal, d), zero when there is none.
 /// The surface analysis for the shader (see `gpu::Frame::analysis`).
 fn analysis_uniform(app: &SolveApp) -> [f32; 8] {
-    solidcraft_viewport_gpu::view::analysis_uniform(app.session.analysis_mode(), crate::access::map(app).as_ref())
+    solidcraft_viewport_gpu::view::analysis_uniform_at(app.session.analysis_mode(), crate::access::map(app).as_ref(), render_origin(app))
 }
 
 /// While a surface analysis has a colour key, what each of its colours means and
@@ -10098,7 +10182,7 @@ pub(crate) fn section_clip(
     let planes = section_planes(app);
     let clip: Vec<(Vec3, f64)> = planes.iter().map(SectionPlane::clip).collect();
     let hatch: Vec<usize> = planes.iter().map(SectionPlane::hatch).collect();
-    (solidcraft_viewport_gpu::view::clip_planes(&clip), solidcraft_viewport_gpu::view::clip_hatches(&hatch))
+    (solidcraft_viewport_gpu::view::clip_planes_at(&clip, render_origin(app)), solidcraft_viewport_gpu::view::clip_hatches(&hatch))
 }
 
 /// Space kept free at the top right of the viewport for the axis view (docked dialogs start below).
@@ -10832,11 +10916,18 @@ fn face_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, face: usize, 
 /// again for each face of a detailed imported part.
 fn mesh_tris(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, col: [u8; 4], lit: bool, takes: impl Fn(u32) -> bool) {
     let col = sc.color(col);
-    mesh_faces(m, takes, |_, p, n| sc.tri(p, if lit { n } else { [0.0; 3] }, col));
+    let origin = sc.origin;
+    mesh_faces(m, origin, takes, |_, p, n| sc.tri(p, if lit { n } else { [0.0; 3] }, col));
 }
 
-/// Each vertex (face index, position, normal) of the triangles of `m` whose face `takes` accepts.
-pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) -> bool, mut vertex: impl FnMut(usize, [f32; 3], [f32; 3])) {
+/// Each vertex (face index, position, normal) of the triangles of `m` whose face `takes` accepts,
+/// shifted by `-origin` in `f64` before narrowing to `f32`.
+pub(crate) fn mesh_faces(
+    m: &solidcraft_engine::geom::Mesh,
+    origin: Vec3,
+    takes: impl Fn(u32) -> bool,
+    mut vertex: impl FnMut(usize, [f32; 3], [f32; 3]),
+) {
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         if !takes(*f) {
             continue;
@@ -10844,7 +10935,7 @@ pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) 
         for k in t {
             let i = *k as usize;
             if let (Some(p), Some(n)) = (m.positions.get(i), m.normals.get(i)) {
-                vertex(*f as usize, p.to_f32(), n.to_f32());
+                vertex(*f as usize, solidcraft_viewport_gpu::view::at_origin(origin, *p), n.to_f32());
             }
         }
     }
@@ -10953,7 +11044,12 @@ fn edge_lines(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32, normals:
 fn hidden_edge_lines(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32) {
     sc.reserve_lines(0, e.len().saturating_sub(1));
     for p in e.windows(2) {
-        sc.hidden_line(p[0].to_f32(), p[1].to_f32(), cols.hidden, (w * 0.7).max(1.0));
+        sc.hidden_line(
+            solidcraft_viewport_gpu::view::at_origin(sc.origin, p[0]),
+            solidcraft_viewport_gpu::view::at_origin(sc.origin, p[1]),
+            cols.hidden,
+            (w * 0.7).max(1.0),
+        );
     }
 }
 
@@ -10974,7 +11070,12 @@ fn seen_edge_lines(sc: &mut GpuScene, e: &[Vec3], cols: EdgeColours, w: f32, nor
         let flat = crate::gpu::lifted_width(width, [[0.0; 3]; 2]);
         for (i, p) in e.windows(2).enumerate() {
             let word = normals.get(i).map_or(flat, |n| crate::gpu::lifted_width(width, *n));
-            sc.lifted_line_word(p[0].to_f32(), p[1].to_f32(), col, word);
+            sc.lifted_line_word(
+                solidcraft_viewport_gpu::view::at_origin(sc.origin, p[0]),
+                solidcraft_viewport_gpu::view::at_origin(sc.origin, p[1]),
+                col,
+                word,
+            );
         }
     }
 }
@@ -11084,7 +11185,12 @@ fn hidden_face_outline(sc: &mut GpuScene, m: &solidcraft_engine::geom::Mesh, fac
         let on = m.edge_faces.get(ei).is_some_and(|f| f.iter().any(|x| *x as usize == face));
         if on && m.edge_pickable(ei) {
             for p in e.windows(2) {
-                sc.hidden_line(p[0].to_f32(), p[1].to_f32(), col, 1.4);
+                sc.hidden_line(
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, p[0]),
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, p[1]),
+                    col,
+                    1.4,
+                );
             }
         }
     }
@@ -11114,7 +11220,8 @@ fn profile_fill_through(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: u
     };
     // Lift toward the eye so a profile on a face shows over it.
     let lift = if lies_on_section(app, plane.origin, plane.normal()) { Vec3::ZERO } else { app.cam.back() * (app.cam.half_height() * 0.002) };
-    let w = |q: cad_values::Vec2| (plane.to_world(q) + lift).to_f32();
+    let origin = sc.origin;
+    let w = |q: cad_values::Vec2| solidcraft_viewport_gpu::view::at_origin(origin, plane.to_world(q) + lift);
     let col = sc.color(c4(fill));
     let edge = sc.color(c4(edge));
     // In the translucent pass (after the grid and edges) so it covers them.
@@ -11147,7 +11254,13 @@ fn profile_outline(
     for lp in std::iter::once(&region.outer).chain(&region.holes) {
         for part in crate::sketch_display::boundary_parts(lp, plane, &proj, app.viewport.pixels_per_point()) {
             for pair in part.windows(2) {
-                sc.line((pair[0] + lift).to_f32(), (pair[1] + lift).to_f32(), col, 2.0, on_top);
+                sc.line(
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, pair[0] + lift),
+                    solidcraft_viewport_gpu::view::at_origin(sc.origin, pair[1] + lift),
+                    col,
+                    2.0,
+                    on_top,
+                );
             }
         }
     }
@@ -11196,15 +11309,16 @@ fn quad(sc: &mut GpuScene, q: &[Vec3; 4], fill: Color32, edge: Color32, through:
     let col = sc.color(c4(fill));
     for i in [0, 1, 2, 0, 2, 3] {
         if let Some(p) = q.get(i) {
+            let p = solidcraft_viewport_gpu::view::at_origin(sc.origin, *p);
             if through {
-                sc.xray_tri(p.to_f32(), [0.0; 3], col);
+                sc.xray_tri(p, [0.0; 3], col);
             } else {
-                sc.guide_tri(p.to_f32(), col);
+                sc.guide_tri(p, col);
             }
         }
     }
     for i in 0..4 {
-        let (a, b) = (q[i].to_f32(), q[(i + 1) % 4].to_f32());
+        let (a, b) = (solidcraft_viewport_gpu::view::at_origin(sc.origin, q[i]), solidcraft_viewport_gpu::view::at_origin(sc.origin, q[(i + 1) % 4]));
         reference_line(sc, a, b, c4(edge), 1.2, through);
     }
 }
@@ -11778,6 +11892,7 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
 /// the shared vertices, so a whole assembly under the pointer draws them again, not a copy.
 #[derive(Default)]
 struct HighlightInstances {
+    origin: Vec3,
     meshes: Vec<crate::gpu::InstancedMesh>,
     /// The index in `meshes` of each mesh, by its address.
     by_mesh: std::collections::HashMap<usize, usize>,
@@ -11820,6 +11935,7 @@ impl HighlightInstances {
                 self.meshes.len() - 1
             }
         };
+        let m = solidcraft_viewport::shift_placement(m, self.origin);
         let rows = [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32]);
         match self.meshes.get_mut(at) {
             Some(inst) => {
@@ -11842,6 +11958,7 @@ impl HighlightInstances {
 /// when a whole assembly was hovered.
 #[derive(Default)]
 struct EdgeHighlights {
+    origin: Vec3,
     meshes: Vec<crate::gpu::InstancedMesh>,
     by_mesh: std::collections::HashMap<usize, usize>,
 }
@@ -11871,6 +11988,7 @@ impl EdgeHighlights {
                 self.meshes.len() - 1
             }
         };
+        let m = solidcraft_viewport::shift_placement(m, self.origin);
         let rows = [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32]);
         let Some(inst) = self.meshes.get_mut(at) else { return false };
         inst.place_edged(rows, crate::gpu::PaletteIndex(0), crate::gpu::PaletteIndex(a), crate::gpu::PaletteIndex(b2));
@@ -12114,10 +12232,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // colour (see `light_whole_body`); this scene's own colours follow.
     // The key first: it reads the arena (`scene_key`), which is held below.
     let key = highlight_geometry_key(app);
+    let origin = render_origin(app);
     let body_slots = app.viewport.palette.lock().unwrap_or_else(|e| e.into_inner());
     let mut sc = GpuScene::with_palette(
         crate::gpu::Palette::with_stable(body_slots.entries()).with_materials(body_slots.materials()).with_motions(body_slots.motions()),
     );
+    sc.origin = origin;
     let st = interaction_state(app);
     let s = &app.session;
     let active_bodies = active_body_names(app);
@@ -12298,12 +12418,26 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 || matches!(hover, Some(Hit::Axis { name: n, .. }) if n == name)
                 || browser_lit == Some(name);
             let w = if on { 4.0 } else { 2.0 };
-            reference_line(&mut sc, [0.0; 3], (dir * size).to_f32(), c4(col), w, axes_through);
+            reference_line(
+                &mut sc,
+                solidcraft_viewport_gpu::view::at_origin(origin, Vec3::ZERO),
+                solidcraft_viewport_gpu::view::at_origin(origin, dir * size),
+                c4(col),
+                w,
+                axes_through,
+            );
             if let Some(proj) = &across {
                 if let Some((t0, t1)) = line_in_view(&proj.vp, Vec3::ZERO, dir) {
                     for (start, end) in [(t0, t1.min(0.0)), (t0.max(size), t1)] {
                         if start < end {
-                            reference_line(&mut sc, (dir * start).to_f32(), (dir * end).to_f32(), c4(col), w * 0.75, axes_through);
+                            reference_line(
+                                &mut sc,
+                                solidcraft_viewport_gpu::view::at_origin(origin, dir * start),
+                                solidcraft_viewport_gpu::view::at_origin(origin, dir * end),
+                                c4(col),
+                                w * 0.75,
+                                axes_through,
+                            );
                         }
                     }
                 }
@@ -12312,7 +12446,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             let dash = size * 0.08;
             let mut a = size + dash;
             while a < size * AXIS_LEN {
-                reference_line(&mut sc, (dir * a).to_f32(), (dir * (a + dash)).to_f32(), c4(col), w * 0.75, axes_through);
+                reference_line(
+                    &mut sc,
+                    solidcraft_viewport_gpu::view::at_origin(origin, dir * a),
+                    solidcraft_viewport_gpu::view::at_origin(origin, dir * (a + dash)),
+                    c4(col),
+                    w * 0.75,
+                    axes_through,
+                );
                 a += dash * 2.0;
             }
         }
@@ -12342,11 +12483,25 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     }
                 });
                 let w = if on { 4.0 } else { 2.0 };
-                reference_line(&mut sc, a.to_f32(), a.lerp(b, (size / len).min(1.0)).to_f32(), col, w, through);
+                reference_line(
+                    &mut sc,
+                    solidcraft_viewport_gpu::view::at_origin(origin, a),
+                    solidcraft_viewport_gpu::view::at_origin(origin, a.lerp(b, (size / len).min(1.0))),
+                    col,
+                    w,
+                    through,
+                );
                 let mut s = size + dash;
                 while s < len {
                     let e = (s + dash).min(len);
-                    reference_line(&mut sc, a.lerp(b, s / len).to_f32(), a.lerp(b, e / len).to_f32(), col, w * 0.75, through);
+                    reference_line(
+                        &mut sc,
+                        solidcraft_viewport_gpu::view::at_origin(origin, a.lerp(b, s / len)),
+                        solidcraft_viewport_gpu::view::at_origin(origin, a.lerp(b, e / len)),
+                        col,
+                        w * 0.75,
+                        through,
+                    );
                     s += dash * 2.0;
                 }
                 continue;
@@ -12356,7 +12511,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             let mut s = 0.0;
             while s < len {
                 let e = (s + dash).min(len);
-                reference_line(&mut sc, a.lerp(b, s / len).to_f32(), a.lerp(b, e / len).to_f32(), col, w, through);
+                reference_line(
+                    &mut sc,
+                    solidcraft_viewport_gpu::view::at_origin(origin, a.lerp(b, s / len)),
+                    solidcraft_viewport_gpu::view::at_origin(origin, a.lerp(b, e / len)),
+                    col,
+                    w,
+                    through,
+                );
                 s += dash * 1.6;
             }
         }
@@ -12372,7 +12534,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             let col = sc.color(c4(if on { t.sel_edge } else { t.construction_geom }));
             let r = view_size * 0.04;
             for d in [Vec3::X, Vec3::Y, Vec3::Z] {
-                sc.line((p - d * r).to_f32(), (p + d * r).to_f32(), col, 2.0, true);
+                sc.line(
+                    solidcraft_viewport_gpu::view::at_origin(origin, p - d * r),
+                    solidcraft_viewport_gpu::view::at_origin(origin, p + d * r),
+                    col,
+                    2.0,
+                    true,
+                );
             }
         }
         // The saved cable routes' centrelines follow the joints as the view shows them
@@ -12383,7 +12551,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         for (_, line) in routes {
             let col = sc.color(c4(t.sketch_centerline));
             for span in line.windows(2) {
-                sc.line(span[0].to_f32(), span[1].to_f32(), col, 1.6, true);
+                sc.line(
+                    solidcraft_viewport_gpu::view::at_origin(origin, span[0]),
+                    solidcraft_viewport_gpu::view::at_origin(origin, span[1]),
+                    col,
+                    1.6,
+                    true,
+                );
             }
         }
         // Where the open dialog's construction point will land: the same star, drawn bolder so it
@@ -12393,7 +12567,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         for p in preview_points(app) {
             let r = view_size * 0.04;
             for d in [Vec3::X, Vec3::Y, Vec3::Z] {
-                sc.line((*p - d * r).to_f32(), (*p + d * r).to_f32(), col, 4.0, true);
+                sc.line(
+                    solidcraft_viewport_gpu::view::at_origin(origin, *p - d * r),
+                    solidcraft_viewport_gpu::view::at_origin(origin, *p + d * r),
+                    col,
+                    4.0,
+                    true,
+                );
             }
         }
     }
@@ -12411,14 +12591,26 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let mut s = 0.0;
         while s < len {
             let e = (s + dash).min(len);
-            sc.line(a.lerp(b, s / len).to_f32(), a.lerp(b, e / len).to_f32(), construction, 2.0, true);
+            sc.line(
+                solidcraft_viewport_gpu::view::at_origin(origin, a.lerp(b, s / len)),
+                solidcraft_viewport_gpu::view::at_origin(origin, a.lerp(b, e / len)),
+                construction,
+                2.0,
+                true,
+            );
             s += dash * 1.6;
         }
     }
     for p in round_centres {
         let r = view_size * 0.04;
         for d in [Vec3::X, Vec3::Y, Vec3::Z] {
-            sc.line((p - d * r).to_f32(), (p + d * r).to_f32(), construction, 2.0, true);
+            sc.line(
+                solidcraft_viewport_gpu::view::at_origin(origin, p - d * r),
+                solidcraft_viewport_gpu::view::at_origin(origin, p + d * r),
+                construction,
+                2.0,
+                true,
+            );
         }
     }
     // A face the modelling kernel refuses, while the window points at it: a ring round its edges
@@ -12480,7 +12672,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         && let Some(body) = st.body(name)
     {
         let fill = sc.color(c4(t.hover_profile));
-        mesh_faces(&shown(body), |index| index as usize == face, |_, p, n| sc.xray_tri(p, n, fill));
+        mesh_faces(&shown(body), origin, |index| index as usize == face, |_, p, n| sc.xray_tri(p, n, fill));
     }
     // A face a refused-faces list rings, tinted through the body too: a hole inside the part,
     // whose only edges are its end circles (seen edge-on from some views), still reads as one.
@@ -12488,7 +12680,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     for (body, face, _) in app.viewport.refused_ring.iter().filter(|(_, _, from_list)| listed && *from_list) {
         if let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) {
             let fill = sc.color(c4(t.error.gamma_multiply(0.35)));
-            mesh_faces(&shown(b), |index| index as usize == *face, |_, p, n| sc.xray_tri(p, n, fill));
+            mesh_faces(&shown(b), origin, |index| index as usize == *face, |_, p, n| sc.xray_tri(p, n, fill));
         }
     }
     // Through-body triangles share the same always-visible pass as Select Other.
@@ -12512,9 +12704,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     Sel::Face { body, index, .. } if body == name => Some(*index),
                     _ => None,
                 });
-                mesh_faces(&mesh, |i| indices.contains(&(i as usize)) && row != Some(i as usize), |_, p, n| sc.xray_tri(p, n, fill));
+                mesh_faces(&mesh, origin, |i| indices.contains(&(i as usize)) && row != Some(i as usize), |_, p, n| sc.xray_tri(p, n, fill));
                 if let Some(index) = row.filter(|i| indices.contains(i)) {
-                    mesh_faces(&mesh, |i| i as usize == index, |_, p, n| sc.xray_tri(p, n, hot));
+                    mesh_faces(&mesh, origin, |i| i as usize == index, |_, p, n| sc.xray_tri(p, n, hot));
                 }
             }
         }
@@ -12559,15 +12751,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         sc.selected_instanced = cached.selected_instanced;
         return sc;
     }
-    let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
+    let mut feedback = GpuScene { origin, palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
     let (hover_edge, selected_edge) =
         (EdgeColours::new(&mut feedback, t.hover_edge, t.hover_edge_halo), EdgeColours::new(&mut feedback, t.sel_edge, t.sel_edge_rim));
-    let mut hover_instances = HighlightInstances::default();
-    let mut hover_face_instances = HighlightInstances::default();
-    let mut selected_face_instances = HighlightInstances::default();
-    let mut lit_shared = EdgeHighlights::default();
-    let mut lit_shared_hidden = EdgeHighlights::default();
-    let mut selected_instances = HighlightInstances::default();
+    let mut hover_instances = HighlightInstances { origin, ..Default::default() };
+    let mut hover_face_instances = HighlightInstances { origin, ..Default::default() };
+    let mut selected_face_instances = HighlightInstances { origin, ..Default::default() };
+    let mut lit_shared = EdgeHighlights { origin, ..Default::default() };
+    let mut lit_shared_hidden = EdgeHighlights { origin, ..Default::default() };
+    let mut selected_instances = HighlightInstances { origin, ..Default::default() };
     if app.dialog.as_ref().is_some_and(|dialog| matches!(dialog.kind, crate::dialogs::Kind::Sheet(crate::dialogs_sheet::Sm::Flange { ty: 1, .. })))
         && let Some(corner) = app.preview.corner_hover()
         && app.body_visible(&corner.body)
@@ -12680,7 +12872,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                             for (ei, e) in dm.edges.iter().enumerate() {
                                 if dm.edge_pickable(ei) && dm.edge_faces.get(ei).is_some_and(|ef| ef.iter().any(|f| faces.contains(&(*f as usize)))) {
                                     for p in e.windows(2) {
-                                        feedback.hidden_line(p[0].to_f32(), p[1].to_f32(), col, 1.4);
+                                        feedback.hidden_line(
+                                            solidcraft_viewport_gpu::view::at_origin(origin, p[0]),
+                                            solidcraft_viewport_gpu::view::at_origin(origin, p[1]),
+                                            col,
+                                            1.4,
+                                        );
                                     }
                                 }
                             }
@@ -12808,7 +13005,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 for ss in st.sketches.iter().filter(|ss| sketch.is_none_or(|k| ss.feature == k)) {
                     if let Some(w) = ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)) {
                         for q in w.pts.windows(2) {
-                            feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
+                            feedback.line(
+                                solidcraft_viewport_gpu::view::at_origin(origin, q[0]),
+                                solidcraft_viewport_gpu::view::at_origin(origin, q[1]),
+                                sel_edge,
+                                3.5,
+                                true,
+                            );
                         }
                     }
                 }
@@ -12825,14 +13028,26 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
                         for (a, b) in sketch_segments(pts, mode, dash_unit(app.cam.half_height()), phase) {
-                            feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
+                            feedback.line(
+                                solidcraft_viewport_gpu::view::at_origin(origin, a),
+                                solidcraft_viewport_gpu::view::at_origin(origin, b),
+                                sel_edge,
+                                3.5,
+                                true,
+                            );
                         }
                     }
                 } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)))
                     && w.ink_diameter.is_none()
                 {
                     for q in w.pts.windows(2) {
-                        feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
+                        feedback.line(
+                            solidcraft_viewport_gpu::view::at_origin(origin, q[0]),
+                            solidcraft_viewport_gpu::view::at_origin(origin, q[1]),
+                            sel_edge,
+                            3.5,
+                            true,
+                        );
                     }
                 }
             }
@@ -12858,7 +13073,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // Draw every rim before any core so adjacent selected curves meet without a gap.
     for (colour, width) in selected_edge.strokes(3.5) {
         for (a, b) in &selected_curve_segments {
-            feedback.line(a.to_f32(), b.to_f32(), colour, width, true);
+            feedback.line(
+                solidcraft_viewport_gpu::view::at_origin(origin, *a),
+                solidcraft_viewport_gpu::view::at_origin(origin, *b),
+                colour,
+                width,
+                true,
+            );
         }
     }
     // A kept face stays exactly where it is, so it is drawn over a live preview too (unlike a
@@ -12916,7 +13137,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     let Some(wire) = crate::brush_3d::ink_wire(&st, sketch, id) else { continue };
                     let Some(diameter) = wire.ink_diameter else { continue };
                     let width = crate::brush_3d::render_width(&proj, diameter, 0.0) * ppp;
-                    feedback.ink_path(wire.pts.iter().map(|&point| solidcraft_engine::doc::apply_point(&transform, point).to_f32()), color, width);
+                    feedback.ink_path(
+                        wire.pts
+                            .iter()
+                            .map(|&point| solidcraft_viewport_gpu::view::at_origin(origin, solidcraft_engine::doc::apply_point(&transform, point))),
+                        color,
+                        width,
+                    );
                 }
             }
         }
@@ -12936,7 +13163,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
             });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
-                feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
+                feedback.line(
+                    solidcraft_viewport_gpu::view::at_origin(origin, a),
+                    solidcraft_viewport_gpu::view::at_origin(origin, b),
+                    sel_edge,
+                    3.5,
+                    true,
+                );
             }
         }
     }
@@ -12955,7 +13188,13 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
             });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
-                feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, 3.0, true);
+                feedback.line(
+                    solidcraft_viewport_gpu::view::at_origin(origin, a),
+                    solidcraft_viewport_gpu::view::at_origin(origin, b),
+                    hover_edge_col,
+                    3.0,
+                    true,
+                );
             }
         }
     }
@@ -13102,7 +13341,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                             Some((f, feedback.color(lift(look_color(look)))))
                         })
                         .collect();
-                    mesh_faces(&lit, keeps, |f, p, n| feedback.tri(p, n, slots.get(&f).copied().unwrap_or(fallback)));
+                    mesh_faces(&lit, origin, keeps, |f, p, n| feedback.tri(p, n, slots.get(&f).copied().unwrap_or(fallback)));
                 } else {
                     mesh_tris(&mut feedback, &lit, hover_col, true, keeps);
                 }
@@ -13211,7 +13450,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                         Some(slots) => {
                             for &f in patch.iter().filter(|f| !face_selected(**f)) {
                                 let slot = slots.face(f);
-                                mesh_faces(&lit, |t| t as usize == f, |_, p, n| feedback.hover_face_tri(p, n, slot));
+                                mesh_faces(&lit, origin, |t| t as usize == f, |_, p, n| feedback.hover_face_tri(p, n, slot));
                             }
                         }
                         None => {
@@ -13662,6 +13901,7 @@ impl ViewportState {
     /// and behind the start page no design is drawn: it stayed in memory.
     pub(crate) fn forget_design(&mut self) {
         ViewScenes::default().swap(self);
+        self.render_origin = Vec3::ZERO;
         self.lod_patch = None;
         self.pick_bounds = Default::default();
         self.body_tree = Default::default();
@@ -13724,6 +13964,32 @@ impl ViewportState {
     }
 }
 
+pub(crate) fn render_origin(app: &SolveApp) -> Vec3 {
+    app.viewport.render_origin
+}
+
+fn sync_render_origin(app: &mut SolveApp, cam: &Camera) {
+    let next = solidcraft_viewport::render_origin(app.viewport.render_origin, cam);
+    if solidcraft_viewport_gpu::view::origin_bits(next) != solidcraft_viewport_gpu::view::origin_bits(app.viewport.render_origin) {
+        app.viewport.render_origin = next;
+        if let Ok(mut b) = app.viewport.blocks.lock() {
+            b.clear();
+        }
+        if let Ok(mut h) = app.viewport.hl_blocks.lock() {
+            h.clear();
+        }
+        if let Ok(mut h) = app.viewport.hover_block.lock() {
+            *h = None;
+        }
+        if let Ok(mut s) = app.viewport.shadow.lock() {
+            *s = None;
+        }
+        app.viewport.drag = None;
+        app.viewport.hl_key = 0;
+        app.viewport.sketch_key = 0;
+    }
+}
+
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A sketch tool belongs to its editing view, including when that view is a card or hidden.
     let sketch = app.session.active_sketch;
@@ -13753,6 +14019,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let rect = ui.max_rect();
     app.viewport.rect = Some(rect);
     crate::ui_kit::set_viewport_half_height(ui.ctx(), app.cam.half_height());
+    let cam = app.cam;
+    sync_render_origin(app, &cam);
     // Before anything reads the world shown: a joint drag drawn by moving its bodies shows the one
     // it began on. A component's Move triad draws no layer of its own meanwhile.
     joint_motions::follow(app);
@@ -14091,7 +14359,21 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // outline mask for the final view, even with supersampling and AO disabled.
     let ppp = ui.ctx().pixels_per_point();
     let size_px = [paint.width() * ppp, paint.height() * ppp];
-    let paint_vp = framed_in_paint(&proj.vp, rect, paint);
+    sync_render_origin(app, &proj.cam);
+    let origin = render_origin(app);
+    let render_cam = proj.cam.shifted(origin);
+    let render_vp = {
+        let aspect = proj.rect.width() as f64 / proj.rect.height().max(1.0) as f64;
+        let bounds = scene_bounds(app);
+        let shifted = if origin == Vec3::ZERO || bounds.is_empty() {
+            bounds
+        } else {
+            solidcraft_engine::geom::Aabb3 { min: bounds.min - origin, max: bounds.max - origin }
+        };
+        let seen = solidcraft_engine::render::view_bounds(&shifted);
+        if app.viewport.rounded_depth { render_cam.view_proj_bounds_rounded(aspect, &seen) } else { render_cam.view_proj_bounds(aspect, &seen) }
+    };
+    let paint_vp = framed_in_paint(&render_vp, rect, paint);
     let occlusion = app.viewport.gpu.is_some() && !view_settled(app, ui.ctx(), paint_vp.to_f32(), size_px);
     // A drag drawn as a layer keeps the refinements it began with.
     if !layered {
@@ -14116,7 +14398,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.preview.layer_not_drawn();
             drag_layer::scenes(app)
         } else {
-            app.preview.moving_layer()
+            app.preview.moving_layer_at(origin)
         };
         if !layered && (key != app.viewport.key || patch_pending(app)) {
             // A camera move changes only how the bodies' edges are simplified: their blocks are
@@ -14176,7 +14458,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             pv_key: app.preview.key,
             pv_slot: app.preview.slot.clone(),
             pv_hide: app.preview.rolled_back,
-            preview_bounds: (app.preview.active && !app.preview.rolled_back).then_some(solidcraft_engine::render::view_bounds(&app.preview.bounds)),
+            preview_bounds: (app.preview.active && !app.preview.rolled_back).then_some(solidcraft_engine::render::view_bounds(&{
+                let b = app.preview.bounds;
+                if origin == Vec3::ZERO || b.is_empty() { b } else { solidcraft_engine::geom::Aabb3 { min: b.min - origin, max: b.max - origin } }
+            })),
             clip,
             clip_hatch,
             cap: {
@@ -14185,7 +14470,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             },
             view_proj: paint_vp.to_f32(),
             turned_depth: Some(paint_vp.turned_depth_f32()),
-            back: proj.cam.back().to_f32(),
+            back: render_cam.back().to_f32(),
             size_px,
             images,
             clouds: crate::point_clouds::gpu_clouds(app, ui.ctx()),
@@ -14195,8 +14480,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             outline: matches!(app.ui.visual_style, 0 | 3),
             ao_radius,
             eye: {
-                let e = proj.cam.eye().to_f32();
-                [e[0], e[1], e[2], if proj.cam.fov > 0.0 { 1.0 } else { 0.0 }]
+                let e = render_cam.eye().to_f32();
+                [e[0], e[1], e[2], if render_cam.fov > 0.0 { 1.0 } else { 0.0 }]
             },
             // Whole-body highlights redraw the model's own plan triangles: the hover lifts each
             // body's colour the same amount `mesh_tris` used to, and a selection replaces it.
@@ -23355,6 +23640,7 @@ mod tests {
             running_on: Default::default(),
             values: None,
             triangle_edge: None,
+            origin: Vec3::ZERO,
         };
         let lines = |d: &BodyDraw| {
             let block = build_block(std::slice::from_ref(d), true, &|d, out| d.build(out, true, true, false, false));
@@ -23448,6 +23734,7 @@ mod tests {
             running_on: Default::default(),
             values: None,
             triangle_edge: None,
+            origin: Vec3::ZERO,
         };
         let build = |d: &BodyDraw, out: &mut crate::gpu::BlockBuilder| d.build(out, true, false, false, false);
         let all = 0..u32::try_from(3 * mesh.triangles.len()).unwrap();

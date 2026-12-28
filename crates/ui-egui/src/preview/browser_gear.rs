@@ -26,6 +26,8 @@ struct Input<D> {
 pub struct BrowserGearPreview {
     palette: Vec<[u8; 4]>,
     buffers: [Vec<u8>; 8],
+    #[serde(default)]
+    origin: Vec3,
     replaced: Vec<String>,
     outlines: Vec<Outline>,
     bounds: Aabb3,
@@ -115,6 +117,7 @@ impl BrowserGearPreview {
         Ok(Self {
             palette: scene.palette.entries().to_vec(),
             buffers: [scene.tris, scene.open_tris, scene.trans, scene.glass, scene.cut_glass, scene.lines, scene.ghost, scene.xray],
+            origin: scene.origin,
             replaced: built.replaced,
             outlines: built
                 .outlines
@@ -153,6 +156,7 @@ impl BrowserGearPreview {
             lines,
             ghost,
             xray,
+            origin: self.origin,
             ..GpuScene::default()
         };
         built.replaced = self.replaced;

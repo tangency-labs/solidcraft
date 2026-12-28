@@ -66,6 +66,7 @@ pub(super) fn whole_scene_built(app: &mut SolveApp) {
 fn layer_base(app: &SolveApp, world: &Arc<ModelState>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     super::base_scene_key(app, world).hash(&mut h);
+    solidcraft_viewport_gpu::view::origin_bits(super::render_origin(app)).hash(&mut h);
     app.session.colored_components.hash(&mut h);
     app.session.surface_types.hash(&mut h);
     h.finish()
@@ -93,7 +94,8 @@ pub(super) fn holds_pointer(app: &SolveApp, layered: bool, manipulator_dragging:
     ((layered && manipulator_dragging) || move_layer) && !app.preferences.move_drag_highlights
 }
 
-fn transform(delta: &Mat) -> [[f32; 4]; 4] {
+fn transform(delta: &Mat, origin: cad_values::Vec3) -> [[f32; 4]; 4] {
+    let delta = solidcraft_viewport::shift_affine(*delta, origin);
     std::array::from_fn(|c| std::array::from_fn(|r| delta[c][r] as f32))
 }
 
@@ -285,7 +287,11 @@ pub(super) fn scenes(app: &mut SolveApp) -> Option<MovingLayer> {
         }
         app.viewport.key = key;
     }
-    let moving = MovingLayer { key: app.viewport.moving_key, slot: app.viewport.moving_slot.clone(), transform: transform(&layer.delta) };
+    let moving = MovingLayer {
+        key: app.viewport.moving_key,
+        slot: app.viewport.moving_slot.clone(),
+        transform: transform(&layer.delta, super::render_origin(app)),
+    };
     app.viewport.drag = Some(layer);
     Some(moving)
 }

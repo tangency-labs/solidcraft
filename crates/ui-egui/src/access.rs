@@ -9,15 +9,16 @@ use crate::SolveApp;
 use crate::gpu::AccessMap;
 
 thread_local! {
-    /// The last map, by (model revision, direction).
-    static CACHE: RefCell<Option<((u64, [u64; 3]), AccessMap)>> = const { RefCell::new(None) };
+    /// The last map, by (model revision, direction, render origin).
+    static CACHE: RefCell<Option<((u64, [u64; 3], [u64; 3]), AccessMap)>> = const { RefCell::new(None) };
     static VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The depth map for the active Accessibility Analysis, if any.
 pub fn map(app: &SolveApp) -> Option<AccessMap> {
     let Some(SurfaceAnalysis::Access { dir }) = app.session.analysis else { return None };
-    let key = (app.session.revision, [dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits()]);
+    let origin = crate::viewport::render_origin(app);
+    let key = (app.session.revision, [dir.x.to_bits(), dir.y.to_bits(), dir.z.to_bits()], solidcraft_viewport_gpu::view::origin_bits(origin));
     if let Some(m) = CACHE.with(|c| c.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, m)| m.clone())) {
         return Some(m);
     }
@@ -28,7 +29,7 @@ pub fn map(app: &SolveApp) -> Option<AccessMap> {
         v.set(v.get() + 1);
         v.get()
     });
-    let m = AccessMap::build(&meshes.iter().map(|m| m.as_ref()).collect::<Vec<_>>(), dir, version)?;
+    let m = AccessMap::build(&meshes.iter().map(|m| m.as_ref()).collect::<Vec<_>>(), dir, version, origin)?;
     CACHE.with(|c| *c.borrow_mut() = Some((key, m.clone())));
     Some(m)
 }

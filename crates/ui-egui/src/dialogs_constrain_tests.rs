@@ -22,6 +22,7 @@ const COLORS: crate::preview::Colors = crate::preview::Colors {
     style: 0,
     wire_edge: [0, 0, 0, 255],
     hidden_edge: [0, 0, 0, 255],
+    origin: Vec3::ZERO,
 };
 
 /// A grounded plate (100 x 100 x 10, top at z 10) and a 20 mm block above it at (30, 40, 50).

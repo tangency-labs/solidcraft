@@ -398,7 +398,8 @@ fn drawn(app: &SolveApp) -> Option<&DragMotions> {
 /// not drawn by moving the bodies.
 pub(crate) fn motions(app: &SolveApp) -> Motions {
     let Some(l) = drawn(app) else { return Motions::default() };
-    let rows: Vec<MotionRows> = l.carriers.iter().map(|c| rows(&c.delta)).collect();
+    let origin = super::render_origin(app);
+    let rows: Vec<MotionRows> = l.carriers.iter().map(|c| rows(&c.delta, origin)).collect();
     Motions::new(l.bodies.iter().filter_map(|b| Some((b.slot, *rows.get(b.carrier)?))))
 }
 
@@ -407,6 +408,7 @@ pub(crate) fn motions(app: &SolveApp) -> Motions {
 pub(crate) fn key(app: &SolveApp) -> u64 {
     let Some(l) = drawn(app) else { return 0 };
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    solidcraft_viewport_gpu::view::origin_bits(super::render_origin(app)).hash(&mut h);
     for c in &l.carriers {
         c.delta.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
     }
@@ -441,7 +443,8 @@ pub(crate) fn bodies_bounds(app: &SolveApp) -> Option<Aabb3> {
     Some(b)
 }
 
-/// `m` as the motion table takes a move: its three rows, single precision.
-fn rows(m: &Mat) -> MotionRows {
+/// `m` as the motion table takes a move: its three rows, shifted by `origin` in `f64` first.
+fn rows(m: &Mat, origin: cad_values::Vec3) -> MotionRows {
+    let m = solidcraft_viewport::shift_affine(*m, origin);
     std::array::from_fn(|r| std::array::from_fn(|c| m[c][r] as f32))
 }

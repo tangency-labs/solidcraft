@@ -30,8 +30,8 @@ pub struct ContextMesh {
     pub key: u64,
     /// Shared vertices and triangle indices in the mesh's own frame, built once per unique mesh.
     pub tris: Arc<SharedTris>,
-    /// Each body's transform into the part's frame (3 × 4 row-major, as [`InstancedMesh::place`] takes).
-    pub placements: Vec<[[f32; 4]; 3]>,
+    /// Each body's transform into the part's frame in `f64` (shifted by `sc.origin` in `draw_context`).
+    pub placements: Vec<Mat>,
 }
 
 /// The configuration row to restore when leaving an edit in place that switched rows on entry.
@@ -278,11 +278,6 @@ fn working(app: &SolveApp) -> bool {
         || app.design_properties.is_some()
 }
 
-/// Column-major affine matrix `m` as the 3 × 4 row-major placement [`InstancedMesh::place`] takes.
-fn mat_rows(m: &Mat) -> [[f32; 4]; 3] {
-    [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32])
-}
-
 /// Expand `bounds` by the 8 corners of `local` transformed by `m`.
 fn add_transformed_bounds(bounds: &mut Aabb3, local: &Aabb3, m: &Mat) {
     if local.is_empty() {
@@ -334,7 +329,7 @@ fn snapshot(session: &Session, component: u64, placement: &[u64]) -> Option<(usi
         if let Some(slot) = slot
             && let Some(group) = meshes.get_mut(slot)
         {
-            group.placements.push(mat_rows(&m));
+            group.placements.push(m);
         }
     }
     Some((bodies, meshes, bounds))
@@ -1205,8 +1200,10 @@ pub(crate) fn draw_context(app: &SolveApp, sc: &mut GpuScene) {
             closed: false,
             edges: None,
         };
-        for rows in &group.placements {
-            inst.place(*rows, col);
+        for m in &group.placements {
+            let m = solidcraft_viewport::shift_placement(*m, sc.origin);
+            let rows = [0, 1, 2].map(|r| [m[0][r] as f32, m[1][r] as f32, m[2][r] as f32, m[3][r] as f32]);
+            inst.place(rows, col);
         }
         sc.instanced.push(inst);
     }

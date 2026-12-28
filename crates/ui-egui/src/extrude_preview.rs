@@ -109,7 +109,8 @@ impl StraightPreview {
             self.cached = prepare(app, inputs);
         }
         let cache = self.cached.as_ref()?;
-        let mut scene = GpuScene::default();
+        let mut scene = GpuScene { origin: colors.origin, ..Default::default() };
+        let rebase = |scene: &GpuScene, p: Vec3| solidcraft_viewport_gpu::view::at_origin(scene.origin, p);
         let mut bounds = cache.bounds;
         let (color, cut_edge) = if operation == "cut" {
             (colors.removed, [colors.removed[0], colors.removed[1], colors.removed[2], 255])
@@ -127,9 +128,9 @@ impl StraightPreview {
             }
             for point in points {
                 if matches!(operation, "cut" | "intersect") {
-                    scene.xray_tri(point.to_f32(), normal.to_f32(), color);
+                    scene.xray_tri(rebase(scene, point), normal.to_f32(), color);
                 } else {
-                    scene.tri(point.to_f32(), normal.to_f32(), color);
+                    scene.tri(rebase(scene, point), normal.to_f32(), color);
                 }
             }
         };
@@ -148,15 +149,15 @@ impl StraightPreview {
                 for (points, normals) in [([a + low, b + low, b + high], [na, nb, nb]), ([a + low, b + high, a + high], [na, nb, na])] {
                     for (point, normal) in points.into_iter().zip(normals) {
                         if matches!(operation, "cut" | "intersect") {
-                            scene.xray_tri(point.to_f32(), normal.to_f32(), color);
+                            scene.xray_tri(rebase(&scene, point), normal.to_f32(), color);
                         } else {
-                            scene.tri(point.to_f32(), normal.to_f32(), color);
+                            scene.tri(rebase(&scene, point), normal.to_f32(), color);
                         }
                     }
                 }
                 let up = corner.then_some((a + low, a + high));
                 for (a, b) in [(a + low, b + low), (a + high, b + high)].into_iter().chain(up) {
-                    scene.line(a.to_f32(), b.to_f32(), edge_color, 1.3, operation != "join");
+                    scene.line(rebase(&scene, a), rebase(&scene, b), edge_color, 1.3, operation != "join");
                 }
             }
         }

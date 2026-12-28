@@ -266,13 +266,14 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
 /// The visible canvases as GPU quads.
 pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
     forget_removed(app);
+    let origin = crate::viewport::render_origin(app);
     placed_canvases(app)
         .into_iter()
         .filter(|(c, _, _)| c.opacity > 0.0)
         .flat_map(|(c, corners, region)| {
             let Some((version, size, rgba)) = pixels(c) else { return Vec::new() };
-            let region = placed_cover(corners, &region);
-            let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
+            let region = placed_cover(corners, &region, origin);
+            let corners = corners.map(|p| solidcraft_viewport_gpu::view::at_origin(origin, p));
             let image = GpuImage {
                 id: gpu_key(c.id),
                 version,
@@ -348,8 +349,9 @@ fn picture_point(bl: Vec3, br: Vec3, tl: Vec3) -> impl Fn(f64, f64) -> [f64; 3] 
     move |s, t| solidcraft_kernel::affine::parallelogram_point(corner, u, v, s, t)
 }
 
-/// A cover's triangles placed on a picture with these corners, each corner `[x, y, z, s, t]`.
-fn placed_cover(corners: [Vec3; 4], cover: &Cover) -> Option<Arc<Vec<[[f32; 5]; 3]>>> {
+/// A cover's triangles placed on a picture with these corners, shifted by `-origin` in `f64`
+/// before narrowing to `f32`, each corner `[x, y, z, s, t]`.
+fn placed_cover(corners: [Vec3; 4], cover: &Cover, origin: Vec3) -> Option<Arc<Vec<[[f32; 5]; 3]>>> {
     let [bl, br, _, tl] = corners;
     let at = picture_point(bl, br, tl);
     let tris = cover.as_deref()?;
@@ -358,7 +360,8 @@ fn placed_cover(corners: [Vec3; 4], cover: &Cover) -> Option<Arc<Vec<[[f32; 5]; 
             .map(|tri| {
                 tri.map(|[s, t]| {
                     let [x, y, z] = at(f64::from(s), f64::from(t));
-                    [x as f32, y as f32, z as f32, s, t]
+                    let [qx, qy, qz] = solidcraft_viewport_gpu::view::at_origin(origin, Vec3::new(x, y, z));
+                    [qx, qy, qz, s, t]
                 })
             })
             .collect(),
@@ -918,5 +921,21 @@ mod codec_tests {
 
         h.app.run("browser.unisolate", json!({})).unwrap();
         assert!(near(&centers_x(&h.app), &[5.0, 35.0]));
+    }
+
+    #[test]
+    fn placed_cover_rebases_region_vertices_and_keeps_uvs() {
+        let origin = super::Vec3::new(100_000.0, -200_000.0, 50_000.0);
+        let corners = [
+            origin + super::Vec3::new(0.125, 0.0, 0.0),
+            origin + super::Vec3::new(1.125, 0.0, 0.0),
+            origin + super::Vec3::new(1.125, 1.0, 0.0),
+            origin + super::Vec3::new(0.125, 1.0, 0.0),
+        ];
+        let cover: super::Cover = Some(std::sync::Arc::new(vec![[[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]]]));
+        let region = super::placed_cover(corners, &cover, origin).unwrap();
+        assert_eq!(region[0][0], [0.125, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(region[0][1], [1.125, 0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(region[0][2], [0.625, 1.0, 0.0, 0.5, 1.0]);
     }
 }

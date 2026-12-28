@@ -1709,10 +1709,12 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
         p.y.to_bits().hash(&mut hash);
         p.z.to_bits().hash(&mut hash);
     }
+    let origin = crate::viewport::render_origin(app);
+    solidcraft_viewport_gpu::view::origin_bits(origin).hash(&mut hash);
     let key = hash.finish();
     if app.preview.key != key || !app.preview.active {
         let (scene, bounds) = {
-            let mut scene = GpuScene::default();
+            let mut scene = GpuScene { origin, ..Default::default() };
             let mut bounds = solidcraft_engine::geom::Aabb3::EMPTY;
             let edge_color = scene.color(tokens.body_edge.to_array());
             let ghost_color = scene.color(tokens.text_dim.to_array());
@@ -1720,7 +1722,13 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                 for (i, curve) in mesh.edges.iter().enumerate() {
                     if mesh.edge_visible(i) {
                         for pair in curve.windows(2) {
-                            scene.line(pair[0].to_f32(), pair[1].to_f32(), ghost_color, 1.0, false);
+                            scene.line(
+                                solidcraft_viewport_gpu::view::at_origin(origin, pair[0]),
+                                solidcraft_viewport_gpu::view::at_origin(origin, pair[1]),
+                                ghost_color,
+                                1.0,
+                                false,
+                            );
                         }
                     }
                 }
@@ -1732,7 +1740,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                 for triangle in entry.mesh.triangle_indices() {
                     for &id in triangle {
                         if let (Some(p), Some(n)) = (entry.mesh.positions.get(id as usize), entry.mesh.normals.get(id as usize)) {
-                            scene.tri(p.to_f32(), n.to_f32(), color);
+                            scene.tri(solidcraft_viewport_gpu::view::at_origin(origin, *p), n.to_f32(), color);
                             bounds.add(*p);
                         }
                     }
@@ -1740,7 +1748,13 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                 for (i, curve) in entry.mesh.edges.iter().enumerate() {
                     if entry.mesh.edge_visible(i) {
                         for pair in curve.windows(2) {
-                            line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0);
+                            line_on_faces(
+                                &mut scene,
+                                solidcraft_viewport_gpu::view::at_origin(origin, pair[0]),
+                                solidcraft_viewport_gpu::view::at_origin(origin, pair[1]),
+                                edge_color,
+                                1.0,
+                            );
                         }
                     }
                 }
@@ -1752,7 +1766,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for triangle in entry.mesh.triangle_indices() {
                         for &id in triangle {
                             if let (Some(p), Some(n)) = (entry.mesh.positions.get(id as usize), entry.mesh.normals.get(id as usize)) {
-                                scene.tri(p.to_f32(), n.to_f32(), color);
+                                scene.tri(solidcraft_viewport_gpu::view::at_origin(origin, *p), n.to_f32(), color);
                                 bounds.add(*p);
                             }
                         }
@@ -1760,7 +1774,13 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for (i, curve) in entry.mesh.edges.iter().enumerate() {
                         if entry.mesh.edge_visible(i) {
                             for pair in curve.windows(2) {
-                                line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0);
+                                line_on_faces(
+                                    &mut scene,
+                                    solidcraft_viewport_gpu::view::at_origin(origin, pair[0]),
+                                    solidcraft_viewport_gpu::view::at_origin(origin, pair[1]),
+                                    edge_color,
+                                    1.0,
+                                );
                             }
                         }
                     }
@@ -1786,7 +1806,7 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     let c = tint(root).unwrap_or(color);
                     for &i in triangle {
                         if let (Some(p), Some(n)) = (mesh.positions.get(i as usize), mesh.normals.get(i as usize)) {
-                            scene.tri(p.to_f32(), n.to_f32(), c);
+                            scene.tri(solidcraft_viewport_gpu::view::at_origin(origin, *p), n.to_f32(), c);
                             bounds.add(*p);
                         }
                     }
@@ -1797,14 +1817,26 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for (i, curve) in mesh.edges.iter().enumerate() {
                         if !mesh.seams.get(i).copied().unwrap_or(false) {
                             for pair in curve.windows(2) {
-                                line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4);
+                                line_on_faces(
+                                    &mut scene,
+                                    solidcraft_viewport_gpu::view::at_origin(origin, pair[0]),
+                                    solidcraft_viewport_gpu::view::at_origin(origin, pair[1]),
+                                    edge_color,
+                                    1.4,
+                                );
                             }
                         }
                     }
                 } else {
                     for (_, curve) in ghost.map_or(&form.surface.boundaries, |p| &p.boundaries) {
                         for pair in curve.windows(2) {
-                            line_on_faces(&mut scene, pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.4);
+                            line_on_faces(
+                                &mut scene,
+                                solidcraft_viewport_gpu::view::at_origin(origin, pair[0]),
+                                solidcraft_viewport_gpu::view::at_origin(origin, pair[1]),
+                                edge_color,
+                                1.4,
+                            );
                         }
                     }
                 }
@@ -1813,7 +1845,13 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     for t in wire_mesh.triangle_indices() {
                         for [a, b] in [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]] {
                             if let (Some(a), Some(b)) = (wire_mesh.positions.get(a as usize), wire_mesh.positions.get(b as usize)) {
-                                line_on_faces(&mut scene, a.to_f32(), b.to_f32(), edge_color, 0.6);
+                                line_on_faces(
+                                    &mut scene,
+                                    solidcraft_viewport_gpu::view::at_origin(origin, *a),
+                                    solidcraft_viewport_gpu::view::at_origin(origin, *b),
+                                    edge_color,
+                                    0.6,
+                                );
                             }
                         }
                     }
@@ -1873,6 +1911,7 @@ pub(crate) fn light_faces(app: &SolveApp, scene: &mut GpuScene) {
     let mesh = drawn_mesh(app, form, cage.as_deref());
     crate::viewport::mesh_faces(
         mesh,
+        scene.origin,
         |face| tint(face as usize).is_some(),
         |face, p, n| {
             if let Some(c) = tint(face) {
