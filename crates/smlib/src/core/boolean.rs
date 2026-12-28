@@ -59,6 +59,11 @@ pub(crate) fn refuting_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&
     call::ops_on("classify_points", &operands(&[a, b]), || ops::refuting_point(a, b, operation(op), result, points, reach))
 }
 
+/// Whether every one of `points` shows that `result` is `a` op `b` there ([`ops::right_at_every_point`]).
+pub(crate) fn right_at_every_point(a: &Body, b: &Body, op: BooleanOp, result: Option<&Body>, points: &[[f64; 3]]) -> Result<bool> {
+    call::ops_on("classify_points", &operands(&[a, b]), || ops::right_at_every_point(a, b, operation(op), result, points))
+}
+
 /// The union of `a` and `b` after [`ops::boolean`] refused it with `refused`: after a leak
 /// [`ops::union_after_leak`], which repeats the union just tried only where it placed a face by its
 /// own rule (#41550, #42255), else [`ops::union_copies`].
