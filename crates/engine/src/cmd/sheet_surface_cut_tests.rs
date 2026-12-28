@@ -4278,8 +4278,8 @@ fn a_cut_leaves_a_bend_standing_at_a_torn_relief() {
         for (t, radius) in [(1.0, 0.05), (1.0, 0.12), (1.0, 0.5), (1.0, 1.0), (1.0, 1.5), (2.0, 2.0)] {
             let half = (angle / 2.0).to_radians();
             // From the plate's edge to the bend, and from the flange's virtual corner to it.
-            let back = (radius + t) * half.tan();
-            let ring = half * ((radius + t).powi(2) - radius * radius);
+            let back = (radius + t) * half.det_tan();
+            let ring = half * t * (2.0 * radius + t);
             // The second cut: through the end of the flange too, or through the plate alone.
             for (x, flange) in [(75.5, true), (77.0, false)] {
                 let what = format!("{angle} degrees, {t} thick, radius {radius}, from x = {x}");
