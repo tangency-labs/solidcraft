@@ -19,7 +19,8 @@
 //! edge's curve is intersected with the face, and a point inside the face (classified on the face,
 //! not on its edges or vertices), away from the edge's ends, where the curve crosses the surface
 //! at more than [`MIN_CROSSING_ANGLE_DEG`], is a crossing. A crossing curve that closes inside
-//! both faces without reaching an edge is not found.
+//! both faces without reaching an edge is not found. [`first_crossing_of_any_face`] is the same test
+//! of a sheet's faces, which bound no solid region.
 //!
 //! An edge never meets the faces that hold it, so faces that share an edge are not paired over
 //! it, and touching is never a crossing: an edge end on a face (a pinch or a T-junction), an edge
@@ -188,13 +189,27 @@ pub(crate) fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3
 /// A cancellation; those of reading the topology and of copying the body. A curve/surface solve
 /// or a classification that fails is no crossing.
 pub fn first_crossing(k: &Kernel, b: &Brep) -> Result<Option<Crossing>> {
-    let faces = solid_faces(b)?;
+    crossing_among(k, b, &solid_faces(b)?)
+}
+
+/// [`first_crossing`] of every face of `b`, those of a sheet too, which bound no solid and which
+/// [`first_crossing`] leaves out: whether a sheet passes through itself.
+///
+/// # Errors
+///
+/// As [`first_crossing`].
+pub fn first_crossing_of_any_face(k: &Kernel, b: &Brep) -> Result<Option<Crossing>> {
+    crossing_among(k, b, b.face_list())
+}
+
+/// The first edge of one of `faces` that runs through the inside of another of them.
+fn crossing_among(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Option<Crossing>> {
     if faces.len() < 2 {
         return Ok(None);
     }
     let mut facts: Vec<FaceFacts> = Vec::new();
     let mut edges: Vec<EdgeId> = Vec::new();
-    for &f in &faces {
+    for &f in faces {
         k.check_cancelled(OP)?;
         let bbox = face_box(k, b, f)?;
         let mut own = face_edges(b, f)?;
@@ -933,6 +948,67 @@ mod tests {
         let held = super::face_box(&k, &b, face).unwrap().expect("a box");
         for (i, c) in [0.5, 0.5, 1.0].into_iter().enumerate() {
             assert!(held.min_at(i) <= c && c <= held.max_at(i), "{held:?}");
+        }
+    }
+
+    /// A sheet of two squares that cross, one lying at z = 0, 1 wide, one standing across it at
+    /// x = 0.5 from y = 0.25 to 0.75 and z = -0.5 to 0.5: the standing one's upright sides run
+    /// through the lying one. They bound no solid, so only the test of any face finds it; with the
+    /// standing one lifted to start at z = 0.5 there is nothing to find.
+    #[test]
+    fn a_sheet_that_crosses_itself_is_found_among_any_faces_only() {
+        use super::first_crossing_of_any_face;
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        let lying = [
+            [(0.0, 0.0, 0.0), (0.0, 1.0, 0.0)],
+            [(1.0, 0.0, 0.0), (1.0, 1.0, 0.0)],
+        ];
+        let standing = |z: f64| {
+            [
+                [(0.5, 0.25, z), (0.5, 0.25, z + 1.0)],
+                [(0.5, 0.75, z), (0.5, 0.75, z + 1.0)],
+            ]
+        };
+        for (foot, crosses) in [(-0.5, true), (0.5, false)] {
+            let mut k = Kernel::default();
+            let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            for corners in [lying, standing(foot)] {
+                let net = corners
+                    .map(|row| row.map(|(x, y, z)| CPoint::new(x, y, z, 1.0)).to_vec())
+                    .to_vec();
+                let knots = vec![0.0, 0.0, 1.0, 1.0];
+                let net = NlSurface::new(net, 1, 1, knots.clone(), knots).unwrap();
+                let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+                let mut state = ArenaNotifyState::new(&b);
+                let mut env = state.env(None);
+                let mut marks = Marks::default();
+                let keys = |f| arena_identity(CacheObject::Face(f));
+                let mut fenv = FaceBuildEnv {
+                    env: &mut env,
+                    marks: &mut marks,
+                    this_face: &keys,
+                };
+                let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+                create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv)
+                    .unwrap();
+            }
+            assert_eq!(b.face_list().len(), 2);
+            assert_eq!(first_crossing(&k, &b).unwrap(), None);
+            let found = first_crossing_of_any_face(&k, &b).unwrap();
+            assert_eq!(found.is_some(), crosses, "{found:?}");
+            if let Some(c) = found {
+                assert!((c.at.x - 0.5).abs() < 1e-6 && c.at.z.abs() < 1e-6, "{c:?}");
+            }
         }
     }
 
