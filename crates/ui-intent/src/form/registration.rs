@@ -223,6 +223,7 @@ impl Visit {
                     Motion::Turn { angle, .. } => {
                         drivers.insert(angle, Unit::Radians);
                     }
+                    Motion::Surface(surface) => drivers.extend(surface.binding.coordinates.map(|id| (id, Unit::Millimetres))),
                     Motion::Translate { offsets, .. } => drivers.extend(offsets.map(|id| (id, Unit::Millimetres))),
                 }
             }

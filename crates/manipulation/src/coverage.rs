@@ -1,6 +1,6 @@
 //! Report declared semantic and direct routes independently of device tests.
 
-use solidcraft_ui_intent::manipulation::{ManipulationSet, Motion, PairEdit, VERSION};
+use solidcraft_ui_intent::manipulation::{ManipulationSet, Motion, PairEdit, supports_version};
 use solidcraft_ui_intent::{ActKind, Availability, HostCaps, InputSource, Node, NodeId, NodeKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +86,7 @@ pub fn report<'a>(
             Route::Unsupported(Reason::NoPairActions)
         } else if !caps.producible.contains(&ActKind::Activate) {
             Route::Unsupported(Reason::NoActivation)
-        } else if negotiated != Some(VERSION) || set.version != VERSION {
+        } else if !supports_version(negotiated, set.version) {
             Route::ExactOnly(Reason::Version)
         } else if !pointer {
             Route::ExactOnly(Reason::NoPointer)

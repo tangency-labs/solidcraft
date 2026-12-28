@@ -125,3 +125,58 @@ pub struct Placement {
     pub heading: Option<Heading>,
     pub span_mm: Option<f64>,
 }
+
+/// The support picker and coordinates that remain available in exact-only hosts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub support: NodeId,
+    pub coordinates: [NodeId; 3],
+    pub accept: NodeId,
+    pub cancel: NodeId,
+}
+
+impl Binding {
+    pub fn actions(&self, revision: u64) -> Result<[NodeId; 2], crate::IdError> {
+        let revision = revision.to_string();
+        Ok([self.accept.child(&revision)?, self.cancel.child(&revision)?])
+    }
+}
+
+/// One absolute location. The selector indexes the captured support list:
+/// zero is the recipe's support, followed by its declared transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Location {
+    pub support: u16,
+    pub point_mm: [f64; 3],
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Motion {
+    pub binding: Binding,
+    pub recipe: Recipe,
+    #[schemars(length(max = 255))]
+    pub transitions: Vec<Support>,
+}
+
+impl Motion {
+    pub fn support(&self, index: u16) -> Option<&Support> {
+        match index {
+            0 => Some(&self.recipe.support),
+            index => self.transitions.get(usize::from(index) - 1),
+        }
+    }
+
+    pub fn accepts(&self, location: Location) -> bool {
+        self.support(location.support).is_some() && location.point_mm.iter().all(|n| n.is_finite())
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let mut supports = std::collections::BTreeSet::new();
+        self.recipe.is_valid()
+            && self.transitions.len() <= 255
+            && std::iter::once(&self.recipe.support).chain(&self.transitions).all(|support| supports.insert((&support.occurrence, &support.face)))
+    }
+}

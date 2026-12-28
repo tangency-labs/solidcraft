@@ -528,6 +528,7 @@ mod conformance {
         let exact = ExactRoutes { set_at: true, canvas: &view, pairs: &[pair(START)], attempt_revision: 1 };
         let coverage = report(&set, &host.caps(), version, exact, |motion| match motion {
             Motion::Span { .. } | Motion::Turn { .. } | Motion::Translate { .. } => true,
+            Motion::Surface(_) => false,
         });
         let spatial = version == Some(VERSION) && !matches!(source, InputSource::Keyboard | InputSource::Agent);
         assert_eq!(coverage.all_direct(), spatial);
@@ -614,7 +615,7 @@ mod conformance {
         assert_eq!(host.pointer_precision, PointerPrecision::Coarse);
         let partial = report(&set, &host, Some(VERSION), exact, |motion| match motion {
             Motion::Span { .. } | Motion::Turn { .. } => true,
-            Motion::Translate { .. } => false,
+            Motion::Surface(_) | Motion::Translate { .. } => false,
         });
         assert!(!partial.all_direct());
         assert_eq!(partial.operations[2], (&id("fixture/plane"), Route::ExactOnly(Reason::MissingPresenter)));
@@ -823,6 +824,58 @@ mod surface_conformance {
         assert_eq!(resolve(&recipe, &evaluated, ray(5., 2.), heading, Some(7.)), Err(InvalidOperation));
         evaluated.attachment = next.attachment.as_ref().map(|id| (id, [2., 2., 4.]));
         assert_eq!(resolve(&next, &evaluated, ray(5., 2.), heading, Some(7.)), Err(Unavailable));
+    }
+
+    #[test]
+    fn support_transfer_keeps_one_candidate_across_ray_and_exact_hosts() {
+        use solidcraft_manipulation::surface::{Face, Scene};
+        use solidcraft_ui_intent::manipulation::surface::{Binding, Motion};
+
+        let mut recipe = recipe();
+        let attachment = id("sketch/corner");
+        let edge = [4., 2., 4.];
+        recipe.attachment = Some(attachment.clone());
+        let next = Support { face: id("box/right"), ..recipe.support.clone() };
+        let motion = Motion {
+            binding: Binding {
+                support: id("tool/support"),
+                coordinates: [id("tool/x"), id("tool/y"), id("tool/z")],
+                accept: id("tool/accept"),
+                cancel: id("tool/cancel"),
+            },
+            transitions: vec![next],
+            recipe,
+        };
+        let body = box_body();
+        let top = on_face(&body, [2., 2., 4.]);
+        let side = on_face(&body, [4., 2., 2.]);
+        let mut scene = Scene {
+            revision: motion.recipe.revision.clone(),
+            faces: vec![
+                Some(Face { support: motion.recipe.support.clone(), body: body.clone(), index: top }),
+                Some(Face { support: motion.transitions[0].clone(), body, index: side }),
+            ],
+            attachment: Some((attachment, edge)),
+            heading: Some(Heading::Index(1)),
+            span_mm: Some(7.),
+        };
+        let on_side = Sample::Ray { origin: [8., 2., 2.], direction: [-1., 0., 0.] };
+        let before = scene.location(&motion, ray(2., 2.), None).unwrap();
+        let after = scene.location(&motion, on_side, None).unwrap();
+        assert_eq!((before.support, after.support), (0, 1));
+        for (a, b) in before.point_mm.into_iter().zip(after.point_mm) {
+            close(a, b);
+        }
+        let exact = scene.location(&motion, Sample::Point(edge), Some(1)).unwrap();
+        assert_eq!(after, exact);
+        assert!(scene.location(&motion, Sample::Point(edge), Some(2)).is_err());
+        let (placement, tangent) = scene.placement(&motion, after, Some((edge, X))).unwrap();
+        assert_eq!(placement.normal, X);
+        for (a, b) in tangent.unwrap().into_iter().zip([0., 0., -1.]) {
+            close(a, b);
+        }
+        scene.revision.model += 1;
+        assert_eq!(scene.location(&motion, on_side, None), Err(InvalidOperation));
     }
 
     #[test]

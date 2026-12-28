@@ -84,6 +84,7 @@ impl Resolver {
             Ok(Field { binding: binding.clone(), start })
         };
         let constraint = match &op.motion {
+            Motion::Surface(_) => return Err(InvalidOperation),
             Motion::Span { length, direction } => {
                 let Candidate::Span(start) = initial else { return Err(InvalidOperation) };
                 let length = field(length, Unit::Millimetres, start)?;

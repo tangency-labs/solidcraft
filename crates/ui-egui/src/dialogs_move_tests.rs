@@ -5074,7 +5074,7 @@ mod exact_move_pairs {
                     let rotation = affine::rotation(centre, axis, std::f64::consts::FRAC_PI_2 * fraction).unwrap();
                     (affine::apply_point(&rotation, affine::translated_point(centre, side)), axis)
                 }
-                Motion::Span { .. } => panic!("expected a pair or ring"),
+                Motion::Surface(_) | Motion::Span { .. } => panic!("expected a pair or ring"),
             };
             match source {
                 InputSource::Hands => Sample::Point(point),

@@ -8,8 +8,10 @@ use crate::viewport::Proj;
 use cad_geom::{affine, det, vector};
 use cad_values::Vec3;
 use egui::{Id, Painter, Pos2, Stroke};
+use solidcraft_manipulation::surface::Scene;
 use solidcraft_manipulation::{Resolver, Sample, Snap, SpanMap};
 use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::manipulation::surface::Location;
 use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion, Operation, TurnDomain};
 use solidcraft_ui_intent::{CanvasKind, InstanceEpoch, IntentSink, Node, NodeId, NodeKind, PointerPrecision, ValueData};
 use solidcraft_ui_kit::manipulations::Mark;
@@ -30,6 +32,7 @@ impl Key {
 
 struct Target {
     key: Key,
+    surface: Option<Arc<Scene>>,
     set: Arc<ManipulationSet>,
     revision: u64,
     initial: Candidate,
@@ -65,6 +68,7 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3
         Some(egui::vec2(x as f32, y as f32))
     };
     match (&op.motion, initial) {
+        (Motion::Surface(_), Candidate::Surface(location)) => Some(Mark::Surface { pivot: screen(location.point_mm)?, color: t.manipulator }),
         (Motion::Span { direction: dir, .. }, Candidate::Span(n)) => {
             let u = affine::directed_unit(*dir)?;
             let pivot = screen(origin)?;
@@ -157,6 +161,14 @@ impl Index {
         };
         for op in &set.operations {
             let (initial, revision) = match &op.motion {
+                Motion::Surface(surface) => {
+                    if &surface.recipe.revision.instance != instance {
+                        return Err("wrong surface instance".into());
+                    }
+                    let [a, b, c] = &surface.binding.coordinates;
+                    let (x, revision) = field(a)?;
+                    (Candidate::Surface(Location { support: 0, point_mm: [x, field(b)?.0, field(c)?.0] }), revision)
+                }
                 Motion::Span { length, .. } => {
                     let (n, r) = field(length)?;
                     (Candidate::Span(n), r)
@@ -172,10 +184,27 @@ impl Index {
             };
             // The authored endpoint can be behind the eye while the
             // displayed endpoint (e.g. half of a total span) is visible.
-            let mark = project(&self.proj, op, initial, None);
+            let mark = if matches!(op.motion, Motion::Surface(_)) { None } else { project(&self.proj, op, initial, None) };
             let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
-            self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, span: None, turn: None, mark });
+            self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, surface: None, span: None, turn: None, mark });
         }
+        Ok(())
+    }
+
+    /// Install the model owner's evaluated support provider. No mark is
+    /// interactive until the exact geometry can be resolved.
+    pub fn surface(&mut self, key: &Key, scene: Arc<Scene>) -> Result<(), String> {
+        let target = self.targets.iter_mut().find(|t| t.key == *key).ok_or("missing target")?;
+        let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
+        let Motion::Surface(surface) = &op.motion else { return Err("expected surface") };
+        let Candidate::Surface(initial) = target.initial else { return Err("missing location") };
+        let current = scene.location(surface, Sample::Point(initial.point_mm), Some(initial.support)).map_err(|e| e.to_string())?;
+        if current.support != initial.support || !surface.accepts(current) {
+            return Err("invalid current support".into());
+        }
+        target.initial = Candidate::Surface(current);
+        target.surface = Some(scene);
+        target.mark = project(&self.proj, op, Candidate::Surface(current), None);
         Ok(())
     }
 
@@ -300,7 +329,10 @@ impl Index {
             }
             _ => sample(&self.proj, press.point),
         };
-        let resolver = Resolver::begin(&target.set, &key.operation, target.initial, grab).map_err(|e| e.to_string())?;
+        let resolver = match &target.surface {
+            Some(scene) => DragResolver::Surface { scene: Arc::clone(scene), offset: start - press.point },
+            None => DragResolver::Linear(Resolver::begin(&target.set, &key.operation, target.initial, grab).map_err(|e| e.to_string())?),
+        };
         let capture = Capture { id: serial, revision: target.revision };
         key.send(sink, Edit::Begin { operation: key.operation.clone(), capture })?;
         Ok(Drag {
@@ -335,6 +367,11 @@ fn sample(proj: &Proj, point: Pos2) -> Sample {
     Sample::Ray { origin: [o.x, o.y, o.z], direction: [d.x, d.y, d.z] }
 }
 
+enum DragResolver {
+    Linear(Resolver),
+    Surface { scene: Arc<Scene>, offset: egui::Vec2 },
+}
+
 /// Keep the projection, owner and resolver fixed until release. A dropped
 /// capture (tool teardown, lost contact, split closed) cancels the draft.
 #[must_use]
@@ -344,7 +381,7 @@ pub struct Drag {
     key: Key,
     sink: IntentSink,
     capture: Capture,
-    resolver: Resolver,
+    resolver: DragResolver,
     span: Option<Span>,
     zero: Option<[f64; 3]>,
     sequence: u64,
@@ -366,16 +403,29 @@ impl Drag {
     }
 
     fn belongs_to(&self, index: &Index) -> bool {
-        self.active && self.view == index.view && index.targets.iter().any(|t| t.key == self.key && t.mark.is_some())
+        self.active
+            && self.view == index.view
+            && index.targets.iter().any(|target| {
+                target.key == self.key
+                    && target.mark.is_some()
+                    && match (&self.resolver, &target.surface) {
+                        (DragResolver::Surface { scene, .. }, Some(current)) => scene.revision.model == current.revision.model,
+                        (DragResolver::Linear(_), None) => true,
+                        _ => false,
+                    }
+            })
     }
 
     fn resolve_sample(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, solidcraft_manipulation::ResolveError> {
+        let DragResolver::Linear(resolver) = &mut self.resolver else {
+            return Err(solidcraft_manipulation::ResolveError::InvalidOperation);
+        };
         if let Some(span) = &self.span {
-            self.resolver.resolve_endpoint(sample, span.map, snap, |end| (span.nearest)(end))
+            resolver.resolve_endpoint(sample, span.map, snap, |end| (span.nearest)(end))
         } else if self.zero.is_some() && matches!(self.operation.motion, Motion::Turn { domain: TurnDomain::Sweep, .. }) {
-            self.resolver.resolve_sweep(sample, snap)
+            resolver.resolve_sweep(sample, snap)
         } else {
-            self.resolver.resolve(sample, snap)
+            resolver.resolve(sample, snap)
         }
     }
 
@@ -392,17 +442,26 @@ impl Drag {
             }
             return Ok(self.last);
         }
-        let value = match hover.and_then(|app| self.woken(index, app, point)) {
-            Some(value) => value,
-            None => match self.resolve_sample(sample(&self.proj, point), snap) {
-                Ok(value) => value,
-                // On the axis there is no angle. Keep the last published
-                // value and capture, without creating an edit or sequence.
-                Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit && matches!(self.operation.motion, Motion::Turn { .. }) => {
-                    return Ok(self.last);
-                }
+        let value = if let (DragResolver::Surface { scene, offset }, Motion::Surface(surface)) = (&self.resolver, &self.operation.motion) {
+            match scene.location(surface, sample(&self.proj, point + *offset), None) {
+                Ok(location) if surface.accepts(location) => Candidate::Surface(location),
+                Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit => return Ok(self.last),
                 Err(error) => return Err(error.to_string()),
-            },
+                Ok(_) => return Err("invalid surface candidate".into()),
+            }
+        } else {
+            match hover.and_then(|app| self.woken(index, app, point)) {
+                Some(value) => value,
+                None => match self.resolve_sample(sample(&self.proj, point), snap) {
+                    Ok(value) => value,
+                    // On the axis there is no angle. Keep the last published
+                    // value and capture, without creating an edit or sequence.
+                    Err(solidcraft_manipulation::ResolveError::Unavailable) if !commit && matches!(self.operation.motion, Motion::Turn { .. }) => {
+                        return Ok(self.last);
+                    }
+                    Err(error) => return Err(error.to_string()),
+                },
+            }
         };
         let display = match (&self.span, value) {
             (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(n).ok_or("invalid span")?),

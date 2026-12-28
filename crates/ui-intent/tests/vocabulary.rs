@@ -210,13 +210,13 @@ fn manipulation_projection_replaces_only_unsupported_canvases_before_serializati
     let current = wrap("current", 1, fallback.clone());
     assert!(matches!(current.for_manipulation_version(Some(1)), std::borrow::Cow::Borrowed(_)));
     assert!(matches!(fallback.for_manipulation_version(None), std::borrow::Cow::Borrowed(_)));
-    for version in [None, Some(0), Some(2)] {
+    for version in [None, Some(0), Some(3)] {
         let wire = serde_json::to_string(&current.for_manipulation_version(version)).unwrap();
         assert_eq!(wire, serde_json::to_string(&projected_group("current", fallback.clone())).unwrap());
     }
 
     // A supported canvas can itself have a fallback containing a future payload.
-    let future = wrap("future", 2, fallback.clone());
+    let future = wrap("future", 3, fallback.clone());
     let projected = projected_group("future", fallback);
     assert_eq!(future.for_manipulation_version(Some(2)).as_ref(), &projected);
     let nested = node("chart", canvas(CanvasKind::Chart, future));
@@ -1334,4 +1334,93 @@ fn selection_dimensions_resolve_links_and_reject_ambiguous_or_stale_fields() {
     assert!(selection.collect(&other, &bindings, &fields, &[], reports.clone()).is_err());
     bindings[1].authority = Authority::Linked { driver: fields[0].id.clone() };
     assert!(selection.collect(&instance, &bindings, &fields, &[], reports).is_err());
+}
+
+#[test]
+fn surface_canvas_negotiates_and_edits_one_support_and_point() {
+    use manipulation::{Binding, Candidate, Capture, Datum, Edit, EditSession, Frame, ManipulationSet, Motion, Operation, SURFACE_VERSION, surface};
+    let epoch = InstanceEpoch { module: "tool".into(), instance: 1 };
+    let support = surface::Support { occurrence: id("model/block"), face: id("model/top") };
+    let other = surface::Support { face: id("model/side"), ..support.clone() };
+    let recipe = surface::Recipe {
+        version: surface::VERSION,
+        revision: surface::Revision { instance: epoch.clone(), draft: 3, model: 4 },
+        support: support.clone(),
+        attachment: None,
+        turn: None,
+        span: None,
+    };
+    let binding = surface::Binding {
+        support: id("tool/support"),
+        coordinates: [id("tool/x"), id("tool/y"), id("tool/z")],
+        accept: id("tool/accept"),
+        cancel: id("tool/cancel"),
+    };
+    let support_type = ValueType::Choice {
+        cardinality: Cardinality::One,
+        options: ["0", "1"].map(|id| ChoiceOption { id: id.into(), label: label(), icon: None, availability: Availability::Enabled }).to_vec(),
+    };
+    let mut fields = vec![node("tool/support", value(support_type, ValueData::Choice(vec!["0".into()])))];
+    fields.extend(["tool/x", "tool/y", "tool/z"].map(|path| node(path, value(ValueType::Length, ValueData::Length(0.)))));
+    for id in binding.actions(3).unwrap() {
+        fields.push(Node {
+            id,
+            kind: NodeKind::Action(Action { action: ActionRef::Ui(UiAction::ApplyPreset), availability: Availability::Enabled, ..action() }),
+            hints: Hints::default(),
+        });
+    }
+    let fallback = node("tool/fields", NodeKind::Group { purpose: GroupPurpose::Section, label: Some(label()), children: fields });
+    let op_id = id("tool/surface");
+    let operation = Operation {
+        id: op_id.clone(),
+        datum: Datum { reference: support.face.clone(), frame: Frame::Support(support.face), origin_mm: [0.; 3] },
+        motion: Motion::Surface(Box::new(surface::Motion { binding: binding.clone(), recipe, transitions: vec![other] })),
+    };
+    let set = ManipulationSet::new(binding.coordinates.clone().map(Binding::length).to_vec(), vec![operation]);
+    assert_eq!(set.version, SURFACE_VERSION);
+    let mut invalid = set.clone();
+    invalid.version = 1;
+    assert!(invalid.canvas(fallback.clone()).is_err());
+    let canvas = node("tool/canvas", set.canvas(fallback.clone()).unwrap());
+    assert_eq!(canvas.for_manipulation_version(Some(1)).as_ref(), &projected_group("tool/canvas", fallback));
+    assert_eq!(canvas.for_manipulation_version(Some(2)).as_ref(), &canvas);
+
+    let initial = surface::Location { support: 0, point_mm: [0.; 3] };
+    let expected = vec![
+        (binding.support.clone(), ValueData::Choice(vec!["1".into()])),
+        (binding.coordinates[0].clone(), ValueData::Length(5.)),
+        (binding.coordinates[1].clone(), ValueData::Length(0.)),
+        (binding.coordinates[2].clone(), ValueData::Length(0.)),
+    ];
+    let host = HostInstance(1);
+    let reduce = |draft: &mut Vec<(NodeId, ValueData)>, writes: &[(NodeId, ValueData)]| {
+        *draft = writes.to_vec();
+        Ok(())
+    };
+    let mut spatial = EditSession::new(epoch.clone(), &canvas, Vec::new()).unwrap();
+    let mut exact = EditSession::new(epoch.clone(), &canvas, Vec::new()).unwrap();
+    let capture = Capture { id: 1, revision: 3 };
+    let send = |edit: Edit| edit.intent(epoch.clone(), canvas.id.clone()).unwrap();
+    let begin = send(Edit::Begin { operation: op_id.clone(), capture });
+    spatial.handle(host, begin.clone(), reduce).unwrap();
+    let location = surface::Location { support: 1, point_mm: [5., 0., 0.] };
+    let update = send(Edit::Update { capture, sequence: 1, value: Candidate::Surface(location) });
+    spatial.handle(host, update.clone(), reduce).unwrap();
+    assert_eq!(spatial.draft(), &expected);
+    spatial.handle(host, send(Edit::Cancel { capture }), reduce).unwrap();
+    assert!(spatial.draft().is_empty());
+    assert!(spatial.handle(host, update, reduce).is_err());
+    let capture = Capture { id: 2, revision: spatial.revision() };
+    spatial.handle(host, send(Edit::Begin { operation: op_id.clone(), capture }), reduce).unwrap();
+    spatial.handle(host, send(Edit::Commit { capture, sequence: 1, value: Candidate::Surface(location) }), reduce).unwrap();
+
+    for (node, value) in expected.iter().take(2).cloned() {
+        let intent = Intent { node, instance: epoch.clone(), phase: Phase::Commit, act: Act::SetAt { revision: 3, value } };
+        exact.handle_surface(host, intent, &op_id, initial, reduce).unwrap();
+        assert!(exact.draft().is_empty());
+    }
+    let [accept, _] = binding.actions(3).unwrap();
+    exact.handle_surface(host, Intent { node: accept, instance: epoch, phase: Phase::Commit, act: Act::Activate }, &op_id, initial, reduce).unwrap();
+    assert_eq!(exact.draft(), spatial.draft());
+    assert_eq!(exact.draft(), &expected);
 }

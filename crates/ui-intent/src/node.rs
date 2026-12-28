@@ -73,12 +73,11 @@ impl Node {
     /// decode an unknown canvas kind. Keep the fallback's own IDs and hints.
     #[must_use]
     pub fn for_manipulation_version(&self, version: Option<u16>) -> Cow<'_, Self> {
-        let supported = version == Some(crate::manipulation::VERSION);
         let mut pending = vec![self];
         while let Some(node) = pending.pop() {
-            if node.needs_manipulation_fallback(supported) {
+            if node.needs_manipulation_fallback(version) {
                 let mut projected = self.clone();
-                projected.project_manipulations(supported);
+                projected.project_manipulations(version);
                 return Cow::Owned(projected);
             }
             pending.extend(node.children());
@@ -86,15 +85,19 @@ impl Node {
         Cow::Borrowed(self)
     }
 
-    fn needs_manipulation_fallback(&self, supported: bool) -> bool {
+    fn needs_manipulation_fallback(&self, version: Option<u16>) -> bool {
         let NodeKind::Canvas { kind: CanvasKind::ManipulationSet, data, .. } = &self.kind else { return false };
-        !supported || data.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(crate::manipulation::VERSION))
+        !data
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u16::try_from(v).ok())
+            .is_some_and(|payload| crate::manipulation::supports_version(version, payload))
     }
 
-    fn project_manipulations(&mut self, supported: bool) {
+    fn project_manipulations(&mut self, version: Option<u16>) {
         let mut pending = vec![self];
         while let Some(node) = pending.pop() {
-            if node.needs_manipulation_fallback(supported)
+            if node.needs_manipulation_fallback(version)
                 && let NodeKind::Canvas { fallback, .. } = std::mem::replace(&mut node.kind, NodeKind::Separator)
             {
                 // Preserve both the module root and targets of Attention, split

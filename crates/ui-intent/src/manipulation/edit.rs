@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Candidate {
+    Surface(super::surface::Location),
     Span(f64),
     Turn(f64),
     Translate([f64; 2]),
@@ -40,6 +41,7 @@ impl Edit {
         if let Self::Update { value, .. } | Self::Commit { value, .. } = &self {
             let finite = match value {
                 Candidate::Span(n) | Candidate::Turn(n) => n.is_finite(),
+                Candidate::Surface(location) => location.point_mm.iter().all(|n| n.is_finite()),
                 Candidate::Translate(pair) => pair.iter().all(|n| n.is_finite()),
             };
             if !finite {
@@ -96,6 +98,7 @@ fn wake() -> Outcome {
 enum Source {
     Pair { operation: NodeId, values: [Option<f64>; 2], edited: [bool; 2] },
     Spatial { operation: NodeId, capture: Capture, sequence: u64 },
+    Surface { operation: NodeId, location: super::surface::Location },
     Exact(NodeId),
 }
 
@@ -150,6 +153,12 @@ impl<D: Clone> EditSession<D> {
                 set.bindings.iter().any(|b| b.field == child.id && b.authority == Authority::Input).then_some(value.revision)
             })
             .ok_or("missing driver revision")?;
+        if set.operations.iter().any(|op| {
+            matches!(&op.motion, Motion::Surface(surface)
+            if surface.recipe.revision.instance != instance || surface.binding.support.first_segment() != instance.module)
+        }) {
+            return Err("inconsistent surface instance".into());
+        }
         if canvas.id.first_segment() != instance.module || set.bindings.iter().any(|b| b.field.first_segment() != instance.module) {
             return Err("inconsistent manipulation owner".into());
         }
@@ -289,6 +298,9 @@ impl<D: Clone> EditSession<D> {
                             (Motion::Translate { offsets: [a, b], .. }, Candidate::Translate([u, v])) => {
                                 vec![(a.clone(), ValueData::Length(u)), (b.clone(), ValueData::Length(v))]
                             }
+                            (Motion::Surface(surface), Candidate::Surface(location)) if surface.accepts(location) => {
+                                surface_writes(surface, location)
+                            }
                             _ => return self.reject_candidate(host, intent.phase, "wrong candidate type for operation".into()),
                         };
                         (Some(capture), writes)
@@ -307,7 +319,11 @@ impl<D: Clone> EditSession<D> {
                 if intent.phase == Phase::Cancel {
                     return self.disconnect(host).then(wake).ok_or_else(stale);
                 }
-                if !self.set.bindings.iter().any(|b| b.field == intent.node && b.authority == Authority::Input) {
+                if self.set.operations.iter().any(|op| {
+                    matches!(&op.motion, Motion::Surface(surface)
+                    if surface.binding.support == intent.node || surface.binding.coordinates.contains(&intent.node))
+                }) || !self.set.bindings.iter().any(|b| b.field == intent.node && b.authority == Authority::Input)
+                {
                     return Err(Rejection::Invalid);
                 }
                 if self.active.is_none() && self.revision < u64::MAX {
@@ -319,6 +335,83 @@ impl<D: Clone> EditSession<D> {
         };
 
         self.submit(host, capture, intent.phase, &writes, reduce)
+    }
+
+    /// Stage exact Surface fields together. The owner supplies the latest
+    /// accepted location and applies a complete support and point on submit.
+    pub fn handle_surface(
+        &mut self,
+        host: HostInstance,
+        intent: Intent,
+        operation: &NodeId,
+        current: super::surface::Location,
+        reduce: impl FnOnce(&mut D, &[(NodeId, ValueData)]) -> Result<(), String>,
+    ) -> Result<Outcome, Rejection> {
+        let stale = || Rejection::Stale(Box::new(intent.clone()));
+        if intent.instance != self.instance
+            || self.active.as_ref().is_some_and(|active| {
+                active.host != host || !matches!(&active.source, Source::Surface { operation: current, .. } if current == operation)
+            })
+        {
+            return Err(stale());
+        }
+        let Some(Motion::Surface(surface)) = self.set.operations.iter().find(|op| &op.id == operation).map(|op| &op.motion) else {
+            return Err(Rejection::Invalid);
+        };
+        let [accept, cancel] = surface.binding.actions(self.attempt_revision()).map_err(|_| Rejection::Invalid)?;
+        match (&intent.act, intent.phase) {
+            (Act::Activate, Phase::Commit) if intent.node == cancel => self.disconnect(host).then(wake).ok_or_else(stale),
+            (Act::Activate, Phase::Commit) if intent.node == accept => {
+                let Some(Active { source: Source::Surface { location, .. }, .. }) = &self.active else { return Err(stale()) };
+                let writes = surface_writes(surface, *location);
+                self.submit(host, None, Phase::Commit, &writes, reduce)
+            }
+            (Act::Activate, Phase::Commit) => Err(stale()),
+            (Act::SetAt { revision, value }, phase) if *revision == self.attempt_revision() => {
+                let coord = surface.binding.coordinates.iter().position(|id| id == &intent.node);
+                let support = surface.binding.support == intent.node;
+                if !support && coord.is_none() {
+                    return Err(Rejection::Invalid);
+                }
+                if phase == Phase::Cancel {
+                    return self.disconnect(host).then(wake).ok_or_else(stale);
+                }
+                let mut next = match &self.active {
+                    Some(Active { source: Source::Surface { location, .. }, .. }) => *location,
+                    _ if self.revision < u64::MAX => current,
+                    _ => return Err(stale()),
+                };
+                match (coord, value) {
+                    (Some(axis), ValueData::Length(mm)) if self.set.driver(&intent.node, Unit::Millimetres).is_some_and(|b| b.accepts(*mm)) => {
+                        next.point_mm[axis] = *mm
+                    }
+                    (None, ValueData::Choice(ids)) => {
+                        let [id] = ids.as_slice() else { return Err(Rejection::Invalid) };
+                        next.support = id.parse().map_err(|_| Rejection::Invalid)?;
+                        if id != &next.support.to_string() {
+                            return Err(Rejection::Invalid);
+                        }
+                    }
+                    _ => return Err(Rejection::Invalid),
+                }
+                if !surface.accepts(next) {
+                    return Err(Rejection::Invalid);
+                }
+                if let Some(Active { source: Source::Surface { location, .. }, .. }) = &mut self.active {
+                    *location = next;
+                } else {
+                    self.start(host, Source::Surface { operation: operation.clone(), location: next });
+                }
+                Ok(wake())
+            }
+            (Act::SetAt { .. }, _) => Err(stale()),
+            _ => Err(Rejection::Invalid),
+        }
+    }
+
+    pub fn staged_surface(&self) -> Option<(&NodeId, super::surface::Location)> {
+        let Source::Surface { operation, location } = &self.active.as_ref()?.source else { return None };
+        Some((operation, *location))
     }
 
     /// Route the two fallback fields and their accept/cancel actions here.
@@ -457,6 +550,14 @@ impl<D: Clone> EditSession<D> {
             let (unit, n) = match data {
                 ValueData::Length(mm) => (Unit::Millimetres, *mm),
                 ValueData::Angle(rad) => (Unit::Radians, *rad),
+                ValueData::Choice(ids) => {
+                    return self.set.operations.iter().any(|op| {
+                        let Motion::Surface(surface) = &op.motion else { return false };
+                        let [id] = ids.as_slice() else { return false };
+                        &surface.binding.support == field
+                            && id.parse::<u16>().is_ok_and(|index| id == &index.to_string() && surface.support(index).is_some())
+                    });
+                }
                 _ => return false,
             };
             self.set.driver(field, unit).is_some_and(|binding| binding.accepts(n))
@@ -492,4 +593,10 @@ impl<D: Clone> EditSession<D> {
         // Acquisition alone leaves any outstanding drawing of this draft current.
         self.active = Some(Active { host, source, before: self.draft.clone(), revision: self.revision });
     }
+}
+
+fn surface_writes(surface: &super::surface::Motion, location: super::surface::Location) -> Vec<(NodeId, ValueData)> {
+    let mut writes = vec![(surface.binding.support.clone(), ValueData::Choice(vec![location.support.to_string()]))];
+    writes.extend(surface.binding.coordinates.iter().cloned().zip(location.point_mm.map(ValueData::Length)));
+    writes
 }

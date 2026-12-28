@@ -13,7 +13,12 @@ pub mod surface;
 pub use edit::{Candidate, Capture, Edit, EditSession, PairEdit, PreviewTag};
 
 pub const VERSION: u16 = 1;
+pub const SURFACE_VERSION: u16 = 2;
 const MAX_ENTRIES: usize = 256;
+
+pub fn supports_version(host: Option<u16>, payload: u16) -> bool {
+    matches!((host, payload), (Some(VERSION | SURFACE_VERSION), VERSION) | (Some(SURFACE_VERSION), SURFACE_VERSION))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -95,6 +100,7 @@ pub enum TurnDomain {
 pub enum Motion {
     Span { length: NodeId, direction: [f64; 3] },
     Turn { angle: NodeId, axis: [f64; 3], domain: TurnDomain },
+    Surface(Box<surface::Motion>),
     Translate { offsets: [NodeId; 2], directions: [[f64; 3]; 2] },
 }
 
@@ -109,7 +115,7 @@ pub struct Operation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ManipulationSet {
-    #[schemars(range(min = 1, max = 1))]
+    #[schemars(range(min = 1, max = 2))]
     pub version: u16,
     #[schemars(length(min = 1, max = 256))]
     pub bindings: Vec<Binding>,
@@ -123,7 +129,8 @@ impl ManipulationSet {
     }
 
     pub fn new(bindings: Vec<Binding>, operations: Vec<Operation>) -> Self {
-        Self { version: VERSION, bindings, operations }
+        let version = if operations.iter().any(|op| matches!(op.motion, Motion::Surface(_))) { SURFACE_VERSION } else { VERSION };
+        Self { version, bindings, operations }
     }
 
     pub fn canvas(self, fallback: Node) -> Result<NodeKind, String> {
@@ -154,7 +161,10 @@ impl ManipulationSet {
     }
 
     fn check(&self, fallback: &Node) -> Result<(), String> {
-        if self.version != VERSION || !(1..=MAX_ENTRIES).contains(&self.bindings.len()) || !(1..=MAX_ENTRIES).contains(&self.operations.len()) {
+        if !matches!(self.version, VERSION | SURFACE_VERSION)
+            || !(1..=MAX_ENTRIES).contains(&self.bindings.len())
+            || !(1..=MAX_ENTRIES).contains(&self.operations.len())
+        {
             return Err("unsupported manipulation version or size".into());
         }
         let NodeKind::Group { children, .. } = &fallback.kind else {
@@ -168,6 +178,7 @@ impl ManipulationSet {
             }
         }
         let mut writes = BTreeSet::new();
+        let mut exact_actions = BTreeSet::new();
         for op in &self.operations {
             if !ids.insert(&op.id) {
                 return Err(format!("duplicate operation {}", op.id));
@@ -189,6 +200,51 @@ impl ManipulationSet {
             match &op.motion {
                 Motion::Span { length, direction } => driver(length, Unit::Millimetres, direction)?,
                 Motion::Turn { angle, axis, .. } => driver(angle, Unit::Radians, axis)?,
+                Motion::Surface(surface) => {
+                    let field = &surface.binding.support;
+                    let pick = children.iter().find(|child| &child.id == field);
+                    let actions = surface.binding.actions(surface.recipe.revision.draft).map_err(|e| e.to_string())?;
+                    if actions[0] == actions[1]
+                        || !actions.iter().all(|id| {
+                            id.first_segment() == op.id.first_segment()
+                                && exact_actions.insert(id.clone())
+                                && children.iter().any(|child| {
+                                    &child.id == id
+                                        && matches!(&child.kind, NodeKind::Action(action) if action.availability == Availability::Enabled
+                                            && !action.busy && matches!(action.action, crate::ActionRef::Ui(_)))
+                                })
+                        })
+                    {
+                        return Err(format!("invalid exact surface actions at {}", op.id));
+                    }
+                    if self.version != SURFACE_VERSION
+                        || !surface.is_valid()
+                        || !matches!(&op.datum.frame, Frame::Support(face) if face == &surface.recipe.support.face)
+                        || field.first_segment() != op.id.first_segment()
+                        || !matches!(pick.map(|node| &node.kind), Some(NodeKind::Value(value))
+                            if value.label.is_some()
+                                && value.revision == surface.recipe.revision.draft
+                                && value.availability == Availability::Enabled
+                                && matches!(&value.ty, ValueType::Choice { options, cardinality: crate::Cardinality::One }
+                                    if options.len() == surface.transitions.len() + 1
+                                        && options.iter().enumerate().all(|(i, opt)| opt.id == i.to_string() && opt.availability == Availability::Enabled))
+                                && matches!(&value.value, ValueData::Choice(ids) if ids.as_slice() == ["0"]))
+                    {
+                        return Err(format!("invalid surface binding at {}", op.id));
+                    }
+                    for coordinate in &surface.binding.coordinates {
+                        driver(coordinate, Unit::Millimetres, &[1., 0., 0.])?;
+                        let Some(NodeKind::Value(value)) = children.iter().find(|node| &node.id == coordinate).map(|node| &node.kind) else {
+                            return Err(format!("missing surface coordinate {coordinate}"));
+                        };
+                        if value.revision != surface.recipe.revision.draft {
+                            return Err(format!("stale surface coordinate {coordinate}"));
+                        }
+                    }
+                    if !writes.insert(field.clone()) {
+                        return Err(format!("repeated support picker {field}"));
+                    }
+                }
                 Motion::Translate { offsets, directions } => {
                     driver(&offsets[0], Unit::Millimetres, &directions[0])?;
                     driver(&offsets[1], Unit::Millimetres, &directions[1])?;

@@ -8,7 +8,7 @@
     "input": "Face point, height, rectangular length, width and along direction or round diameter",
     "owner": "Rest draft",
     "handler": ["place_gizmo/rest.rs"],
-    "candidate": "Surface + optional Turn + Span",
+    "candidate": "Surface (v2 support and point) + optional Turn + Span",
     "preview": "pad footprint",
     "fallback": "Pick the base and edit pad dimensions. A rectangular pad also accepts an along direction.",
     "test": "place_gizmo/rest_tests.rs",

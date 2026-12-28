@@ -50,7 +50,7 @@ impl State {
         let id = match self.index.motion(key)? {
             Motion::Span { length, .. } => length,
             Motion::Turn { angle, .. } => angle,
-            Motion::Translate { .. } => return None,
+            Motion::Surface(_) | Motion::Translate { .. } => return None,
         };
         let NodeKind::Canvas { fallback, .. } = &self.node.kind else { return None };
         let NodeKind::Group { children, .. } = &fallback.kind else { return None };

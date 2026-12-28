@@ -176,11 +176,22 @@ If the attachment cannot be evaluated on the new face, the resolver refuses
 the candidate. Indexed turns carry a legal index from the tool's angle list.
 Modes without heading or editable span omit those values.
 
-The recipe has no canvas or intent route of its own. The current tool's exact
-fields remain the fallback. A consumer will need to use the recipe from its
-own field reducer and negotiate spatial presentation before offering direct
-editing. Preview continuity over seams and path frames belong to the
-consumer and subsequent recipes.
+Manipulation canvas version 2 adds the closed Surface motion. Its binding
+names the accessible support choice and three length fields. One candidate
+names a capture-relative support and absolute point. Zero selects the
+starting support. The following entries index the declared transition list.
+The owner rechecks model revision and exact geometry before applying the
+coupled write. A ray first selects a declared face, then applies the named
+attachment and tests the destination trim. Carry an existing tangent with
+the shared shortest-rotation transport across support normals. An ambiguous
+half-turn requires an explicit new heading. Turn and Span use their own
+bindings where the tool exposes those operations.
+
+A version 2 host also accepts version 1 canvases. Project version 2 canvases
+to their semantic fallback for version 1 and exact-only hosts before
+serialization. Surface exact fields use revision-bearing SetAt to stage one location.
+Submit sends the complete support and point to the same owner for validation. The egui presenter
+renders a single enclosed cross with the shared capture and picking paths.
 
 **Editing.** Queue exact input on the original node. A manipulation field uses
 the revision-bearing form of Set (`Act::SetAt`). Send the observed field

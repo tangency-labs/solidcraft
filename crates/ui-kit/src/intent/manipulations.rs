@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub enum Mark {
+    Surface { pivot: Pos2, color: Color32 },
     Span { pivot: Pos2, end: Pos2, axis: Vec2, color: Color32 },
     Turn { pivot: Pos2, arc: Vec<Pos2>, color: Color32 },
     Plane { pivot: Pos2, axes: [Vec2; 2], colors: [Color32; 2] },
@@ -55,7 +56,7 @@ fn hit_radius(precision: PointerPrecision) -> f32 {
 impl Mark {
     pub fn pivot(&self) -> Pos2 {
         match self {
-            Self::Span { pivot, .. } | Self::Turn { pivot, .. } | Self::Plane { pivot, .. } => *pivot,
+            Self::Surface { pivot, .. } | Self::Span { pivot, .. } | Self::Turn { pivot, .. } | Self::Plane { pivot, .. } => *pivot,
         }
     }
 
@@ -63,6 +64,7 @@ impl Mark {
     pub fn grip(&self) -> Option<Pos2> {
         let t = Tokens::get();
         let grip = match self {
+            Self::Surface { pivot, .. } => *pivot,
             Self::Span { pivot, end, axis, .. } => *pivot + direction(*axis)? * separation(*pivot, *end).max(t.space_24),
             Self::Turn { arc, .. } => *arc.last()?,
             Self::Plane { pivot, axes: [u, v], .. } => *pivot + (*u + *v) * t.space_14,
@@ -94,6 +96,13 @@ impl Mark {
             p.line_segment([start, grip], travel);
         }
         match self {
+            Self::Surface { color, .. } => {
+                let ink = Stroke::new(t.space_2, highlight(*color));
+                p.circle(grip, t.space_10, t.input_fill(), ink);
+                for axis in [Vec2::X, Vec2::Y] {
+                    p.line_segment([grip - axis * t.space_6, grip + axis * t.space_6], ink);
+                }
+            }
             Self::Span { pivot, axis, color, .. } => {
                 if hover && moving.is_none() {
                     let Some(dir) = direction(*axis) else { return };
