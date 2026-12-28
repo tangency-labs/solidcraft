@@ -5,6 +5,7 @@ use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
+use solidcraft_geom::prelude::*;
 
 fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"))
