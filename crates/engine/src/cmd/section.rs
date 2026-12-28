@@ -2,6 +2,7 @@
 //! what lies on its positive side, so the part kept is what every plane keeps: two square to
 //! each other keep a quarter. It changes no geometry; each change is an undo step of its own.
 
+use cad_geom::plane_geom::same_half_space;
 use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
@@ -267,8 +268,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         None if add || replace.is_some() => s.section_hatch,
         None => true,
     };
-    let tol = 1e-9 * (1.0 + origin.len());
-    let same = |c: &SectionPlane| Some(c.id) != replace && (c.normal - normal).len() <= 1e-9 && c.normal.dot(origin - c.origin).abs() <= tol;
+    let same = |c: &SectionPlane| Some(c.id) != replace && same_half_space((c.origin, c.normal), (origin, normal));
     // The plane is one the hidden Analysis folder brings back: it cuts nothing now, so adding it
     // shows the folder again, with it, and adds nothing (#29123). It stays as it is.
     if add
@@ -645,9 +645,9 @@ pub(super) fn faced_plane(s: &Session, section: &Value, cmd: &str) -> Result<Sec
     state.planes.first().or(state.hidden.first()).copied().ok_or_else(|| bad(cmd, format!("the saved section `{name}` has no plane")))
 }
 
-/// Saved planes are copies of the planes shown, so equal means the stored values are the same.
+/// A saved plane can be shown through another point on the same oriented plane.
 fn same_planes(a: &[SectionPlane], b: &[SectionPlane]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.id == b.id && a.origin == b.origin && a.normal == b.normal)
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.id == b.id && same_half_space((a.origin, a.normal), (b.origin, b.normal)))
 }
 
 /// Keep the section on show under a name, replacing a saved section of that name.
@@ -749,21 +749,28 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// Put `planes` on show beside the section's own: one the section has already (the same origin,
-/// normal and saved source) is shown, the others join it with the lowest free ids. A hidden Analysis folder
-/// shows again, with the planes it hid.
+/// Show the saved cuts alongside the current ones. Reuse an existing cut even
+/// if its point moved along the plane. Keep different saved sources separate.
 fn add_planes(s: &mut Session, state: &crate::SectionState, cmd: &str) -> Result<()> {
     if let Some(back) = s.section_folder.take() {
         set_shown(s, &back, true);
     }
-    let same =
-        |a: &SectionPlane, b: &SectionPlane| (a.normal - b.normal).len() <= 1e-9 && (a.origin - b.origin).len() <= 1e-9 * (1.0 + a.origin.len());
     for c in &state.planes {
         let slice = state.slices.get(&c.id).copied();
         let width = |s: &Session, id: u64| if s.section_slices.contains_key(&id) { 2 } else { 1 };
         let cuts: usize = s.section.iter().chain(&s.section_hidden).map(|c| width(s, c.id)).sum();
-        let found =
-            s.section.iter().chain(&s.section_hidden).find(|o| same(o, c) && s.section_sources.get(&o.id) == state.sources.get(&c.id)).map(|o| o.id);
+        // A plain plane can still become a slice or vice versa. Two slices
+        // of different thicknesses are separate cuts, even at the same centre.
+        let found = s
+            .section
+            .iter()
+            .chain(&s.section_hidden)
+            .find(|o| {
+                s.section_sources.get(&o.id) == state.sources.get(&c.id)
+                    && same_half_space((o.origin, o.normal), (c.origin, c.normal))
+                    && s.section_slices.get(&o.id).zip(slice).is_none_or(|(&old, new)| old == new)
+            })
+            .map(|o| o.id);
         // A plane already there counts once: as it is now, or as the slice it becomes.
         let was = found.map_or(0, |id| width(s, id));
         if cuts - was + if slice.is_some() { 2 } else { 1 } > MAX_SECTION_PLANES
@@ -813,7 +820,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let gone = s.doc_mut().saved_sections.remove(i);
     // Its planes leave the section on show with it (#32599): left there, the cut stayed on the
     // model with no saved section to name it. A plane of the section is the saved one as the
-    // browser tells it: the same cut to a rounding (`same_cut`), and the same slice.
+    // browser tells it: the same half-space and the same slice.
     let is_saved = |s: &Session, c: &SectionPlane| {
         if let Some((saved, _)) = s.section_sources.get(&c.id) {
             return *saved == gone.id;
@@ -821,7 +828,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         gone.planes.iter().any(|p| {
             p.attachment.is_none()
                 && !p.hidden
-                && cad_geom::plane_geom::same_cut((c.origin, c.normal), (p.origin, p.normal))
+                && same_half_space((c.origin, c.normal), (p.origin, p.normal))
                 && p.slice == s.section_slices.get(&c.id).copied()
         })
     };

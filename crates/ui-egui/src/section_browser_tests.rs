@@ -1268,6 +1268,48 @@ fn saved_section_eye_restores_a_partial_corner_even_after_reopening() {
 }
 
 #[test]
+fn saved_section_eye_reuses_a_cut_through_another_point_on_the_plane() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":15,"add":true})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":20,"add":true})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Corner"})).unwrap();
+    h.app.run("inspect.section", json!({"remove":3})).unwrap();
+    h.app.run("inspect.section", json!({"replace":2,"plane":{"origin":[10,15,0],"normal":[0,1,0]}})).unwrap();
+    let shifted = h.app.session.section[1];
+    h.frames(3);
+    assert!(!crate::browser::saved_section_shown(&h.app, "Corner"));
+    click(&mut h, "eye:Corner");
+    assert_eq!(ids(&h.app.session.section), [1, 2, 3], "only the missing cut joins the section");
+    assert_eq!(h.app.session.section[1], shifted, "keep the live plane and its point");
+    assert!(crate::browser::saved_section_shown(&h.app, "Corner"));
+    assert_eq!(h.app.run("inspect.section.list", json!({})).unwrap()["shown"], "Corner");
+    click(&mut h, "eye:Corner");
+    assert!(h.app.session.section.is_empty(), "the shifted cut belongs to the group too");
+}
+
+#[test]
+fn saved_section_eye_leaves_other_sides_offsets_and_slice_widths_alone() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":15,"slice":4,"save":"Slab"})).unwrap();
+    for other in [
+        json!({"plane":"XZ","at":15,"slice":4,"flip":true}),
+        json!({"plane":"XZ","at":16,"slice":4}),
+        json!({"plane":{"origin":[10,15,0],"normal":[0,1,0]},"slice":2}),
+    ] {
+        h.app.run("inspect.section", other).unwrap();
+        let before = h.app.session.section_state();
+        h.frames(3);
+        assert!(!crate::browser::saved_section_shown(&h.app, "Slab"));
+        click(&mut h, "eye:Slab");
+        assert_eq!(h.app.session.section.len(), 2);
+        assert!(crate::browser::saved_section_shown(&h.app, "Slab"));
+        click(&mut h, "eye:Slab");
+        assert_eq!(h.app.session.section_state(), before);
+    }
+}
+
+#[test]
 fn saved_section_eye_counts_only_visible_planes_and_restores_slice_width() {
     let mut h = box_in_view();
     h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
