@@ -34,15 +34,28 @@ The reply gives the import feature, each layer's ID, name and hidden state,
 reveals a body only if the direct rule is clear. The Browser eye and isolation
 remain display controls. If a placement was already hidden with its eye when
 you set the direct rule, clearing the rule leaves that placement hidden.
-Editing a folder does not change imported STEP rules. The folder uses trimmed
-path segments while STEP export keeps the layer label.
+
+STEP export uses the current Browser folder. Moving a body into a different
+folder or renaming its folder replaces the first named layer in the file
+and keeps the other assignments. A body with only a direct hiding rule can
+also take its folder as a layer. An unchanged folder keeps the original
+STEP label, including spaces around a slash.
+
+Showing a body with the eye clears both direct and layer hiding for that
+body in the export. It still belongs to its layers. Members that stay
+hidden can keep a separate hidden assignment with the same name. An assembly
+writes a shared definition as visible if any of its exported placements is
+visible. These export choices leave the rules reported by `file.step_layers`
+unchanged.
 
 Saving the design keeps the edited rules. Paste New copies the rules to the new
 definition. Insert Design inherits them with the linked body's other properties.
 When two source imports use the same layer number, a link assigns distinct local
-numbers. Query the linked body before editing it. Both flat and assembly STEP exports
-write them for the bodies included in the export. New STEP entity numbers are local
-to that export. Bodies without stored rules, including those in older designs,
+numbers. Query the linked body before editing it. After Update Links, a
+local edit may retain a number reused by another layer. Flat and assembly
+STEP exports keep assignments with different names or visibility separate
+even when their numbers coincide. New STEP entity numbers are local to
+that export. Bodies without stored rules, including those in older designs,
 still use the current Browser folder. This covers body assignments, not face
 groups, classifications or overrides for individual placements.
 

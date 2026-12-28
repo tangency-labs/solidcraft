@@ -248,8 +248,14 @@ mod tests {
         assert_ne!(layers[0].id, layers[1].id);
         assert_eq!(layers[1].id, layers[2].id);
         let conflict = body(6.0, 2, true);
-        let error = crate::step_export(&[&b, &conflict], "conflict").unwrap_err().to_string();
-        assert!(error.contains("Body2") && error.contains("layer #80"), "{error}");
+        let text = crate::step_export(&[&b, &conflict], "conflict").unwrap();
+        assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT('Panels',").count(), 2);
+        let read = crate::step_import(&text).unwrap();
+        let layers: Vec<_> = read.bodies.iter().map(|b| &b.presentation.layers[0]).collect();
+        assert_eq!(layers.len(), 2);
+        assert_ne!(layers[0].id, layers[1].id);
+        assert!(!layers[0].hidden);
+        assert!(layers[1].hidden);
     }
 
     /// A body's paint layer is written as the layer it is assigned to, and read back as it.

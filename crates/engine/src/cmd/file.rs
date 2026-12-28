@@ -5625,10 +5625,50 @@ struct WrittenState {
     warnings: Vec<String>,
 }
 
+/// Reconcile the imported rules with the Browser on the export copy only.
+/// Keep the original label (including spaces around slashes) while its folder is unchanged.
+fn step_browser_edits(state: &mut solidcraft_doc::ModelState, shown: impl Fn(usize, &str) -> bool) {
+    use std::sync::Arc;
+
+    for (index, b) in state.bodies.iter_mut().enumerate() {
+        let Some(p) = b.body.step_presentation() else { continue };
+        let folder = b.body.paint().and_then(|paint| paint.layer.as_deref());
+        let renamed = folder.filter(|path| {
+            p.rules.folder().is_some_and(|label| label != *path && import::folder_parts(label).collect::<Vec<_>>().join("/") != *path)
+        });
+        let reveal = p.rules.hidden() && shown(index, &b.name);
+        if renamed.is_none() && !reveal {
+            continue;
+        }
+        let mut edited = p.clone();
+        let rules = &mut edited.rules;
+        if let Some(path) = renamed
+            && let Some(first) = Arc::make_mut(&mut rules.layers).iter_mut().find(|l| !l.name.is_empty())
+        {
+            Arc::make_mut(first).name = path.to_owned();
+        }
+        if reveal {
+            rules.direct_hidden = false;
+            for layer in Arc::make_mut(&mut rules.layers).iter_mut().filter(|l| l.hidden) {
+                Arc::make_mut(layer).hidden = false;
+            }
+        }
+        b.body = b.body.clone().with_step_presentation(Some(edited));
+    }
+}
+
+fn painted_world(s: &Session, world: &solidcraft_doc::ModelState, format: Format) -> solidcraft_doc::ModelState {
+    let mut painted = s.doc.painted(world);
+    if format == Format::STEP {
+        step_browser_edits(&mut painted, |_, name| s.body_visible(name));
+    }
+    painted
+}
+
 impl Written<'_> {
     /// The placed bodies, painted, without any where only curves are written, and the curves.
-    fn world(&self, s: &Session, cmd: &str) -> Result<WrittenState> {
-        let mut state = solidcraft_profile::scope("export", "world_state", || s.world_state()).map(|world| s.doc.painted(&world))?;
+    fn world(&self, s: &Session, cmd: &str, format: Format) -> Result<WrittenState> {
+        let mut state = solidcraft_profile::scope("export", "world_state", || s.world_state()).map(|world| painted_world(s, &world, format))?;
         if self.only_curves {
             state.bodies.clear();
         }
@@ -5678,7 +5718,16 @@ fn export_step_assembly(
 ) -> Result<Value> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = prove_for_export(s, &[])?;
-    let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    let mut painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
+    // A shared definition must remain visible if any exported placement is shown.
+    // Only collect placement names when a rule would otherwise hide a body.
+    let visible = std::cell::LazyCell::new(|| {
+        s.placed_body_names()
+            .into_iter()
+            .filter_map(|((definition, _), world)| s.body_visible(&world).then_some(definition))
+            .collect::<std::collections::HashSet<_>>()
+    });
+    step_browser_edits(&mut painted, |_, name| visible.contains(name));
     let mut said = Vec::new();
     let sets = match curves {
         Some(asked) => {
@@ -5735,7 +5784,13 @@ fn export_chosen_step(
         }
         None => solidcraft_io::PlacedCurves::default(),
     };
-    let (bytes, mut warnings) = solidcraft_io::step_assembly_of(doc, &s.doc.painted(&s.model.state()), &name, &chosen, &sets, options)?;
+    let mut painted = s.doc.painted(&s.model.state());
+    // A visible placement outside the selection cannot reveal one inside it.
+    let visible = std::cell::LazyCell::new(|| {
+        chosen.iter().filter_map(|((_, i), world)| s.body_visible(world).then_some(*i)).collect::<std::collections::HashSet<_>>()
+    });
+    step_browser_edits(&mut painted, |index, _| visible.contains(&index));
+    let (bytes, mut warnings) = solidcraft_io::step_assembly_of(doc, &painted, &name, &chosen, &sets, options)?;
     warnings.extend(said);
     if s.moved_uncaptured() {
         warnings.push("a moved component is written where it was before the move: component.capture_position keeps the move".into());
@@ -5785,7 +5840,7 @@ fn export_to_stamped(
     // off, the bodies are written as built.
     let proof_notes = if format == Format::STEP && !written.only_curves { prove_for_export(s, bodies)? } else { Vec::new() };
     let bytes = if written.curves.is_some() {
-        let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
+        let WrittenState { state, sets, warnings: said } = written.world(s, cmd, format)?;
         let bytes;
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
             solidcraft_io::export_with_curves_noted(&state, bodies, &sets, format, &name, &s.doc.metadata, quality)
@@ -5804,7 +5859,7 @@ fn export_to_stamped(
         // file the design's properties where the format has a place for them.
         let bytes;
         let world = solidcraft_profile::scope("export", "world_state", || s.world_state())?;
-        let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&world));
+        let painted = solidcraft_profile::scope("export", "painted", || painted_world(s, &world, format));
         let thumbnail = export_thumbnail(s, format, bodies);
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
             solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
@@ -6641,7 +6696,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         }
         let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
         let proof_notes = prove_for_export(s, &bodies)?;
-        let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
+        let WrittenState { state, sets, warnings: said } = written.world(s, cmd, Format::STEP)?;
         // The planes as the model is now (RFC 0025: worked out when read), so each dimension
         // writes what it measures on the geometry exported; one whose geometry is gone is listed.
         let mut now = s.doc.annotations.clone();
@@ -6697,7 +6752,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     // Named faces are written in a flat file. A design with components otherwise exports as an
     // assembly, so with several bodies the caller says which placed bodies the flat file holds;
     // a design of one body, built or imported, is the same file either way.
-    let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
+    let WrittenState { state, sets, warnings: said } = written.world(s, cmd, Format::STEP)?;
     // Opting into saved face names explicitly requests a flat file of all placed bodies.
     if !products && !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && state.bodies.len() > 1 {
         const LISTED: usize = 8;

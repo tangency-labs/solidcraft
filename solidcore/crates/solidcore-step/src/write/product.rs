@@ -70,7 +70,7 @@ pub struct Layer<'a> {
     pub hidden: bool,
 }
 
-/// Explicit presentation rules. When supplied these replace the single folder layer.
+/// Explicit presentation rules. A named assignment takes the place of the folder layer.
 pub struct Presentation<'a> {
     /// Identity of the import that owns the layer numbers.
     pub source: u64,
@@ -454,8 +454,9 @@ pub fn products_with_presentation<'a>(
     let mut product_ids = Vec::new();
     let mut styled = Vec::new();
     let mut invisible = Vec::new();
-    // Stable source order, independent of body order and of the presentation names.
-    let mut assigned = std::collections::BTreeMap::<(u64, u64), (Layer<'_>, Vec<u64>)>::new();
+    // A linked update may reuse a number retained by a locally edited body.
+    // Keep distinct labels and visibility rules separate, in stable source order.
+    let mut assigned = std::collections::BTreeMap::<_, Vec<u64>>::new();
     // Layers by name, in the order they are first met, with the items assigned to each.
     let mut layers: Vec<(&str, Vec<u64>)> = Vec::new();
     // The density unit, written with the first material.
@@ -528,19 +529,15 @@ pub fn products_with_presentation<'a>(
                     invisible.push(style_id);
                 }
             }
+            let mut use_folder = true;
             if let Some(p) = rules {
                 for layer in p.layers {
-                    let key = (p.source, layer.id);
-                    let (current, members) = assigned.entry(key).or_insert_with(|| (layer, Vec::new()));
-                    if current.name != layer.name || current.hidden != layer.hidden {
-                        return Err(ExportError::Body {
-                            name: b.name.clone(),
-                            reason: format!("conflicting name or visibility of STEP layer #{} in source {}", key.1, key.0),
-                        });
-                    }
-                    members.extend_from_slice(&items);
+                    use_folder &= layer.name.is_empty();
+                    let key = (p.source, layer.id, layer.name, layer.hidden);
+                    assigned.entry(key).or_default().extend_from_slice(&items);
                 }
-            } else {
+            }
+            if use_folder {
                 let layer = b.layer.trim();
                 if !layer.is_empty() && !items.is_empty() {
                     match layers.iter_mut().find(|(name, _)| *name == layer) {
@@ -648,12 +645,12 @@ pub fn products_with_presentation<'a>(
     if !styled.is_empty() {
         w.add_distinct("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION", &[s(""), refs(&styled), r(ctx)]);
     }
-    for (layer, mut members) in assigned.into_values() {
+    for ((_, _, name, hidden), mut members) in assigned {
         if !members.is_empty() {
             members.sort_unstable();
             members.dedup();
-            let id = w.add_distinct("PRESENTATION_LAYER_ASSIGNMENT", &[s(layer.name), s(""), refs(&members)]);
-            if layer.hidden {
+            let id = w.add_distinct("PRESENTATION_LAYER_ASSIGNMENT", &[s(name), s(""), refs(&members)]);
+            if hidden {
                 invisible.push(id);
             }
         }
