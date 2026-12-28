@@ -1514,7 +1514,7 @@ fn read_surfaces(
     let (tol, near) = ((size * 1e-6).max(1e-6), (size * 2e-3).max(1e-3));
     // How far an edge's curve may stray from the chord between two of the points it is read at.
     let sag = (size * 1e-4).max(1e-4);
-    let (count, edge_count) = (q.record().faces.len(), q.record().edges.len());
+    let (count, edge_count) = (b.face_count(), b.edge_count());
     let middle_of = |e: usize| q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|d| d.0);
     let on_edge = |p: Vec3, e: usize| q.edge_distance(e, p, sag).is_some_and(|d| d <= near);
     let picked = |picks: &[Vec3], e: usize| picks.iter().any(|p| on_edge(*p, e));
@@ -4163,7 +4163,7 @@ pub fn bend_edge_names(st: &crate::ModelState, body: &str, pts: &[Vec3]) -> Vec<
     let q = Query::of(&b.body);
     let size = b.body.size();
     let (near, sag) = ((size * 2e-3).max(1e-3), (size * 1e-4).max(1e-4));
-    let edges = q.record().edges.len();
+    let edges = b.body.edge_count();
     let on = |p: &Vec3| (0..edges).any(|e| q.edge_distance(e, *p, sag).is_some_and(|d| d <= near));
     pts.iter().zip(crate::naming::edge_names_at(b, pts)).map(|(p, name)| if on(p) { name } else { String::new() }).collect()
 }

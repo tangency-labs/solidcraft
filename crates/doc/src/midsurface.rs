@@ -1105,7 +1105,7 @@ fn edge_in_round_wall(look: &Look, faces: [usize; 2], outer_face: usize, cylinde
         let on_inner = body.point_lies_on_face(inner_face, p, reach).map_err(|_| ())?;
         Ok(on_outer.zip(on_inner).filter(|(o, i)| p.dist(*o) + p.dist(*i) <= outer - inner + tol).map(|(o, _)| o))
     };
-    for e in 0..q.record().edges.len() {
+    for e in 0..body.edge_count() {
         if q.edge_faces(e).into_iter().any(|g| near.contains(&g)) {
             continue;
         }
@@ -1596,7 +1596,7 @@ fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -
 fn open_edge_points(sheet: &Body) -> Option<Vec<Vec<Vec3>>> {
     let q = Query::of(sheet);
     let mut out = Vec::new();
-    for e in 0..sheet.try_record().ok()?.edges.len() {
+    for e in 0..sheet.edge_count() {
         if q.edge_faces(e).len() != 1 {
             continue;
         }
