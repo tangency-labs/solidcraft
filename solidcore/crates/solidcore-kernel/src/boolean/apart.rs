@@ -40,9 +40,9 @@ use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
-use crate::query::face::p1::{probe, proved_face_box};
+use crate::query::face::p1::{probe, proved_face_box, proved_face_box_as_stored};
 use crate::topology::shell::ShellType;
-use crate::topology::{vertex, Brep, FaceId};
+use crate::topology::{vertex, Brep, FaceId, RegionId};
 
 const OP: &str = "boolean::apart";
 
@@ -252,6 +252,52 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
         boxes.push(held);
     }
     Ok(Some(boxes))
+}
+
+/// Certified box of one material region, including every cavity shell. Uses the same
+/// face enclosures as [`certified_union_box`], without copying or preparing the body.
+/// `None` means separation cannot be proved, never that the region is empty.
+///
+/// # Errors
+/// A cancellation; invalid region or shell links.
+pub fn certified_region_box(k: &Kernel, b: &Brep, region: RegionId) -> Result<Option<Extent3d>> {
+    let mut faces = Vec::new();
+    for id in b.region(region)?.get_shells(None, |_, _| Ok(false))? {
+        let shell = b.shell(id)?;
+        if !matches!(shell.shell_type, ShellType::Faceuse) {
+            return Ok(None);
+        }
+        let uses = shell.get_faceuses()?;
+        if uses.is_empty() {
+            return Ok(None);
+        }
+        for fu in uses {
+            let Some(face) = b.faceuse(fu)?.face else {
+                return Ok(None);
+            };
+            faces.push(face);
+        }
+    }
+    certified_faces_box(k, b, &faces)
+}
+
+/// A certified enclosure of a boundary selected before its shells are assigned to regions.
+/// Uses the stored face domains and the same margins as [`certified_region_box`]. A missing
+/// certificate gives `None`, never evidence of separation.
+///
+/// # Errors
+/// A cancellation.
+pub fn certified_faces_box(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Option<Extent3d>> {
+    let mut held = Extent3d::new();
+    for &face in faces {
+        k.check_cancelled(OP)?;
+        let Some(bounds) = proved_face_box_as_stored(k, b, face)? else {
+            return Ok(None);
+        };
+        held = held.union(&bounds);
+    }
+    held.expand_absolute(brep_xsect_tol_3d(k, b, SmallTopoType::NormalSize));
+    Ok((!faces.is_empty() && !held.has_negative_volume()).then_some(held))
 }
 
 /// A box round each of `groups` (faces of `b`), for finding the groups that may touch, and

@@ -51,6 +51,7 @@ use crate::error::ignored;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::{above, gamma};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::{coincidence_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
@@ -1163,7 +1164,21 @@ pub fn proved_bounding_box(
             }
         }
     }
-    let Some(Some(mut bx)) = probe(surface.certified_bounding_box(k, &domain))? else {
+    proved_surface_box_on(k, b, f, trims_on, &domain)
+}
+
+/// The shared curved-face certificate, using tolerances from the body and its trim reader.
+fn proved_surface_box_on(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    trims_on: &Brep,
+    domain: &Extent2d,
+) -> Result<Option<Extent3d>> {
+    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
+        return Ok(None);
+    };
+    let Some(Some(mut bx)) = probe(surface.certified_bounding_box(k, domain))? else {
         return Ok(None);
     };
     // the largest tolerance of the face, its edges and vertices, on `b` and where the trims
@@ -1250,6 +1265,16 @@ pub fn proved_face_box(
             None => return Ok(None),
         }
     };
+    proved_planar_box_on(k, b, f, trims_on)
+}
+
+/// The shared planar-face certificate: a plane region lies in its boundary's convex hull.
+fn proved_planar_box_on(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    trims_on: &Brep,
+) -> Result<Option<Extent3d>> {
     let Some(mut tol) = probe(fp2::tolerance(b, f))? else {
         return Ok(None);
     };
@@ -1301,6 +1326,33 @@ pub fn proved_face_box(
     Ok(Some(held))
 }
 
+/// [`proved_face_box`] for selection on the body's current geometry, without making missing
+/// trims or a scratch copy. Curved faces keep their entire stored UV domain instead of
+/// narrowing it by trims. The same certified surface/curve bounds and tolerance margins are
+/// used; the result may be looser. No certificate means `None`.
+///
+/// # Errors
+/// A cancellation; other failures leave the box unproved.
+pub fn proved_face_box_as_stored(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
+        return Ok(None);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return proved_planar_box_on(k, b, f, b);
+    }
+    let bound = surface.procedural_definition().map_or(0.0, |d| d.bound());
+    if !(bound.is_finite() && bound >= 0.0) {
+        return Ok(None);
+    }
+    let Some(domain) = probe(fp2::uv_domain(b, f))? else {
+        return Ok(None);
+    };
+    Ok(proved_surface_box_on(k, b, f, b, &domain)?.map(|mut held| {
+        held.expand_absolute(bound);
+        held
+    }))
+}
+
 /// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
 /// when none is proved; for bounds over the face read from its surface's parameters
 /// ([`crate::query::face_normal_angle`]). It is D, the certified box of the face's UV trim
@@ -1322,7 +1374,7 @@ pub(crate) fn proved_uv_box(
     b: &Brep,
     f: FaceId,
     scratch: &mut Option<Brep>,
-) -> Result<Option<crate::geom::extent2d::Extent2d>> {
+) -> Result<Option<Extent2d>> {
     let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
         return Ok(None);
     };
@@ -1406,8 +1458,8 @@ fn trim_strips_outside(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    stored: &crate::geom::extent2d::Extent2d,
-    inner: &crate::geom::extent2d::Extent2d,
+    stored: &Extent2d,
+    inner: &Extent2d,
 ) -> Result<bool> {
     let (s0, s1, i0, i1) = (stored.min(), stored.max(), inner.min(), inner.max());
     let mid_v = 0.5 * (s0.y + s1.y);
