@@ -1335,7 +1335,7 @@ fn finish_or_refute_empty(
             }
             Ok(match witnesses.piece_lost(k, &b)? {
                 Some(at) => Done::Refused(Error::PieceLost { at }),
-                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward)),
+                None => witnesses.refute_whole(k, Done::Body(Box::new(b), outward))?,
             })
         }
         Err((Error::Empty, _)) => {
@@ -1552,9 +1552,12 @@ impl Witnesses {
     /// with another volume than the operand's it whole ([`hold_the_same`]): the kernel can read a
     /// point behind a wall of a very small body as outside it, and a right answer there keeps
     /// that point (a cube held against a tiny tube's chamfer).
-    fn refute_whole(&self, k: &Kernel, done: Done) -> Done {
+    ///
+    /// # Errors
+    /// A cancellation or a spent work budget.
+    fn refute_whole(&self, k: &mut Kernel, done: Done) -> KernelResult<Done> {
         let Done::Body(result, outward) = done else {
-            return done;
+            return Ok(done);
         };
         let of_result = counts(&result);
         for (n, check) in self.0.iter().enumerate().filter(|(_, c)| {
@@ -1572,7 +1575,7 @@ impl Witnesses {
             let outside: Vec<(Point3, f64)> = check
                 .points
                 .iter()
-                .zip(locate_points_with_tolerances(k, &check.against, &wide))
+                .zip(locate_points_beside(k, &check.against, &wide)?)
                 .filter(|(_, l)| {
                     matches!(
                         l,
@@ -1584,23 +1587,28 @@ impl Witnesses {
                 })
                 .map(|(&(p, tol), _)| (p.into(), tol))
                 .collect();
+            if outside.is_empty() {
+                continue;
+            }
+            // Asked before the faces are: two volumes cost far less than hundreds of points
+            // against hundreds of faces. (the operand itself is what the other check is held
+            // against)
+            let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
+            if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
+                continue;
+            }
             // Kept is a point on a face of the result: a right result can have as many faces,
             // edges and vertices as the operand (a ring round a chamfered end), and none of the
             // operand's points outside the other. A read that fails is no evidence.
             if let Ok(Some(i)) = sm::first_on_boundary(k, &result, &outside) {
-                // (the operand itself is what the other check is held against)
-                let operand = self.0.iter().enumerate().find(|(m, _)| *m != n);
-                if operand.is_some_and(|(_, c)| !hold_the_same(k, &result, &c.against)) {
-                    continue;
-                }
                 if let Some((at, _)) = outside.get(i) {
-                    return Done::Refused(Error::IntersectionKeptOutside {
+                    return Ok(Done::Refused(Error::IntersectionKeptOutside {
                         at: [at.x, at.y, at.z],
-                    });
+                    }));
                 }
             }
         }
-        Done::Body(result, outward)
+        Ok(Done::Body(result, outward))
     }
 }
 
