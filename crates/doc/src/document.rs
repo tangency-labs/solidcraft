@@ -85,6 +85,9 @@ pub struct PlaneTrim {
     pub keep_piece: Option<PlaneTrimPiece>,
 }
 
+/// Where the two places a thickness is built between go, for a message ([`crate::SizePlaces`]).
+pub const VARYING_THICKNESS_PLACES: &str = "between which the thickness changes";
+
 /// A piece of a body trim, independent of the order in which the preview lists the pieces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct PlaneTrimPiece {
@@ -951,8 +954,8 @@ impl Extent {
     }
 }
 
-/// A To / From Object that is a construction plane or point, not a body face: see
-/// [`Extent::to_ref`].
+/// A persistent reference that follows construction features when copied. Used for
+/// To / From Object ([`Extent::to_ref`]) and directed walls ([`RibGrowth`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ObjectRef(pub GeoRef);
@@ -1186,6 +1189,16 @@ pub enum ScaleAbout {
     /// A picked vertex, sketch point, construction point, circular edge or face (a flat face's
     /// middle, a hole's or shaft's round end), found by its reference.
     Pick { at: GeoRef },
+}
+
+/// A straight wall's growth, independent of the sketch plane and of its run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RibGrowth {
+    /// Unitless components in the feature's frame. Only their ratio matters.
+    Vector { dir: Dir },
+    /// A picked straight edge, sketch line or axis, resolved again at each rebuild.
+    Reference { line: ObjectRef },
 }
 
 /// Revolve axis.
@@ -2197,11 +2210,24 @@ pub enum FeatureKind {
         far: Option<HoleSeat>,
         /// The bolt a clearance hole was made for (#17948): the size, fit and screw head
         /// `solid.hole` sized it from, so Edit Hole reopens it as a clearance hole and a new size
-        /// sizes it again. A record only: the hole is drilled from its `diameter` and `hole`, and
-        /// a rebuild never changes them from this. None: a hole made from its numbers (every
-        /// hole of an older design).
+        /// sizes it again. A bolt written out (`M3`) is a record only: the hole is drilled from
+        /// its `diameter` and `hole`, and a rebuild never changes them from this. Sizes the table
+        /// or the head gave follow while their fields stand as they were given (#36051,
+        /// [`HoleClearance`]): the hole the size a bolt given as a text parameter comes to now,
+        /// and a recess the head sized grows by the allowance. None: a hole made from its numbers
+        /// (every hole of an older design).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clearance: Option<HoleClearance>,
+        /// A print allowance on the hole's diameter (#36051), a length expression, negative to drill
+        /// it smaller: the hole is drilled at the size it has without it (its `diameter`, the ISO
+        /// 273 size of a bolt given as a text parameter, or its thread's drill) plus the allowance,
+        /// so one parameter can set every hole's allowance for a printer while each keeps its
+        /// standard (its `clearance` record, its `thread`). A counterbore or countersink the screw
+        /// head sized grows by it too ([`HoleClearance::head_diameter`]). Not with a modelled
+        /// thread, which sets its own wall. None: none, as on every hole of an older design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Allowance")]
+        allowance: Option<Expr>,
     },
     /// A thread on a cylindrical face. Cosmetic by default (no geometry change; drawn and
     /// exported as an annotation); `modeled` cuts the groove between its teeth into the face,
@@ -2360,6 +2386,13 @@ pub enum FeatureKind {
         /// change of curvature.
         #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
         continuity: [Continuity; 2],
+        /// Keep each section circle's start point where it was drawn from (Keep circle start
+        /// points; `format/pending/loft-keep-circle-starts.rs`). Off, as lofts saved before it: a
+        /// full circle after a full circle on a parallel section starts at the angle of the one
+        /// before, so where a circle was drawn from does not twist the walls. On, a ruled loft
+        /// between circles drawn a quarter turn apart is a hyperboloid.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_circle_starts: bool,
         /// Along three or more guide rails the walls lean beside a section that is not square to
         /// the loft, as designs saved before that was mended built them, so their result stays as
         /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
@@ -3096,6 +3129,9 @@ pub enum FeatureKind {
         /// plane) instead of across the plane from the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         normal: bool,
+        /// A directed straight wall. Absent for the original In plane and Normal modes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        growth: Option<RibGrowth>,
         /// Run the curves' open ends on in their own direction until they meet the body, so the
         /// wall reaches the face beyond them. Ribs saved before this option have none and end
         /// where their curves end (#13019).
@@ -4219,6 +4255,12 @@ pub enum FeatureKind {
         /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,
+        /// Two sheets that run on into each other across a seam a third ends on are joined there
+        /// where the order they are picked in left them facing opposite ways (#38412). Written for
+        /// every Stitch made since. Missing in older designs, whose sheets are sewn as they were,
+        /// so that what a later feature picked on them is still there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        faces_one_way: bool,
     },
     /// Surface bodies thickened into solids along their normals (by half each way when
     /// `symmetric`).
@@ -4228,6 +4270,20 @@ pub enum FeatureKind {
         body_features: Vec<FeatureId>,
         #[walk(length = "Thickness")]
         thickness: Expr,
+        /// A thickness that varies across the sheet (#34045): `thickness` at its first place,
+        /// changing at a constant rate along the line to the next, and on at that rate past them,
+        /// measured along the sheet's normal. All its places are in the own frame of one sheet, the
+        /// first ([`crate::sheet_of_places`]), so they go with it when its part moves. None:
+        /// `thickness` everywhere, as features saved before it (`format/pending/thicken-varying.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        varying: Option<crate::SizePlaces>,
+        /// The sheet whose frame the places of `varying` are in, where `bodies` names none (they
+        /// are all another feature's). None: the first of `bodies`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        places_on: Option<BodyName>,
+        /// What that goes with, in the file only ([`crate::SavedWith`]): `None` in an open design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distances_saved_with: Option<crate::SavedWith>,
         #[serde(default)]
         symmetric: bool,
         /// Construction chosen at authoring, in source body order. A true slot
@@ -4579,6 +4635,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Two sheets that run on into each other across a seam a third ends on are joined there
+        /// where the order they are picked in left them facing opposite ways (#38412). Written for
+        /// every Midsurface made since. Missing in older designs, whose sheets are sewn as they were,
+        /// so that what a later feature picked on them is still there.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        faces_one_way: bool,
     },
     /// A strip of ruled surface `distance` wide hanging off the chain of `body`'s edges through
     /// `edges`, as a new surface body: along `mode` (`angle` from `direction`, or from the
@@ -6321,13 +6383,28 @@ pub enum HoleSeat {
 /// size (`M4`, whatever way `solid.hole` was given it), the ISO 273 fit (`close`, `normal` or
 /// `loose`) and the standard of the screw head its counterbore or countersink was sized to
 /// (`ISO 4762`), if any. A tapped hole has none. The diameter and the recess the hole has are
-/// its own fields; these say only what they were made from.
+/// its own fields; these say what they were made from. A size from the table or the head follows
+/// the bolt and the allowance while its field stands as it was given (#36051): a size given is
+/// the hole's own, and a field given back the text it had follows again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct HoleClearance {
     pub size: String,
     pub fit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The `diameter` the table gave for a `size` given as a text parameter or words expression
+    /// (`screw`): while the hole's `diameter` is this text, it is drilled at ISO 273's hole for the
+    /// size the parameter comes to now. None: the size is written out, or the diameter was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_diameter: Option<String>,
+    /// The counterbore's or countersink's diameter `head` gave: while the near recess's diameter is
+    /// this text, it grows by the hole's allowance as the hole does. None: no head, or the recess's
+    /// diameter was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_diameter: Option<String>,
+    /// The same for the far seat, the head's recess again (`far: "same"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub far_head_diameter: Option<String>,
 }
 
 /// The press-in hardware a sheet metal hole is for (#17752), kept so that a drawing's hole
@@ -7682,6 +7759,11 @@ pub struct Feature {
     /// New recognitions refuse unaccounted material; older saved steps rebuild with a warning.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_sheet_faces: bool,
+    /// Saved before a pick that names no body could take the body it lies on when it misses that
+    /// body's box by a rounding error (`format/pending/box-pick-exact.rs`): only a body whose box
+    /// is the very nearest to the pick is taken, as the build that saved it took it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_box_pick: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7728,6 +7810,10 @@ pub struct Feature {
     /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
     /// features too. Those, and a body split only after the record was stored, have their pieces
     /// ordered by their faces alone.
+    /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
+    /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
+    /// piece holds (`lineage::kept_split_piece`). A `keep_name_at` point goes before it, and so does a whole
+    /// solid as the tool, whose inside keeps the name.
     /// A join an older build made has it stored as its design opens, where the saved bodies tell
     /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -7830,8 +7916,29 @@ pub struct Feature {
     /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
+    /// This Remove was added by opening the design, to take away what this version's rebuild left
+    /// beside a body kept as it was saved ([`Document::add_remove_for_open`]). A version that
+    /// builds the steps before it otherwise may not leave those bodies, so it takes away the ones
+    /// that are there and does nothing about the rest (#38071). `None` on a Remove the user made
+    /// or has edited since, and on those saved before this mark: a body missing there is an error.
+    /// A saved design lists here the bodies the step had, so the mark goes when a version that
+    /// doesn't know it changed them ([`Feature::as_saved`]). The list is empty otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by_open: Option<Vec<BodyName>>,
     #[serde(flatten)]
     pub kind: FeatureKind,
+}
+
+impl Feature {
+    /// This feature as every design file holds it. A Remove that opening the design added is saved
+    /// with the bodies it has now in its mark ([`Feature::added_by_open`]): a version that doesn't
+    /// know the mark keeps it as it was while the user can change the step's bodies there.
+    pub fn as_saved(&self) -> std::borrow::Cow<'_, Feature> {
+        match (&self.added_by_open, &self.kind) {
+            (Some(_), FeatureKind::Remove { bodies, .. }) => std::borrow::Cow::Owned(Feature { added_by_open: Some(bodies.clone()), ..self.clone() }),
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
 }
 
 /// Record `name` as the request in `slot` of `requests`; an empty name clears it.
@@ -8603,6 +8710,7 @@ fn compose_rename_step(cur: &mut std::collections::BTreeMap<String, String>, ste
 
 /// The document.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self")] // the derived fns are its own, called by the impls after it
 pub struct Document {
     /// Repairs made while opening this design, reported by `doc.open`; never saved.
     #[serde(skip)]
@@ -8701,7 +8809,7 @@ pub struct Document {
         deserialize_with = "crate::params::deserialize_user_parameter_groups"
     )]
     pub user_parameter_groups: crate::params::UserParameterGroups,
-    #[serde(deserialize_with = "crate::format::deserialize_features")]
+    #[serde(serialize_with = "crate::format::serialize_features", deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -9379,6 +9487,19 @@ fn default_units() -> String {
     "mm".into()
 }
 
+/// As its file holds it ([`crate::pick_distances::in_file`]).
+impl Serialize for Document {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Document::serialize(&crate::pick_distances::in_file(self), serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Document {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Document::deserialize(deserializer)
+    }
+}
+
 impl Default for Document {
     fn default() -> Self {
         Document::new("Untitled")
@@ -9721,20 +9842,35 @@ impl Document {
         // A saved intended contact's body side follows its body, also by a placed name (`KB (K:2)`
         // becomes `KC (K:2)`), so a body that later takes the old name is not paired in its place
         // (#32248). No body has the new name yet, so a side saved under it names a body that is
-        // gone: it stays gone rather than pairing this body, as a saved selection does.
-        if !self.assembly.intended_contacts.is_empty() {
+        // gone: it stays gone rather than pairing this body, as a saved selection does. The
+        // decisions on clashes and the findings of the last saved check do the same (#39281).
+        if !(self.assembly.intended_contacts.is_empty() && self.assembly.clash_review.is_empty()) {
             let sources: std::collections::HashSet<&str> = self.features.iter().flat_map(|f| f.body_names.iter().map(String::as_str)).collect();
-            for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
-                let crate::motion::ContactSide::Body(name) = side else { continue };
+            // Gives `name` its new name; false: its body is gone.
+            let follow = |name: &mut String| {
                 if let Some(&new) = renames.get(name.as_str()) {
                     *name = new.to_string();
                 } else if targets.contains(name.as_str()) {
-                    *side = crate::motion::ContactSide::GoneBody(std::mem::take(name));
+                    return false;
                 } else if !sources.contains(name.as_str())
                     && let Some(placed) = renamed_placement(name, &renames)
                 {
                     *name = placed;
                 }
+                true
+            };
+            let assembly = &mut self.assembly;
+            let contacts = assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]);
+            let decisions = assembly.clash_review.decisions.iter_mut().flat_map(|d| [&mut d.a, &mut d.b]);
+            for side in contacts.chain(decisions) {
+                if let crate::motion::ContactSide::Body(name) = side
+                    && !follow(name)
+                {
+                    *side = crate::motion::ContactSide::GoneBody(std::mem::take(name));
+                }
+            }
+            for body in assembly.clash_review.findings.iter_mut().flat_map(|f| [&mut f.a, &mut f.b]).filter(|b| !b.gone) {
+                body.gone = !(follow(&mut body.body) && body.source.as_mut().is_none_or(follow));
             }
         }
         // A plugin's screen follows its body, so a body given the old name is not drawn on in its place.
@@ -11292,6 +11428,7 @@ impl Document {
             sheet_by_order: false,
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
+            exact_box_pick: false,
             participants: Vec::new(),
             participant_features: Vec::new(),
             shell_piece_order: false,
@@ -11314,9 +11451,21 @@ impl Document {
             requested_kept_names: Vec::new(),
             split_names: Vec::new(),
             profile_frame: None,
+            added_by_open: None,
             kind,
         };
         self.place_feature(f);
+        Ok(id)
+    }
+
+    /// Add the Remove feature `name` for `bodies`, which opening the design adds and the user did
+    /// not ask for: a body of them that is gone when it builds is no error
+    /// ([`Feature::added_by_open`]).
+    pub fn add_remove_for_open(&mut self, bodies: Vec<BodyName>, name: &str) -> Result<u64> {
+        let id = self.add_feature(FeatureKind::Remove { bodies, body_features: Vec::new() }, Some(name))?;
+        if let Some(f) = self.feature_mut(id) {
+            f.added_by_open = Some(Vec::new());
+        }
         Ok(id)
     }
 

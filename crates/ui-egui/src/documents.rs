@@ -1252,7 +1252,7 @@ struct ViewMotion {
     nav_toggle: Option<crate::viewport::NavMode>,
     nav_toggle_at: Option<egui::Pos2>,
     button_nav: Option<crate::viewport::ButtonNav>,
-    catia_entered: bool,
+    orbit_circle_entered: bool,
     chord_latched: bool,
     chord_press: bool,
     chord_origin: Option<egui::Pos2>,
@@ -1296,7 +1296,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.nav_toggle, &mut app.viewport.nav_toggle);
         std::mem::swap(&mut self.nav_toggle_at, &mut app.viewport.nav_toggle_at);
         std::mem::swap(&mut self.button_nav, &mut app.viewport.button_nav);
-        std::mem::swap(&mut self.catia_entered, &mut app.viewport.catia_entered);
+        std::mem::swap(&mut self.orbit_circle_entered, &mut app.viewport.orbit_circle_entered);
         std::mem::swap(&mut self.chord_latched, &mut app.viewport.chord_latched);
         std::mem::swap(&mut self.chord_press, &mut app.viewport.chord_press);
         std::mem::swap(&mut self.chord_origin, &mut app.viewport.chord_origin);
@@ -2541,16 +2541,107 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
     false
 }
 
+fn is_true(params: Option<&Value>, key: &str) -> bool {
+    params.and_then(|p| p.get(key)).and_then(Value::as_bool) == Some(true)
+}
+
+/// The command `id` with `params` when it drops the unsaved changes of the design it runs on.
+fn drops_changes(id: &str, params: Option<&Value>) -> Option<&'static str> {
+    let id = solidcraft_engine::find_command(id)?.id;
+    let drops = match id {
+        "file.revert_saved" | "doc.recover" => true,
+        "file.new" => !is_true(params, "new_tab"),
+        "document.close" => is_true(params, "discard") && params.and_then(|p| p.get("document_id")).is_none_or(Value::is_null),
+        _ => false,
+    };
+    drops.then_some(id)
+}
+
+/// [`drops_changes`] for a command started as a button does (`ui.start`, a result of the command
+/// search): one with no dialog runs, but New Design opens a tab of its own.
+fn start_drops_changes(id: &str) -> Option<&'static str> {
+    drops_changes(id, None).filter(|id| *id != "file.new")
+}
+
+/// The command a `ui.intent` runs from the command search that drops the unsaved changes of the
+/// design in front. A typed line runs with its parameters; one that can't be read yet (`unread`)
+/// counts with its worst.
+fn intent_drops_changes(app: &SolveApp, p: &Value) -> Option<&'static str> {
+    app.intent_commands(p).iter().find_map(|step| {
+        let id = step.get("command")?.as_str()?;
+        match step.get("unread").and_then(Value::as_bool) {
+            Some(true) => drops_changes(id, Some(&json!({"discard": true}))),
+            Some(false) => drops_changes(id, step.get("params")),
+            None => start_drops_changes(id),
+        }
+    })
+}
+
+/// Why `req`, which names no design, is not run: it would drop the unsaved changes of the design
+/// in front, and with several designs open its sender may mean another one. The person can turn to
+/// another tab at any time, so being in front does not say which design is meant. An Assistant turn
+/// with a tab of its own runs there, not here. With one design open there is no other one to mean.
+fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<String> {
+    if app.docs.slots.len() < 2 || !shown_unsaved(app) || (req.chat_turn.is_some() && !app.preferences.agent_shared_session) {
+        return None;
+    }
+    let p = &req.params;
+    let of =
+        |step: &Value| step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(|id| drops_changes(id, step.get("params")));
+    // As `document.list` names it.
+    let front = format!("`{}` ({})", tab_name(app, &app.session), app.session.document_id);
+    let command = match req.method.as_str() {
+        "engine.execute" | "command" => of(p)?,
+        "ui.start" => start_drops_changes(p["command"].as_str()?)?,
+        "document.close" => drops_changes("document.close", Some(p))?,
+        // Its design takes the place of the one in front.
+        "document.import" => "document.import",
+        "ui.intent" => intent_drops_changes(app, p)?,
+        // [`control`] reads an `index` that is no whole number as the tab in front.
+        "ui.documents" if p["action"] == "close" && is_true(Some(p), "force") && p["index"].as_u64().is_none() => {
+            return Some(format!(
+                "{} the design in front, {front}, has unsaved changes and several designs are open; pass `index`, a whole number, to say which \
+                 one to close",
+                solidcraft_control::NOT_RUN
+            ));
+        }
+        // With `discard` too: a script has no dry run, and a batch with such a step runs on the
+        // design itself, which only its sender puts back.
+        "engine.batch" | "engine.script" => {
+            let steps = p.as_array().or_else(|| p.get("commands").and_then(Value::as_array))?;
+            // Refused with an answer of its own: the client sends the steps one by one.
+            if req.method == "engine.batch" && crate::control::batch_refusal(steps).is_some() {
+                return None;
+            }
+            steps.iter().find_map(of)?
+        }
+        _ => return None,
+    };
+    // A tool started, or a line run in the command search, takes no `new_tab` from the request.
+    let instead = if command == "file.new" && !req.method.starts_with("ui.") {
+        ", or pass `new_tab: true` to start the new design in a tab of its own"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{} `{command}` would drop the unsaved changes of the design in front, {front}, and several designs are open; name the design it is \
+         for in `document` (document.list names the open designs){instead}",
+        solidcraft_control::NOT_RUN
+    ))
+}
+
 /// Resolve optional `document` selector (`document_id`, `tab_id`, file path, or title) on `req`
 /// within the caller's path scope, without switching the active tab.
 pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlRequest) -> Result<RequestTab, String> {
     // The id kept for a request that waited is only ever an id, not another design's title.
     let kept = req.design.as_ref().map(|id| Value::String(id.clone()));
     let Some(selector) = req.params.get("document").filter(|v| !v.is_null()).or(kept.as_ref()) else {
-        return Ok(RequestTab::Active);
+        return unnamed_loss(app, req).map_or(Ok(RequestTab::Active), Err);
     };
     if let Some(cmd) = is_global_control_command(req)
-        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "file.new" | "view.next_tab" | "view.previous_tab")
+        && (matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "view.next_tab" | "view.previous_tab")
+            // A new design in a tab of its own replaces none.
+            || (cmd == "file.new" && is_true(req.params.get("params"), "new_tab")))
     {
         return Ok(RequestTab::Active);
     }
@@ -4094,7 +4185,7 @@ pub(crate) fn tab_name(app: &SolveApp, session: &Session) -> String {
 pub(crate) fn tab_index_and_name(app: &SolveApp, tab: u64) -> Option<(usize, String)> {
     let index = app.docs.tab_index(tab)?;
     let raw = if index == app.docs.active { tab_name(app, &app.session) } else { tab_name(app, &app.docs.slot(index)?.session) };
-    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&raw);
+    let name = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(&raw);
     Some((index, name))
 }
 
@@ -4148,7 +4239,7 @@ impl WindowTitle {
         };
         Some(match name {
             Some(name) => {
-                let name = solidcraft_ui_text::Locale::for_language(language).given_name(name);
+                let name = solidcraft_ui_text::Locale::for_language(language).design_name(name);
                 format!("{name}{} — {app}", if dirty { " *" } else { "" })
             }
             None => app,
@@ -4172,7 +4263,7 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
         } else {
             locale.given_name(&app.docs.views.active().name)
         };
-        format!("{} · {window}", locale.given_name(&app.session.doc.name))
+        format!("{} · {window}", locale.design_name(&app.session.doc.name))
     });
     let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
     let kernel = solidcraft_engine::kernel::held_kernel::first();
@@ -4662,7 +4753,7 @@ pub fn tabs(app: &mut SolveApp, ui: &mut egui::Ui, r: Rect, x0: f32, x1: f32) {
     let paths = if child { vec![app.session.path.clone()] } else { tab_paths(app) };
     let n = info.len();
     let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
-    let names: Vec<String> = info.iter().map(|(name, _)| locale.given_name(name)).collect();
+    let names: Vec<String> = info.iter().map(|(name, _)| locale.design_name(name)).collect();
     let security = if child { vec![None] } else { tab_security(app) };
     let badges = if child { vec![None] } else { tab_badges(app) };
     // What each design's Assistant is doing; a pop-out window's single tab shows none.
@@ -5145,7 +5236,7 @@ fn renaming_tab_state(rename: Option<&crate::context_menu::Rename>) -> bool {
 
 /// Starts editing the selected design's name in its tab, with the name as shown selected.
 fn start_tab_rename(app: &mut SolveApp, name: &str, tab: Rect) {
-    let text = solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(name);
+    let text = solidcraft_ui_text::Locale::for_language(&app.preferences.language).design_name(name);
     app.menu.rename = Some(crate::context_menu::Rename {
         what: crate::context_menu::RenameWhat::Component(0),
         text,
@@ -5218,7 +5309,7 @@ fn revert_prompt(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let name = tabs_info(app).get(app.docs.active).map(|x| x.0.clone()).unwrap_or_default();
-    let question = tr!("document.revert_changes", name = &crate::i18n::tr_name(&name));
+    let question = tr!("document.revert_changes", name = &crate::i18n::tr_design_name(&name));
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_revert_prompt"), "status_warning", tr!("ui.revert_question"))
         .tone(ui_kit::Tone::Warning)
         .actions(tr!("ui.revert"), tr!("ui.cancel"), None)
@@ -5244,7 +5335,7 @@ fn busy_close_prompt(app: &mut SolveApp, ctx: &egui::Context) -> bool {
         return false;
     }
     let name = tabs_info(app).get(i).map(|x| x.0.clone()).unwrap_or_default();
-    let name_display = crate::i18n::tr_name(&name);
+    let name_display = crate::i18n::tr_design_name(&name);
     let body = tr!("document.assistant_busy_detail", name = &name_display);
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_close_busy_prompt"), "status_warning", tr!("document.assistant_busy_title"))
         .tone(ui_kit::Tone::Warning)
@@ -5288,7 +5379,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let Some(i) = app.docs.closing else { return };
     let name = tabs_info(app).get(i).map(|x| x.0.clone()).unwrap_or_default();
-    let name_display = crate::i18n::tr_name(&name);
+    let name_display = crate::i18n::tr_design_name(&name);
     let mut answer: Option<Answer> = None;
     // The original single-design prompt keeps its arrow-key choice. The grouped prompt
     // always gives Save Selected on Enter.
@@ -5382,7 +5473,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                                     egui::Role::CheckBox,
                                                     ui.is_enabled(),
                                                     *checked,
-                                                    crate::i18n::tr_name(&session.doc.name),
+                                                    crate::i18n::tr_design_name(&session.doc.name),
                                                 )
                                             });
                                             crate::scenario::publish_target(&format!("save_many:tick:{index}"), tick.rect);
@@ -5397,7 +5488,7 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
                                             ui.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 0.0;
                                                 ui.spacing_mut().button_padding.x = 0.0;
-                                                let name = ui_kit::button(ui, crate::i18n::tr_name(&session.doc.name), ui_kit::Button::Ghost);
+                                                let name = ui_kit::button(ui, crate::i18n::tr_design_name(&session.doc.name), ui_kit::Button::Ghost);
                                                 crate::scenario::publish_target(&format!("save_many:name:{index}"), name.rect);
                                                 if name.clicked() {
                                                     show_tab = Some(*index);
@@ -6124,12 +6215,16 @@ mod tests {
 
     #[test]
     fn window_title_formats_dirty_state_and_suppresses_unchanged_titles() {
+        crate::i18n::install();
         let mut title = WindowTitle::default();
         assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
         assert!(title.update(Some("Plate"), false, "en", None).is_none());
         assert_eq!(title.update(Some("Plate"), true, "en", None).as_deref(), Some("Plate * — SolidCraft"));
         assert_eq!(title.update(None, true, "en", None).as_deref(), Some("SolidCraft"));
         assert!(title.update(None, false, "fr", None).is_none());
+        // A design named like a feature keeps its name; one never named is translated (#42127).
+        assert_eq!(title.update(Some("Wedge2"), false, "de", None).as_deref(), Some("Wedge2 — SolidCraft"));
+        assert_eq!(title.update(Some("Untitled"), false, "de", None).as_deref(), Some("Ohne Titel — SolidCraft"));
         // The kernel the designs are built on, when it is not solidcore, and back.
         assert_eq!(title.update(Some("Plate"), false, "en", Some("other")).as_deref(), Some("Plate — SolidCraft (other)"));
         assert!(title.update(Some("Plate"), false, "en", Some("other")).is_none());
@@ -9154,7 +9249,7 @@ mod tests {
         for params in [json!({}), json!({"name": "Plain"}), json!({"new_tab": false}), json!({"new_tab": null, "name": "Plain"})] {
             let reply = a.run("file.new", params.clone()).unwrap();
             assert_eq!(a.docs.count(), 2, "{params}");
-            assert!(reply.get("document_id").is_none(), "no id without a new tab: {reply}");
+            assert_eq!(reply["document_id"], json!(a.session.document_id), "{params}: {reply}");
         }
     }
 

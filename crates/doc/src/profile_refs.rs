@@ -88,10 +88,63 @@ fn whole_profile_indices(ss: &SolvedSketch, profiles: &[WholeProfileBoundary]) -
     whole_profile_indices_in(&ss.profiles, &ss.name, profiles)
 }
 
+/// The sketch's curves that bound profiles, each with the link that draws it.
+type LinkOf<'a> = std::collections::HashMap<&'a str, Option<&'a str>>;
+
+fn links_of_curves(ss: &SolvedSketch) -> LinkOf<'_> {
+    let mut links = LinkOf::new();
+    for curve in ss.sketch.curves.iter().filter(|curve| !curve.construction && !curve.centerline) {
+        links.entry(curve.id.as_str()).or_insert(curve.link.as_deref());
+    }
+    links
+}
+
+/// The complete loop that a projection now draws in place of the saved loop `saved`, some of whose
+/// curves it no longer draws: a release that projects a face's edge as one curve instead of
+/// several, or an edit of the face, gives its outline other curves (#15629). It is the only loop
+/// in `now` drawn wholly by one projection and holding every curve left of the saved one, all of
+/// them that projection's too. `None` where any of that is in doubt.
+fn projected_again<'a>(ss: &SolvedSketch, links: &LinkOf<'_>, saved: &[String], now: &BTreeSet<&'a Vec<String>>) -> Option<&'a Vec<String>> {
+    let link_of = |id: &String| links.get(id.as_str()).copied();
+    let left: BTreeSet<&String> = saved.iter().filter(|id| link_of(id).is_some()).collect();
+    if left.len() == saved.len() {
+        return None;
+    }
+    let link = link_of(left.first()?)??;
+    let projects = |link: &solidcraft_sketch::Link| link.kind == solidcraft_sketch::LinkKind::Project && !link.lost;
+    if !ss.sketch.links.iter().any(|l| l.id == link && projects(l)) || left.iter().any(|id| link_of(id) != Some(Some(link))) {
+        return None;
+    }
+    let holds_what_is_left = |l: &Vec<String>| l.iter().filter(|id| left.contains(id)).count() == left.len();
+    let mut fits = now.iter().filter(|l| holds_what_is_left(l) && l.iter().all(|id| link_of(id) == Some(Some(link))));
+    let found = fits.next()?;
+    fits.next().is_none().then_some(*found)
+}
+
+/// The saved boundary `identity` with each loop that a projection draws again named as it is now
+/// ([`projected_again`]). `None` where no loop is.
+fn with_projections_now(
+    ss: &SolvedSketch,
+    links: &LinkOf<'_>,
+    identity: &WholeProfileBoundary,
+    current: &[Option<WholeProfileBoundary>],
+) -> Option<WholeProfileBoundary> {
+    let now: BTreeSet<&Vec<String>> = current.iter().flatten().flat_map(|b| std::iter::once(&b.outer).chain(&b.holes)).collect();
+    let renamed = |saved: &Vec<String>| {
+        let again = if now.contains(saved) { None } else { projected_again(ss, links, saved, &now) };
+        again.unwrap_or(saved).clone()
+    };
+    let mut holes: Vec<Vec<String>> = identity.holes.iter().map(renamed).collect();
+    holes.sort();
+    let boundary = WholeProfileBoundary { outer: renamed(&identity.outer), holes };
+    (boundary != *identity).then_some(boundary)
+}
+
 /// Lenient evaluation of [`ProfileSel::WholeBoundaries`] (#35262): matches exact complete
 /// boundaries first; when a non-offset profile's outer boundary no longer exists after a sketch
 /// edit (trimmed, split, or cut by a chord line), falls back via [`fallback_loop`] with a
-/// localized warning note just like [`ProfileSel::Curves`]. Offset outputs and hole-only changes
+/// localized warning note just like [`ProfileSel::Curves`]. A loop that a projection draws with
+/// other curves now is that loop ([`projected_again`]). Offset outputs and other hole-only changes
 /// remain strictly exact.
 fn whole_profile_indices_lenient(
     ss: &SolvedSketch,
@@ -101,6 +154,7 @@ fn whole_profile_indices_lenient(
 ) -> Result<Vec<usize>> {
     validate_whole(profiles)?;
     let current = ss.profiles.iter().map(whole_boundary).collect::<Vec<_>>();
+    let links = std::cell::OnceCell::new();
     let mut indices = Vec::new();
     for identity in profiles {
         let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(identity));
@@ -119,6 +173,19 @@ fn whole_profile_indices_lenient(
             .any(|id| is_offset_output(&ss.sketch, id) || is_freeform_offset_output(&ss.sketch, id));
         if has_offset_curve {
             return Err(DocError::Unknown(format!("complete source profile in {}", ss.name)));
+        }
+        if let Some(renamed) = with_projections_now(ss, links.get_or_init(|| links_of_curves(ss)), identity, &current) {
+            let mut matches = current.iter().enumerate().filter(|(_, candidate)| candidate.as_ref() == Some(&renamed));
+            if let (Some((index, _)), None) = (matches.next(), matches.next()) {
+                let note = format!("a projection in {} draws a picked profile's outline with other curves now; using that outline", ss.name);
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                if !indices.contains(&index) {
+                    indices.push(index);
+                }
+                continue;
+            }
         }
         if loop_is_gone(&ss.sketch, &identity.outer) {
             notes.push(format!(

@@ -743,6 +743,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            keep_circle_starts: _,
             rails_leaning: _,
             measured_spacing: _,
             measured_ends: _,
@@ -836,6 +837,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            allowance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -1516,6 +1518,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         piece_face_names,
         sheet_by_order,
         old_cap_names,
+        exact_box_pick,
         participants,
         participant_features,
         touching,
@@ -1539,6 +1542,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         link_threads,
         require_sheet_faces,
         profile_frame,
+        added_by_open,
         kind,
     } = a;
     *id == b.id
@@ -1555,6 +1559,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *piece_face_names == b.piece_face_names
         && *sheet_by_order == b.sheet_by_order
         && *old_cap_names == b.old_cap_names
+        && *exact_box_pick == b.exact_box_pick
         && *participants == b.participants
         && *participant_features == b.participant_features
         && *touching == b.touching
@@ -1562,6 +1567,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *added_by_open == b.added_by_open
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order

@@ -1359,6 +1359,7 @@ fn add_link_unless_present(
         sk.set_link_wire_curves(&link, &r.exact)?;
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.face_name = new.face_name;
+            l.numbered_piece = new.edge_name.as_deref().is_some_and(solidcraft_doc::project::names_numbered_piece);
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
             l.scan_fit = r.scan_fit;
@@ -1422,6 +1423,7 @@ fn add_link_unless_present(
     };
     let cut_at_edge = r.cut_at_edge;
     let read_planes = edge_name.as_ref().and_then(|_| solidcraft_doc::project::unturned_planes(&doc, Some(id)));
+    let numbered_piece = edge_name.as_deref().is_some_and(solidcraft_doc::project::names_numbered_piece);
     let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
     // A face's curves keep the names of the edges they stand for, which find them again when
     // the face is read in another order (#18711).
@@ -1436,6 +1438,7 @@ fn add_link_unless_present(
         l.sketch_placements = sketch_placements;
         l.scan_fit = r.scan_fit;
         l.read_planes = read_planes;
+        l.numbered_piece = numbered_piece;
     }
     Ok(Added::Link(link, cut_at_edge))
 }

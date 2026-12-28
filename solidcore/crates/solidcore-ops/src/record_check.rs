@@ -59,7 +59,7 @@ pub fn pcurves_cover_edges(b: &Brep) -> bool {
 pub fn geometry(b: &Brep) -> Result<()> {
     for e in &b.edges {
         curve(&e.curve)?;
-        if let Some(n) = &e.nurbs {
+        if let Some(n) = e.nurbs.as_deref() {
             curve(n)?;
         }
     }
@@ -69,7 +69,7 @@ pub fn geometry(b: &Brep) -> Result<()> {
         if !matches!(f.surface, Surface::Blend { .. } | Surface::Sweep { .. }) {
             surface(&f.surface)?;
         }
-        if let Some(n) = &f.nurbs {
+        if let Some(n) = f.nurbs.as_deref() {
             surface(n)?;
         }
     }
@@ -154,7 +154,7 @@ pub fn faces_facing_apart(b: &Brep) -> Option<[u32; 2]> {
 /// by the record's topology only: two vertices in one place are two.
 #[must_use]
 pub fn parts_meeting_at_a_vertex(b: &Brep) -> Option<u32> {
-    use crate::prism::root;
+    use cad_geom::disjoint::root;
     let mut parent: Vec<usize> = (0..b.faces.len()).collect();
     for edge in &b.edges {
         for pair in edge.uses.windows(2) {
@@ -203,7 +203,7 @@ pub fn sheet_doubled_by(
     min: [f64; 3],
     max: [f64; 3],
 ) -> crate::Result<Option<Vec<usize>>> {
-    use crate::prism::root;
+    use cad_geom::disjoint::{join_least, root};
     // The faces, then the patches, as one union-find whose roots are each piece's lowest index.
     let faces = b.faces.len();
     let mut parent: Vec<usize> = (0..faces + patches.len()).collect();
@@ -224,10 +224,7 @@ pub fn sheet_doubled_by(
             continue;
         };
         for side in sides {
-            let (x, y) = (root(&mut parent, first), root(&mut parent, side));
-            if let Some(slot) = parent.get_mut(x.max(y)) {
-                *slot = x.min(y);
-            }
+            join_least(&mut parent, first, side);
         }
     }
     let mut closed = std::collections::BTreeMap::new();

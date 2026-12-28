@@ -308,6 +308,12 @@ impl FaceName {
         }
     }
 
+    /// Whether the face is the wall or the floor of a Hole feature's bore: its role is `bore:…`,
+    /// alone or after a sketch point's. A counterbore, a countersink and a far-side seat are not.
+    pub fn is_hole_bore(&self) -> bool {
+        matches!(&self.base, Base::Made { role: Role::Other(role), .. } if crate::drawing::hole_callout::is_bore_role(role))
+    }
+
     /// Every feature id in the name, in the order the text gives them: in the edge or rim a sheet's
     /// role is named after too, but not in a face a role is only written after (`bottom:F2:top`),
     /// which a copy may leave as it is (see [`Self::map`]).
