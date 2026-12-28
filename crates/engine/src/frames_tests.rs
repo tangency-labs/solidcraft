@@ -4071,7 +4071,6 @@ fn a_loose_end_that_closes_no_outline_brings_no_warning() {
     }
 }
 
-
 /// #40140: a redefine with the values a feature was made with, in the world, leaves it as it was.
 #[test]
 fn an_unchanged_edit_in_a_moved_or_turned_part_changes_nothing() {
