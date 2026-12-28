@@ -1455,6 +1455,64 @@ mod tests {
         }
     }
 
+    /// A pin of radius 10 lying in an open trough of radius `trough`, both 20° off the
+    /// direction, which touch along a line `turn` round from the lowest one. Of the pin, how
+    /// much is free upwards, free downwards and covered.
+    fn pin_in_a_trough(trough: f64, turn: f64) -> [f64; 3] {
+        let (sin, cos) = det::sin_cos(20f64.to_radians());
+        let (x, axis, rise) = (v(1.0, 0.0, 0.0), v(0.0, sin, cos), v(0.0, -cos, sin));
+        let round =
+            |middle: Vec3, radius: f64, outward: f64, [from, to]: [f64; 2], turns: [f64; 2]| {
+                // As the kernel draws circles of these sizes: 256 lines a turn, whatever the radius.
+                let count = ((turns[1] - turns[0]) / TAU * 256.0).round() as u32;
+                let end = |along: f64| -> Vec<Vec3> {
+                    let at = |i: u32| {
+                        let (sin, cos) = det::sin_cos(turns[0] + TAU / 256.0 * f64::from(i));
+                        middle + axis * along + (x * cos + rise * sin) * radius
+                    };
+                    (0..=count).map(at).collect()
+                };
+                let mut ring = end(from);
+                ring.extend(end(to).into_iter().rev());
+                cylinder(middle, axis, radius, outward, vec![ring])
+            };
+        let (away, down) = det::sin_cos(turn);
+        let middle = (x * away - rise * down) * (trough - 10.0);
+        let parts = [
+            exact(0, round(middle, 10.0, 1.0, [0.0, 40.0], [0.0, TAU])),
+            exact(
+                1,
+                round(
+                    v(0.0, 0.0, 0.0),
+                    trough,
+                    -1.0,
+                    [-30.0, 70.0],
+                    [-TAU / 2.0, 0.0],
+                ),
+            ),
+        ];
+        let got = run(&parts, z());
+        let pin = measured(&got, 0);
+        [pin.up, pin.down, pin.blocked]
+    }
+
+    /// Both are steep, and their outlines leave them the same way beside the line.
+    #[test]
+    fn a_steep_pin_that_touches_its_trough_is_covered_there_too() {
+        for trough in [10.5, 12.0, 13.0] {
+            for turn in [0.0, TAU / 512.0, 0.1] {
+                let got = pin_in_a_trough(trough, turn);
+                // Each half of the pin is π × 10 × 40.
+                for (got, want) in got.into_iter().zip([1256.637, 0.0, 1256.637]) {
+                    assert!(
+                        (got - want).abs() < 0.01,
+                        "trough {trough}, turn {turn}: {got}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_halves_of_a_lying_hole_shade_each_other() {
         let got = run(&[exact(0, lying(-1.0))], z());

@@ -130,23 +130,7 @@ pub(super) fn covered(
                         }
                         continue;
                     }
-                    let further = |at| {
-                        region.side
-                            * (height(blocker, *held, view, tol, at)
-                                - height(region, piece, view, tol, at))
-                    };
-                    let there = further([strip.middle, shared.middle()]);
-                    // Two faces that touch along a line don't cross, so beside it one is still
-                    // further on. A told height goes with the middle of the strip only.
-                    let touches = there.abs() <= tol.height
-                        && ![region, *blocker]
-                            .iter()
-                            .any(|seen| told_by_outline(seen, view, tol));
-                    if there > tol.height
-                        || touches
-                            && shared
-                                .beside(strip, 4.0 * region.error.max(blocker.error))
-                                .any(|at| further(at) > tol.height)
+                    if reaches_further([region, *blocker], [piece, *held], shared, view, tol, strip)
                     {
                         any.push((shared, blocker.face));
                         known.push((shared, blocker.face));
@@ -179,6 +163,46 @@ pub(super) fn covered(
         }
     }
     Ok(out)
+}
+
+/// Whether a blocker that was read lies further along the region's side than the region, over
+/// what their pieces of a strip share. Faces of a solid don't cross, so one place settles it,
+/// unless they touch there. Where they touch along a line, one is further on beside it.
+fn reaches_further(
+    [region, blocker]: [&Seen; 2],
+    [piece, held]: [Piece; 2],
+    shared: Piece,
+    view: &View,
+    tol: &Tolerances,
+    strip: Strip,
+) -> bool {
+    let middle = [strip.middle, shared.middle()];
+    let on_surfaces =
+        |at: [f64; 2]| region.side * (blocker.height(view, at) - region.height(view, at));
+    let told = [region, blocker].map(|seen| told_by_outline(seen, view, tol));
+    if told == [true; 2] && parallel(region, blocker) {
+        // One is as far from the other all along them, so it doesn't matter how far up a place
+        // is taken to lie. The outlines of two that touch may be the same beside the line, or
+        // lie the wrong way round.
+        return std::iter::once(middle)
+            .chain(shared.beside(strip, 0.0))
+            .any(|at| on_surfaces(at) > tol.height);
+    }
+    let there = region.side
+        * (height(blocker, held, view, tol, middle) - height(region, piece, view, tol, middle));
+    // A height told by an outline goes with the middle of the strip only.
+    there > tol.height
+        || told == [false; 2]
+            && there >= -tol.height
+            && shared
+                .beside(strip, 4.0 * region.error.max(blocker.error))
+                .any(|at| on_surfaces(at) > tol.height)
+}
+
+/// Whether two faces are cylinders whose axes run the same way.
+fn parallel(a: &Seen, b: &Seen) -> bool {
+    matches!((&a.shape, &b.shape), (Shape::Cylinder { axis: a, .. }, Shape::Cylinder { axis: b, .. })
+        if a.cross(*b).len() <= SAME_LIMIT * a.len() * b.len())
 }
 
 /// Whether the heights of a face are better told by its outline than by its surface. A round
