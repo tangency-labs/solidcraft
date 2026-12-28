@@ -1816,19 +1816,21 @@ fn end_missing_its_closed_end_face(
     Ok(failure.caused_by(error).into_error())
 }
 
-/// Not the fork's (SolidCraft #37670): a Mitre Turn's edges that failed where its rail on
-/// the side edge's face runs past that edge's far end, onto the faces beyond
+/// Not the fork's (SolidCraft #37670): a Mitre Turn whose rail on the side edge's face runs
+/// past that edge's far end, onto the faces beyond
 /// ([`crate::blend::blend_corner::end::turn_refusal_past_side_edge`]): the round's end there
 /// is cut by the side edge's other face and by the faces beyond, and no side face of the mitre
-/// holds it (the side face's cut finds no curve). The Turn's two blends are noted in
+/// holds it. Judged after the Turn's edges are calculated, whether they failed (the side face's
+/// cut finds no curve) or built (the cut found one past the side, #41032, and the blend fails
+/// at the trim, its faces leaking past the rails). The Turn's two blends are noted in
 /// `crossing` as a pair whose bands cross past an end of the side edge
 /// ([`FilletSession::bands_crossing_past_ends`]), which the caller can build one after the
 /// other: the later round then ends on the earlier one's face and on the faces beyond, as the
-/// global merge cuts it. The failure itself is left as it came, so a caller that builds such
-/// blends another way (rounds taking a face whole near the fit margin, each built apart) still
-/// does; only after the edges failed, so where the rail's end past the edge still builds (a
-/// round rolling past a face narrower than it, an overflow trimmed at its crease) nothing is
-/// noted.
+/// global merge cuts it. Nothing else changes: a failure is left as it came, so a caller that
+/// builds such blends another way (rounds taking a face whole near the fit margin, each built
+/// apart) still does, and the list is read only where the filleting fails, so where the rail's
+/// end past the edge still builds (a round rolling past a face narrower than it, an overflow
+/// trimmed at its crease) the note is not used.
 ///
 /// # Errors
 /// Those of the judging.
@@ -5586,6 +5588,18 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                             crate::error::blend::BlendFailure::CornerRefused,
                         ));
                     }
+                    // (#37670) a Turn whose side face's cut now finds a curve past the side
+                    // (#41032) builds its edges, and the blend fails at the trim instead
+                    note_turn_crossing_past_side_edge(
+                        k,
+                        target,
+                        pseudo,
+                        solvers.as_slice(),
+                        corners.as_slice(),
+                        id.0 as usize,
+                        executive,
+                        bands_crossing_past_ends,
+                    )?;
                     if let Some(corner) = corners.get_mut(id.0 as usize) {
                         if corner.end_cap.is_some() {
                             corner.split_smooth_end_at_step_face(k, target, pseudo, id)?;

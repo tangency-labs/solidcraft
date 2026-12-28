@@ -3094,8 +3094,8 @@ fn refuse_end_past_side_edge(
 /// ([`end_refusal_past_side_edge`]): the refusal such an End would take, naming the largest
 /// radius whose rail still reaches P, the least over the two blends, with the reason
 /// [`crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge`]. The session notes
-/// the Turn's blends as crossing past the side edge's end where this is `Some` after its
-/// edges failed (`note_turn_crossing_past_side_edge`). `None` where the
+/// the Turn's blends as crossing past the side edge's end where this is `Some` once its
+/// edges are calculated (`note_turn_crossing_past_side_edge`). `None` where the
 /// corner is no such Turn, where every rail end the corner placed on the side edge lies on
 /// it within the corner's tolerance (a rail end found past P on an edge beyond, across a
 /// seam or a tangent run-on, is on that edge and is kept), or where no blend's rail runs
