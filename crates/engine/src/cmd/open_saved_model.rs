@@ -3865,6 +3865,40 @@ mod tests {
         assert_eq!(volumes(&s), [("A".to_string(), 1125.0)]);
     }
 
+    /// A join that built when the design was saved and fails now, its tool B wholly inside A: A is as
+    /// it was saved, and B is loose for the join's failure alone. B is not said to
+    /// be a new body.
+    #[test]
+    fn a_tool_left_loose_by_a_refused_join_is_no_piece_of_the_target() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"body_name": "A", "length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.box", &json!({"body_name": "B", "corner": [2, 2, 2], "length": 5, "width": 5, "height": 5})).unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"})).unwrap();
+        let model = s.model.saved(&s.doc).unwrap();
+        let saved = s.model.state();
+        assert_eq!(shown(&s), ["A"]);
+        let built: std::collections::BTreeSet<u64> = s.model.results.iter().map(|r| r.id).collect();
+        // The Combine refused: here, for the target listed as its own tool too.
+        let mut doc = (*s.doc).clone();
+        let combine = doc.features.last().unwrap().id;
+        if let Some(solidcraft_doc::FeatureKind::Combine { tools, .. }) = doc.feature_mut(combine).map(|f| &mut f.kind) {
+            tools.push(solidcraft_doc::BodyName("A".into()));
+        }
+        s.set_doc(doc);
+        s.refresh();
+        assert_eq!(shown(&s), ["A", "B"]);
+
+        let rebuilt = s.model.state();
+        let spent = super::all_used_up(&s.doc, [combine], &saved, &rebuilt);
+        let (differs, new) = super::differing(&saved, (&s.model, &rebuilt), &s.doc, &spent);
+        let differs: Vec<_> = differs.into_iter().map(|(body, why, _)| (body.name.clone(), why)).collect();
+        let new: Vec<_> = new.into_iter().map(|body| body.name.clone()).collect();
+        assert!(differs.is_empty() && new.is_empty(), "{differs:?}, {new:?}");
+        let opened = s.doc.clone();
+        let said = super::keep_bodies(&mut s, (&model, &opened), &saved, &built, None).0.join(" ");
+        assert!(!said.contains("A came out differently") && !said.contains("This version also builds"), "{said}");
+    }
+
     /// A 10 mm three-sided prism, equal sides bowed out by `bow`, its top a crowned patch whose edges were picked from the
     /// one at `first` on, stitched to it when `stitch`.
     fn capped(first: usize, bow: f64, crown: f64, stitch: bool) -> Session {
