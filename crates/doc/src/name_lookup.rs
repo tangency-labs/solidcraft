@@ -6525,6 +6525,7 @@ mod tests {
                     drawn_polylines: false,
                     whole_curves: false,
                     swept_through: false,
+                    cuts_off_curve: false,
                 },
                 None,
             )
@@ -6717,6 +6718,7 @@ mod tests {
                     drawn_polylines: false,
                     whole_curves: false,
                     swept_through: false,
+                    cuts_off_curve: false,
                 },
                 None,
             )

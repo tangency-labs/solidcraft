@@ -620,6 +620,25 @@ pub struct SweptCurve {
     pub span: Option<[f64; 2]>,
 }
 
+/// A split by curves in space that also runs where a curve is not: the sheet swept from the curve
+/// meets the faces again away from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CutStray {
+    /// Which of the tool's curves.
+    pub wire: usize,
+    /// The curve is closed.
+    pub closed: bool,
+    /// The curve lies on the faces, so a cut along it is the only one it can mean. Otherwise it
+    /// is only near them.
+    pub on_faces: bool,
+    /// The faces turn away from the sweep somewhere along the curve.
+    pub turned: bool,
+    /// The furthest the curve is from the faces (mm).
+    pub off: f64,
+    /// A point of the cut that is not on any of the curves.
+    pub at: Vec3,
+}
+
 impl<F> Clone for SplitTool<'_, F> {
     fn clone(&self) -> Self {
         match self {

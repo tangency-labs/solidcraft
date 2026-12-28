@@ -50,6 +50,8 @@ pub(crate) fn far_points(near: &[Vec3], far: &[Vec3]) -> FarPoints {
 /// swept ([`solidcraft_kernel_api::SplitTool`] over solidcore's body).
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
 
+/// A cut by a curve in space that runs where the curve is not ([`curves3d_strays`]).
+pub use solidcraft_kernel_api::CutStray;
 use solidcraft_kernel_api::SpaceSeg;
 /// A curve in space as a split tool ([`curves3d_tool`] makes them).
 pub use solidcraft_kernel_api::SweptCurve;
@@ -283,6 +285,107 @@ fn span_on_faces(body: &Body, faces: &[usize], w: &SweptCurve) -> Result<Option<
         }
     }
     Ok(span)
+}
+
+/// How far, over the distance a curve on the faces may be from them, a curve may lie and still be
+/// taken as meant to be on them.
+const NEAR_FACES: f64 = 10.0;
+
+/// The curves of `tool` whose cut also runs across the faces where no curve is, each with a point
+/// of such a cut. `split` is what `tool` made of the faces `faces` of `body`, its history over it.
+/// One direction cannot cut a round wall along a curve that turns far enough round it: past where
+/// the wall turns away, the sheet meets it a second time on the way.
+///
+/// Told of closed curves on the faces or near them, whose cut is the curve itself, and of open
+/// ones on faces that turn away from the sweep along them. An open curve is continued past its
+/// ends and through to the far side by design, and a curve off the faces is swept onto them, so
+/// neither is told of. A point counts only where it is further from every curve than errors can move
+/// the cut ([`solidcore_ops::curve_sweep::off_curves`]), so a cut that follows its curve is not
+/// named; one that strays only between the points looked at, or by less than that, is not found.
+pub fn curves3d_strays(body: &Body, faces: &[usize], tool: &SplitTool, split: &Body) -> Result<Vec<CutStray>> {
+    use solidcore_ops::curve_sweep as cs;
+    let SplitTool::Curves3d { wires } = tool else { return Ok(Vec::new()) };
+    let Some(history) = split.history() else { return Ok(Vec::new()) };
+    let told = wires.iter().map(|w| wire_lie(body, faces, w)).collect::<Result<Vec<_>>>()?;
+    let Some(off) = told.iter().flatten().map(|t| t.lie.off).reduce(f64::max) else { return Ok(Vec::new()) };
+    let chord = (body.size() * 1e-5).max(1e-7);
+    let curves =
+        wires.iter().map(|w| Ok(chain_points(&path_segs(w)?, chord).into_iter().map(a3).collect())).collect::<Result<Vec<Vec<[f64; 3]>>>>()?;
+    // The edges the split made that leave the curves: some points of each, and one off them.
+    let mut away: Vec<(Vec<Vec3>, [f64; 3])> = Vec::new();
+    for (e, made) in history.edges.iter().enumerate() {
+        if made.origins.iter().any(|o| matches!(o, EdgeOrigin::Edge { .. })) {
+            continue;
+        }
+        let Some(curve) = split.edge_curve(e) else { continue };
+        let points: Vec<Vec3> = cs::inside(curve.interval()).into_iter().filter_map(|t| curve.point(t)).collect();
+        let at: Vec<[f64; 3]> = points.iter().copied().map(a3).collect();
+        if let Some(p) = cs::off_curves(&at, &curves, chord, off, body.size()) {
+            away.push((points, p));
+        }
+    }
+    if away.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Whose sheet each is on: a curve swept across the faces by design may cut there.
+    let near = (split.size() * 2e-3).max(1e-4);
+    let sheets = cutters(tool, &reach_of(split), Against::Faces { body: split, faces: &[], solid: false, apart: None })?
+        .iter()
+        .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
+        .collect::<Result<Vec<_>>>()?;
+    let mut out: Vec<CutStray> = Vec::new();
+    for (points, at) in &away {
+        let on: Vec<usize> = sheets.iter().enumerate().filter(|(_, s)| points.iter().all(|p| s.holds(*p, near))).map(|(i, _)| i).collect();
+        if on.iter().any(|i| told.get(*i).is_none_or(Option::is_none)) {
+            continue;
+        }
+        for wire in on {
+            let Some(Some(t)) = told.get(wire) else { continue };
+            if !out.iter().any(|s| s.wire == wire) {
+                out.push(CutStray { wire, closed: t.closed, on_faces: t.on_faces, turned: t.lie.turned, off: t.lie.off, at: v3(*at) });
+            }
+        }
+    }
+    out.sort_by_key(|s| s.wire);
+    Ok(out)
+}
+
+/// How a 3D split curve lies to the faces it splits.
+struct WireLie {
+    closed: bool,
+    on_faces: bool,
+    lie: solidcore_ops::curve_sweep::Lie,
+}
+
+/// How `w` lies to the faces `faces` of `body`, where its cut can only be meant to follow it
+/// ([`curves3d_strays`]); `None` for any other curve, and where the kernel can't say.
+fn wire_lie(body: &Body, faces: &[usize], w: &SweptCurve) -> Result<Option<WireLie>> {
+    use solidcore_ops::curve_sweep as cs;
+    let segs = path_segs(w)?;
+    let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return Ok(None) };
+    let closed = cs::closes(a3(first.start()), a3(last.end()));
+    let lies = (body.size() * 1e-4).max(1e-6);
+    let mut points = chain_points(&segs, (body.size() * 1e-3).max(1e-6));
+    // The points of a line are its ends alone, and a chord of a round wall ends on it.
+    for s in segs.iter().filter(|s| matches!(s, PathSeg::Line { .. })) {
+        points.extend(cs::inside([0.0, 1.0]).into_iter().filter_map(|t| s.along(t)).map(|(p, _)| p));
+    }
+    let mut samples = Vec::with_capacity(points.len());
+    for p in points {
+        let mut feet = Vec::new();
+        for f in faces {
+            let Some(foot) = unless_stopped(body.point_lies_on_face(*f, p, NEAR_FACES * lies))?.flatten() else { continue };
+            let Some(normal) = unless_stopped(body.face_normal_at(*f, foot))?.flatten() else { continue };
+            feet.push((a3(foot), a3(normal)));
+        }
+        if feet.is_empty() {
+            return Ok(None);
+        }
+        samples.push(cs::Sample { at: a3(p), feet });
+    }
+    let Some(lie) = cs::lie(&samples, a3(w.along)) else { return Ok(None) };
+    let on_faces = lie.off <= lies;
+    Ok((closed || (on_faces && lie.turned)).then_some(WireLie { closed, on_faces, lie }))
 }
 
 /// The furthest short of the faces' edge (mm) an open 3D curve's end may stop and still be taken

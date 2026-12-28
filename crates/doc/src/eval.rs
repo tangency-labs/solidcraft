@@ -3248,6 +3248,21 @@ pub(crate) fn wire_path(w: &solidcraft_sketch::Wire) -> Result<Option<Vec<kernel
     }))
 }
 
+/// What to do with a closed 3D curve one cut can't follow.
+const SPLIT_IN_PARTS: &str = "Split the faces along a plane that crosses the curve first, then split each part along its own part of the curve";
+
+/// What a split by 3D curve `id` does away from the curve, in words; `p` is where it does.
+fn split_stray_note(id: &str, stray: &kernel::api::CutStray, p: Vec3) -> String {
+    let why = if stray.turned {
+        format!("3D curve `{id}` goes too far round the faces to be cut in one direction")
+    } else if stray.on_faces {
+        format!("closed 3D curve `{id}` can't be cut in one direction along itself only")
+    } else {
+        format!("closed 3D curve `{id}` is up to {:.3} mm off the faces, so it is swept through them", stray.off)
+    };
+    format!("{why}: the cut also runs where the curve is not, at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)
+}
+
 /// The 3D curves `ids` of `ss` (every one when empty), each as its exact segments end to end for
 /// Split Face ([`wire_path`]). A point, and a curve known only as points (projected onto a face,
 /// an iso curve), is refused: its sweep would not be the curve's.
@@ -42219,6 +42234,7 @@ fn eval_feature_kind(
             drawn_polylines,
             whole_curves,
             swept_through,
+            cuts_off_curve,
         } => {
             let mut targets: Vec<(usize, Vec<crate::FacePick>)> = Vec::new();
             if face_bodies.is_empty() {
@@ -42257,6 +42273,8 @@ fn eval_feature_kind(
                         .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))
                 };
                 let mut on_faces = None;
+                // The ids of the 3D curves that cut in a direction of the faces' own.
+                let mut undirected: Vec<String> = Vec::new();
                 let split_tool = match (tool, sketch) {
                     (Some(t), _) => {
                         let mut tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
@@ -42296,6 +42314,9 @@ fn eval_feature_kind(
                         // only; a given direction sweeps it through all of them.
                         if unit.is_none() && !*swept_through {
                             on_faces = kernel::curves3d_on_faces(&mb.body, &picked, &swept)?;
+                        }
+                        if unit.is_none() {
+                            undirected = if wires.is_empty() { ss.sketch.wires.iter().map(|w| w.id.clone()).collect() } else { wires.clone() };
                         }
                         swept
                     }
@@ -42375,6 +42396,23 @@ fn eval_feature_kind(
                         picked.len(),
                         at.join(", ")
                     ));
+                }
+                if !undirected.is_empty() {
+                    for stray in kernel::curves3d_strays(&mb.body, &picked, &split_tool, &nb)? {
+                        // Saved to cut wherever its sweep meets the faces: only a curve that turns
+                        // too far round them does anything else.
+                        if *swept_through && !stray.turned {
+                            continue;
+                        }
+                        let id = undirected.get(stray.wire).map_or("", String::as_str);
+                        // Where the body is shown, not in the frame it is stored in.
+                        let at = crate::apply_point(&body_world(doc, &mb), stray.at);
+                        let note = split_stray_note(id, &stray, at);
+                        if stray.closed && stray.on_faces && !*cuts_off_curve {
+                            return Err(DocError::Invalid(format!("Split Face: {note}. {SPLIT_IN_PARTS}")));
+                        }
+                        partial_splits.push(note);
+                    }
                 }
                 let (pieces, parted) = split_piece_roles(&nb, &from, &picked, &split_tool);
                 let nb = Traced::step(nb, &[&mb.traced()]).with_pieces(pieces).with_parted(parted);
@@ -49850,6 +49888,7 @@ mod blend_failing_edge_diagnostic_tests {
                     drawn_polylines: false,
                     whole_curves: false,
                     swept_through: false,
+                    cuts_off_curve: false,
                 },
                 Some("SplitFace1"),
             )

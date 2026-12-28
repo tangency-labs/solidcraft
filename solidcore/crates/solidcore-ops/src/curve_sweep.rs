@@ -4,7 +4,7 @@
 use solidcore::geom::curve_sweep as k;
 use solidcore::geom::vector3d::Vec3;
 
-pub use k::{span_on_faces, Crossing, SweepRefusal, ALONG_FACE};
+pub use k::{inside, span_on_faces, Crossing, Lie, SweepRefusal, ALONG_FACE};
 
 fn vec([x, y, z]: [f64; 3]) -> Vec3 {
     Vec3::new(x, y, z)
@@ -34,14 +34,43 @@ pub fn sweep_direction(
     samples: &[Sample],
     given: Option<[f64; 3]>,
 ) -> Result<[f64; 3], SweepRefusal> {
-    let samples: Vec<k::Sample> = samples
+    k::sweep_direction(&kernel_samples(samples), given.map(vec)).map(arr)
+}
+
+fn kernel_samples(samples: &[Sample]) -> Vec<k::Sample> {
+    samples
         .iter()
         .map(|s| k::Sample {
             at: vec(s.at),
             feet: s.feet.iter().map(|(p, n)| (vec(*p), vec(*n))).collect(),
         })
+        .collect()
+}
+
+/// How a curve lies to the faces it splits under the unit sweep `dir` ([`k::lie`]); `None` where a
+/// sample has no foot on them.
+#[must_use]
+pub fn lie(samples: &[Sample], dir: [f64; 3]) -> Option<Lie> {
+    k::lie(&kernel_samples(samples), vec(dir))
+}
+
+/// The first of `points`, points of an edge a split made, that is off all of `curves`, polylines
+/// within `chord` of curves that lie within `off` of the faces of a body of size `size`
+/// ([`k::off_curves`]).
+#[must_use]
+pub fn off_curves(
+    points: &[[f64; 3]],
+    curves: &[Vec<[f64; 3]>],
+    chord: f64,
+    off: f64,
+    size: f64,
+) -> Option<[f64; 3]> {
+    let points: Vec<Vec3> = points.iter().copied().map(vec).collect();
+    let curves: Vec<Vec<Vec3>> = curves
+        .iter()
+        .map(|c| c.iter().copied().map(vec).collect())
         .collect();
-    k::sweep_direction(&samples, given.map(vec)).map(arr)
+    k::off_curves(&points, &curves, chord, off, size).map(arr)
 }
 
 /// A line swept along a direction: the plane strip through `origin` spanned by the unit `u`

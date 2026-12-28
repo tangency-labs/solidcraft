@@ -8574,6 +8574,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
             whole_curves: false,
             swept_through: false,
+            cuts_off_curve: false,
         }
     } else if p.get("sketch").is_some_and(|v| !v.is_null()) {
         let sketch = sketch_id(s, p.get("sketch"), cmd, "sketch")?;
@@ -8614,6 +8615,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
             whole_curves: true,
             swept_through: false,
+            cuts_off_curve: false,
         }
     } else {
         let plane = plane_param(s, p.get("plane"), cmd)?;
@@ -8630,6 +8632,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             drawn_polylines: false,
             whole_curves: false,
             swept_through: false,
+            cuts_off_curve: false,
         }
     };
     match picked {

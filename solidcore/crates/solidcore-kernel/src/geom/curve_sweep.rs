@@ -9,6 +9,7 @@
 //! direction crossed with the curve's direction of travel. The caller turns them into record
 //! surfaces and splits the faces with them.
 
+use crate::geom::geom_utility::p1::segment_point_distance;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;
 use crate::math::HALF_PI;
@@ -138,6 +139,87 @@ pub fn span_on_faces(samples: &[Crossing], lies: f64) -> Option<[f64; 2]> {
 #[must_use]
 pub fn slant(normal: Vec3, dir: Vec3) -> f64 {
     normal.dot(dir).abs()
+}
+
+/// How a curve lies to the faces it splits, over all its samples ([`lie`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lie {
+    /// The furthest a sample is from the faces.
+    pub off: f64,
+    /// At some sample the face turns away from the sweep: its normal there is within
+    /// [`ALONG_FACE`] of square to the direction, or points against it.
+    pub turned: bool,
+}
+
+/// How the curve sampled at `samples` lies to the faces under the unit sweep `dir`: each sample
+/// read at the foot nearest it. `None` for no samples, a sample with no foot, or numbers that are
+/// not finite.
+#[must_use]
+pub fn lie(samples: &[Sample], dir: Vec3) -> Option<Lie> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut out = Lie {
+        off: 0.0,
+        turned: false,
+    };
+    for s in samples {
+        let (off, n) = s
+            .feet
+            .iter()
+            .map(|(p, n)| (s.at.distance(*p), n))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let along = n.unitize().ok()?.dot(dir);
+        if !(off.is_finite() && along.is_finite()) {
+            return None;
+        }
+        out.off = out.off.max(off);
+        out.turned |= along < ALONG_FACE;
+    }
+    Some(out)
+}
+
+/// The parameters [`off_curves`] reads an edge at: seven, evenly spaced inside its interval.
+#[must_use]
+pub fn inside([from, to]: [f64; 2]) -> [f64; 7] {
+    [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875].map(|s| from + (to - from) * s)
+}
+
+/// The first of `points`, points of an edge a split made, that is further from all of `curves` than
+/// errors can move the cut along a curve: a cut that runs where no curve is.
+///
+/// Each of `curves` is a polyline no point of its curve is further than `chord` from, and `off` is
+/// the furthest a curve was found from the faces, so together an error `e = off + chord`. Where the
+/// sweep crosses a face at 1° or more that moves the cut by up to `e / ALONG_FACE` (see
+/// [`ALONG_FACE`]). Where a face of radius `ρ` turns past the sweep it falls away from it by
+/// `s² / 2ρ` over a distance `s`, so there the cut moves by up to `sqrt(2ρe)`. A face that turns
+/// that far within a body of size `size` has a radius of about that at most, and `size` is taken
+/// for `ρ`. A point is given only past both together. `None` where every point is that near a
+/// curve, which does not say that the edge is between them.
+#[must_use]
+pub fn off_curves(
+    points: &[Point3],
+    curves: &[Vec<Point3>],
+    chord: f64,
+    off: f64,
+    size: f64,
+) -> Option<Point3> {
+    let e = off + chord;
+    let reach = e / ALONG_FACE + (2.0 * size * e).sqrt() + chord;
+    let near = |p: Point3| {
+        curves
+            .iter()
+            .flat_map(|c| c.windows(2))
+            .filter_map(|w| match w {
+                [a, b] => Some(segment_point_distance(*a, *b, p).0),
+                _ => None,
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    points.iter().copied().find(|p| {
+        let d = near(*p);
+        d.is_finite() && d > reach
+    })
 }
 
 /// The heights `span` along the sweep `dir`, told along the axis of a cylinder whose reference
@@ -1037,5 +1119,73 @@ mod tests {
         ];
         assert_eq!(loop_turn(&doubled, Vec3::Z), Some(true));
         assert_eq!(loop_turn(&square, Vec3::ZERO), None);
+    }
+
+    /// A curve on a cylinder of radius 1 about z, swept along x: at 60° round, the normal leans
+    /// cos 60° = 0.5 to the sweep; at 89.5° sin 0.5° = 0.0087, under sin 1°, so the wall has
+    /// turned away, as it has at 120°, where the normal points against the sweep.
+    #[test]
+    fn a_curve_turns_away_where_the_faces_do() {
+        // cos and sin of 0°, 60°, 89.5° and 120°.
+        let at = |c: f64, s: f64| Sample {
+            at: Vec3::new(c, s, 0.0) * 1.25,
+            feet: vec![
+                (Vec3::new(-c, -s, 0.0), Vec3::new(-c, -s, 0.0)),
+                (Vec3::new(c, s, 0.0), Vec3::new(c, s, 0.0)),
+            ],
+        };
+        let (front, side) = (at(1.0, 0.0), at(0.5, 0.866_025_403_784_438_6));
+        let l = lie(&[front.clone(), side.clone()], Vec3::X).unwrap();
+        assert!((l.off - 0.25).abs() < 1e-12 && !l.turned, "{l:?}");
+        for (c, s) in [
+            (0.008_726_535_498_373_935, 0.999_961_923_064_171_2),
+            (-0.5, 0.866_025_403_784_438_6),
+        ] {
+            assert!(lie(&[front.clone(), at(c, s)], Vec3::X).unwrap().turned);
+        }
+        assert_eq!(lie(&[], Vec3::X), None);
+        let lost = Sample {
+            at: Vec3::X,
+            feet: vec![],
+        };
+        assert_eq!(lie(&[front, lost], Vec3::X), None);
+    }
+
+    /// Off a line along x by `off` = 0.01, a sweep 1° from the face moves the crossing 0.01 / sin 1°
+    /// = 0.573: a cut 0.5 away may be the curve's own, one 0.7 away is not. The nearest of several
+    /// curves counts, and so does a curve's end.
+    #[test]
+    fn a_cut_is_off_the_curves_only_past_what_the_sweep_can_move_it() {
+        let x = |t: f64| Vec3::new(t, 0.0, 0.0);
+        let line = vec![x(0.0), x(5.0), x(10.0)];
+        let p = |y: f64| Vec3::new(3.0, y, 0.0);
+        let one = std::slice::from_ref(&line);
+        assert_eq!(off_curves(&[p(0.0), p(0.5)], one, 0.0, 0.01, 0.0), None);
+        assert_eq!(
+            off_curves(&[p(0.5), p(0.7)], one, 0.0, 0.01, 0.0),
+            Some(p(0.7))
+        );
+        let beside = vec![Vec3::new(0.0, 0.7, 0.0), Vec3::new(10.0, 0.7, 0.0)];
+        assert_eq!(
+            off_curves(&[p(0.7)], &[line.clone(), beside], 0.0, 0.01, 0.0),
+            None
+        );
+        assert_eq!(off_curves(&[x(11.0)], one, 0.0, 0.01, 0.0), Some(x(11.0)));
+        // A polyline 0.01 from its curve allows for that too: (0.01 + 0.01) / sin 1° + 0.01 = 1.156.
+        assert_eq!(off_curves(&[p(1.1)], one, 0.01, 0.01, 0.0), None);
+        assert_eq!(off_curves(&[p(1.2)], one, 0.01, 0.01, 0.0), Some(p(1.2)));
+        // On a wall of radius 50 that turns past the sweep the same error moves it sqrt(2 · 50 · 0.01)
+        // = 1 more: 1.573 in all.
+        assert_eq!(off_curves(&[p(1.5)], one, 0.0, 0.01, 50.0), None);
+        assert_eq!(off_curves(&[p(1.6)], one, 0.0, 0.01, 50.0), Some(p(1.6)));
+        // No curve to be off, and a point that is no number.
+        assert_eq!(off_curves(&[p(1.0)], &[], 0.0, 0.0, 0.0), None);
+        assert_eq!(off_curves(&[p(f64::NAN)], one, 0.0, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn an_edge_is_read_inside_its_interval() {
+        let t = inside([2.0, 10.0]);
+        assert_eq!(t, [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
     }
 }

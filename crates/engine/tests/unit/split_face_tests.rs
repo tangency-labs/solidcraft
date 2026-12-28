@@ -1176,6 +1176,188 @@ fn a_projected_circle_splits_only_the_side_of_a_cylinder_it_lies_on() {
     assert_eq!(patches(&mut s).len(), 1, "a new split stays on its side");
 }
 
+/// A 3D sketch `name` with a closed spline on the wall of radius 20 about z: `half` degrees round
+/// to each side of `middle` degrees and 12 mm up and down from z = 30, through `n` points. Where
+/// the wall is unrolled it is an ellipse of area π · 20 · (half in radians) · 12.
+fn loop_on_the_wall(s: &mut Session, name: &str, middle: f64, half: f64, n: usize) {
+    let mut points: Vec<[f64; 3]> = (0..n)
+        .map(|i| {
+            let t = std::f64::consts::TAU * i as f64 / n as f64;
+            let u = (middle + half * t.det_cos()).to_radians();
+            [20.0 * u.det_cos(), 20.0 * u.det_sin(), 30.0 + 12.0 * t.det_sin()]
+        })
+        .collect();
+    points.push(points[0]);
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, "sketch.spline3d", json!({"points": points}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// Body `B`: a cylinder of radius 20 about z, 60 high; its wall is 2π · 20 · 60 = 7539.82 mm².
+fn round_wall() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 60, "body_name": "B"}));
+    s
+}
+
+/// The areas of `B`'s faces but its two ends of 400π mm², smallest first.
+fn wall_pieces(s: &mut Session) -> Vec<f64> {
+    let end = 400.0 * std::f64::consts::PI;
+    body_faces(s, "B").into_iter().filter(|a| (a - end).abs() > 1e-3).collect()
+}
+
+/// A closed 3D curve past about a quarter turn to each side of a round wall can't be cut along in
+/// one direction: the sheet meets the wall a second time and cut it in four or more pieces, with no
+/// word (#43373). It is refused, with where the cut would also run and what to do. Up to 80° the
+/// patch is the loop's, π · 20 · (80° in radians) · 12 = 1052.76 mm², with no warning, also with
+/// the loop over the wall's seam and on a hole's wall.
+#[test]
+fn a_loop_too_far_round_a_wall_is_refused() {
+    let area = |half: f64| std::f64::consts::PI * 240.0 * half.to_radians();
+    for middle in [0.0, 90.0, 180.0] {
+        let mut s = round_wall();
+        loop_on_the_wall(&mut s, "W", middle, 80.0, 72);
+        let at = on_wall(middle);
+        let r = run(&mut s, "solid.split_face", json!({"faces": [at], "body": "B", "sketch": "W"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let a = wall_pieces(&mut s);
+        let rest = 2400.0 * std::f64::consts::PI - area(80.0);
+        assert!(a.iter().any(|x| (x - rest).abs() < 1.0), "{middle}: {a:?}");
+        assert!((a.iter().sum::<f64>() - 2400.0 * std::f64::consts::PI).abs() < 0.01, "{middle}: {a:?}");
+
+        let mut s = round_wall();
+        loop_on_the_wall(&mut s, "W", middle, 100.0, 72);
+        let n = s.doc.features.len();
+        let r = s.execute("solid.split_face", &json!({"faces": [at], "body": "B", "sketch": "W"}));
+        let said = r.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        assert!(said.contains("too far round the faces") && said.contains("Split the faces along a plane"), "{middle}: {r:?}");
+        assert_eq!(s.doc.features.len(), n);
+        assert_eq!(wall_pieces(&mut s).len(), 1, "nothing was split");
+    }
+
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 40, "height": 60, "body_name": "B"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 60, "operation": "cut", "targets": ["B"]}));
+    loop_on_the_wall(&mut s, "Wide", 180.0, 100.0, 72);
+    let wide = s.execute("solid.split_face", &json!({"faces": [on_wall(180.0)], "body": "B", "sketch": "Wide"}));
+    assert!(wide.as_ref().is_err_and(|e| e.to_string().contains("too far round the faces")), "{wide:?}");
+    loop_on_the_wall(&mut s, "W", 180.0, 80.0, 72);
+    run(&mut s, "solid.split_face", json!({"faces": [on_wall(180.0)], "body": "B", "sketch": "W"}));
+    let a = body_faces(&mut s, "B");
+    assert!(a.iter().any(|x| (x - area(80.0)).abs() < 1.0), "{a:?}");
+}
+
+/// The point of [`round_wall`] at `degrees`, half way up.
+fn on_wall(degrees: f64) -> [f64; 3] {
+    let u = degrees.to_radians();
+    [20.0 * u.det_cos(), 20.0 * u.det_sin(), 30.0]
+}
+
+/// What the refusal says to do works: a loop 100° to each side of -x, the wall first split by the
+/// plane y = 0, then each half along its own half of the loop. The two patches are half of
+/// π · 20 · (100° in radians) · 12 = 1315.95 each.
+#[test]
+fn a_wide_loop_is_cut_in_two_parts() {
+    let mut s = round_wall();
+    run(&mut s, "solid.split_face", json!({"faces": [on_wall(180.0)], "body": "B", "plane": "XZ"}));
+    for (name, side) in [("Left", 1.0), ("Right", -1.0)] {
+        let points: Vec<[f64; 3]> = (0..=80)
+            .map(|i| {
+                let t = std::f64::consts::PI * (f64::from(i) / 80.0 - 0.5);
+                let u = (180.0 + side * 100.0 * t.det_cos()).to_radians();
+                [20.0 * u.det_cos(), 20.0 * u.det_sin(), 30.0 + 12.0 * t.det_sin()]
+            })
+            .collect();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        run(&mut s, "sketch.spline3d", json!({"points": points}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_face", json!({"faces": [on_wall(180.0 + side * 30.0)], "body": "B", "sketch": name}));
+    }
+    let half = std::f64::consts::PI * 120.0 * 100f64.to_radians();
+    let a = body_faces(&mut s, "B");
+    assert_eq!(a.iter().filter(|x| (**x - half).abs() < 0.5).count(), 2, "{a:?} {half}");
+}
+
+/// A flat circle right round the wall goes further than any loop above and is cut rightly, into
+/// two halves of 1200π mm²: it is not refused and says nothing.
+#[test]
+fn a_ring_round_a_wall_still_splits_it() {
+    let mut s = round_wall();
+    let points: Vec<[f64; 3]> = (0..=72).map(|i| on_wall(f64::from(i % 72) * 5.0)).collect();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.spline3d", json!({"points": points}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.split_face", json!({"faces": [[20, 0, 58]], "body": "B", "sketch": "W"}));
+    assert!(r["warning"].is_null(), "{r}");
+    let a = wall_pieces(&mut s);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(a.iter().all(|x| (x - 1200.0 * std::f64::consts::PI).abs() < 0.1), "{a:?}");
+}
+
+/// An open curve that turns away from the sweep, a helix of one turn, splits as before with a
+/// warning; a straight line along the wall has none, though it cuts the far side too.
+#[test]
+fn a_helix_round_a_wall_is_split_with_a_warning() {
+    let mut s = round_wall();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "H"}));
+    run(&mut s, "sketch.helix", json!({"face": [20, 0, 30], "body": "B", "turns": 1, "start": {"angle": 10}, "end": {"angle": 370}}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.split_face", json!({"faces": [[20, 0, 30]], "body": "B", "sketch": "H"}));
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("too far round the faces")), "{r}");
+
+    let mut s = round_wall();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[0, 20, 0], [0, 20, 60]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "solid.split_face", json!({"faces": [on_wall(45.0)], "body": "B", "sketch": "L"}));
+    assert!(r["warning"].is_null(), "{r}");
+}
+
+/// The loop 100° to each side of -x as the 0.75.0 and 0.76.0 releases split and saved it, the wall
+/// in four pieces of 2.512, 385.385, 1995.182 and 5156.743 mm². It opens, rebuilds and is edited
+/// with those pieces, now with a warning; a direction given and taken away again makes it a new
+/// split, which is refused, and Undo brings the saved one back.
+#[test]
+fn a_loop_too_far_round_saved_by_a_release_keeps_its_pieces() {
+    let saved = [2.512, 385.385, 1995.182, 5156.743];
+    let kept = |s: &mut Session| {
+        let a = wall_pieces(s);
+        a.len() == 4 && a.iter().zip(saved).all(|(a, b)| (a - b).abs() < 0.01)
+    };
+    for version in ["0.75.0", "0.76.0"] {
+        let file = format!("src/tests/fixtures/split-face-loop-past-a-quarter-turn-{version}.sc");
+        let mut opened = crate::session();
+        run(&mut opened, "doc.open", json!({"path": std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file)}));
+        assert!(kept(&mut opened), "{version}: opened, {:?}", wall_pieces(&mut opened));
+        let mut s = crate::session_new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+        let id = s.doc.features.iter().rev().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SplitFace { .. })).unwrap().id;
+        let warned = |s: &Session| {
+            let r = s.model.result(id).unwrap();
+            r.error.is_none() && r.warning.as_deref().is_some_and(|w| w.contains("too far round the faces"))
+        };
+        assert!(kept(&mut s) && warned(&s), "{version}: rebuilt, {:?} {:?}", wall_pieces(&mut s), s.model.result(id).unwrap().warning);
+        let redefine = |s: &mut Session, direction: Value| {
+            let params = json!({"faces": [[-20, 0, 30]], "body": "B", "sketch": "W", "direction": direction});
+            s.execute("timeline.redefine", &json!({"feature": id, "command": "solid.split_face", "params": params}))
+        };
+        redefine(&mut s, Value::Null).unwrap();
+        assert!(kept(&mut s) && warned(&s), "{version}: edited, {:?}", wall_pieces(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(kept(&mut s) && warned(&s), "{version}: undone");
+        redefine(&mut s, json!([1, 0, 0])).unwrap();
+        assert_eq!(s.model.result(id).unwrap().warning, None, "a direction given sweeps as asked");
+        let again = redefine(&mut s, Value::Null);
+        let refused = again.is_err() || s.model.result(id).unwrap().error.is_some();
+        assert!(refused, "{version}: a new split of this kind is refused: {again:?}");
+        while !kept(&mut s) && s.execute("edit.undo", &json!({})).is_ok() {}
+        assert!(kept(&mut s) && warned(&s), "{version}: undone to the saved split");
+    }
+}
+
 /// A point on the side of [`split_twice`]'s cylinder, `degrees` round it, on the copy mirrored
 /// over YZ where `x` is negative.
 fn on_side(x: f64, degrees: f64) -> [f64; 3] {

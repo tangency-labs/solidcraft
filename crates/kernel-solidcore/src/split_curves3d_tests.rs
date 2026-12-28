@@ -435,3 +435,90 @@ fn a_loop_round_a_ring_is_cut_along_its_top_only() {
         assert!(rel(areas(s).iter().sum(), 4.0 * PI * PI * 300.0) < 1e-6, "{:?}", areas(s));
     }
 }
+
+/// A closed curve on the side of [`cylinder`] of radius 20 about z (its wall 60 high), as `n`
+/// short lines: `half` (radians) round to each side of -x and 12 up and down, an ellipse where
+/// the wall is unrolled, of area π · 20 half · 12.
+fn ellipse_on_the_back(half: f64, n: usize) -> Vec<PathSeg> {
+    let at = |i: usize| {
+        let t = TAU * (i % n) as f64 / n as f64;
+        let u = PI + half * t.det_cos();
+        Vec3::new(20.0 * u.det_cos(), 20.0 * u.det_sin(), 30.0 + 12.0 * t.det_sin())
+    };
+    (0..n).map(|i| PathSeg::Line { a: at(i), b: at(i + 1) }).collect()
+}
+
+/// `b`'s face at `at` split as Split Face does with no direction: along the curves alone where
+/// that divides it. The split and what of it strays from the curves.
+fn split_undirected(b: &Body, at: Vec3, wires: Vec<Vec<PathSeg>>) -> (Body, Vec<CutStray>) {
+    let face = b.face_within(at, 1e-6).unwrap().unwrap();
+    let through = curves3d_tool(b, &[face], wires, None).unwrap();
+    let held = curves3d_on_faces(b, &[face], &through).unwrap().and_then(|t| split_faces(b, &[face], &t).ok().map(|s| (t, s)));
+    let (tool, split) = held.unwrap_or_else(|| (through.clone(), split_faces(b, &[face], &through).unwrap()));
+    let strays = curves3d_strays(b, &[face], &tool, &split).unwrap();
+    (split, strays)
+}
+
+/// Up to 80° to each side one direction cuts the loop alone: π · 20 · (80° in radians) · 12 =
+/// 1052.76 less the polygon's 0.02 %, and nothing strays. At 100° the wall has turned away at the
+/// loop's ends and the sheet meets it a second time: the cut is named, at a point well off the
+/// loop (#43373).
+#[test]
+fn a_loop_too_far_round_a_cylinder_strays() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 20.0, 60.0).unwrap();
+    let back = Vec3::new(-20.0, 0.0, 5.0);
+    let (split, strays) = split_undirected(&b, back, vec![ellipse_on_the_back(80f64.to_radians(), 320)]);
+    let true_area = PI * 20.0 * 80f64.to_radians() * 12.0;
+    assert!(strays.is_empty(), "{strays:?}");
+    assert!(areas(&split).iter().any(|a| rel(*a, true_area) < 1e-3), "{:?} {true_area}", areas(&split));
+    let wire = ellipse_on_the_back(100f64.to_radians(), 320);
+    let points: Vec<Vec3> = wire.iter().map(PathSeg::start).collect();
+    let (_, strays) = split_undirected(&b, back, vec![wire]);
+    let [s] = strays[..] else { panic!("{strays:?}") };
+    assert!(s.wire == 0 && s.closed && s.on_faces && s.turned && s.off < 0.01, "{s:?}");
+    let nearest = points.iter().map(|p| (*p - s.at).len()).fold(f64::INFINITY, f64::min);
+    assert!(nearest > 1.0 && ((s.at.x * s.at.x + s.at.y * s.at.y).sqrt() - 20.0).abs() < 1e-3, "{s:?} {nearest}");
+    // Beside a loop that cuts rightly, only the one that strays is named.
+    let small: Vec<PathSeg> = {
+        let up = |p: Vec3| Vec3::new(p.x, p.y, 50.0 + (p.z - 30.0) / 4.0);
+        ellipse_on_the_back(0.2, 72).iter().map(|s| PathSeg::Line { a: up(s.start()), b: up(s.end()) }).collect()
+    };
+    let (_, strays) = split_undirected(&b, back, vec![small, ellipse_on_the_back(100f64.to_radians(), 320)]);
+    assert_eq!(strays.iter().map(|s| s.wire).collect::<Vec<_>>(), [1], "{strays:?}");
+}
+
+/// A circle right round the wall is cut rightly although the wall faces away from the sweep over
+/// half of it: a flat curve's sheet is a plane, and meets the wall along the curve alone. So the
+/// cut is judged, not how far the wall turns.
+#[test]
+fn a_ring_round_the_wall_does_not_stray() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 20.0, 60.0).unwrap();
+    let n = 160;
+    let at = |i: usize| {
+        let u = TAU * (i % n) as f64 / n as f64;
+        Vec3::new(20.0 * u.det_cos(), 20.0 * u.det_sin(), 30.0 + 10.0 * u.det_sin())
+    };
+    let ring: Vec<PathSeg> = (0..n).map(|i| PathSeg::Line { a: at(i), b: at(i + 1) }).collect();
+    let face = b.face_within(Vec3::new(20.0, 0.0, 5.0), 1e-6).unwrap().unwrap();
+    let tool = curves3d_tool(&b, &[face], vec![ring], Some(Vec3::X)).unwrap();
+    let split = split_faces(&b, &[face], &tool).unwrap();
+    // Half the wall, 20 · 60 · π, on each side of the tilted plane.
+    assert_eq!(areas(&split).iter().filter(|a| rel(**a, 1200.0 * PI) < 1e-3).count(), 2, "{:?}", areas(&split));
+    assert_eq!(curves3d_strays(&b, &[face], &tool, &split).unwrap(), []);
+}
+
+/// An open line along the wall is swept through to the far side by design, and a curve off the
+/// faces is swept onto them: neither strays. Nor does any other tool.
+#[test]
+fn a_cut_swept_through_by_design_does_not_stray() {
+    let b = cylinder(Vec3::ZERO, Vec3::Z, 20.0, 60.0).unwrap();
+    let back = Vec3::new(-20.0, 0.0, 5.0);
+    let line = vec![PathSeg::Line { a: Vec3::new(-20.0, 0.0, 10.0), b: Vec3::new(-20.0, 0.0, 50.0) }];
+    assert_eq!(split_undirected(&b, back, vec![line]).1, []);
+    let off = vec![PathSeg::Arc { a: Vec3::new(-30.0, 8.0, 30.0), center: Vec3::new(-30.0, 0.0, 30.0), axis: Vec3::X, angle: TAU }];
+    assert_eq!(split_undirected(&b, back, vec![off]).1, []);
+    let face = b.face_within(back, 1e-6).unwrap().unwrap();
+    let tool = SplitTool::Plane(Plane::XY.offset(30.0));
+    let split = split_faces(&b, &[face], &tool).unwrap();
+    assert_eq!(curves3d_strays(&b, &[face], &tool, &split).unwrap(), []);
+}

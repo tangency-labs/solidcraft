@@ -2655,6 +2655,12 @@ pub enum FeatureKind {
         /// splits leave it off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         swept_through: bool,
+        /// With 3D curves and no `direction`: a closed curve on the faces whose cut would also run
+        /// where the curve is not is cut so, with a warning, not refused. Only designs saved
+        /// before that was refused set it, so they rebuild as they were saved; new splits leave
+        /// it off.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cuts_off_curve: bool,
     },
     /// Scale bodies about a point (uniform, or per axis).
     Scale {

@@ -1424,6 +1424,15 @@ pub fn curves3d_on_faces(_body: &Body, _faces: &[usize], _tool: &SplitTool<'stat
     refused("curves3d on faces")
 }
 
+/// The curves of `tool` whose cut, in `split`, also runs across the faces `faces` of `body` where
+/// no curve is; empty for any other tool.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn curves3d_strays(_body: &Body, _faces: &[usize], _tool: &SplitTool, _split: &Body) -> Result<Vec<solidcraft_kernel_api::CutStray>> {
+    refused("curves3d strays")
+}
+
 /// `tool`, a prism run on past the surface of `face` of `target`, cut at that surface carried on
 /// past the face's edges (a plane without end, a cylinder, cone, sphere or torus along its
 /// surface), keeping the pieces that start at `start`: no on-face test, as the whole profile ends
