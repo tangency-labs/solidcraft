@@ -1339,8 +1339,10 @@ enum Beside {
     Stays,
 }
 
-/// Whether `e` stops the work itself (a cancel, or the work limit spent), so no other
-/// construction may be tried after it.
+/// Whether `e` stops the work itself (a cancel, or the work limit spent). Asked only where what
+/// follows is the edit made without a stretch, which any other error of the stretch or of its
+/// plan must not take away; before another new construction it is
+/// [`SolidError::is_unported_or_cancelled`].
 const fn stopped(e: &SolidError) -> bool {
     matches!(
         e,
@@ -6509,12 +6511,14 @@ impl OffsetFacesExecutive {
                 Result::is_ok,
             );
             let first = match ordinary {
-                Err(e) if !stopped(&e) => e,
+                Err(e) if !e.is_unported_or_cancelled() => e,
                 r => return r,
             };
             let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
             return match self.stretch(k, b, plan) {
-                Err(e) if !stopped(&e) => self.stand_by(first, refusal, reason, followed),
+                Err(e) if !e.is_unported_or_cancelled() => {
+                    self.stand_by(first, refusal, reason, followed)
+                }
                 r => r,
             };
         }
@@ -6534,7 +6538,8 @@ impl OffsetFacesExecutive {
     }
 
     /// The stretch [`stretch::plan`] finds for `face` moved by `t`, or `None` where a round beside the
-    /// face is one that stays ([`Self::beside`]); with it, whether a round beside the face is one
+    /// face is one that stays ([`Self::beside`]) or is cut right through
+    /// ([`split_rounds::any_split_round`]); with it, whether a round beside the face is one
     /// only the trim tells of, where the ordinary edit goes first.
     ///
     /// # Errors
@@ -6552,6 +6557,12 @@ impl OffsetFacesExecutive {
         let Some(plan) = plan else {
             return Ok(None);
         };
+        // (tangency-labs/solidcraft#41440) under a rounded rim, what a slot or a hole leaves of a
+        // round beside the face hangs on it as a whole round does, and the rest of the corner,
+        // past the cut, would stay behind
+        if split_rounds::any_split_round(k, b, &[face], tol)? {
+            return Ok(None);
+        }
         Ok(match self.beside(k, b, face, tol)? {
             Beside::Stays => None,
             met => Some((plan, met == Beside::OrdinaryFirst)),
@@ -6692,7 +6703,7 @@ impl OffsetFacesExecutive {
         let refused = match alone {
             Ok(true) => return Ok(()),
             Ok(false) => None,
-            Err(e) if stopped(&e) => return Err(e),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(e) => Some(e),
         };
         let options = IdentifyFilletOptions {
@@ -6733,7 +6744,7 @@ impl OffsetFacesExecutive {
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
         let no_stretch = match r {
-            Err(e) if !stopped(&e) => e,
+            Err(e) if !e.is_unported_or_cancelled() => e,
             r => return r,
         };
         // the body is as it came in: the other construction, held to what the stretch is
@@ -6747,7 +6758,7 @@ impl OffsetFacesExecutive {
         );
         match moved {
             Ok(true) => Ok(()),
-            Err(e) if stopped(&e) => Err(e),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
             Ok(false) | Err(_) => {
                 self.refusal = refusal;
                 self.reason = reason;
@@ -6774,19 +6785,21 @@ impl OffsetFacesExecutive {
         let tol = b.tolerance();
         // the blends that would follow; where they cannot be told, none (the move alone, as
         // before the rounds followed)
-        let follows = match self.collect(k, b, &[face], tol) {
-            Ok(blends) => !blends.is_empty(),
+        let blends = match self.collect(k, b, &[face], tol) {
+            Ok(blends) => blends,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => false,
+            Err(_) => Vec::new(),
         };
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
         self.followed = 0;
         match refused {
-            _ if follows => {
-                // (tangency-labs/solidcraft#41440) a corner that a hole, a slot or a notch cuts
-                // through is none of the rounds that follow: the face would move without it
-                if split_rounds::any_split_round(k, b, &[face], tol)? {
+            _ if !blends.is_empty() => {
+                // (tangency-labs/solidcraft#41440, #41611) a corner that a hole, a slot or a notch
+                // cuts through is none of the rounds that follow: the face would move without it
+                if split_rounds::any_split_round(k, b, &[face], tol)?
+                    || cut_rounds::parted_from(k, b, face, &blends, tol)?
+                {
                     return Err(match refused {
                         Some(e) => e,
                         None => self.refuse(

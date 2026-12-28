@@ -547,3 +547,42 @@ fn a_side_moved_in_beside_a_corner_a_notch_or_a_slot_cuts_through_is_refused() {
     }
     assert!(built.is_empty(), "{built:?}");
 }
+
+/// #41440 under a rounded rim: a slot along the move cuts through the corner round of a block whose
+/// top is rounded too. The scrap of the round beside the side runs smoothly into the side and into
+/// the top's corner, as a whole round does, so the side moved with it and left the rest of the
+/// corner past the slot behind, by either command: the first block moved out 2 was short by
+/// 2 · ∫ (44 + √(144 - (y - 32)²)) dy for y from 38 to 44, 616.44 mm³. No piece of the round is
+/// left whole to follow, so the move is refused and the part stays as it was.
+#[test]
+fn a_side_under_a_rounded_rim_never_leaves_a_corner_cut_by_a_slot_behind() {
+    // (length, width, height, corner round, top round, whether the bottom is rounded too, slot across y)
+    let blocks = [(42.0, 44.0, 56.0, 12.0, 12.0, false, [36.0, 38.0]), (42.0, 44.0, 30.0, 8.0, 4.0, true, [38.0, 40.0])];
+    let mut built = Vec::new();
+    for (l, w, h, c, top, bottom, [y0, y1]) in blocks {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "P"}));
+        let upright = json!([[l, 0, h / 2.0], [l, w, h / 2.0], [0, 0, h / 2.0], [0, w, h / 2.0]]);
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": c, "edges": upright}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "radius": top, "edges": [[l / 2.0, 0, h]]}));
+        if bottom {
+            run(&mut s, "solid.fillet", json!({"body": "P", "radius": top, "edges": [[l / 2.0, 0, 0]]}));
+        }
+        let slot = json!({"corner": [l / 2.0, y0, -1], "length": l, "width": y1 - y0, "height": h + 2.0, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.box", slot);
+        let before = volume(&mut s);
+        let at = [l, 0.4 * w, 0.45 * h];
+        for d in [2.0, 0.322, -0.4, -1.5] {
+            let offset = ("solid.offset_face", json!({"body": "P", "faces": [at], "distance": d}));
+            let transform = ("solid.transform_face", json!({"body": "P", "face": at, "translate": [d, 0, 0]}));
+            for (command, params) in [offset, transform] {
+                if s.execute(command, &params).is_ok() {
+                    built.push(format!("{command} by {d}: {:+.3}", volume(&mut s) - before));
+                    run(&mut s, "edit.undo", json!({}));
+                }
+                assert_eq!(volume(&mut s), before, "{command} by {d}");
+            }
+        }
+    }
+    assert!(built.is_empty(), "{built:#?}");
+}

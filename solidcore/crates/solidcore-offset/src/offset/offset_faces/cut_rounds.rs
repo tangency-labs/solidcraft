@@ -193,6 +193,22 @@ fn cut_round_beside(
     Ok(None)
 }
 
+/// Whether a hole parts a round beside the plane face `moved` from a plane it rolls on, so that it
+/// is none of those that `follow` the face ([`cut_round_beside`]).
+///
+/// # Errors
+///
+/// Those of [`cut_round_beside`].
+pub(super) fn parted_from(
+    k: &Kernel,
+    b: &mut Brep,
+    moved: FaceId,
+    follow: &[Followed],
+    tol: f64,
+) -> Result<bool> {
+    Ok(cut_round_beside(k, b, moved, &[moved], follow, tol)?.is_some())
+}
+
 /// The face of `round` as what a hole left of a round between the moved `plane` and another: the
 /// round turns less than half a circle between the two, the face lies on that side of the cylinder,
 /// and it is no small end of a link, which its sides do not carry along
