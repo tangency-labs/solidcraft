@@ -152,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Delete")
         .contract(&DELETE_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDeleteResult>)
-        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
+        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail); warnings?: [{feature, warning}] (the features whose warning the delete gave, changed or ended: the warning now, null when it ended); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
     CommandSpec::new("timeline.rename", "Rename", crate::checked!("timeline.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MOVE_MANY_CONTRACT)
         .output(output_schema_for::<TimelineMoved>)
         .params(
-        "features?: [id|name], groups?: [folder ids], group?: folder id, position: insertion slot | after: id|name | before: id|name (exactly one; a feature that does not move, found in the timeline as it is when the command runs), active?: bool (true = the moved contents end up before the history marker, false = behind it; other features keep their state); atomically changes folder membership and moves all selected contents as one block; refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
+        "features?: [id|name], groups?: [folder ids], group?: folder id, position: insertion slot | after: id|name | before: id|name (exactly one; a feature that does not move, found in the timeline as it is when the command runs), active?: bool (true = the moved contents end up before the history marker, false = behind it; other features keep their state); atomically changes folder membership and moves all selected contents as one block; refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → warnings?: [{feature, warning}] (the features whose warning the move gave, changed or ended: the warning now, null when it ended)",
     ),
     CommandSpec::new("timeline.rollback", "Move Timeline Marker", crate::checked!("timeline.rollback", rollback))
         .icon("rollback")
@@ -222,13 +222,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("reorder")
         .contract(&REORDER_CONTRACT)
         .output(output_schema_for::<TimelineReordered>)
-        .params("feature: id|name, position: its new index | after: id|name | before: id|name (exactly one; another feature, found in the timeline as it is when the command runs), active?: bool (true = it ends up before the history marker, false = behind it; other features keep their state); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → feature, position: its index now, from: its index before, moved: bool, note?: why nothing moved, or that a position past the end meant the last slot"),
+        .params("feature: id|name, position: its new index | after: id|name | before: id|name (exactly one; another feature, found in the timeline as it is when the command runs), active?: bool (true = it ends up before the history marker, false = behind it; other features keep their state); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → feature, position: its index now, from: its index before, moved: bool, note?: why nothing moved, or that a position past the end meant the last slot, warnings?: [{feature, warning}] (the features whose warning the move gave, changed or ended: the warning now, null when it ended)"),
     CommandSpec::new("timeline.reorder_many", "Reorder Features", crate::checked!("timeline.reorder_many", reorder_many))
         .icon("reorder")
         .contract(&REORDER_MANY_CONTRACT)
         .output(output_schema_for::<TimelineReorderedMany>)
         .params(
-        "features: [id|name], position: insertion slot in the current history | after: id|name | before: id|name (exactly one; a feature not in `features`, found in the timeline as it is when the command runs); selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
+        "features: [id|name], position: insertion slot in the current history | after: id|name | before: id|name (exactly one; a feature not in `features`, found in the timeline as it is when the command runs); selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → warnings?: [{feature, warning}] (the features whose warning the move gave, changed or ended: the warning now, null when it ended)",
     ),
     CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine))
         .icon("edit")
@@ -249,7 +249,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name | features: [id|name] | groups: [timeline folder ids] (every feature and joint in those folders and their nested \
          folders; one undo step), suppressed?: bool (default toggles: features and joints are all \
          suppressed unless all of them already are, then all are unsuppressed) → feature: id (or features: [ids]; groups: [ids] and joints: [ids] when groups are given), suppressed, \
-         failing?: [{feature, error}] lists features that worked before the change and now fail",
+         failing?: [{feature, error}] lists features that worked before the change and now fail, warnings?: [{feature, warning}] (the features whose warning the change gave, changed or ended: the warning now, null when it ended)",
     ),
     CommandSpec::new("timeline.edit", "Edit Feature", crate::checked!("timeline.edit", edit_feature))
         .icon("edit")
@@ -259,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name, set: {fields to change, merged into the feature's definition as timeline.inspect returns it, \
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
-         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
+         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a hole's `clearance: null` (or a `thread` given) drops its bolt record: a hole that followed a bolt parameter keeps the size it has now, and a recess its screw head sized is cut at its field's size, without the allowance, as taking the head off in Edit Hole does; a size given (`diameter`, `hole.cb_diameter`, `far.cb_diameter`) is the hole's own, even at the text it had; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("solid.convert_blend", "Convert Fillet / Chamfer", crate::checked!("solid.convert_blend", convert_blend))
@@ -980,6 +980,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         joints: (!joints.is_empty()).then_some(joints),
         groups: (!folders.is_empty()).then(|| folders.into_iter().collect()),
         failing: (!failing.is_empty()).then_some(failing),
+        warnings: Vec::new(),
         failing_joints: Some(failing_joints).filter(|f| !f.is_empty()),
         param_warnings: Vec::new(),
     };
@@ -1599,6 +1600,7 @@ fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
             group: target,
             position: slot,
             broken: allow.then(|| broken_features(&broken)),
+            warnings: Vec::new(),
             param_warnings: Vec::new(),
         },
     )
@@ -1890,7 +1892,7 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
         _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: want },
         _ => SuppressChanged::Folders { features: ids, joints, groups, suppressed: want },
     };
-    reply(cmd, TimelineSuppressResult { changed, failing: Vec::new(), param_warnings: Vec::new() })
+    reply(cmd, TimelineSuppressResult { changed, failing: Vec::new(), warnings: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// Refuse a number in `set` that a design file cannot hold (more than [`solidcraft_doc::format::MAX_REAL`]
@@ -2411,7 +2413,8 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
-const NOT_EDITABLE: &[&str] = &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls"];
+const NOT_EDITABLE: &[&str] =
+    &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls", "added_by_open"];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -2735,6 +2738,44 @@ fn refuse_hole_clearance_edit(set: &Value, kind: &FeatureKind, cmd: &str) -> Res
     Ok(())
 }
 
+/// A hole's sizes given by `timeline.edit` (#36051), as `solid.hole` reads them: a size given is
+/// the hole's own, even at the text it had, so a diameter or a recess diameter given no longer
+/// follows the bolt or grows with the allowance ([`solidcraft_doc::HoleClearance`]). A hole that
+/// stops following its bolt parameter (`clearance: null`, a `thread` given) keeps the size it has
+/// now, without its allowance; refused while the parameter comes to no size ISO 273 has, unless a
+/// thread gives the drill. A blank allowance is none. An allowance is refused on a modelled thread,
+/// as `solid.hole` refuses it.
+fn hole_edit_sizes(s: &Session, set: &Value, f: &Feature, nf: &mut Feature, cmd: &str) -> Result<()> {
+    if !matches!(f.kind, FeatureKind::Hole { .. }) {
+        return Ok(());
+    }
+    let given = |seat: &str| set.get(seat).is_some_and(|h| h.get("cb_diameter").is_some() || h.get("cs_diameter").is_some());
+    let (follows, drill_from_thread) =
+        (solidcraft_doc::hole_bolt_follows(f), matches!(nf.kind, FeatureKind::Hole { thread: Some(_), auto_thread_diameter: true, .. }));
+    let FeatureKind::Hole { clearance, diameter, allowance, thread, modeled, .. } = &mut nf.kind else { return Ok(()) };
+    if let Some(bolt) = clearance.as_mut() {
+        if set.get("diameter").is_some() {
+            bolt.table_diameter = None;
+        }
+        if given("hole") {
+            bolt.head_diameter = None;
+        }
+        if given("far") {
+            bolt.far_head_diameter = None;
+        }
+    }
+    if follows && set.get("diameter").is_none() && !drill_from_thread && (clearance.is_none() || thread.is_some()) {
+        *diameter = s.doc.hole_nominal(f).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    if set.get("allowance").and_then(Value::as_str).is_some_and(|t| t.trim().is_empty()) {
+        *allowance = None;
+    }
+    if allowance.is_some() && thread.is_some() && *modeled {
+        return Err(bad(cmd, solidcraft_doc::HOLE_ALLOWANCE_MODELLED));
+    }
+    Ok(())
+}
+
 /// A chamfer's second size is a `distance2` or an `angle`, as `solid.chamfer` takes it. The edit
 /// is read as it will stand: what it gives, or else what the chamfer has. Both would build the
 /// distance and drop the angle without a word, so it is refused; `null` takes the other away.
@@ -2982,7 +3023,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if std::mem::discriminant(&nf.kind) != std::mem::discriminant(&f.kind) {
         return Err(bad(cmd, "the feature type cannot change"));
     }
+    // Its bodies are the user's choice from now on: one that is gone is an error. An edit can't
+    // give the mark to a step the user made.
+    nf.added_by_open = f.added_by_open.clone().filter(|_| nf.kind == f.kind);
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    hole_edit_sizes(s, set, &f, &mut nf, cmd)?;
     if repick_align {
         super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;
     }
@@ -3049,8 +3094,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             *saved_drill_for = None;
         }
     }
-    // A tapped hole is the thread's: a thread given to a clearance hole ends its record (#17948).
-    if let FeatureKind::Hole { thread: Some(_), clearance, .. } = &mut nf.kind {
+    // A tapped hole is the thread's: a thread given to a clearance hole ends its record (#17948). A
+    // tapped hole's record of the head that sized its recess (#36051) stays.
+    if let FeatureKind::Hole { thread: Some(_), clearance, .. } = &mut nf.kind
+        && !matches!(f.kind, FeatureKind::Hole { thread: Some(_), .. })
+    {
+        *clearance = None;
+    }
+    // Its thread taken away, it is a plain hole at its drill, as before: that record is none of it.
+    if let (FeatureKind::Hole { thread: Some(_), .. }, FeatureKind::Hole { thread: None, clearance, .. }) = (&f.kind, &mut nf.kind) {
         *clearance = None;
     }
     solidcraft_doc::normalise_box_turn(&mut nf.kind).map_err(|e| bad(cmd, e.to_string()))?;
@@ -4958,7 +5010,10 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     if from == to && active.is_none() {
         let why = capped.map_or_else(|| format!("it is already at position {to}"), |c| format!("{c}, where it already is"));
         let note = Some(format!("nothing moved: {why}"));
-        return reply(cmd, TimelineReordered { feature: id, position: to, from, moved: false, note, broken: None, param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            TimelineReordered { feature: id, position: to, from, moved: false, note, broken: None, warnings: Vec::new(), param_warnings: Vec::new() },
+        );
     }
     // Pin evaluated body names (including disambiguated suffixes) before reordering so moving a
     // later same-named component or import earlier does not renumber existing bodies.
@@ -5032,6 +5087,7 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
         moved: now != from,
         note: (!note.is_empty()).then(|| note.join("; ")),
         broken: allow.then(|| broken_features(&broken)),
+        warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
@@ -5120,7 +5176,16 @@ fn reorder_many(s: &mut Session, p: &Value) -> Result<Value> {
         *s.doc_mut() = next;
     }
     let position = slot.min(s.doc.features.len());
-    reply(cmd, TimelineReorderedMany { features: ordered, position, broken: allow.then(|| broken_features(&broken)), param_warnings: Vec::new() })
+    reply(
+        cmd,
+        TimelineReorderedMany {
+            features: ordered,
+            position,
+            broken: allow.then(|| broken_features(&broken)),
+            warnings: Vec::new(),
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 /// The reordered design, the moved features in order, and the model the move was checked on
@@ -6188,6 +6253,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("allow_open").or_insert_with(|| json!(true));
     }
+    // Which way sheets are sewn is not in either window: an edit keeps it, with what later
+    // features picked on the sewn body.
+    if let FeatureKind::Stitch { faces_one_way, .. } | FeatureKind::SurfaceMidsurface { faces_one_way, .. } = &old.kind
+        && matches!(cid, "surface.stitch" | "surface.midsurface")
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("faces_one_way").or_insert_with(|| json!(faces_one_way));
+    }
     // Nor `stays_surface`: a redefine keeps a closed result the surface body it was.
     if let FeatureKind::Stitch { stays_surface: true, .. } = &old.kind
         && cid == "surface.stitch"
@@ -6210,6 +6283,19 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("start_offset").or_insert_with(|| stored_length(start));
+    }
+    // The Thicken window has one thickness box, which shows a varying thickness's first size
+    // (#34045): an edit that leaves it at that (`is_stored_length`) keeps the thickness varying,
+    // as Surface Extend's does; one that changes it makes that the thickness everywhere.
+    // The stored places are in the frame of the sheet they are on: they go in as they are, and say so.
+    let mut places_left_on = None;
+    if let FeatureKind::Thicken { thickness, varying: Some(places), .. } = &old.kind
+        && cid == "surface.thicken"
+        && let Some(parameters) = params.as_object_mut()
+        && super::varying_size::is_stored_length(s, parameters.get("thickness"), thickness)
+    {
+        parameters.insert("thickness".into(), crate::schema::sizes::given_back_as_saved(thickness, places, &stored_length));
+        places_left_on = solidcraft_doc::sheet_of_places(&old.kind);
     }
     // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
     // Extrude window none for a second side: an edit that names neither keeps the stored ones,
@@ -6356,6 +6442,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuity").or_insert_with(|| json!(continuity));
+    }
+    // A redefine that does not name keep_circle_starts keeps the stored choice: like continuity it
+    // does not depend on the sections.
+    if let FeatureKind::Loft { keep_circle_starts: true, .. } = &old.kind
+        && cid == "solid.loft"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("keep_circle_starts").or_insert_with(|| json!(true));
     }
     // A surface loft saved with sampled ends (before #20545's square ends) keeps them while its
     // continuity stays as it was, so its result does not move; one that picks other continuity
@@ -6829,6 +6923,13 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
+    // Places left as they are saved are where their sheet is shown. With it suppressed or deleted that
+    // is nowhere, and another sheet can't take them: refused as the feature is, until it is given again.
+    if let Some(sheet) = places_left_on
+        && super::surface::sheet_now(&model_before, sheet).is_none()
+    {
+        return Err(bad(cmd, solidcraft_doc::sheet_of_places_gone(sheet)));
+    }
     // An Edge Flange's window sends back the points its edges were picked at. A change before
     // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their
     // names, and so does an edit that sends the same points (#31498). A point the edit moved is
@@ -7018,6 +7119,55 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
+    }
+    // A recess, near and far each, that comes back at the text it had under the same bolt and head
+    // keeps whether the head sized it (#36051): the Hole window sends a recess sized to the head
+    // with another `head_gap` as its numbers, and leaves out one typed to the head's own size, and
+    // neither turns into the other by an OK. A recess given another size, or a new bolt or head,
+    // is as the command recorded it; so is one of a hole that had no allowance and no record of
+    // it, an older design's, which takes its first allowance by the window. The window sends the
+    // far seat as its sizes: such a hole's far recess as wide as its near one is the head's too.
+    let recess = |f: &Feature, far: bool| {
+        // A bare number is millimetres, which the window writes out.
+        let written = |d: &str| if solidcraft_doc::expr::is_bare_number(d) { format!("{} mm", d.trim()) } else { d.to_string() };
+        solidcraft_doc::hole_recess_text(f, far).map(|(countersink, d)| (countersink, written(d)))
+    };
+    let keep = |far: bool| {
+        let (FeatureKind::Hole { clearance: Some(was), allowance, .. }, FeatureKind::Hole { clearance: Some(bolt), .. }) = (&old.kind, &new.kind)
+        else {
+            return None;
+        };
+        if (&was.size, &was.head) != (&bolt.size, &bolt.head) || recess(&old, far) != recess(&new, far) {
+            return None;
+        }
+        let record = if far { &was.far_head_diameter } else { &was.head_diameter };
+        if record.is_some() || allowance.is_some() {
+            return Some(record.clone());
+        }
+        (far && was.head_diameter.is_none() && recess(&old, true) == recess(&old, false)).then(|| bolt.head_diameter.clone())
+    };
+    let (near, far) = (keep(false), keep(true));
+    // A tapped hole's record of the head that sized its recess stays while it comes back tapped,
+    // with no bolt and the recess at the text it had: the Hole window shows a tapped hole's recess
+    // as its numbers, and sends them back.
+    let tapped_record = match (&old.kind, &new.kind) {
+        (FeatureKind::Hole { thread: Some(_), clearance: Some(was), .. }, FeatureKind::Hole { thread: Some(_), clearance: None, .. })
+            if recess(&old, false) == recess(&new, false) && recess(&old, true) == recess(&new, true) =>
+        {
+            Some(was.clone())
+        }
+        _ => None,
+    };
+    if let (Some(was), FeatureKind::Hole { clearance, .. }) = (tapped_record, &mut new.kind) {
+        *clearance = Some(was);
+    }
+    if let FeatureKind::Hole { clearance: Some(bolt), .. } = &mut new.kind {
+        if let Some(record) = near {
+            bolt.head_diameter = record;
+        }
+        if let Some(record) = far {
+            bolt.far_head_diameter = record;
+        }
     }
     // A tapped hole's half-turn flank faces stay through a redefine, and so does an older one's drill
     // before its wall is set to the thread's size.
@@ -7301,6 +7451,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             *swept_through = true;
         }
         slot.require_sheet_faces = old.require_sheet_faces || (matches!(kind, FeatureKind::SheetRecognize { .. }) && kind != old.kind);
+        // Its bodies are the user's choice from now on: one that is gone is an error.
+        if slot.kind != kind {
+            slot.added_by_open = None;
+        }
         slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
@@ -7562,6 +7716,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // Behind the marker the constructor's warning is already in the reply.
     if !rolled_back && spec.id == "solid.extrude" {
         super::features::append_extrude_advice(s, &params, &mut result);
+    }
+    if !rolled_back && spec.id == "solid.thread" {
+        super::features::append_thread_advice(s, &mut result);
+    }
+    if !rolled_back && spec.id == "solid.pattern.circular" {
+        super::features::append_circular_pattern_advice(s, &params, &mut result);
     }
     Ok(result)
 }

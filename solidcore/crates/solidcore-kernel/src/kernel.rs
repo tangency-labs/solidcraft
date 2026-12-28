@@ -223,7 +223,7 @@ impl PoleReadings {
 /// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
 /// one operation and are saved nowhere.
 ///
-/// Changes under way have taken numbers up to `1 << 20`: a new note takes `1 << 21` or above.
+/// Changes under way have taken numbers up to `1 << 21`: a new note takes `1 << 22` or above.
 #[derive(Clone, Copy, Debug)]
 #[repr(u32)]
 enum Note {
@@ -270,14 +270,19 @@ enum Note {
     KeptApart = 1 << 19,
     /// A step onto a near crossing of two branches was taken (#40934).
     SteppedThrough = 1 << 20,
+    /// An offset's edge was kept whole ([`ContactReadings::keeping_edges_whole`], #37302).
+    EdgeKeptWhole = 1 << 21,
     /// A plane and a cylinder were taken as coincident where neither of the two faces lies along
     /// the other's surface all over ([`ContactReadings::along_all_over`]).
     AlongInPart = 1 << 22,
+    /// A line of two faces beside an edge both bodies share was kept
+    /// ([`ContactReadings::without_lines_beside`]).
+    LineBeside = 1 << 24,
 }
 
 impl Note {
     /// Every note, for the check below: a new one is listed here too.
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 24] = [
         Self::Coincident,
         Self::Touching,
         Self::Exact,
@@ -299,7 +304,9 @@ impl Note {
         Self::ThinDip,
         Self::KeptApart,
         Self::SteppedThrough,
+        Self::EdgeKeptWhole,
         Self::AlongInPart,
+        Self::LineBeside,
     ];
 }
 
@@ -380,6 +387,7 @@ pub enum CornerEnds {
 /// differed. A clone notes into the same record, so what an operation's worker threads read is
 /// known to the caller that made it.
 #[derive(Clone, Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // independent readings, not exclusive states
 pub struct ContactReadings {
     reading: ContactReading,
     /// ([`Self::crossing_short_lines`])
@@ -391,6 +399,9 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Whether an offset keeps its edges whole where two faces touch
+    /// ([`Self::keeping_edges_whole`]).
+    edges_whole: bool,
     crossings: AddedCrossings,
     /// Whether an end beside a corner is read as a crossing ([`Self::with_corner_ends`]).
     corner_ends: CornerEnds,
@@ -405,6 +416,8 @@ pub struct ContactReadings {
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
     grazes: Grazes,
+    /// ([`Self::without_lines_beside`])
+    drops_lines_beside: bool,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -890,6 +903,39 @@ impl ContactReadings {
     }
 }
 
+/// Whether an offset keeps an edge whole through a point where its two faces' offsets touch (not
+/// upstream, tangency-labs/solidcraft#37302), and whether that made a difference.
+impl ContactReadings {
+    /// These readings with an edge kept whole there: a half of it that was traced twice is taken
+    /// once, so its halves are joined, and a neighbour that crosses it more than once ends where
+    /// it does. For an operation that is done again without where its result is refused. They
+    /// note into the same record.
+    #[must_use]
+    pub fn keeping_edges_whole(self) -> Self {
+        Self {
+            edges_whole: true,
+            ..self
+        }
+    }
+
+    /// Whether edges are kept whole there ([`Self::keeping_edges_whole`]).
+    #[must_use]
+    pub const fn keeps_edges_whole(&self) -> bool {
+        self.edges_whole
+    }
+
+    /// Notes that [`Self::keeping_edges_whole`] made a difference.
+    pub fn note_edge_kept_whole(&self) {
+        self.keep(Note::EdgeKeptWhole);
+    }
+
+    /// Whether it did, so an operation that failed with these may succeed without.
+    #[must_use]
+    pub fn kept_an_edge_whole(&self) -> bool {
+        self.has(Note::EdgeKeptWhole)
+    }
+}
+
 /// Whether a line no longer than twice an edge's reach that leaves the edge crosses it, though the
 /// whole of it lies within that reach, and so counts as running along it (not upstream,
 /// tangency-labs/solidcraft#29806), and whether there was such a line.
@@ -992,6 +1038,36 @@ impl ContactReadings {
     }
 }
 
+/// Whether the crossing of two faces that runs beside an edge the two bodies share, within the
+/// tolerance taken twice, is left out as saying the same as the edge (not upstream,
+/// tangency-labs/solidcraft#41733), and whether there was such a line.
+impl ContactReadings {
+    /// These readings with such a line left out. They note into the same record.
+    #[must_use]
+    pub fn without_lines_beside(&self) -> Self {
+        Self {
+            drops_lines_beside: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a line is left out ([`Self::without_lines_beside`]).
+    pub(crate) const fn drops_lines_beside(&self) -> bool {
+        self.drops_lines_beside
+    }
+
+    /// Notes that such a line was kept.
+    pub(crate) fn note_line_beside(&self) {
+        self.keep(Note::LineBeside);
+    }
+
+    /// Whether such a line was kept, so an operation that failed may succeed without it.
+    #[must_use]
+    pub fn had_line_beside(&self) -> bool {
+        self.has(Note::LineBeside)
+    }
+}
+
 /// Whether a flat face and a cylinder's face that run together along a narrow strip coincide (not
 /// upstream, tangency-labs/solidcraft#41541), and whether some pair was in doubt.
 impl ContactReadings {
@@ -1010,6 +1086,18 @@ impl ContactReadings {
     pub(crate) fn coincides_in_part(&self) -> bool {
         self.keep(Note::AlongInPart);
         !self.all_over
+    }
+
+    /// `ask`, a question whose answer places no face: that such a pair was in doubt in it is not
+    /// noted, as the operation comes out the same with [`Self::along_all_over`] (#42255).
+    pub(crate) fn only_asking<R>(&self, ask: impl FnOnce() -> R) -> R {
+        let noted = self.along_in_part();
+        let answer = ask();
+        if !noted {
+            self.given
+                .fetch_and(!(Note::AlongInPart as u32), Ordering::Relaxed);
+        }
+        answer
     }
 
     /// Whether some such pair was in doubt, so an operation that failed with these may succeed
@@ -1517,6 +1605,7 @@ pub struct WorkCounters {
     meeting_target_reads: Cell<u64>,
     shells: Cell<u64>,
     booleans: Cell<u64>,
+    crossings_outside_a_face: Cell<u64>,
     cylinder_rings: Cell<u64>,
     mates_worked_ahead: Cell<u64>,
     apart_unions: Cell<u64>,
@@ -2197,6 +2286,15 @@ impl WorkCounters {
         self.booleans.get()
     }
 
+    /// Stretches of a crossing a face's classification left out because they run outside the
+    /// face, though one end read as inside
+    /// (`intersect::curve_class::p7`'s `classify_face_interval`, #37969). A difference or an
+    /// intersection that left one out is asked for slivers. Not the fork's.
+    #[must_use]
+    pub fn crossings_outside_a_face(&self) -> u64 {
+        self.crossings_outside_a_face.get()
+    }
+
     /// Whole cylinder walls moved by a ring and committed
     /// (`topology::brep::local_operation::offset_complete_cylinder`, #27064): the ring's
     /// Boolean ran and its result passed the local operation's final gate; a call that is then
@@ -2506,6 +2604,7 @@ impl WorkCounters {
         self.meeting_target_reads.set(0);
         self.shells.set(0);
         self.booleans.set(0);
+        self.crossings_outside_a_face.set(0);
         self.cylinder_rings.set(0);
         self.mates_worked_ahead.set(0);
         self.apart_unions.set(0);
@@ -2679,6 +2778,13 @@ impl WorkCounters {
     /// Counts one boolean of two B-reps.
     pub(crate) fn add_boolean(&self) {
         self.booleans.set(self.booleans.get().saturating_add(1));
+    }
+
+    /// Counts one stretch of a crossing left out for running outside a face
+    /// ([`WorkCounters::crossings_outside_a_face`]).
+    pub(crate) fn add_crossing_outside_a_face(&self) {
+        self.crossings_outside_a_face
+            .set(self.crossings_outside_a_face.get().saturating_add(1));
     }
 
     /// Counts one cylinder wall moved by a ring and committed.
@@ -3085,6 +3191,7 @@ impl WorkCounters {
             meeting_target_reads,
             shells,
             booleans,
+            crossings_outside_a_face,
             cylinder_rings,
             mates_worked_ahead,
             apart_unions,
@@ -3194,6 +3301,7 @@ impl WorkCounters {
             meeting_target_reads,
             shells,
             booleans,
+            crossings_outside_a_face,
             cylinder_rings,
             mates_worked_ahead,
             apart_unions,
@@ -4788,10 +4896,11 @@ mod tests {
                     readings.hook_in_doubt(),
                     readings.split_at_tolerance(),
                     readings.along_in_part(),
+                    readings.had_line_beside(),
                 ],
             )
         };
-        let none = [false; 5];
+        let none = [false; 6];
         assert_eq!(read(|_| ()), (vec![], none));
         assert_eq!(
             read(|r| r.note(true)),
@@ -4801,7 +4910,7 @@ mod tests {
             read(|r| r.note(false)),
             (vec![ContactReading::Touching], none)
         );
-        let taken: [Take; 5] = [
+        let taken: [Take; 6] = [
             ContactReadings::note_exact,
             ContactReadings::note_pair_turned,
             ContactReadings::note_hook_in_doubt,
@@ -4810,12 +4919,24 @@ mod tests {
                 assert!(r.coincides_in_part());
                 assert!(!r.along_all_over().coincides_in_part());
             },
+            ContactReadings::note_line_beside,
         ];
         for (at, take) in taken.into_iter().enumerate() {
             let mut alone = none;
             alone[at] = true;
             assert_eq!(read(take), (vec![], alone));
         }
+    }
+
+    /// #42255: a doubt met while only asking is no doubt of the operation; one met before stays.
+    #[test]
+    fn a_doubt_met_while_only_asking_is_not_noted() {
+        let readings = ContactReadings::default();
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(!readings.along_in_part());
+        assert!(readings.coincides_in_part());
+        assert!(readings.only_asking(|| readings.coincides_in_part()));
+        assert!(readings.along_in_part());
     }
 
     #[test]
