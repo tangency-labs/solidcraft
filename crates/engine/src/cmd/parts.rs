@@ -3776,7 +3776,7 @@ fn hole_centred_at(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWal
         return Ok(None);
     };
     let mut hits = Vec::new();
-    for b in world.bodies.iter().filter(|b| !b.body.is_mesh()) {
+    for (index, b) in world.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
         let tol = b.display_tol().max(1e-3);
         if b.body.exact_bounds().is_ok_and(|bb| !bb.inflated(tol + 2.0 * b.body.tolerance()).contains(a)) {
             continue;
@@ -3793,7 +3793,9 @@ fn hole_centred_at(scene: Option<&HoleScene>, a: Vec3) -> Result<Option<(HoleWal
             let near =
                 cad_geom::cylinder::rim_centred_near(a.into(), c.axis_point.into(), Vec3::from(c.axis).into(), c.radius, [c.start, c.end], tol);
             if let Some((dist, q)) = near {
-                hits.push((dist, wall_from_cylinder(&b.body, c, Vec3::from(q)), body_paths.get(&b.name).cloned().unwrap_or_default()));
+                // (kept with its face: the hole's size is that face's, whichever other wall lies there)
+                let wall = HoleWall { face: Some((index, face)), ..wall_from_cylinder(&b.body, c, Vec3::from(q)) };
+                hits.push((dist, wall, body_paths.get(&b.name).cloned().unwrap_or_default()));
             }
         }
     }

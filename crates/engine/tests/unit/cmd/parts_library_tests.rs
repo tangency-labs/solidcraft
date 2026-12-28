@@ -128,6 +128,32 @@ fn unhardened_parallel_pin_canonicalizes_size_aliases_on_insert_and_resize() {
     }
 }
 
+/// Two bodies in one place, with holes of the same width on one axis: a clearance hole for M6, 0.2 mm
+/// wider, in the upper one and an M8 tap drill in the lower. A nut picked by the centre of the lower
+/// hole's rim, with a bolt in it, takes its size from that hole, though the other's wall is there too.
+#[test]
+fn a_nut_picked_by_the_centre_of_one_of_two_holes_on_an_axis_is_sized_by_that_one() {
+    let mut s = crate::session();
+    for (name, height) in [("Upper", 12), ("Lower", 6)] {
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": height, "body_name": name, "operation": "new_body"}),
+        );
+        let mut hole = json!({"position": [20, 20, height], "direction": [0, 0, -1], "targets": [name]});
+        if name == "Upper" {
+            hole["clearance"] = json!("M6");
+            hole["allowance"] = json!(0.2);
+        } else {
+            hole["diameter"] = json!(6.8);
+        }
+        run(&mut s, "solid.hole", hole);
+    }
+    run(&mut s, "parts.insert", json!({"family": "hex_bolt", "size": "M6", "length": 30, "at": [[20, 20, 12]]}));
+    let nut = run(&mut s, "parts.insert", json!({"family": "hex_nut", "at": [[20, 20, 6]]}));
+    assert_eq!(nut["size"], "M8", "{nut}");
+}
+
 /// A nut for a hole that already holds its bolt, picked by the centre of the hole's far rim: the part
 /// nearest that point is the bolt, and the nut was refused with "no cylindrical face there". It sits
 /// under the plate as with the rim picked, on the narrow bore's rim in a counterbored hole, and a pick
