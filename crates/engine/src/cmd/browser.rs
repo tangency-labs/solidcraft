@@ -2827,26 +2827,7 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
     for (id, kind) in rewritten {
         s.doc_mut().feature_mut(id).ok_or_else(|| bad(cmd, "missing feature"))?.kind = kind;
     }
-    let scale = match solidcraft_doc::expr::unit_info(&old) {
-        Some((solidcraft_doc::expr::Kind::Length, scale)) => Some(scale),
-        _ => None,
-    };
-    let with_unit = |cell: &str, values: &std::collections::BTreeMap<String, solidcraft_doc::expr::Value>| {
-        use solidcraft_doc::expr;
-        let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
-        // `w / (n + 1)` with `n` a length: a unit after the whole would leave the 1 to the design's.
-        // `w * (n + 1)` with `n` a count: right in every unit, also when `n` is 0 now and 1 later.
-        let stays = if expr::eval_with(cell, &look).ok()?.unitless() {
-            expr::differs_between_design_units(cell, &look)
-        } else {
-            expr::eval_with_units_given(cell, &look).is_some()
-        };
-        if stays {
-            return None;
-        }
-        super::clipboard_foreign::length_with_unit(cell, &old, scale?, values)
-    };
-    s.doc_mut().preserve_configuration_units(&old, &kept, &with_unit);
+    s.doc_mut().preserve_configuration_units(&old, &kept, &|cell, values| super::clipboard_foreign::cell_with_unit(cell, &old, values));
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
     }
@@ -3859,9 +3840,25 @@ fn copy_number(stored: &str, derived: &str) -> Option<String> {
 
 /// The join that split body `name` off one of its targets, where its name is kept (#30840): the
 /// last one whose pieces include it ([`split_pieces`]). `None` for a body that is no such piece.
+/// A piece is known by its name and the feature that made it, which it keeps through later changes:
+/// a feature that cuts or moves it does not keep its `split_from` (#40814).
 fn join_piece_owner(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> Option<u64> {
-    st.body(name).filter(|b| b.split_from.is_some())?;
-    s.doc.features.iter().rev().map(|f| f.id).find(|&id| split_pieces(s, id).iter().any(|p| p == name))
+    let maker = st.body(name)?.feature;
+    let made_so = |id: u64| s.model.result(id).and_then(|r| r.state.body(name)).is_some_and(|b| b.feature == maker);
+    s.doc.features.iter().rev().map(|f| f.id).find(|&id| split_pieces(s, id).iter().any(|p| p == name) && made_so(id))
+}
+
+/// The body names each feature holds: those stored in it, and those the pieces its join split off
+/// have now, which are stored only once such a piece is renamed.
+pub(super) fn held_body_names(s: &Session) -> Vec<(u64, Vec<String>)> {
+    let held = s.doc.features.iter().map(|f| {
+        let mut names: Vec<String> = f.stored_body_names().filter(|name| !name.is_empty()).cloned().collect();
+        names.extend(split_pieces(s, f.id));
+        names.sort_unstable();
+        names.dedup();
+        (f.id, names)
+    });
+    held.filter(|(_, names)| !names.is_empty()).collect()
 }
 
 /// The pieces join `fid` split off its targets, in the order its `split_names` names them
@@ -3983,8 +3980,9 @@ fn apply_feature_body_renames(
             let derived = format!("{old} (");
             let any = s.doc.features.iter().any(|f| {
                 unbuilt.contains(&f.id)
-                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
-                    && f.body_names.iter().any(|n| n.starts_with(&derived))
+                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. }
+                        if bodies.iter().any(|b| b.0 == *old) || f.inactive_pattern_pieces.as_ref().is_some_and(|p| p.source() == *old))
+                    && f.body_names.iter().chain(f.inactive_pattern_pieces.iter().flat_map(|p| p.names())).any(|n| n.starts_with(&derived))
             });
             any.then(|| (old.clone(), target.clone(), derived))
         })
@@ -4022,6 +4020,11 @@ fn apply_feature_body_renames(
         .iter()
         .map(|(old, _)| {
             let from = at.map_or(0, |at| {
+                // A join can use up a body and give a piece its name: before the join, the name is
+                // that body's.
+                if split.contains(old) {
+                    return at;
+                }
                 // Up to its conversion, the name is the mesh's, which keeps it (#31973).
                 if s.doc.features.get(at).is_some_and(|f| matches!(f.kind, FeatureKind::MeshConvert { .. })) {
                     return at;
@@ -4058,8 +4061,8 @@ fn apply_feature_body_renames(
             f.set_requested_kept_name(k, target);
         }
     }
-    // Only the renamed pieces take a name of their own: the others stay named after their
-    // targets, and follow a rename of one.
+    // Only the renamed pieces take another name: the others keep the names stored for them
+    // ([`Session::pin_body_names`]).
     for &(k, target) in &split_renames {
         if f.split_names.len() <= k {
             f.split_names.resize(k + 1, String::new());
@@ -4119,16 +4122,20 @@ fn apply_feature_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
+    let mut remapped_inactive: Vec<u64> = Vec::new();
     for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
+        let mut piece_renames: BTreeMap<String, String> = BTreeMap::new();
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
         if !follows.is_empty() && unbuilt.contains(&f.id) && matches!(&f.kind, FeatureKind::Pattern { body_name_template: None, .. }) {
             // The renames of one call are simultaneous (A -> B with B -> C): each copy follows its
             // own source once, from the name it had before, so a copy of A ends as B's, not C's.
             let before = f.body_names.clone();
+            let before_pieces: Vec<String> = f.inactive_pattern_pieces.as_ref().map(|p| p.names().to_vec()).unwrap_or_default();
             for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
                 if !*named_elsewhere
-                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. } if bodies.iter().any(|b| b.0 == *old))
+                    && matches!(&f.kind, FeatureKind::Pattern { bodies, body_name_template: None, .. }
+                        if bodies.iter().any(|b| b.0 == *old) || f.inactive_pattern_pieces.as_ref().is_some_and(|p| p.source() == *old))
                 {
                     let renamed: Vec<(usize, String)> = before
                         .iter()
@@ -4142,11 +4149,26 @@ fn apply_feature_body_renames(
                             }
                         }
                     }
+                    let piece_derived: Vec<(usize, String)> = before_pieces
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, stored)| copy_number(stored, derived).map(|number| (i, format!("{target} ({number})"))))
+                        .collect();
+                    if piece_derived.iter().all(|(i, new)| before_pieces.get(*i) == Some(new) || !taken.contains(new)) {
+                        for (i, new) in piece_derived {
+                            if let Some(orig) = before_pieces.get(i)
+                                && orig != &new
+                            {
+                                piece_renames.insert(orig.clone(), new);
+                            }
+                        }
+                    }
                 }
             }
             for (orig, final_name) in before.iter().zip(&f.body_names) {
                 if orig != final_name {
                     renamed_copies.push((orig.clone(), final_name.clone()));
+                    piece_renames.entry(orig.clone()).or_insert_with(|| final_name.clone());
                 }
             }
         }
@@ -4161,6 +4183,9 @@ fn apply_feature_body_renames(
         }
         if first_ref.values().all(|from| *from <= i) {
             remap_feature_bodies(f, cmd, renames, has_chain)?;
+            for (o, t) in renames {
+                piece_renames.entry(o.clone()).or_insert_with(|| t.clone());
+            }
         } else {
             let own: BTreeMap<String, String> = renames
                 .iter()
@@ -4169,7 +4194,16 @@ fn apply_feature_body_renames(
                 .collect();
             if !own.is_empty() {
                 remap_feature_bodies(f, cmd, &own, has_chain)?;
+                for (o, t) in &own {
+                    piece_renames.entry(o.clone()).or_insert_with(|| t.clone());
+                }
             }
+        }
+        if !piece_renames.is_empty()
+            && let Some(pieces) = f.inactive_pattern_pieces.as_mut()
+            && std::sync::Arc::make_mut(pieces).remap_bodies(&piece_renames)
+        {
+            remapped_inactive.push(f.id);
         }
     }
     d.rename_body_keys_batch(pairs);
@@ -4181,6 +4215,9 @@ fn apply_feature_body_renames(
     logged.extend(pairs.iter().cloned());
     logged.extend(renamed_copies);
     d.note_body_renames(logged);
+    for id in remapped_inactive {
+        s.forget_noted_pattern(id);
+    }
     Ok(())
 }
 
@@ -5543,6 +5580,162 @@ mod tests {
             assert!(s.execute("body.repair", &p).is_err(), "{p}");
             assert_eq!(s.doc.features.len(), n, "{p}");
         }
+    }
+
+    /// #40418: Repair Part with `patch_holes` on a 40 × 20 × 10 mm block whose missing top rises
+    /// slightly in the middle (`0.000015`, `0.001`, `0.01 mm`) closes smoothly at G0 near the rim
+    /// instead of building a 17 mm G1 dome (+46% volume).
+    #[test]
+    fn repair_part_closes_slightly_arched_top_on_planar_walls_without_dome() {
+        // Expected volumes derived from 8000 + 20 * (r^2 * asin(20 / r) - 20 * (r - rise)),
+        // r = (20^2 + rise^2) / (2 * rise).
+        let cases: [(f64, f64); 3] = [(0.000_015, 8_000.008_000_731_468), (0.001, 8_000.533_333_327_621), (0.01, 8_005.333_333_599_847)];
+        for (rise, want) in cases {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [40, 0], [40, 10]], "infer": false}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [0, 10], "end": [40, 10], "through": [20, 10.0 + rise]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "P", "distance": -20, "operation": "new", "body_name": "B"}));
+            run(&mut s, "surface.unstitch", json!({"body": "B", "faces": [[20, 10, 10.0 + rise]]}));
+            run(&mut s, "solid.remove", json!({"bodies": ["Body1"]}));
+            let v = run(&mut s, "body.repair", json!({"body": "B", "patch_holes": true}));
+            let done = &v["repair"];
+            assert_eq!(done["closed"], json!(true), "rise={rise}: {v}");
+            assert_eq!(done["modelling"], json!(true), "rise={rise}: {v}");
+            assert_eq!(done["holes"][0]["continuity"], json!("g0"), "rise={rise}: {v}");
+            assert_eq!(done["holes"][0]["patched"], json!(true), "rise={rise}: {v}");
+            let got = done["volume"].as_f64().unwrap();
+            assert!((got - want).abs() < 1e-3 * want, "rise={rise}: got {got:.6}, want {want:.6}");
+        }
+    }
+
+    /// A bowl as STEP: the paraboloid z = (x² + y²)/40 up to a flat lid at z = 10 (a disc of radius
+    /// 20), with a hole in the paraboloid whose six sides stand over a regular hexagon 10 from the axis
+    /// to its corners. Each side is a quadratic B-spline on the paraboloid with a knot at its
+    /// middle, on `[0.1, 0.7]` and `[1.1, 3.7]` in turn.
+    #[cfg(feature = "solidcore")]
+    fn bowl_with_a_six_sided_hole_step() -> String {
+        use cad_geom::det::DetMath;
+        struct Out(String, usize);
+        impl Out {
+            fn add(&mut self, entity: String) -> usize {
+                self.1 += 1;
+                self.0 += &format!("#{}={entity};\n", self.1);
+                self.1
+            }
+            fn point(&mut self, [x, y, z]: [f64; 3]) -> usize {
+                self.add(format!("CARTESIAN_POINT('',({x:?},{y:?},{z:?}))"))
+            }
+            fn vertex(&mut self, p: [f64; 3]) -> usize {
+                let p = self.point(p);
+                self.add(format!("VERTEX_POINT('',#{p})"))
+            }
+            fn edges(&mut self, edges: &[usize], forward: bool) -> usize {
+                let way = if forward { ".T." } else { ".F." };
+                let uses: Vec<String> = edges.iter().map(|e| format!("#{}", self.add(format!("ORIENTED_EDGE('',*,*,#{e},{way})")))).collect();
+                self.add(format!("EDGE_LOOP('',({}))", uses.join(",")))
+            }
+        }
+        let mut out = Out(String::new(), 0);
+        let hexagon: Vec<[f64; 2]> = (0..6)
+            .map(|k| {
+                let a = 0.3 + k as f64 * std::f64::consts::TAU / 6.0;
+                [10.0 * a.det_cos(), 10.0 * a.det_sin()]
+            })
+            .collect();
+        let corners: Vec<usize> = hexagon.iter().map(|[x, y]| out.vertex([*x, *y, (x * x + y * y) / 40.0])).collect();
+        let sides: Vec<usize> = (0..6)
+            .map(|k| {
+                // Over the straight side L(s) the height is quadratic: its control points are its
+                // polar form's values L(s)·L(t)/40 at successive knots s, t.
+                let on = |s: f64| [0, 1].map(|i| hexagon[k][i] + (hexagon[(k + 1) % 6][i] - hexagon[k][i]) * s);
+                let points: Vec<String> = [(0.0, 0.0), (0.0, 0.5), (0.5, 1.0), (1.0, 1.0)]
+                    .into_iter()
+                    .map(|(s, t)| {
+                        let ([x, y], [a, b], [c, d]) = (on(0.5 * (s + t)), on(s), on(t));
+                        format!("#{}", out.point([x, y, (a * c + b * d) / 40.0]))
+                    })
+                    .collect();
+                let knots = if k % 2 == 0 { "0.1,0.4,0.7" } else { "1.1,2.4,3.7" };
+                let curve =
+                    out.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',2,({}),.UNSPECIFIED.,.F.,.F.,(3,1,3),({knots}),.UNSPECIFIED.)", points.join(",")));
+                out.add(format!("EDGE_CURVE('',#{},#{},#{curve},.T.)", corners[k], corners[(k + 1) % 6]))
+            })
+            .collect();
+        // The lid: its plane and its circle about the same axes.
+        let (centre, start) = (out.point([0.0, 0.0, 10.0]), out.vertex([20.0, 0.0, 10.0]));
+        let (up, x) = (out.add("DIRECTION('',(0.,0.,1.))".into()), out.add("DIRECTION('',(1.,0.,0.))".into()));
+        let axes = out.add(format!("AXIS2_PLACEMENT_3D('',#{centre},#{up},#{x})"));
+        let plane = out.add(format!("PLANE('',#{axes})"));
+        let circle = out.add(format!("CIRCLE('',#{axes},20.)"));
+        let rim = out.add(format!("EDGE_CURVE('',#{start},#{start},#{circle},.T.)"));
+        let around = out.edges(&[rim], true);
+        let bound = out.add(format!("FACE_OUTER_BOUND('',#{around},.T.)"));
+        let lid = out.add(format!("ADVANCED_FACE('',(#{bound}),#{plane},.T.)"));
+        // The paraboloid over the square of half-width 24: x² there has the control values 576, −576,
+        // 576. Its u × v normal is up, into the bowl, so the face runs against it, with the
+        // lid's rim backwards and the hole (seen from below) forwards.
+        let (at, square) = ([-24.0, 0.0, 24.0], [576.0, -576.0, 576.0]);
+        let net: Vec<String> = (0..3)
+            .map(|i| {
+                let row: Vec<String> = (0..3).map(|j| format!("#{}", out.point([at[i], at[j], (square[i] + square[j]) / 40.0]))).collect();
+                format!("({})", row.join(","))
+            })
+            .collect();
+        let paraboloid = out.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',2,2,({}),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+            net.join(",")
+        ));
+        let (outside, hole) = (out.edges(&[rim], false), out.edges(&sides, true));
+        let (outside, hole) = (out.add(format!("FACE_OUTER_BOUND('',#{outside},.T.)")), out.add(format!("FACE_BOUND('',#{hole},.T.)")));
+        let bowl = out.add(format!("ADVANCED_FACE('',(#{outside},#{hole}),#{paraboloid},.F.)"));
+        let shell = out.add(format!("OPEN_SHELL('',(#{bowl},#{lid}))"));
+        let model = out.add(format!("SHELL_BASED_SURFACE_MODEL('Bowl',(#{shell}))"));
+        let mm = out.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+        let radian = out.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+        let steradian = out.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())".into());
+        let accuracy = out.add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#{mm},'distance_accuracy_value','')"));
+        let context = out.add(format!(
+            "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{accuracy}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{radian},#{steradian}))REPRESENTATION_CONTEXT('',''))"
+        ));
+        out.add(format!("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{model}),#{context})"));
+        format!(
+            "ISO-10303-21;\nHEADER;FILE_DESCRIPTION((''),'2;1');FILE_NAME('bowl','',(''),(''),'','','');FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n",
+            out.0
+        )
+    }
+
+    /// Repair closes a six-sided hole whose edges are splines with a knot at their middle, on
+    /// intervals that halve to a rounding error beside it: refused before as "the knot spaces are
+    /// invalid or incompatible". A paraboloid of radius R filled to the height h holds πR²h/2, here
+    /// 2000π mm³. A lid across the hole that ignored the bowl's slope would lose what is between
+    /// it and the paraboloid: at the hole's lowest rim, z = 75/40 (the middles of its sides), the
+    /// circle inside the hexagon (radius² 75) alone holds π·75·1.875/2 ≈ 221 mm³ below that
+    /// level. The patch is tangent to the bowl all round, so it follows the paraboloid across: it
+    /// is asked to be within a quarter of that.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn repair_part_patches_a_six_sided_hole_of_spline_edges() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-six-sided-hole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bowl.step");
+        std::fs::write(&path, bowl_with_a_six_sided_hole_step()).unwrap();
+        let mut s = Session::default();
+        let imported = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        let _ = std::fs::remove_dir_all(&dir);
+        let name = imported["created_bodies"][0].as_str().unwrap_or_else(|| panic!("{imported}")).to_string();
+        assert!(s.model.state().body(&name).is_some_and(|b| b.body.is_surface()));
+        let v = run(&mut s, "body.repair", json!({"body": name, "patch_holes": true}));
+        let done = &v["repair"];
+        assert_eq!(done["holes"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(done["holes"][0]["patched"], json!(true), "{v}");
+        assert_eq!(done["holes"][0]["continuity"], json!("g1"), "{v}");
+        // The bowl and its lid, and a patch to each corner of the hole.
+        assert_eq!(done["faces"], json!([2, 8]), "{v}");
+        assert_eq!((done["closed"].clone(), done["modelling"].clone()), (json!(true), json!(true)), "{v}");
+        let (volume, whole) = (done["volume"].as_f64().unwrap(), 2000.0 * std::f64::consts::PI);
+        assert!((volume - whole).abs() < 55.0, "{volume} against {whole}");
     }
 
     #[test]
@@ -10318,8 +10511,8 @@ mod tests {
     /// feature does not look for: the loft of a 20-edge comb outline to a circle (kernel case
     /// sweeps/2570, #34009) folds its side faces through each other on the +x side, from about
     /// z 22.6 to 28.2, where a mesh of the body shows its triangles crossing and the mirror
-    /// side shows none. The loft builds, and the check on request names the body and a point of the
-    /// fold.
+    /// side shows none. The loft builds, and the checks on request (`diagnostics.validation` with
+    /// `prove`, `inspect.check_body`) name the body and a point of the fold.
     #[test]
     fn a_check_on_request_finds_the_comb_loft_whose_faces_cross() {
         let mut s = Session::default();
@@ -10342,6 +10535,17 @@ mod tests {
         // crossing from about (11.25, 5.06, 22.87) up to (10.61, 5.20, 27.91), and none at the
         // mirror points; which edge is met first depends on the body's edge order)
         assert!((10.0..12.0).contains(&at[0]) && (4.5..6.0).contains(&at[1]) && (22.0..29.0).contains(&at[2]), "{checked}");
+
+        // Check Body gives the same edge, face and point, as an error (#39289).
+        let r = run(&mut s, "inspect.check_body", json!({}));
+        assert_eq!((&r["verdict"], &r["complete"]), (&json!("errors"), &json!(true)), "{r}");
+        let body = &r["bodies"][0];
+        assert_eq!((&body["body"], &body["errors"]), (&crossings[0]["body"], &json!(1)), "{r}");
+        let f = &body["findings"][0];
+        assert_eq!((&f["kind"], &f["severity"]), (&json!("crossing"), &json!("error")), "{r}");
+        for key in ["edge", "face", "at"] {
+            assert_eq!(f[key], crossings[0][key], "{key}: {r}");
+        }
     }
 
     /// The round of a straight spline-sided extrusion's open top edge is built in closed form on

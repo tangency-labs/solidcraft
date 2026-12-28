@@ -15,7 +15,7 @@ use super::chain_edit::{remove_chain, Junction, Section};
 use super::ring::install_extended_surface;
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
-    null, own, refused, OP,
+    null, own, refused, refused_for, OP,
 };
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
@@ -936,7 +936,7 @@ impl Band {
             orientation = sense;
             let near = (vertex::point(b, vertices[0])? + vertex::point(b, vertices[1])?) * 0.5;
             let corner = next.filter(|n| corner_faces.contains_key(n));
-            let (origin, normal) = if mitred {
+            let point = if mitred {
                 // At a mitre the sharp edge runs on to the third support, where the three
                 // meet: a plane, the place it crosses (`delete_group` takes no other mitre).
                 let face = *next
@@ -946,33 +946,43 @@ impl Band {
                 if !plane.is_planar {
                     return Err(defect("a mitre's third support is a plane"));
                 }
-                (plane.point, plane.normal.unitize()?)
+                sharp_corner(&spine, near, plane.point, plane.normal.unitize()?)?
             } else if let Some(c) = corner {
                 // At a corner the sharp edge runs on to the third support, where the three
-                // meet: a plane, the place it crosses.
+                // meet: a plane, or for a straight sharp edge a cylinder.
                 let face = *third
                     .get(&(id, c))
                     .ok_or_else(|| defect("each band at a corner has its third support"))?;
-                let plane = face_surface(b, face)?.is_planar(k, tol)?;
-                if !plane.is_planar {
-                    return Err(refused(R::CornerNeedsFittedIntersection));
+                let surface = face_surface(b, face)?;
+                let plane = surface.is_planar(k, tol)?;
+                if plane.is_planar {
+                    sharp_corner(&spine, near, plane.point, plane.normal.unitize()?)?
+                } else {
+                    // a support that stands off its quadric is no exact kind, so the corner is
+                    // refused for that; a stop asked for is passed on
+                    let support = match quadric(surface) {
+                        Err(e) if !e.is_cancelled() => {
+                            return Err(refused_for(R::CornerNeedsFittedIntersection, e));
+                        }
+                        read => read?,
+                    };
+                    straight_corner(&spine, near, &support)
+                        .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?
                 }
-                (plane.point, plane.normal.unitize()?)
             } else if next.is_some() {
                 // A shared circular section lies in the rolling ball's normal plane.
                 let curve = edge_curve(b, eid)?;
                 let arc = Ellipse::is_nurb_curve_circle(k, curve, None)?
                     .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?;
                 let placement = arc.canonical().position;
-                (placement.origin(), placement.z_axis())
+                sharp_corner(&spine, near, placement.origin(), placement.z_axis())?
             } else {
                 let end = face_surface(b, end_face)?.is_planar(k, tol)?;
                 if !end.is_planar {
                     return Err(refused(R::CornerNeedsFittedIntersection));
                 }
-                (end.point, end.normal.unitize()?)
+                sharp_corner(&spine, near, end.point, end.normal.unitize()?)?
             };
-            let point = sharp_corner(&spine, near, origin, normal)?;
             let joint = junctions.entry(eid).or_insert(Junction {
                 cross_edge: eid,
                 vertices,
@@ -1033,6 +1043,34 @@ impl Band {
             rail_orientation: orientation,
         })
     }
+}
+
+/// Where the straight sharp edge of two flat supports crosses a corner's third support `q`, a
+/// cylinder: the crossing nearest `near`. `None` where the edge is no line, runs along the
+/// cylinder or misses it, or `q` is of another kind.
+fn straight_corner(spine: &ExactBlend, near: Point3, q: &BlendQuadric) -> Option<Point3> {
+    if spine.spine != BlendSpine::Line || q.kind != QuadricKind::Cylinder {
+        return None;
+    }
+    // Square to the axis the cylinder is a circle about it.
+    let across = |w: Vec3| w - q.dir * w.dot(q.dir);
+    // The line from its point beside `near`, so that the crossing is worked out from close by.
+    let start = spine.point + spine.dir * (near - spine.point).dot(spine.dir);
+    let (d, w) = (across(spine.dir), across(start - q.point));
+    let square = d.dot(d);
+    if square <= EFF_ZERO {
+        return None;
+    }
+    let half = d.dot(w);
+    let inside = half * half - square * (w.dot(w) - q.radius * q.radius);
+    if inside <= 0.0 {
+        return None;
+    }
+    let root = inside.sqrt();
+    [(root - half) / square, (-root - half) / square]
+        .into_iter()
+        .min_by(|s, t| s.abs().total_cmp(&t.abs()))
+        .map(|t| start + spine.dir * t)
 }
 
 /// Intersect the sharp support curve with the section or the real terminal face.

@@ -894,7 +894,7 @@ fn compass_keeps_signed_targets_hover_and_clicks_at_both_scales() {
             let mut h = Harness::new();
             h.call("ui.set", json!({"layout": mode}));
             h.call("ui.prefs", json!({"ui_scale": scale}));
-            h.app.preferences.look_at_anim = false;
+            h.app.preferences.navigation.look_at_anim = false;
             h.settle();
             let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
             assert_eq!(outer.size(), vec2(116.0, 116.0));
@@ -1839,7 +1839,7 @@ fn view_angles_readout_shows_only_when_on_and_applies_typed_angles() {
     for style in ["axes", "custom"] {
         let mut h = Harness::new();
         h.call("ui.prefs", json!({"navigator_style": style}));
-        h.app.preferences.look_at_anim = false;
+        h.app.preferences.navigation.look_at_anim = false;
         h.settle();
         let design = h.app.session.doc.to_json();
         assert!(!h.app.preferences.show_view_angles, "off by default");
@@ -1904,7 +1904,7 @@ fn view_angles_readout_shows_only_when_on_and_applies_typed_angles() {
 fn view_angles_card_zero_buttons_and_axis_locks() {
     use solidcraft_viewport::ViewAngles;
     let mut h = Harness::new();
-    h.app.preferences.look_at_anim = false;
+    h.app.preferences.navigation.look_at_anim = false;
     h.call("engine.execute", json!({"command": "view.angle_readout", "params": {"enabled": true}}));
     h.call("ui.view", json!({"view": "iso"}));
     h.settle();
@@ -3694,6 +3694,64 @@ fn add_note_pins_the_typed_text_where_the_face_was_clicked() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(listed_notes(&mut h).is_empty());
+}
+
+/// #40210: a note takes the color chosen while it is added or edited; its callout is filled with
+/// it and its text stays readable, in every built-in theme. A note without one looks as before.
+#[test]
+fn a_notes_callout_has_the_color_chosen_for_it() {
+    use solidcraft_engine::doc::notes::NoteColor;
+    let mut h = notes_block();
+    let choose = |h: &mut Harness, color: Option<NoteColor>| match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(crate::dialogs::Kind::Note(k)) => k.color = color,
+        other => panic!("not the note tool: {}", other.is_some()),
+    };
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [15, 10, 10]}}, {"text": "Deburr"}])).unwrap();
+    choose(&mut h, Some(NoteColor::Yellow));
+    h.run(&json!([{"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.notes[0].color, Some(NoteColor::Yellow));
+    let id = h.app.session.doc.notes[0].id;
+    let look = |h: &Harness| {
+        let proj = display_proj(&h.app);
+        let mut out = Vec::new();
+        draw(&h.ctx, |ui| out = note_callouts(&h.app, ui.painter(), &proj));
+        (out[0].fill, out[0].ink)
+    };
+    assert_eq!(Some(look(&h)), crate::model_notes::look(Some(NoteColor::Yellow), &Tokens::get()));
+
+    crate::model_notes::edit(&mut h.app, id);
+    h.settle();
+    choose(&mut h, None);
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(h.app.session.doc.notes[0].color, None);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert_eq!(look(&h), (Tokens::get().panel, Tokens::get().text), "without a color it looks as it always did");
+
+    let mut themes = vec![("light", Tokens::light()), ("dark", Tokens::dark())];
+    themes.extend(crate::theme_files::builtin().iter().map(|theme| (theme.id.as_str(), crate::theme_files::resolve(theme))));
+    assert!(themes.len() > 4, "the built-in themes are installed");
+    // The largest difference of any channel, the panel seen without what shows through it.
+    let apart = |a: Color32, b: Color32| {
+        let (a, b) = (a.to_srgba_unmultiplied(), b.to_srgba_unmultiplied());
+        (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
+    };
+    for (name, t) in themes {
+        let mut fills = Vec::new();
+        for color in NoteColor::ALL {
+            let (fill, ink) = crate::model_notes::look(Some(color), &t).unwrap();
+            assert_eq!(fill.a(), 255, "{name}, {color:?}: what lies behind doesn't show through");
+            let contrast = solidcraft_theme::contrast_ratio(ink, fill);
+            assert!(contrast >= 4.5, "{name}, {color:?}: {contrast}");
+            assert!(apart(fill, t.panel) >= 30, "{name}, {color:?}: {fill:?} on the panel {:?}", t.panel);
+            for (other, seen) in &fills {
+                assert!(apart(fill, *seen) >= 15, "{name}: {color:?} looks like {other:?}");
+            }
+            fills.push((color, fill));
+        }
+    }
 }
 
 /// Esc leaves Add Note and nothing behind, even with text typed.

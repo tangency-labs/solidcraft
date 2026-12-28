@@ -461,11 +461,7 @@ pub fn untrim_face(
             r.set_tolerance(w.tolerance());
             Some(r)
         };
-        let made = face_on(k, r.as_mut().unwrap_or(&mut w), copy, &bx);
-        let mut nf = match made {
-            Ok(nf) => nf,
-            Err(e) => return Ok(Err(status(e))),
-        };
+        let mut nf = face_on(k, r.as_mut().unwrap_or(&mut w), copy, &bx)?;
         for hole in &kept {
             let done = match r.as_mut() {
                 Some(r) => rebuild_hole(k, Some(&w), r, &mut nf, hole)?,
