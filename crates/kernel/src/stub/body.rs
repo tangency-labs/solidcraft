@@ -11,7 +11,9 @@ use cad_geom::det::DetMath;
 use solidcraft_kernel_api::points::{ClassifiedPoint, UnitNormal};
 use solidcraft_kernel_api::record::{Plane, Region2, Vec2, Vec3};
 use solidcraft_kernel_api::topology::{BodyTopology, Numbering, Topology, canonical};
-use solidcraft_kernel_api::{FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, WallLimits};
+use solidcraft_kernel_api::{
+    FaceHit, HeldBody, HeldCurve, MembersClosest, OffsetWall, PlanarFaceOn, PlaneDirection, SquareFaceLevel, TouchingFace, WallLimits,
+};
 
 pub use solidcraft_kernel_api::BoolOp;
 pub use solidcraft_kernel_api::body_values::{
@@ -458,6 +460,12 @@ impl Body {
         refused("the edge nearest a point")
     }
 
+    /// The edge of `lines` nearest `p`: none in the stub build, which measures no edge.
+    #[must_use]
+    pub fn nearest_edge_on_lines(_lines: &[Vec<Vec3>], _p: Vec3) -> Option<(usize, f64)> {
+        unanswered("Body::nearest_edge_on_lines", None)
+    }
+
     /// The face `p` lies on.
     ///
     /// # Errors
@@ -466,12 +474,36 @@ impl Body {
         refused("the face at a point")
     }
 
+    /// The face each of `pts` lies on.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn faces_at_points(&self, _pts: &[Vec3]) -> Result<Vec<Option<usize>>> {
+        refused("the faces at points")
+    }
+
+    /// The face within `tol` of each of `pts`, with its distance.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel places a point on a face.
+    pub fn faces_and_dists_at(&self, _pts: &[Vec3], _tol: f64) -> Result<Vec<Option<(f64, usize)>>> {
+        refused("the faces within reach of points")
+    }
+
     /// Each edge as a polyline.
     ///
     /// # Errors
     /// The stub's refusal: no kernel meshes its edges.
     pub fn edge_polylines(&self, _tol: f64) -> Result<Vec<Vec<Vec3>>> {
         refused("the edges of the body as polylines")
+    }
+
+    /// One edge as a polyline.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its edges.
+    pub fn edge_polyline(&self, _edge: usize, _t: &MeshTolerance) -> Result<Vec<Vec3>> {
+        refused("an edge of the body as a polyline")
     }
 
     /// Where the line through `through` along `direction` meets face `face_index`.
@@ -512,6 +544,14 @@ impl Body {
     /// Always, in the stub build: it reads no face.
     pub fn faces_flush_with(&self, _face: usize, _among: &[usize]) -> Result<Vec<usize>> {
         refused("the faces flush with a face")
+    }
+
+    /// Each face against the faces of the body's other solids.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no face.
+    pub fn touching_faces(&self) -> Result<Option<Vec<TouchingFace>>> {
+        refused("the faces of touching solids")
     }
 
     /// The surface and trims of face `face`, read once for `measure`.
@@ -1512,6 +1552,14 @@ impl Body {
         refused("open boundary edges")
     }
 
+    /// The edges that lie whole along an edge two other faces share.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn edges_on_shared_edges(&self, _tol: f64) -> Result<Vec<usize>> {
+        refused("edges on shared edges")
+    }
+
     /// Whether the body reads back in the kernel's own form.
     ///
     /// # Errors
@@ -1859,6 +1907,18 @@ impl<'a> DistanceShape<'a> {
         DistanceShape { mesh_transform, ..Self::new(body, mesh, chord) }
     }
 
+    /// [`DistanceShape::with_triangle_set`] with a hierarchy another shape may hold too: the stub
+    /// keeps neither.
+    pub fn with_shared_triangle_set<S>(
+        body: &'a Body,
+        mesh: &'a solidcraft_kernel_api::Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: std::sync::Arc<S>,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        Self::with_triangle_set(body, mesh, mesh_transform, set, chord)
+    }
+
     /// Rough heap footprint of what this shape holds: nothing past the borrowed mesh in the stub.
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
@@ -2076,6 +2136,17 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// Stub of the bounded gap query between placed B-rep bodies.
+pub fn solid_gap_at(
+    _a: (&Body, &[[f64; 4]; 4]),
+    _b: (&Body, &[[f64; 4]; 4]),
+    _precision: f64,
+    _cutoff: f64,
+    _remaining: &mut usize,
+) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
+    refused("the gap between solids")
+}
+
 /// [`body_distance`] once its mesh query has found `m` (`DistanceShape::mesh_closest`).
 ///
 /// # Errors
@@ -2118,6 +2189,37 @@ impl<'a> ContactMeshes<'a> {
 /// Always, in the stub build: it measures no body.
 pub fn overlap_witness(_a: &DistanceShape, _b: &DistanceShape) -> Result<Option<Vec3>> {
     refused("an overlap between bodies")
+}
+
+/// The first two of `bodies` that are solids sharing material.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn first_overlap(_bodies: &[&Body], _tol: f64) -> Result<Option<[usize; 2]>> {
+    refused("an overlap between bodies")
+}
+
+/// Whether two pieces of `body` share material.
+///
+/// # Errors
+/// Always, in the stub build: it measures no body.
+pub fn pieces_overlap(_body: &Body, _tol: f64) -> Result<bool> {
+    refused("an overlap between a body's pieces")
+}
+
+/// Why a shared part of this volume and box can't be that of two bodies of these volumes and
+/// boxes: always given in the stub build, which measures no body.
+pub fn overlap_out_of_bounds(_volume: f64, _bbox: &cad_geom::Aabb3, _a: (f64, &cad_geom::Aabb3), _b: (f64, &cad_geom::Aabb3)) -> Option<String> {
+    Some(NO_KERNEL.into())
+}
+
+/// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
+pub const WHOLE_BODY_PROBE_FACES: usize = 64;
+
+/// Why a shared part as big as the smaller of two bodies can't be theirs: always given in the
+/// stub build, which classifies no point.
+pub fn whole_body_overlap_contradicted(_volume: f64, _centroid: Vec3, _volumes: (f64, f64), _a: &Body, _b: &Body) -> Option<String> {
+    Some(NO_KERNEL.into())
 }
 
 /// Every planar face of `body` lying in `plane` within `tolerance`.
@@ -2368,6 +2470,14 @@ pub fn point_closest(_p: Vec3, _b: &Body, _to: Members) -> Result<Option<BodyDis
     refused("closest point")
 }
 
+/// The point of `b` farthest from `p`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn point_farthest(_p: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
+    refused("farthest point")
+}
+
 /// The points of `body`'s members `to` and of the segment closest to each other.
 ///
 /// # Errors
@@ -2389,6 +2499,14 @@ pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_
 /// # Errors
 /// Always, in the stub build.
 pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<Region2>> {
+    refused("plane section")
+}
+
+/// The regions where `plane` cuts `body`, kept to what every one of `half_spaces` keeps.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn plane_section_regions_within(_body: &Body, _plane: &Plane, _half_spaces: &[(Vec3, Vec3)], _tolerance: f64) -> Result<Vec<Region2>> {
     refused("plane section")
 }
 
@@ -2568,6 +2686,20 @@ impl Body {
     /// # Errors
     /// None in the stub build.
     pub fn with_rounds_of(self, _before: &Body, _edges: Vec<(usize, f64)>, _turn: crate::FilletTurn) -> Result<Body> {
+        Ok(self)
+    }
+
+    /// The body a move carried this one's rounds from: none known, in the stub build.
+    #[must_use]
+    pub fn rounds_moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
+        None
+    }
+
+    /// The same body: the stub knows no rounds to carry with a move.
+    ///
+    /// # Errors
+    /// None in the stub build.
+    pub fn with_rounds_moved_from(self, _from: &Body, _matrix: [[f64; 4]; 4]) -> Result<Body> {
         Ok(self)
     }
 
