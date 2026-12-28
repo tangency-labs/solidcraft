@@ -35,8 +35,9 @@ Where the two differ, the issue is right. This file adds the rules we work by. D
   break), or the full suite and the whole comparison of saved designs (API break). scx's own gate does not see everything: scx cafe8b1dce
   passed it and made modelled threads 10 to 13 times slower.
 - Planned: a short timed set on every scx main that passed its gate, and the full suite every night.
-- `scx-cadir-model` is agreed for crates.io, owned by tangency-labs, without the 14-day wait of
-  `docs/dependencies.md`. For the other 48 crates both are proposed on #42580 and not agreed yet.
+- `scx-cadir-model` is agreed for crates.io, owned by tangency-labs. crates.io for the other 48 crates is
+  proposed on #42580 and not agreed yet. The 14-day wait of `docs/dependencies.md` applies to no scx
+  crate that tangency-labs owns (the maintainers, 12-28, #42580).
 - The model cache is keyed on scx's results digest (`scx_epoch`), so a packed release must give the
   digest of a git checkout of the same commit.
 
