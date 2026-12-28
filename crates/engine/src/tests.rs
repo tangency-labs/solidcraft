@@ -3073,6 +3073,7 @@ mod fillet_cone_run_out_saved;
 mod fillet_ends_on_round_saved;
 mod fillet_half_pocket_saved;
 mod fillet_inside_out_saved;
+mod fillet_keep_edges_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
 mod fillet_reduce_failed;
@@ -3118,6 +3119,7 @@ mod leaning_round_walls_saved;
 mod leg_foot_cut_saved;
 mod loft_between_sizes_saved;
 mod loft_connector_after_a_gap_saved;
+mod loft_rail_shell_saved;
 mod loft_ring;
 mod loft_round_rims_import_saved;
 mod loft_shell_inside_out_saved;
@@ -14855,6 +14857,48 @@ fn a_shell_saved_by_0_74_0_keeps_the_names_of_its_faces() {
     assert_eq!(names, last, "a face has another name than in 0.74.0");
     assert!(names.iter().all(|n| !n.contains(":face:")), "{names:?}");
     assert_eq!(names.iter().filter(|n| n.starts_with("F3:inner(")).count(), 9, "the cavity's walls and floor: {names:?}");
+}
+
+/// #42759: three designs SolidCraft 0.75.0 saved, each scaled 1.05 times along Y alone. The scale
+/// made the round of half a ball on a block's side, and of a 60 degree slice of a ball, a whole
+/// turn too wide: those parts were 1.098 and 6.996 times too large. They open as saved, then say
+/// that they came out differently, with the round's area, and show the right part. It takes a hole,
+/// which 0.75.0 refused. The third, a block with a bore and a fillet, was right: it opens without a
+/// word.
+#[test]
+fn parts_of_a_ball_scaled_unevenly_by_0_75_0_say_so_when_opened() {
+    let pi = std::f64::consts::PI;
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let half_ball = 1.05 * (280_000.0 + 2.0 / 3.0 * pi * 3375.0);
+    for (file, right, times, areas) in [
+        ("half-ball-scaled-unevenly-0.75.0.sc", half_ball, 1.098_008, Some("7180.710 mm² saved, 1461.070 mm² rebuilt")),
+        ("ball-slice-scaled-unevenly-0.75.0.sc", 1.05 * 4.0 / 3.0 * pi * 8000.0 / 6.0, 6.995_577, Some("5977.670 mm² saved, 871.578 mm² rebuilt")),
+        ("drilled-block-scaled-unevenly-0.75.0.sc", 1.05 * (280_000.0 - pi * 144.0 * 40.0 - (16.0 - 4.0 * pi) * 40.0), 1.0, None),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let got = volume(&mut s);
+        assert!((got / right - times).abs() < 1e-5, "{file}, as saved: {got}");
+        let said = s.settle_recheck(true);
+        let expected = areas.map(|areas| {
+            format!(
+                "P came out differently when this version of SolidCraft rebuilt the design (its changed faces have an area of {areas}), \
+                 and its saved shape could not be kept (it did not come back the same): it is shown as rebuilt"
+            )
+        });
+        assert_eq!(said, expected.into_iter().collect::<Vec<_>>(), "{file}");
+        let got = volume(&mut s);
+        assert!(rel(got, right) < 1e-6, "{file}, built again: {got}");
+    }
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-ball-scaled-unevenly-0.75.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    s.settle_recheck(true);
+    let hole = json!({"base": [20, 20, -5], "radius": 5, "height": 60, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
+    run(&mut s, "solid.cylinder", hole);
+    let got = volume(&mut s);
+    assert!(rel(got, half_ball - pi * 25.0 * 40.0) < 1e-6, "with a hole: {got}");
 }
 
 /// #209: selecting a tangent chain must explain why no shell can remain.
