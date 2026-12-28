@@ -46,6 +46,7 @@ mod ahead;
 mod extend;
 mod exterior_voids;
 mod frames;
+mod hollows;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
@@ -89,6 +90,16 @@ pub(crate) fn vertex_cover(gap: f64, stated: f64) -> f64 {
 /// `validate_and_update`), and its pointer check refuses one past it whatever its clearance
 /// (`SmBrep` Test #82), where the gap it would cover is a refusal of its own that names it.
 pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SMALL_SIZE_RATIO;
+
+/// Refuses to go on with a read whose cancel token has fired. The passes over a body's faces that
+/// take most of a read ask before each face, so a cancelled read finishes the face it is on and
+/// starts no other.
+fn go_on() -> R<()> {
+    if solidcore_ops::cancel::is_cancelled() {
+        return Err("STEP import cancelled".into());
+    }
+    Ok(())
+}
 
 /// What a vertex's gaps at the ends of the edge uses it bounds ask of its tolerance.
 #[derive(Clone, Copy, Default)]
@@ -340,6 +351,11 @@ pub struct Solid {
     /// order rather than prove it again; whether each void lies inside the outer shell is still
     /// the modelling check's to say.
     pub enclosing_shell_first: bool,
+    /// Where each record face's shell stands among the body's shells as the file lists them, where
+    /// the record has them in another order: a hollow of a surface model comes after every solid's
+    /// outer shell. Within a shell the faces are in the file's order. Empty where the record has
+    /// the shells as the file does.
+    pub shell_as_listed: Vec<u32>,
 }
 
 /// What a body's shells make ([`Assembly::finish`]).
@@ -1819,6 +1835,7 @@ impl<'t> Assembly<'t> {
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
         self.faces_ahead();
         for fi in 0..self.faces.len() {
+            go_on()?;
             let mut read = self.face_in_order(fi);
             // A spline face refused while its edges run past its patch is read on the patch
             // continued to them; where that is refused too, it stays as it was.
@@ -1862,6 +1879,8 @@ impl<'t> Assembly<'t> {
                 }
             }
         }
+        // A face the cancel itself stopped has not failed: the read is cancelled, not refused.
+        go_on()?;
         if let Some(first) = first_failure {
             // Every face that failed is named (up to `MAX_NAMED_FAILURES`), the first first.
             let named = if failed > 1 { format!(" ({})", failed_faces.join(", ")) } else { String::new() };
@@ -2325,8 +2344,51 @@ impl<'t> Assembly<'t> {
                 vertex.tolerance = vertex.tolerance.max(loose);
             }
         }
+        // A surface model's closed shells are each read as a solid; one that is a hollow of
+        // another is made one now that the record is whole. The rest is as it was if the record
+        // with the hollow in it does not hold.
+        let mut shell_as_listed = Vec::new();
+        if kind == Kind::Model
+            && let Some(part) = hollows::with_hollows(&brep)?
+            && solidcore_ops::record_check::validate_file(&part.brep, self.source_bytes).is_ok()
+        {
+            let faces: Option<Vec<_>> = part.faces.iter().map(|&f| face_origin.get(f as usize).copied()).collect();
+            let edges: Option<Vec<_>> = match edge_origin.is_empty() {
+                true => Some(Vec::new()),
+                false => part.edges.iter().map(|&e| edge_origin.get(e as usize).copied()).collect(),
+            };
+            if let (Some(faces), Some(edges)) = (faces, edges) {
+                if !part.faces.is_sorted() {
+                    let mut listed = vec![0; brep.faces.len()];
+                    for (s, shell) in brep.shells.iter().enumerate() {
+                        let Shell::Faces { faces, .. } = shell else { continue };
+                        for side in faces {
+                            if let Some(slot) = listed.get_mut(side.face as usize) {
+                                *slot = index(s)?;
+                            }
+                        }
+                    }
+                    shell_as_listed = part.faces.iter().filter_map(|&f| listed.get(f as usize).copied()).collect();
+                }
+                let turned: HashSet<u32> = turned_faces.iter().copied().collect();
+                turned_faces = part.faces.iter().enumerate().filter(|(_, f)| turned.contains(f)).map(|(i, _)| index(i)).collect::<R<Vec<_>>>()?;
+                (brep, face_origin, edge_origin) = (part.brep, faces, edges);
+            }
+        }
         let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
-        Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
+        Ok(Solid {
+            item,
+            name,
+            product: None,
+            brep,
+            face_origin,
+            edge_origin,
+            sheet,
+            notes,
+            turned: turned_faces,
+            enclosing_shell_first,
+            shell_as_listed,
+        })
     }
 
     /// Leaves out the voids of a solid with voids that enclose no volume: a shell after the first
@@ -3347,6 +3409,7 @@ impl<'t> Assembly<'t> {
             if !matches!(face.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. }) {
                 continue;
             }
+            go_on()?;
             let label = face.surface.clone();
             let mut edges: Vec<u32> =
                 face.loops.iter().filter_map(|l| if let Bound::Edges(es) = l { Some(es) } else { None }).flatten().map(|u| u.0).collect();
