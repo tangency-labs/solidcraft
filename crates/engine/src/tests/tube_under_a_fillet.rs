@@ -1509,20 +1509,12 @@ fn a_fillet_or_chamfer_wider_than_a_rounded_floor_s_flat_rolls_onto_its_round() 
         let section: f64 = (0..n)
             .map(|i| {
                 let x = end * (f64::from(i) + 0.5) / f64::from(n);
-                let top = if command == "solid.fillet" {
-                    z - (r * r - (r - x) * (r - x)).sqrt()
-                } else {
-                    z + (low(end) - z) * x / end
-                };
+                let top = if command == "solid.fillet" { z - (r * r - (r - x) * (r - x)).sqrt() } else { z + (low(end) - z) * x / end };
                 (top - low(x)) * end / f64::from(n)
             })
             .sum();
         let added = volume(&mut s) - before;
-        assert!(
-            (added - section * length).abs() < 1e-3,
-            "{command} {r} on {deep} rounded {q}: adds {added} against {}",
-            section * length
-        );
+        assert!((added - section * length).abs() < 1e-3, "{command} {r} on {deep} rounded {q}: adds {added} against {}", section * length);
     }
 }
 
