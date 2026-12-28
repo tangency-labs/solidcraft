@@ -9789,7 +9789,9 @@ fn remembered_extra_keys(kind: &Kind) -> &'static [&'static str] {
         Some("solid.extrude") => &["convention"],
         Some("solid.revolve") => &["angle2", "direction"],
         Some("solid.shell") => &["direction", "tangent_chain"],
-        Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "swap_ends", "smooth"],
+        // A spline's radii are read with its knots; Turns and Keep Edges are `turn` and `overflow`.
+        Some("solid.fillet") => &["type", "fit", "corner", "radius2", "mid", "radii", "knots", "swap_ends", "smooth", "turn", "overflow"],
+        Some("solid.chamfer") => &["corner"],
         Some("solid.mirror") => &["combine"],
         Some("solid.pattern.rectangular") => {
             &["alignment", "reversed", "alignment2", "reversed2", "distance1", "distance2", "copy_at_end1", "copy_at_end2", "join"]

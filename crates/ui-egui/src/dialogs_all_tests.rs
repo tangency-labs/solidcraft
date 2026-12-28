@@ -650,6 +650,31 @@ fn command_dialog_remembers_option_fields() {
 }
 
 #[test]
+fn fillet_and_chamfer_dialogs_remember_their_options() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let knots = json!([0.0, 0.0, 0.0, 0.0, 0.3, 1.0, 1.0, 1.0, 1.0]);
+    let mut fillet = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    for (key, value) in [("type", json!("spline")), ("radii", json!(["2 mm", "3 mm", "4 mm", "5 mm"])), ("knots", knots.clone())] {
+        fillet.extra.insert(key.into(), value);
+    }
+    fillet.extra.insert("turn".into(), json!("swept"));
+    fillet.extra.insert("overflow".into(), json!("roll_past"));
+    remember(&mut h.app, &fillet);
+    let mut recalled = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    assert_eq!(spline_radii(&mut recalled.extra, "1 mm"), ["2 mm", "3 mm", "4 mm", "5 mm"], "the spline's own radii");
+    assert_eq!(recalled.extra.get("knots"), Some(&knots));
+    assert_eq!(recalled.extra.get("turn"), Some(&json!("swept")));
+    assert_eq!(recalled.extra.get("overflow"), Some(&json!("roll_past")));
+
+    let mut chamfer = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+    chamfer.extra.insert("corner".into(), json!("chamfer"));
+    remember(&mut h.app, &chamfer);
+    let recalled = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+    assert_eq!(recalled.extra.get("corner"), Some(&json!("chamfer")));
+}
+
+#[test]
 fn thread_recall_drops_a_remembered_suggestion_but_keeps_an_authored_size() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
