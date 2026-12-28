@@ -1229,10 +1229,8 @@ pub fn scale_rails_pass(ends: [[f64; 2]; 2], curves: usize, closed: bool) -> Res
     let lap = |g0: f64, g1: f64| -> i32 {
         if closed && g1 - g0 > n / 2.0 {
             -1
-        } else if closed && g1 - g0 < -n / 2.0 {
-            1
         } else {
-            0
+            i32::from(closed && g1 - g0 < -n / 2.0)
         }
     };
     let lift = |g: f64, lap: i32| {
