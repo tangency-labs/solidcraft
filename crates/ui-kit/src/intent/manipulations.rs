@@ -8,9 +8,158 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub enum Mark {
-    Span { pivot: Pos2, end: Pos2, axis: Vec2, color: Color32 },
-    Turn { pivot: Pos2, arc: Vec<Pos2>, color: Color32 },
-    Plane { pivot: Pos2, axes: [Vec2; 2], colors: [Color32; 2] },
+    Span { pivot: Pos2, end: Pos2, axis: Vec2, ink: HandleInk, style: HandleStyle },
+    Turn { pivot: Pos2, arc: Vec<Pos2>, tangent: Option<Vec2>, ink: HandleInk, style: HandleStyle },
+    Plane { pivot: Pos2, axes: [Vec2; 2], inks: [HandleInk; 2], style: HandleStyle },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum HandleInk {
+    Neutral,
+    WorldX,
+    WorldY,
+    WorldZ,
+}
+
+impl HandleInk {
+    fn colors(self, t: &Tokens) -> [Color32; 3] {
+        match self {
+            Self::Neutral => t.handle_neutral,
+            Self::WorldX => t.handle_axes[0],
+            Self::WorldY => t.handle_axes[1],
+            Self::WorldZ => t.handle_axes[2],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HandleState {
+    Idle,
+    Hover,
+    Drag,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ArrowHead {
+    Chevron,
+    Triangle,
+}
+
+/// View-local styling. The presenter snapshots it when a gesture begins.
+#[derive(Clone, Copy, Debug)]
+pub struct HandleStyle {
+    pub scale: f32,
+    pub head: ArrowHead,
+    /// Multiplier for the recipe's nominal head length.
+    pub head_length_scale: f32,
+    /// Half the width of the head divided by its length.
+    pub head_half_width_ratio: f32,
+    /// Casing thickness on one side at unit scale.
+    pub border_width: f32,
+    pub border_opacity: f32,
+    pub border_color: Color32,
+    /// Optional ink for idle, hover and drag.
+    pub arrow_colors: Option<[Color32; 3]>,
+}
+
+impl HandleStyle {
+    pub fn themed(t: &Tokens) -> Self {
+        Self {
+            scale: 1.0,
+            head: ArrowHead::Chevron,
+            head_length_scale: 1.0,
+            head_half_width_ratio: 0.56,
+            border_width: t.space_10 * 0.145,
+            border_opacity: 1.0,
+            border_color: t.handle_outline,
+            arrow_colors: None,
+        }
+    }
+
+    fn bounded(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+        if value.is_finite() { value.clamp(min, max) } else { fallback }
+    }
+
+    fn scale(self) -> f32 {
+        Self::bounded(self.scale, 0.5, 3.0, 1.0)
+    }
+
+    fn color(self, ink: HandleInk, state: HandleState, t: &Tokens) -> Color32 {
+        self.arrow_colors.unwrap_or_else(|| ink.colors(t))[state as usize]
+    }
+
+    fn casing(self, t: &Tokens) -> Stroke {
+        let opacity = Self::bounded(self.border_opacity, 0.0, 1.0, 1.0);
+        let width = Self::bounded(self.border_width, 0.0, t.space_8, t.space_10 * 0.145) * self.scale();
+        Stroke::new(width, self.border_color.gamma_multiply(opacity))
+    }
+
+    fn arrow(self, tip: Pos2, dir: Vec2, recipe: ArrowRecipe, state: HandleState, t: &Tokens) -> Arrow {
+        let length = recipe.length * self.scale() * Self::bounded(self.head_length_scale, 0.5, 2.0, 1.0) * (1.0 + state as f32 * 0.06);
+        let back = tip - dir * length;
+        let wing = dir.rot90() * (length * Self::bounded(self.head_half_width_ratio, 0.2, 1.0, 0.56));
+        let width = (recipe.width + t.space_10 * [0.0, 0.065, 0.115][state as usize]) * self.scale();
+        Arrow { points: [back + wing, tip, back - wing], width, casing: self.casing(t), head: self.head }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ArrowRecipe {
+    length: f32,
+    width: f32,
+}
+
+impl ArrowRecipe {
+    fn span(short: bool, t: &Tokens) -> Self {
+        Self { length: if short { t.space_8 } else { t.space_10 }, width: t.space_10 * 0.23 }
+    }
+
+    fn turn(short: bool, t: &Tokens) -> Self {
+        Self { length: if short { t.space_8 } else { t.space_10 }, width: t.space_10 * 0.24 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Arrow {
+    points: [Pos2; 3],
+    width: f32,
+    casing: Stroke,
+    head: ArrowHead,
+}
+
+impl Arrow {
+    fn bounds(self) -> Rect {
+        // Include the corner joins of the outlined head as well as its wings.
+        let casing = if self.casing.color.a() > 0 { self.casing.width } else { 0.0 };
+        Rect::from_points(&self.points).expand(self.width + 2.0 * casing)
+    }
+
+    fn paint(self, p: &Painter, path: &[Pos2], measured: Option<[Pos2; 2]>, ink: Color32) {
+        let draw = |color, casing| {
+            let stroke = Stroke::new(self.width + 2.0 * casing, color);
+            if let Some(points) = measured {
+                p.line_segment(points, stroke);
+            }
+            match path {
+                [a, b] => {
+                    p.line_segment([*a, *b], stroke);
+                }
+                path if path.len() > 2 => {
+                    p.add(Shape::line(path.to_vec(), stroke));
+                }
+                _ => {}
+            }
+            match self.head {
+                ArrowHead::Chevron => p.add(Shape::line(self.points.to_vec(), stroke)),
+                ArrowHead::Triangle => p.add(Shape::convex_polygon(self.points.to_vec(), color, Stroke::new(2.0 * casing, color))),
+            };
+        };
+        // Finish the casing of the entire arrow before drawing its ink.
+        if self.casing.width > 0.0 && self.casing.color.a() > 0 {
+            draw(self.casing.color, self.casing.width);
+        }
+        draw(ink, 0.0);
+    }
 }
 
 fn components(v: Vec2) -> [f64; 3] {
@@ -24,21 +173,6 @@ fn separation(a: Pos2, b: Pos2) -> f32 {
 fn direction(v: Vec2) -> Option<Vec2> {
     let [x, y, _] = cad_geom::vector::unit(components(v))?;
     Some(vec2(x as f32, y as f32))
-}
-
-fn arrow(p: &Painter, from: Pos2, to: Pos2, color: Color32) {
-    let t = Tokens::get();
-    if from == to {
-        p.circle_filled(to, t.space_4, color);
-        return;
-    }
-    let Some(dir) = direction(to - from) else { return };
-    let base = to - dir * t.space_10;
-    let side = dir.rot90() * t.space_4;
-    if separation(from, to) > t.space_10 {
-        p.line_segment([from, base], Stroke::new(t.space_2, color));
-    }
-    p.add(Shape::convex_polygon(vec![to, base + side, base - side], color, Stroke::NONE));
 }
 
 fn hit_radius(precision: PointerPrecision) -> f32 {
@@ -56,13 +190,21 @@ impl Mark {
         }
     }
 
+    fn style(&self) -> HandleStyle {
+        match self {
+            Self::Span { style, .. } | Self::Turn { style, .. } | Self::Plane { style, .. } => *style,
+        }
+    }
+
     /// Keep a short or zero span discoverable without changing its measured length.
     pub fn grip(&self) -> Option<Pos2> {
         let t = Tokens::get();
         let grip = match self {
-            Self::Span { pivot, end, axis, .. } => *pivot + direction(*axis)? * separation(*pivot, *end).max(t.space_24),
+            Self::Span { pivot, end, axis, style, .. } => {
+                *pivot + direction(*axis)? * separation(*pivot, *end).max(t.space_24 * style.scale().max(1.0))
+            }
             Self::Turn { arc, .. } => *arc.last()?,
-            Self::Plane { pivot, axes: [u, v], .. } => *pivot + (*u + *v) * t.space_14,
+            Self::Plane { pivot, axes: [u, v], style, .. } => *pivot + (*u + *v) * ((t.space_14 + t.space_8) * style.scale()),
         };
         grip.is_finite().then_some(grip)
     }
@@ -72,9 +214,74 @@ impl Mark {
         Some(separation(self.pivot(), self.grip()?))
     }
 
+    pub fn hit_grip(&self, point: Pos2, precision: PointerPrecision) -> bool {
+        self.grip().is_some_and(|p| separation(p, point) <= self.grip_radius(precision))
+    }
+
     pub fn hit(&self, point: Pos2, precision: PointerPrecision) -> bool {
-        let radius = hit_radius(precision);
-        self.grip().is_some_and(|p| separation(p, point) <= radius)
+        self.hit_grip(point, precision) || self.head_bounds().any(|bounds| bounds.contains(point))
+    }
+
+    pub fn grip_radius(&self, precision: PointerPrecision) -> f32 {
+        hit_radius(precision) * self.style().scale().max(1.0)
+    }
+
+    /// Reserve both the primary grip and visible arrowheads for value placement.
+    pub fn grip_bounds(&self, precision: PointerPrecision) -> Option<Rect> {
+        let grip = Rect::from_center_size(self.grip()?, Vec2::splat(self.grip_radius(precision) * 2.0));
+        Some(self.head_bounds().fold(grip, Rect::union))
+    }
+
+    fn short_span(pivot: Pos2, end: Pos2, style: HandleStyle, t: &Tokens) -> bool {
+        separation(pivot, end) < (t.space_10 + t.space_3) * style.scale()
+    }
+
+    fn arrows(&self, grip: Pos2, state: HandleState, t: &Tokens) -> [Option<Arrow>; 2] {
+        let style = self.style();
+        let arrow = |tip, dir, recipe| Some(style.arrow(tip, direction(dir)?, recipe, state, t));
+        match self {
+            Self::Span { pivot, end, .. } => {
+                let recipe = ArrowRecipe::span(Self::short_span(*pivot, *end, style, t), t);
+                [arrow(grip, grip - *pivot, recipe), None]
+            }
+            Self::Turn { arc, tangent, .. } => {
+                let measured = Self::arc_direction(arc);
+                let recipe = ArrowRecipe::turn(measured.is_none(), t);
+                [tangent.and_then(direction).or(measured).and_then(|dir| arrow(grip, dir, recipe)), None]
+            }
+            Self::Plane { pivot, axes, .. } => {
+                let center = *pivot + (grip - self.grip().unwrap_or(grip));
+                let reach = (t.space_24 + t.space_14 + t.space_8) * style.scale();
+                axes.map(|axis| arrow(center + axis * reach, axis, ArrowRecipe::span(false, t)))
+            }
+        }
+    }
+
+    fn head_bounds(&self) -> impl Iterator<Item = Rect> {
+        let t = Tokens::get();
+        let mut bounds = [None; 3];
+        if let Some(grip) = self.grip() {
+            // Reserve the largest state so hovering does not change hit ownership.
+            let [a, b] = self.arrows(grip, HandleState::Drag, &t);
+            bounds[0] = a.map(Arrow::bounds);
+            bounds[1] = b.map(Arrow::bounds);
+            if let Self::Plane { axes, style, .. } = self {
+                let casing = style.casing(&t);
+                let border = if casing.color.a() > 0 { casing.width } else { 0.0 };
+                bounds[2] = Some(Rect::from_points(&Self::patch(grip, *axes, *style, &t)).expand(t.space_2 * style.scale() + 2.0 * border));
+            }
+        }
+        bounds.into_iter().flatten()
+    }
+
+    fn patch(grip: Pos2, axes: [Vec2; 2], style: HandleStyle, t: &Tokens) -> [Pos2; 4] {
+        let [u, v] = axes.map(|axis| axis * (t.space_6 * style.scale()));
+        [grip - u - v, grip + u - v, grip + u + v, grip - u + v]
+    }
+
+    fn arc_direction(arc: &[Pos2]) -> Option<Vec2> {
+        let tip = arc.last()?;
+        arc.iter().rev().find(|p| *p != tip).and_then(|p| direction(*tip - *p))
     }
 
     /// The captured mark stays in its original frame. Only the grip tracks travel.
@@ -85,41 +292,80 @@ impl Mark {
             return;
         }
         let t = Tokens::get();
-        let highlight = |c| if hover || moving.is_some() { t.accent } else { c };
+        let style = self.style();
+        let scale = style.scale();
+        let state = if moving.is_some() {
+            HandleState::Drag
+        } else if hover {
+            HandleState::Hover
+        } else {
+            HandleState::Idle
+        };
+        let [a, b] = self.arrows(grip, state, &t);
         let travel = Stroke::new(t.space_2, t.accent);
-        if moving.is_some() {
+        if moving.is_some() && start != grip {
             p.line_segment([start, grip], travel);
         }
         match self {
-            Self::Span { pivot, axis, color, .. } => {
+            Self::Span { pivot, end, axis, ink, .. } => {
+                let color = style.color(*ink, state, &t);
                 if hover && moving.is_none() {
                     let Some(dir) = direction(*axis) else { return };
                     let range = dir * p.clip_rect().size().length();
-                    p.extend(crate::dashed_line(&[*pivot - range, *pivot + range], p.clip_rect(), travel, t.space_2, t.space_4));
+                    p.extend(crate::dashed_line(
+                        &[*pivot - range, *pivot + range],
+                        p.clip_rect(),
+                        Stroke::new(t.space_2, color),
+                        t.space_2,
+                        t.space_4,
+                    ));
                 }
-                arrow(p, *pivot, grip, highlight(*color));
-            }
-            Self::Turn { arc, color, .. } => {
-                let color = highlight(*color);
-                if let Some(i) = arc.iter().rposition(|p| separation(*p, start) >= t.space_10) {
-                    if i > 0 {
-                        p.add(Shape::line(arc[..=i].to_vec(), Stroke::new(t.space_2, color)));
+                if let Some(arrow) = a {
+                    let short = Self::short_span(*pivot, *end, style, &t);
+                    let neck = if short {
+                        let Some(dir) = direction(grip - *pivot) else { return };
+                        grip - dir * (t.space_10 * 0.5 * scale)
+                    } else {
+                        *pivot
+                    };
+                    if short {
+                        let guide = Stroke::new(t.space_10 * 0.13 * scale, color);
+                        p.extend(crate::dashed_line(&[*end, neck], p.clip_rect(), guide, t.space_2 * scale, t.space_3 * scale));
                     }
-                    arrow(p, arc[i], start, color);
-                } else {
-                    p.circle_filled(start, t.space_6, color);
-                }
-                if moving.is_some() {
-                    p.circle_filled(grip, t.space_6, color);
+                    arrow.paint(p, &[neck, grip], (short && *end != *pivot).then_some([*pivot, *end]), color);
                 }
             }
-            Self::Plane { axes, colors, .. } => {
-                let [u, v] = axes.map(|a| a * t.space_6);
-                let center = self.pivot() + (grip - start);
-                for (dir, color) in axes.iter().zip(colors) {
-                    arrow(p, center, center + *dir * (t.space_24 + t.space_12), highlight(*color));
+            Self::Turn { arc, ink, .. } => {
+                let color = style.color(*ink, state, &t);
+                if let Some(arrow) = a {
+                    if Self::arc_direction(arc).is_none() {
+                        let back = arrow.points[0].lerp(arrow.points[2], 0.5);
+                        arrow.paint(p, &[back.lerp(grip, 0.375), grip], None, color);
+                    } else if grip == start {
+                        arrow.paint(p, arc, None, color);
+                    } else {
+                        let path: Vec<_> = arc.iter().map(|point| *point + (grip - start)).collect();
+                        arrow.paint(p, &path, None, color);
+                    }
+                } else {
+                    p.circle(grip, t.space_4 * scale, color, style.casing(&t));
                 }
-                p.add(Shape::convex_polygon(vec![grip - u - v, grip + u - v, grip + u + v, grip - u + v], highlight(t.manipulator), Stroke::NONE));
+            }
+            Self::Plane { axes, inks, .. } => {
+                for ((arrow, axis), ink) in [a, b].into_iter().zip(axes).zip(inks) {
+                    if let Some(arrow) = arrow {
+                        let tip = arrow.points[1];
+                        let tail = tip - *axis * ((t.space_24 + t.space_8) * scale);
+                        arrow.paint(p, &[tail, tip], None, style.color(*ink, state, &t));
+                    }
+                }
+                let corners = Self::patch(grip, *axes, style, &t);
+                let casing = style.casing(&t);
+                let width = t.space_2 * scale;
+                let border =
+                    if casing.width > 0.0 && casing.color.a() > 0 { Stroke::new(width + 2.0 * casing.width, casing.color) } else { Stroke::NONE };
+                p.add(Shape::convex_polygon(corners.to_vec(), t.handle_patch[state as usize], border));
+                p.add(Shape::closed_line(corners.to_vec(), Stroke::new(width, HandleInk::Neutral.colors(&t)[state as usize])));
             }
         }
     }
@@ -285,13 +531,22 @@ impl Overlay {
         labels: &[Label<'_>],
         editor: Option<&mut Editor>,
     ) -> OverlayResponse {
-        let mut occupied = Vec::new();
-        if let Some((grip, precision)) = active
-            && grip.is_finite()
-        {
-            let radius = hit_radius(precision);
-            occupied.push(Rect::from_center_size(grip, Vec2::splat(radius * 2.0)));
-        }
+        let bounds = active
+            .filter(|(grip, _)| grip.is_finite())
+            .map(|(grip, precision)| Rect::from_center_size(grip, Vec2::splat(hit_radius(precision) * 2.0)));
+        self.show_with_grip_bounds(ui, instance, bounds, labels, editor)
+    }
+
+    /// Use the captured mark's bounds when its style changes the grip footprint.
+    pub fn show_with_grip_bounds(
+        &mut self,
+        ui: &mut Ui,
+        instance: &InstanceEpoch,
+        active: Option<Rect>,
+        labels: &[Label<'_>],
+        editor: Option<&mut Editor>,
+    ) -> OverlayResponse {
+        let mut occupied: Vec<_> = active.filter(|bounds| bounds.is_finite() && bounds.is_positive()).into_iter().collect();
         let mut result = OverlayResponse::default();
         let mut previous = std::mem::take(&mut self.placements);
         if let Some(edit) = editor {
