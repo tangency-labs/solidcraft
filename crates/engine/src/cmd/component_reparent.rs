@@ -74,6 +74,10 @@ fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) ->
 /// of the session and taken over only when no feature that worked before fails after it, so a
 /// refusal changes nothing.
 pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
+    rolled_back::on_whole_design(s, "occurrence.reparent", |whole| reparent_in_whole_design(whole, p))
+}
+
+fn reparent_in_whole_design(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.reparent";
     let id = occurrence(s, p, cmd)?;
     let to = component(s, p, "parent", cmd)?;
@@ -86,9 +90,6 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(why) = crate::cmd::component_link::kept_component_refusal(s, to) {
         return Err(bad(cmd, why));
-    }
-    if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
-        return Err(bad(cmd, "finish timeline rollback before moving placements: move the timeline marker to the end first (timeline.roll_to_end)"));
     }
     if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
         return Err(bad(cmd, why));

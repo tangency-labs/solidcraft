@@ -39,19 +39,13 @@ struct Named {
     at: Option<Vec<u64>>,
 }
 
-fn body_names(s: &Session, p: &Value, cmd: &str, allow_boundary: bool) -> Result<Vec<Named>> {
+fn body_names(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Named>> {
     if p.get("bodies").and_then(Value::as_array).is_none_or(|names| names.iter().any(|name| !name.is_string())) {
         return Err(bad(cmd, "bodies must be an array of body names"));
     }
     let names = string_list(cmd, p, "bodies")?;
     if names.is_empty() || names.len() > 1000 || names.iter().collect::<BTreeSet<_>>().len() != names.len() {
         return Err(bad(cmd, "bodies must list 1..1000 distinct existing definition bodies"));
-    }
-    if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) && !allow_boundary {
-        return Err(bad(
-            cmd,
-            "finish timeline rollback before transferring bodies: move the timeline marker to the end first (timeline.roll_to_end)",
-        ));
     }
     let state = s.model.state();
     // A body is named as its component's first placement shows it; one the browser lists under
@@ -76,7 +70,7 @@ fn body_names(s: &Session, p: &Value, cmd: &str, allow_boundary: bool) -> Result
     Ok(out)
 }
 
-fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, cmd: &str) -> Result<u64> {
+fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, carry_later: bool, cmd: &str) -> Result<u64> {
     let name = named.own.as_str();
     let state = s.model.state();
     let body = state.body(name).ok_or_else(|| bad(cmd, "body is missing"))?;
@@ -134,15 +128,21 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, cmd:
     if let Some(feature) = s.doc_mut().feature_mut(id) {
         feature.component = to;
     }
+    if carry_later {
+        rolled_back::Transferred { body: name, from, to, source, destination, transform }.carry_later_features(s)?;
+    }
     Ok(id)
 }
 
-fn finish(s: &mut Session, scratch: &mut Session, features: &[u64], cmd: &str) -> Result<()> {
+fn finish(s: &mut Session, scratch: &mut Session, features: &[u64], check_later: bool, cmd: &str) -> Result<()> {
     scratch.refresh();
     for id in features {
         if let Some(error) = scratch.model.result(*id).and_then(|result| result.error.as_ref()) {
             return Err(bad(cmd, error));
         }
+    }
+    if check_later {
+        rolled_back::check_later_features(s, scratch, cmd)?;
     }
     s.accept_computed(std::mem::take(scratch))?;
     Ok(())
@@ -150,7 +150,7 @@ fn finish(s: &mut Session, scratch: &mut Session, features: &[u64], cmd: &str) -
 
 pub(super) fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.from_bodies";
-    let bodies = body_names(s, p, cmd, false)?;
+    let bodies = body_names(s, p, cmd)?;
     let mut scratch = s.scratch();
     let parent = s.active_component;
     let mut made = Vec::new();
@@ -162,11 +162,11 @@ pub(super) fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let frames = unique_frames(&scratch, cmd)?;
     let mut features = Vec::new();
     for (named, component) in bodies.into_iter().zip(targets) {
-        let feature = transfer(&mut scratch, &named, component, &frames, cmd)?;
+        let feature = transfer(&mut scratch, &named, component, &frames, true, cmd)?;
         features.push(feature);
         made.push(BodyComponent { component, body: named.own, feature });
     }
-    finish(s, &mut scratch, &features, cmd)?;
+    finish(s, &mut scratch, &features, true, cmd)?;
     super::reply(FromBodiesResult { components: made, param_warnings: Vec::new() })
 }
 
@@ -183,19 +183,19 @@ fn path_param(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec<u64>>> {
 }
 
 pub(super) fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
-    move_at_boundary(s, p, false)
+    move_at_marker(s, p, true)
 }
 
 /// A solid constructor can attach its result immediately after the new feature,
 /// including inside the scratch timeline used by Edit Feature.
 pub(super) fn move_result(s: &mut Session, p: &Value) -> Result<Value> {
-    move_at_boundary(s, p, true)
+    move_at_marker(s, p, false)
 }
 
-fn move_at_boundary(s: &mut Session, p: &Value, allow_boundary: bool) -> Result<Value> {
+fn move_at_marker(s: &mut Session, p: &Value, check_later: bool) -> Result<Value> {
     let cmd = "component.move_bodies";
     let to = super::component(s, p, "component", cmd)?;
-    let mut bodies = body_names(s, p, cmd, allow_boundary)?;
+    let mut bodies = body_names(s, p, cmd)?;
     let mut scratch = s.scratch();
     let mut frames = unique_frames(&scratch, cmd)?;
     // The target is placed by `component_path`, else its only placement, else the active one: a
@@ -229,9 +229,9 @@ fn move_at_boundary(s: &mut Session, p: &Value, allow_boundary: bool) -> Result<
     }
     let mut features = Vec::new();
     for named in &bodies {
-        features.push(transfer(&mut scratch, named, to, &frames, cmd)?);
+        features.push(transfer(&mut scratch, named, to, &frames, check_later, cmd)?);
     }
-    finish(s, &mut scratch, &features, cmd)?;
+    finish(s, &mut scratch, &features, check_later, cmd)?;
     let bodies: Vec<String> = bodies.into_iter().map(|named| named.own).collect();
     super::reply(MoveBodiesResult { bodies, component: to, features, param_warnings: Vec::new() })
 }

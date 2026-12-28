@@ -388,8 +388,8 @@ pub struct OccurrenceAlignResult {
 
 /// Move timeline features (sketches too) into a component. Their ids, names and timeline order
 /// stay, the geometry stays where it is in the world, and the bodies they made move with them.
-/// Nothing changes when the move would break a feature, while the timeline is rolled back, or
-/// for a component placed more than once.
+/// Nothing changes when the move would break a feature, or for a component placed more than once.
+/// While the timeline is rolled back the marker stays where it is, and later features count too.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MoveFeaturesParams {
@@ -678,7 +678,8 @@ fn bodies_required(schema: &mut Schema) {
 
 /// Make one new component per body, in the active component and named after the body, and move
 /// each body into its component, keeping it where it is in the world. All or nothing, one undo
-/// step; refused while the timeline is rolled back.
+/// step. While the timeline is rolled back they move at the marker; refused when that would break
+/// a later feature or shift a body in the finished design.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = bodies_required)]
 pub struct FromBodiesParams {
@@ -2569,7 +2570,8 @@ pub struct OccurrencePropertiesResult {
 }
 
 /// Move bodies into another component, keeping them where they are in the world. All or
-/// nothing, one undo step; refused while the timeline is rolled back.
+/// nothing, one undo step. While the timeline is rolled back they move at the marker; refused when
+/// that would break a later feature or shift a body in the finished design.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = component_and_bodies_required)]
 pub struct MoveBodiesParams {
