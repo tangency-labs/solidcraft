@@ -1898,23 +1898,28 @@ fn thicken_sheet(
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    #[allow(
-        clippy::float_arithmetic,
-        reason = "the same symmetric wall begun from its other side: a sign"
-    )]
-    let thickness = if symmetric {
-        match symmetric_from(body, thickness)? {
-            SymmetricFrom::Behind => thickness,
-            SymmetricFrom::Front => -thickness,
-            SymmetricFrom::Sheet => return thicken_in_halves(body, thickness, by_joints, exact),
-        }
-    } else {
-        thickness
-    };
+    let in_halves = std::cell::Cell::new(false);
     let run = |k: &mut Kernel, b: &mut Brep| {
         if is_manifold_solid(b)? {
             return Ok(Err(Error::Argument));
         }
+        // read inside the edit, so that it is read of the sheet that is thickened
+        #[allow(
+            clippy::float_arithmetic,
+            reason = "the same symmetric wall begun from its other side: a sign"
+        )]
+        let thickness = if symmetric {
+            match symmetric_from(k, b, thickness)? {
+                SymmetricFrom::Behind => thickness,
+                SymmetricFrom::Front => -thickness,
+                SymmetricFrom::Sheet => {
+                    in_halves.set(true);
+                    return Ok(Err(Error::NoEffect));
+                }
+            }
+        } else {
+            thickness
+        };
         if by_joints {
             let joints: Vec<_> = rim_joints(k, b)?
                 .into_iter()
@@ -1984,13 +1989,17 @@ fn thicken_sheet(
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     };
-    with_body("SmApiShellBrepFull", body, |k, b| {
+    let made = with_body("SmApiShellBrepFull", body, |k, b| {
         if exact {
             k.with_exact_plane_lift(|k| run(k, b))
         } else {
             run(k, b)
         }
-    })?
+    })?;
+    if in_halves.get() {
+        return thicken_in_halves(body, thickness, by_joints, exact);
+    }
+    made
 }
 
 /// Where a symmetric thicken begins.
@@ -2003,7 +2012,7 @@ enum SymmetricFrom {
     Sheet,
 }
 
-/// Where the symmetric wall of `thickness` on the sheet `body` begins. A sheet moved in past a
+/// Where the symmetric wall of `thickness` on the sheet `b` begins. A sheet moved in past a
 /// bend's radius has no bend any more, and a wall begun from it has a sharp corner on the other
 /// side too, where the bend's round belongs (#42734). So the wall begins behind the sheet only
 /// where that move leaves out no face, else in front of it, and where each move leaves out one
@@ -2011,39 +2020,35 @@ enum SymmetricFrom {
 ///
 /// # Errors
 /// Those of the topology queries and of [`offset_leaves_out_a_face`].
-fn symmetric_from(body: &Body, thickness: f64) -> Result<SymmetricFrom> {
+fn symmetric_from(k: &mut Kernel, b: &Brep, thickness: f64) -> solidcore::Result<SymmetricFrom> {
     #[allow(
         clippy::float_arithmetic,
         reason = "half the asked thickness each way for a symmetric thicken: a choice of parameter"
     )]
     let (back, front) = (-0.5 * thickness, 0.5 * thickness);
-    let lost = read_body("SmApiShellBrepFull", body, |k, b| {
-        // a body that is not a sheet, and a sheet with a cone's tip on its rim, are refused as ever
-        if is_manifold_solid(b)? {
-            return Ok(None);
+    // a sheet with a cone's tip on its rim is refused as ever
+    for &f in b.face_list() {
+        if cone_tip_on_rim(k, b, f)?.is_some() {
+            return Ok(SymmetricFrom::Behind);
         }
-        for &f in b.face_list() {
-            if cone_tip_on_rim(k, b, f)?.is_some() {
-                return Ok(None);
-            }
-        }
-        if !offset_leaves_out_a_face(k, b, back)? {
-            return Ok(None);
-        }
-        Ok(Some(offset_leaves_out_a_face(k, b, front)?))
-    })?;
-    Ok(match lost {
-        None => SymmetricFrom::Behind,
-        Some(false) => SymmetricFrom::Front,
-        Some(true) => SymmetricFrom::Sheet,
+    }
+    if !offset_leaves_out_a_face(k, b, back)? {
+        return Ok(SymmetricFrom::Behind);
+    }
+    Ok(if offset_leaves_out_a_face(k, b, front)? {
+        SymmetricFrom::Sheet
+    } else {
+        SymmetricFrom::Front
     })
 }
 
 /// The sheet `body` thickened by half of `thickness` on each side, the two walls joined over the
-/// sheet between them. `body` stays as it was where either wall or their union is refused.
+/// sheet between them. `body` stays as it was where either wall or their union is refused, and
+/// where the work is cancelled before the wall is put in its place.
 ///
 /// # Errors
-/// Those of [`thicken`], one-sided, and of [`crate::boolean::boolean`].
+/// Those of [`thicken`], one-sided, and of [`crate::boolean::boolean`]; [`Error::Cancelled`];
+/// [`Error::ChangedMeanwhile`] for a sheet changed since the walls were begun.
 fn thicken_in_halves(body: &Body, thickness: f64, by_joints: bool, exact: bool) -> Result<()> {
     #[allow(
         clippy::float_arithmetic,
@@ -2059,6 +2064,9 @@ fn thicken_in_halves(body: &Body, thickness: f64, by_joints: bool, exact: bool) 
     // a union may keep solids that only touch: a thickened sheet is one wall
     if !read_body("SmApiShellBrepFull", &made, |_, b| is_manifold_solid(b))? {
         return Err(Error::NotSolid);
+    }
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
     }
     if !body.take_from_unchanged(&made, seen) {
         return Err(Error::ChangedMeanwhile);
