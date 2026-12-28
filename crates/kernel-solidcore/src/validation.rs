@@ -555,6 +555,25 @@ pub(crate) fn with_loose_edge_note<'a>(
     }
 }
 
+/// SMLib's tests of a face two of whose edges lie on each other, wholly or in part.
+const COINCIDENT_EDGE_TESTS: &[&str] = &["SmFace::Test #33 Face has Coincident Edges", "SmFace::Test #34 Face has partially Coincident Edges"];
+
+/// What a refusal of a boolean's result for [`COINCIDENT_EDGE_TESTS`] means, and what to change.
+pub(crate) const COINCIDENT_EDGES_NOTE: &str =
+    "two of its edges would lie on each other, where the bodies overlap or touch by very little: make them overlap more, or move them apart.";
+
+/// `detail`, the check of a boolean's result, led by what it means in plain words when the
+/// result has two edges lying on each other ([`COINCIDENT_EDGE_TESTS`]) and no operand (`checks`,
+/// as [`refuses`] takes them) fails the same test, so the step made them; the check's own text
+/// follows as the details. Any other refusal is `detail` as it is.
+pub(crate) fn with_boolean_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
+    let coincident = |text: &str| COINCIDENT_EDGE_TESTS.iter().any(|test| text.contains(test));
+    if !coincident(detail) || checks.iter().any(|c| c.as_ref().is_ok_and(|c| coincident(&c.text))) {
+        return detail.to_string();
+    }
+    format!("{COINCIDENT_EDGES_NOTE}\n{}", detail.trim_start())
+}
+
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
 /// the values or the owner start; `None` when a line says something else than a test failed
 /// (its `N failed tests:` header and "AssertValid skipped" lines apart).
@@ -1141,6 +1160,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
                 grazing_cut_face(body, &detail, &checks, target.record().faces.len(), tool.record().faces.len()).map(|face| (id, face))
             });
             let detail = with_fold_note(&detail, &checks);
+            let detail = if what == "SMLib boolean" { with_boolean_note(&detail, &checks) } else { detail };
             let detail = with_loose_edge_note(detail, operands.iter().map(|o| (o.record().as_ref(), o.sources.as_deref().map(Vec::as_slice))));
             let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
             if let Some(fold) = body.and_then(|b| b.unchecked.as_deref()).and_then(|u| u.fold.as_deref()) {
@@ -1440,17 +1460,15 @@ enum Kept {
     /// A step's result, taken with its operands: a clone of the body, which shares its record and
     /// the SMLib form made from it ([`check_imported`]).
     Step { what: String, body: Box<Body>, operands: Vec<Operand>, cut_target: Option<usize> },
-    /// A copy of the body's SMLib form, made when the check was detached.
-    Copy(Box<Result<solidcraft_smlib::Brep>>),
+    /// A native body without a pending step. Look up its report under the worker's stop token.
+    Native(Box<Body>),
     /// A result valid by construction ([`Unchecked::proved`]): its SMLib form made, and the
     /// step's check ([`Kept::Step`]) run only where SMLib's import refuses its record.
     Proved(Box<Kept>),
 }
 
-/// [`check_kept`] of `body`, detached from it: the step's result and operands are taken now, or
-/// the body's SMLib form is copied now, so the check can run on another thread beside the
-/// operations after it ([`KeptCheck::run`]). A step's check checks its own copy of the SMLib form
-/// those operations share ([`check_imported`]): whichever asks first imports the record, once.
+/// Detach the body and any pending step's operands now. The worker shares the body's record
+/// and check report with later operations, copying the SMLib form only if a check is needed.
 pub fn detach_kept(body: &Body) -> KeptCheck {
     let stop = solidcraft_smlib::stop::current();
     if body.is_mesh() {
@@ -1464,7 +1482,7 @@ pub fn detach_kept(body: &Body) -> KeptCheck {
     if body.held_body().is_some() {
         return KeptCheck(Kept::Step { what: "SMLib".to_string(), body: Box::new(body.clone()), operands: Vec::new(), cut_target: None }, stop);
     }
-    KeptCheck(Kept::Copy(Box::new(body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))))), stop)
+    KeptCheck(Kept::Native(Box::new(body.clone())), stop)
 }
 
 impl KeptCheck {
@@ -1485,13 +1503,13 @@ impl Kept {
                 Kept::Step { ref body, .. } if body.smlib().is_ok() => Ok(()),
                 step => step.run(),
             },
-            Kept::Copy(copy) => verdict(
-                "SMLib",
-                None,
-                (*copy)?.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error("SMLib: check", e)),
-                &[],
-                None,
-            ),
+            Kept::Native(body) => {
+                let check = known_or_checked(&body, || {
+                    let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
+                    copy.check_owned(CheckLevel::All).map_err(|e| crate::smlib_error("SMLib: check", e))
+                });
+                verdict("SMLib", None, check, &[], None)
+            }
         }
     }
 }
@@ -1639,6 +1657,28 @@ mod tests {
             k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: "SmFace::Test #34 Face has partially Coincident Edges: known".into() })
         });
         assert!(matches!(check_imported("SMLib", &other), Ok(DecodedCheck::Refused(t)) if t.contains("known")));
+    }
+
+    #[test]
+    fn detached_whole_body_checks_share_reports_with_clones_and_honor_cancellation() {
+        let body = crate::cylinder(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::Z, 3.0, 10.0).unwrap();
+        let body = Body::from_record(body.record().clone()).unwrap();
+        let clone = body.clone();
+        assert!(known_check(&body).is_none());
+        detach_kept(&clone).run().unwrap();
+        assert!(known_check(&body).is_some_and(|report| report.is_valid()));
+
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let detached = stop.within(|| detach_kept(&body));
+        stop.stop();
+        assert!(detached.run().unwrap_err().to_string().contains("cancelled"));
+        assert!(known_check(&body).is_some_and(|report| report.is_valid()));
+
+        // A fresh check of this cylinder would pass. A refusal proves the worker read the shared report.
+        know(&body, |k| {
+            k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: "SmFace::Test #34 Face has partially Coincident Edges: known".into() })
+        });
+        assert!(detach_kept(&clone).run().unwrap_err().to_string().contains("known"));
     }
 
     /// A check that fails only warning tests of a curve keeps the body; a face test failed
@@ -1829,6 +1869,25 @@ mod tests {
         let (on_threads, deferred) = validating(Validation::EachFeature, || crate::par::map_on_threads(&items, 4, |_| step()));
         assert_eq!(on_threads, vec![Some(Step::Defer); 4]);
         assert!(deferred);
+    }
+
+    /// A join whose result SMLib's check refuses for two edges lying on each other says so in
+    /// plain words, with what to change, before the check's test names (#40925).
+    #[test]
+    fn a_join_refused_for_coincident_edges_says_why_in_plain_words_first() {
+        use solidcore_record::Vec3;
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(5.0, 5.0, 5.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let test = "SmFace::Test #34 Face has partially Coincident Edges: Face has partially Coincident Edges. [owner SmFace]";
+        let (joined, deferred) = validating(Validation::EachFeature, || crate::boolean(&a, &b, crate::BoolOp::Union));
+        assert!(deferred);
+        let joined = joined.unwrap().unwrap();
+        know(&joined, |k| k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: test.into() }));
+        let e = check_kept(&joined).unwrap_err().to_string();
+        let (plain, details) = e.split_once("failed test").expect("the check's own text follows");
+        assert!(plain.contains("SMLib boolean: SMLib's check refuses the result: two of its edges would lie on each other"), "{e}");
+        assert!(plain.contains("make them overlap more, or move them apart"), "{e}");
+        assert!(details.contains(test), "{e}");
     }
 
     /// A box with one corner moved off its three edges: SMLib's check refuses it. Under each_step
