@@ -413,7 +413,11 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     let stands = |done: &std::result::Result<_, Box<(KernelError, Option<SmError>)>>| {
         done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0))
     };
-    let by = |t: f64, rules: ShellRules| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands);
+    // Closing the narrow gaps in the offset faces' loops is a whole shell more, so it comes after
+    // that (#37182).
+    let by = |t: f64, rules: ShellRules| {
+        solidcore_ops::session::settling_narrow_gaps(|| solidcore_ops::session::settling_node_ends(|| once(t, rules), stands), stands)
+    };
     // A shell the kernel still refuses is tried last by the rules for a curved wall that touches
     // its neighbours at a corner (solidcore#3776): after every way that builds it without them, so
     // that what builds without them keeps its body. A fast run leaves them to the certified run,
@@ -725,6 +729,16 @@ fn shell_refusal_cause(failure: &SmError) -> String {
     }
 }
 
+/// Whether the kernel refused a move because an edge beside the face closes to nothing on the way or
+/// crosses another, or because the faces beside it came to no solid: what it says also where the
+/// face goes past one of them.
+fn went_past(e: &SmError) -> bool {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    let (SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. }) = e else { return false };
+    let Ops::OffsetRefused { why, .. } = refusal else { return false };
+    matches!(why, Why::EdgeVanishes { .. } | Why::LoopsCross { .. } | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. })
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
@@ -762,12 +776,27 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
         true => Ok(()),
         false => crate::swept_face::one_meant(NAME, b, &picked.input, at, [distance; 2], moved),
     };
-    let (r, extended) = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
+    let run = tagged.offset_faces_by_index(&picked.smlib, distance);
+    let past = run.as_ref().is_err_and(went_past);
+    let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
         // (no round is told of here: the kernel extended none)
         Err(e) => {
-            let moved = crate::swept_face::instead(NAME, b, &picked.input, distance)?.ok_or(e)?;
+            let moved = match crate::swept_face::instead(NAME, b, &picked.input, distance)? {
+                None if past => crate::swept_face::past_a_neighbour(b, &picked.input, distance)?,
+                moved => moved,
+            };
+            if moved.is_none()
+                && past
+                && let &[face] = picked.input.as_slice()
+                && let Some(healed) = crate::swept_face::without_walls_taken_in(b, face, distance)?
+                && let Some((moved, _)) = crate::swept_face::unless_stopped(offset_faces(&healed, at, distance))?
+                && crate::swept_face::corners_stay_on_faces(&healed, face, distance, &moved)?
+            {
+                return Ok((record::after(moved, &healed, &record::counts(&[b])), picked.input));
+            }
+            let moved = moved.ok_or(e)?;
             one_meant(&moved)?;
             return Ok((moved, picked.input));
         }
@@ -813,15 +842,36 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     };
     let pick = solidcraft_smlib::PickedFace { index, at: at.into(), tolerance };
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
-    let (r, changed) = tagged.transform_face(pick, translate.into(), origin.into(), axis.into(), angle).map_err(|e| refused(NAME, None, e))?;
+    // Not turned, a flat face moves by the part of the motion along its normal.
+    let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
+    let (r, changed) = match tagged.transform_face(pick, translate.into(), origin.into(), axis.into(), angle) {
+        Ok(r) => r,
+        Err(e) if stopped() => return Err(refused(NAME, None, e)),
+        Err(e) => {
+            let past = match along.filter(|_| went_past(&e)) {
+                Some(along) => crate::swept_face::past_a_neighbour(b, &[chosen], along)?,
+                None => None,
+            };
+            if past.is_none()
+                && went_past(&e)
+                && let Some(along) = along
+                && let Some(healed) = crate::swept_face::without_walls_taken_in(b, chosen, along)?
+                && let Some(moved) = crate::swept_face::unless_stopped(transform_face(&healed, at, translate, origin, axis, angle))?
+                && crate::swept_face::corners_stay_on_faces(&healed, chosen, along, &moved)?
+            {
+                let moved = record::after(moved, &healed, &record::counts(&[b]));
+                return Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
+            }
+            let past = past.ok_or_else(|| refused(NAME, None, e))?;
+            return Ok(past.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
+        }
+    };
     if !changed {
         solidcraft_smlib::trace::exported(&r, b.record());
         return Ok(b.unchanged_step());
     }
     let (r, h) = finish_run(NAME, b, &sb, Some(order), r)?;
     let mut moved = moved_faces(r, h, b, &[chosen]);
-    // Not turned, a flat face moves by the part of the motion along its normal.
-    let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
     let apart = solidcore_ops::boolean::kept_so_far();
     if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
         if let Some(along) = along.filter(|_| solidcore_ops::boolean::kept_so_far() != apart) {
@@ -837,6 +887,15 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
 /// normals, or half each way when `symmetric`. Open sheets grow side walls along their rim;
 /// closed single-shell sheets become hollow two-shell solids.
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
+    thicken_walls(b, thickness, symmetric, false)
+}
+
+/// [`thicken`]; with `every_wall`, a wall that stands on several of the sheet's edges (SMLib makes
+/// one flat wall along the edges two coplanar faces have on one line) is recorded as made in place
+/// of each of them. [`thicken`] leaves such a wall with no origin, as saved designs have it:
+/// named, it would change how the faces beside it are named. But a later step whose history is
+/// composed with this one's needs every face to come from something.
+pub(crate) fn thicken_walls(b: &Body, thickness: f64, symmetric: bool, every_wall: bool) -> Result<Body> {
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
     }
@@ -858,7 +917,7 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     };
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
-    let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
+    let h = h.map(|h| with_edge_walls(h, every_wall)).and_then(|h| with_offsets(&r, b, h, step));
     // Half each way, both skins lie `step` from the sheet and come out as offsets of the same
     // face, so neither has a name of its own (#16784): the one behind keeps the face's.
     let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
@@ -1219,8 +1278,9 @@ pub(crate) fn with_offsets(result: &Body, input: &Body, mut h: History, distance
 }
 
 /// `h` with each face new to the operation that stands on exactly one input edge (its edges
-/// tagged with that edge, a thickened sheet's wall) recorded as made in place of that edge.
-fn with_edge_walls(mut h: History) -> History {
+/// tagged with that edge, a thickened sheet's wall) recorded as made in place of that edge; with
+/// `every_wall`, one that stands on several too, in place of each ([`thicken_walls`]).
+fn with_edge_walls(mut h: History, every_wall: bool) -> History {
     let mut along: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); h.faces.len()];
     for e in &h.edges {
         for o in &e.origins {
@@ -1234,10 +1294,8 @@ fn with_edge_walls(mut h: History) -> History {
         }
     }
     for (f, edges) in h.faces.iter_mut().zip(&along) {
-        if f.origins.is_empty()
-            && let [edge] = edges.iter().copied().collect::<Vec<_>>()[..]
-        {
-            *f = record::generated(vec![FaceOrigin::Edge { operand: 0, edge }]);
+        if f.origins.is_empty() && (edges.len() == 1 || (every_wall && !edges.is_empty())) {
+            *f = record::generated(edges.iter().map(|&edge| FaceOrigin::Edge { operand: 0, edge }).collect());
         }
     }
     h
