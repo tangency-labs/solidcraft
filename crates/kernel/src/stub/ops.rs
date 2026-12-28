@@ -2294,6 +2294,14 @@ pub fn closed_loft(_sections: &[ClosedLoftSection<'_, Body>], _orders: [Continui
     refused("closed loft")
 }
 
+/// `loft_blend` in strips side by side along the sections, sewn into one surface.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_blend_strips(_strips: &[Vec<Vec<Frame>>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<Body> {
+    refused("loft blend strips")
+}
+
 /// `sweep_with` with each run of lines that carry on one another in a straight line one wall,
 /// and each run of free-form segments that `one_curve` says are pieces of one curve (the spans of
 /// one spline or ellipse) swept as that curve into one wall, as `extrude_whole_sides` makes an
@@ -2548,6 +2556,35 @@ pub mod loft_blend {
     /// Always, in the stub build.
     pub fn section_closes(_body: &Body, _edges: &[Vec3]) -> Result<bool> {
         refused("loft blend section closes")
+    }
+
+    /// The shares of an edge chain's length at which it passes from one face to the next.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_breaks(_body: &Body, _edges: &[Vec3]) -> Result<Vec<f64>> {
+        refused("loft blend face breaks")
+    }
+
+    /// Where to cut the sections of a loft into strips: nowhere, in the stub build.
+    pub fn strip_parts(_breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
+        turned.iter().map(|_| vec![[0.0, 1.0]]).collect()
+    }
+
+    /// [`section_frames`] on each of the parts of the chain.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_frames_in_parts(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize, _parts: &[[f64; 2]]) -> Result<Vec<Vec<Frame>>> {
+        refused("loft blend section frames")
+    }
+
+    /// [`section_positions`] on each of the parts of the chain.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn section_positions_in_parts(_body: &Body, _edges: &[Vec3], _leave: Vec3, _stations: usize, _parts: &[[f64; 2]]) -> Result<Vec<Vec<Frame>>> {
+        refused("loft blend section positions")
     }
 }
 
@@ -2950,6 +2987,19 @@ pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 /// Always, in the stub build.
 pub fn extrude_to_next(_prism: &Body, _bodies: &[&Body], _along: Vec3) -> Result<ToNextEnd> {
     refused("the extrude To Next")
+}
+
+/// A straight wall run To Next: the solid between the planes of `wall`, its long sides leaning by
+/// `draft`, cut where each part of it first meets the material of `bodies`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn wall_to_next(
+    _wall: &cad_geom::plane_geom::WallPlanes,
+    _draft: Option<(&Plane, Vec3, f64)>,
+    _bodies: &[&Body],
+) -> Result<(Body, Vec<cad_geom::plane_geom::WallFace>, ToNextEnd)> {
+    refused("the wall To Next")
 }
 
 /// A chamfer of a turned part's end: the revolved section cut from the body.
