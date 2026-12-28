@@ -6,21 +6,21 @@
 //! Every splat is uploaded once, as a [`SPLAT_SIZE`] record in a storage buffer. Blending needs
 //! them far to near, so an index buffer holds that order; it is sorted again on the CPU only when
 //! the view turns (the order is by depth along the view, which moving or zooming does not change).
-//! Only on a device with storage buffers in its vertex shaders ([`supported`]).
+//! Only on a device with storage buffers in its vertex shaders ([`draws_splats`]).
 
 use super::{GpuCloud, Tally};
 
-/// Bytes per splat: its centre, the size its covariance is relative to, the covariance's six
-/// numbers over that size as 16-bit fractions (xx, xy, xz, yy, yz, zz), and its colour.
+/// Bytes per splat: its centre, its size, the six numbers of its shape over that size as 16-bit
+/// fractions (xx, yx, yy, zx, zy, zz), and its colour.
 pub const SPLAT_SIZE: usize = 32;
 
-/// Append a splat's record: its centre and covariance (mm, mm²: xx, xy, xz, yy, yz, zz) in the
-/// design, and its colour with its opacity. Left out, returning `false`, when a number in it is
-/// not finite or it has no size.
-pub fn splat_record(out: &mut Vec<u8>, centre: [f32; 3], covariance: [f64; 6], rgba: [u8; 4]) -> bool {
-    // No entry of a covariance is larger than its largest variance.
-    let size = covariance[0].max(covariance[3]).max(covariance[5]);
-    let finite = centre.iter().all(|v| v.is_finite()) && covariance.iter().all(|v| v.is_finite());
+/// Append a splat's record: its centre and shape (mm) in the design, and its colour with its
+/// opacity. The shape is the lower triangular factor `L` of its covariance `L Lᵀ`, as xx, yx, yy,
+/// zx, zy, zz: rounded to 16 bits it still stands for a covariance, however thin the splat. Left
+/// out, returning `false`, when a number in it is not finite or it has no size.
+pub fn splat_record(out: &mut Vec<u8>, centre: [f32; 3], shape: [f64; 6], rgba: [u8; 4]) -> bool {
+    let size = shape.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
+    let finite = centre.iter().all(|v| v.is_finite()) && shape.iter().all(|v| v.is_finite());
     if !finite || size <= 0.0 || size > f64::from(f32::MAX) {
         return false;
     }
@@ -28,7 +28,7 @@ pub fn splat_record(out: &mut Vec<u8>, centre: [f32; 3], covariance: [f64; 6], r
         out.extend_from_slice(&v.to_le_bytes());
     }
     out.extend_from_slice(&(size as f32).to_le_bytes());
-    for v in covariance {
+    for v in shape {
         let part = (v / size * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
         out.extend_from_slice(&part.to_le_bytes());
     }
@@ -41,9 +41,9 @@ const SHADER: &str = r#"
 struct Splat {
     pos: vec3<f32>,
     size: f32,
-    xx_xy: u32,
-    xz_yy: u32,
-    yz_zz: u32,
+    xx_yx: u32,
+    yy_zx: u32,
+    zy_zz: u32,
     rgba: u32,
 };
 
@@ -84,14 +84,16 @@ fn vs_splat(@builtin(vertex_index) vi: u32, @location(0) id: u32) -> SplatOut {
     let half_px = 0.5 * u.screen.xy;
     let jx = (row_x - ndc.x * row_w) * (half_px.x / centre.w);
     let jy = (row_y - ndc.y * row_w) * (half_px.y / centre.w);
-    let a = unpack2x16snorm(s.xx_xy);
-    let b = unpack2x16snorm(s.xz_yy);
-    let c = unpack2x16snorm(s.yz_zz);
-    let cov = mat3x3<f32>(vec3<f32>(a.x, a.y, b.x), vec3<f32>(a.y, b.y, c.x), vec3<f32>(b.x, c.x, c.y));
-    let cx = cov * jx;
-    let xx = dot(jx, cx) * s.size + SPLAT_PIXEL;
-    let xy = dot(jy, cx) * s.size;
-    let yy = dot(jy, cov * jy) * s.size + SPLAT_PIXEL;
+    let a = unpack2x16snorm(s.xx_yx);
+    let b = unpack2x16snorm(s.yy_zx);
+    let c = unpack2x16snorm(s.zy_zz);
+    // The shape's columns, seen on screen.
+    let shape = mat3x3<f32>(vec3<f32>(a.x, a.y, b.y), vec3<f32>(0.0, b.x, c.x), vec3<f32>(0.0, 0.0, c.y));
+    let sx = (jx * shape) * s.size;
+    let sy = (jy * shape) * s.size;
+    let xx = dot(sx, sx) + SPLAT_PIXEL;
+    let xy = dot(sx, sy);
+    let yy = dot(sy, sy) + SPLAT_PIXEL;
 
     // Its ellipse: the long axis' direction, and the variance along each axis.
     let mid = 0.5 * (xx + yy);
@@ -115,8 +117,8 @@ fn fs_splat(o: SplatOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// Whether `device` can draw splats.
-fn supported(device: &wgpu::Device) -> bool {
+/// Whether `device` can draw splats. Where it can't, a cloud's dots are drawn if it has them.
+pub fn draws_splats(device: &wgpu::Device) -> bool {
     device.limits().max_storage_buffers_per_shader_stage > 0
 }
 
@@ -135,7 +137,7 @@ impl SplatPipe {
         target: super::GpuTarget,
         depth: Option<wgpu::DepthStencilState>,
     ) -> Option<SplatPipe> {
-        if !supported(device) {
+        if !draws_splats(device) {
             return None;
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -233,11 +235,12 @@ impl SplatDraws {
                 log::warn!("{most} of {have} splats are drawn: the GPU binds no more at once");
             }
             let count = have.min(most);
-            let mut records = Vec::with_capacity(have * SPLAT_SIZE);
+            let mut records = Vec::with_capacity(count * SPLAT_SIZE);
             for c in shown() {
-                records.extend_from_slice(c.splats.as_chunks::<SPLAT_SIZE>().0.as_flattened());
+                let room = count - records.len() / SPLAT_SIZE;
+                let of_cloud = c.splats.as_chunks::<SPLAT_SIZE>().0;
+                records.extend_from_slice(of_cloud.get(..room).unwrap_or(of_cloud).as_flattened());
             }
-            records.truncate(count * SPLAT_SIZE);
             let buffers = buffers(device, pipe, &records, back).inspect_err(|e| log::warn!("{count} Gaussian splats are not drawn: {e}")).ok();
             self.held = Some(Uploaded { of, records, count: count as u32, buffers, sorted_for: back });
         }
@@ -278,28 +281,37 @@ fn order_bytes(records: &[u8], back: [f32; 3]) -> Vec<u8> {
     far_to_near(records, back).into_iter().flat_map(u32::to_le_bytes).collect()
 }
 
-/// Steps of depth the splats are sorted into.
-const STEPS: usize = 1 << 16;
+/// Values of one half of a sort key.
+const HALF: usize = 1 << 16;
 
 /// The numbers of the splats in `records`, farthest first, for a view whose direction toward the
-/// eye is `back`: a counting sort over [`STEPS`] even steps between the farthest and the nearest.
+/// eye is `back`: a radix sort by the whole depth, its low half and then its high half, so that
+/// one splat far from the rest does not put near ones out of order.
 fn far_to_near(records: &[u8], back: [f32; 3]) -> Vec<u32> {
-    let near: Vec<f32> = records
+    let near: Vec<u32> = records
         .as_chunks::<SPLAT_SIZE>()
         .0
         .iter()
         .map(|r| {
             let [x0, x1, x2, x3, y0, y1, y2, y3, z0, z1, z2, z3, ..] = *r;
             let p = [[x0, x1, x2, x3], [y0, y1, y2, y3], [z0, z1, z2, z3]].map(f32::from_le_bytes);
-            p[0] * back[0] + p[1] * back[1] + p[2] * back[2]
+            // Adding 0 makes -0 the 0 it equals.
+            let bits = (p[0] * back[0] + p[1] * back[1] + p[2] * back[2] + 0.0).to_bits();
+            // As whole numbers these are in the order of the depths, negative ones included.
+            if bits >> 31 == 1 { !bits } else { bits | 1 << 31 }
         })
         .collect();
-    let (lo, hi) = near.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-    let scale = if hi > lo { (STEPS - 1) as f32 / (hi - lo) } else { 0.0 };
-    let step = |v: f32| (((v - lo) * scale) as usize).min(STEPS - 1);
-    let mut starts = vec![0u32; STEPS + 1];
-    for v in &near {
-        if let Some(n) = starts.get_mut(step(*v) + 1) {
+    let order: Vec<u32> = (0..near.len() as u32).collect();
+    let by_low = sorted_by(&order, &near, |key| key as u16);
+    sorted_by(&by_low, &near, |key| (key >> 16) as u16)
+}
+
+/// `order` sorted by `half` of each one's key, equal ones as they were.
+fn sorted_by(order: &[u32], keys: &[u32], half: impl Fn(u32) -> u16) -> Vec<u32> {
+    let of = |i: u32| usize::from(half(keys.get(i as usize).copied().unwrap_or(0)));
+    let mut starts = vec![0u32; HALF + 1];
+    for i in order {
+        if let Some(n) = starts.get_mut(of(*i) + 1) {
             *n += 1;
         }
     }
@@ -308,16 +320,16 @@ fn far_to_near(records: &[u8], back: [f32; 3]) -> Vec<u32> {
         sum += *n;
         *n = sum;
     }
-    let mut order = vec![0u32; near.len()];
-    for (i, v) in near.iter().enumerate() {
-        if let Some(at) = starts.get_mut(step(*v)) {
-            if let Some(slot) = order.get_mut(*at as usize) {
-                *slot = i as u32;
+    let mut out = vec![0u32; order.len()];
+    for i in order {
+        if let Some(at) = starts.get_mut(of(*i)) {
+            if let Some(slot) = out.get_mut(*at as usize) {
+                *slot = *i;
             }
             *at += 1;
         }
     }
-    order
+    out
 }
 
 #[cfg(test)]
@@ -326,7 +338,7 @@ mod tests {
 
     fn ball(z: f32) -> Vec<u8> {
         let mut out = Vec::new();
-        assert!(splat_record(&mut out, [0.0, 0.0, z], [1.0, 0.0, 0.0, 1.0, 0.0, 1.0], [255; 4]));
+        assert!(splat_record(&mut out, [0.0, 0.0, z], [1.0, 0.0, 1.0, 0.0, 0.0, 1.0], [255; 4]));
         assert_eq!(out.len(), SPLAT_SIZE);
         out
     }
@@ -339,6 +351,10 @@ mod tests {
         // All at one depth: each once, in order.
         assert_eq!(far_to_near(&records, [1.0, 0.0, 0.0]), [0, 1, 2, 3]);
         assert!(far_to_near(&[], [0.0, 0.0, 1.0]).is_empty());
+        // One far away leaves the order of those close together alone, below 0 too.
+        let records: Vec<u8> = [1.0, 0.0, -1e-3, 1e8, -2e-3].into_iter().flat_map(ball).collect();
+        assert_eq!(far_to_near(&records, [0.0, 0.0, 1.0]), [4, 2, 1, 0, 3]);
+        assert_eq!(far_to_near(&records, [0.0, 0.0, -1.0]), [3, 0, 1, 2, 4]);
     }
 
     #[test]

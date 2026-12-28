@@ -88,15 +88,18 @@ A PLY file from 3D Gaussian splatting has a size, a rotation, an opacity and a c
 point: the vertex properties `scale_0` to `scale_2`, `rot_0` to `rot_3`, `opacity` and `f_dc_0` to
 `f_dc_2`. Coloured by `file`, the desktop app draws such a cloud as splats: soft ellipsoids that
 blend with each other and with the model behind them. A body in front of a splat hides it. Filters,
-units, the up axis and the placement apply to splats as they do to points.
+units, the up axis and the placement apply to splats as they do to points. A see-through body is
+drawn over every splat it is not hidden by, those in front of it too.
 
-Any other colouring draws the points as dots. So does the browser version, which takes the dots'
+Any other colouring draws the points as dots. So do a file that has edges or faces too, a graphics
+device without storage buffers (OpenGL) and the browser version. The dots take their
 colours from `f_dc_0` to `f_dc_2`. The colour of a splat does not change with the view direction:
 the file's other harmonics (`f_rest_*`) are kept as properties but not drawn. Picking and measuring
 use each splat's centre. Product renders leave splats out, as they do every point cloud.
 
 The splats are sorted again each time the view turns, so a cloud of several million splats turns
-slowly.
+slowly. The graphics device limits how many are drawn at once, over all the clouds: about 4 million
+where it binds 128 MB.
 
 ## Filters
 

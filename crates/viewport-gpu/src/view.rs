@@ -30,7 +30,7 @@ mod gpu_cull;
 mod hiz;
 mod indirect;
 pub use clouds::{CELL_SIZE, Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
-pub use splats::{SPLAT_SIZE, splat_record};
+pub use splats::{SPLAT_SIZE, draws_splats, splat_record};
 pub mod ground_shadow;
 mod motions;
 use motions::MotionTable;
@@ -10349,7 +10349,7 @@ mod glass_tests {
                 Arc::new(out)
             };
             let mut splats = Vec::new();
-            let ball = [4.0, 0.0, 0.0, 4.0, 0.0, 4.0];
+            let ball = [2.0, 0.0, 2.0, 0.0, 0.0, 2.0];
             assert!(splat_record(&mut splats, toward(1.0), ball, [255, 0, 0, 128]));
             assert!(splat_record(&mut splats, toward(-1.0), ball, [0, 0, 255, 255]));
             let empty = Arc::new(Vec::new());

@@ -401,6 +401,8 @@ pub struct ViewportState {
     /// greys out with it.
     pub(crate) corner_ok: bool,
     pub gpu: Option<GpuTarget>,
+    /// The GPU can't draw Gaussian splats: their clouds are drawn as dots.
+    pub(crate) no_splats: bool,
     /// The GPU rounds depth off (OpenGL and WebGL): the perspective near plane stays further out
     /// ([`Camera::clip_bounds_rounded`]).
     pub(crate) rounded_depth: bool,

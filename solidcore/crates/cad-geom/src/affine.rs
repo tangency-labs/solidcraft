@@ -1110,8 +1110,10 @@ fn quat_slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
 /// length) stands for. `None` when a number in it is not finite or it has no length.
 #[must_use]
 pub fn quaternion_axes(q: [f64; 4]) -> Option<[[f64; 3]; 3]> {
-    let l = quat_dot(q, q);
-    (l.is_finite() && l > 0.0).then(|| turn_axes(quat_unit(q)))
+    // Its largest number made 1 first: the square of a very long or short one is not finite or 0.
+    let most = q.iter().fold(0.0, |most: f64, v| most.max(v.abs()));
+    (most > 0.0 && q.iter().all(|v| v.is_finite()))
+        .then(|| turn_axes(quat_unit(q.map(|v| v / most))))
 }
 
 /// The images of the X, Y and Z axes under the turn of a unit quaternion.

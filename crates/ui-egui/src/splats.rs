@@ -8,8 +8,9 @@ use solidcraft_engine::doc::point_cloud::{ColorBy, On, PointCloud, unit_scale};
 use solidcraft_viewport_gpu::view::splat_record;
 
 use cad_geom::affine::quaternion_axes;
-use cad_geom::covariance::covariance_of_axes;
+use cad_geom::covariance::{covariance_factor, covariance_of_axes};
 use cad_geom::det::DetMath;
+use cad_geom::vector::scaled;
 use cad_values::Vec3;
 
 /// The properties of a splat, as 3D Gaussian splatting files name them: the logarithm of its
@@ -31,10 +32,13 @@ fn columns<'a, const N: usize>(c: &'a PointCloud, names: [&str; N]) -> Option<[&
     Some(out)
 }
 
-/// Whether `c` is drawn as splats: it has their properties and is shown in the file's colours.
+/// Whether `c` is drawn as splats, by a viewport that can: it has their properties, is shown in the
+/// file's colours and is points alone (segments and triangles are drawn with the dots).
 pub(crate) fn drawn_as_splats(c: &PointCloud) -> bool {
     !cfg!(target_arch = "wasm32")
         && c.color_by == ColorBy::File
+        && c.complex.segment_count() == 0
+        && c.complex.triangle_count() == 0
         && columns(c, SCALE).is_some()
         && columns(c, TURN).is_some()
         && columns(c, COLOR).is_some()
@@ -48,7 +52,7 @@ pub(crate) fn records(c: &PointCloud) -> Vec<u8> {
         return Vec::new();
     };
     let mm = unit_scale(&c.units).unwrap_or(1.0);
-    let filter = c.point_filter();
+    let filter = c.view_filter();
     let mut out = Vec::with_capacity(c.len() * solidcraft_viewport_gpu::view::SPLAT_SIZE);
     for i in 0..c.len() {
         let at = |v: &[f32]| v.get(i).copied().unwrap_or(0.0);
@@ -63,14 +67,15 @@ pub(crate) fn records(c: &PointCloud) -> Vec<u8> {
         let mut placed = axes;
         for (axis, s) in placed.iter_mut().zip(&scale) {
             let long = f64::from(at(s)).det_exp() * mm;
-            let [x, y, z] = c.up.stand(axis.map(|v| v * long));
+            let [x, y, z] = c.up.stand(scaled(*axis, long));
             let a = apply_vector(&c.transform, Vec3::new(x, y, z));
             *axis = [a.x, a.y, a.z];
         }
-        let covariance = covariance_of_axes(placed);
-        let [r, g, b] = color.map(|v| solidcraft_engine::doc::point_cloud::byte(0.5 + SH0 * at(v)));
+        let shape = covariance_factor(covariance_of_axes(placed));
+        // The file's own colours where it has them, as the dots take them.
+        let [r, g, b] = c.colors.get(i).unwrap_or_else(|| color.map(|v| solidcraft_engine::doc::point_cloud::byte(0.5 + SH0 * at(v))));
         let alpha = solidcraft_engine::doc::point_cloud::byte(alpha);
-        splat_record(&mut out, [p.x as f32, p.y as f32, p.z as f32], covariance, [r, g, b, alpha]);
+        splat_record(&mut out, [p.x as f32, p.y as f32, p.z as f32], shape, [r, g, b, alpha]);
     }
     out
 }
@@ -88,8 +93,9 @@ mod tests {
     /// Centre, covariance (xx, xy, xz, yy, yz, zz) and colour of a record.
     fn read(r: &[u8]) -> ([f32; 3], [f32; 6], [u8; 4]) {
         let f = |o: usize| f32::from_le_bytes(r[o..o + 4].try_into().unwrap());
-        let part = |k: usize| f32::from(i16::from_le_bytes(r[16 + 2 * k..18 + 2 * k].try_into().unwrap())) / 32767.0 * f(12);
-        ([f(0), f(4), f(8)], std::array::from_fn(part), r[28..32].try_into().unwrap())
+        let part = |k: usize| f64::from(i16::from_le_bytes(r[16 + 2 * k..18 + 2 * k].try_into().unwrap())) / 32767.0 * f64::from(f(12));
+        let columns = [[part(0), part(1), part(3)], [0.0, part(2), part(4)], [0.0, 0.0, part(5)]];
+        ([f(0), f(4), f(8)], cad_geom::covariance::covariance_of_axes(columns).map(|v| v as f32), r[28..32].try_into().unwrap())
     }
 
     #[test]
@@ -130,6 +136,60 @@ mod tests {
         h.app.run("pointcloud.edit", serde_json::json!({"cloud": id, "color_by": "height"})).unwrap();
         let dots = crate::point_clouds::gpu_clouds(&h.app, &h.ctx);
         assert!(dots[0].splats.is_empty() && !dots[0].dots.is_empty());
+
+        // So does a device that can't draw splats, until one that can takes its place.
+        h.app.run("pointcloud.edit", serde_json::json!({"cloud": id, "color_by": "file", "filters": []})).unwrap();
+        let kinds = |h: &crate::scenario::Harness| {
+            let drawn = crate::point_clouds::gpu_clouds(&h.app, &h.ctx);
+            (drawn[0].splats.is_empty(), drawn[0].dots.is_empty())
+        };
+        h.app.viewport.no_splats = true;
+        assert_eq!(kinds(&h), (true, false));
+        h.app.viewport.no_splats = false;
+        assert_eq!(kinds(&h), (false, true));
+
+        // A filter that plays crops them where it is now.
+        let mut c = h.app.session.doc.point_clouds[0].clone();
+        c.filters = vec![solidcraft_engine::doc::point_cloud::Filter {
+            property: "x".into(),
+            keep: solidcraft_engine::doc::point_cloud::Keep::Range { range: [0.0, 0.0] },
+        }];
+        assert_eq!(super::records(&c).len(), SPLAT_SIZE);
+        let live = crate::point_clouds::as_drawn(&c, |_| Some([0.0, 5000.0]));
+        assert_eq!(super::records(&live).len(), 2 * SPLAT_SIZE);
+
+        // The file's own colours come before its harmonics; with edges it is drawn as it was.
+        let colored = HEADER.replace("end_header", "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header");
+        let rows = format!("0 0 0 0 0 0 20 {l} {s} {s} 1 0 0 0 10 20 30\n1 0 0 0 0 0 20 {l} {s} {s} 1 0 0 0 10 20 30\n");
+        std::fs::write(&path, format!("{colored}{rows}")).unwrap();
+        h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap();
+        let edge = colored.replace("end_header", "element edge 1\nproperty int vertex1\nproperty int vertex2\nend_header");
+        std::fs::write(&path, format!("{edge}{rows}0 1\n")).unwrap();
+        h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap();
+        let drawn = crate::point_clouds::gpu_clouds(&h.app, &h.ctx);
+        assert_eq!(read(&drawn[1].splats[..SPLAT_SIZE]).2, [10, 20, 30, 255]);
+        assert!(drawn[2].splats.is_empty() && !drawn[2].segments.is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A needle 10,000 times as long as it is thick is as thin from its end once packed: the
+    /// covariance's own numbers rounded to 16 bits made its variance there negative.
+    #[test]
+    fn a_needle_turned_any_way_keeps_its_thickness_when_packed() {
+        use cad_geom::covariance::{covariance_factor, covariance_of_axes};
+        use cad_geom::vector::{dot, non_negative_sqrt, scaled};
+        for turn in [[1.0, 0.0, 0.0, 0.0], [0.9, -0.3, 0.5, 0.2], [0.1, 0.7, -0.4, 0.6]] {
+            let [x, y, z] = cad_geom::affine::quaternion_axes(turn).unwrap();
+            let c = covariance_of_axes([scaled(x, 100.0), scaled(y, 0.01), scaled(z, 0.01)]);
+            let mut out = Vec::new();
+            assert!(super::splat_record(&mut out, [0.0; 3], covariance_factor(c), [255; 4]));
+            let part = |k: usize| f64::from(i16::from_le_bytes(out[16 + 2 * k..18 + 2 * k].try_into().unwrap())) / 32767.0;
+            let size = f64::from(f32::from_le_bytes(out[12..16].try_into().unwrap()));
+            for (across, thick) in [(y, 0.01), (z, 0.01), (x, 100.0)] {
+                let seen = [[part(0), part(1), part(3)], [0.0, part(2), part(4)], [0.0, 0.0, part(5)]].map(|l| dot(l, across) * size);
+                let got = non_negative_sqrt(dot(seen, seen));
+                assert!((got - thick).abs() < 0.005 * (1.0 + thick / 10.0), "{turn:?}: {got} for {thick}");
+            }
+        }
     }
 }
