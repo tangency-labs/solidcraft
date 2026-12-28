@@ -70,11 +70,11 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
 /// `a == b` and identical negative-zero positions are identical to the bit (`==` rejects `NaN`
 /// and distinguishes every other float value).
 ///
-/// Shares [`crate::json_layout::write_compact`] so `SurfaceSheet` does not monomorphize a separate
-/// `serde::Serializer`.
+/// Shares [`crate::json_layout::stream_sink`] so `SurfaceSheet` does not monomorphize a separate
+/// `serde::Serializer` and checks floats directly without buffering or ASCII formatting.
 struct NegZeroWriter {
     seen: usize,
-    neg_zeros: Vec<usize>,
+    neg_zeros: std::rc::Rc<std::cell::RefCell<Vec<usize>>>,
     in_str: bool,
     escape: bool,
     in_num: bool,
@@ -84,8 +84,8 @@ struct NegZeroWriter {
 }
 
 impl NegZeroWriter {
-    fn new() -> Self {
-        Self { seen: 0, neg_zeros: Vec::new(), in_str: false, escape: false, in_num: false, num_buf: [0; 64], num_len: 0, num_is_float: false }
+    fn new(neg_zeros: std::rc::Rc<std::cell::RefCell<Vec<usize>>>) -> Self {
+        Self { seen: 0, neg_zeros, in_str: false, escape: false, in_num: false, num_buf: [0; 64], num_len: 0, num_is_float: false }
     }
     fn flush_number(&mut self) {
         if !self.in_num {
@@ -94,7 +94,7 @@ impl NegZeroWriter {
         self.in_num = false;
         if self.num_is_float {
             if self.num_buf.get(..self.num_len) == Some(b"-0.0") {
-                self.neg_zeros.push(self.seen);
+                self.neg_zeros.borrow_mut().push(self.seen);
             }
             self.seen += 1;
         }
@@ -103,8 +103,8 @@ impl NegZeroWriter {
     }
 }
 
-impl std::io::Write for NegZeroWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl solidcraft_geom::json_ser::JsonSink for NegZeroWriter {
+    fn write_bytes(&mut self, bytes: &[u8]) -> serde_json::Result<()> {
         for &b in bytes {
             if self.in_str {
                 if self.escape {
@@ -141,20 +141,47 @@ impl std::io::Write for NegZeroWriter {
                 }
             }
         }
-        Ok(bytes.len())
+        Ok(())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn on_f64(&mut self, v: f64) -> serde_json::Result<bool> {
+        self.flush_number();
+        if v == 0.0 && v.is_sign_negative() {
+            self.neg_zeros.borrow_mut().push(self.seen);
+        }
+        self.seen += 1;
+        Ok(true)
+    }
+
+    fn on_f64_slice(&mut self, slice: &[f64]) -> serde_json::Result<bool> {
+        self.flush_number();
+        let mut out = self.neg_zeros.borrow_mut();
+        for &v in slice {
+            if v == 0.0 && v.is_sign_negative() {
+                out.push(self.seen);
+            }
+            self.seen += 1;
+        }
+        Ok(true)
+    }
+
+    fn on_u32_slice(&mut self, _slice: &[u32]) -> serde_json::Result<bool> {
+        self.flush_number();
+        Ok(true)
+    }
+
+    fn finish(&mut self) -> serde_json::Result<()> {
         self.flush_number();
         Ok(())
     }
 }
 
 fn neg_zero_positions<T: serde::Serialize>(value: &T) -> Option<Vec<usize>> {
-    let mut writer = NegZeroWriter::new();
-    crate::json_layout::write_compact(&mut writer, value).ok()?;
-    writer.flush_number();
-    Some(writer.neg_zeros)
+    let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let writer = NegZeroWriter::new(std::rc::Rc::clone(&out));
+    crate::json_layout::stream_sink(writer, value).ok()?;
+    let res = std::mem::take(&mut *out.borrow_mut());
+    Some(res)
 }
 
 /// A JSON object of these values, moved in. `json!` copies the values it is given: a large

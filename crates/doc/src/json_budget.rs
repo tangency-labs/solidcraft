@@ -9,7 +9,6 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::io;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, value::RawValue};
@@ -1208,19 +1207,21 @@ pub(crate) fn check_numbers_str(s: &str, noun: &'static str, depth: usize) -> Re
 /// `user_materials[*].physical_card`) is finite and within `±MAX_REAL`, and that nesting stays
 /// within depth 64.
 ///
-/// Streams through [`crate::json_layout::write_compact`] so `Document` shares its single canonical
-/// `serde::Serializer` monomorphization instead of instantiating a second full serializer tree.
+/// Streams through [`crate::json_layout::stream_sink`] so `Document` shares its single canonical
+/// `serde::Serializer` monomorphization, inspects raw `f32`/`f64` values (including `NaN` and
+/// infinities) directly without formatting or buffering the full document, and aborts immediately
+/// on the first out-of-range value or depth breach.
 pub(crate) fn check_typed_design_numbers(doc: &crate::Document) -> Result<()> {
     if doc.user_materials.len() > crate::MAX_USER_MATERIALS {
         return Err(DocError::Invalid("document exceeds 1000 user materials".into()));
     }
-    let mut writer = NumberCheckWriter::new();
-    let res = crate::json_layout::write_compact(&mut writer, doc);
-    if let Some(err) = writer.error.take() {
+    let error_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let writer = NumberCheckWriter::new(std::rc::Rc::clone(&error_slot));
+    let res = crate::json_layout::stream_sink(writer, doc);
+    if let Some(err) = error_slot.borrow_mut().take() {
         return Err(err);
     }
-    res.map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
-    writer.finish()
+    res.map_err(|e| DocError::Invalid(format!("design file: {e}")))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1309,11 +1310,11 @@ struct NumberCheckWriter {
     num_is_float: bool,
     num_mode: CheckMode,
     in_lit: bool,
-    error: Option<DocError>,
+    error: std::rc::Rc<std::cell::RefCell<Option<DocError>>>,
 }
 
 impl NumberCheckWriter {
-    fn new() -> Self {
+    fn new(error: std::rc::Rc<std::cell::RefCell<Option<DocError>>>) -> Self {
         Self {
             frames: Vec::new(),
             in_str: false,
@@ -1328,26 +1329,26 @@ impl NumberCheckWriter {
             num_is_float: false,
             num_mode: CheckMode::Root,
             in_lit: false,
-            error: None,
+            error,
         }
     }
     fn current_value_mode(&self) -> CheckMode {
         self.frames.last().map_or(CheckMode::Root, CheckFrame::child_mode)
     }
 
-    fn fail(&mut self, err: DocError) -> io::Error {
-        self.error = Some(err);
-        io::Error::other("number check failed")
+    fn fail(&mut self, err: DocError) -> serde_json::Error {
+        *self.error.borrow_mut() = Some(err);
+        serde::ser::Error::custom("number check failed")
     }
 
-    fn check_value_depth(&mut self, mode: CheckMode) -> io::Result<()> {
+    fn check_value_depth(&mut self, mode: CheckMode) -> serde_json::Result<()> {
         if mode != CheckMode::Skip && self.frames.len() > 64 {
             return Err(self.fail(DocError::Invalid("damaged design: nested too deeply".into())));
         }
         Ok(())
     }
 
-    fn flush_number(&mut self) -> io::Result<()> {
+    fn flush_number(&mut self) -> serde_json::Result<()> {
         if !self.in_num {
             return Ok(());
         }
@@ -1364,19 +1365,10 @@ impl NumberCheckWriter {
         self.num_is_float = false;
         Ok(())
     }
-
-    fn finish(mut self) -> Result<()> {
-        if self.flush_number().is_err()
-            && let Some(err) = self.error.take()
-        {
-            return Err(err);
-        }
-        Ok(())
-    }
 }
 
-impl io::Write for NumberCheckWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+impl solidcraft_geom::json_ser::JsonSink for NumberCheckWriter {
+    fn write_bytes(&mut self, bytes: &[u8]) -> serde_json::Result<()> {
         for &b in bytes {
             if self.in_str {
                 if self.escape {
@@ -1502,10 +1494,50 @@ impl io::Write for NumberCheckWriter {
                 _ => {}
             }
         }
-        Ok(bytes.len())
+        Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
+    fn on_f64(&mut self, v: f64) -> serde_json::Result<bool> {
+        self.flush_number()?;
+        self.in_lit = false;
+        let mode = self.current_value_mode();
+        self.check_value_depth(mode)?;
+        if mode != CheckMode::Skip && !(v.is_finite() && v.abs() <= MAX_REAL) {
+            return Err(self.fail(DocError::Invalid(format!("damaged design: the number {v} is out of range"))));
+        }
+        Ok(true)
+    }
+
+    fn on_f64_slice(&mut self, slice: &[f64]) -> serde_json::Result<bool> {
+        self.flush_number()?;
+        self.in_lit = false;
+        let mode = self.current_value_mode();
+        self.check_value_depth(mode)?;
+        if !slice.is_empty() && mode != CheckMode::Skip {
+            if self.frames.len() >= 64 {
+                return Err(self.fail(DocError::Invalid("damaged design: nested too deeply".into())));
+            }
+            for &v in slice {
+                if !(v.is_finite() && v.abs() <= MAX_REAL) {
+                    return Err(self.fail(DocError::Invalid(format!("damaged design: the number {v} is out of range"))));
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn on_u32_slice(&mut self, slice: &[u32]) -> serde_json::Result<bool> {
+        self.flush_number()?;
+        self.in_lit = false;
+        let mode = self.current_value_mode();
+        self.check_value_depth(mode)?;
+        if !slice.is_empty() && mode != CheckMode::Skip && self.frames.len() >= 64 {
+            return Err(self.fail(DocError::Invalid("damaged design: nested too deeply".into())));
+        }
+        Ok(true)
+    }
+
+    fn finish(&mut self) -> serde_json::Result<()> {
         self.flush_number()
     }
 }
@@ -1592,5 +1624,57 @@ mod tests {
         let ok = from_str_bounded_typed::<Outer>(r#"{"id":1,"type":"ping","v":2}"#, 1 << 20).unwrap();
         assert_eq!(ok.id, 1);
         assert!(matches!(ok.inner, Inner::Ping { v: 2 }));
+    }
+
+    #[test]
+    fn check_typed_design_numbers_rejects_in_memory_nan_and_infinity() {
+        use std::sync::Arc;
+
+        let make_mesh_doc = |positions: Vec<f64>, color: Option<[f32; 3]>| {
+            let mut doc = crate::Document::new("non-finite check");
+            doc.add_feature(
+                crate::FeatureKind::MeshImport {
+                    file: "part.stl".into(),
+                    meshes: vec![crate::MeshData {
+                        name: "M".into(),
+                        positions: Arc::from(positions),
+                        triangles: Arc::from([0, 1, 2]),
+                        corner_normals: Arc::default(),
+                        fan_diagonals: Arc::default(),
+                        color,
+                    }],
+                },
+                None,
+            )
+            .unwrap();
+            doc
+        };
+
+        // Valid finite mesh passes.
+        let valid = make_mesh_doc(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], Some([0.5, 0.5, 0.5]));
+        check_typed_design_numbers(&valid).unwrap();
+
+        // Non-finite `f64` inside batched `MeshData::positions` is refused.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, MAX_REAL * 2.0] {
+            let doc = make_mesh_doc(vec![0.0, bad, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], None);
+            let err = check_typed_design_numbers(&doc).unwrap_err();
+            assert!(err.to_string().contains("out of range"), "positions={bad}: {err}");
+        }
+
+        // Non-finite `f32` inside `MeshData::color` is refused.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let doc = make_mesh_doc(vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], Some([bad, 0.0, 0.0]));
+            let err = check_typed_design_numbers(&doc).unwrap_err();
+            assert!(err.to_string().contains("out of range"), "color={bad}: {err}");
+        }
+
+        // Non-finite scalar `f64` in an occurrence transform is refused too.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, MAX_REAL * 2.0] {
+            let mut doc = crate::Document::new("scalar non-finite");
+            let _ = doc.add_component(Some("Part"), 0).unwrap();
+            doc.occurrences[0].transform[0][3] = bad;
+            let err = check_typed_design_numbers(&doc).unwrap_err();
+            assert!(err.to_string().contains("out of range"), "transform={bad}: {err}");
+        }
     }
 }

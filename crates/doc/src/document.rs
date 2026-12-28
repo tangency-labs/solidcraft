@@ -5875,17 +5875,19 @@ fn fair_keep_edges() -> bool {
 pub struct MeshData {
     pub name: String,
     /// x, y, z per vertex.
+    #[serde(serialize_with = "solidcraft_geom::json_ser::serialize_f64_slice")]
     pub positions: std::sync::Arc<[f64]>,
     /// Three vertex indices per triangle.
+    #[serde(serialize_with = "solidcraft_geom::json_ser::serialize_u32_slice")]
     pub triangles: std::sync::Arc<[u32]>,
     /// Unit shading normals, x/y/z for each triangle corner. Empty means flat shading.
     /// Independent of the welded positions and the geometric boundary certificate.
-    #[serde(default, skip_serializing_if = "<[f64]>::is_empty")]
+    #[serde(default, skip_serializing_if = "<[f64]>::is_empty", serialize_with = "solidcraft_geom::json_ser::serialize_f64_slice")]
     pub corner_normals: std::sync::Arc<[f64]>,
     /// Two vertex indices per fan diagonal: a side a polygon fan split added inside a face
     /// (an OBJ's `f` with more than three corners), which the viewport does not draw as an
     /// edge. Empty when the source had none; older designs have none and draw as they did.
-    #[serde(default, skip_serializing_if = "<[u32]>::is_empty")]
+    #[serde(default, skip_serializing_if = "<[u32]>::is_empty", serialize_with = "solidcraft_geom::json_ser::serialize_u32_slice")]
     pub fan_diagonals: std::sync::Arc<[u32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[f32; 3]>,
