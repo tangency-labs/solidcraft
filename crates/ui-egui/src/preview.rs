@@ -234,6 +234,10 @@ pub struct Built {
     pub plugin_view: Option<Value>,
     /// An Align's move of its bodies in the world: the preview eases them there (#21331).
     pub align_motion: Option<solidcraft_engine::doc::Mat>,
+    /// The box of each body the ground shadow lies under in place of the `replaced` ones
+    /// (#40987): the bodies the preview draws, not its ghosts. `None`: the preview doesn't say
+    /// (a tool shown alone), and the design's bodies keep their shadows.
+    pub casts: Option<Vec<Aabb3>>,
     /// The members of a previewed Frame Member (`dialogs_frame::centrelines`).
     pub centrelines: Vec<crate::dialogs_frame::Centreline>,
     /// The cable routes of the solved pose; `None` leaves the model's own lines in view.
@@ -436,6 +440,8 @@ pub struct PreviewState {
     plugin_inputs: Option<(u64, f64)>,
     /// Bodies the preview stands in for (hidden in the model scene).
     pub replaced: Vec<String>,
+    /// [`Built::casts`] of the preview shown.
+    pub(crate) casts: Option<Vec<Aabb3>>,
     /// What hovering one of them outlines (see [`Built::outlines`]).
     pub outlines: Vec<(String, Arc<Mesh>)>,
     /// The preview scene for the GPU and its key (changes whenever the scene does).
@@ -595,6 +601,12 @@ impl PreviewState {
         Some(self.error.as_deref().map_or(Ok(()), Err))
     }
 
+    /// The boxes the ground shadow lies under in place of the replaced bodies ([`Built::casts`]);
+    /// `None` where the design's bodies keep their shadows, as before a rolled-back feature.
+    pub(crate) fn shadow_casts(&self) -> Option<&[Aabb3]> {
+        self.casts.as_deref().filter(|_| self.active && !self.rolled_back)
+    }
+
     pub fn effective_replaced(&self) -> &[String] {
         if self.rolled_back { &[] } else { &self.replaced }
     }
@@ -705,6 +717,7 @@ impl PreviewState {
         self.plates.clear();
         self.members.clear();
         self.row_boxes.clear();
+        self.casts = None;
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -874,6 +887,7 @@ impl PreviewState {
                 self.routes = b.routes;
                 self.sketches = b.sketches;
                 self.replaced = b.replaced;
+                self.casts = b.casts;
                 self.outlines = b.outlines;
                 self.bounds = b.bounds;
                 self.plugin_view = b.plugin_view;
@@ -2247,6 +2261,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        casts: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -2351,6 +2366,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        casts: None,
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -2504,6 +2520,8 @@ fn ghost_kept(b: &mut Built, before: &ModelState, after: &ModelState, name: &str
     // Hovered, the ghost is outlined by its own shape.
     b.outlines.push((name.to_string(), m.clone()));
     b.replaced.push(name.to_string());
+    // It is still there, so its shadow is too.
+    b.casts.get_or_insert_default().push(m.bounds());
 }
 
 fn same(a: &Mesh, b: &Mesh) -> bool {
@@ -2611,6 +2629,7 @@ fn build_scene(
     // chamfer, as they are), never with a ghost of the old shape.
     let mut shrunk = Vec::new();
     let mut changed = std::collections::HashSet::new();
+    let mut casts = Vec::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
     let mut directions = Vec::new();
@@ -2663,6 +2682,7 @@ fn build_scene(
         // shows its tools instead, as ghosts that bodies in front of them hide.
         // Not for a body only resized (Scale): smaller is not cut material, and the tint would
         // colour the whole result.
+        casts.push(am.bounds());
         let lost = !moved && combine.is_none() && old.as_ref().is_some_and(|bm| am.measure().volume < bm.measure().volume - 1e-6);
         if lost {
             shrunk.push(a.name.clone());
@@ -2841,6 +2861,9 @@ fn build_scene(
         if gone || kept_cutter {
             replaced.push(b.name.clone());
         }
+        if kept_cutter {
+            casts.push(b.mesh().bounds());
+        }
     }
     let sketches = after.sketches.iter().filter_map(|sketch| sketch_changes(before.sketch(sketch.feature), sketch)).collect();
     Built {
@@ -2872,6 +2895,7 @@ fn build_scene(
         joints: Vec::new(),
         plugin_view: None,
         align_motion: None,
+        casts: Some(casts),
         centrelines: Vec::new(),
         routes: None,
         evaluated: None,
@@ -3619,6 +3643,7 @@ mod tests {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            casts: None,
             centrelines: Vec::new(),
             routes: None,
             evaluated: None,

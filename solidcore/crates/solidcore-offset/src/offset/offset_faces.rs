@@ -202,14 +202,18 @@ use crate::topology::proto_topology::p1::CopyBrepMap;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
 mod cut_rounds;
+mod edge_rests;
 mod holes;
 pub mod lumps;
 mod pockets;
 mod slide;
+mod split_rounds;
 mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
+pub use edge_rests::{may_rest_on_edges, rounds_left_on_edges};
 pub use slide::slide_out_with_fillets;
+pub use through_holes::close_openings;
 
 const OP: &str = "offset::offset_faces";
 
@@ -7120,6 +7124,11 @@ impl OffsetFacesExecutive {
         let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
+        // (tangency-labs/solidcraft#41440) a corner that a hole cuts through is none of `blends`: with
+        // the boss's foot off, the side would move and leave it behind
+        if split_rounds::any_split_round(k, b, faces, tol)? {
+            return self.stand_by(first, refusal, reason, followed);
+        }
         let own = blends.len();
         let over: Vec<FaceId> = blends.iter().filter_map(|x| x.blend).collect();
         let second = match self.with_rounds_at_their_ends(k, b, &mut blends, 0, faces, tol, &over) {
