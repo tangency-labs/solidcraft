@@ -128,7 +128,7 @@ impl Presentation {
         let to = super::reference_height(app, d, ObjectEnd::To, &plane, base);
         let to2 = stop_height(app, d, &plane, base);
         let (reversed, symmetric) = match &d.kind {
-            Kind::Extrude { direction, all, .. } if !*all || to.is_some() => {
+            Kind::Extrude { direction, all, .. } if !*all || to.is_some() || *direction < 2 => {
                 (matches!(*direction, 1 | crate::dialogs::TWO_SIDES_REVERSED), *direction == 2)
             }
             Kind::Surface(crate::dialogs_surface::Surf::Extrude { direction, .. }) => (*direction == 2, *direction == 1),
@@ -154,7 +154,13 @@ impl Presentation {
         let mut turns = Vec::new();
         let first = if to.is_some() { Slot::ToOffset } else { Slot::Distance };
         let primary = SpanMap::new(scale, baseline)?;
-        let length = first.value(d, app).ok().and_then(|l| primary.endpoint(l));
+        // Through All keeps its existing distance arrow. Only use its signed
+        // reach to project and limit the taper, never as an editable Distance.
+        let length = if to.is_none() && matches!(d.kind, Kind::Extrude { all: true, .. }) {
+            super::through_all_span(app, d, base, Some(normal))
+        } else {
+            first.value(d, app).ok().and_then(|l| primary.endpoint(l))
+        };
         let length2 = Slot::Distance2.value(d, app).ok();
         let both = matches!(&d.kind, Kind::Extrude { direction, .. } if crate::dialogs::two_sided(*direction));
         let linked = matches!(&d.kind, Kind::Extrude { taper2, .. } if taper2.trim().is_empty());

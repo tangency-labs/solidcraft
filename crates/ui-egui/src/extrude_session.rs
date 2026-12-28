@@ -123,28 +123,16 @@ pub(crate) fn invalid(app: &SolveApp) -> bool {
 
 /// Existing fields and command builders own mode-specific semantics. Do not
 /// materialize the second taper while it still follows the first.
-fn write(
-    app: &SolveApp,
-    d: &mut Dialog,
-    field: &NodeId,
-    value: &ValueData,
-    step: Option<f64>,
-    spatial: bool,
-    authored: Option<&str>,
-) -> Result<(), String> {
+fn write(app: &SolveApp, d: &mut Dialog, field: &NodeId, value: &ValueData, step: Option<f64>, authored: Option<&str>) -> Result<(), String> {
     let slot = Slot::from_field(field).ok_or("unknown Extrude driver")?;
     if slot.field(matches!(d.kind, Kind::Surface(_)))? != *field {
         return Err("wrong Extrude field".into());
     }
     let text = match (slot, value) {
         (Slot::Taper | Slot::Taper2, ValueData::Angle(radians)) if radians.to_degrees().is_finite() => {
-            let degrees = radians.to_degrees();
-            if spatial {
-                let text = format!("{degrees:.1}");
-                format!("{}°", text.trim_end_matches('0').trim_end_matches('.'))
-            } else {
-                format!("{degrees}°")
-            }
+            // Preserve the resolved angle when serializing it. A drag stop
+            // can be between the displayed tenths of a degree.
+            format!("{}°", radians.to_degrees())
         }
         (Slot::Taper | Slot::Taper2, _) => return Err("expected taper angle".into()),
         (_, ValueData::Length(mm)) => match step {
@@ -215,10 +203,9 @@ fn drain(app: &mut SolveApp, step: Option<f64>, authored: Option<&str>) -> Resul
     let batch = app.extrude_session.queue.drain();
     transaction.edit.with_draft(&mut dialog, |edit| {
         for post in batch {
-            let spatial = matches!(post.intent.act, Act::Canvas(_));
             let outcome = edit.handle(post.host, post.intent, |draft, writes| {
                 let [(field, value)] = writes else { return Err("expected a single Extrude field".into()) };
-                write(app, draft.as_mut().ok_or("missing Extrude dialog")?, field, value, step, spatial, authored)
+                write(app, draft.as_mut().ok_or("missing Extrude dialog")?, field, value, step, authored)
             });
             if let Err(rejection) = outcome {
                 result = Err(match rejection {

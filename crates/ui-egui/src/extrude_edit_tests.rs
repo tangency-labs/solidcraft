@@ -1756,6 +1756,52 @@ fn let_go(h: &mut Harness) {
     h.frames(2);
 }
 
+// The shared viewport presenter (#34576) owns unavailable arrow samples and release.
+#[test]
+fn shared_extrude_arrow_perspective_resumes_and_commits_after_unavailable_samples() {
+    use cad_values::Vec3;
+
+    for release_past_vanishing in [false, true] {
+        let mut h = make(json!({"distance":"12 mm"}));
+        open(&mut h);
+        let (base, Some(axis)) = crate::canvas::anchor(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() else { panic!("missing Extrude axis") };
+        let mut camera = h.app.cam.looking_from(Vec3::new(0., -1., 3.));
+        camera.target = base;
+        camera.distance = 45.;
+        camera.fov = 1.4;
+        h.app.cam = camera;
+        h.frames(2);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let center = proj.to_screen(base).unwrap();
+        let (eye, _) = proj.ray(center);
+        let vanishing = proj.to_screen(eye - axis * 100.).unwrap();
+        let invalid = vanishing + (vanishing - center);
+        assert!(proj.rect.contains(invalid));
+
+        let destination: [f64; 3] = (base + axis * 24.).into();
+        hold_arrow_at(&mut h, json!({"world": destination}));
+        let live = dialog_distance(&h);
+        assert_ne!(live, 12.);
+        let move_pointer = |h: &mut Harness, p| {
+            h.app.synthetic.push(egui::Event::PointerMoved(p));
+            h.frame();
+        };
+        move_pointer(&mut h, invalid);
+        assert_eq!(dialog_distance(&h), live);
+        assert!(!crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
+        move_pointer(&mut h, proj.to_screen(base + axis * 30.).unwrap());
+        let resumed = dialog_distance(&h);
+        assert!(resumed > live);
+        if release_past_vanishing {
+            move_pointer(&mut h, invalid);
+            assert_eq!(dialog_distance(&h), resumed);
+        }
+        let_go(&mut h);
+        assert_eq!(dialog_distance(&h), resumed);
+        assert!(crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
+    }
+}
+
 /// Extrude Cut depth stops at the far face (#2398): dragged near the block's underside, the
 /// cut's arrow takes its exact depth (not a round step) and outlines that face; OK cuts through.
 #[test]
@@ -3833,4 +3879,67 @@ fn an_unchanged_edit_keeps_the_default_profile_rule() {
     d.take_box(&h.app.session, vec![plate], false);
     let commands = crate::dialogs::apply_commands(&h.app, &d).unwrap();
     assert!(commands[0].1["params"]["profiles"].is_array(), "{:?}", commands[0]);
+}
+
+#[test]
+fn shared_extrude_through_all_keeps_taper_without_a_distance_driver() {
+    use crate::extrude_fields::Slot;
+    let mut h = build_cut(json!({"through_all":true, "distance":"10 mm"}));
+    open(&mut h);
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(Slot::Distance.source(dialog).is_none());
+    assert!(crate::scenario::handle_at("arrow").is_some());
+    assert!(crate::scenario::handle_at("taper").is_some());
+    assert!(distance_and_all(&h).1);
+}
+
+#[test]
+fn shared_extrude_out_of_range_taper_keeps_a_recovery_grip() {
+    use crate::{extrude_fields::Slot, extrude_session as edit};
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    for radius in [10, 6] {
+        h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":radius})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"Base","profiles":[{"point":[8,0]}],"distance":"10 mm","name":"Depth"})).unwrap();
+    h.frames(4);
+    open(&mut h);
+    let crate::dialogs::Kind::Extrude { taper, taper_present, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *taper = "45 deg".into();
+    *taper_present = true;
+    h.frames(3);
+    assert!(crate::scenario::handle_at("taper").is_some());
+    assert_eq!(Slot::Taper.source(h.app.dialog.as_ref().unwrap()), Some("45 deg"));
+    let history = h.app.session.undo.len();
+    drag_taper(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    let (lo, hi) = crate::canvas::taper_limits((2., 6.), 10.);
+    let accepted = Slot::Taper.value(d, &h.app).unwrap().to_degrees();
+    assert!(accepted >= lo - 1e-10 && accepted <= hi + 1e-10, "{accepted}");
+    assert!(edit::can_apply(&h.app, d));
+    assert_eq!(h.app.session.undo.len(), history);
+}
+
+#[test]
+fn shared_extrude_linked_recovery_angle_matches_its_driver() {
+    use crate::extrude_fields::{Slot, datum, declare_with_limits};
+    use crate::ui_intent::{NodeKind, ValueData};
+    let mut h = make(json!({"distance":"12 mm","distance2":"3 mm"}));
+    open(&mut h);
+    let crate::dialogs::Kind::Extrude { taper, taper2, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *taper = "45 deg".into();
+    taper2.clear();
+    let d = h.app.dialog.as_ref().unwrap();
+    let node =
+        declare_with_limits(&h.app, d, 17, |slot| (slot == Slot::Taper).then(|| (datum([0.; 3]).unwrap(), [0., 0., 1.], Some((-0.3, 0.3))))).unwrap();
+    let NodeKind::Canvas { fallback, .. } = node.kind else { panic!() };
+    let NodeKind::Group { children, .. } = fallback.kind else { panic!() };
+    assert_eq!(children.len(), 2);
+    for child in children {
+        let NodeKind::Value(field) = child.kind else { panic!() };
+        assert_eq!(field.value, ValueData::Angle(0.3));
+    }
+    assert_eq!(Slot::Taper.source(d), Some("45 deg"));
+    assert_eq!(Slot::Taper2.source(d), Some(""));
 }
