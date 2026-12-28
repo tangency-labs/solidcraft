@@ -171,27 +171,39 @@ fn project<'a>(
     let mut bindings: Vec<Binding> = Vec::new();
     let mut operations = Vec::new();
     let mut children = Vec::new();
+    let mut projected_taper = None;
     for slot in Slot::ALL {
-        let Some((raw, value)) = source(slot) else { continue };
+        let Some((raw, mut value)) = source(slot) else { continue };
         let field = slot.field(surface)?;
         let angle = matches!(slot, Slot::Taper | Slot::Taper2);
         let mut binding = if angle { Binding::angle(field.clone()) } else { Binding::length(field.clone()) };
         let linked = slot == Slot::Taper2 && raw.trim().is_empty();
         let (route, availability) = if linked {
             let driver = Slot::Taper.field(false)?;
-            if !bindings.iter().any(|b| b.field == driver) {
-                continue;
-            }
+            let Some(recovery) = projected_taper else { continue };
+            value = recovery;
             binding.authority = Authority::Linked { driver };
             (Route::Derived(field.clone()), Availability::Disabled(Text::User(solidcraft_ui_text::tr_by_id("ui.extrude_inherited_taper").to_owned())))
         } else {
             let Some((datum, axis, limits)) = geometry(slot) else { continue };
             if let Some((min, max)) = limits {
+                if !min.is_finite() || !max.is_finite() || min > max {
+                    continue;
+                }
                 binding.min = Some(min);
                 binding.max = Some(max);
+                // Keep the grip at the nearest reachable stop so an
+                // out-of-range taper can be dragged back. Only the
+                // projection changes. The dialog still owns the formula.
+                if angle && value.is_finite() {
+                    value = value.clamp(min, max);
+                }
             }
             if !binding.accepts(value) {
                 continue;
+            }
+            if slot == Slot::Taper {
+                projected_taper = Some(value);
             }
             let motion = if angle {
                 Motion::Turn { angle: field.clone(), axis, domain: TurnDomain::Sweep }
