@@ -9032,7 +9032,8 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                     continue;
                 };
                 // a face a round rolled off is taken whole beside its edge: another round's rail
-                // on it beside the edge's interior is inside its band
+                // on it beside the edge's interior is inside its band, unless it lies behind the
+                // edge, where the face goes on past the other side of a window or a slot
                 for &face in rolled_off.get(b).map_or(&[][..], Vec::as_slice) {
                     for (face_a, curve_a, kept_a) in rails_a.iter().filter(|(fa, _, _)| *fa == face)
                     {
@@ -9053,7 +9054,16 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                             if (e - *q0).length() <= tol || (e - *q1).length() <= tol {
                                 continue;
                             }
-                            if !sample_off_face(k, self.target, *face_a, p)? {
+                            if !sample_off_face(k, self.target, *face_a, p)?
+                                && on_faces_side(
+                                    k,
+                                    self.target,
+                                    (edge_b, *face_a),
+                                    on.parameter,
+                                    p - e,
+                                    tol,
+                                )?
+                            {
                                 return Ok(false);
                             }
                         }
@@ -10051,6 +10061,48 @@ fn sample_off_face(
         crate::query::face::p1::Point3dClassifyOptions::default(),
     )?;
     Ok(on.point_class() == PointClassType::Unknown)
+}
+
+/// Whether a point of `face`, `offset` from the point at `parameter` of `edge` that is the
+/// edge's nearest to it, may lie on the side of the edge that the face lies on there: no only
+/// where it is behind the edge by more than `tol`. Yes wherever that is not told: on a face that
+/// is not a plane, and at an edge with the face on both of its sides.
+///
+/// # Errors
+/// Those of the topology queries and of the edge use's binormal.
+fn on_faces_side(
+    k: &Kernel,
+    target: &mut Brep,
+    (edge, face): (EdgeId, FaceId),
+    parameter: f64,
+    offset: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::topology::edgeuse::{p1 as eu, p3};
+    let planar = crate::topology::face::p2::surface(target, face)?
+        .is_some_and(|s| matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_)));
+    if !planar {
+        return Ok(true);
+    }
+    let mut own = None;
+    for u in crate::topology::edge::edgeuses(target, edge, None, None)? {
+        if eu::face(target, u)? != Some(face) {
+            continue;
+        }
+        let faceuse = eu::faceuse(target, u)?;
+        match own {
+            None => own = Some((u, faceuse)),
+            // the face's other use has the same side
+            Some((_, first)) if first != faceuse => {}
+            Some(_) => return Ok(true),
+        }
+    }
+    let Some((u, _)) = own else {
+        return Ok(true);
+    };
+    let options = p3::BinormalOptions::default();
+    let into = p3::evaluate_binormal(k, target, u, parameter, true, &options)?.binormal;
+    Ok(offset.dot(into) >= -tol)
 }
 
 /// The box of a curve's control polygon when that holds the whole curve for certain: a
