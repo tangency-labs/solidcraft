@@ -997,7 +997,6 @@ mod tests {
         }
     }
 
-    /// New autosaves are written as `<id>.sc`.
     /// The Assistant's working folder comes with every message of the chat, and the bridge gives it
     /// back resolved: it is the app's own either way, and only what a person named is named.
     #[test]
@@ -1023,6 +1022,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// New autosaves are written as `<id>.sc`.
     #[test]
     fn autosaves_are_written_as_sc() {
         let d = dir("sc-ext");
