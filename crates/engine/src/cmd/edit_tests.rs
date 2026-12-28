@@ -7123,6 +7123,171 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
     }
 }
 
+/// A design gone back to has its own file again, not the one of the design opened since: a save
+/// wrote it over that design's file (#42257).
+#[test]
+fn a_design_gone_back_to_saves_to_its_own_file() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-checkpoint-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let boxed =
+        |s: &mut Session, name: &str| run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+    let bodies = |s: &Session| s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let on_disk = |name: &str| {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": file(name)}));
+        bodies(&s)
+    };
+    // A design saved elsewhere, with work an earlier run left to recover.
+    let recovery = dir.join("recovery");
+    let mut lost = Session::default();
+    boxed(&mut lost, "C");
+    run(&mut lost, "file.save_as", json!({"path": file("recovered.sc")}));
+    boxed(&mut lost, "C unsaved");
+    let mut saver = crate::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+    assert!(saver.save(&lost).unwrap());
+    drop(saver);
+    let entry = crate::recovery::orphans(&recovery).pop().unwrap().id;
+
+    for (case, other) in [("new", "new.sc"), ("open", "other.sc"), ("recover", "recovered.sc")] {
+        let mut s = Session::default();
+        boxed(&mut s, "A");
+        run(&mut s, "file.save_as", json!({"path": file("a.sc")}));
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        // The same design saved elsewhere after the checkpoint: that is its file from then on.
+        run(&mut s, "file.save_as", json!({"path": file("a2.sc")}));
+        let as_saved = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        match case {
+            "new" => {
+                run(&mut s, "file.new", json!({}));
+                boxed(&mut s, "B");
+                run(&mut s, "file.save_as", json!({"path": file(other)}));
+            }
+            "open" => {
+                std::fs::copy(file("new.sc"), file(other)).unwrap();
+                run(&mut s, "doc.open", json!({"path": file(other), "read_only": true}));
+            }
+            _ => drop(run(&mut s, "doc.recover", json!({"dir": recovery, "id": entry}))),
+        }
+        let held = on_disk(other);
+        let before = bodies(&s);
+        // Both ways between the two designs: each keeps its own file.
+        let there = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": as_saved, "keep": true}));
+        assert_eq!((s.path.clone(), s.read_only, s.is_dirty()), (Some(file("a2.sc")), false, false), "{case}");
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": there, "keep": true}));
+        assert_eq!((bodies(&s), s.path.clone(), s.read_only), (before, Some(file(other)), case == "open"), "{case}");
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+        assert_eq!(bodies(&s), ["A"], "{case}");
+        boxed(&mut s, "A later");
+        assert!(s.is_dirty(), "{case}");
+        run(&mut s, "file.save", json!({}));
+        assert_eq!(on_disk(other), held, "{case}: the other design's file is as it was");
+        assert_eq!(on_disk("a2.sc"), ["A", "A later"], "{case}");
+        assert_eq!(on_disk("a.sc"), ["A"], "{case}");
+    }
+
+    // The same design, never left: the file it was saved to after the checkpoint stays its file.
+    let mut s = Session::default();
+    boxed(&mut s, "A");
+    run(&mut s, "file.save_as", json!({"path": file("a.sc")}));
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    run(&mut s, "file.save_as", json!({"path": file("a2.sc")}));
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint, "keep": true}));
+    assert_eq!(s.path, Some(file("a2.sc")));
+    // Reverted, changed and saved since: it still saves to its file without a warning about it.
+    run(&mut s, "file.revert_saved", json!({}));
+    boxed(&mut s, "A more");
+    run(&mut s, "file.save", json!({}));
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert!(s.is_dirty(), "its file holds the box made since");
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(on_disk("a2.sc"), ["A"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Cancelled, going back to a checkpoint of another design changes nothing: the design that is
+/// open keeps its file, its unsaved work and its undo steps, and the checkpoint can still be used.
+/// It had the other design's file and steps, so a save wrote over that file (#42257).
+#[test]
+fn a_cancelled_way_back_leaves_the_open_design_its_file() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-cancelled-restore-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str| dir.join(name).to_string_lossy().to_string();
+    let boxed =
+        |s: &mut Session, name: &str| run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+    let on_disk = |name: &str| {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": file(name)}));
+        s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>()
+    };
+    for keep in [true, false] {
+        let mut s = Session::default();
+        boxed(&mut s, "A");
+        run(&mut s, "file.save_as", json!({"path": file("a.sc"), "linked_bodies": false}));
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        let back = json!({"checkpoint": checkpoint, "keep": keep});
+        run(&mut s, "file.new", json!({}));
+        boxed(&mut s, "B");
+        run(&mut s, "file.save_as", json!({"path": file("b.sc")}));
+        boxed(&mut s, "B unsaved");
+        let before = (s.document_id.clone(), s.doc.clone(), s.undo.len(), s.redo.len());
+
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let r = solidcraft_doc::progress::watch(progress, || s.execute("edit.restore_checkpoint", &back));
+        assert!(matches!(r, Err(EngineError::Cancelled(_))), "{r:?}");
+        assert_eq!((s.document_id.clone(), s.doc.clone(), s.undo.len(), s.redo.len()), before, "keep {keep}");
+        assert_eq!((s.path.clone(), s.linked_bodies, s.is_dirty()), (Some(file("b.sc")), true, true), "keep {keep}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(*s.doc == *s.saved, "keep {keep}: undo takes back this design's last box");
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "file.save", json!({}));
+        assert_eq!((on_disk("a.sc"), on_disk("b.sc")), (vec!["A".into()], vec!["B".into(), "B unsaved".into()]), "keep {keep}");
+
+        run(&mut s, "edit.restore_checkpoint", back);
+        assert_eq!((s.path.clone(), s.linked_bodies), (Some(file("a.sc")), false), "keep {keep}: as it was last saved");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// So does its open Form or mode, and it gets none of the other design's.
+#[test]
+fn a_cancelled_way_back_leaves_the_open_design_its_form_and_mode() {
+    let boxed =
+        |s: &mut Session, name: &str| run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new", "body_name": name}));
+    let mut wrong = Vec::new();
+    for (opens, in_b) in [("form.prototype.create", true), ("form.prototype.create", false), ("assemble.begin", true), ("assemble.begin", false)] {
+        let mut s = Session::default();
+        boxed(&mut s, "A");
+        if !in_b {
+            run(&mut s, opens, json!({}));
+        }
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+        run(&mut s, "file.new", json!({}));
+        boxed(&mut s, "B");
+        if in_b {
+            run(&mut s, opens, json!({}));
+        }
+        let open = |s: &Session| (s.form_replay_revision(), s.mode.as_ref().map(|m| m.document_id.clone()), s.model.state().bodies.len());
+        let before = open(&s);
+        assert_eq!(before.0.is_some() || before.1.is_some(), in_b, "{opens}");
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let back = json!({"checkpoint": checkpoint});
+        let r = solidcraft_doc::progress::watch(progress, || s.execute("edit.restore_checkpoint", &back));
+        assert!(matches!(r, Err(EngineError::Cancelled(_))), "{r:?}");
+        if open(&s) != before {
+            wrong.push(format!("{opens}, open in B: {in_b}: {:?} instead of {before:?}", open(&s)));
+        }
+        run(&mut s, "edit.restore_checkpoint", back);
+        assert_eq!(s.form_replay_revision().is_some() || s.mode.is_some(), !in_b, "{opens}: A as it was at the checkpoint");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn redefining_a_ruled_surface_keeps_the_handles_of_its_far_edge() {
     // A sheet lofted straight between two curves, its left side the line from (0, 0, 0) to
