@@ -290,7 +290,9 @@ pub enum ExtendNote {
     /// it, as designs saved before square sides were built still build.
     SquareSidesNotBuilt {
         /// Where square sides are not built yet: "on a curved surface", "on a sheet of several
-        /// faces", "for two picked edges that meet at a corner".
+        /// faces", "for two picked edges that meet at a corner", or "here (…)" with solidcore's
+        /// reason where a side would run over the sheet's own edges (a corner of more than 270°,
+        /// an extension into another part of the sheet).
         why: String,
     },
 }

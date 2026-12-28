@@ -428,8 +428,10 @@ fn square_sides_not_built(record: &brep::Brep, picked: &[(usize, usize)]) -> Opt
 /// added from each of its ends square to it ([`solidcore_ops::extend::extend_sheet_square`]).
 /// The edges are grown one after another; only the picked edge moves, so each later one is
 /// still the edge it was ([`square_sides_not_built`] keeps picked edges apart). The history is
-/// over `[body]`.
-fn square_sided(body: &Body, picked: &[(usize, usize)], distance: f64) -> Result<Body> {
+/// over `[body]`. Where solidcore does not build the sides square to an edge (its `Unsupported`:
+/// a corner of more than 270°, an extension that runs into another part of the sheet), the
+/// reason and the edge's middle come back in place of the body, for the caller to choose.
+fn square_sided(body: &Body, picked: &[(usize, usize)], distance: f64) -> Result<std::result::Result<Body, (&'static str, Vec3)>> {
     let counts = crate::record::counts(&[body]);
     let mut edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect();
     edges.dedup();
@@ -452,13 +454,16 @@ fn square_sided(body: &Body, picked: &[(usize, usize)], distance: f64) -> Result
         };
         let form = out.ops_body_result("extend", || KernelError::Invalid("a mesh body can't be extended".into()))?;
         let (ops, order) = &*form;
-        let (made, edit) =
-            solidcore_ops::extend::extend_sheet_square(ops, order, edge, distance).map_err(|e| square_refused(e, *middle, distance))?;
+        let (made, edit) = match solidcore_ops::extend::extend_sheet_square(ops, order, edge, distance) {
+            Ok(made) => made,
+            Err(solidcore_ops::Error::Unsupported(why)) => return Ok(Err((why, *middle))),
+            Err(e) => return Err(square_refused(e, *middle, distance)),
+        };
         let (rec, _) = made.to_record().map_err(|e| crate::body::ops_failure("extend", e))?;
         let step = crate::record::body_from_ops_edit(rec, edit, &BTreeSet::from([0]), &out)?;
         out = if n == 0 { step } else { crate::record::after(step, &out, &counts) };
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 /// solidcore-ops' refusal of a square-sided extension of the edge at `p` as the kernel's error;
@@ -637,14 +642,29 @@ fn continued(
         // one built long to be trimmed back to a target is measured at the middle, as before:
         // the target, not the length, sets where it ends
         let measure = if exact { Measure::AllAlong } else { Measure::ToTarget };
-        // a plane face's sides square to the edge (`neighbours: false`): the caller has checked
-        // the sheet ([`square_sides_not_built`]); the edges it moves are the picked ones
-        let (out, notes, past) = if neighbours {
+        let lengthened = || -> Attempted<(Body, Vec<ExtendNote>, BTreeSet<usize>)> {
             let (out, notes, moved) = one_face(body, &past_seams(body, at)?, distance, mode, measure, false)?;
             // the edges the extension moved, not `picked`: at a corner the two can name different ones
-            (out, notes, moved.unwrap_or_else(|| picked.iter().map(|(e, _)| *e).collect()))
+            Ok((out, notes, moved.unwrap_or_else(|| picked.iter().map(|(e, _)| *e).collect())))
+        };
+        // a plane face's sides square to the edge (`neighbours: false`): the caller has checked
+        // the sheet ([`square_sides_not_built`]); the edges it moves are the picked ones. Where
+        // solidcore does not build them square there (a corner of more than 270°, an extension
+        // into another part of the sheet), one extended by its own distance has its neighbours
+        // lengthened, and a note says why (#32057); one built long to be trimmed back to a target
+        // is refused, as it was
+        let (out, notes, past) = if neighbours {
+            lengthened()?
         } else {
-            (square_sided(body, picked, distance)?, Vec::new(), picked.iter().map(|(e, _)| *e).collect())
+            match square_sided(body, picked, distance)? {
+                Ok(out) => (out, Vec::new(), picked.iter().map(|(e, _)| *e).collect()),
+                Err((why, _)) if exact => {
+                    let (out, mut notes, past) = lengthened()?;
+                    notes.push(ExtendNote::SquareSidesNotBuilt { why: format!("here ({why})") });
+                    (out, notes, past)
+                }
+                Err((why, middle)) => return Err(square_refused(solidcore_ops::Error::Unsupported(why), middle, distance).into()),
+            }
         };
         return Ok((out, BTreeMap::from([(0, past)]), BTreeSet::new(), notes, Vec::new()));
     }
@@ -6568,6 +6588,76 @@ mod tests {
         let (apart, notes) = extend_surface_noted(&t, &[Vec3::new(10.0, 10.0, 0.0), Vec3::new(10.0, 0.0, 0.0)], &off).unwrap();
         assert!(rel(area(&apart), 210.0) < 1e-9, "{}", area(&apart));
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// #32057, inner corners of 270°: the edge's neighbour there runs along the side square to
+    /// it, so it is shortened, no side added, and nothing is said. The L (0, 0), (12, 0),
+    /// (12, 3.285), (3.879, 3.285), (3.879, 12), (0, 12), 12 · 12 − 8.121 · 8.715 = 73.225485 mm²,
+    /// its edge at y = 3.285 (8.121 long) extended 1: 73.225485 + 8.121 · 1 = 81.346485 mm², the
+    /// same with the neighbours lengthened. The step (0, 0), (100, 0), (100, 40), (50, 40),
+    /// (50, 80), (0, 80), 6000 mm², its edge at y = 40 extended 20: 6000 + 50 · 20 = 7000 mm². The
+    /// slot (0, 0), (30, 0), (30, 20), (20, 20), (20, 10), (10, 10), (10, 20), (0, 20), 500 mm²,
+    /// its floor extended 5 (both walls shortened): 500 + 10 · 5 = 550 mm². The edges stay as
+    /// many as before: 6, 6 and 8.
+    #[test]
+    fn sides_square_to_the_edge_shorten_a_neighbour_at_an_inner_corner() {
+        let cases: [(&[(f64, f64)], Vec3, f64, f64, f64, usize); 3] = [
+            (
+                &[(0.0, 0.0), (12.0, 0.0), (12.0, 3.285), (3.879, 3.285), (3.879, 12.0), (0.0, 12.0)],
+                Vec3::new(7.94, 3.285, 0.0),
+                1.0,
+                73.225485,
+                81.346485,
+                6,
+            ),
+            (
+                &[(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (50.0, 40.0), (50.0, 80.0), (0.0, 80.0)],
+                Vec3::new(75.0, 40.0, 0.0),
+                20.0,
+                6000.0,
+                7000.0,
+                6,
+            ),
+            (
+                &[(0.0, 0.0), (30.0, 0.0), (30.0, 20.0), (20.0, 20.0), (20.0, 10.0), (10.0, 10.0), (10.0, 20.0), (0.0, 20.0)],
+                Vec3::new(15.0, 10.0, 0.0),
+                5.0,
+                500.0,
+                550.0,
+                8,
+            ),
+        ];
+        for (corners, at, d, before, after, n) in cases {
+            let sheet = quad(corners, 1.0);
+            assert!(rel(area(&sheet), before) < 1e-12, "{}", area(&sheet));
+            let (out, notes) = extend_surface_noted(&sheet, &[at], &with(ExtendMode::Natural, ExtendLimit::Distance(d), false)).unwrap();
+            assert!(rel(area(&out), after) < 1e-9, "{before}: {}", area(&out));
+            assert_eq!(edges(&out), n, "{before}");
+            assert_eq!(out.face_count(), 1);
+            assert!(notes.is_empty(), "{before}: {notes:?}");
+        }
+        let l = quad(cases[0].0, 1.0);
+        let on = extend_surface(&l, &[cases[0].1], &natural(1.0)).unwrap();
+        assert!(rel(area(&on), 81.346485) < 1e-9, "{}", area(&on));
+    }
+
+    /// #32057, a corner of more than 270°: the sheet (0, 0), (100, 0), (100, 40), (50, 40),
+    /// (56, 80), (0, 80), 100 · 40 + (50 + 56) / 2 · 40 = 6120 mm², its edge at y = 40 extended
+    /// 20. The next edge leans from (50, 40) back over the edge, so a side square to it would lie
+    /// inside the sheet and the outline would cross itself: the neighbours are lengthened instead,
+    /// the same sheet as `neighbours: true`, and a note says why. Lengthened, the right side runs
+    /// up to (100, 60) and the moved edge ends on the leaning edge at x = 50 + 6 · 20 / 40 = 53:
+    /// 6120 + (50 + 47) / 2 · 20 = 7090 mm².
+    #[test]
+    fn sides_square_to_the_edge_over_a_leaning_neighbour_lengthen_and_say_so() {
+        let sheet = quad(&[(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (50.0, 40.0), (56.0, 80.0), (0.0, 80.0)], 1.0);
+        assert!(rel(area(&sheet), 6120.0) < 1e-12, "{}", area(&sheet));
+        let at = [Vec3::new(75.0, 40.0, 0.0)];
+        let (out, notes) = extend_surface_noted(&sheet, &at, &with(ExtendMode::Natural, ExtendLimit::Distance(20.0), false)).unwrap();
+        let on = extend_surface(&sheet, &at, &natural(20.0)).unwrap();
+        assert!(rel(area(&out), area(&on)) < 1e-12 && edges(&out) == edges(&on), "{} vs {}", area(&out), area(&on));
+        assert!(rel(area(&out), 7090.0) < 1e-9, "{}", area(&out));
+        assert!(matches!(notes.as_slice(), [ExtendNote::SquareSidesNotBuilt { why }] if why.starts_with("here (")), "{notes:?}");
     }
 
     /// Up to a target the long strip would fold before or reach only far out: the cylinder strip's

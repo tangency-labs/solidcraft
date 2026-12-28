@@ -375,7 +375,7 @@ fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCur
 /// the intersector, to a thousandth, can also meet them beside the corner. Two that do
 /// not adjoin cross where they come within the tolerance of each other ([`held`]).
 /// ([`super::curved`]'s own check counts any point but the corner.)
-fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
+pub(super) fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
     let n = curves.len();
     for (i, (a, new)) in curves.iter().enumerate() {
         if !new {
