@@ -12,7 +12,7 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
 use crate::bezier::{HPoint, SpaceBezier, split};
-use crate::close_points::groups_within;
+use crate::close_points::groups_within_or_stop;
 use crate::ellipse_distance::Cancelled;
 use crate::path::{PathSpan, rotate_about};
 use crate::profile::{Seg2Geom as _, bezier};
@@ -542,7 +542,8 @@ pub fn points_on_one_line(points: &[Vec3]) -> bool {
 /// outline, or to another curve, to count as on it. Give the points of a curve, and of the outline,
 /// closer to it than that: what lies between a curved side and its chords is outside.
 ///
-/// `cancelled` is asked before each curve is looked at, and for each whose neighbours are looked for.
+/// `cancelled` is asked before each curve is looked at, and before each end whose neighbours are
+/// looked for.
 ///
 /// # Errors
 /// [`Cancelled`] once `cancelled` says so.
@@ -921,15 +922,9 @@ fn joints(
             })
         })
         .collect();
-    // Asked at first, at each pair of ends that meet, and no more once it says so.
-    let stopped = std::cell::Cell::new(cancelled());
-    let at = groups_within(&ends, join, |_, _| {
-        stopped.set(stopped.get() || cancelled());
-        !stopped.get()
-    });
-    if stopped.get() {
-        return Err(Cancelled);
-    }
+    // Asked before each end, and the look for ends that meet is over once it says so.
+    let go_on = || if cancelled() { Err(Cancelled) } else { Ok(()) };
+    let at = groups_within_or_stop(&ends, join, |_, _| true, go_on)?;
     Ok(at.as_chunks::<2>().0.to_vec())
 }
 
