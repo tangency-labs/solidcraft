@@ -33,8 +33,8 @@ fn lid(s: &mut Session, when: &str) -> f64 {
 
 /// SolidCraft 0.71.0 saved `six-sided-patch-middle-knots-0.71.0.sc` from the design above. A patch
 /// over more than four sides cuts each side at its middle, here at the spline's own knot. Since then
-/// a cut within rounding of such a knot is made at the knot itself (the pending result version
-/// `make-patch-knots-beside-a-cut.txt`), so the patch is built again when the design opens.
+/// a cut within rounding of such a knot is made at the knot itself, so the patch is built again when
+/// the design opens.
 ///
 /// It must come out as it was saved, without a note, and follow an edit as a new design does.
 #[test]

@@ -107,7 +107,7 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     // One of its sides is now a curve the sketch no longer has.
     loops[0][0] = "gone".into();
     let state = h.app.session.world_state().unwrap();
-    let selection = ProfileSel::Curves { loops, sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
@@ -123,7 +123,7 @@ fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
     h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
-    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new() };
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
     let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sketch).unwrap();
     let mut refilled = profile_indices(ss, &selection);
@@ -166,9 +166,11 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         let curve = &state.sketch(path).unwrap().sketch.curves[0].id;
         let made = h.app.run(command, json!({"sketch":sketch,"profiles":[1,0],"distance":10,"path_sketch":path,"path":[curve]})).unwrap();
         let feature = made["feature"].as_u64().unwrap();
-        for selection in
-            [ProfileSel::Points { points }, ProfileSel::Curves { loops, sides: Vec::new() }, ProfileSel::Indices { indices: order.clone() }]
-        {
+        for selection in [
+            ProfileSel::Points { points },
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() },
+            ProfileSel::Indices { indices: order.clone() },
+        ] {
             let kind = &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind;
             match kind {
                 FeatureKind::Extrude { profiles, .. } | FeatureKind::Sweep { profiles, .. } => *profiles = selection,
@@ -550,13 +552,13 @@ fn boundary_recall_keeps_the_rows_but_not_the_curves_settings() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
     let mut boundary = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &mut boundary.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &mut boundary.kind else { panic!("boundary") };
     *continuity = Continuity::G2;
     *join = true;
     curves.push(CurveSetting { input: 0, body: "Sheet".into(), point: Vec3::new(5.0, 0.0, 0.0), continuity: None, strength: "2".into() });
     remember(&mut h.app, &boundary);
     let recalled = Dialog::for_command(&h.app, "surface.boundary").unwrap();
-    let Kind::Surface(Surf::Boundary { continuity, join, curves }) = &recalled.kind else { panic!("boundary") };
+    let Kind::Surface(Surf::Boundary { continuity, join, curves, .. }) = &recalled.kind else { panic!("boundary") };
     assert!(*continuity == Continuity::G2 && *join, "the rows come back");
     assert!(curves.is_empty(), "{curves:?}");
 }
@@ -976,6 +978,26 @@ fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
         );
         out.textures_delta.clear();
         h.output = out.platform_output;
+    }
+}
+
+#[test]
+fn extrude_help_keeps_the_full_label_and_explains_the_control() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.extrude");
+    if let Kind::Extrude { taper_present, .. } = &mut d.kind {
+        *taper_present = true;
+    }
+    draw_form(&mut h, &mut d, "solid.extrude");
+    let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+    for (label, help) in [
+        ("Extent Type", tr!("ui.extrude_extent_tip")),
+        ("Thin Extrude", tr!("ui.extrude_thin_tip")),
+        ("Reverse Direction", tr!("ui.extrude_reverse_tip")),
+        ("Taper Angle", tr!("ui.extrude_taper_tip")),
+    ] {
+        let expected = format!("{}\n{help}", solidcraft_ui_text::tr_label(label));
+        assert!(nodes.iter().any(|(_, node)| node.description() == Some(expected.as_str())), "{expected}");
     }
 }
 
@@ -1534,7 +1556,7 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *percentage = "12,5".into();
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":12.5}), "a decimal comma");
-    if let Kind::MeshReduce { mode, count, percentage } = &mut d.kind {
+    if let Kind::MeshReduce { mode, count, percentage, .. } = &mut d.kind {
         *percentage = "100".into();
         *count = "42".into();
         assert_eq!(*mode, 0);
@@ -1544,11 +1566,32 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
         *mode = 1;
     }
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42}));
+    // Replace source mesh is sent only when ticked.
+    if let Kind::MeshReduce { replace_source, .. } = &mut d.kind {
+        *replace_source = true;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42,"replace_source":true}));
     if let Kind::MeshReduce { count, .. } = &mut d.kind {
         *count = "0".into();
     }
     assert!(apply_commands(&h.app, &d).is_err());
 }
+
+/// Convert Mesh's Replace source mesh starts ticked, the command's default, and is sent only
+/// when unticked.
+#[test]
+fn mesh_convert_sends_replace_source_only_when_unticked() {
+    let h = Harness::new();
+    let mut d = Dialog::for_command(&h.app, "mesh.convert").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Mesh".into() }];
+    assert!(apply_commands(&h.app, &d).unwrap()[0].1.get("replace_source").is_none());
+    if let Kind::MeshConvert { replace_source, .. } = &mut d.kind {
+        assert!(*replace_source);
+        *replace_source = false;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["replace_source"], json!(false));
+}
+
 form_case!(axis_two_planes, "construct.axis.two_planes", []);
 form_case!(point_along_path, "construct.point.along_path", ["Position (0 to 1)"]);
 form_case!(angle_plane, "construct.plane.at_angle", ["Angle"]);
@@ -1718,7 +1761,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -1730,6 +1773,42 @@ fn a_new_rib_starts_with_extend_ends_off() {
         assert!(matches!(&d.kind, Kind::Rib { extend: false, .. }), "{command}");
     }
 }
+
+#[test]
+fn rib_root_fillet_reopens_with_its_radius_and_can_be_cleared() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[5, 10], [35, 10]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let made = h.app.run(command, json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "fillet": "1 mm"})).unwrap();
+        h.app.edit_feature(made["feature"].as_u64().unwrap());
+        h.frames(4);
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Rib { fillet, .. } = &mut d.kind else { panic!("a rib or web") };
+        assert_eq!(fillet, "1 mm");
+        fillet.clear();
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(commands.last().unwrap().1["params"].get("fillet").is_none());
+    }
+}
+
+/// A wall kept as a body of its own has no root on the part: the radius typed before is not sent.
+#[test]
+fn rib_root_fillet_is_left_out_for_a_new_body() {
+    let mut h = fixture();
+    let mut d = representative(&h, "solid.rib");
+    for (separate, sent) in [(false, Some("1 mm")), (true, None)] {
+        if let Kind::Rib { new_body, fillet, .. } = &mut d.kind {
+            (*new_body, *fillet) = (separate, "1 mm".into());
+        }
+        draw_form(&mut h, &mut d, "solid.rib");
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p.get("fillet").and_then(Value::as_str), sent);
+    }
+}
+
 #[test]
 fn rib_and_web_default_to_join_and_can_keep_a_new_body() {
     let h = Harness::new();
@@ -1753,7 +1832,40 @@ fn rib_and_web_send_the_new_body_option() {
     }
 }
 
-form_case!(web, "solid.web", ["Direction", "Thickness", "Depth"]);
+#[test]
+fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
+    for (command, growth) in [("solid.rib", json!([0, 3, -4])), ("solid.web", json!({"axis":"Slope"}))] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"name":"Slope","a":{"point":[0,0,10]},"b":{"point":[0,3,6]}})).unwrap();
+        h.app.run("sketch.create", json!({"name":"R","plane":"XY","offset":10})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let made =
+            h.app.run(command, json!({"sketch":"R","curves":["l1"],"direction":"custom","growth":growth,"thickness":2,"fillet":"0.5 mm"})).unwrap();
+        let mut d = for_feature(&h.app, made["feature"].as_u64().unwrap(), None).unwrap();
+        let params = |dialog: &Dialog| apply_commands(&h.app, dialog).unwrap()[0].1["params"].clone();
+        let after = params(&d);
+        assert_eq!(after["direction"], "custom");
+        assert_eq!(after["fillet"], "0.5 mm");
+        assert_eq!(preview_commands(&h.app, &d).unwrap()[0].1["params"]["growth"], after["growth"]);
+        if command == "solid.rib" {
+            assert_eq!(after["growth"], json!([0.0, 3.0, -4.0]));
+        } else {
+            assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Axis { name, .. }] if name == "Slope"));
+            assert_eq!(after["growth"]["type"], "axis");
+            clear_input(&mut d, 1);
+            assert!(apply_commands(&h.app, &d).is_err());
+        }
+        let Kind::Rib { direction, .. } = &mut d.kind else { panic!("rib dialog") };
+        *direction = 1;
+        let normal = params(&d);
+        assert_eq!(normal["direction"], "normal");
+        assert!(normal.get("growth").is_none());
+    }
+}
+
+form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,
@@ -2505,7 +2617,19 @@ form_case!(surface_ruled, "surface.ruled", ["Distance", "Type", "Corners"]);
 form_case!(surface_stitch, "surface.stitch", ["Tolerance"]);
 form_case!(surface_fair, "surface.fair", ["ui.fair_strength", "ui.fair_iterations", "Tolerance"]);
 form_case!(surface_match, "surface.match", ["Continuity"]);
-form_case!(surface_fillet, "surface.fillet", ["Type", "Radius", "ui.trim"]);
+/// Surface Fillet with no hold line picked: the type is chosen and the radius typed.
+#[test]
+fn surface_fillet() {
+    check_form_with("surface.fillet", &["Type", "Radius", "ui.trim"], &[], |d| d.inputs[2].items.clear());
+}
+/// Surface Fillet with a hold line picked: the line sets the radius, and its round is circular, so there
+/// is no Radius and no Type row.
+#[test]
+fn surface_fillet_with_a_hold_line() {
+    check_form_with("surface.fillet", &["ui.trim"], &["Type", "Radius"], |d| {
+        assert!(!d.inputs[2].items.is_empty(), "the representative fills the hold line")
+    });
+}
 form_case!(surface_chamfer, "surface.chamfer", ["Chamfer Type", "Distance", "ui.trim"]);
 /// Surface Chamfer asks which surface is the reference only where its two sizes differ (#32436).
 #[test]
@@ -3063,6 +3187,32 @@ fn surface_extend_editor_from_the_root_keeps_its_picks_on_a_moved_sheet() {
             h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{target}: {name} {sent}: {e:?}"));
         }
         assert_eq!(shown(&mut h), before, "{target}: OK without a change moved the extension");
+    }
+}
+
+/// The window filled its Edges with the point picked before a parameter raised the sheet (#38231),
+/// which lay on no edge or on another one. It shows the edge the extension follows, so OK without
+/// a change leaves the sheet as it was.
+#[test]
+fn surface_extend_editor_keeps_the_edge_a_parameter_moved() {
+    for rise in ["8 mm", "10 mm", "20 mm"] {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name": "z0", "expression": "0 mm"})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": "z0", "name": "S"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 20, "body_name": "Sheet"})).unwrap();
+        let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[20, 0, 20]], "distance": 5})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("parameters.change", json!({"name": "z0", "expression": rise})).unwrap();
+        let shown = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["bbox"].clone();
+        let before = shown(&mut h);
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("{rise}: edit extend: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{rise}: {name} {sent}: {e:?}"));
+        }
+        assert_eq!(shown(&mut h), before, "{rise}: OK without a change moved the extension");
     }
 }
 
@@ -4859,7 +5009,7 @@ fn pattern_skip_uses_the_viewports_selection_shape_modifiers_and_navigation() {
     assert_eq!(skipped(&h), [4], "the toggle modifier can restore a boxed marker");
     h.step(&json!({"click": two})).unwrap();
 
-    h.app.preferences.nav = "alias".into();
+    h.app.preferences.navigation.nav = "alias".into();
     let camera = h.app.cam;
     h.step(&json!({"drag": diagonal, "shift": true, "alt": true})).unwrap();
     assert_ne!(h.app.cam, camera, "Alias's navigation chord still moves the view");
@@ -5491,7 +5641,7 @@ fn coil_reverse_direction_winds_the_coil_down_its_axis() {
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     h.app.dialog = Some(d.clone());
     h.frames(2);
-    h.step(&json!({"expect":{"shown": "Reverse Direction"}})).unwrap();
+    h.step(&json!({"expect":{"shown": "Reverse direction"}})).unwrap();
     let (id, p) = apply_commands(&h.app, &d).unwrap().remove(0);
     h.app.run(&id, p.clone()).unwrap_or_else(|e| panic!("{e}: {p}"));
     let reversed = h.app.session.doc.features.iter().rev().find_map(|f| match &f.kind {
@@ -5754,7 +5904,7 @@ fn coil_revolutions_arrows_step_whole_turns() {
 fn chamfer_paste_fixture() -> Harness {
     let mut h = Harness::new();
     h.app.home.open = false;
-    h.app.preferences.nav = "blender".into();
+    h.app.preferences.navigation.nav = "blender".into();
     h.call("ui.view", json!({"view":"front"}));
     h.step(&json!({"start":"solid.chamfer"})).unwrap();
     h.frames(4);
@@ -6865,6 +7015,67 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     assert_eq!(d.inputs[0].items, bodies);
     let commands = apply_commands(&h.app, d).unwrap();
     assert!(commands[0].1.get("as").is_none() && commands[0].1.get("components").is_none());
+}
+
+/// #34438: Mirror on the bodies of whole components says so and offers to mirror the components,
+/// as Pattern does. The button switches Object Type, and OK then places each component again. Part
+/// of a component, or a Mirror being edited, gets no offer, and Object Type still starts on Bodies.
+#[test]
+fn a_mirror_of_whole_components_bodies_offers_and_mirrors_the_components() {
+    let offer = "dialog:action:use_components";
+    let mut h = Harness::new();
+    let mut placed = Vec::new();
+    for (name, x) in [("Stud", 20), ("Pin", 50)] {
+        let comp = h.app.run("component.create", json!({"name": name})).unwrap()["component"].as_u64().unwrap();
+        for (part, z) in [("Base", 0), ("Top", 10)] {
+            let at = json!({"corner": [x, 0, z], "length": 10, "width": 10, "height": 10, "body_name": format!("{name}{part}")});
+            h.app.run("solid.box", at).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        placed.push(Sel::Occurrence { path: vec![h.app.session.doc.occurrence_of(comp).unwrap().id] });
+    }
+    let bodies: Vec<Sel> = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| Sel::Body { name: b.name.clone() }).collect();
+    assert_eq!(bodies.len(), 4);
+    let open = |h: &mut Harness, picked: &[Sel]| {
+        h.app.dialog = None;
+        h.app.session.selection = picked.to_vec();
+        h.app.start("solid.mirror");
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.inputs[0].accept, d.inputs[0].items.as_slice()), (crate::selection::BODIES, picked), "it starts on Bodies");
+    };
+
+    open(&mut h, &bodies[..1]);
+    assert!(h.step(&json!({"click": {"handle": offer}})).is_err(), "one of a component's two bodies is not the whole component");
+
+    for (picked, components) in [(&bodies[..2], &placed[..1]), (&bodies[..], &placed[..])] {
+        open(&mut h, picked);
+        h.step(&json!({"click": {"handle": offer}})).unwrap();
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((d.inputs[0].accept, d.inputs[0].label), (crate::selection::OCCURRENCES, "Components"));
+        assert_eq!(d.inputs[0].items, components);
+        assert!(h.step(&json!({"click": {"handle": offer}})).is_err(), "nothing left to offer");
+        mirror_object_type(&mut h, "Bodies");
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked, "Bodies gives the bodies back");
+        h.step(&json!({"click": {"handle": offer}})).unwrap();
+        h.frames(2);
+    }
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    let (features, occurrences) = (h.app.session.doc.features.len(), h.app.session.doc.occurrences.len());
+    for (command, params) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+        h.app.run(&command, params).unwrap();
+    }
+    assert_eq!(h.app.session.doc.occurrences.len(), occurrences + 2, "each component is placed once more");
+    assert_eq!(h.app.session.doc.features.len(), features, "and no body is copied");
+
+    // An existing Mirror of bodies can't become one of components.
+    let mirror = h.app.run("solid.mirror", json!({"bodies": ["StudBase", "StudTop"], "plane": "YZ"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.dialog = for_feature(&h.app, mirror, None);
+    h.frames(3);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_some()));
+    assert!(h.step(&json!({"click": {"handle": offer}})).is_err(), "no offer while editing");
 }
 
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens
@@ -8080,6 +8291,38 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let first = scenario::rect_of("dialog:extent1").unwrap();
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
+}
+
+/// #9083: Revolve and Coil cut off the choices themselves ("One …", "Two …", "Symm…"). Choices
+/// that don't fit side by side are a dropdown now, and the card widens for a dropdown's longest
+/// choice, so nothing the card shows is cut.
+#[test]
+fn revolve_coil_pattern_and_thread_cards_cut_off_no_choice() {
+    fn each(shape: &egui::Shape, f: &mut impl FnMut(&egui::epaint::TextShape)) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| each(shape, f)),
+            egui::Shape::Text(text) => f(text),
+            _ => {}
+        }
+    }
+    let mut h = fixture();
+    for command in ["solid.revolve", "solid.coil", "solid.pattern.rectangular", "solid.thread"] {
+        h.call("ui.start", json!({"command": command}));
+        h.frames_after_sketch_refresh(8);
+        let card = crate::scenario::rect_of("dialog:card").unwrap_or_else(|| panic!("{command}: its card is open"));
+        let mut cut = Vec::new();
+        for clipped in &h.shapes {
+            each(&clipped.shape, &mut |text| {
+                if card.contains(text.pos) && text.galley.rows.iter().any(|row| row.glyphs.iter().any(|glyph| glyph.chr == '…')) {
+                    cut.push(text.galley.text().to_string());
+                }
+            });
+        }
+        assert!(cut.is_empty(), "{command}: cut off: {cut:?}");
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.call("ui.key", json!({"key": "Escape"}));
+        h.frames(4);
+    }
 }
 
 /// Audit what a command can open, even when the current selection cannot
