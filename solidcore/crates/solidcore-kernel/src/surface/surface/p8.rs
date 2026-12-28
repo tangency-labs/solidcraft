@@ -1142,6 +1142,7 @@ impl Surface {
                         nb,
                         whole_surface,
                         &|| k.is_cancelled(),
+                        &|| k.check_real_cancelled(OP_COINC).is_err(),
                         &|n| k.work_counters.add_coincidence_direction_tests(n),
                     ) == Some(true)
                     {

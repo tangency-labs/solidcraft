@@ -91,11 +91,14 @@ const MAX_EXACT_WORK: usize = 16_384;
 /// The yes/no question `Surface::base_coincidence_check` asks for booleans and split: is every
 /// cell identical? Asked this way the proof stops at the first cell that is not, runs the exact
 /// point witness on nets of up to [`MAX_RAW_WITNESS_KNOTS_BOOLEAN`] knots, spends at most `budget`
-/// units of exact work ([`MAX_EXACT_WORK`]), and stops once `cancelled` returns `true`.
+/// units of exact work ([`MAX_EXACT_WORK`]), and stops once `cancelled` or `stopped` returns
+/// `true`. `cancelled` is asked before each unit and may count its calls (a kernel's fuel);
+/// `stopped` is asked far more often, inside a unit too, and only reads the user's Cancel.
 /// `direction_tests` is told how many directions its proof tests
 /// ([`crate::kernel::WorkCounters::coincidence_direction_tests`]).
 pub(super) struct BooleanQuestion<'a> {
     pub(super) cancelled: &'a dyn Fn() -> bool,
+    pub(super) stopped: &'a dyn Fn() -> bool,
     pub(super) budget: usize,
     pub(super) direction_tests: &'a dyn Fn(u64),
 }
@@ -105,10 +108,21 @@ pub(super) struct BooleanQuestion<'a> {
 pub(super) struct ExactWork<'a> {
     left: core::cell::Cell<usize>,
     cancelled: &'a dyn Fn() -> bool,
+    stopped: &'a dyn Fn() -> bool,
     direction_tests: &'a dyn Fn(u64),
 }
 
 impl ExactWork<'_> {
+    /// Work without a limit, that nothing stops.
+    pub(super) const fn unlimited() -> ExactWork<'static> {
+        ExactWork {
+            left: core::cell::Cell::new(usize::MAX),
+            cancelled: &|| false,
+            stopped: &|| false,
+            direction_tests: &|_| {},
+        }
+    }
+
     /// Takes `units` of exact work; `None` once the budget is spent or the caller has cancelled.
     pub(super) fn charge(&self, units: usize) -> Option<()> {
         if (self.cancelled)() {
@@ -116,6 +130,13 @@ impl ExactWork<'_> {
         }
         self.left.set(self.left.get().checked_sub(units)?);
         Some(())
+    }
+
+    /// `None` once the user has cancelled. It takes no work and spends no fuel, so the loops over
+    /// exact coefficients ask it at every step: one unit of work on high-degree patches can take
+    /// half a minute, and the proof about the overhanging parts takes no unit at all.
+    pub(super) fn go_on(&self) -> Option<()> {
+        (!(self.stopped)()).then_some(())
     }
 
     /// Counts `n` tests of a direction against a direction. Counted only: the budget is of
@@ -1067,6 +1088,7 @@ fn certify_bspline_coincidence_inner(
     let work = ExactWork {
         left: core::cell::Cell::new(question.map_or(usize::MAX, |q| q.budget)),
         cancelled: question.map_or(&never, |q| q.cancelled),
+        stopped: question.map_or(&never, |q| q.stopped),
         direction_tests: question.map_or(&uncounted, |q| q.direction_tests),
     };
     // The boolean's question is whether every cell is identical, so the first cell that is not
@@ -1082,8 +1104,8 @@ fn certify_bspline_coincidence_inner(
         if exact_pair.is_none() {
             // Decomposing the nets exactly is exact work too: one charge per piece, before it.
             work.charge(a.pieces.len().checked_add(b.pieces.len())?)?;
-            let ex_a = ExactNet::from_surface_net(a)?;
-            let ex_b = ExactNet::from_surface_net(b)?;
+            let ex_a = ExactNet::from_surface_net(a, &work)?;
+            let ex_b = ExactNet::from_surface_net(b, &work)?;
             exact_pair = Some((ex_a, ex_b));
         }
         let (ex_a, ex_b) = exact_pair.as_ref()?;
@@ -1106,6 +1128,7 @@ fn certify_bspline_coincidence_inner(
     let mut try_exact = |cand: &ExactAffineMap,
                          direct: Option<(bool, bool, bool)>|
      -> Option<CertifiedCoincidence> {
+        work.go_on()?;
         if let (Some((ra, rb)), Some((swap, fu, fv))) = (raw_p8_pair, direct) {
             if corner_intervals
                 .as_ref()
@@ -1351,7 +1374,8 @@ pub fn certify_nurbs_full_coincidence(
 
 /// [`certify_nurbs_full_coincidence`] asked as the boolean's question ([`BooleanQuestion`]): it
 /// stops at the first cell that is not identical, within [`MAX_EXACT_WORK`], and answers `None`
-/// (not certified) once `cancelled` returns `true`, which it polls before each unit of exact work.
+/// (not certified) once `cancelled` returns `true`, which it polls before each unit of exact work,
+/// or `stopped`, which it asks inside a unit too ([`BooleanQuestion`]).
 /// `direction_tests` is told how many directions the proof tests.
 #[must_use]
 pub fn certify_nurbs_full_coincidence_cancellable(
@@ -1359,10 +1383,12 @@ pub fn certify_nurbs_full_coincidence_cancellable(
     b: &NurbSurface,
     whole_surface: bool,
     cancelled: &dyn Fn() -> bool,
+    stopped: &dyn Fn() -> bool,
     direction_tests: &dyn Fn(u64),
 ) -> Option<bool> {
     let question = BooleanQuestion {
         cancelled,
+        stopped,
         budget: MAX_EXACT_WORK,
         direction_tests,
     };
@@ -4109,8 +4135,8 @@ mod tests {
             SurfaceNet::from_nurb(&b).unwrap(),
         );
         let (ea, eb) = (
-            ExactNet::from_surface_net(&na).unwrap(),
-            ExactNet::from_surface_net(&nb).unwrap(),
+            ExactNet::from_surface_net(&na, &ExactWork::unlimited()).unwrap(),
+            ExactNet::from_surface_net(&nb, &ExactWork::unlimited()).unwrap(),
         );
         let identity = ExactAffineMap::identity(false);
         let pad = 1024.0 * f64::EPSILON * 50.0;
@@ -4118,6 +4144,7 @@ mod tests {
             let work = ExactWork {
                 left: core::cell::Cell::new(MAX_EXACT_WORK),
                 cancelled: &|| cancel,
+                stopped: &|| false,
                 direction_tests: &|_| {},
             };
             let cert =
@@ -4156,7 +4183,7 @@ mod tests {
         assert_eq!(witness(MAX_RAW_WITNESS_KNOTS_BOOLEAN), Some(true));
         assert_eq!(witness(MAX_RAW_WITNESS_KNOTS), None);
         assert_eq!(
-            certify_nurbs_full_coincidence_cancellable(&a, &b, true, &|| false, &|_| {}),
+            certify_nurbs_full_coincidence_cancellable(&a, &b, true, &|| false, &|| false, &|_| {}),
             None
         );
     }
@@ -4185,11 +4212,13 @@ mod tests {
         let net = SurfaceNet::from_nurb(&make_nurb(3, 3, knots, v_knots, rows)).unwrap();
         let limited = BooleanQuestion {
             cancelled: &|| false,
+            stopped: &|| false,
             budget: 100,
             direction_tests: &|_| {},
         };
         let ample = BooleanQuestion {
             cancelled: &|| false,
+            stopped: &|| false,
             budget: MAX_EXACT_WORK,
             direction_tests: &|_| {},
         };
@@ -4203,6 +4232,62 @@ mod tests {
         let unlimited =
             certify_bspline_coincidence_exact(&net, &net).map(|c| c.all_overlap_identical);
         assert_eq!(unlimited, Some(true));
+    }
+
+    /// Cancel is seen in every step of the exact proof (#42833). Two rational strips lie on each
+    /// other over four of their six spans and run on past each other, one at each end, so the
+    /// proof splits both nets, multiplies out the shared cells and shows that the ends can't meet.
+    /// Whichever of its looks for Cancel first finds it, the proof answers "not certified" after a
+    /// handful of further looks, and it looks many times for each unit of work.
+    #[test]
+    fn a_cancelled_overlap_proof_stops_at_the_next_look() {
+        let strip = |first: u8| {
+            let row = |i: u8| {
+                let pole = |j: u8| [f64::from(i), f64::from(j), 0.125 * f64::from(i % 3 + j % 2)];
+                (0..4).map(pole).collect::<Vec<_>>()
+            };
+            let mut knots = vec![f64::from(first)];
+            knots.extend((first..=first + 6).map(f64::from));
+            knots.push(f64::from(first + 6));
+            make_rat_nurb(
+                1,
+                3,
+                knots,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                (first..=first + 6).map(row).collect(),
+                vec![vec![1.0, 1.125, 1.125, 1.0]; 7],
+            )
+        };
+        let (a, b) = (strip(0), strip(2));
+        let ask = |stop_at: u32| {
+            let (looks, units) = (core::cell::Cell::new(0_u32), core::cell::Cell::new(0_u32));
+            let told = certify_nurbs_full_coincidence_cancellable(
+                &a,
+                &b,
+                false,
+                &|| {
+                    units.set(units.get() + 1);
+                    false
+                },
+                &|| {
+                    looks.set(looks.get() + 1);
+                    looks.get() >= stop_at
+                },
+                &|_| {},
+            );
+            (told, looks.get(), units.get())
+        };
+        let (told, looks, units) = ask(u32::MAX);
+        assert_eq!(told, Some(true));
+        assert!(looks > 40 * units, "{looks} looks in {units} units of work");
+        for stop_at in 1..=looks {
+            let (told, asked, _) = ask(stop_at);
+            assert_eq!(told, None, "stopped at look {stop_at} of {looks}");
+            assert!(
+                asked < stop_at + 40,
+                "stopped at {stop_at}, asked {asked} times"
+            );
+        }
     }
 
     fn wavy_cubic_nurb() -> NurbSurface {
