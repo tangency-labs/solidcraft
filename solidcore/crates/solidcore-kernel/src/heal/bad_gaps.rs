@@ -1057,9 +1057,23 @@ fn prepare_boundary_edge_trims(k: &Kernel, b: &mut Brep, candidate: EdgeId) -> R
     Ok(true)
 }
 
-/// `gap`, proved between edge `e` and its trims or faces, with room for the check to measure it again on
-/// the body as it is written and read back ([`crate::geom::tol::GAP_REMEASURE_ULPS`], at its vertices'
-/// coordinates): a tolerance of exactly the gap can then fail by a rounding (#43395).
+/// The tolerance that covers `gap`, proved between vertex `v` and its edges and faces, when the body
+/// check measures it again ([`vertex_tol_covering_gap`]). The rounding is sized by the largest
+/// coordinate at the ends of the vertex's edges: at the origin the vertex's own would leave no room.
+fn covering_vertex_gap(b: &Brep, v: VertexId, gap: f64) -> Result<f64> {
+    let mut covered = vertex_tol_covering_gap(gap, b.vertex(v)?.point);
+    for e in vertex::edges(b, v, None)? {
+        for &end in edge::vertices(b, e, None)?.iter().flatten() {
+            covered = covered.max(vertex_tol_covering_gap(gap, b.vertex(end)?.point));
+        }
+    }
+    Ok(covered)
+}
+
+/// The tolerance that covers `gap`, proved between edge `e` and its trims or faces. The body check
+/// measures the gap again on the body written and read back, where it can come out larger by a
+/// rounding, so a tolerance of exactly the gap can fail (#43395). The room for that is
+/// [`crate::geom::tol::GAP_REMEASURE_ULPS`] at the largest coordinate of the edge's vertices.
 fn covering_edge_gap(b: &Brep, e: EdgeId, gap: f64) -> Result<f64> {
     let mut covered = gap;
     for &v in edge::vertices(b, e, None)?.iter().flatten() {
@@ -1357,9 +1371,7 @@ pub(super) fn tighten_wide_edges(
         if !width.is_finite() || width < limit {
             continue;
         }
-        let mut needed = b
-            .tolerance()
-            .max(vertex_tol_covering_gap(gap, b.vertex(v)?.point));
+        let mut needed = b.tolerance().max(covering_vertex_gap(b, v, gap)?);
         for e in vertex::edges(b, v, None)? {
             needed = needed.max(b.edge(e)?.tolerance);
         }
@@ -1397,9 +1409,8 @@ fn trims_cover_faces(b: &Brep, e: EdgeId) -> Result<bool> {
 
 /// The proved width edge `e`'s geometry needs, below `limit`: its trims' gap, twice its
 /// vertices' gaps and its curve's gap to its faces, each enclosed and with room to be measured
-/// again ([`covering_edge_gap`]; [`other_needs`] without the
-/// body's and faces' tolerances, and the edge/face gap of [`tighten_wide_tolerances`]). `None`
-/// where any of them is not proved, or not below `limit`. Nothing is changed.
+/// again ([`covering_vertex_gap`], [`covering_edge_gap`]). The tolerances of the body and the faces
+/// are not read. `None` where any of them is not proved, or not below `limit`. Nothing is changed.
 ///
 /// # Errors
 ///
@@ -1436,7 +1447,7 @@ pub(super) fn certified_edge_width(
 }
 
 /// Whether `width` is proved wide enough for vertex `v`: twice its enclosed gap to its edges
-/// and faces ([`vertex_tol_covering_gap`]), and its incident trims' ends
+/// and faces ([`covering_vertex_gap`]), and its incident trims' ends
 /// ([`tighten_wide_tolerances`]'s vertex rule). The incident edges' tolerances are read as they stand.
 ///
 /// # Errors
@@ -1458,7 +1469,7 @@ pub(super) fn certified_vertex_width(
     let Ok(bound) = gaps.bound(k, b, v)? else {
         return Ok(false);
     };
-    if vertex_tol_covering_gap(bound, b.vertex(v)?.point) > width {
+    if covering_vertex_gap(b, v, bound)? > width {
         return Ok(false);
     }
     trim_ends_within(k, b, v, width)
@@ -1484,7 +1495,7 @@ fn other_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option
 }
 
 /// [`other_needs`] from the geometry alone: the trims' gap and twice each vertex's gap, each
-/// with room to be measured again ([`covering_edge_gap`], [`vertex_tol_covering_gap`]).
+/// with room to be measured again ([`covering_edge_gap`], [`covering_vertex_gap`]).
 fn geometric_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Option<OtherNeeds>> {
     // A mated pair can store its common trim on either use.
     for &eu in &b.edge(e)?.edgeuses {
@@ -1505,7 +1516,7 @@ fn geometric_needs(k: &Kernel, b: &mut Brep, e: EdgeId, limit: f64) -> Result<Op
         }
         if let Ok(bound) = gaps.bound(k, b, v)? {
             // Both curve ends at this vertex lie within bound of its point.
-            needed = needed.max(vertex_tol_covering_gap(bound, b.vertex(v)?.point));
+            needed = needed.max(covering_vertex_gap(b, v, bound)?);
             proved.push((v, bound));
         }
     }
@@ -2727,6 +2738,25 @@ mod tests {
                 Some(needed)
             );
         }
+    }
+
+    /// #43395: the vertex's own coordinates size no rounding at the origin; its edges' ends do.
+    #[test]
+    fn a_vertex_at_the_origin_gets_room_for_its_gap_measured_again() {
+        let mut k = Kernel::default();
+        let b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0)
+                .unwrap();
+        let gap = 1.0e-4;
+        let at_origin = |v: &&VertexId| b.vertex(**v).unwrap().point == Point3::ZERO;
+        let v = *b.vertex_list().iter().find(at_origin).unwrap();
+        let own = vertex_tol_covering_gap(gap, Point3::ZERO);
+        let covered = covering_vertex_gap(&b, v, gap).unwrap();
+        assert!(covered > own + 1.0e-12, "{covered:e} {own:e}");
+        assert_eq!(
+            covered,
+            vertex_tol_covering_gap(gap, Point3::new(10.0, 0.0, 0.0))
+        );
     }
 
     #[test]
