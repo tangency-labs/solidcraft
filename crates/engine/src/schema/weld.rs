@@ -199,9 +199,9 @@ mod tests {
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
     }
-    /// The schemas `engine.describe` publishes for the commands that take a weld symbol accept every
-    /// symbol `weld.create` reads (each kind with the size it takes, each contour, a groove's gap
-    /// and angle) and refuse what it refuses.
+    /// The schemas `engine.describe` publishes for the commands that take a weld symbol accept
+    /// what `weld.create` reads (each kind with a size it takes, each contour, a groove's gap and
+    /// angle), and refuse an unknown word or key and a number out of its range as it does.
     #[test]
     fn published_weld_symbol_schemas_take_every_symbol_the_commands_read() {
         /// `conforms` reads neither `oneOf` nor `const`: the same schema in the words it reads.
@@ -282,6 +282,13 @@ mod tests {
             json!({"kind":"fillet","size":{"kind":"unequal_legs","mm":{"first_mm":5,"second_mm":8,"third_mm":9}}}),
             json!({"kind":"fillet","contour":"flat"}),
             json!({"kind":"single_v_butt","gap":2}),
+            json!({"kind":"fillet","size":{"kind":"leg","mm":0}}),
+            json!({"kind":"fillet","size":{"kind":"unequal_legs","mm":{"first_mm":5,"second_mm":100_001}}}),
+            json!({"kind":"fillet","length_mm":0}),
+            json!({"kind":"fillet","length_mm":20,"intermittent":{"count":1,"pitch_mm":50}}),
+            json!({"kind":"single_v_butt","gap_mm":0}),
+            json!({"kind":"single_v_butt","angle_deg":0}),
+            json!({"kind":"single_v_butt","angle_deg":360}),
         ] {
             assert_eq!(taken(&on_arrow_side(side.clone())), (vec![false; 3], false), "{side}");
         }

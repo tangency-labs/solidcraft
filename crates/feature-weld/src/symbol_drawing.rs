@@ -167,17 +167,27 @@ impl Kind {
 #[schemars(rename = "SymbolSize")]
 pub enum Size {
     /// A fillet's leg.
-    Leg(f64),
+    Leg(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
     /// A fillet's throat.
-    Throat(f64),
+    Throat(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
     /// A fillet's: ISO deep penetration needs both the total and nominal throat dimensions.
-    DeepPenetrationThroat { total_mm: f64, nominal_mm: f64 },
+    DeepPenetrationThroat {
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
+        total_mm: f64,
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
+        nominal_mm: f64,
+    },
     /// A groove weld's penetration depth.
-    ButtPenetration(f64),
+    ButtPenetration(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
     /// A fillet's two legs where they differ: the leg on the first member, then the other.
-    UnequalLegs { first_mm: f64, second_mm: f64 },
-    /// The one plain size of an edge, plug, spot, seam, stud or surfacing weld.
-    Nominal(f64),
+    UnequalLegs {
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
+        first_mm: f64,
+        #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
+        second_mm: f64,
+    },
+    /// The one plain size of an edge, plug, spot, seam, stake, stud or surfacing weld.
+    Nominal(#[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))] f64),
 }
 
 impl Size {
@@ -221,8 +231,10 @@ pub enum Contour {
 #[serde(deny_unknown_fields)]
 pub struct Intermittent {
     /// Number of elements when specified. An omitted ISO count covers the joint length.
-    /// AWS counted fillet callouts are unsupported. This count never repeats geometry here.
+    /// No AWS callout with a count is drawn. This count never repeats geometry here.
+    #[schemars(range(min = 2))]
     pub count: Option<u16>,
+    #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
     pub pitch_mm: f64,
 }
 
@@ -234,6 +246,7 @@ pub struct WeldSide {
     pub kind: Kind,
     pub size: Option<Size>,
     /// Nominal length, or length of each element when intermittent.
+    #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
     pub length_mm: Option<f64>,
     pub intermittent: Option<Intermittent>,
     pub contour: Option<Contour>,
@@ -241,10 +254,12 @@ pub struct WeldSide {
     /// A2.4:2012 7.3.1). Both sides of a double groove hold it; it is drawn on one of them only,
     /// as 6.2 asks. Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = MIN_DIMENSION_MM, max = MAX_DIMENSION_MM))]
     pub gap_mm: Option<f64>,
     /// A groove weld's included angle in degrees, written outside its sign (ISO 2553:2019 6.3,
     /// Table 8). Left out of the file when none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = MIN_ANGLE_DEG), extend("exclusiveMaximum" = 360.0))]
     pub angle_deg: Option<f64>,
 }
 
