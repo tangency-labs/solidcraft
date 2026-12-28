@@ -743,6 +743,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            keep_circle_starts: _,
             rails_leaning: _,
             measured_spacing: _,
             measured_ends: _,
@@ -836,6 +837,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             drilled_then_sized: _,
             far: _,
             clearance: _,
+            allowance: _,
         } => {
             no_edge_attachments(f)
                 && to.is_none()
@@ -1054,7 +1056,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
-                    None => before.surface_sheets.last().is_some_and(|s| body_owned_by(doc, components, before, &s.body, f.component)),
+                    None => before.surface_sheets.iter().all(|s| body_owned_by(doc, components, before, &s.body, f.component)),
                 }
         }
         FeatureKind::SheetFold {
@@ -1082,7 +1084,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 }
         }
         FeatureKind::SheetPath { edge: _, sketch, curves: _, radius: _, body } | FeatureKind::SheetTab { sketch, profiles: _, body } => {
-            no_attachments(f)
+            no_face_attachments(f)
                 && own_sketch(doc, components, sketch.0, f.component)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -1156,7 +1158,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && profile_ok
                 && fit_ok
         }
-        FeatureKind::FrameMemberTurn { member, angle: _ } => no_attachments(f) && components.get(&member.feature.0) == Some(&f.component),
+        FeatureKind::FrameMemberTurn { member, angle: _, move_across: _, move_up: _ } => no_attachments(f) && components.get(&member.feature.0) == Some(&f.component),
         FeatureKind::FrameTrim { members, to, end: _, gap: _ } => {
             no_attachments(f)
                 && !members.is_empty()
@@ -1305,6 +1307,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::SurfaceConvertToNurbs { .. }
         | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
@@ -1324,11 +1327,16 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         faces_renumbered: _,
         pieces_named_before: _,
+        rounds_named_before: _,
+        renamed_faces: _,
         pieces_never_asked: _,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        // Read from the evaluation, never an input.
+        copied_bodies: _,
         body_name_log: _,
+        param_name_log: _,
         newer_file: _,
         render,
         format,
@@ -1381,8 +1389,11 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         triangle_edge_bodies: _,
         // Read only where mass is worked out: no feature's geometry depends on it.
         massless_bodies: _,
+        body_masses: _,
         user_materials,
+        material_contacts: _,
         appearances,
+        identification,
         body_components,
         body_offsets,
         browser_groups,
@@ -1456,6 +1467,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && *print_faces == b.print_faces
         && *user_materials == b.user_materials
         && *appearances == b.appearances
+        && *identification == b.identification
         && *body_components == b.body_components
         && *body_offsets == b.body_offsets
         && *browser_groups == b.browser_groups
@@ -1504,7 +1516,9 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        sheet_by_order,
         old_cap_names,
+        exact_box_pick,
         participants,
         participant_features,
         touching,
@@ -1528,6 +1542,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         link_threads,
         require_sheet_faces,
         profile_frame,
+        added_by_open,
         kind,
     } = a;
     *id == b.id
@@ -1542,7 +1557,9 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *sheet_by_order == b.sheet_by_order
         && *old_cap_names == b.old_cap_names
+        && *exact_box_pick == b.exact_box_pick
         && *participants == b.participants
         && *participant_features == b.participant_features
         && *touching == b.touching
@@ -1550,6 +1567,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *kept_names == b.kept_names
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
+        && *added_by_open == b.added_by_open
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
