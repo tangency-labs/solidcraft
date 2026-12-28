@@ -905,12 +905,33 @@ fn seen_on(run: &Run<'_>, curve: &Curve, surface: &Surface, stored: Option<Curve
     (gap.exceeds(reach.mm()) == Some(false)).then_some(image)
 }
 
+/// The stretches of `curve` beside `t` that leave it out, each way along `over`: from `w` to twice that
+/// away, or as much of it as lies within `reach` of `p`, the curve's point at `t`. None where the edge ends.
+fn beside(curve: &Curve, over: Extent1d, t: f64, w: f64, p: Point3, reach: Length) -> Vec<Extent1d> {
+    let away = |t: f64| (curve.point(t) - p).length();
+    [-1.0, 1.0]
+        .into_iter()
+        .filter_map(|way| {
+            let far = away(over.clamp_value(t + 2.0 * way * w));
+            let w = if far > 0.5 * reach.mm() { w * 0.5 * reach.mm() / far } else { w };
+            let ends = [t + way * w, t + 2.0 * way * w];
+            let held = ends.iter().all(|&t| over.clamp_value(t).to_bits() == t.to_bits() && away(t) <= reach.mm());
+            Extent1d::spanning(ends[0].min(ends[1]), ends[0].max(ends[1])).filter(|_| held && ends[0] != ends[1])
+        })
+        .collect()
+}
+
 /// Whether the other body `to` turns across point `p` (parameter `t` of edge `id` of `from`) as
 /// `from` does there: each face of the edge is continued about `p` by a face of `to` holding it,
 /// their outward normals proved within `scx_surface::CREASE` along the edge over a millionth of
 /// its interval each side of `t` (`tangent_between`). `Some(true)` when both are, `Some(false)`
 /// when one is refuted by every candidate, `None` when it cannot be decided. An edge with other
 /// than two faces (an opening) is never continued so: it needs a physical edge.
+///
+/// A net drawn together to a point (the pole of a ball) has no normal there, so at an edge's end on it nothing
+/// is decided. The edge's points within `reach` of `p` stand for it, as they do for a holder: a face that
+/// continues the edge's face all along a stretch of them beside `p` ([`beside`]) continues it at `p`. One
+/// that is refuted there says nothing of `p`.
 fn turns_alike(run: &mut Run<'_>, from: &Side<'_>, id: EdgeId, t: f64, p: Point3, reach: Length, to: &Side<'_>) -> Result<Option<bool>, Stopped> {
     let b = from.brep;
     let Some(edge) = b.edge(id) else { return Ok(None) };
@@ -919,6 +940,7 @@ fn turns_alike(run: &mut Run<'_>, from: &Side<'_>, id: EdgeId, t: f64, p: Point3
     let [ua, ub] = uses.as_slice() else { return Ok(Some(false)) };
     let w = 1e-6 * interval.length();
     let Some(about) = Extent1d::spanning(interval.clamp_value(t - w), interval.clamp_value(t + w)) else { return Ok(None) };
+    let beside = beside(curve, *interval, t, w, p, reach);
     let theirs: Vec<FaceId> =
         run.held(to, p, reach, false)?.into_iter().filter_map(|h| if let Entity::Face(f) = h { Some(f) } else { None }).collect();
     let mut answer = Some(true);
@@ -933,20 +955,28 @@ fn turns_alike(run: &mut Run<'_>, from: &Side<'_>, id: EdgeId, t: f64, p: Point3
         for &g in &theirs {
             let Some(other) = to.brep.face(g) else { continue };
             let faces = [(mine.surface(), f, turned(b, f)), (other.surface(), g, turned(to.brep, g))];
-            let (a, b) =
-                (seen_on(run, curve, mine.surface(), stored.clone(), about, reach), seen_on(run, curve, other.surface(), None, about, reach));
             // A net's normal on a knot line is read on the side its face lies: left of the edge's use on the
             // face's own surface. The face that continues it is asked on that same side, which is the use's
             // left on its surface where the two normals agree, and its right where they are opposite.
             let there = if faces[0].2 == faces[1].2 { u.sense() } else { u.sense().reversed() };
-            let images = [a.as_ref().map(|c| (c, u.sense())), b.as_ref().map(|c| (c, there))];
-            match scx_bodyq::tangent_between(curve, about, faces, images, scx_surface::CREASE, &mut run.budget(), run.stop) {
-                Ok(Tangency::Tangent { .. }) => {
+            let along = |over: Extent1d| {
+                let (a, b) =
+                    (seen_on(run, curve, mine.surface(), stored.clone(), over, reach), seen_on(run, curve, other.surface(), None, over, reach));
+                let images = [a.as_ref().map(|c| (c, u.sense())), b.as_ref().map(|c| (c, there))];
+                scx_bodyq::tangent_between(curve, over, faces, images, scx_surface::CREASE, &mut run.budget(), run.stop)
+            };
+            let continued = match along(about) {
+                Ok(Tangency::Tangent { .. }) => Some(true),
+                Ok(Tangency::NotTangent { .. }) => Some(false),
+                Ok(_) | Err(_) => beside.iter().any(|&over| matches!(along(over), Ok(Tangency::Tangent { .. }))).then_some(true),
+            };
+            match continued {
+                Some(true) => {
                     found = Some(true);
                     break;
                 }
-                Ok(Tangency::NotTangent { .. }) => {}
-                Ok(_) | Err(_) => found = None,
+                Some(false) => {}
+                None => found = None,
             }
         }
         answer = match (answer, found) {
@@ -2703,6 +2733,7 @@ mod tests {
         sizes_apart, stretch_image, trim_off_part, turned_plane, twin_nets, witness, work_for,
     };
     use solidcraft_geom::bspline::NurbsSurface;
+    use solidcraft_math::det::DetMath as _;
     use solidcraft_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
     /// A clamped tensor sheet of `degree` both ways on `knots` both ways, its `net` u fastest.
@@ -2867,6 +2898,57 @@ mod tests {
         for (x, y) in [(&body, &twin), (&twin, &body)] {
             let found = same_solid(x, y, 1e-6, work_for(x, y));
             assert!(matches!(found, SolidMatch::Same(_)), "{found:?}");
+        }
+    }
+
+    /// A piece of a ball whose face is a net drawn together to a point, as solidcore writes the ball of a
+    /// rounded corner. Two of its arcs end at that point, where the net has no normal, and whether the faces
+    /// turn there was left undecided, so the rebuild of a saved corner round was never taken as it was saved.
+    /// The faces of either body continue the other's there. Its sides stand at 30 and 80 degrees, its
+    /// floor at a fifth of the radius: off the net's knot lines.
+    #[test]
+    fn a_ball_s_net_continues_the_ball_at_the_point_it_is_drawn_together_to() {
+        for r in [0.341, 5.0] {
+            let piece = |r: f64| {
+                let at = |deg: f64| Vec2::new(3.0 * r * deg.to_radians().det_cos(), 3.0 * r * deg.to_radians().det_sin());
+                let sides = [(Vec2::ZERO, at(30.0)), (at(30.0), at(80.0)), (at(80.0), Vec2::ZERO)];
+                let outer = Loop2 { segs: sides.map(|(a, b)| Seg2::Line { a, b }).to_vec() };
+                let wedge = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.2 * r, 2.0 * r).unwrap();
+                crate::boolean(&crate::sphere(Vec3::ZERO, r).unwrap(), &wedge[0], crate::BoolOp::Intersect).unwrap().unwrap()
+            };
+            let twin = |b: &crate::Body| {
+                let brep = b.scx().unwrap();
+                let flat: Vec<FaceId> = brep.faces().filter(|f| matches!(f.surface(), Surface::Plane(_))).map(|f| f.id()).collect();
+                assert_eq!((brep.faces().len(), flat.len()), (4, 3), "the ball and the wedge's three");
+                crate::Body::of_brep(scx_bodyq::nurbs_twin(brep, &flat).unwrap().body)
+            };
+            let (body, net) = (piece(r), twin(&piece(r)));
+            for (x, y) in [(&body, &net), (&net, &body)] {
+                let (from, to) = (x.scx().unwrap(), y.scx().unwrap());
+                let (spent, stop) = (Cell::new(0), scx_num::budget::Stop::new());
+                let mut run = Run::new(work_for(x, y), &spent, &stop, 1e-6);
+                let (from, to) =
+                    (Side { brep: from, first: true, kinds: Default::default() }, Side { brep: to, first: false, kinds: Default::default() });
+                let mut ends = 0;
+                for edge in from.brep.edges() {
+                    let EdgeShape::Curve { curve, interval } = edge.shape() else { continue };
+                    for t in [interval.min(), interval.max()] {
+                        let p = curve.point(t);
+                        if p.distance(Point3::new(0.0, 0.0, r)) > 1e-9 {
+                            continue;
+                        }
+                        let turn = super::turns_alike(&mut run, &from, edge.id(), t, p, Length::from_mm(1e-6), &to).map_err(|_| "stopped");
+                        assert_eq!(turn, Ok(Some(true)), "r {r}, at {p:?}");
+                        ends += 1;
+                    }
+                }
+                assert_eq!(ends, 3, "the two arcs and the sides' own edge end at the point");
+                let found = same_solid(x, y, 1e-6, work_for(x, y));
+                assert!(matches!(found, SolidMatch::Same(_)), "{r}: {found:?}");
+            }
+            // A ball a little larger or smaller is another solid.
+            told_apart(&body, &twin(&piece(r + 0.001)));
+            told_apart(&twin(&piece(r - 0.001)), &body);
         }
     }
 

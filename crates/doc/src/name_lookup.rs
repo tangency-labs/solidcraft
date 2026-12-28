@@ -4703,6 +4703,65 @@ pub(crate) fn whole_split_face_points(
         .collect()
 }
 
+/// The faces a round or chamfer is made of, for a pick saved under the round's own name `name`
+/// (`F2:blend(F1:side|F1:top)`) that lies nearest to one that does not have that name: the pick was
+/// made where the round was one face, so it stands for all of them (decision 215). How many faces
+/// a round has is the kernel's choice (a varying radius on a closed rim can take a piece of a ball
+/// at its start), and the face nothing around tells apart keeps the round's name, however small it
+/// is. The faces must follow on one another: a round that a cut parted is not one any more. The
+/// one nearest `p` comes first, each with its nearest point to `p`.
+fn round_in_pieces(b: &ModelBody, name: &str, p: Vec3) -> Option<Vec<(usize, Vec3)>> {
+    // The text is asked first: any other name is not read again for this.
+    if !p.is_finite() || !name.contains("blend(") || !crate::persistent_name::is_blend(name) {
+        return None;
+    }
+    let pieces = split_pieces_on(b, name);
+    let mut reached: Vec<usize> = pieces.first().copied().into_iter().collect();
+    let mut next = 0;
+    while let Some(&face) = reached.get(next) {
+        for beside in solidcraft_kernel::face_neighbours(&b.body, face) {
+            if pieces.contains(&beside) && !reached.contains(&beside) {
+                reached.push(beside);
+            }
+        }
+        next += 1;
+    }
+    if pieces.is_empty() || reached.len() < pieces.len() {
+        return None;
+    }
+    let mut near = Vec::with_capacity(pieces.len());
+    for face in pieces {
+        let closest = b.body.closest_to_point(&[face], &[], p.into()).ok().flatten()?;
+        near.push((closest.distance, face, Vec3::from(closest.to)));
+    }
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let names = naming::names(b);
+    let (_, nearest, _) = near.first()?;
+    (crate::history_names::matches(&names, *nearest, name) != Some(Match::Exact))
+        .then(|| near.into_iter().map(|(_, face, point)| (face, point)).collect())
+}
+
+/// [`round_in_pieces`] for a face list on `body` (else on the one body that has such a round): each
+/// face as [`whole_split_face_points`] gives them.
+pub(crate) fn whole_round_points(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<Vec<(usize, usize, Vec3)>> {
+    let mut found = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.body.is_mesh() && body.is_none_or(|owner| b.name == owner))
+        .filter_map(|(i, b)| Some((i, b, round_in_pieces(b, name, p)?)));
+    let (bi, b, faces) = found.next().filter(|_| found.next().is_none())?;
+    let names = naming::names(b);
+    let point = |(face, point): (usize, Vec3)| {
+        let hit = FaceHit { body: bi, face, point, verified: names.verified(face), on_point: false };
+        // A face too small to stand clear of its edges on is picked inside it.
+        let picks = |q: &Vec3| crate::appearance::face_index_at(b, *q) == Some(face);
+        let at = Some(hit.pick_point(st, p)).filter(picks).or_else(|| b.body.point_inside_face(face).ok().filter(picks))?;
+        Some((bi, face, at))
+    };
+    faces.into_iter().map(point).collect()
+}
+
 /// The piece of a split face nearest `p`, `(body index, face index)`, for a point that lies on none
 /// of them: an extrude's To face stands for its surface, which every piece lies on, and a pattern's
 /// copy keeps the pick where the seed's cut has since taken the face away (#23612).
@@ -4933,6 +4992,12 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         );
     };
     if let [one] = faces.as_slice() {
+        // A round of several faces, saved as one: the one the saved point is nearest to, not the
+        // one that kept the round's name.
+        let (body, b, _) = *one;
+        if let Some((face, _)) = pick.and_then(|p| round_in_pieces(b, name, p)?.into_iter().next()) {
+            return found((body, b, face)).ok_or(Miss::Gone);
+        }
         return meant(*one);
     }
     // The very face on several bodies (a body and its copies, whose faces keep their names): the

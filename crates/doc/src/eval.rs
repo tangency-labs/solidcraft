@@ -33796,6 +33796,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
     // before that (`piece_face_names`), or the plain way, keeps meaning the one piece it found.
     let follows_whole_faces = matches!(f.kind, FeatureKind::OffsetFace { .. }) && !f.plain_face_names && !f.piece_face_names;
     let mut whole: Vec<(usize, Vec<(usize, usize, Vec3)>)> = Vec::new();
+    let listed = f.kind.face_list().map(Vec::len);
     for (k, (p, n)) in g.kind.face_points_mut().into_iter().zip(&f.face_names).enumerate() {
         if n.is_empty() {
             continue;
@@ -33806,6 +33807,13 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         // Several picks name one face: its pieces are looked up once, for the first.
         if follows_whole_faces && whole.iter().any(|(slot, _)| f.face_names.get(*slot) == Some(n)) {
             whole.push((k, Vec::new()));
+            continue;
+        }
+        // A round saved as one face is every face it has now, whichever kernel made it (decision 215).
+        if listed.is_some_and(|count| k < count)
+            && let Some(pieces) = crate::name_lookup::whole_round_points(input, f.kind.face_body(), n, from)
+        {
+            whole.push((k, pieces));
             continue;
         }
         if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, f.kind.face_body(), &f.face_names, n, from) {
@@ -33968,7 +33976,7 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         }
     }
     if !whole.is_empty()
-        && let FeatureKind::OffsetFace { faces, .. } = &mut g.kind
+        && let Some(faces) = g.kind.face_list_mut()
     {
         // Each piece once, however many picks name its face.
         let mut seen = std::collections::BTreeSet::new();
@@ -33991,6 +33999,8 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
                 }
             }
         }
+        // The names of the picks after the list (a draft's neutral plane) stay behind it.
+        names.extend(f.face_names.iter().skip(faces.len()).cloned());
         *faces = picks;
         g.face_names = names;
     }
