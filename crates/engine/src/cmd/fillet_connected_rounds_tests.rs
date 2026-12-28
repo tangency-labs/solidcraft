@@ -551,6 +551,20 @@ fn a_foot_refused_after_its_rims_says_where_the_face_narrows() {
     assert!(e.contains("a face beside its edge narrows to a point at (-3.459, 9.614, 0.000)"), "{e}");
 }
 
+/// #41317: the sentence about the tangent chain, added to a refusal, leaves it the kernel call's code.
+/// A box with three of its upright edges rounded, and the chain of its top edges rounded by half its
+/// width.
+#[test]
+fn a_refusal_that_names_the_tangent_chain_keeps_its_code() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0], "length":20, "width":20, "height":10}));
+    run(&mut s, "solid.fillet", json!({"edges":[[0,0,5], [20,0,5], [20,20,5]], "radius":3}));
+    let e = s.execute("solid.fillet", &json!({"edges":[[10,0,10]], "radius":10})).unwrap_err();
+    assert!(e.to_string().contains("tangent propagation blended"), "{e}");
+    let code = e.error_code().unwrap_or_else(|| panic!("no code: {e}"));
+    assert_eq!(code.call, "blend", "{code}");
+}
+
 /// #17926: a fillet the kernel refuses fails with the kernel call's stable code beside its
 /// error, a kernel kind (not one the operations library decided). The same failure, from a new
 /// fillet or from an existing one whose parameter changed, has the same code, in the command's

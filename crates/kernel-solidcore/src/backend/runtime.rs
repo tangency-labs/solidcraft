@@ -79,10 +79,6 @@ impl Runtime for Solidcore {
         crate::failure::corner_edges_not_computed(code)
     }
 
-    fn foot_refused_after_rims(&self, code: &ErrorCode) -> bool {
-        crate::failure::foot_refused_after_rims(code)
-    }
-
     /// solidcore's "Certify geometry" for this thread's calls (`session::set_thread_certify`).
     fn set_thread_rigor(&self, rigor: Rigor) -> Rigor {
         if session::set_thread_certify(rigor == Rigor::Certified) { Rigor::Certified } else { Rigor::Fast }

@@ -8607,13 +8607,14 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
     });
 }
 
-/// With "Certify geometry" off, a fillet of a rim and of the foot of a wall that touches it, refused
-/// at the foot, is not run again certified: the certified run refuses it too, after far longer
-/// (#41317). A disc with a post on it whose side stands a millionth of a millimetre past the disc's:
-/// the round of the rim is built, the foot's is refused. The refusal is told by its failure code,
-/// which the words added to the error for the tangent chain blended with the picks must not lose.
+/// With "Certify geometry" off, a fillet of a rim and of the foot of a post that touches it, refused
+/// at the foot, is run again certified, and that run builds it (#41317): the post's side stands a
+/// millionth of a millimetre past the disc's. So the blend runs twice, and a refusal of the foot must
+/// not end the work after the first. By hand, with the post exactly on the edge, 4335.8776 mm³: the
+/// disc with its rim rounded 4102.4337, the post over it 217.3913 and the foot's round 16.0526. The
+/// millionth is worth less than 1e-4, the build's own tolerance (2.8e-4) the rest of the 1e-3 allowed.
 #[test]
-fn a_foot_refused_after_the_rim_it_touches_is_refused_once_with_certify_geometry_off() {
+fn a_foot_refused_after_the_rim_it_touches_is_built_by_the_certified_run() {
     kernel::rigor::following_designs(|| {
         let mut doc = Document::new("post on a disc");
         let cylinder = |base: Vec3, radius: &str, height: &str, operation: Operation| FeatureKind::Cylinder {
@@ -8624,17 +8625,13 @@ fn a_foot_refused_after_the_rim_it_touches_is_refused_once_with_certify_geometry
             operation,
             references: Vec::new(),
         };
-        doc.add_feature(cylinder(Vec3::ZERO, "13.427", "12.168", Operation::NewBody), None).unwrap();
-        doc.add_feature(cylinder(Vec3::new(0.0, 8.333_001, 11.168), "5.094", "7.566", Operation::Join), None).unwrap();
-        let picks = [
-            Vec3::new(-6.186_586_882, -11.916_814_665, 12.168),
-            Vec3::new(6.186_586_870, 11.916_814_671, 12.168),
-            Vec3::new(-5.094, 8.333_001, 12.168),
-        ];
+        doc.add_feature(cylinder(Vec3::ZERO, "11.325", "10.408", Operation::NewBody), None).unwrap();
+        doc.add_feature(cylinder(Vec3::new(0.0, 8.603_001, 9.408), "2.722", "10.152", Operation::Join), None).unwrap();
+        let picks = [Vec3::new(-4.355_769, -10.453_846, 10.408), Vec3::new(0.0, 5.881_001, 10.408)];
         let kind = FeatureKind::Fillet {
             faces: Vec::new(),
             edges: picks.into_iter().map(Position).collect(),
-            radius: "1.5".into(),
+            radius: "2.507".into(),
             body: None,
             style: Default::default(),
             fit: Default::default(),
@@ -8649,12 +8646,11 @@ fn a_foot_refused_after_the_rim_it_touches_is_refused_once_with_certify_geometry
         let fillet = doc.add_feature(kind, None).unwrap();
         let mut model = Model::new();
         let work = counted(|| model.evaluate(&doc));
-        let refused = model.result(fillet).unwrap();
-        let error = refused.error.clone().unwrap_or_default();
-        assert!(error.contains("tangent propagation blended"), "{error}");
-        let code = refused.error_code.as_ref();
-        assert!(code.is_some_and(kernel::failure::foot_refused_after_rims), "{code:?}: {error}");
-        assert_eq!(work.blends, 1, "no certified run of the refused foot: {work:?}");
+        let built = model.result(fillet).unwrap();
+        assert!(built.error.is_none(), "{:?}", built.error);
+        let volume: f64 = built.state.bodies.iter().map(|b| b.measure().unwrap().volume).sum();
+        assert!((volume - 4335.8776).abs() < 1e-3, "{volume}");
+        assert_eq!(work.blends, 2, "the fast run and the certified one: {work:?}");
     });
 }
 

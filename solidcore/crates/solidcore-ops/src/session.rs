@@ -1652,12 +1652,6 @@ pub(crate) fn code_back(c: Option<FailureCode>) {
     CODE.with(|cell| cell.set(c));
 }
 
-/// The code this thread holds names `call` as the call that failed: the work that ran it, where a
-/// caller has to tell that work's refusals from others of the same kind.
-pub(crate) fn failed_as(call: &'static str) {
-    let _ = CODE.try_with(|c| c.set(c.get().map(|code| FailureCode { call, ..code })));
-}
-
 /// Puts back a note taken with [`note`], forgetting what was noted since.
 pub(crate) fn note_back(n: Note) {
     let _ = NOTED.try_with(|c| c.set(n));

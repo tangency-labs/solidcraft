@@ -709,18 +709,18 @@ fn edges_at(body: &Body, high: f64, over: f64) -> Vec<usize> {
 }
 
 /// tangency-labs/solidcraft#41317: a post on a disc that touches its edge, the disc's edge and the
-/// post's foot rounded together. With the post a millionth of a millimetre past the edge, as drawn
-/// in the app, the foot's round fails after the rims are made. The two turns are built twice, the
-/// second time split where the contact crosses the post's seam (and once more like that where a
-/// seam can be turned away, solidcraft#41231), and not twice more each time without stops on
-/// knot lines, which took a hundred times as long. A blend after it that builds does so at once: a
-/// bar's, and the disc's with the post on its edge exactly.
+/// post's foot rounded together, in two turns: the rims, then the foot. With the post on the edge
+/// exactly the two turns are built once, and so are a bar's. With the post a millionth of a
+/// millimetre past the edge, or two, as drawn in the app, the first try of the foot is refused and
+/// a later one, without stops on knot lines or with its traces closed onto their ends, builds it: a
+/// refused foot must not end the tries.
 ///
-/// The disc's volume by hand, from the ball's path round the post: 6851.9917 the
-/// disc with its edge rounded (Pappus), 537.2293 the post over it, 11.5027 the foot's round, which
-/// dies out where the post touches the edge.
+/// The volumes by hand with the post on the edge, from the ball's path round the post: the disc with
+/// its edge rounded (Pappus), the post over it, and the foot's round, which dies out where the post
+/// touches the edge: 6851.9917 + 537.2293 + 11.5025 and 4102.4337 + 217.3913 + 16.0526. Two millionths
+/// change that by less than 1e-4.
 #[test]
-fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
+fn a_post_at_a_discs_edge_is_rounded_with_it_on_the_edge_or_a_hair_past() {
     crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
         .unwrap();
     let on = |base: Body, post: Body| {
@@ -733,39 +733,9 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
         run();
         RIMS_TURNS.with(std::cell::Cell::get) - before
     };
-    let disc_with_post_at = |y: f64| {
-        on(
-            crate::make_cylinder([0.0; 3], 13.427, 12.168).unwrap(),
-            crate::make_cylinder([0.0, y, 11.168], 5.094, 7.566).unwrap(),
-        )
-    };
-    let disc = disc_with_post_at(8.333_001);
-    let picks = edges_at(&disc, 12.168, -20.0);
     let round = |b: &Body, picks: &[usize], r: f64| {
         blend(b, Blend::Round, picks, &[r], &[], Corners::Filled).map(|_| ())
     };
-    let kept = edges_kept();
-    // a refused blend is tried once more where the body has a seam to turn away from its ends
-    let turned = measure_body("seams_to_turn", &disc, |k, b| {
-        let chain: Vec<_> = picks
-            .iter()
-            .filter_map(|&i| b.edge_list().get(i).copied())
-            .collect();
-        Ok(!seam_turns_off_chain_ends(k, b, &chain)?.is_empty())
-    })
-    .unwrap();
-    let most = if turned { 4 } else { 2 };
-    let refused = std::cell::RefCell::new(Vec::new());
-    for _ in 0..2 {
-        let built = turns(&|| refused.borrow_mut().push(round(&disc, &picks, 1.5)));
-        assert!((2..=most).contains(&built), "{built} {most} {refused:?}");
-    }
-    let refused = refused.into_inner();
-    assert!(refused[0].is_err(), "it builds now: take another part");
-    assert_eq!(refused[0], refused[1]);
-    // a turn refused keeping an edge has been tried rolling past it: a caller has nothing to ask
-    // again
-    assert_eq!(edges_kept(), kept);
     let bar = on(
         crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap(),
         crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap(),
@@ -778,11 +748,26 @@ fn rims_whose_foot_fails_are_not_built_again_without_knot_stops() {
     assert!(!any_concave(&bar, None, &edges_at(&bar, 0.0, -20.0)));
     assert_eq!(bar.copy_counted().unwrap().1, seen);
     assert_eq!(turns(&|| round(&bar, &picks, 1.0).unwrap()), 1);
-    let disc = disc_with_post_at(8.333);
-    let picks = edges_at(&disc, 12.168, -20.0);
-    assert_eq!(turns(&|| round(&disc, &picks, 1.5).unwrap()), 1);
-    let volume = disc.volume(1e-9).unwrap();
-    assert!((volume - 7400.7237).abs() < 5e-3, "{volume}");
+    // radius and height of the disc, radius and height of the post, 1 of it in the disc; the
+    // round, how far past the edge the post stands, and the volume
+    let discs = [
+        ([13.427, 12.168, 5.094, 7.566], 1.5, 0.0, 7400.7236),
+        ([11.325, 10.408, 2.722, 10.152], 2.507, 0.0, 4335.8776),
+        ([11.325, 10.408, 2.722, 10.152], 2.507, 1e-6, 4335.8776),
+        ([11.325, 10.408, 2.722, 10.152], 2.507, 2e-6, 4335.8776),
+    ];
+    for ([disc, high, post, tall], r, past, want) in discs {
+        let body = on(
+            crate::make_cylinder([0.0; 3], disc, high).unwrap(),
+            crate::make_cylinder([0.0, disc - post + past, high - 1.0], post, tall).unwrap(),
+        );
+        let picks = edges_at(&body, high, -20.0);
+        let built = turns(&|| round(&body, &picks, r).unwrap());
+        assert!(past > 0.0 || built == 1, "{disc} built {built} times");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let volume = body.volume(1e-9).unwrap();
+        assert!((volume - want).abs() < 1e-3, "{disc} past {past}: {volume}");
+    }
 }
 
 /// tangency-labs/solidcraft#41317: a turn refused keeping an edge is refused, and never built rolling
@@ -832,54 +817,6 @@ fn a_turn_refused_keeping_an_edge_leaves_rolling_past_to_the_caller() {
         Err(first.clone())
     });
     assert_eq!((made, runs.get()), (Err(first), 1));
-}
-
-/// tangency-labs/solidcraft#41317: only a foot refused with its rims built is marked, for the tries
-/// after it and in the failure code. A round of 100 on a bar's rim is refused before there is a
-/// foot to round, and has neither mark.
-#[test]
-fn only_a_foot_refused_with_its_rims_built_is_marked() {
-    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
-        .unwrap();
-    let refused = |base: Body, post: Body, picks: (f64, f64), r: f64| {
-        let body = crate::boolean::boolean(base, post, crate::BooleanOp::Union)
-            .unwrap()
-            .unwrap();
-        let picks = edges_at(&body, picks.0, picks.1);
-        let each = vec![r; picks.len()];
-        let asked = Asked {
-            order: None,
-            edges: &picks,
-            each: &each,
-            edge_turns: &[],
-            split: SplitEnds::No,
-        };
-        let turns = RIMS_TURNS.with(std::cell::Cell::get);
-        let made = rims_before_feet(&body, asked, BlendOptions::default());
-        assert!(made.is_err(), "r {r}: {made:?}");
-        // the two turns were planned and begun
-        assert_eq!(RIMS_TURNS.with(std::cell::Cell::get), turns + 1);
-        let code = crate::session::failed_so_far().0;
-        (
-            refused_at_foot(),
-            code.is_some_and(|c| c.call == FOOT_AFTER_RIMS),
-        )
-    };
-    // (first, while no other refusal has left its code)
-    let bar = refused(
-        crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap(),
-        crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap(),
-        (10.0, -1e-6),
-        100.0,
-    );
-    assert_eq!(bar, (false, false), "the rims");
-    let disc = refused(
-        crate::make_cylinder([0.0; 3], 13.427, 12.168).unwrap(),
-        crate::make_cylinder([0.0, 8.333_001, 11.168], 5.094, 7.566).unwrap(),
-        (12.168, -20.0),
-        1.5,
-    );
-    assert_eq!(disc, (true, true), "the foot");
 }
 
 /// Another call's edit of the body right after the picks' places were read, before the rims are

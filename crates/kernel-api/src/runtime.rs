@@ -78,11 +78,6 @@ pub trait Runtime: Backend {
     fn corner_edges_not_computed(&self, _code: &crate::ErrorCode) -> bool {
         false
     }
-    /// Whether `code` is a fillet's of rims that touch a wall's foot, and of that foot, refused at
-    /// the foot after the rims were built.
-    fn foot_refused_after_rims(&self, _code: &crate::ErrorCode) -> bool {
-        false
-    }
 }
 
 /// A failed kernel call's stable code (the call, the kernel's number for the kind of failure, the
