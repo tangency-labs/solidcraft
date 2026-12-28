@@ -169,7 +169,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - name: Install advisory scanner
         run: cargo install cargo-deny --version 0.20.2 --locked
       # deny.toml denies unmaintained crates; they are reported, not fatal.
@@ -888,7 +888,7 @@ jobs:
           git fetch -q --no-tags --filter=blob:none --unshallow origin +refs/heads/main:refs/remotes/origin/main \
             || git fetch -q --no-tags --filter=blob:none --deepen=200 origin +refs/heads/main:refs/remotes/origin/main \
             || echo "::warning title=Could not fetch main::app-geometry judges against HEAD~1 only"
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       # Main saves the cache; every other run restores it, read-only.
@@ -1018,7 +1018,7 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1052,7 +1052,7 @@ jobs:
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       # target/ from main's last build (see WARM_TARGET); only main commits it.
@@ -1154,7 +1154,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1197,7 +1197,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
       # forks mount a clone and never write back, so nothing they build can reach main's cache.
@@ -1273,7 +1273,7 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1375,13 +1375,8 @@ jobs:
       - name: Watch the memory
         if: github.event_name == 'pull_request'
         continue-on-error: true
-        run: |
-          p=0
-          while sleep 5; do
-            u=$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d", (t-a)/1048576}' /proc/meminfo)
-            if [ "$u" -gt "$p" ]; then p=$u; echo "$p" > "$RUNNER_TEMP/peak-memory"; fi
-          done > /dev/null 2>&1 &
-      - uses: dtolnay/rust-toolchain@1.99.1
+        run: python3 -I scripts/ci/memory_peak.py "$RUNNER_TEMP/peak-memory" > /dev/null 2>&1 &
+      - uses: dtolnay/rust-toolchain@1.100.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1568,7 +1563,7 @@ jobs:
         continue-on-error: true
         run: |
           full=${{ needs.changes.outputs.full }}
-          echo "::notice title=Memory::peak $(cat "$RUNNER_TEMP/peak-memory" 2>/dev/null || echo unknown) of $(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo) GB on $(nproc) vCPU, whole workspace: ${full:-false}"
+          echo "::notice title=Memory::peak $(cat "$RUNNER_TEMP/peak-memory" 2>/dev/null || echo unknown). The runner: $(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo) GB, $(nproc) vCPU; whole workspace: ${full:-false}"
 
   gpu-path-tests:
     name: GPU path tests (${{ matrix.shard }}/4)
@@ -1614,7 +1609,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main (the nightly) commits it.
       # The shards build the same thing, so only the first one commits it (and saves the cache).
@@ -1799,7 +1794,7 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
       # forks mount a clone and never write back, so nothing they build can reach main's cache.
@@ -1873,7 +1868,7 @@ jobs:
       - uses: ./.github/actions/merge-main
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
       # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
       # forks mount a clone and never write back, so nothing they build can reach main's cache.
@@ -1953,7 +1948,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-fxc
@@ -2008,7 +2003,7 @@ jobs:
         run: |
           echo "main_sha=$(git rev-parse HEAD~1)" | tee -a "$GITHUB_OUTPUT"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: windows-build
@@ -2122,7 +2117,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
       # target/ from main's last build (see WARM_TARGET); only main commits it.
@@ -2426,7 +2421,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -2910,7 +2905,7 @@ jobs:
           repository: storytold/craft-fonts
           ref: ${{ env.CRAFT_FONTS_REF }}
           path: craft-fonts
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: riscv64gc-unknown-linux-gnu
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
