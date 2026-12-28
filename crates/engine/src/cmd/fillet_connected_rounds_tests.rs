@@ -3418,3 +3418,79 @@ fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
         assert!((v - 13_968.616_885).abs() < 1e-4, "{v}");
     });
 }
+
+/// #42253: the reported 60 x 40 x 30 part, R5 upright corner and R > 5 top round.
+/// Volumes are integrals of exact horizontal sections, not a kernel run's output.
+/// Write s=sin(a), c=cos(a), t=tan(a), b=30t, q=b+R(1-s)/c,
+/// h=R(1-s), d=c/sqrt(1+s*s), theta=acos(s*s), E=25(1-theta/(2d)).
+/// Before the top round, Vd=72000-45000t+9000t*t-30E.
+/// At depth x below the top, D=sqrt(2Rx-x*x), l=q-D, and
+/// lambda=(D-t*x)/(R(1-s)/c). For 0 <= x <= h the remaining section is
+/// (60-l)(40-l)-E*lambda*lambda; below it the drafted section is unchanged.
+/// The antiderivatives needed are J=int(D)=R*R*(acos(s)-s*c)/2,
+/// K=int(D*D)=R*h*h-h*h*h/3, M=int(x*D)=R*J-R*R*R*c*c*c/3,
+/// I=int(lambda*lambda)=(K-2tM+t*t*h*h*h/3)/(R(1-s)/c)^2.
+/// Thus V=Vd-100*(q*h-J-b*h+t*h*h/2)
+/// +(q*q*h-2qJ+K-b*b*h+b*t*h*h-t*t*h*h*h/3)+E*(h-I).
+/// At a=0 this reduces to V0-100*(1-pi/4)*R^2+(5/3-pi/2)*R^3
+/// +(1-pi/4)*25*R/3, including the already-working R6 and R8 neighbors.
+/// The ball C=(q,q,30-R) stands R from the top and both drafted walls. Let O be
+/// the upright round's axis point on the top and n0,n1 its inward wall normals.
+/// Then n0.(C-O)=n1.(C-O)=R-5. Every intermediate cylinder tangent normal is
+/// n=(alpha*n0+beta*n1)/|alpha*n0+beta*n1| with alpha,beta >= 0. Its plane's
+/// distance from C is 5+(R-5)*(alpha+beta)/|alpha*n0+beta*n1| >= R by the
+/// triangle inequality. Thus the ball fits the whole rounded corner for either
+/// draft sign; it need not touch the original R5 cylinder. At -2 degrees, R8,
+/// h=8*(1-sin(-2 degrees)) is about 8.279 mm, below the 30 mm wall height;
+/// q+R is below 40 mm and the ball's bottom is z=14, clearing the other faces.
+/// Each orientation pairs the working straight neighbors with the drafted cases.
+/// The outward R8 row also requires the cylinder to cover the seam's axial turn.
+/// With Vx=30t+5c, A=(q-Vx)/(q-30t), B=t*(1-A), the seam's plane is
+/// x=Vx+A*(y-30t)+B*(z-30). Its minimum x on the flanking circle is
+/// q-R*B-R*sqrt(A*A+B*B)=4.2261628763, behind Ux=4.2384469445.
+/// Without the domain extension the bridge is accepted, then disarmed when the
+/// lift clamps that interior excursion to its end section. Each orientation fails
+/// at the outward row; its six preceding working neighbors must stay unchanged.
+fn check_top_round_over_drafted_corner(x_sign: f64, y_sign: f64) {
+    for (angle, radius, want) in [
+        (0.0, 6.0, 71_097.920_096_021_3),
+        (0.0, 8.0, 70_528.989_271_412_9),
+        (2.0, 6.0, 69_609.817_694_883_3),
+        (2.0, 5.1, 69_794.861_720_017_3),
+        (2.0, 8.0, 69_095.394_908_915_3),
+        (0.5, 6.0, 70_724.532_172_057_3),
+        (-2.0, 8.0, 71_973.638_022_600_7),
+    ] {
+        let mut s = Session::default();
+        let x0 = if x_sign < 0.0 { -60.0 } else { 0.0 };
+        let y0 = if y_sign < 0.0 { -40.0 } else { 0.0 };
+        run(&mut s, "solid.box", json!({"corner":[x0,y0,0],"length":60,"width":40,"height":30,"operation":"new","body_name":"Block"}));
+        run(&mut s, "solid.fillet", json!({"edges":[[0,0,15]],"radius":5}));
+        if angle != 0.0 {
+            run(
+                &mut s,
+                "solid.draft",
+                json!({"body":"Block","faces":[[30.0*x_sign,0,15],[0,20.0*y_sign,15]],"angle":angle,"neutral":{"origin":[0,0,0],"normal":[0,0,1]}}),
+            );
+        }
+        s.execute("solid.fillet", &json!({"edges":[[30.0*x_sign,0,30]],"radius":radius}))
+            .unwrap_or_else(|error| panic!("top round: draft {angle}, R{radius}, signs {x_sign},{y_sign}: {error}"));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "draft {angle}, R{radius}, signs {x_sign},{y_sign}: {got}, exact {want}");
+    }
+}
+
+#[test]
+fn larger_top_round_over_drafted_corner_keeps_straight_neighbors() {
+    check_top_round_over_drafted_corner(1.0, 1.0);
+}
+
+#[test]
+fn larger_top_round_over_mirrored_drafted_corner_keeps_straight_neighbors() {
+    check_top_round_over_drafted_corner(-1.0, 1.0);
+}
+
+#[test]
+fn larger_top_round_over_turned_drafted_corner_keeps_straight_neighbors() {
+    check_top_round_over_drafted_corner(-1.0, -1.0);
+}
