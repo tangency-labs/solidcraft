@@ -62,9 +62,9 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
-    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends, seams_back,
-    sphere_seam_turns_off_chain, sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges,
-    turn_seams, TurnedSeam,
+    seam_turns_for_open_round, seam_turns_off_chain, seam_turns_off_chain_ends,
+    seam_turns_off_contacts, seam_turns_off_rolled_joins, seams_back, sphere_seam_turns_off_chain,
+    sphere_seam_turns_off_corners, sphere_seam_turns_onto_pole_edges, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chain_touches::{split_smooth_touches, touches_smooth_edges};
 use solidcore::blend::chamfer_side::{
@@ -73,7 +73,8 @@ use solidcore::blend::chamfer_side::{
 };
 use solidcore::blend::closed_rim::{turn_rim, RadiiLaw};
 use solidcore::blend::contact_crossings::{
-    may_cross_seams, split_at_contact_crossings, split_at_junction_crossings, SeamSplit as Split,
+    may_cross_seams, rolled_faces, split_at_contact_crossings, split_at_junction_crossings,
+    SeamSplit as Split,
 };
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_executive::p3::{
@@ -133,7 +134,7 @@ use crate::body::{
 use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, measure_body_taken, read_body, read_held, with_body};
 use crate::tangent::Chain;
-use crate::{Error, FitKind, Result, RoomReason, Unblendable};
+use crate::{Error, FitKind, RefusedAt, Result, RoomReason, Unblendable};
 
 mod apex_cone;
 mod attempt_features;
@@ -747,6 +748,20 @@ pub enum Refusal {
     },
     /// [`Error::NoRoom`]: larger than its faces allow, unsized.
     NoRoom,
+    /// [`Error::NoRoomBecause`]: larger than its faces allow, unsized, with the kernel's reason
+    /// and its statement of it, and where it was refused.
+    NoRoomBecause {
+        /// What the blend's size measures.
+        kind: FitKind,
+        /// Why there is no room.
+        why: RoomReason,
+        /// The kernel's statement of the refusal.
+        said: Option<String>,
+        /// Where it was refused.
+        at: Option<RefusedAt>,
+        /// An exact point on the face that limits it, when the kernel names it.
+        face: Option<[f64; 3]>,
+    },
     /// [`Error::CornerUnsupported`]: a vertex no corner kind handles, with the kernel's reason
     /// and the vertex's point where its session notes them.
     CornerUnsupported {
@@ -790,13 +805,27 @@ impl From<Refusal> for Error {
                 rails_cross,
             },
             Refusal::NoRoom => Error::NoRoom,
+            Refusal::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at,
+                face,
+            } => Error::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at,
+                face,
+            },
             Refusal::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
         }
     }
 }
 
 /// A refusal of a fillet session ([`session_refusal`]), with the edge a sized refusal was
-/// found for, until [`SessionRefusal::on`] reads that edge's point.
+/// found for (or an unsized one with its reason was refused on), until
+/// [`SessionRefusal::on`] reads that edge's point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionRefusal {
     refusal: Refusal,
@@ -805,8 +834,9 @@ pub struct SessionRefusal {
 
 impl SessionRefusal {
     /// The refusal, a [`Refusal::TooLarge`] given the point at the middle of the edge its size
-    /// was found for, read on `b` once the session has let it go. An edge or point that cannot
-    /// be read leaves the size without a point.
+    /// was found for (a [`Refusal::NoRoomBecause`], of the edge it was refused on), read on `b`
+    /// once the session has let it go. An edge or point that cannot be read leaves the refusal
+    /// without a point.
     ///
     /// # Errors
     /// The kernel's failure to evaluate the edge's curve.
@@ -830,6 +860,22 @@ impl SessionRefusal {
                 why,
                 below,
             },
+            (
+                Refusal::NoRoomBecause {
+                    kind,
+                    why,
+                    said,
+                    face,
+                    ..
+                },
+                Some(edge),
+            ) => Refusal::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at: edge_point(k, b, edge)?.map(RefusedAt::Edge),
+                face,
+            },
             (r, _) => r,
         })
     }
@@ -852,11 +898,15 @@ impl SessionRefusal {
 ///   fit under `SM_FILERR_NO_ROOM`) is [`Error::TooLarge`] with the size, what it sizes, and
 ///   the kernel's reason ([`RoomReason`]), unless the corners step noted an unsupported
 ///   vertex; a chamfer's fit by radius whose offsets are equal as its
-///   distance ([`FilletSession::chamfer_fit`]), or [`Error::NoRoom`]
-///   where it cannot be read so.
+///   distance ([`FilletSession::chamfer_fit`]), or an unsized refusal (below) where it
+///   cannot be read so.
 /// - Otherwise, a vertex no corner kind handles (noted by the corners step, `call.corner`, or
-///   by the failing step) is [`Error::CornerUnsupported`]; any other blend too large, or a chamfer
-///   past the middle ([`FilletSession::chamfer_past_the_middle`]), is [`Error::NoRoom`].
+///   by the failing step) is [`Error::CornerUnsupported`]; any other blend too large is
+///   [`Error::NoRoomBecause`] where the kernel gives its reason (with a round's note of it in
+///   the kernel's words, unless the size the session noted is not a number, and the edge the
+///   session noted the refusal on, a point on the limiting face, else the point it noted, where
+///   it notes them), else [`Error::NoRoom`] (solidcraft#32866). So is a chamfer past the middle
+///   that finds no way ([`FilletSession::chamfer_past_the_middle`]).
 ///
 /// # Errors
 /// `e` back, for a failure that is no refusal of the blend's size or corners: a kernel failure
@@ -946,15 +996,46 @@ fn session_refusal_in(
             });
         }
     }
-    let refusal = match blend_failure_unsized(info, e, call.corner) {
+    let unsized_refusal = match blend_failure_unsized(info, e, call.corner) {
         // (#38856) past the middle of a thin lens a build often finds no way: the size is too large
         Err(e) if !e.is_cancelled() && s.chamfer_past_the_middle() => Refusal::NoRoom,
         read => read?,
     };
-    Ok(SessionRefusal {
-        refusal,
-        edge: None,
-    })
+    match (unsized_refusal, reason.and_then(room_reason)) {
+        // the kernel's reason, worded for what the blend's size measures, and where the
+        // session noted the refusal (nothing where it noted none, `no_room_without_site`)
+        (Refusal::NoRoom, Some(why)) => {
+            let site = s.error_site();
+            let noted_at = site.at.map(|p| [p.x, p.y, p.z]);
+            Ok(SessionRefusal {
+                refusal: Refusal::NoRoomBecause {
+                    kind: if call.chamfer {
+                        FitKind::Distance
+                    } else {
+                        FitKind::Radius
+                    },
+                    why,
+                    // the note's own words, more particular than the reason (every place that
+                    // notes no room words it): a round's only, as the notes speak of a rolling
+                    // ball. A size the session noted here is none that builds (none above zero,
+                    // above), which its words may name: kept where that size is a number
+                    said: noted(info)
+                        .filter(|_| !call.chamfer && fit.is_none_or(|f| f.size.is_finite()))
+                        .map(str::to_owned),
+                    // the edge's point once the session lets it go (`SessionRefusal::on`)
+                    at: noted_at
+                        .filter(|_| site.face.is_none() && site.edge.is_none())
+                        .map(RefusedAt::Point),
+                    face: noted_at.filter(|_| site.face.is_some()),
+                },
+                edge: site.edge.map(solidcore::error::TargetEdge::id),
+            })
+        }
+        (refusal, _) => Ok(SessionRefusal {
+            refusal,
+            edge: None,
+        }),
+    }
 }
 
 /// A failure of the session as the operation's: the kernel's refusal of an edge, or of a
@@ -1190,7 +1271,8 @@ fn blend_failure_unsized(
 
 /// A chamfer's fit by radius ([`FitKind::Radius`], an equal chamfer's one offset) as the
 /// distance that builds, which the kernel reads through the chamfer's definition
-/// ([`FilletSession::chamfer_fit`]); one it cannot read so is [`Refusal::NoRoom`]. Any other
+/// ([`FilletSession::chamfer_fit`]); one it cannot read so is unsized: [`Refusal::NoRoomBecause`]
+/// with the fit's reason and face, where it has a reason, else [`Refusal::NoRoom`]. Any other
 /// fit, or a blend that is no chamfer, as it is.
 fn chamfer_sized(
     s: &FilletSession<'_>,
@@ -1222,7 +1304,16 @@ fn chamfer_sized(
                     why,
                     below: None,
                 },
-                None => Refusal::NoRoom,
+                None => match why {
+                    Some(why) => Refusal::NoRoomBecause {
+                        kind: FitKind::Distance,
+                        why,
+                        said: None,
+                        at: at.map(RefusedAt::Edge),
+                        face,
+                    },
+                    None => Refusal::NoRoom,
+                },
             }
         }
         e => e,
@@ -1230,31 +1321,44 @@ fn chamfer_sized(
 }
 
 /// `e` ([`Error::TooLarge`]) with the point at the middle of `edge`, the edge its size was
-/// found for. An edge or point that cannot be read leaves the size without a point.
+/// found for ([`Error::NoRoomBecause`]: the edge it was refused on). An edge or point that
+/// cannot be read leaves the refusal without a point.
 pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidcore::Result<Error> {
-    let Error::TooLarge {
-        size,
-        kind,
-        face,
-        why,
-        builds,
-        below,
-        ..
-    } = e
-    else {
-        return Ok(e);
-    };
     let Some(edge) = edge else {
         return Ok(e);
     };
-    Ok(Error::TooLarge {
-        size,
-        kind,
-        at: edge_point(k, b, edge)?,
-        face,
-        why,
-        builds,
-        below,
+    Ok(match e {
+        Error::TooLarge {
+            size,
+            kind,
+            face,
+            why,
+            builds,
+            below,
+            ..
+        } => Error::TooLarge {
+            size,
+            kind,
+            at: edge_point(k, b, edge)?,
+            face,
+            why,
+            builds,
+            below,
+        },
+        Error::NoRoomBecause {
+            kind,
+            why,
+            said,
+            face,
+            ..
+        } => Error::NoRoomBecause {
+            kind,
+            why,
+            said,
+            at: edge_point(k, b, edge)?.map(RefusedAt::Edge),
+            face,
+        },
+        e => e,
     })
 }
 
@@ -2219,7 +2323,8 @@ fn pass_turning_seams_sound(
 /// what it made, where it builds; otherwise `None`, with the body, the face log and the
 /// kernel error noted as this call found them. Where the pass split off the edges' junctions
 /// does not build, it is run once more split at the crossings there too
-/// ([`split_at_junction_crossings`], solidcraft#20018).
+/// ([`split_at_junction_crossings`], solidcraft#20018). Where neither builds, the pass runs last
+/// with the seams its contacts cross turned instead ([`pass_turning_rolled_seams`]).
 ///
 /// # Errors
 ///
@@ -2245,6 +2350,12 @@ fn split_from_before(
             Ok(_) | Err(_) => {}
         }
     }
+    k.blend_face_log = log_before.cloned();
+    match pass_turning_rolled_seams(k, b, p) {
+        Ok(Some(Ok(made))) => return Ok(Some(made)),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(_) | Err(_) => {}
+    }
     b.restore(failed);
     k.blend_face_log = log_failed;
     crate::session::note_back(note);
@@ -2254,6 +2365,129 @@ fn split_from_before(
 /// How a split pass splits a body's edges for their radii: one of
 /// [`split_at_contact_crossings`] and [`split_at_junction_crossings`].
 type SplitEdges = fn(&mut Kernel, &mut Brep, &[EdgeId], &[f64]) -> solidcore::Result<Option<Split>>;
+
+/// The pass `p`, a constant round, with the seams its ball's contacts cross turned out of their way
+/// (solidcraft#41240): those of the faces beyond its own that the ball rolls on to
+/// ([`seam_turns_off_contacts`]), and, for a round of one size, those of its own faces that split
+/// its edges where the ball has rolled off them ([`seam_turns_off_rolled_joins`]). `None`, `b` as
+/// it came in, where no such seam is in the way.
+///
+/// # Errors
+/// Those of the walk along the edges, the turns and the pass.
+fn pass_turning_rolled_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+) -> solidcore::Result<Option<std::result::Result<Made, Refused>>> {
+    let Section::Round(radii) = p.section else {
+        return Ok(None);
+    };
+    if radii.len() != p.edges.len() || !p.laws.is_empty() || !p.setbacks.is_empty() {
+        return Ok(None);
+    }
+    let rolled = rolled_faces(k, b, p.edges, radii)?;
+    let turns = seam_turns_off_contacts(k, b, p.edges, &rolled.onto)?;
+    let one_size = radii.first().filter(|&r| radii.iter().all(|s| s == r));
+    let joins = match one_size {
+        Some(&size)
+            if p.edge_turns.is_empty() && !leaves_an_edge_between_its_faces(b, p.edges)? =>
+        {
+            Some((
+                size,
+                seam_turns_off_rolled_joins(k, b, p.edges, &rolled.beside)?,
+            ))
+        }
+        _ => None,
+    }
+    .filter(|(_, joins)| !joins.is_empty());
+    if turns.is_empty() && joins.is_none() {
+        return Ok(None);
+    }
+    crate::attempts::run_nested("ops.pass.turning_rolled_seams", || {
+        as_this_try_asks(k, |k| match joins {
+            Some((size, joins)) => pass_with_joins_moved(k, b, p, size, turns, joins),
+            None => pass_turning_seams(k, b, p.clone(), &mut Stopped::default(), turns),
+        })
+    })
+    .map(Some)
+}
+
+/// The faces of edge `e`, in order.
+///
+/// # Errors
+/// Those of the topology walk.
+fn faces_in_order(b: &Brep, e: EdgeId) -> solidcore::Result<Vec<FaceId>> {
+    let mut faces = edge::faces(b, e, None)?;
+    faces.sort();
+    Ok(faces)
+}
+
+/// Whether an edge of `b` that is not of `edges` lies between the two faces of one that is (the far
+/// rim of a bore through a cylinder's wall): after a turn of those faces' seams its pieces are not
+/// told from the pieces of `edges` by their faces.
+///
+/// # Errors
+/// Those of the topology walks.
+fn leaves_an_edge_between_its_faces(b: &Brep, edges: &[EdgeId]) -> solidcore::Result<bool> {
+    let mut pairs = Vec::with_capacity(edges.len());
+    for &e in edges {
+        pairs.push(faces_in_order(b, e)?);
+    }
+    for &e in b.edge_list() {
+        if !edges.contains(&e) && pairs.contains(&faces_in_order(b, e)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The pass `p`, a round of the one size `size`, on `b` with the seams `turns` and `joins` turned
+/// first. A seam of `joins` ends on the pass's edges: the pieces it split are one edge again and
+/// the seam splits them elsewhere, so the pass runs along the edges between the same faces, which
+/// are its own pieces only ([`leaves_an_edge_between_its_faces`]). Those seams are not put back:
+/// put back, they would split the round where the pieces did not join.
+///
+/// # Errors
+/// Those of the turns and the pass.
+fn pass_with_joins_moved(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: &Pass<'_>,
+    size: f64,
+    turns: Vec<(FaceId, TurnedSeam)>,
+    joins: Vec<(FaceId, TurnedSeam)>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let before = b.edge_list().to_vec();
+    let vertices = b.vertex_list().to_vec();
+    let names = Names {
+        edges: &before,
+        vertices: &vertices,
+    };
+    b.with_rollback(
+        |b| {
+            let mut pairs = Vec::with_capacity(p.edges.len());
+            for &e in p.edges {
+                pairs.push(faces_in_order(b, e)?);
+            }
+            turn_seams(k, b, joins)?;
+            let turned = turn_seams(k, b, turns)?;
+            let mut chain = Vec::new();
+            for &e in b.edge_list() {
+                if pairs.contains(&faces_in_order(b, e)?) {
+                    chain.push(e);
+                }
+            }
+            let sizes = vec![size; chain.len()];
+            let q = Pass {
+                edges: &chain,
+                section: Section::Round(&sizes),
+                ..p.clone()
+            };
+            pass_on(k, b, q, &mut Stopped::default(), &turned, Some(names))
+        },
+        |r| matches!(r, Ok(Ok(_))),
+    )
+}
 
 /// The pass `p`, a constant round, run again with each of its edges split where its ball's
 /// contact crosses a tangent seam of the faces it rolls on, as `split_edges` finds them
@@ -2582,7 +2816,8 @@ fn pass_on(
         Err(refusal) => {
             b.refresh_cached_topology();
             return Ok(Err(match refusal {
-                Refused::Error(e @ Error::TooLarge { .. }) => {
+                // the edge the size was found for, or the unsized refusal was refused on
+                Refused::Error(e @ (Error::TooLarge { .. } | Error::NoRoomBecause { .. })) => {
                     Refused::Error(sized_on(k, b, fit_edge, e)?)
                 }
                 r => r,
@@ -5791,6 +6026,31 @@ fn note_turns_ended(refused: Option<TurnRefused>) {
             note,
             failed,
         })),
+        // the same refusal with its reason, which stays
+        Some(TurnRefused {
+            refusal:
+                Error::NoRoomBecause {
+                    kind,
+                    why,
+                    said,
+                    at,
+                    face,
+                },
+            later,
+            note,
+            failed,
+        }) => TurnsEnded::ForWantOfRoom(Box::new(TurnRefused {
+            refusal: Error::NoRoomBecause {
+                kind,
+                why,
+                said,
+                at,
+                face: if later { None } else { face },
+            },
+            later,
+            note,
+            failed,
+        })),
         Some(
             turn @ TurnRefused {
                 refusal: Error::NoRoom,
@@ -7080,7 +7340,7 @@ fn blend_routes(
     };
     // whether the blend beside a wall was refused with pieces of its edges left to join (#39360)
     let pieces_missed = std::cell::Cell::new(false);
-    let no_room = matches!(blended, Err(Error::NoRoom));
+    let no_room = blended.as_ref().is_err_and(Error::is_no_room);
     let blended = match blended {
         // (not upstream, tangency-labs/solidcore#3466) a convex blend refused because its
         // contact line on a flat face runs off it into a wall standing on that face, or because
@@ -7101,17 +7361,17 @@ fn blend_routes(
                 && corners == Corners::Filled
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
-                && matches!(
-                    refused,
-                    Error::FaceClosesToPoint { .. }
-                        | Error::NoRoom
-                        | Error::TooLarge {
-                            why: Some(
-                                RoomReason::RunsIntoMaterial | RoomReason::OverflowKeepsNothing
-                            ),
-                            ..
-                        }
-                ) =>
+                && (refused.is_no_room()
+                    || matches!(
+                        refused,
+                        Error::FaceClosesToPoint { .. }
+                            | Error::TooLarge {
+                                why: Some(
+                                    RoomReason::RunsIntoMaterial | RoomReason::OverflowKeepsNothing
+                                ),
+                                ..
+                            }
+                    )) =>
         {
             let note = crate::session::note();
             match round_into_wall::blend_into_walls(
@@ -7185,13 +7445,13 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
+                && !failed.is_no_room()
                 && !matches!(
                     failed,
                     Error::Cancelled
                         | Error::OutOfFuel { .. }
                         | Error::ChangedMeanwhile
                         | Error::TooLarge { .. }
-                        | Error::NoRoom
                 ) =>
         {
             let note = crate::session::note();
@@ -7223,10 +7483,8 @@ fn blend_routes(
         // past them until it leaves the part ([`blend_running_out`]).
         Err(refused)
             if (refused.is_generic_kernel_failure()
-                || matches!(
-                    refused,
-                    Error::NoRoom | Error::TooLarge { .. } | Error::BlendFailed { .. }
-                ))
+                || refused.is_no_room()
+                || matches!(refused, Error::TooLarge { .. } | Error::BlendFailed { .. }))
                 && matches!(kind, Blend::Chamfer | Blend::Round)
                 && setbacks.is_empty() =>
         {
@@ -7411,7 +7669,9 @@ fn blend_routes(
                     crossing_in_turns(body, asked, kind, options, &crossing, None)
                 }) {
                     Ok(Some(made)) => return Ok(made),
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -7533,7 +7793,9 @@ fn blend_routes(
                     full_round_in_turns(body, asked, options)
                 }) {
                     Ok(Some(made)) => return Ok(made),
-                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => return Err(e),
                     Ok(None) | Err(_) => {}
                 }
             }
@@ -7838,10 +8100,10 @@ fn blend_routes(
                 && setbacks.is_empty()
                 && edge_turns.is_empty()
                 && (refused.is_generic_kernel_failure()
+                    || refused.is_no_room()
                     || matches!(
                         refused,
-                        Error::NoRoom
-                            | Error::TooLarge { .. }
+                        Error::TooLarge { .. }
                             | Error::BlendFailed { .. }
                             | Error::FaceClosesToPoint { .. }
                             | Error::BlendNotCertified { .. }
@@ -8093,7 +8355,18 @@ fn crossing_in_turns(
         edge_turns,
         split,
     } = asked;
-    let Some(places) = native_places(body, order, edges)? else {
+    let (snapshot, copied_order, seen) = if let Some(o) = order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    #[cfg(test)]
+    if let Some(edit) = AFTER_IN_TURNS_COPY.with(std::cell::Cell::take) {
+        edit(body);
+    }
+    let Some(places) = native_places(&snapshot, copied_order.as_ref(), edges)? else {
         return Ok(None);
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
@@ -8101,7 +8374,7 @@ fn crossing_in_turns(
     let chain_of = if group.is_some() {
         group
     } else if kind == Blend::Chamfer {
-        with_body("blend_in_turns", body, |k, b| {
+        with_body("blend_in_turns", &snapshot, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
             let Some(at) = at else {
@@ -8179,7 +8452,7 @@ fn crossing_in_turns(
             alone: false,
             later_contact: LaterContact::Allow,
         };
-        let built = match in_turns(body, turned, &sequence) {
+        let built = match in_turns(&snapshot, turned, &sequence) {
             // the other order is only a comparison: out of work, the one already built stands
             Err(Error::OutOfFuel { .. }) if held.is_some() => break,
             built => built?,
@@ -8192,7 +8465,7 @@ fn crossing_in_turns(
                 held = Some((out, made));
             }
         } else {
-            let specks = speck_edges(&out, each)? > speck_edges(body, each)?;
+            let specks = speck_edges(&out, each)? > speck_edges(&snapshot, each)?;
             held = Some((out, made));
             if !specks {
                 break;
@@ -8202,7 +8475,9 @@ fn crossing_in_turns(
     let Some((out, made)) = held else {
         return Ok(None);
     };
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     Ok(Some(Blended {
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
@@ -8467,7 +8742,19 @@ fn touching_faces_first(
         split,
     } = asked;
     let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
-    let Some(places) = native_places(body, order, edges)? else {
+    let picked = read_held("blend_touching_faces", body, |_, held| {
+        let native = held.edge_list();
+        let edge_order = order.map_or(native, |o| o.edges.as_slice());
+        let places: Option<Vec<usize>> = edges
+            .iter()
+            .map(|&i| {
+                let e = edge_order.get(i)?;
+                native.iter().position(|n| n == e)
+            })
+            .collect();
+        Ok(places.map(|places| (places, held.edits())))
+    })?;
+    let Some((places, seen)) = picked else {
         return Ok(None);
     };
     // the copy keeps the order: an edge's place in it is its place in the body
@@ -8500,7 +8787,10 @@ fn touching_faces_first(
     let Some(first_round) = rounds.first() else {
         return Ok(None);
     };
-    let mut out = body.copy()?;
+    let (mut out, copy_seen) = body.copy_counted()?;
+    if copy_seen != seen {
+        return Err(Error::ChangedMeanwhile);
+    }
     with_body("blend_touching_faces", &out, |_, b| {
         let native = b.edge_list().to_vec();
         for (i, place) in places.iter().enumerate() {
@@ -8684,7 +8974,9 @@ fn touching_faces_first(
         made.sort_unstable();
         Ok(Ok::<_, Error>(made))
     })??;
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     // an asked edge is dropped where a larger round took all that the cut left of it
     let dropped = (0..edges.len())
         .map(|i| {
@@ -8951,8 +9243,9 @@ fn rims_before_feet(
 /// `body` takes the result only if nothing has opened it to change since the turns' copy was
 /// taken ([`Body::take_from_unchanged`]). `None`, `body` untouched, where no vertex is planned.
 /// `Some(Err)`, `body` untouched, where one is and the turns build in neither order: the
-/// refusal of a side that is too large alone ([`Error::TooLarge`], else [`Error::NoRoom`]),
-/// else [`Error::CornerUnsupported`] naming the first planned vertex and why.
+/// refusal of a side that is too large alone ([`Error::TooLarge`], else [`Error::NoRoomBecause`],
+/// else [`Error::NoRoom`]), else [`Error::CornerUnsupported`] naming the first planned vertex
+/// and why.
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel; the kernel's errors from the
@@ -9032,9 +9325,10 @@ fn pinched_wall_in_turns(
     // Neither order builds. Where a side alone is refused as too large, the rounds together
     // are too (they are that side's and more): that refusal, of the two sides' the one naming
     // the smaller size (one that names none only where neither names one), so a caller that
-    // reduces the size to fit has a size to look under.
+    // reduces the size to fit has a size to look under. Else a side's unsized refusal, the
+    // first that gives its reason where one does.
     let mut too_large: Option<(f64, Error)> = None;
-    let mut no_room = false;
+    let mut no_room: Option<Error> = None;
     for turn in [0, 1] {
         let mine: Vec<usize> = (0..edges.len())
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(turn))
@@ -9072,15 +9366,22 @@ fn pinched_wall_in_turns(
                     too_large = Some((named, e));
                 }
             }
-            Err(Error::NoRoom) => no_room = true,
+            Err(e @ Error::NoRoomBecause { .. }) => {
+                if !matches!(no_room, Some(Error::NoRoomBecause { .. })) {
+                    no_room = Some(e);
+                }
+            }
+            Err(Error::NoRoom) => {
+                no_room.get_or_insert(Error::NoRoom);
+            }
             Ok(_) | Err(_) => {}
         }
     }
     if let Some((_, refused)) = too_large {
         return Ok(Some(Err(refused)));
     }
-    if no_room {
-        return Ok(Some(Err(Error::NoRoom)));
+    if let Some(refused) = no_room {
+        return Ok(Some(Err(refused)));
     }
     let why = if run_on {
         "the rounded edges run on into each other here, where their rounds would meet in a \
@@ -9195,15 +9496,17 @@ fn turned_over_in_turns(
     };
     let mut refused = None;
     match in_turns_noting(body, turned, &[0, 1], &mut refused) {
-        Ok(Some((out, made, _))) => {
-            body.take_from(&out);
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
             }))
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => {
             note_turns_ended(refused);
             Ok(None)
@@ -9321,11 +9624,13 @@ fn sides_turned_over_in_turns(
     };
     let mut refused = None;
     match in_turns_noting(body, turned, &[0, 1], &mut refused) {
-        Ok(Some((out, ..))) => {
-            body.take_from(&out);
+        Ok(Some((out, _, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(true)
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => {
             note_turns_ended(refused);
             Ok(false)
@@ -9515,6 +9820,12 @@ fn in_turns(
     sequence: &[usize],
 ) -> Result<Option<(Body, Vec<usize>, u64)>> {
     in_turns_noting(body, turned, sequence, &mut None)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_IN_TURNS_COPY: std::cell::Cell<Option<fn(&Body)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// [`in_turns`]; where a turn is refused, `refused` takes that turn ([`TurnRefused`]).
@@ -9960,15 +10271,17 @@ fn full_round_in_turns(
         later_contact: LaterContact::Allow,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made, _))) => {
-            body.take_from(&out);
+        Ok(Some((out, made, seen))) => {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
                 made,
             }))
         }
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
 }
@@ -14948,8 +15261,8 @@ fn cut_where_refused(
 ) -> Result<Vec<usize>> {
     let tried = match &refused {
         Error::BlendFailed { class, .. } => *class != solidcore::error::ErrorKind::InvalidInput,
-        Error::NoRoom | Error::TooLarge { .. } => true,
-        _ => false,
+        Error::TooLarge { .. } => true,
+        refused => refused.is_no_room(),
     };
     if !tried {
         return Err(refused);

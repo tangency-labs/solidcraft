@@ -131,10 +131,14 @@ record can carry them) have no torus that touches both exactly, and the round th
 tangent to the supports as they are, lies on a torus of its own. Its definition is that torus: the
 torus of the net's own form (`own_torus`: a revolution's axis and generating arc, or a torus's
 label), which the form is proved to lie on (`lies_on`), at bound 0; and the distance from it to the
-class's torus derived from the supports, stated (`ExactRound::supports_distance`: the axes' angle
-times the reach, the centres' distance and the radii's differences) and refused past the tolerance
-the class was read within. Supports exactly of the class give a distance at rounding. The supports
-are never moved to fit.
+class's torus derived from the supports, stated (`ExactRound::supports_distance`) and refused past the
+tolerance the class was read within. That distance is taken where the net is, over its control
+points' hull (`tori_apart_over`): an arc of radius R and length L fixes its centre only to its points'
+rounding times (R / L)², so on a wall of a few hundredths of a degree the two tori's centres and radii
+are 1e-5 mm and more apart while the tori are within 1e-9 of each other along the round. Where the hull
+reaches round the axis, it is the axes' angle times the reach, the centres' distance and the radii's
+differences. Supports exactly of the class give a distance at rounding. The supports are never moved
+to fit.
 
 ### 3.4 The blend definition
 
