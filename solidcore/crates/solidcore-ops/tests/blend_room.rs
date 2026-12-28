@@ -228,7 +228,16 @@ fn a_variable_round_whose_balls_fold_is_refused_by_each_call() {
     let before = wedge().to_record().unwrap().0;
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     for (call, b, refused) in each_call(3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]) {
-        assert_eq!(refused, Err(Error::NoRoom), "{call}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::BallsFold,
+                    ..
+                })
+            ),
+            "{call}: {refused:?}"
+        );
         assert_eq!(b.to_record().unwrap().0, before, "{call}");
     }
 }
@@ -4978,7 +4987,16 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
     let mut edges = [edge_at(&b, [0.2, 20., 5.]), edge_at(&b, [0., 19.8, 15.])];
     for _ in 0..2 {
         let refused = blend(&b, Blend::Round, &edges, &[1., 1.], &[], Corners::Filled);
-        assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::RunsIntoMaterial,
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         assert_eq!(b.volume(1e-12).unwrap(), before);
         edges.reverse();
@@ -6352,6 +6370,77 @@ fn a_blend_ending_on_a_notch_s_round_wall_follows_it_below_the_notch_s_floor() {
     }
 }
 
+/// Found in review of SolidCraft #39628: a blend ending on a conical notch shallower than itself
+/// follows the cone past the notch's floor, whichever way the notch narrows. On one that narrows
+/// downwards the wall was not continued below the floor: the blend ended flat, or ran on past the
+/// notch. A bar with a notch about `(at, 0)` of radius `top` at its top, `taper` narrower per
+/// length down. As on a round wall, but the cone's radius `a` at depth `u` is `top - taper u`, so
+/// the blend takes off `int_0^r (at h(y) - int_0^h(y) sqrt(a(u)^2 - y^2) du) dy`. The inner
+/// integral is `(F(top) - F(top - taper h)) / taper` with
+/// `F(a) = (a sqrt(a^2 - y^2) - y^2 ln(a + sqrt(a^2 - y^2))) / 2`; the outer one is Simpson's in
+/// `t`, `y = r t^2`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_blend_ending_on_a_conical_notch_follows_it_below_the_notch_s_floor() {
+    let taken = |r: f64, kind: Blend, at: f64, top: f64, taper: f64| {
+        let f = |t: f64| {
+            let y = r * t * t;
+            let h = if kind == Blend::Round {
+                r - r * t * (2.0 - t * t).sqrt()
+            } else {
+                r - y
+            };
+            let area = |a: f64| {
+                let x = (a * a - y * y).sqrt();
+                (a * x - y * y * (a + x).ln()) / 2.0
+            };
+            (at * h - (area(top) - area(top - taper * h)) / taper) * 2.0 * r * t
+        };
+        let n = 2000;
+        let step = 1.0 / f64::from(n);
+        let inner: f64 = (1..n)
+            .map(|i| f(f64::from(i) * step) * if i % 2 == 1 { 4.0 } else { 2.0 })
+            .sum();
+        (f(0.0) + inner + f(1.0)) * step / 3.0
+    };
+    all_fixes();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for ([length, side], at, top, depth, taper, r) in [
+            ([30.0, 10.0], 22.0, 4.285, 1.1, 0.394, 1.23),
+            ([47.5, 17.5], 40.0, 5.0, 2.5, 0.1, 3.0),
+            ([47.5, 17.5], 40.0, 5.0, 2.5, 0.394, 3.0),
+            ([47.5, 17.5], 40.0, 5.0, 1.0, 0.394, 3.0),
+            ([47.5, 17.5], 40.0, 5.0, 2.5, -0.394, 3.0),
+        ] {
+            let label = format!("{kind:?} {r}, notch {top} by {depth}, taper {taper}");
+            // a millimetre of the tool stands above the top
+            let notch = make_cone(
+                [at, 0.0, side - depth],
+                top - taper * depth,
+                top + taper,
+                depth + 1.0,
+            )
+            .unwrap();
+            let bar = make_box([0.0; 3], [length, side, side]).unwrap();
+            let b = boolean::boolean(bar, notch, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let before = b.volume(1e-12).unwrap();
+            let e = edge_at(&b, [at / 4.0, 0.0, side]);
+            blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let got = before - b.volume(1e-12).unwrap();
+            let want = taken(r, kind, at, top, taper);
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "{label}: took off {got}, not {want}"
+            );
+        }
+    }
+}
+
 /// SolidCraft #36046: beside a second notch narrower than the blend, the blend follows no wall and
 /// ends flat at both notches, instead of running on past the narrow one along an edge nobody
 /// picked. A 60 x 20 x 20 bar with a wide shallow notch of radius 6.65 about (12, 0) and a narrow
@@ -6402,6 +6491,111 @@ fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
                 "{label}: took off {got}, not {want}"
             );
         }
+    }
+}
+/// A block 40 x 20 x 25 whose side at x = 0 is 4 wide and runs on, 2 back over 16, to the far side
+/// y = 20. Below z = 20 both of these faces lean in by 1 in 10, so its edge at the front leans too.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn block_with_a_narrow_side_over_a_leaning_one() -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let outline = [
+        (0.0, 0.0),
+        (40.0, 0.0),
+        (40.0, 20.0),
+        (2.0, 20.0),
+        (0.0, 4.0),
+    ];
+    let mut b = prism(&outline, 25.0);
+    // what lies outside the leaning faces, past the block's bottom, front and far side
+    let wedge = |y: f64, along: [f64; 3], length: f64| {
+        let corners = [
+            [0.0, y, 20.0],
+            [2.2, y, -2.0],
+            [-3.0, y, -2.0],
+            [-3.0, y, 20.0],
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        extrude(&sides, along, length, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let back = 1.0 / 65.0_f64.sqrt();
+    b = with_tool(b, wedge(-1.0, [0.0, 1.0, 0.0], 5.0), BooleanOp::Subtract);
+    let slope = wedge(4.0, [back, 8.0 * back, 0.0], 18.0);
+    with_tool(b, slope, BooleanOp::Subtract)
+}
+
+/// The volume of [`block_with_a_narrow_side_over_a_leaning_one`] with both front edges rounded
+/// `r > 4`. The balls pass the faces 4 wide and touch the faces beyond, `x = y/8 - 1/2` and, below,
+/// `x = 3/2 + y/8 - z/10`. Both also touch `y = 0`, so their axes lie in `y = r`. In the slice at
+/// `y` each round is then a straight line `h = sqrt(r^2 - (r - y)^2)` from its axis, square to it:
+///
+/// ```text
+/// upper: x = r/8 - 1/2 + r n - h,                       n = sqrt(1 + 1/64)
+/// lower: x = 3/2 + r/8 + r m - h sqrt(1.01) - z/10,     m = sqrt(1 + 1/64 + 1/100)
+/// ```
+///
+/// up to the contacts `y = r + r / (8 n)` and `r + r / (8 m)`, and the faces beyond after them. The
+/// part is convex there, so the slice is what both leave: with `up` and `low - z/10` the two lines,
+/// they cross at `z = c = 10 (low - up)`, and it holds `1000 - up (25 - c) - low c + c^2 / 20`. The
+/// slices are summed over `y = a + (b - a) (1 - cos t) / 2`, which takes the roots at the ends out.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn rounded_past_the_narrow_side(r: f64) -> f64 {
+    use std::f64::consts::PI;
+    let (n, m) = ((65.0_f64 / 64.0).sqrt(), (65.0_f64 / 64.0 + 0.01).sqrt());
+    let ends = [0.0, r + r / (8.0 * m), r + r / (8.0 * n), 20.0];
+    let slice = |y: f64| {
+        let h = (r * r - (r - y) * (r - y)).max(0.0).sqrt();
+        let up = if y < ends[2] {
+            r / 8.0 - 0.5 + r * n - h
+        } else {
+            y / 8.0 - 0.5
+        };
+        let low = if y < ends[1] {
+            1.5 + r / 8.0 + r * m - h * 1.01_f64.sqrt()
+        } else {
+            1.5 + y / 8.0
+        };
+        let c = 10.0 * (low - up);
+        1000.0 - up * (25.0 - c) - low * c + c * c / 20.0
+    };
+    let steps = 400;
+    let mut volume = 0.0;
+    for w in ends.windows(2) {
+        let half = 0.5 * (w[1] - w[0]);
+        for i in 0..=steps {
+            let t = PI * f64::from(i) / f64::from(steps);
+            // Simpson's weights
+            let weight = match i {
+                _ if i == 0 || i == steps => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let y = w[0] + half * (1.0 - det::cos(t));
+            volume += weight * slice(y) * det::sin(t) * half * PI / f64::from(3 * steps);
+        }
+    }
+    volume
+}
+
+/// Two edges that run on into each other, each beside a face 4 wide, are rounded wider than that
+/// face: the balls roll past both narrow faces on to the two beyond. The volume is
+/// [`rounded_past_the_narrow_side`]'s. 0.73.0 refused every one of these sizes.
+#[test]
+fn a_chain_rounded_wider_than_the_narrow_faces_beside_it_rolls_past_them() {
+    all_fixes();
+    for r in [4.01, 4.5, 5.0, 6.0, 8.0] {
+        let b = block_with_a_narrow_side_over_a_leaning_one();
+        let edges = [edge_at(&b, [0.0, 0.0, 22.5]), edge_at(&b, [1.0, 0.0, 10.0])];
+        blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{r}: {report}");
+        let (got, want) = (b.volume(1e-12).unwrap(), rounded_past_the_narrow_side(r));
+        assert!((got - want).abs() < 1e-9 * want, "{r}: {got} vs {want}");
     }
 }
 

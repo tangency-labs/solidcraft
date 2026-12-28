@@ -1798,6 +1798,35 @@ fn press_pull_then_curved_face_offsets_it() {
     assert!(matches!(app.dialog.as_ref().unwrap().kind, Kind::Extrude { .. }));
 }
 
+/// A flat face and a fillet's round face both selected before Press Pull starts, in either order, open
+/// one offset of both; the round face alone reopens its fillet.
+#[test]
+fn a_round_face_selected_beside_a_flat_one_is_offset_with_it() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20}},
+        {"command": "solid.fillet", "params": {"edges": [[20, 0, 20]], "radius": 3}}
+    ]));
+    let st = app.session.model.state();
+    let index = st.body("Body1").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_none()).unwrap().index;
+    drop(st);
+    let half = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let round = Sel::Face { body: "Body1".into(), index, point: Vec3::new(20.0, 3.0 - half, 17.0 + half) };
+    let top = face(&app, Vec3::new(20.0, 16.5, 20.0));
+    for picks in [vec![top.clone(), round.clone()], vec![round.clone(), top]] {
+        let d = start(&mut app, picks, "solid.press_pull");
+        assert!(matches!(d.kind, Kind::OffsetFaces { .. }), "{:?}", d.kind);
+        assert!(d.editing.is_none(), "the fillet is not reopened");
+        assert_eq!(d.inputs[0].items.len(), 2);
+        let cmds = apply_commands(&app, &d).unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].0, "solid.offset_face");
+        assert_eq!(cmds[0].1["faces"].as_array().unwrap().len(), 2);
+        crate::dialogs::cancel(&mut app);
+    }
+    let d = start(&mut app, vec![round], "solid.press_pull");
+    assert!(d.editing.is_some() && matches!(d.kind, Kind::Fillet { .. }), "{:?}", d.kind);
+}
+
 /// #20226: Press Pull on the flat along a round pin moves the flat, the round carried on beside it,
 /// rather than standing straight walls on its outline.
 #[test]
@@ -6394,6 +6423,15 @@ fn midplane_other_bisector_row_builds_and_reopens() {
     h.settle();
     h.frames(3);
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Midplane { other_bisector: true }));
+    // Unticked again, the command leaves the option out and OK gives the usual bisector.
+    h.step(&json!({"click":{"handle":"dialog:checkbox:Other bisector"}})).unwrap();
+    h.frames(3);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(!json!(commands).to_string().contains("\"other_bisector\":true"), "{commands:?}");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    let usual = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|(at, ..)| *at == id).map(|(_, _, pl)| pl).unwrap();
+    assert!((usual.normal().dot(Vec3::Z).abs() - 0.75_f64.sqrt()).abs() < 1e-9, "30° from XY: {usual:?}");
 }
 
 /// Offset Plane through a point: a vertex picked as well as the plane puts the plane through
@@ -9973,6 +10011,7 @@ fn an_unchanged_ok_keeps_the_flat_tool_face_of_a_trim_or_a_split_face() {
 /// the triangle under the pointer.
 #[test]
 fn three_point_plane_dialog_takes_points_on_a_mesh_body() {
+    let _turn = crate::dialogs_save_mesh::tests::SlicerTurn::take();
     let mut h = crate::scenario::Harness::new();
     let path = h.dir.join("box.stl");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();

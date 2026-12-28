@@ -469,6 +469,21 @@ corner it bites that wall only; at a sharper corner it also bites the other wall
 - **For translators:** not a fillet or a round (those add material or round an edge off); the
   relief removes material beyond the corner.
 
+### edge ring
+
+A row of a Form cage's edges in which each edge lies across a four-sided face from the next.
+
+An edge loop runs along its edges, end to end through their points; an edge ring runs across them,
+side by side, and stops at a face with another number of sides, an open border or back at its first
+edge.
+
+- **In SolidCraft:** **Select edge ring** in the Forms panel, under **More** in **Selection**
+  (`forms.prototype.edge_ring`).
+- **Don't use:** edge loop (for this row), parallel edges (exact straight edges of a body).
+- **Elsewhere:** edge ring, ring selection.
+- **For translators:** not an edge loop and not a ring-shaped body or sketch; a different word from
+  the edge loop's.
+
 ### end cap
 
 A plate that closes the open end of a frame member, shaped like the member profile's outer outline
@@ -638,6 +653,21 @@ features are computed.
 - **Elsewhere:** folder, group.
 - **For translators:** not a rigid group (a joint), not a fixed browser *folder* and not a
   *sketch group*.
+
+### grow selection, shrink selection
+
+Selection steps that add or take off one layer of neighbouring points, edges or faces of a Form's
+cage.
+
+Neighbours are of one kind: points joined by an edge, edges that share a point, faces that share an
+edge no third face uses. Shrink takes off what Grow added, as far as the selection's shape allows.
+
+- **In SolidCraft:** **Grow selection** and **Shrink selection** in the Forms panel, under **More** in **Selection**
+  (`forms.prototype.grow`, `forms.prototype.shrink`).
+- **Don't use:** expand selection (Select connected), soft selection (a falloff, not a selection).
+- **Elsewhere:** grow, shrink, select more, select less.
+- **For translators:** not soft selection and not a scale of the selected geometry; only which
+  elements are selected changes. A layer, not a ring: keep the edge ring's word out of it.
 
 ### identification colour
 
@@ -1122,6 +1152,19 @@ The first instance is the original.
 - **Don't use:** instance for an occurrence; element, item.
 - **Elsewhere:** instance, element, occurrence.
 - **For translators:** not an occurrence of a component.
+
+### Perpendicular Arc
+
+An arc of the Line tool's chain that starts at a right angle to the line before it.
+
+With **Arc start follows the pointer** on and **Draw** set to **Arc**, the pointer leaving the
+chain's last point to one side starts one, and leaving it straight ahead starts a *Tangent Arc*.
+
+- **In SolidCraft:** `direction` (`left`, `right`) in `sketch.arc.tangent`,
+  `sketch.line.segment_kind` ("Switch Line and Arc"), the `line_arc_by_direction` setting.
+- **Don't use:** normal arc, square arc (in the interface).
+- **Elsewhere:** line/arc toggle, polyline arc segment.
+- **For translators:** "perpendicular" is said of how the arc starts, not of the whole arc.
 
 ### personal sheet metal rule
 
@@ -1738,6 +1781,8 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | the clearance between two flanges at a sheet corner | *corner gap* | the Gap row in a Flange corner card or the Corner Join dialog |
 | | an open end in the sketch continuity legend | open end | the sketch continuity legend |
 | | the space left between welded frame members | *weld gap* | the Frame Member dialog's Gap rows, `gap` |
+| Allowance | the flat length a bend takes in a flat pattern | *bend allowance* | Sheet Metal Rules › Unfold › Bend Allowance |
+| | how much wider (or narrower) a hole is drilled than its standard size, so a printed part fits | allowance (hole) | the Hole dialog's Allowance row, `ui.hole_allowance`, `solid.hole`'s `allowance` |
 | Clearance | the Clearance command | clearance check | `inspect.clearance` |
 | | a minimum distance field | clearance | the Interference and plastic rules dialogs; `solid.finger_joint` |
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
