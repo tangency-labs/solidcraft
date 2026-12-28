@@ -1532,6 +1532,80 @@ fn numbered_edge_projection_recovers_the_edge_between_whole_faces() {
     assert!(lost_one(&error, numbered), "{error}");
 }
 
+/// #41339: an edge a link keeps by name is read from its exact curve alone. The body here has an
+/// empty reference mesh, so nothing can come from display lines: the top rim of a disc of radius 50
+/// about Z, picked at (30, 40, 2), is projected, included in 3D and cut at X = 30 (Y = ±40).
+#[test]
+fn a_named_edge_is_read_without_the_display_mesh() {
+    let mut doc = Document::default();
+    let disc = crate::FeatureKind::Cylinder {
+        base: crate::point_expr(Vec3::ZERO),
+        axis: crate::dir_expr(Vec3::Z),
+        radius: "50".into(),
+        height: "2".into(),
+        operation: crate::Operation::NewBody,
+        references: Vec::new(),
+    };
+    doc.add_feature(disc, None).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let mut state = ModelState::clone(&model.state());
+    let body = state.bodies[0].clone().with_reference_mesh_for_test(solidcraft_geom::Mesh::default());
+    let names = crate::naming::edge_name_index(&body).names.clone();
+    let [rim] = names.iter().filter(|name| name.contains(":top") && name.contains(":side")).collect::<Vec<_>>()[..] else {
+        panic!("one top rim: {names:?}")
+    };
+    let name = body.name.clone();
+    state.bodies[0] = body;
+    let refreshed = |kind, plane: &Plane, geom: &[LinkGeom], wires: &[Vec<Vec3>], at: Vec3| {
+        let mut sketch = Sketch::default();
+        let link = sketch.add_link_with_wires(kind, LinkSource::Edge { body: name.clone(), at }, geom, wires).unwrap();
+        sketch.links[0].edge_name = Some(rim.clone());
+        let warnings = crate::project::refresh_links(&doc, &BTreeMap::new(), &state, plane, &mut sketch).unwrap();
+        assert!(warnings.is_empty() && !sketch.links[0].lost, "{kind:?}: {warnings:?}");
+        (sketch, link)
+    };
+    let saved_point = |sketch: &Sketch| {
+        let LinkSource::Edge { at, .. } = &sketch.links[0].source else { panic!("an edge") };
+        *at
+    };
+    let (pick, circle) = (Vec3::new(30.0, 40.0, 2.0), LinkGeom::Circle(Vec2::ZERO, 50.0));
+
+    let (sketch, link) = refreshed(LinkKind::Project, &Plane::XY, std::slice::from_ref(&circle), &[], pick);
+    assert!(saved_point(&sketch).dist(pick) < 1e-9, "{:?}", saved_point(&sketch));
+    let [curve] = sketch.link_curves(&link)[..] else { panic!("one curve") };
+    let curve = sketch.curve_link_geom(curve).unwrap();
+    assert!(matches!(curve, LinkGeom::Circle(c, r) if c.len() < 1e-9 && (r - 50.0).abs() < 1e-9), "{curve:?}");
+
+    // Every point of a circle is as near its axis: any one of them is on the edge.
+    let (sketch, _) = refreshed(LinkKind::Project, &Plane::XY, &[circle], &[], Vec3::new(0.0, 0.0, 2.0));
+    let at = saved_point(&sketch);
+    assert!((Vec2::new(at.x, at.y).len() - 50.0).abs() < 1e-9 && (at.z - 2.0).abs() < 1e-9, "{at:?}");
+
+    let (sketch, link) = refreshed(LinkKind::Include, &Plane::XY, &[], &[vec![pick, Vec3::new(50.0, 0.0, 2.0)]], pick);
+    assert!(saved_point(&sketch).dist(pick) < 1e-9, "{:?}", saved_point(&sketch));
+    let [wire] = sketch.link_wires(&link)[..] else { panic!("one wire") };
+    let wire = &sketch.wires[wire];
+    assert_eq!(wire.exact.len(), 1, "the wire has the edge's own curve");
+    assert_eq!(wire.pts.first(), wire.pts.last(), "the wire closes");
+    for p in &wire.pts {
+        assert!((Vec2::new(p.x, p.y).len() - 50.0).abs() < 1e-9 && (p.z - 2.0).abs() < 1e-9, "{p:?}");
+    }
+    let sag = wire.pts.windows(2).map(|w| 50.0 - ((w[0] + w[1]) * 0.5 - Vec3::new(0.0, 0.0, 2.0)).len()).fold(0.0, f64::max);
+    assert!(sag <= state.bodies[0].display_tol(), "{sag}");
+    // Once round: chords of at most 20 degrees are sin 10° / 10° = 0.9949 of their arcs.
+    let length: f64 = wire.pts.windows(2).map(|w| w[0].dist(w[1])).sum();
+    assert!((99.4 * std::f64::consts::PI..=100.0 * std::f64::consts::PI).contains(&length), "{length}");
+
+    let across = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+    let points = [LinkGeom::Point(Vec2::new(-40.0, 2.0)), LinkGeom::Point(Vec2::new(40.0, 2.0))];
+    let (sketch, link) = refreshed(LinkKind::Intersect, &across, &points, &[], pick);
+    let mut met: Vec<Vec2> = sketch.link_points(&link).iter().map(|p| sketch.points[*p].pos).collect();
+    met.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let [low, high] = met[..] else { panic!("two points: {met:?}") };
+    assert!(low.dist(Vec2::new(-40.0, 2.0)) < 1e-9 && high.dist(Vec2::new(40.0, 2.0)) < 1e-9, "{met:?}");
+}
+
 #[test]
 fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
     let doc = ring();
@@ -1564,6 +1638,7 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
         closed: true,
         free_ends: false,
         topology: None,
+        left_out: Vec::new(),
     });
     sketch.refresh_offsets().unwrap();
     for _ in 0..2 {
@@ -1670,6 +1745,7 @@ fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
             closed: false,
             free_ends: false,
             topology: None,
+            left_out: Vec::new(),
         });
     }
     let lug = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: lug }, None).unwrap();
@@ -1998,12 +2074,280 @@ fn a_deleted_member_saved_in_the_older_name_form_names_the_same_family() {
     assert_eq!(crate::project::omit_name("F2:+x|F3:+z"), "F2:+x|F3:+z", "a name with nothing nested is kept as it is");
 }
 
+/// The edge of `b` at `p`, named by the numbers of its two faces, as a body past the naming depth
+/// limit named it in designs saved before #38339.
+fn numbered_edge_at(b: &crate::ModelBody, p: Vec3) -> String {
+    let topology = b.body.topology();
+    let edge =
+        (0..topology.edge_count()).find(|&i| solidcraft_kernel::edge_distance(&b.body, i, p).ok().flatten().is_some_and(|d| d < 1e-6)).unwrap();
+    let mut faces = topology.edge_face_pair(edge).unwrap().map(|f| format!("{}:face:{f}", b.name));
+    faces.sort();
+    faces.join("|")
+}
+
+/// The face of `b` at `p`, named by its number, as [`numbered_edge_at`] names an edge.
+fn numbered_face_at(b: &crate::ModelBody, p: Vec3) -> String {
+    format!("{}:face:{}", b.name, b.body.face_at_point(p).unwrap().unwrap())
+}
+
+/// Two separated blocks, optionally reflected in the YZ plane, after unrelated features.
+fn blocks_after_unrelated_features(count: usize, mirrored: bool) -> Document {
+    let mut features: Vec<serde_json::Value> = (0..count)
+        .map(|i| {
+            serde_json::json!({
+                "id": i + 1, "name": format!("Small {i}"), "type": "box", "body_names": [format!("Small {i}")],
+                "corner": [4 * i, -20, 0], "length": "2", "width": "2", "height": "2", "operation": "new_body"
+            })
+        })
+        .collect();
+    for (id, name, y) in [(403, "A", 0), (404, "B", 30)] {
+        features.push(serde_json::json!({
+            "id": id, "name": name, "type": "box", "body_names": [name], "corner": [if mirrored { -24 } else { 0 }, y, 0],
+            "length": "24", "width": "12", "height": "8", "operation": "new_body"
+        }));
+    }
+    Document { features: serde_json::from_value(serde_json::Value::Array(features)).unwrap(), ..Document::default() }
+}
+
+/// Save upright edge picks with the face numbers 0.74.0 used, rather than today's history names.
+fn saved_block_blend(state: &ModelState, id: u64, kind: &str, picks: &[(&str, Vec3)], size: &str, numbered: bool) -> crate::Feature {
+    let mut points = Vec::new();
+    let mut names = Vec::new();
+    let mut refs = Vec::new();
+    for &(name, p) in picks {
+        let b = state.body(name).unwrap_or_else(|| panic!("{kind} {id}: missing {name}"));
+        points.push([p.x, p.y, p.z]);
+        names.push(if numbered {
+            numbered_edge_at(b, p)
+        } else {
+            crate::naming::edge_names_at(b, &[p]).pop().unwrap_or_else(|| panic!("{kind} {id}: no edge on {name}"))
+        });
+        refs.extend(crate::edge_refs(state, &Some(name.into()), &[p]));
+    }
+    let mut feature = serde_json::json!({
+        "id": id, "name": format!("Saved {kind} {id}"), "type": kind,
+        "edges": points, "edge_names": names, "edge_refs": refs, "tangent_chain": false
+    });
+    feature[if kind == "fillet" { "radius" } else { "distance" }] = serde_json::json!(size);
+    serde_json::from_value(feature).unwrap_or_else(|e| panic!("{kind} {id}: {e}"))
+}
+
+#[test]
+fn saved_blends_over_several_bodies_find_numbered_synonyms() {
+    // Each block is 24*12*8 = 2304 mm³. Rounding one upright edge, r=3, removes
+    // (3² - pi*3²/4)*8 = 72 - 18*pi mm³. An equal-distance chamfer removes 3²*8/2 = 36 mm³.
+    // Reflection in the YZ plane preserves both volumes. The short history, current history
+    // names and explicitly named single-body cases already work and must keep working.
+    for (count, mirrored, kind, numbered, single_body) in [
+        (402, false, "fillet", true, false),
+        (402, true, "fillet", true, false),
+        (402, false, "chamfer", true, false),
+        (402, true, "chamfer", true, false),
+        (402, false, "fillet", true, true),
+        (20, false, "fillet", false, false),
+        (402, false, "fillet", false, false),
+    ] {
+        let case = format!("count={count}, mirrored={mirrored}, {kind}, numbered={numbered}, single_body={single_body}");
+        let mut doc = blocks_after_unrelated_features(count, mirrored);
+        let mut before = crate::Model::new();
+        before.evaluate(&doc);
+        let state = before.state();
+        let all = [("A", Vec3::new(0., 0., 4.)), ("B", Vec3::new(0., 30., 4.))];
+        let picks = if single_body { &all[..1] } else { &all[..] };
+        for &(name, p) in picks {
+            let b = state.body(name).unwrap_or_else(|| panic!("{case}: missing {name} before blend"));
+            assert!(crate::naming::face_names(b).iter().all(|n| n.starts_with('F')), "{case}, {name}: history names");
+            if numbered {
+                let saved = numbered_edge_at(b, p);
+                let hit = crate::name_lookup::locate_edge(b, &saved, p).unwrap_or_else(|e| panic!("{case}, {name}: {e}"));
+                assert!(hit.on_point && !hit.verified, "{case}, {name}: numbered pick already resolves on its body");
+            }
+        }
+        let mut blend = saved_block_blend(&state, 405, kind, picks, "3", numbered);
+        if single_body {
+            match &mut blend.kind {
+                crate::FeatureKind::Fillet { body, .. } | crate::FeatureKind::Chamfer { body, .. } => *body = Some("A".into()),
+                _ => panic!("{case}: blend kind"),
+            }
+        }
+        doc.features.push(blend);
+        // A fresh model replays the saved numbered picks; it cannot reuse a successful blend.
+        let text = serde_json::to_string(&doc).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let reopened = crate::format::read(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let mut model = crate::Model::new();
+        model.evaluate(&reopened);
+        let result = model.result(405).unwrap_or_else(|| panic!("{case}: no result"));
+        assert!(result.error.is_none(), "{case}: {:?}", result.error);
+        let state = model.state();
+        for name in ["A", "B"] {
+            let b = state.body(name).unwrap_or_else(|| panic!("{case}: missing {name}"));
+            let rounded = !single_body || name == "A";
+            let expected = if !rounded {
+                2304.
+            } else if kind == "fillet" {
+                2232. + 18. * std::f64::consts::PI
+            } else {
+                2268.
+            };
+            let volume = b.body.volume_at(1e-6).unwrap_or_else(|| panic!("{case}, {name}: no volume"));
+            assert!((volume - expected).abs() < 1e-6, "{case}, {name}: {volume}, expected {expected}");
+            assert_eq!(b.body.face_count(), if rounded { 7 } else { 6 }, "{case}, {name}");
+        }
+    }
+}
+
+#[test]
+fn numbered_picks_after_a_multi_body_fillet_survive_an_offset_and_another_blend() {
+    for mirrored in [false, true] {
+        let case = format!("mirrored={mirrored}");
+        let mut doc = blocks_after_unrelated_features(402, mirrored);
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let picks = [("A", Vec3::new(0., 0., 4.)), ("B", Vec3::new(0., 30., 4.))];
+        doc.features.push(saved_block_blend(&model.state(), 405, "fillet", &picks, "3", true));
+        model.evaluate(&doc);
+        let fillet = model.result(405).unwrap_or_else(|| panic!("{case}: no fillet"));
+        assert!(fillet.error.is_none(), "{case}: {:?}", fillet.error);
+
+        let sign = if mirrored { -1. } else { 1. };
+        let face = Vec3::new(sign * 24., 6., 4.);
+        let state = model.state();
+        let a = state.body("A").unwrap_or_else(|| panic!("{case}: missing A after fillet"));
+        let offset = serde_json::json!({
+            "id": 406, "name": "Saved offset", "type": "offset_face", "body": "A", "faces": [[face.x, face.y, face.z]],
+            "face_names": [numbered_face_at(a, face)], "distance": "2"
+        });
+        doc.features.push(serde_json::from_value(offset).unwrap_or_else(|e| panic!("{case}: {e}")));
+        model.evaluate(&doc);
+        let offset = model.result(406).unwrap_or_else(|| panic!("{case}: no offset"));
+        assert!(offset.error.is_none(), "{case}: {:?}", offset.error);
+
+        // Offset A's opposite face outwards by 2: add 2*12*8 = 192 mm³. The original round
+        // stays untouched. Chamfer the opposite upright corner of each block, distance 1:
+        // remove 1²*8/2 = 4 mm³ each. A ends at x=±26, B at x=±24.
+        let picks = [("A", Vec3::new(sign * 26., 12., 4.)), ("B", Vec3::new(sign * 24., 42., 4.))];
+        doc.features.push(saved_block_blend(&model.state(), 407, "chamfer", &picks, "1", true));
+        let text = serde_json::to_string(&doc).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let reopened = crate::format::read(&text).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let mut opened = crate::Model::new();
+        opened.evaluate(&reopened);
+        for id in [405, 406, 407] {
+            let result = opened.result(id).unwrap_or_else(|| panic!("{case}: no result for {id}"));
+            assert!(result.error.is_none(), "{case}, feature {id}: {:?}", result.error);
+        }
+        let state = opened.state();
+        for (name, added) in [("A", 192.), ("B", 0.)] {
+            let b = state.body(name).unwrap_or_else(|| panic!("{case}: missing {name}"));
+            let expected = 2228. + 18. * std::f64::consts::PI + added;
+            let volume = b.body.volume_at(1e-6).unwrap_or_else(|| panic!("{case}, {name}: no volume"));
+            assert!((volume - expected).abs() < 1e-6, "{case}, {name}: {volume}, expected {expected}");
+            assert_eq!(b.body.face_count(), 8, "{case}, {name}");
+        }
+    }
+}
+
+/// #38339: a rod with a flat, made after 400 features. Its wall and its flat meet along two edges
+/// and at two corners of each end, which designs saved while its faces were named by their numbers
+/// tell apart by a number of their own (`Rod:face:0|Rod:face:3~2`). Each such name finds the edge or
+/// corner it was given to though the saved point is elsewhere now, a projected edge deleted by such a
+/// name stays the only one left out, and a support bound by them keeps its curves.
+#[test]
+fn numbered_edges_and_corners_saved_past_the_naming_limit_are_found_as_they_were() {
+    let mut features: Vec<serde_json::Value> = (0..400)
+        .map(|i| {
+            serde_json::json!({
+                "id": i + 1, "name": format!("B{i}"), "type": "box", "body_names": [format!("B{i}")], "corner": [20 * i, 0, 0],
+                "length": "10", "width": "10", "height": "10", "operation": "new_body"
+            })
+        })
+        .collect();
+    features.push(serde_json::json!({
+        "id": 401, "name": "Rod", "type": "cylinder", "body_names": ["Rod"], "base": [0, 100, 0], "axis": [0, 0, 1],
+        "radius": "10", "height": "20", "operation": "new_body"
+    }));
+    features.push(serde_json::json!({
+        "id": 402, "name": "Flat", "type": "box", "corner": [5, 80, -1], "length": "10", "width": "40", "height": "30", "operation": "cut"
+    }));
+    let doc = Document { features: serde_json::from_value(serde_json::Value::Array(features)).unwrap(), ..Document::default() };
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    let state = model.state();
+    let rod = state.body("Rod").unwrap();
+    assert!(crate::naming::face_names(rod).iter().all(|n| !n.contains(":face:")), "{:?}", crate::naming::face_names(rod));
+
+    let numbers: Vec<String> = (0..rod.body.face_count()).map(|k| format!("Rod:face:{k}")).collect();
+    let edges = crate::naming::edge_names_from(rod, &numbers);
+    assert_eq!(edges.iter().filter(|n| n.contains('~')).count(), 2, "{edges:?}");
+    let elsewhere = Vec3::new(3000., 3000., 3000.);
+    for (i, name) in edges.iter().enumerate() {
+        let hit = crate::name_lookup::locate_edge(rod, name, elsewhere).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hit.edge, hit.verified, hit.on_point), (i, false, false), "{name}");
+    }
+    let incident = crate::naming::vertex_incident_faces(rod.body.topology());
+    let vertices = crate::naming::vertex_names_of(&rod.body, &incident, &numbers);
+    assert_eq!(vertices.iter().filter(|n| n.contains('~')).count(), 4, "{vertices:?}");
+    for (i, name) in vertices.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+        let hit = crate::name_lookup::locate_vertex(rod, name, elsewhere).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((hit.vertex, hit.verified, hit.on_point), (i, false, false), "{name}");
+    }
+
+    // The component placed a second time has a body of another name, whose faces, edges and corners
+    // were saved under the same numbers.
+    let mut placed = rod.clone();
+    placed.name = "Rod (2)".into();
+    placed.names = crate::naming::NameCell::same(rod);
+    assert_eq!(crate::naming::face_names(&placed), crate::naming::face_names(rod));
+    for (i, name) in edges.iter().enumerate() {
+        let hit = crate::name_lookup::locate_edge(&placed, name, elsewhere).unwrap_or_else(|e| panic!("placed, {name}: {e}"));
+        assert_eq!((hit.edge, hit.verified), (i, false), "placed, {name}");
+    }
+    for (i, name) in vertices.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+        let hit = crate::name_lookup::locate_vertex(&placed, name, elsewhere).unwrap_or_else(|e| panic!("placed, {name}: {e}"));
+        assert_eq!((hit.vertex, hit.verified), (i, false), "placed, {name}");
+    }
+
+    // A whole family is left out, as before: both edges between the wall and the flat.
+    for name in &edges {
+        let family = crate::project::omit_name(name);
+        let same: std::collections::BTreeSet<usize> = (0..edges.len()).filter(|i| crate::project::omit_name(&edges[*i]) == family).collect();
+        assert_eq!(crate::project::omitted_edges(rod, std::slice::from_ref(name)).unwrap(), same, "{name}");
+    }
+
+    let flat = rod.body.face_at_point(Vec3::new(5., 100., 10.)).unwrap().unwrap();
+    let source = crate::forms::SupportRef::face(rod, flat).unwrap();
+    let (support, binding) = source.resolve_bound(&state, false, None).unwrap();
+    let mut saved = serde_json::to_string(&binding).unwrap();
+    let names = crate::naming::edge_names(rod);
+    // The longer names first: one can begin another.
+    let mut by_length: Vec<usize> = (0..names.len()).collect();
+    by_length.sort_by_key(|i| std::cmp::Reverse(names[*i].len()));
+    for i in by_length {
+        saved = saved.replace(&names[i], &edges[i]);
+    }
+    assert!(!saved.contains("F401:") && !saved.contains("F402:"), "{saved}");
+    let mut saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    // A saved end lists its edges in the order of their names.
+    for curve in saved["curves"].as_array_mut().unwrap() {
+        for end in ["start", "end"] {
+            curve[end].as_array_mut().unwrap().sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        }
+    }
+    let saved = serde_json::from_value(saved).unwrap();
+    let (again, _) = source.resolve_bound(&state, false, Some(&saved)).unwrap();
+    for curve in 0..4 {
+        let quarter = crate::forms::support::BoundaryCoordinate { curve, fraction: 0.25 };
+        let [now, then] = [&again, &support].map(|s| s.at_coordinate(&quarter).unwrap().0);
+        assert!(now.dist(then) < 1e-9, "curve {curve}: {now:?}, not {then:?}");
+    }
+}
+
 #[test]
 fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_features() {
-    // #20956: 400 unrelated boxes put the naming depth past its limit, so the box made after them
-    // names its faces by position (`Cleat:face:k`) and a chamfer picked on it stores that name.
-    // Deleting the first boxes brings the depth back under the limit: the box is named from its
-    // history again, and the stored name must still find the edge picked.
+    // #20956: 400 unrelated boxes put the naming depth past its limit. The box made after them
+    // named its faces by position (`Cleat:face:k`) in the designs saved so far, and a chamfer picked
+    // on it stored that name. It is named from its history now, with those boxes and after the first
+    // of them are deleted (#38339), and the stored name must still find the edge picked.
     let pick = Vec3::new(25., 100., 20.);
     let design = |first: usize, chamfer: Option<&str>| {
         let mut features: Vec<serde_json::Value> = (first..400)
@@ -2032,21 +2376,17 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
     let past = design(0, None);
     let state = past.state();
     let cleat = state.body("Cleat").unwrap();
-    let edge = crate::naming::edge_names(cleat)
-        .into_iter()
-        .enumerate()
-        .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, pick).ok().flatten().is_some_and(|d| d < 1e-6))
-        .map(|(_, n)| n)
-        .unwrap();
-    assert!(edge.starts_with("Cleat:face:"), "past the limit the box is named by position: {edge}");
+    let edge = numbered_edge_at(cleat, pick);
+    assert!(crate::naming::face_names(cleat).iter().all(|n| n.starts_with("F401:")), "{:?}", crate::naming::face_names(cleat));
     // Its top face, saved by position too.
     let top = Vec3::new(25., 110., 20.);
-    let face = crate::naming::face_names(cleat)
-        .iter()
-        .find(|n| crate::name_lookup::locate_face(&state, n, top).is_some_and(|hit| hit.on_point))
-        .cloned()
-        .unwrap();
-    assert!(face.starts_with("Cleat:face:"), "{face}");
+    let face = numbered_face_at(cleat, top);
+    let hit = crate::name_lookup::locate_face(&state, &face, top).unwrap();
+    assert_eq!((state.bodies[hit.body].name.as_str(), hit.on_point, hit.verified), ("Cleat", true, false));
+    assert_eq!(crate::naming::face_names(cleat)[hit.face], "F401:+z");
+    let model = design(0, Some(&edge));
+    assert!(model.result(402).unwrap().error.is_none(), "{:?}", model.result(402).unwrap().error);
+    assert_eq!(model.state().body("Cleat").unwrap().body.face_count(), 7, "one chamfer face added");
 
     let under = design(10, None);
     let state = under.state();
@@ -2069,7 +2409,7 @@ fn a_pick_named_by_position_past_the_depth_limit_survives_deleting_unrelated_fea
 
 #[test]
 fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_on() {
-    // #26833: past the naming depth limit a blend stores its edge by the numbers of its two faces
+    // #26833: past the naming depth limit a blend stored its edge by the numbers of its two faces
     // (`Cleat:face:1|Cleat:face:5`), their places in the kernel's order, and builds have ordered
     // the same body's faces otherwise. A chamfer saved with the name another build gave the top
     // edge finds a bottom edge here, and the saved pick lies on the top edge. On a body that has
@@ -2110,21 +2450,7 @@ fn a_blend_named_by_position_past_the_naming_limit_takes_the_edge_its_pick_lies_
     let plain = design(None);
     let state = plain.state();
     let cleat = state.body("Cleat").unwrap();
-    let edge_at = |p: Vec3| {
-        crate::naming::edge_names(cleat)
-            .into_iter()
-            .enumerate()
-            .find(|(i, _)| solidcraft_kernel::edge_distance(&cleat.body, *i, p).ok().flatten().is_some_and(|d| d < 1e-6))
-            .map(|(_, n)| n)
-            .unwrap()
-    };
-    let face_at = |p: Vec3| {
-        crate::naming::face_names(cleat)
-            .iter()
-            .find(|n| crate::name_lookup::locate_face(&state, n, p).is_some_and(|hit| hit.on_point))
-            .cloned()
-            .unwrap()
-    };
+    let (edge_at, face_at) = (|p: Vec3| numbered_edge_at(cleat, p), |p: Vec3| numbered_face_at(cleat, p));
     let (along_x, box_then) = ([1., 0., 0.], [50., 120., 20.]);
 
     // The name another build gave the picked edge is this build's name for the edge below it.
@@ -2210,4 +2536,92 @@ fn a_planar_pick_checks_face_trims_before_testing_plane_ambiguity() {
     let (index, _) = crate::naming::face_on_body(&state.bodies[0], &name, pick).unwrap();
     assert!(solidcraft_kernel::query::Query::new(state.bodies[0].body.try_record().unwrap()).face_contains(index, pick, 1e-6));
     assert!(crate::project::pick_planar_face(&state, Some("L"), Vec3::new(20.0, 15.0, 10.0)).unwrap_err().contains("different planes meet"));
+}
+
+/// #36301: a design saved without edge names, its projected lines the other way round from how
+/// the face is read now, with the offset of two of them. Saved, reopened and evaluated twice, the
+/// offset is where it was drawn each time.
+#[test]
+fn an_offset_of_unnamed_projected_lines_reopens_where_it_was_drawn() {
+    let mut doc = Document::default();
+    let corners = [Vec2::new(0., 0.), Vec2::new(40., 0.), Vec2::new(40., 30.), Vec2::new(0., 30.)];
+    let mut section = Sketch::new();
+    let points: Vec<usize> = corners.iter().map(|p| section.add_point(*p, None).unwrap()).collect();
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        section.add_line_pts(*a, *b, None).unwrap();
+    }
+    let base = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: section }, None).unwrap();
+    let extrude = serde_json::from_value(serde_json::json!({
+        "type": "extrude", "sketch": base, "profiles": {"type": "all"},
+        "extent": {"distance": "10"}, "operation": "new_body"
+    }))
+    .unwrap();
+    doc.add_feature(extrude, None).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let top = LinkSource::Face { body: "Body1".into(), at: Vec3::new(20., 15., 10.) };
+    let read = crate::project::resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &top).unwrap();
+    assert_eq!(read.geom.len(), 4, "{:?}", read.geom);
+
+    // As an old design holds it: each line the other way, and a hole the face no longer has.
+    let mut saved: Vec<LinkGeom> = read
+        .geom
+        .iter()
+        .map(|g| match g {
+            LinkGeom::Line(a, b) => LinkGeom::Line(*b, *a),
+            other => panic!("not a line: {other:?}"),
+        })
+        .collect();
+    saved.push(LinkGeom::Circle(Vec2::new(20., 15.), 4.));
+    let mut sketch = Sketch::new();
+    let link = sketch.add_link(LinkKind::Project, read.source, &saved).unwrap();
+    // The edge on y = 0, then the one on x = 40, each the way the chain runs.
+    let sources: Vec<(String, bool)> = [(corners[0], corners[1]), (corners[1], corners[2])]
+        .into_iter()
+        .map(|(from, to)| {
+            sketch
+                .link_curves(&link)
+                .into_iter()
+                .find_map(|c| match sketch.curve_link_geom(c)? {
+                    LinkGeom::Line(a, b) if a.dist(from) < 1e-6 && b.dist(to) < 1e-6 => Some((sketch.curves[c].id.clone(), true)),
+                    LinkGeom::Line(a, b) if a.dist(to) < 1e-6 && b.dist(from) < 1e-6 => Some((sketch.curves[c].id.clone(), false)),
+                    _ => None,
+                })
+                .unwrap()
+        })
+        .collect();
+    let outputs: Vec<String> = [-10., -12.]
+        .into_iter()
+        .map(|y| {
+            let out = sketch.add_line(Vec2::new(0., y), Vec2::new(1., y), None, None, None).unwrap();
+            sketch.curves[out].id.clone()
+        })
+        .collect();
+    sketch.offsets.push(solidcraft_sketch::OffsetChain {
+        sources,
+        outputs: outputs.clone(),
+        distance: -2.,
+        closed: false,
+        free_ends: false,
+        topology: None,
+        left_out: Vec::new(),
+    });
+    sketch.refresh_offsets().unwrap();
+    let offset = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+
+    let reopened = crate::format::read(&doc.to_json()).unwrap();
+    let expected = [(Vec2::new(0., -2.), Vec2::new(42., -2.)), (Vec2::new(42., -2.), Vec2::new(42., 30.))];
+    for pass in 0..2 {
+        let mut model = crate::Model::new();
+        model.evaluate(&reopened);
+        assert!(model.result(offset).unwrap().error.is_none(), "pass {pass}: {:?}", model.result(offset));
+        let state = model.state();
+        let solved = &state.sketches.iter().find(|s| s.feature == offset).unwrap().sketch;
+        for (id, (from, to)) in outputs.iter().zip(expected) {
+            let geom = solved.curve_link_geom(solved.curve_index(id).unwrap()).unwrap();
+            let LinkGeom::Line(a, b) = geom else { panic!("pass {pass}, {id}: {geom:?}") };
+            assert!(a.dist(from) < 1e-6 && b.dist(to) < 1e-6, "pass {pass}, {id}: {a:?} to {b:?}");
+        }
+    }
 }

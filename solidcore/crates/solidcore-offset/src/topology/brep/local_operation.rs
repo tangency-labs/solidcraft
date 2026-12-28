@@ -84,7 +84,9 @@ use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
-use crate::offset::offset_executive::p1::{EliminatedBand, OffsetExecutive, OffsetOperation};
+use crate::offset::offset_executive::p1::{
+    EliminatedBand, OffsetExecutive, OffsetOperation, ThreadEnds,
+};
 use crate::offset::offset_executive::p2::OffsetNotifications;
 use crate::offset::offset_executive::reach::{
     edges_pass, lengthens_a_net, moved_edge_points, reach_uncertified,
@@ -1867,7 +1869,8 @@ pub fn local_operation(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
-    local_operation_for_thread(k, b, faces, surfaces, notifications, false).map(drop)
+    local_operation_for_thread(k, b, faces, surfaces, notifications, ThreadEnds::default())
+        .map(drop)
 }
 
 /// [`local_operation`], and whether it moved a skin of the body over another whole
@@ -1878,7 +1881,7 @@ pub(crate) fn local_operation_for_thread(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    rounded_seam_joined: bool,
+    ends: ThreadEnds,
 ) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
@@ -1912,7 +1915,7 @@ pub(crate) fn local_operation_for_thread(
     let closed_a_recess = Cell::new(false);
     let how = How {
         attempt: Attempt::BluntEndsExact(&blunt_end),
-        rounded_seam_joined,
+        ends,
         closed_a_recess: &closed_a_recess,
     };
     let before = surfaces.clone();
@@ -2031,8 +2034,8 @@ enum Attempt<'a> {
 #[derive(Debug, Clone, Copy)]
 struct How<'a> {
     attempt: Attempt<'a>,
-    /// Of a thread's move ([`local_operation_for_thread`]): its rounded seam is joined.
-    rounded_seam_joined: bool,
+    /// Of a thread's move ([`local_operation_for_thread`]).
+    ends: ThreadEnds,
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
@@ -2362,6 +2365,8 @@ fn local_operation_on(
     // is gone, is refused as before
     let mut gone: Vec<(FaceId, [FaceId; 2])> = Vec::new();
     let mut bands: Vec<EliminatedBand> = Vec::new();
+    // how far the move goes before each of them closes
+    let mut closes_at: Vec<f64> = Vec::new();
     while let Some((face, beside, largest)) = closing_band(b, &all_faces, &new_list, &gone)? {
         let rails = if gone.is_empty() && !moving.contains(&face) {
             band_pairs(k, b, face, beside, notifications)?
@@ -2385,6 +2390,7 @@ fn local_operation_on(
             beside,
             pairs: rails,
         });
+        closes_at.push(largest);
     }
 
     // the Brep's bounding sphere gives the executive an offset distance it does not use
@@ -2418,7 +2424,7 @@ fn local_operation_on(
                 "the screw offset's adjacent supports do not have a certified reach",
             )
         })?;
-        executive.set_thread_reach(reach, how.rounded_seam_joined);
+        executive.set_thread_reach(reach, how.ends);
     }
     if drop_swallowed {
         executive.set_drop_swallowed();
@@ -2482,7 +2488,9 @@ fn local_operation_on(
     // Build a new Brep by merging in all the faces with their new surfaces; (not upstream,
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
-    let offset = executive.do_extended_offset(k, Some(&mut *b), notifications);
+    let offset = executive
+        .do_extended_offset(k, Some(&mut *b), notifications)
+        .map_err(|e| closed_band_refusal(e, &bands, &closes_at));
     if let Attempt::BluntEndsExact(made) = how.attempt {
         made.set(executive.blunt_end_made());
     }
@@ -2562,6 +2570,31 @@ fn local_operation_on(
         return Ok(None);
     }
     Ok(Some(Run::Built { swallowed }))
+}
+
+/// (not upstream, solidcraft#40942) The offset's error `e`, or, where it says that a band of
+/// `bands` collapsed, the band's own refusal, naming how far the move goes before it closes
+/// (`closes_at`, one for each band). The offset leaves a band out and mates its neighbours across
+/// it, and where they do not meet (a blind hole's floor moved out past the hole's mouth) it knows
+/// no size but the distance it was made with, which is half the body's bounding radius here and
+/// has nothing to do with the move.
+fn closed_band_refusal(e: SolidError, bands: &[EliminatedBand], closes_at: &[f64]) -> SolidError {
+    let Some(&OffsetFailure::Collapses { face, .. }) = e.offset_failure() else {
+        return e;
+    };
+    match bands.iter().zip(closes_at).find(|(b, _)| b.face == face) {
+        Some((band, &largest)) => Failure::new(
+            OP,
+            OffsetFailure::FaceCloses {
+                face,
+                beside: band.beside,
+                largest,
+            },
+        )
+        .caused_by(e)
+        .into_error(),
+        None => e,
+    }
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it

@@ -323,7 +323,11 @@ flag saying whether the general intersector is still needed; when it is, `do_int
 first. Any other pair, and every B-spline, procedural blend, offset or curve-bounded surface, goes
 straight to the general intersector. A sphere takes a cylinder as it takes a cone, and a sphere,
 cone, cylinder or surface of revolution first runs the torus's cases against a torus second, with
-the UV curves swapped, so these pairs take the same closed form in either order. A surface of
+the UV curves swapped, so these pairs take the same closed form in either order. Two tori about
+one axis meet in their circles too, except where they share a stretch of their tubes or where one
+of them reaches the axis (its tube then meets the other's across the axis too). Their circles keep
+the order and the direction of the general intersector's curves, which it still traces for that: the
+edges of a cut follow both, and a saved design names an edge by its place among them. A surface of
 revolution or an extrusion first still sends a cylinder to the general intersector, though the
 cylinder first takes the closed form.
 
@@ -356,6 +360,10 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
    passes through a start point on a boundary it runs along, so the point put the curve's UV image
    on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
+   A boundary curve of an offset surface is fitted, and at a parameter it can be further along the
+   side than the surface is. A ring traced from such a start point ends beside it, on the
+   intersection; that start point is moved along its side to where the surfaces meet when this closes
+   the ring (`close_ring_at_its_side`, `p3.rs`, #39719). Every other trace keeps its start point.
    For two cylinder surfaces, the marcher first uses start points whose surface positions agree
    to rounding and whose tangent grazes at least two domain sides and crosses another
    (`prioritize_grazing_cylinder_starts`, `p5.rs`). The sides can belong to different domains.
@@ -613,10 +621,10 @@ These are the pairs solved in closed form; every other pair is traced.
 | sphere/sphere | not concentric | a circle, or a touch point | `Sphere::intersect_with_sphere` |
 | sphere/cone or cylinder | centre on the axis | circles of the cone or cylinder | `Sphere::intersect_with_cone` |
 | cylinder/cylinder | parallel axes | lines from the circle/circle section | `Cone::intersect_with_cone` |
-| cylinder/cylinder | equal radii, axes meeting | two ellipses | same |
+| cylinder/cylinder | equal radii, axes meeting, each to the tolerance | two ellipses, on the first wall; the second can be off them by both differences, so a trim asks its nearest point | same |
 | plane/surface of revolution | plane through the axis; square to it | the generator rotated in; circles | `surface/surf_of_revolution/p1.rs` |
 | revolution/revolution | same axis, planar generators | circles at the generators' intersections | `surf_of_revolution/p3.rs` |
-| torus/sphere, cone, cylinder or revolution | same axis, planar generators | circles at the generators' intersections, in either order | `surface/surface/p2.rs`, `torus_special_cases_into` |
+| torus/sphere, cone, cylinder, torus or revolution | same axis, planar generators | circles at the generators' intersections, in either order; two tori sharing a stretch of their tubes: the general intersector | `surface/surface/p2.rs`, `torus_special_cases_into` |
 | plane/extrusion, extrusion/extrusion or cylinder | extrusion parallel to the plane or to the other | lines along the extrusion | `surface/surf_of_extrusion/p2.rs` |
 | plane/torus | square to the axis; through it | circles; meridian circles | `surface/torus.rs` (plane side: `surface/plane/p2.rs`, WR-721) |
 

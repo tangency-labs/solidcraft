@@ -14,7 +14,7 @@ fn frame(origin: [f64; 3]) -> Frame {
 
 /// The face's use of `edge`, with a pcurve spanning `v0` to `v1` (a rim's, `v0 == v1`).
 fn use_of(edge: u32, v0: f64, v1: f64) -> OrientedEdge {
-    OrientedEdge { edge, forward: true, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, v0], [0.0, v1]] } }
+    OrientedEdge { edge, forward: true, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, v0], [0.0, v1]] }.into() }
 }
 
 fn edge_of(curve: Curve, interval: [f64; 2]) -> Edge {
@@ -72,7 +72,7 @@ fn circular_rims_give_depth_in_either_face_parameter_order() {
         for lp in &mut f.loops {
             let Loop::Edges { edges } = lp else { continue };
             for edge in edges {
-                if let Curve2::Spline { points, .. } = &mut edge.pcurve {
+                if let Curve2::Spline { points, .. } = &mut *edge.pcurve {
                     for point in points {
                         point.swap(0, 1);
                     }
@@ -102,7 +102,7 @@ fn a_wall_with_its_angle_in_v_and_a_split_rim_measures_its_height() {
         for lp in &mut f.loops {
             let Loop::Edges { edges } = lp else { continue };
             for edge in edges {
-                if let Curve2::Spline { points, .. } = &mut edge.pcurve {
+                if let Curve2::Spline { points, .. } = &mut *edge.pcurve {
                     for point in points {
                         point.swap(0, 1);
                     }
@@ -121,7 +121,7 @@ fn a_wall_with_its_angle_in_v_and_an_elliptical_rim_reaches_its_peak() {
     let swapped_use = |edge: u32, u0: f64, u1: f64| OrientedEdge {
         edge,
         forward: true,
-        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[u0, 0.0], [u1, 0.0]] },
+        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[u0, 0.0], [u1, 0.0]] }.into(),
     };
     let seam = line_edge([100.0, 0.0, 0.0], [100.0, 0.0, 200.0]);
     let bottom = arc_edge([0.0, 0.0, 0.0], 100.0, [0.0, std::f64::consts::TAU]);
@@ -180,7 +180,7 @@ fn a_wall_with_a_capped_boundary_extent_is_not_accepted_as_exact() {
     let swapped_use = |edge: u32, u0: f64, u1: f64| OrientedEdge {
         edge,
         forward: true,
-        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[u0, 0.0], [u1, 0.0]] },
+        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[u0, 0.0], [u1, 0.0]] }.into(),
     };
     let seam = line_edge([10.0, 0.0, 0.0], [10.0, 0.0, 10.0]);
     let bottom = arc_edge([0.0, 0.0, 0.0], 10.0, [0.0, std::f64::consts::TAU]);
@@ -354,11 +354,14 @@ fn a_wall_whose_form_runs_against_its_label_is_measured_along_the_label() {
     let ring = [(r, 0.0, 1.0), (r, r, s), (0.0, r, 1.0), (-r, r, s), (-r, 0.0, 1.0), (-r, -r, s), (0.0, -r, 1.0), (r, -r, s), (r, 0.0, 1.0)];
     let homogeneous = ring.iter().map(|&(x, y, w)| [0.0, 2.0].map(|z| [x * w, y * w, z * w, w]).to_vec()).collect();
     let face = &mut record.faces[0];
-    face.nurbs = Some(Surface::RationalSpline {
-        u_knots: vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
-        v_knots: vec![0.0, 0.0, 2.0, 2.0],
-        homogeneous,
-    });
+    face.nurbs = Some(
+        (Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 2.0, 2.0],
+            homogeneous,
+        })
+        .into(),
+    );
     face.surface = Surface::Cylinder { frame: Frame { origin: [0.0, 0.0, 10.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] }, radius: 2.5 };
     face.domain = [[0.0, 1.0], [0.0, 2.0]];
     record.edges[2] = line_edge([2.5, 0.0, 2.0], [-2.5, 0.0, 2.0]);
