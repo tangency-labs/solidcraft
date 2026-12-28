@@ -360,6 +360,9 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#40879): the original edges at the ends of the parts of a flat that
+    /// close beside an open face, whose offsets have no length left ([`super::crossing_loops`]).
+    pub(super) closed_ends: BTreeSet<EdgeId>,
     /// Not upstream (solidcraft#34749): the vertices of the original where a strip was split
     /// (`closing_strips`), each with the corner of the three offsets beside it.
     pub(super) strip_corners: BTreeMap<VertexId, crate::math::Point3>,
@@ -654,6 +657,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            closed_ends: BTreeSet::new(),
             strip_corners: BTreeMap::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
