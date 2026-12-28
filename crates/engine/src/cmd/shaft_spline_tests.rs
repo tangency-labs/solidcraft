@@ -780,6 +780,146 @@ fn the_shaft_is_turned_down_or_built_up_to_the_spline_and_keeps_its_name() {
     }
 }
 
+/// The public reproduction's collar and shaft: the overlap below z = 0 is joined away.
+fn shaft_on_collar(radius: f64, blend: Option<(&str, f64)>) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": 10, "base": [0, 0, -10], "body_name": "Shaft"}));
+    run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 26, "base": [0, 0, -1], "operation": "join", "targets": ["Shaft"]}));
+    if let Some((command, size)) = blend {
+        let key = if command == "solid.fillet" { "radius" } else { "distance" };
+        run(&mut s, command, json!({"body": "Shaft", "edges": [[radius, 0, 0]], key: size, "tangent_chain": false}));
+    }
+    assert!(notes(&s).is_empty(), "the blank: {:?}", notes(&s));
+    s
+}
+
+fn foot_spline(radius: f64) -> Value {
+    json!({
+        "shaft_face": [radius, 0, 20], "shaft_start": [radius, 0, 25],
+        "type": "straight", "teeth": 6, "length": 6, "major_diameter": 20, "minor_diameter": 17, "tooth_width": 5,
+        "side_clearance": 0.05, "major_clearance": 0.1, "minor_clearance": 0.1
+    })
+}
+
+/// The finished blank less six millimetres of the ring outside the spline's outline.
+fn foot_spline_plain_volume() -> f64 {
+    let n = SplineNumbers {
+        form: SplineForm::Straight,
+        teeth: 6,
+        length: 6.0,
+        major_diameter: Some(20.0),
+        minor_diameter: Some(17.0),
+        tooth_width: Some(5.0),
+        side_clearance: Some(0.05),
+        major_clearance: Some(0.1),
+        minor_clearance: Some(0.1),
+        with_shaft: true,
+        ..Default::default()
+    };
+    // Collar pi*12²*10 plus shaft pi*10²*25, less (pi*10² - tooth area)*6.
+    PI * 12.0 * 12.0 * 10.0 + PI * 10.0 * 10.0 * 25.0 - (PI * 10.0 * 10.0 - shaft_area(&n)) * 6.0
+}
+
+#[test]
+fn a_spline_carries_the_foot_fillet_when_the_shaft_is_turned_down_or_built_up() {
+    // P42683: both directions, and a fillet within and beyond the collar's 2 mm ledge.
+    // In the 1 mm case the old step's excess is derived by Pappus, not measured:
+    // the 0.15 mm annulus of height 1 contributes 2*pi*10.075*0.15*1;
+    // the translated fillet section (area 1 - pi/4) contributes (1 - pi/4)*2*pi*0.15.
+    // Their sum rounds to the reported 9.698 mm³.
+    // After sizing, the same collar, 10 mm shaft radius and fillet radius define the same
+    // solid as the 20 mm blank, including where a 3 mm fillet rolls past the ledge.
+    for fillet in [1.0, 3.0] {
+        let mut reference = shaft_on_collar(10.0, Some(("solid.fillet", fillet)));
+        run(&mut reference, CMD, foot_spline(10.0));
+        assert!(notes(&reference).is_empty(), "{fillet}: {:?}", notes(&reference));
+        let want = volume(&mut reference, "Shaft");
+        if fillet == 1.0 {
+            // With R=10 and b=1, the foot's radial excess at z in [0,b] is
+            // s=b-sqrt(b²-(z-b)²). Integrating pi*(2*R*s+s²) gives
+            // 2*pi*R*b²*(1-pi/4) + pi*b³*(5/3-pi/2), added to the plain blank.
+            let extra = 2.0 * PI * 10.0 * (1.0 - PI / 4.0) + PI * (5.0 / 3.0 - PI / 2.0);
+            assert_close("the 20 mm reference with a 1 mm foot fillet", want, foot_spline_plain_volume() + extra);
+        }
+        // The issue's rounded reference volumes are 12,142.0094 and 12,229.6445 mm³.
+        for radius in [10.15, 9.9] {
+            let mut s = shaft_on_collar(radius, Some(("solid.fillet", fillet)));
+            run(&mut s, CMD, foot_spline(radius));
+            assert!(notes(&s).is_empty(), "{radius}, fillet {fillet}: {:?}", notes(&s));
+            assert_close(&format!("{radius} mm radius, {fillet} mm foot fillet"), volume(&mut s, "Shaft"), want);
+            // Halfway down the old step: outside the new r=1 fillet after shrinking,
+            // inside it after growing. The old, unmoved fillet gives the opposite answers.
+            if fillet == 1.0 {
+                let r = if radius > 10.0 { 10.2 } else { 10.1 };
+                assert_eq!(material_at(&s, "Shaft", r, 0.5, &[0.0, 90.0]), [radius < 10.0; 2]);
+            }
+            // Saving stores parameters, not the former ring-cut route: reopening rebuilds
+            // the same corrected result without an edit or a compatibility flag.
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!(notes(&reopened).is_empty(), "reopened: {:?}", notes(&reopened));
+            assert_close("the foot fillet after reopening", volume(&mut reopened, "Shaft"), want);
+        }
+    }
+}
+
+#[test]
+fn a_spline_carries_a_chamfer_at_the_foot_of_the_shaft() {
+    // As with a Thread, the face move carries a sharp neighbour on its own surface.
+    // The cone r=radius+1-z meets the new r=10 cylinder at h=radius+1-10.
+    // Its connected triangular foot adds pi*integral_0^h(2*10*(h-z)+(h-z)²) dz
+    // = pi*(10*h²+h³/3), with no cylindrical ledge left at the old radius.
+    for radius in [10.0, 10.15, 9.9] {
+        let h = radius + 1.0 - 10.0;
+        let want = foot_spline_plain_volume() + PI * (10.0 * h * h + h * h * h / 3.0);
+        let mut s = shaft_on_collar(radius, Some(("solid.chamfer", 1.0)));
+        run(&mut s, CMD, foot_spline(radius));
+        assert!(notes(&s).is_empty(), "{radius}: {:?}", notes(&s));
+        assert_close(&format!("{radius} mm radius with a foot chamfer"), volume(&mut s, "Shaft"), want);
+    }
+}
+
+#[test]
+fn a_spline_on_a_shaft_without_a_foot_blend_keeps_the_same_result() {
+    let want = foot_spline_plain_volume();
+    for radius in [10.0, 10.15, 9.9] {
+        let mut s = shaft_on_collar(radius, None);
+        run(&mut s, CMD, foot_spline(radius));
+        assert!(notes(&s).is_empty(), "{radius}: {:?}", notes(&s));
+        assert_close(&format!("{radius} mm radius without a foot blend"), volume(&mut s, "Shaft"), want);
+        assert_eq!(material_at(&s, "Shaft", 10.05, 0.5, &[0.0, 90.0]), [false, false]);
+    }
+}
+
+#[test]
+fn a_spline_sizing_a_filleted_foot_keeps_the_free_end_chamfer_size() {
+    // A 0.5 mm free-tip chamfer is independent of the foot fillet. Each final solid is
+    // the 20 mm reference: the same foot, cylinder, 0.5 mm tip cone and six tooth cuts.
+    let mut want = None;
+    for radius in [10.0, 10.15, 9.9] {
+        let mut s = shaft_on_collar(radius, Some(("solid.fillet", 1.0)));
+        run(&mut s, "solid.chamfer", json!({"body": "Shaft", "edges": [[radius, 0, 25]], "distance": 0.5, "tangent_chain": false}));
+        run(&mut s, CMD, with(foot_spline(radius), json!({"shaft_start": [5, 0, 25]})));
+        assert!(notes(&s).is_empty(), "{radius}: {:?}", notes(&s));
+        let got = volume(&mut s, "Shaft");
+        match want {
+            Some(want) => assert_close(&format!("{radius} mm radius with a foot fillet and tip chamfer"), got, want),
+            None => want = Some(got),
+        }
+    }
+}
+
+#[test]
+fn a_spline_refuses_when_sizing_removes_the_shoulder_its_foot_fillet_needs() {
+    let mut s = shaft_on_collar(10.15, Some(("solid.fillet", 1.0)));
+    let before = volume(&mut s, "Shaft");
+    // A 24 mm shaft and 24 mm collar have no shoulder edge on which to put the 1 mm
+    // inside fillet back. Keeping the old fillet below a new step is not a sized shaft.
+    let words = refused(&mut s, with(foot_spline(10.15), json!({"major_diameter": 24})));
+    assert!(words.contains("fillet or chamfer could not follow"), "{words}");
+    assert!(words.contains("24 mm"), "{words}");
+    assert_close("the refused resize leaves the shaft whole", volume(&mut s, "Shaft"), before);
+}
+
 /// A hole across the shaft, a keyway and a flat, all clear of the 20 mm the teeth of [`straight`] take from the top
 /// of a 60 mm shaft, and each cut right through whatever radius the shaft has.
 fn openings(s: &mut Session) {
