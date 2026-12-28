@@ -1173,8 +1173,8 @@ fn reconstruct_refuses_a_loft_it_would_change() {
 }
 
 /// (#36372) The shape check lets a part through that is the mesh's: a plate with a low collar, a boss with a thin wall, a
-/// cone and three bores, turned 40° about (1, 2, 2) away from the origin, from an STL whose rounds have as few as seven
-/// sides (chord 0.7 mm) and from a fine one. Every face comes back on its cylinder, cone or plane, with the volume worked
+/// cone and three bores, turned 40° about (1, 2, 2) away from the origin, from a coarse STL
+/// (chord 0.8 mm) and from a finer one. Every face comes back on its cylinder, cone or plane, with the volume worked
 /// out by hand, and a hole across the boss takes off what it takes off the part itself.
 #[test]
 fn reconstruct_keeps_a_tilted_part_of_many_rounds() {
@@ -1212,7 +1212,7 @@ fn reconstruct_keeps_a_tilted_part_of_many_rounds() {
     let exact = 24_000.0 + PI * (144.0 + 64.0 * 12.0 + 5.0 / 3.0 * (36.0 + 18.0 + 9.0) - 49.0 * 23.0 - 2.0 * 12.25 * 10.0);
     let drilled = drill(&mut part(), "Part");
     assert!(drilled < exact - 50.0, "{drilled} of {exact}");
-    for chord in [0.7, 0.05] {
+    for chord in [0.8, 0.15] {
         let mut s = part();
         let path = std::env::temp_dir().join(format!("solidcraft-mesh-many-rounds-{}-{chord}.stl", std::process::id()));
         run(&mut s, "file.export_stl", json!({"path": path, "chord": chord}));

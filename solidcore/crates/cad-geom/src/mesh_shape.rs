@@ -24,6 +24,10 @@ pub const CHORD: f64 = 0.25;
 /// The sharpest bend between two facets still taken for one round's (degrees): the eight sides of the coarsest
 /// round a mesh is likely to hold bend 45.
 const SMOOTH_BEND: f64 = 50.0;
+/// The sharpest bend between two facets on one curved face of the solid still taken for that round's (degrees). A kernel
+/// may give a long narrow bore eight corners at its rims and only five in between, which bend by 72. It counts only
+/// beside a gentler bend of the same face ([`Bends::coarse`]): the walls of a six-sided hole all bend by 60.
+const COARSE_BEND: f64 = 80.0;
 /// Facets that bend by this much at most, degrees, lie in one plane: a file rounds their corners.
 const FLAT_BEND: f64 = 0.1;
 /// The most facets at one corner that are compared with each other: more meet only at a cone's tip and in the middle of
@@ -142,10 +146,12 @@ pub fn stray(
     // bend's reach; or with their corners on such a face, turned as it is there and not lying in a flat one, so that
     // the end of a cone is no part of its wall. The second kind have that face's number too.
     let mut bends = Bends::of(source, pieces)?;
-    let half_smooth = crate::det::cos((SMOOTH_BEND / 2.0).to_radians());
+    let [half_smooth, half_coarse] =
+        [SMOOTH_BEND, COARSE_BEND].map(|b| crate::det::cos((b / 2.0).to_radians()));
     let flat_enough = crate::det::cos(FLAT_BEND.to_radians());
-    let stands_for_a_round = each(source.triangles.len(), pieces, |t| {
-        let own = bends.chord.get(t).copied().filter(|&c| c > 0.0)?;
+    let mut stands_for_a_round = each(source.triangles.len(), pieces, |t| {
+        let coarse = bends.has_a_coarse_side(t as u32);
+        let own = bends.chord.get(t).copied().filter(|&c| c > 0.0 || coarse)?;
         let at = middle(source, t)?;
         let (distance, on) = on_round.nearest(at)?;
         let along = |on: u32| {
@@ -154,7 +160,7 @@ pub fn stray(
         };
         let on_it = || {
             let on_flat = |(d, f): (f64, u32)| d <= allowed && along(f) >= flat_enough;
-            along(on) >= half_smooth
+            along(on) >= if coarse { half_coarse } else { half_smooth }
                 && corners(source, t)
                     .is_some_and(|c| c.iter().all(|&c| on_round.measure(c) <= allowed))
                 && !on_even.nearest(at).is_some_and(on_flat)
@@ -163,6 +169,7 @@ pub fn stray(
         let face = on_it().then(|| made.tri_face.get(on as usize).copied());
         Some((own, face.flatten()))
     })?;
+    bends.coarse(&mut stands_for_a_round, pieces)?;
     bends.share(source, &stands_for_a_round);
     let facets = tree(source, pieces, |t| {
         bends.chord.get(t).is_some_and(|&c| c > 0.0)
@@ -376,6 +383,79 @@ impl Bends {
                 }
             }
         }
+    }
+
+    /// Facet `t` with those beside it in its plane.
+    fn flat_piece(&self, t: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(t).chain(self.within_bend(t, FLAT_BEND))
+    }
+
+    /// Whether facet `t`, or one beside it in its plane, bends against another by more than [`SMOOTH_BEND`] and by
+    /// [`COARSE_BEND`] at most.
+    fn has_a_coarse_side(&self, t: u32) -> bool {
+        let steep = |f: u32| {
+            let mut beside = self.within_bend(f, COARSE_BEND);
+            beside.any(|other| self.bend(f, other) > SMOOTH_BEND.to_radians())
+        };
+        self.flat_piece(t).any(steep)
+    }
+
+    /// Adds to the chord of each facet on a curved face of the solid what its bends past [`SMOOTH_BEND`] against others
+    /// of that face say. They count only where a facet at one of its corners, on that face too, bends against it by
+    /// less: a round's mesh is uneven, while every wall of a prism bends alike, and a prism is no round. Pinned by
+    /// `a_long_bore_with_fewer_steps_between_its_rims_is_the_shape_of_its_mesh`.
+    fn coarse(
+        &mut self,
+        rounds: &mut [Option<(f64, Option<u32>)>],
+        pieces: &impl Pieces,
+    ) -> Result<(), Stopped> {
+        let face = |t: u32| {
+            rounds
+                .get(t as usize)
+                .copied()
+                .flatten()
+                .and_then(|(_, f)| f)
+        };
+        let [flat, smooth, coarse] = [FLAT_BEND, SMOOTH_BEND, COARSE_BEND].map(f64::to_radians);
+        let stands = |t: u32| {
+            let own = face(t);
+            let &([a, b, c], _) = self.facet(t).filter(|_| own.is_some())?;
+            let around = [a, b, c].into_iter().map(|place| self.at(place));
+            let around = around.filter(|sides| sides.len() <= 2 * MANY).flatten();
+            let gentle = |&(_, f): &(u32, u32)| {
+                let bend = self.bend(t, f);
+                face(f) == own && bend > flat && bend <= smooth
+            };
+            let mut around = around;
+            if !around.any(gentle) {
+                return None;
+            }
+            let sides = [(a, b), (b, c), (c, a)]
+                .into_iter()
+                .filter_map(|(from, to)| {
+                    let other = self.beside(t, from, to).filter(|&f| face(f) == own)?;
+                    let bend = self.bend(t, other);
+                    let wide = self.wide(t, from, to).min(self.wide(other, from, to));
+                    (bend > smooth && bend <= coarse)
+                        .then(|| 0.5 * wide * crate::det::tan(bend / 2.0))
+                });
+            Some(sides.sum::<f64>())
+        };
+        let more = each(rounds.len(), pieces, |t| {
+            let (own, _) = rounds.get(t).copied().flatten()?;
+            let beside = self
+                .flat_piece(t as u32)
+                .filter(|&f| face(f) == face(t as u32));
+            let most = beside.filter_map(stands).fold(0.0, f64::max);
+            (most > 0.0).then_some(own + most)
+        })?;
+        for ((more, round), chord) in more.into_iter().zip(rounds).zip(&mut self.chord) {
+            if let (Some(more), Some((own, _))) = (more, round.as_mut()) {
+                *own = more;
+                *chord = chord.max(more);
+            }
+        }
+        Ok(())
     }
 
     /// The sides at `place`.
@@ -1253,6 +1333,53 @@ mod tests {
             |by| found(&source, &pin(7.0 + by, 20.0, 256)),
             TOLERANCE,
             0.0,
+        );
+    }
+
+    /// (#36372) A bore of radius 2.2 with eight corners at each rim, and only five on the rings between them, as
+    /// SolidCraft saves a long narrow one at a chord of 0.4 mm. Its walls bend by up to 72 degrees against each other, and
+    /// the round stands 0.42 mm off them. It is the shape of its mesh; a six-sided bore, whose walls all bend by 60, is not.
+    #[test]
+    fn a_long_bore_with_fewer_steps_between_its_rims_is_the_shape_of_its_mesh() {
+        let bore = |rings: [(f64, usize); 4]| {
+            let rings = rings.map(|(z, steps)| ring(steps, 2.2, z, 0.0));
+            let mut facets = Vec::new();
+            for pair in rings.windows(2) {
+                let (low, high) = (&pair[0], &pair[1]);
+                let (n, m) = (low.len(), high.len());
+                let (mut i, mut j) = (0, 0);
+                while i < n || j < m {
+                    let (a, b) = (low[i % n], high[j % m]);
+                    if j == m || i < n && (i + 1) * m <= (j + 1) * n {
+                        i += 1;
+                        facets.push([a, b, low[i % n]]);
+                    } else {
+                        j += 1;
+                        facets.push([a, b, high[j % m]]);
+                    }
+                }
+            }
+            soup(&facets)
+        };
+        // the wall alone: its outline runs down, with the part outside
+        let round = |radius: f64| {
+            let mut made = turned(&[[radius, 20.0], [radius, 0.0]], 256);
+            let wall = made.tri_face.iter().take_while(|&&f| f == 0).count();
+            made.triangles.truncate(wall);
+            made.tri_face.truncate(wall);
+            made
+        };
+        let uneven = bore([(0.0, 8), (2.0, 5), (18.0, 5), (20.0, 8)]);
+        assert_eq!(found(&uneven, &round(2.2)), None);
+        assert!(
+            found(&uneven, &round(2.25)).is_some(),
+            "a wider bore is another shape"
+        );
+        let six_sided = bore([(0.0, 6), (2.0, 6), (18.0, 6), (20.0, 6)]);
+        let far = found(&six_sided, &round(2.2)).unwrap();
+        assert!(
+            (far.distance - 2.2 * (1.0 - (TAU / 12.0).det_cos())).abs() < 1e-3,
+            "{far:?}"
         );
     }
 
