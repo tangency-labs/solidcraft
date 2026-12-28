@@ -56,8 +56,9 @@ use solidcore::blend::blend_corner::separate_ends::{
 };
 use solidcore::blend::blend_corner::{BlendCornerEvent, TurnChoice};
 use solidcore::blend::blend_refusal::{
-    chain_continuation, chains_among, chord_round_at_tangent_end, law_corner_where_it_closes,
-    swallowed_tangent_bridges, BlendRefusal, NotBlendable, SetbackTooShortWhy,
+    chain_continuation, chains_among, chord_round_at_tangent_end, corner_touches,
+    law_corner_where_it_closes, swallowed_tangent_bridges, BlendRefusal, CornerTouches,
+    NotBlendable, SetbackTooShortWhy,
 };
 use solidcore::blend::blend_setback::keep_curved_fills;
 use solidcore::blend::chain_seams::{
@@ -2478,6 +2479,9 @@ fn pass_on(
         if let Ok(Ok(_)) = step {
             step = corners(&mut s, p.section, p.setbacks);
         }
+        if s.keeps_edges() {
+            PAST_A_RIM.with(|c| c.set(s.rolled_past_a_rim()));
+        }
         s.set_mark_corner_patches(p.patches);
         s.set_concave_overflow_trim(p.trim.on);
         s.set_end_rim_trim(END_RIMS.with(std::cell::Cell::get) == EndRims::Trimmed);
@@ -4276,6 +4280,7 @@ fn blend_impl(
         }
         _ => false,
     };
+    PAST_A_RIM.with(|c| c.set(false));
     // what the picks name as the blend is asked for: they are indices into the body's lists
     let named = NamedEdge::all(body, order, edges);
     // counted from the start of the try that made the blend
@@ -4332,6 +4337,9 @@ fn blend_impl(
     let made = then_at_end_rims(tried, ends_the_work);
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+    if made.is_ok() && PAST_A_RIM.with(std::cell::Cell::get) {
+        ROUNDS_ROLLED_PAST.with(|n| n.set(n.get().wrapping_add(1)));
     }
     op.end(&made);
     made
@@ -5533,7 +5541,8 @@ thread_local! {
 }
 
 /// Whether [`with_estimated_sizes`] is running on this thread.
-fn estimated_sizes() -> bool {
+#[must_use]
+pub fn estimated_sizes() -> bool {
     ESTIMATED_SIZES.with(std::cell::Cell::get)
 }
 
@@ -5604,6 +5613,24 @@ thread_local! {
     static FAR_EDGES_KEPT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many this thread has cut past one it was to keep ([`chamfers_cut_past`]).
     static CHAMFERS_CUT_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Whether the last round this thread's blend ran keeping edges takes material past a far
+    /// edge of its faces all the same ([`FilletSession::rolled_past_a_rim`]).
+    static PAST_A_RIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many rounds this thread has rolled past an edge they were to keep
+    /// ([`rounds_rolled_past`]).
+    static ROUNDS_ROLLED_PAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many blends this thread has made as a lone round asked to keep edges
+/// ([`EdgeOverflow::KeepEdges`]) that took material past a far edge of its faces after all (a
+/// count that only grows): one wider than both of them, most often. A round that fits its
+/// faces, or ends on the far edge, is not counted.
+#[must_use]
+pub fn rounds_rolled_past() -> u64 {
+    ROUNDS_ROLLED_PAST.with(std::cell::Cell::get)
 }
 
 /// How many blends this thread has made as a chamfer of one edge asked to keep edges
@@ -7406,7 +7433,7 @@ fn blend_routes(
                     split,
                 };
                 match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
-                    crossing_in_turns(body, asked, kind, options, &crossing)
+                    crossing_in_turns(body, asked, kind, options, &crossing, None)
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -7877,6 +7904,53 @@ fn blend_routes(
         }
         other => other,
     };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#42477) rounds of one side whose edges end at one
+        // corner opposite each other, with no face between them, where the corner of the two
+        // could not be solved: they share no wall there, so one after the other, each ending as
+        // it does alone. Two chamfers there are not turned: which goes first moves the other's
+        // bevel. Tried after every route above, so whatever one of them builds keeps its result
+        Err(refused)
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edges.len() > 1
+                && (refused.is_generic_kernel_failure()
+                    || matches!(refused, Error::BlendFailed { .. }))
+                && !estimated_sizes() =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            // the refusal's note, code and words, put back where this gives up
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.touching_in_turns", || {
+                match touching_at_corners(body, order, edges)? {
+                    Some(CornerTouches { pairs, group }) => {
+                        crossing_in_turns(body, asked, kind, options, &pairs, Some(group))
+                    }
+                    None => Ok(None),
+                }
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
     match (blended, under_a_wall) {
         // refused as too large, so that a caller that reduces the size looks for one that fits
         (Err(refused), Some(under))
@@ -7963,13 +8037,52 @@ struct TurnMade;
 
 impl AttributeHandlers for TurnMade {}
 
+/// Which of the body's edges at `edges` (through `order`, or its own edge order) only touch each
+/// other at a corner ([`corner_touches`]). `None` where none do, or where an inside edge touches
+/// an outside one: the first round then changes the corner the second one ends at.
+///
+/// # Errors
+/// The kernel's, from reading the body.
+fn touching_at_corners(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<Option<CornerTouches>> {
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    measure_body("blend_in_turns", body, |k, b| {
+        let native = b.edge_list();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(None);
+        };
+        let touches = corner_touches(k, b, &picked, BAND_CHAIN_TANGENCY)?;
+        for pair in &touches.pairs {
+            let mut concave = Vec::with_capacity(2);
+            for &i in pair {
+                let Some(&e) = picked.get(i) else {
+                    return Ok(None);
+                };
+                concave.push(is_concave_edge(k, b, e)?);
+            }
+            if concave.first() != concave.last() {
+                return Ok(None);
+            }
+        }
+        Ok((!touches.pairs.is_empty()).then_some(touches))
+    })
+}
+
 /// The attribute id, on [`TurnMade`], of a piece's faces that its join onto a round must leave
 /// nothing of ([`fill_to_mitre`]).
 const HIDDEN_ID: u64 = ids::USER_1 - 12;
 
 /// The rounds of `asked` whose bands the kernel found crossing only past free ends of their edges
 /// (`crossing`, each pair by its places in `asked.edges`; #22798), or the chamfers whose bands meet
-/// near them (#19967: [`Turned::whole`], a tangent chain in one turn), built in turns on a copy of
+/// near them (#19967: [`Turned::whole`], a tangent chain in one turn), or the rounds whose edges
+/// only touch at a corner ([`touching_at_corners`], each of its groups in one turn: `group`, the
+/// place that stands for each edge's), built in turns on a copy of
 /// `body`: no two that cross in one turn, each turn a blend of its own on what the earlier ones
 /// left, as [`blend`] builds it, with `options`. Two neighbouring rounds on the top of a block
 /// whose corners a sphere trims share no vertex, so no corner trims them where their rails, run on
@@ -7996,6 +8109,7 @@ fn crossing_in_turns(
     kind: Blend,
     options: BlendOptions,
     crossing: &[[usize; 2]],
+    group: Option<Vec<usize>>,
 ) -> Result<Option<Blended>> {
     let Asked {
         order,
@@ -8009,7 +8123,9 @@ fn crossing_in_turns(
     };
     // (#19967) a chamfer's tangent chain is one turn: an edge of it alone cannot end its
     // chamfer where the chain runs on
-    let chain_of = if kind == Blend::Chamfer {
+    let chain_of = if group.is_some() {
+        group
+    } else if kind == Blend::Chamfer {
         with_body("blend_in_turns", body, |k, b| {
             let native = b.edge_list().to_vec();
             let at: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
@@ -12205,6 +12321,59 @@ fn kernel_carried_face(
         other_turns: None,
         turn: None,
     }
+}
+
+/// A hole near a picked edge ([`open_holes_ordered`]), its faces by index.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenHole {
+    /// Its faces: walls, steps and floor.
+    pub faces: Vec<usize>,
+    /// The middle of its opening nearest to the edge.
+    pub at: [f64; 3],
+}
+
+/// The holes near `body`'s edges `picked` that a concave blend of them could cover or be stopped by
+/// ([`solidcore::blend::open_holes::open_holes`]), wherever they come out: the faces and edges indexed
+/// by `order`. `reach`: the blend's radius or larger distance.
+///
+/// # Errors
+/// [`Error::Argument`] for an index past the edges or a `reach` not finite, positive and at most
+/// [`MAX_SIZE`]; the kernel's refusals; those of [`Body::copy_with_order`].
+pub fn open_holes_ordered(
+    body: &Body,
+    order: &crate::Order,
+    picked: &[usize],
+    reach: f64,
+) -> Result<Vec<OpenHole>> {
+    if !size_ok(reach) {
+        return Err(Error::Argument);
+    }
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("open_holes", &copy, |k, b| {
+        let edges: Option<Vec<_>> = picked
+            .iter()
+            .map(|&e| mapped.edges.get(e).copied())
+            .collect();
+        let Some(edges) = edges else {
+            return Ok(Err(Error::Argument));
+        };
+        let found = solidcore::blend::open_holes::open_holes(k, b, &edges, reach)?;
+        Ok(found
+            .iter()
+            .map(|hole| {
+                let faces: Option<Vec<usize>> = hole
+                    .faces
+                    .iter()
+                    .map(|f| mapped.faces.iter().position(|g| g == f))
+                    .collect();
+                Some(OpenHole {
+                    faces: faces?,
+                    at: [hole.at.x, hole.at.y, hole.at.z],
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::Exception))
+    })?
 }
 
 /// What stands up on `body`'s face `c` (the kernel's [`solidcore::blend::carried_face::raised`]),

@@ -833,20 +833,22 @@ fn c1_pos_and_tangent(pv: &[Vec3]) -> Result<[Vec3; 2]> {
 }
 
 /// The two edge uses in the order their trim curves are tried to sort the trace's points on:
-/// upstream's, the first and then the second, but where only the first one's side is rolled onto
-/// an edge ([`FilletSolver::rolled_edges`]) the second one first (not upstream, #41649). The
-/// feet on a rolled side are in the parameters of the edge's pipe, not of the face the trim
-/// curve lies on: dropped to that curve they came in one order or the other as the part was
-/// turned, and at some of a plate's four corners a round that rolled on its rim was refused.
-/// So too where only the first one's side rolled onto another face ([`side_rolled_off`]), whose
-/// parameters its feet are then in, but on a closed edge, which keeps upstream's order there, for
-/// both its ends are one point.
+/// upstream's, the first and then the second, but the second one first where it is on its own face
+/// and the first one's side is not (not upstream). A side off its own face has its feet in other
+/// parameters than its trim curve's, so dropped to that curve they have no order:
+/// - rolled onto an edge ([`FilletSolver::rolled_edges`]), in those of the edge's pipe (#41649): they
+///   came in one order or the other as the part was turned, and at some of a plate's four corners a
+///   round that rolled on its rim was refused;
+/// - rolled onto another face ([`side_rolled_off`]), in that face's. On a closed edge that keeps
+///   upstream's order, for both its ends are one point.
+///
+/// Where the second one's side is off its face too (a post's foot round on a ledge's rim and on the
+/// round of the post's top, #42616), neither is better and upstream's order stays.
 fn c1_sides_to_sort_on(ops: &dyn FilletSolverOps, edge_closed: bool) -> [usize; 2] {
     let onto_edge = [0, 1].map(|side| rolled_onto_edge(ops, side));
     let onto_face = [0, 1].map(|side| side_rolled_off(ops, side));
-    if onto_edge == [true, false]
-        || (onto_edge == [false, false] && onto_face == [true, false] && !edge_closed)
-    {
+    let second_on_its_face = !onto_edge[1] && !onto_face[1];
+    if second_on_its_face && (onto_edge[0] || (onto_face[0] && !edge_closed)) {
         [1, 0]
     } else {
         [0, 1]
