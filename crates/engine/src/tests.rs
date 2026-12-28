@@ -15248,6 +15248,24 @@ fn a_sketch_point_hole_to_a_round_face_a_kept_tool_shares_ends_on_it() {
     assert!(rel(v0 - volume(&mut s), want) < 1e-3, "{} {want}", v0 - volume(&mut s));
 }
 
+/// Two holes from two sketch points whose plane faces into the plate and leans by 3e-6: the second
+/// point lies a hair inside the top face, the first exactly on it. The point inside has material
+/// on both sides and decided the side alone, so the hole at the first point went up into the air
+/// and was not made, with no message (#42629). Both holes, 8 mm across, go through 10 mm.
+#[test]
+fn a_leaning_sketch_plane_does_not_lose_the_hole_on_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 30, "height": 10, "corner": [-40, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [32, 15, 10], "x_dir": [0, 1, 0], "y_dir": [1, 0, 0.000003]}, "name": "Points"}));
+    run(&mut s, "sketch.point", json!({"point": [0, 0]}));
+    run(&mut s, "sketch.point", json!({"point": [0, -64]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"sketch": "Points", "points": ["p1", "p2"], "diameter": 8, "targets": ["Plate"]}));
+    let want = 2.0 * PI * 16.0 * 10.0;
+    assert!(rel(v0 - volume(&mut s), want) < 1e-3, "{} {want}", v0 - volume(&mut s));
+}
+
 /// A 40 x 30 x 20 box and `D` = 12 mm: a construction plane `Floor` at z = 20 - D, inside it.
 fn hole_reference_box() -> Session {
     let mut s = Session::default();

@@ -22243,17 +22243,24 @@ pub fn sketch_hole_direction(st: &ModelState, sketch: u64, ids: &[String], flip:
 fn sketch_hole_dir(st: &ModelState, spots: impl Iterator<Item = Vec3> + Clone, n: Vec3, scope: &[String]) -> Vec3 {
     let down = -n;
     let mut any_touch_up = false;
+    let mut any_inside = false;
     for p in spots.clone() {
         for b in st.bodies.iter().filter(|b| in_hole_scope(scope, b)) {
             let sides = spot_touch_sides(b, p, n);
-            if sides.negative {
+            if sides.negative && !sides.positive {
                 return down;
             }
-            any_touch_up |= sides.positive;
+            // A spot a hair inside the material (a sketch plane that leans a little) has it on
+            // both sides: it does not outvote a spot on the face that has it on one (#42629).
+            any_inside |= sides.negative && sides.positive;
+            any_touch_up |= sides.positive && !sides.negative;
         }
     }
     if any_touch_up {
         return n;
+    }
+    if any_inside {
+        return down;
     }
     let any_ahead = |d: Vec3| spots.clone().any(|p| spot_has_body_ahead(st, p, d, scope));
     if any_ahead(down) || !any_ahead(n) { down } else { n }
