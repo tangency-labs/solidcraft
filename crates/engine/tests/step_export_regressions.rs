@@ -744,3 +744,35 @@ fn an_iges_file_keeps_different_sketch_names_different() {
     assert!(sketches.contains("2 sketch names are") && sketches.contains("`盖板` as `__ (2)`, `天板` as `__ (3)`"), "{sketches}");
     let _ = std::fs::remove_file(&path);
 }
+
+/// #8196: a linked STEP file SolidWorks wrote names its body after the part, not after the last
+/// feature. A link saved while it was named after the feature still finds its body when the file
+/// changes, so the name the design gave it stays.
+#[test]
+fn a_linked_solidworks_files_body_keeps_its_name_from_before() {
+    let path = export_path("cap.step");
+    let write = |length: f64| {
+        let mut s = crate::session();
+        run(&mut s, json!([{"command":"solid.box","params":{"length":length,"width":20,"height":10,"body_name":"Chamfer8"}}]));
+        s.execute("file.export", &json!({"path": path})).unwrap();
+        let ours = std::fs::read_to_string(&path).unwrap();
+        let text = ours.replace("'SolidCraft'", "'SolidWorks 2021'");
+        assert_ne!(ours, text, "the header names the program");
+        std::fs::write(&path, text).unwrap();
+    };
+    write(30.0);
+    let mut s = crate::session();
+    let made = s.execute("file.insert_step", &json!({"path": path})).unwrap();
+    let (component, feature) = (made["component"].as_u64().unwrap(), made["feature"].as_u64().unwrap());
+    let named = s.doc.links[&component].source_names.clone();
+    assert!(!named.is_empty() && named.iter().all(|n| n != "Chamfer8"), "{named:?}");
+
+    let doc = std::sync::Arc::make_mut(&mut s.doc);
+    doc.links.get_mut(&component).unwrap().source_names = vec!["Chamfer8".into()];
+    doc.feature_mut(feature).unwrap().body_names = vec!["End cap".into()];
+    write(40.0);
+    s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(s.doc.feature(feature).unwrap().body_names, ["End cap"]);
+    assert_eq!(s.doc.links[&component].source_names, named);
+    let _ = std::fs::remove_file(&path);
+}

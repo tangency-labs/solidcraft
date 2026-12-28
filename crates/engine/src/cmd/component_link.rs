@@ -1371,7 +1371,11 @@ pub(super) fn read_left_out_bodies_with_repairs(
         let mut unpinned_inherited = if !step_file { realign_unpinned_inherited(doc, &link.inherited, &feature.body_names) } else { None };
         let new_source_names = feature.body_names.clone();
         let names_before = doc.feature(link.feature).map(|f| f.body_names.clone()).unwrap_or_default();
-        let renamed_source = if step_file { None } else { source_names_as_now(&link.source_names, &feature.kind, &feature.body_names) };
+        let renamed_source = if step_file {
+            step_source_names_as_now(&link, &feature.import, &feature.body_names, step_import_mode(doc, comp, &link).flat_names)
+        } else {
+            source_names_as_now(&link.source_names, &feature.kind, &feature.body_names)
+        };
         let old_source_names = renamed_source.as_deref().unwrap_or(&link.source_names);
         let mut update_source_names = false;
         // A STEP file that changed: what it made before, for its components to follow.
@@ -6097,7 +6101,11 @@ fn apply_evaluated_link(
                 } else {
                     &link.source_names
                 };
-                let renamed_source = if link.step_names.is_none() { source_names_as_now(stored, &eval.kind, &eval.body_names) } else { None };
+                let renamed_source = if link.step_names.is_none() {
+                    source_names_as_now(stored, &eval.kind, &eval.body_names)
+                } else {
+                    import.as_ref().and_then(|import| step_source_names_as_now(link, import, &eval.body_names, flat_names))
+                };
                 let out = realign_linked_bodies_with_records(
                     renamed_source.as_deref().unwrap_or(&link.source_names),
                     &old.0,
@@ -7482,7 +7490,23 @@ fn old_source_body_names(
 /// assembly name, overrides and baseline instead of taking it for a removed body.
 fn source_names_as_now(stored: &[String], kind: &FeatureKind, new_names: &[String]) -> Option<Vec<String>> {
     let FeatureKind::Import { records: Some(records), .. } = kind else { return None };
-    let imported = solidcraft_io::records_body_names(records, solidcraft_io::StepNames::default());
+    names_as_now(stored, &solidcraft_io::records_body_names(records, solidcraft_io::StepNames::default()), new_names)
+}
+
+/// The source names of a STEP `link` told in the names it takes now, or `None` when nothing in
+/// them changes. A link saved before #8196 has the names SolidWorks makes up from features
+/// (`Chamfer8`), where automatic naming takes the part's name now.
+fn step_source_names_as_now(link: &DesignLink, import: &solidcraft_kernel::StepImport, new_names: &[String], flat_names: bool) -> Option<Vec<String>> {
+    let naming = link.step_names.as_deref().and_then(solidcraft_io::StepNames::parse).unwrap_or_default();
+    if naming != solidcraft_io::StepNames::Auto {
+        return None;
+    }
+    names_as_now(&link.source_names, &solidcraft_io::names_with_solidworks_features(import, flat_names)?, new_names)
+}
+
+/// The names `stored` of the bodies `imported` lists, told as `new_names` names those bodies, or
+/// `None` when nothing in them changes ([`source_names_as_now`]).
+fn names_as_now(stored: &[String], imported: &[String], new_names: &[String]) -> Option<Vec<String>> {
     if imported.len() != new_names.len() || imported == new_names {
         return None;
     }
