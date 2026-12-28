@@ -20,8 +20,14 @@
   "de": {
     "ui.palette_pen_shake_tangent_arc": "Schütteln, um zum Tangentialbogen zu wechseln"
   },
+  "el": {
+    "ui.palette_pen_shake_tangent_arc": "Κούνημα για εναλλαγή σε εφαπτόμενο τόξο"
+  },
   "es": {
     "ui.palette_pen_shake_tangent_arc": "Agitar para cambiar a un arco tangente"
+  },
+  "fa": {
+    "ui.palette_pen_shake_tangent_arc": "تکان دادن برای رفتن به کمان مماس"
   },
   "fi": {
     "ui.palette_pen_shake_tangent_arc": "Ravista vaihtaaksesi tangenttikaareen"
@@ -79,6 +85,9 @@
   },
   "ru": {
     "ui.palette_pen_shake_tangent_arc": "Встряхнуть, чтобы перейти к касательной дуге"
+  },
+  "sk": {
+    "ui.palette_pen_shake_tangent_arc": "Zatrasením prepnúť na dotyčnicový oblúk"
   },
   "sr": {
     "ui.palette_pen_shake_tangent_arc": "Протресите да пређете на тангентни лук"

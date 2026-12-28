@@ -907,6 +907,447 @@ fn undo_takes_back_one_arc_as_it_takes_back_one_segment() {
     assert_eq!(curves(&h), 2, "{:?}", h.app.status);
 }
 
+// ---- Arcs that start the way the pointer leaves the last point (#41399) ----
+
+/// [`chain_with_a_line`] with the option on.
+fn chain_by_direction() -> Harness {
+    let mut h = chain_with_a_line(false);
+    h.app.preferences.line_arc_by_direction = true;
+    h
+}
+
+/// What a key bound to Switch Line and Arc runs.
+fn switch_kind(h: &mut Harness) {
+    h.app.start("sketch.line.segment_kind");
+    h.frames(2);
+}
+
+fn move_to(h: &mut Harness, at: [f64; 2]) {
+    h.step(&json!({"move":{"sketch":at}})).unwrap();
+    h.frames(2);
+}
+
+fn square_between(sk: &solidcraft_engine::sketch::Sketch, line: usize, arc: usize) -> bool {
+    sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Perpendicular { a, b } if (a, b) == (line, arc)))
+}
+
+/// The line runs along +X into (0, 0), and the arc ends 20 along and 10 to the side, so |q|^2 is
+/// 500. Leaving along +X, |cross| is 10: radius 25 about (0, 25). Leaving along +Y or -Y it is 20:
+/// radius 12.5 about (12.5, 0). The end alone is nearer straight on, so the first way off counts.
+/// Backwards takes the square start on the pointer's side.
+#[test]
+fn the_way_the_pointer_leaves_the_last_point_starts_the_arc() {
+    for (off, end, centre, radius, leaves) in [
+        ([5.0, 0.0], [20.0, 10.0], [0.0, 25.0], 25.0, [1.0, 0.0]),
+        ([0.0, 5.0], [20.0, 10.0], [12.5, 0.0], 12.5, [0.0, 1.0]),
+        ([0.0, -5.0], [20.0, -10.0], [12.5, 0.0], 12.5, [0.0, -1.0]),
+        ([-5.0, -1.0], [20.0, -10.0], [12.5, 0.0], 12.5, [0.0, -1.0]),
+    ] {
+        let mut h = chain_by_direction();
+        let undo = h.app.session.undo.len();
+        switch_kind(&mut h);
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"), "{:?}", h.app.status);
+        assert_eq!(h.app.tool.as_ref().and_then(crate::sketch_line_arc::shown_label), Some("Arc"), "on the point nothing is chosen");
+        move_to(&mut h, off);
+        let square = leaves[0] == 0.0;
+        let label = if square { "Perpendicular Arc" } else { "Tangent Arc" };
+        assert_eq!(h.app.tool.as_ref().and_then(crate::sketch_line_arc::shown_label), Some(label), "{off:?}");
+        click_at(&mut h, end);
+        assert_eq!(curves(&h), 2, "{off:?}: {:?}", h.app.status);
+        let sk = sketch(&h);
+        let (c, r, start, to) = last_arc(&sk);
+        assert!(c.dist(cad_values::Vec2::new(centre[0], centre[1])) < 1e-6 && (r - radius).abs() < 1e-6, "{off:?}: {c:?} {r}");
+        assert!(start.dist(cad_values::Vec2::ZERO) < 1e-6 && to.dist(cad_values::Vec2::new(end[0], end[1])) < 1e-6);
+        assert!(arc_leaves_along(&sk, &sk.curves[1].id, cad_values::Vec2::new(leaves[0], leaves[1])), "{off:?}");
+        assert_eq!((square_between(&sk, 0, 1), tangent_between(&sk, 0, 1)), (square, !square), "{off:?}: {:?}", sk.constraints);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "the arc is one undo step");
+        // The chain stays on arcs until switched back, and then goes on from the arc's end.
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.arc.tangent", 1)));
+        assert_eq!(crate::scenario::count_of("line_arc_mode_chip"), Some(1.0));
+        switch_kind(&mut h);
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)));
+        assert_eq!(crate::scenario::count_of("line_arc_mode_chip"), None, "a line needs no label");
+        click_at(&mut h, [30.0, end[1]]);
+        let sk = sketch(&h);
+        assert_eq!(sk.curves.len(), 3, "{:?}", h.app.status);
+        assert!(matches!(sk.curves[2].kind, CurveKind::Line { .. }));
+        assert_eq!(sk.resolve_point(&format!("{}.end", sk.curves[1].id)), sk.resolve_point(&format!("{}.start", sk.curves[2].id)));
+    }
+}
+
+/// Back on the point the choice is dropped, and a click there draws nothing.
+#[test]
+fn coming_back_onto_the_last_point_chooses_the_arcs_start_again() {
+    let mut h = chain_by_direction();
+    switch_kind(&mut h);
+    move_to(&mut h, [0.0, 5.0]);
+    click_at(&mut h, [0.0, 0.0]);
+    assert_eq!(curves(&h), 1, "no arc without a length: {:?}", h.app.status);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"), "and the arc is still to be drawn");
+    move_to(&mut h, [5.0, 0.0]);
+    click_at(&mut h, [20.0, 10.0]);
+    let sk = sketch(&h);
+    assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(0.0, 25.0)) < 1e-6, "tangent this time: {:?}", last_arc(&sk));
+    assert!(tangent_between(&sk, 0, 1), "{:?}", sk.constraints);
+}
+
+/// Arc stays chosen: a line, three arcs in a row with nothing pressed between them, and a line
+/// after switching back. After an arc there is no square start, as nothing holds two curves
+/// square: each arc is tangent, also where the pointer leaves to one side. The quarter turns are
+/// about (0, 10) to (10, 10), arriving along +Y, about (20, 10) to (20, 20), arriving along +X,
+/// and about (20, 30) to (30, 30).
+#[test]
+fn arcs_follow_one_another_until_switched_back_to_lines() {
+    let mut h = chain_by_direction();
+    switch_kind(&mut h);
+    for (off, end, centre) in
+        [([5.0, 0.0], [10.0, 10.0], [0.0, 10.0]), ([15.0, 10.0], [20.0, 20.0], [20.0, 10.0]), ([20.0, 25.0], [30.0, 30.0], [20.0, 30.0])]
+    {
+        move_to(&mut h, off);
+        click_at(&mut h, end);
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"), "still arcs: {:?}", h.app.status);
+        assert!(last_arc(&sketch(&h)).0.dist(cad_values::Vec2::new(centre[0], centre[1])) < 1e-6, "{:?}", last_arc(&sketch(&h)));
+    }
+    switch_kind(&mut h);
+    click_at(&mut h, [45.0, 30.0]);
+    let sk = sketch(&h);
+    assert_eq!(sk.curves.len(), 5, "{:?}", h.app.status);
+    assert!((0..3).all(|i| tangent_between(&sk, i, i + 1)), "{:?}", sk.constraints);
+    assert!(matches!(sk.curves[4].kind, CurveKind::Line { .. }));
+    assert_eq!(sk.resolve_point(&format!("{}.end", sk.curves[3].id)), sk.resolve_point(&format!("{}.start", sk.curves[4].id)));
+    assert_eq!(tool(&h), Some("sketch.line"), "and lines from here on");
+}
+
+/// Undo takes back one arc and stays on arcs; the line's end is again the point to leave, here
+/// square to the other side.
+#[test]
+fn undo_of_an_arc_by_direction_stays_on_arcs() {
+    let mut h = chain_by_direction();
+    switch_kind(&mut h);
+    move_to(&mut h, [0.0, 5.0]);
+    click_at(&mut h, [20.0, 10.0]);
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(curves(&h), 1, "only the arc goes");
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.arc.tangent", 1)));
+    move_to(&mut h, [0.0, 0.0]);
+    move_to(&mut h, [0.0, -5.0]);
+    click_at(&mut h, [20.0, -10.0]);
+    let sk = sketch(&h);
+    assert_eq!(sk.curves.len(), 2, "{:?}", h.app.status);
+    assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(12.5, 0.0)) < 1e-6 && square_between(&sk, 0, 1), "{:?}", last_arc(&sk));
+}
+
+/// Lines (-20, 0), (0, 0), (0, 20), then an arc that leaves the second square to its left, along
+/// -X, onto the first point: the quarter circle of radius 20 about (0, 0). The outline is a closed
+/// profile of area 100 pi, and the chain ends.
+#[test]
+fn a_square_arc_onto_the_first_point_closes_a_profile() {
+    let mut h = chain_by_direction();
+    click_at(&mut h, [0.0, 20.0]);
+    switch_kind(&mut h);
+    move_to(&mut h, [-5.0, 20.0]);
+    click_at(&mut h, [-20.0, 0.0]);
+    let sk = sketch(&h);
+    assert_eq!(sk.curves.len(), 3, "{:?}", h.app.status);
+    assert!(last_arc(&sk).0.len() < 1e-6 && square_between(&sk, 1, 2), "{:?} {:?}", last_arc(&sk), sk.constraints);
+    assert_chain_ended(&h);
+    let sid = h.app.session.active_sketch.unwrap();
+    let areas: Vec<f64> = h.app.session.model.state().sketch(sid).unwrap().profiles.iter().map(|p| p.area).collect();
+    assert!(areas.len() == 1 && (areas[0] - 100.0 * std::f64::consts::PI).abs() < 1e-3, "{areas:?}");
+}
+
+/// A press and drag on the last point goes by direction only with the option on. A drag to
+/// (10, 20): |q|^2 is 500; tangent, |cross| is 20, radius 12.5 about (0, 12.5); leaving along +Y
+/// it is 10, radius 25 about (25, 0).
+#[test]
+fn a_dragged_arc_goes_by_direction_only_with_the_option_on() {
+    assert!(!crate::prefs::Prefs::default().line_arc_by_direction, "off by default");
+    for (on, centre) in [(false, [0.0, 12.5]), (true, [25.0, 0.0])] {
+        let mut h = chain_with_a_line(false);
+        h.app.preferences.line_arc_by_direction = on;
+        drag_on(&mut h, [0.0, 0.0], [10.0, 20.0]);
+        let sk = sketch(&h);
+        assert_eq!(sk.curves.len(), 2, "{:?}", h.app.status);
+        assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(centre[0], centre[1])) < 1e-6, "on {on}: {:?}", last_arc(&sk));
+        assert_eq!((square_between(&sk, 0, 1), tangent_between(&sk, 0, 1)), (on, !on), "{:?}", sk.constraints);
+        assert_eq!(tool(&h), Some("sketch.line"));
+    }
+}
+
+fn label(h: &Harness) -> Option<&'static str> {
+    h.app.tool.as_ref().and_then(crate::sketch_line_arc::shown_label)
+}
+
+/// A click snapped to the grid leaves the pointer beside the point it placed, here a line's end at
+/// (3, 0) clicked at (3, 0.45). That bearing fixes nothing: straight ahead is still tangent. To
+/// (9, 3), 6 along and 3 to the side, that is radius 45 / 6 = 7.5 about (3, 7.5).
+#[test]
+fn a_click_snapped_to_the_grid_does_not_fix_the_arcs_start() {
+    let mut h = harness("sketch.line");
+    h.app.preferences.line_arc_by_direction = true;
+    // 13 mm to the top of the view: a 1 mm grid, its cells some 30 points wide.
+    h.app.cam.distance *= 13.0 / h.app.cam.half_height();
+    h.settle();
+    click_at(&mut h, [-5.0, 0.0]);
+    click_at(&mut h, [3.0, 0.45]);
+    let end = h.app.tool.as_ref().and_then(|t| t.pts.first()).map(|p| p.0).expect("the chain's last point");
+    assert!(end.dist(cad_values::Vec2::new(3.0, 0.0)) < 1e-6, "snapped to the grid: {end:?}");
+    let (point, pointer) = (screen(&mut h, [3.0, 0.0]), screen(&mut h, [3.0, 0.45]));
+    // On the point is within 8 screen points both across and down; the sketch is seen at an angle.
+    let off = (point.0 - pointer.0).abs().max((point.1 - pointer.1).abs());
+    assert!(off > 8.0, "the pointer is off the point: {point:?} {pointer:?}");
+    switch_kind(&mut h);
+    assert_eq!(label(&h), Some("Perpendicular Arc"), "for now, from where the pointer is");
+    move_to(&mut h, [6.0, 0.45]);
+    assert_eq!(label(&h), Some("Tangent Arc"));
+    click_at(&mut h, [9.0, 3.0]);
+    let sk = sketch(&h);
+    assert_eq!(sk.curves.len(), 2, "{:?}", h.app.status);
+    assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(3.0, 7.5)) < 1e-6, "{:?}", last_arc(&sk));
+    assert!(tangent_between(&sk, 0, 1), "{:?}", sk.constraints);
+}
+
+/// Arc chosen in the palette, or by the key with the pointer away from the point: the start
+/// follows the pointer until it has been on the point, and a click draws what is shown. From then
+/// on the way it leaves the point counts.
+#[test]
+fn away_from_the_point_the_arcs_start_follows_the_pointer() {
+    // The palette, then into the view from above, and on to (20, 10): nearer straight ahead.
+    let mut h = chain_by_direction();
+    h.settle();
+    let arc = crate::scenario::handle_at("sketch_palette:line_draw:arc").expect("the Draw row");
+    h.call("ui.click", json!({"x": arc.x, "y": arc.y}));
+    h.settle();
+    move_to(&mut h, [0.0, 20.0]);
+    assert_eq!(label(&h), Some("Perpendicular Arc"));
+    click_at(&mut h, [20.0, 10.0]);
+    let sk = sketch(&h);
+    assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(0.0, 25.0)) < 1e-6 && tangent_between(&sk, 0, 1), "{:?}", last_arc(&sk));
+
+    // The key beside the point: shown square, then tangent further on; after a visit to the point
+    // the same way out stays square.
+    let mut h = chain_by_direction();
+    move_to(&mut h, [0.0, 5.0]);
+    switch_kind(&mut h);
+    assert_eq!(label(&h), Some("Perpendicular Arc"));
+    move_to(&mut h, [20.0, 10.0]);
+    assert_eq!(label(&h), Some("Tangent Arc"));
+    for at in [[0.0, 0.0], [0.0, 5.0], [20.0, 10.0]] {
+        move_to(&mut h, at);
+    }
+    assert_eq!(label(&h), Some("Perpendicular Arc"));
+    click_at(&mut h, [20.0, 10.0]);
+    let sk = sketch(&h);
+    assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(12.5, 0.0)) < 1e-6 && square_between(&sk, 0, 1), "{:?}", last_arc(&sk));
+}
+
+/// A pan, zoom or orbit with the pointer still brings the point under it, or takes it away. That
+/// neither drops a chosen start nor chooses one.
+#[test]
+fn moving_the_view_leaves_the_arcs_start_alone() {
+    let mut h = chain_by_direction();
+    switch_kind(&mut h);
+    move_to(&mut h, [0.0, 5.0]);
+    // Aimed at (0, -5), the view has the point where (0, 5) was: under the pointer.
+    h.app.cam.target.y = -5.0;
+    h.frames(3);
+    assert_eq!(label(&h), Some("Perpendicular Arc"), "the point has come under the pointer");
+    h.app.cam.target.y = 0.0;
+    h.frames(3);
+    click_at(&mut h, [20.0, 10.0]);
+    assert!(square_between(&sketch(&h), 0, 1), "{:?}", h.app.status);
+
+    for view in ["pan", "zoom", "orbit"] {
+        let mut h = chain_by_direction();
+        // Aimed 10 mm beside the point, which each of the three then moves on the screen.
+        h.app.cam.target.x = 10.0;
+        h.settle();
+        switch_kind(&mut h);
+        move_to(&mut h, [0.3, 0.3]);
+        assert_eq!(label(&h), Some("Arc"), "{view}");
+        let before = screen(&mut h, [0.0, 0.0]);
+        match view {
+            "pan" => h.app.cam.target.x = 20.0,
+            "zoom" => h.app.cam.distance = 60.0,
+            _ => h.app.cam.yaw += 1.0,
+        }
+        h.frames(3);
+        let after = screen(&mut h, [0.0, 0.0]);
+        assert!((before.0 - after.0).abs().max((before.1 - after.1).abs()) > 20.0, "{view} moves the point: {before:?} {after:?}");
+        assert_eq!(label(&h), Some("Arc"), "{view}: the pointer has not moved");
+        move_to(&mut h, [0.0, 5.0]);
+        assert_eq!(label(&h), Some("Perpendicular Arc"), "{view}");
+        move_to(&mut h, [5.0, 1.0]);
+        assert_eq!(label(&h), Some("Tangent Arc"), "{view} was no way off the point, so nothing is chosen yet");
+        // From the point in the new view, the way off counts.
+        for at in [[0.0, 0.0], [0.0, 5.0], [5.0, 1.0]] {
+            move_to(&mut h, at);
+        }
+        assert_eq!(label(&h), Some("Perpendicular Arc"), "{view}");
+    }
+}
+
+/// Esc or a right-click ends a chain on arcs as it ends one on lines, without the arc that was
+/// being drawn. The next chain starts with lines.
+#[test]
+fn esc_or_a_right_click_ends_the_chain_and_the_next_starts_with_lines() {
+    for right_click in [false, true] {
+        let mut h = chain_by_direction();
+        switch_kind(&mut h);
+        move_to(&mut h, [0.0, 5.0]);
+        if right_click {
+            let (x, y) = screen(&mut h, [20.0, 20.0]);
+            h.call("ui.click", json!({"x":x,"y":y,"button":"right"}));
+        } else {
+            h.step(&json!({"key":"Escape"})).unwrap();
+        }
+        h.frames(2);
+        assert_chain_ended(&h);
+        assert_eq!(curves(&h), 1, "right click: {right_click}");
+        click_at(&mut h, [30.0, 0.0]);
+        click_at(&mut h, [40.0, 0.0]);
+        let sk = sketch(&h);
+        assert_eq!(sk.curves.len(), 2, "{:?}", h.app.status);
+        assert!(matches!(sk.curves[1].kind, CurveKind::Line { .. }), "right click: {right_click}");
+        assert_eq!(tool(&h), Some("sketch.line"));
+    }
+}
+
+/// The Draw row goes away with the option, so arcs it asked for end with it, whichever way the
+/// option is turned off. Arcs from a rest on the point are not the row's, and stay.
+#[test]
+fn turning_the_option_off_goes_back_to_lines() {
+    for undo in [false, true] {
+        let mut h = chain_by_direction();
+        switch_kind(&mut h);
+        click_at(&mut h, [20.0, 10.0]);
+        if undo {
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.frames(2);
+        }
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+        h.app.preferences.line_arc_by_direction = false;
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)), "undo: {undo}");
+    }
+    let mut h = chain_with_a_line(true);
+    h.app.preferences.line_arc_by_direction = true;
+    leave_and_rest(&mut h, [0.0, 0.0], REST);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    h.app.preferences.line_arc_by_direction = false;
+    h.frames(2);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+}
+
+/// With a rest on the point switching too, arcs asked for by the Draw row stay through a pause on
+/// the point: coming back there chooses the start again, not lines.
+#[test]
+fn a_pause_on_the_point_keeps_the_arcs_the_draw_row_asked_for() {
+    let mut h = chain_with_a_line(true);
+    h.app.preferences.line_arc_by_direction = true;
+    switch_kind(&mut h);
+    leave_and_rest(&mut h, [0.0, 0.0], REST);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+}
+
+/// The reply says whether anything switched.
+#[test]
+fn the_segment_kind_reply_says_whether_it_switched() {
+    let mut h = chain_by_direction();
+    for (kind, switched) in [("line", false), ("arc", true), ("arc", false), ("line", true)] {
+        let reply = h.app.run("sketch.line.segment_kind", json!({"kind": kind})).unwrap();
+        assert_eq!(reply, json!({"kind": kind, "switched": switched}));
+    }
+    assert_eq!(h.app.run("sketch.line.segment_kind", json!({})).unwrap(), json!({"switched": true}));
+    h.app.preferences.line_arc_by_direction = false;
+    assert_eq!(h.app.run("sketch.line.segment_kind", json!({})).unwrap(), json!({"switched": false}));
+}
+
+/// Arcs that a rest on the point began are kept once the command asks for arcs, though it switches
+/// nothing: the next rest doesn't go back to lines.
+#[test]
+fn arcs_a_rest_began_stay_once_the_command_asks_for_them() {
+    for ask in [false, true] {
+        let mut h = chain_with_a_line(true);
+        h.app.preferences.line_arc_by_direction = true;
+        leave_and_rest(&mut h, [0.0, 0.0], REST);
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+        if ask {
+            let reply = h.app.run("sketch.line.segment_kind", json!({"kind": "arc"})).unwrap();
+            assert_eq!(reply, json!({"kind": "arc", "switched": false}));
+        }
+        leave_and_rest(&mut h, [0.0, 0.0], REST);
+        assert_eq!(tool(&h), Some(if ask { "sketch.arc.tangent" } else { "sketch.line" }), "asked: {ask}");
+    }
+}
+
+/// With the option off, or no segment to go on from, the command says so and switches nothing.
+#[test]
+fn the_segment_kind_command_needs_the_option_and_a_segment() {
+    let mut h = chain_with_a_line(false);
+    switch_kind(&mut h);
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)));
+    assert!(h.app.status.as_ref().is_some_and(|s| s.0.contains("Arc start follows the pointer")), "{:?}", h.app.status);
+    let mut h = harness("sketch.line");
+    h.app.preferences.line_arc_by_direction = true;
+    click_at(&mut h, [-20.0, 0.0]);
+    switch_kind(&mut h);
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)));
+}
+
+/// The command takes a key of the person's choice, which works while the length box shows the
+/// cursor's value, and a second press goes back to lines.
+#[test]
+fn a_key_given_to_the_segment_kind_command_switches_there_and_back() {
+    let mut h = chain_by_direction();
+    crate::keymap::bind(&mut h.app, "sketch.line.segment_kind", "F9", false).unwrap();
+    move_to(&mut h, [10.0, 5.0]);
+    for next in ["sketch.arc.tangent", "sketch.line"] {
+        h.step(&json!({"key":"F9"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some((next, 1)), "{:?}", h.app.status);
+    }
+    // Held down, it switches once.
+    let f9 = |pressed, repeat| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![f9(true, false)]);
+    for _ in 0..3 {
+        h.frame_with(vec![f9(true, true)]);
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"), "a key repeat changes nothing");
+    }
+    h.frame_with(vec![f9(false, false)]);
+    assert_eq!(curves(&h), 1);
+}
+
+/// The palette's checkbox turns the option on and is saved; its Draw row switches between lines
+/// and arcs.
+#[test]
+fn the_palette_turns_the_option_on_and_switches_line_and_arc() {
+    fn press(h: &mut Harness, handle: &str) {
+        let at = crate::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle} is not shown"));
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.settle();
+    }
+    let mut h = chain_with_a_line(false);
+    h.settle();
+    assert!(crate::scenario::handle_at("sketch_palette:line_draw:arc").is_none(), "no row until the option is on");
+    press(&mut h, "sketch_palette:toggle:line_arc_by_direction");
+    assert!(h.app.preferences.line_arc_by_direction);
+    let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    other.load_prefs(&h.app.prefs());
+    assert!(other.preferences.line_arc_by_direction, "saved");
+    press(&mut h, "sketch_palette:line_draw:arc");
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.arc.tangent", 1)), "{:?}", h.app.status);
+    press(&mut h, "sketch_palette:line_draw:line");
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)), "{:?}", h.app.status);
+    press(&mut h, "sketch_palette:line_draw:arc");
+    move_to(&mut h, [0.0, 0.0]);
+    move_to(&mut h, [0.0, 5.0]);
+    click_at(&mut h, [20.0, 10.0]);
+    assert!(square_between(&sketch(&h), 0, 1), "{:?}", h.app.status);
+}
+
 /// The preference saves, and the Sketch page's checkbox, Restore Defaults and Cancel treat it as
 /// the page's own.
 #[test]
@@ -1740,5 +2181,194 @@ fn pen_shake_option_on_switches_to_an_arc_and_off_keeps_the_line() {
         } else {
             assert!(matches!(placed, CurveKind::Line { .. }), "off: the same stroke places a line, as before");
         }
+    }
+}
+
+fn pen_hover_frame(h: &mut Harness, p: egui::Pos2, time: f64) {
+    use crate::input_sources::{Phase, PointerFrame, Source};
+    let mut e = wiggle_event(Source::Pen, Phase::Move, p, time);
+    e.buttons = 0;
+    h.frame_with_input(vec![egui::Event::PointerMoved(p)], PointerFrame { events: vec![e], ..Default::default() });
+}
+
+/// One shake about `p` that ends on it, the tip up or down.
+fn pen_shake(h: &mut Harness, p: egui::Pos2, time: f64, hover: bool) {
+    for (i, x) in [0., 12., 0., 12., 0.].into_iter().enumerate() {
+        let (at, time) = (p + egui::vec2(x, 0.), time + i as f64 * 0.05);
+        if hover {
+            pen_hover_frame(h, at, time);
+        } else {
+            pen_wiggle_frame(h, crate::input_sources::Phase::Move, at, time);
+        }
+    }
+}
+
+/// [`chain_with_a_line`] with each of the Line tool's two options on or off.
+fn chain_with_options(shake: bool, by_direction: bool) -> Harness {
+    let mut h = chain_with_a_line(false);
+    h.app.preferences.line_pen_shake_tangent_arc = shake;
+    h.app.preferences.line_arc_by_direction = by_direction;
+    h.settle();
+    h
+}
+
+/// The shake next to Arc start follows the pointer, each on and off, the tip down and hovering.
+/// The line runs along +X into (0, 0) and the arc ends at (10, 20), nearer sideways: by direction
+/// it leaves square, radius 25 about (25, 0); else tangent, radius 12.5 about (0, 12.5).
+#[test]
+fn pen_shake_and_arc_by_direction_work_together_and_apart() {
+    use crate::input_sources::Phase;
+    for (shake, by_direction, hover) in (0..8).map(|n| (n & 1 != 0, n & 2 != 0, n & 4 != 0)) {
+        for shakes in 1..=3 {
+            let case = format!("shake {shake}, by direction {by_direction}, hover {hover}, shakes {shakes}");
+            let mut h = chain_with_options(shake, by_direction);
+            let (a, b) = (pen_wiggle_screen(&mut h, [0., 0.]), pen_wiggle_screen(&mut h, [10., 20.]));
+            if !hover {
+                pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+                pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
+            }
+            for n in 1..=shakes {
+                pen_shake(&mut h, b, n as f64, hover);
+                let arc = shake && n % 2 == 1;
+                assert_eq!(tool(&h), Some(if arc { "sketch.arc.tangent" } else { "sketch.line" }), "{case}, after {n}");
+                let says = match (shake, arc) {
+                    (false, _) => None,
+                    (true, false) => Some("Line"),
+                    (true, true) if by_direction => Some("Perpendicular Arc"),
+                    (true, true) => Some("Tangent Arc"),
+                };
+                assert_eq!(label(&h), says, "{case}, after {n}");
+            }
+            let arc = shake && shakes % 2 == 1;
+            let at = shakes as f64 + 1.0;
+            if hover {
+                // A tap places the arc. Off the drawing it would end a chain of lines, so a line is a stroke.
+                pen_wiggle_frame(&mut h, Phase::Down, if arc { b } else { a }, at);
+                pen_wiggle_frame(&mut h, Phase::Move, b, at + 0.02);
+            }
+            pen_wiggle_frame(&mut h, Phase::Up, b, at + 0.05);
+            h.settle();
+            let sk = sketch(&h);
+            assert_eq!(sk.curves.len(), 2, "{case}: {:?}", h.app.status);
+            assert_eq!(matches!(sk.curves[1].kind, CurveKind::Arc { .. }), arc, "{case}");
+            if arc {
+                let centre = if by_direction { [25., 0.] } else { [0., 12.5] };
+                assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(centre[0], centre[1])) < 1e-6, "{case}: {:?}", last_arc(&sk));
+                assert_eq!((square_between(&sk, 0, 1), tangent_between(&sk, 0, 1)), (by_direction, !by_direction), "{case}");
+            }
+            // It stays on what the shake chose, and Undo takes back only the segment.
+            let now = Some(if arc { "sketch.arc.tangent" } else { "sketch.line" });
+            assert_eq!(tool(&h), now, "{case}: after placing");
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.frames(2);
+            assert_eq!((curves(&h), tool(&h)), (1, now), "{case}: after Undo");
+        }
+    }
+}
+
+/// Arcs a shake asked for are the Draw row's: a pause on the point keeps them, the row goes back to
+/// lines, and turning its option off ends them.
+#[test]
+fn pen_shake_arcs_are_the_draw_rows() {
+    for turn_off in [false, true] {
+        let mut h = chain_with_options(true, true);
+        h.app.preferences.line_hover_tangent_arc = true;
+        let b = pen_wiggle_screen(&mut h, [20., 15.]);
+        pen_shake(&mut h, b, 1.0, true);
+        leave_and_rest(&mut h, [0., 0.], REST);
+        assert_eq!(tool(&h), Some("sketch.arc.tangent"), "a rest does not undo the shake");
+        if turn_off {
+            h.app.preferences.line_arc_by_direction = false;
+        } else {
+            let line = crate::scenario::handle_at("sketch_palette:line_draw:line").expect("the Draw row");
+            h.call("ui.click", json!({"x": line.x, "y": line.y}));
+        }
+        h.settle();
+        assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)), "turned off {turn_off}");
+    }
+}
+
+/// Shaken right over the chain's last point, where a tap leaves the pen: the shake's own swings do
+/// not choose the arc's start. Going back onto the point and leaving it does.
+#[test]
+fn pen_shake_over_the_last_point_leaves_the_arcs_start_open() {
+    let mut h = chain_with_options(true, true);
+    let a = pen_wiggle_screen(&mut h, [0., 0.]);
+    for i in 0..45 {
+        let phase = (i % 22) as f32 / 11.;
+        let y = -18. * if phase <= 1. { phase } else { 2. - phase };
+        pen_hover_frame(&mut h, a + egui::vec2(0., y), 1.0 + i as f64 * 0.008);
+    }
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    let hover_to = |h: &mut Harness, at, time| {
+        let p = pen_wiggle_screen(h, at);
+        pen_hover_frame(h, p, time);
+    };
+    hover_to(&mut h, [0., 15.], 1.4);
+    assert_eq!(label(&h), Some("Perpendicular Arc"));
+    hover_to(&mut h, [20., 5.], 2.0);
+    assert_eq!(label(&h), Some("Tangent Arc"), "nothing was chosen, so the start follows the pen");
+    for (i, at) in [[0., 0.], [0., 5.], [20., 5.]].into_iter().enumerate() {
+        hover_to(&mut h, at, 3.0 + i as f64);
+    }
+    assert_eq!(label(&h), Some("Perpendicular Arc"), "leaving the point chooses");
+}
+
+/// A stroke that goes on from an arc chain's last point leaves it the way the pen goes. To
+/// (20, 10) square, that is radius 12.5 about (12.5, 0); tangent, radius 25 about (0, 25). With the
+/// shake off, the pen drags an arc out as a mouse does, and gives the same arc.
+#[test]
+fn pen_stroke_from_the_last_point_of_an_arc_chain_goes_by_direction() {
+    use crate::input_sources::Phase;
+    for shake in [false, true] {
+        for (off, centre) in [([0., 5.], [12.5, 0.]), ([5., 0.], [0., 25.])] {
+            let mut h = chain_with_options(shake, true);
+            switch_kind(&mut h);
+            for (i, (phase, at)) in
+                [(Phase::Down, [0., 0.]), (Phase::Move, off), (Phase::Move, [20., 10.]), (Phase::Up, [20., 10.])].into_iter().enumerate()
+            {
+                let p = pen_wiggle_screen(&mut h, at);
+                pen_wiggle_frame(&mut h, phase, p, i as f64 * 0.1);
+                if i == 2 {
+                    assert_eq!((crate::sketch_line_arc::dragging(&h.app), h.app.viewport.pen_line_stroke.is_some()), (!shake, shake));
+                }
+            }
+            h.settle();
+            let sk = sketch(&h);
+            assert_eq!(sk.curves.len(), 2, "shake {shake}: {:?}", h.app.status);
+            assert!(last_arc(&sk).0.dist(cad_values::Vec2::new(centre[0], centre[1])) < 1e-6, "shake {shake}: {:?}", last_arc(&sk));
+            assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+        }
+    }
+}
+
+/// A locked length still refuses the switch, and a chain's first segment stays a line, with either
+/// setting of the other option.
+#[test]
+fn pen_shake_switches_neither_a_locked_length_nor_the_first_segment() {
+    use crate::input_sources::{Phase, PointerFrame};
+    for by_direction in [false, true] {
+        let mut h = chain_with_options(true, by_direction);
+        h.app.preferences.first_dimension_scales = false;
+        let (a, b) = (pen_wiggle_screen(&mut h, [0., 0.]), pen_wiggle_screen(&mut h, [20., 15.]));
+        pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+        pen_wiggle_frame(&mut h, Phase::Move, b, 0.05);
+        h.ctx.memory_mut(|m| m.request_focus(crate::sketch_dims::box_id(0)));
+        h.frame_with_input(vec![egui::Event::Text("30".into())], PointerFrame::default());
+        h.frame_with_input(Vec::new(), PointerFrame::default());
+        assert!(h.app.tool.as_ref().unwrap().dims.iter().any(|b| b.locked && b.value == "30"));
+        pen_shake(&mut h, b, 1.0, false);
+        assert_eq!(tool(&h), Some("sketch.line"), "locked, by direction {by_direction}");
+
+        let mut h = harness("sketch.line");
+        h.app.preferences.line_pen_shake_tangent_arc = true;
+        h.app.preferences.line_arc_by_direction = by_direction;
+        let a = pen_wiggle_screen(&mut h, [-20., 0.]);
+        pen_wiggle_frame(&mut h, Phase::Down, a, 0.0);
+        pen_shake(&mut h, a + egui::vec2(80., 0.), 1.0, false);
+        assert_eq!(tool(&h), Some("sketch.line"), "first segment, by direction {by_direction}");
+        pen_wiggle_frame(&mut h, Phase::Up, a + egui::vec2(80., 0.), 2.0);
+        h.settle();
+        assert!(matches!(sketch(&h).curves[..], [ref c] if matches!(c.kind, CurveKind::Line { .. })));
     }
 }

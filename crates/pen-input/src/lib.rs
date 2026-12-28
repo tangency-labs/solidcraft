@@ -48,6 +48,12 @@ impl Wiggle {
         self.latest.map(|(_, time)| time)
     }
 
+    /// Whether the last sample still belongs to a shake already counted, as the pen takes a moment
+    /// to come to rest.
+    pub fn settling(&self) -> bool {
+        self.latest.is_some_and(|(_, time)| time < self.quiet_until)
+    }
+
     fn sharp_reversal(&mut self, p: Pos2, time: f64) -> bool {
         self.recent.push_back((p, time));
         while self.recent.len() > MAX_RECENT_SAMPLES || self.recent.get(1).is_some_and(|(_, at)| time - at > SHARP_SECONDS) {

@@ -1,1 +1,0 @@
-offset: Offset Face and Transform Face carry a revolved arc's wall on round its arc after a small move, on a barrel and beside a filleted pin, where it ran on straight (#37284)
