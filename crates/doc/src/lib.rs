@@ -351,6 +351,7 @@ pub use eval::loft_shape::{
     LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
 };
 pub use eval::lost_blend_picks;
+pub use eval::make_moved_displays;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
 pub use eval::missing_copied_bodies;

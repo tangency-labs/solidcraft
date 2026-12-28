@@ -37798,6 +37798,7 @@ pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
+pub use placed_mesh::make_moved_displays;
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]

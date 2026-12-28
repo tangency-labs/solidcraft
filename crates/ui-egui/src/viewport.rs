@@ -2609,6 +2609,27 @@ fn drawn_plan(
         .filter(|plan| plan.vertex_count() <= solidcraft_viewport_gpu::MAX_BATCH && solidcraft_viewport_gpu::validate_plan(&**plan).is_ok())
 }
 
+/// Make the plans and meshes [`body_scene`] is about to ask for one after another on several
+/// threads, where they are only their definition's moved ([`solidcraft_engine::doc::make_moved_displays`]).
+/// `planned`: whether the body at that place of `shown` has one look, so that it is drawn from its
+/// plan ([`plan_class`]); the others may be drawn as instances, which need no mesh of their own.
+fn make_moved_displays(app: &SolveApp, shown: &[&solidcraft_engine::doc::ModelBody], planned: impl Fn(usize) -> bool) {
+    if app.ui.visual_style == 2
+        || !app.viewport.gpu.is_some_and(|g| g.tess)
+        || crate::render_workspace::active(app)
+        || matches!(app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { .. }))
+    {
+        return;
+    }
+    let bodies: Vec<_> = shown
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| planned(*i) && !repeated_copy(app, b) && !is_bead(app, &b.name) && refined(app, b).is_none())
+        .map(|(_, b)| *b)
+        .collect();
+    solidcraft_engine::doc::make_moved_displays(&bodies, crate::prefs::drawn_quality(app));
+}
+
 /// The faces an end can be, by body (its place in the world state) ([`member_ends`]), with the
 /// state and the design they were read from.
 type MemberEnds = (
@@ -5152,6 +5173,13 @@ fn body_scene(
         }
         keyed
     };
+    make_moved_displays(app, &shown, |i| {
+        keyed.get(i).is_some_and(|(faded, _, _, _, resolved)| {
+            let solid = |opacity: f64| opacity * resolved.display >= 0.999;
+            let opaque = !faded && solid(resolved.opacity) && resolved.face_looks.values().all(|l| solid(l.opacity));
+            opaque || (resolved.face_looks.is_empty() && app.viewport.gpu.is_some_and(|g| g.oit))
+        })
+    });
     // Each repeated part's faces as its copies in one look draw them, worked out for the first
     // copy: the copies share the part's slots ([`CopyLook`]), so the rest would write the same.
     let mut copy_looks: std::collections::HashMap<(usize, u64, bool, crate::gpu::PaletteIndex, u32), CopyLook> = std::collections::HashMap::new();
