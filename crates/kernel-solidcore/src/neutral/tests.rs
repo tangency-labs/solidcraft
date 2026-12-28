@@ -2170,6 +2170,36 @@ fn an_extrusion_is_read_and_its_spline_named() {
 }
 
 #[test]
+fn an_original_edge_of_no_length_is_named_as_not_kept() {
+    // A block with an edge from a corner to itself put in where two edges of a face meet: with no curve,
+    // and on a curve that is that corner.
+    for on_a_point in [false, true] {
+        let mut given = to_neutral(&block()).unwrap();
+        let m = &mut given.model;
+        let l = m.loops[0].id.clone();
+        let model::Boundary::Ring(ring) = &mut m.loops[0].boundary else { panic!("a ring") };
+        let first = m.coedges.iter().find(|c| c.id == ring[0]).unwrap();
+        let edge = m.edges.iter().find(|e| e.id == first.edge).unwrap();
+        // Where the ring's first edge starts, as the ring runs it.
+        let corner = if first.sense == model::Sense::Forward { edge.start.clone() } else { edge.end.clone() };
+        ring.insert(0, "short use".into());
+        let at = m.vertices.iter().find(|x| x.id == corner).unwrap().point;
+        let carrier = if on_a_point { model::EdgeCarrier::Curve("a point".into()) } else { model::EdgeCarrier::Free };
+        if on_a_point {
+            m.curves.push(model::Curve { id: "a point".into(), carrier: model::CurveCarrier::Degenerate { point: at } });
+        }
+        m.edges.push(model::Edge { id: "short".into(), carrier, start: corner.clone(), end: corner, tolerance: None });
+        m.coedges.push(model::Coedge { id: "short use".into(), owner_loop: l, edge: "short".into(), sense: model::Sense::Forward, pcurve: None });
+        given.edges.push((99, "short".into()));
+        let back = from_neutral(&given).unwrap();
+        assert_eq!((back.edges.len(), back.body.edge_count()), (12, 12), "the block's own");
+        assert!(back.edges.iter().all(|(from, _)| *from != 99));
+        let [NotKept { item: Item::Edge(99), kind: DefinitionKind::Point, .. }] = back.not_kept.as_slice() else { panic!("{:?}", back.not_kept) };
+        close("a block", measure_mass(&back.body).unwrap().volume, 400.0, 1.0);
+    }
+}
+
+#[test]
 fn what_cannot_be_read_is_refused_by_name() {
     let given = to_neutral(&block()).unwrap();
     let refusal = |what: &str, spoil: &dyn Fn(&mut model::Model), says: &str| {

@@ -94,9 +94,15 @@ pub fn from_neutral(given: &NeutralBody) -> Result<HandedOver<Body>> {
     // Proved whatever the calling design builds with: a claim taken as stated is no proof.
     let (body, lost) = with_rigor(Rigor::Certified, || defined(&r, record, &from))?;
     not_kept.extend(lost.into_iter().filter_map(|(f, kind, why)| of_face(f, kind, why)));
+    let held: HashSet<u64> = edges.iter().map(|(from, _)| *from).collect();
     for (index, edge) in given.model.edges.iter().enumerate() {
-        let (Some(id), Some((kind, reason))) = (of_edges.get(&index), r.edge_form(edge)?) else { continue };
-        not_kept.push(NotKept { item: Item::Edge(*id), kind, reason });
+        let Some(id) = of_edges.get(&index) else { continue };
+        let lost = if !held.contains(id) && r.collapses(edge)? {
+            Some((DefinitionKind::Point, NotKeptReason::Other("solidcore's record has a vertex there, and no edge".into())))
+        } else {
+            r.edge_form(edge)?
+        };
+        not_kept.extend(lost.map(|(kind, reason)| NotKept { item: Item::Edge(*id), kind, reason }));
     }
     Ok(HandedOver { body, faces, edges, made_faces, made_edges, not_kept })
 }
@@ -499,6 +505,23 @@ impl<'m> Reader<'m> {
             return Ok(read);
         }
         Loose::new(self, read, one_with, vertices.into_keys().collect(), edges.into_keys().collect())?.add(&shells, used)
+    }
+
+    /// Whether an edge has no length: no curve, or a curve that is a point.
+    fn collapses(&self, edge: &model::Edge) -> Result<bool> {
+        let id = match &edge.carrier {
+            model::EdgeCarrier::Free | model::EdgeCarrier::Endpoints(_) => return Ok(true),
+            model::EdgeCarrier::Curve(id) | model::EdgeCarrier::Bounded { curve: id, .. } => id,
+        };
+        let mut id = id;
+        for _ in 0..=MAX_PLACEMENTS {
+            match &self.ids.curves.of(&self.m.curves, id)?.1.carrier {
+                model::CurveCarrier::Degenerate { .. } => return Ok(true),
+                model::CurveCarrier::Placed { basis, .. } => id = basis,
+                _ => return Ok(false),
+            }
+        }
+        Err(refused(format!("curve {id} is under more than {MAX_PLACEMENTS} placements")))
     }
 
     /// A length of the model in millimetres: finite and not negative.
@@ -949,7 +972,7 @@ impl<'m> Builder<'_, 'm, '_> {
                 for c in ring.iter().take(MAX_LOOP) {
                     let (_, coedge) = r.ids.coedges.of(&r.m.coedges, c)?;
                     let (_, edge) = r.ids.edges.of(&r.m.edges, &coedge.edge)?;
-                    if !self.collapses(edge)? {
+                    if !r.collapses(edge)? {
                         continue;
                     }
                     let (a, b) = (self.root(r.ids.vertices.get(&edge.start)?), self.root(r.ids.vertices.get(&edge.end)?));
@@ -960,23 +983,6 @@ impl<'m> Builder<'_, 'm, '_> {
             }
         }
         Ok(())
-    }
-
-    /// Whether an edge has no length: no curve, or a curve that is a point.
-    fn collapses(&self, edge: &model::Edge) -> Result<bool> {
-        let id = match &edge.carrier {
-            model::EdgeCarrier::Free | model::EdgeCarrier::Endpoints(_) => return Ok(true),
-            model::EdgeCarrier::Curve(id) | model::EdgeCarrier::Bounded { curve: id, .. } => id,
-        };
-        let mut id = id;
-        for _ in 0..=MAX_PLACEMENTS {
-            match &self.r.ids.curves.of(&self.r.m.curves, id)?.1.carrier {
-                model::CurveCarrier::Degenerate { .. } => return Ok(true),
-                model::CurveCarrier::Placed { basis, .. } => id = basis,
-                _ => return Ok(false),
-            }
-        }
-        Err(refused(format!("curve {id} is under more than {MAX_PLACEMENTS} placements")))
     }
 
     fn root(&mut self, v: usize) -> usize {

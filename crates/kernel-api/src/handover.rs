@@ -159,6 +159,8 @@ pub enum DefinitionKind {
     Polyline,
     /// A plane, cylinder, cone, sphere or torus held on a net with parameters of its own.
     Form,
+    /// An edge of no length.
+    Point,
 }
 
 impl fmt::Display for DefinitionKind {
@@ -177,6 +179,7 @@ impl fmt::Display for DefinitionKind {
             DefinitionKind::Line => "a line",
             DefinitionKind::Polyline => "a polyline",
             DefinitionKind::Form => "an analytic surface held on a net",
+            DefinitionKind::Point => "an edge of no length",
         })
     }
 }
