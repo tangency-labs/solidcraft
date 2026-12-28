@@ -67,7 +67,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("ids: weld graphic identities; restore?: bool, the symbols come back → ids, deleted; the beads stay"),
     CommandSpec::new("weld.edit", "Edit Welds", crate::checked!("weld.edit", edit))
         .icon("weld").contract(&EDIT).output(output_schema_for::<WeldEdited>)
-        .params("ids: weld identities (1..1000); set?: {process?, position?, quality?, wps?, filler?, tail_text?, ndt?} as weld.create takes them; clear?: names of those fields to remove. set also takes size?: {a: 5} (only the sizes a weld has, its others stay; a or z sizes a fillet by that one), face?, spans?: {count?, length_mm?, pitch_mm?} (what is left out stays; null: continuous) → edited: ids. All welds or none, one undo step; a symbol built from a weld's settings follows them, one given its own stays"),
+        .params("ids: weld identities (1..1000); set?: {process?, position?, quality?, wps?, filler?, tail_text?, ndt?, treatment?, density?} as weld.create takes them; clear?: names of those fields to remove. set also takes size?: {a: 5} (only the sizes a weld has, its others stay; a or z sizes a fillet by that one), face?, spans?: {count?, length_mm?, pitch_mm?} (what is left out stays; null: continuous) → edited: ids. All welds or none, one undo step; a symbol built from a weld's settings follows them, one given its own stays"),
     CommandSpec::new("weld.rename", "Rename Weld", crate::checked!("weld.rename", rename))
         .icon("rename").contract(&RENAME).output(output_schema_for::<crate::schema::weld::WeldRenamed>)
         .params("id: weld identity; name: text: W12 (or 12) is its number, refused where another weld has it, and a label it had goes; anything else is a label of at most 16 bytes shown in place of the number, which stays; empty: the number is shown again → id, number, label?. One undo step, none when nothing changes"),
@@ -1696,11 +1696,11 @@ fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(WeldSymbolDeleted { ids, deleted, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
-const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
+const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt", "treatment", "density"];
 /// The fields of a weld's shape [`edit`] sets besides, `size` and `spans` part by part: each weld keeps its others.
 const SHAPE: &[&str] = &["size", "face", "spans"];
 
-/// The lengths in the [`SHAPE`] fields of `set`, evaluated as weld.create takes them.
+/// The lengths in the [`SHAPE`] fields of `set`, and its density, evaluated as weld.create takes them.
 fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Value>) -> Result<()> {
     if let Some(size) = set.get_mut("size") {
         let letters: Vec<String> = size.as_object().map(|values| values.keys().cloned().collect()).unwrap_or_default();
@@ -1712,6 +1712,10 @@ fn shape_evaluated(s: &Session, cmd: &str, set: &mut serde_json::Map<String, Val
             let value = if letter == "n" { s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))? } else { length(s, cmd, &expr)? };
             size[letter.as_str()] = serde_json::json!(value);
         }
+    }
+    if let Some(density) = set.get_mut("density").filter(|v| !v.is_null()) {
+        let expr = req_expr(cmd, &serde_json::json!({ "density": density }), "density")?;
+        *density = serde_json::json!(s.doc.eval(&expr, Kind::Unitless).map_err(|e| bad(cmd, e.to_string()))?);
     }
     let Some(spans) = set.get_mut("spans").filter(|v| !v.is_null()) else { return Ok(()) };
     if !spans.is_object() {

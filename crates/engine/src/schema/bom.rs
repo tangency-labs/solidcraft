@@ -402,6 +402,9 @@ pub struct BomParams {
     /// Measure each part: `mass_g` on its row, and `total_mass_g` (default false).
     #[serde(default, deserialize_with = "mass")]
     pub mass: Option<bool>,
+    /// List the welds too, and what the parts and the weld metal weigh (default false); the part rows stay as they are.
+    #[serde(default, deserialize_with = "welds")]
+    pub welds: Option<bool>,
     /// Also write the bill of materials to this `.csv` or `.json` file (children as items 1.1,
     /// 1.2…).
     #[serde(default)]
@@ -455,6 +458,10 @@ fn group_children<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Er
 
 fn mass<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     flag(d, "mass")
+}
+
+fn welds<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    flag(d, "welds")
 }
 
 fn show_purchased_contents<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
@@ -534,12 +541,62 @@ pub struct Bom {
     pub total_mass_g: Option<Option<f64>>,
     /// Whether the view's item numbers are saved.
     pub numbered: bool,
+    /// With `welds`: the welds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub welds: Option<BomWelds>,
+    /// With `welds` and a CSV `path`: the second file, which lists the welds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub welds_path: Option<String>,
     /// Older links whose suppressed parts may be counted until Update Links reads the source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The welds beside the parts of a bill of materials. The three masses are in grams, null when unknown.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BomWelds {
+    /// One a weld, as the `welds` of `weld.export` with `report` `table`; suppressed welds are left out.
+    pub rows: Vec<Map<String, Value>>,
+    /// The totals per weld type, as its `types`.
+    pub types: Vec<Map<String, Value>>,
+    /// The bodies, those of welds converted to bodies among them.
+    pub parts_mass_g: Option<f64>,
+    /// The metal of the other welds, of those whose mass is known.
+    pub weld_mass_g: Option<f64>,
+    /// Both together.
+    pub total_mass_g: Option<f64>,
+    /// The numbers of the welds that are bodies now.
+    pub in_parts: Vec<u32>,
+    /// The numbers of the welds whose metal is in none of the masses.
+    pub without_mass: Vec<u32>,
+    /// The welds of the linked designs, read from their own files; their metal is in the masses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked: Vec<BomLinkedWelds>,
+    /// The linked designs whose welds could not be read, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_unread: Vec<String>,
+}
+
+/// The welds of one linked design.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BomLinkedWelds {
+    /// Its component, behind the linked designs it is in: `Frame / Leg`.
+    pub design: String,
+    /// How many times it is placed.
+    pub quantity: u64,
+    /// As the `rows` beside it, of one placement.
+    pub rows: Vec<Map<String, Value>>,
+    /// The totals per weld type of one placement.
+    pub types: Vec<Map<String, Value>>,
+    /// Its weld metal, of one placement.
+    pub weld_mass_g: Option<f64>,
+    /// The numbers of its welds that are bodies now.
+    pub in_parts: Vec<u32>,
+    /// The numbers of its welds whose metal is in none of the masses.
+    pub without_mass: Vec<u32>,
 }
 
 /// One row of a bill of materials.

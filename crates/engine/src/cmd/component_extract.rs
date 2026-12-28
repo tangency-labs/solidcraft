@@ -1983,6 +1983,24 @@ fn as_linked(part: &mut Session, link: &DesignLink, shown: &str) -> std::result:
     Ok(())
 }
 
+/// The design `link` of `s` brings in, opened from its own file as the link has it, for its welds, which no link carries; its own
+/// links are kept. `None` where it has no weld and links no design.
+pub(in crate::cmd) fn opened_for_welds(s: &Session, link: &DesignLink) -> std::result::Result<Option<Session>, String> {
+    if link.path.is_empty() {
+        return Err("it was linked from a design open in the session that has no file".into());
+    }
+    let file = resolve(s.path.as_deref(), &link.path);
+    let shown = file.display().to_string();
+    let bytes = super::read_linked_file(&file, s.path.as_deref(), false).map_err(|p| p.reason)?;
+    let (doc, saved) = super::parse_design_bytes(&super::Source::File(file), &bytes).map_err(|e| e.to_string())?;
+    if doc.welds.is_empty() && doc.links.is_empty() {
+        return Ok(None);
+    }
+    let mut part = Session::opened_at_validating(doc, saved.as_ref(), Some(&shown), s.validation());
+    as_linked(&mut part, link, &shown)?;
+    Ok(Some(part))
+}
+
 /// A Break Link reply with nothing in it yet.
 fn empty_reply() -> BreakLinkResult {
     BreakLinkResult {

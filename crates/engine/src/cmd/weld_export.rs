@@ -67,6 +67,14 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Welds", cr
     .output(output_schema_for::<WeldExported>)
     .params(concat!(
         "format?: csv|json (default: by the path's ending, else json); path?: the file to write (left out: the text comes back as text); ",
+        "report?: qa|inspection|filler|ndt_lots|table (default qa, the list below; inspection: one row a weld with its size as built, quality level, NDT, WPS, process, ",
+        "parts, their material and thickness where known, and empty fields for the record of its visual test, ISO 17637 clause 5; ",
+        "filler: deposited length and mass a process and filler, suppressed welds left out; ",
+        "ndt_lots: one row a WPS, its welds' length together, the length to test by each method planned (length times its %), and in a design of EXC2 to EXC4 ",
+        "whether the lot is shorter than the 900 mm of BS EN 1090-2:2008+A1:2011 12.4.2.2, suppressed welds left out; ",
+        "table: one row a weld with its size, length, count, process, filler, quality and mass, suppressed welds left out; in json also types and fillers, ",
+        "the totals, and weight {parts_kg, weld_metal_kg, total_kg, welds_in_parts, welds_without_mass}: parts_kg and total_kg null when a filter is given ",
+        "or the parts can't be weighed, welds_in_parts the numbers of those converted to bodies, whose metal parts_kg holds already); ",
         "bom?: true (csv only: a UTF-8 byte order mark first, for Excel); ids?: [weld identities]; numbers?: [weld numbers]; ",
         "process?: [ISO 4063 texts as saved]; weld_type?: [types]; statuses?: [built|no_longer_fits|lost|ambiguous|failed|suppressed|converted] ",
         "components?: [component names or ids: the welds on a body in them, or in a component inside them] ",
@@ -637,6 +645,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // (a model that cannot be placed lays no weld: the list is then what the records hold)
     let world = s.world_state().ok();
     for w in chosen {
+        if w.suppressed && matches!(request.report, WeldReport::Filler | WeldReport::NdtLots | WeldReport::Table) {
+            continue;
+        }
         let status = status_of(w);
         if request.statuses.as_ref().is_some_and(|wanted| !status.is_some_and(|status| wanted.contains(&status.status))) {
             continue;

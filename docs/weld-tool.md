@@ -230,7 +230,7 @@ its joint and load: the design does not hold these), and a click puts the extent
 in the weld's `ndt`. Nothing is planned by itself. The per cent is of all welds of one WPS together.
 
 `weld.edit` sets or clears these fields (`process`, `position`, `quality`,
-`wps`, `filler`, `tail_text`, `ndt`) on several welds at once: `ids`, then `set`
+`wps`, `filler`, `tail_text`, `ndt`, `treatment` as a whole, `density`) on several welds at once: `ids`, then `set`
 (a null removes a field) and `clear` (field names). Every weld is checked as
 `weld.create` checks it, and they all change or none does, in one undo step. A
 symbol built from a weld's settings follows them; one given its own stays.
