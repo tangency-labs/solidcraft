@@ -694,6 +694,7 @@ pub fn read(s: &str) -> Result<Document> {
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
+        keep_contour_sides(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
@@ -712,6 +713,7 @@ pub fn read(s: &str) -> Result<Document> {
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
+    keep_contour_sides(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
@@ -1217,6 +1219,25 @@ fn keep_mesh_parts_apart(d: &mut Document, version: u32, applied: Option<&[Strin
     for f in &mut d.features {
         if let crate::FeatureKind::MeshConvert { method: crate::MeshConvertMethod::Standard, parts_apart, .. } = &mut f.kind {
             *parts_apart = true;
+        }
+    }
+}
+
+/// The first format change after the chain of a contour flange began to run from the end drawn first
+/// (#36389). That changed no format of its own, and no release came between the two: a design
+/// without this change was built with its chains as picked.
+const CONTOURS_RUN_AS_DRAWN: &str = "spatial-symmetric";
+
+/// Have each contour flange of `d`, just read from a design from before that, keep the side of its
+/// line it was saved with, and what is built on it (#42731).
+fn keep_contour_sides(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, CONTOURS_RUN_AS_DRAWN) {
+        return;
+    }
+    for f in &mut d.features {
+        if let crate::FeatureKind::SheetContour { curves, as_picked, .. } = &mut f.kind {
+            // (one curve is one chain, whichever way it is picked)
+            *as_picked = curves.len() > 1;
         }
     }
 }

@@ -767,6 +767,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                     symmetric,
                     flip: bool_(p, "flip").unwrap_or(false),
                     reverse: bool_(p, "reverse").unwrap_or(false),
+                    as_picked: false,
                 },
             )
         }

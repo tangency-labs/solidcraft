@@ -1,0 +1,312 @@
+{
+ "saved_by_0_74_0": {
+  "features": [
+   {
+    "id": 1,
+    "name": "Profile",
+    "plane": {
+     "name": "XY",
+     "type": "origin"
+    },
+    "sketch": {
+     "constraints": [
+      {
+       "id": "k1",
+       "p": 0,
+       "q": 4,
+       "type": "coincident"
+      }
+     ],
+     "counters": {
+      "k": 1
+     },
+     "curves": [
+      {
+       "a": 1,
+       "b": 2,
+       "construction": false,
+       "id": "a",
+       "type": "line"
+      },
+      {
+       "a": 2,
+       "b": 3,
+       "construction": false,
+       "id": "b",
+       "type": "line"
+      },
+      {
+       "a": 3,
+       "b": 4,
+       "construction": false,
+       "id": "c",
+       "type": "line"
+      }
+     ],
+     "points": [
+      {
+       "fixed": true,
+       "id": "origin",
+       "pos": [
+        0.0,
+        0.0
+       ]
+      },
+      {
+       "fixed": false,
+       "id": "a.start",
+       "pos": [
+        60.0,
+        0.0
+       ]
+      },
+      {
+       "fixed": false,
+       "id": "a.end",
+       "pos": [
+        60.0,
+        40.0
+       ]
+      },
+      {
+       "fixed": false,
+       "id": "b.end",
+       "pos": [
+        0.0,
+        40.0
+       ]
+      },
+      {
+       "fixed": false,
+       "id": "c.end",
+       "pos": [
+        0.0,
+        0.0
+       ]
+      }
+     ]
+    },
+    "suppressed": false,
+    "type": "sketch"
+   },
+   {
+    "body_names": [
+     "Body1"
+    ],
+    "curves": [
+     "b",
+     "c",
+     "a"
+    ],
+    "distance": "30",
+    "id": 2,
+    "name": "ContourFlange1",
+    "param_names": [
+     "d1"
+    ],
+    "sketch": 1,
+    "suppressed": false,
+    "type": "sheet_contour"
+   },
+   {
+    "angle": "90 deg",
+    "edge_names": [
+     "F2:end1:a|F2:top:a",
+     "F2:end1:b|F2:top:b",
+     "F2:end1:c|F2:top:c"
+    ],
+    "edges": [
+     [
+      60.0,
+      20.0,
+      30.0
+     ],
+     [
+      30.0,
+      40.0,
+      30.0
+     ],
+     [
+      0.0,
+      20.0,
+      30.0
+     ]
+    ],
+    "height": "12",
+    "id": 3,
+    "name": "EdgeFlange1",
+    "param_names": [
+     "d2",
+     "d3"
+    ],
+    "position": "inside",
+    "suppressed": false,
+    "type": "sheet_flange"
+   }
+  ],
+  "format": "solidcraft/103",
+  "name": "midfl",
+  "next_component_color_index": 0,
+  "next_id": 4,
+  "params": [],
+  "reserved_body_names": [
+   "Body1"
+  ],
+  "units": "mm"
+ },
+ "saved_by_0_75_0": {
+  "features": [
+   {
+    "id": 1,
+    "name": "Profile",
+    "plane": {
+     "name": "XY",
+     "type": "origin"
+    },
+    "sketch": {
+     "constraints": [
+      {
+       "id": "k1",
+       "p": 0,
+       "q": 4,
+       "type": "coincident"
+      }
+     ],
+     "counters": {
+      "k": 1
+     },
+     "curves": [
+      {
+       "a": 1,
+       "b": 2,
+       "construction": false,
+       "id": "a",
+       "type": "line"
+      },
+      {
+       "a": 2,
+       "b": 3,
+       "construction": false,
+       "id": "b",
+       "type": "line"
+      },
+      {
+       "a": 3,
+       "b": 4,
+       "construction": false,
+       "id": "c",
+       "type": "line"
+      }
+     ],
+     "points": [
+      {
+       "fixed": true,
+       "id": "origin",
+       "pos": [
+        0.0,
+        0.0
+       ]
+      },
+      {
+       "fixed": false,
+       "id": "a.start",
+       "pos": [
+        60.0,
+        0.0
+       ]
+      },
+      {
+       "fixed": false,
+       "id": "a.end",
+       "pos": [
+        60.0,
+        40.0
+       ]
+      },
+      {
+       "fixed": false,
+       "id": "b.end",
+       "pos": [
+        0.0,
+        40.0
+       ]
+      },
+      {
+       "fixed": false,
+       "id": "c.end",
+       "pos": [
+        0.0,
+        0.0
+       ]
+      }
+     ]
+    },
+    "suppressed": false,
+    "type": "sketch"
+   },
+   {
+    "body_names": [
+     "Body1"
+    ],
+    "curves": [
+     "b",
+     "c",
+     "a"
+    ],
+    "distance": "30",
+    "id": 2,
+    "name": "ContourFlange1",
+    "param_names": [
+     "d1"
+    ],
+    "sketch": 1,
+    "suppressed": false,
+    "type": "sheet_contour"
+   },
+   {
+    "angle": "90 deg",
+    "edge_names": [
+     "F2:end1:a|F2:top:a",
+     "F2:end1:b|F2:top:b",
+     "F2:end1:c|F2:top:c"
+    ],
+    "edges": [
+     [
+      60.0,
+      20.0,
+      30.0
+     ],
+     [
+      30.0,
+      40.0,
+      30.0
+     ],
+     [
+      0.0,
+      20.0,
+      30.0
+     ]
+    ],
+    "height": "12",
+    "id": 3,
+    "name": "EdgeFlange1",
+    "param_names": [
+     "d2",
+     "d3"
+    ],
+    "position": "inside",
+    "suppressed": false,
+    "type": "sheet_flange"
+   }
+  ],
+  "format": "solidcraft/104",
+  "name": "new75",
+  "next_component_color_index": 0,
+  "next_id": 4,
+  "params": [],
+  "reserved_body_names": [
+   "Body1"
+  ],
+  "units": "mm"
+ }
+}

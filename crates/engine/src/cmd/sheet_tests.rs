@@ -1961,15 +1961,59 @@ fn a_contour_flange_of_curves_a_hair_apart_builds_in_either_order() {
 }
 
 /// A contour flange 0.69.1 saved with its curves picked from the other end, so with its metal on
-/// the other side of the line, opens as the chain now runs and says it came out differently.
+/// the other side of the line, opens on that side, with nothing to say (#42731).
 #[test]
-fn a_contour_flange_saved_with_its_curves_picked_backwards_says_it_came_out_differently() {
+fn a_contour_flange_saved_with_its_curves_picked_backwards_opens_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pick-order.sc");
     std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-contour-pick-order-0.69.1.sc")).unwrap();
     let mut s = Session::default();
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
-    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    assert!(!opened.to_string().contains("came out differently"), "{opened}");
+    assert!((volume(&mut s) - 1311.3716694364616).abs() < 1e-6, "{}", volume(&mut s));
+}
+
+/// #42731: a contour flange of three lines, picked from the middle one, with an edge flange inside on
+/// each of its walls. 0.74.0 ran the chain from the first line picked that has a free end, 0.75.0 runs
+/// it from the end drawn first, on the other side: the same commands gave two parts. Each design
+/// opens as the part it was saved as, also once this build has saved it, and stays on its side when
+/// it is made wider either way. Its lines picked again, it is what a new flange is.
+#[test]
+fn a_saved_contour_flange_keeps_its_side_and_what_is_built_on_it() {
+    let saved: Value = serde_json::from_str(include_str!("../tests/fixtures/contour-flange-picked-from-the-middle.json")).unwrap();
+    let open = |json: &str| Session::new(solidcraft_doc::Document::from_json(json).unwrap());
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    let edit = |s: &mut Session, curves: [&str; 3], distance: &str| {
+        let params = json!({"type": "contour", "sketch": 1, "curves": curves, "distance": distance});
+        run(s, "timeline.redefine", json!({"feature": 2, "command": "sheet.flange", "params": params}));
+    };
+    let (old, new) = (11699.9444900077, 12577.845045696824);
+    for (by, want) in [("saved_by_0_74_0", old), ("saved_by_0_75_0", new)] {
+        let mut json = saved[by].to_string();
+        for opened in ["as saved", "saved again"] {
+            let mut s = open(&json);
+            assert!(errors(&s).is_empty(), "{by}, {opened}: {:?}", errors(&s));
+            assert!(rel(volume(&mut s), want) < 1e-9, "{by}, {opened}: {}", volume(&mut s));
+            json = s.doc.to_json();
+        }
+        // The contour flange alone: 9883.57 mm3 at 30 mm wide on the side picked, 10633.57 drawn.
+        let alone = if by == "saved_by_0_74_0" { 9883.572933752886 } else { 10633.572933752886 };
+        for command in ["timeline.edit", "timeline.redefine"] {
+            let mut s = open(&json);
+            run(&mut s, "timeline.delete", json!({"feature": 3}));
+            if command == "timeline.edit" {
+                run(&mut s, command, json!({"feature": 2, "set": {"distance": "60 mm"}}));
+            } else {
+                edit(&mut s, ["b", "c", "a"], "60 mm");
+            }
+            assert!(rel(volume(&mut s), 2.0 * alone) < 1e-9, "{by}, {command}: {}", volume(&mut s));
+        }
+        let mut s = open(&json);
+        run(&mut s, "timeline.delete", json!({"feature": 3}));
+        edit(&mut s, ["a", "b", "c"], "30 mm");
+        assert!(rel(volume(&mut s), 10633.572933752886) < 1e-9, "{by}, picked again: {}", volume(&mut s));
+        assert!(!s.doc.to_json().contains("as_picked"), "{by}");
+    }
 }
 
 /// A path flange makes the flanges its path's lines draw, each line one flange as long as the
