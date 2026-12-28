@@ -422,6 +422,11 @@ mod tests {
             (json!({"other_side":{"weld_type":"fillet","size":{"z1":4,"z2":5,"s":5}}}), None),
             (json!({"all_around":true}), Some("all around")),
             (json!({"spans":{"count":3,"length_mm":6,"pitch_mm":15}}), Some("not the weld's")),
+            (json!({"spans":null}), Some("not the weld's")),
+            (json!({"size":{"z":"5 mm"}}), Some("not the weld's")),
+            (json!({"side":"other"}), Some("not the weld's")),
+            (json!({"size":{"a":3},"size_by_leg":false}), Some("sized by its throat")),
+            (json!({"spans":{"count":12,"length_mm":2,"pitch_mm":3},"extent":[0,34.99987]}), None),
             (json!({"side":"other","sections":[{"number":2,"other_side":true,"skip":true}]}), Some("skipped, moved or resized")),
             (json!({"sections":[{"number":2,"start":15,"length":8}]}), Some("skipped, moved or resized")),
             (json!({"sections":[{"number":5,"skip":true}]}), Some("skipped, moved or resized")),
@@ -435,6 +440,7 @@ mod tests {
                 // the symbol of the plain row, 8 every 15, given with it
                 let mut plain = p.clone();
                 (plain["staggered"], plain["all_around"], plain["spans"]) = (json!(false), json!(false), row.clone());
+                (plain["size"], plain["side"]) = (json!({"z":"4 mm"}), json!("arrow"));
                 p["symbol"] = serde_json::to_value(s.weld_settings(&plain).unwrap().symbol().unwrap()).unwrap();
             }
             s.execute("weld.create", &p).unwrap();

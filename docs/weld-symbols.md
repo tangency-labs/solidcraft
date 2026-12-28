@@ -69,7 +69,8 @@ An AWS fillet callout has no count, so a counted fillet is drawn as `50-100` too
 stays in the record and in `text()`. A counted fillet on the model has no AWS callout
 (`draw_for_weld`) where `50-100` would be wrong for its row: single lengths edited (skipped,
 moved or resized), the row cut short by From/To, or a fillet with deep penetration. A staggered
-fillet's own symbol has no lengths; one given with counted lengths is not drawn. A symbol given
+fillet's own symbol has no lengths; one given with counted lengths is not
+drawn, nor is a given symbol whose counted lengths, size or sides are not the weld's own. A symbol given
 with no count is drawn as it was given. Other counted AWS callouts and AWS throat/deep-throat
 callouts explicitly reject; they are not silently converted. An unsupported rendering still has
 semantic text.

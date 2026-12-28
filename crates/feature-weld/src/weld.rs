@@ -1,5 +1,5 @@
 //! Saved weld graphics: manufacturing settings and optional symbols, never features or bodies.
-use crate::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld, WeldSide};
+use crate::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Size, Weld, WeldSide};
 use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes, tolerance};
 use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
@@ -652,27 +652,46 @@ impl Default for WeldSettings {
         }
     }
 }
+/// Whether two symbols say the same weld all around or not, and on each side the same sign, size,
+/// length, count and pitch, within what a panel in inches rounds away.
+fn same_callout(a: &Weld, b: &Weld) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-4;
+    let both = |a: Option<f64>, b: Option<f64>| a.zip(b).map_or(a.is_none() && b.is_none(), |(a, b)| near(a, b));
+    let size = |a: Option<Size>, b: Option<Size>| match (a, b) {
+        (Some(Size::Leg(a)), Some(Size::Leg(b))) => near(a, b),
+        (Some(Size::UnequalLegs { first_mm: a, second_mm: c }), Some(Size::UnequalLegs { first_mm: b, second_mm: d })) => near(a, b) && near(c, d),
+        (a, b) => a == b,
+    };
+    let row = |s: &WeldSide| s.intermittent.as_ref().map(|i| (i.count, i.pitch_mm)).unzip();
+    let side = |a: &Option<WeldSide>, b: &Option<WeldSide>| match (a, b) {
+        (Some(a), Some(b)) => {
+            let ((n, p), (m, q)) = (row(a), row(b));
+            a.kind == b.kind && size(a.size, b.size) && both(a.length_mm, b.length_mm) && n == m && both(p, q)
+        }
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    a.all_round == b.all_round && side(&a.arrow_side, &b.arrow_side) && side(&a.other_side, &b.other_side)
+}
 impl WeldSettings {
     /// Why this weld's row of lengths is not one length every pitch, all alike: what AWS's
-    /// length-pitch, which has no count, says of it, or not the row `symbol` counts. None where it
-    /// is, or the weld has no row.
+    /// length-pitch, which has no count, says of it, or not the row and the size of `symbol`, the
+    /// weld's own or one given with it. None where it is, or `symbol` counts no lengths.
     pub fn uneven_row(&self, symbol: &Weld) -> Option<&'static str> {
-        let row = self.spans.as_ref()?;
+        const NOT_ITS_OWN: &str = "the symbol it was given counts lengths that are not the weld's, or another size or side";
+        let sides = [&symbol.arrow_side, &symbol.other_side];
+        if !sides.iter().any(|side| side.as_ref().is_some_and(|side| side.intermittent.as_ref().is_some_and(|i| i.count.is_some()))) {
+            return None;
+        }
+        let Some(row) = &self.spans else { return Some(NOT_ITS_OWN) };
         // (an edit counts whatever it sets, also one of a length on a later run of the joint; one
         // kept from an other side the weld no longer has does not)
         let edited =
             |s: &WeldSection| (s.skip || s.start.is_some() || s.length.is_some()) && (self.both_sides || self.side == "other" || !s.other_side);
         let deep = |kind: &str, size: &BTreeMap<String, f64>| kind == "fillet" && size.contains_key("s");
         let whole = f64::from(row.count.saturating_sub(1)) * row.pitch_mm + row.length_mm;
-        // (a symbol given with the weld stays as given when a parameter changes the row)
-        let another = |side: &WeldSide| {
-            let near = |a: f64, b: f64| (a - b).abs() <= 1e-6;
-            let same = |pitch: f64| near(pitch, row.pitch_mm) && side.length_mm.is_some_and(|l| near(l, row.length_mm));
-            side.intermittent.as_ref().is_some_and(|i| i.count.is_some_and(|n| u32::from(n) != row.count || !same(i.pitch_mm)))
-        };
-        if [&symbol.arrow_side, &symbol.other_side].into_iter().flatten().any(another) {
-            Some("the lengths its symbol was given with are not the weld's")
-        } else if self.all_around {
+        // (a panel in inches rounds each length, pitch and From/To to its sixth decimal)
+        let rounded = 25.4 * 0.5e-6 * f64::from(row.count.saturating_add(1)) + 1e-9;
+        if self.all_around {
             Some("the AWS callout of a weld all around has no lengths")
         } else if self.staggered && self.both_sides {
             Some("AWS length-pitch on both sides cannot say that the lengths are staggered")
@@ -680,9 +699,11 @@ impl WeldSettings {
             Some("the AWS callout of a fillet in lengths cannot say its deep penetration")
         } else if self.sections.iter().any(edited) {
             Some("AWS length-pitch cannot say that single lengths are skipped, moved or resized")
-        } else if self.extent.is_some_and(|[_, length]| length < whole - 1e-4) {
-            // (less than a panel in inches rounds away; no callout writes so little)
+        } else if self.extent.is_some_and(|[_, length]| length < whole - rounded) {
             Some("AWS length-pitch cannot say that From/To cuts the row short")
+        } else if !self.symbol().is_ok_and(|own| same_callout(symbol, &own)) {
+            // (a symbol given with the weld stays as given when a parameter changes the weld)
+            Some(NOT_ITS_OWN)
         } else {
             None
         }
