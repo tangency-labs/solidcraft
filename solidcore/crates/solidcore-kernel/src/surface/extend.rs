@@ -2253,7 +2253,10 @@ impl Local {
                         let Some((x_i, _)) = piece.get(i) else {
                             return Err(op_err());
                         };
-                        let (along, turn) = (c * du[axis] * x[3], c * x_i[axis] * dx[3]);
+                        let (Some(du), Some(x_i)) = (du.get(axis), x_i.get(axis)) else {
+                            return Err(op_err());
+                        };
+                        let (along, turn) = (c * du * x[3], c * x_i * dx[3]);
                         sum += along - turn;
                         size += along.abs() + turn.abs();
                     }
@@ -2286,7 +2289,7 @@ impl Local {
                 }
                 leg.off = leg.off.max(off / least * (1.0 + gamma(4)));
                 for (row, d) in leg.rows.iter_mut().skip(first).zip(quotient) {
-                    row[axis] = d;
+                    *row.get_mut(axis).ok_or_else(op_err)? = d;
                 }
             }
         }

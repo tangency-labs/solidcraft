@@ -15,6 +15,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::math::NOW;
+use crate::nurbs::srf_basic::WEIGHT_MAX;
 use crate::query::curve_folds::bernstein_product;
 use crate::surface::implicit::{lies_on, AnalyticSupport};
 use crate::surface::surface::p4::NoObject;
@@ -583,6 +584,10 @@ impl TightCornerSpec {
     /// leave the arc along `Cr`'s rulings. The sides `u = 0` and `u = 1` are the seams'
     /// quadratics times a common factor, so [`Self::patch_seam_uv_curve`] holds pointwise.
     ///
+    /// The apex weighs `1 / (1 - s_h)`, which grows as the walls close in on each other. Past
+    /// about 163 degrees of turn all weights are halved until they are within what a net holds;
+    /// past about 176 degrees none of that is enough.
+    ///
     /// # Errors
     ///
     /// `InvalidInput` if `half_turn_cos` is degenerate; those of
@@ -673,6 +678,14 @@ impl TightCornerSpec {
         for (row, factor) in [(row0, &side0), (row1, &fgt), (row2, &side1)] {
             row[3] = bernstein_product(factor, &w);
         }
+        let heaviest = rows
+            .iter()
+            .flat_map(|[_, _, _, wts]| wts)
+            .fold(1.0_f64, |m, &wt| m.max(wt));
+        let mut fit = 1.0;
+        while heaviest * fit > WEIGHT_MAX {
+            fit *= 0.5;
+        }
 
         // Control points in u-major order: index = i * 9 + j. The ends of the rows, the arc on
         // `Cr` and the apex, are the given points themselves.
@@ -698,7 +711,7 @@ impl TightCornerSpec {
             }
             for (point, weight) in row {
                 points.push(point);
-                weights.push(weight);
+                weights.push(weight * fit);
             }
         }
         let knots = [0.0, 1.0];
@@ -937,7 +950,11 @@ impl TightCornerSpec {
             self.wall_normals,
             tol,
         )?;
-        let net = derived.ball_patch_from_points(base_is_rail0, v_sharp, p_apex)?;
+        // walls so close to parallel that the ball's surface needs weights no net holds keep the
+        // patch with the same sides
+        let net = derived
+            .ball_patch_from_points(base_is_rail0, v_sharp, p_apex)
+            .or_else(|_| derived.patch_from_points(base_is_rail0, v_sharp, p_apex))?;
         let mut surface = Surface::from(net);
         let definition = CornerDefinition::tight_corner(k, base, cylinder, walls, derived, tol)?;
         surface.set_corner_definition(definition);
@@ -1260,7 +1277,9 @@ fn turned(net: &Net, [swap, reverse_u, reverse_v]: [bool; 3]) -> Net {
         rows.reverse();
     }
     if reverse_v {
-        rows.iter_mut().for_each(|row| row.reverse());
+        for row in &mut rows {
+            row.reverse();
+        }
     }
     rows
 }
@@ -1314,12 +1333,14 @@ fn corner_of_ball_patch(net: &Net) -> Option<TightCornerSpec> {
         .iter()
         .flatten()
         .fold(round_radius, |m, (p, _)| m.max(p.max_dimension()));
-    let same = unit_net(&made)?
+    let made = unit_net(&made)?;
+    let &(_, made_scale) = made.first()?.first()?;
+    let same = made
         .iter()
         .flatten()
         .zip(net.iter().flatten())
         .all(|((p, w), (q, v))| {
-            (v / scale - w).abs() <= SAME_NET_REL_TOL * w
+            (v / scale - w / made_scale).abs() <= SAME_NET_REL_TOL * (w / made_scale)
                 && p.distance(*q) <= SAME_NET_REL_TOL * size
         });
     same.then_some(spec)

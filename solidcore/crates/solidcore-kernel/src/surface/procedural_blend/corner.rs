@@ -309,11 +309,11 @@ impl TightCornerDefinition {
             ));
         }
         let form = form_of(k, net)?;
-        // the ball's own surface; a body saved before it (#42251) holds the biquadratic patch
-        for patch in [
-            derived.ball_patch_from_points(false, v_sharp, p_apex)?,
-            derived.patch_from_points(false, v_sharp, p_apex)?,
-        ] {
+        // the ball's own surface; a body saved before it (#42251), or a corner between walls too
+        // close to parallel for it, holds the biquadratic patch
+        let ball = derived.ball_patch_from_points(false, v_sharp, p_apex).ok();
+        let biquadratic = derived.patch_from_points(false, v_sharp, p_apex)?;
+        for patch in ball.into_iter().chain([biquadratic]) {
             if net_distance(&patch, &form).is_some_and(|d| d <= self.tol) {
                 return Ok(0.0);
             }

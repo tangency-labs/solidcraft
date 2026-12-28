@@ -37,8 +37,8 @@
 //!    G1 continuity (`dS/dv` is purely along `-n_F`).
 //! 2. Along `u = 0` and `u = 1`, the seam curves are the exact rational quadratic planar
 //!    quarter-ellipses `[U_i, V_i, P]` (weights `[1, 1/sqrt(2), 1]`), lying identically on the
-//!    flanking `R`-cylinders and meeting them with exact G1 continuity (`dS/du` is purely along
-//!    each cylinder's ruling).
+//!    flanking `R`-cylinders and meeting them with exact G1 continuity (the same tangent planes;
+//!    the old patch's `dS/du` is purely along each cylinder's ruling, the ball surface's is not).
 //! 3. At the pole `v = 1`, the limiting tangent plane is the base plane `F` (exact G1 to `F`),
 //!    with strictly regular non-folding normal throughout `(0, 1) x (0, 1)`.
 //! 4. At `R = r`, `P = O_r` and the patch coincides identically with the exact corner sphere of
@@ -1413,11 +1413,13 @@ mod tests {
         spec.ball_patch_from_points(false, sharp, apex).unwrap()
     }
 
-    /// The ball's surface and the patch bodies saved before #42251 hold: what is said of both.
-    fn both_patches(spec: &TightCornerSpec) -> [Surface; 2] {
+    /// The ball's surface and the patch bodies saved before #42251 hold: what is said of both. The
+    /// flag: whether its `u` lines meet the seams along the flanking rounds' rulings, which only
+    /// the old patch's do. A ball's section meets them at an angle, in the same tangent plane.
+    fn both_patches(spec: &TightCornerSpec) -> [(Surface, bool); 2] {
         [
-            Surface::from(ball_patch(spec)),
-            Surface::from(spec.patch().unwrap()),
+            (Surface::from(ball_patch(spec)), false),
+            (Surface::from(spec.patch().unwrap()), true),
         ]
     }
 
@@ -1439,6 +1441,7 @@ mod tests {
             (60.0, 1.5, 5.0),
             (120.0, 3.0, 7.0),
             (165.0, 1.0, 4.0),
+            (174.0, 1.0, 4.0),
         ] {
             for scale in [1.0, 1000.0, 0.01] {
                 specs.push(make_spec_angle(deg * PI / 180.0, r * scale, big_r * scale));
@@ -1514,6 +1517,7 @@ mod tests {
             make_spec_angle(0.5 * PI, 2.5, 6.0),
             make_spec_angle(PI / 9.0, 2.0, 2.5),
             make_spec_angle(5.0 * PI / 6.0, 1.0, 4.0),
+            make_spec_angle(168.0 * PI / 180.0, 1.0, 4.0),
         ];
         let e0 = Vec3::new(1.0, 2.0, 0.0) * (1.0 / 5.0_f64.sqrt());
         let n_f = Vec3::new(2.0, -1.0, 2.0) * (1.0 / 3.0);
@@ -1588,6 +1592,11 @@ mod tests {
             .ball_patch_from_points(false, sharp, apex + spec.base_normal * 1e-3)
             .unwrap();
         assert!(offset_ball_patch(&near, 0.5, 1e-6).unwrap().is_none());
+        // walls two degrees from parallel: no net holds the ball's weights, the old patch's it does
+        let narrow = make_spec_angle(178.0 * PI / 180.0, 1.0, 4.0);
+        let (sharp, apex) = (narrow.sharp_corner().unwrap(), narrow.base_apex().unwrap());
+        assert!(narrow.ball_patch_from_points(false, sharp, apex).is_err());
+        assert!(narrow.patch_from_points(false, sharp, apex).is_ok());
     }
 
     #[test]
@@ -1622,7 +1631,7 @@ mod tests {
         assert!(u0.distance(Point3::new(28.0, 10.0, 15.0)) < 1e-13);
         assert!(u1.distance(Point3::new(30.0, 8.0, 15.0)) < 1e-13);
 
-        for patch in both_patches(&spec) {
+        for (patch, along_ruling) in both_patches(&spec) {
             // 1. Top arc (v = 0) lies on cylinder Cr at z = 15 and meets Cr with exact G1.
             for iu in 0..=20 {
                 let u = f64::from(iu) / 20.0;
@@ -1638,7 +1647,7 @@ mod tests {
             }
 
             // 2. Both side seams (u = 0, u = 1) lie on flanking R-cylinders and match seam_curve
-            //    identically with exact G1 (du strictly along cylinder ruling!).
+            //    identically with exact G1 (the normal is the cylinder's).
             let cyl_axes = [
                 (Point3::new(28.0, 5.0, 15.0), Vec3::new(-1.0, 0.0, 0.0)),
                 (Point3::new(25.0, 8.0, 15.0), Vec3::new(0.0, -1.0, 0.0)),
@@ -1662,10 +1671,12 @@ mod tests {
                     let perp = off - c_dir * off.dot(c_dir);
                     assert!((perp.length() - 5.0).abs() < 1e-13);
 
-                    // Exact G1: for v < 1, du is parallel to cylinder ruling c_dir.
+                    // Exact G1: for v < 1, the normal is the cylinder's there.
                     if iv < 20 {
+                        let normal = eval[1][0].cross(eval[0][1]).unitize().unwrap();
+                        assert!(normal.cross(perp).length() < 5.0 * 1e-13);
                         let du = eval[1][0].unitize().unwrap();
-                        assert!(du.cross(c_dir).length() < 1e-13);
+                        assert!(!along_ruling || du.cross(c_dir).length() < 1e-13);
                     }
                 }
             }
@@ -1695,7 +1706,7 @@ mod tests {
             (165.0, 1.0, 4.0),
         ] {
             let spec = make_spec_angle(deg * PI / 180.0, r, big_r);
-            for patch in both_patches(&spec) {
+            for (patch, along_ruling) in both_patches(&spec) {
                 let [v0, v1] = spec.wall_contacts();
                 let [t0, t1] = spec.flanking_wall_tangents().unwrap();
                 let p_apex = spec.base_apex().unwrap();
@@ -1728,15 +1739,22 @@ mod tests {
                     }
                 }
 
-                // Check exact G1 along both side seams.
+                // Check exact G1 along both side seams: the normal is the flanking round's, whose
+                // axis runs along the wall through a point `R` over the base and `R` from it.
+                let centre = p_apex + spec.base_normal * big_r;
                 for (u_const, t_wall) in [(0.0, t0), (1.0, t1)] {
                     for iv in 0..10 {
                         let v = f64::from(iv) / 10.0;
                         let eval = patch
                             .evaluate(&k, Point2::new(u_const, v), 1, 1, EvaluateFlags::default())
                             .unwrap();
+                        let normal = eval[1][0].cross(eval[0][1]).unitize().unwrap();
+                        let off = eval[0][0] - centre;
+                        let radial = off - t_wall * off.dot(t_wall);
+                        assert!((radial.length() - big_r).abs() < 1e-12);
+                        assert!(normal.cross(radial).length() < big_r * 1e-12);
                         let du = eval[1][0].unitize().unwrap();
-                        assert!(du.cross(t_wall).length() < 1e-12);
+                        assert!(!along_ruling || du.cross(t_wall).length() < 1e-12);
                     }
                 }
             }
@@ -1750,7 +1768,7 @@ mod tests {
         let centre = spec.axis_origin + spec.base_normal * 3.0;
         assert!(spec.base_apex().unwrap().distance(spec.axis_origin) < 1e-13);
 
-        for patch in both_patches(&spec) {
+        for (patch, _) in both_patches(&spec) {
             for iu in 0..=10 {
                 let u = f64::from(iu) / 10.0;
                 for iv in 0..=10 {
@@ -2073,7 +2091,7 @@ mod tests {
         assert!(u0.distance(Point3::new(38.0, 20.0, 15.0)) < 1e-13);
         assert!(u1.distance(Point3::new(40.0, 18.0, 15.0)) < 1e-13);
 
-        for patch in both_patches(&spec) {
+        for (patch, _) in both_patches(&spec) {
             // v = 0 arc sits on cylinder at z = 15 with dv pointing along +z (-base_normal).
             for iu in 0..=10 {
                 let u = f64::from(iu) / 10.0;
