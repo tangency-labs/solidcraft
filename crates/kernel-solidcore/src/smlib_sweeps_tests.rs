@@ -1254,7 +1254,8 @@ fn a_loft_through_joined_spans_is_the_body_its_spans_alone_give() {
         for count in 2..=4 {
             let what = format!("{family}, {count} sections");
             let sections: Vec<(Plane, Vec<Piece>)> = (0..count).map(at).collect();
-            let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
+            let joined =
+                smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, Default::default()).unwrap();
             let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
             assert_eq!(joined.face_count(), alone.face_count(), "{what}");
             let (a, b) = (crate::measure(&joined).unwrap(), crate::measure(&alone).unwrap());
@@ -1331,7 +1332,7 @@ fn a_piece_in_halves_stays_in_halves_at_a_matched_tangent_joint() {
     };
     let sections = [section(0, 10.0), section(1, 20.0)];
     assert!(!smlib_sweeps::loft_joined_turns_back(&sections).unwrap(), "a curve for the skin turns back past 160°");
-    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, false).unwrap();
+    let joined = smlib_sweeps::loft_joined(&sections, 0, [Default::default(); 2], [Default::default(); 2], false, Default::default()).unwrap();
     let alone = smlib_sweeps::loft_piece_by_piece(&sections, 0).unwrap();
     assert!(joined.validity().is_empty(), "{:?}", joined.validity());
     assert_eq!(joined.face_count(), alone.face_count());
@@ -1898,7 +1899,7 @@ fn a_loft_from_a_blob_to_a_folded_outline_does_not_pass_through_itself() {
         .record()
         .faces
         .iter()
-        .map(|f| f.nurbs.as_ref().unwrap_or(&f.surface))
+        .map(|f| f.nurbs.as_deref().unwrap_or(&f.surface))
         .find(|s| !matches!(s, rb::Surface::Plane { .. } | rb::Surface::PlaneThrough { .. }))
         .unwrap();
     let rb::Surface::Spline { points, .. } = side else { panic!("a side wall that is not a spline: {side:?}") };

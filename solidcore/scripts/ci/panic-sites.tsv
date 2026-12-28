@@ -682,6 +682,7 @@ crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::bo
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::step_size	int-div	1	proven	(l_min + l_max) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	SurfaceDropCurve::trace_curve_2_in	Vec::remove	1	open	remove(0)	
 crates/solidcore-kernel/src/intersect/surface_drop_curve.rs	add_break	Vec::insert	1	open	insert(insertion, new_break)	
+crates/solidcore-kernel/src/intersect/surface_drop_lib/boundary_moves.rs	copy_polygon	copy_from_slice	1	proven	copy_from_slice(input)	the length mismatch returns PointCountNotTaken before either slice changes
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	join	f64::clamp	1	proven	clamp(ivl.min(), ivl.max())	u_interval/v_interval order the bounds and NaN bounds return Err before clamp
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	join	step_by	1	proven	step_by(degree)	returns Ok(None) when degree == 0
 crates/solidcore-kernel/src/intersect/surface_drop_lib/cylinder_section.rs	pieces	windows	1	proven	windows(2)	constant non-zero size
@@ -809,11 +810,11 @@ crates/solidcore-kernel/src/nurbs/crv_tool/p1.rs	Curve::remove_knot	int-rem	1	pr
 crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::reduce_degree_once	int-div	1	proven	(oldr + 2) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::reduce_degree_once	int-div	2	proven	(2 * p - k + 1) / 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::reduce_degree_once	int-rem	1	proven	k % 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-div	1	proven	(p + s + 1) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-div	2	proven	(p + s) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-div	3	proven	(2 * r - s - p) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-rem	1	proven	(p + s) % 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_constrained	int-rem	2	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-div	1	proven	(p + s + 1) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-div	2	proven	(p + s) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-div	3	proven	(2 * r - s - p) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-rem	1	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/crv_tool/p2.rs	Curve::remove_knots_from	int-rem	2	proven	(p + s) % 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/fit_arrays.rs	mat_slot	int-div	1	proven	k / cols	returns Err when cols == 0 or k < 0, excluding both zero and MIN / -1
 crates/solidcore-kernel/src/nurbs/fit_arrays.rs	mat_slot	int-rem	1	proven	k % cols	returns Err when cols == 0 or k < 0, excluding both zero and MIN / -1
 crates/solidcore-kernel/src/nurbs/funcs_adv.rs	multiply	int-div	1	proven	(rem + 2) / 2	constant non-zero divisor
@@ -838,12 +839,12 @@ crates/solidcore-kernel/src/nurbs/math.rs	RealMatrix::right_for_back	int-div	1	p
 crates/solidcore-kernel/src/nurbs/math.rs	RealMatrix::transpose_fill	int-div	1	proven	bw / 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/math.rs	pascal_triangle	int-div	1	proven	k / 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	copy_into	copy_from_slice	1	proven	copy_from_slice(src)	destination is checked get_mut(..src.len()), so lengths match
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-div	1	proven	(p + s + 1) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-div	2	proven	(p + s) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-div	3	proven	(2 * r - s - p) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-rem	1	proven	(p + s) % 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-rem	2	proven	(p + s) % 2	constant non-zero divisor
-crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	crv_remove_knots	int-rem	3	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-div	1	proven	(p + s + 1) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-div	2	proven	(p + s) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-div	3	proven	(2 * r - s - p) / 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-rem	1	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-rem	2	proven	(p + s) % 2	constant non-zero divisor
+crates/solidcore-kernel/src/nurbs/nurbs_crv.rs	remove_knots_from	int-rem	3	proven	(p + s) % 2	constant non-zero divisor
 crates/solidcore-kernel/src/nurbs/nurbs_srf.rs	compute_net_constants	int-div	1	proven	m / ii	ii is in 1..=m or 1..=n, so ii > 0
 crates/solidcore-kernel/src/nurbs/nurbs_srf.rs	compute_net_constants	int-div	2	proven	n / ii	ii is in 1..=m or 1..=n, so ii > 0
 crates/solidcore-kernel/src/nurbs/nurbs_srf.rs	turn	f64::clamp	1	proven	clamp(-1.0, 1.0)	constant bounds, min <= max
