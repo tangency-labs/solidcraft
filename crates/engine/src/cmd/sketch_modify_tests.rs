@@ -13319,6 +13319,45 @@ fn features_follow_pieces_of_reversed_free_form_closed_and_path_trimmed_curves()
     }
 }
 
+/// One Trim stroke cuts a spline where another line crosses it and then takes away both pieces.
+/// Each feature that lists the spline says it is missing, as after Delete: Surface Trim and Surface
+/// Loft used every other curve of the sketch instead (#42923), and a wall lost a stretch, without
+/// a message.
+#[test]
+fn a_curve_one_trim_stroke_takes_away_whole_is_missing_for_its_features() {
+    let trim = json!({"body": "Sheet", "curves": {"sketch": "Curve", "curves": ["s1"]}, "keep": [5, 10, 0]});
+    let loft = json!({"sections": [{"sketch": "Curve", "curves": ["s1"]}, {"sketch": "Top", "curves": ["t"]}], "body_name": "Skin"});
+    let wall = json!({"sketch": "Curve", "curves": ["s1", "next"], "distance": 5, "body_name": "Wall"});
+    for (feature, params) in [("surface.trim", trim), ("surface.loft", loft), ("surface.extrude", wall)] {
+        let error = |command: &str, args: Value| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Up"}));
+            run(&mut s, "sketch.create", json!({"plane": "Up", "name": "Top"}));
+            run(&mut s, "sketch.line", json!({"points": [[30, -5], [30, 25]], "ids": ["t"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Curve"}));
+            let made = run(&mut s, "sketch.spline.fit_point", json!({"points": [[30, -5], [30, 5], [30, 15], [30, 25]]}));
+            assert_eq!(made["id"], "s1", "{made}");
+            run(&mut s, "sketch.line", json!({"points": [[24, -5], [34, 25]], "ids": ["cutter"]}));
+            run(&mut s, "sketch.line", json!({"points": [[30, 25], [30, 35]], "ids": ["next"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, feature, params.clone());
+            run(&mut s, "sketch.edit", json!({"sketch": "Curve"}));
+            run(&mut s, command, args);
+            run(&mut s, "sketch.finish", json!({}));
+            let report = run(&mut s, "document.inspect", json!({"measure": false}));
+            report["timeline"].as_array().unwrap().last().unwrap()["error"].as_str().unwrap_or_default().to_string()
+        };
+        let trimmed = error("sketch.trim.path", json!({"points": [[29, 0], [35, 0], [35, 30], [29, 30], [29, 20], [31, 20]]}));
+        assert!(trimmed.contains("unknown curve `s1`"), "{feature}: `{trimmed}`");
+        assert_eq!(trimmed, error("sketch.delete", json!({"entities": ["s1"]})), "{feature}");
+    }
+}
+
 #[test]
 fn features_follow_the_curve_a_fillet_or_chamfer_draws_across_a_corner() {
     // Two 30 mm legs, 10 high. A round of radius 5 replaces 10 mm of them with a quarter circle,
