@@ -748,6 +748,15 @@ impl PathScope {
         self
     }
 
+    /// How the user of this scope lets the agent into another folder, in words for a refusal.
+    pub fn how_to_allow(&self) -> &'static str {
+        if self.assistant {
+            "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
+        } else {
+            "allow another folder with `--allow-path DIR`"
+        }
+    }
+
     /// The folders named for this scope that were left out, with the reason.
     pub fn rejected(&self) -> &[RejectedRoot] {
         &self.rejected
@@ -925,11 +934,7 @@ impl PathScope {
                     ),
                 );
             }
-            let allow = if self.assistant {
-                "add the folder in Preferences > Assistant > Allowed folders, or with `--allow-path DIR` for a server you start yourself"
-            } else {
-                "allow another folder with `--allow-path DIR`"
-            };
+            let allow = self.how_to_allow();
             Error::new(ErrorKind::PermissionDenied, format!("{path}: outside the folders this agent may use ({roots}); {allow}"))
         };
         let windows = |why: &str| Error::new(ErrorKind::PermissionDenied, format!("{path}: not allowed for this agent: {why}"));

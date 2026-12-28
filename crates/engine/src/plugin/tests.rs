@@ -5618,6 +5618,11 @@ mod native {
         assert!(denied.contains("this session"), "{denied}");
         assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
         assert!(structured_tool_error(&denied).is_none(), "{denied}");
+        // It says how to let the agent into the folder: approving the plugin again changes nothing.
+        assert!(denied.contains("needs no new approval") && denied.contains("--allow-path") && !denied.contains("Preferences"), "{denied}");
+        let assistant = call(&mut s, PathScope::default().for_assistant()).unwrap_err().to_string();
+        assert!(assistant.contains("Preferences > Assistant > Allowed folders"), "{assistant}");
+        assert!(!target.exists());
 
         call(&mut s, PathScope::new([parent])).unwrap();
         assert_eq!(std::fs::read(target).unwrap(), b"changed");
@@ -5646,6 +5651,7 @@ mod native {
             Some(json!({"plugin":"sample","grant":"files.write:project","approve":tools::APPROVE})),
             "{missing}"
         );
+        assert!(missing.contains("--keep-plugin-approvals"), "a local run reads stored approvals only with it: {missing}");
         // A read entry with the folder granted for writing is still refused the write.
         m["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
