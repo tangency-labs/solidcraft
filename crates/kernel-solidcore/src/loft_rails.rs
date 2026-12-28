@@ -526,24 +526,24 @@ fn railed_ending(
         };
         // Where two rails guide the same point of the section, the section has no scale unless the
         // rails are at one point there too: past that height it would turn over.
-        if matches!(fit, RailFit::Scale | RailFit::LeaningWarp) {
-            if let [(a0, a1), (b0, b1)] = ends.as_slice() {
-                let passes = solidcore_ops::sweep::railed::scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, closed).map_err(|e| match e {
-                    solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } => KernelError::Stopped(format!("loft rails: {e}")),
-                    solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("loft rails: {m}")),
-                    e => fail(&e.to_string()),
-                })?;
-                for f in passes {
-                    let Guided { pairs, .. } = guided(f, &mut start.clone())?;
-                    if matches!(pairs.as_slice(), [(_, p), (_, q)] if p.dist(*q) <= tol) {
-                        continue;
-                    }
-                    let (one, other) = (given(i).min(given(i + 1)), given(i).max(given(i + 1)));
-                    return Err(KernelError::Invalid(format!(
-                        "the two guide rails pass each other round the sections between sections {one} and {other}: each has to end on its own side \
-                         of the other, or cross it at one point"
-                    )));
+        if matches!(fit, RailFit::Scale | RailFit::LeaningWarp)
+            && let [(a0, a1), (b0, b1)] = ends.as_slice()
+        {
+            let passes = solidcore_ops::sweep::railed::scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, closed).map_err(|e| match e {
+                solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } => KernelError::Stopped(format!("loft rails: {e}")),
+                solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("loft rails: {m}")),
+                e => fail(&e.to_string()),
+            })?;
+            for f in passes {
+                let Guided { pairs, .. } = guided(f, &mut start.clone())?;
+                if matches!(pairs.as_slice(), [(_, p), (_, q)] if p.dist(*q) <= tol) {
+                    continue;
                 }
+                let (one, other) = (given(i).min(given(i + 1)), given(i).max(given(i + 1)));
+                return Err(KernelError::Invalid(format!(
+                    "the two guide rails pass each other round the sections between sections {one} and {other}: each has to end on its own side \
+                     of the other, or cross it at one point"
+                )));
             }
         }
         // Each rail's track: where it meets the stations at fine, even steps through the span,
