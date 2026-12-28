@@ -3493,6 +3493,7 @@ mod shell_lost_pocket_saved;
 mod shell_lost_top_saved;
 mod shell_off_centre_reducer;
 mod shell_one_face_round;
+mod shell_outward_void_saved;
 mod shell_post_with_a_side_boss;
 mod shell_ring_open_end_saved;
 mod shell_round_past_corner_saved;
