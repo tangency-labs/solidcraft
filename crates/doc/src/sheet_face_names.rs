@@ -713,18 +713,18 @@ impl SurfaceSheet {
             })
             .collect();
         let outline: Vec<(Vec2, Vec2)> = lines.iter().map(|(_, line)| *line).collect();
-        let small = self.sheet.thickness * 1e-3;
-        let along = |p: Vec2| (p - an.origin).dot(an.dir);
         let mut found = None;
         for (k, (a, b)) in lines {
             let Some([source]) = origins.outer.get(k).and_then(|s| s.as_deref()) else { continue };
             if source.edge != edge || source.faces != faces {
                 continue;
             }
-            let Some(rim) = edge_of_bend(&self.sheet, &outline, an, (lo, hi), a, b) else { continue };
-            // An edge past both ends of the bend is a rim at each.
-            let both = along(a).min(along(b)) < lo - small && along(a).max(along(b)) > hi + small;
-            if (both && matches!(rim, RimEdge::Past { .. })) || found.replace(rim.clone()).is_some_and(|other| other != rim) {
+            let by_bend = |lo: f64| edge_of_bend(&self.sheet, &outline, an, (lo, hi), a, b);
+            let Some(rim) = by_bend(lo) else { continue };
+            // An edge past both ends of the bend is a rim at each: past its far end also where the
+            // bend is taken to start before every edge.
+            let both = rim == RimEdge::Past { at_origin: true } && by_bend(f64::NEG_INFINITY).is_some();
+            if both || found.replace(rim.clone()).is_some_and(|other| other != rim) {
                 return None;
             }
         }
