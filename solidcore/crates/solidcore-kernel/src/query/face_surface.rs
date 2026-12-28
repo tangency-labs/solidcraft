@@ -303,7 +303,7 @@ pub struct SurfaceHeight {
 /// no more definition, the tangent plane at the side's nearest point. That plane holds the
 /// straight continuation of the surface past the side, so a point the continuation runs through
 /// has no height, where [`face_surface_feet`] has no foot for it. `None` where the solve finds
-/// no nearest point.
+/// no nearest point, and for a point that is not finite.
 ///
 /// # Errors
 /// Those of [`face_surface_feet`].
@@ -321,21 +321,26 @@ pub fn face_surface_heights(
             )
         })?
         .clone_for_evaluation()?;
+    let finite = |p: &Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     // A plane needs no solve: its nearest point is the projection.
     if let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(&stored) {
         let (origin, normal) = (placement.origin(), placement.z_axis());
         let over = |p: &Point3| {
             let height = (*p - origin).dot(normal).abs();
-            Some(SurfaceHeight { height, normal })
+            finite(p).then_some(SurfaceHeight { height, normal })
         };
         return Ok(points.iter().map(over).collect());
     }
-    let surface = untrimmed(k, stored, points)?;
+    let reached: Vec<Point3> = points.iter().copied().filter(finite).collect();
+    let surface = untrimmed(k, stored, &reached)?;
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let tolerance = face::tolerance(brep, id)?;
     points
         .iter()
         .map(|&p| {
+            if !finite(&p) {
+                return Ok(None);
+            }
             let nearest = nearest_on(k, &surface, &domain, tolerance, p)?;
             Ok(nearest.map(|(foot, normal)| SurfaceHeight {
                 height: (p - foot.point).dot(normal).abs(),
@@ -366,5 +371,27 @@ mod tests {
         );
         assert_eq!(e.sm_status(), Some(crate::error::SM_ERR_NULL_POINTER));
         assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput);
+    }
+
+    /// Over a square in z = 0 a point 2 up is 2 high, and one with a coordinate that is no number or
+    /// not finite has no height; it takes none from the point beside it.
+    #[test]
+    fn a_point_that_is_not_finite_has_no_height() {
+        let mut k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let b = crate::primitive::api_primitives::create_plane(&mut k, origin, 10.0, 10.0).unwrap();
+        let f = crate::query::api_queries::get_faces(&b).unwrap()[0];
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for at in [
+                Point3::new(bad, 5.0, 2.0),
+                Point3::new(5.0, bad, 2.0),
+                Point3::new(5.0, 5.0, bad),
+            ] {
+                let points = [at, Point3::new(5.0, 5.0, 2.0)];
+                let over = face_surface_heights(&k, &b, f, &points).unwrap();
+                let heights: Vec<_> = over.iter().map(|h| h.map(|h| h.height)).collect();
+                assert_eq!(heights, [None, Some(2.0)], "{at:?}");
+            }
+        }
     }
 }
