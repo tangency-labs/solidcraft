@@ -15449,30 +15449,32 @@ fn a_shell_saved_by_0_74_0_keeps_the_names_of_its_faces() {
 
 /// #42759: three designs SolidCraft 0.75.0 saved, each scaled 1.05 times along Y alone. The scale
 /// made the round of half a ball on a block's side, and of a 60 degree slice of a ball, a whole
-/// turn too wide: those parts were 1.098 and 6.996 times too large. They open as saved, then say
-/// that they came out differently, with the round's area, and show the right part. It takes a hole,
-/// which 0.75.0 refused. The third, a block with a bore and a fillet, was right: it opens without a
-/// word.
+/// turn too wide: those parts were 1.098 and 6.996 times too large. They open at their right size and
+/// say that the design looked different when it was saved. The half ball takes a hole, which 0.75.0
+/// refused. The third, a block with a bore and a fillet, was right: it opens without a word.
+///
+/// Test change (scx port, decision 230): main opens the two as large as 0.75.0 showed them and then
+/// says that they came out differently; scx reads the saved record at its right size at once.
 #[test]
 fn parts_of_a_ball_scaled_unevenly_by_0_75_0_say_so_when_opened() {
     let pi = std::f64::consts::PI;
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     let half_ball = 1.05 * (280_000.0 + 2.0 / 3.0 * pi * 3375.0);
-    for (file, right, times, areas) in [
-        ("half-ball-scaled-unevenly-0.75.0.sc", half_ball, 1.098_008, Some("7180.710 mm² saved, 1461.070 mm² rebuilt")),
-        ("ball-slice-scaled-unevenly-0.75.0.sc", 1.05 * 4.0 / 3.0 * pi * 8000.0 / 6.0, 6.995_577, Some("5977.670 mm² saved, 871.578 mm² rebuilt")),
-        ("drilled-block-scaled-unevenly-0.75.0.sc", 1.05 * (280_000.0 - pi * 144.0 * 40.0 - (16.0 - 4.0 * pi) * 40.0), 1.0, None),
+    for (file, right, wrong) in [
+        ("half-ball-scaled-unevenly-0.75.0.sc", half_ball, true),
+        ("ball-slice-scaled-unevenly-0.75.0.sc", 1.05 * 4.0 / 3.0 * pi * 8000.0 / 6.0, true),
+        ("drilled-block-scaled-unevenly-0.75.0.sc", 1.05 * (280_000.0 - pi * 144.0 * 40.0 - (16.0 - 4.0 * pi) * 40.0), false),
     ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
         let got = volume(&mut s);
-        assert!((got / right - times).abs() < 1e-5, "{file}, as saved: {got}");
+        assert!(rel(got, right) < 1e-6, "{file}, as opened: {got}");
         let said = s.settle_recheck(true);
-        let expected = areas.map(|areas| {
+        let expected = wrong.then(|| {
             format!(
-                "P came out differently when this version of SolidCraft rebuilt the design (its changed faces have an area of {areas}), \
-                 and its saved shape could not be kept (it did not come back the same): it is shown as rebuilt"
+                "The version of SolidCraft that saved this design showed P at the wrong size (one of its rounded faces went more than \
+                 once round): it is shown at its right size now ({right:.3} mm³)"
             )
         });
         assert_eq!(said, expected.into_iter().collect::<Vec<_>>(), "{file}");

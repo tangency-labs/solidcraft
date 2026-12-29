@@ -953,6 +953,7 @@ fn keep_behind(s: &mut Session, saved: &SavedModel, opened: &Document, again: Bu
     let steps = s.undo.len();
     let mut said = again.said;
     said.extend(keep_whole(s, saved, opened));
+    said.extend(shown_wrong(saved, &s.model.state()));
     if let Some(rebuilt) = again.rebuilt {
         s.undo.truncate(steps);
         before.doc = Arc::new(rebuilt);
@@ -1221,6 +1222,21 @@ fn new_bodies(doc: &Document, refused: &BTreeSet<u64>, saved: &ModelState, rebui
     let used = all_used_up(doc, refused.iter().copied(), saved, rebuilt, unread);
     let new = |name: &&String| saved.body(name).is_none() && !unread.contains(name) && !used.contains(*name);
     rebuilt.bodies.iter().map(|body| &body.name).filter(new).cloned().collect()
+}
+
+/// What is said of each body the version that saved the design showed at another size than it has
+/// (#42759, [`SavedModel::shown_wrong`]), of those in `now`: the design looks different, though nothing
+/// in it changed.
+fn shown_wrong(saved: &SavedModel, now: &ModelState) -> Vec<String> {
+    let names = saved.shown_wrong().into_iter().filter(|name| now.body(name).is_some());
+    names
+        .map(|name| {
+            format!(
+                "The version of SolidCraft that saved this design showed {name} at the wrong size (one of its rounded faces went more than once round): it is shown at its right size now{}",
+                said_size(&name, now)
+            )
+        })
+        .collect()
 }
 
 /// The volume of the body `name` of `rebuilt` as it is put behind its name, where it has one.
@@ -4256,11 +4272,11 @@ mod tests {
 
     /// #42759: half a ball of radius 15 on a block's side, scaled 1.05 times along Y, as 0.75.0
     /// saved it and as it is built now: the same surfaces between the same edges, but the saved
-    /// round's trims lay a whole turn too far apart, and the part was 1.098 times too large. The
-    /// round is said to differ.
+    /// round's trims lay a whole turn too far apart, and the part was shown 1.098 times too large.
     ///
-    /// Test change (scx port, decision 97): main's words carry the area it measures of the face, and it
-    /// counts what its own comparison measures; the port compares the two solids in one call.
+    /// Test change (scx port, decision 230): main reads the saved part as large as 0.75.0 showed it and says
+    /// that its round differs. scx reads it at its right size, the same as it is built now, and what is
+    /// said is that 0.75.0 showed it wrong.
     #[test]
     fn a_spline_face_trimmed_elsewhere_on_its_surface_is_said() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/half-ball-scaled-unevenly-0.75.0.sc");
@@ -4279,9 +4295,14 @@ mod tests {
         assert!((0..saved.body.face_count()).all(|i| {
             saved.body.face_exact(i).zip(rebuilt.body.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, 1e-6))
         }));
-        let said = difference(saved, Some(rebuilt));
-        assert!(matches!(said, Some(Differs::Changed(_))), "{said:?}");
-        assert_eq!(difference(rebuilt, Some(rebuilt)), None);
+        let right = 1.05 * (280_000.0 + 2.0 / 3.0 * std::f64::consts::PI * 3375.0);
+        for body in [saved, rebuilt] {
+            let got = volume(body).unwrap();
+            assert!((got / right - 1.0).abs() < 1e-6, "{got} vs {right}");
+        }
+        assert_eq!(difference(saved, Some(rebuilt)), None);
+        let said = opened.settle_recheck(true);
+        assert!(said.len() == 1 && said[0].contains("showed P at the wrong size"), "{said:?}");
     }
 
     /// A hollow body whose faces come back in another order is the same one (#37070): a 30 x 30 x 5 mm

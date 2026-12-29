@@ -128,7 +128,7 @@ fn saved_as(solid: &Value, faces: usize, edges: usize) -> Vec<u8> {
 /// Opened with the edges its record has, a body keeps its history.
 #[test]
 fn a_body_that_opens_as_its_record_has_it_keeps_its_history() {
-    let SavedBody { body, same_faces, whole } = decode_saved_body(&saved(false, 4)).unwrap();
+    let SavedBody { body, same_faces, whole, .. } = decode_saved_body(&saved(false, 4)).unwrap();
     assert!(same_faces && whole);
     assert_eq!((body.face_count(), body.edge_count()), (1, 4));
     assert_eq!(body.history().unwrap().edges.len(), 4);
@@ -138,7 +138,7 @@ fn a_body_that_opens_as_its_record_has_it_keeps_its_history() {
 /// counted: the four edges are the record's, and the history stays.
 #[test]
 fn a_marked_point_is_no_edge_and_the_history_stays() {
-    let SavedBody { body, same_faces, whole } = decode_saved_body(&saved(true, 4)).unwrap();
+    let SavedBody { body, same_faces, whole, .. } = decode_saved_body(&saved(true, 4)).unwrap();
     assert!(same_faces && whole);
     assert_eq!((body.face_count(), body.edge_count()), (1, 4));
     assert_eq!(body.history().unwrap().edges.len(), 4);
@@ -152,7 +152,7 @@ fn a_marked_point_is_no_edge_and_the_history_stays() {
 /// is no longer counted; this one is a real one.
 #[test]
 fn a_body_that_opens_with_another_edge_keeps_its_shape_without_its_history() {
-    let SavedBody { body, same_faces, whole } = decode_saved_body(&saved_as(&two_sheets(), 2, 8)).unwrap();
+    let SavedBody { body, same_faces, whole, .. } = decode_saved_body(&saved_as(&two_sheets(), 2, 8)).unwrap();
     assert!(same_faces && !whole, "{same_faces} {whole}, {} edges", body.edge_count());
     assert_eq!((body.face_count(), body.edge_count()), (2, 9));
     for (face, area) in [40.0 * 30.0, 20.0 * 20.0].into_iter().enumerate() {

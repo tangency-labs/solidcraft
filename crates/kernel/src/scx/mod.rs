@@ -21,6 +21,7 @@ pub(crate) mod ops;
 pub(crate) mod picks;
 pub(crate) mod pipe;
 pub(crate) mod queries;
+mod saved_trims;
 pub(crate) mod warned;
 
 use std::sync::Arc;
@@ -837,6 +838,8 @@ pub(crate) struct OpenedSaved {
     pub(crate) faces: bool,
     /// The same of the edges.
     pub(crate) edges: bool,
+    /// Whether the record trims a face further than once round its surface ([`saved_trims`]).
+    pub(crate) past_a_turn: bool,
 }
 
 /// A body saved by SolidCraft before scx (solidcore's saved form, `SCBREP05` bytes, in old
@@ -861,7 +864,7 @@ pub(crate) fn read_saved(bytes: &[u8]) -> Result<OpenedSaved, BackendError> {
         body.ids().faces.len(),
         body.ids().edges.len()
     );
-    Ok(OpenedSaved { body, faces, edges })
+    Ok(OpenedSaved { body, faces, edges, past_a_turn: saved_trims::past_a_turn(&read.solid) })
 }
 
 /// For measurement: the scx body a held body is, if scx holds it.
