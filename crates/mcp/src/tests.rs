@@ -144,8 +144,23 @@ fn a_headless_picture_never_takes_a_designs_place() {
     std::fs::write(&design, b"the design").unwrap();
     let mut h = Headless::new(app_session());
     let refused = h.call("ui.render", json!({"path": design.to_str().unwrap(), "width": 64, "height": 48})).unwrap_err();
-    assert!(refused.contains("would replace"), "{refused}");
+    assert!(refused.contains("would replace it"), "{refused}");
     assert_eq!(std::fs::read(&design).unwrap(), b"the design");
+    // A `.json` file that cannot be read may be a design, so it is kept too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = dir.join("locked.json");
+        std::fs::write(&locked, b"{}").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it all the same, and there is nothing to show then.
+        if std::fs::read(&locked).is_err() {
+            let refused = h.call("ui.render", json!({"path": locked.to_str().unwrap(), "width": 64, "height": 48})).unwrap_err();
+            assert!(refused.contains("would replace it"), "{refused}");
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&locked).unwrap(), b"{}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
