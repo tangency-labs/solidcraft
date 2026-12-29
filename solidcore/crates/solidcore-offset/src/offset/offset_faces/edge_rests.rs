@@ -783,6 +783,10 @@ fn rebuilt(
     let from = old_centre - a;
     let up = (from - n * from.dot(n)).unitize()?;
     let old_lay = Lay::of(k, old, axis, n)?;
+    let old_domain = match certified_uv_trim_domain(k, b, round)? {
+        Some(domain) => domain,
+        None => uv_domain(b, round)?,
+    };
     let hangs = hangs_on(k, b, round, &rest, faces, None, tol)?;
     if hangs.is_empty() {
         return Err(cannot_follow());
@@ -840,9 +844,9 @@ fn rebuilt(
         det::atan2(height, across).to_degrees(),
         (z - a).length(),
     )?);
-    // The move lifts the face's edges off their old parameters, which it stretches onto the
-    // new surface's domain. So the wall's rail and the edge must lie on the same sides of it as
-    // before. The same lay on the same side of the axis also keeps the normal's sense.
+    // The move lifts the face's edges off their old parameters and takes this surface as it is.
+    // So it must cover the parameters the face did, with the wall's rail and the edge on the same
+    // sides as before. The same lay on the same side of the axis also keeps the normal's sense.
     let lay = Lay::of(k, &surface, axis, n)?;
     if lay.along_u != old_lay.along_u {
         surface.swap_uv(k)?;
@@ -858,6 +862,7 @@ fn rebuilt(
     if lay.off_wall != old_lay.off_wall {
         surface.reverse(k, across)?;
     }
+    surface.reparameterize(k, &old_domain)?;
     Ok((
         surface,
         Contacts {
