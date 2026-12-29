@@ -12238,6 +12238,152 @@ fn a_round_at_a_split_low_wall_s_foot_rolls_onto_its_sharp_top_rim() {
     }
 }
 
+/// #41569 / #43742: a 35 mm round at the foot of a 34 mm rib beside a slot 25 mm away (wall split
+/// at 10 mm) stops at the slot's near edge (6,647.72 mm³) instead of running out over the slot,
+/// and with the floor also split at 15 mm either stops at the slot's near edge or refuses cleanly.
+#[test]
+fn a_foot_round_beside_a_slot_with_split_wall_or_floor_stops_at_the_slot() {
+    use solidcore_ops::split::{split_faces, Tool};
+    use solidcore_record::brep::Surface as RecordSurface;
+    fixes();
+
+    let bar = |y: f64, depth: f64, [x0, x1]: [f64; 2], [z0, z1]: [f64; 2]| {
+        let at = [[x0, z0], [x1, z0], [x1, z1], [x0, z1]].map(|[x, z]| [x, y, z]);
+        let profile: Vec<Curve> = at
+            .iter()
+            .zip(at.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        extrude(
+            &profile,
+            [0.0, -1.0, 0.0],
+            depth,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+
+    let split_face_matching = |b: &Body,
+                               pred: &dyn Fn(f64, f64, f64, f64, f64, f64) -> bool,
+                               origin: [f64; 3],
+                               u_axis: [f64; 3],
+                               v_axis: [f64; 3]|
+     -> Body {
+        let (record, order) = b.to_record().unwrap();
+        let face_idx = {
+            let mut k = solidcore::Kernel::default();
+            let (brep, rec_order) =
+                solidcore_convert::brep::to_kernel(&mut k, &record, true).unwrap();
+            rec_order
+                .faces
+                .iter()
+                .position(|&fid| {
+                    let bb = solidcore::query::api_queries::face_bounding_box(&k, &brep, fid, true)
+                        .unwrap();
+                    pred(
+                        bb.min().x,
+                        bb.max().x,
+                        bb.min().y,
+                        bb.max().y,
+                        bb.min().z,
+                        bb.max().z,
+                    )
+                })
+                .expect("face to split")
+        };
+        let tool = Tool {
+            surface: RecordSurface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            },
+            domain: [[-300.0, 300.0], [-300.0, 300.0]],
+        };
+        split_faces(b, &order, &[face_idx], &[tool])
+            .unwrap()
+            .unwrap()
+            .0
+    };
+
+    let build = |rib_h: f64, split_wall: Option<f64>, split_floor: Option<f64>| {
+        let mut b = bar(0.0, 120.0, [-200.0, 200.0], [0.0, 90.0]);
+        for slot in [[25.0, 69.0], [-109.0, -65.0]] {
+            b = boolean(b, bar(30.0, 80.0, slot, [-10.0, 60.0]), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let rib = bar(rib_h, rib_h + 5.0, [-40.0, 0.0], [20.0, 50.0]);
+        b = boolean(b, rib, BooleanOp::Union).unwrap().unwrap();
+        if let Some(sy) = split_wall {
+            b = split_face_matching(
+                &b,
+                &|x0, x1, y0, y1, z0, z1| {
+                    x0.abs() < 1e-6
+                        && x1.abs() < 1e-6
+                        && y0 <= sy - 1e-6
+                        && y1 >= sy + 1e-6
+                        && z0 <= 35.0
+                        && z1 >= 35.0
+                },
+                [0.0, sy, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            );
+        }
+        if let Some(sx) = split_floor {
+            b = split_face_matching(
+                &b,
+                &|x0, x1, y0, y1, z0, z1| {
+                    y0.abs() < 1e-6
+                        && y1.abs() < 1e-6
+                        && x0 <= sx - 1e-6
+                        && x1 >= sx + 1e-6
+                        && z0 <= 35.0
+                        && z1 >= 35.0
+                },
+                [sx, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            );
+        }
+        b
+    };
+
+    let (wall, r) = (25.0_f64, 35.0_f64);
+    let past = r - wall;
+    let up = (r * r - past * past).sqrt();
+    let disc = 0.5 * (r * r * (PI / 2.0 - det::asin(past / r)) - past * up);
+    let want = 30.0 * (wall * up - disc);
+
+    // 34 mm rib (lower than r = 35, but taller than up = 33.541) and 80 mm rib, wall split at
+    // 10 mm, floor whole: must roll onto the slot's near edge and onto the upper split piece of
+    // the rib wall (exact 6,647.7227 mm³).
+    for rib_h in [34.0, 80.0] {
+        let b = build(rib_h, Some(10.0), None);
+        let before = b.volume(1e-10).unwrap();
+        let foot = edge_at(&b, [0.0, 0.0, 35.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("rib_h={rib_h} wall10 whole_floor: {e}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "rib_h={rib_h}: {report}");
+        let added = b.volume(1e-10).unwrap() - before;
+        assert!(
+            (added - want).abs() < 1e-3,
+            "rib_h={rib_h} wall10 whole_floor: added={added:.4} want={want:.4}"
+        );
+    }
+    // 20 mm rib (shorter than up = 33.541) with wall split at 10 mm: no round fits cleanly on
+    // the slot edge without exceeding the rib's top, so it must be refused.
+    for sf in [None, Some(15.0)] {
+        let b = build(20.0, Some(10.0), sf);
+        let foot = edge_at(&b, [0.0, 0.0, 35.0]);
+        let res = blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled);
+        assert!(res.is_err(), "rib20 wall10 floor={sf:?}: {res:?}");
+    }
+}
+
 /// The radius of the round between the pocket's floor and its long side ([`strip_part`]).
 const POCKET_R: f64 = 10.0;
 

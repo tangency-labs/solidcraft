@@ -1713,6 +1713,15 @@ fn rails_wholly_past(
                     let on = copy_of(&mut copy, target)?;
                     if carried_checking(k, on, solver, inputs, &sides, trial, true, check_unrolled)?
                     {
+                        // a ball may lie on more than one edge of the face: on the end of a slot
+                        // from beside it, and on the slot's far side, as well as on the side next
+                        // to the round (#43680); skip any edge that reaches over another sharp
+                        // edge without falling back to it (#41569)
+                        if rollover.onto_edge
+                            && reaches_over_an_edge(k, on, solver, inputs, &sides, trial, rail)?
+                        {
+                            continue 'edge_loop;
+                        }
                         out = trial;
                         break 'edge_loop;
                     }
@@ -1799,19 +1808,21 @@ fn rails_wholly_past(
         };
         if !carried(k, on, solver, inputs, &sides, out, true)? {
             // a side rolled onto a sharp edge beside the other side's whole face is not rolled
-            // where, the other side on its own edge, the ball is back on that side's own face: a
-            // foot's round a little larger than its post is high hangs past the post's top edge
-            // beside the whole floor, but resting on the rim of a narrow ledge the ball touches
-            // the post below its top. The other side rolls alone. A coaxial ledge is asked below.
-            let mut back = [false; 2];
+            // where, the other side on its own edge, the ball is back on that side's own face (or
+            // on a coplanar split piece of it): a foot's round a little larger than its post is
+            // high hangs past the post's top edge beside the whole floor, but resting on the rim
+            // of a narrow ledge or slot the ball touches the post below its top. The other side
+            // rolls alone (or smoothly onto the split piece). A coaxial ledge is asked below.
+            let mut back = [BackOn::No; 2];
             for (rail, slot) in back.iter_mut().enumerate() {
                 let (mut own, mut other) = (none, out);
                 if let (Some(own), Some(other)) = (own.get_mut(rail), other.get_mut(rail)) {
                     *own = other.take();
                 }
-                *slot = out.iter().flatten().all(|r| r.onto_edge)
+                if out.iter().flatten().all(|r| r.onto_edge)
                     && !rolls_off_coaxial_ledge(target, inputs, &own)?
-                    && back_on_face(
+                {
+                    *slot = back_on_face(
                         k,
                         copy_of(&mut copy, target)?,
                         solver,
@@ -1820,11 +1831,14 @@ fn rails_wholly_past(
                         other,
                         rail,
                     )?;
+                }
             }
-            if back.iter().filter(|b| **b).count() == 1 {
+            if back.iter().filter(|&&b| b != BackOn::No).count() == 1 {
                 for (slot, back) in out.iter_mut().zip(back) {
-                    if back {
-                        *slot = None;
+                    match back {
+                        BackOn::No => {}
+                        BackOn::Own => *slot = None,
+                        BackOn::Split(rollover) => *slot = Some(rollover),
                     }
                 }
                 return Ok((out, sides.past_a_wall));
@@ -2768,9 +2782,21 @@ fn carried_checking(
     Ok(trial?.unwrap_or(false))
 }
 
+/// Where a rail's contact lands once the opposite side rolls onto its sharp edge
+/// ([`back_on_face`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackOn {
+    /// Not back on the rail's own face or any coplanar split piece of it.
+    No,
+    /// Back on `inputs.faces[rail]` itself.
+    Own,
+    /// Back on a smooth same-support split piece beyond `inputs.faces[rail]`.
+    Split(Rollover),
+}
+
 /// Whether the ball, the other side rolled onto its edge as `other` says, touches the own face of
-/// rail `rail` at every one of `sides`'s sections. A trial that fails is not back ([`ignored`]). The
-/// solver is as before after.
+/// rail `rail` (or a coplanar/same-support split piece of it) at every one of `sides`'s sections
+/// ([`BackOn`]). A trial that fails is not back ([`ignored`]). The solver is as before after.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the trial; those of saving and restoring
@@ -2783,13 +2809,13 @@ fn back_on_face(
     sides: &Sides,
     other: [Option<Rollover>; 2],
     rail: usize,
-) -> Result<bool> {
+) -> Result<BackOn> {
     let saved = solver.base().offsets_data()?;
     let saved_rolled = solver.base().rolled_faces;
     let saved_edges = solver.base().rolled_edges;
-    let trial = ignored((|| {
+    let trial = ignored((|| -> Result<BackOn> {
         if !carried_rolled(k, target, solver, inputs, sides, other, true, None)? {
-            return Ok(false);
+            return Ok(BackOn::No);
         }
         // (`carried_rolled` leaves the solver rolled)
         let mut past = sides.onto;
@@ -2810,21 +2836,64 @@ fn back_on_face(
                 inputs.seam_split,
             )?,
         ) else {
-            return Ok(false);
+            return Ok(BackOn::No);
         };
         let tolerance = target.tolerance();
+        let mut on_own = true;
         for ball in &balls {
             let uv = ball.uv_pos(side_of(rail));
             if off(classify(k, target, face, uv, tolerance)?) {
-                return Ok(false);
+                on_own = false;
+                break;
             }
         }
-        Ok(true)
+        if on_own {
+            return Ok(BackOn::Own);
+        }
+        // Also check coplanar/same-support split pieces of `face` so a split rib wall whose
+        // upper piece holds the ball when the floor rolls onto a slot edge is recognised cleanly.
+        let pieces = same_support_pieces_with_entry(k, target, face, inputs.tangency)?;
+        if pieces.len() <= 1 {
+            return Ok(BackOn::No);
+        }
+        let Some(slot) = solver.base().surface(rail)? else {
+            return Ok(BackOn::No);
+        };
+        let mut pts = Vec::with_capacity(balls.len());
+        for ball in &balls {
+            let uv = ball.uv_pos(side_of(rail));
+            pts.push(slot.surface.surface.base_point_extending_for_call(k, uv)?);
+        }
+        for (piece, flip, entry) in pieces {
+            let Some(edge) = entry else {
+                continue;
+            };
+            if piece == face {
+                continue;
+            }
+            let mut on_piece = true;
+            for &pt in &pts {
+                if point_off_piece(k, target, piece, pt, tolerance)? {
+                    on_piece = false;
+                    break;
+                }
+            }
+            if on_piece {
+                return Ok(BackOn::Split(Rollover {
+                    edge,
+                    face: piece,
+                    opposite_normals: flip,
+                    prismatic_beyond: true,
+                    onto_edge: false,
+                }));
+            }
+        }
+        Ok(BackOn::No)
     })());
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
     solver.base_mut().rolled_edges = saved_edges;
-    Ok(trial?.unwrap_or(false))
+    Ok(trial?.unwrap_or(BackOn::No))
 }
 
 /// Whether the ball that rail `rail` rolls onto an edge as `trial` says ([`carried`]) reaches over

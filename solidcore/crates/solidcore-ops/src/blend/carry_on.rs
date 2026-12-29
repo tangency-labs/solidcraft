@@ -1002,12 +1002,26 @@ pub fn carry_on<O: CarryOnOps>(
         let joined = ops
             .closed(joined)
             .map_err(failed("checking that the result is closed"))?;
-        if rolled_onto_other
-            && !ops
+        if rolled_onto_other {
+            if !ops
                 .carried_face_survives(c, &joined, history)
                 .map_err(failed("checking the carried face"))?
-        {
-            return Err(None);
+            {
+                return Err(None);
+            }
+            // When the carried face itself ends before the round's level (`raised.ledge`, e.g. a
+            // slot beside a rib) and the blend rolled off the other face onto its sharp edge yet
+            // still ran past this face's outline, clipping `fill` to `keep` leaves a vertical
+            // ridge over the slot instead of resting on the slot edge (#41569).
+            if raised.ledge {
+                let what = "measuring the kept material";
+                let fill_vol = ops.volume(&fill).map_err(failed(what))?;
+                let before_vol = ops.volume(body).map_err(failed(what))?;
+                let joined_vol = ops.volume(&joined).map_err(failed(what))?;
+                if solidcore::blend::carried_face::fill_clipped(fill_vol, before_vol, joined_vol) {
+                    return Err(None);
+                }
+            }
         }
         let what = "measuring the result";
         if ops.volume(&joined).map_err(failed(what))? > ops.volume(body).map_err(failed(what))? {

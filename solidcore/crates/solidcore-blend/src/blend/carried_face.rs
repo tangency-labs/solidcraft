@@ -267,6 +267,15 @@ pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom 
     }
 }
 
+/// Whether `joined_vol - before_vol` (what was kept inside the carried face's outline) is
+/// noticeably smaller than `fill_vol` (the full material added on the carried-on body), showing
+/// that clipping to the carried face's outline chopped off part of the blend.
+#[must_use]
+pub fn fill_clipped(fill_vol: f64, before_vol: f64, joined_vol: f64) -> bool {
+    let kept = joined_vol - before_vol;
+    !(fill_vol.is_finite() && kept.is_finite()) || fill_vol - kept > 1e-6 * fill_vol
+}
+
 /// The space behind the other face of a carried-on edge ([`behind_other`]): `outline` in the
 /// frame (`x`, `y`) from the edge's start, extruded along the edge from `along[0]` to `along[1]`.
 #[derive(Clone, Debug, PartialEq)]
