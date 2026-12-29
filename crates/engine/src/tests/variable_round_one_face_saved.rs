@@ -12,11 +12,17 @@ const HIGHER: f64 = 16.0 - 15.37;
 /// the part's 63,000: twice that is allowed.
 const MEASURED: f64 = 0.002;
 
-fn opened(file: &str) -> Session {
+/// The design in `file`, and what is said of it once it is rebuilt.
+fn opened_saying(file: &str) -> (Session, String) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
     let said = s.settle_recheck(true).join(" ");
+    (s, said)
+}
+
+fn opened(file: &str) -> Session {
+    let (s, said) = opened_saying(file);
     assert!(said.is_empty(), "{file}: rebuilt as it was saved, so nothing is said: {said}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", s.model.results);
     s
@@ -72,14 +78,15 @@ fn copies_follow_the_height() {
 }
 
 /// A notch cut through the round, with a chamfer on its edge that also takes a corner off the
-/// round. The part was kept as saved and no longer followed its height.
+/// round. The part was kept as saved and no longer followed its height. The notch's wall goes
+/// through the axis, so the straight edge meets the round squarely and the chamfer has its size.
 #[test]
 fn a_notch_through_a_variable_round_saved_by_0_73_0_follows_the_height() {
     both_ways(notch_follows_the_height);
 }
 
 fn notch_follows_the_height() {
-    let mut s = opened("variable-round-notched-0.73.0.sc");
+    let mut s = opened("variable-round-notched-through-the-axis-0.73.0.sc");
     let (saved, faces) = part(&mut s, "Part");
     // the walls stand on the bottom less the notch's floor, the chamfer taken off both
     let section = face_area(&mut s, "F1:bottom") - face_area(&mut s, "F3:-z");
@@ -88,6 +95,19 @@ fn notch_follows_the_height() {
     let (higher, faces_higher) = part(&mut s, "Part");
     assert!((higher - saved - section * HIGHER).abs() < MEASURED, "{higher} from {saved}, {} more", section * HIGHER);
     assert_eq!(faces, faces_higher);
+}
+
+/// The same with the notch's wall 4 mm off the axis (#37207): 0.73.0 took 27 % too much along the
+/// straight upright edge. That chamfer is refused now, which says why and what works instead, and
+/// the part is kept as it was saved.
+#[test]
+fn a_notch_beside_the_axis_saved_too_wide_by_0_73_0_is_said_and_kept() {
+    let (mut s, said) = opened_saying("variable-round-notched-0.73.0.sc");
+    assert!(said.contains("Chamfer1 can't be rebuilt in this version (") && said.contains("would make it another size"), "{said}");
+    assert!(said.contains("chamfer that edge alone, without its tangent chain, or chamfer before the fillet"), "{said}");
+    let (kept, faces) = part(&mut s, "Part");
+    assert!((kept - 62489.437).abs() < 1e-3, "as saved, {kept}");
+    assert_eq!(faces, 12);
 }
 
 /// Three rims refused before #36858: its wider search for where the round's two halves cross still

@@ -15748,6 +15748,12 @@ fn chamfer_sides_impl_in(
     }
 }
 
+/// What a failed step's words leave out where the chamfer was held to its size.
+const HELD_TO_ITS_SIZE: &str =
+    "beside a curved face its size is held on into the next edge, where \
+     one offset for both edges would make it another size: chamfer that edge alone, without its \
+     tangent chain, or chamfer before the fillet";
+
 /// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain, a creased
 /// closed rim or a single edge station by station (its setback held at every station where its
 /// wedge varies), `attempt` again with those chamfered with one offset for the chain, as before T-7073,
@@ -15790,13 +15796,27 @@ fn held_or_one_offset<T>(
     round_the_rim: impl Fn() -> Result<Option<T>>,
 ) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
-        noting_narrow_rims, open_chains_held_stationwise, watching_traces_past_the_edge,
-        with_open_chains_one_offset, with_traces_ending_at_the_edge,
+        chains_held_to_their_size, noting_narrow_rims, open_chains_held_stationwise,
+        watching_traces_past_the_edge, with_open_chains_one_offset, with_traces_ending_at_the_edge,
     };
     // a refused attempt's narrow widths are not the result's: each attempt keeps its own only
     // where it builds
     let attempt = || noting_narrow_rims(&attempt);
     let before = open_chains_held_stationwise();
+    let to_size = chains_held_to_their_size();
+    // a failed step's words alone do not say what the chamfer was held to
+    let saying_why = |refused: Error| match refused {
+        Error::BlendFailed {
+            class,
+            status,
+            phrase,
+        } if chains_held_to_their_size() != to_size => Error::BlendFailed {
+            class,
+            status,
+            phrase: format!("{phrase}; {HELD_TO_ITS_SIZE}"),
+        },
+        other => other,
+    };
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
@@ -15814,7 +15834,7 @@ fn held_or_one_offset<T>(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
             return Err(e);
         }
-        Err(e) if open_chains_held_stationwise() == before => return Err(e),
+        Err(e) if open_chains_held_stationwise() == before => return Err(saying_why(e)),
         Err(e) => e,
     };
     if seam_to_clear {
@@ -15894,7 +15914,7 @@ fn held_or_one_offset<T>(
             }
             Err(_) => Err(refused),
         },
-        _ => again(),
+        _ => again().map_err(saying_why),
     }
 }
 

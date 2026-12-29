@@ -2239,10 +2239,11 @@ impl FilletSession<'_> {
                 &wedges,
             )?;
             for (index, other_size) in steady {
-                if !other_size {
-                    if one_offset {
-                        continue;
-                    }
+                if other_size {
+                    super::note_chain_held_to_its_size();
+                } else if one_offset {
+                    continue;
+                } else {
                     super::note_open_chain_stationwise();
                 }
                 if let Some(slot) = between_planes.get_mut(index) {
