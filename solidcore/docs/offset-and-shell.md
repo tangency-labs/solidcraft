@@ -1537,6 +1537,23 @@ whole rim leaves the cavity closed, as in a rib the wall fills
 runs, where a face beyond P that does not stand on O comes nearer to P than the wall: the second
 inset does not know it and could leave less than the wall below it.
 
+**A hollow that closes before it reaches an opening** (`offset_executive/closed_short.rs`). The
+open face O is a disc on a plane P, and the face N round it is a sphere of radius R or a cone that
+narrows towards P. N's inset ends `R - t` from the ball's centre, or in a tip that lies
+`t / sin α` before the cone's own, α its semi-angle. Once that end lies on the body's side of P,
+the hollow has no point on O, but an offset that keeps N's loops still gave its inset a rim there
+and was refused. The event is decided from those two lengths, once the ordinary offset was refused
+(many such cones build without this, and stay as they are). The body is then completed past O with the rest of the ball or the cone, and its inset is the cavity: past
+P the completed body has no wall but N's own, whose inset ends below P. O stays whole, and the
+hollow is closed unless another opening reaches it. The check that every opening is open
+(`wall_room::opening_lost`) leaves out a face with this proof. The construction declines, and the
+shell stays refused, where N's inset only touches P (no wall is left in that point) and where the
+body reaches past P. So it stays where the inset lost the point it ends in (`wall_room::hollow_ends_at`):
+the wall of a hole across the body can part that end from the rest of the hollow. Flat faces round O need none of this: their insets are mated across it
+(`a_ball_opened_where_its_hollow_does_not_reach_is_shelled`,
+`a_cone_opened_past_the_tip_of_its_hollow_is_shelled`,
+`solidcore-ops/tests/shell_narrow_faces.rs`).
+
 **A strip beside an opening that its inset runs backwards** (`eliminated_strip::beside_opening`).
 A plane strip P has a reflex edge with an open face N2, which stays, and a convex edge with a face
 N1, which is inset. From some wall on, P' meets N2's plane past N1', and the cavity built from it
@@ -1665,6 +1682,16 @@ face it stands on is kept. A feature on an open face leaves the refusal as it wa
 Under a feature taken off, the wall may not come out thicker than asked (`thicker_under_a_cap`).
 That is measured to the faces that stay closed only: an open face is no outside of the wall
 (solidcraft#43217).
+
+**The parts of an opened flat end** (`offset/flat_ends.rs`, `Body::rest_of_flat_ends`). Two bars
+from one point that still overlap at their far ends each pass through the other's flat end, so each
+end is two flat faces on one plane that meet at two corners only. Opened at the large faces alone,
+the shell would keep the small ones, and the narrow strips between them, as a lid that touches the
+other walls at corners only. The query gives the faces that lie on the plane of an opened face,
+face the same way and touch it at corners only. It also says when no lid can be made: every closed
+face joined to them across edges stands on an opened face, flat or ruled, and rises over it by no
+more than the wall takes off the height of a level face there. Under such a face the wall holds
+nothing. The query changes no shell; a caller uses it to say which faces to open as well.
 
 **An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
 solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along
