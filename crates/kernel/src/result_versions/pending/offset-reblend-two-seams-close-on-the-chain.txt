@@ -1,0 +1,1 @@
+offset: a round or chamfer that Move or Offset Faces puts back on a chain that the seams of two faces cut close together is one face there, as Fillet and Chamfer make it (#39945)
