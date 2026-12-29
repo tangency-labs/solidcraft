@@ -7906,8 +7906,9 @@ fn blend_routes(
         // faces that run into one another smoothly, past an inside corner's hollow cylinder:
         // the round with that wall moved back, the part's material behind the two faces given
         // back ([`end_across_wall::blend_ending_across_wall`])
-        Err(refused @ Error::NoRoom)
-            if kind == Blend::Round
+        Err(refused)
+            if refused.is_no_room()
+                && kind == Blend::Round
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
