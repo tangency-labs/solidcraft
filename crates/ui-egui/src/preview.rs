@@ -1029,7 +1029,10 @@ impl PreviewState {
             self.refused = None;
             self.warning = None;
             self.hole_past_body = None;
-            self.wrap_past_face = false;
+            // Dropped, it is computed again when these inputs come back.
+            if std::mem::take(&mut self.wrap_past_face) {
+                self.shown_key = None;
+            }
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
             // picks it would describe the wrong rule, so the dialog falls back to the saved design.
@@ -3785,6 +3788,32 @@ mod tests {
             pv.apply(1, Ok(layered(7, true, 10.0)));
             assert!(seen.insert(pv.moving_layer().expect("a layer").key));
         }
+    }
+
+    /// Inputs A run past the face, B are being computed, and A come back before B's result: A is
+    /// computed again, and says it again.
+    #[test]
+    fn a_wrap_past_its_face_says_so_again_when_its_inputs_come_back() {
+        let built = || Built { wrap_past_face: true, ..pose() };
+        let mut preview = PreviewState::default();
+        preview.apply(1, Ok(built()));
+        assert!(preview.wrap_past_face);
+        let (pending, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((2, receiver));
+        preview.poll(2, None);
+        assert!(!preview.wrap_past_face, "it was said of other inputs");
+        preview.poll(1, None);
+        assert!(preview.running.is_some(), "B's result is still to come");
+        assert_ne!(preview.shown_key, Some(1), "A must be computed again");
+        pending.send(WorkerResult::settled(Ok(pose()))).unwrap();
+        preview.poll(1, None);
+        assert!(preview.running.is_none() && !preview.wrap_past_face);
+        assert_ne!(preview.shown_key, Some(1));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        preview.running = Some((1, receiver));
+        sender.send(WorkerResult::settled(Ok(built()))).unwrap();
+        preview.poll(1, None);
+        assert!(preview.wrap_past_face);
     }
 
     #[test]

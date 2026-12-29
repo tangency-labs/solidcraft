@@ -285,6 +285,54 @@ fn a_wrap_of_every_curve_follows_the_sketch() {
     assert_eq!(sketch(&s, "Marks").wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>(), now);
 }
 
+/// A curve of the sketch goes and another is drawn while a 3D line is joined to each wrapped curve: the
+/// joint to the one that went goes with it and the rebuild names it, and the other still holds. Listed
+/// curves changed by the command do the same, and its reply names the joint.
+#[test]
+fn a_joint_to_a_curve_that_went_goes_with_it() {
+    let joined = || {
+        let mut s = crate::session();
+        bar(&mut s);
+        flat(&mut s, |s| {
+            run(s, "sketch.line", json!({"points": [[0, 0], [2, 0]]}));
+            run(s, "sketch.line", json!({"points": [[0, 3], [2, 3]]}));
+        });
+        let r = run(&mut s, "sketch.wrap_to_face", json!({"source": "Flat", "face": [10, 0, 20]}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let mut joints = Vec::new();
+        for (z, wire) in [20, 23].into_iter().zip(wires(&r)) {
+            let line = run(&mut s, "sketch.line3d", json!({"points": [[15, 0, z], [30, 0, z]]}));
+            let start = format!("{}.start", line["curves"][0].as_str().unwrap());
+            let joint = run(&mut s, "sketch.constraint.coincident", json!({"a": start, "b": format!("{wire}.start")}));
+            joints.push(joint["constraint"].as_str().unwrap().to_string());
+        }
+        (s, r, joints)
+    };
+    let held = |s: &Session| sketch(s, "Marks").wire_constraints.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+    let lines = |s: &Session| sketch(s, "Flat").curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
+
+    let (mut s, _, joints) = joined();
+    assert_eq!(held(&s), joints);
+    run(&mut s, "sketch.finish", json!({}));
+    let first = lines(&s)[0].clone();
+    run(&mut s, "sketch.edit", json!({"sketch": "Flat"}));
+    run(&mut s, "sketch.delete", json!({"entities": [first]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 6], [2, 6]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(ToString::to_string)).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(held(&s), joints[1..]);
+    assert!(said(&s).contains(&format!("removed 1 constraint on geometry that is gone ({})", joints[0])), "{}", said(&s));
+
+    let (mut s, r, joints) = joined();
+    let second = lines(&s)[1].clone();
+    let p = json!({"source": "Flat", "face": [10, 0, 20], "link": r["link"], "curves": [second]});
+    let now = run(&mut s, "sketch.wrap_to_face", p);
+    assert_eq!(wires(&now), wires(&r)[1..]);
+    assert_eq!(now["dropped_constraints"], json!([joints[0]]), "{now}");
+    assert_eq!(held(&s), joints[1..]);
+}
+
 /// Construction curves are left out and named; a listed curve is wrapped alone.
 #[test]
 fn construction_is_left_out_and_listed_curves_are_taken_alone() {

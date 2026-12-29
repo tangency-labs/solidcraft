@@ -802,6 +802,9 @@ pub struct LinkMade {
     pub points: Vec<String>,
     /// The ids of the wires it made.
     pub wires: Vec<String>,
+    /// The constraints that went with the wires a changed link no longer makes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_constraints: Vec<String>,
 }
 
 /// What `sketch.intersection_curve`, `sketch.spun_profile` and `sketch.isoparametric_curve`

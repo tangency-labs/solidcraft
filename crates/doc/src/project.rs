@@ -4565,11 +4565,13 @@ pub(crate) fn refresh_sketch_links_with(
                     in_plane_motion(&seen, now, sketch_plane)
                 });
                 let read_into = |sk: &mut Sketch, r: &Resolved, warn: &mut Vec<String>, renew: bool| {
-                    let kept = sk.kept_wire_ids(&l.id, &r.source, r.wires.len());
-                    // Retain the arc's saved pick.
-                    if saved_arc.is_none() && !keep_numbered_pick {
-                        sk.set_link_source(&l.id, r.source.clone());
-                    }
+                    // The wires with the source they were read from, or neither. The arc's saved pick
+                    // is retained.
+                    let store = saved_arc.is_none() && !keep_numbered_pick;
+                    let gone = sk.reread_link_wires(&l.id, &r.source, store, &r.wires, &r.exact).unwrap_or_else(|e| {
+                        warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
+                        Vec::new()
+                    });
                     if on_numbered_piece && let Some(link) = sk.links.iter_mut().find(|link| link.id == l.id) {
                         link.numbered_piece = true;
                     }
@@ -4580,9 +4582,6 @@ pub(crate) fn refresh_sketch_links_with(
                     {
                         link.read_planes = unturned_planes(doc, sketch_id);
                     }
-                    if let Err(e) = sk.set_link_wires_as(&l.id, &r.wires, kept).and_then(|()| sk.set_link_wire_curves(&l.id, &r.exact)) {
-                        warn.push(format!("projected {}: {e}", l.source.describe_with(&|id| doc.feature_label(id))));
-                    }
                     let mut geom = saved_arc.clone().map_or_else(|| r.geom.clone(), |arc| vec![arc]);
                     if let Some(m) = &motion {
                         let back = m.inverse();
@@ -4592,13 +4591,18 @@ pub(crate) fn refresh_sketch_links_with(
                     let (geom, edge_names, pieces) = saved_spline_pieces(sk, &l.id, geom, &r.edge_names);
                     // Match a face by its saved model-edge names while retaining the occurrence
                     // motion and the exact list of constraints a rebuild removed.
-                    if renew {
+                    let update = if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
                     } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
                         sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                     } else {
                         sk.update_link_detail(&l.id, &geom)
-                    }
+                    };
+                    update.map(|mut update| {
+                        update.rebuilt |= !gone.is_empty();
+                        update.dropped.extend(gone);
+                        update
+                    })
                 };
                 // An attached face whose fresh outline cannot be matched to the link's (#9001's checks
                 // find its loops too changed to tell apart) is still the face its anchor finds.

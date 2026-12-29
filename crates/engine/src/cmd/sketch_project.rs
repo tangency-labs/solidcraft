@@ -1837,7 +1837,7 @@ pub(super) fn one_link_noting_cut(s: &mut Session, cmd: &str, kind: LinkKind, sr
         let (l, cut) = add_link_noting_cut(s, doc, id, sk, kind, src, None).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
         let (curves, points) = link_parts(sk, &l);
         let wires: Vec<String> = sk.link_wires(&l).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        Ok((LinkMade { link: l, curves, points, wires }, cut))
+        Ok((LinkMade { link: l, curves, points, wires, dropped_constraints: Vec::new() }, cut))
     })
 }
 
@@ -1904,9 +1904,8 @@ pub(super) fn relink<T>(
         if !r.geom.is_empty() {
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
-        let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        let kept = sk.kept_wire_ids(link, &r.source, r.wires.len());
-        sk.set_link_source(link, r.source);
+        // A 3D constraint on a curve that goes (a hole the old curve crossed is now missed) goes with it.
+        let dropped_constraints = sk.reread_link_wires(link, &r.source, true, &r.wires, &r.exact)?;
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             l.sketch_placements = sketch_placements;
             if let Some(names) = r.wrap_names {
@@ -1914,16 +1913,9 @@ pub(super) fn relink<T>(
             }
         }
         sk.set_link_lost(link, false);
-        sk.set_link_wires_as(link, &r.wires, kept)?;
-        sk.set_link_wire_curves(link, &r.exact)?;
         let wires: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        // Fewer pieces than before (a hole the old curve crossed is now missed): the 3D
-        // constraints on the pieces that went would name curves the sketch no longer has.
-        for gone in before.iter().filter(|w| !wires.contains(w)) {
-            sk.drop_wire_constraints_on(gone);
-        }
         let (curves, points) = link_parts(sk, link);
-        Ok((LinkMade { link: link.to_string(), curves, points, wires }, checked))
+        Ok((LinkMade { link: link.to_string(), curves, points, wires, dropped_constraints }, checked))
     })
 }
 

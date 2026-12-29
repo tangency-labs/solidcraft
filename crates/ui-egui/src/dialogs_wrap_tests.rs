@@ -395,7 +395,7 @@ fn a_click_on_the_bare_face_says_what_places_the_sketch() {
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 2);
     h.step(&json!({"click": {"world": [0, -10, 25]}})).unwrap();
-    h.frames(3);
+    settle(&mut h);
     let d = h.app.dialog.as_ref().unwrap();
     assert!(d.inputs[2].items.is_empty(), "{:?}", d.inputs[2].items);
     assert_eq!((d.pick_refused, d.error.as_ref()), (Some("ui.wrap_anchor_tip"), None));
