@@ -1131,6 +1131,8 @@ pub fn save(app: &mut SolveApp) {
     if app.disk_prompt {
         return;
     }
+    // A file that is writable again is saved to, with no question.
+    crate::open_elsewhere::recheck_shown(app);
     if app.session.path.is_none() {
         save_as(app);
     } else if app.session.read_only {
