@@ -18,6 +18,7 @@ use crate::{DocError, ModelBody, Result, name_lookup, naming};
 use cad_geom::flat_place::{EdgeGives, FlatPose, SideBy, along_up, height_of, looks_inward, on_side, upward};
 use cad_geom::helix::RoundSurface;
 use cad_values::{Plane, Vec3};
+use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Surface;
 use solidcraft_sketch::{CurveKind, Link, LinkKind, LinkSource, WireCurve, WrapSide};
 
@@ -403,7 +404,8 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
         let mut points: Vec<Vec3> = Vec::new();
         let mut exact = Vec::with_capacity(curves.len());
         for (curve, interval) in curves {
-            let drawn = crate::kernel::piece_points(&crate::kernel::PointPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
+            let drawn =
+                crate::kernel::piece_points(&crate::kernel::PointPiece::Spans(crate::kernel::curve_path(&curve, interval).map_err(DocError::from)?));
             points.extend(drawn.into_iter().skip(usize::from(!points.is_empty())));
             exact.push(WireCurve { curve, interval });
         }

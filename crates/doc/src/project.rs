@@ -3724,6 +3724,7 @@ pub fn resolve_face_indices(
         closed_control_spline: false,
         cut_at_edge: false,
         notes: Vec::new(),
+        wrap_names: None,
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());
