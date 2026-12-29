@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use super::CommandSpec;
-use crate::params::bad;
+use crate::params::{bad, vec3};
 use crate::schema::named_selection::{
     SelectionApplied, SelectionApplyParams, SelectionDeleteParams, SelectionDeleted, SelectionListParams, SelectionListResult, SelectionRenameParams,
     SelectionRenamed, SelectionSaveParams, SelectionSaved, SelectionUpdateParams,
@@ -202,10 +202,11 @@ fn with_references(s: &Session, items: Vec<Value>) -> Vec<Value> {
             };
             let Some(b) = it.get(body_key).and_then(Value::as_str).and_then(|b| state.body(b)) else { return it };
             let index = it.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
-            let name = match (kind, index) {
-                _ if b.body.is_mesh() || it.get("point").is_none() || it.get("name").is_some() => None,
-                ("face", Some(i)) => solidcraft_doc::naming::face_names(b).get(i).cloned(),
-                ("edge", Some(i)) => solidcraft_doc::naming::edge_names(b).get(i).cloned(),
+            let name = match (kind, index, it.get("point")) {
+                (_, _, None) => None,
+                _ if b.body.is_mesh() || it.get("name").is_some() => None,
+                ("face", Some(i), Some(p)) => vec3(p).and_then(|p| b.picked_face_name(i, p)),
+                ("edge", Some(i), Some(p)) => vec3(p).and_then(|p| b.picked_edge_name(i, p)),
                 _ => None,
             };
             if let Some(o) = it.as_object_mut() {
