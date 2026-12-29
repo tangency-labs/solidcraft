@@ -1767,7 +1767,7 @@ mod imp {
             let [x, y, z] = [at.x, at.y, at.z].map(crate::blend::trimmed_mm);
             KernelError::Failed(format!(
                 "the profile is too wide for the path at its corner at ({x}, {y}, {z}) mm: \
-                 cut there to meet the next stretch, nothing is left of this one. Try a narrower profile"
+                 the cut between the two stretches that meet there leaves nothing of one of them. Try a narrower profile"
             ))
         })
     }
