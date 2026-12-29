@@ -6806,7 +6806,8 @@ fn shell_with_rim_clearance(
             Ok(made) => return Ok(Ok(made)),
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e @ SolidError::FaceTrimsUnavailable { .. }) => refusal = last_refusal(refusal, e),
-            Err(e) if e.is_unported_or_cancelled() => {
+            // (nor may a later clearance that builds hide a defect, #35649 review)
+            Err(e) if e.is_unported_or_cancelled() || is_fault(&e) => {
                 refusal = faulted(refusal, e);
                 break;
             }
