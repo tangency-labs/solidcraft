@@ -688,7 +688,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 cb_depth: String,
                 cs_diameter: String,
                 cs_angle: String,
-                opts: HoleOpts,
+                opts: Box<HoleOpts>,
             },
             Primitive {
                 cmd: &'static str,
@@ -10893,7 +10893,7 @@ fn hole_defaults(s: &Session) -> Kind {
         cs_diameter: length_default(s, "10"),
         cs_angle: "90 deg".into(),
         // The far seat's sizes in the design's units, as the near seat's (#17908).
-        opts: HoleOpts { head: 1, far_diameter: length_default(s, "10"), far_depth: length_default(s, "3"), ..HoleOpts::default() },
+        opts: Box::new(HoleOpts { head: 1, far_diameter: length_default(s, "10"), far_depth: length_default(s, "3"), ..HoleOpts::default() }),
     }
 }
 

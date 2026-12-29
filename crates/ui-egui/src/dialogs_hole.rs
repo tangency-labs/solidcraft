@@ -702,11 +702,11 @@ mod tests {
             let pic = Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 200.0));
             let mut output = crate::fonts::test_context().run_ui(egui::RawInput::default(), |ui| paint(ui.painter(), pic, &section, &[]));
             output.textures_delta.clear();
-            let walls = output.shapes.iter().filter_map(|s| match &s.shape {
+            let mut walls = output.shapes.iter().filter_map(|s| match &s.shape {
                 Shape::Path(p) if !p.closed && p.points.len() == 6 && p.points[0].x > 40.0 => Some(p.points.clone()),
                 _ => None,
             });
-            walls.last().expect("the right wall")
+            walls.next_back().expect("the right wall")
         };
         let straight = wall("", "");
         assert_eq!((straight[0].x, straight[5].x), (straight[1].x, straight[4].x), "{straight:?}");
