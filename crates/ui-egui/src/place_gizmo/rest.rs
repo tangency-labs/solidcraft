@@ -28,11 +28,12 @@ const STEP_DEG: f64 = 5.0;
 /// and the width across it.
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let Kind::Plastic(Pl::Rest { round, diameter, width, length, .. }) = &d.kind else { return Vec::new() };
-    if *round {
-        circle(base, n, len(app, diameter) * 0.5)
-    } else {
-        rect(base, n, dir_at(n, angle(app, d, n)), len(app, length) * 0.5, len(app, width) * 0.5)
-    }
+    if *round { circle(base, n, len(app, diameter) * 0.5) } else { rect(base, n, along(app, d, n), len(app, length) * 0.5, len(app, width) * 0.5) }
+}
+
+/// The way the length of a rectangular pad runs, across the face.
+pub(super) fn along(app: &SolveApp, d: &Dialog, n: Vec3) -> Vec3 {
+    dir_at(n, angle(app, d, n))
 }
 
 /// Half the length of a rectangular pad; a round one has no ring.

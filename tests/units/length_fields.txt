@@ -724,10 +724,12 @@ plastic.boss .height LengthExpr
 plastic.boss .hole_depth LengthExpr
 plastic.boss .hole_diameter LengthExpr
 plastic.boss .position Point3
+plastic.boss .position.point Point3
 plastic.boss .rib_length LengthExpr
 plastic.boss .rib_offset LengthExpr
 plastic.boss .rib_thickness LengthExpr
 plastic.lip .face Point3
+plastic.lip .face.point Point3
 plastic.lip .gap LengthExpr
 plastic.lip .height LengthExpr
 plastic.lip .width LengthExpr
@@ -742,6 +744,7 @@ plastic.manage_rules .thickness_variation LengthExpr
 plastic.rest .height LengthExpr
 plastic.rest .length LengthExpr
 plastic.rest .position Point3
+plastic.rest .position.point Point3
 plastic.rest .thickness LengthExpr
 plastic.rest .width LengthExpr
 plastic.snap_fit .base_height LengthExpr
@@ -749,6 +752,7 @@ plastic.snap_fit .catch_depth LengthExpr
 plastic.snap_fit .catch_length LengthExpr
 plastic.snap_fit .length LengthExpr
 plastic.snap_fit .position Point3
+plastic.snap_fit .position.point Point3
 plastic.snap_fit .thickness LengthExpr
 plastic.snap_fit .width LengthExpr
 plugin.screen .point Point3
@@ -1453,6 +1457,7 @@ solid.hole .far.cb_diameter LengthExpr
 solid.hole .far.cs_diameter LengthExpr
 solid.hole .head_clearance LengthExpr
 solid.hole .head_gap LengthExpr
+solid.hole .position<HolePosition>.point Point3
 solid.hole .position<HolePosition>[] LengthExpr
 solid.hole .thread_depth LengthExpr
 solid.hole .to Point3
@@ -1461,6 +1466,7 @@ solid.hole .to.plane<Plane>.origin<PointExpr3>.x LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>[] LengthExpr
+solid.hole .to.point Point3
 solid.living_hinge .anchor PointExpr3
 solid.living_hinge .anchor<PointExpr3>.x LengthExpr
 solid.living_hinge .anchor<PointExpr3>.y LengthExpr

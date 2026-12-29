@@ -14,6 +14,35 @@ MODEL → CREATE lists the plastic enclosure features:
 Plastic Rules are in MANAGE → RULES. Rib and web in MODEL → CREATE complete the set. These features are checked against
 hand-computed geometry.
 
+## Sizes in the model
+
+While the window of a Boss, Lip / Groove, Rest or Snap Fit is open, for a new feature or in Edit
+Feature, its sizes have arrows in the model beside the one of its Height or Length. Pull one and the
+wall follows the pointer in round steps. Hold Ctrl (Cmd on a Mac) to pull freely, or Alt while
+**Alt / Option also frees manipulator arrows** (Preferences › Sketch) is on, as it is by default.
+
+| Feature | Arrows | What stays |
+|---|---|---|
+| Boss | Diameter at its side; with a hole, in a second colour, Hole Diameter at the hole's wall and Hole Depth at its bottom | The axis |
+| Rest | Round: Diameter at its side. Rectangular: Width at one side and, in a second colour, Length at the next | The centre |
+| Lip / Groove | Width, across the rim from the edge that **Rim Edge** chooses | That edge |
+| Snap Fit | Thickness at the back of the arm and Width at its side; in a second colour, Catch Depth at the point of the catch and Catch Length under it | The front of the arm, and its middle across |
+
+A diameter, a rest's sides and a snap fit's width grow to both sides: 1 mm outwards is 2 mm more. An
+empty **Hole Depth** goes down to the face. Its arrow stands there, and the field stays empty until
+you pull that arrow. A boss without a hole diameter has no arrows for a hole.
+
+The value shows beside the arrow, where you can type it too, and Esc during a pull puts it back. A
+pull stops where the feature could no longer be made, such as a lip as wide as its rim.
+
+A size that is a parameter's name keeps the name: the pull gives the parameter a new value once you
+click OK, as in the [Hole](features.md) window. A formula has no arrow. Draft, fillets, ribs, a
+rest's wall, Clearance and Base Height are typed.
+
+Seen from so far away that two grips would lie on each other, only one of them shows: the size whose
+box has the keyboard, or else Height or Length. A snap fit then leaves out Width and Catch Length.
+Zoom in and all are back.
+
 ## Lip / Groove
 
 A lip is a thin band raised along the rim of an open case. The groove is the matching band cut

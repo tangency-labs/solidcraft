@@ -22,10 +22,12 @@ use solidcraft_geom::Vec3Geom as _;
 
 use super::check::whole;
 use super::config::NameList;
+use super::hole::named_schema;
 use super::types::{
     AngleExpr, Direction3, FeatureCommon, LengthExpr, LipSideParam, LipTypeParam, NumberExpr, Point3, TouchingParam, feature_common,
     not_blank_pattern, present,
 };
+use crate::cmd::named_picks::{On, named_pick};
 
 /// The longest rule name, in bytes once trimmed, as `plastic.manage_rules` reads it.
 const MAX_RULE_NAME_BYTES: usize = 128;
@@ -298,24 +300,23 @@ pub struct RulesResult {
 // command does, with `FeatureResult`. The common keys (`name`, `body_name`, `body_names`,
 // `participants`) are `FeatureCommon`'s; `touching` is declared here because the features join.
 
-/// `v` as `params::vec3` reads it. With `direction`, it must also have a length, since the
-/// handlers make it a unit vector and refuse a zero one.
-fn vector(v: &Value, direction: bool) -> Option<Vec3> {
-    if direction { crate::params::direction3(v)?.normalized() } else { crate::params::vec3(v) }
+/// `v` as `params::direction3` reads it, with a length: the handlers make it a unit vector and
+/// refuse a zero one.
+fn vector(v: &Value) -> Option<Vec3> {
+    crate::params::direction3(v)?.normalized()
 }
 
-/// A point or direction key of the plastic features: read as [`vector`] reads it, refused with
-/// the handler's whole message, published as a [`Point3`] or, with `direction`, a [`Direction3`],
-/// with the key's own description.
-macro_rules! plastic_vector {
-    ($(#[$doc:meta])* $name:ident, direction: $direction:literal, $message:literal, $description:literal) => {
+/// A direction key of the plastic features: read as [`vector`] reads it, refused with the
+/// handler's whole message, published as a [`Direction3`] with the key's own description.
+macro_rules! plastic_direction {
+    ($(#[$doc:meta])* $name:ident, $message:literal, $description:literal) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq)]
         pub struct $name(pub Vec3);
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-                vector(&Value::deserialize(d)?, $direction).map($name).ok_or_else(|| D::Error::custom(whole($message)))
+                vector(&Value::deserialize(d)?).map($name).ok_or_else(|| D::Error::custom(whole($message)))
             }
         }
 
@@ -327,7 +328,7 @@ macro_rules! plastic_vector {
                 true
             }
             fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-                let mut schema = if $direction { generator.subschema_for::<Direction3>() } else { generator.subschema_for::<Point3>() };
+                let mut schema = generator.subschema_for::<Direction3>();
                 schema.insert("description".into(), $description.into());
                 schema
             }
@@ -335,38 +336,73 @@ macro_rules! plastic_vector {
     };
 }
 
-plastic_vector!(
+/// The place of a plastic feature on a face: a point, or a place on a named face, as
+/// [`named_pick`] reads it. Kept as given, for the handler, and refused with its whole message.
+macro_rules! plastic_place {
+    ($(#[$doc:meta])* $name:ident, $key:literal, $message:literal, $description:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq)]
+        pub struct $name(pub Value);
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let v = Value::deserialize(d)?;
+                match named_pick(&v) {
+                    Some(Ok(pick)) if pick.on == On::Face => Ok($name(v)),
+                    Some(Err(why)) => Err(D::Error::custom(whole(format!("`{}`: {why}", $key)))),
+                    None if crate::params::vec3(&v).is_some() => Ok($name(v)),
+                    _ => Err(D::Error::custom(whole($message))),
+                }
+            }
+        }
+
+        impl JsonSchema for $name {
+            fn schema_name() -> Cow<'static, str> {
+                stringify!($name).into()
+            }
+            fn inline_schema() -> bool {
+                true
+            }
+            fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+                let (point, named) = (generator.subschema_for::<Point3>(), named_schema(generator, "face"));
+                json_schema!({
+                    "anyOf": [point, named],
+                    "description": concat!($description, " A place picked before a change of the design that moved its face goes by the face's name, {\"point\", \"face\", \"body\"}: the feature stands straight across from it on the face as it is now.")
+                })
+            }
+        }
+    };
+}
+
+plastic_place!(
     /// Boss, Snap Fit and Rest's `position`.
     FacePosition,
-    direction: false,
+    "position",
     "`position` must be a point [x, y, z] on a face",
     "A point in mm on the face the feature stands on: [x, y, z] or {\"x\", \"y\", \"z\"}."
 );
-plastic_vector!(
+plastic_direction!(
     /// Boss, Snap Fit and Rest's `direction`.
     FaceDirection,
-    direction: true,
     "`direction` must be a non-zero [x, y, z]",
     "The direction the feature stands out of the face, not zero. Default: square out of the face at `position`, which must then be planar."
 );
-plastic_vector!(
+plastic_place!(
     /// Lip's `face`.
     RimFace,
-    direction: false,
+    "face",
     "`face` must be a point [x, y, z] on the rim face",
     "A point in mm on the planar rim face of a shelled body, round its opening: [x, y, z] or {\"x\", \"y\", \"z\"}."
 );
-plastic_vector!(
+plastic_direction!(
     /// Snap Fit's `hook`.
     HookDirection,
-    direction: true,
     "`hook` must be the catch's direction [x, y, z]",
     "The direction the catch sticks out of the arm: across `direction`, not zero."
 );
-plastic_vector!(
+plastic_direction!(
     /// Rest's `along`.
     AlongDirection,
-    direction: true,
     "`along` must be a direction across the face",
     "The direction of a rectangular rest's `length`: across `direction`, not zero."
 );

@@ -4,6 +4,7 @@ use serde_json::json;
 use super::*;
 use crate::Services;
 use crate::dialogs::{apply_commands, face_sel, face_sel_on, for_feature as edit_dialog};
+use crate::scenario::Harness;
 
 fn app_with(cmds: &[(&str, Value)]) -> SolveApp {
     let mut s = solidcraft_engine_app::session();
@@ -363,4 +364,92 @@ fn optional_field_hints_have_messages() {
     for hint in ["no hole", "to the face", "from the rule", "none", "at the face", "solid"] {
         assert_ne!(ja.label(hint), hint, "`{hint}` has a Japanese message");
     }
+}
+
+/// The Lip window on the rim of an open box of 80 × 50 × 30 with walls of 2 mm, seen from near: 1
+/// wide and 2 high, from the edge `outside` says.
+fn lip_on_a_rim(outside: bool) -> Harness {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 80, "width": 50, "height": 30})).unwrap();
+    h.app.run("solid.shell", json!({"faces": [[40, 25, 30]], "thickness": 2})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    near_the_rim(&mut h);
+    h.step(&json!({"start": "plastic.lip"})).unwrap();
+    h.step(&json!({"click": {"world": [RIM.x, RIM.y, RIM.z]}})).unwrap();
+    h.settle();
+    let d = h.app.dialog.as_mut().expect("the Lip window");
+    assert!(matches!(d.inputs[0].items.first(), Some(Sel::Face { point, .. }) if point.dist(RIM) < 0.2), "{:?}", d.inputs[0].items);
+    let Kind::Plastic(Pl::Lip { width, height, outside: from, .. }) = &mut d.kind else { panic!("a Lip window") };
+    (*width, *height, *from) = ("1 mm".into(), "2 mm".into(), outside);
+    h.settle();
+    h
+}
+
+/// On the middle of the rim along Y at x = 1.
+const RIM: Vec3 = Vec3::new(1.0, 25.0, 30.0);
+
+fn near_the_rim(h: &mut Harness) {
+    h.call("ui.camera", json!({"target": [RIM.x, RIM.y, RIM.z], "distance": 14}));
+    h.settle();
+}
+
+/// The width of a lip is pulled across the rim (#41267) from the edge Rim Edge says, no further
+/// than the other edge. Its height stays; a groove's width leaves its empty Clearance empty.
+#[test]
+fn pulling_the_width_of_a_lip_starts_at_the_edge_chosen() {
+    use crate::test_support::sizes::{self, edit, expect_volume, ok};
+    // The box less its inside; a band beside the inner or the outer edge of the rim.
+    let shell = 80.0 * 50.0 * 30.0 - 76.0 * 46.0 * 28.0;
+    let frame = |x: f64, w: f64| (x + 2.0 * w) * (x - 30.0 + 2.0 * w) - x * (x - 30.0);
+    let band = |outside: bool, w: f64| if outside { frame(80.0 - 2.0 * w, w) } else { frame(76.0, w) };
+    for outside in [false, true] {
+        // From the inner edge the wall goes out, towards -X.
+        let into = Vec3::new(if outside { 1.0 } else { -1.0 }, 0.0, 0.0);
+        let mut h = lip_on_a_rim(outside);
+        assert_eq!(sizes::shown(&mut h), ["width"]);
+        sizes::pull_and_escape(&mut h, "width", RIM, into * 0.5);
+        sizes::pull(&mut h, "width", RIM, into * 0.5);
+        assert_eq!(sizes::text(&h, "width"), "1.5 mm", "outside: {outside}");
+        let height =
+            |h: &Harness| h.app.dialog.as_ref().and_then(|d| if let Kind::Plastic(pl) = &d.kind { pl.height().map(str::to_owned) } else { None });
+        assert_eq!(height(&h).as_deref(), Some("2 mm"));
+        ok(&mut h);
+        expect_volume(&mut h, shell + 2.0 * band(outside, 1.5));
+        // The rim is read as it was under the lip.
+        edit(&mut h);
+        near_the_rim(&mut h);
+        sizes::pull_and_escape(&mut h, "width", RIM, into * -0.5);
+        sizes::pull(&mut h, "width", RIM, into * -0.5);
+        assert_eq!(sizes::text(&h, "width"), "1 mm", "outside: {outside}");
+        ok(&mut h);
+        expect_volume(&mut h, shell + 2.0 * band(outside, 1.0));
+        h.app.run("edit.undo", json!({})).unwrap();
+        expect_volume(&mut h, shell + 2.0 * band(outside, 1.5));
+        h.app.run("edit.undo", json!({})).unwrap();
+        expect_volume(&mut h, shell);
+
+        let mut h = lip_on_a_rim(outside);
+        sizes::pull(&mut h, "width", RIM, into * 3.0);
+        let wide: f64 = sizes::text(&h, "width").trim_end_matches(" mm").parse().unwrap();
+        assert!(wide > 1.5 && wide < 2.0, "inside the rim: {wide}");
+        assert_eq!(h.app.preview.error, None);
+    }
+
+    let mut h = lip_on_a_rim(false);
+    let Some(Kind::Plastic(Pl::Lip { groove, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a Lip window") };
+    *groove = true;
+    h.settle();
+    sizes::pull(&mut h, "width", RIM, Vec3::new(-0.5, 0.0, 0.0));
+    assert!(
+        matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Plastic(Pl::Lip { gap, width, .. }) if gap.is_empty() && sizes::short(width) == "1.5 mm")
+    );
+}
+
+/// The arrows of the width and the height are in reach in a large and in a small window.
+#[test]
+fn both_arrows_of_a_lip_are_in_reach_in_a_small_window() {
+    use crate::test_support::sizes;
+    let mut h = lip_on_a_rim(false);
+    sizes::expect_in_reach(&mut h, &["width"], |h| sizes::pull_and_escape(h, "width", RIM, Vec3::new(-0.5, 0.0, 0.0)));
 }

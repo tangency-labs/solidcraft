@@ -31,9 +31,10 @@ use cad_geom::det::DetMath;
 mod boss;
 mod emboss;
 pub(crate) mod frame_anchor;
-mod hole;
+pub(crate) mod hole;
 mod look;
-mod primitive;
+pub(crate) mod plastic_sizes;
+pub(crate) mod primitive;
 mod rest;
 mod snap_fit;
 

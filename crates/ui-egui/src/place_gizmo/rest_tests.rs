@@ -8,7 +8,10 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
 
+use crate::dialogs::Kind;
+use crate::dialogs_plastic::Pl;
 use crate::scenario::Harness;
+use crate::test_support::sizes::{self, edit, expect_volume, ok};
 
 /// An 80 × 50 × 10 plate seen from the top, with the handles on.
 fn plate() -> Harness {
@@ -206,4 +209,100 @@ fn with_the_preference_off_a_rest_is_placed_by_its_click_alone() {
     assert!(h.at(&json!({"handle": "rest:position"})).is_err(), "no marker is published");
     assert!(h.at(&json!({"handle": "rest:rotate"})).is_err(), "no grip is published");
     assert!(position(&h).dist(Vec3::new(15.0, 12.0, 10.0)) < 0.5, "placed where clicked: {:?}", position(&h));
+}
+
+/// The middle of [`plate`]'s top.
+const MIDDLE: Vec3 = Vec3::new(40.0, 25.0, 10.0);
+
+const PLATE: f64 = 80.0 * 50.0 * 10.0;
+
+/// The Rest window on the middle of the plate seen from the home view: 5 mm high, round, or
+/// rectangular with the sizes of the issue's example.
+fn standing(rectangle: bool) -> Harness {
+    let mut h = plate();
+    h.app.preferences.placement_handles = false;
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.call("ui.camera", json!({"target": [40, 25, 12], "distance": 90}));
+    h.settle();
+    h.step(&json!({"start": "plastic.rest"})).unwrap();
+    h.step(&json!({"click": {"world": [40, 25, 10]}})).unwrap();
+    h.settle();
+    assert!(position(&h).dist(MIDDLE) < 0.3, "in the middle of the plate: {:?}", position(&h));
+    let Some(Kind::Plastic(Pl::Rest { round, height, width, length, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+        panic!("a Rest window")
+    };
+    (*round, *height, *width, *length) = (!rectangle, "5 mm".into(), "10 mm".into(), "20 mm".into());
+    h.settle();
+    h
+}
+
+/// The ways the width's and the length's side of the open rectangular rest go.
+fn sides(h: &Harness) -> [Vec3; 2] {
+    let along = super::along(&h.app, h.app.dialog.as_ref().expect("a Rest window"), Vec3::Z);
+    [Vec3::Z.cross(along), along]
+}
+
+/// The side of the width 2 mm outwards is 4 mm of it (#41267): the rest stays centred and its
+/// length as it is, and the other way round; in a new rest and in Edit Feature.
+#[test]
+fn pulling_a_side_of_a_rest_changes_its_width_or_its_length_about_its_centre() {
+    let texts = |h: &Harness| ["width", "length"].map(|key| sizes::text(h, key));
+    let mut new = standing(true);
+    let mut old = standing(true);
+    ok(&mut old);
+    expect_volume(&mut old, PLATE + 1000.0);
+    edit(&mut old);
+    for (h, before) in [(&mut new, 0.0), (&mut old, 1000.0)] {
+        assert_eq!(sizes::shown(h), ["length", "width"]);
+        let [across, along] = sides(h);
+        sizes::pull_and_escape(h, "width", MIDDLE, across * 2.0);
+        sizes::pull_and_escape(h, "length", MIDDLE, along * 2.0);
+        sizes::pull(h, "width", MIDDLE, across * 2.0);
+        assert_eq!(texts(h), ["14 mm", "20 mm"]);
+        ok(h);
+        expect_volume(h, PLATE + 1400.0);
+        h.app.run("edit.undo", json!({})).unwrap();
+        expect_volume(h, PLATE + before);
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.settle();
+        let FeatureKind::Rest { position, .. } = &h.app.session.doc.features.last().expect("a rest").kind else { panic!("a rest") };
+        assert!(position.0.dist(MIDDLE) < 0.3, "still in the middle: {position:?}");
+        edit(h);
+        let [_, along] = sides(h);
+        sizes::pull(h, "length", MIDDLE, along * -2.5);
+        assert_eq!(texts(h), ["14 mm", "15 mm"]);
+        ok(h);
+        expect_volume(h, PLATE + 1050.0);
+    }
+}
+
+/// A round rest has its diameter pulled, and a hollow one no further than its walls have room.
+#[test]
+fn pulling_the_side_of_a_round_rest_stops_at_its_walls() {
+    let mut h = standing(false);
+    assert_eq!(sizes::shown(&mut h), ["diameter"]);
+    let right = h.app.cam.basis().0;
+    sizes::pull_and_escape(&mut h, "diameter", MIDDLE, right * 2.0);
+    sizes::pull(&mut h, "diameter", MIDDLE, right * 2.0);
+    assert_eq!(sizes::text(&h, "diameter"), "14 mm");
+    let Some(Kind::Plastic(Pl::Rest { thickness, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a Rest window") };
+    *thickness = "2 mm".into();
+    h.settle();
+    sizes::pull(&mut h, "diameter", MIDDLE, right * -7.0);
+    let wide: f64 = sizes::text(&h, "diameter").trim_end_matches(" mm").parse().unwrap();
+    assert!(wide > 4.0 && wide <= 5.0, "just wider than two walls: {wide}");
+    ok(&mut h);
+    let hollow = wide - 4.0;
+    expect_volume(&mut h, PLATE + 1.25 * std::f64::consts::PI * (wide * wide - hollow * hollow));
+}
+
+/// Both sides and the Height are in reach in a large and in a small window.
+#[test]
+fn every_arrow_of_a_rest_is_in_reach_in_a_small_window() {
+    let mut h = standing(true);
+    let [across, along] = sides(&h);
+    sizes::expect_in_reach(&mut h, &["width", "length"], |h| {
+        sizes::pull_and_escape(h, "width", MIDDLE, across);
+        sizes::pull_and_escape(h, "length", MIDDLE, along);
+    });
 }

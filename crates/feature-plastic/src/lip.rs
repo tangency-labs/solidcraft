@@ -4,6 +4,7 @@
 //! boolean union can't join: their faces would coincide).
 
 use cad_geom::det::DetMath;
+use cad_geom::plastic_walls::Rim;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::affine::loop_crosses_itself;
@@ -339,6 +340,21 @@ pub fn rim_band(body: &Body, at: Vec3, width: f64, free: f64, outside: bool) -> 
         let away = profile(&offset_loop(&p, n, -free, tol)?, &plane)?;
         let (outer, inner) = if outside { (away, into) } else { (into, away) };
         Ok((plane, Region2 { outer: outer.ccw(), holes: vec![inner.ccw().reversed()] }))
+    })
+}
+
+/// The two edges of the planar rim at `at`, the one [`rim_band`] and [`raise_band`] measure their
+/// width from first: the outer one (`outside`) or the inner one.
+pub fn rim(body: &Body, at: Vec3, outside: bool) -> Result<Rim> {
+    body.require_brep("a rim")?;
+    let (fi, n) = face_at(body, at)?;
+    guard("rim", || {
+        let (outer, inner) = body_rim_loops(body, fi, n)?;
+        let plane = Plane::from_normal(at, n).ok_or_else(|| fail("rim plane"))?;
+        let edge = |lp: &[(u32, bool)]| profile(&pieces(&body_edges(body, lp)?, n)?, &plane);
+        let (outer, inner) = (edge(&outer)?, edge(&inner)?);
+        let (edge, other) = if outside { (outer, inner) } else { (inner, outer) };
+        Ok(Rim { plane, edge, other })
     })
 }
 

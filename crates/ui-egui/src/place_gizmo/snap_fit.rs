@@ -24,7 +24,7 @@ pub(super) static SPEC: Spec = Spec {
 
 /// The catch's direction across the face, as the combo shows it; on Edit Feature, a catch the
 /// combo does not list (none chosen) is the feature's own, which OK keeps.
-fn catch(d: &Dialog, n: Vec3) -> Option<Vec3> {
+pub(super) fn catch(d: &Dialog, n: Vec3) -> Option<Vec3> {
     let Kind::Plastic(Pl::SnapFit { hook, .. }) = &d.kind else { return None };
     hook_dirs(n).get(*hook).map(|h| h.1).or_else(|| d.extra.get("hook").and_then(crate::dialogs::vec3_of))
 }

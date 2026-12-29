@@ -265,6 +265,29 @@ stops at neither. **Extrude arrow stops at faces** (Preferences › Tools, on by
 the face stops off; the arrow then moves in round steps only, as before. The distance stays a number; to follow the face when the model changes, use
 **To Object** or **Through All**.
 
+While the window of a **Box**, **Cylinder**, **Sphere**, **Torus**, **Cone**, **Wedge** or **Coil**
+is open, for a new shape or in Edit Feature, an arrow stands on each wall a size moves. Pull it and
+the wall follows the pointer in the same round steps. Hold Ctrl (Cmd on a Mac) to pull freely, or
+Alt while **Alt / Option also frees manipulator arrows** (Preferences › Sketch) is on, as it is by
+default.
+
+| Shape | Arrows | What stays |
+| --- | --- | --- |
+| Box | Length, Width, Height | The corner, or the center when that places the box |
+| Cylinder | Diameter or Radius, Height | The axis and the bottom |
+| Sphere | Diameter or Radius | The center |
+| Cone | Both diameters or radii, Height | The axis and the bottom |
+| Torus | Major radius, Minor radius | The center |
+| Wedge | Length, Width, Height, and the four sides of the small face | The corner |
+| Coil | Diameter, and Pitch or Height, as **Size by** says | The axis, the start and the revolutions |
+
+A coil sized by height and pitch keeps its pitch and changes its revolutions. A coil with a sketch
+profile has only the arrow for its pitch or height. Revolutions and Section size are typed.
+
+The value shows beside the arrow, where you can type it too, and Esc during a pull puts it back. A
+size that holds a parameter's name or a formula has no arrow, so a pull never replaces it. An arrow
+that would lie on another one stands a little further out.
+
 A positive extrude taper slopes the side walls outward, so the profile grows along the
 extrusion direction and the far end is larger; a negative taper slopes them inward, making
 the far end smaller. For example, a 10 × 10 mm square extruded 10 mm with `taper: "5 deg"`
@@ -405,6 +428,28 @@ Type a distance in either place and the hole moves so its centre is that far fro
 measured in the face's plane. Moving the hole measures the distances again. The hole keeps its
 distances when the part changes: it follows its edges, and the distances are parameters like its
 diameter.
+
+While the **Hole** window is open, for a new hole or in Edit Feature, its sizes have handles in the
+model beside the arrow of its depth. Pull one and the wall follows the pointer in round steps. Hold
+Ctrl (Cmd on a Mac) to pull freely, or Alt while **Alt / Option also frees manipulator arrows**
+(Preferences › Sketch) is on, as it is by default.
+
+| Hole Type | Handles | What stays |
+| --- | --- | --- |
+| Simple | Diameter, Depth | The centre |
+| Counterbore | Also its diameter, at its edge, and its depth, at its floor, in a second colour | The hole |
+| Countersink | Also its diameter, at its edge, and its angle, on an arc between the two sides, in a second colour | The hole; the angle also keeps the diameter |
+
+A pull stops where the hole could no longer be made: a counterbore stays wider than its hole and
+above its bottom. The diameter of a tapped hole or a clearance hole comes from its list and has no
+arrow. With several holes the handles are at the first one, and a pull changes them all.
+
+A size that is a parameter's name keeps the name: the pull gives the parameter a new value, with
+everything else that reads it, once you click OK. The field shows both until then, such as
+`bore = 10 mm`. A formula has no handle, so a pull never replaces it.
+
+Seen from so far away that two grips would lie on each other, only the size whose box has the
+keyboard shows its grip, or else Diameter and Depth. Zoom in and all are back.
 
 A **Cylinder** placed on a planar face takes reference edges the same way. Select the face, then
 start **Cylinder**: it stands where you clicked, and the window has **Reference 1** and

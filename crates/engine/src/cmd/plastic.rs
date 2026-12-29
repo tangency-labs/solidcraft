@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BOSS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "position: [x,y,z] on a face; direction? (default: out of the face); diameter, height; hole_diameter?, hole_depth? (default: to the face); \
+            "position: [x,y,z] on a face, or {point: [x,y,z], face: name, body: name}, a place picked on a named face before a change that moved it; direction? (default: out of the face); diameter, height; hole_diameter?, hole_depth? (default: to the face); \
              draft? (angle), fillet? (root radius); ribs? (count), rib_thickness?, rib_length? (out from the wall), rib_offset? (below the top); body?",
             feature_common_doc!(),
         )),
@@ -45,7 +45,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "face: [x,y,z] on the rim face of a shelled body; width, height; type?: lip|groove; gap? (groove clearance); side?: inside|outside (which rim edge); body?",
+            "face: [x,y,z] on the rim face of a shelled body, or {point: [x,y,z], face: name, body: name}, a place picked on that face before a change that moved it; width, height; type?: lip|groove; gap? (groove clearance); side?: inside|outside (which rim edge); body?",
             feature_common_doc!(),
         )),
     CommandSpec::new("plastic.snap_fit", "Snap Fit", crate::checked!("plastic.snap_fit", snap_fit)).begins_edit()
@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SNAP_FIT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "position: [x,y,z] on a face; direction? (default: out of the face); hook: [x,y,z] (the catch's direction); length, thickness, width, catch_depth, catch_length; \
+            "position: [x,y,z] on a face, or {point: [x,y,z], face: name, body: name}, a place picked on a named face before a change that moved it; direction? (default: out of the face); hook: [x,y,z] (the catch's direction); length, thickness, width, catch_depth, catch_length; \
              base_height? (extends the base below the face); new_body?: bool (make a separate body instead of joining); body?",
             feature_common_doc!(),
         )),
