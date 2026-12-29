@@ -889,8 +889,16 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 if ui_kit::checkbox_row(ui, "canvas_follow_frame", tr!("browser.canvas_follow_frame"), false) {
                     follow = Some(true);
                 }
-                let (mut x, mut y, mut w, mut h, mut ang, mut op, mut flip) =
-                    (c.center.x, c.center.y, c.width, c.height(), c.angle.to_degrees(), c.opacity, c.flip);
+                let displayed = app.session.displayed_canvas(&c);
+                let (mut x, mut y, mut w, mut h, mut ang, mut op, mut flip) = (
+                    displayed.center.x,
+                    displayed.center.y,
+                    displayed.width,
+                    displayed.height(),
+                    displayed.angle.to_degrees(),
+                    displayed.opacity,
+                    displayed.flip,
+                );
                 let mut changed = false;
                 let mut height_changed = false;
                 let mut reset_height = false;
@@ -905,7 +913,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                             changed = true;
                             height_changed = true;
                         }
-                        if c.height.is_some() && ui_kit::button(ui, solidcraft_ui_text::tr_label("Reset"), ui_kit::Button::Small).clicked() {
+                        if displayed.height.is_some() && ui_kit::button(ui, solidcraft_ui_text::tr_label("Reset"), ui_kit::Button::Small).clicked() {
                             changed = true;
                             reset_height = true;
                         }
@@ -922,7 +930,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     let mut p = json!({ "canvas": name, "center": [x, y], "width": w.clamp(0.01, 1e6), "angle": ang, "opacity": op, "flip": flip });
                     if reset_height {
                         p["height"] = Value::Null;
-                    } else if height_changed || c.height.is_some() {
+                    } else if height_changed || (c.height.is_some() && displayed.height == c.height) {
                         p["height"] = json!(h.clamp(0.01, 1e6));
                     }
                     edit = Some(p);
@@ -1058,7 +1066,8 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, screen: Pos2) -> bool {
             .into_iter()
             .any(|point| proj.to_screen(plane.to_world(Vec2::new(point[0], point[1]))).is_some_and(|p| (p - screen).length_sq() <= 144.0))
     } else if !panel.trace {
-        grip_at(c, &plane, proj, screen).is_some()
+        let shown = app.session.displayed_canvas(c);
+        grip_at(&shown, &plane, proj, screen).is_some()
     } else {
         false
     }
@@ -1115,7 +1124,8 @@ pub(crate) fn cursor(app: &SolveApp, proj: &Proj, screen: Pos2) -> Option<egui::
     let c = doc.canvases.iter().find(|c| c.id == panel.canvas)?;
     let (vals, _) = doc.param_values();
     let plane = doc.canvas_plane(&vals, c, &app.session.model.state()).ok()?;
-    (grip_at(c, &plane, proj, screen)? == crate::browser::CanvasGripKind::Move).then_some(egui::CursorIcon::Move)
+    let shown = app.session.displayed_canvas(c);
+    (grip_at(&shown, &plane, proj, screen)? == crate::browser::CanvasGripKind::Move).then_some(egui::CursorIcon::Move)
 }
 
 /// Esc while an Edit Canvas grip is held puts the canvas back as it was before the press and
@@ -1161,7 +1171,9 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
         return owned;
     }
     let doc = &app.session.doc;
-    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas).cloned() else { return false };
+    let Some(c) = doc.canvases.iter().find(|c| c.id == panel.canvas).map(|c| app.session.displayed_canvas(c).into_owned()) else {
+        return false;
+    };
     let (vals, _) = doc.param_values();
     let Ok(plane) = doc.canvas_plane(&vals, &c, &app.session.model.state()) else { return false };
     let Some(screen) = screen else { return panel.dragging.is_some() || panel.edit_drag.is_some() };
@@ -1641,7 +1653,8 @@ fn canvas_point(app: &SolveApp, c: &Canvas, proj: &Proj, screen: Pos2, trace: bo
         Some(found) => found,
         None => {
             let plane = doc.canvas_plane(&vals, c, &state).ok()?;
-            (plane, c.corners())
+            let shown = if trace { std::borrow::Cow::Borrowed(c) } else { app.session.displayed_canvas(c) };
+            (plane, shown.corners())
         }
     };
     let (origin, direction) = proj.ray(screen);
@@ -1864,7 +1877,8 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
         if c.locked || c.anchor.is_some() {
             return;
         }
-        let screens = c.corners().map(|point| proj.to_screen(plane.to_world(point)));
+        let shown = app.session.displayed_canvas(c);
+        let screens = shown.corners().map(|point| proj.to_screen(plane.to_world(point)));
         if let [Some(bl), Some(br), Some(tr), Some(tl)] = screens {
             let outline = Stroke::new(1.5, t.sel_edge);
             painter.line_segment([bl, br], outline);
@@ -1875,7 +1889,7 @@ pub(crate) fn paint_marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) 
                 painter.rect_filled(egui::Rect::from_center_size(point, vec2(9.0, 9.0)), 1.0, t.manipulator);
             }
         }
-        for (kind, point) in edit_handles(c, &plane, proj) {
+        for (kind, point) in edit_handles(&shown, &plane, proj) {
             match kind {
                 CanvasGripKind::Move => {
                     painter.circle_stroke(point, 8.0, Stroke::new(2.0, t.manipulator));
@@ -4117,5 +4131,41 @@ mod tests {
         assert_eq!(panel.tolerance, 100.0);
         super::step_tolerance(&mut panel, -10000.0);
         assert_eq!(panel.tolerance, 0.0);
+    }
+
+    #[test]
+    fn edit_canvas_and_calibrate_follow_a_transient_replacement_aspect() {
+        let mut h = crate::scenario::Harness::new();
+        let make_png = |w: u32, h: u32| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(w, h, image::Rgba([40, 120, 200, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            crate::scenario::image_file(png.get_ref())
+        };
+        let wide = make_png(40, 20);
+        let tall = make_png(20, 40);
+        // Saved canvas: 40 mm wide x 20 mm high (y in [-10, 10]).
+        let id = ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": wide, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
+        // Transient replacement with `preserve_dimensions: false`: 40 mm wide x 80 mm high (y in [-40, 40]).
+        h.app.run("canvas.replace_image", json!({"canvas": id, "path": tall, "preserve_dimensions": false, "transient": true})).unwrap();
+
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        h.app.run("view.apply", json!({"camera": {"eye": [0, 0, 250], "target": [0, 0, 0], "up": [0, 1, 0]}})).unwrap();
+        let proj = crate::viewport::projection(&h.app, rect);
+        let (vals, _) = h.app.session.doc.param_values();
+        let plane = h.app.session.doc.canvas_plane(&vals, &h.app.session.doc.canvases[0], &h.app.session.model.state()).unwrap();
+        // Point (0, 30) lies inside the displayed 40x80 picture but well outside the saved 40x20 bounds.
+        let screen_upper = proj.to_screen(plane.to_world(super::Vec2::new(0.0, 30.0))).unwrap();
+        let screen_corner = proj.to_screen(plane.to_world(super::Vec2::new(20.0, 40.0))).unwrap();
+
+        // Edit Canvas owns both the upper body of the taller picture and its displayed corner grip.
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, false));
+        assert!(super::owns_pointer(&h.app, &proj, screen_upper), "Edit Canvas must grab the taller displayed picture");
+        assert!(super::owns_pointer(&h.app, &proj, screen_corner), "Edit Canvas corner grip must sit on the taller displayed corner");
+
+        // Calibrate accepts a click on the taller displayed picture outside the saved height.
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, true));
+        assert!(super::click(&mut h.app, &proj, screen_upper, false, false), "Calibrate must accept clicks on the taller displayed picture");
+        let picked = h.app.tree.canvas_panel.as_ref().unwrap().a;
+        assert!((picked[1] - 30.0).abs() < 1e-2, "picked y={}", picked[1]);
     }
 }

@@ -69,18 +69,19 @@ fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
     }
 }
 
-/// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
-fn pixels(c: &Canvas) -> Option<Decoded> {
+/// `c`'s active picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a
+/// side, honouring any transient runtime override (`canvas.replace_image` with `transient: true`).
+fn pixels_for(id: ObjectId, data: &Blob, orientation: u8) -> Option<Decoded> {
     PIXELS.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(cached) = m.get(&c.id)
-            && std::ptr::eq(cached.data.as_bytes(), c.bytes())
-            && cached.orientation == c.orientation
+        if let Some(cached) = m.get(&id)
+            && std::ptr::eq(cached.data.as_bytes(), data.as_bytes())
+            && cached.orientation == orientation
         {
             return cached.decoded.clone();
         }
-        let d = decode_reference(c.bytes()).map(|mut i| {
-            solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
+        let d = decode_reference(data.as_bytes()).map(|mut i| {
+            solidcraft_engine::render::image_orientation::turn(&mut i, orientation);
             let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
             let rgba = i.to_rgba8();
             let v = VERSION.with(|v| {
@@ -89,9 +90,21 @@ fn pixels(c: &Canvas) -> Option<Decoded> {
             });
             (v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
         });
-        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone() });
+        m.insert(id, Cached { data: data.clone(), orientation, decoded: d.clone() });
         d
     })
+}
+
+/// Active image bytes and orientation for `c`: a live transient replacement when present, else the
+/// canvas's saved image.
+fn effective_image<'a>(app: &'a SolveApp, c: &'a Canvas) -> (&'a Blob, u8) {
+    if let Some(ov) = app.session.canvas_override(c.id) { (&ov.data, ov.orientation) } else { (&c.data, c.orientation) }
+}
+
+/// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
+#[cfg(test)]
+fn pixels(c: &Canvas) -> Option<Decoded> {
+    pixels_for(c.id, &c.data, c.orientation)
 }
 
 fn forget_removed(app: &SolveApp) {
@@ -213,7 +226,10 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
             continue;
         }
         // An anchored canvas follows its sketch's points in the sketch's component frame.
-        let Ok((owner, local)) = doc.canvas_local_corners(&vals, c, &state) else { continue };
+        // A transient replacement applies its effective pixels, orientation and height without
+        // mutating `doc`.
+        let sized = app.session.displayed_canvas(c);
+        let Ok((owner, local)) = doc.canvas_local_corners(&vals, &sized, &state) else { continue };
         let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
         let face_own = face_body(app, c);
         // On the face itself, not on a plane offset from it, the picture is part of the body's look.
@@ -225,7 +241,7 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
         // edit stays in sight. So does one whose points are being picked (Calibrate and
         // Straighten): they can lie outside the face (#30270).
         let picking = edited && app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points());
-        let shown = if decal && !picking { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        let shown = if decal && !picking { cover(app, &sized, &state).filter(|region| !(edited && region.is_empty())) } else { None };
         // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
         let face_own = face_own.filter(|_| decal || isolated);
 
@@ -270,7 +286,8 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
         .into_iter()
         .filter(|(c, _, _)| c.opacity > 0.0)
         .flat_map(|(c, corners, region)| {
-            let Some((version, size, rgba)) = pixels(c) else { return Vec::new() };
+            let (data, orientation) = effective_image(app, c);
+            let Some((version, size, rgba)) = pixels_for(c.id, data, orientation) else { return Vec::new() };
             let region = placed_cover(corners, &region);
             let corners = corners.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
             let image = GpuImage {
@@ -296,21 +313,26 @@ pub fn gpu_images(app: &SolveApp) -> Vec<GpuImage> {
         .collect()
 }
 
-fn texture(ctx: &egui::Context, c: &Canvas) -> Option<TextureId> {
-    let (version, [w, h], rgba) = pixels(c)?;
+fn texture_for(ctx: &egui::Context, id: ObjectId, data: &Blob, orientation: u8) -> Option<TextureId> {
+    let (version, [w, h], rgba) = pixels_for(id, data, orientation)?;
     TEX.with(|t| {
         let mut t = t.borrow_mut();
-        if let Some((v, h)) = t.get(&c.id)
+        if let Some((v, h)) = t.get(&id)
             && *v == version
         {
             return Some(h.id());
         }
         let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
-        let handle = ctx.load_texture(format!("sc_canvas_{}", c.id), img, egui::TextureOptions::LINEAR);
-        let id = handle.id();
-        t.insert(c.id, (version, handle));
-        Some(id)
+        let handle = ctx.load_texture(format!("sc_canvas_{id}"), img, egui::TextureOptions::LINEAR);
+        let tex_id = handle.id();
+        t.insert(id, (version, handle));
+        Some(tex_id)
     })
+}
+
+#[cfg(test)]
+fn texture(ctx: &egui::Context, c: &Canvas) -> Option<TextureId> {
+    texture_for(ctx, c.id, &c.data, c.orientation)
 }
 
 fn trace_texture(ctx: &egui::Context, image: &GpuImage) -> TextureId {
@@ -394,7 +416,8 @@ pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj)
     }
     forget_removed(app);
     for (c, corners, region) in placed_canvases(app) {
-        let Some(tex) = texture(ui.ctx(), c) else { continue };
+        let (data, orientation) = effective_image(app, c);
+        let Some(tex) = texture_for(ui.ctx(), c.id, data, orientation) else { continue };
         paint_quad(painter, proj, corners, region.as_deref().map(Vec::as_slice), tex, c.opacity as f32);
         if let Some(image) = crate::browser_canvas::trace_overlay(app, c.id) {
             let tex = trace_texture(ui.ctx(), &image);
@@ -918,5 +941,122 @@ mod codec_tests {
 
         h.app.run("browser.unisolate", json!({})).unwrap();
         assert!(near(&centers_x(&h.app), &[5.0, 35.0]));
+    }
+
+    #[test]
+    fn canvas_replace_image_matches_fresh_decal_pixels_and_streams_transient_frames_cleanly() {
+        use serde_json::json;
+        use std::hash::{Hash as _, Hasher as _};
+
+        let make_png = |w: u32, h: u32, color: [u8; 4]| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(w, h, image::Rgba(color)).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            crate::scenario::image_file(png.get_ref())
+        };
+        let pixel_hash = |rgba: &[u8]| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            rgba.hash(&mut hasher);
+            hasher.finish()
+        };
+
+        let frame_a = make_png(32, 16, [240, 20, 20, 255]);
+        let frame_b = make_png(32, 16, [20, 80, 240, 255]);
+        let frame_c = make_png(32, 16, [20, 220, 80, 255]);
+        let frame_tall = make_png(16, 32, [200, 180, 30, 255]);
+
+        // Reference: fresh `canvas.decal` with `frame_b`.
+        let mut reference = crate::scenario::Harness::new();
+        reference.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        reference
+            .app
+            .run("canvas.decal", json!({"path": &frame_b, "face": [30, 20, 10], "width": 20, "angle": 12, "opacity": 0.9, "name": "Feed"}))
+            .unwrap();
+        let ref_img = super::gpu_images(&reference.app).remove(0);
+
+        // Subject: `canvas.decal` with `frame_a`, then `canvas.replace_image` with `frame_b`.
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        let placed = h
+            .app
+            .run("canvas.decal", json!({"path": &frame_a, "face": [30, 20, 10], "width": 20, "angle": 12, "opacity": 0.9, "name": "Feed"}))
+            .unwrap();
+        let id = placed["canvas"].as_u64().unwrap();
+        let img_a = super::gpu_images(&h.app).remove(0);
+        assert_ne!(pixel_hash(&img_a.rgba), pixel_hash(&ref_img.rgba));
+
+        // Locked refusal leaves rendered pixels untouched.
+        h.app.run("canvas.edit", json!({"canvas": id, "locked": true})).unwrap();
+        assert!(h.app.run("canvas.replace_image", json!({"canvas": "Feed", "path": &frame_b})).is_err());
+        assert_eq!(pixel_hash(&super::gpu_images(&h.app)[0].rgba), pixel_hash(&img_a.rgba));
+        h.app.run("canvas.edit", json!({"canvas": id, "locked": false})).unwrap();
+
+        // Persistent replacement matches fresh `canvas.decal` pixel-hash and quad corners identically.
+        let replaced = h.app.run("canvas.replace_image", json!({"canvas": "Feed", "path": &frame_b})).unwrap();
+        assert_eq!(replaced["reused_gpu_texture"], json!(true));
+        let img_b = super::gpu_images(&h.app).remove(0);
+        assert_eq!(img_b.id, img_a.id, "canvas texture key stays identical");
+        assert_ne!(img_b.version, img_a.version, "new pixels advance GPU image version");
+        assert_eq!(img_b.size, ref_img.size);
+        assert_eq!(pixel_hash(&img_b.rgba), pixel_hash(&ref_img.rgba), "replaced pixels must match fresh decal");
+        assert_eq!(img_b.corners, ref_img.corners, "quad placement must stay identical");
+
+        // 50 consecutive `transient: true` calls through the control path keep dirty==false,
+        // undo_depth unchanged, revision unchanged, and stream fresh versions cleanly.
+        h.app.session.mark_saved();
+        let undo_before = h.app.session.undo.len();
+        let rev_before = h.app.session.revision;
+        let frames = [&frame_b, &frame_c];
+        let mut last_version = img_b.version;
+        let start = std::time::Instant::now();
+        for step in 0..50usize {
+            let reply = h.call(
+                "engine.execute",
+                json!({"command": "canvas.replace_image", "params": {"canvas": "Feed", "path": frames[step % 2], "transient": true}}),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["result"]["reused_gpu_texture"], json!(true));
+            let live = super::gpu_images(&h.app).remove(0);
+            assert_eq!(live.id, img_a.id);
+            assert_ne!(live.version, last_version, "frame {step} must bump texture version");
+            last_version = live.version;
+            if step % 2 == 0 {
+                assert_eq!(pixel_hash(&live.rgba), pixel_hash(&ref_img.rgba));
+            } else {
+                assert_eq!(&live.rgba[..4], &[20, 220, 80, 255]);
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_secs() < 30, "50 transient image swaps took unexpectedly long: {elapsed:?}");
+        assert!(!h.app.session.is_dirty(), "50 transient swaps must leave dirty == false");
+        assert_eq!(h.app.session.undo.len(), undo_before, "50 transient swaps must not grow undo");
+        assert_eq!(h.app.session.revision, rev_before, "50 transient swaps must not bump revision");
+
+        // `preserve_dimensions: false` adapts transient quad height without dirtying the doc.
+        let tall =
+            h.app.run("canvas.replace_image", json!({"canvas": id, "path": &frame_tall, "preserve_dimensions": false, "transient": true})).unwrap();
+        assert_eq!(tall["reused_gpu_texture"], json!(false));
+        assert!(!h.app.session.is_dirty());
+        let tall_img = super::gpu_images(&h.app).remove(0);
+        assert_eq!(tall_img.size, [16, 32]);
+        assert_ne!(tall_img.corners, ref_img.corners, "preserve_dimensions=false adapts quad aspect");
+
+        // A second transient replacement with default `preserve_dimensions: true` preserves the
+        // current on-screen tall quad corners rather than snapping back to the saved height.
+        let second_same_frame = h.app.run("canvas.replace_image", json!({"canvas": id, "path": &frame_c, "transient": true})).unwrap();
+        assert_eq!(second_same_frame["reused_gpu_texture"], json!(false));
+        let kept_tall_img = super::gpu_images(&h.app).remove(0);
+        assert_eq!(kept_tall_img.size, [32, 16]);
+        assert_eq!(kept_tall_img.corners, tall_img.corners, "consecutive transient preserve_dimensions=true must keep on-screen corners");
+
+        // `reset: true` returns both pixels and quad corners cleanly to the saved decal without dirtying or growing undo.
+        let reset = h.call("engine.execute", json!({"command": "canvas.replace_image", "params": {"canvas": id, "reset": true}}));
+        assert_eq!(reset["ok"], true, "{reset}");
+        assert_eq!(reset["result"]["reused_gpu_texture"], json!(true));
+        let restored_img = super::gpu_images(&h.app).remove(0);
+        assert_eq!(pixel_hash(&restored_img.rgba), pixel_hash(&ref_img.rgba), "reset must restore saved pixels");
+        assert_eq!(restored_img.corners, ref_img.corners, "reset must restore saved quad corners");
+        assert!(!h.app.session.is_dirty());
+        assert_eq!(h.app.session.undo.len(), undo_before);
+        assert_eq!(h.app.session.revision, rev_before);
     }
 }

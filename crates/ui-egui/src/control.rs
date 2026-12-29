@@ -349,6 +349,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "browser.collapse_all"
             | "select.mode"
             | "select.dimensions_on_click"
+            | "canvas.replace_image"
     ) && !fit_id.starts_with("settings.");
     // History changes and session swaps can return to the first-body fitting window.
     let history_may_fit = app.session.undo.len() <= 2
@@ -361,6 +362,8 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
     // ms a step on a large assembly, most of the time a script playing a study live took.
     // Nor does a reading.
     let shows_only = (fit_id == "motion.play" && params.get("preview").and_then(Value::as_bool) == Some(true))
+        || (fit_id == "canvas.replace_image"
+            && (params.get("transient").and_then(Value::as_bool) == Some(true) || params.get("reset").and_then(Value::as_bool) == Some(true)))
         || solidcraft_engine::control_pending::command_reads_only(fit_id);
     // Placement failure does not establish an empty model. Keep its camera and
     // let the existing placement diagnostic explain the unavailable world.

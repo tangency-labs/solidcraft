@@ -235,6 +235,7 @@ const FILE_EXTENSIONS: &[&str] = &[
 const FILE_PATH_COMMANDS: &[&str] = &[
     "assembly.bom",
     "assembly.propagate",
+    "canvas.replace_image",
     "inspect.where_used",
     "motion.study",
     "inspect.compare_picture",

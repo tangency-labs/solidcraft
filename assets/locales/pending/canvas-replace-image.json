@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.canvas.replace_image": "Replace Canvas Image"
+  },
+  "ar": {
+    "cmd.canvas.replace_image": "استبدال صورة اللوحة"
+  },
+  "de": {
+    "cmd.canvas.replace_image": "Leinwandbild ersetzen"
+  },
+  "he": {
+    "cmd.canvas.replace_image": "החלף תמונת בד ציור"
+  },
+  "ja": {
+    "cmd.canvas.replace_image": "キャンバスの画像を置換"
+  },
+  "ko": {
+    "cmd.canvas.replace_image": "캔버스 이미지 교체"
+  },
+  "vi": {
+    "cmd.canvas.replace_image": "Thay ảnh nền tham chiếu"
+  },
+  "zh": {
+    "cmd.canvas.replace_image": "替换画布图像"
+  }
+}
