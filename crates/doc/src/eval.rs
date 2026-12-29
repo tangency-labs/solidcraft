@@ -1469,8 +1469,26 @@ impl ModelBody {
     /// body itself. Every placement of a part, and every pose a motion study moves it to, is
     /// drawn from the one refinement ([`ModelBody::refined_in_place`]).
     pub fn refined_source(&self, q: crate::display_quality::DisplayQuality, k: u8) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
-        let body = self.mesh_placement.as_deref().map_or(&self.body, placed_mesh::PlacedMesh::body);
-        match body.mesh_plan_and_mesh(&solidcraft_kernel::MeshTolerance { chord: q.refined_chord(body.size(), k), angle: Some(q.refined_angle(k)) }) {
+        self.refined_plan(k, |body| body.mesh_plan_and_mesh(&q.refined_tolerance(body.size(), k)))
+    }
+
+    /// [`ModelBody::refined_source`] `k` steps finer than `q` only within a box of that frame, and at
+    /// `q` elsewhere: one closed mesh. For a body much longer than the view, whose far ends would
+    /// otherwise be planned finer for nothing (#7961).
+    pub fn refined_source_near(
+        &self,
+        q: crate::display_quality::DisplayQuality,
+        k: u8,
+        within: &solidcraft_geom::Aabb3,
+    ) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
+        self.refined_plan(k, |body| {
+            body.mesh_plan_and_mesh_finer_in(&q.refined_tolerance(body.size(), 0), &q.refined_tolerance(body.size(), k), within)
+        })
+    }
+
+    /// The plan and mesh `make` makes of the body this one's refinements are made of.
+    fn refined_plan(&self, k: u8, make: impl Fn(&Body) -> kernel::Result<(Arc<TessPlan>, Mesh)>) -> Option<(Arc<TessPlan>, Arc<Mesh>)> {
+        match make(self.reference_body()) {
             Ok((plan, mesh)) => Some((plan, Arc::new(mesh))),
             Err(e) => {
                 log::debug!("{}: no display plan refined {k} steps ({e})", self.name);
@@ -6116,6 +6134,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // feature's component frame, on a sheet in another component where it is modelled
         // (#32918): they now take them into the sheet's frame first, and rebuild once.
         "extend-picks-read-where-saved-32918".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SurfaceMatch { .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved matches in a design with placed components read their target where it is modelled
+        // rather than where it is shown (#36313): they rebuild once.
+        "surface-match-target-shown-36313".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::Thicken { operation, .. } if *operation != Operation::NewBody)
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
@@ -12290,6 +12313,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                     read_mapped_sketch(&mut reads, sketch.0);
                 }
             }
+        }
+        // A match reads its target where it is shown from the sheet's frame (#36313).
+        FeatureKind::SurfaceMatch { body, target, .. } => {
+            frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+            reads.placed_body(st, body);
+            reads.placed_body(st, target);
         }
         // A Stitch sews each body where it is shown from its first body's frame.
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
@@ -21175,6 +21204,46 @@ pub struct EdgeRef {
     pub max: Vec3,
 }
 
+impl EdgeRef {
+    /// The slot of a pick of which no place is kept, in a list with one a pick.
+    pub const NONE: EdgeRef = EdgeRef { dir: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::ZERO };
+
+    /// Whether a place is kept: a body with an edge has a box.
+    pub fn is_kept(&self) -> bool {
+        self.min != self.max
+    }
+}
+
+/// Where `p`, a point of a body whose box was `r`'s, is in the same place of the body's box `now`:
+/// moved and stretched with it along each axis.
+fn carried_in_box(r: &EdgeRef, now: &solidcraft_geom::Aabb3, p: Vec3) -> Vec3 {
+    let map = |v: f64, a0: f64, a1: f64, b0: f64, b1: f64| {
+        if (a1 - a0).abs() > 1e-9 { b0 + (v - a0) * (b1 - b0) / (a1 - a0) } else { v + (b0 - a0) }
+    };
+    Vec3::new(
+        map(p.x, r.min.x, r.max.x, now.min.x, now.max.x),
+        map(p.y, r.min.y, r.max.y, now.min.y, now.max.y),
+        map(p.z, r.min.z, r.max.z, now.min.z, now.max.z),
+    )
+}
+
+/// Whether edge `e` of `b` runs as the edge `r` was kept of did: the same way, for a straight one.
+/// A curved edge, then or now, has no direction to differ by.
+fn runs_as_held(b: &Body, e: usize, r: &EdgeRef) -> bool {
+    let d = b.edge_line(e).map_or(Vec3::ZERO, |line| line.direction);
+    r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3
+}
+
+/// Whether edge `e` of `b` runs more along than across the way the edge `r` was kept of did, for a
+/// straight one, so an edge whose one end was raised still does; a curved edge runs like a curved
+/// one.
+fn runs_like(b: &Body, e: usize, r: &EdgeRef) -> bool {
+    match b.edge_line(e) {
+        Some(line) => r.dir.len() >= 0.5 && kernel::form_maths::component_along(line.direction, r.dir).abs() > std::f64::consts::FRAC_1_SQRT_2,
+        None => r.dir.len() < 0.5,
+    }
+}
+
 /// The body each edge picked at `pts` lies on (the state before a blend): the named body, else,
 /// for each point on its own, the body with an edge nearest it. A blend over the edges of
 /// several bodies remembers every edge on the body it was picked on, never on the first edge's.
@@ -21443,18 +21512,8 @@ fn resolve_edges(
             && boxes_overlap(r.min, r.max, now.min, now.max, tight)
         {
             // The same place in the body as it is now.
-            let map = |v: f64, a0: f64, a1: f64, b0: f64, b1: f64| {
-                if (a1 - a0).abs() > 1e-9 { b0 + (v - a0) * (b1 - b0) / (a1 - a0) } else { v + (b0 - a0) }
-            };
-            let q = Vec3::new(
-                map(p.x, r.min.x, r.max.x, now.min.x, now.max.x),
-                map(p.y, r.min.y, r.max.y, now.min.y, now.max.y),
-                map(p.z, r.min.z, r.max.z, now.min.z, now.max.z),
-            );
-            let fits = candidates(q, tight).into_iter().any(|e| {
-                let d = b.edge_line(e).map_or(Vec3::ZERO, |line| line.direction);
-                (r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3) && dist(q, e) <= tight
-            });
+            let q = carried_in_box(r, &now, p);
+            let fits = candidates(q, tight).into_iter().any(|e| runs_as_held(b, e, r) && dist(q, e) <= tight);
             if fits {
                 out.push((k, q));
                 continue;
@@ -39487,12 +39546,14 @@ mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
+#[path = "eval_edge_picks.rs"]
+mod edge_picks;
+pub use edge_picks::{extend_picks_now, picks_to_keep};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::boundary_notice;
-pub use surface::extend_picks_now;
 pub use surface::refined_symmetric_uses_half_walls;
-pub use surface::{patch_names_kept, surface_edge_names};
+pub use surface::{patch_picks_kept, surface_edge_picks};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -41308,7 +41369,7 @@ fn chamfer_with(
                 let why = match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
-                        kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::largest_fit_note("distance", d * scale)),
+                        kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::api::fit::chamfer_distance_note(&why, d * scale)),
                     },
                     Ok(kernel::FitSearch {
                         found: None,
@@ -48422,8 +48483,9 @@ mod chain_tests {
     /// edge runs on tangentially into the round's end arc and on down the front vertical edge, so
     /// by default (tangent propagation) the three are rounded together. The r3 ball rolls past
     /// the r2 arc as an exact tight corner (#24283), so the chain builds, removing
-    /// (L + H − 2R)(1 − π/4)R² + (R/3)(R² − r²(1 − π/4)) with L = H = 20, R = 3, r = 2 from the
-    /// r2-rounded box (8000 − 80(1 − π/4)). With propagation off the edge is rounded alone,
+    /// (L + H − 2R)(1 − π/4)R² with L = H = 20, R = 3, and at the corner the 8.110136 mm³ over the
+    /// surface a ball of radius 2 rolls out there (by Simpson's rule over its stations, #42251),
+    /// from the r2-rounded box (8000 − 80(1 − π/4)). With propagation off the edge is rounded alone,
     /// ending on the r2 round.
     #[test]
     fn a_propagated_chain_past_a_smaller_round_builds_its_tight_corner() {
@@ -48447,9 +48509,9 @@ mod chain_tests {
             (m.result(last).and_then(|r| r.error.clone()), first.map(|f| f.0), first.map(|f| f.1))
         };
         let k = 1.0 - std::f64::consts::FRAC_PI_4;
-        let (big, small) = (3.0_f64, 2.0_f64);
+        let (big, corner) = (3.0_f64, 8.110_136_254_480_12);
         let rounded = 8000.0 - 80.0 * k;
-        let removed = (40.0 - 2.0 * big) * k * big * big + big / 3.0 * (big * big - small * small * k);
+        let removed = (40.0 - 2.0 * big) * k * big * big + corner;
         let (on, _, volume) = build(true);
         assert_eq!(on, None, "the propagated chain builds");
         let volume = volume.expect("a body");

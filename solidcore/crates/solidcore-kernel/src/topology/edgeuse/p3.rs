@@ -5285,7 +5285,7 @@ fn settle_face_bounds(k: &Kernel, b: &mut Brep, e: EdgeId, faces: &[(FaceId, f64
 /// # Errors
 ///
 /// Those of `curve_face_gap_bound_within`.
-fn edge_face_gap_bound(
+pub fn edge_face_gap_bound(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,

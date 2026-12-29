@@ -12758,6 +12758,66 @@ fn the_offset_refusals_are_typed() {
             why: crate::OffsetRefusal::EdgeVanishes { closes: None },
         }
     );
+    // the same refusal wrapped by the executive's "the offset could not be built" (a whole-body
+    // offset of a modelled thread, #27107): its reason, no longer the wrapper's bare status
+    let wrapped = SolidError::failed_after(
+        "offset::offset_executive::p2::offset_brep",
+        "the offset could not be built",
+        refused(OffsetFailure::EdgeVanishes {
+            edge: Some(solidcore::topology::EdgeId::from_index(30)),
+            face: None,
+        }),
+    );
+    let vanishes = Error::OffsetRefused {
+        face: None,
+        why: crate::OffsetRefusal::EdgeVanishes { closes: None },
+    };
+    assert_eq!(super::status(wrapped.clone(), &none), vanishes);
+    assert_eq!(super::diagnostic(&wrapped).refusal, Some(vanishes));
+    // the two other reasons reported under the same wrapper (#27107): a round face that shrinks
+    // to its axis, and a loop gap whose two ends are not at the shared vertex. Each is typed
+    // (a phrase of the kernel's own words), not left as the wrapper's bare status.
+    let wrap = |o| {
+        SolidError::failed_after(
+            "offset::offset_executive::p2::offset_brep",
+            "the offset could not be built",
+            refused(o),
+        )
+    };
+    for o in [
+        OffsetFailure::ExtendedFaceCollapses {
+            face: FaceId::from_index(13),
+            distance: 0.2,
+        },
+        OffsetFailure::LoopGapEndsAmbiguous {
+            face: Some(FaceId::from_index(0)),
+            end_distance: 0.5994,
+            start_distance: 7.2411,
+            tolerance: 0.0002,
+        },
+    ] {
+        let wrapped = wrap(o);
+        assert!(
+            matches!(
+                super::status(wrapped.clone(), &none),
+                Error::OffsetRefused {
+                    why: crate::OffsetRefusal::Phrase { .. },
+                    ..
+                }
+            ),
+            "{o:?}"
+        );
+        assert!(
+            matches!(
+                super::diagnostic(&wrapped).refusal,
+                Some(Error::OffsetRefused {
+                    why: crate::OffsetRefusal::Phrase { .. },
+                    ..
+                })
+            ),
+            "{o:?}"
+        );
+    }
     // an unresolved crossing says how it crosses (#14783), no longer a bare status
     assert_eq!(
         super::status(
@@ -16359,6 +16419,327 @@ mod drafts {
                 }
             }
         }
+    }
+
+    /// An obround 18 between its round ends' axes, r 6, extruded from z = -4 to 4.
+    fn obround() -> crate::Body {
+        use crate::prism::extrude_planar_regions;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let end = |x: f64, start: f64| Seg2::Arc {
+            center: v(x, 0.0),
+            radius: 6.0,
+            start,
+            sweep: PI,
+        };
+        let segs = vec![
+            Seg2::Line {
+                a: v(-9.0, -6.0),
+                b: v(9.0, -6.0),
+            },
+            end(9.0, -PI / 2.0),
+            Seg2::Line {
+                a: v(9.0, 6.0),
+                b: v(-9.0, 6.0),
+            },
+            end(-9.0, PI / 2.0),
+        ];
+        let region = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        extrude_planar_regions(&Plane::XY, &[region], -4.0, 4.0).unwrap()
+    }
+
+    /// [`obround`] with a rib 3 thick (z from -1.5 to 1.5) joined to its flat y = -6 over the
+    /// flat's whole length, out to y = -30: the rib's ends x = -9 and x = 9 stand on the lines
+    /// where the flat runs into the rounds, and the flat is two faces, one on each side of the
+    /// rib. The body moved by `at`.
+    fn obround_with_a_rib_over_its_flat(at: [f64; 3]) -> crate::Body {
+        let rib = make_box([-9.0, -30.0, -1.5], [18.0, 25.0, 3.0]).unwrap();
+        let b = crate::boolean::boolean(obround(), rib, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        b.transform(&crate::affine::translation(at).unwrap())
+            .unwrap();
+        assert_eq!(b.counts().unwrap(), [12, 26, 16]);
+        b
+    }
+
+    /// What the plane y = -6 cuts off a round-ended bar of radius r, integrated over r:
+    /// S(r) of [`a_flat_split_by_a_rib_drafts_with_only_one_of_its_halves`].
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn cut_off(r: f64) -> f64 {
+        let s = (r * r - 36.0).max(0.0).sqrt();
+        9.0 * (r - 6.0).powi(2) + r.powi(3) * (6.0 / r).acos() / 3.0 - 4.0 * r * s
+            + 72.0 * (r + s).ln()
+    }
+
+    /// Asserts that `b`, moved by `at`, has a vertex at `p`.
+    fn has_vertex(b: &crate::Body, at: [f64; 3], p: [f64; 3], what: &str) {
+        let p = [at[0] + p[0], at[1] + p[1], at[2] + p[2]];
+        let found = crate::pick::vertices(b, &[p], 1e-4).unwrap();
+        assert!(found.is_ok(), "{what}: no vertex at {p:?}");
+    }
+
+    /// The integral of f over [a, b] by Simpson's rule in 2000 steps.
+    fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+        let h = (b - a) / 2000.0;
+        let inner: f64 = (1..2000)
+            .map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + h * f64::from(i)))
+            .sum();
+        h / 3.0 * (f(a) + inner + f(b))
+    }
+
+    /// The area between y = 0 and the arc of radius r about the origin, from x = 0 to u.
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn under_arc(r: f64, u: f64) -> f64 {
+        0.5 * (u * (r * r - u * u).sqrt() + r * r * (u / r).asin())
+    }
+
+    /// The mirror of [`a_flat_split_by_a_rib_drafts_with_only_one_of_its_halves`]: the same
+    /// body as a pocket through a block, so that every convex edge is concave and every normal
+    /// turned. The block's volume is what the pocket and the body fill together.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn a_pocket_whose_flat_is_split_by_a_slot_drafts_with_only_one_of_its_halves() {
+        all_fixes();
+        let t = (PI / 180.0).tan();
+        let block = make_box([-20.0, -35.0, -4.0], [40.0, 45.0, 8.0]).unwrap();
+        let body = obround_with_a_rib_over_its_flat([0.0; 3]);
+        let b = crate::boolean::boolean(block, body, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        // the block's 6 faces, 12 edges and 8 vertices, and the body's without its two ends
+        assert_eq!(b.counts().unwrap(), [16, 38, 24]);
+        let o = order(&b);
+        let picked = [
+            [15.0, 0.0, 0.0],
+            [-15.0, 0.0, 0.0],
+            [0.0, 6.0, 0.0],
+            [0.0, -6.0, 3.0],
+        ]
+        .map(|p| super::through(&b, &o, p));
+        // (a pocket's sides lean in along the pull where the body's lean out)
+        draft(&b, &o, &picked, [0.0; 3], Z, Z, -PI / 180.0).unwrap();
+        let r = |z: f64| 6.0 - z * t;
+        let filled = PI * (288.0 + 128.0 * t * t / 3.0) + 1728.0 + 1296.0
+            - (cut_off(r(-4.0)) - cut_off(r(-1.5))) / t;
+        let want = 40.0 * 45.0 * 8.0 - filled;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+        assert_eq!(b.counts().unwrap(), [16, 40, 26]);
+        assert!(b.is_manifold_solid().unwrap());
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{}", report.text);
+        for x in [-1.0, 1.0] {
+            let past = (r(-1.5).powi(2) - 36.0).sqrt();
+            has_vertex(&b, [0.0; 3], [x * (9.0 + past), -6.0, -1.5], "pocket");
+            has_vertex(&b, [0.0; 3], [x * 9.0, -r(-1.5), -1.5], "pocket");
+        }
+    }
+
+    /// The rib of [`a_flat_split_by_a_rib_drafts_with_only_one_of_its_halves`] with ends that
+    /// lean out over the rounds, x = 9 + z + 1.5 and its mirror: at the kept half they still
+    /// stand on the lines where the flat ran into the rounds. Now the rib's end cuts the edge
+    /// of the flat and the round too, and nearer the old corner than the rib's side does: 0.105
+    /// against 0.145 about z = -1.4, but farther off for a small enough draft. The corner opens
+    /// along the rib's side whatever the hinge.
+    ///
+    /// The rib's volume past x = 9, over the round, is the integral over z of the area from
+    /// y = -30 to the round.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn a_corner_beside_a_kept_flat_opens_the_same_way_whatever_the_hinge() {
+        use crate::prism::extrude_planar_regions;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+        all_fixes();
+        let t = (PI / 180.0).tan();
+        // z along the sketch's x, x along its y, so that the extrusion runs along y
+        let corners = [[-1.5, -9.0], [1.5, -12.0], [1.5, 12.0], [-1.5, 9.0]];
+        let segs = (0..4)
+            .map(|i| {
+                let ([a, b], [c, d]) = (corners[i], corners[(i + 1) % 4]);
+                Seg2::Line {
+                    a: Vec2::new(a, b),
+                    b: Vec2::new(c, d),
+                }
+            })
+            .collect();
+        let region = Region2 {
+            outer: Loop2 { segs },
+            holes: vec![],
+        };
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(0.0, 0.0, 1.0),
+            y: Vec3::new(1.0, 0.0, 0.0),
+        };
+        for n in [0.0, -1.4, -0.5] {
+            let rib =
+                extrude_planar_regions(&plane, std::slice::from_ref(&region), -30.0, -5.0).unwrap();
+            let b = crate::boolean::boolean(obround(), rib, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            assert_eq!(b.counts().unwrap(), [12, 28, 18]);
+            let o = order(&b);
+            let picked = [
+                [15.0, 0.0, 0.0],
+                [-15.0, 0.0, 0.0],
+                [0.0, 6.0, 0.0],
+                [0.0, -6.0, 3.0],
+            ]
+            .map(|p| super::through(&b, &o, p));
+            draft(&b, &o, &picked, [0.0, 0.0, n], Z, Z, PI / 180.0)
+                .unwrap_or_else(|e| panic!("about z = {n}: {e:?}"));
+            let r = |z: f64| 6.0 - (z - n) * t;
+            let want = simpson(|z| PI * r(z).powi(2) + 36.0 * r(z), -4.0, 4.0)
+                + simpson(|z| 18.0 * (30.0 - r(z)), -1.5, 1.5)
+                - (cut_off(r(-4.0)) - cut_off(r(-1.5))) / t
+                + 2.0 * simpson(|z| 30.0 * (z + 1.5) - under_arc(r(z), z + 1.5), -1.5, 1.5);
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "about z = {n}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap(), [12, 30, 20], "about z = {n}");
+            assert!(b.is_manifold_solid().unwrap());
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "about z = {n}: {}", report.text);
+            let past = (r(-1.5).powi(2) - 36.0).sqrt();
+            for x in [-1.0, 1.0] {
+                let what = format!("about z = {n}");
+                has_vertex(&b, [0.0; 3], [x * (9.0 + past), -6.0, -1.5], &what);
+                has_vertex(&b, [0.0; 3], [x * 9.0, -r(-1.5), -1.5], &what);
+            }
+        }
+    }
+
+    /// solidcraft#38166: the sides of [`obround_with_a_rib_over_its_flat`] drafted 1 degree
+    /// along z about z = n, with a half of the ribbed flat not picked, which stays at y = -6.
+    ///
+    /// With t = tan 1 degree the round ends' radius at z is r = 6 - (z - n) t. Where every side
+    /// follows, the section is pi r^2 + 36 r, and the rib adds 18 (30 - r) over its thickness.
+    /// Beside the half that stays r is over 6, so the round and the flat cross: the flat runs on
+    /// past its old edge to the round and cuts off what lies past y = -6, 18 (r - 6) and the
+    /// two halves of the segment r^2 acos(6 / r) - 6 sqrt(r^2 - 36). Integrated over that half
+    /// (dz = -dr / t) with S(r) = 9 (r - 6)^2 + r^3 acos(6 / r) / 3 - 4 r s + 72 ln(r + s),
+    /// s = sqrt(r^2 - 36), it is (S(r at z = -4) - S(r at z = -1.5)) / t.
+    ///
+    /// Beside the rib the round keeps its foot on the rib's end, at y = -r. So each of the
+    /// rib's two corners at the kept half, where four faces met in one point, opens into two:
+    /// the flat, the round and the rib's side meet at y = -6, sqrt(r^2 - 36) past the rib's
+    /// end, and the round, the rib's end and its side meet at y = -r. The arc between them, on
+    /// the rib's side, is the edge added: one edge and one vertex more at each corner.
+    ///
+    /// Both halves picked (n = 0) is the draft that built before. The hinge at z = -1.4 puts
+    /// the round's crossing of the rib's end (y = -6 at z = n) nearer the corner, 0.1, than its
+    /// crossing of the rib's side, 0.145. The half on the other side of the rib is drafted the
+    /// other way about z = -n, the same body mirrored. About z = 5 the rounds grow beside both
+    /// halves, so neither has to be picked: all four corners open.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn a_flat_split_by_a_rib_drafts_with_only_one_of_its_halves() {
+        all_fixes();
+        let t = (PI / 180.0).tan();
+        // the hinge, whether the half below and the one above the rib is picked, and the
+        // direction the sides lean
+        let cases = [
+            (0.0, [true, true], 1.0),
+            (0.0, [false, true], 1.0),
+            (-1.4, [false, true], 1.0),
+            (2.0, [false, true], 1.0),
+            (0.0, [true, false], -1.0),
+            (1.4, [true, false], -1.0),
+            (5.0, [false, false], 1.0),
+        ];
+        for at in [[0.0; 3], [1e3, -2e3, 5e2]] {
+            for (n, picks, lean) in cases {
+                let what =
+                    format!("about z = {n}, halves {picks:?} picked, lean {lean}, at {at:?}");
+                let r = |z: f64| 6.0 - lean * (z - n) * t;
+                let squares = |a: f64, b: f64| (r(a).powi(3) - r(b).powi(3)) / (3.0 * lean * t);
+                let firsts = |a: f64, b: f64| (r(a).powi(2) - r(b).powi(2)) / (2.0 * lean * t);
+                let mut want = PI * squares(-4.0, 4.0)
+                    + 36.0 * firsts(-4.0, 4.0)
+                    + 18.0 * (90.0 - firsts(-1.5, 1.5));
+                for (pick, z) in picks.into_iter().zip([[-4.0, -1.5], [1.5, 4.0]]) {
+                    if !pick {
+                        want -= (cut_off(r(z[0])) - cut_off(r(z[1]))) / (lean * t);
+                    }
+                }
+                let b = obround_with_a_rib_over_its_flat(at);
+                let o = order(&b);
+                let mut points = vec![[15.0, 0.0, 0.0], [-15.0, 0.0, 0.0], [0.0, 6.0, 0.0]];
+                for (pick, z) in picks.into_iter().zip([-3.0, 3.0]) {
+                    if pick {
+                        points.push([0.0, -6.0, z]);
+                    }
+                }
+                let picked: Vec<usize> = points
+                    .iter()
+                    .map(|p| super::through(&b, &o, [at[0] + p[0], at[1] + p[1], at[2] + p[2]]))
+                    .collect();
+                let hinge = [at[0], at[1], at[2] + n];
+                draft(&b, &o, &picked, hinge, Z, Z, lean * PI / 180.0)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let got = volume(&b);
+                assert!(rel(got, want) < 1e-9, "{what}: {got} vs {want}");
+                let opened = 2 * picks.iter().filter(|&&pick| !pick).count();
+                assert_eq!(
+                    b.counts().unwrap(),
+                    [12, 26 + opened, 16 + opened],
+                    "{what}"
+                );
+                assert!(b.is_manifold_solid().unwrap(), "{what}");
+                let report = b.check(crate::CheckLevel::All).unwrap();
+                assert_eq!(report.failures, 0, "{what}: {}", report.text);
+                // each opened corner's two vertices, on the rib's side beside the kept half
+                for (pick, z) in picks.into_iter().zip([-1.5, 1.5]) {
+                    let past = (r(z).powi(2) - 36.0).max(0.0).sqrt();
+                    for x in [-1.0, 1.0] {
+                        if !pick {
+                            has_vertex(&b, at, [x * (9.0 + past), -6.0, z], &what);
+                        }
+                        has_vertex(&b, at, [x * 9.0, -r(z), z], &what);
+                    }
+                }
+            }
+        }
+        // the issue's figure
+        let r = |z: f64| 6.0 - z * t;
+        let figure = PI * (288.0 + 128.0 * t * t / 3.0) + 1728.0 + 1296.0
+            - (cut_off(r(-4.0)) - cut_off(r(-1.5))) / t;
+        assert!((figure - 3_926.534_477_772_3).abs() < 1e-8, "{figure}");
+    }
+
+    /// [`obround`] with a groove 3 wide and 3 deep cut into its flat where the rib of
+    /// [`obround_with_a_rib_over_its_flat`] stands, one half of the flat not picked: past the
+    /// groove's end the drafted round stands out beyond the kept half, and the groove's side,
+    /// which faces the other way there, cannot cover the step. The corner of the rib is not
+    /// this one's, so the draft is refused as before, and the body is left as it was.
+    #[test]
+    fn a_flat_split_by_a_groove_does_not_take_the_ribs_corner() {
+        all_fixes();
+        let tool = make_box([-9.0, -9.0, -1.5], [18.0, 6.0, 3.0]).unwrap();
+        let b = crate::boolean::boolean(obround(), tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let counts = b.counts().unwrap();
+        assert_eq!(counts, [12, 26, 16]);
+        let before = volume(&b);
+        let o = order(&b);
+        let picked = [
+            [15.0, 0.0, 0.0],
+            [-15.0, 0.0, 0.0],
+            [0.0, 6.0, 0.0],
+            [0.0, -6.0, 3.0],
+        ]
+        .map(|p| super::through(&b, &o, p));
+        let refused = draft(&b, &o, &picked, [0.0; 3], Z, Z, PI / 180.0).unwrap_err();
+        assert!(
+            format!("{refused:?}").contains("beside a tangent edge whose new faces now cross"),
+            "{refused:?}"
+        );
+        assert_eq!(b.counts().unwrap(), counts);
+        assert!(rel(volume(&b), before) < 1e-15);
     }
 
     /// solidcraft#33729 (found by SCX's truth catalogue, brett19): the block 20 x 20 x 10 with a
@@ -26807,6 +27188,238 @@ fn a_block_with_small_corner_rounds_shells_far_from_the_origin() {
         assert!(b.is_manifold_solid().unwrap(), "at {o:?}");
         let expected = area(0.0) * high - area(wall) * (high - wall);
         assert!(rel(volume(&b), expected) < 1e-7, "at {o:?}: {}", volume(&b));
+    }
+}
+
+/// solidcraft#13701: an 80 x 79 x 32.5 block with a pocket 74 x 73 in its top that leaves
+/// walls of 3 and a floor of 2.5. The floor is drafted about the pocket's end wall x = 77,
+/// pulled along -x, so it falls by `(77 - x) t`, `t` the angle's tangent, and by `74 t` at
+/// the other end wall, x = 3.
+///
+/// At 1.9 degrees that is 2.455: the floor stays above the underside and the topology is the
+/// block's. At 2 and 5 degrees it is 2.584 and 6.474: from `l = 2.5 / t` past the end wall
+/// the floor would lie below the underside, so the pocket opens there in a slot 73 wide and
+/// `74 - l` long. The slot adds no face. The floor's edge at x = 3 gives way to the slot's
+/// four edges in the underside, and that edge's two ends to the slot's four corners.
+///
+/// The pocket takes `73 (74 x 30 + t 74^2 / 2)`, less the wedge of it below the underside,
+/// `73 t (74 - l)^2 / 2`. The draft gave a body whose floor ran on below an underside that
+/// stayed closed. It subtracted that wedge too, although it lies outside the block.
+#[test]
+fn a_pocket_floor_drafted_through_the_underside_opens_a_slot_there() {
+    all_fixes();
+    // 1.9, 2 and 5 degrees: (radians, the tangent, faces, edges and vertices)
+    let rows: [(f64, f64, [usize; 3]); 3] = [
+        (
+            0.033_161_255_787_892_26,
+            0.033_173_416_604_132_68,
+            [11, 24, 16],
+        ),
+        (
+            0.034_906_585_039_886_59,
+            0.034_920_769_491_747_73,
+            [11, 27, 18],
+        ),
+        (
+            0.087_266_462_599_716_47,
+            0.087_488_663_525_924_01,
+            [11, 27, 18],
+        ),
+    ];
+    for (angle, t, counts) in rows {
+        let body = make_box([0.0; 3], [80.0, 79.0, 32.5]).unwrap();
+        let pocket = make_box([3.0, 3.0, 2.5], [74.0, 73.0, 40.0]).unwrap();
+        let body = crate::boolean::boolean(body, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let floor = face(&body, &o, |bx| {
+            (bx.min().z - 2.5).abs() < 1e-9 && (bx.max().z - 2.5).abs() < 1e-9
+        });
+        let pull = [-1.0, 0.0, 0.0];
+        super::draft(&body, &o, &[floor], [77.0, 0.0, 0.0], pull, pull, angle).unwrap();
+        // the slot's length, none where the floor stays above the underside
+        let slot = (74.0 - 2.5 / t).max(0.0);
+        let below = 73.0 * t * slot * slot / 2.0;
+        let taken = 73.0 * (74.0 * 30.0 + t * 74.0 * 74.0 / 2.0) - below;
+        let want = 80.0 * 79.0 * 32.5 - taken;
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-9, "tan {t}: volume {got}, want {want}");
+        assert_eq!(body.counts().unwrap(), counts, "tan {t}");
+        // the slot is at the far end, x = 3: just above the underside there is no material at
+        // x = 4, and there is at x = 76
+        let far = if slot > 0.0 {
+            crate::PointClass::Outside
+        } else {
+            crate::PointClass::Inside
+        };
+        assert_eq!(body.classify_point([4.0, 40.0, 0.01]).unwrap(), far);
+        let near = body.classify_point([76.0, 40.0, 0.01]).unwrap();
+        assert_eq!(near, crate::PointClass::Inside, "tan {t}");
+        assert!(body.is_manifold_solid().unwrap(), "tan {t}");
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "tan {t}: {}", report.text);
+    }
+}
+
+/// solidcraft#13701: the block and pocket of
+/// [`a_pocket_floor_drafted_through_the_underside_opens_a_slot_there`] with four ribs, 3 wide and
+/// up to z = 10, standing on the floor across the slot's end. They stand where the line on which the
+/// floor meets the underside was looked at, at 0.17, 0.37, 0.61 and 0.83 of its length, so
+/// between them the floor went through the underside and the underside stayed closed.
+///
+/// The slot ends at `x = e = 77 - 2.5 / t`, and a rib from `x = a` to `x = b` reaches down to the
+/// underside before `e` and to the floor, `(x - e) t` high, past it: it adds
+/// `3 (10 (b - a) - t (b - e)^2 / 2)`. Without the slot the body has 31 faces, 72 edges and 48
+/// vertices. The slot takes the floor's edge at x = 3 and each rib's edge at `x = a`, with their
+/// ten ends, and has 20 edges and corners of its own: its four corners and four at each rib.
+#[test]
+fn a_pocket_floor_drafted_through_the_underside_opens_a_slot_between_ribs() {
+    all_fixes();
+    // 2 and 5 degrees: (radians, the tangent, the ribs' x)
+    let rows: [(f64, f64, [f64; 2]); 2] = [
+        (
+            0.034_906_585_039_886_59,
+            0.034_920_769_491_747_73,
+            [4.5, 6.5],
+        ),
+        (
+            0.087_266_462_599_716_47,
+            0.087_488_663_525_924_01,
+            [46.0, 51.0],
+        ),
+    ];
+    for (angle, t, [a, b]) in rows {
+        let combine = |x: Body, y: Body, op| crate::boolean::boolean(x, y, op).unwrap().unwrap();
+        let body = make_box([0.0; 3], [80.0, 79.0, 32.5]).unwrap();
+        let pocket = make_box([3.0, 3.0, 2.5], [74.0, 73.0, 40.0]).unwrap();
+        let mut body = combine(body, pocket, crate::BooleanOp::Subtract);
+        for at in [0.17, 0.37, 0.61, 0.83] {
+            let rib = make_box([a, 1.5 + 73.0 * at, 2.5], [b - a, 3.0, 7.5]).unwrap();
+            body = combine(body, rib, crate::BooleanOp::Union);
+        }
+        let o = order(&body);
+        let floor = face(&body, &o, |bx| {
+            (bx.min().z - 2.5).abs() < 1e-9 && (bx.max().z - 2.5).abs() < 1e-9
+        });
+        let pull = [-1.0, 0.0, 0.0];
+        super::draft(&body, &o, &[floor], [77.0, 0.0, 0.0], pull, pull, angle).unwrap();
+        let end = 77.0 - 2.5 / t;
+        let slot = end - 3.0;
+        let taken = 73.0 * (74.0 * 30.0 + t * (74.0 * 74.0 - slot * slot) / 2.0);
+        let ribs = 4.0 * 3.0 * (10.0 * (b - a) - t * (b - end) * (b - end) / 2.0);
+        let want = 80.0 * 79.0 * 32.5 - taken + ribs;
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-9, "tan {t}: volume {got}, want {want}");
+        assert_eq!(body.counts().unwrap(), [31, 87, 58], "tan {t}");
+        assert!(body.is_manifold_solid().unwrap(), "tan {t}");
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "tan {t}: {}", report.text);
+    }
+}
+
+/// solidcraft#13701: the pocket of
+/// [`a_pocket_floor_drafted_through_the_underside_opens_a_slot_there`], its floor `h` thick, drafted
+/// so that it ends `dip` below the underside at x = 3: `t = (h + dip) / 74`.
+///
+/// Two intersection points are one up to twice the intersection tolerance apart, 4e-5. A floor that
+/// ends no lower than that touches the underside, and the body stays as it is, short by the wedge
+/// of `73 dip slot / 2`, at most 1.8e-6 mm3 here. One that ends lower opens the slot. Under a floor
+/// 30 thick, the first two were refused: the breakthrough was seen, and the body it left could not
+/// be told apart.
+#[test]
+fn a_pocket_floor_drafted_a_hair_through_the_underside_opens_it_or_leaves_it() {
+    all_fixes();
+    let closed = [11, 24, 16];
+    let slotted = [11, 27, 18];
+    // the floor's thickness, how far it ends through the underside, the angle, whose tangent is
+    // (h + dip) / 74, and the counts
+    let rows = [
+        (2.5, 1e-5, 0.033_771_074_585_988_64, closed),
+        (2.5, 4e-5, 0.033_771_479_529_205_26, closed),
+        (2.5, 5e-5, 0.033_771_614_510_275_015, slotted),
+        (2.5, 1e-3, 0.033_784_437_706_286_61, slotted),
+        (30.0, 1e-5, 0.385_157_622_423_694_56, closed),
+        (30.0, 4e-5, 0.385_157_970_604_290_2, closed),
+        (30.0, 5e-5, 0.385_158_086_664_466_94, slotted),
+        (30.0, 1e-3, 0.385_169_112_331_450_6, slotted),
+    ];
+    for (h, dip, angle, counts) in rows {
+        let body = make_box([0.0; 3], [80.0, 79.0, 60.0]).unwrap();
+        let pocket = make_box([3.0, 3.0, h], [74.0, 73.0, 60.0]).unwrap();
+        let body = crate::boolean::boolean(body, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let floor = face(&body, &o, |bx| {
+            (bx.min().z - h).abs() < 1e-9 && (bx.max().z - h).abs() < 1e-9
+        });
+        let pull = [-1.0, 0.0, 0.0];
+        let t = (h + dip) / 74.0;
+        let row = format!("{h} thick, {dip} through");
+        super::draft(&body, &o, &[floor], [77.0, 0.0, 0.0], pull, pull, angle)
+            .unwrap_or_else(|e| panic!("{row}: {e:?}"));
+        let slot = 74.0 - h / t;
+        let taken = 73.0 * (74.0 * (60.0 - h) + t * (74.0 * 74.0 - slot * slot) / 2.0);
+        let want = 80.0 * 79.0 * 60.0 - taken;
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-10, "{row}: volume {got}, want {want}");
+        assert_eq!(body.counts().unwrap(), counts, "{row}");
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{row}: {}", report.text);
+    }
+}
+
+/// solidcraft#13701, by Offset Face: the pocket of
+/// [`a_pocket_floor_drafted_through_the_underside_opens_a_slot_between_ribs`], its ribs from
+/// x = 3.5 to 5.5, with its floor drafted 1.5 degrees, which leaves the floor above the underside,
+/// then moved down by `d` along its normal. At x = 77 it is then `c = 2.5 - d / cos` high, and it
+/// meets the underside at `e = 77 - c / t`. Moved 0.3, `e` is before the pocket's end x = 3 and the
+/// body keeps its faces. Moved 0.6, `e = 4.450` lies under the ribs, and the slot opens between
+/// them.
+#[test]
+fn a_sloping_pocket_floor_moved_down_through_the_underside_opens_a_slot_between_ribs() {
+    all_fixes();
+    // 1.5 degrees: radians, the tangent and 1 / cos
+    let (angle, t, sec) = (
+        0.026_179_938_779_914_945,
+        0.026_185_921_569_186_93,
+        1.000_342_792_490_867_9,
+    );
+    let [a, b] = [3.5, 5.5];
+    for (d, counts) in [(0.3, [31, 72, 48]), (0.6, [31, 87, 58])] {
+        let combine = |x: Body, y: Body, op| crate::boolean::boolean(x, y, op).unwrap().unwrap();
+        let body = make_box([0.0; 3], [80.0, 79.0, 32.5]).unwrap();
+        let pocket = make_box([3.0, 3.0, 2.5], [74.0, 73.0, 40.0]).unwrap();
+        let mut body = combine(body, pocket, crate::BooleanOp::Subtract);
+        for at in [0.17, 0.37, 0.61, 0.83] {
+            let rib = make_box([a, 1.5 + 73.0 * at, 2.5], [b - a, 3.0, 7.5]).unwrap();
+            body = combine(body, rib, crate::BooleanOp::Union);
+        }
+        let o = order(&body);
+        let floor = face(&body, &o, |bx| {
+            (bx.min().z - 2.5).abs() < 1e-9 && (bx.max().z - 2.5).abs() < 1e-9
+        });
+        let pull = [-1.0, 0.0, 0.0];
+        super::draft(&body, &o, &[floor], [77.0, 0.0, 0.0], pull, pull, angle).unwrap();
+        let o = order(&body);
+        let floor = face(&body, &o, |bx| {
+            bx.min().z > 0.1 && (bx.max().z - 2.5).abs() < 1e-9
+        });
+        offset_faces(&body, &o, &[floor], -d).unwrap();
+        let c = 2.5 - d * sec;
+        let e = 77.0 - c / t;
+        let slot = (e - 3.0).max(0.0);
+        let taken = 73.0 * (74.0 * (32.5 - c) + t * (74.0 * 74.0 - slot * slot) / 2.0);
+        // under a rib the floor is `(x - e) t` high past `e`, and the underside is before it
+        let past = (a - e).max(0.0);
+        let ribs = 12.0 * (10.0 * (b - a) - t * ((b - e) * (b - e) - past * past) / 2.0);
+        let want = 80.0 * 79.0 * 32.5 - taken + ribs;
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-9, "moved {d}: {got}, want {want}");
+        assert_eq!(body.counts().unwrap(), counts, "moved {d}");
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "moved {d}: {}", report.text);
     }
 }
 

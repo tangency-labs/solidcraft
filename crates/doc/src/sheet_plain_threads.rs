@@ -147,7 +147,7 @@ fn single_origins(b: &Body) -> Option<Vec<Option<usize>>> {
 fn threaded_holes(b: &Body) -> Vec<ThreadedHole> {
     let Ok(record) = b.try_record() else { return Vec::new() };
     let q = Query::new(record);
-    let (count, edge_count) = (q.record().faces.len(), q.record().edges.len());
+    let (count, edge_count) = (b.face_count(), b.edge_count());
     let kinds: Vec<Option<FaceSurface>> = (0..count).map(|f| face_surface(b, f)).collect();
     if kinds.iter().all(Option::is_some) {
         return Vec::new();
