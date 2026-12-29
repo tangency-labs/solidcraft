@@ -243,8 +243,10 @@ floor or several faces at different heights, and follows them when they move. A 
 starts inside a body runs on until it leaves it instead, which is how a Cut To Next is made. It
 is refused, with the reason, where part of the profile meets no body, where part runs on past
 the side of a body that covers only part of it (split the profile, or use To Object), where the
-profile starts partly inside a body and partly outside, and for a Cut that starts outside every
-body. To Next doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
+profile of anything but a Cut starts partly inside a body and partly outside, and for a Cut that
+starts wholly outside every body. A Cut whose profile runs past the edge of a body is not refused:
+it cuts from the part of the profile that starts inside, and nothing from the rest. To Next
+doesn't yet go with Two Sides, Symmetric, a taper or a thin wall.
 
 Dragging Extrude's distance arrow stops at flat faces parallel to the profile that lie over it,
 such as the far side of the block a cut goes into: once the arrow's tip comes within a few
