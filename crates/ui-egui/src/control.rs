@@ -651,6 +651,9 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     // that its steps take pushes it out.
     let own = json!({"internal": true, "held": true});
     let checkpoint = if rollback { app.run("edit.checkpoint", own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    if let Some(id) = checkpoint.filter(|_| q.discard) {
+        app.session.dry_checkpoint(id);
+    }
     let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // Whether the step before left the design for the next edit to evaluate.
@@ -784,15 +787,18 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     if let Some(run) = active_run.take() {
         let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": run.checkpoint, "forget": true}));
     }
-    if let Some(id) = checkpoint {
-        let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+    let forgotten = checkpoint.and_then(|id| app.run("edit.restore_checkpoint", json!({"checkpoint": id, "forget": true})).ok());
+    let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
+    ok(with_timings(failing_before.add_to(&app.session, reply), timed, rows, clock.ms() + ahead_ms))
+}
+
+/// The `reply` of a batch that stands, with the recovery copies its steps discarded that are still
+/// there, as dropping its checkpoint (`forgotten`) says.
+fn recovery_kept(mut reply: Value, forgotten: Option<&Value>) -> Value {
+    if let Some(kept) = forgotten.and_then(|v| v.get("recovery_kept")) {
+        reply["recovery_kept"] = kept.clone();
     }
-    ok(with_timings(
-        failing_before.add_to(&app.session, json!({"completed": results.len(), "results": results, "undone": 0})),
-        timed,
-        rows,
-        clock.ms() + ahead_ms,
-    ))
+    reply
 }
 
 /// A batch whose last step, a save, is written on the `save` worker (`batch_steps`): what
@@ -823,29 +829,27 @@ pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Val
     let BatchTail { uid, document_id, index, command, mut results, checkpoint, failing_before, beside, revision, discard } = tail;
     let owns = |session: &solidcraft_engine::Session| session.uid == uid && session.document_id == document_id;
     let shown = owns(&app.session);
-    let restore = |app: &mut SolveApp, params: Value| {
+    let restore = |app: &mut SolveApp, params: Value| -> Option<Value> {
         if shown {
             let (revision, selected) = (app.session.revision, app.session.selection.clone());
             let r = app.session.execute("edit.restore_checkpoint", &params).map_err(|e| e.to_string());
             let _ = app.after_command("edit.restore_checkpoint", &params, revision, selected, r.clone());
-            r.is_ok()
+            r.ok()
         } else {
-            app.docs.background_mut().find(|slot| owns(&slot.session)).is_some_and(|slot| {
-                let Ok(result) = slot.session.execute("edit.restore_checkpoint", &params) else { return false };
+            app.docs.background_mut().find(|slot| owns(&slot.session)).and_then(|slot| {
+                let result = slot.session.execute("edit.restore_checkpoint", &params).ok()?;
                 if result.get("form_restored").and_then(Value::as_bool) == Some(true) {
                     slot.clear_forms();
                 }
-                true
+                Some(result)
             })
         }
     };
     match saved {
         Ok(v) => {
             results.push(v);
-            if let Some(id) = checkpoint {
-                let _ = restore(app, json!({"checkpoint": id, "forget": true}));
-            }
-            let reply = json!({"completed": results.len(), "results": results, "undone": 0});
+            let forgotten = checkpoint.and_then(|id| restore(app, json!({"checkpoint": id, "forget": true})));
+            let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
             let owner = if shown { Some(&app.session) } else { app.docs.background().find(|session| owns(session)) };
             let mut reply = match owner {
                 Some(session) => failing_before.add_to(session, reply),
@@ -880,7 +884,7 @@ pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Val
                 beside.tell(&document_id, &mut reply);
                 return reply;
             }
-            let restored = checkpoint.is_some_and(|id| restore(app, json!({"checkpoint": id})));
+            let restored = checkpoint.and_then(|id| restore(app, json!({"checkpoint": id}))).is_some();
             if restored && let Some(beside) = &beside {
                 beside.take_back(app);
             }
@@ -3451,6 +3455,9 @@ pub(crate) fn batch_on(
     // Held, as the window's (`batch_steps`).
     let own = json!({"internal": true, "held": true});
     let checkpoint = if rollback { session.execute("edit.checkpoint", &own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
+    if let Some(id) = checkpoint.filter(|_| q.discard) {
+        session.dry_checkpoint(id);
+    }
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
@@ -3493,15 +3500,9 @@ pub(crate) fn batch_on(
             }
         }
     }
-    if let Some(id) = checkpoint {
-        let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
-    }
-    with_timings(
-        failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})),
-        timed,
-        rows,
-        clock.ms() + ahead_ms,
-    )
+    let forgotten = checkpoint.and_then(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true})).ok());
+    let reply = recovery_kept(json!({"completed": results.len(), "results": results, "undone": 0}), forgotten.as_ref());
+    with_timings(failing_before.add_to(session, reply), timed, rows, clock.ms() + ahead_ms)
 }
 
 fn script_background(
@@ -4638,6 +4639,53 @@ pub(crate) mod tests {
             assert_eq!(read.doc.features.len(), 2, "{step}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A batch over an empty or a saved design that recovers a design with `discard` and is then taken
+    /// back keeps the recovery copy: the recovered work is in no tab, so the copy is all there is of it.
+    #[test]
+    fn a_batch_taken_back_over_an_empty_or_saved_design_keeps_the_recovery_copy() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-batch-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let mut wrong = Vec::new();
+        for saved in [false, true] {
+            for (how, stands) in [("a failing step", false), ("a dry run", false), ("recovered second", false), ("stands", true)] {
+                let recovery = dir.join(format!("{saved}-{how}"));
+                let mut lost = solidcraft_engine_app::session();
+                lost.execute("solid.box", &boxed).unwrap();
+                let mut saver = solidcraft_engine::recovery::Autosaver::new(&recovery, std::time::Duration::ZERO).unwrap();
+                assert!(saver.save(&lost).unwrap());
+                drop(saver);
+                let entries = || solidcraft_engine::recovery::orphans(&recovery);
+                let entry = entries().pop().unwrap().id;
+                let recover = step("doc.recover", json!({"dir": recovery, "id": entry, "discard": true}));
+                let bad = step("solid.extrude", json!({"sketch": "none", "distance": 1}));
+                let params = match how {
+                    "a failing step" => json!({"commands": [recover, bad]}),
+                    "a dry run" => json!({"commands": [recover], "discard": true}),
+                    "recovered second" => json!({"commands": [step("doc.info", json!({})), recover, bad]}),
+                    _ => json!({"commands": [recover, step("solid.box", boxed.clone())]}),
+                };
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                if saved {
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                    h.app.run("file.save_as", json!({"path": dir.join("own.sc")})).unwrap();
+                }
+                let reply = h.call_queued("engine.batch", params).0;
+                let features = h.app.session.doc.features.len();
+                // A dry run's client puts the design back itself: the recovered one is still shown here.
+                let back = if how == "a dry run" { 1 } else { usize::from(saved) };
+                if (entries().len(), features) != if stands { (0, 2) } else { (1, back) } {
+                    wrong.push(format!("saved {saved}, {how}: {} copies, {features} features, {reply}", entries().len()));
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// #35440: `document.export` and `document.saved` act on a design in a background tab when
