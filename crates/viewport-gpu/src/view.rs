@@ -1049,7 +1049,9 @@ pub struct GpuScene {
     /// hides the model).
     pub under: Vec<u8>,
     /// Origin and construction planes (translucent, like `trans`) and their axes (lines, like
-    /// `lines`): reference geometry, never cut away by a section (#1229).
+    /// `lines`): reference geometry, never cut away by a section (#1229). In the sketch scene,
+    /// the lines of a ground grid that covers what lies below it, drawn over the opaque faces
+    /// behind them (#36848).
     pub guide_trans: Vec<u8>,
     pub guide_lines: Vec<u8>,
     /// Opaque bodies drawn from their plans on the GPU, like `tris`.
@@ -6541,6 +6543,10 @@ impl Renderer {
         // body is.
         tris(pass, &res.tri_hl_hover_built, &h.hover_faces);
         tinted_instanced(pass, &res.tri_hl_hover_instanced, &res.tri_hl_hover_instanced_flat, &h.hover_face_instanced);
+        // A ground grid that covers what lies below it: over the faces behind its lines, before
+        // the edges and the see-through bodies, which are blended over it as over the other grid.
+        pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
+        lines(pass, &res.guide_line, &sk.guide_lines);
         // Hidden edges before the visible ones, so a visible edge is drawn over them. An edge
         // within a pixel of a nearer face's outline (a face seen edge on beside it) is hidden
         // under part of its own width; drawn after, its light hidden copy covered the visible
@@ -8989,6 +8995,49 @@ mod glass_tests {
         assert_eq!(hidden, red, "the preview's hidden line shows through the body");
         assert_ne!(pixel(preview(false)), Some(red), "its visible line does not");
         assert_eq!(pixel(None), pixel(preview(false)), "the body alone looks the same");
+    }
+
+    /// #36848: a sketch scene's grid that covers what lies below it is drawn over an opaque face
+    /// behind it and hidden by one in front, and a see-through face in front is blended over it.
+    /// The grid drawn under everything shows over neither. Skipped without a GPU.
+    #[test]
+    fn a_grid_that_covers_what_lies_below_it_is_hidden_only_by_what_is_in_front() {
+        // The eye looks down from +z on a face at z 0, opaque or see-through.
+        let model = |glass: bool| {
+            let mut sc = GpuScene::default();
+            let c = sc.color(if glass { [128, 128, 128, 100] } else { [128, 128, 128, 255] });
+            for (a, b) in [([9.0, -9.0], [9.0, 9.0]), ([9.0, 9.0], [-9.0, 9.0])] {
+                for p in [[-9.0, -9.0], a, b].map(|[x, y]| [x, y, 0.0]) {
+                    if glass { sc.glass_tri(p, [0.0, 0.0, 1.0], c) } else { sc.tri(p, [0.0, 0.0, 1.0], c) }
+                }
+            }
+            sc
+        };
+        // A wide red line across the middle.
+        let grid = |z: f32, covers: bool| {
+            let mut sc = GpuScene::default();
+            let red = sc.color([255, 0, 0, 255]);
+            let (a, b) = ([-9.0, 0.0, z], [9.0, 0.0, z]);
+            if covers {
+                sc.guide_line(a, b, red, 12.0)
+            } else {
+                sc.under_line(a, b, red, 12.0)
+            }
+            sc
+        };
+        for oit in [true, false] {
+            let pixel = |glass: bool, grid: GpuScene| {
+                middle_pixel_with_layers(wgpu::TextureFormat::Rgba8Unorm, None, model(glass), grid, [None, None], oit, 1, [0.0; 4])
+            };
+            let Some(face) = pixel(false, GpuScene::default()) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert_eq!(pixel(false, grid(5.0, true)), Some([255, 0, 0, 255]), "oit {oit}: over a face behind it");
+            assert_eq!(pixel(false, grid(-5.0, true)), Some(face), "oit {oit}: under a face in front of it");
+            assert_eq!(pixel(false, grid(5.0, false)), Some(face), "oit {oit}: the other grid is under every face");
+            assert_eq!(pixel(true, grid(-5.0, true)), pixel(true, grid(-5.0, false)), "oit {oit}: a see-through face is blended over both alike");
+        }
     }
 
     /// A picked profile drawn through the bodies covering it (x-ray) shows over a body in front

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "prefs.grid_covers_below": "Grid covers what is below it",
+    "prefs.grid_covers_below_help": "The ground grid's lines are drawn over the parts of a model below the ground, instead of under the whole model"
+  },
+  "de": {
+    "prefs.grid_covers_below": "Raster verdeckt, was darunter liegt",
+    "prefs.grid_covers_below_help": "Die Linien des Bodenrasters werden über die Teile eines Modells unterhalb des Bodens gezeichnet, statt unter das ganze Modell"
+  },
+  "fr": {
+    "prefs.grid_covers_below": "La grille couvre ce qui est dessous",
+    "prefs.grid_covers_below_help": "Les lignes de la grille du sol sont dessinées par-dessus les parties d'un modèle situées sous le sol, au lieu de passer sous tout le modèle"
+  },
+  "vi": {
+    "prefs.grid_covers_below": "Lưới che phần bên dưới",
+    "prefs.grid_covers_below_help": "Các đường của lưới mặt đất được vẽ đè lên phần mô hình nằm dưới mặt đất, thay vì nằm dưới toàn bộ mô hình"
+  },
+  "ja": {
+    "prefs.grid_covers_below": "グリッドで下側を覆う",
+    "prefs.grid_covers_below_help": "地面のグリッドの線を、モデル全体の下ではなく、地面より下にある部分の上に描きます"
+  },
+  "zh": {
+    "prefs.grid_covers_below": "网格遮挡其下方的部分",
+    "prefs.grid_covers_below_help": "地面网格的线条画在模型位于地面以下的部分之上，而不是画在整个模型之下"
+  }
+}
