@@ -132,7 +132,7 @@ impl Rigid {
     }
 
     /// The curve moved; `None` for one on a blend by its definition ([`moved`]).
-    fn curve(&self, c: &Curve) -> Option<Curve> {
+    pub(crate) fn curve(&self, c: &Curve) -> Option<Curve> {
         Some(match c {
             Curve::Line { start, end } => Curve::Line { start: self.point(*start), end: self.point(*end) },
             Curve::Circle { frame, radius } => Curve::Circle { frame: self.frame(frame)?, radius: *radius },
@@ -152,7 +152,7 @@ impl Rigid {
 
     /// The surface moved; `None` for a blend by its definition, which the kernel moves with its
     /// net ([`moved`]).
-    fn surface(&self, s: &Surface) -> Option<Surface> {
+    pub(crate) fn surface(&self, s: &Surface) -> Option<Surface> {
         Some(match s {
             Surface::Plane { origin, u_axis, v_axis } => {
                 let [u_axis, v_axis] = solidcore_ops::affine::rigid_plane_axes(&self.matrix(), *u_axis, *v_axis).ok()?;

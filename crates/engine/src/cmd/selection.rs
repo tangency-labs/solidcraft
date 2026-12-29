@@ -191,6 +191,7 @@ impl<'a> Context<'a> {
                     v.insert("surface".into(), json!({"type": "plane", "normal": d}));
                 }
             }
+            Sel::CutEdge { body, .. } | Sel::CutVertex { body, .. } => self.body_info(body, v),
             // What these are (origin, direction, position) comes from the measurement above.
             Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } => {}
         }
@@ -295,12 +296,14 @@ pub(super) fn anchor_from_selection(s: &Session) -> Vec3 {
 /// feature, a constraint, a profile) leaves the anchor to the next selected item.
 fn anchor_of(s: &Session, sel: &Sel) -> Option<Vec3> {
     match sel {
-        // A picked face, edge, vertex, point-cloud point or cut face: the point it was picked at.
+        // A picked face, edge, vertex, point-cloud point or cut: the point it was picked at.
         Sel::Face { point, .. }
         | Sel::Edge { point, .. }
         | Sel::Vertex { point, .. }
         | Sel::PointCloudPoint { point, .. }
-        | Sel::CutFace { point, .. } => point.is_finite().then_some(*point),
+        | Sel::CutFace { point, .. }
+        | Sel::CutEdge { point, .. }
+        | Sel::CutVertex { point, .. } => point.is_finite().then_some(*point),
         // A body: the middle of its box.
         Sel::Body { name } => {
             let st = s.world_state().ok()?;
