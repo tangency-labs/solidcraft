@@ -25,6 +25,8 @@ pub const MAX_COORD: f64 = 1e9;
 pub const POINT_SIZE: std::ops::RangeInclusive<f64> = 0.5..=16.0;
 /// Most filters on one cloud.
 pub const MAX_FILTERS: usize = 8;
+/// Filters the view applies: a cloud's first ones.
+pub const VIEW_FILTERS: usize = 4;
 /// Properties every cloud has besides its file's: the coordinates in the design.
 pub const COORDINATES: [&str; 3] = ["x", "y", "z"];
 /// Length units a point cloud file may be in, and millimetres per unit.
@@ -202,6 +204,49 @@ impl PointFilter<'_> {
     }
 }
 
+/// What a filter keeps as the view reads it ([`PointCloud::view_keep`]): the shaders compare in
+/// single precision, and know a set of values as 32 bits from the property's smallest named one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewKeep {
+    /// The values within a range, ends included.
+    Range([f32; 2]),
+    /// The whole values `offset + i` for each bit `i` set in `mask`.
+    Values { offset: i32, mask: u32 },
+}
+
+impl ViewKeep {
+    /// Whether the view shows a point with the value `v`. The same steps as `cloud_keeps` in the
+    /// viewport's shader (`viewport.wgsl`): change both together.
+    pub fn keeps(self, v: f32) -> bool {
+        match self {
+            ViewKeep::Range([lo, hi]) => v >= lo && v <= hi,
+            ViewKeep::Values { offset, mask } => {
+                let bit = (v.round_ties_even() as i32).wrapping_sub(offset as f32 as i32);
+                v.is_finite() && (0..32).contains(&bit) && (mask >> bit) & 1 == 1
+            }
+        }
+    }
+}
+
+/// The filters of a cloud as the view applies them to its points ([`PointCloud::view_filter`]).
+#[derive(Clone, Debug)]
+pub struct ViewFilter<'a> {
+    entries: Vec<(Source<'a>, ViewKeep)>,
+}
+
+impl ViewFilter<'_> {
+    /// Whether the view shows point `index`, which is at `world` in the design.
+    pub fn keeps(&self, index: usize, world: Vec3) -> bool {
+        self.entries.iter().all(|(source, keep)| {
+            let value = match *source {
+                Source::Coordinate(k) => [world.x, world.y, world.z].get(k).map(|v| *v as f32),
+                Source::Corners(v) | Source::Element(v) => v.get(index).copied(),
+            };
+            value.is_some_and(|v| keep.keeps(v))
+        })
+    }
+}
+
 /// How a cloud's points are coloured.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -341,11 +386,32 @@ impl PointCloud {
         let ld = (crate::apply_point(&inv, o + dir) - crate::apply_point(&inv, o)).normalized()?;
         Some((lo, ld))
     }
-    /// Pre-resolved filter test for points of this cloud: matches the GPU shader and histogram
-    /// filter semantics on `On::Point` properties and design coordinates (`x`, `y`, `z`).
+    /// Pre-resolved filter test for points of this cloud: every filter as it is written, in
+    /// double precision, on `On::Point` properties and design coordinates (`x`, `y`, `z`).
+    /// [`PointCloud::view_filter`] tells which points the view shows.
     pub fn point_filter(&self) -> PointFilter<'_> {
         let entries = self.filters.iter().filter_map(|f| self.source(&f.property, On::Point).map(|source| (source, &f.keep))).collect();
         PointFilter { entries }
+    }
+    /// What `filter` keeps in the view.
+    pub fn view_keep(&self, filter: &Filter) -> ViewKeep {
+        match &filter.keep {
+            Keep::Range { range } => ViewKeep::Range(range.map(|v| v as f32)),
+            Keep::Values { values } => {
+                let offset = self.complex.names(&filter.property).and_then(|n| n.values.iter().map(|(v, _)| *v).min()).unwrap_or(0);
+                let mask = values
+                    .iter()
+                    .filter_map(|v| u32::try_from(i64::from(*v) - i64::from(offset)).ok())
+                    .filter(|i| *i < 32)
+                    .fold(0u32, |m, i| m | 1 << i);
+                ViewKeep::Values { offset, mask }
+            }
+        }
+    }
+    /// The filters the view applies to this cloud's points, its first [`VIEW_FILTERS`].
+    pub fn view_filter(&self) -> ViewFilter<'_> {
+        let filters = self.filters.iter().take(VIEW_FILTERS);
+        ViewFilter { entries: filters.filter_map(|f| self.source(&f.property, On::Point).map(|s| (s, self.view_keep(f)))).collect() }
     }
     /// The corners of the box around the points, in the cloud's placement (mm), or `None` for
     /// an empty cloud.

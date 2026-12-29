@@ -339,15 +339,15 @@ mod tests {
         let (_, result) = canonical(&of_record(sheet.record())).unwrap();
         let derived = renumber_history(&given, &result, st, &[None], &[Some(st)]).unwrap();
         let (mut seams, mut rims) = (0, 0);
-        for e in 0..st.edge_count() {
+        for (e, edge) in derived.edges[..st.edge_count()].iter().enumerate() {
             match st.edge_face_pair(e) {
                 Some([f, g]) if f == g => {
                     seams += 1;
-                    assert_eq!(derived.edges[e].origins, vec![EdgeOrigin::Edge { operand: 0, edge: e }], "seam {e}");
+                    assert_eq!(edge.origins, vec![EdgeOrigin::Edge { operand: 0, edge: e }], "seam {e}");
                 }
                 None => {
                     rims += 1;
-                    assert!(derived.edges[e].origins.is_empty(), "rim {e}: {:?}", derived.edges[e].origins);
+                    assert!(edge.origins.is_empty(), "rim {e}: {:?}", edge.origins);
                 }
                 Some(_) => {}
             }
