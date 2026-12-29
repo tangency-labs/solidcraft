@@ -2853,6 +2853,7 @@ fn pass_on(
         }
         if s.passed_end_rim() && END_RIMS.with(std::cell::Cell::get) != EndRims::Off {
             END_RIMS.with(|c| c.set(EndRims::Watching(true)));
+            END_RIMS_PASSED.with(|n| n.set(n.get().wrapping_add(1)));
         }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
@@ -6554,6 +6555,15 @@ enum EndRims {
 
 thread_local! {
     static END_RIMS: std::cell::Cell<EndRims> = const { std::cell::Cell::new(EndRims::Off) };
+    static END_RIMS_PASSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many blends on this thread had a rail leave its face across a rim beside an end wall,
+/// inside [`then_at_end_rims`]. Where the count is the same before and after a blend, the
+/// end-rim trim changes nothing in it, so a caller need not make it again on the second try.
+#[must_use]
+pub fn end_rims_passed() -> usize {
+    END_RIMS_PASSED.with(std::cell::Cell::get)
 }
 
 /// `run` as it is without the end-rim trim; only where all of it is refused, and a rail left

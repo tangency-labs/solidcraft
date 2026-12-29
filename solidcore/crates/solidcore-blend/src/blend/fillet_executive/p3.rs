@@ -725,7 +725,7 @@ pub struct FilletExecutive<O> {
     pub end_rim_trim: bool,
     /// Not upstream (`false` from the constructor): a rail left its face across such a rim with
     /// [`Self::end_rim_trim`] off (`FilletSession::passed_end_rim`).
-    pub passed_end_rim: bool,
+    pub passed_end_rim: std::cell::Cell<bool>,
     /// A lone round bigger than a face beside its edge keeps that face's far edge, ending on
     /// it, where it rolled past it on the face continued and swallowed it (#30466); off (the
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
@@ -3681,7 +3681,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
             }
             let continued = !judged.continued_cliffs.is_empty();
-            self.passed_end_rim |= judged.end_rim_passed;
+            if judged.end_rim_passed {
+                self.passed_end_rim.set(true);
+            }
             if judged.concave_overflow_trim {
                 self.took_concave_overflow_trim = true;
             }

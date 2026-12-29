@@ -4535,7 +4535,7 @@ impl<'target> FilletSession<'target> {
     /// [`Self::set_end_rim_trim`] would have trimmed it by, whatever the session's outcome.
     #[must_use]
     pub fn passed_end_rim(&self) -> bool {
-        self.executive.passed_end_rim
+        self.executive.passed_end_rim.get()
     }
 
     /// Not upstream (#16948): whether a concave round whose rail leaves its face partway across
@@ -8288,6 +8288,9 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
     }
     fn trims_end_rims(&self) -> bool {
         self.executive.end_rim_trim
+    }
+    fn note_end_rim_passed(&self) {
+        self.executive.passed_end_rim.set(true);
     }
     fn rides_edges(&self) -> bool {
         self.executive.ride_edges

@@ -1648,7 +1648,10 @@ impl FilletSolver {
                                     }
                                     continue;
                                 }
-                                Some(_) => end_rim_passed = true,
+                                Some(_) => {
+                                    end_rim_passed = true;
+                                    context.note_end_rim_passed();
+                                }
                                 None => {}
                             }
                         }

@@ -216,6 +216,7 @@ pub use blend::edge_faces_along_ordered;
 pub use blend::edge_rides_left;
 pub use blend::edges_kept;
 pub use blend::edges_share_wedge;
+pub use blend::end_rims_passed;
 pub use blend::fill_past_rim;
 pub use blend::fill_past_rim_ordered;
 pub use blend::fillet_measured_chain_from;

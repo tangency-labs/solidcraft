@@ -861,7 +861,9 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
             };
             pieces.push((vec![p, q], ep.max(eq)));
         }
-        Form::Spline(c, _) => {
+        Form::Spline(c, seen) => {
+            // found once: a pass over the knots for each piece cost the pieces times the knots
+            let searchable = searchable_knots(c, seen);
             let Some(cuts) = soft(spline_breaks(c, a, b))? else {
                 return Ok(None);
             };
@@ -870,8 +872,12 @@ fn control_pieces(form: &Form<'_>, a: f64, b: f64) -> Result<Option<Vec<Piece>>>
                 if y <= x {
                     continue;
                 }
-                let Some(hull) = soft(Span::of(c, 0.5 * (x + y)))?.and_then(|span| span.hull(x, y))
-                else {
+                let mid = 0.5 * (x + y);
+                let span = searchable.map_or_else(
+                    || Span::of(c, mid),
+                    |knots| Span::of_searchable(c, knots, mid),
+                );
+                let Some(hull) = soft(span)?.and_then(|span| span.hull(x, y)) else {
                     return Ok(None);
                 };
                 pieces.push(hull);
@@ -2668,6 +2674,17 @@ mod tests {
             spans += 1;
         }
         assert_eq!(spans, 31);
+        // the whole curve's hulls are those of its spans in order, each found the same way
+        let hulls = control_pieces(&form, knots[0], 31.5).unwrap().unwrap();
+        let scanned: Vec<Piece> = knots
+            .windows(2)
+            .filter(|w| w[0] < w[1])
+            .map(|w| {
+                let span = Span::of(spline, 0.5 * (w[0] + w[1])).unwrap();
+                span.hull(w[0], w[1]).unwrap()
+            })
+            .collect();
+        assert_eq!(hulls, scanned);
         // over the knot at 1.03 the hull holds both spans' points: a wider tube than either's
         let across = form.tube(0.5, 1.5).unwrap().unwrap();
         for (a, b) in [(0.5, 1.03), (1.03, 1.5)] {

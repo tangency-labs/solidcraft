@@ -397,16 +397,44 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     op.note("radius", &radius);
     op.note("turn", &format_args!("{turn:?}"));
     let out = or_hole_named(body, edges, ("fillet", radius), |b| {
-        let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn));
+        let kept = KeptSteps::default();
+        let out = then_at_end_rims(|| fillet_or_in_turn(b, edges, radius, turn, &kept));
         unless_overlapping(b, edges, radius, out)
     });
     op.end(&out);
     out
 }
 
+/// What the first steps of rounds made in turns gave on the first pass of [`then_at_end_rims`],
+/// up to the first step with a rail that passed a rim beside an end wall
+/// ([`solidcore_ops::end_rims_passed`]). The end-rim trim changes nothing in the steps before
+/// that one, so the second pass takes what they gave and does not make them again: `None` for one
+/// that was refused.
+#[derive(Default)]
+struct KeptSteps(std::cell::RefCell<Vec<Option<(Body, Vec<Vec3>)>>>);
+
+impl KeptSteps {
+    /// The step at `place`: as kept, or what `make` gives, which is kept where every step before
+    /// it is and it passed no rim. A step that was stopped is not kept.
+    fn step(&self, place: usize, make: impl FnOnce() -> Result<(Body, Vec<Vec3>)>) -> Result<(Body, Vec<Vec3>)> {
+        let kept = self.0.borrow().get(place).cloned();
+        if let Some(gave) = kept {
+            return gave.ok_or_else(|| KernelError::Failed("the round was refused on the first pass".into()));
+        }
+        let passed = solidcore_ops::end_rims_passed();
+        let made = make();
+        let stopped = cancelled() || matches!(made, Err(KernelError::Stopped(_)));
+        if !stopped && solidcore_ops::end_rims_passed() == passed && place == self.0.borrow().len() {
+            self.0.borrow_mut().push(made.as_ref().ok().cloned());
+        }
+        made
+    }
+}
+
 /// [`fillet_removing`] as it is without the end-rim trim ([`then_at_end_rims`]): in one go, the
-/// picks whose round carries a face on in turn, or last the rounds cut off by square walls.
-fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+/// picks whose round carries a face on in turn, or last the rounds cut off by square walls. `kept`
+/// has the steps of the first pass for the second.
+fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, kept: &KeptSteps) -> Result<(Body, Vec<Vec3>)> {
     let counted = solidcore_ops::square_wall_refusals();
     let out = match fillet_carrying(body, edges, radius, turn) {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
@@ -430,8 +458,11 @@ fn fillet_or_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn)
             }
             or_refused(e, || {
                 attempts::run_opt("app.fillet.inside_rounds_first", || {
+                    let place = std::cell::Cell::new(0);
                     inside_blends_first(body, edges, radius, |out, at, _| {
-                        attempts::run("app.fillet.inside_rounds_step", || fillet_carrying(out, at, radius, turn))
+                        kept.step(place.replace(place.get() + 1), || {
+                            attempts::run("app.fillet.inside_rounds_step", || fillet_carrying(out, at, radius, turn))
+                        })
                     })
                 })
             })
@@ -8974,6 +9005,30 @@ mod tests {
 #[cfg(test)]
 #[path = "curvecorner_tests.rs"]
 mod corner_tests;
+
+#[cfg(test)]
+mod kept_steps_tests {
+    use super::{Body, KeptSteps, KernelError, Vec3};
+
+    /// #43494: on the second pass the first steps are taken as they were, a built one and a
+    /// refused one, and only a step after them is made.
+    #[test]
+    fn the_second_pass_makes_no_kept_step_again() {
+        let kept = KeptSteps::default();
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let built = || -> crate::Result<(Body, Vec<Vec3>)> { Ok((body.clone(), vec![Vec3::X])) };
+        assert!(kept.step(0, built).is_ok());
+        assert!(kept.step(1, || Err(KernelError::Failed("refused".into()))).is_err());
+        let (again, gone) = kept.step(0, || panic!("the first step is kept")).unwrap();
+        assert_eq!(gone, [Vec3::X]);
+        assert!((crate::measure(&again).unwrap().volume - 6.0).abs() < 1e-9);
+        assert!(kept.step(1, || panic!("the refused step is kept")).is_err());
+        assert!(kept.step(2, built).is_ok());
+        // a step past the ones kept is made, and not kept, since one before it is missing
+        assert!(kept.step(4, built).is_ok());
+        assert!(kept.step(4, || Err(KernelError::Failed("made again".into()))).is_err());
+    }
+}
 
 #[cfg(test)]
 mod closing_group_tests {

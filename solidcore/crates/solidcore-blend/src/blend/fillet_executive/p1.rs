@@ -509,7 +509,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             seam_split: false,
             concave_overflow_trim: true,
             end_rim_trim: false,
-            passed_end_rim: false,
+            passed_end_rim: std::cell::Cell::new(false),
             keep_edges: false,
             rolled_past_a_rim: false,
             split_ends_at_notches: false,
