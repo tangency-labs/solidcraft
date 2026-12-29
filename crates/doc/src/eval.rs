@@ -3876,6 +3876,26 @@ impl EvalCache {
         self.changes.remove(key);
     }
 
+    /// Import `f` stands as `after` has it, made on `before`, but its definition was written anew
+    /// since it was read: an insert gives it the names its bodies took ([`Model::refingerprint`]).
+    /// The change held for it goes on under `key`, what the import is looked up by from now on. It
+    /// stayed under the key it was read by, where nothing looked for it: every edit of the design's
+    /// components read the file again (#27421).
+    fn rekey_import(&mut self, f: &Feature, key: u64, before: &ModelState, after: &ModelState) {
+        let Some(pinned) = self.imports.get_mut(&f.id).filter(|p| p.key != key) else { return };
+        let Change::Import(held) = &pinned.change.state else { return };
+        // Only the change this result was made by: the same bodies under the same names.
+        let made: Vec<&ModelBody> = after.bodies.iter().filter(|b| b.feature == f.id).collect();
+        if made.len() != held.bodies.len() || !made.iter().zip(held.bodies.iter()).all(|(a, b)| a.name == b.name && a.body.same(&b.body)) {
+            return;
+        }
+        let bodies: Arc<[ModelBody]> = held.bodies.iter().map(|b| ModelBody { key: made_body_key(key, &b.name), ..b.clone() }).collect();
+        let blocked = import_blocked_names(before, &bodies, &import_names_stored(f, &bodies));
+        let change = Change::Import(ImportChange { bodies, threads: held.threads.clone(), blocked });
+        pinned.change = pinned.change.with(change);
+        pinned.key = key;
+    }
+
     /// Let the imports of features `live` does not hold go back to the byte-bounded changes.
     fn unpin_imports_except(&mut self, live: &std::collections::HashSet<u64>) {
         let gone: Vec<u64> = self.imports.keys().filter(|f| !live.contains(f)).copied().collect();
@@ -5632,6 +5652,9 @@ pub struct Model {
     fingerprinted: Option<(usize, u64)>,
     /// The document context the last `evaluate` ran in ([`context_digest`]).
     context: u64,
+    /// The context an import was read in by the last `evaluate`, without the design's components
+    /// ([`shared_context_digest`]).
+    shared_context: u64,
     /// The Certify geometry digest of the results now held ([`certify_digest`]). A feature's
     /// fingerprint does not include it. Other changes to [`context`] stay on the cache key and
     /// on the features that read them; dropping every result when those change rebuilds bodies
@@ -14274,6 +14297,7 @@ impl Model {
         let rolled_states: Vec<Arc<ModelState>> = rolled_results.values().map(|(_, _, r)| r.state.clone()).collect();
         let mut held_synced = false;
         self.context = base_ctx;
+        self.shared_context = base_shared_ctx;
         // Certify geometry is not part of a feature's fingerprint. Reusing the results after it
         // changes would keep a fast blend's unchecked faces once it is on, and would skip naming
         // them when it is turned off. A model that has not been evaluated yet has nothing to reuse.
@@ -16612,6 +16636,18 @@ impl Model {
             let vals = step_vals.as_ref().unwrap_or(&*base_vals);
             prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
             r.refingerprint(prev, &mut self.import_layouts);
+            // (a captured position evaluates in a context of its own: its changes keep their keys)
+            if matches!(f.kind, FeatureKind::Import { .. })
+                && stepper.is_none()
+                && i < marker
+                && !(f.suppressed || r.skipped || r.stale || r.unkept)
+                && r.error.is_none()
+            {
+                let key = parallel::import_reads_key(eval_doc, vals, f, self.shared_context, &self.import_digests, depth_digest(&before));
+                if let Ok(mut cache) = self.cache.lock() {
+                    cache.rekey_import(f, key, &before, &r.state);
+                }
+            }
             let prev_state = before;
             before = r.state.clone();
             if i < marker
