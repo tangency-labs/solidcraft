@@ -822,7 +822,8 @@ fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body
 /// [`KernelError::Failed`] naming that step and why (the first face's, as the kernel lists
 /// them), without a largest size that fits: the kernel's refusal names one for the face as it is, which a larger blend carried on may
 /// still beat. Its steps are checked as they are built whatever the evaluation checks, also
-/// under `Validation::Off`.
+/// under `Validation::Off`. It does not apply either where the face goes on smoothly into the next
+/// one under the blend ([`runs_on_smoothly`]).
 fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
@@ -943,6 +944,38 @@ fn near_a_line(size: f64) -> f64 {
     (size * 1e-9).max(1e-6)
 }
 
+/// Whether the flat face `c`, under the blend's material `fill`, ends at an edge where the next face goes on
+/// smoothly (a wall into the round of its top edge). The blend rolls on over that face, and one kept within
+/// the flat face's outline ends in a ledge there: what scx refused, it refused for something in the way (a
+/// hole in the earlier round), and carrying the flat face on is another shape with nothing said
+/// (solidcraft#38511, #38792). Only an edge that scx proves sharp ends the blend. `None` where it could not be read.
+fn runs_on_smoothly(body: &Body, c: &scx_blend::CarriedFace, plane: &solidcraft_values::Plane, fill: &Body, size: f64) -> Option<bool> {
+    use solidcraft_values::{Loop2, Region2, Vec2};
+    let out = covers_as_far(c, plane, fill)?;
+    let near = near_a_line(size);
+    // What the blend covers of the plane, but for a rim: an edge that only bounds it ends nothing.
+    let rim = 10.0 * near;
+    if out.abs() <= 2.0 * rim || c.length <= 2.0 * rim {
+        return Some(false);
+    }
+    let ([start, end], side) = (c.ends, out.signum() * rim);
+    let at = |across: f64| [Vec2::new(start * across + rim, across), Vec2::new(c.length + end * across - rim, across)];
+    let ([a, b], [d, e]) = (at(side), at(out - side));
+    let band = Region2 { outer: Loop2::polygon(&[a, b, e, d]), holes: vec![] };
+    let band = crate::build::extrude(plane, &[band], -size * 1e-3, 0.0).ok()?.into_iter().next()?;
+    let whole: Vec<usize> = (0..band.face_count()).collect();
+    let brep = body.scx().ok()?;
+    let face = body.scx_held().ok()?.ids().face_index(c.face)?;
+    let view = body.view().ok()?;
+    for (edge, _) in view.uses(face) {
+        let met = band.closest_to_edge_of(&whole, &[], body, edge).ok()??;
+        if met.distance <= near && !crate::smooth_edges::sharp_join(brep, body.edge_id(edge).ok()?) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Whether the slab that carries a flat face on (`c`, `plane` its frame along and across the edge) closes
 /// an opening where the blend's material `fill` stands over it: a hole, a slot, a pocket or a notch, or a
 /// bore up through a boss. What the blend covers of the face's plane between the slab's two ends and
@@ -1040,6 +1073,9 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
         if closes_opening(body, c, &plane, &fill.body, size) != Some(false) {
             return Err(None);
         }
+        if runs_on_smoothly(body, c, &plane, &fill.body, size) != Some(false) {
+            return Err(None);
+        }
         let sheet = crate::surfaces::face_sheet(body, face).map_err(failed(what))?;
         // The fill touches the edge, so it stands no further off the face's plane or the edge's
         // line than its own box is across.
@@ -1129,6 +1165,25 @@ fn filled_past_rim_failure((what, why): FailedStep) -> KernelError {
     ))
 }
 
+/// Whether a wall of `plan` goes on smoothly within `reach` of the edges `picked` into a face that is none
+/// of the walls (its rim is rounded): the chamfer runs on over that face, and is not clipped at the
+/// outside surface ([`runs_on_smoothly`]). `None` where it could not be read.
+fn walls_run_on_smoothly(body: &Body, plan: &scx_blend::FillPastRim, picked: &[usize], reach: f64) -> Option<bool> {
+    let brep = body.scx().ok()?;
+    let own = |f: scx_brep::FaceId| f == plan.floor || plan.walls.contains(&f);
+    let mut walls: Vec<scx_brep::EdgeId> =
+        brep.edges().filter(|e| e.fins().any(|f| plan.walls.contains(&f.face)) && e.fins().any(|f| !own(f.face))).map(|e| e.id()).collect();
+    walls.retain(|&e| !crate::smooth_edges::sharp_join(brep, e));
+    let held = body.scx_held().ok()?;
+    for e in walls {
+        let met = body.closest_to_edge_of(&[], picked, body, held.ids().edge_index(e)?).ok()??;
+        if met.distance <= reach {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// [`filled_past_rim`]'s steps.
 fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     use solidcraft_values::{Loop2, Plane, Region2, Vec2};
@@ -1143,6 +1198,9 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
         scx_blend::fill_past_rim(brep, &ids, scx_num::units::Length::from_mm(reach), &mut budget, cx.stop)
     });
     let Ok(plan) = plan else { return Ok(None) };
+    if walls_run_on_smoothly(body, &plan, &picked, reach) != Some(false) {
+        return Ok(None);
+    }
     let failed = |what: &'static str| {
         move |cause: KernelError| -> KernelError {
             filled_past_rim_failure((what, without_fit_note(&cause.failed_words().unwrap_or_else(|| cause.to_string()))))
@@ -3485,6 +3543,23 @@ mod tests {
         crate::boolean(&body, &drill, crate::BoolOp::Cut).unwrap().unwrap()
     }
 
+    /// The volume of a part 30 long whose section stands `height(y)` over its underside for y in 0 to `width`,
+    /// less a hole of radius `q` straight down through it at (x, `y`).
+    fn section_volume(width: f64, height: impl Fn(f64) -> f64, hole: Option<[f64; 3]>) -> f64 {
+        let n = 210_000_u32; // a whole number of steps up to every jump of the sections below
+        let part = |i: u32| (f64::from(i) + 0.5) / f64::from(n);
+        let section: f64 = (0..n).map(|i| height(width * part(i)) * width / f64::from(n)).sum();
+        let column = hole.map_or(0.0, |[_, y, q]| {
+            (0..n)
+                .map(|i| {
+                    let (sin, cos) = (std::f64::consts::PI * (part(i) - 0.5)).det_sin_cos();
+                    height(y + q * sin) * 2.0 * q * q * cos * cos * std::f64::consts::PI / f64::from(n)
+                })
+                .sum::<f64>()
+        });
+        30.0 * section - column
+    }
+
     /// Whether carrying a face on closes an opening is read in that face's own plane, a wall's as well as a
     /// floor's. The material stands 5 out from the foot and 5 up: with nothing in the way both faces go on
     /// under it, and a bore into the wall, or one down through the floor, is closed there.
@@ -3511,6 +3586,118 @@ mod tests {
                     Some(opens),
                     "wall {is_wall}, an opening in the wall {wall_opens}, in the floor {floor_opens}"
                 );
+            }
+        }
+    }
+
+    /// Both long edges of a low step rounded by more than half its height: the wall goes on smoothly into the top's
+    /// round, and the foot's rolls on over that one. scx refuses it where a hole is in the way; the wall
+    /// carried on as if it were flat gave another shape then, cut off in a ledge, 72.312 mm3 short of
+    /// 8539.188437 for the first (solidcraft#38511, #38792). Built, it is right; without the hole it builds. By
+    /// hand: the circles' centres are 2 r apart and they touch halfway.
+    #[test]
+    fn a_low_step_s_rounds_beside_a_hole_are_right_or_refused() {
+        let (a, b, c) = ([20.0, 8.114, 7.728], [13.958055, 7.800868, 2.912008], [9.25858, 5.237359, 2.461561]);
+        for (step, hole, r) in [
+            (a, [17.0, 9.6, 0.17], 7.307_f64),
+            (a, [17.0, 9.514, 0.6], 7.307),
+            (a, [17.0, 9.562, 0.6], 7.307),
+            (a, [17.0, 8.914, 0.3], 7.307),
+            (b, [18.147398, 8.152621612, 0.073098], 2.672721),
+            (b, [18.147398, 8.042974612, 0.073098], 2.672721),
+            (c, [14.922623, 5.381040663, 0.041934], 1.870414),
+        ] {
+            let [width, wall, high] = step;
+            let top_y = wall + r;
+            let foot_y = top_y - (4.0 * r * r - (2.0 * r - high) * (2.0 * r - high)).sqrt();
+            let height = |y: f64| {
+                10.0 + if y < foot_y {
+                    0.0
+                } else if y < (foot_y + top_y) / 2.0 {
+                    r - (r * r - (y - foot_y) * (y - foot_y)).sqrt()
+                } else if y < top_y {
+                    high - r + (r * r - (top_y - y) * (top_y - y)).sqrt()
+                } else {
+                    high
+                }
+            };
+            let (foot, top) = (Vec3::new(2.0, wall, 0.0), Vec3::new(2.0, wall, high));
+            let round = |b: &Body, at: &[Vec3]| fillet_removing(b, at, r, FilletTurn::Mitre).map(|(b, _)| b);
+            for hole in [None, Some(hole)] {
+                let want = section_volume(width, height, hole);
+                let body = low_step_with_hole(step, hole);
+                let in_turn = round(&round(&body, &[top]).unwrap(), &[foot]);
+                for (how, made) in [("at once", round(&body, &[foot, top])), ("the top first", in_turn)] {
+                    match made {
+                        Ok(b) => {
+                            let got = crate::measure(&b).unwrap().volume;
+                            assert!((got - want).abs() < 1e-3, "{step:?}, {hole:?}, {how}: {got}, not {want}");
+                        }
+                        Err(e) => assert!(hole.is_some(), "{step:?}, no hole, {how}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same with the floor for the wall: 5 deep, its front rounded 3, and a round of 4 at the wall's foot
+    /// that rolls on over that round. With a hole up through the front round it came out 15.425 mm3 over
+    /// 6916.450899. By hand: the ball touches the wall, so its axis is 1 from the front, and it is 7 from the
+    /// front round's.
+    #[test]
+    fn a_foot_s_round_past_a_hole_in_the_floor_s_front_is_right_or_refused() {
+        let slab = crate::box_solid(Vec3::new(0.0, 0.0, -10.0), Vec3::new(30.0, 15.0, 8.0)).unwrap();
+        let gap = crate::box_solid(Vec3::new(-1.0, -1.0, 0.0), Vec3::new(31.0, 5.0, 9.0)).unwrap();
+        let body = crate::boolean(&slab, &gap, crate::BoolOp::Cut).unwrap().unwrap();
+        let front = fillet_removing(&body, &[Vec3::new(15.0, 0.0, 0.0)], 3.0, FilletTurn::Mitre).unwrap().0;
+        let axis = 45.0_f64.sqrt() - 3.0;
+        let height = |y: f64| {
+            10.0 + if y < 15.0 / 7.0 {
+                (9.0 - (3.0 - y) * (3.0 - y)).sqrt() - 3.0
+            } else if y < 5.0 {
+                axis - (16.0 - (y - 1.0) * (y - 1.0)).sqrt()
+            } else {
+                8.0
+            }
+        };
+        for hole in [None, Some([17.0, 2.0, 0.3])] {
+            let want = section_volume(15.0, height, hole);
+            match fillet_removing(&drilled(front.clone(), hole), &[Vec3::new(15.0, 5.0, 0.0)], 4.0, FilletTurn::Mitre) {
+                Ok((b, _)) => {
+                    let got = crate::measure(&b).unwrap().volume;
+                    assert!((got - want).abs() < 1e-3, "{hole:?}: {got}, not {want}");
+                }
+                Err(e) => assert!(hole.is_some(), "no hole: {e}"),
+            }
+        }
+    }
+
+    /// The other blends that carry a flat face on ([`concave_overflow_round`]), at the foot of a wall 5 high that
+    /// goes on into a round of 3, with a hole down through that round: refused, or the blend made before
+    /// the hole, less the hole.
+    #[test]
+    fn a_foot_s_blend_past_a_wall_that_turns_smoothly_is_right_or_refused() {
+        let step = low_step_with_hole([30.0, 14.0, 8.0], None);
+        let step = fillet_removing(&step, &[Vec3::new(15.0, 14.0, 8.0)], 3.0, FilletTurn::Mitre).unwrap().0;
+        let foot = [Vec3::new(5.0, 14.0, 0.0)];
+        let angle = std::f64::consts::FRAC_PI_4;
+        type Blend<'a> = (&'a str, &'a dyn Fn(&Body) -> Result<Body>);
+        for size in [5.1, 5.75, 6.75] {
+            let blends: [Blend<'_>; 6] = [
+                ("round", &|b| fillet_removing(b, &foot, size, FilletTurn::Mitre).map(|(b, _)| b)),
+                ("G2", &|b| fillet_g2(b, &foot, size)),
+                ("chord", &|b| crate::blend_variable::fillet_chord(b, &foot, size * 2.0_f64.sqrt())),
+                ("chamfer", &|b| chamfer_carrying_face(b, &foot, size)),
+                ("two distances", &|b| chamfer_sides_carrying_face(b, &foot, size, ChamferSide::Distance(0.9 * size), false)),
+                ("angle", &|b| chamfer_sides_carrying_face(b, &foot, size, ChamferSide::Angle(angle), false)),
+            ];
+            for hole in [[17.0, 14.03, 0.02], [17.0, 14.2, 0.1], [17.0, 14.6, 0.4]] {
+                for (kind, blend) in &blends {
+                    let Ok(made) = blend(&drilled(step.clone(), Some(hole))) else { continue };
+                    let before = blend(&step).unwrap_or_else(|e| panic!("{kind} {size}: built with the hole {hole:?} and not without: {e}"));
+                    let (got, want) = [made, drilled(before, Some(hole))].map(|b| crate::measure(&b).unwrap().volume).into();
+                    assert!((got - want).abs() < 1e-3, "{kind} {size}, {hole:?}: {got}, not {want}");
+                }
             }
         }
     }

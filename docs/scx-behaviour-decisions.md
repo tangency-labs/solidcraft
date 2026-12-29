@@ -1868,6 +1868,13 @@ these ends only, where Run on was refused.
 - **Existing designs:** a body saved with the round left behind opens as it was saved, with a message, and Undo shows the feature refused.
 - **Tests:** engine `thread_beside_foot_round`, kernel `an_offset_that_a_round_cannot_follow_names_its_face`.
 
+### 222. A blend is not cut off where the flat face beside its edge goes on smoothly (#38511, #38792)
+- **Before (the port):** where scx refused a round or a chamfer at an inside edge as too large, the flat face beside it was carried on and the blend kept within that face's outline, also where the face goes on smoothly into an earlier round. The blend ends in a ledge there: with a hole beside the foot of a low rounded step, up to 72.312 mm³ were missing of 8539.188437, with no message.
+- **Now:** carrying the face on applies only where every edge that the blend runs past is proved sharp. Else scx's refusal stands. So it is for the walls of a chamfer clipped at the outside surface.
+- **Not so:** a face whose outline turns away at a corner (solidcore#3252): as before.
+- **Ends when:** scx builds those rounds beside a hole (PF11545, PF11546).
+- **Tests:** kernel `a_low_step_s_rounds_beside_a_hole_are_right_or_refused`, `a_foot_s_round_past_a_hole_in_the_floor_s_front_is_right_or_refused`, `a_foot_s_blend_past_a_wall_that_turns_smoothly_is_right_or_refused`; engine `tube_under_a_fillet`.
+
 ### 223. A loft along one rail bends with its sections (D191, scx PF10908 and PF11321)
 - **SolidCraft on solidcore:** between two sections that lean to each other the loft's middle runs along the straight line between them. A quarter pipe from two circles along one rail on its outside came out about seven times too large.
 - **Now:** the middle runs along the arc that turns as the sections do, so that loft is the pipe, within 0.5 %. Two equal parallel sections keep their size between them.

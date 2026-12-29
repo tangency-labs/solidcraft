@@ -87,5 +87,6 @@ D218 box_is_too_thin thin_box thinner_than
 D219 loft_in_one_plane sections_in_one_plane ring_between
 D220 nearest_points measure_distance search_stopped
 D221 rests_on_an_edge round_on_an_edge sized_face
+D222 low_step carried_on rolls_on runs_on
 D223 along_one_rail bends_with
 D224 grown_outward round_end
