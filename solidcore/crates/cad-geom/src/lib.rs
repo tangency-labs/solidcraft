@@ -69,6 +69,7 @@ pub mod forms;
 pub mod frame;
 pub mod half_spaces;
 pub mod hash;
+pub mod heavier_glyph;
 pub mod helix;
 pub mod helix_hatch;
 pub mod helix_mesh;
