@@ -852,6 +852,48 @@ fn a_tab_saved_without_the_field_keeps_the_names_it_had() {
     assert!(tab_walls(&old).iter().all(|n| n.starts_with("F4:face:")), "{:?}", tab_walls(&old));
 }
 
+/// `sheet-tab-flanges-0.76.0.sc` was saved by the released SolidCraft 0.76.0: a plate of
+/// 130 × 40 × 2.5 mm with three tabs of 16 × 14 mm from one sketch, then flanges on the middle tab, on
+/// the first tab and on two edges of the plate. Editing its Tab and pressing OK without a change
+/// leaves every face with its name, in its place. With the middle tab made 20 mm long, 3 mm of it past
+/// where it ended, that tab's flange goes 3 mm out, no other flange moves, and the sheet has
+/// 16 × 3 × 2.5 = 120 mm³ more.
+#[test]
+fn editing_a_tab_saved_by_0_76_0_leaves_the_flanges_after_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-tab-flanges-0.76.0.sc");
+    let ok = |s: &mut Session| drop(run(s, "timeline.redefine", json!({"feature": "Tab", "command": "sheet.tab", "params": {"sketch": "Tabs"}})));
+    let faces = |s: &mut Session| -> std::collections::BTreeMap<String, [f64; 3]> {
+        let faces = run(s, "model.faces", json!({"body": "Plate"}));
+        let at = |f: &Value, k: usize| f["centroid"][k].as_f64().unwrap();
+        faces["faces"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap().to_string(), [at(f, 0), at(f, 1), at(f, 2)])).collect()
+    };
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-6);
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let (before, solid) = (faces(&mut s), volume(&mut s));
+    let ends = ["F5:far", "F6:far", "F7:far:F2:side:l1", "F8:far:F2:side:l4"];
+    assert!(ends.iter().all(|end| before.contains_key(*end)), "{:?}", before.keys());
+
+    ok(&mut s);
+    assert_eq!(errors(&s), []);
+    let after = faces(&mut s);
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    assert!(after.iter().all(|(name, at)| near(*at, before[name])), "{after:?}, not {before:?}");
+    assert!((volume(&mut s) - solid).abs() < 1e-6);
+
+    run(&mut s, "parameters.change", json!({"name": "tab_depth", "expression": "20 mm"}));
+    ok(&mut s);
+    assert_eq!(errors(&s), []);
+    let after = faces(&mut s);
+    for end in ends {
+        let [x, y, z] = before[end];
+        let out = if end == "F5:far" { 3.0 } else { 0.0 };
+        assert!(near(after[end], [x, y + out, z]), "{end}: {:?}, was {:?}", after[end], before[end]);
+    }
+    let grown = volume(&mut s) - solid;
+    assert!((grown - 120.0).abs() < 1e-6, "{grown} mm³ more, not 120");
+}
+
 /// An edge flange keeps its edge when the base sketch moves; the saved name must decide, not the pick point.
 #[test]
 fn an_edge_flange_on_a_base_plate_stays_on_its_edge_when_the_sketch_moves() {

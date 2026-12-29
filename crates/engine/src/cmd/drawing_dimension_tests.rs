@@ -7539,6 +7539,30 @@ fn a_flat_dimension_on_a_cut_hole_follows_its_cut() {
     assert_eq!(read(&mut s, &to_bend)["status"], "lost", "{}", read(&mut s, &to_bend));
 }
 
+/// A round opening drawn in a Tab's own sketch was cut by nothing: a flat pattern diameter on it
+/// saves no cut, as one on an opening of the base sketch doesn't, and reads its size (#43503).
+#[test]
+fn a_flat_dimension_on_an_opening_of_a_tab_names_no_cut() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tab"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [30, 58], "p1": [60, 90]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [45, 75], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.tab", json!({"sketch": "Tab", "profiles": [0]}));
+    run(&mut s, "drawing.create", json!({}));
+    let reply = run(&mut s, "drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(reply["view"].as_str().unwrap()).unwrap();
+    let centre = cut_out_centre(&mut s, 4.0);
+    let diameter = add_flat(&mut s, view, json!({"flat_radial": {"hole": {"hole": centre}}}));
+    assert!((value_of(&diameter) - 8.0).abs() < 1e-9, "{diameter}");
+    let hole = &diameter["record"]["kind"]["flat_radial"]["hole"]["hole"];
+    assert!(hole["at"].is_array() && hole["made"].is_null(), "{hole}");
+}
+
 /// A stepped plate, the review's case: an L-shaped 2 mm base, 100 wide to y = 40 and 50 wide to
 /// y = 60, with a flange of 20 on its y = 60 edge. On the flat two outline edges face +y: the
 /// flange's free edge (x 0 to 50) and the step at y = 40 (x 50 to 100). A dimension from the free
