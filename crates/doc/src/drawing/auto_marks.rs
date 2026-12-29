@@ -10,6 +10,7 @@ use crate::kernel::PlanarPiece;
 use cad_geom::circle_points::arc_cover;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_feature_drawing::round_axes::{EdgeShape, RoundBody, RoundEdge, round_axis, side_on_axes};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::LinkGeom;
 
@@ -246,18 +247,41 @@ pub struct LineCandidate {
     pub exact: bool,
 }
 
+/// A body as the scan for round features asks it ([`RoundBody`]), whichever kernel holds it.
+struct Asked<'a>(&'a solidcraft_kernel::Body);
+
+impl RoundBody for Asked<'_> {
+    fn face_count(&self) -> usize {
+        self.0.face_count()
+    }
+    fn tolerance(&self) -> f64 {
+        self.0.tolerance()
+    }
+    fn axis(&self, face: usize) -> Option<(Vec3, Vec3)> {
+        round_axis(&self.0.face_exact(face)?.surface)
+    }
+    fn face_edges(&self, face: usize) -> Option<Vec<u32>> {
+        Some(self.0.topology().face_edge_loops(face)?.into_iter().flatten().map(|(edge, _)| edge).collect())
+    }
+    fn edge(&self, edge: u32) -> Option<RoundEdge> {
+        let index = usize::try_from(edge).ok()?;
+        let [start, end] = self.0.topology().edge_vertices(index)?;
+        let point = |vertex: u32| self.0.vertex_point(usize::try_from(vertex).ok()?);
+        Some(RoundEdge { ends: [point(start)?, point(end)?], shape: EdgeShape::of(&self.0.edge_exact(index)?) })
+    }
+}
+
 /// The centre lines of one placed body's round features (its cylinder and cone faces on one axis,
 /// more than half a turn round it) that the view through `basis` sees from the side, read from the
-/// body's record ([`solidcraft_feature_drawing::round_axes`]); arguments as [`circular_edges`]'s.
+/// body's own faces and edges ([`solidcraft_feature_drawing::round_axes`]); arguments as [`circular_edges`]'s.
 /// A line whose rims have no name is still drawn and cannot be excluded.
 pub fn axis_lines(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<LineCandidate>> {
     check_scan(body, path, basis)?;
-    let axes = solidcraft_feature_drawing::round_axes::side_on_axes(body.body.try_record()?, basis.normal())
-        .map_err(|e| DocError::Invalid(e.to_string()))?;
+    let axes = side_on_axes(&Asked(&body.body), basis.normal()).map_err(|e| DocError::Invalid(e.to_string()))?;
     if axes.is_empty() {
         return Ok(Vec::new());
     }
-    // The record's edge indices are the mesh's, as `circular_edges` reads them.
+    // The body's edge indices are the mesh's, as `circular_edges` reads them.
     let named = BodyEdges::new(body);
     let mut out = Vec::with_capacity(axes.len());
     for axis in axes {
