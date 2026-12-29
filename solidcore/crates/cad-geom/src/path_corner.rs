@@ -40,6 +40,20 @@ impl InsetLine {
         let at = self.at + self.way * ((next.at - self.at).cross(next.way) / denominator);
         at.is_finite().then_some(at)
     }
+
+    /// The line `by` further inward.
+    fn deeper(self, by: f64) -> Self {
+        Self {
+            at: self.at + self.way.perp() * by,
+            ..self
+        }
+    }
+
+    /// Whether nothing is left of it between its neighbours.
+    fn consumed(self, before: Self, after: Self) -> Option<bool> {
+        let (from, to) = (before.meeting(self)?, self.meeting(after)?);
+        Some((to - from).dot(self.way) <= 0.0)
+    }
 }
 
 /// Rebase a sweep beyond runs consumed on the inside of an open convex chain of lines.
@@ -52,9 +66,11 @@ impl InsetLine {
 /// wholly at or beyond `d` along it gives the same sweep, without an empty intermediate solid.
 ///
 /// `d` is a lower bound on the section's inward coordinate, from its curve boxes (not samples).
+/// No run left at `d` may disappear before the section's far side: past that distance other runs
+/// meet than at the section's near side, which one path cannot say.
 /// Only a chain turning one way by less than half a turn, with the section square to its start,
 /// is handled here. Returns `None` when no run disappears, when either free end is consumed,
-/// or when these conditions are not met; the caller keeps its original construction then.
+/// when another run disappears within the section, or when these conditions are not met; the caller keeps its original construction then.
 /// All work is bounded by 1000 path segments and the supplied section's curve bounds.
 #[must_use]
 pub fn inset_past_consumed_runs(
@@ -83,7 +99,7 @@ pub fn inset_past_consumed_runs(
     }
     let base = (plane.origin - start).dot(inward);
     let (x, y) = (plane.x.dot(inward), plane.y.dot(inward));
-    let mut distance = f64::INFINITY;
+    let (mut distance, mut far) = (f64::INFINITY, f64::NEG_INFINITY);
     for curve in section {
         let bounds = curve.bounds();
         if !bounds.min.is_finite() || !bounds.max.is_finite() {
@@ -92,10 +108,14 @@ pub fn inset_past_consumed_runs(
         let lo = base
             + (bounds.min.x * x).min(bounds.max.x * x)
             + (bounds.min.y * y).min(bounds.max.y * y);
-        if !lo.is_finite() {
+        let hi = base
+            + (bounds.min.x * x).max(bounds.max.x * x)
+            + (bounds.min.y * y).max(bounds.max.y * y);
+        if !lo.is_finite() || !hi.is_finite() {
             return None;
         }
         distance = distance.min(lo);
+        far = far.max(hi);
     }
     if !distance.is_finite() || distance <= 0.0 {
         return None;
@@ -132,9 +152,7 @@ pub fn inset_past_consumed_runs(
             let before = *lines.get(n - 3)?;
             let middle = *lines.get(n - 2)?;
             let after = *lines.get(n - 1)?;
-            let from = before.meeting(middle)?;
-            let to = middle.meeting(after)?;
-            if (to - from).dot(middle.way) > 0.0 {
+            if !middle.consumed(before, after)? {
                 break;
             }
             lines.pop()?;
@@ -144,6 +162,16 @@ pub fn inset_past_consumed_runs(
     }
     if lines.len() == path.len() {
         return None;
+    }
+    // A run's length goes linearly with the distance: one left at both sides is left between.
+    let neighbours = lines
+        .iter()
+        .zip(lines.iter().skip(1).zip(lines.iter().skip(2)));
+    for (before, (middle, after)) in neighbours {
+        let [before, middle, after] = [before, middle, after].map(|l| l.deeper(far - distance));
+        if middle.consumed(before, after)? {
+            return None;
+        }
     }
     let world = |p: Vec2| start + first * p.x + inward * p.y;
     let mut from = Vec2::new(0.0, distance);
@@ -904,6 +932,37 @@ mod tests {
 
     fn far(x: f64, y: f64) -> f64 {
         Vec2::new(x, y).len()
+    }
+
+    /// Runs 3 and 4 of this path are gone 29.1717 inward and run 2 disappears at 29.7315 (its length
+    /// there, from its two half angles, is 24.5969 - 0.8273 d). A section that ends before that is
+    /// carried along runs 1, 2 and 5; one that reaches further is not.
+    #[test]
+    fn a_run_that_disappears_within_the_section_keeps_the_path() {
+        let plane = Plane {
+            origin: Vec3::ZERO,
+            x: Vec3::Y,
+            y: Vec3::Z,
+        };
+        let path = [
+            line([0.0, 0.0], [86.173, 0.0]),
+            line([86.173, 0.0], [109.5397, -7.6815]),
+            line([109.5397, -7.6815], [115.7723, -13.8328]),
+            line([115.7723, -13.8328], [116.0042, -35.7935]),
+            line([116.0042, -35.7935], [62.5072, -95.0043]),
+        ];
+        let runs = |far: f64| {
+            let section = Loop2::polygon(&[
+                Vec2::new(-far, 0.0),
+                Vec2::new(-29.1717, 0.0),
+                Vec2::new(-29.1717, 12.95),
+                Vec2::new(-far, 12.95),
+            ]);
+            inset_past_consumed_runs(&path, &plane, &section.segs).map(|path| path.len())
+        };
+        assert_eq!(runs(29.72), Some(3));
+        assert_eq!(runs(29.74), None);
+        assert_eq!(runs(44.3573), None);
     }
 
     #[test]

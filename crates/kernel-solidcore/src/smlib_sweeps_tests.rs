@@ -1596,6 +1596,23 @@ fn a_sweep_meets_beside_an_arc_that_bends_away_and_between_two_arcs() {
     close(volume(&b), 5.0 * integral(0.0, 8.0, moved), 1e-6, "two arcs");
 }
 
+/// The path's second run disappears within the profile's width, 29.7315 inward, after the two beside
+/// it did before the profile starts. By hand the sweep has 21,797.295 mm^3. One path past the lost
+/// runs gave 22,688.884, so the sweep stays refused.
+#[test]
+fn a_sweep_past_consumed_runs_stays_refused_where_another_is_consumed_within_the_profile() {
+    let points = [(0.0, 0.0), (86.173, 0.0), (109.5397, -7.6815), (115.7723, -13.8328), (116.0042, -35.7935), (62.5072, -95.0043)];
+    for mirror in [1.0, -1.0] {
+        let at = |(x, y): (f64, f64)| Vec3::new(x, mirror * y, 0.0);
+        let path: Vec<_> = points.iter().zip(points.iter().skip(1)).map(|(a, b)| crate::PathSeg::Line { a: at(*a), b: at(*b) }).collect();
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y * mirror, y: Vec3::Z };
+        let (far, near, height) = (-44.3573, -29.1717, 12.95);
+        let bar = region(Loop2::polygon(&[Vec2::new(far, 0.0), Vec2::new(near, 0.0), Vec2::new(near, height), Vec2::new(far, height)]));
+        let made = smlib_sweeps::sweep(&plane, &pieces_of(&bar), &path, false).map(|b| volume(&b));
+        assert!(made.is_err(), "mirror {mirror}: {made:?}");
+    }
+}
+
 #[test]
 fn a_sweep_wholly_inside_a_consumed_run_joins_its_surviving_neighbours() {
     // #43056. The 3-4-5 run survives at inward distance u with length 5 - 5u/6,
