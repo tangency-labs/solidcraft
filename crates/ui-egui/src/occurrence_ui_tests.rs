@@ -1786,7 +1786,7 @@ fn kept_body_rows_warn_as_the_published_scene_shows_each_body() {
     let warnings = |h: &Harness| named(h, "Top");
     let model = |h: &Harness| std::sync::Arc::as_ptr(&h.app.session.model.state());
     let redraw = |h: &mut Harness| {
-        h.app.viewport.key = 0;
+        crate::viewport::build_scene_again(&mut h.app);
         h.frames(2);
     };
     let not_drawn = Some(tr!("browser.not_drawn").to_string());
@@ -1829,4 +1829,17 @@ fn kept_body_rows_warn_as_the_published_scene_shows_each_body() {
     redraw(&mut h);
     assert_eq!(named(&h, "Lid"), [None, None], "drawn from their new displays");
     assert_eq!(model(&h), evaluated, "the same worked-out design");
+
+    // An ordinary edit, with room for displays: the app builds the scene by itself, and both are
+    // drawn from their new displays.
+    let builds = h.app.viewport.scenes_built;
+    h.app.run("parameters.change", json!({"name":"w","expression":"18 mm"})).unwrap();
+    h.frames(2);
+    assert!(h.app.viewport.scenes_built > builds, "the edit alone builds the scene");
+    assert_eq!(named(&h, "Lid"), [None, None], "drawn as edited");
+    let world = crate::open_meshing::session_world(&h.app.session);
+    for b in &world.bodies {
+        let width = crate::viewport::drawn_mesh(&h.app, b).bounds().size().x;
+        assert!((width - 18.0).abs() < 1e-6, "{}: the picture is {width} wide", b.name);
+    }
 }

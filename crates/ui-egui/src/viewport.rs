@@ -4640,6 +4640,10 @@ fn forget_last_pictures_gone(app: &SolveApp) {
 fn publish_model_scene(app: &mut SolveApp, key: u64) {
     // Levels made while it is built are filled in afterwards.
     let lods = app.viewport.mesh_lods.generation();
+    // Taken before the build, as `key` is: a late sampled display that ends while the scene is
+    // built changes it, and the next frame then builds the scene again ([`patch_edge_steps`]
+    // would keep that body's last picture).
+    let key_base = scene_key_base(app);
     forget_last_pictures_gone(app);
     let (sc, published) = build_scene_published(app);
     // A cached highlight may still draw from the blocks the scene kept.
@@ -4657,11 +4661,19 @@ fn publish_model_scene(app: &mut SolveApp, key: u64) {
         *p = Some(published);
     }
     app.viewport.key = key;
-    app.viewport.key_base = scene_key_base(app);
+    app.viewport.key_base = key_base;
     app.viewport.patches = 0;
     app.viewport.lods_seen = lods;
     app.viewport.scenes_built += 1;
     app.viewport.lod_patch = None;
+}
+
+/// Have the next frame build the model scene again. The key alone does not: a frame whose edge
+/// steps are chosen anew (the camera at rest for [`REFINE_STILL_MS`]) only patches the scene when
+/// its base key stands.
+#[cfg(test)]
+pub(crate) fn build_scene_again(app: &mut SolveApp) {
+    (app.viewport.key, app.viewport.key_base) = (0, 0);
 }
 
 /// A name-only edit can keep the published scene when the view, placement and drawing inputs
@@ -27051,6 +27063,27 @@ mod tests {
             bodies.iter().map(|b| (crate::display_lod::body_id(b).0, Some(0.5), current().chord(b.body.size()))).collect();
         let changed = app.viewport.lod.lock().unwrap().update_edges_changed(steps);
         assert_eq!(changed.len(), bodies.len(), "every body's edge step changed");
+        app.viewport.lod_patch = Some(changed);
+        scene_key(app)
+    }
+
+    /// A frame whose edge steps changed patches the published scene, whatever its key was set to;
+    /// one asked to build the scene again ([`build_scene_again`]) builds it.
+    #[test]
+    fn a_scene_asked_for_again_is_built_even_as_the_edge_steps_change() {
+        let mut app = row_of_cylinders(3);
+        let after = every_edge_step_changed(&mut app);
+        app.viewport.key = 0;
+        assert!(patch_edge_steps(&mut app, after), "the key alone: patched, not built");
+        let after = every_edge_step_changed_back(&mut app);
+        build_scene_again(&mut app);
+        assert!(!patch_edge_steps(&mut app, after), "asked for again: to be built");
+    }
+
+    /// The edge steps [`every_edge_step_changed`] chose, let go again: the key the scene patches to.
+    fn every_edge_step_changed_back(app: &mut SolveApp) -> u64 {
+        let changed = app.viewport.lod.lock().unwrap().update_edges_changed(Vec::new());
+        assert!(!changed.is_empty(), "the edge steps changed back");
         app.viewport.lod_patch = Some(changed);
         scene_key(app)
     }
