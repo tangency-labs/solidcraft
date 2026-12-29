@@ -1338,6 +1338,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         copied_bodies: _,
         body_name_log: _,
         param_name_log: _,
+        remade_log: _,
         newer_file: _,
         render,
         format,

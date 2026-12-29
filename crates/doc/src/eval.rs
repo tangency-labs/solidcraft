@@ -5984,6 +5984,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
+        // Saved flanges on an edge that ends at a rounded inside corner ran on under the panel
+        // beside it to its far side (#43317): they rebuild once, so a design that comes out
+        // differently says so.
+        "sheet-flange-past-a-rounded-inside-corner-43317".hash(&mut h);
+    }
     if matches!(
         f.kind,
         FeatureKind::SheetFlange { .. }
