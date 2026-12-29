@@ -211,8 +211,8 @@ impl FeatureKind {
             }
             // After the faces it morphs: the base face, then the target face, each only when picked.
             FeatureKind::SurfaceMorph { faces, base, base_face, control, control_face, .. } => {
-                let base = base_face.is_some().then(|| base.0.as_str());
-                let control = control_face.is_some().then(|| control.0.as_str());
+                let base = base_face.is_some().then_some(base.0.as_str());
+                let control = control_face.is_some().then_some(control.0.as_str());
                 base.into_iter().chain(control).nth(slot.checked_sub(faces.len())?)
             }
             _ => self.thread_target_body(slot),
