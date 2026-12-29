@@ -587,50 +587,79 @@ box with one face a side, a single corner moved by d already has an eighth of
 d in that pattern, so Interpolate without a selection is refused there: select
 the points to move, or add an edge loop.
 
-**Deform** in the same section twists the whole Form, or the selected points,
-about an axis in one step: a wing's washout, or a propeller blade. **Axis** is
-X, Y or Z of the Form or a construction axis. **From** and **To** are places
-along it in mm, measured from the axis's origin. Nothing before From turns,
-between From and To the turn grows evenly, and everything past To turns by all
-of it. **Angle** is that whole turn, reached at To, not a turn per length;
-positive is counter-clockwise seen against the axis's direction (right-handed).
-A To below From lets the turn grow the other way along the axis. The panel
-fills in From and To with the ends of the points it works on, and again when
-the axis or **Move control points** changes. Points at one place on the axis,
-like the row at a wing's tip, take the range of the whole Form, which runs
-towards them. The preview follows each field and Apply is one Undo step.
+**Deform** in the same section changes the whole Form, or the selected points,
+along an axis in one step. **Type** is Twist (a wing's washout, a propeller
+blade), Bend (dihedral, a curved boom) or Taper (a wing's tip, a cowl).
+**Axis** is X, Y or Z of the Form or a construction axis. **From** and **To**
+are places along it in mm, measured from the axis's origin. Nothing before From
+moves, between From and To the change grows evenly, and everything past To
+takes all of it. A To below From lets it grow the other way along the axis. The
+panel fills in From and To with the ends of the points it works on, and again
+when the axis or **Move control points** changes. Points at one place on the
+axis, like the row at a wing's tip, take the range of the whole Form, which
+runs toward them. The preview follows each field and Apply is one Undo step.
 
-An example: a wing of 80 mm span along X and 20 mm chord, twisted by 30 degrees
-from 0 to 40 mm. Half way out its section stands at 15 degrees, at the tip at
-30, where the trailing corner 10 mm behind the axis goes to 8.660 mm behind and
-5 mm above it. At From and To, where the exact twist has a kink, the Form
-rounds it off.
+**Twist** turns the points about the axis. **Angle** is the whole turn, reached
+at To, not a turn per length; positive is counter-clockwise seen against the
+axis's direction (right-handed). An example: a wing of 80 mm span along X and
+20 mm chord, twisted by 30 degrees from 0 to 40 mm. Half way out its section
+stands at 15 degrees, at the tip at 30, where the trailing corner 10 mm behind
+the axis goes to 8.660 mm behind and 5 mm above it. At From and To, where the
+exact twist has a kink, the Form rounds it off.
+
+**Bend** bends the axis into an arc toward **Direction**, X, Y or Z of the Form
+(only its part square to the axis counts), or away from it with a negative
+angle, and carries the points along. The axis keeps its length, so the radius
+is the range divided by the angle in radians: 40 mm and 90 degrees give 25.465
+mm. Past To it goes on straight. Where the control cage reaches the centre of
+the bend within the range it would fold: that is refused, and the message names
+an angle that fits. Only edges that run through the range count, so a short
+range between two rows makes a sharp break, like a wing's dihedral. A bend goes
+up to 360 degrees either way.
+
+**Rows of faces.** Twist and Bend follow better the more rows of faces take
+part in the change. A box keeps 98 % of its volume with 15 degrees per row, 92
+% with 30 and about half with 90. Above 15 degrees in one edge along the axis
+the panel says so and names the rows the change needs, all moving and of even
+length, and from 90 on Deform is refused. Insert Edge adds rows. A sharp break
+inside one row is one edge too, and an edge to a point that stays (frozen or
+not selected) takes the whole difference. Where a mirrored Form has no row at
+its mirror plane, Bend turns the edge across it from both ends.
+
+**Taper** scales the points toward the axis by **Scale factor**, reached at To:
+0.5 halves the distance from it, more than 1 widens. It changes both directions
+across the axis alike, so it changes a wing's chord and thickness together.
 
 With symmetry on, the points that move lead and their partners follow. A wing
 mirrored about its middle and twisted from the middle to one tip turns both
-tips the same way, so there the panel starts From at the mirror plane and lets
-To lie on the selected side. Start the range at the mirror plane: a From on the
-far side of it is refused where a point and its partner would get different
-turns. A twist that the symmetry cannot keep is refused and nothing changes:
-where a point and its partner would move to places that do not match, as on a
-fuselage mirrored left and right and twisted along its length, and where a
-point would leave the mirror plane or the axis. A Form with circular symmetry
-twists about its own axis only.
+tips the same way, bent it raises both, so there the panel starts From at the
+mirror plane and lets To lie on the selected side. Start the range at the
+mirror plane: a From on the far side of it is refused where a point and its
+partner would get different places. A change that the symmetry cannot keep is
+refused and nothing changes: where a point and its partner would move to places
+that do not match, as on a fuselage mirrored left and right and twisted along
+its length or bent to one side (bent up or down and tapered it stays mirrored),
+and where a point would leave the mirror plane or the axis. A Form with
+circular symmetry twists and tapers as a whole about its own axis only. To
+twist, bend or taper its arms, select one, or start the range outside the hub:
+the others follow.
 
 **Move control points** is on when Deform opens. With it off the surface points
-land on the twist, those before From included, and SolidCraft solves for the
-control points that put them there, as it does for all points of a refined
+land on the exact change, those before From included, and SolidCraft solves for
+the control points that put them there, as it does for all points of a refined
 Form: 256 at once at most, fewer at a high display level. A refusal says how
 many points would move and how many would be held. A closed Form's surface ends
-inside its cage, so with control points its tip turns by a little less than
-Angle. With Move control points off it turns by all of it. Frozen points and
+inside its cage, so with control points its tip takes a little less than all of
+the change. With Move control points off it takes all of it. Frozen points and
 the rim of a Form Surface stay, and the rim of a trim wall follows its edge.
-Soft selection is not used. Deform is refused when nothing moves, and with
-Match on: Match would put the rim back on its support at Finish, so detach it
-first. Scripts use `form.prototype.deform` with `type` (`twist`), `axis` or
-`line`, `from`, `to`, `angle` in degrees, `vertices` and `points`; the `deform`
-of its reply holds `from`, `to` and how many points `moved` and were `held`
-(frozen).
+Soft selection is not used. Deform is refused when nothing moves, with the
+reason, and with Match on: Match would put the rim back on its support at
+Finish, so detach it first. Scripts use `form.prototype.deform` with `type`
+(`twist`, `bend`, `taper`), `axis` or `line`, `from`, `to`, `angle` in degrees
+(twist, bend), `direction` (bend: 0, 1 or 2), `scale` (taper), `vertices` and
+`points`; the `deform` of its reply holds `from`, `to` and how many points
+`moved` and were `held` (frozen), `edge_turn`, the degrees one edge takes at
+most, and above 15 the `rows` of faces it needs.
 
 **Edit by Curve** in the same section shapes a chain of cage edges with a
 curve: a sheer line, the outline of a canopy, a ring around a fuselage. Select
@@ -1245,7 +1274,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.interpolate` | Move Form points until the surface passes through where they are |
-| `form.prototype.deform` | Twist the whole Form or some of its points about an axis |
+| `form.prototype.deform` | Twist, bend or taper the whole Form or some of its points along an axis |
 | `form.prototype.edit_curve` | Move a chain of points with a curve through a few handles |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.edit_face.move` | Move points of an open Edit Face by expressions that the feature keeps |

@@ -200,15 +200,18 @@ pub(super) fn topology_mode(tool: &str) -> Option<Mode> {
 }
 fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode: Option<Mode>) -> Option<&'static str> {
     let reattachment = (form.profile.is_some() && mode == Some(Mode::Surface)) || (form.matching.is_some() && mode == Some(Mode::Match));
+    // Of the states below only a repair and Match stop Deform.
+    if mode == Some(Mode::Deform) && form.repair.is_none() {
+        return form.matching.is_some().then_some("forms.symmetry.detach_match");
+    }
     if form.repair.is_some() && !reattachment {
         return Some("forms.prototype.reattach_before_tool");
     }
-    if form.profile.is_some()
-        && !matches!(mode, Some(Mode::Surface | Mode::Deform | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull))
+    if form.profile.is_some() && !matches!(mode, Some(Mode::Surface | Mode::EditCurve | Mode::Flatten | Mode::Smooth | Mode::Straighten | Mode::Pull))
     {
         return Some("forms.prototype.surface_fixed_grid");
     }
-    if form.matching.is_some() && matches!(mode, Some(Mode::Deform | Mode::Interpolate)) {
+    if form.matching.is_some() && mode == Some(Mode::Interpolate) {
         return Some("forms.symmetry.detach_match");
     }
     if form.hierarchy.as_ref().is_some_and(|h| h.has_quad_cap()) && matches!(mode, Some(Mode::Bridge | Mode::Match)) {
@@ -1184,6 +1187,9 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if let Some(error) = errors.into_iter().flatten().find(|error| !error.is_empty()) {
         ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).wrap());
     }
+    if state.mode == Mode::Deform {
+        deform_panel::show_help(app, ui, state);
+    }
 }
 fn opening_choices(openings: &[Vec<usize>]) -> Vec<String> {
     openings
@@ -1951,6 +1957,7 @@ mod tests {
         let source = app.session.forms_prototype.as_ref().unwrap().definition();
         assert!(unavailable(&app, Mode::Match).is_none());
         assert_eq!(unavailable(&app, Mode::Surface), Some("forms.prototype.reattach_before_tool"));
+        assert_eq!(unavailable(&app, Mode::Deform), Some("forms.prototype.reattach_before_tool"));
         assert_eq!(topology_unavailable(&app, "extrude_faces"), Some("forms.prototype.reattach_before_tool"));
         start(&mut app, Mode::Thicken);
         assert!(!active(&app));
@@ -1974,6 +1981,7 @@ mod tests {
         assert!(unavailable(&app, Mode::Straighten).is_none());
         assert_eq!(unavailable(&app, Mode::Match), Some("forms.prototype.surface_fixed_grid"));
         assert_eq!(topology_unavailable(&app, "extrude_faces"), Some("forms.prototype.surface_fixed_grid"));
+        assert!(unavailable(&app, Mode::Deform).is_none());
         let feature = app.session.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
         let solidcraft_engine::doc::FeatureKind::Form { definition, .. } = &mut app.session.doc_mut().feature_mut(feature).unwrap().kind else {
             panic!("Form")

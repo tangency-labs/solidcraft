@@ -1,58 +1,106 @@
 {
   "en": {
     "cmd.form.prototype.deform": "Deform Form",
+    "forms.deform.bend": "Bend",
+    "forms.deform.bend_help": "Bends the axis into an arc and carries the points along: nothing before From, evenly more up to the whole angle at To, and straight on past it. The axis keeps its length. A negative angle bends away from Direction. Without a selection the whole Form bends. The Form follows best with at least one row of faces for every 15 degrees; add them with Insert Edge first.",
     "forms.deform.deform": "Deform",
     "forms.deform.from": "From",
+    "forms.deform.scale": "Scale factor",
+    "forms.deform.steep": "One edge turns by {degrees} degrees: the shape gets thin there or strays from the exact one. Spread the change over at least {count} rows of faces of even length that all move (Insert Edge adds rows).",
+    "forms.deform.taper": "Taper",
+    "forms.deform.taper_help": "Scales the points toward the axis: not at all before From, evenly more up to the scale factor at To, and by all of it past To. A factor above 1 widens. Both directions across the axis change alike, on a wing its chord and its thickness. Without a selection the whole Form tapers.",
     "forms.deform.to": "To",
-    "forms.deform.twist_help": "Twists the points about the axis: nothing before From, evenly more up to the whole angle at To, and all of it past To. That gives a wing washout from its root to its tip. Without a selection the whole Form turns. With symmetry on, the partners of the points that move follow them. Frozen points and the rim of a Form Surface stay."
+    "forms.deform.twist_help": "Twists the points about the axis: nothing before From, evenly more up to the whole angle at To, and all of it past To. That gives a wing washout from its root to its tip. Without a selection the whole Form turns. The Form follows best with at least one row of faces for every 15 degrees; add them with Insert Edge first."
   },
   "ar": {
     "cmd.form.prototype.deform": "تشويه شكل حر",
+    "forms.deform.bend": "ثني",
+    "forms.deform.bend_help": "يثني المحور إلى قوس ويحمل النقاط معه: لا شيء قبل «من»، ثم يزداد الثني بانتظام حتى الزاوية الكاملة عند «إلى»، وبعدها يستمر مستقيمًا. يحتفظ المحور بطوله. الزاوية السالبة تثني بعكس الاتجاه. من دون تحديد ينثني الشكل كله. يتبع الشكل بأفضل صورة مع صف أوجه واحد على الأقل لكل 15 درجة؛ أضفها أولًا بواسطة «إدراج حافة».",
     "forms.deform.deform": "تشويه",
     "forms.deform.from": "من",
+    "forms.deform.scale": "معامل التحجيم",
+    "forms.deform.steep": "تدور حافة واحدة بمقدار {degrees} درجة: يترقق الشكل هناك أو يبتعد عن الشكل الدقيق. وزّع التغيير على {count} على الأقل من صفوف الأوجه المتساوية الطول التي تتحرك كلها («إدراج حافة» يضيف صفوفًا).",
+    "forms.deform.taper": "استدقاق",
+    "forms.deform.taper_help": "يحجّم النقاط نحو المحور: لا شيء قبل «من»، ثم يزداد بانتظام حتى معامل التحجيم عند «إلى»، وبالمعامل كله بعدها. المعامل الأكبر من 1 يوسّع. يغيّر الاتجاهين العموديين على المحور بالمقدار نفسه، أي وتر الجناح وسماكته معًا. من دون تحديد يستدق الشكل كله.",
     "forms.deform.to": "إلى",
-    "forms.deform.twist_help": "يلوي النقاط حول المحور: لا شيء قبل «من»، ثم يزداد الدوران بانتظام حتى الزاوية الكاملة عند «إلى»، وبالزاوية كلها بعدها. هكذا يحصل الجناح على التواء هندسي من جذره إلى طرفه. من دون تحديد يدور الشكل كله. عند تفعيل التناظر تتبع النقاط المقترنة النقاط التي تتحرك. النقاط المجمّدة وحافة سطح الشكل الحر تبقى في مكانها."
+    "forms.deform.twist_help": "يلوي النقاط حول المحور: لا شيء قبل «من»، ثم يزداد الدوران بانتظام حتى الزاوية الكاملة عند «إلى»، وبالزاوية كلها بعدها. هكذا يحصل الجناح على التواء هندسي من جذره إلى طرفه. من دون تحديد يدور الشكل كله. يتبع الشكل بأفضل صورة مع صف أوجه واحد على الأقل لكل 15 درجة؛ أضفها أولًا بواسطة «إدراج حافة»."
   },
   "de": {
     "cmd.form.prototype.deform": "Form verformen",
+    "forms.deform.bend": "Biegung",
+    "forms.deform.bend_help": "Biegt die Achse zu einem Bogen und nimmt die Punkte mit: vor Von gar nicht, dann gleichmäßig mehr bis zum ganzen Winkel bei Bis, danach geht es gerade weiter. Die Achse behält ihre Länge. Ein negativer Winkel biegt entgegen der Richtung. Ohne Auswahl biegt sich die ganze Form. Am besten folgt die Form mit mindestens einer Flächenreihe je 15 Grad; ergänze sie vorher mit Kante einfügen.",
     "forms.deform.deform": "Verformen",
     "forms.deform.from": "Von",
+    "forms.deform.scale": "Skalierungsfaktor",
+    "forms.deform.steep": "Eine Kante dreht sich um {degrees} Grad: Dort wird die Form dünn oder weicht von der genauen Form ab. Verteile die Änderung auf mindestens {count} gleich lange Flächenreihen, die alle mitgehen (Kante einfügen ergänzt Reihen).",
+    "forms.deform.taper": "Verjüngung",
+    "forms.deform.taper_help": "Skaliert die Punkte zur Achse hin: vor Von gar nicht, dann gleichmäßig mehr bis zum Skalierungsfaktor bei Bis, danach mit dem ganzen Faktor. Ein Faktor über 1 weitet. Beide Richtungen quer zur Achse ändern sich gleich, beim Flügel also Tiefe und Dicke. Ohne Auswahl verjüngt sich die ganze Form.",
     "forms.deform.to": "Bis",
-    "forms.deform.twist_help": "Verdreht die Punkte um die Achse: vor Von gar nicht, dann gleichmäßig mehr bis zum ganzen Winkel bei Bis, danach um den ganzen Winkel. So bekommt ein Flügel seine Schränkung von der Wurzel zur Spitze. Ohne Auswahl dreht sich die ganze Form. Bei eingeschalteter Symmetrie folgen die Partner den bewegten Punkten. Eingefrorene Punkte und der Rand einer Formfläche bleiben stehen."
+    "forms.deform.twist_help": "Verdreht die Punkte um die Achse: vor Von gar nicht, dann gleichmäßig mehr bis zum ganzen Winkel bei Bis, danach um den ganzen Winkel. So bekommt ein Flügel seine Schränkung von der Wurzel zur Spitze. Ohne Auswahl dreht sich die ganze Form. Am besten folgt die Form mit mindestens einer Flächenreihe je 15 Grad; ergänze sie vorher mit Kante einfügen."
   },
   "he": {
     "cmd.form.prototype.deform": "עיוות צורה חופשית",
+    "forms.deform.bend": "כיפוף",
+    "forms.deform.bend_help": "מכופף את הציר לקשת ונושא איתו את הנקודות: כלום לפני «מ־», יותר ויותר באופן אחיד עד הזווית המלאה ב«עד», וישר הלאה מעבר לו. הציר שומר על אורכו. זווית שלילית מכופפת נגד הכיוון. ללא בחירה הצורה כולה מתכופפת. הצורה עוקבת בצורה הטובה ביותר עם לפחות שורת פאות אחת לכל 15 מעלות; הוסיפו אותן קודם עם «הוספת קצה».",
     "forms.deform.deform": "עיוות",
     "forms.deform.from": "מ־",
+    "forms.deform.scale": "מקדם קנה מידה",
+    "forms.deform.steep": "קצה אחד מסתובב ב־{degrees} מעלות: הצורה נעשית שם דקה או סוטה מהצורה המדויקת. פרסו את השינוי על לפחות {count} שורות פאות באורך שווה שכולן זזות («הוספת קצה» מוסיפה שורות).",
+    "forms.deform.taper": "הצרה",
+    "forms.deform.taper_help": "משנה את מרחק הנקודות מהציר: כלום לפני «מ־», יותר ויותר באופן אחיד עד מקדם קנה המידה ב«עד», ובמקדם המלא מעבר לו. מקדם גדול מ־1 מרחיב. שני הכיוונים שבניצב לציר משתנים באותה מידה, ובכנף גם המיתר וגם העובי. ללא בחירה הצורה כולה נעשית צרה.",
     "forms.deform.to": "עד",
-    "forms.deform.twist_help": "מפתל את הנקודות סביב הציר: כלום לפני «מ־», יותר ויותר באופן אחיד עד הזווית המלאה ב«עד», ובזווית המלאה מעבר לו. כך כנף מקבלת פיתול מהשורש עד הקצה. ללא בחירה הצורה כולה מסתובבת. כשהסימטריה פעילה, הנקודות המוצמדות עוקבות אחרי הנקודות שזזות. נקודות מוקפאות ושפת משטח הצורה נשארות במקומן."
+    "forms.deform.twist_help": "מפתל את הנקודות סביב הציר: כלום לפני «מ־», יותר ויותר באופן אחיד עד הזווית המלאה ב«עד», ובזווית המלאה מעבר לו. כך כנף מקבלת פיתול מהשורש עד הקצה. ללא בחירה הצורה כולה מסתובבת. הצורה עוקבת בצורה הטובה ביותר עם לפחות שורת פאות אחת לכל 15 מעלות; הוסיפו אותן קודם עם «הוספת קצה»."
   },
   "ja": {
     "cmd.form.prototype.deform": "フォームを変形",
+    "forms.deform.bend": "曲げ",
+    "forms.deform.bend_help": "軸を円弧に曲げ、点を一緒に動かします。「開始」より手前は動かず、「終了」で全角度になるまで均等に増え、その先はまっすぐ続きます。軸の長さは変わりません。負の角度は「方向」と反対側に曲げます。何も選択していないときはフォーム全体が対象です。15 度ごとに 1 列以上の面があると最もよく追従します。先に「エッジを挿入」で追加してください。",
     "forms.deform.deform": "変形",
     "forms.deform.from": "開始",
+    "forms.deform.scale": "尺度係数",
+    "forms.deform.steep": "1 つのエッジが {degrees} 度回転します。そこで形状が細くなるか、正確な形状から外れます。すべてが動く同じ長さの面の列 {count} 列以上に変化を分散してください(「エッジを挿入」で列を追加できます)。",
+    "forms.deform.taper": "テーパ",
+    "forms.deform.taper_help": "点を軸に向かって拡大縮小します。「開始」より手前は変わらず、「終了」で尺度係数になるまで均等に変化し、その先は係数がそのまま適用されます。1 より大きい係数では広がります。軸を横切る両方向が同じ割合で変わり、翼では翼弦と厚さの両方が変わります。何も選択していないときはフォーム全体が対象です。",
     "forms.deform.to": "終了",
-    "forms.deform.twist_help": "点を軸の周りにねじります。「開始」より手前は動かず、「終了」で全角度になるまで均等に増え、その先は全角度で回転します。翼の付け根から翼端へのねじり下げを付けられます。何も選択していないときはフォーム全体が対象です。対称がオンのときは、動く点と対になる点も従います。固定した点とフォームサーフェスの縁は動きません。"
+    "forms.deform.twist_help": "点を軸の周りにねじります。「開始」より手前は動かず、「終了」で全角度になるまで均等に増え、その先は全角度で回転します。翼の付け根から翼端へのねじり下げを付けられます。何も選択していないときはフォーム全体が対象です。15 度ごとに 1 列以上の面があると最もよく追従します。先に「エッジを挿入」で追加してください。"
   },
   "ko": {
     "cmd.form.prototype.deform": "자유형 형상 변형",
+    "forms.deform.bend": "굽힘",
+    "forms.deform.bend_help": "축을 원호로 굽히고 점을 함께 옮깁니다. 시작 앞은 그대로 있고, 끝에서 전체 각도가 될 때까지 고르게 커지며, 끝을 지나면 곧게 이어집니다. 축의 길이는 그대로입니다. 음수 각도는 방향의 반대쪽으로 굽힙니다. 선택이 없으면 형상 전체가 굽습니다. 15도마다 면이 한 줄 이상 있으면 형상이 가장 잘 따라갑니다. 먼저 모서리 삽입으로 추가하세요.",
     "forms.deform.deform": "변형",
     "forms.deform.from": "시작",
+    "forms.deform.scale": "배율",
+    "forms.deform.steep": "모서리 하나가 {degrees}도 돕니다. 그곳에서 형상이 얇아지거나 정확한 형상에서 벗어납니다. 모두 함께 움직이는 같은 길이의 면 {count}줄 이상으로 변화를 나누세요(모서리 삽입으로 줄 추가).",
+    "forms.deform.taper": "테이퍼",
+    "forms.deform.taper_help": "점을 축 쪽으로 좁힙니다. 시작 앞은 그대로 있고, 끝에서 배율에 이를 때까지 고르게 변하며, 끝을 지나면 전체 배율을 씁니다. 1보다 큰 배율은 넓힙니다. 축을 가로지르는 두 방향이 똑같이 바뀌므로 날개는 시위와 두께가 함께 바뀝니다. 선택이 없으면 형상 전체가 바뀝니다.",
     "forms.deform.to": "끝",
-    "forms.deform.twist_help": "점을 축 둘레로 비틉니다. 시작 앞은 그대로 있고, 끝에서 전체 각도가 될 때까지 고르게 커지며, 끝을 지나면 전체 각도로 돕니다. 이렇게 날개에 뿌리에서 끝까지 비틀림을 줍니다. 선택이 없으면 형상 전체가 돕니다. 대칭이 켜져 있으면 움직이는 점의 짝이 따라갑니다. 고정한 점과 폼 표면의 테두리는 그대로 있습니다."
+    "forms.deform.twist_help": "점을 축 둘레로 비틉니다. 시작 앞은 그대로 있고, 끝에서 전체 각도가 될 때까지 고르게 커지며, 끝을 지나면 전체 각도로 돕니다. 이렇게 날개에 뿌리에서 끝까지 비틀림을 줍니다. 선택이 없으면 형상 전체가 돕니다. 15도마다 면이 한 줄 이상 있으면 형상이 가장 잘 따라갑니다. 먼저 모서리 삽입으로 추가하세요."
   },
   "vi": {
     "cmd.form.prototype.deform": "Biến dạng hình",
+    "forms.deform.bend": "Uốn",
+    "forms.deform.bend_help": "Uốn trục thành cung tròn và mang các điểm theo: trước Từ không đổi, sau đó tăng đều đến toàn bộ góc tại Đến, rồi đi thẳng tiếp sau Đến. Trục giữ nguyên chiều dài. Góc âm uốn ngược với Hướng. Khi không chọn gì, toàn bộ hình uốn. Hình bám theo tốt nhất khi có ít nhất một hàng mặt cho mỗi 15 độ; hãy thêm trước bằng Chèn cạnh.",
     "forms.deform.deform": "Biến dạng",
     "forms.deform.from": "Từ",
+    "forms.deform.scale": "Hệ số tỷ lệ",
+    "forms.deform.steep": "Một cạnh xoay {degrees} độ: hình ở đó bị mỏng đi hoặc lệch khỏi hình chính xác. Hãy trải thay đổi trên ít nhất {count} hàng mặt dài bằng nhau và đều di chuyển (Chèn cạnh sẽ thêm hàng).",
+    "forms.deform.taper": "Vuốt thon",
+    "forms.deform.taper_help": "Thu các điểm về phía trục: trước Từ không đổi, sau đó thay đổi đều đến hệ số tỷ lệ tại Đến, và áp dụng toàn bộ hệ số sau Đến. Hệ số lớn hơn 1 làm rộng ra. Hai hướng ngang trục thay đổi như nhau, với cánh là cả dây cung lẫn độ dày. Khi không chọn gì, toàn bộ hình được vuốt thon.",
     "forms.deform.to": "Đến",
-    "forms.deform.twist_help": "Vặn các điểm quanh trục: trước Từ không xoay, sau đó tăng đều đến toàn bộ góc tại Đến, và xoay toàn bộ góc sau Đến. Nhờ vậy cánh có độ vặn từ gốc đến mút. Khi không chọn gì, toàn bộ hình xoay. Khi bật đối xứng, các điểm ghép cặp đi theo các điểm di chuyển. Điểm đã cố định và biên của bề mặt hình tự do giữ nguyên vị trí."
+    "forms.deform.twist_help": "Vặn các điểm quanh trục: trước Từ không xoay, sau đó tăng đều đến toàn bộ góc tại Đến, và xoay toàn bộ góc sau Đến. Nhờ vậy cánh có độ vặn từ gốc đến mút. Khi không chọn gì, toàn bộ hình xoay. Hình bám theo tốt nhất khi có ít nhất một hàng mặt cho mỗi 15 độ; hãy thêm trước bằng Chèn cạnh."
   },
   "zh": {
     "cmd.form.prototype.deform": "变形造型",
+    "forms.deform.bend": "弯曲",
+    "forms.deform.bend_help": "将轴弯成圆弧并带动各点：起点之前不动，之后均匀增大，到终点达到全部角度，终点之后沿直线延续。轴的长度不变。负角度向方向的反侧弯曲。未选择时整个造型都弯曲。每 15 度至少有一排面时，造型跟随得最好；请先用“插入边”添加。",
     "forms.deform.deform": "变形",
     "forms.deform.from": "起点",
+    "forms.deform.scale": "比例因子",
+    "forms.deform.steep": "一条边转动 {degrees} 度：造型在该处变薄或偏离精确形状。请把变化分布到至少 {count} 排长度相等且全部移动的面上（可用“插入边”添加排）。",
+    "forms.deform.taper": "锥化",
+    "forms.deform.taper_help": "使点向轴缩放：起点之前不变，之后均匀变化，到终点达到比例因子，终点之后按全部因子缩放。因子大于 1 时变宽。垂直于轴的两个方向变化相同，对机翼来说弦长和厚度一起变化。未选择时整个造型都锥化。",
     "forms.deform.to": "终点",
-    "forms.deform.twist_help": "使点绕轴扭转：起点之前不转，之后均匀增大，到终点达到全部角度，终点之后按全部角度旋转。这样可为机翼做出从翼根到翼尖的扭转。未选择时整个造型都旋转。开启对称时，配对的点跟随移动的点。冻结的点和形状曲面的边界保持不动。"
+    "forms.deform.twist_help": "使点绕轴扭转：起点之前不转，之后均匀增大，到终点达到全部角度，终点之后按全部角度旋转。这样可为机翼做出从翼根到翼尖的扭转。未选择时整个造型都旋转。每 15 度至少有一排面时，造型跟随得最好；请先用“插入边”添加。"
   }
 }

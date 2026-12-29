@@ -1141,7 +1141,7 @@ impl Form {
             cage.point(i).map_err(error)?;
             let point = Vec3::new(p[0], p[1], p[2]);
             if !point.is_finite() || point.len() > 100_000.0 {
-                return Err(error("invalid Form guide position"));
+                return Err(error("Form points must be finite and within 100000 mm of the Form's origin"));
             }
             if !locked.contains(&i) {
                 targets.insert(i, point);

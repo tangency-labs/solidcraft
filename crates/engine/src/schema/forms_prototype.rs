@@ -580,11 +580,16 @@ pub struct InterpolateReply {
 pub enum DeformType {
     /// Turns the points about the axis, by more the farther along it they lie.
     Twist,
+    /// Bends the axis into an arc and carries the points along. The axis keeps its length.
+    Bend,
+    /// Scales the points toward the axis or away from it, alike in both directions across it, by
+    /// more the farther along it they lie.
+    Taper,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Deform {
-    /// `twist`.
+    /// `twist`, `bend` or `taper`.
     #[serde(rename = "type")]
     pub kind: DeformType,
     /// The points to move; every point when empty.
@@ -599,15 +604,21 @@ pub struct Deform {
     /// Where the change begins: mm along the axis from its origin. Nothing before it moves.
     /// Omitted: the lower end of the points along the axis, or the mirror plane where one stands
     /// across the axis between them; for points below that plane their upper end. Points at one
-    /// place on the axis take the range of the whole Form, which runs towards them.
+    /// place on the axis take the range of the whole Form, which runs toward them.
     pub from: Option<f64>,
-    /// Where the change is complete; everything past it goes on rigidly. Below `from`, the change
+    /// Where the change is complete; everything past it takes all of it. Below `from`, the change
     /// grows the other way along the axis. Omitted: the other end of the points.
     pub to: Option<f64>,
-    /// Twist: degrees reached at `to`, right-handed about the axis's direction. It grows evenly
-    /// from 0 at `from`.
-    #[serde(default)]
-    pub angle: f64,
+    /// Twist and bend: degrees reached at `to` (0 when omitted). They grow evenly from 0 at `from`.
+    /// Twist turns right-handed about the axis's direction. Bend turns toward `direction`, a
+    /// negative angle away from it, at most 360 either way.
+    pub angle: Option<f64>,
+    /// Taper: the factor across the axis reached at `to`, above 0 (1 when omitted). It grows evenly
+    /// from 1 at `from`.
+    pub scale: Option<f64>,
+    /// Bend, required: the side it bends to, the Form's own axis 0 (X), 1 (Y) or 2 (Z). Of one that
+    /// is not square to the axis only the part square to it counts.
+    pub direction: Option<usize>,
     /// Control points unless `surface` is given.
     #[serde(default = "control_points")]
     pub points: ProjectionPoints,
@@ -623,6 +634,12 @@ pub struct DeformReply {
     pub moved: usize,
     /// How many of the points are frozen: they stay where they were.
     pub held: usize,
+    /// Twist and bend: the most degrees one edge along the axis turns by from end to end; 0 for taper.
+    /// From 90 on Deform is refused.
+    pub edge_turn: f64,
+    /// Only where that is more than 15: the rows of faces the range needs at least to stay even.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rows: Option<usize>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
