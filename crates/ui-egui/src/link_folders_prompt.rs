@@ -4,6 +4,9 @@
 //! General, `linked_file_folders`); otherwise the user is asked once: Load, which reads them now
 //! and remembers their folders, or Not now, which leaves them out of date until Update Links.
 //!
+//! A linked KiCad board in another folder is not even looked at before its folder is allowed, so
+//! it is asked about whether it changed or not, and Update Links asks again after Not now.
+//!
 //! The folders allowed are the user's own settings, never the design's. A design opened through
 //! the control channel or by the assistant never asks; its links in other folders stay out of
 //! date, allowed folders included (it may work within narrower folders than the user), and
@@ -68,6 +71,16 @@ pub(crate) fn held(app: &SolveApp, component: u64) -> bool {
         || app.link_folders_prompt.iter().any(|p| p.session == session && p.components.contains(&component))
 }
 
+/// Give the shown design the folders the user allowed (Preferences, General): a file an importer
+/// reads is read outside the design's folder only from one of them. The user's own setting, never
+/// the design's.
+pub(crate) fn allow_in_session(app: &mut SolveApp) {
+    let allowed: Vec<std::path::PathBuf> = app.preferences.linked_file_folders.iter().map(std::path::PathBuf::from).collect();
+    if app.session.plugin_state.link_folders != allowed {
+        app.session.plugin_state.link_folders = allowed;
+    }
+}
+
 /// Act on the answer to the shown design's question. Load remembers the folders and reads the links.
 pub fn answer(app: &mut SolveApp, answer: Answer) {
     let shown = app.session.uid;
@@ -84,6 +97,7 @@ pub fn answer(app: &mut SolveApp, answer: Answer) {
         }
     }
     if session == app.session.uid {
+        allow_in_session(app);
         crate::linked_source::read(app, components);
     }
 }

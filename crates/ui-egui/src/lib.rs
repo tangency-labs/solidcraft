@@ -4358,6 +4358,10 @@ impl SolveApp {
             }
         }
         if id == "component.update_links" && !self.session.doc.links.is_empty() {
+            // A board in a folder not allowed yet is asked about first (#44131).
+            if linked_source::ask_for_boards(self) {
+                return;
+            }
             // Reading the linked designs again takes a while in a large assembly: off the window
             // thread, the overlay naming the one being read (#5329). A link on a network server
             // not allowed yet asks first.
@@ -7215,13 +7219,7 @@ impl SolveApp {
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
         plugins::tick(self, ui.ctx(), false);
-        // The folders the user allowed linked files to be read from (Preferences, General): an importer
-        // plugin's link outside its design's folder is read only from one of them. The user's own
-        // setting, never the design's.
-        let allowed: Vec<std::path::PathBuf> = self.preferences.linked_file_folders.iter().map(std::path::PathBuf::from).collect();
-        if self.session.plugin_state.link_folders != allowed {
-            self.session.plugin_state.link_folders = allowed;
-        }
+        link_folders_prompt::allow_in_session(self);
         documents::give_up_renames_of_other_designs(self);
         params_dialog::install_expressions(ui.ctx());
         ui_kit::set_viewport_half_height(ui.ctx(), self.cam.half_height());
