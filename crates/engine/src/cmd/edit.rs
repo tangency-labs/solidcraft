@@ -2325,6 +2325,107 @@ fn number_leaves(set: &Value, before: &Value, path: &mut Vec<Step>, out: &mut Ve
     }
 }
 
+/// Write the design's unit into the plain lengths that `set` gives, in `v`, the definition with `set` merged
+/// in: a feature's own command does so (`features::in_design_units`), and a saved plain length is in mm
+/// (#43835). Nothing `set` doesn't give is touched. A length that is the number saved in its place
+/// ([`saved_in_place_of`]) stays as it was saved, so a definition sent back as `timeline.inspect` gives it
+/// keeps its sizes. Which of the texts are lengths is what the feature's own walk says, by markers put in
+/// their places, as [`numbers_as_expressions`] finds the expressions.
+fn given_lengths_in_design_units(doc: &solidcraft_doc::Document, set: &Value, before: &Value, v: &mut Value) {
+    let length = solidcraft_doc::expr::Kind::Length;
+    if doc.units.trim() == "mm" {
+        return;
+    }
+    let mut given = Vec::new();
+    text_leaves(set, &mut Vec::new(), &mut given, &|text| doc.with_design_unit(text, length) != text, 0);
+    let marker = |i: usize| format!("\u{1}length {i}");
+    // The markers among the feature's lengths with the texts at `which` marked, or None when the feature
+    // doesn't read that way.
+    let lengths = |which: &[usize]| -> Option<std::collections::BTreeSet<String>> {
+        let mut marked = v.clone();
+        for &i in which {
+            if let Some(slot) = given.get(i).and_then(|path| at_path_mut(&mut marked, path)) {
+                *slot = Value::String(marker(i));
+            }
+        }
+        let f: Feature = serde_json::from_value(marked).ok()?;
+        Some(f.kind.inputs().into_iter().filter(|(_, e, kind)| *kind == length && e.starts_with('\u{1}')).map(|(_, e, _)| e).collect())
+    };
+    let mut hits = Vec::new();
+    let mut parts: Vec<Vec<usize>> = if given.is_empty() { Vec::new() } else { vec![(0..given.len()).collect()] };
+    while let Some(mut part) = parts.pop() {
+        match lengths(&part) {
+            Some(found) => hits.extend(part.into_iter().filter(|i| found.contains(&marker(*i)))),
+            // One of them is no expression (a body's name `2`): each half on its own.
+            None if part.len() > 1 => {
+                let rest = part.split_off(part.len() / 2);
+                parts.extend([part, rest]);
+            }
+            None => {}
+        }
+    }
+    for path in hits.into_iter().filter_map(|i| given.get(i)) {
+        let Some(slot) = at_path_mut(v, path) else { continue };
+        let Some(text) = slot.as_str() else { continue };
+        let number = plain_number(text);
+        let saved = saved_in_place_of(set, before, path)
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|saved| number.is_some() && plain_number(saved) == number);
+        let text = saved.map_or_else(|| doc.with_design_unit(text, length), str::to_string);
+        *slot = Value::String(text);
+    }
+}
+
+/// What `text` comes to when it is a number without a unit (`10`, `10.0`, `2 1/2`).
+fn plain_number(text: &str) -> Option<f64> {
+    let nothing = |name: &str| Err(solidcraft_doc::DocError::Expr(format!("unknown parameter `{name}`")));
+    solidcraft_doc::expr::eval_with(text, &nothing).ok().filter(|_| solidcraft_doc::expr::is_bare_number(text)).map(|value| value.v)
+}
+
+/// The values of `before` in the place of `set`'s at `path`. In a list the edit makes longer or shorter the
+/// places have moved: there it is the same field of every item.
+fn saved_in_place_of<'a>(set: &Value, before: &'a Value, path: &[Step]) -> Vec<&'a Value> {
+    let (mut now, mut saved) = (Some(set), vec![before]);
+    for step in path {
+        let one = std::slice::from_ref(step);
+        let items = now.and_then(Value::as_array).map(Vec::len);
+        let moved = |list: &&Value| items.is_some() && list.as_array().is_some_and(|list| Some(list.len()) != items);
+        saved = if saved.iter().any(moved) {
+            saved.into_iter().filter_map(Value::as_array).flatten().collect()
+        } else {
+            saved.into_iter().filter_map(|value| at_path(value, one)).collect()
+        };
+        now = now.and_then(|value| at_path(value, one));
+    }
+    saved
+}
+
+/// Paths of the texts in `set` that `wanted` picks.
+fn text_leaves(set: &Value, path: &mut Vec<Step>, out: &mut Vec<Vec<Step>>, wanted: &dyn Fn(&str) -> bool, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    match set {
+        Value::Object(o) => {
+            for (k, v) in o {
+                path.push(Step::Key(k.clone()));
+                text_leaves(v, path, out, wanted, depth + 1);
+                path.pop();
+            }
+        }
+        Value::Array(a) => {
+            for (i, v) in a.iter().enumerate() {
+                path.push(Step::Index(i));
+                text_leaves(v, path, out, wanted, depth + 1);
+                path.pop();
+            }
+        }
+        Value::String(text) if wanted(text) => out.push(path.clone()),
+        _ => {}
+    }
+}
+
 /// Finite numbers given for expression fields become the expression's text (`8` → `"8"`, read as that
 /// text is), as the feature commands take them (`params::expr`). Which fields are
 /// expressions is what the feature's own walk says: each number is put in as a marker text, and
@@ -3015,10 +3116,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         object.remove("mirror_outward");
     }
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
+    given_lengths_in_design_units(&s.doc, set, &before, &mut v);
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, invalid_feature_message(&before, set, &e)))?;
     nf.id = f.id;
-    // Before anything reads or changes the sizes: what the edit gives is what was typed.
-    super::features::changed_in_design_units(s, &f.kind, &mut nf.kind);
     // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
     // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
     // An edit of either given input (or of the section or diameter an overall height reads)

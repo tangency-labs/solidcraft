@@ -1595,26 +1595,6 @@ pub(super) fn flange_stays_on_sheet(
     on(old).zip(on(new)).is_none_or(|(was, now)| was == now)
 }
 
-/// [`in_design_units`] for `new`, the feature `old` after an edit: the unit is written into the bare
-/// lengths the edit gives. One `old` has in the same place stays as it is, a length in millimetres, so
-/// a definition sent back as `timeline.inspect` gives it keeps its sizes; where the edit gives more or
-/// fewer inputs, one `old` has under the same label does ([`FeatureKind::values_changed_from`]).
-pub(super) fn changed_in_design_units(s: &Session, old: &FeatureKind, new: &mut FeatureKind) {
-    if s.doc.units.trim() == "mm" {
-        return;
-    }
-    let saved = old.inputs();
-    let mut now = new.inputs_mut();
-    let same_places = now.iter().map(|(label, ..)| label).eq(saved.iter().map(|(label, ..)| label));
-    for (i, (label, e, kind)) in now.iter_mut().enumerate() {
-        let is = |(at, text, _): &(&str, String, solidcraft_doc::expr::Kind)| at == label && text.as_str() == e.as_str();
-        let kept = if same_places { saved.get(i).is_some_and(is) } else { saved.iter().any(is) };
-        if !kept {
-            **e = s.doc.with_design_unit(e, *kind).into();
-        }
-    }
-}
-
 /// Bare lengths typed in an inch (or cm…) design mean that unit: `kind`'s inputs with it written
 /// out, as the feature is made and as a preview of it is read.
 pub(super) fn in_design_units(s: &Session, kind: &mut FeatureKind) {
