@@ -34,18 +34,17 @@ fn a_tapered_chain_0_70_0_rounded_into_21_faces_opens_as_saved() {
     holds(&mut s, "rebuilt", volume, 19);
 }
 
-/// #37955: another such prism, rounded by 2.5 mm and then cut by a box, saved by SolidCraft 0.70.0.
-/// Its round is one of the few that are refused now.
-///
-/// The design opens with the round and the cut after it, the note says that Q came out differently,
-/// and the round says why it can't be built.
+/// #38625: the 2.5 mm round that used to be refused builds again. The nine edges now
+/// make eleven round faces instead of nine. The following 8 mm box cuts 0.52 mm into
+/// the end at y = -3.48, removing 33.28 mm³ from the rounded prism.
 #[test]
-fn a_tapered_chain_0_70_0_rounded_and_now_refused_opens_as_saved() {
-    let volume = 39170.25702;
+fn a_tapered_chain_0_70_0_rounded_at_2_5_mm_rebuilds_with_the_cut_after_it() {
+    let volume = 39_203.537_02 - 8.0 * 8.0 * 0.52;
     let (mut s, said) = opened("refused", volume, 23);
-    assert!(said.contains("Q came out differently"), "{said}");
-    holds(&mut s, "kept as saved", volume, 23);
-    let round = s.model.results.iter().find(|r| r.name == "Fillet3").expect("the round");
-    let why = format!("{:?} {:?}", round.error, round.warning);
-    assert!(why.contains("larger than the faces beside its edges allow"), "{why}");
+    assert!(said.is_empty(), "{said}");
+    for name in ["Fillet3", "Box1"] {
+        let result = s.model.results.iter().find(|r| r.name == name).expect("feature in the saved design");
+        assert!(result.error.is_none() && result.warning.is_none(), "{result:?}");
+    }
+    holds(&mut s, "rebuilt", volume, 25);
 }
