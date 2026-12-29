@@ -1,0 +1,1 @@
+boolean: a flat face cutting a very slim cone nearly along its axis crosses it on the wall, where the curve was up to the tolerance off it or was lost, so a result with such a wall can differ in its last digits (#38564)
