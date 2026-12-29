@@ -649,6 +649,41 @@ fn run_writes_a_usdz_for_viewers() {
     assert!(cad.contains("upAxis = \"Z\"") && cad.contains("BrepArray"), "{cad}");
 }
 
+/// #33784: `run --out part.step --step-pcurves needed` leaves the parameter-space curves of a box out,
+/// for a smaller file of the same body; without it the file is as before. Beside it, a `--out` in
+/// another format is written as before, and with no STEP `--out` it is refused.
+#[test]
+fn run_writes_step_without_parameter_space_curves() {
+    let dir = Scratch::new();
+    let script = dir.script();
+    let export = |name: &str, extra: &[&str]| {
+        let (step, stl) = (dir.0.join(name), dir.0.join(format!("{name}.stl")));
+        let output = cli().arg("run").arg(&script).args(["--quiet", "--out"]).arg(&step).arg("--out").arg(&stl).args(extra).output().unwrap();
+        assert!(output.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(stl_triangles(&stl) > 0);
+        assert_eq!(body_count(&step), 1);
+        std::fs::read_to_string(&step).unwrap()
+    };
+    let default = export("default.step", &[]);
+    assert_eq!(default.matches("=PCURVE(").count(), 24);
+    assert_eq!(export("all.step", &["--step-pcurves", "all"]).matches("=PCURVE(").count(), 24);
+    for fewer in ["needed", "none"] {
+        let text = export(&format!("{fewer}.step"), &["--step-pcurves", fewer]);
+        assert!(!text.contains("PCURVE") && text.len() < default.len(), "{fewer}");
+    }
+    let refused = |extra: &[&str]| {
+        let output = cli().arg("run").arg(&script).args(extra).output().unwrap();
+        assert!(!output.status.success(), "{extra:?}");
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+    let mesh = dir.0.join("only.stl");
+    let none_here = refused(&["--out", mesh.to_str().unwrap(), "--step-pcurves", "none"]);
+    assert!(none_here.contains("no --out here writes one") && !mesh.exists(), "{none_here}");
+    let step = dir.0.join("bad.step");
+    let unknown = refused(&["--out", step.to_str().unwrap(), "--step-pcurves", "some"]);
+    assert!(unknown.contains("must be all, needed or none, not `some`") && !step.exists(), "{unknown}");
+}
+
 /// The triangles of a binary STL: the count after its 80-byte header.
 fn stl_triangles(path: &Path) -> u32 {
     let bytes = std::fs::read(path).unwrap();

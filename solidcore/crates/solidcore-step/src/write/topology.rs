@@ -9,7 +9,8 @@
 //! its exact curve from the record edge's start vertex (interval min) to its end (max), its
 //! same_sense .T.; an edge one or two faces use is a SURFACE_CURVE (SEAM_CURVE when one face
 //! uses it twice) carrying the PCURVEs of its uses: the record's exact pcurves, in the STEP
-//! surface's parameters. Nothing is approximated: what STEP cannot state exactly is refused
+//! surface's parameters (all of them, or fewer where the caller asks for it, an edge left with none
+//! then being its 3D curve alone: [`GeomWriter::with_pcurves`]). Nothing is approximated: what STEP cannot state exactly is refused
 //! ("not supported yet: …").
 //!
 //! Parameters: every record curve keeps its parameter in STEP (a line's runs from its start to
@@ -35,6 +36,7 @@ use solidcore::surface::face_surface::{analytic_label, wound_label};
 use solidcore_record::brep::blend::BlendDefinition;
 
 use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, Loop, Shell, Surface as BSurface};
+use solidcore_record::step::pcurves::WrittenPcurves;
 
 use super::{GeomWriter, boolean, list, r, s};
 use crate::geom::{
@@ -714,6 +716,17 @@ struct BrepWriter<'g, 'w, 'b> {
     faces: Vec<Option<(u64, bool)>>,
 }
 
+/// Whether a reader finds `curve`'s place in the (u, v) of `surface`, which it is on, in one way:
+/// any curve on a plane, whose parameters are lengths along two axes, and a line or circle on a
+/// cylinder or cone, a straight line in the angle and the height there.
+fn curve_says_all(surface: &Surface, curve: &Curve) -> bool {
+    match surface {
+        Surface::Plane { .. } => true,
+        Surface::Cylinder { .. } | Surface::Cone { .. } => matches!(curve, Curve::Line { .. } | Curve::Circle { .. }),
+        _ => false,
+    }
+}
+
 fn face_of(b: &Brep, f: u32) -> R<&Face> {
     b.faces.get(f as usize).ok_or_else(|| format!("face {f}: no such face"))
 }
@@ -795,12 +808,15 @@ impl BrepWriter<'_, '_, '_> {
     }
 
     /// The edge's curve, with the pcurves of its uses when it has one or two (a SURFACE_CURVE
-    /// holds at most two).
+    /// holds at most two), those the file is written with ([`GeomWriter::with_pcurves`]).
     fn edge_geometry(&mut self, edge: &Edge) -> R<u64> {
         let curve_3d = curve(&edge.curve, self.b.tolerance)?;
-        if !(1..=2).contains(&edge.uses.len()) {
+        let written = self.g.written_pcurves;
+        if !(1..=2).contains(&edge.uses.len()) || written == WrittenPcurves::None {
             return Ok(self.g.curve(&curve_3d));
         }
+        // An edge a face uses twice is a seam: its curve is at both ends of the face's (u, v).
+        let seam = matches!(edge.uses.as_slice(), [a, b] if a.face == b.face);
         let b = self.b;
         let mut pcurves = Vec::with_capacity(edge.uses.len());
         for u in &edge.uses {
@@ -812,14 +828,16 @@ impl BrepWriter<'_, '_, '_> {
                 return Err(format!("face {}: loop {} is no edge loop", u.face, u.r#loop));
             };
             let used = edges.get(u.position as usize).ok_or_else(|| format!("face {}: no use at {}", u.face, u.position))?;
-            let (_, map) = self.surface(u.face)?;
+            let (surface, map) = self.surface(u.face)?;
+            if written == WrittenPcurves::Needed && !seam && curve_says_all(&surface, &curve_3d) {
+                continue;
+            }
             pcurves.push((u.face, pcurve(&used.pcurve, map)?));
         }
         if pcurves.is_empty() {
             return Ok(self.g.curve(&curve_3d));
         }
-        let seam = pcurves.len() == 2 && matches!(edge.uses.as_slice(), [a, b] if a.face == b.face);
-        let kind = if seam { SurfaceCurveKind::Seam } else { SurfaceCurveKind::Surface };
+        let kind = if seam && pcurves.len() == 2 { SurfaceCurveKind::Seam } else { SurfaceCurveKind::Surface };
         let curve_3d = self.g.curve(&curve_3d);
         let mut associated = Vec::new();
         for (f, in_uv) in &pcurves {

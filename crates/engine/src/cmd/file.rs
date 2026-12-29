@@ -282,7 +282,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_STEP_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::file::ExportResult>)
-        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same) → {path, bytes, format, ap242_edition?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
+        .params("path; bodies?: [names] (default: every body; a design with components then exports as a STEP assembly); visible_only?: bool (default false: true writes only the bodies the view shows, leaving hidden bodies out, and a design with components keeps the components of the bodies shown, unless structure is products; refused with bodies, and when no body is visible); structure?: products (one product per placed body under one assembly, without instance_suffix: false) or component (use the sole top-level occurrence as the root, with no root bodies, translation, rotation, bodies selection or body hidden under visible_only); both omit face names, named selections and PMI; face_names?: {body: {persistent_face_name: export_name}}; persistent_face_names?: bool (default false; true: every face not in face_names is named by its persistent name, the one model.faces lists); named_selections?: bool (default false; true: use saved face-only selections as names and write a flat STEP file, refusing missing faces or conflicting names); for other named-face exports, a design with components and several bodies lists the placed bodies for flat export; stamp?: bool (default false: the header as before; true: the design's provenance stamp as extra FILE_DESCRIPTION strings, solidcraft:design-hash=<hex> and the like, for file.verify_export, and stamp in the reply); sketch_curves?: bool or [sketches by name or id] (default false: no curves; true: also the curves of every sketch the view shows, beside the given bodies only of sketches placed with them; named sketches are written shown or not; each sketch is one GEOMETRIC_CURVE_SET with its name at its place in the assembly, without construction curves and points, exact but for the curves that warnings name with their deviation; a design without bodies then exports too); instance_suffix?: bool (default true: keep :1, :2 occurrence index suffixes in STEP assembly exports; false: omit the :n suffix to preserve clean base names); ap242_edition?: 1|3|4 (default 1: the edition of AP242 the file declares, for a receiver that asks for Edition 3 or 4; the model and PMI records are the same); pcurves?: all|needed|none (default all: each edge's curve is also written in the parameters of the faces beside it; needed: not where a reader works it out in one way, on planes and for lines and circles on cylinders and cones, seams excepted; none: 3D curves alone; the model is the same and the file smaller) → {path, bytes, format, ap242_edition?, pcurves?, warnings?, skipped?}: STEP, whatever the path's extension, but .stpx is refused: it names STEP as XML, which is not written"),
     CommandSpec::new("file.stl_to_step", "Convert STL to STEP", crate::checked!("file.stl_to_step", stl_to_step))
         .any_part()
         .icon("export")
@@ -6489,15 +6489,20 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let asked = crate::schema::file::step_edition(p.get("ap242_edition")).map_err(|e| bad(cmd, e))?;
-    let mut reply = export_step_edition(s, cmd, p, asked.unwrap_or_default())?;
+    let pcurves = crate::schema::file::step_pcurves(p.get("pcurves")).map_err(|e| bad(cmd, e))?;
+    let form = solidcraft_io::StepForm { edition: asked.unwrap_or_default(), pcurves: pcurves.unwrap_or_default().written() };
+    let mut reply = export_step_form(s, cmd, p, form)?;
     if let Some(edition) = asked {
         reply["ap242_edition"] = json!(edition.number());
+    }
+    if let Some(pcurves) = pcurves {
+        reply["pcurves"] = json!(pcurves);
     }
     Ok(reply)
 }
 
-/// [`export_step`], the file declaring `edition`.
-fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
+/// [`export_step`], the file written as `form` says.
+fn export_step_form(s: &mut Session, cmd: &str, p: &Value, form: solidcraft_io::StepForm) -> Result<Value> {
     let path = path_arg(p, cmd)?;
     refuse_step_xml_path(path, cmd)?;
     let sketch_curves = crate::schema::file::sketch_curves(p.get("sketch_curves"), Format::STEP, None).map_err(|e| bad(cmd, e))?;
@@ -6552,7 +6557,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
                 ));
             }
             let instance_suffix = step_instance_suffix(p, cmd, Format::STEP)?;
-            let options = StepAssemblyOptions { instance_suffix, edition };
+            let options = StepAssemblyOptions { instance_suffix, edition: form.edition, pcurves: form.pcurves };
             return export_step_assembly(s, cmd, path, stamp, StepAssemblyRoot::Component, options, written.curves.as_ref());
         }
         Some(v) => return Err(bad(cmd, format!("`structure` must be products or component, not {v}"))),
@@ -6594,7 +6599,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             persistent,
             &name,
             &s.doc.metadata,
-            edition,
+            form,
             &now,
             &sketches,
             &s.doc.units,
@@ -6621,7 +6626,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     }
     // Nothing here needs a flat file: a design with components exports as a STEP assembly.
     if !products && names.is_empty() && !persistent && !only_curves && !s.doc.occurrences.is_empty() {
-        let options = StepAssemblyOptions { instance_suffix, edition };
+        let options = StepAssemblyOptions { instance_suffix, edition: form.edition, pcurves: form.pcurves };
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, stamp, &bodies, options, written.curves.as_ref());
         }
@@ -6648,9 +6653,9 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = if only_curves { Vec::new() } else { prove_for_export(s, &bodies)? };
     let (bytes, mut warnings) = if products {
-        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, form)?
     } else {
-        solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, edition)?
+        solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, form)?
     };
     warnings.extend(said);
     let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
@@ -9989,6 +9994,81 @@ Shape { geometry Box { size 2 2 2 } }",
         let opened = s.execute("doc.open", &json!({"path": sample})).unwrap();
         assert!(opened.get("pmi").is_none() && !s.doc.annotations.has_pmi(), "{opened}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #33784: `pcurves` says which edges a STEP file also holds in the parameters of the faces beside
+    /// them, in every kind of STEP file the command writes, and each opens as the same model. The
+    /// part is the issue's: a plate and a boss with a fillet between them and a hole across the boss.
+    /// None of its curves is needed: those written before are all on its flat faces.
+    #[test]
+    fn step_export_leaves_out_the_parameter_space_curves_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.step");
+        let part = |s: &mut Session| {
+            for (command, params) in [
+                ("solid.box", json!({"length": 60, "width": 40, "height": 5, "center": [0, 0, 2.5], "name": "Plate", "body_name": "Plate"})),
+                ("solid.cylinder", json!({"diameter": 20, "height": 20, "center": [0, 0, 12], "name": "Boss", "operation": "join"})),
+                ("solid.fillet", json!({"edges": [[10, 0, 5]], "radius": 2, "name": "Fillet"})),
+                ("solid.cylinder", json!({"diameter": 6, "height": 40, "center": [0, 0, 14], "axis": "X", "name": "Cross hole", "operation": "cut"})),
+            ] {
+                s.execute(command, &params).unwrap();
+            }
+        };
+        let mut flat = Session::default();
+        part(&mut flat);
+        let plane = flat.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        flat.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [25, 15, 0]}, "at": [0, -10]})).unwrap();
+        let mut placed = Session::default();
+        placed.execute("component.create", &json!({"name": "Arm"})).unwrap();
+        part(&mut placed);
+        for (assembly, params) in [
+            (false, json!({})),
+            (false, json!({"persistent_face_names": true})),
+            (false, json!({"structure": "products"})),
+            (false, json!({"pmi": true, "ap242_edition": 3})),
+            (true, json!({})),
+            (true, json!({"bodies": ["Plate"]})),
+            (true, json!({"structure": "component"})),
+        ] {
+            let s = if assembly { &mut placed } else { &mut flat };
+            let mut write = |pcurves: Value| {
+                let mut p = params.clone();
+                p["path"] = json!(path);
+                if !pcurves.is_null() {
+                    p["pcurves"] = pcurves.clone();
+                }
+                let reply = s.execute("file.export_step", &p).unwrap();
+                assert_eq!(reply.get("pcurves"), Some(&pcurves).filter(|x| !x.is_null()), "{p}: {reply}");
+                std::fs::read_to_string(&path).unwrap()
+            };
+            let default = write(Value::Null);
+            assert!(default == write(json!("all")), "{params}: all of them are written unless asked otherwise");
+            let count = |text: &str| text.matches("=PCURVE(").count();
+            let model = |text: &str| {
+                let read = solidcraft_kernel::step_import(text).unwrap();
+                assert!(read.warnings.is_empty() && read.bodies.len() == 1, "{params}: {:?}", read.warnings);
+                let m = solidcraft_kernel::measure(&read.bodies[0].body).unwrap();
+                (m, solidcraft_kernel::step_read_pmi(text, &read.bodies).unwrap().pmi.datums.len())
+            };
+            let (all, datums) = model(&default);
+            assert_eq!(datums, usize::from(params.get("pmi").is_some()), "{params}");
+            let (needed, none) = (write(json!("needed")), write(json!("none")));
+            assert_eq!((count(&default), count(&needed)), (36, 0), "{params}");
+            assert!(!none.contains("PCURVE") && !none.contains("SURFACE_CURVE") && !none.contains("SEAM_CURVE"), "{params}");
+            assert!(default.len() > needed.len() && needed.len() >= none.len(), "{params}");
+            for (pcurves, text) in [("needed", &needed), ("none", &none)] {
+                let (m, read_datums) = model(text);
+                assert_eq!((m.faces, m.edges, read_datums), (all.faces, all.edges, datums), "{params} {pcurves}");
+                assert!((m.volume - all.volume).abs() < 1e-7 * all.volume, "{params} {pcurves}: {} for {}", m.volume, all.volume);
+            }
+        }
+        // Anything else is refused and leaves the file there as it was.
+        let before = std::fs::read(&path).unwrap();
+        for pcurves in [json!("some"), json!("None"), json!(true), json!(0)] {
+            let error = flat.execute("file.export_step", &json!({"path": path, "pcurves": pcurves})).unwrap_err().to_string();
+            assert!(error.contains("`pcurves` must be all, needed or none"), "{pcurves}: {error}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     /// #36562: `ap242_edition` is what the file says of itself. Left out it is Edition 1, byte for

@@ -135,6 +135,13 @@ receiver asks for a later one, choose Edition 3 (2022) or 4 (2025) under File â€
 STEP options, or pass `"ap242_edition": 3` or `4` to `file.export_step`. SolidCraft's own writer then
 writes the file, with the same model and PMI: only the schema identifier and year it declares change.
 
+A STEP file also holds each edge as a curve in the parameters of the faces beside it (`PCURVE`), which
+some programs use and others work out again from the edge. To make the file smaller, pass
+`"pcurves": "needed"` to `file.export_step`, or `--step-pcurves needed` to `solidcraft-cli run`: these curves
+are then left out where the edge says everything, on flat faces and for straight and round edges on
+cylinders and cones, and kept on other faces and at seams. `none` leaves all of them out. The model is the
+same in each, and `all` is the default.
+
 A STEP export by SolidCraft's own writer warns about each body with edges shorter than 0.001 mm. The file
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.

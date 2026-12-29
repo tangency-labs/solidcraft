@@ -40,6 +40,7 @@ use std::fmt::Write as _;
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
 use solidcore_record::curve_set::CurveSet;
+use solidcore_record::step::pcurves::WrittenPcurves;
 use solidcore_record::step::protocol::Ap242Edition;
 
 use super::{GeomWriter, Writer, curves, string, topology};
@@ -148,6 +149,8 @@ pub struct Header {
     /// The AP242 edition the file declares. It changes the header and the protocol's year alone:
     /// every record written here is one Edition 1 has and the later editions keep.
     pub edition: Ap242Edition,
+    /// Which edges carry parameter-space curves. The model is the same with each.
+    pub pcurves: WrittenPcurves,
 }
 
 /// Why products could not be written.
@@ -472,10 +475,9 @@ fn products_naming(
         let mut product_vertices = Vec::new();
         for (bi, b) in p.bodies.iter().enumerate() {
             let before = w.non_finite();
-            let written = topology::brep_with_face_names(&mut GeomWriter::new(&mut w), b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| {
-                keep_edge(pi, bi, e)
-            })
-            .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
+            let mut g = GeomWriter::new(&mut w).with_pcurves(header.pcurves);
+            let written = topology::brep_with_face_names(&mut g, b.record, &b.name, &|fi| face_name(pi, bi, fi), &|e| keep_edge(pi, bi, e))
+                .map_err(|reason| ExportError::Body { name: b.name.clone(), reason })?;
             if w.non_finite() != before {
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
@@ -921,6 +923,45 @@ mod tests {
         }
     }
 
+    /// Which edges carry parameter-space curves is the caller's choice. A box has one for each of the
+    /// 24 uses of its edges, none of them needed on a plane. A cylinder in its own angle and height
+    /// has two for each rim, a circle, and two for its seam, which alone are needed. A face on a
+    /// spline needs those of all its edges. With none, an edge is its 3D curve alone.
+    #[test]
+    fn the_parameter_space_curves_written_are_those_asked_for() {
+        use solidcore_record::brep::Surface as BSurface;
+        let bx = box_record();
+        let mut cylinder = solidcore_ops::make_cylinder([0.0; 3], 2.0, 8.0).unwrap().to_record().unwrap().0;
+        for face in &mut cylinder.faces {
+            face.nurbs = None;
+        }
+        let mut bent = box_record();
+        let top = &mut bent.faces[0];
+        let BSurface::Plane { origin, u_axis, v_axis } = top.surface.clone() else { panic!("{:?}", top.surface) };
+        // The plane as a bilinear patch in the same (u, v), wide of the face.
+        let at = |u: f64, v: f64| std::array::from_fn(|i| u.mul_add(u_axis[i], v.mul_add(v_axis[i], origin[i])));
+        let knots = vec![-10.0, -10.0, 10.0, 10.0];
+        top.surface = BSurface::Spline {
+            u_knots: knots.clone(),
+            v_knots: knots,
+            points: vec![vec![at(-10.0, -10.0), at(-10.0, 10.0)], vec![at(10.0, -10.0), at(10.0, 10.0)]],
+        };
+        for (name, record, all, needed, seams) in [("box", &bx, 24, 0, 0), ("cylinder", &cylinder, 6, 2, 1), ("spline", &bent, 24, 4, 0)] {
+            let write = |pcurves| bodies(vec![body(name, record)], &Header { pcurves, ..Default::default() }).unwrap();
+            let count = |text: &str, entity: &str| text.matches(&format!("={entity}(")).count();
+            let whole = write(WrittenPcurves::All);
+            assert_eq!(bodies(vec![body(name, record)], &Header::default()).unwrap(), whole, "{name}");
+            let fewer = write(WrittenPcurves::Needed);
+            assert_eq!((count(&whole, "PCURVE"), count(&fewer, "PCURVE")), (all, needed), "{name}");
+            assert_eq!((count(&whole, "SEAM_CURVE"), count(&fewer, "SEAM_CURVE")), (seams, seams), "{name}");
+            let none = write(WrittenPcurves::None);
+            for left_out in ["PCURVE", "SURFACE_CURVE", "SEAM_CURVE", "PARAMETRIC_REPRESENTATION_CONTEXT"] {
+                assert!(!none.contains(left_out), "{name}: {left_out}");
+            }
+            assert_eq!(count(&none, "EDGE_CURVE"), count(&whole, "EDGE_CURVE"), "{name}");
+        }
+    }
+
     /// A face's surface is written once, for the face and for the curves of all its edges: a
     /// box's six planes, not again for each of the 24 uses of its edges.
     #[test]
@@ -1033,6 +1074,7 @@ mod tests {
             preprocessor_version: "p".into(),
             originating_system: "s".into(),
             edition: Ap242Edition::First,
+            pcurves: WrittenPcurves::All,
         };
         let text = solidcore_bodies(&[("Block", &bx)], &header).unwrap();
         assert!(text.contains("FILE_DESCRIPTION(('d'),'2;1');\nFILE_NAME('f.step','2026-11-12T00:00:00',('a'),('o'),'p','s','');\n"), "{text}");

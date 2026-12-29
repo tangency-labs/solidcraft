@@ -24,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
             "instance_suffix",
             "named_selections",
             "path",
+            "pcurves",
             "persistent_face_names",
             "pmi",
             "sketch_curves",
@@ -168,6 +169,18 @@ fn the_step_edition_schema_lists_what_the_type_reads() {
     for (edition, reads) in [(json!(1), true), (json!(3), true), (json!(4), true), (json!(null), true), (json!(2), false), (json!("3"), false)] {
         let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
         assert_eq!(read.is_ok(), reads, "{edition}");
+    }
+}
+
+/// The `pcurves` the type reads are the ones the handler reads.
+#[test]
+fn the_step_pcurves_read_are_all_needed_and_none() {
+    for (pcurves, reads) in
+        [(json!("all"), true), (json!("needed"), true), (json!("none"), true), (json!(null), true), (json!("NONE"), false), (json!(false), false)]
+    {
+        let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "pcurves": pcurves}));
+        assert_eq!(read.is_ok(), reads, "{pcurves}");
+        assert_eq!(crate::schema::file::step_pcurves(Some(&pcurves)).is_ok(), reads, "{pcurves}");
     }
 }
 

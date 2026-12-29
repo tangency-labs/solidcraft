@@ -131,6 +131,14 @@ on an iPhone or iPad. A `--out` in another format is written as before.
 solidcraft-cli run --in part.sc --out part.usdz --purpose distribution
 ```
 
+`--step-pcurves needed` makes a STEP `--out` smaller, as `file.export_step`'s `pcurves` does: the curves in
+face parameters (`PCURVE`) that a reader works out from the edge in one way are left out. `none` leaves all
+of them out; `all` is the default. The model is the same. A `--out` in another format is written as before.
+
+```sh
+solidcraft-cli run --in part.sc --out part.step --step-pcurves needed
+```
+
 ## Setting parameters for a run
 
 `--param NAME=EXPR` sets a parameter of the design as `parameters.change` would, for this run

@@ -7,6 +7,7 @@
 //! annotation becomes which record is decided above it.
 
 pub use solidcore_record::curve_set::{CurveSet, SetCurve};
+pub use solidcore_record::step::pcurves::WrittenPcurves;
 pub use solidcore_record::step::protocol::Ap242Edition;
 use std::collections::BTreeSet;
 
@@ -75,6 +76,8 @@ pub struct StepHeader {
     pub description: String,
     /// The AP242 edition a STEP file declares (IGES has none).
     pub edition: Ap242Edition,
+    /// Which edges of a STEP file carry parameter-space curves (an IGES file's are its own).
+    pub pcurves: WrittenPcurves,
 }
 
 /// STEP text and the exact written identity of each input body's faces.
