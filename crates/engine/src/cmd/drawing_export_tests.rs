@@ -1039,15 +1039,36 @@ fn a_thin_section_across_a_spline_round_fills_and_exports() {
         "drawing.view.section",
         json!({"parent": std["top"], "line": {"kind": "full", "points": [[-10, 37], [110, 37]], "arrows": "left"}}),
     );
-    let (solid, pdf, dxf) = thin_section_exports(&mut s, &section, false);
+    // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
+    let area = 90.0 + 51.0_f64.sqrt();
+    let (solid, pdf, dxf) = thin_section_exports(&mut s, &section, false, 1, area);
     assert_eq!(solid, 0);
     run(&mut s, "drawing.view.edit", json!({"view": section["view"], "set": {"hatch_thin_faces": true}}));
-    let (strokes, hatched_pdf, hatched_dxf) = thin_section_exports(&mut s, &section, true);
+    let (strokes, hatched_pdf, hatched_dxf) = thin_section_exports(&mut s, &section, true, 1, area);
     assert_eq!((hatched_pdf, hatched_dxf), (pdf + strokes, dxf + strokes));
 }
 
+/// Both legs cut the same 0.5 mm wall. On paper their areas add to (40 + 60) × 0.5 mm².
+#[test]
+fn thin_offset_section_hatches_export_and_reopen() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 0.5, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let line = json!({"kind": "offset", "points": [[-5, 2], [40, 2], [40, 8], [110, 8]], "arrows": "right"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line": line, "place": {"at": [150, 90]}}));
+    let (solid, pdf, dxf) = thin_section_exports(&mut s, &section, false, 2, 50.0);
+    assert_eq!(solid, 0);
+    run(&mut s, "drawing.view.edit", json!({"view": section["view"], "set": {"hatch_thin_faces": true}}));
+    let (strokes, hatched_pdf, hatched_dxf) = thin_section_exports(&mut s, &section, true, 2, 50.0);
+    assert_eq!((hatched_pdf, hatched_dxf), (pdf + strokes, dxf + strokes));
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "thin-offset.sc");
+    assert_eq!(thin_section_exports(&mut opened, &section, true, 2, 50.0), (strokes, hatched_pdf, hatched_dxf));
+}
+
 /// Compare the number of new strokes in both vector exports with the sheet's hatching.
-fn thin_section_exports(s: &mut Session, section: &Value, lines: bool) -> (usize, usize, usize) {
+fn thin_section_exports(s: &mut Session, section: &Value, lines: bool, faces: usize, expected_area: f64) -> (usize, usize, usize) {
     use solidcraft_geom::Region2Geom;
     use solidcraft_geom::paper::{Item, ObjectKind};
 
@@ -1068,8 +1089,6 @@ fn thin_section_exports(s: &mut Session, section: &Value, lines: bool) -> (usize
             _ => None,
         })
         .collect();
-    // The cut is a 1 mm tall rectangle ending where y = 37 meets the r = 10 round centered at (90, 30).
-    let expected_area = 90.0 + 51.0_f64.sqrt();
     let area = if lines {
         use crate::drawing_view::{drawn_view, hatches, measured, shown, view_frame};
 
@@ -1082,11 +1101,11 @@ fn thin_section_exports(s: &mut Session, section: &Value, lines: bool) -> (usize
         let frame = view_frame(&section, &extents, cad_values::Vec2::ZERO, "test").unwrap();
         let hatch = hatches(&set, section.cut.as_ref().unwrap(), &frame, section.line_group.value);
         assert_eq!(hatch.bodies.len(), 1);
-        assert_eq!(hatch.bodies[0].regions.len(), 1);
-        hatch.bodies[0].regions[0].area()
+        assert_eq!(hatch.bodies[0].regions.len(), faces);
+        hatch.bodies[0].regions.iter().map(|region| region.area()).sum::<f64>()
     } else {
-        assert_eq!(fills.len(), 1);
-        fills[0].area()
+        assert_eq!(fills.len(), faces);
+        fills.iter().map(|region| region.area()).sum::<f64>()
     };
     assert!((area - expected_area).abs() < 1e-4, "section area {area} mm², expected {expected_area} mm²");
 

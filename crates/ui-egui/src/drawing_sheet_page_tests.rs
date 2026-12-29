@@ -1827,8 +1827,16 @@ fn the_selected_object_shows_its_options_and_a_dimensions_apply() {
 
 #[test]
 fn edit_view_applies_thin_section_hatching_in_one_undo_step() {
+    apply_thin_section_hatching(json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"}));
+}
+
+#[test]
+fn edit_view_applies_thin_offset_section_hatching_in_one_undo_step() {
+    apply_thin_section_hatching(json!({"kind": "offset", "points": [[-5, 2], [40, 2], [40, 8], [110, 8]], "arrows": "right"}));
+}
+
+fn apply_thin_section_hatching(line: Value) {
     let (mut h, front) = plate_sheet();
-    let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
     let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
     let view = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
     let saved = |h: &Harness| h.app.session.drawing("test").unwrap().hatch_thin_faces(view);

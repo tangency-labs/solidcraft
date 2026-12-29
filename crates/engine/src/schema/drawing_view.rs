@@ -690,7 +690,7 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "CuttingLineParam")]
     pub line: Option<CuttingLineParam>,
-    /// Hatch thin faces in this section view instead of painting them solid. Not available for offset sections.
+    /// Hatch thin faces in this section view. All steps of an offset section share one pattern per body.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub hatch_thin_faces: Option<bool>,
@@ -965,7 +965,7 @@ pub struct InspectResult {
     /// Whether a detail view draws its region's outline round itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border: Option<bool>,
-    /// Whether thin faces are hatched, for section views that offer the choice.
+    /// Whether this section view hatches thin faces.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hatch_thin_faces: Option<bool>,
     /// For a section view that shows only its cut faces, where it puts them: `revolved` or `removed`.

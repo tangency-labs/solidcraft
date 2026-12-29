@@ -25,6 +25,7 @@ use std::f64::consts::FRAC_PI_4;
 
 use cad_geom::vec_geom::{run_along, side_on};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_doc::drawing::view::Cut;
 use solidcraft_feature_drawing::ops::section_reach::{self as section, JogEdge as Drawn};
@@ -142,9 +143,9 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         return Hatching::default();
     };
     let (basis, map) = (frame.basis(), frame.paper_map());
-    let offset = cut.line.kind().cuts_by_region();
+    let by_region = cut.line.kind().cuts_by_region();
     // A half section also cuts by region. Only an offset section needs a common phase across legs.
-    let thin_lines = cut.hatch_thin_faces && cut.line.kind() != solidcraft_doc::drawing::cutting_line::SectionKind::Offset;
+    let thin_lines = if cut.line.kind() == SectionKind::Offset { offset_thin_face_lines } else { thin_face_lines };
     let mut out = Hatching::default();
     let mut candidates: Vec<(usize, &solidcraft_doc::ModelBody, &CutFaces)> = Vec::new();
     for (at, shown) in set.bodies.iter().enumerate() {
@@ -160,7 +161,7 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
     }
     let extracted = solidcraft_kernel::map_on_threads(&candidates, crate::mesh_lines::WORKERS, |&(_, body, telling)| {
         // The planes this body was cut along: an offset line's steps shorter than its tolerance closed.
-        let own = if offset { body.section_line(&cut.line).and_then(|line| line.planes(&cut.parent)).ok() } else { None };
+        let own = if by_region { body.section_line(&cut.line).and_then(|line| line.planes(&cut.parent)).ok() } else { None };
         let faces = faces_on(&body.body, telling, own.as_deref().unwrap_or(&planes), &basis)?;
         let regions: Vec<Region2> = faces.iter().map(|r| similar(r, &map)).collect();
         let segs = outline(&regions);
@@ -204,11 +205,11 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
         })
         .collect();
     let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm, tolerance_mm)| {
-        if thin_lines && regions.iter().any(|region| thin(region, *spacing_mm)) {
-            return (false, thin_face_lines(regions, *angle, *spacing_mm, *tolerance_mm));
+        if cut.hatch_thin_faces && regions.iter().any(|region| thin(region, *spacing_mm)) {
+            return (false, thin_lines(regions, *angle, *spacing_mm, *tolerance_mm));
         }
         let filled = regions.iter().all(|r| thin(r, *spacing_mm));
-        let strokes = if filled { Ok(Vec::new()) } else { lines_across(regions, *angle, *spacing_mm, offset) };
+        let strokes = if filled { Ok(Vec::new()) } else { lines_across(regions, *angle, *spacing_mm, by_region) };
         (filled, strokes)
     });
     for ((shown, mut regions, angle, spacing_mm, tolerance_mm), result) in jobs.into_iter().zip(hatched) {
@@ -216,7 +217,7 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
             Some((filled, Ok(strokes))) => {
                 // Keep the projected source loops closed for callers inspecting the original
                 // cut faces, even when the paper renderer receives only clipped strokes.
-                if filled || thin_lines {
+                if filled || cut.hatch_thin_faces {
                     for region in &mut regions {
                         for ring in std::iter::once(&mut region.outer).chain(&mut region.holes) {
                             close_fill_loop(ring, tolerance_mm);
@@ -312,28 +313,47 @@ fn circular_boundary(region: &Region2) -> Option<Region2> {
     Some(Region2 { outer: Loop2::circle(center, radius), holes })
 }
 
-/// A small island can fit entirely in a gap of the global pattern. Centre
-/// the pattern on that island only when no stroke crosses it. Clipping is
-/// still done by the regular hatcher, including interior holes.
+fn thin_boundary(region: &Region2, tolerance_mm: f64) -> std::result::Result<Region2, String> {
+    if !region.loops().all(|ring| projection_closes(ring, tolerance_mm)) {
+        return Err("a thin-section outline exceeds the projection tolerance".into());
+    }
+    // Loop2::polyline joins each edge directly to the next start. Once the gaps are
+    // certified, this closes the polygon without adding tiny overlapping return edges.
+    Ok(circular_boundary(region).unwrap_or_else(|| polygonal(region)))
+}
+
+/// Full and half sections can centre the pattern on a small island independently.
 fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64, tolerance_mm: f64) -> std::result::Result<Vec<Seg2>, String> {
     let mut all = Vec::new();
     for region in regions {
-        if !region.loops().all(|ring| projection_closes(ring, tolerance_mm)) {
-            return Err("a thin-section outline exceeds the projection tolerance".into());
-        }
-        // Loop2::polyline joins each edge directly to the next start. Once the gaps are
-        // certified, this closes the polygon without adding tiny overlapping return edges.
-        let boundary = circular_boundary(region).unwrap_or_else(|| polygonal(region));
-        let mut lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, Vec2::ZERO)?;
-        if lines.is_empty() {
-            lines = clipped_lines(std::slice::from_ref(&boundary), angle, spacing_mm, boundary.bounds().center())?;
-        }
-        if lines.is_empty() {
-            return Err("no reliable thin-section hatch could be drawn".into());
-        }
-        all.extend(lines);
+        all.extend(thin_pattern(&[thin_boundary(region, tolerance_mm)?], angle, spacing_mm, Vec2::ZERO)?);
     }
     Ok(all)
+}
+
+/// All parallel legs of one body start on the same pattern as a thick offset section.
+fn offset_thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64, tolerance_mm: f64) -> std::result::Result<Vec<Seg2>, String> {
+    let boundaries = regions.iter().map(|r| thin_boundary(r, tolerance_mm)).collect::<std::result::Result<Vec<_>, _>>()?;
+    let origin = offset_hatch_origin(&boundaries, angle, spacing_mm);
+    thin_pattern(&boundaries, angle, spacing_mm, origin)
+}
+
+/// An island can fall between two lines. Retry once through its centre, redrawing the
+/// whole group so no leg keeps strokes from a different origin. Never mix two patterns.
+fn thin_pattern(boundaries: &[Region2], angle: f64, spacing_mm: f64, mut origin: Vec2) -> std::result::Result<Vec<Seg2>, String> {
+    'attempt: for _ in 0..2 {
+        let mut all = Vec::new();
+        for boundary in boundaries {
+            let lines = clipped_lines(std::slice::from_ref(boundary), angle, spacing_mm, origin)?;
+            if lines.is_empty() {
+                origin = boundary.bounds().center();
+                continue 'attempt;
+            }
+            all.extend(lines);
+        }
+        return Ok(all);
+    }
+    Err("no reliable thin-section hatch could be drawn".into())
 }
 
 fn clipped_lines(boundaries: &[Region2], angle: f64, spacing_mm: f64, origin: Vec2) -> std::result::Result<Vec<Seg2>, String> {
@@ -1082,6 +1102,33 @@ mod tests {
         assert!(lines.iter().filter(|s| s.start().x < 1.0).count() >= 4);
         assert!(lines.iter().any(|s| s.start().x > 6.9 && s.end().x > 6.9));
         assert!(lines.iter().all(|s| s.start().dist(s.end()) > EPS));
+    }
+
+    #[test]
+    fn thin_offset_section_hatches_retry_all_legs_together() {
+        let ring = |a, b, c, d| Loop2::polygon(&[Vec2::new(a, b), Vec2::new(c, b), Vec2::new(c, d), Vec2::new(a, d)]);
+        let first = Region2 { outer: ring(-5.0, -1.0, 0.0, 3.0), holes: vec![ring(-4.0, 0.75, -1.0, 1.25).reversed()] };
+        let last = Region2 { outer: ring(0.0, 0.8, 1.0, 1.2), holes: Vec::new() };
+        // The widest gap in vertex heights modulo 2.5 runs from 1.5 to 3.0. Its midpoint
+        // gives y = -0.25 and 2.25 on the first leg and misses the last leg entirely.
+        // Retrying through y = 1 must replace BOTH old strokes and split at the hole.
+        let lines = offset_thin_face_lines(&[first, last], 0.0, 2.5, EPS).unwrap();
+        assert_eq!(lines.len(), 3);
+        for (a, b) in [(-5.0, -4.0), (-1.0, 0.0), (0.0, 1.0)] {
+            assert!(lines.iter().any(|s| s.start().dist(Vec2::new(a, 1.0)) < EPS && s.end().dist(Vec2::new(b, 1.0)) < EPS));
+        }
+    }
+
+    #[test]
+    fn thin_offset_section_hatches_never_mix_incompatible_patterns() {
+        let island = |x, y| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + 1.0, y), Vec2::new(x + 1.0, y + 0.2), Vec2::new(x, y + 0.2)]),
+            holes: Vec::new(),
+        };
+        // No family of horizontal lines 2.5 mm apart can cross both y ranges.
+        let faces = [island(0.0, 0.0), island(1.0, 1.0)];
+        assert!(offset_thin_face_lines(&faces, 0.0, 2.5, EPS).unwrap_err().contains("no reliable"));
+        assert_eq!(thin_face_lines(&faces, 0.0, 2.5, EPS).unwrap().len(), 2);
     }
 
     #[test]
