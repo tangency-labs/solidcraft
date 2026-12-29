@@ -5,7 +5,7 @@
 
 use cad_values::{Loop2, Region2, Vec2};
 
-use crate::vector::{add, cross, distance_along, length_squared, scaled, sub};
+use crate::vector::{add, cross, distance_along, length, length_squared, scaled, sub, unit};
 
 /// Whether two unit directions lie along one line, either way round.
 #[must_use]
@@ -44,6 +44,39 @@ pub fn offset_from_line(point: [f64; 3], origin: [f64; 3], along: [f64; 3]) -> [
 #[must_use]
 pub fn nearest_on_line(point: [f64; 3], origin: [f64; 3], along: [f64; 3]) -> [f64; 3] {
     add(origin, scaled(along, distance_along(point, origin, along)))
+}
+
+/// Whether curves with the control points `points` run along one straight line, or stay at one
+/// point: whether every control point is within `tolerance` of the line from the first to the one
+/// farthest from it. A curve lies in the hull of its control points (a B-spline, or a rational one
+/// of positive weights), and the points within a distance of a line are convex, so this holds for
+/// all of each curve and not for samples of it. It is a proof: the rounding of the distances, some
+/// units of the largest coordinate, counts against it, and `false` says only that it is not sure.
+/// No points, or one that is not finite, is `false`.
+#[must_use]
+pub fn hulls_along_one_line(points: &[[f64; 3]], tolerance: f64) -> bool {
+    let Some(&first) = points.first() else {
+        return false;
+    };
+    if !points.iter().flatten().all(|x| x.is_finite()) {
+        return false;
+    }
+    let largest = points.iter().map(|p| length(*p)).fold(0.0, f64::max);
+    let allowed = tolerance - 64.0 * f64::EPSILON * largest;
+    let away = |p: &[f64; 3]| length(sub(*p, first));
+    let Some(far) = points
+        .iter()
+        .max_by(|a, b| away(a).total_cmp(&away(b)))
+        .filter(|p| away(p) > allowed)
+    else {
+        return allowed >= 0.0;
+    };
+    let Some(along) = unit(sub(*far, first)) else {
+        return false;
+    };
+    points
+        .iter()
+        .all(|p| length(offset_from_line(*p, first, along)) <= allowed)
 }
 
 /// Whether a point moved along a line from `from` to `to` starts on one of `cuts` or passes one,
@@ -135,6 +168,38 @@ mod tests {
     use crate::profile::Seg2Geom;
 
     const X: [f64; 3] = [1.0, 0.0, 0.0];
+
+    /// Control points within the tolerance of one line, or of one point, and the same with one a
+    /// little further off; far from the origin the rounding of the distances counts against it.
+    #[test]
+    fn curves_along_one_line_are_told_from_those_beside_it() {
+        let tol = 1e-5;
+        // Out along (3, 4, 0) and back, the middle one aside along z.
+        let bent = |aside: f64| [[0.0; 3], [3.0, 4.0, aside], [6.0, 8.0, 0.0], [0.0; 3]];
+        assert!(hulls_along_one_line(&bent(0.0), tol));
+        assert!(hulls_along_one_line(&bent(0.999 * tol), tol));
+        assert!(!hulls_along_one_line(&bent(1.001 * tol), tol));
+        // All within the tolerance of the first point: no direction to measure.
+        let small = |size: f64| [[7.0, 0.0, 0.0], [7.0, size, 0.0], [7.0, 0.0, size]];
+        assert!(hulls_along_one_line(&small(0.9 * tol), tol));
+        assert!(hulls_along_one_line(&[[7.0; 3]; 2], tol));
+        // A right angle with sides of 3 tolerances: one end is 3 off the other side's line.
+        assert!(!hulls_along_one_line(&small(3.0 * tol), tol));
+        // 2²⁰ out, 64 units of rounding are 1.5e-8: enough to doubt 0.999 of the tolerance, not
+        // half of it.
+        let out = 1_048_576.0;
+        let far = |aside: f64| {
+            [
+                [out, 0.0, 0.0],
+                [out + 5.0, 0.0, aside],
+                [out + 9.0, 0.0, 0.0],
+            ]
+        };
+        assert!(hulls_along_one_line(&far(0.5 * tol), tol));
+        assert!(!hulls_along_one_line(&far(0.999 * tol), tol));
+        assert!(!hulls_along_one_line(&[], tol));
+        assert!(!hulls_along_one_line(&[[f64::NAN, 0.0, 0.0]], tol));
+    }
 
     fn stretch(from: f64, to: f64, aside: f64) -> Stretch {
         Stretch {
