@@ -25,14 +25,15 @@
 //!
 //! **Meets.** At a tolerance `tol`: `Yes` when `upper <= tol` (with the witness); when
 //! `lower > tol`, the boundaries do not touch, and the bodies meet only if one encloses the
-//! other: a point of each boundary is classified in the other body, `Yes` when one is
-//! inside its material, `No` when both are outside. A classification on the other's boundary
+//! other: a point of each boundary shell is classified in the other body, `Yes` when one is
+//! inside its material, `No` when every shell is outside. Once the boundaries are proved
+//! apart, the first outside point settles its shell. A classification on the other's boundary
 //! or not decided is no answer. If the bracket still straddles `tol` after the first
 //! [`FIRST_CONTACT_PAIRS`], a radial gap between the entire bodies, solids or open surfaces,
 //! can prove separation (a pin in a through bore). Where it does not, the bracket is refined up to [`MAX_CONTACT_PAIRS`];
-//! A boundary point strictly inside the other's material also proves `Yes` while the
-//! bracket straddles `tol`; an outside point alone proves nothing then. Still straddling
-//! at the work limit without an inside witness, planar solids use the existing exact
+//! Still straddling at that limit, a boundary point strictly inside the other's material
+//! proves `Yes`; an outside point alone proves nothing then. Without an inside witness,
+//! planar solids use the existing exact
 //! [`planar_interiors_disjoint`] events. Interior overlap proves `Yes`; interior separation
 //! proves `No` only with a boundary lower bound above `tol`. Otherwise the answer remains
 //! [`Verdict::Undecided`].
@@ -1300,14 +1301,16 @@ enum Containment {
 /// classification's tolerance from `outer`'s boundary
 /// ([`crate::query::distance_bound::face_distance_lower_bound`] over `outer`'s faces) and
 /// classified outside `outer`. An unclassified shell leaves containment undecided.
-/// An outside or undecided point must not hide a later inside witness: callers also
-/// use this search before proving that the boundaries are disjoint.
+/// With `search_inside`, an outside point does not stop the shell's search for an inside
+/// witness. Otherwise the caller must have proved the boundaries apart: the first outside
+/// point then settles its whole connected shell. An undecided point never stops the search.
 fn point_in(
     k: &Kernel,
     inner: &mut Brep,
     p_inner: &Prepared,
     outer: &Brep,
     projection: Projection,
+    search_inside: bool,
 ) -> Result<Containment> {
     use crate::query::distance_bound::face_distance_lower_bound;
     let tol = brep_zone_tol_3d(k, outer, SmallTopoType::NormalSize);
@@ -1326,7 +1329,7 @@ fn point_in(
     let mut all_outside = true;
     for face_indices in shells.into_values() {
         let mut shell_outside = false;
-        for idx in face_indices {
+        'shell: for idx in face_indices {
             let Some(fp) = p_inner.faces.get(idx) else {
                 return Ok(Containment::Undecided);
             };
@@ -1350,6 +1353,9 @@ fn point_in(
                 match classified_material(classifier.brep(), class)? {
                     Some(false) => {
                         shell_outside = true;
+                        if !search_inside {
+                            break 'shell;
+                        }
                     }
                     Some(true) => return Ok(Containment::Inside(p)),
                     None => {}
@@ -1430,23 +1436,6 @@ pub fn meets_prepared(
             upper: first.1,
             witness: first.2,
         });
-    } else if matches!(
-        probe(point_in(k, b, &pb, a, Projection::AtTrim))?,
-        Some(Containment::Inside(_))
-    ) || matches!(
-        probe(point_in(k, a, pa, b, Projection::AtTrim))?,
-        Some(Containment::Inside(_))
-    ) {
-        // A point on one boundary strictly inside the other's material proves meeting
-        // even while the boundary-distance bracket straddles tol. In particular a whole
-        // swallowed piece need never have a boundary within tol of the surrounding fill.
-        // Outside witnesses alone cannot prove separation until the boundaries are apart.
-        return Ok(Contact {
-            verdict: Verdict::Yes,
-            lower: first.0,
-            upper: first.1,
-            witness: first.2,
-        });
     } else {
         bracket(
             k,
@@ -1464,12 +1453,26 @@ pub fn meets_prepared(
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
-        Verdict::Undecided
+        // The boundary distance stayed open. A point on one boundary strictly inside the
+        // other's material still proves meeting: a swallowed piece need never have a boundary
+        // within tol of the surrounding fill. Outside points alone prove nothing here. Asked
+        // last, because it classifies every piece of every face.
+        if matches!(
+            probe(point_in(k, b, &pb, a, Projection::AtTrim, true))?,
+            Some(Containment::Inside(_))
+        ) || matches!(
+            probe(point_in(k, a, pa, b, Projection::AtTrim, true))?,
+            Some(Containment::Inside(_))
+        ) {
+            Verdict::Yes
+        } else {
+            Verdict::Undecided
+        }
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
         match (
-            point_in(k, b, &pb, a, Projection::AtTrim)?,
-            point_in(k, a, pa, b, Projection::AtTrim)?,
+            point_in(k, b, &pb, a, Projection::AtTrim, false)?,
+            point_in(k, a, pa, b, Projection::AtTrim, false)?,
         ) {
             (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
             (Containment::Outside, Containment::Outside) => Verdict::No,
@@ -1683,11 +1686,11 @@ fn solid_gap_unlocked(
                 witness,
             });
         }
-        let ab = point_in(k, a, &pa, b, Projection::ToTrim)?;
+        let ab = point_in(k, a, &pa, b, Projection::ToTrim, false)?;
         if let Containment::Inside(p) = ab {
             return Ok(solid_overlap(p));
         }
-        let ba = point_in(k, b, &pb, a, Projection::ToTrim)?;
+        let ba = point_in(k, b, &pb, a, Projection::ToTrim, false)?;
         if let Containment::Inside(p) = ba {
             return Ok(solid_overlap(p));
         }
@@ -4465,14 +4468,14 @@ mod tests {
             .sort_by(|left, right| centre(right).x.total_cmp(&centre(left).x));
         assert!(centre(prepared.faces.first().unwrap()).x > 10.0);
         assert!(matches!(
-            point_in(&k, &mut inner, &prepared, &outer, Projection::AtTrim).unwrap(),
+            point_in(&k, &mut inner, &prepared, &outer, Projection::AtTrim, true).unwrap(),
             Containment::Inside(p) if p.x < 10.0
         ));
 
         let mut clear = create_box(&mut k, Point3::new(12.0, 2.0, 2.0), 3.0, 6.0, 6.0).unwrap();
         let prepared = Prepared::about(&k, &clear).unwrap();
         assert!(matches!(
-            point_in(&k, &mut clear, &prepared, &outer, Projection::AtTrim).unwrap(),
+            point_in(&k, &mut clear, &prepared, &outer, Projection::AtTrim, false).unwrap(),
             Containment::Outside
         ));
     }

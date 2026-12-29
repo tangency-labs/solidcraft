@@ -12113,7 +12113,8 @@ fn done(
     contract: Contract,
 ) -> solidcore::Result<Result<()>> {
     // An inside blend adds material. Regions that were separate before it may now overlap:
-    // they must be united before the result contract, which checks closure, not their union.
+    // Proved contacts must be united before the result contract, which checks closure,
+    // not their union. The finalizer keeps an unproved pair if its optional union fails.
     // Open corners are sheets and keep their native hole indices, so they do not enter here.
     if expect.solid() && crate::boolean::has_material_contacts(b) {
         tag_pass_faces(b, k.blend_face_log.as_ref(), UNITED_FACE_ID)?;

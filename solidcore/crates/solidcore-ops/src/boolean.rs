@@ -2115,7 +2115,8 @@ fn material_region_copy(
 
 /// Each region needed for a contact query is copied once, not once per pair. The query is
 /// read-only except for the kernel's cached trims. An undecided query proves neither
-/// contact nor separation; the result finalizer must send it to the exact union.
+/// contact nor separation; the result finalizer may try the exact union without making
+/// its failure a reason to refuse the blend.
 fn material_contact(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2148,7 +2149,13 @@ fn material_contact(
         Err(e) if e.is_cancelled() => Err(e),
         // A failed optional query is no separation proof. The copies are ready for Join.
         Err(_) => Ok(Verdict::Undecided),
-        verdict => verdict,
+        Ok(verdict) => {
+            #[cfg(test)]
+            if MATERIAL_UNION_TEST.with(std::cell::Cell::get) == Some(MaterialUnionTest::Unproved) {
+                return Ok(Verdict::Undecided);
+            }
+            Ok(verdict)
+        }
     }
 }
 
@@ -2244,7 +2251,7 @@ enum MaterialRelationship {
     /// At least one source pair already met: preserve that input decomposition.
     ExistingContact,
     /// Missing provenance or an undecided input query is no separation certificate.
-    /// Check the result and let Join decide it, rather than silently keeping overlap.
+    /// Check the result and try Join; a failed attempt cannot prove overlap.
     UnresolvedInput,
 }
 
@@ -2321,13 +2328,15 @@ pub(crate) fn forget_material_contacts(b: &mut Brep) -> KernelResult<()> {
 /// Unite only material regions newly reached by faces this blend made. First select candidate
 /// pairs on the body itself using certified boundary boxes; no candidate means no copy/union.
 /// Known input contacts keep their decomposition; unresolved input relationships must
-/// be checked in the result. Only an exact result separation proof may skip a candidate.
+/// be checked in the result. An exact result separation proof needs no union.
 /// An undecided contact goes through Join's exact union, which also handles containment
-/// and crossings missed by the contact query's bounded witness search.
+/// and crossings missed by the contact query's bounded witness search. Only proved contacts
+/// make a failed union a refusal; an unproved pair whose copy or union fails stays as given.
+/// Proved pairs unite first, so an optional union cannot prevent their repair.
 /// The other regions keep their topology and attributes, outside the union.
 ///
 /// # Errors
-/// Cancellation; the candidate contact queries' and unions' errors; those of reinserting it.
+/// Cancellation; a proved contact's union error, or failure to reinsert its result.
 pub(crate) fn unite_material_regions(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2367,47 +2376,62 @@ pub(crate) fn unite_material_regions(
         }
     }
     let mut cache = BTreeMap::new();
-    let mut links: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut contacts = BTreeMap::new();
     for pair in candidates {
         k.check_cancelled("blend::unite_material_regions")?;
-        if material_contact(k, b, &regions, &mut cache, pair)? != Verdict::No {
-            links.entry(pair.0).or_default().push(pair.1);
-            links.entry(pair.1).or_default().push(pair.0);
+        match material_contact(k, b, &regions, &mut cache, pair) {
+            Ok(Verdict::No) => {}
+            Ok(contact) => {
+                contacts.insert(pair, contact);
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            // No contact was proved, including when a piece cannot be copied as closed
+            // material. Its original boundary must stay in the blend unchanged.
+            Err(_) => {}
         }
     }
-    if links.is_empty() {
+    if contacts.is_empty() {
         return Ok(false);
     }
+    let mut owners: BTreeMap<_, _> = regions.iter().enumerate().map(|(i, _)| (i, i)).collect();
     let mut reached = BTreeSet::new();
-    let mut groups = Vec::new();
-    // Each connected group is united separately. Two unrelated blends must not send
-    // each other's loose neighbours into the same boolean.
-    for &root in links.keys() {
-        if reached.contains(&root) {
-            continue;
-        }
-        let mut todo = vec![root];
-        let mut united = None;
-        let booleans = AtomicBool::new(false);
-        while let Some(index) = todo.pop() {
-            if !reached.insert(index) {
+    let mut proved = false;
+    for certainty in [Verdict::Yes, Verdict::Undecided] {
+        for (&(left, right), &contact) in &contacts {
+            if contact != certainty {
                 continue;
             }
-            let part = cache.remove(&index).ok_or_else(|| {
-                SolidError::invalid_input(
+            k.check_cancelled("blend::unite_material_regions")?;
+            let i = owners.get(&left).copied().unwrap_or(left);
+            let j = owners.get(&right).copied().unwrap_or(right);
+            if i == j {
+                continue;
+            }
+            let united = match (cache.get(&i), cache.get(&j)) {
+                (Some(a), Some(b)) => material_union(k, a, b),
+                _ => Err(SolidError::invalid_input(
                     "blend::unite_material_regions",
                     "a union candidate has no material region",
-                )
-            })?;
-            united = Some(match united {
-                None => part,
-                Some(previous) => union_step(k, previous, part, &booleans)?,
-            });
-            todo.extend(links.get(&index).into_iter().flatten().copied());
+                )),
+            };
+            let united = match united {
+                Ok(united) => united,
+                Err(e) if e.is_cancelled() || contact == Verdict::Yes => return Err(e),
+                Err(_) => continue,
+            };
+            proved |= contact == Verdict::Yes;
+            cache.insert(i, united);
+            cache.remove(&j);
+            for (index, owner) in &mut owners {
+                if *owner == i || *owner == j {
+                    reached.insert(*index);
+                    *owner = i;
+                }
+            }
         }
-        if let Some(united) = united {
-            groups.push(united);
-        }
+    }
+    if reached.is_empty() {
+        return Ok(false);
     }
     let removed: Vec<_> = regions
         .iter()
@@ -2415,32 +2439,83 @@ pub(crate) fn unite_material_regions(
         .filter(|(i, _)| reached.contains(i))
         .flat_map(|(_, r)| r.faces.iter().copied())
         .collect();
-    let mut groups = groups.into_iter();
-    if reached.len() == regions.len() {
-        if let Some(first) = groups.next() {
-            *b = first;
+    let roots: BTreeSet<_> = reached
+        .iter()
+        .filter_map(|i| owners.get(i).copied())
+        .collect();
+    let assembled: KernelResult<Brep> = (|| {
+        // Reinsertion can fail after deleting faces. Commit it only as a whole, with the
+        // same ids, attributes and definitions on every untouched piece.
+        let mut result = b.clone_for_trial_keeping_definitions()?;
+        let mut groups = roots.into_iter().filter_map(|i| cache.remove(&i));
+        if reached.len() == regions.len() {
+            if let Some(first) = groups.next() {
+                result = first;
+            }
+        } else {
+            touching::without(k, &mut result, &removed)?;
         }
-    } else {
-        touching::without(k, b, &removed)?;
-    }
-    // As gather does, insert topology, without the union tail's global nesting relabel.
-    // Pre-existing contacts among the unselected regions are not a new union request.
-    for mut group in groups {
-        use solidcore::topology::brep::p3::{
-            merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
-        };
-        // As gather does, keep the tightest body tolerance without changing entity values.
-        if group.tolerance() < b.tolerance() {
-            b.set_tolerance(group.tolerance());
+        // As gather does, insert topology without globally relabelling nesting.
+        for mut group in groups {
+            use solidcore::topology::brep::p3::{
+                merge_brep, notify_serial, topology_ref, with_kernel_callbacks,
+            };
+            if group.tolerance() < result.tolerance() {
+                result.set_tolerance(group.tolerance());
+            }
+            let serial = notify_serial(&mut k.context, &mut group)?;
+            let source_key = move |e| topology_ref(serial, e);
+            with_kernel_callbacks(k, &mut result, |k, target, env| {
+                merge_brep(k, env, target, &group, &source_key, None, None, false)
+            })?;
         }
-        let serial = notify_serial(&mut k.context, &mut group)?;
-        let source_key = move |e| topology_ref(serial, e);
-        with_kernel_callbacks(k, b, |k, target, env| {
-            merge_brep(k, env, target, &group, &source_key, None, None, false)
-        })?;
+        result.refresh_cached_topology();
+        Ok(result)
+    })();
+    match assembled {
+        Ok(result) => {
+            *b = result;
+            Ok(true)
+        }
+        Err(e) if e.is_cancelled() || proved => Err(e),
+        Err(_) => Ok(false),
     }
-    b.refresh_cached_topology();
-    Ok(true)
+}
+
+/// One candidate union on copies: failure never consumes a previously united group.
+fn material_union(k: &mut Kernel, a: &Brep, b: &Brep) -> KernelResult<Brep> {
+    let a = brep_copy(k, a)?;
+    let b = brep_copy(k, b)?;
+    #[cfg(test)]
+    if MATERIAL_UNION_TEST.with(std::cell::Cell::take).is_some() {
+        // Simulate an attempt that changed an operand before failing. Neither the saved
+        // group nor the blend may receive these partial edits.
+        let mut a = a;
+        let face = a.face_list().first().copied();
+        if let Some(face) = face {
+            a.face_mut(face)?.surface = None;
+        }
+        return Err(SolidError::invalid_input(
+            "blend::material_union",
+            "the test's candidate union failed",
+        ));
+    }
+    union_step(k, a, b, &AtomicBool::new(false))
+}
+
+/// The unit-test failure seam used for blend construction steps: fail one candidate union
+/// with either its measured contact or an unresolved query. Never compiled into the library.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MaterialUnionTest {
+    Unproved,
+    Proved,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MATERIAL_UNION_TEST: std::cell::Cell<Option<MaterialUnionTest>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `a` op `b` for sheets of planar faces on one plane (`SmApiBoolean2d`): `None` when either has

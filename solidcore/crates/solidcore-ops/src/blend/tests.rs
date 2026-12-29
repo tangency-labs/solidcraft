@@ -1072,6 +1072,133 @@ fn a_loose_piece_with_a_meeting_box_but_a_clear_boundary_needs_no_union() {
     }
 }
 
+/// The wall, a loose r0.2 ball and a clear 2*0.25*0.25 box. `reached` puts the
+/// ball at section (0.4,0.4), swallowed by R3 since 2.6 sqrt(2)-0.2 > 3.
+/// Otherwise its section is (2.25,2.25), clear since 0.75 sqrt(2)+0.2 < 3.
+/// The box is beyond the wall's end and contributes 1/8. Turning cycles XYZ and swaps
+/// the operand order as well; `side` mirrors Y.
+fn material_union_fixture(side: f64, turned: bool, reached: bool) -> (Body, [f64; 3]) {
+    let wall = loose_piece_wall(side);
+    let offset = if reached { 0.4 } else { 2.25 };
+    let ball = crate::make_sphere([14.0, side * (6.0 + offset), 7.0 + offset], 0.2).unwrap();
+    let clear = crate::make_box([35.0, side * 24.0, 12.0], [2.0, 0.25, 0.25]).unwrap();
+    if turned {
+        let cycle = [
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        for piece in [&wall, &ball, &clear] {
+            piece.transform(&cycle).unwrap();
+        }
+    }
+    let pieces = if turned {
+        [&clear, &ball, &wall]
+    } else {
+        [&wall, &ball, &clear]
+    };
+    let foot = if turned {
+        [7.0, 2.0, side * 6.0]
+    } else {
+        [2.0, side * 6.0, 7.0]
+    };
+    (crate::stitch::gather(&pieces).unwrap(), foot)
+}
+
+/// A failed union is no evidence of overlap. The clear fixture above builds today
+/// with volume 5432 + 28*9*(1-pi/4) + 4*pi*0.2^3/3 + 1/8,
+/// or 5684.125 - 63*pi + 4*pi/375, in three solids. No natural union failure is
+/// established for it: the crate's test-only failure seam leaves the contact
+/// unresolved and fails the union after editing its private operand. Every face,
+/// including the fillet and both neighbours, must match the ordinary successful blend.
+/// Before the repair `done` refuses instead, even though this geometry is clear.
+#[test]
+fn an_unproved_failed_union_keeps_the_fillet_and_every_face() {
+    use crate::boolean::{MaterialUnionTest, MATERIAL_UNION_TEST};
+
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for (side, turned) in [(-1.0, false), (1.0, true)] {
+        let (reference, foot) = material_union_fixture(side, turned, false);
+        let picks = crate::pick::edges(&reference, &[foot], 1e-8)
+            .unwrap()
+            .unwrap();
+        let ordinary = blend(
+            &reference,
+            Blend::Round,
+            &picks,
+            &[3.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        assert!(!ordinary.made.is_empty());
+        let expected = reference.to_record().unwrap().0;
+        let (body, foot) = material_union_fixture(side, turned, false);
+        let picks = crate::pick::edges(&body, &[foot], 1e-8).unwrap().unwrap();
+        MATERIAL_UNION_TEST.with(|test| test.set(Some(MaterialUnionTest::Unproved)));
+        let made = blend(&body, Blend::Round, &picks, &[3.0], &[], Corners::Filled);
+        let unused = MATERIAL_UNION_TEST.with(std::cell::Cell::take);
+        assert!(
+            unused.is_none(),
+            "the failing union must have been attempted"
+        );
+        assert_eq!(made.unwrap().made.len(), ordinary.made.len());
+        assert_eq!(body.to_record().unwrap().0, expected);
+        body.check_solid().unwrap();
+        assert_eq!(body.solid_count().unwrap(), 3);
+        let want = 5684.125 - 63.0 * std::f64::consts::PI + 4.0 * std::f64::consts::PI / 375.0;
+        assert!((body.volume(1e-8).unwrap() - want).abs() < 1e-5);
+        measure_body("material provenance", &body, |_, b| {
+            assert!(!crate::boolean::has_material_contacts(b));
+            assert!(b.face_list().iter().all(|&f| b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .all(|(_, a)| a.attribute_id() != UNITED_FACE_ID)));
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+/// The reached fixture has the same input volume, 5432.125 + 4*pi/375, with the
+/// ball clear of both original supports. R3 swallows the ball, so a successful
+/// result would be 5684.125 - 63*pi, in two solids. With contact proved, a failed
+/// union must refuse and leave every input face and edge as it was. This guards
+/// the required refusal while the unproved-error policy changes beside it.
+#[test]
+fn a_proved_failed_union_refuses_the_fillet_and_keeps_the_input() {
+    use crate::boolean::{MaterialUnionTest, MATERIAL_UNION_TEST};
+
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for (side, turned) in [(-1.0, false), (1.0, true)] {
+        let (body, foot) = material_union_fixture(side, turned, true);
+        let before = body.to_record().unwrap().0;
+        let picks = crate::pick::edges(&body, &[foot], 1e-8).unwrap().unwrap();
+        MATERIAL_UNION_TEST.with(|test| test.set(Some(MaterialUnionTest::Proved)));
+        let made = blend(&body, Blend::Round, &picks, &[3.0], &[], Corners::Filled);
+        let unused = MATERIAL_UNION_TEST.with(std::cell::Cell::take);
+        assert!(
+            unused.is_none(),
+            "the failing union must have been attempted"
+        );
+        assert_eq!(
+            made,
+            Err(Error::Refused {
+                operation: "blend",
+                reason: "could not unite the pieces reached by the blend",
+            })
+        );
+        assert_eq!(body.to_record().unwrap().0, before);
+        body.check_solid().unwrap();
+        assert_eq!(body.solid_count().unwrap(), 3);
+        let want = 5432.125 + 4.0 * std::f64::consts::PI / 375.0;
+        assert!((body.volume(1e-8).unwrap() - want).abs() < 1e-5);
+    }
+}
+
 /// A unit cube already sits on the base, with its nearest side 6 mm from the wall's foot:
 /// it meets the base before the R3 round, and the round never reaches its face. Lowering
 /// it by 0.25 instead gives a pre-existing overlap. The input's two-region decomposition
