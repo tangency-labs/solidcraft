@@ -717,7 +717,6 @@ pub fn read(s: &str) -> Result<Document> {
     d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
-    mark_followed_edges(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
@@ -1342,6 +1341,8 @@ pub(crate) fn decode(
     validate_design_value(&v)?;
     let mut d: Document = serde_json::from_value(v).map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
     told.tell(&mut d);
+    // (here, and so for a design a newer build saved too, whole or read around what this one can't read)
+    mark_followed_edges(&mut d, version, applied);
     finish_decode(d, drawings, legacy_wires, &unit_words, &recovered)
 }
 

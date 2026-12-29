@@ -4652,6 +4652,54 @@ fn a_straight_run_off_with_its_ends_apart_turns_no_farther_round_the_axis() {
     }
 }
 
+/// A torus of radii 20 and 10 over a quarter turn round its axis and from 141 to 221 degrees of its tube,
+/// one arc, over the inner equator, which is no step of an even division of it. Asked 20 round the axis
+/// with its ends apart it turns 20 on that circle, of radius 10: 2 radians, short of 0.4999 of the 270
+/// degrees open. An arc over the outer side instead (-39 to 41 degrees) has its least circle at its end, at
+/// 41 degrees: asked 50 it turns 50 / (20 + 10 cos 41), 104 degrees.
+#[test]
+fn a_torus_over_its_inner_equator_turns_as_far_as_takes_the_distance_there() {
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let round = [BoxSide::UMin, BoxSide::UMax];
+    let outer = 50.0 / (20.0 + 10.0 * det::cos(41.0_f64.to_radians()));
+    for (tube, distance, turn) in [([141.0, 221.0], 20.0, 2.0), ([-39.0, 41.0], 50.0, outer)] {
+        let s = Surface::from(
+            Torus::create_canonical(
+                &kk,
+                &Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
+                20.0,
+                10.0,
+                TorusOptions::default(),
+                Some(&Extent2d::from_bounds(0.0, tube[0], 90.0, tube[1])),
+            )
+            .unwrap(),
+        );
+        let e = s
+            .extended_sides_apart(
+                &kk,
+                None,
+                &round,
+                Continuity::Natural,
+                distance,
+                NotExact::Named,
+            )
+            .unwrap();
+        let box_uv = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+        for (side, end) in round.into_iter().zip([-turn, 0.5 * PI + turn]) {
+            for t in [0.0, 0.3, 1.0] {
+                let p = e
+                    .surface
+                    .evaluate_point(&kk, side.point(&box_uv, t))
+                    .unwrap();
+                let rho = det::hypot(p.x, p.y);
+                let away = p - Vec3::new(rho * det::cos(end), rho * det::sin(end), p.z);
+                assert!(away.length() < 1e-8, "{tube:?} {side:?} {t}: {p:?}");
+            }
+        }
+    }
+}
+
 /// A quarter of the cone of radius 25 at z = 0 and 15 at z = 40 asked 30 round its axis with its ends
 /// apart: 2 radians on the small rim, past the 67.5 degrees that are a quarter of the 270 open. Over
 /// the first of it the surface is the source's own continued, point for point at the same

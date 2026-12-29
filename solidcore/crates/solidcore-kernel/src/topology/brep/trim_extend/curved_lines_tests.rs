@@ -1339,6 +1339,71 @@ fn a_side_met_at_its_middle_moves_with_the_surface_beside_one_moved_all_along() 
     assert!((a - area_to(top, 0.0)).abs() < 1e-5, "{a}");
 }
 
+/// [`fanned_patch`] with its lines across y spaced unevenly, x = X (1 + v / 10) with
+/// X = (u + u^2 / 10) / 2: the side y = 10, from x = 0 to 20, has its middle x = 10 on the line X = 5
+/// (u = 6.18), not on the one halfway in the parameter (u = 5, X = 3.75). Moved 3 at its middle it
+/// goes to y = 10 + 3 / sqrt(1 + (5 / 10)^2).
+#[test]
+fn a_side_is_moved_at_its_middle_where_the_parameter_s_is_elsewhere() {
+    use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::math::CPoint;
+    let mut k = Kernel::default();
+    let row = |x: f64| {
+        vec![
+            CPoint::new(x, 0.0, 0.0, 1.0),
+            CPoint::new(2.0 * x, 10.0, 0.0, 1.0),
+        ]
+    };
+    let net = [row(0.0), row(2.5), row(10.0)];
+    let (u, v) = ([0.0, 0.0, 0.0, 10.0, 10.0, 10.0], [0.0, 0.0, 10.0, 10.0]);
+    let patch = BSplineSurface::from_data(2, 1, 2, 1, 5, 3, &net, &u, &v);
+    let on = On {
+        name: "unevenly fanned patch",
+        surface: Surface::from(patch.expect("a patch")),
+        ..fanned_patch()
+    };
+    let (b, f) = on.face(&mut k, fanned(&on, 10.0));
+    let AtMiddle { mut trim, uniform } = at_middle(&mut k, &on, (&b, f), [10.0, 10.0], 3.0);
+    assert!(!uniform);
+    let top = 10.0 + 3.0 / 1.25f64.sqrt();
+    on.assert_corners(&trim.brep, &[[0.0, top], [10.0 + top, top]]);
+    let a = area(&k, &mut trim.brep, trim.face);
+    assert!((a - top * (10.0 + 0.5 * top)).abs() < 1e-5, "{a}");
+}
+
+/// The quarter of the cone of radius 25 at z = 0 and 15 at z = 40, cut off at z = 20, its straight side
+/// moved 9 at the middle: that is at z = 10, where the radius is 22.5, so the side turns 0.4 of a radian
+/// round the axis, not the 9 / 20 that takes 9 at the middle of the whole cone's side.
+#[test]
+fn a_cut_cone_s_straight_side_is_moved_at_its_own_middle() {
+    let mut k = Kernel::default();
+    let frame = Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(&k, &frame, 25.0, 15.0, 40.0, false, false).expect("a cone");
+    c.adjust_step_uv_domain(&k, &Extent2d::from_bounds(0.0, 0.0, 90.0, 40.0))
+        .expect("a quarter");
+    let on = On {
+        name: "cone",
+        surface: Surface::from(c),
+        at: Box::new(|turn, z| {
+            let (sin, cos) = det::sin_cos(turn);
+            let r = 25.0 - 0.25 * z;
+            Point3::new(r * cos, r * sin, z)
+        }),
+        strip: Box::new(|d| d),
+    };
+    let quarter = 0.5 * PI;
+    let outline = vec![
+        on.line([0.0, 0.0], [quarter, 0.0]),
+        on.line([quarter, 0.0], [quarter, 20.0]),
+        on.line([quarter, 20.0], [0.0, 20.0]),
+        on.line([0.0, 20.0], [0.0, 0.0]),
+    ];
+    let (b, f) = on.face(&mut k, outline);
+    let out = at_middle(&mut k, &on, (&b, f), [0.0, 10.0], 9.0);
+    assert!(!out.uniform);
+    on.assert_corners(&out.trim.brep, &[[-0.4, 0.0], [-0.4, 20.0]]);
+}
+
 /// The half cylinder of radius 20 about z cut at a slant, z = 20 - y / 2: its top goes up the
 /// rulings, by the distance along each, also past the 40 its offset folds at. The strip added is
 /// 20 pi by that distance, and the corners stay on the straight sides, which are the box's own.

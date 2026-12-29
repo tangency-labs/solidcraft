@@ -26,11 +26,12 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::surface::extend::{Continuity, ExtendRefusal, TorusForm};
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 
 use super::curved::{
-    as_spline, foot, lies_along, line_of, regained, tangents, too_long, unsupported, OP,
+    as_spline, base_of, foot, lies_along, line_of, regained, tangents, too_long, unsupported, OP,
 };
 use super::{ends, Use};
 
@@ -133,11 +134,16 @@ pub(super) fn side_moved(
     let Some([a, z]) = over(own, whole, held)? else {
         return Ok(None);
     };
+    // The extension is measured at the middle of a box's side. The edge's middle need not be halfway
+    // between the parameters of its ends, so the box is the part of the edge that is as long, in the
+    // parameter, to either side of its middle.
     let (lo, hi) = (whole.min(), whole.max());
-    let edge = if held == SurfParamType::U {
-        Extent2d::from_bounds(lo.x, a.min(z), hi.x, a.max(z))
+    let m = along(held, uv);
+    let half = (m - a).abs().min((z - m).abs());
+    let about = if held == SurfParamType::U {
+        Extent2d::from_bounds(lo.x, m - half, hi.x, m + half)
     } else {
-        Extent2d::from_bounds(a.min(z), lo.y, a.max(z), hi.y)
+        Extent2d::from_bounds(m - half, lo.y, m + half, hi.y)
     };
     let below = || unsupported("a distance below the resolution of the side it is measured across");
     // a torus an earlier step carried on is a B-spline that has lost its label: round its tube it is
@@ -153,8 +159,28 @@ pub(super) fn side_moved(
         let made = torus.moved_round_the_tube(k, own, side, distance)?;
         (made.ok_or_else(below)?, side, true)
     } else {
+        // an analytic kind is widened as itself, over its whole box and measured at the middle of that
+        let widened = how == Continuity::Natural && AnalyticSupport::of(base_of(own)).is_some();
+        let (dom, farther) = if widened {
+            (whole, turned_farther(k, own, side, whole, &about)?)
+        } else {
+            (&about, 1.0)
+        };
         let made = own
-            .extended_by_distance_at(k, whole, &edge, side, how, distance)?
+            .extended_by_distance_at(k, dom, &about, side, how, farther * distance)
+            .map_err(|e| match e {
+                // (a distance it names is one there too)
+                SolidError::ExtendRefused {
+                    operation,
+                    refusal,
+                    distance: Some(reach),
+                } => SolidError::ExtendRefused {
+                    operation,
+                    refusal,
+                    distance: Some(reach / farther),
+                },
+                e => e,
+            })?
             .ok_or_else(below)?;
         let now = made.side_of(side);
         (made.surface, now, own.distance_is_uniform(k, side, how)?)
@@ -198,6 +224,31 @@ pub(super) fn side_moved(
         surface: regained(k, own, made)?,
         to,
     }))
+}
+
+/// How many times as far the middle of `side` of the box `whole` goes as the middle of `about`'s, where
+/// `own`, an analytic kind or an offset surface of one, is widened past the side: all of the side goes
+/// by one angle round the axis (or by one length along a generator), and the parameter across the side
+/// says the same angle everywhere, so the two go as the surface's speeds in it there. The distance is
+/// that on the surface an offset one is made from, as the extension measures it.
+fn turned_farther(
+    k: &Kernel,
+    own: &Surface,
+    side: BoxSide,
+    whole: &Extent2d,
+    about: &Extent2d,
+) -> Result<f64> {
+    let speed = |on: &Extent2d| -> Result<f64> {
+        let (su, sv) = tangents(k, base_of(own), side.point(on, 0.5))?;
+        let across = if side.is_u() { su } else { sv };
+        Ok(across.length())
+    };
+    let (there, here) = (speed(whole)?, speed(about)?);
+    if here > 0.0 {
+        Ok(there / here)
+    } else {
+        Err(unsupported("a surface singular at the picked edge"))
+    }
 }
 
 /// The end of `u`, as the loop runs, as a corner `u` is the neighbour before.

@@ -138,9 +138,6 @@ const TURN: f64 = 2.0 * PI;
 /// are a five-thousandth of it from each other.
 const APART: f64 = 0.4999;
 
-/// Steps along a side round the axis at which its circles are read ([`apart_reach`]).
-const APART_STEPS: u32 = 16;
-
 /// How much of the way to where its parameters run to infinity a torus's last arc is carried on at
 /// most where the ends are to stay apart, and before a side goes on by new arcs ([`tube_side_on`]).
 /// How far that way is, [`left_on_last_arc`] says. A tube 10 degrees round carried on by [`APART`]
@@ -1140,7 +1137,7 @@ fn extended_on(
             None => continue,
         };
         let far = if frame.ends_apart && runs.is_empty() && matches!(iso, Iso::Parallel) {
-            apart_reach(&cur, side, &frame, open, distance)?
+            apart_reach(&cur, side, &frame, &implicit, open, distance)?
         } else {
             None
         };
@@ -1204,25 +1201,20 @@ fn extended_on(
 }
 
 /// How far `side` of `form` round the axis turns for a caller that keeps the two ends apart
-/// ([`Keeping::ends_apart`]): `distance` along the least of the circles its points at
-/// [`APART_STEPS`] steps turn on, no farther than [`APART`] of the turn `open`. A point that far
-/// across the surface from the side turns no farther about the axis, but for what a circle between
-/// two steps is smaller by. The distance measured at the
-/// side's middle, up to a quarter of `open`, falls short on the circles nearer the axis. `None`
-/// where that quarter holds the turn: the side is extended as it always is.
+/// ([`Keeping::ends_apart`]): `distance` along the least of the circles its points turn on
+/// ([`least_circle`]), no farther than [`APART`] of the turn `open`. A point that far across the
+/// surface from the side turns no farther about the axis. The distance measured at the side's
+/// middle, up to a quarter of `open`, falls short on the circles nearer the axis. `None` where that
+/// quarter holds the turn: the side is extended as it always is.
 fn apart_reach(
     form: &BSplineSurface,
     side: BoxSide,
     f: &Frame,
+    implicit: &Implicit,
     open: f64,
     distance: f64,
 ) -> Result<Option<f64>> {
-    let dom = knot_box(form)?;
-    let mut least = f64::INFINITY;
-    for i in 0..=APART_STEPS {
-        let at = side.point(&dom, f64::from(i) / f64::from(APART_STEPS));
-        least = least.min(radial(f, form.evaluate_point(at)?).length());
-    }
+    let least = least_circle(form, side, f, implicit)?;
     // (a side that ends on the axis asks for all it may have)
     let turn = if least > 0.0 {
         (distance / least).min(APART * open)
@@ -1230,6 +1222,46 @@ fn apart_reach(
         APART * open
     };
     Ok((turn > f.quarter).then_some(turn))
+}
+
+/// The radius of the least circle about the axis that a point of `side` of `form`, a side round the
+/// axis, is on; 0 for one that crosses the axis.
+///
+/// Such a side is a generator of `implicit`: a ruling, or an arc of a sphere's meridian or of a
+/// torus's tube. Its distance from the axis is least at one of its ends, but for a tube's arc over the
+/// tube's inner equator, where it is the major radius less the minor one. (On a torus whose tube
+/// crosses the axis, that is past the axis, which no arc on one side of it reaches.)
+fn least_circle(
+    form: &BSplineSurface,
+    side: BoxSide,
+    f: &Frame,
+    implicit: &Implicit,
+) -> Result<f64> {
+    let dom = knot_box(form)?;
+    let at = |t: f64| form.evaluate_point(side.point(&dom, t));
+    let [start, middle, end] = [at(0.0)?, at(0.5)?, at(1.0)?];
+    let out = radial(f, start);
+    if [middle, end]
+        .into_iter()
+        .any(|x| radial(f, x).dot(out) <= 0.0)
+    {
+        return Ok(0.0);
+    }
+    let ends = out.length().min(radial(f, end).length());
+    let Implicit::Torus { major, minor, .. } = *implicit else {
+        return Ok(ends);
+    };
+    if major <= minor {
+        return Ok(ends);
+    }
+    // how far round the tube from the start, one way: the arc goes that way or the other, as its
+    // middle says, and over the inner equator if that lies on the same side of the end
+    let round = |x: Vec3| det::atan2(f.axis.dot(x - f.origin), radial(f, x).length() - major);
+    let from = round(start);
+    let past = |angle: f64| (angle - from).rem_euclid(TURN);
+    let to = past(round(end));
+    let over = (past(PI) < to) == (past(round(middle)) < to);
+    Ok(if over { ends.min(major - minor) } else { ends })
 }
 
 /// The unit vector along `v`; `None` where it has no direction (each caller says why).

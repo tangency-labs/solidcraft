@@ -172,3 +172,44 @@ fn picks_0_76_0_saved_are_followed_as_it_followed_them() {
         &[("Square", 1.0, 2.0, 484.0), ("Step", 3.0, 0.5, step(0.5)), ("Step", 3.0, 4.0, step(4.0))],
     );
 }
+
+/// That design of 0.76.0 with a change named in it that this build doesn't know, as a development build may
+/// save it, read whole and around a feature this build can't read: it says a newer SolidCraft saved it, and its
+/// extensions are made, edited and undone as 0.76.0 made them. (`Square` is 440 as 0.75.0 made it.)
+#[test]
+fn picks_0_76_0_saved_are_followed_in_a_file_with_an_unknown_change() {
+    use std::io::Read as _;
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-picks-0.76.0.sc");
+    let mut container = zip::ZipArchive::new(std::fs::File::open(fixture).unwrap()).unwrap();
+    let mut design = String::new();
+    container.by_name("document.json").unwrap().read_to_string(&mut design).unwrap();
+    let mut file: Value = serde_json::from_str(&design).unwrap();
+    file["format_pending"] = json!(["a-later-change"]);
+    let dir = std::env::temp_dir().join(format!("sc_extend_picks_unknown_change_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for unread in [false, true] {
+        if unread {
+            file["features"].as_array_mut().unwrap().push(json!({"id": 900, "name": "Lattice1", "type": "gyroid_lattice", "cell": 2.5}));
+        }
+        let path = dir.join(format!("picks-{unread}.json"));
+        std::fs::write(&path, file.to_string()).unwrap();
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path}));
+        assert!(opened["newer_file"]["unknown_changes"].to_string().contains("a-later-change"), "{opened}");
+        assert_eq!(opened["newer_file"]["not_understood"].to_string().contains("gyroid_lattice"), unread, "{opened}");
+        let step = area(&mut s, "Step");
+        let shows = |s: &mut Session, what: &str, want: f64| {
+            let got = area(s, "Square");
+            assert!(rel(got, want) < 1e-9, "{what}: {got}, not {want}");
+            assert!(rel(area(s, "Step"), step) < 1e-9, "{what}");
+            let failed = s.model.results.iter().filter(|r| r.error.is_some()).count();
+            assert_eq!(failed, usize::from(unread), "{what}: {:?}", s.model.results);
+        };
+        shows(&mut s, "opened", 441.0);
+        run(&mut s, "timeline.edit", json!({"feature": "Grow Square", "set": {"distance": 2}}));
+        shows(&mut s, "edited", 484.0);
+        run(&mut s, "edit.undo", json!({}));
+        shows(&mut s, "undone", 441.0);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

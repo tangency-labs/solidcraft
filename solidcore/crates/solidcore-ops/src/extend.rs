@@ -513,7 +513,8 @@ pub struct Keeping<'a> {
     pub side_splits: bool,
     /// Whether a curved face's trim grows only as releases to 0.75.0 grew it, for a design made with
     /// one ([`Neighbours::geodesics_only`]): what they refused is refused, as a caller that goes on
-    /// after a refusal (with a shorter distance, without that side) made its result so.
+    /// after a refusal (with a shorter distance, without that side) made its result so. For saved
+    /// designs only: why it is there and how far it reaches is said there.
     pub geodesics_only: bool,
 }
 
@@ -812,6 +813,13 @@ fn all_along(
 /// where that step is the distance all along the edge too. Refused as the offset is where neither is
 /// built, the step's solve not settling included: the offset's reason says which shorter distance to
 /// ask, which a caller searching for one goes by.
+///
+/// The second is another construction with its own meaning, asked for by name and said in the reply, not
+/// the first tried again with looser bounds. It does follow a refusal, which `solidcore/AGENTS.md` (4b)
+/// asks to avoid. What the shape tells beforehand is asked beforehand (a whole side, a closed rim on a
+/// cylinder). Whether the offset exists is not among it: its geodesics may fold between two stations,
+/// run off the surface continued, or miss the neighbours, and following them all is how one finds out,
+/// which is the construction itself.
 ///
 /// # Errors
 /// A stop or a port defect of either ([`native_failure`]): neither is a refusal of this edge.
