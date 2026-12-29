@@ -693,6 +693,7 @@ pub fn read(s: &str) -> Result<Document> {
         let mut d = typed(s)?;
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
@@ -711,6 +712,7 @@ pub fn read(s: &str) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
+    d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
@@ -1203,6 +1205,10 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
+/// The change since which a line or circle tangent to a free-form curve touches the exact curve: see
+/// [`Document::tangents_estimated`].
+pub(crate) const TANGENTS_EXACT: &str = "tangent-to-exact-freeform-curve";
+
 /// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
 /// through each other in Convert Mesh (#37394). That changed no format of its own: a design without
 /// this change was converted the old way.
@@ -1506,6 +1512,9 @@ fn finish_decode(
             d.load_warnings.push(format!("{}: {note}", feature.name));
         }
     }
+    // Sizes that vary, or of a pick's own, which an older build edited the feature around, are dropped.
+    let dropped = crate::pick_distances::settle(&mut d);
+    d.load_warnings.extend(dropped);
     for feature in &d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind {
             sketch.validate_freeform_offsets().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
@@ -2870,11 +2879,13 @@ mod tests {
         assert_eq!(feature["type"], "sheet_flange");
         assert!(feature.get("corner_relief_shape").is_none() && feature.get("corner_relief").is_none(), "{feature}");
         file["format"] = Value::from("solidcraft/23");
+        // A file of format 23 lists no pending changes: with this build's list, their steps would be left out.
+        file.as_object_mut().unwrap().remove("format_pending");
         let opened = read(&file.to_string()).unwrap();
         assert_eq!(opened.format, format_string(FORMAT));
         let mut kept = plain.features.clone();
-        // It names no body, so the later step of format 104 (`sheet-found-by-its-pick`) marks it too.
-        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order) = (true, true, true));
+        // It names no body, so two later steps mark it too: `sheet-found-by-its-pick` and `box-pick-exact`.
+        kept.iter_mut().for_each(|f| (f.kernel_piece_order, f.least_face_piece_order, f.sheet_by_order, f.exact_box_pick) = (true, true, true, true));
         assert_eq!(opened.features, kept);
         // One that chooses its relief says so in the file, which is stamped 24 and keeps it.
         let mut own = Document::new("A");
