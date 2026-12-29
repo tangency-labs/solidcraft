@@ -2186,6 +2186,25 @@ fn picks_on_an_extrude_to_object_saved_by_0_76_0_stay_where_they_were() {
     }
 }
 
+/// What came after the lost history held guessed names too, in the names of its own faces: 0.76.0 saved
+/// a push on `F9:face:22#[F11:side:l2]`, the 6 x 10 side of the copy's top a notch left, 2 up, and one on
+/// `F10:inner(F9:face:23)`, the 10 x 8 end of the copy's cavity in a part shelled outwards, 0.2 out. Each
+/// still finds its face when the wall is made 29 deep, an edit that leaves the numbers as they are.
+#[test]
+fn a_pick_on_a_face_named_after_a_guessed_one_stays_there() {
+    for (file, pushed) in [("to-object-mirrored-notch-0.76.0.sc", 6.0 * 10.0 * 2.0), ("to-object-mirrored-shell-0.76.0.sc", 10.0 * 8.0 * 0.2)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path}));
+        run(&mut s, "timeline.edit", json!({"feature": 4, "set": {"extent.distance": "29"}}));
+        assert_eq!(error(&s, "Push"), None, "{file}");
+        let with = volume_of(&s, "Block");
+        run(&mut s, "timeline.suppress", json!({"feature": "Push", "suppressed": true}));
+        let measured = with - volume_of(&s, "Block");
+        assert!((measured - pushed).abs() < 1e-6, "{file}: {measured}, want {pushed}");
+    }
+}
+
 /// The names 0.76.0 guessed are numbers in the kernel's order, which an edit moves to other faces: a
 /// chamfer on the wall, put in before the lug, gives the pushed end's `F9:face:23` to the copy's top.
 /// 0.76.0 finds that face by it and says to check it. It is no more certain now that every face

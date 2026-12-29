@@ -554,3 +554,16 @@ fn an_edge_saved_under_guessed_names_is_replaced_by_who_made_the_faces_then() {
     body.names = NameCell::shared(Arc::new(Names::new(numbered, info)));
     assert_eq!(replaced(&body, "F9:face:9|F8:start@F9.1"), Some((on_bottom, false)));
 }
+
+/// A guessed name written in the older form is the guess it was, so a pick found by it still says to
+/// check it (#43436).
+#[test]
+fn a_guessed_name_in_the_older_form_is_a_guess_too() {
+    let round = FaceInfo { verified: true, guessed_former: true, former: Some("F10:blend(F9:face:2|F9:face:3)".into()), ..FaceInfo::default() };
+    let names = Names::new(vec!["F10:blend(F8:side:l3@F9.1|F8:side:l4@F9.1)".into()], vec![round]);
+    for saved in ["F10:blend(F9:face:2|F9:face:3)", "F10:blend:F9:face:2|F9:face:3"] {
+        assert!(crate::history_names::matches(&names, 0, saved).is_some_and(exactly), "{saved}");
+        assert!(names.guessed(saved), "{saved}");
+    }
+    assert!(!names.guessed("F10:blend(F8:side:l3@F9.1|F8:side:l4@F9.1)"));
+}
