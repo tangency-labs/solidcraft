@@ -1,0 +1,1 @@
+offset: a round put back by a face move, as in the fillet: at the foot of a low rib with a rounded top it rests on the rib's top edge at every length (#43469)
