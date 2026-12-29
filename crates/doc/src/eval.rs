@@ -5688,6 +5688,14 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // no longer keeps that warning (#34136). A mirror hashes its source, so it rebuilds too.
         "through-thread-note-34136".hash(&mut h);
     }
+    if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+        && copies_kind(doc, features, |kind| matches!(kind, FeatureKind::SheetFlange { .. }))
+    {
+        // Saved copies of an edge flange whose set-backs counted from the ends of the edge the copy
+        // lands on, however much shorter or longer than the copied one (#43327), rebuild once, so a
+        // design that comes out differently says so.
+        "copied-flange-ends-43327".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
         // Saved Offset Faces predating the note on a thread flank moved approximately rebuild once.
         "offset-face-approximate-flank-note".hash(&mut h);
@@ -37785,7 +37793,7 @@ fn replay_planned(
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
-            let source = more::flange_source(doc, inputs.before(sources, src)?, src)?;
+            let source = more::flange_source(doc, vals, inputs.before(sources, src)?, src)?;
             for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
                 more::replay_sheet_flange(doc, vals, f, src, &source, own, &placement.transform, st, warning)?;
             }
