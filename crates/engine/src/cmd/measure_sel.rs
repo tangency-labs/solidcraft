@@ -1363,9 +1363,12 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         let radii = [a.shape, b.shape].iter().map(|x| if let Shape::Round { radius, .. } = x { *radius } else { 0.0 }).sum::<f64>();
         let slack = radii * 0.05 + 1e-6;
         let lie_on = |r: &Reach| {
-            let on = |item: &Item, i: usize, p: Vec3| sels.get(i).is_some_and(|sel| on_item(&world, sel, item, p));
+            let mut ends = [(a, 0, r.from), (b, 1, r.to)];
             // A profile's own outline first: that asks nothing of the kernel.
-            if matches!(sels.get(1), Some(Sel::Profile { .. })) { on(b, 1, r.to) && on(a, 0, r.from) } else { on(a, 0, r.from) && on(b, 1, r.to) }
+            if matches!(sels.get(1), Some(Sel::Profile { .. })) {
+                ends.reverse();
+            }
+            ends.into_iter().all(|(item, i, p)| sels.get(i).is_some_and(|sel| on_item(&world, sel, item, p)))
         };
         let bounded = |item: &Item, i: usize| matches!(item.shape, Shape::Plane { .. }) && !unbounded(i);
         let ends = bounded(a, 0) || bounded(b, 1);
