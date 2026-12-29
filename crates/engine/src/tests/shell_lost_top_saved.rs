@@ -185,9 +185,10 @@ fn a_shell_open_at_the_end_of_a_slot_is_built() {
 
 /// `shell-lost-hollow-under-bosses-0.73.0.sc`, saved by SolidCraft 0.73.0 (`solidcraft-cli run --save`):
 /// the block of #40635 with three bosses in a row and a pocket cut up from below, shelled by 2.01 with
-/// its bottom open. 0.73.0 took out 46 mm3 of a hollow of 10,438.98 and said nothing. This build refuses
-/// the shell. Opened, the block is shown as saved, the shell is said not to build, and the block is kept;
-/// Undo shows it without the shell, 21,744.184 mm3 by hand.
+/// its bottom open. 0.73.0 took out 46 mm3 of a hollow of 10,438.98 and said nothing. Each boss gets a
+/// hollow of its own now (#18284), so the shell builds whole. Opened, the block is shown as saved, the
+/// block is said to come out differently, and the block is kept; Undo shows the rebuild. By hand that is
+/// the block without the shell less the whole hollow: 21,744.184 - 10,438.98 = 11,305.204 mm3.
 #[test]
 fn a_shell_left_solid_under_bosses_by_0_73_0_is_said_and_kept() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-lost-hollow-under-bosses-0.73.0.sc");
@@ -196,13 +197,12 @@ fn a_shell_left_solid_under_bosses_by_0_73_0_is_said_and_kept() {
     let got = volume(&mut s);
     assert!((got - 21_698.074).abs() < 1e-3, "as saved: {got}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Shell1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
-    assert!(said.contains("Use Rebuilt Body would show the part without Shell1"), "{said}");
+    assert!(said.contains("Block came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     let got = volume(&mut s);
     assert!((got - 21_698.074).abs() < 1e-3, "kept: {got}");
     run(&mut s, "edit.undo", json!({}));
     let got = volume(&mut s);
-    assert!((got - 21_744.184).abs() < 1e-3, "without the shell: {got}");
+    assert!((got - (21_744.184 - 10_438.98)).abs() < 0.01, "rebuilt: {got}");
 }
 
 /// `shell-rounded-tank-floor-too-high-0.76.0.sc`, saved by SolidCraft 0.76.0 (`solidcraft-cli run
