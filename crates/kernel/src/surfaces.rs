@@ -1037,6 +1037,15 @@ pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)>
     Ok((face, groups))
 }
 
+/// How many separate pieces the faces of `body` make: faces that share an edge are in one piece.
+///
+/// # Errors
+/// A mesh body.
+pub fn face_pieces(body: &Body) -> Result<usize> {
+    body.require_brep("face pieces")?;
+    Ok(Pieces::of(body, &[]).count)
+}
+
 /// The faces at `a` and `b` of a surface body rounded between two surfaces, refused as
 /// [`rounded_parts`] refuses them, for a body that is kept whole.
 pub fn check_round_picks(body: &Body, a: Vec3, b: Vec3) -> Result<()> {
@@ -3416,6 +3425,32 @@ fn lofted_sheet(
         loft_shape::rail_off_section(&e, &given, drawn).unwrap_or_else(|| sheet_loft_error(e, sections.len()))
     })?;
     capless_sheet(made, &bases, &counts, sides.as_deref())
+}
+
+/// The sheet through closed flat sections, in order, through their own curves
+/// (`scx_make::loft::loft_uncapped`); `joins` as in [`loft_sheet_with_rails_joined`]. Where all are
+/// `smooth` the loft has one wall, paired from where each curve starts, which is only how it was drawn:
+/// it starts at the shortest of the pairs scx finds between the sections' joints instead.
+pub(crate) fn loft_closed_sheet(sections: &[(Plane, Vec<Seg2>)], joins: &[Vec<bool>], smooth: bool) -> Result<Body> {
+    if !sheet_sections_closed(sections)? {
+        return Err(invalid("the loft sections must all be closed"));
+    }
+    let given = scx_sections(sections, Some(joins), true)?;
+    let mut shape = LoftShape::default();
+    if smooth {
+        let long = |pair: &LoftShown| {
+            let at: Option<Vec<Vec3>> =
+                pair.points.iter().zip(sections).map(|(p, (plane, segs))| Some(plane.to_world(segs.get(p.piece)?.point_at(p.fraction)))).collect();
+            at.map_or(f64::INFINITY, |at| at.windows(2).map(|w| w[0].dist(w[1])).sum())
+        };
+        let pairs = loft_shown(sections, &[], &[], &shape, false)?;
+        shape.connectors.extend(pairs.into_iter().min_by(|a, b| long(a).total_cmp(&long(b))).map(|pair| pair.points));
+    }
+    let how = loft_how(&shape)?;
+    let made = with_cx(|cx| scx_make::loft::loft_uncapped(&given, &how, cx)).map_err(|e| sheet_loft_error(e, sections.len()))?;
+    let counts: Vec<usize> = sections.iter().map(|(_, c)| c.len()).collect();
+    let sides = sections.first().map(|(plane, segs)| first_section_sides(plane, segs, true));
+    capless_sheet(made, &section_bases(counts.iter().copied()), &counts, sides.as_deref())
 }
 
 /// The walls of a closed sections' solid loft, its caps left out: each face from the section

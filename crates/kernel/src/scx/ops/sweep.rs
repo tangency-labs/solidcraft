@@ -103,9 +103,14 @@ fn refused(what: &str, e: impl std::fmt::Display) -> BackendError {
 /// pair) in the app's words, `count` sections; anything else as [`refused`].
 fn loft_refused(what: &str, e: scx_make::MakeError, count: usize) -> BackendError {
     if let scx_make::MakeError::Loft(scx_make::loft::LoftError::Refused(r)) = &e {
-        return match crate::loft_shape::refusal(r, count, false) {
+        let plain = |k: crate::KernelError| match k {
             crate::KernelError::Invalid(m) => BackendError::Invalid(m),
             k => BackendError::Failed(k.to_string()),
+        };
+        return match crate::loft_shape::refusal(r, count, false) {
+            // The same refusal, its place kept (decision 86).
+            crate::KernelError::Located(l) => plain(l.error).at(l.at.located()),
+            k => plain(k),
         };
     }
     refused(what, e)

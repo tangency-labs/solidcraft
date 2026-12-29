@@ -1218,12 +1218,18 @@ fn law(body: &Body, at: &[Vec3], count: usize, angle: f64, distance: f64) -> Res
 }
 
 /// Whether a law strip's failure is its folding ([`scx_surface::ruled_strip::up_to_target`]
-/// takes only the failures named so as folds): one that folds over itself, one whose corners
+/// takes only the failures named so as folds): one that folds over itself or runs into itself, one whose corners
 /// cut a strip away, and one so near the fold its far edge has a piece shrunk under the
 /// resolution, which scx's region refuses rather than folds.
+///
+/// Only an extension up to a target asks this. The length there is the search's own, never one the
+/// user typed, and a strip is taken only where the target cuts it along the whole of the picked
+/// edges ([`keeps_far_edge`], and for a body the stop's own answer), so a shorter one that builds
+/// ends where the user asked; one that falls short anywhere is refused. A typed distance goes to
+/// [`law`] once and is refused, never shortened.
 fn strip_folds(e: &KernelError) -> bool {
-    match e {
-        KernelError::Invalid(m) => m.contains("fold over itself") || m.contains("cut a strip away entirely"),
+    match e.peeled() {
+        KernelError::Invalid(m) => ["fold over itself", "run into itself", "cut a strip away entirely"].iter().any(|why| m.contains(why)),
         e if e.failed_or_refused() => {
             let m = e.to_string();
             m.contains("ruled strip") && m.contains("not longer than the resolution")
@@ -1281,7 +1287,11 @@ fn law_up_to_tools(body: &Body, at: &[Vec3], edges: &BTreeSet<usize>, angle: f64
         }
         Ok(Some((long, cut, tol)))
     };
-    let folded = || KernelError::Invalid("the strip would fold over itself before it reaches the face it extends up to: use a smaller angle".into());
+    let folded = || {
+        KernelError::Invalid(
+            "the strip would fold over itself or run into itself before it reaches the face it extends up to: use a smaller angle".into(),
+        )
+    };
     // Any failure but a fold is told as it is, wherever the search meets it.
     let (long, cut, tol) = match scx_surface::ruled_strip::up_to_target(first, longest, attempt, |e| refused_as(e, strip_folds, Refused::Ends))? {
         Reach::Cut(cut) => cut,
@@ -1409,9 +1419,9 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
         (Reach::Cut(cut), _) => Ok(cut),
         (_, Some(e)) => Err(e),
         (Reach::Missed, None) => Err(never_meets()),
-        (Reach::Folded, None) => {
-            Err(KernelError::Invalid("the strip would fold over itself before it reaches the body it extends up to: use a smaller angle".into()))
-        }
+        (Reach::Folded, None) => Err(KernelError::Invalid(
+            "the strip would fold over itself or run into itself before it reaches the body it extends up to: use a smaller angle".into(),
+        )),
     }
 }
 
@@ -2614,6 +2624,47 @@ mod tests {
         let out = extend_surface(&s, &[Vec3::new(10.0, 5.0, 0.0)], &law(0.0, ExtendLimit::UpTo(&x500))).unwrap();
         assert!(rel(area(&out), 5000.0) < 1e-9, "{}", area(&out));
         assert!((measure(&out).unwrap().bbox.max.x - 500.0).abs() < 1e-9);
+    }
+
+    /// A wall 25 high along the cubic Bezier (-2, 0), (-12, 20), (12, 20), (2, 0), a bulb whose
+    /// mouth is 4 wide, extended leaning 60 degrees inward up to a line at z = 26: rulings 2 long
+    /// (cos 60 = 1/2). A strip s long comes in by s · sin 60 and runs into itself at the mouth past
+    /// s · sin 60 = √5 (2.58 long), before it folds (past the least radius 3.675: 4.24 long), so the
+    /// search meets strips that cross before the one that fits. The strip covers
+    /// 2 · length - 2 · sin 60 · turn, the edge turning by π + 2 atan(1/2).
+    #[test]
+    fn a_law_extension_up_to_a_target_short_of_running_into_itself() {
+        let v = Vec2::new;
+        let mut p = [v(2.0, 0.0); 10];
+        p[..3].copy_from_slice(&[v(-2.0, 0.0), v(-12.0, 20.0), v(12.0, 20.0)]);
+        let wall = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Bezier { n: 3, p }]], 0.0, 25.0).unwrap();
+        let top = [Vec3::new(0.0, 15.0, 25.0)];
+        let length = area(&wall) / 25.0;
+        let covers = |b: &Body| area(b) - 25.0 * length;
+        let short = |deg: f64| covers(&extend_surface(&wall, &top, &law(deg, ExtendLimit::Distance(1.0))).unwrap());
+        let into = if short(60.0) < length { 60.0 } else { -60.0 };
+        let e = extend_surface(&wall, &top, &law(into, ExtendLimit::Distance(3.0))).unwrap_err();
+        assert!(e.to_string().contains("run into itself") && strip_folds(&e), "{e}");
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let line = vec![Seg2::Line { a: v(-50.0, 26.0), b: v(50.0, 26.0) }];
+        let up = SplitTool::Curves { plane: xz, curves: vec![line], along: None, one_curve: Vec::new() };
+        let out = extend_surface(&wall, &top, &law(into, ExtendLimit::UpTo(&up))).unwrap();
+        let want = 2.0 * length - 2.0 * 60f64.to_radians().det_sin() * (PI + 2.0 * 0.5f64.det_atan());
+        assert!((covers(&out) - want).abs() < 1e-2, "{} for {want}", covers(&out)); // (measured on meshes)
+        assert!((measure(&out).unwrap().bbox.max.z - 26.0).abs() < 1e-6, "{:?}", measure(&out).unwrap().bbox);
+        // Up to a slab over the whole wall, z 26 to 27: its underside stops the strip there too.
+        let slab = |z: f64| crate::box_solid(Vec3::new(-20.0, -10.0, z), Vec3::new(20.0, 30.0, 27.0)).unwrap();
+        let out = extend_surface(&wall, &top, &law(into, ExtendLimit::UpToBody(&slab(26.0)))).unwrap();
+        assert!((covers(&out) - want).abs() < 1e-2, "{} for {want}", covers(&out)); // (measured on meshes)
+        // A strip that clears itself rises to 25 + 2.58 / 2 = 26.29 at most. The line z = 26.2 + x / 15
+        // lies lower on the left (25.8 at x = -6) and higher on the right (26.6 at x = 6), so a shorter
+        // strip meets it at one end only: refused, never left short there. So is a slab at z = 26.4.
+        let slant = vec![Seg2::Line { a: v(-30.0, 24.2), b: v(30.0, 28.2) }];
+        let slant = SplitTool::Curves { plane: xz, curves: vec![slant], along: None, one_curve: Vec::new() };
+        for limit in [ExtendLimit::UpTo(&slant), ExtendLimit::UpToBody(&slab(26.4))] {
+            let e = extend_surface(&wall, &top, &law(into, limit)).expect_err("short of the target").to_string();
+            assert!(e.contains("run into itself before it reaches"), "{e}");
+        }
     }
 
     /// The pin's part of [`a_law_extension_up_to_a_target_short_of_a_fold_or_far_out`] over a

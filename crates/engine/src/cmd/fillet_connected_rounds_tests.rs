@@ -914,7 +914,7 @@ fn a_wall_moves_and_drafts_after_a_curvature_corner_in_a_pocket() {
 /// #36754). The design is left as it was.
 ///
 /// Test change (scx's words for the same four refusals): Offset Face names the rounds that run on into the one it
-/// cannot take off, Draft the blend it cannot carry along, and Transform Face says to remove the fillets
+/// cannot take off, Draft the round that can't follow, and Transform Face says to remove the fillets
 /// first.
 #[test]
 fn a_face_at_a_curvature_corner_is_refused_and_the_design_kept() {
@@ -924,11 +924,7 @@ fn a_face_at_a_curvature_corner_is_refused_and_the_design_kept() {
     for (command, params, why) in [
         ("solid.offset_face", json!({"body": "Body1", "faces": [floor], "distance": -1}), "runs on into a round left in the body"),
         ("solid.offset_face", json!({"body": "Body1", "faces": [wall], "distance": 1}), "runs on into a round left in the body"),
-        (
-            "solid.draft",
-            json!({"body": "Body1", "faces": [wall], "neutral": "XY", "angle": "atan(0.1)"}),
-            "a blend cannot be carried through the offset",
-        ),
+        ("solid.draft", json!({"body": "Body1", "faces": [wall], "neutral": "XY", "angle": "atan(0.1)"}), "is a round that can't follow this change"),
         ("solid.transform_face", json!({"body": "Body1", "face": wall, "translate": [1, 0, 0]}), "remove the fillets first"),
     ] {
         let said = s.execute(command, &params).expect_err("a face the rounds roll on").to_string();

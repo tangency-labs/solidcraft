@@ -234,44 +234,6 @@ fn default_name(locale: Locale, text: &str) -> Option<String> {
     None
 }
 
-/// A chamfer scx built at other sizes than asked (the kernel's `CHAMFER_BUILT_AT`, scx PF4823):
-/// the engine words it in English, `{edge}`, `{built}` and `{asked}` in that order; translated
-/// where it is shown, each occurrence in a warning that joins several, the values kept as given.
-fn chamfer_built_at(locale: Locale, text: &str) -> Option<String> {
-    const ID: &str = "diagnostic.chamfer_built_at";
-    let english = Locale::new(&ENGLISH).text(ID);
-    let (start, rest) = english.split_once("{edge}")?;
-    let (to_built, rest) = rest.split_once("{built}")?;
-    let (to_asked, end) = rest.split_once("{asked}")?;
-    if start.is_empty() || to_built.is_empty() || to_asked.is_empty() || end.is_empty() {
-        return None;
-    }
-    let (mut out, mut rest, mut changed) = (String::new(), text, false);
-    while let Some(at) = rest.find(start) {
-        let (before, from) = rest.split_at(at);
-        out.push_str(before);
-        let after_start = &from[start.len()..];
-        let parts = after_start.split_once(to_built).and_then(|(edge, r)| {
-            let (built, r) = r.split_once(to_asked)?;
-            let (asked, after) = r.split_once(end)?;
-            Some((edge, built, asked, after))
-        });
-        match parts {
-            Some((edge, built, asked, after)) => {
-                out.push_str(&locale.format(ID, &[("edge", edge), ("built", built), ("asked", asked)]));
-                rest = after;
-                changed = true;
-            }
-            None => {
-                out.push_str(start);
-                rest = after_start;
-            }
-        }
-    }
-    out.push_str(rest);
-    changed.then_some(out)
-}
-
 /// A command or timeline error may name the feature before the hint or add guidance after it.
 fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     let (before, after) = text.split_once(Locale::new(&ENGLISH).text(id))?;
@@ -879,9 +841,6 @@ impl LocaleNames for Locale {
             return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
         }
         if let Some(message) = delete_face_grew(self, text) {
-            return message;
-        }
-        if let Some(message) = chamfer_built_at(self, text) {
             return message;
         }
         if let Some(message) = mutual_trim_extension_gap(self, text) {
@@ -2092,32 +2051,6 @@ mod tests {
                 assert_eq!(translated, expected, "{language} {key}");
                 assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
             }
-        }
-    }
-
-    /// A chamfer built at other sizes than asked (scx PF4823) is said on the feature in every
-    /// language: the English the kernel writes is the catalogue's, and each translation keeps the
-    /// edge and both sizes, also inside a warning that joins it to others.
-    #[test]
-    fn a_chamfer_built_at_other_sizes_is_said_in_every_language() {
-        install();
-        let english = Locale::for_language("en").text("diagnostic.chamfer_built_at");
-        assert_eq!(english, solidcraft_engine::kernel::CHAMFER_BUILT_AT);
-        let (edge, built, asked) = ("(1.081, 1.683, 4.236)", "0.98765 mm, 4.5°", "1 mm, 5°");
-        let note = english.replace("{edge}", edge).replace("{built}", built).replace("{asked}", asked);
-        let message = format!("a pick was not used; {note}");
-        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
-        for catalog in LOCALES {
-            let locale = Locale::for_language(catalog.id);
-            let text = locale.text("diagnostic.chamfer_built_at");
-            assert!(["{edge}", "{built}", "{asked}"].iter().all(|p| text.contains(p)), "{}: {text}", catalog.id);
-            if catalog.id.starts_with("en") {
-                continue;
-            }
-            assert_ne!(text, english, "{}: translated", catalog.id);
-            let translated = locale.diagnostic(&message);
-            let want = locale.format("diagnostic.chamfer_built_at", &[("edge", edge), ("built", built), ("asked", asked)]);
-            assert_eq!(translated, format!("a pick was not used; {want}"), "{}", catalog.id);
         }
     }
 

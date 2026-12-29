@@ -308,6 +308,9 @@ fn run_ends(
     if done.made.is_empty() {
         return Err(KernelError::Failed(format!("scx made no change: the {what} built no face")));
     }
+    if let Some((why, at)) = super::at_another_size(brep, body, &done.done.report.warnings) {
+        return Err(KernelError::TooLarge(why.into()).at(at));
+    }
     // scx carries an asked edge a larger round swallows (PF2798, decision 18), and says so where
     // its own round then adds nothing (PF3045): that edge is removed, not rounded.
     let removed = super::unhonoured(brep, body, what, &done.done.report.warnings);

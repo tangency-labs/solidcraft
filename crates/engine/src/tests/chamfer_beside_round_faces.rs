@@ -427,3 +427,94 @@ fn chamfers_saved_too_large_by_0_73_0_that_are_refused_now_open_as_saved_and_say
     let got = volume(&mut s);
     assert!((got - want).abs() < 1e-4, "{got} against {want}");
 }
+
+/// A bar of radius 13.55 and 18.3 long between flats at y = `upper` and y = -3.79, and the middle of the
+/// edge between the lower flat and the round face that is left on the +x side.
+fn bar_with_a_round_side(upper: f64) -> (Session, [f64; 3]) {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 13.55, "height": 18.3, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, upper, -1], "length": 50, "width": 25, "height": 21, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-25, -28.79, -1], "length": 50, "width": 25, "height": 21, "operation": "cut"}));
+    (s, [(13.55f64 * 13.55 - 3.79 * 3.79).sqrt(), -3.79, 9.15])
+}
+
+/// How far it is round that bar's side, from the lower flat to the upper one.
+fn round_side(upper: f64) -> f64 {
+    13.55 * ((upper / 13.55).det_asin() + (3.79f64 / 13.55).det_asin())
+}
+
+/// What a chamfer of that edge takes off, `flat` along the lower flat and `round` round the side
+/// (decision 99): the bar beyond the line between its two ends, up to the upper flat. An end past the
+/// round side is on the side's circle carried on. Summed over the height in thin slices.
+fn beyond_the_chamfer(upper: f64, flat: f64, round: f64) -> f64 {
+    let (r, low) = (13.55f64, -3.79f64);
+    let (sin, cos) = ((low / r).det_asin() + round / r).det_sin_cos();
+    let (from, to) = ([(r * r - low * low).sqrt() - flat, low], [r * cos, r * sin]);
+    let slices = 200_000;
+    let thick = (upper - low) / f64::from(slices);
+    let across = (0..slices).map(|i| {
+        let y = low + (f64::from(i) + 0.5) * thick;
+        let line = from[0] + (to[0] - from[0]) * (y - from[1]) / (to[1] - from[1]);
+        ((r * r - y * y).sqrt() - line).max(0.0)
+    });
+    18.3 * thick * across.sum::<f64>()
+}
+
+/// Decision 225 (#41301, scx PF11621): a chamfer a hair shorter than the round face beside its edge is
+/// built at the size asked. A hair longer, scx builds it far too large (1746 mm³ off instead of 270) and
+/// notes the size it came out at: it is refused with both sizes, and the part stays as it is. So it is
+/// with Flip, where the long distance is the second. Once scx builds it at the size asked, cut on through
+/// the upper flat, that is right too.
+#[test]
+fn a_chamfer_longer_than_its_round_face_is_never_built_at_another_size() {
+    for (share, fits) in [(0.9999, true), (1.0001, false), (1.02, false)] {
+        let long = round_side(7.07) * share;
+        for sizes in [json!({"distance": long, "distance2": 1.145}), json!({"distance": 1.145, "distance2": long, "flip": true})] {
+            let (mut s, edge) = bar_with_a_round_side(7.07);
+            let before = volume(&mut s);
+            let mut asked = sizes.clone();
+            asked["edges"] = json!([edge]);
+            let made = s.execute("solid.chamfer", &asked);
+            let cut = before - volume(&mut s);
+            let refused = match made {
+                Ok(_) => None,
+                Err(e) => Some(e.to_string()),
+            };
+            let Some(said) = refused else {
+                let want = beyond_the_chamfer(7.07, 1.145, long);
+                assert!((cut - want).abs() < 1e-3, "{sizes}: {cut} against {want}");
+                continue;
+            };
+            assert!(!fits, "{sizes}: it fits: {said}");
+            assert!(said.contains("the chamfer is larger than the faces beside its edges allow, at the edge at (13.009, -3.790, 9.150)"), "{said}");
+            assert!(said.contains("it would come out at ") && said.contains(" instead of ") && said.contains("1.145 mm"), "{said}");
+            assert!(cut.abs() < 1e-9, "{sizes}: the part is as it was: {cut}");
+        }
+    }
+}
+
+/// Decision 225: the size beside the face is no reason to refuse. An equal chamfer of 9.3 on a round
+/// face 9.193 round runs on through the upper flat at the size asked, and is built.
+#[test]
+fn an_equal_chamfer_a_little_longer_than_its_round_face_is_built_at_the_size_asked() {
+    let upper = 13.55 * (9.193 / 13.55 - (3.79f64 / 13.55).det_asin()).det_sin();
+    assert!((round_side(upper) - 9.193).abs() < 1e-9);
+    let (mut s, edge) = bar_with_a_round_side(upper);
+    let before = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [edge], "distance": 9.3}));
+    let (cut, want) = (before - volume(&mut s), beyond_the_chamfer(upper, 9.3, 9.3));
+    assert!((cut - want).abs() < 1e-3, "{cut} against {want}");
+}
+
+/// Decision 225: `chamfer-past-a-round-face-0.76.0-scx.sc`, saved by a prerelease of the port, is the bar
+/// with a chamfer of 11.5 by 1.145 mm, which does not fit its round face of 11.279: the prerelease took
+/// off 1922 mm³ for it, with a warning. The design opens as saved, and says why the chamfer is refused now.
+#[test]
+fn a_chamfer_past_its_round_face_saved_too_large_opens_as_saved_and_says_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-past-a-round-face-0.76.0-scx.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!((volume(&mut opened) - 3272.627194).abs() < 1e-4, "as saved: {}", volume(&mut opened));
+    assert!(said.contains("larger than the faces beside its edges allow"), "{said}");
+}

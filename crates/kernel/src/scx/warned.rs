@@ -156,6 +156,12 @@ fn words(what: &str, on: Option<&Body>, w: &Warning, sites: &mut Vec<Site>) -> S
             "whether section {} of the {what} crosses itself could not be checked. The {what} is built as if it does not",
             solidcraft_values::numbering::shown(section)
         ),
+        WarningKind::SectionMayStraddleCorner { section } => {
+            let section = solidcraft_values::numbering::shown(section);
+            format!(
+                "section {section} of the {what} may stand across a corner of the guide rail: the {what} runs smoothly through it, so its size beside that section may be wrong. If the rail turns a corner there, place a section where the turn starts and one where it ends"
+            )
+        }
         WarningKind::CornerNotMitred { corner } => {
             let corner = solidcraft_values::numbering::shown(corner);
             format!(

@@ -633,10 +633,11 @@ Each entry says:
 
 ### 67. A chamfer built at other sizes than asked says so on the feature
 - **Before:** where a chamfer's faces bend on an exact section (a shallow distance-and-angle chamfer of a cylinder's rim onto a sphere) and no chamfer of the asked sizes fits their curves, the pin builds the chamfer measured on the straight section, at other sizes, and says nothing; scx builds the same chamfer (CHS1, closed form to 10 digits).
-- **Now:** scx names the edge with a `PickNotHonoured` warning, `NotHonoured::ChamferOnStraightSection { along, asked, built }` (PF4823), and the feature shows it: "Chamfer at (x, y, z): built at <built> instead of <asked>, as no chamfer of the asked size fits the curved faces there" (`kernel::CHAMFER_BUILT_AT`; sizes `a mm × b mm` or `d mm, a°`, the first along `along`). The interface translates it in every language (`diagnostic.chamfer_built_at`).
+- **Since decision 225:** such a chamfer is refused, with both sizes; the warning below is gone.
+- **Then:** scx names the edge with a `PickNotHonoured` warning, `NotHonoured::ChamferOnStraightSection { along, asked, built }` (PF4823), and the feature showed it: "Chamfer at (x, y, z): built at <built> instead of <asked>, as no chamfer of the asked size fits the curved faces there" (`kernel::CHAMFER_BUILT_AT`; sizes `a mm × b mm` or `d mm, a°`, the first along `along`). The interface translated it in every language.
 - **Decided:** round 26 (gate 988), per the coordinator (handoff 2026-12-16, PF4823/CHS1: no silent size change); best for users over the pin's silence (decision 29's rule: a pick not honoured is said on the feature).
 - **Why:** a size the user typed that the part does not have is a size they would otherwise find only by measuring.
-- **Tests:** kernel `chamfer_sides_curved_tests::a_chamfer_built_on_its_straight_section_warns_with_the_sizes_built_and_asked` (scx's three shallow chamfers of the sphere-ended pin; the built sizes from scx's closed form, to the 6 decimals shown); ui-egui `i18n::tests::a_chamfer_built_at_other_sizes_is_said_in_every_language`.
+- **Tests:** kernel `chamfer_sides_curved_tests::a_chamfer_built_on_its_straight_section_is_refused_with_the_sizes_built_and_asked` (scx's three shallow chamfers of the sphere-ended pin; the built sizes from scx's closed form, to the 6 decimals shown).
 - **Status:** round 26 (gate 988), branch `scx-prototype`.
 
 ### 69. An exchange snapshot's record is the body as scx's kernel-neutral model
@@ -1840,6 +1841,17 @@ edge, the end and the distance. New fillets and chamfers start with Stop. Those 
 they were made with (`as_before`), whether or not the design has the word. This changes decision 206 at
 these ends only, where Run on was refused.
 
+### 217. A surface that leaves a round edge smoothly leaves it on one side all the way round
+- **SolidCraft on solidcore:** a Surface Loft does so since 0.75.0 (#37918). A Blend Surface leaves each point of the edge towards the other boundary's middle, so where that middle lies beside the edge's own the surface goes back over the face on part of the edge and folds: 37.14 to 38.91 from the axis for an edge of radius 40 (0.76.0).
+- **Before (the port):** both folded, the loft to 39.07.
+- **Now:** neither does. A loft goes on out past the body's edge. A blend takes one side for the whole edge, the one that leads to the other boundary, so it can still run inward to a smaller boundary. Where only `align` points say the direction, they do.
+- **Also:** a Surface Loft held by position between flat sections, one of them a body's edges, runs through the sections' own curves, as a loft of sketches does, so its corners are sharp. Solidcore's samples points and warns that it may round them. A section that isn't flat, or an end above position, is still sampled and warns the same.
+- **Also:** a stitched Blend Surface is sewn within the distance its boundary lies from the edges, which the warning names (past a corner it can't follow them). Before, the port sewed only within the resolution and could give the two solids and the blend unsewn as one open body; one that can't be sewn is refused now, and the bodies stay as they were.
+- **Also:** two closed boundaries further apart than they are wide pair as the ends of a tube, also where it bends past a right angle.
+- **Saved designs:** keep the body they were saved with, and say so.
+- **Decided:** this port, 2026-12-28 (PF10631, PF11492).
+- **Tests:** kernel `a_blend_from_a_flat_ring_s_edge_leaves_it_outward_all_round`, `the_chords_of_one_drawn_curve_have_no_corners`; engine `closed_edge_lofts`.
+
 ### 218. A box with a side of exactly 0.00001 mm is a box (main #42630)
 - **SolidCraft on solidcore:** refuses a side of 0.00001 mm or less ("the box is too thin: each side must be longer than 0.00001 mm"), as solidcore takes two points that far apart for one.
 - **Now:** only a thinner side is refused: "the box is too thin: each side must be at least 0.00001 mm". A side of exactly 0.00001 mm passes the app's check.
@@ -1873,15 +1885,19 @@ these ends only, where Run on was refused.
 - **Now:** carrying the face on applies only where every edge that the blend runs past is proved sharp. Else scx's refusal stands. So it is for the walls of a chamfer clipped at the outside surface.
 - **Not so:** a face whose outline turns away at a corner (solidcore#3252): as before.
 - **Ends when:** scx builds those rounds beside a hole (PF11545, PF11546).
-- **Tests:** kernel `a_low_step_s_rounds_beside_a_hole_are_right_or_refused`, `a_foot_s_round_past_a_hole_in_the_floor_s_front_is_right_or_refused`, `a_foot_s_blend_past_a_wall_that_turns_smoothly_is_right_or_refused`; engine `tube_under_a_fillet`.
+- **Curvature and chord fillets (round 50):** at the foot of a low rounded step with a hole through its flat wall they roll on over the top round too, and the hole goes on through the added material. SolidCraft on solidcore refuses these two and builds only the plain fillet.
+- **Tests:** kernel `a_low_step_s_rounds_beside_a_hole_are_right_or_refused`, `a_foot_s_round_past_a_hole_in_the_floor_s_front_is_right_or_refused`, `a_foot_s_blend_past_a_wall_that_turns_smoothly_is_right_or_refused`; engine `tube_under_a_fillet`, among them `every_fillet_rolls_on_over_a_hole_in_a_low_step_s_wall_and_leaves_it_open`.
 
 ### 223. A loft along one rail bends with its sections (D191, scx PF10908 and PF11321)
 - **SolidCraft on solidcore:** between two sections that lean to each other the loft's middle runs along the straight line between them. A quarter pipe from two circles along one rail on its outside came out about seven times too large.
 - **Now:** the middle runs along the arc that turns as the sections do, so that loft is the pipe, within 0.5 %. Two equal parallel sections keep their size between them.
 - **Existing designs:** the same holds for saved lofts. One that comes out differently opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
+- **Refused by name (scx PF11666):** one rail that crosses that middle, with the place. The rail sizes the loft by how far it is from the middle, so the loft would shrink to nothing there. Between circles of radius 5 at the ends of a quarter bend of radius 20, the straight rail on the outside does so twice; bowed outwards it builds. Solidcore builds that loft.
+- **Refused by name (PF11335):** a section that stands on a short step the rail cuts a corner by, where no section stands at the step's ends.
+- **Warned (PF11526):** a section that may stand across a corner of the rail. The loft runs smoothly through it, and its size beside that section may be wrong; a section at the start and one at the end of the turn settle it.
 - **Known:** where a section only just leans, the volume steps by up to about 12 % from the parallel case (PF11445).
 - **Decided:** Brett (dashboard D191).
-- **Tests:** engine `a_loft_between_two_circles_bends_with_them_along_one_rail`.
+- **Tests:** engine `a_loft_between_two_circles_bends_with_them_along_one_rail`; kernel `a_rail_that_crosses_the_lofts_middle_is_refused_at_its_place`, `a_section_across_a_corner_of_the_rail_is_said`.
 
 ### 224. A shell grown outward stops at the old face where a smooth round face is opened (D195, #42475)
 - **SolidCraft on solidcore:** the opened round face grows with the walls beside it, and the hollow is cut through it. A block with a rounded end (36 + 10.8 x 21.6 x 12 mm), 2 mm outward with that end open, is 7486.5666 mm³.
@@ -1890,3 +1906,26 @@ these ends only, where Run on was refused.
 - **Existing designs:** a body saved the other way opens as saved, with the message that it came out differently, and Undo shows the rebuilt one.
 - **Decided:** Brett, 2026-12-28 (dashboard D195, "old", after seeing pictures of both).
 - **Tests:** engine `a_shell_grown_outward_opens_a_face_that_runs_smoothly_into_its_neighbours`, `a_shell_whose_opened_round_end_grew_says_so_when_opened`.
+
+### 225. A chamfer that would come out at another size than asked is refused (#41301, scx PF11621)
+- **SolidCraft on solidcore:** refuses a chamfer longer than the round face beside its edge since #41494; before, it came out far too large with no message.
+- **Before (the port):** built, with a warning that named both sizes (decision 67). On a bar of radius 13.55 between flats, 18.3 long, a chamfer of 11.28 by 1.145 mm beside a round side of 11.279 took off 1746 mm³ instead of 270.
+- **Now:** refused, and the part stays as it is: "the chamfer is larger than the faces beside its edges allow, at the edge at (x, y, z): it would come out at <size> instead of <size asked>", with the edge marked and, where a search finds one, a size that builds. A chamfer by distance and angle whose line misses the other face is refused the same way.
+- **What decides it:** only scx's note that it built another size (`NotHonoured::ChamferOnStraightSection`), never the distance beside the face: an equal chamfer of 9.3 on a round side of 9.193 runs on through the next flat at the size asked, and is built.
+- **Compared with solidcore:** distances are measured round the face here (decision 99), so the limit is 11.279 mm, not the straight 10.955.
+- **Existing designs:** one saved with such a chamfer opens as saved, and says why the chamfer is refused now.
+- **Later:** scx is to build the size asked, cut through the next flat; then it is no longer refused.
+- **Decided:** this port, 2026-12-29 (APP-134), as SolidCraft's main does.
+- **Tests:** engine `a_chamfer_longer_than_its_round_face_is_never_built_at_another_size`, `an_equal_chamfer_a_little_longer_than_its_round_face_is_built_at_the_size_asked`, `a_chamfer_past_its_round_face_saved_too_large_opens_as_saved_and_says_so`; kernel `a_chamfer_built_on_its_straight_section_is_refused_with_the_sizes_built_and_asked`.
+
+### 227. A blend between two outlines turns their corners in a face for each side (APP-136, scx PF11619)
+- **SolidCraft on solidcore:** one face runs round the whole outline. Beside each corner it strays from the edges (0.12 mm between an outline of 16 x 12.8 and one of 8 x 6.4 mm), and the stitch reaches across that distance.
+- **Before (the port):** the same face, but nothing is sewn across a gap wider than the model resolves, so a stitched blend was refused at some continuities (G0 and G3 between those two outlines).
+- **Now:** at every corner of a picked chain the blend goes on in another face, which shares the edge between them. It stays on the picked edges and sews as one closed solid at every continuity: 6144, 6163.6933, 6174.2114 and 6180.9537 mm³ for G0 to G3, as the sections give. Between chains without a corner it is one face, as before.
+- **Refused by name:** a corner from which no direction leads on in both faces beside it (G0 builds there), one whose faces curve differently (G1 or G0 builds there), and two corners too close together for a face between them.
+- **`align`:** the direction towards the other chain, used where a chain has no `align` point of its own, starts at the middle of points shared out evenly to the edges, not by their length. With edges of unequal length it can differ a little; crown and seam points mean the same as before.
+- **The warning** that the blend lies off its edges comes only where it lies further off than the model resolves.
+- **Existing designs:** a saved blend opens as saved; one that was a single face round corners says that it came out differently, and Undo shows the rebuilt one.
+- **Picks on such a saved blend:** a face or an edge picked on the single face is now the side, or the side's edge, at the place it was picked. Where that place lies on two sides (a corner) or on none, the feature that uses the pick says that it is lost; it never goes to another side. The sides have names of their own (`F3:strip:2of4`), so the old face's number means none of them.
+- **Decided:** this port, 2026-12-29 (APP-136).
+- **Tests:** kernel `a_blend_between_two_outlines_turns_their_corners_and_sews`, `a_corner_no_direction_leads_on_from_is_refused_at_its_place`; engine `a_stitched_blend_between_two_outlines_is_one_solid_at_every_order`, `a_one_face_blend_round_corners_saved_by_0_75_0_opens_as_saved_and_its_picks_hold`, `a_pick_on_a_one_face_blend_finds_the_side_at_its_place_or_nothing`.

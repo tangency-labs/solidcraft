@@ -501,9 +501,9 @@ fn taken_at_the_sizes_asked(d: f64, a: f64) -> f64 {
 }
 
 /// A shallow distance-and-angle chamfer of the sphere-ended pin's rim (scx CHS1, PF4823): no
-/// chamfer of the asked sizes fits the sphere's curve, so scx builds the pin's chamfer measured on
-/// the straight section, and the feature says so: "built at X instead of Y", the built sizes
-/// those of scx's closed form, never silently another size.
+/// chamfer of the asked sizes fits the sphere's curve, so scx makes the pin's chamfer measured on
+/// the straight section. It is refused with both sizes, the one it would come out at being that of
+/// scx's closed form, and with the rim as its place.
 /// Test change (decision 99, scx PF5783): the built distance is measured as every
 /// chamfer distance on a curved face now is, along the face's section from the edge: on the
 /// sphere the arc `3 (atan2(2, √5) − phi)` from the rim to the foot, where it was the chord. The
@@ -513,10 +513,11 @@ fn taken_at_the_sizes_asked(d: f64, a: f64) -> f64 {
 /// Test change (r46): scx now builds the sizes asked wherever they fit, and says nothing. From its
 /// end `d` round the sphere the chord back to the rim is `d / 6` off the tangent, so a steeper line
 /// goes into the pin and out through the cylinder: 5° against 2.9° at 0.3, 15° against 9.5° at 1.
-/// Those two take off [`taken_at_the_sizes_asked`]. At 1 and 5° the line passes outside the rim, no
-/// such chamfer exists, and the notice stays.
+/// Those two take off [`taken_at_the_sizes_asked`]. At 1 and 5° the line passes outside the rim and no
+/// such chamfer exists.
+/// Test change (decision 225): that one is refused; it was built at another size with a warning.
 #[test]
-fn a_chamfer_built_on_its_straight_section_warns_with_the_sizes_built_and_asked() {
+fn a_chamfer_built_on_its_straight_section_is_refused_with_the_sizes_built_and_asked() {
     let pin = sphere_ended_pin();
     let end = 2.0 + 5f64.sqrt();
     let (s1, c1) = (1f64.det_sin(), 1f64.det_cos());
@@ -527,10 +528,11 @@ fn a_chamfer_built_on_its_straight_section_warns_with_the_sizes_built_and_asked(
         let what = format!("{d} at {degrees} degrees");
         let a = degrees.to_radians();
         let _ = crate::take_feature_notices();
-        let out = chamfer_sides(&pin, &[rim], d, ChamferSide::Angle(a), false).unwrap();
-        sound(&out);
+        let made = chamfer_sides(&pin, &[rim], d, ChamferSide::Angle(a), false);
         let notices = crate::take_feature_notices();
         if a > d / 6.0 {
+            let out = made.unwrap();
+            sound(&out);
             assert!(notices.is_empty(), "{what}: built as asked: {notices:?}");
             let volume = |b: &Body| crate::measure(b).unwrap().volume;
             let (took, want) = (volume(&pin) - volume(&out), taken_at_the_sizes_asked(d, a));
@@ -556,17 +558,23 @@ fn a_chamfer_built_on_its_straight_section_warns_with_the_sizes_built_and_asked(
         let (sp, cp) = (phi.det_sin(), phi.det_cos());
         let line = [x - on_sphere[0], 2.0 - on_sphere[1]];
         let built_a = (-(line[0] * cp + line[1] * sp)).det_atan2(-line[0] * sp + line[1] * cp).to_degrees();
-        let [notice] = &notices[..] else { panic!("{what}: one notice: {notices:?}") };
-        // "Chamfer at (x, y, z): built at <d> mm, <a>° instead of <d> mm, <a>°, as ..."
+        assert!(notices.is_empty(), "{what}: refused, with no warning beside it: {notices:?}");
+        let refused = made.map(|_| ()).unwrap_err();
+        assert!(matches!(refused.peeled(), crate::KernelError::TooLarge(_)), "{what}: {refused}");
+        let place = refused.location().unwrap_or_else(|| panic!("{what}: no place: {refused}"));
+        let point = place.point.unwrap_or_else(|| panic!("{what}: no point: {place:?}"));
+        assert!((point[0].det_hypot(point[1]) - 2.0).abs() < 1e-6 && (point[2] - end).abs() < 1e-6, "{what}: on the rim: {point:?}");
+        assert!(place.edge.as_ref().is_some_and(|e| e.index.is_some()), "{what}: the rim is marked: {place:?}");
+        // "... allow, at the edge at (x, y, z): it would come out at <d> mm, <a>° instead of <d> mm, <a>°"
         let sizes = |text: &str| -> (f64, f64) {
             let (mm, deg) = text.split_once(" mm, ").unwrap_or_else(|| panic!("{what}: {text}"));
             (mm.parse().unwrap(), deg.trim_end_matches('°').parse().unwrap())
         };
-        let rest = notice.strip_prefix("Chamfer at (").unwrap_or_else(|| panic!("{what}: {notice}"));
-        let (_, rest) = rest.split_once("): built at ").unwrap_or_else(|| panic!("{what}: {notice}"));
-        let (built, rest) = rest.split_once(" instead of ").unwrap();
-        let (asked, tail) = rest.split_once(", as ").unwrap();
-        assert!(crate::CHAMFER_BUILT_AT.ends_with(tail), "{what}: {notice}");
+        let words = refused.to_string();
+        let (_, rest) =
+            words.split_once("larger than the faces beside its edges allow, at the edge at (").unwrap_or_else(|| panic!("{what}: {words}"));
+        let (_, rest) = rest.split_once("): it would come out at ").unwrap_or_else(|| panic!("{what}: {words}"));
+        let (built, asked) = rest.split_once(" instead of ").unwrap();
         // Shown to 6 decimals: within half a unit of the last.
         let ((bd, ba), (ad, aa)) = (sizes(built), sizes(asked));
         assert!((ad - d).abs() <= 5e-7 && (aa - degrees).abs() <= 5e-7, "{what}: asked {asked}");

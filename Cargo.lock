@@ -6111,7 +6111,6 @@ dependencies = [
  "scx-planar",
  "scx-ssi",
  "scx-surface",
- "scx-teeth",
 ]
 
 [[package]]
@@ -6370,12 +6369,14 @@ dependencies = [
  "scx-num",
  "scx-planar",
  "scx-surface",
- "scx-tess",
 ]
 
 [[package]]
 name = "scx-num"
 version = "0.1.0"
+dependencies = [
+ "scx-base",
+]
 
 [[package]]
 name = "scx-nurbs"
@@ -6457,7 +6458,6 @@ dependencies = [
  "scx-num",
  "scx-nurbs",
  "scx-profile",
- "scx-surface",
 ]
 
 [[package]]
@@ -6642,16 +6642,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "scx-teeth"
-version = "0.1.0"
-dependencies = [
- "scx-algo",
- "scx-num",
- "scx-nurbs",
- "scx-planar",
-]
-
-[[package]]
 name = "scx-tess"
 version = "0.1.0"
 dependencies = [
@@ -6659,7 +6649,6 @@ dependencies = [
  "scx-base",
  "scx-brep",
  "scx-curve",
- "scx-interchange",
  "scx-num",
  "scx-nurbs",
  "scx-nurbs-surface",
@@ -7421,7 +7410,6 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-color",
  "solidcraft-derive",
- "solidcraft-feature-cam",
  "solidcraft-feature-cell-grid",
  "solidcraft-feature-drawing",
  "solidcraft-feature-fabrication",
@@ -7959,7 +7947,6 @@ dependencies = [
  "scx-surface",
  "scx-surfacing",
  "scx-taper",
- "scx-teeth",
  "scx-tess",
  "scx-threads",
  "scx-weld",

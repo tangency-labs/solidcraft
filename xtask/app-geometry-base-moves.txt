@@ -5,29 +5,12 @@
 # crates have it at `main` (a hand-port of solidcore's cad-geom into crates/math is the port's,
 # not main's). Each baseline move rewrites this file: set the three commits, run
 # `cargo xtask app-geometry --print-moves`, and give each site its reason. Sorted.
-base 384d436c29
-previous b97cd00482
+# Higher counts on sites listed before, which the check doesn't ask for:
+# crates/kernel/src/bridge.rs:blend_between dot +1 c38 which side of the whole chain a blend leaves, chosen once (decision 217); scx has none by name
+# crates/kernel/src/bridge.rs:pair_with dot +1 c38 whether two loops run the same way round seen along the way between them (a tube's ends); scx has none by name
+base 2479895910
+previous 384d436c29
 main 97225bb2a3
-crates/kernel/src/area_samples.rs:Sampled::lengths c39 main's Body::area_samples (solidcore-kernel api_queries.rs): the midpoint rule over scx's own trims and jets; scx has none by name
-crates/kernel/src/area_samples.rs:Sampled::points c39 main's Body::area_samples (solidcore-kernel api_queries.rs): the midpoint rule over scx's own trims and jets; scx has none by name
-crates/kernel/src/edge_rests.rs:Ball::centre c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
-crates/kernel/src/edge_rests.rs:Ball::of c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
-crates/kernel/src/edge_rests.rs:Ball::place c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
-crates/kernel/src/edge_rests.rs:Ball::sits_on c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
-crates/kernel/src/edge_rests.rs:lie_on c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
-crates/kernel/src/edge_rests.rs:moved_back c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
-crates/kernel/src/edge_rests.rs:rest_of c39 the refusal of #42682 on scx bodies: scx leaves such a round behind without a word (PF11200); goes when scx moves or refuses it
-crates/kernel/src/thicken_taper.rs:flat_sheet_plane c39 main's kernel-solidcore thicken_taper.rs (#36280): the flat sheet's plane (PF11209)
-crates/math/src/arc_start.rs:ArcStart::toward c39 main's cad-geom arc_start.rs (#41399): which way a drawn arc starts; scx has none by name (PF11209)
-crates/math/src/axis_geom.rs:projected_turn c39 main's cad-geom axis_geom.rs: the turn between two directions about an axis; scx has none by name (PF11209)
-crates/math/src/conic_segment.rs:mapped c39 main's cad-geom conic_segment.rs (#42332): a conic segment's moments; scx has none by name (PF11206)
-crates/math/src/conic_segment.rs:triangle c39 main's cad-geom conic_segment.rs (#42332): a conic segment's moments; scx has none by name (PF11206)
-crates/math/src/loop_corner.rs:past_rounds c39 main's cad-geom loop_corner.rs; scx has none by name (PF11209)
-crates/math/src/rigid.rs:Rigid3::axis_placement c39 main's cad-geom rigid.rs (STEP axis placements); scx has none by name (PF11209)
-crates/math/src/rigid.rs:Rigid3::matrix c39 main's cad-geom rigid.rs (STEP axis placements); scx has none by name (PF11209)
-crates/math/src/thickness_ramp.rs:ThicknessRamp::at c39 main's cad-geom thickness_ramp.rs (#36280); scx has none by name (PF11209)
-crates/math/src/thickness_ramp.rs:ThicknessRamp::new c39 main's cad-geom thickness_ramp.rs (#36280); scx has none by name (PF11209)
-crates/math/src/thickness_ramp.rs:ThicknessRamp::skin_plane c39 main's cad-geom thickness_ramp.rs (#36280); scx has none by name (PF11209)
-crates/math/src/thickness_ramp.rs:ThicknessRamp::slope c39 main's cad-geom thickness_ramp.rs (#36280); scx has none by name (PF11209)
-crates/viewport/src/edge_sides.rs:EdgeSides::hidden_from c39 main's cad-geom edge_sides.rs: which triangles beside a drawn edge face the viewer; display only
-crates/viewport/src/edge_sides.rs:edge_sides c39 main's cad-geom edge_sides.rs: which triangles beside a drawn edge face the viewer; display only
+crates/kernel/src/bridge.rs:past_boundary c38 the direction out of a face past its boundary at any station, moved out of frames_across and shared with frames_on; scx's edge_inward reads an edge's middle only
+crates/kernel/src/closed_loft.rs:blend c38 the way to the next section as a unit vector, handed to support_faces
+crates/kernel/src/closed_loft.rs:folds_back c38 main's folds_back (#37918): a section's mean leave direction and its loop's turn about it; scx has only a 2D signed_area

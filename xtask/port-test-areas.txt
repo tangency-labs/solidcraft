@@ -90,3 +90,4 @@ D221 rests_on_an_edge round_on_an_edge sized_face
 D222 low_step carried_on rolls_on runs_on
 D223 along_one_rail bends_with
 D224 grown_outward round_end
+D225 chamfer_longer chamfer_past chamfer_larger another_size

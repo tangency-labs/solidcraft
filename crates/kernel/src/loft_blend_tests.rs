@@ -599,8 +599,7 @@ fn a_section_held_by_position_refuses_a_leave_of_no_length_in_the_apps_words() {
 }
 
 /// The joint where a drawn curve known only by points closes may have the gap any two curves of a
-/// 3D sketch may meet with: its ends meet, though a loft of open sections takes it as open. (Main's
-/// `the_chords_of_one_drawn_curve_have_no_corners`, whose closed loft is unported: PF10631.)
+/// 3D sketch may meet with: its ends meet, though a loft of open sections takes it as open.
 #[test]
 fn a_3d_sections_ends_meet_as_its_curves_do() {
     use crate::surfaces::{space_loft_section_closed, space_loft_section_meets};
@@ -628,4 +627,31 @@ fn a_rim_is_a_section_that_closes() {
     assert!(section_closes(&can, &[Vec3::new(0.0, -10.0, 10.0)]).unwrap());
     let block = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     assert!(!section_closes(&block, &[Vec3::new(5.0, 0.0, 10.0)]).unwrap());
+}
+
+/// A drawn curve known only by points turns at them where the curve does not, so those are no
+/// corners, and neither is the joint where it closes, with the gap any two curves of a 3D sketch may
+/// meet with. The corners between drawn lines stay corners.
+#[test]
+fn the_chords_of_one_drawn_curve_have_no_corners() {
+    use crate::{ClosedLoftSection, PathPiece, PointPath, SpaceLoftSection, closed_loft};
+    let round = |i: u32| {
+        let a = f64::from(i) * 5f64.to_radians();
+        Vec3::new(20.0 * a.det_cos(), 20.0 * a.det_sin(), 30.0)
+    };
+    // 72 chords, 5 degrees apart, the last ending 5e-4 above the first point
+    let mut points: Vec<Vec3> = (0..72).map(round).collect();
+    points.push(round(0) + Vec3::new(0.0, 0.0, 5e-4));
+    let circle = SpaceLoftSection::Space(PointPath { pieces: vec![PathPiece::Polyline(points)] });
+    // A square no plane holds, or it would be lofted through its own sides.
+    let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let corners = [at(20.0, 20.0, 30.0), at(-20.0, 20.0, 31.0), at(-20.0, -20.0, 30.0), at(20.0, -20.0, 31.0), at(20.0, 20.0, 30.0)];
+    let square = SpaceLoftSection::Space(PointPath { pieces: corners.windows(2).map(|w| PathPiece::Polyline(w.to_vec())).collect() });
+    let can = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0).unwrap();
+    let edges = [Vec3::new(0.0, -10.0, 10.0)];
+    for (section, turns) in [(&circle, false), (&square, true)] {
+        let sections = [ClosedLoftSection::Edges { body: &can, edges: &edges }, ClosedLoftSection::Curves { section, joins: &[], chords: &[] }];
+        let made = closed_loft(&sections, [Continuity::G0; 2], [0.0; 2], 41).unwrap();
+        assert_eq!((made.corners, made.blended), (turns, None));
+    }
 }

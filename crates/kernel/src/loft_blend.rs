@@ -86,18 +86,6 @@ pub fn loft_blend(sections: &[Vec<Frame>], orders: [Continuity; 2], crown: [f64;
     crate::surfaces::tensor_sheet(&net)
 }
 
-/// A section of a loft through closed sections, one of them at least a body's edges (main's #37918).
-/// `B` is the kernel's body.
-#[derive(Debug)]
-pub enum ClosedLoftSection<'a, B = Body> {
-    /// A closed chain of `body`'s edges, each picked by a point on it.
-    Edges { body: &'a B, edges: &'a [Vec3] },
-    /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
-    /// segment before on one drawn curve the sketch gives only as chords (none given: none). A
-    /// path in space says so itself: a polyline is one drawn curve.
-    Curves { section: &'a crate::SpaceLoftSection, chords: &'a [bool] },
-}
-
 /// Whether the edges of `body` picked at `edges` make a chain that closes on itself.
 ///
 /// # Errors
@@ -105,23 +93,6 @@ pub enum ClosedLoftSection<'a, B = Body> {
 pub fn section_closes(body: &Body, edges: &[Vec3]) -> Result<bool> {
     let chain = crate::bridge::chain(body, edges)?;
     Ok(crate::bridge::chain_closes(body, &chain))
-}
-
-/// A sheet of one face through closed sections, in order, and whether one of them has a corner
-/// (main's #37918): unported, scx pairs and skins closed sections given as curves only
-/// ([`crate::loft_sheet_space_with_rails`]), not a body's edges with the order held to their faces.
-///
-/// # Errors
-/// Fewer than two sections; otherwise [`KernelError::Unported`], always (row PF10631).
-pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], _orders: [Continuity; 2], _crown: [f64; 2], _samples: usize) -> Result<(Body, bool)> {
-    if sections.len() < 2 {
-        return Err(KernelError::Invalid("a loft needs two sections at least".into()));
-    }
-    Err(crate::route::unported(
-        crate::scx::gaps::Gap::CurveSheetTools,
-        "a surface loft all the way round through the closed edges of a body: loft through closed sketches instead, or pick open runs of edges \
-         (PF10631)",
-    ))
 }
 
 /// The frames of one cross-section picked as an edge chain of a body, sampled at `stations`

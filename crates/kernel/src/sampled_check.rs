@@ -262,7 +262,7 @@ impl SampledCheck {
             | Owed::TwoPointDirect
             | Owed::CrossingNewton => Self::RoundCorner,
             Owed::CrestMarch | Owed::RailEnd | Owed::OpenEndLift | Owed::PartEnd | Owed::EndBallGrown => Self::RoundEnd,
-            Owed::ChamferAlong | Owed::HeldRevolutionFit | Owed::WedgeKept | Owed::RimBetween => Self::Chamfer,
+            Owed::ChamferAlong | Owed::HeldRevolutionFit | Owed::WedgeKept | Owed::RimBetween | Owed::WallBeside => Self::Chamfer,
             Owed::FootNet | Owed::FacesJoint | Owed::FootRamp | Owed::JointStretchSampled | Owed::CarriedRoundSampled => Self::WeldBead,
             Owed::TracedSpan
             | Owed::BoundaryCurve
@@ -363,7 +363,7 @@ impl SampledCheck {
             Owed::SeamRatesSampled | Owed::CreaseTurns | Owed::TangentSampled | Owed::RadialOrderAtPoint | Owed::LensBends | Owed::JoinMatch => {
                 Self::FacesMeet
             }
-            Owed::CrossPairs | Owed::OwnEdgeCross => Self::SelfCrossing,
+            Owed::CrossPairs | Owed::OwnEdgeCross | Owed::RuledStripClear => Self::SelfCrossing,
             Owed::SeededNearest | Owed::ColumnRise => Self::Distance,
             Owed::WallReading | Owed::InradiusGrid => Self::WallSize,
             Owed::ChordArrangement => Self::Profile,

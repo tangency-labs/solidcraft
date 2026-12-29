@@ -824,7 +824,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 BLEND_STATIONS,
                 *stitch,
             )?;
-            if gap > 1e-9 {
+            // Nearer than a body's points are told apart, the blend is on its edges.
+            if gap > a.tolerance().min(b.tolerance()) {
                 *warning = Some(format!("the blend's boundary lies up to {gap:.4} mm from the edges it was built on"));
             }
             let name = new_name(st, f, 0);
@@ -1629,10 +1630,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !plain && tangent_end.is_none() {
                 blended("its sections are blended through points sampled along them")?;
                 let mut mixed = None;
-                if !sketch_only
-                    && let Some((body, corners)) = closed_edge_loft(st, f, sections, *continuity, *crown, doc, *omit_construction, &mut mixed)?
-                {
-                    if corners {
+                if !sketch_only && let Some(made) = closed_edge_loft(st, f, sections, *continuity, *crown, doc, *omit_construction, &mut mixed)? {
+                    if made.corners {
                         append_warning(
                             warning,
                             format!(
@@ -1640,8 +1639,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                             ),
                         );
                     }
+                    if let Some(note) = made.blended {
+                        append_warning(warning, format!("{note}: the surface is blended through points sampled along each section"));
+                    }
                     let name = new_name(st, f, 0);
-                    st.bodies.push(ModelBody::new(name, body, f.id));
+                    st.bodies.push(ModelBody::new(name, made.body, f.id));
                     stays_a_surface(st, *stays_surface)?;
                     return Ok(());
                 }
@@ -2638,11 +2640,18 @@ fn round_seam(
     Ok(unproved)
 }
 
-/// `piece` sewn to every one of `rounds` (the rounds of its seams) into one body.
+/// `piece` (joined faces) sewn to every one of `rounds` (the rounds of its seams) into one body. A round
+/// that shares no edge with the rest once sewn is refused: the body would only look like one.
 fn sewn_to_rounds(piece: &Traced, rounds: &[Traced]) -> Result<Traced> {
     let parts: Vec<&Traced> = std::iter::once(piece).chain(rounds).collect();
     let bodies: Vec<&kernel::Body> = parts.iter().map(|t| &t.body).collect();
     let sewn = kernel::stitch(&bodies, 0.0)?;
+    let pieces = kernel::face_pieces(&sewn)?;
+    if pieces != 1 {
+        return Err(DocError::Invalid(format!(
+            "Surface Fillet and Chamfer: the surface and its rounds could not be sewn along their shared edges: they are {pieces} separate pieces"
+        )));
+    }
     Ok(Traced::step(sewn, &parts))
 }
 
@@ -4071,10 +4080,9 @@ fn loft_blend(
     Ok(())
 }
 
-/// The surface through sections that all close, one of them at least a body's edges, and whether
-/// one has a corner. `None` where the sections are blended as they are drawn: a section is open, or
-/// all close and none is of a 3D sketch (PF10631). Where a section closes, `mixed` gets what to say
-/// of it.
+/// The surface through sections that all close, one of them at least a body's edges
+/// ([`kernel::closed_loft`]). `None` where a section is open: they are blended as they are drawn,
+/// and where another section closes, `mixed` gets what to say of it.
 ///
 /// # Errors
 /// An open section beside a closed one where a section is drawn in a 3D sketch: `loft_blend` does
@@ -4088,12 +4096,12 @@ fn closed_edge_loft(
     doc: &Document,
     omit_construction: bool,
     mixed: &mut Option<String>,
-) -> Result<Option<(Body, bool)>> {
+) -> Result<Option<kernel::ClosedLoft>> {
     /// A section read: a body with the points picked on its edges, or a sketch's curves with
-    /// [`section_chords`] of a planar one.
+    /// [`section_joins`] and [`section_chords`] of a planar one.
     enum Read {
         Edges(Body, Vec<Vec3>),
-        Curves(kernel::SpaceLoftSection, Vec<bool>),
+        Curves(kernel::SpaceLoftSection, Vec<bool>, Vec<bool>),
     }
     // The edges are taken where their body is shown, as `loft_blend` takes them.
     let shown = crate::eval::state_in_frame(doc, st, f.component)?;
@@ -4101,13 +4109,13 @@ fn closed_edge_loft(
     let mut closed = Vec::with_capacity(sections.len());
     for (i, sec) in sections.iter().enumerate() {
         let Some(name) = sec.body.as_deref() else {
-            let (section, _) = space_loft_section(doc, st, f, i, sec, omit_construction)?;
+            let (section, joins) = space_loft_section(doc, st, f, i, sec, omit_construction)?;
             let chords = match &section {
                 kernel::SpaceLoftSection::Planar { segs, .. } => section_chords(loft_section_sketch(doc, st, sec)?, sec, segs, omit_construction)?,
                 kernel::SpaceLoftSection::Space(_) => Vec::new(),
             };
             closed.push(kernel::space_loft_section_closed(&section));
-            read.push(Read::Curves(section, chords));
+            read.push(Read::Curves(section, joins, chords));
             continue;
         };
         if sec.edges.is_empty() {
@@ -4122,7 +4130,7 @@ fn closed_edge_loft(
     // A closed section makes it a loft of closed sections, so a run of curves that ends within a
     // joint's gap of its start is one too. Without one such a run is open, as it always was.
     for (closed, r) in closed.iter_mut().zip(&read) {
-        if let Read::Curves(section, _) = r {
+        if let Read::Curves(section, ..) = r {
             *closed = *closed || kernel::space_loft_section_meets(section);
         }
     }
@@ -4139,22 +4147,11 @@ fn closed_edge_loft(
         *mixed = Some(format!("{which}, so the surface does not go all the way round. Close the open curve to make it go all the way round"));
         return Ok(None);
     }
-    // scx has no loft all the way round from a body's closed edge yet (PF10631). Flat curves and
-    // edges are blended as before, and the note says what that can do; `loft_blend` doesn't take
-    // a section of a 3D sketch, so there `closed_loft` refuses it by name.
-    if !sections.iter().any(|s| section_in_space(st, s)) {
-        *mixed = Some(
-            "the surface is paired from where each curve starts, and leaves a body's edge in one direction all the way round, so it can narrow or \
-             dip near the edge: check its shape"
-                .into(),
-        );
-        return Ok(None);
-    }
     let taken: Vec<kernel::ClosedLoftSection<'_, Body>> = read
         .iter()
         .map(|r| match r {
             Read::Edges(body, edges) => kernel::ClosedLoftSection::Edges { body, edges },
-            Read::Curves(section, chords) => kernel::ClosedLoftSection::Curves { section, chords },
+            Read::Curves(section, joins, chords) => kernel::ClosedLoftSection::Curves { section, joins, chords },
         })
         .collect();
     Ok(Some(kernel::closed_loft(&taken, continuity, crown, BLEND_STATIONS)?))
@@ -4452,6 +4449,31 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// APP-137: a surface and its rounds are sewn along the edges they share, and refused where one stands
+    /// apart, which was given out as one body. The faces of a cube stand for them: its floor and a wall share
+    /// an edge, the floor and the wall of a cube 20 further on share none.
+    #[test]
+    fn a_round_that_does_not_join_its_surface_is_refused() {
+        let faces = |x: f64| -> Vec<Traced> {
+            let cube = kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 10.0)).unwrap();
+            kernel::unstitch(&cube, &[]).unwrap().0.into_iter().map(Traced::unnamed).collect()
+        };
+        let through = |faces: &[Traced], p: Vec3| -> Traced {
+            faces.iter().find(|t| t.body.point_lies_on_face(0, p, 1e-6).unwrap().is_some()).unwrap().clone()
+        };
+        let (near, far) = (faces(0.0), faces(30.0));
+        let floor = through(&near, Vec3::new(5.0, 5.0, 0.0));
+        let wall = through(&near, Vec3::new(10.0, 5.0, 5.0));
+        let joined = sewn_to_rounds(&floor, std::slice::from_ref(&wall)).unwrap();
+        // Two faces of four edges with one in common.
+        assert_eq!((joined.body.face_count(), joined.body.edge_count()), (2, 7));
+        let apart = through(&far, Vec3::new(40.0, 5.0, 5.0));
+        for rounds in [vec![apart.clone()], vec![wall, apart]] {
+            let said = sewn_to_rounds(&floor, &rounds).map(|_| ()).unwrap_err().to_string();
+            assert!(said.contains("could not be sewn along their shared edges: they are 2 separate pieces"), "{said}");
+        }
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.
