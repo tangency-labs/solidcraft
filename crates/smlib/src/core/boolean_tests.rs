@@ -3,6 +3,7 @@
 //!
 //! Curved operands are built on solidcore itself.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;
@@ -331,6 +332,42 @@ fn a_failed_closest_point_counts_as_off_the_piece() {
     })
     .unwrap();
     assert!(super::history::moved(&body, &order, &adjacency, &[(0, &at)], tol), "off the piece");
+}
+
+/// `moved_at` (#11615): a point the tag took on an edge still whole is checked against where the
+/// edge runs now at the same fraction of its parameter, and spared the closest-point solve when
+/// it lies within `tol` there, since the edge's nearest point is then no farther. Every edge of
+/// box A, tagged where it lies: still where it lay, with no solve (the samples) and with three a
+/// edge (`moved`, as before). The same points moved 1 mm off: moved both ways, and the samples
+/// spare nothing, so a point off its edge always reaches the solve.
+#[test]
+fn an_edge_still_where_it_lay_needs_no_closest_point_solve() {
+    let body = A.core();
+    let order = body.own_order();
+    let adjacency = body.adjacency(&order).unwrap();
+    let tol = body.tolerance().unwrap();
+    let samples = body.edge_samples(&order, &super::history::SAMPLES).unwrap();
+    let lies = |e: usize, i: usize| samples.get(e).and_then(|s| s.get(i)).copied();
+    let solves = |f: &dyn Fn() -> bool| {
+        super::history::SOLVES.set(0);
+        (f(), super::history::SOLVES.get())
+    };
+    assert_eq!(samples.len(), 12);
+    for (e, at) in samples.iter().enumerate() {
+        assert_eq!(at.len(), 5, "edge {e}");
+        let pieces = [(e, at.as_slice())];
+        let with = solves(&|| super::history::moved_at(&body, &order, &adjacency, &pieces, tol, &lies));
+        let without = solves(&|| super::history::moved(&body, &order, &adjacency, &pieces, tol));
+        assert_eq!((with, without), ((false, 0), (false, 3)), "edge {e}");
+        // Only the interior samples move off the edge: the ends still span it, so `moved_at`
+        // reaches the samples, finds the first one away from where the edge lay, and solves for
+        // it, as the old path does (#31281 review).
+        let off: Vec<[f64; 3]> = at.iter().enumerate().map(|(i, p)| if i >= 2 { [p[0] + 1.0, p[1] + 1.0, p[2] + 1.0] } else { *p }).collect();
+        let pieces = [(e, off.as_slice())];
+        let with = solves(&|| super::history::moved_at(&body, &order, &adjacency, &pieces, tol, &lies));
+        let without = solves(&|| super::history::moved(&body, &order, &adjacency, &pieces, tol));
+        assert_eq!((with, without), ((true, 1), (true, 1)), "edge {e} moved off its curve");
+    }
 }
 
 /// Rig case booleans/2928, reduced (fork c2e3d9d): a ring, r 3..5 about (0, 10), z 0..2, unioned
@@ -693,7 +730,7 @@ fn tagged_owned_and_union_all_join_coincident_cut_tubes() {
                 make_cylinder([0.0, 0.0, -20.0], radius, 20.0).unwrap()
             } else {
                 let raw = make_cylinder([0.0, 0.0, -25.0], radius, 30.0).unwrap();
-                let (s, c) = tilt_deg.to_radians().sin_cos();
+                let (s, c) = tilt_deg.to_radians().det_sin_cos();
                 let tilted =
                     super::transform::transform(&raw, &[[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
                 let cut_halfspace = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();

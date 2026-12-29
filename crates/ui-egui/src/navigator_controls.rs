@@ -5,15 +5,15 @@ use crate::icons::navigation::{arrow, curved_arrow};
 pub(super) const SIZE: f32 = 112.0;
 // Paint and picking use the same original coordinate space, scaled as a group.
 pub(super) const DESIGN_SIZE: f32 = 164.0;
-/// Reduction factor for fine rotation steps on the custom Navigation Cube when Shift is held (#26173).
+/// Reduction factor for fine rotation steps on the custom Navigator when Shift is held (#26173).
 const FINE_DIVISOR: f64 = 10.0;
 const FINE_DEGREES: f64 = 90.0 / FINE_DIVISOR;
 
-/// Orbit pivot for the custom Navigation Cube: the world origin when Orbit around is Origin,
+/// Orbit pivot for the custom Navigator: the world origin when Orbit around is Origin,
 /// else the model's visible center (`view_middle`) or bounding-box center so turns don't wobble
 /// around an off-center layout framing target (#26176).
 pub(super) fn custom_pivot(app: &SolveApp) -> Option<Vec3> {
-    if app.preferences.orbit_around == crate::prefs::OrbitAround::Origin {
+    if app.preferences.navigation.orbit_around == crate::prefs::OrbitAround::Origin {
         return Some(Vec3::ZERO);
     }
     if let Some(rect) = app.viewport.rect
@@ -28,7 +28,7 @@ pub(super) fn custom_pivot(app: &SolveApp) -> Option<Vec3> {
 pub(super) fn navigate(app: &mut SolveApp, action: Option<&str>, dir: Option<Vec3>, degrees: Option<f64>, pivot: Option<Vec3>) {
     // Same as arrow-key steps (#8912): turn from where a glide in flight is going, so rapid
     // clicks add full turns instead of restarting from a mid-animation camera.
-    let from = app.cam_anim.map_or(app.cam, |a| a.to);
+    let from = app.cam_anim.map_or(app.cam, |a| a.end());
     let mut params = json!({"camera": from});
     if let Some(action) = action {
         params["action"] = json!(action);
@@ -40,7 +40,7 @@ pub(super) fn navigate(app: &mut SolveApp, action: Option<&str>, dir: Option<Vec
         params["degrees"] = json!(deg);
     }
     // Preferences › Navigation: a view chosen on the navigator also frames the whole model (#10091).
-    if app.preferences.navigator_fit {
+    if app.preferences.navigation.navigator_fit {
         params["fit"] = json!(true);
     } else if let Some(p) = pivot {
         params["pivot"] = json!([p.x, p.y, p.z]);
@@ -189,7 +189,7 @@ pub(super) fn arrows(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pain
         ("up", vec2(0.0, -distance), vec2(0.0, 1.0)),
         ("down", vec2(0.0, distance), vec2(0.0, -1.0)),
     ] {
-        let action = app.preferences.invert_navigator_arrows.then(|| inverted_arrow(action)).flatten().unwrap_or(action);
+        let action = app.preferences.navigation.invert_navigator_arrows.then(|| inverted_arrow(action)).flatten().unwrap_or(action);
         let at = c + offset * scale;
         let hovered =
             control(app, ui, Rect::from_center_size(at, vec2(button_size, button_size) * scale), action, degrees, arrow_tooltip(action, fine));
@@ -200,7 +200,7 @@ pub(super) fn arrows(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pain
     for (action, offset, size, clockwise) in
         [("counterclockwise", vec2(42.0, -72.0), vec2(40.0, 20.0), false), ("clockwise", vec2(72.0, -42.0), vec2(20.0, 40.0), true)]
     {
-        let action = app.preferences.invert_curved_roll_arrows.then(|| inverted_roll(action)).flatten().unwrap_or(action);
+        let action = app.preferences.navigation.invert_curved_roll_arrows.then(|| inverted_roll(action)).flatten().unwrap_or(action);
         let hovered = control(app, ui, Rect::from_center_size(c + offset * scale, size * scale), action, degrees, arrow_tooltip(action, fine));
         if active {
             curved_arrow(painter, c + vec2(42.0, -42.0) * scale, clockwise, hovered, t, scale);

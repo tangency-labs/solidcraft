@@ -16,18 +16,33 @@ const MAX_LISTED: usize = 20;
 /// A delete waiting for confirmation: its parameters and the dry run's report.
 #[derive(Clone, Debug)]
 pub struct Pending {
+    /// The design asked about ([`solidcraft_engine::Session::uid`]). Its ids name other things in
+    /// another one, so the card waits, hidden, until this design is shown again.
+    pub session: u64,
     pub params: Value,
     pub report: Value,
     /// What the dry run computed ahead, for the delete to find (#9917).
     pub kept: Option<Arc<KeptResults>>,
 }
 
-/// What Delete acts on now: the selection (bodies not locked), plus the components picked in
+/// What Delete acts on now: the selection (bodies locked on no placement), plus the components picked in
 /// the browser (their occurrences).
 pub fn selection_params(app: &SolveApp) -> Value {
     use solidcraft_engine::Sel;
     let mut items: Vec<Sel> = Vec::new();
-    for s in app.session.selection.iter().filter(|s| !matches!(s, Sel::Body { name } if app.session.visibility.locked_bodies.contains(name))) {
+    let locked = app.session.locked_on_any_placement(app.session.selection.iter().filter_map(|s| match s {
+        Sel::Body { name } | Sel::Face { body: name, .. } => Some(name.as_str()),
+        _ => None,
+    }));
+    let stays = |s: &&Sel| match s {
+        Sel::Body { name } => locked.contains(name),
+        // A face of a mesh stands for the whole mesh.
+        Sel::Face { body, .. } => {
+            locked.contains(body) && crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh())
+        }
+        _ => false,
+    };
+    for s in app.session.selection.iter().filter(|s| !stays(s)) {
         // A MidPoint glyph shared by lines whose midpoints meet removes every constraint it
         // shows, and the point they shared when nothing else holds it.
         let group = match s {
@@ -42,7 +57,8 @@ pub fn selection_params(app: &SolveApp) -> Value {
     }
     let occurrences: Vec<u64> = app.tree.picked_components.iter().filter_map(|c| app.session.doc.occurrence_of(*c).map(|o| o.id)).collect();
     // Undo can remove a canvas while its Browser selection survives.
-    let canvases: Vec<u64> = app.tree.picked_canvases.iter().copied().filter(|id| app.session.doc.canvases.iter().any(|c| c.id == *id)).collect();
+    let canvases: Vec<solidcraft_engine::doc::ids::ObjectId> =
+        app.tree.picked_canvases.iter().copied().filter(|id| app.session.doc.canvases.iter().any(|c| c.id == *id)).collect();
     // A whole-body selection is a scope: name it, not the 56,100 bodies it covers.
     let mut params = json!({
         "items": items,
@@ -86,10 +102,27 @@ pub fn delete_selection(app: &mut SolveApp) {
     if crate::dialogs_frame::remove_picked(app) {
         return;
     }
-    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) {
+    // A selected weld (its bead clicked in the view, or its row in the Welds folder) goes whole.
+    if crate::browser::delete_selected_weld(app) {
+        return;
+    }
+    // A section picked by its row in the Analysis folder goes as its menu's Delete takes it.
+    if crate::section_look_at::delete_picked(app) {
+        return;
+    }
+    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
+        return;
+    }
+    // An automatic centre mark or line picked on the sheet is hidden from its view (#34859).
+    if crate::drawing_sheet_page::auto_marks::hide_picked(app) {
         return;
     }
     let mut params = selection_params(app);
+    // The keys reach here only while no field has the keyboard: with nothing else picked, a frame
+    // or datum open in its tool goes as a selected item does.
+    if is_empty(&params) && crate::model_gdt::delete_editing(app, false) {
+        return;
+    }
     // In Edit Joint with nothing else selected, Delete means the joint being edited (#3749).
     if is_empty(&params)
         && let Some(id) = edited_joint(app)
@@ -99,9 +132,15 @@ pub fn delete_selection(app: &mut SolveApp) {
     request(app, params);
 }
 
-/// Whether Delete has nothing to act on: nothing selected, and no joint open in Edit Joint.
+/// Whether Delete has nothing to act on: nothing selected, no weld selected, and no joint open in
+/// Edit Joint.
 pub fn nothing_to_delete(app: &SolveApp) -> bool {
-    is_empty(&selection_params(app)) && edited_joint(app).is_none()
+    is_empty(&selection_params(app))
+        && edited_joint(app).is_none()
+        && app.viewport.notes.selected.is_none()
+        && crate::drawing_sheet_page::auto_marks::picked(app).is_none()
+        && crate::browser::weld_to_delete(app).is_none()
+        && !crate::section_look_at::deletable(app)
 }
 
 /// The joint the open Edit Joint dialog edits.
@@ -132,7 +171,7 @@ fn joint_delete_blocked(app: &SolveApp) -> Option<&'static str> {
 /// after what is deleted, so it may compute off the window thread (#2678).
 pub fn request(app: &mut SolveApp, mut params: Value) {
     if let Some(params) = params.as_object_mut() {
-        params.entry("preserve_projection_link").or_insert(json!(app.ui.project_link_tools));
+        params.entry("preserve_projection_link").or_insert(json!(true));
     }
     let joints: Vec<u64> = params.get("joints").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
     if !joints.is_empty() {
@@ -174,7 +213,7 @@ pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, S
     let fails = report["would_fail"].as_array().is_some_and(|a| !a.is_empty());
     let shared = shared_occurrences(app, &params);
     if extra || fails || shared {
-        app.menu.confirm = Some(Pending { params, report, kept });
+        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, kept });
     } else {
         run(app, &params, kept);
     }
@@ -191,9 +230,15 @@ fn run(app: &mut SolveApp, params: &Value, kept: Option<Arc<KeptResults>>) {
             // What was skipped, and what a Delete Face took beyond the faces picked.
             let skipped = r["skipped"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(|s| format!("deleted; {s}"));
             let grown = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
-            let lines: Vec<String> = skipped.into_iter().chain(grown).collect();
+            let mut lines: Vec<String> = skipped.into_iter().chain(grown).collect();
             if !lines.is_empty() {
+                // Beside a released sketch pattern, which offers Undo (#39672).
+                let released = r["released_patterns"].as_array().is_some_and(|patterns| !patterns.is_empty());
+                if released {
+                    lines.insert(0, tr!("sketch.delete_pattern_released").into());
+                }
                 app.set_status(lines.join(" "), false);
+                app.status_undo = released;
             }
         }
         Err(e) => app.set_status(e.replace("selection.delete: ", ""), true),
@@ -209,7 +254,7 @@ pub(crate) fn grown_note(app: &SolveApp, reply: &Value) -> Option<String> {
 
 /// Answer the confirmation (also `ui.confirm`): delete, or keep everything.
 pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
-    let Some(p) = app.menu.confirm.take() else { return false };
+    let Some(p) = app.menu.confirm.take_if(|p| p.session == app.session.uid) else { return false };
     if accept {
         run(app, &p.params, p.kept);
     }
@@ -218,7 +263,7 @@ pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
 
 /// The confirmation card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(p) = app.menu.confirm.clone() else { return };
+    let Some(p) = app.menu.confirm.clone().filter(|p| p.session == app.session.uid) else { return };
     let list = |k: &str| -> Vec<String> {
         p.report[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };

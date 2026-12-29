@@ -29,7 +29,7 @@ pub const STALE_SECS: u64 = 3 * REFRESH_SECS;
 const MAX_LOCK_BYTES: u64 = 4096;
 
 /// A file's size and modification time, with a digest when its contents are known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStamp {
     pub len: u64,
     /// Nanoseconds since the Unix epoch (`None` where the file system keeps no time).
@@ -76,6 +76,11 @@ pub fn stamp(path: &str) -> Option<FileStamp> {
 /// The file at `path` is not the one stamped `known`: something else wrote it since. A file that
 /// is gone counts as unchanged (saving puts it back and replaces nobody's work).
 pub fn changed_since(path: &str, known: &FileStamp) -> bool {
+    path_changed_since(Path::new(path), known)
+}
+
+/// [`changed_since`], for a path that may not be UTF-8: where a link leads.
+pub(crate) fn path_changed_since(path: &Path, known: &FileStamp) -> bool {
     if cfg!(target_arch = "wasm32") {
         return false;
     }
@@ -91,17 +96,17 @@ pub fn changed_since(path: &str, known: &FileStamp) -> bool {
         return false;
     }
     let Some(expected) = known.sha256 else { return true };
-    if crate::vfs::check(path).is_err() {
+    if crate::vfs::check(&path.to_string_lossy()).is_err() {
         return true;
     }
     let Ok(mut file) = std::fs::File::open(path) else { return true };
-    now.with_file_digest(&mut file).sha256 != Some(expected) || stamp(path) != Some(now)
+    now.with_file_digest(&mut file).sha256 != Some(expected) || std::fs::metadata(path).ok().and_then(|m| FileStamp::from_metadata(&m)) != Some(now)
 }
 
-/// The lock file of the design at `path`: `.~<file name>.lock` in the same folder.
+/// The lock file of the design at `path`: `.~<file name>.lock` in the same folder, with the name
+/// cut short where that would be too long a name.
 pub fn lock_path(path: &Path) -> PathBuf {
-    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "design".into());
-    path.with_file_name(format!(".~{name}.lock"))
+    crate::safe_write::name_beside(path, ".~", ".lock")
 }
 
 /// Seconds since the Unix epoch (0 in the browser, which keeps no lock files).

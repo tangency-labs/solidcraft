@@ -69,6 +69,64 @@
       <key>LSHandlerRank</key>
       <string>Owner</string>
     </dict>
+    <!-- Linked design files: the same container as .sc, named for what they hold, each with its
+         own document icon (assets/icons/documents). -->
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>SolidCraft Part</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>scprt</string></array>
+      <key>CFBundleTypeIconFile</key>
+      <string>Part</string>
+      <key>LSItemContentTypes</key>
+      <array><string>io.tangencylabs.solidcraft.part</string></array>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>SolidCraft Assembly</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>scasm</string></array>
+      <key>CFBundleTypeIconFile</key>
+      <string>Assembly</string>
+      <key>LSItemContentTypes</key>
+      <array><string>io.tangencylabs.solidcraft.assembly</string></array>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>SolidCraft Drawing</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>scdwg</string></array>
+      <key>CFBundleTypeIconFile</key>
+      <string>Drawing</string>
+      <key>LSItemContentTypes</key>
+      <array><string>io.tangencylabs.solidcraft.drawing</string></array>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>SolidCraft Drawing Template</string>
+      <key>CFBundleTypeExtensions</key>
+      <array><string>scdwgt</string></array>
+      <key>CFBundleTypeIconFile</key>
+      <string>DrawingTemplate</string>
+      <key>LSItemContentTypes</key>
+      <array><string>io.tangencylabs.solidcraft.drawing-template</string></array>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Owner</string>
+    </dict>
     <dict>
       <key>CFBundleTypeName</key>
       <string>STEP, IGES and mesh files</string>
@@ -80,7 +138,9 @@
       <string>Alternate</string>
     </dict>
   </array>
-  <!-- The design type: .sc, and the older .solidcraft (docs/compatibility.md). -->
+  <!-- The design type: .sc, and the older .solidcraft (docs/compatibility.md). A Part and an
+       Assembly are designs too (they conform to it), so the Quick Look extensions show them; a
+       Drawing and a Drawing Template are files of their own. -->
   <key>UTExportedTypeDeclarations</key>
   <array>
     <dict>
@@ -96,6 +156,74 @@
         <array><string>sc</string><string>solidcraft</string></array>
         <key>public.mime-type</key>
         <array><string>application/x-solidcraft</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>io.tangencylabs.solidcraft.part</string>
+      <key>UTTypeDescription</key>
+      <string>SolidCraft Part</string>
+      <key>UTTypeIconFile</key>
+      <string>Part</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>io.tangencylabs.solidcraft.design</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>scprt</string></array>
+        <key>public.mime-type</key>
+        <array><string>application/x-solidcraft-part</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>io.tangencylabs.solidcraft.assembly</string>
+      <key>UTTypeDescription</key>
+      <string>SolidCraft Assembly</string>
+      <key>UTTypeIconFile</key>
+      <string>Assembly</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>io.tangencylabs.solidcraft.design</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>scasm</string></array>
+        <key>public.mime-type</key>
+        <array><string>application/x-solidcraft-assembly</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>io.tangencylabs.solidcraft.drawing</string>
+      <key>UTTypeDescription</key>
+      <string>SolidCraft Drawing</string>
+      <key>UTTypeIconFile</key>
+      <string>Drawing</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>public.data</string><string>public.content</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>scdwg</string></array>
+        <key>public.mime-type</key>
+        <array><string>application/x-solidcraft-drawing</string></array>
+      </dict>
+    </dict>
+    <dict>
+      <key>UTTypeIdentifier</key>
+      <string>io.tangencylabs.solidcraft.drawing-template</string>
+      <key>UTTypeDescription</key>
+      <string>SolidCraft Drawing Template</string>
+      <key>UTTypeIconFile</key>
+      <string>DrawingTemplate</string>
+      <key>UTTypeConformsTo</key>
+      <array><string>public.data</string><string>public.content</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict>
+        <key>public.filename-extension</key>
+        <array><string>scdwgt</string></array>
+        <key>public.mime-type</key>
+        <array><string>application/x-solidcraft-drawing-template</string></array>
       </dict>
     </dict>
   </array>

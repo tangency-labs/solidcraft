@@ -114,6 +114,8 @@
 
           cargoLock = {
             lockFile = ./Cargo.lock;
+            # Covers all crates from the temporary wgpu backport in Cargo.toml.
+            outputHashes."wgpu-30.0.2" = "sha256-6C19DOejqQvIhuKFehblBBVo+02JQX7d9ZpmhaSP0AM=";
           };
 
           # The CLI draws the same packaging icons as the other Linux distributions.
@@ -153,6 +155,10 @@
                 icon=$out/share/icons/hicolor/''${size}x''${size}/apps/io.tangencylabs.solidcraft.png
                 mkdir -p "$(dirname "$icon")"
                 cp assets/icons/app/linux/exports/hicolor/''${size}x''${size}/apps/io.tangencylabs.solidcraft.png "$icon" >/dev/null
+                # The file types' document icons, named in the shared-mime-info file.
+                mkdir -p $out/share/icons/hicolor/''${size}x''${size}/mimetypes
+                cp assets/icons/documents/linux/exports/hicolor/''${size}x''${size}/mimetypes/*.png \
+                  $out/share/icons/hicolor/''${size}x''${size}/mimetypes/
               done
             ''}
           '';

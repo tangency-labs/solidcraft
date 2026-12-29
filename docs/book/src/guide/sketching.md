@@ -122,6 +122,21 @@ ending the sketch clears the references. **Center and midpoint alignment guides*
 guides off, which also leaves the cursor unmoved; the configured snap-suppression modifier
 does the same for that gesture.
 
+### Choosing the snap
+
+Where several curves and points lie close together, a drawing tool snaps to one of them by
+itself. To choose another, press `]`: the snap moves to the next element near the cursor, going
+outwards from the nearest, and lights it up. `[` goes back. The elements are the sketch's points,
+the crossings of two curves, the midpoints of lines and the curves themselves.
+
+The snap you stop at is held. On a line, circle, arc or spline, the point slides along that curve
+as you move, and nothing else takes it. On a point, crossing or midpoint it stays there. Click to
+place the point with the usual constraint. Esc lets go of the snap and keeps the tool, and so does
+moving well away. The keys work in every 2D sketch tool that places points, also while the value
+boxes show, until you type a value: then the box takes them as typing. They are **Next Snap** and **Previous Snap** in Preferences › Keyboard Shortcuts, where
+you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
+`.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
@@ -144,12 +159,20 @@ such spline: the curve is cut back exactly to the
 tangent point and keeps its id. A spline keeps its degree and its knots past the cut. Such a
 corner cannot stay as a virtual sharp corner, so a corner that a dimension measures to is refused
 there, and so is a constraint that holds something on the cut curve. Fit-point splines are not
-supported yet. Chamfer stays on lines. Fillet and chamfer take
+supported yet. Chamfer cuts a corner with an arc, a conic or a spline side the same way: each
+side is cut back exactly, on its own curve, to its point at the chamfer distance from the corner,
+and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
-cut alike in one undo step.
+cut alike in one undo step. A fillet radius that needs the whole length of a line removes that
+line, as when both ends of a slot are rounded. A message names the line and offers **Undo**,
+because a smaller radius later does not bring the line back. Where the line ended at a corner, a
+construction line takes its place, and points held on the line stay held on it, unless holding them
+would stop the sketch from solving or move its geometry. The message names the kinds of constraint
+that were removed with the line.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
-ends the chain. To draw one separate line with a press, a drag and the release instead, turn on
+ends the chain. A click on the chain's first point closes the outline and ends the chain; the
+Line tool stays on, and the next click starts a new chain. To draw one separate line with a press, a drag and the release instead, turn on
 **Preferences › Sketch › Press and drag draws one line**: the line runs from where you press to
 where you let go, snapping and lining up as clicks do, and ends there; clicks still draw a
 chain, and a drag shorter than about 24 points is still a click.
@@ -160,6 +183,26 @@ last point, bring it back and hold it still for about a third of a second: a lab
 pointer says Tangent Arc, and the next click ends an arc tangent to the last segment. The same
 gesture goes back to lines. Arcs and lines join into one chain, each click is one undo step, and a
 right-click or Esc ends the chain as usual.
+
+To start an arc square to the last line as well, turn on **Arc start follows the pointer** under
+Feature Options in the Sketch Palette while the Line tool runs. A **Draw** row appears there: with
+a segment drawn, choose **Arc**, then move the pointer off the chain's last point.
+Moving on straight ahead, or up to 45 degrees to either side of that, makes the arc tangent to the
+line. Moving off further to one side, or backwards, makes it leave the line square, on that side,
+with a Perpendicular constraint. The choice holds however far you go on. To choose again, move back onto the point and leave it another way. If the pointer has not
+been on the point since you chose Arc, the preview changes with the side the pointer is on, and a
+click draws the arc it shows. Click where the arc ends.
+
+The tool then goes on with arcs until you choose **Line** in the Draw row. An arc that follows an
+arc is always tangent to it. Turning the option off also goes back to lines. Undo takes back one arc
+and stays on arcs. Esc, a right-click or a click on the chain's first point ends the chain, and the
+next chain starts with lines. While you drag an arc, Esc only drops that arc, and the chain goes on. To switch without the palette, give **Switch Line and Arc** a key in
+File › Keyboard Shortcuts: a function key, or a combination with Ctrl/Cmd or Alt/Option. A single
+character is typed into the value box beside the pointer instead.
+
+For a single arc, press on the chain's last point and drag: the arc ends where you let go, and a
+tool that was drawing lines is back on lines. With the option on, the way you drag off the point
+chooses its start too.
 
 Tools with several variants (line and midpoint line; two-point, three-point, centre and rounded
 rectangle; the circle, arc, slot, polygon and spline variants) share one toolbar button with a
@@ -182,6 +225,25 @@ the curves. Choose **Sketch tab → Modify → Move/Copy Sketch Entities** (`ske
 move or copy them, or **Sketch Scale** (`sketch.scale`) in the same panel to resize them.
 The Model tab's Move/Copy moves bodies. In scripts, `sketch.insert_svg` and
 `sketch.insert_dxf` also accept `at: [x, y]` and `scale` to position and size curves during import.
+
+A DXF from a 3D scanner or a survey has points at different heights. The Insert DXF window
+flattens it onto the sketch plane unless you tick **Keep Z (3D sketch)**. Then lines, points and
+polylines keep their Z and come in as 3D lines in a 3D sketch, one sketch per layer. Arcs, circles
+and polyline bulges come in as 3D arcs. The file's units apply. **Place by: Middle** puts the middle of the drawing at the origin in X and Y, and **File
+origin** keeps the file's own X and Y; both keep the file's heights. The **Z** box (`at_z` in
+scripts, in millimetres) moves the placed heights up or down, as X and Y move them across, so a
+floor surveyed at -1978 comes in at 0 with Z set to 1978.
+Splines, text and block inserts are left out, and the reply counts them. Insert as group and Simplify do not
+apply. In scripts, pass `three_d: true` to `sketch.insert_dxf`. Three more keys apply then:
+`layers` reads only the named layers, `by_layer: false` puts everything in one sketch, and
+`flatten: 2` snaps each closed loop that lies within 2 mm of a plane (measured after the drawing is
+placed) onto that plane. Measured corners are never exactly flat, so without `flatten` SolidCraft
+finds none of them as planar 3D loops; with it, it finds the loops that are flat enough.
+
+The Sketch Palette's **Sketch Grid** option, under **More**, hides the open sketch's grid. New
+sketches start with the choice you made last, in other designs and after a restart too. A sketch
+you already have keeps its own choice. Outside a sketch, **Grid** in the view bar's **Display**
+menu decides: with it off, selecting a plane shows no grid either.
 
 The Sketch Palette's **Construction Geometries** option hides construction curves while you
 work. A hidden construction curve cannot be picked by a click or by a box. Nothing invisible
@@ -262,6 +324,16 @@ not two numbers or expressions, a `height` or `angle` that is neither (or a `hei
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
 
+To share a font across labels, create a text parameter called `LabelFont` and set its value to
+an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edit Text** under
+**Font** for each label, or use `"font": "=LabelFont"` in `sketch.text` or `sketch.edit_text`.
+Changing the parameter updates the linked labels and keeps their individual sizes and styles.
+Choosing an unavailable family or a file path gives an error; rebuilding a design on a
+computer without that family keeps the outlines with a warning, while an empty value, a file
+path or a missing parameter gives an error. Choose a font directly to stop following the
+parameter. A name such as `=Fonts.ttf` refers to a parameter in the `Fonts` group. Use
+`./=Fonts.ttf` for a file with that name.
+
 Right-click a letter's filled interior or outline and choose **Edit Text**. You can also
 start **Edit Text** first and click the letter. All outlines belonging to that text are
 highlighted while the dialog is open. A profile bounded by multiple text sources or other
@@ -270,6 +342,11 @@ Change the text, font, baseline X/Y, height or angle, then confirm with **OK**; 
 keeps the original text. Position and height use the document's units. The four fields take
 expressions: one that names a parameter (`plate_width / 2`) stays an expression, is shown as typed
 when the dialog is opened again, and keeps the text following the parameter.
+
+The **Text** tool starts each new text with the font and height of the one placed before it, until
+SolidCraft closes. To place several, choose **Apply** instead of **Done**: the text is kept, the dialog
+stays open with its settings, and the next click in the sketch places another text with the words
+selected, ready to be typed over. **Esc** ends the run and keeps the texts already applied.
 
 To work on the letters' shapes themselves, right-click the text and choose **Explode Text**
 (`sketch.break_link` with the text's `link`). Its outlines stay where they are as ordinary
@@ -320,13 +397,10 @@ they bound no profile but stay linked and keep following their source.
 
 **Constraining to the model.** Projected geometry is fixed where its source puts it, so
 constrain and dimension the sketch's own geometry to it. The constraint tools and Dimension
-take a model edge or vertex directly. Turn on **Projection display and picking** in
-the Project tool's options panel to also pick another sketch's curve directly: the click projects it into
-the sketch first (the status line says so) and uses the projection. This option also gives
-projected points their projection or lost colors, groups Break Link with the projection's
-actions, and lists projections under their sketch in the browser and history.
-It is off by default and lasts for the current app session only. It is not a Preferences setting.
-With it off, the previous menu, picking and row layout remain. Opening a saved design does not enable it.
+take a model edge or vertex directly, and another sketch's curve too: the click projects it
+into the sketch first (the status line says so) and uses the projection. Projected points
+carry their projection or lost colours, Break Link sits with the projection's actions, and
+projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
 other fixed geometry. Commands can request `if_redundant: "refuse"` to refuse it instead.
 A conflicting constraint is always refused. A dimension on projected geometry alone can
@@ -350,8 +424,8 @@ component or a part inside that copy. A sketch of a part placed more than once t
 an explicit `path`. The input defaults to false on `sketch.project`, `sketch.intersect` and
 `sketch.include_3d`: ambiguous sketches and other placements of the receiving component
 keep main's ordinary links. Own-sketch and later-timeline references remain refused.
-**Projection display and picking** sends the strict input and the displayed copy's path;
-command callers can choose it explicitly. Whatever the sketch is constrained to and the features
+Picking in the app sends the strict input and the displayed copy's path; command
+callers can choose it explicitly. Whatever the sketch is constrained to and the features
 built on it are rebuilt with it.
 
 A curve or point of another component's sketch is the exception when that component is placed
@@ -362,7 +436,7 @@ once is read from the placement its `path` names, as body geometry is.
 Body geometry from a part placed only once keeps following uncaptured moves while its
 projection is refreshed, as before. Projections from repeated placements follow captured
 positions: a move kept pending (`occurrence.move` with `capture: false`) is not followed until
-it is captured. With **Projection display and picking** enabled, each projection is listed
+it is captured. Each projection is listed
 under its sketch in the browser and history, with the placement it reads and its state (lost,
 frozen, pending). Its eye hides it without changing the sketch (it still bounds profiles), and
 its menu offers:
@@ -380,7 +454,7 @@ its menu offers:
   some of a projected face's curves breaks the remaining link by default. With
   `preserve_projection_link: true`, Delete keeps identifiable remaining edges linked.
   Both `sketch.delete` and `selection.delete` take this input, including dry runs.
-  **Projection display and picking** sends true; it is off by default. The projection remembers the
+  Deleting in the app sends true. The projection remembers the
   source edges they came from by name, so exactly those stay deleted when it is updated, the
   part moves or the face is resized. Where the deleted curves can't be told apart that way (part
   of a source edge, one of edges told apart only by number such as half a hole, or a projection
@@ -423,6 +497,10 @@ moves to the boundary when that point can move with it. When the point has to st
 line takes a new end and the old point stays. When a dimension or another constraint on
 that line stops it from lengthening, Extend names that constraint and leaves the sketch
 unchanged.
+A conic grows along the conic itself, out to the first curve in its way: its end and apex
+move onto the longer piece of the same conic, and it keeps its id. When something else holds
+that end or the apex, or the longer piece would curve past half an ellipse, a new conic of the
+same curve is added from the end instead.
 To extend two lines or arcs until they meet, hold Shift and click the first curve, then Shift-click the second: both grow to where they cross and are joined there, in one undo step.
 
 Closed convex chains of tangent lines and circular arcs support inward offsets that consume
@@ -436,9 +514,29 @@ without changing their saved geometry or IDs.
 This transition requires a closed convex boundary with tangent junctions and a certified
 nonempty region. An extinguished arc referenced individually by a constraint or another
 offset cannot retire. Creating another offset from an already sharp retired boundary also
-requires breaking its association first. Open, nonconvex and mixed free-form chains keep
-their existing behavior. Break Offset Association freezes the current boundary, including
+requires breaking its association first. Mixed free-form chains keep their existing
+behavior. Break Offset Association freezes the current boundary, including
 private arc centres and construction flags, for independent editing.
+
+Other chains of lines and arcs, such as an L with a small fillet in its inside corner or an
+open chain, get a sharp corner too where the offset uses up a fillet. There the arc is left
+out for good: the corner follows a new distance, but a distance that would leave the arc
+room again is refused, and the offset has to be deleted and made again.
+
+An offset's distance dimension can be made driven, as any other dimension
+(`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
+distance for the whole offset, and other constraints set that distance: a dimension to
+another line, or a tangency. The dimension shows the distance they set. This works for
+offsets of lines, arcs and circles. A rounded convex outline whose corners can retire, and an
+offset of a spline, ellipse or conic, keep a driving distance.
+
+A dimension placed on one of an offset's own curves drives the offset's sources: the side of
+an offset rectangle dimensioned to a new length resizes the source rectangle to keep the
+offset's distance, as if the source side were dimensioned to that length plus twice the
+offset distance. This works where the offset's curves can be held one offset of their
+sources while the sketch solves — lines, arcs, and chains of them. An offset of a lone
+circle, a rounded convex outline or a spline keeps its curves derived from the source, so a
+dimension on those measures only: it is refused as driving or placed as a reference.
 
 Offsets of smooth ellipses, conics and splines follow their source after dimension changes,
 dragging and reopening a design. Their stored cubic spline has a whole-span normal-distance
@@ -513,6 +611,35 @@ keeps the alignment: the new point gets a Horizontal or Vertical constraint with
 point it lined up with, in the shape's undo step, unless the sketch already sets it. With the
 preference off, drawing lines up only with the previous point, one axis at a time.
 
+### Move and copy about world axes
+
+Open **Move/Copy Sketch Entities** (M) and select the curves or points to move. Enable
+the **3D manipulator** to use world X, Y and Z. Drag an arrow to move along its axis or
+a ring to rotate about it. The dialog accepts distances and angles for each axis.
+Enable **Create Copy** to move a copy and retain the source geometry.
+
+Enable **Move anchor** to change where the arrows and rings sit without moving the
+selected geometry or changing its preview. Place the anchor on a line with a click,
+drag it along an axis, or enter its coordinates. With sketch **Snap** on, it can snap
+to line ends, midpoints and grid spacing along a line. Turn **Move anchor** off to move
+or rotate the geometry about the new anchor.
+
+Moving supported planar geometry out of its sketch plane turns it into 3D curves.
+Complete circles and arc segments keep their exact geometry. Planar constraints and
+filled profiles no longer apply to geometry that leaves the plane. A spatial copy
+keeps those constraints and profiles on the original. **Cancel** discards the preview.
+
+Scripts call `sketch.move` with `spatial.translate` and `spatial.center` in world
+millimetres and `spatial.rotation` in degrees about X, then Y, then Z. Use the
+`spatial` form on its own, without the sketch-relative `translate`, `z`, `angle`
+or `center` fields.
+
+```json
+{"command":"sketch.move","params":{"entities":["l1"],"copy":true,"spatial":{"translate":[0,0,10],"rotation":[0,45,0],"center":[0,0,0]}}}
+```
+
+### Drawing in 3D
+
 Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
 An [equation curve](equation-curves.md) takes a third rule, **z(t)**, there too.
 
@@ -525,10 +652,25 @@ tab draws the same curve when a click leaves the sketch plane. Pipe, Sweep and L
 kind of spline as a path or a rail.
 
 **3D Sketch**, in the menu of the Model tab's Sketch panel, starts such a sketch in one step: it
-asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. The sketch
-rests on the XY origin plane of the active component, so a click in empty space lands there. To
-leave that plane, snap to a vertex, edge or face of the model or to a point already drawn in 3D,
-or finish the line, click one of its points and drag the X, Y or Z arrow.
+asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. In that
+sketch **Line**, on the Sketch tab, in a menu or on its key, starts 3D Line again. The sketch
+rests on the XY origin plane of the active component. With a 3D tool, a click in empty space lands
+on the XY, YZ or ZX plane that faces the view, through the last point placed: turn the view to a
+side to draw on that side. The label beside the cursor names the plane. (A sketch on a plane you
+picked, with 3D Sketch turned on afterwards, keeps that plane for such clicks.) To land elsewhere,
+press Tab in 3D Line for another plane (see below), snap to a vertex, edge or face of the model or
+to a point already drawn in 3D, or finish the line, click one of its points and drag the X, Y or Z
+arrow.
+
+**3D Line** draws in a plane. A click that snaps to nothing lands on that plane, at any angle,
+as a line does in a flat sketch. In a sketch started with 3D Sketch it is the plane facing the
+view, as above, until you press Tab; on a plane you picked it starts parallel to that plane. It
+passes through the last point you clicked, or through the sketch origin before the first. Press Tab to
+step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
+turns into the next, and carry on. They are the active component's planes, so in a component you
+turned they turn with it. The status bar and a label beside the cursor name the plane.
+Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
+zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in
@@ -543,10 +685,17 @@ smooth curve that is tangent to both. Click near an end of the first curve, then
 the second; the curve the second click would make shows before you click. The ends can belong
 to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
 sketch. The result is a 3D control point spline of four control points, joined to both ends, so
-it follows an end that moves. It keeps the shape it was made with: after you change the direction
-of one of the curves or move an end the blend is joined to, delete the blend and make it again.
-Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
-`.start` or `.end`, such as `w1.end`.
+its ends go with the curves' ends, but its inner control points stay where they were made: after
+you move a joined end or change the direction of one of the curves, delete the blend and make it
+again, or make it from a script with `continuity`. Scripts call `sketch.blend_curve3d` with the
+two ends as `a` and `b`, each a curve's id and `.start` or `.end`, such as `w1.end`. With
+`continuity` set to `g1`, `g2`, `g3` or `g4` the blend follows its curves: when one of them moves
+or turns it is made again from them, as long as its ends stay on theirs, and its inner control
+points are theirs to set. A constraint on one of them, or on the blend as a curve (a tangency,
+say), takes the blend over for good: it keeps its shape from then on. Above `g1` it is one curve
+of degree 5, 7 or 9 that also matches each curve's curvature where it meets it (an arc's 1/R
+towards its centre), then the curvature's rate and the twist out of its plane (torsion), then one
+more derivative: for rails and boundary curves of smooth surfaces.
 
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.
@@ -585,6 +734,15 @@ constraint in one undo step. Both constraints can be selected and deleted indepe
 either keeps the point. After a fillet or chamfer, its Midpoint constraint refers to the original
 full side, retained as construction geometry, just like a manually constrained midpoint.
 
+Before starting a tool, select two to 200 points to align them together. To select a line's
+midpoint, hover over its middle until **MID** appears, then click. Shift-click to add more
+midpoints or ordinary points. Choose **Horizontal Constraint** or **Vertical Constraint** from
+the right-click menu. Every selected point shares the same height or the same x coordinate.
+For N independent points, each direction removes N−1 degrees of freedom in one undo step.
+Applying both directions places all the points together while keeping them distinct.
+Midpoints stay attached to their edges. A conflicting or refused redundant relation cancels
+the whole operation.
+
 **Horizontal** and **Vertical**, in the Constrain drop-down, take the same picks but always go the
 way they say, whichever way the line or the points run now; a line running the other way is turned
 keeping its length. While either is on, a thin dashed guide runs along its direction through the
@@ -597,7 +755,9 @@ Scripts use the same command, with a midpoint reference in the `points` array:
 {"command":"sketch.constraint.horizontal_vertical","params":{"points":[{"midpoint":"l1"},"c1.center"],"mode":"vertical"}}
 ```
 
-`mode` can be `horizontal` or `vertical`; omitting it chooses from the current positions.
+`points` accepts 2 to 200 distinct references. Each point after the first is aligned with the first.
+`mode` can be `horizontal` or `vertical`; omitting it chooses from the first two points' current
+positions and uses that direction for the whole list.
 
 The solver is SolidCraft's own (damped Gauss–Newton with degree-of-freedom analysis). Constraints:
 coincident, horizontal/vertical, parallel, perpendicular, tangent, equal, concentric, collinear,
@@ -681,7 +841,16 @@ the distance to the centre, click the centre point instead of the edge. In scrip
 
 A point and a circle or arc measure from the point to the circle's edge, along the radius
 through the point: 0 puts the point on the circle, and a point inside the circle measures how
-far within the edge it lies. Two circles or arcs measure between their edges, along the line
+far within the edge it lies. Click the side of the circle that faces away from the point to
+measure to that far edge instead. Where you place the dimension picks the direction, as for two
+points: above or below them, the horizontal distance; beside them, the vertical distance. A
+horizontal distance goes to the circle's leftmost or rightmost point, whichever side of the
+centre you clicked, and a vertical one to its lowest or highest. The same holds for a round
+edge of a body, such as a hole's rim, clicked straight in the view. In scripts, `far` lists the
+circles measured to their far edge:
+`{"command": "sketch.dimension", "params": {"entities": ["origin", "c1"], "far": ["c1"], "type": "horizontal"}}`.
+
+Two circles or arcs measure between their edges, along the line
 through their centres: the gap between them (0 when they touch), how far they overlap when they
 cross, or, when one lies inside the other, the narrowest gap between them (the thinnest part of
 the wall). For the distance between the centres, click the two centre points instead.
@@ -695,8 +864,8 @@ distinct straight lines. Two lines join their closest pair of endpoints; the fir
 picked line stays in place when the existing constraints allow it. Pick endpoints
 explicitly when you want to connect a different pair.
 
-Horizontal/Vertical also applies immediately to one selected line or two distinct selected
-points. Shift-click to add the second point before choosing the constraint.
+Horizontal/Vertical also applies immediately to one selected line or two or more distinct
+selected points. Shift-click to add the remaining points before choosing the constraint.
 
 For Parallel, Perpendicular, Equal, Tangent, Concentric and Collinear, select exactly two
 sketch curves (Shift-click to add the second) and choose the constraint to apply it immediately.
@@ -727,6 +896,14 @@ so the constraint to change or remove is easy to find. Constraints that are only
 by others, still holding) keep their usual look. Preferences › Sketch › **Conflicting geometry in
 the conflict colour** (on by default) turns this off: then only the glyphs and dimensions of the
 failing constraints are red, as in earlier versions.
+
+With **Constraints** visible and no tool or dialog open, the Sketch Palette offers
+**Select redundant constraints** when the solver finds individual geometric constraints
+implied by others. For example, two horizontal lines are already parallel. Select the
+redundant constraints to highlight their symbols, then press **Delete** to remove them
+or **Esc** to clear the selection. One undo restores the deleted constraints.
+The selection leaves out dimensions, constraints held by groups or owned by patterns,
+and shared midpoint symbols whose deletion could remove other constraints.
 
 ## Profiles
 

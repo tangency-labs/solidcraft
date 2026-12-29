@@ -1,0 +1,184 @@
+[
+  {
+    "call": {
+      "command": "sketch.constraint.horizontal_vertical",
+      "params": {
+        "points": [
+          {
+            "midpoint": {
+              "edge": [
+                "$V",
+                0,
+                0
+              ]
+            }
+          },
+          "l1.end"
+        ]
+      }
+    },
+    "field": ".points[]<AlignPoint>.midpoint.edge",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 3.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.constraint.horizontal_vertical): invalid parameters for `sketch.constraint.horizontal_vertical`: cannot project {\"edge\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "2 in",
+              "2 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.constraint.horizontal_vertical",
+      "params": {
+        "points": [
+          {
+            "vertex": [
+              "$V",
+              0,
+              0
+            ]
+          },
+          "l1.end"
+        ]
+      }
+    },
+    "field": ".points[]<AlignPoint>.vertex",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 3.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.constraint.horizontal_vertical): invalid parameters for `sketch.constraint.horizontal_vertical`: cannot project {\"vertex\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.cylinder",
+        "params": {
+          "base": [
+            "8 in",
+            0,
+            0
+          ],
+          "height": "4 in",
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "1 in",
+              "1 in"
+            ],
+            [
+              "2 in",
+              "2 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

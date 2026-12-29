@@ -2,8 +2,8 @@
 //! Captured ordinal/name and mesh face tag must match. Strict plane equality is
 //! conservative: rotated or imported roundoff may refuse instead of guessing.
 
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 
 use crate::{
     ProductScene,

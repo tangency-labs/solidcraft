@@ -189,6 +189,18 @@ pub struct PreviewResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Ask for the last failed run of the plugin whose run is under way (`plugin.last_failure`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LastFailureParams {}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LastFailureResult {
+    /// The calling plugin's last failed run, until a run of it succeeds; null when there is none
+    /// or when no plugin run is under way.
+    pub failure: Option<crate::plugin::run_failures::RunFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// List the installed, enabled plugins' entries as tools for agents (`plugin.tools`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -279,6 +291,10 @@ pub struct ExportedFile {
     /// The slot asks for the design's plugin data, which no export passes yet: a note saying so.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// exporter wrote from (#24613).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -468,7 +484,7 @@ pub enum GrantStatus {
     Changed,
     /// No plugin of this id is installed.
     NotInstalled,
-    /// The installed plugin could not be read (the caller's file scope, a damaged package).
+    /// The app could not read the installed plugin, for example because the package is damaged.
     Unreadable,
 }
 /// What the user approved for one plugin.

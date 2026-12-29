@@ -22,7 +22,7 @@ fn mcp_connect_serves_before_the_app_runs_and_reaches_it_once_it_does() {
     let addr = format!("127.0.0.1:{port}");
     let control_dir = std::env::temp_dir().join(format!("solidcraft-mcp-connect-{}-{port}", std::process::id()));
     std::fs::create_dir_all(&control_dir).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let mut child = crate::cli_support::command()
         .args(["mcp", "--connect", &addr, "--allow-any-path"])
         .env("SOLIDCRAFT_CONTROL_DIR", &control_dir)
         .env_remove("SOLIDCRAFT_CONTROL_TOKEN")
@@ -93,7 +93,7 @@ fn mcp_connect_serves_before_the_app_runs_and_reaches_it_once_it_does() {
 #[test]
 fn mcp_connect_without_a_port_is_refused_at_start() {
     for addr in ["localhost", "127.0.0.1:0"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(["mcp", "--connect", addr]).stdin(Stdio::null()).output().unwrap();
+        let output = crate::cli_support::command().args(["mcp", "--connect", addr]).stdin(Stdio::null()).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{addr}: {stderr}");
         assert!(stderr.contains("HOST:PORT"), "{addr}: {stderr}");
@@ -137,7 +137,7 @@ fn mcp_without_arguments_finds_the_running_app() {
             lines.read_line(&mut line).unwrap();
         }
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let mut child = crate::cli_support::command()
         .args(["mcp", "--allow-any-path"])
         .env("SOLIDCRAFT_CONTROL_DIR", &control_dir)
         .env_remove("SOLIDCRAFT_CONTROL_TOKEN")
@@ -163,7 +163,7 @@ fn mcp_without_arguments_finds_the_running_app() {
     let dead = closed.local_addr().unwrap().port();
     drop(closed);
     std::fs::write(control_dir.join("current.port"), format!("{dead}\n")).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    let out = crate::cli_support::command()
         .args(["mcp", "--allow-any-path"])
         .env("SOLIDCRAFT_CONTROL_DIR", &control_dir)
         .stdin(Stdio::null())
@@ -177,7 +177,6 @@ fn mcp_without_arguments_finds_the_running_app() {
 mod setup {
     use serde_json::{Value, json};
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     fn home(name: &str) -> PathBuf {
         let h = std::env::temp_dir().join(format!("solidcraft-mcp-setup-{name}-{}", std::process::id()));
@@ -187,7 +186,7 @@ mod setup {
     }
 
     fn run(home: &Path, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        crate::cli_support::command()
             .args(["mcp", "setup"])
             .args(args)
             .env_clear()
@@ -319,7 +318,7 @@ mod scratch_cleanup {
     fn command(case: &str) -> (PathBuf, Command) {
         let dir = std::env::temp_dir().join(format!("solidcraft-mcp-lifecycle-{case}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"));
+        let mut command = crate::cli_support::command();
         command
             .args(["mcp", "--headless"])
             .env("TMPDIR", &dir)
@@ -394,6 +393,45 @@ mod scratch_cleanup {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(std::fs::read_to_string(saved).unwrap(), "saved output");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A client on Windows stops its server by terminating it, so the server's own shutdown never
+    /// runs: Windows removes the empty scratch folder as the process ends, where each such run
+    /// used to leave one in the temporary folder. A file left in the folder keeps it.
+    #[cfg(windows)]
+    #[test]
+    fn a_terminated_server_leaves_no_empty_scratch_folder() {
+        for keep in [false, true] {
+            let (dir, mut command) = command(if keep { "terminated-nonempty" } else { "terminated" });
+            let mut child = command.spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            writeln!(input, "{}", initialize()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
+            let scratch = scratch_folders(&dir);
+            assert_eq!(scratch.len(), 1, "the server made its scratch folder: {reply}");
+            let saved = scratch[0].join("keep.txt");
+            if keep {
+                std::fs::write(&saved, "saved output").unwrap();
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            drop(input);
+            if keep {
+                assert_eq!(std::fs::read_to_string(&saved).unwrap(), "saved output");
+            } else {
+                // Another program looking at the folder (a virus scanner) as the server ends
+                // keeps it listed until it lets go: a short while, not for good.
+                for _ in 0..100 {
+                    if scratch_folders(&dir).is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                assert!(scratch_folders(&dir).is_empty(), "a terminated server left {:?}", scratch_folders(&dir));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

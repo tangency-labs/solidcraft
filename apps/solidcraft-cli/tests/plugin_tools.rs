@@ -3,7 +3,7 @@
 //! opens into the design.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
@@ -68,7 +68,7 @@ fn package(root: &Path, manifest: &Value, component: &[u8], tests: &[(&str, Valu
     dir.to_string_lossy().into_owned()
 }
 fn cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(args).output().unwrap()
+    crate::cli_support::command().args(args).output().unwrap()
 }
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
@@ -174,7 +174,7 @@ fn test_runs_the_packages_cases_on_the_real_host() {
     let path = package(&scratch.0, &command_manifest(), &command_component("call $box"), &[("one-box", one_box.clone())]);
     let out = scratch.0.join("out");
     let output = cli(&["plugin", "test", &path, "--json", "--out", &out.to_string_lossy()]);
-    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     assert_eq!(report["cases"][0]["name"], "one-box");
@@ -236,11 +236,12 @@ fn a_json_design_a_case_runs_on_is_not_read_as_a_case() {
     let scratch = Scratch::new();
     let on_plate = json!({"entry":"make","design":"plate.json","expect":{"model":{"body_count":2,"total":{"volume_mm3":1024}}}});
     let path = package(&scratch.0, &command_manifest(), &command_component("call $box"), &[("on-plate", on_plate)]);
-    let mut made = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Plate"));
+    let mut made = crate::cli_support::session_new(solidcraft_engine::doc::Document::new("Plate"));
     made.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
     std::fs::write(Path::new(&path).join("tests/plate.json"), serde_json::to_vec(&*made.doc).unwrap()).unwrap();
     let output = cli(&["plugin", "test", &path, "--json"]);
-    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+    // How it exited, code or signal (#26983): it has failed now and then with a passing report.
+    assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
     assert_eq!(report["cases"][0]["name"], "on-plate", "{report}");
@@ -281,12 +282,9 @@ fn test_user_settings_are_isolated_from_the_user_and_other_cases() {
         for code in [write.to_string(), format!("{read_empty} {write}")] {
             let module = Path::new(&path).join(manifest["runtime"]["module"].as_str().unwrap());
             std::fs::write(module, wat::parse_str(fixture.replace("__CODE__", &code)).unwrap()).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
-                .args(["plugin", "test", &path, "--json"])
-                .env("SOLIDCRAFT_SETTINGS_DIR", &settings)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+            let output =
+                crate::cli_support::command().args(["plugin", "test", &path, "--json"]).env("SOLIDCRAFT_SETTINGS_DIR", &settings).output().unwrap();
+            assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
             let report: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!((report["passed"].as_u64(), report["failed"].as_u64()), (Some(2), Some(0)), "{report}");
             assert_eq!(std::fs::read(&record).unwrap(), saved);
@@ -308,7 +306,7 @@ fn an_exporter_without_folder_grants_runs_default_and_explicit_cases() {
             std::fs::write(Path::new(&path).join("tests/write.json"), case.to_string()).unwrap();
         }
         let output = cli(&["plugin", "test", &path, "--json"]);
-        assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+        assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!((report["passed"].as_u64(), report["failed"].as_u64(), report["skipped"].as_u64()), (Some(1), Some(0), Some(0)), "{report}");
         assert_eq!(report["cases"][0]["name"], name);
@@ -327,7 +325,7 @@ fn an_importers_cases_open_their_files_and_check_the_loss_report() {
     let cases = [("open", open), ("traps", traps), ("refuses", refuses)];
     let path = package(&scratch.0, &importer_manifest(), &wat::parse_str(fixture("importer")).unwrap(), &cases);
     // The fixture copies the file into the design: give it a design's bytes. A file starting with T traps.
-    let mut made = solidcraft_engine::Session::new(solidcraft_engine::doc::Document::new("Bracket"));
+    let mut made = crate::cli_support::session_new(solidcraft_engine::doc::Document::new("Bracket"));
     made.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
     std::fs::write(Path::new(&path).join("tests/bracket.smp"), solidcraft_engine::io::write_design(&made.doc).unwrap()).unwrap();
     std::fs::write(Path::new(&path).join("tests/trap.smp"), b"T").unwrap();
@@ -454,4 +452,127 @@ fn precompile_refuses_unknown_plugin() {
     let output = cli(&["plugin", "precompile", "missing-precompile-plugin"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("plugin"));
+}
+
+#[test]
+fn plugin_test_delivers_ui_event_in_the_same_shape_as_the_app() {
+    let scratch = Scratch::new();
+    let (package_name, version) = API.split_once('@').unwrap();
+    let box_args = r#"{"length":2,"width":3,"height":4}"#;
+    // Echo the entry's `params` JSON back as the ok result so the test verifies the exact
+    // `UiValue`-tagged event shape the guest receives when `params` is omitted.
+    let source = include_str!("../../../crates/craft-plugin-wasm/src/ui_fixture.wat")
+        .replace("\r\n", "\n")
+        .replace("__PACKAGE__", package_name)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "solid.box")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", &box_args.replace('"', "\\\""))
+        .replace("__ARGS_LEN__", &box_args.len().to_string())
+        .replace(
+            "      i32.const 0\n    )",
+            "      i32.const 0 i32.const 0 i32.store\n      i32.const 4 local.get 2 i32.store\n      i32.const 8 local.get 3 i32.store\n      i32.const 0\n    )",
+        );
+    let component = wat::parse_str(source).unwrap();
+    let manifest = json!({
+        "id": "panelbox",
+        "name": "Panel Box",
+        "version": "1.0.0",
+        "capabilities": ["commands@0.1", "ui@0.1"],
+        "runtime": {
+            "module": "panelbox.wasm",
+            "entries": [{
+                "name": "make",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "panel": {"type": "string"},
+                        "event": {"type": "string"},
+                        "path": {"type": "string"},
+                        "row": {"type": ["string", "null"]},
+                        "value": {}
+                    }
+                }
+            }],
+            "commands": ["solid.box"],
+            "limits": {"fuel": 100000, "memory_mib": 1, "deadline_ms": 5000},
+            "ui": {
+                "ui_version": 1,
+                "panels": [{
+                    "id": "jobs",
+                    "title": "Jobs",
+                    "zones": ["bottom"],
+                    "layout": {
+                        "root": 0,
+                        "nodes": [{
+                            "widget": {
+                                "table": {
+                                    "bind": "/jobs",
+                                    "row_id": "id",
+                                    "columns": [{"key": "state", "label": "state", "unit": null}],
+                                    "select": "single",
+                                    "on_select": "make",
+                                    "on_edit": "make"
+                                }
+                            }
+                        }]
+                    }
+                }],
+                "workspaces": []
+            }
+        }
+    });
+    let number_event = json!({"panel": "jobs", "event": "edit", "path": "/jobs", "row": "op1", "value": {"number": 6.0}});
+    let geom_event = json!({"panel": "jobs", "event": "select", "path": "/jobs", "row": "op1", "value": {"geometry-ref": "Face1"}});
+    let none_event = json!({"panel": "jobs", "event": "edit", "path": "/jobs", "row": "op1", "value": "none"});
+    let path = package(
+        &scratch.0,
+        &manifest,
+        &component,
+        &[
+            (
+                "number_value",
+                json!({"entry": "make", "ui_event": number_event, "expect": {"reply": {"result": number_event}, "model": {"body_count": 1}}}),
+            ),
+            (
+                "geometry_ref",
+                json!({"entry": "make", "ui_event": geom_event, "expect": {"reply": {"result": geom_event}, "model": {"body_count": 1}}}),
+            ),
+            ("none_value", json!({"entry": "make", "ui_event": none_event, "expect": {"reply": {"result": none_event}, "model": {"body_count": 1}}})),
+            // Plain untagged scalars (the old mismatch in #26375 item 4) are refused by the real host.
+            (
+                "plain_value_refused",
+                json!({"entry": "make", "ui_event": {"panel": "jobs", "event": "edit", "path": "/jobs", "row": "op1", "value": 6.0}, "expect": {"error": "invalid_input"}}),
+            ),
+            (
+                "unknown_panel_refused",
+                json!({
+                    "entry": "make",
+                    "ui_event": {"panel": "other", "event": "edit", "path": "/jobs", "row": "op1", "value": null},
+                    "expect": {"error": "any", "message": "unknown panel event target"}
+                }),
+            ),
+        ],
+    );
+    let output = cli(&["plugin", "test", &path, "--json"]);
+    assert!(output.status.success(), "{}\n{}", text(&output.stdout), text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["passed"], 5, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+
+    // Importers reject `ui_event` plainly.
+    let imp_dir = package(
+        &scratch.0,
+        &importer_manifest(),
+        &wat::parse_str(fixture("importer")).unwrap(),
+        &[(
+            "bad_ui_event",
+            json!({"entry": "convert", "file": "part.smp", "ui_event": {"panel": "jobs", "event": "edit", "path": "/jobs", "row": null, "value": null}}),
+        )],
+    );
+    std::fs::write(Path::new(&imp_dir).join("tests/part.smp"), b"{}").unwrap();
+    let imp_out = cli(&["plugin", "test", &imp_dir, "--json"]);
+    assert!(!imp_out.status.success());
+    let imp_report: Value = serde_json::from_slice(&imp_out.stdout).unwrap();
+    assert!(imp_report["cases"][0]["message"].as_str().unwrap_or_default().contains("no panel UI"), "{imp_report}");
 }

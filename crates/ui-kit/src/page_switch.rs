@@ -37,6 +37,18 @@ impl<'a> PageSwitch<'a> {
         *selected = index;
         ui.push_id(self.id, |ui| super::segmented(ui, selected, self.labels, self.segments)).inner || before != *selected
     }
+
+    pub(crate) fn show_controls(self, ui: &mut Ui, selected: &mut usize, mut observe: impl FnMut(&egui::Response)) -> bool {
+        let scope = ui.make_persistent_id(self.id);
+        let count = self.labels.len();
+        let changed = self.show(ui, selected);
+        for index in 0..count {
+            if let Some(r) = ui.ctx().read_response(scope.with(("segment", index))) {
+                observe(&r);
+            }
+        }
+        changed
+    }
 }
 
 pub(super) fn selected_index(index: usize, count: usize) -> Option<usize> {

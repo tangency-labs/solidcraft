@@ -14,8 +14,8 @@ const GAP: f64 = 3.5;
 pub(crate) struct Curves(Vec<Vec<[f64; 2]>>);
 
 impl Curves {
-    pub(crate) fn new(polylines: impl IntoIterator<Item = Vec<Pos2>>) -> Self {
-        Self(polylines.into_iter().map(|line| line.into_iter().map(to_point).collect()).collect())
+    pub(crate) fn new(polylines: &[Vec<Pos2>]) -> Self {
+        Self(polylines.iter().map(|line| line.iter().copied().map(to_point).collect()).collect())
     }
 
     /// `line` split into the runs that keep clear of every curve.

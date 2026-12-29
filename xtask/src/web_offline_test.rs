@@ -43,6 +43,11 @@
 //! 20. a sign-in in front of the app (everything redirects to another origin) while v6 is kept:
 //!     the launch shows the sign-in page, not the kept v6.
 //!
+//! Last, the page's own loading screen, with a wasm whose download breaks off halfway: twice, and
+//! the page puts the file together from the next download; every time, and it says so and offers
+//! **Try again**, which starts it once the network is back; and once with the file then gone from the
+//! server, and it says that instead.
+//!
 //! The site is a small stand-in app (default) or a real web build (`--site dist/web`, after
 //! `trunk build --release`); a real build must hold the `sw.js` and `build.json` the generator
 //! writes for its files. Each build then gets its own `sw.js` and `build.json` from
@@ -126,7 +131,7 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     println!("web-api-test: {result}");
-    let form_check = cdp.eval(FORM_CHECK_TEST)?;
+    let form_check = cdp.eval(&format!("{FORM_CHECK_TEST}({PULLED_BOX}, false)"))?;
     println!("web-api-test: {form_check}");
     let keys = cdp.eval(KEYS_TEST)?;
     println!("web-api-test: {keys}");
@@ -144,6 +149,10 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn startup_failure(loading_text: Option<&str>) -> Option<String> {
+    loading_text.filter(|text| text.contains("failed to start")).map(|text| format!("web-api-test smoke: startup: {text}"))
+}
+
 /// One launch, a synthetic saved design opened through the real UI thread, and three
 /// token-correlated frames after camera changes. The full API and offline tests remain separate.
 fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> {
@@ -153,7 +162,7 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
     cdp.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false}))?;
     cdp.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}")}))?;
     loop {
-        let state = match cdp.eval("({error: window.smokeError, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
+        let state = match cdp.eval("({error: window.smokeError, loadingText: document.getElementById('solidcraft_loading')?.textContent, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
             Ok(state) => state,
             // Navigation can replace about:blank's execution context during the first poll.
             Err(e) if e.contains("Execution context was destroyed") || e.contains("Cannot find context") => Value::Null,
@@ -161,6 +170,9 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
         };
         if let Some(error) = state["error"].as_str() {
             return Err(format!("web-api-test smoke: startup: {error}"));
+        }
+        if let Some(error) = startup_failure(state["loadingText"].as_str()) {
+            return Err(error);
         }
         if state["ready"] == true {
             break;
@@ -209,7 +221,8 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
         }
         previous_image = image;
     }
-    println!("web-api-test smoke: three token-correlated model frames; passed in {:.1}s", started.elapsed().as_secs_f64());
+    let form = cdp.eval(&format!("window.smokeRun(() => {FORM_CHECK_TEST}({PULLED_BOX}, true))"))?;
+    println!("web-api-test smoke: three token-correlated model frames; {form}; passed in {:.1}s", started.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -403,7 +416,8 @@ const DRAWING_TEST: &str = r#"(async (plate, kept) => {
     }
     const read = [];
     for (const dimension of dimensions) read.push((await run('drawing.dimension.inspect', {dimension})).text);
-    check(same(read, ['100.00', '80.00', 'Ø10.00']), 'the dimensions read ' + JSON.stringify(read));
+    // The numbers, and that the last is a diameter: which character stands for one is not this test's business.
+    check(same(read.map(text => text.replace('Ø', '⌀')), ['100.00', '80.00', '⌀10.00']), 'the dimensions read ' + JSON.stringify(read));
     // The text each dimension's group sets in the scene every export writes. Groups name their
     // objects by number, past what a JavaScript number holds exactly, so they are matched as a set.
     const groups = (await run('drawing.scene', {sheet: 'Sheet 1'})).scene.groups.filter(g => g.kind === 'dimension');
@@ -506,10 +520,17 @@ fn mouse_test(cdp: &mut Cdp) -> Result<String, String> {
     Ok("chords, a drag let go outside, a lost release and blur leave none held; focus moving inside the page lets go of none".into())
 }
 
-// Drive the normal Form panel and hold one *real worker reply* to make
-// supersession deterministic without depending on the time spent fitting.
-const FORM_CHECK_TEST: &str = r#"(async () => {
+const PULLED_BOX: &str = include_str!("../../examples/acceptance/forms_pulled_box.json");
+// Drive the normal Form panel. The full suite also holds a real worker reply
+// to make supersession deterministic without depending on the time spent fitting.
+const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
     const app = window.solidcraft;
+    // In place of the design shown, by its id: the linked part of the test before is still open in
+    // another tab, so a `file.new` that names no design is not run over unsaved changes.
+    const newDesign = async () => {
+        const {document_id} = await app.request('document.revision');
+        await app.request('engine.execute', {command: 'file.new', document: document_id});
+    };
     const Worker = window.Worker;
     let hold = false;
     let withheld;
@@ -540,19 +561,62 @@ const FORM_CHECK_TEST: &str = r#"(async () => {
         await app.execute('form.prototype.create', {primitive:'face', segments:[1,1,1], levels:0});
         await app.execute('form.prototype.refine', {faces:[0], counts:[2,2]});
     };
+    // Check is on the FORM tab (the shared environment card has no Check button of its own).
     const openCheck = async () => {
+        const button = 'button:form.prototype.validate';
         const handles = await wait(
-            () => app.request('ui.handles', {prefix:'forms_check_cad'}),
-            values => values.some(h => h.name === 'forms_check_cad'),
+            () => app.request('ui.handles', {prefix:button}),
+            values => values.some(h => h.name === button),
             'Form CAD check button did not appear',
         );
-        const {x, y} = handles.find(h => h.name === 'forms_check_cad');
+        const {x, y} = handles.find(h => h.name === button);
         await app.request('ui.click', {x, y});
     };
     const current = () => wait(inspect, value => !value.pending && (value.report || value.error), 'Form CAD check did not settle');
+    const roundTrip = async () => {
+        const check = (ok, message) => { if (!ok) throw new Error('saved Form: ' + message); };
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const body = result => {
+            check(result.bodies.length === 1, 'expected one measured body');
+            const b = result.bodies[0];
+            check(b.closed === true && Number.isFinite(b.volume_mm3) && b.volume_mm3 > 0, 'body must enclose positive volume');
+            return b;
+        };
+        const [created, pulled, committed, measured] = await app.request('engine.script', recipe);
+        check(created.points.length === 8 && same(created.points[0], [-4,-4,4]), 'unexpected box before pulling');
+        check(same(pulled.points[0], [-4,-4,5]) && same(pulled.points.slice(1), created.points.slice(1)), 'the pull must move only vertex zero');
+        check(pulled.faces.length === 6 && pulled.faces.every(face => face.length === 4) && same(pulled.faces, created.faces), 'expected six intact quad faces');
+        check(Number.isSafeInteger(committed.feature), 'commit did not return a feature identity');
+        const before = body(measured);
+        const kept = await app.request('document.export');
+        check((await app.request('document.saved', {revision:kept.revision})).dirty === false, 'exported revision was not acknowledged');
+        await newDesign();
+        check((await app.inspect()).bodies.length === 0, 'new document must be empty');
+        check((await app.request('document.import', {text:kept.text})).errors === 0, 'reopened document has feature errors');
+        const reopened = await app.inspect();
+        check(reopened.bodies.length === 1 && reopened.bodies[0].feature === committed.feature, 'body lost its originating Form');
+        const after = body(await app.execute('inspect.measure'));
+        check(after.name === before.name && after.faces === before.faces && after.edges === before.edges && after.vertices === before.vertices,
+            'reopened body name or topology changed');
+        check(Math.abs(after.volume_mm3 - before.volume_mm3) <= 1e-9 * before.volume_mm3, 'reopened body volume changed');
+        await app.execute('form.edit', {feature:committed.feature});
+        const editable = await app.execute('form.prototype.inspect');
+        check(editable.editing_feature === committed.feature && same(editable.points, pulled.points) && same(editable.faces, pulled.faces),
+            'reopened cage lost the authored pull or its topology');
+        const replies = completed;
+        await openCheck();
+        const checked = await current();
+        check(completed === replies + 1 && !checked.error && checked.report?.stage === 'complete'
+            && checked.report.shape === 'solid' && checked.report.conversion.status === 'passed',
+            'worker did not certify the reopened solid: ' + JSON.stringify(checked));
+    };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false, forms_cad_tolerance:0.05});
-        await app.execute('file.new');
+        await app.request('ui.prefs', {forms_cad_tolerance:0.05});
+        await newDesign();
+        await roundTrip();
+        if (roundTripOnly) return 'sculpted box cage and measured solid survived save/reopen and a real worker CAD check';
+        await newDesign();
+        completed = 0;
         await create();
         const source = JSON.stringify(await app.execute('form.prototype.inspect'));
         const canonical = await app.execute('form.prototype.validate', {tolerance:0.05});
@@ -568,7 +632,7 @@ const FORM_CHECK_TEST: &str = r#"(async () => {
         await openCheck();
         await wait(async () => { await inspect(); return withheld; }, Boolean, 'expected a withheld worker reply');
         if (!(await inspect()).pending) throw new Error('withheld check is not pending');
-        await app.execute('file.new');
+        await newDesign();
         await create(); // same parameters, new document and draft identities
         await inspect();
         hold = false;
@@ -580,12 +644,12 @@ const FORM_CHECK_TEST: &str = r#"(async () => {
         await openCheck();
         const replacement = await current();
         if (replacement.error || completed !== 3 || !replacement.report) throw new Error('replacement check did not acquire the drained worker');
-        return 'Refined Form CAD worker result, read-only source and stale-reply drain passed';
+        return 'Sculpted Form save/reopen, refined Form CAD worker result, read-only source and stale-reply drain passed';
     } finally {
         window.Worker = Worker;
-        await app.execute('file.new');
+        await newDesign();
     }
-})()"#;
+})"#;
 
 /// Hold the worker's message after it computes the real Boolean. The page must still answer
 /// inspect while the preview waits, then display the result without committing the Form.
@@ -612,7 +676,6 @@ const FORM_PREVIEW_TEST: &str = r#"(async () => {
         throw new Error(label);
     };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false});
         await app.execute('file.new');
         await app.execute('solid.box', {corner:[-0.5,-0.5,-0.5], length:1, width:1, height:1, body_name:'Base'});
         await app.execute('form.prototype.create', {size:8, segments:[1,1,1], levels:2});
@@ -761,6 +824,10 @@ const API_TEST: &str = r#"(async () => {
     }
     // A design saved where the browser keeps nothing is refused (#18522); browser storage keeps it.
     await rejects(() => app.execute('file.save', {path: '/upload/linked-part.sc'}), 'cannot keep a design at that path');
+    // No command writes over the files the app keeps for itself in browser storage (#35267).
+    for (const name of ['recovery.sc', 'recovery.json', 'keep-p1-a1.sc']) {
+        await rejects(() => app.execute('parameters.export', {path: '/opfs/' + name, format: 'json'}), 'keeps for its own files');
+    }
     // Browser files exist only in the VFS: native filesystem metadata cannot find them.
     await app.execute('file.save', {path: '/opfs/linked-part.sc'});
     await app.execute('file.new');
@@ -877,8 +944,8 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
                 let html = std::fs::read_to_string(&index).map_err(|e| format!("{}: {e}", index.display()))?;
                 std::fs::write(&index, mark(&html, build)?).map_err(|e| format!("{}: {e}", index.display()))?;
             }
-            // The wasm ran: the loading message is gone (started) or says why it couldn't start.
-            "(() => { const el = document.getElementById('solidcraft_loading'); return !el || !el.innerText.startsWith('Loading'); })()"
+            // The wasm ran: the loading screen is gone (started) or says why it couldn't start.
+            "(() => { const el = document.getElementById('solidcraft_loading'); return !el || el.innerText.includes('failed to start'); })()"
         }
         None => {
             let registration = registration_script(root)?;
@@ -1187,6 +1254,45 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
     let t = launch(&mut cdp, "dev")?;
     wait_for(&mut cdp, &state_js, "no worker", |s| s["controlled"] == false && s["registered"] == 0)?;
     step("development build: starts from the network", t);
+
+    let broken = work.0.join("broken");
+    loading_page(root, &broken)?;
+    server.set(Mode::Breaks(broken.clone(), Arc::new(AtomicUsize::new(2))));
+    let t = Instant::now();
+    cdp.call("Page.navigate", json!({ "url": format!("http://127.0.0.1:{}{PREFIX}?broken=2", server.port) }))?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen says that it tries again", |s| {
+        s["search"] == "?broken=2" && s["text"].as_str().is_some_and(|text| text.contains("Trying again"))
+    })?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "the wasm is whole after two broken downloads", |s| s["search"] == "?broken=2" && s["whole"] == true)?;
+    step("the wasm's download breaks off twice: the page asks again and has the whole file", t.elapsed());
+
+    server.set(Mode::Breaks(broken.clone(), Arc::new(AtomicUsize::new(usize::MAX))));
+    let t = Instant::now();
+    cdp.call("Page.navigate", json!({ "url": format!("http://127.0.0.1:{}{PREFIX}?broken=all", server.port) }))?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen gives up and offers Try again", |s| {
+        s["search"] == "?broken=all"
+            && s["retry"] == true
+            && s["text"].as_str().is_some_and(|text| text.contains("failed to start: the download broke off"))
+    })?;
+    server.set(Mode::Serve(broken.clone()));
+    cdp.eval("document.getElementById('solidcraft_retry').click()")?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "Try again starts it", |s| s["whole"] == true && s["retry"] == false)?;
+    step("it breaks off every time: the page says so, and Try again starts it", t.elapsed());
+
+    let gone = work.0.join("gone");
+    loading_page(root, &gone)?;
+    std::fs::remove_file(gone.join(BREAKING_WASM)).map_err(|e| format!("{BREAKING_WASM}: {e}"))?;
+    server.set(Mode::Breaks(broken, Arc::new(AtomicUsize::new(usize::MAX))));
+    let t = Instant::now();
+    cdp.call("Page.navigate", json!({ "url": format!("http://127.0.0.1:{}{PREFIX}?broken=gone", server.port) }))?;
+    wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen says that it tries again", |s| {
+        s["search"] == "?broken=gone" && s["text"].as_str().is_some_and(|text| text.contains("Trying again"))
+    })?;
+    server.set(Mode::Serve(gone));
+    wait_for(&mut cdp, LOADING_STATE_JS, "the loading screen says what the server answered", |s| {
+        s["search"] == "?broken=gone" && s["retry"] == true && s["text"].as_str().is_some_and(|text| text.contains("the server answered 404"))
+    })?;
+    step("it breaks off and is then gone from the server: the page says what the server answered", t.elapsed());
     println!("web-offline-test: passed");
     Ok(())
 }
@@ -1219,6 +1325,42 @@ const STATE_JS: &str = "(async () => {
     settled: await navigator.serviceWorker.getRegistration(scope).then((r) => Boolean(r && r.active && r.active.state === 'activated'
       && !r.installing && !r.waiting && navigator.serviceWorker.controller && navigator.serviceWorker.controller.state === 'activated')) };
 })()";
+
+/// What the page of [`loading_page`] shows, and whether it has the whole wasm (null until then).
+const LOADING_STATE_JS: &str = "({ search: location.search, whole: window.wholeWasm ?? null,
+    text: document.getElementById('solidcraft_progress_text').textContent, retry: !document.getElementById('solidcraft_retry').hidden })";
+
+/// The wasm of [`loading_page`]: named `app-` so that the browser keeps no copy of it (see `answer`),
+/// and every launch downloads it.
+const BREAKING_WASM: &str = "app-0123456789abcdef_bg.wasm";
+
+/// A page with the loading screen and scripts of the web app's own index.html, whose wasm is long
+/// enough to break off in the middle: an empty module with a custom section of known bytes.
+fn loading_page(root: &Path, dir: &Path) -> Result<(), String> {
+    const LENGTH: usize = 400_000;
+    let path = root.join("apps/solidcraft-web/index.html");
+    let html = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let screen = html.split_once("<div id=\"solidcraft_loading\">").and_then(|(_, rest)| rest.split_once("</body>"));
+    let (screen, _) = screen.ok_or("apps/solidcraft-web/index.html has no loading screen")?;
+    let app = format!(
+        "<script type=\"module\">
+          const bytes = new Uint8Array(await (await fetch('{BREAKING_WASM}')).arrayBuffer());
+          await WebAssembly.instantiate(bytes);
+          window.wholeWasm = bytes.length === {} && bytes.subarray(15).every((b, i) => b === i % 251);
+        </script>",
+        LENGTH + 15
+    );
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let page = format!("<!DOCTYPE html>\n<html lang=\"en\">\n<body>\n<div id=\"solidcraft_loading\">{screen}{app}\n</body>\n</html>\n");
+    std::fs::write(dir.join("index.html"), page).map_err(|e| format!("index.html: {e}"))?;
+    // The section's length counts its two bytes of name; in LEB128, padded to four bytes.
+    let length = LENGTH + 2;
+    let mut wasm = b"\0asm\x01\0\0\0\0".to_vec();
+    wasm.extend((0..4).map(|i| ((length >> (7 * i)) & 0x7f) as u8 | if i < 3 { 0x80 } else { 0 }));
+    wasm.extend([1, b'x']);
+    wasm.extend((0..LENGTH).map(|i| (i % 251) as u8));
+    std::fs::write(dir.join(BREAKING_WASM), wasm).map_err(|e| format!("{BREAKING_WASM}: {e}"))
+}
 
 /// How many files of `build` `next` changes: has with other bytes, or doesn't have.
 fn changed_by(build: &Path, next: &Path) -> Result<usize, String> {
@@ -1400,6 +1542,8 @@ enum Mode {
     SlowFiles(PathBuf, PathBuf),
     /// Like SlowFiles, but `index.html` fails at once (and isn't counted as asked for).
     FailFast(PathBuf),
+    /// Online, serving this build, but the connection drops halfway through a wasm this many times.
+    Breaks(PathBuf, Arc<AtomicUsize>),
     /// A sign-in in front of the app (an expired session): every request is redirected to
     /// SIGN_IN on another origin.
     SignIn,
@@ -1557,8 +1701,13 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     // connections ahead of use.
     let mode = if other { Mode::Serve(elsewhere.to_path_buf()) } else { shared.lock().map(|m| m.clone()).unwrap_or(Mode::Refuse) };
     let small = file.is_some_and(|f| ["build.json", "sw.js"].contains(&f));
+    let mut breaks = false;
     let (dir, flaky, slow_check) = match mode {
         Mode::Serve(dir) => (dir, false, false),
+        Mode::Breaks(dir, left) => {
+            breaks = file.is_some_and(|f| f.ends_with(".wasm")) && left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok();
+            (dir, false, false)
+        }
         Mode::Flaky(dir) => (dir, true, false),
         Mode::SlowCheck(dir) => (dir, false, true),
         Mode::SlowFiles(dir, next) => {
@@ -1632,7 +1781,8 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
     };
     let head =
         format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nConnection: close\r\n\r\n", body.len());
-    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(&body));
+    let sent = if breaks { body.get(..body.len() / 2).unwrap_or_default() } else { &body };
+    let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(sent));
 }
 
 // ---- Headless Chrome ----------------------------------------------------------------------------
@@ -1874,6 +2024,15 @@ impl Cdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_failure_reports_the_loading_error() {
+        let text = "SolidCraft failed to start: failed to create wgpu surface: webgl2 not available. A browser with WebGPU or WebGL2 is required.";
+        assert_eq!(startup_failure(Some(text)), Some(format!("web-api-test smoke: startup: {text}")));
+        assert_eq!(startup_failure(Some("Loading 23.4 / 61.2 MB (38%)")), None);
+        assert_eq!(startup_failure(Some("Starting…")), None);
+        assert_eq!(startup_failure(None), None);
+    }
 
     #[test]
     fn the_registration_comes_from_the_web_apps_page() {

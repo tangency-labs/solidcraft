@@ -2,12 +2,16 @@
 //!
 //! Rust workspace tooling. External tools (`cargo`, and Python 3.11+ for the
 //! original icon collection) are invoked through `std::process::Command`.
+// Build tooling: its maths never reaches a design, so the platform's libm is fine here (the
+// workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 mod app_geometry;
 mod app_icons;
 mod assets;
 mod book;
 mod ci;
+mod document_icons;
 mod drawing_corpus;
 mod drawing_standards;
 mod external_corpus;
@@ -16,20 +20,27 @@ mod features;
 mod i18n;
 mod icons;
 mod kernel_cases;
+mod kernel_compare;
 mod kernel_corpus;
 mod kernel_coupling;
 mod kernel_ladder;
+mod kernel_modules;
+mod kernel_perf;
+mod kernel_stub;
 mod known_failing;
 mod layers;
 mod licences;
 mod lists;
+mod maths_copies;
 mod mesh_decisions;
+mod naming_corpus;
 mod package_includes;
 mod parallel;
 mod params;
 mod pending;
 mod plugin_examples;
 mod python;
+mod raw_files;
 mod render_assets;
 mod rustfmt;
 mod shared;
@@ -40,6 +51,7 @@ mod test;
 mod test_nextest;
 mod typescript;
 mod ui_containers;
+mod ui_modules;
 mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
@@ -54,6 +66,7 @@ usage: cargo xtask <command>
 
 commands:
   ui-containers   enforce the universal container for all UI hosts and the kit's tooltips
+  ui-modules      check toolkit-free modules and the shrinking inventory of in-situ surfaces
   layers          enforce the crate dependency layering (plan/architecture.md §3)
                   and the per-crate count of paths into solidcore internals (xtask/solidcore-paths.txt);
                   `layers --paths [crate]` lists those paths; also the kernel-coupling ratchet: no app
@@ -62,6 +75,9 @@ commands:
                   xtask/kernel-coupling.txt);
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
+                  and no app crate names a kernel module inside an open maths crate
+                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs);
+                  and every app that has the window turns on all default features of solidcraft-ui-egui
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -69,13 +85,16 @@ commands:
   package-includes check compile-time includes stay inside their package
   assets          check that every non-code asset file is attributed in ATTRIBUTION.md
   app-icons       regenerate shared app-icon exports for Linux, FreeBSD and Windows
+  document-icons  regenerate the Part, Assembly, Drawing and Drawing Template file icons' exports
+                  (Linux, FreeBSD, Windows, macOS) from assets/icons/documents/source
   icons           validate UI icon standards, discovery and review-tool behavior (Python 3.11+)
   plugin-examples [--run]
                   check that the plugin guide's examples (docs/book/plugin-examples) match the guide
                   and build them for wasm32-unknown-unknown; --run also wraps each as a component
                   and runs solidcraft-cli plugin test --require-cases on its package
-  plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
-                  and reference page) from the UI kit's plugin controls
+  plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema and control list) from the
+                  UI kit's #[plugin] functions
+  viewport-controls  audit viewport cases against registered commands and list coverage gaps
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
   python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
   typescript      the TypeScript client's generated bindings in typescript/src/generated/ [--cli PATH] [--out DIR]
@@ -89,7 +108,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--base-results FILE [--versions-only]] [--kernel NAME [--strict]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -114,6 +133,38 @@ commands:
                   kernel operations, operand records, fix set and expected values in
                   DIR/<area>/<case>.json and DIR/manifest.json, every case not expressible as
                   kernel input listed with its reasons; with --ladder too
+                  --base-cli BIN: the speed and quality gate too (#26304): every case also runs on
+                  BIN, the base's build (needs --cli), and the run fails on a case this build makes
+                  dramatically slower (over 2x and 0.25 s, confirmed by more runs) or worse (2x the
+                  kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
+                  --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
+                  lines are history (only this change's new lines accept a slowdown); with --ladder too
+                  --base-results FILE --versions-only: the result-number check alone, against main's
+                  recorded results.json (pull requests and merge groups): a feature whose bodies
+                  differ from main's with the same inputs and result numbers fails; no time compared
+                  --kernel NAME: every case runs with SOLIDCRAFT_KERNEL=NAME (--cli: a build with
+                  that kernel, the loopback's or the probe's feature), results in DIR (default
+                  target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
+                  no report; --strict: a case that passes with any fallback is `fallback` instead
+  naming-corpus --kernel NAME [--loopback-operations] [--strict] [--report FILE]
+                  the naming corpus on solidcore and on NAME (loopback, probe), each design
+                  compared (identical, names differ, fails to build), the report in FILE (default
+                  target/naming-corpus-NAME.txt); --loopback-operations: the loopback's operations
+                  registered as the kernel asked first; --strict: fails unless every design is
+                  identical
+  kernel-compare DIR DIR...
+                  kernel-cases runs on several kernels (their DIRs, the reference first) joined into
+                  one table: per area and kernel, pass / refused / failed / fell back and the median
+                  seconds of the passes, then the cases whose status differs from the reference's;
+                  into target/kernel-compare/table.md and table.json
+  perf [--base REF | --base-commit REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+                  the speed and quality gate before pushing, as the nightly runs it: the rig areas this change
+                  reaches (CI's plan, from the files changed since REF's merge-base with HEAD, default
+                  upstream/main; --base-commit REF: since REF itself, as a nightly finding names it), and the
+                  ladder, on this tree's CLI and the base's (profiling builds, the base's in
+                  target/perf-base, kept for an incremental build next time); fails on a case
+                  dramatically slower or worse. Run it before you push a kernel speed change: CI
+                  compares speed only nightly, on main
   known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
@@ -166,18 +217,40 @@ commands:
   skills          check that AGENTS.md, skills/ and .agents/skills/ cite files, `cargo xtask` commands and skills
                   that exist, that the router table lists exactly the skills there are, and that
                   AGENTS.md and new skills stay short
-  mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel use exact
+  kernel-stub     the acceptance test of docs/design/kernel-layer.md §3: lists every edge from the
+                  app's composition roots (solidcraft, solidcraft-cli) into solidcore's side (a
+                  solidcore crate but cad-values and, until its schema moves, solidcore-record;
+                  solidcore's adapter crates), each with its chain; with none left, cargo check of
+                  the roots' `--no-default-features --features kernel-stub` build; and the same
+                  edges in the tests (dev-dependencies included) of the crates between the roots
+                  and the router, built without their defaults. Fails until that build compiles. Not
+                  run in CI
+  mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel-solidcore use exact
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
                   that no longer does (the list only shrinks)
   app-geometry [--print] [--base REF]
-                  check that apps compute no geometry: fails on a function in crates/doc, engine,
-                  ui-egui, io, kernel or geom that does vector maths, solves or mesh queries, is
-                  new since the base (git merge-base HEAD REF with --base, which ci --base passes
-                  on, else git merge-base HEAD origin/main, else HEAD~1) and
-                  xtask/app-geometry.txt does not list; reports unlisted sites from main and warns
-                  on stale lines; prints the listed count per crate. --print writes the sites
-                  found, in the list's format
+                  check that apps compute no geometry: in every workspace crate outside solidcore/
+                  and xtask (from cargo metadata), fails on a function that does vector maths,
+                  component arithmetic on x/y/z, transcendentals or roots on coordinates, solves or
+                  mesh queries, is new since the base (git merge-base HEAD REF with --base, which ci
+                  --base passes on, else git merge-base HEAD origin/main, else HEAD~1) and
+                  xtask/app-geometry.txt does not list; on a listed one that uses an operation more
+                  often than its line says; and on a crate whose lines grew against the base's list
+                  (a line moved to another crate). Reports unlisted sites from main, warns on stale or
+                  too-high lines, prints the listed count per crate. --print writes the sites found,
+                  in the list's format
+  maths-copies [--print]
+                  check that no app crate copies solidcore's maths: fails on a non-test function or
+                  type in a workspace crate outside solidcore/ and xtask named in
+                  xtask/maths-names.txt (each name with the solidcore item it copies) that
+                  xtask/maths-copies.txt does not list, on a listed copy that is gone, and on a name
+                  whose solidcore home defines no such item. --print writes today's copies
+  raw-files [--print]
+                  check that engine code reaches the disk through solidcraft_io::vfs: fails on a
+                  non-test file of crates/engine/src that calls std::fs directly and
+                  xtask/raw-files.txt does not list, and on a listed one that no longer does.
+                  --print lists today's calls
   ui-text-ids [--add-imports] [--base REF]
                   check that new code reads interface text with tr!(id), not a string key
                   (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
@@ -220,14 +293,15 @@ commands:
                   units (a kernel change without it prints a hint). -p names the packages to
                   test instead; --list only prints what would run. Every step runs; the failures
                   are listed at the end. CI runs the full gate
-  ci [--all] [--base REF]
+  ci [--all] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
-                  assets, icons, licences --check, lists, skills, layers, shared, ui-containers,
-                  mesh-decisions, app-geometry, ui-text-ids, clippy -D warnings, then the tests with the wasm
+                  assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
+                  mesh-decisions, app-geometry, maths-copies, raw-files, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
-                  paths, i18n --check, kernel-cases --coverage, plugin-examples and the
-                  design-format pending check (xtask/src/ci.rs, PATH_GATES). Prints what it runs
+                  paths, i18n --check, kernel-cases --coverage, plugin-examples, the
+                  design-format pending check and the kernel result pending check
+                  (xtask/src/ci.rs, PATH_GATES). Prints what it runs
                   and skips and why; --all runs everything (stops at the first failing step)
 ";
 
@@ -243,15 +317,21 @@ fn main() -> ExitCode {
         },
         Some("shared") => shared::run(&root()),
         Some("ui-containers") => ui_containers::run(&root()),
+        Some("ui-modules") => ui_modules::run(&root(), None),
         Some("package-includes") => package_includes::run(&root()),
         Some("assets") => assets::run(&root()),
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
+        Some("document-icons") => document_icons::run(&root()),
+        Some("viewport-controls") => ui_modules::viewport_controls(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
         Some("kernel-cases") => kernel_cases::run(&rest),
+        Some("kernel-compare") => kernel_compare::run(&rest),
+        Some("naming-corpus") => naming_corpus::run(&rest),
+        Some("perf") => kernel_perf::run_local(&rest),
         Some("known-failing") => known_failing::run(&root(), &rest),
         Some("oracle") => cmd_oracle(rest.iter().position(|a| *a == "--cli").and_then(|i| rest.get(i + 1)).copied()),
         Some("action-matrix") => {
@@ -267,7 +347,10 @@ fn main() -> ExitCode {
         Some("fold-pending") => pending::run(&root()),
         Some("skills") => skills::run(&root()),
         Some("mesh-decisions") => mesh_decisions::run(&root()),
+        Some("kernel-stub") => kernel_stub::run(&root()),
         Some("app-geometry") => app_geometry::run(&root(), &rest),
+        Some("maths-copies") => maths_copies::run(&root(), &rest),
+        Some("raw-files") => raw_files::run(&root(), &rest),
         Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),
@@ -356,7 +439,7 @@ fn root_from(runtime: Option<OsString>, compiled: &Path) -> PathBuf {
     here.parent().map(Path::to_path_buf).unwrap_or(here)
 }
 
-/// The plugin UI files come from the kit's `plugin_ui::CONTROLS`; its staleness test writes them
+/// The plugin UI files come from the kit's `#[plugin]` functions (`plugin_ui::KIT`); its staleness test writes them
 /// when `SOLIDCRAFT_WRITE_PLUGIN_UI` is set, so the generator and the check are one piece of code.
 fn cmd_plugin_ui() -> Result<(), String> {
     let mut c = cargo();
@@ -368,7 +451,19 @@ fn cmd_plugin_ui() -> Result<(), String> {
 pub fn cargo() -> Command {
     let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     c.current_dir(root());
+    drop_package_env(&mut c, std::env::vars_os().map(|(name, _)| name));
     c
+}
+
+/// Keep xtask's own `CARGO_PKG_*` and `CARGO_MANIFEST_*` from the cargo it starts. `cargo xtask` runs with them set, and
+/// `ring`'s build script asks to run again when they change: cargo started from xtask and cargo started from a shell,
+/// sharing a target directory, each found the other's `ring` stale and rebuilt it and everything above it.
+fn drop_package_env(c: &mut Command, names: impl Iterator<Item = OsString>) {
+    for name in names {
+        if name.to_str().is_some_and(|n| n.starts_with("CARGO_PKG_") || n.starts_with("CARGO_MANIFEST_")) {
+            c.env_remove(name);
+        }
+    }
 }
 
 /// `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, as CI runs it, in a target
@@ -458,7 +553,9 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
     let cadmpeg = std::fs::read_to_string(root().join(layers::CADMPEG_LIST)).map_err(|e| format!("{}: {e}", layers::CADMPEG_LIST))?;
-    violations.extend(layers::cadmpeg_check(&layers::read_all_manifests(&root())?, &cadmpeg));
+    let manifests = layers::read_all_manifests(&root())?;
+    violations.extend(layers::cadmpeg_check(&manifests, &cadmpeg));
+    violations.extend(layers::window_features_check(&manifests));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
@@ -477,6 +574,8 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
     violations.extend(kernel_coupling_verdict(&coupling, &all, base)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
+    // Kernel modules inside the open maths crates (the T-spline module): only through the router.
+    violations.extend(kernel_modules::check(&solidcore_paths::scan(&root(), &kernel_modules::idents(), &[])?));
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());
@@ -768,6 +867,15 @@ mod tests {
         ] {
             assert!(package_includes::scan(package, file, source).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn cargo_does_not_inherit_xtasks_package_variables() {
+        let mut c = Command::new("cargo");
+        let names = ["CARGO_PKG_NAME", "CARGO_MANIFEST_DIR", "CARGO_TARGET_DIR", "CARGO", "PATH"];
+        drop_package_env(&mut c, names.into_iter().map(OsString::from));
+        let removed: Vec<_> = c.get_envs().filter(|(_, value)| value.is_none()).map(|(name, _)| name.to_owned()).collect();
+        assert_eq!(removed, ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"]);
     }
 
     #[test]

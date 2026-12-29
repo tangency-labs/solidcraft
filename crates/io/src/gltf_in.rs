@@ -21,17 +21,19 @@ use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
+use cad_values::Vec3;
 use gltf::accessor::{DataType, Dimensions};
 use gltf::mesh::Mode;
 use serde::de;
 use solidcraft_doc::appearance::Look;
 use solidcraft_doc::{Mat, MeshData, mat_mul};
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{IoError, MeshFeature, Result};
 
 /// Most bytes of external and embedded buffers read for one file.
 const MAX_BUFFER_BYTES: usize = 1 << 30;
+/// Most bytes allocated across zero-initialized sparse accessors (those without a base bufferView).
+const MAX_SPARSE_ZERO_BYTES: usize = 64 << 20;
 /// Most vertices and triangles, over all bodies.
 const MAX_VERTICES: usize = 20_000_000;
 const MAX_TRIANGLES: usize = 20_000_000;
@@ -171,7 +173,11 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         key_work: 0,
         vertices: 0,
         triangles: 0,
+        sparse_zero_bytes: 0,
         skipped: Vec::new(),
+        non_triangles: 0,
+        degenerate: 0,
+        stray_indices: 0,
         cut_off: false,
         stem: stem.clone(),
     };
@@ -199,6 +205,15 @@ pub fn read_gltf(bytes: &[u8], file: &str, load: Loader<'_>) -> Result<GltfImpor
         let n = reader.skipped.len();
         let first = reader.skipped.first().cloned().unwrap_or_default();
         warnings.push(if n == 1 { format!("left out: {first}") } else { format!("{n} parts left out (first: {first})") });
+    }
+    if reader.non_triangles > 0 {
+        warnings.push(format!("{} point or line primitive(s) were left out: only triangles are imported", reader.non_triangles));
+    }
+    if reader.degenerate > 0 {
+        warnings.push(format!("{} triangle(s) with a repeated corner were left out", reader.degenerate));
+    }
+    if reader.stray_indices > 0 {
+        warnings.push(format!("{} index(es) after the last whole triangle were left out", reader.stray_indices));
     }
     if reader.cut_off {
         warnings.push(format!("the node tree is too large or too deep: only the first {MAX_PLACEMENTS} placements were read"));
@@ -411,6 +426,25 @@ impl Buffers<'_, '_> {
         }
     }
 
+    fn ensure(&mut self, buffer: &gltf::Buffer<'_>) -> std::result::Result<(), String> {
+        self.get(buffer).map(|_| ())
+    }
+
+    fn get_loaded(&self, buffer: &gltf::Buffer<'_>) -> std::result::Result<&[u8], String> {
+        if let gltf::buffer::Source::Bin = buffer.source() {
+            let blob = self.blob.ok_or("the file has no binary chunk for its buffer")?;
+            if blob.len() < buffer.length() {
+                return Err(format!("the binary chunk is shorter ({} bytes) than its buffer says ({})", blob.len(), buffer.length()));
+            }
+            return Ok(blob);
+        }
+        match self.data.get(&buffer.index()) {
+            Some(Ok(d)) => Ok(d.as_slice()),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("buffer".into()),
+        }
+    }
+
     fn read(&mut self, buffer: &gltf::Buffer<'_>) -> std::result::Result<Vec<u8>, String> {
         let gltf::buffer::Source::Uri(uri) = buffer.source() else { return Err("buffer".into()) };
         if buffer.length() > MAX_BUFFER_BYTES.saturating_sub(self.total) {
@@ -560,6 +594,33 @@ fn det3(m: &Mat) -> f64 {
         + a(0, 2) * (a(1, 0) * a(2, 1) - a(1, 1) * a(2, 0))
 }
 
+fn transform_normal(nm: &cad_geom::affine::Matrix, n: Vec3) -> Option<Vec3> {
+    let raw = cad_geom::affine::apply_point(nm, [n.x, n.y, n.z]);
+    let (_, unit) = cad_geom::vector::length_and_unit(raw)?;
+    Some(Vec3::new(unit[0], unit[1], unit[2]))
+}
+
+fn triangle_face_normal(positions: &[Vec3], t: [u32; 3]) -> Vec3 {
+    let (Some(&a), Some(&b), Some(&c)) = (positions.get(t[0] as usize), positions.get(t[1] as usize), positions.get(t[2] as usize)) else {
+        return Vec3::Z;
+    };
+    cad_geom::retained_triangle::triangle_unit_normal([a, b, c]).unwrap_or(Vec3::Z)
+}
+
+struct PrimitiveMesh {
+    positions: Vec<Vec3>,
+    tris: Vec<[u32; 3]>,
+    /// Per-vertex normals (1:1 with `positions`), when the primitive supplies a valid `NORMAL` attribute.
+    normals: Option<Vec<Vec3>>,
+}
+
+struct MaterialGroup {
+    material: Option<usize>,
+    positions: Vec<Vec3>,
+    tris: Vec<[u32; 3]>,
+    corner_normals: Vec<[Vec3; 3]>,
+}
+
 fn clean_name(s: &str) -> String {
     s.trim().chars().filter(|c| !c.is_control()).take(128).collect()
 }
@@ -588,8 +649,14 @@ struct Reader<'d, 'a, 'l> {
     key_work: usize,
     vertices: usize,
     triangles: usize,
+    sparse_zero_bytes: usize,
     /// What was left out, and why.
     skipped: Vec<String>,
+    /// Primitives that are points or lines, degenerate triangles, and indices after the last
+    /// whole triangle: all left out, and counted so the import says so.
+    non_triangles: usize,
+    degenerate: usize,
+    stray_indices: usize,
     cut_off: bool,
     stem: String,
 }
@@ -743,11 +810,16 @@ impl<'d> Reader<'d, '_, '_> {
             return Ok(());
         }
         let flip = det3(bake) < 0.0;
+        let nm = cad_geom::affine::normal_matrix([
+            [bake[0][0], bake[0][1], bake[0][2]],
+            [bake[1][0], bake[1][1], bake[1][2]],
+            [bake[2][0], bake[2][1], bake[2][2]],
+        ]);
         // Primitives by material, in the order they first appear.
-        let mut groups: Vec<(Option<usize>, Vec<Vec3>, Vec<[u32; 3]>)> = Vec::new();
+        let mut groups: Vec<MaterialGroup> = Vec::new();
         for (k, prim) in mesh.primitives().enumerate() {
-            let tris = match self.primitive(&prim) {
-                Ok(Some(t)) => t,
+            let prim_mesh = match self.primitive(&prim) {
+                Ok(Some(m)) => m,
                 Ok(None) => continue,
                 Err(e) => {
                     self.skipped.push(format!("mesh `{base}` part {k}: {e}"));
@@ -755,43 +827,62 @@ impl<'d> Reader<'d, '_, '_> {
                 }
             };
             let material = prim.material().index();
-            let at = match groups.iter().position(|g| g.0 == material) {
+            let at = match groups.iter().position(|g| g.material == material) {
                 Some(at) => at,
                 None => {
-                    groups.push((material, Vec::new(), Vec::new()));
+                    groups.push(MaterialGroup { material, positions: Vec::new(), tris: Vec::new(), corner_normals: Vec::new() });
                     groups.len() - 1
                 }
             };
             let Some(group) = groups.get_mut(at) else { continue };
-            let offset = u32::try_from(group.1.len()).map_err(|_| IoError::Invalid("glTF mesh too large".into()))?;
-            group.1.extend(tris.0.iter().map(|p| solidcraft_doc::apply_point(bake, *p)));
-            group.2.extend(tris.1.iter().map(|t| {
-                let t = t.map(|i| i + offset);
-                if flip { [t[0], t[2], t[1]] } else { t }
-            }));
+            let offset = u32::try_from(group.positions.len()).map_err(|_| IoError::Invalid("glTF mesh too large".into()))?;
+            group.positions.extend(prim_mesh.positions.iter().map(|p| solidcraft_doc::apply_point(bake, *p)));
+            let new_tris: Vec<[u32; 3]> = prim_mesh
+                .tris
+                .iter()
+                .map(|t| {
+                    let t = t.map(|i| i + offset);
+                    if flip { [t[0], t[2], t[1]] } else { t }
+                })
+                .collect();
+            if let Some(vnorms) = &prim_mesh.normals {
+                if group.corner_normals.is_empty() && !group.tris.is_empty() {
+                    group.corner_normals.extend(group.tris.iter().map(|&t| [triangle_face_normal(&group.positions, t); 3]));
+                }
+                group.corner_normals.extend(new_tris.iter().map(|&t| {
+                    let fallback = triangle_face_normal(&group.positions, t);
+                    t.map(|c| {
+                        c.checked_sub(offset).and_then(|local| vnorms.get(local as usize)).and_then(|&n| transform_normal(&nm, n)).unwrap_or(fallback)
+                    })
+                }));
+            } else if !group.corner_normals.is_empty() {
+                group.corner_normals.extend(new_tris.iter().map(|&t| [triangle_face_normal(&group.positions, t); 3]));
+            }
+            group.tris.extend(new_tris);
         }
         let several = groups.len() > 1;
-        for (k, (material, positions, triangles)) in groups.into_iter().enumerate() {
-            if triangles.is_empty() {
+        for (k, group) in groups.into_iter().enumerate() {
+            if group.tris.is_empty() {
                 continue;
             }
-            let look = material.and_then(|m| self.doc.materials().nth(m)).map(|m| look_of(&m));
+            let look = group.material.and_then(|m| self.doc.materials().nth(m)).map(|m| look_of(&m));
             let name = if several {
                 let suffix = look.as_ref().map(|l| l.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{}", k + 1));
                 format!("{base} ({suffix})")
             } else {
                 base.clone()
             };
-            if let Err(e) = solidcraft_kernel::mesh_body(&positions, &triangles) {
+            if let Err(e) = solidcraft_kernel::mesh_body_with_normals(&group.positions, &group.tris, &group.corner_normals) {
                 self.skipped.push(format!("mesh `{name}`: {e}"));
                 continue;
             }
             self.meshes.push(MeshData {
                 name,
-                positions: positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
-                triangles: triangles.iter().flatten().copied().collect(),
+                positions: group.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: group.tris.iter().flatten().copied().collect(),
                 color: look.as_ref().map(Look::rgb),
-                corner_normals: Default::default(),
+                corner_normals: group.corner_normals.iter().flatten().flat_map(|n| [n.x, n.y, n.z]).collect(),
+                fan_diagonals: Default::default(),
             });
             self.looks.push(look);
             self.plan.bodies.push(slot);
@@ -799,17 +890,27 @@ impl<'d> Reader<'d, '_, '_> {
         Ok(())
     }
 
-    /// A primitive's vertices (file units) and triangles; `None` for points and lines.
-    #[allow(clippy::type_complexity)]
-    fn primitive(&mut self, prim: &gltf::Primitive<'_>) -> std::result::Result<Option<(Vec<Vec3>, Vec<[u32; 3]>)>, String> {
+    /// A primitive's vertices (file units), triangles, and optional per-vertex normals; `None`
+    /// for points and lines.
+    fn primitive(&mut self, prim: &gltf::Primitive<'_>) -> std::result::Result<Option<PrimitiveMesh>, String> {
         let mode = prim.mode();
         if !matches!(mode, Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan) {
+            self.non_triangles += 1;
             return Ok(None);
         }
         let acc = prim.get(&gltf::Semantic::Positions).ok_or("no positions")?;
         let raw = self.accessor(&acc, Dimensions::Vec3)?;
         let positions: Vec<Vec3> = raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect();
         let n = positions.len();
+        if n > MAX_VERTICES {
+            return Err(format!("more than {MAX_VERTICES} vertices in a primitive"));
+        }
+        let normals: Option<Vec<Vec3>> = match prim.get(&gltf::Semantic::Normals) {
+            Some(nacc) if nacc.count() == n => {
+                self.accessor(&nacc, Dimensions::Vec3).ok().map(|raw| raw.as_chunks::<3>().0.iter().map(|c| Vec3::new(c[0], c[1], c[2])).collect())
+            }
+            _ => None,
+        };
         let indices: Vec<u32> = match prim.indices() {
             Some(a) => {
                 if !matches!(a.data_type(), DataType::U8 | DataType::U16 | DataType::U32) {
@@ -835,21 +936,35 @@ impl<'d> Reader<'d, '_, '_> {
                     tris.push([at(0), at(k), at(k + 1)]);
                 }
             }
-            _ => tris.extend(indices.as_chunks::<3>().0.iter().copied()),
+            _ => {
+                tris.extend(indices.as_chunks::<3>().0.iter().copied());
+                self.stray_indices += indices.len() % 3;
+            }
         }
-        // Degenerate triangles (a repeated corner) close nothing.
+        // Degenerate triangles (a repeated corner) close nothing. Only the ones a file lists as
+        // TRIANGLES are counted as left out: a strip or fan repeats an index on purpose to stitch
+        // runs together, and those joins are not triangles the file meant.
+        let whole = tris.len();
         tris.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+        if matches!(mode, Mode::Triangles) {
+            self.degenerate += whole - tris.len();
+        }
         if tris.is_empty() {
             return Ok(None);
         }
         // Only the vertices used.
         let mut map: HashMap<u32, u32> = HashMap::new();
         let mut used = Vec::new();
+        let mut used_normals = normals.as_ref().map(|_| Vec::new());
         for t in &mut tris {
             for i in t.iter_mut() {
                 let next = used.len() as u32;
                 *i = *map.entry(*i).or_insert_with(|| {
-                    used.push(positions.get(*i as usize).copied().unwrap_or(Vec3::ZERO));
+                    let idx = *i as usize;
+                    used.push(positions.get(idx).copied().unwrap_or(Vec3::ZERO));
+                    if let (Some(src), Some(dst)) = (normals.as_ref(), used_normals.as_mut()) {
+                        dst.push(src.get(idx).copied().unwrap_or(Vec3::ZERO));
+                    }
                     next
                 });
             }
@@ -859,73 +974,183 @@ impl<'d> Reader<'d, '_, '_> {
         if self.vertices > MAX_VERTICES || self.triangles > MAX_TRIANGLES {
             return Err(format!("more than {MAX_TRIANGLES} triangles or {MAX_VERTICES} vertices in all"));
         }
-        Ok(Some((used, tris)))
+        Ok(Some(PrimitiveMesh { positions: used, tris, normals: used_normals }))
     }
 
     /// An accessor's values (`dims` per element) as numbers; normalized integers as fractions.
     fn accessor(&mut self, acc: &gltf::Accessor<'_>, dims: Dimensions) -> std::result::Result<Vec<f64>, String> {
-        if acc.sparse().is_some() {
-            return Err("sparse accessors aren't supported".into());
-        }
         if acc.dimensions() != dims {
             return Err(format!("accessor {} has {:?} values, not {dims:?}", acc.index(), acc.dimensions()));
         }
-        let view = acc.view().ok_or("an accessor without data")?;
         let width = dims.multiplicity();
-        let size = acc.data_type().size();
+        let ty = acc.data_type();
+        let size = ty.size();
         let elem = width * size;
-        let stride = view.stride().unwrap_or(elem);
+        let max_count = match dims {
+            Dimensions::Scalar => 3 * MAX_TRIANGLES,
+            _ => MAX_VERTICES,
+        };
         let count = acc.count();
-        if stride < elem || count > MAX_VERTICES.max(3 * MAX_TRIANGLES) {
+        if count > max_count {
             return Err(format!("accessor {} is malformed", acc.index()));
         }
-        // Every element must lie in the view, and the view in its buffer.
-        let span = if count == 0 { 0 } else { (count - 1).checked_mul(stride).and_then(|s| s.checked_add(elem)).ok_or("accessor too large")? };
-        let end = acc.offset().checked_add(span).ok_or("accessor too large")?;
-        if end > view.length() {
-            return Err(format!("accessor {} runs past its buffer view", acc.index()));
-        }
-        let view_end = view.offset().checked_add(view.length()).ok_or("buffer view too large")?;
-        let data = self.buffers.get(&view.buffer())?;
-        if view_end > data.len() || view_end > view.buffer().length() {
-            return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", view.index()));
-        }
-        let base = view.offset() + acc.offset();
+        let total_scalars = count.checked_mul(width).ok_or("accessor too large")?;
         let normalized = acc.normalized();
-        let ty = acc.data_type();
-        let mut out = Vec::with_capacity(count * width);
-        for e in 0..count {
-            for c in 0..width {
-                let at = base + e * stride + c * size;
-                let b = data.get(at..at + size).ok_or("accessor out of range")?;
-                let v = match ty {
-                    DataType::F32 => f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                    DataType::U32 => f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                    DataType::U16 => {
-                        let v = f64::from(u16::from_le_bytes([b[0], b[1]]));
-                        if normalized { v / 65535.0 } else { v }
-                    }
-                    DataType::I16 => {
-                        let v = f64::from(i16::from_le_bytes([b[0], b[1]]));
-                        if normalized { (v / 32767.0).max(-1.0) } else { v }
-                    }
-                    DataType::U8 => {
-                        let v = f64::from(b[0]);
-                        if normalized { v / 255.0 } else { v }
-                    }
-                    DataType::I8 => {
-                        let v = f64::from(b[0] as i8);
-                        if normalized { (v / 127.0).max(-1.0) } else { v }
-                    }
-                };
-                if !v.is_finite() {
-                    return Err(format!("accessor {} holds a number that isn't finite", acc.index()));
-                }
-                out.push(v);
+        let sparse = acc.sparse();
+
+        if let Some(sparse) = &sparse {
+            let scount = sparse.count();
+            if scount == 0 || scount > count {
+                return Err(format!("accessor {} sparse count {scount} is out of range (1..={count})", acc.index()));
+            }
+            if sparse.indices().view().stride().is_some() || sparse.values().view().stride().is_some() {
+                return Err(format!("accessor {} sparse bufferView must not set byteStride", acc.index()));
             }
         }
+
+        let mut out = Vec::new();
+        if let Some(view) = acc.view() {
+            let stride = view.stride().unwrap_or(elem);
+            if stride < elem {
+                return Err(format!("accessor {} is malformed", acc.index()));
+            }
+            // Every element must lie in the view, and the view in its buffer.
+            let span = if count == 0 { 0 } else { (count - 1).checked_mul(stride).and_then(|s| s.checked_add(elem)).ok_or("accessor too large")? };
+            let end = acc.offset().checked_add(span).ok_or("accessor too large")?;
+            if end > view.length() {
+                return Err(format!("accessor {} runs past its buffer view", acc.index()));
+            }
+            let view_end = view.offset().checked_add(view.length()).ok_or("buffer view too large")?;
+            let data = self.buffers.get(&view.buffer())?;
+            if view_end > data.len() || view_end > view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", view.index()));
+            }
+            let base = view.offset().checked_add(acc.offset()).ok_or("accessor too large")?;
+            out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
+            for e in 0..count {
+                for c in 0..width {
+                    let at = base + e * stride + c * size;
+                    let b = data.get(at..at + size).ok_or("accessor out of range")?;
+                    out.push(decode_component(ty, normalized, b, acc.index())?);
+                }
+            }
+        } else if sparse.is_some() {
+            if acc.offset() != 0 {
+                return Err(format!("accessor {} sets byteOffset without a bufferView", acc.index()));
+            }
+            let zero_bytes = total_scalars.checked_mul(std::mem::size_of::<f64>()).ok_or("accessor too large")?;
+            if zero_bytes > MAX_SPARSE_ZERO_BYTES.saturating_sub(self.sparse_zero_bytes)
+                || zero_bytes > MAX_BUFFER_BYTES.saturating_sub(self.buffers.total)
+            {
+                return Err("sparse zero-initialized accessors exceed the memory limit".into());
+            }
+            self.sparse_zero_bytes = self.sparse_zero_bytes.saturating_add(zero_bytes);
+            self.buffers.total = self.buffers.total.saturating_add(zero_bytes);
+            out.try_reserve_exact(total_scalars).map_err(|_| "not enough memory for accessor")?;
+            out.resize(total_scalars, 0.0);
+        } else {
+            return Err("an accessor without data".into());
+        }
+
+        if let Some(sparse) = sparse {
+            let scount = sparse.count();
+            let indices = sparse.indices();
+            let values = sparse.values();
+            let idx_view = indices.view();
+            let val_view = values.view();
+            let idx_ty = indices.index_type();
+            let idx_size = match &idx_ty {
+                gltf::accessor::sparse::IndexType::U8 => 1,
+                gltf::accessor::sparse::IndexType::U16 => 2,
+                gltf::accessor::sparse::IndexType::U32 => 4,
+            };
+            let idx_span = scount.checked_mul(idx_size).ok_or("sparse indices too large")?;
+            let idx_end = indices.offset().checked_add(idx_span).ok_or("sparse indices too large")?;
+            if idx_end > idx_view.length() {
+                return Err(format!("accessor {} sparse indices run past their buffer view", acc.index()));
+            }
+            let idx_view_end = idx_view.offset().checked_add(idx_view.length()).ok_or("buffer view too large")?;
+
+            let val_span = scount.checked_mul(elem).ok_or("sparse values too large")?;
+            let val_end = values.offset().checked_add(val_span).ok_or("sparse values too large")?;
+            if val_end > val_view.length() {
+                return Err(format!("accessor {} sparse values run past their buffer view", acc.index()));
+            }
+            let val_view_end = val_view.offset().checked_add(val_view.length()).ok_or("buffer view too large")?;
+
+            self.buffers.ensure(&idx_view.buffer())?;
+            self.buffers.ensure(&val_view.buffer())?;
+            let idx_buf = self.buffers.get_loaded(&idx_view.buffer())?;
+            let val_buf = self.buffers.get_loaded(&val_view.buffer())?;
+            if idx_view_end > idx_buf.len() || idx_view_end > idx_view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", idx_view.index()));
+            }
+            if val_view_end > val_buf.len() || val_view_end > val_view.buffer().length() {
+                return Err(format!("buffer view {} runs past its buffer (the file may be truncated)", val_view.index()));
+            }
+
+            let idx_base = idx_view.offset().checked_add(indices.offset()).ok_or("sparse indices too large")?;
+            let val_base = val_view.offset().checked_add(values.offset()).ok_or("sparse values too large")?;
+            let mut prev: Option<usize> = None;
+            for s in 0..scount {
+                let iat = idx_base + s * idx_size;
+                let ib = idx_buf.get(iat..iat + idx_size).ok_or("sparse index out of range")?;
+                let idx = match (&idx_ty, ib) {
+                    (gltf::accessor::sparse::IndexType::U8, &[b0]) => usize::from(b0),
+                    (gltf::accessor::sparse::IndexType::U16, &[b0, b1]) => usize::from(u16::from_le_bytes([b0, b1])),
+                    (gltf::accessor::sparse::IndexType::U32, &[b0, b1, b2, b3]) => usize::try_from(u32::from_le_bytes([b0, b1, b2, b3]))
+                        .map_err(|_| format!("accessor {} sparse index out of range", acc.index()))?,
+                    _ => return Err("sparse index out of range".into()),
+                };
+                if idx >= count {
+                    return Err(format!("accessor {} sparse index {idx} is out of range (0..{count})", acc.index()));
+                }
+                if prev.is_some_and(|p| idx <= p) {
+                    return Err(format!("accessor {} sparse indices must be strictly increasing", acc.index()));
+                }
+                prev = Some(idx);
+                for c in 0..width {
+                    let vat = val_base + s * elem + c * size;
+                    let vb = val_buf.get(vat..vat + size).ok_or("sparse value out of range")?;
+                    let v = decode_component(ty, normalized, vb, acc.index())?;
+                    if let Some(cell) = out.get_mut(idx * width + c) {
+                        *cell = v;
+                    }
+                }
+            }
+        }
+
         Ok(out)
     }
+}
+
+/// Decode a single scalar component from its little-endian byte slice.
+fn decode_component(ty: DataType, normalized: bool, b: &[u8], acc_index: usize) -> std::result::Result<f64, String> {
+    let v = match (ty, b) {
+        (DataType::F32, &[b0, b1, b2, b3]) => f64::from(f32::from_le_bytes([b0, b1, b2, b3])),
+        (DataType::U32, &[b0, b1, b2, b3]) => f64::from(u32::from_le_bytes([b0, b1, b2, b3])),
+        (DataType::U16, &[b0, b1]) => {
+            let v = f64::from(u16::from_le_bytes([b0, b1]));
+            if normalized { v / 65535.0 } else { v }
+        }
+        (DataType::I16, &[b0, b1]) => {
+            let v = f64::from(i16::from_le_bytes([b0, b1]));
+            if normalized { (v / 32767.0).max(-1.0) } else { v }
+        }
+        (DataType::U8, &[b0]) => {
+            let v = f64::from(b0);
+            if normalized { v / 255.0 } else { v }
+        }
+        (DataType::I8, &[b0]) => {
+            let v = f64::from(b0 as i8);
+            if normalized { (v / 127.0).max(-1.0) } else { v }
+        }
+        _ => return Err("accessor out of range".into()),
+    };
+    if !v.is_finite() {
+        return Err(format!("accessor {acc_index} holds a number that isn't finite"));
+    }
+    Ok(v)
 }
 
 /// A linear base colour channel as an 8-bit sRGB code; one that isn't a number reads as 0.8.
@@ -949,7 +1174,7 @@ fn look_of(m: &gltf::Material<'_>) -> Look {
             solidcraft_doc::pbr_appearance::PbrParameters::new(finite(pbr.metallic_factor(), 1.0), finite(pbr.roughness_factor(), 1.0), 1.5).ok()
         })
         .flatten();
-    Look { name, color, opacity, pbr }
+    Look { name, color, opacity, pbr, origin: None }
 }
 
 /// A GLB container of `json` and an optional binary chunk (each padded to four bytes).

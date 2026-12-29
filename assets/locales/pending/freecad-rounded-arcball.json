@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.arcball_sensitivity": "Arcball sensitivity"
+  },
+  "ar": {
+    "ui.arcball_sensitivity": "حساسية الكرة المقوسة"
+  },
+  "de": {
+    "ui.arcball_sensitivity": "Arcball-Empfindlichkeit"
+  },
+  "he": {
+    "ui.arcball_sensitivity": "רגישות כדור הקשת"
+  },
+  "ja": {
+    "ui.arcball_sensitivity": "アークボールの感度"
+  },
+  "ko": {
+    "ui.arcball_sensitivity": "아크볼 감도"
+  },
+  "vi": {
+    "ui.arcball_sensitivity": "Độ nhạy cầu vòm"
+  },
+  "zh": {
+    "ui.arcball_sensitivity": "弧球灵敏度"
+  }
+}

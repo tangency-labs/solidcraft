@@ -61,6 +61,9 @@
 //!   their faces.
 //! - No recursion: the weight-positivity halving is the fork's work list (left half
 //!   first), at most 6 levels deep, as the fork bounds it.
+//! - **Halved where the net zigzags (not the fork, #40911).** The fork halves a segment only
+//!   for a weight that is not positive; a round whose net then doubles back on itself is
+//!   built again with the segments that do so halved as well.
 //! - **Nodal arithmetic.** The nodal quartic is constructed directly in Bernstein form
 //!   on each segment, from the cone direction's symmetric bilinear polar form. Its
 //!   homogeneous quartic is never expanded in powers and converted back: that lost
@@ -89,6 +92,7 @@ use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, SurfParamType,
 };
+use crate::surface::surface::assert_valid::{control_line_turns_back, fails_net_fold_test};
 use crate::surface::surface::Surface;
 
 /// The operation this module's failures name.
@@ -96,6 +100,9 @@ pub const OP: &str = "blend::fillet_exact::rational";
 
 /// The most spine segments a conic is cut into before the weights are made positive.
 pub const MAX_SPINE_SEGMENTS: f64 = 1.0e5;
+
+/// The most times a spine segment is halved to make its weights positive (the fork's bound).
+const MAX_HALVINGS: u32 = 6;
 
 /// `sm_Poly`: a polynomial by its Bernstein coefficients on `[0, 1]`.
 type Poly = Vec<f64>;
@@ -452,23 +459,42 @@ pub fn plane_section(point: Point3, normal: Vec3, q: &BlendQuadric) -> Result<Co
     plane_section_near(point, normal, q, point)
 }
 
-/// [`plane_section`] anchored near `near`: when `L` is below `EFF_ZERO * dscale` (a
-/// near-parabolic section, e.g. a shallow cone cut parallel to a generator), the small-`L`
-/// linearization expands `(y - pv)^2` around `near` projected onto the plane instead of
-/// around `point`, so the dropped `L y^2` remainder stays local to `near` and does not depend
-/// on where `point` lies in the plane (#25714).
+/// The frame a plane's section of a rotational quadric is diagonal in, and the section's
+/// coefficients in it, shared by [`plane_section_near`] and [`AnchoredSection`].
+#[derive(Debug, Clone, Copy)]
+struct SectionFrame {
+    /// The plane's unit normal.
+    normal: Vec3,
+    /// The principal direction square to the quadric's axis.
+    u: Vec3,
+    /// The principal direction in the plane of the axis and the normal.
+    v: Vec3,
+    /// The radial coefficient R.
+    radial: f64,
+    /// The axial coefficient H.
+    axial: f64,
+    /// The quadric's constant.
+    k0: f64,
+    /// The axis along `v`.
+    s: f64,
+    /// The axis along the normal.
+    t: f64,
+    /// The coefficient along `u`, R.
+    l0: f64,
+    /// The coefficient along `v`, `R t^2 + H s^2`.
+    l1: f64,
+    /// The cross term `(H - R) s t`.
+    coupling: f64,
+}
+
+/// The [`SectionFrame`] of the plane with `normal` through `q`.
 ///
 /// # Errors
 ///
-/// [`BlendFailure::SectionNotConic`] when the plane and quadric do not meet in a conic, or
-/// unitisation errors on degenerate directions.
+/// [`BlendFailure::SectionNotConic`] for a quadric without a rotational form; unitisation
+/// errors on degenerate directions.
 #[allow(clippy::many_single_char_names)]
-pub fn plane_section_near(
-    point: Point3,
-    normal: Vec3,
-    q: &BlendQuadric,
-    near: Point3,
-) -> Result<Conic> {
+fn section_frame(normal: Vec3, q: &BlendQuadric) -> Result<SectionFrame> {
     // A rotational quadric has radial coefficient R and axial coefficient H.
     // Use the cutting plane's principal directions: u perpendicular to the
     // quadric's axis, v in the plane containing that axis and the plane normal.
@@ -526,6 +552,51 @@ pub fn plane_section_near(
     let (s, t) = (axis.dot(v), axis.dot(normal));
     let (l0, l1) = (radial, radial * t * t + axial * s * s);
     let coupling = (axial - radial) * s * t;
+    Ok(SectionFrame {
+        normal,
+        u,
+        v,
+        radial,
+        axial,
+        k0,
+        s,
+        t,
+        l0,
+        l1,
+        coupling,
+    })
+}
+
+/// [`plane_section`] anchored near `near`: when `L` is below `EFF_ZERO * dscale` (a
+/// near-parabolic section, e.g. a shallow cone cut parallel to a generator), the small-`L`
+/// linearization expands `(y - pv)^2` around `near` projected onto the plane instead of
+/// around `point`, so the dropped `L y^2` remainder stays local to `near` and does not depend
+/// on where `point` lies in the plane (#25714).
+///
+/// # Errors
+///
+/// [`BlendFailure::SectionNotConic`] when the plane and quadric do not meet in a conic, or
+/// unitisation errors on degenerate directions.
+#[allow(clippy::many_single_char_names)]
+pub fn plane_section_near(
+    point: Point3,
+    normal: Vec3,
+    q: &BlendQuadric,
+    near: Point3,
+) -> Result<Conic> {
+    let SectionFrame {
+        normal,
+        u,
+        v,
+        radial,
+        axial,
+        k0,
+        s,
+        t,
+        l0,
+        l1,
+        coupling,
+    } = section_frame(normal, q)?;
     let p = q.point - point;
     let (pu, pv, pn) = (p.dot(u), p.dot(v), p.dot(normal));
     let dscale = max2(l0.abs(), l1.abs());
@@ -761,6 +832,198 @@ pub fn conic_segment(k: &Conic, t0: f64, t1: f64) -> Segment {
     }
 }
 
+/// How far a central conic's spine segments may be from their own size before they are built
+/// from an [`AnchoredSection`] instead (#28718): [`Conic::construction_ratio`] above it.
+///
+/// Built about the centre, a segment's points carry rounding at the conic's size, `ratio`
+/// times the spine's, while the exact check of the spine on the faces' offsets allows rounding
+/// at the spine's size. Measured on a cone cut near a generator (the test
+/// `a_plane_all_but_parallel_to_a_cones_generator_has_segments_the_exact_check_accepts`), they
+/// use 0.10 of the check at ratio 4, 0.30 at 14 and 0.33 at 40, and fail from about 130; the
+/// anchored segments use at most 0.05 at every ratio. At 16 the central segments that stay
+/// keep two thirds of the check in hand, and every conic round of the fillet suites, ratio
+/// 6.4 at most, keeps the segments it had.
+pub const ANCHOR_RATIO: f64 = 16.0;
+
+impl Conic {
+    /// The size of the conic's construction against `size`, the size of the spine built from
+    /// it (the largest coordinate size of its points): `(|C| + |A1| + |A2|) / size`, the
+    /// rounding of its points against what the spine's own coordinates carry (see
+    /// [`ANCHOR_RATIO`]).
+    #[must_use]
+    pub fn construction_ratio(&self, size: f64) -> f64 {
+        ((self.c - Point3::ZERO).length() + self.a1.length() + self.a2.length()) / size
+    }
+}
+
+/// A plane's section of a rotational quadric written about an anchor in the plane (#28718),
+/// for a central conic whose centre lies far from the spine built from it: in the plane's
+/// principal frame `(u, v)` of [`plane_section_near`], its origin at the anchor and the
+/// quadric's point at `(pu, pv, pn)` from it,
+/// `F(x, y) = R (x - pu)^2 + L (y - pv)^2 - 2 B pn (y - pv) + N pn^2 - k0`.
+/// Its coefficients are of the size of the quadric's point from the anchor, not of the conic's
+/// centre (`B pn / L` away, unbounded as `L` goes to 0), so points solved on it are rounded at
+/// the spine's size. The same conic as [`plane_section_near`]'s, the same equation expanded
+/// about another point.
+#[derive(Debug, Clone, Copy)]
+pub struct AnchoredSection {
+    anchor: Point3,
+    u: Vec3,
+    v: Vec3,
+    radial: f64,
+    l1: f64,
+    /// `B pn`.
+    linear: f64,
+    pu: f64,
+    pv: f64,
+    /// `N pn^2 - k0`.
+    constant: f64,
+}
+
+impl AnchoredSection {
+    /// The section of `q` by the plane through `point` with `normal`, anchored at `near`
+    /// projected onto the plane.
+    ///
+    /// # Errors
+    ///
+    /// As [`plane_section_near`]'s frame: [`BlendFailure::SectionNotConic`] for a quadric
+    /// without a rotational form, unitisation errors on degenerate directions.
+    pub fn new(point: Point3, normal: Vec3, q: &BlendQuadric, near: Point3) -> Result<Self> {
+        let frame = section_frame(normal, q)?;
+        let anchor = near - frame.normal * (near - point).dot(frame.normal);
+        let p = q.point - anchor;
+        let (pu, pv, pn) = (p.dot(frame.u), p.dot(frame.v), p.dot(frame.normal));
+        let normal_coefficient = frame.radial * frame.s * frame.s + frame.axial * frame.t * frame.t;
+        Ok(Self {
+            anchor,
+            u: frame.u,
+            v: frame.v,
+            radial: frame.radial,
+            l1: frame.l1,
+            linear: frame.coupling * pn,
+            pu,
+            pv,
+            constant: normal_coefficient * pn * pn - frame.k0,
+        })
+    }
+
+    /// The section's symmetric bilinear form `F(a, b)` of two points of the plane, `F(a, a)`
+    /// its equation.
+    fn form(&self, a: [f64; 2], b: [f64; 2]) -> f64 {
+        let (ay, by) = (a[1] - self.pv, b[1] - self.pv);
+        self.radial * (a[0] - self.pu) * (b[0] - self.pu) + self.l1 * ay * by
+            - self.linear * (ay + by)
+            + self.constant
+    }
+
+    /// The point's coordinates in the plane's frame about the anchor.
+    fn coords(&self, x: Point3) -> [f64; 2] {
+        let d = x - self.anchor;
+        [d.dot(self.u), d.dot(self.v)]
+    }
+
+    /// The point of the plane at coordinates `c`.
+    fn world(&self, c: [f64; 2]) -> Point3 {
+        self.anchor + self.u * c[0] + self.v * c[1]
+    }
+
+    /// The section's point at `c`'s `x` nearest `c` along `v`: `L Y^2 - 2 B pn Y + C = 0` in
+    /// `Y = y - pv`, its roots `C / q` and `q / L` with `q = B pn + sign(B pn) sqrt(disc)`
+    /// (neither formed by cancelling terms).
+    ///
+    /// # Errors
+    ///
+    /// [`BlendFailure::SectionNotConic`] with [`SectionShape::Empty`] where the line along `v`
+    /// misses the section.
+    fn onto(&self, c: [f64; 2]) -> Result<[f64; 2]> {
+        let dx = c[0] - self.pu;
+        let cc = self.radial * dx * dx + self.constant;
+        let disc = self.linear * self.linear - self.l1 * cc;
+        let empty = || {
+            SolidError::blend(
+                OP,
+                BlendFailure::SectionNotConic {
+                    reason: SectionShape::Empty,
+                    quadratic_scale: max2(self.radial.abs(), self.l1.abs()),
+                    discriminant: Some(disc),
+                    centered_value: None,
+                },
+            )
+        };
+        if disc.is_nan() || disc < 0.0 {
+            return Err(empty());
+        }
+        let root = disc.sqrt();
+        let q = self.linear + if self.linear >= 0.0 { root } else { -root };
+        let near = c[1] - self.pv;
+        let roots = [cc / q, q / self.l1];
+        let best = roots
+            .into_iter()
+            .filter(|y| y.is_finite())
+            .min_by(|a, b| (a - near).abs().total_cmp(&(b - near).abs()))
+            .ok_or_else(empty)?;
+        Ok([c[0], self.pv + best])
+    }
+
+    /// The section's tangent direction at its point `c` (the gradient turned a quarter).
+    fn tangent(&self, c: [f64; 2]) -> [f64; 2] {
+        let gx = self.radial * (c[0] - self.pu);
+        let gy = self.l1 * (c[1] - self.pv) - self.linear;
+        [-gy, gx]
+    }
+
+    /// The rational quadratic segments of the section between consecutive points of `breaks`
+    /// (each moved onto the section along `v`): from `P0` to `P2` through `P1`, the meet of
+    /// their tangents, with the middle weight `w` of a conic through them,
+    /// `F(C(t)) = (1 - t)^2 t^2 (4 w^2 F(P1, P1) + 2 F(P0, P2))` for points on the section
+    /// and tangents through `P1`, so `w^2 = -F(P0, P2) / (2 F(P1, P1))`.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::onto`]; [`BlendFailure::RationalWeightsUnavailable`] with
+    /// [`WeightStep::EndpointWeights`] where the tangents do not meet or `w^2` is not
+    /// positive (no conic arc of the section between the points).
+    pub fn segments(&self, breaks: &[Point3]) -> Result<Vec<Segment>> {
+        let points = breaks
+            .iter()
+            .map(|x| self.onto(self.coords(*x)))
+            .collect::<Result<Vec<_>>>()?;
+        let cross = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+        let mut segments = Vec::new();
+        for pair in points.windows(2) {
+            let &[p0, p2] = pair else { continue };
+            let (t0, t2) = (self.tangent(p0), self.tangent(p2));
+            let den = cross(t0, t2);
+            let alpha = cross([p2[0] - p0[0], p2[1] - p0[1]], t2) / den;
+            let p1 = [p0[0] + t0[0] * alpha, p0[1] + t0[1] * alpha];
+            let w2 = -self.form(p0, p2) / (2.0 * self.form(p1, p1));
+            if !(w2 > 0.0 && w2.is_finite() && p1[0].is_finite() && p1[1].is_finite()) {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::RationalWeightsUnavailable {
+                        step: WeightStep::EndpointWeights,
+                        observed: w2,
+                        limit: 0.0,
+                    },
+                ));
+            }
+            let w = w2.sqrt();
+            let ap = [self.world(p0), self.world(p1) * w, self.world(p2)];
+            segments.push(Segment {
+                m: VPoly {
+                    a: [
+                        ap.iter().map(|p| p.x).collect(),
+                        ap.iter().map(|p| p.y).collect(),
+                        ap.iter().map(|p| p.z).collect(),
+                    ],
+                },
+                w: vec![1.0, w, 1.0],
+            });
+        }
+        Ok(segments)
+    }
+}
+
 /// `x^T M y`, summed row by row as the fork's `bil`.
 fn bil(m: &[[f64; 3]; 3], x: &[f64; 3], y: &[f64; 3]) -> f64 {
     let mut s = 0.0;
@@ -989,17 +1252,84 @@ pub fn nodal_quartic(
 /// endpoint-weight normalization, bounded positive-weight subdivision and knot placement.
 /// All arithmetic and traversal orders are preserved from the original builder.
 ///
+/// Not upstream (#40911): a segment is cut only until its weights are positive, and a weight just
+/// above zero throws its control points, divided by it, far past their neighbours. The net then
+/// zigzags along the spine or across it and fails the surface check ([`fails_net_fold_test`]),
+/// though the surface it describes does not fold. The rows' weights carry the factor
+/// `1 + n0.n1` of the ball's arc, which all but vanishes where the arc nears half a turn. Such a
+/// round is built again with the segments whose nets turn back halved too
+/// ([`segment_net_turns_back`]), which brings the control points to the same surface. A round
+/// whose net passes is built once, as is one with no such segment, and one still refused after
+/// the halving stays as it was first built.
+///
 /// # Errors
 ///
 /// Those of the original construction: nonpositive or excessive weight ranges, invalid
-/// canonical data, a surface off its ball or supports, and curve/surface evaluations.
+/// canonical data, a surface off its ball or supports, and curve/surface evaluations. Those of
+/// the net's test.
 pub fn rational_spine_parts(
+    k: &Kernel,
+    blend: &ExactBlend,
+    segs: Vec<Segment>,
+    arc: bool,
+    tol: f64,
+) -> Result<FilletGeomParts> {
+    let (parts, turns_back) = spine_parts_cut(k, blend, segs.clone(), arc, tol, false)?;
+    // with no segment left to halve the second build would repeat the first
+    if !turns_back || !fails_net_fold_test(k, &parts.surface)? {
+        return Ok(parts);
+    }
+    match spine_parts_cut(k, blend, segs, arc, tol, true) {
+        Ok((cut, _)) if !fails_net_fold_test(k, &cut.surface)? => Ok(cut),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        _ => Ok(parts),
+    }
+}
+
+/// Whether the net of a segment's `rows` (homogeneous, of positive weights) turns back on
+/// itself, along the spine or across it, as the surface check reads a net.
+fn segment_net_turns_back(rows: &[VPoly], weights: &[Poly]) -> bool {
+    let deg = rows
+        .iter()
+        .flat_map(|x| &x.a)
+        .chain(weights)
+        .fold(0, |d, p| d.max(degree(p)));
+    let along: Vec<Vec<Point3>> = rows
+        .iter()
+        .zip(weights)
+        .map(|(x, w)| {
+            let [x0, x1, x2] = &x.a;
+            let [x0, x1, x2, w] = [x0, x1, x2, w].map(|p| elevate(p, deg));
+            (0..=deg)
+                .map(|i| {
+                    let wi = at(&w, i);
+                    Point3::new(at(&x0, i) / wi, at(&x1, i) / wi, at(&x2, i) / wi)
+                })
+                .collect()
+        })
+        .collect();
+    along.iter().any(|line| control_line_turns_back(line))
+        || (0..=deg).any(|i| {
+            let across: Vec<Point3> = along.iter().filter_map(|l| l.get(i).copied()).collect();
+            control_line_turns_back(&across)
+        })
+}
+
+/// [`rational_spine_parts`] with the segments halved until every weight is positive and, where
+/// `unfold`, also while a segment's net turns back on itself, at most [`MAX_HALVINGS`] times.
+/// Also whether a segment that could be halved once more turned back.
+///
+/// # Errors
+///
+/// Those of [`rational_spine_parts`].
+fn spine_parts_cut(
     k: &Kernel,
     blend: &ExactBlend,
     mut segs: Vec<Segment>,
     arc: bool,
     tol: f64,
-) -> Result<FilletGeomParts> {
+    unfold: bool,
+) -> Result<(FilletGeomParts, bool)> {
     let r = blend.radius;
     let [o0, o1] = blend.offsets;
     // each segment reparametrised (its weights times c^i) so that its end weights agree,
@@ -1056,6 +1386,7 @@ pub fn rational_spine_parts(
     let mut rows_x: Vec<Vec<VPoly>> = Vec::new();
     let mut rows_w: Vec<Vec<Poly>> = Vec::new();
     let mut done: Vec<Segment> = Vec::new();
+    let mut turned_back = false;
     for sg in &segs {
         let mut todo: VecDeque<(Segment, u32)> = VecDeque::new();
         todo.push_back((sg.clone(), 0));
@@ -1080,8 +1411,11 @@ pub fn rational_spine_parts(
                     all_positive = false;
                 }
             }
-            if !all_positive {
-                if depth >= 6 {
+            let turns_back =
+                all_positive && depth < MAX_HALVINGS && segment_net_turns_back(&sx, &swr);
+            turned_back |= turns_back;
+            if !all_positive || (unfold && turns_back) {
+                if depth >= MAX_HALVINGS {
                     let least = swr.iter().flatten().chain(ss.w.iter()).fold(
                         f64::INFINITY,
                         |least, &coefficient| {
@@ -1309,12 +1643,13 @@ pub fn rational_spine_parts(
             trim: None,
         })?
     };
-    Ok(FilletGeomParts {
+    let parts = FilletGeomParts {
         surface: round,
         rails,
         rail_intervals: rail_ivls,
         center_line: Some(Curve::from(spine)),
-    })
+    };
+    Ok((parts, turned_back))
 }
 
 /// Balances the weights of a round's `nseg` Bézier segments of degree `deg` in u (`nv`
@@ -1555,6 +1890,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let kc =
                 plane_section(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0), &q).unwrap();
@@ -1770,6 +2106,7 @@ mod tests {
             angle: PI / 4.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let normal = Vec3::new(1.0, 0.0, 1.0).unitize().unwrap();
         let near = det::powi(2.0_f64, -26);
@@ -1798,6 +2135,7 @@ mod tests {
                 angle: cone_angle,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let plane_normal = Vec3::new(det::cos(alpha), det::sin(alpha), 0.0)
                 .unitize()
@@ -1811,6 +2149,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let conic = plane_section(plane_point, plane_normal, &cone).unwrap();
             assert_eq!(conic.kind, ConicKind::Parabola, "deg={deg}");
@@ -1913,6 +2252,7 @@ mod tests {
                 angle: 0.0,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             let cone = BlendQuadric {
                 kind: QuadricKind::Cone,
@@ -1922,6 +2262,7 @@ mod tests {
                 angle: 0.3,
                 side: 1.0,
                 tube: 0.0,
+                level: None,
             };
             for (q, radius) in [(cylinder, 4.0), (cone, 5.0 * det::tan(0.3_f64))] {
                 let kc = plane_section(plane_point, normal, &q).unwrap();
@@ -1960,6 +2301,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let normal = Vec3::new(0.0, 1.0, 0.0);
         for ball in [0.3, 0.966, 1.4] {
@@ -2001,6 +2343,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let q = face.offset(-0.3, 1e-12);
         let (at, normal) = (Point3::new(0.0, 0.5, 0.0), Vec3::new(0.0, 1.0, 0.0));
@@ -2065,6 +2408,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let missed = plane_section(
             Point3::new(0.0, 0.0, 10.0),
@@ -2262,6 +2606,7 @@ mod tests {
             angle: 0.0,
             side: 1.0,
             tube: 0.0,
+            level: None,
         };
         let a = cyl(Point3::ZERO, Vec3::new(0.0, 0.0, 1.0), 3.5);
         let b = cyl(Point3::new(0.0, 2.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 1.5);
@@ -2333,6 +2678,7 @@ mod tests {
                     angle: 0.0,
                     side: 1.0,
                     tube: 0.0,
+                    level: None,
                 };
                 for (r, rho) in [(3.5, 1.5), (7.0, 1.0)] {
                     let a = cylinder(origin, Vec3::new(0.0, 0.0, 1.0), r * size);
@@ -2694,6 +3040,206 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// #28718: the section of a cone with half-angle 30° about +z (apex at the origin) by a
+    /// plane through (-1, 0, 0) turned `e` off a generator, and the trace's points on it at
+    /// heights 17 and 19 (y > 0): the plane `cos(b) (x + 1) = sin(b) z`, b = 30° + e, meets
+    /// the cone where `x = -1 + z tan b` and `y = sqrt(z^2 tan^2 30° - x^2)`.
+    fn near_generator_section(e: f64) -> (BlendQuadric, BlendQuadric, [Point3; 2]) {
+        let (sb, cb) = det::sin_cos(PI / 6.0 + e);
+        let (s30, c30) = det::sin_cos(PI / 6.0);
+        let cone = BlendQuadric {
+            kind: QuadricKind::Cone,
+            point: Point3::ZERO,
+            dir: Vec3::new(0.0, 0.0, 1.0),
+            radius: 0.0,
+            angle: PI / 6.0,
+            side: 1.0,
+            tube: 0.0,
+            level: None,
+        };
+        let plane = BlendQuadric {
+            kind: QuadricKind::Plane,
+            point: Point3::new(-1.0, 0.0, 0.0),
+            dir: Vec3::new(cb, 0.0, -sb),
+            radius: 0.0,
+            angle: 0.0,
+            side: 1.0,
+            tube: 0.0,
+            level: None,
+        };
+        let at = |z: f64| {
+            let x = -1.0 + z * sb / cb;
+            let r = z * s30 / c30;
+            Point3::new(x, ((r - x) * (r + x)).sqrt(), z)
+        };
+        (cone, plane, [at(17.0), at(19.0)])
+    }
+
+    /// One quadratic segment as a curve, its weights as they are.
+    fn quadratic_curve(segment: &Segment) -> BSplineCurve {
+        let [mx, my, mz] = &segment.m.a;
+        let points: Vec<_> = segment
+            .w
+            .iter()
+            .enumerate()
+            .map(|(j, &weight)| Point3::new(mx[j], my[j], mz[j]) / weight)
+            .collect();
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 3],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::PiecewiseBezierKnots,
+            weights: Some(&segment.w),
+            trim: None,
+        })
+        .unwrap()
+    }
+
+    /// The most of the exact check's rounding (on the plane and the cone) any segment uses, and
+    /// whether all pass it.
+    fn rounding_used(
+        segments: &[Segment],
+        plane: &BlendQuadric,
+        cone: &BlendQuadric,
+    ) -> (bool, f64) {
+        let offsets = [plane.implicit(), cone.implicit()];
+        segments
+            .iter()
+            .fold((true, 0.0_f64), |(all, most), segment| {
+                let (within, used) = crate::surface::implicit::spine_offsets_rounding(
+                    &quadratic_curve(segment),
+                    &offsets,
+                    [[0.0; 2]; 2],
+                )
+                .unwrap();
+                (all && within, most.max(used))
+            })
+    }
+
+    /// #28718: near a generator the section's centre runs off to `B pn / L`, and segments
+    /// built about it fail the exact check of the spine on the faces' offsets once the
+    /// centre is a few hundred times the spine's size; the anchored section's segments between
+    /// the same points pass at every angle down to where the parabola takes over. Where both
+    /// pass they are the same arcs: their points and weights agree to the check's rounding, so
+    /// moving the switch moves nothing. Prints the share of the check's rounding each uses.
+    #[test]
+    fn a_plane_all_but_parallel_to_a_cones_generator_has_segments_the_exact_check_accepts() {
+        let mut old_fails_below = None;
+        for e in [
+            3e-2, 1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 1e-5, 1e-7, 1e-10, 2e-12, -2e-12, -1e-10, -1e-7,
+            -1e-5, -1e-4, -3e-4, -1e-3, -3e-3, -1e-2, -3e-2,
+        ] {
+            let (cone, plane, [start, end]) = near_generator_section(e);
+            let mid = (start + end) * 0.5;
+            let kc = plane_section_near(plane.point, plane.dir, &cone, mid).unwrap();
+            assert_ne!(kc.kind, ConicKind::Parabola, "e = {e:e}");
+            let size = max2(
+                (start - Point3::ZERO).length(),
+                (end - Point3::ZERO).length(),
+            );
+            let ratio = kc.construction_ratio(size);
+            let mut kc = kc;
+            if kc.kind == ConicKind::Hyperbola && (start - kc.c).dot(kc.a1) < 0.0 {
+                kc.branch = -1.0;
+            }
+            let (t0, t1) = (conic_param(&kc, start), conic_param(&kc, end));
+            let ts = [t0, 0.5 * (t0 + t1), t1];
+            let old = [
+                conic_segment(&kc, ts[0], ts[1]),
+                conic_segment(&kc, ts[1], ts[2]),
+            ];
+            let breaks = ts.map(|t| conic_point(&kc, t));
+            let section = AnchoredSection::new(plane.point, plane.dir, &cone, mid).unwrap();
+            let new = section.segments(&breaks).unwrap();
+            let (old_ok, old_used) = rounding_used(&old, &plane, &cone);
+            let (new_ok, new_used) = rounding_used(&new, &plane, &cone);
+            eprintln!(
+                "e {e:+.0e} {:?} ratio {ratio:.3e}: central {old_ok} {old_used:.3}, anchored {new_ok} {new_used:.3}",
+                kc.kind
+            );
+            assert!(
+                new_ok,
+                "e = {e:e}: the anchored segments use {new_used} of the check"
+            );
+            if !old_ok && old_fails_below.is_none() {
+                old_fails_below = Some(ratio);
+            }
+            if old_ok {
+                // the same arcs: their control points, and their points along them, to the
+                // check's rounding at the spine's size; the middle weights, a quotient of two
+                // near-cancelling forms, to 1e-11
+                let control = |s: &Segment, j: usize| {
+                    Point3::new(s.m.a[0][j], s.m.a[1][j], s.m.a[2][j]) / s.w[j]
+                };
+                let along = |s: &Segment, x: f64| {
+                    let basis = [(1.0 - x) * (1.0 - x), 2.0 * x * (1.0 - x), x * x];
+                    let coord =
+                        |row: &[f64]| row.iter().zip(basis).map(|(m, b)| m * b).sum::<f64>();
+                    let weight = coord(&s.w);
+                    Point3::new(coord(&s.m.a[0]), coord(&s.m.a[1]), coord(&s.m.a[2])) / weight
+                };
+                for (a, b) in old.iter().zip(&new) {
+                    for j in 0..3 {
+                        let gap = (control(a, j) - control(b, j)).length();
+                        assert!(gap <= 1e-12 * size, "e = {e:e}, control point {j}: {gap:e}");
+                    }
+                    for x in [0.125, 0.25, 0.5, 0.75, 0.875] {
+                        let gap = (along(a, x) - along(b, x)).length();
+                        assert!(gap <= 1e-12 * size, "e = {e:e}, at {x}: {gap:e}");
+                    }
+                    let gap = (a.w[1] - b.w[1]).abs();
+                    assert!(gap <= 1e-11, "e = {e:e}: weights {} and {}", a.w[1], b.w[1]);
+                }
+            }
+        }
+        eprintln!("the central segments first fail at ratio {old_fails_below:?}");
+        assert!(
+            old_fails_below.is_some(),
+            "the band of #28718 is reproduced"
+        );
+    }
+
+    /// #28718: on each side of [`EFF_ZERO`], where the parabola takes the section over, the
+    /// round's spine passes the exact check. Here `L` = R t^2 + H s^2 runs at
+    /// 2 (R - H) s t = sin 60° = 0.866 per radian off the generator, and the parabola takes over
+    /// below `EFF_ZERO` times the section's scale `R` = cos^2 30° = 0.75, that is below 8.7e-13
+    /// radians: the parabola about the trace at 5e-13 (`L` = 4.3e-13), the anchored section at
+    /// 2e-12 (`L` = 1.7e-12).
+    #[test]
+    fn the_parabola_and_the_anchored_section_hand_over_where_l_reaches_eff_zero() {
+        for (e, kind) in [(5e-13, ConicKind::Parabola), (2e-12, ConicKind::Hyperbola)] {
+            for e in [e, -e] {
+                let (cone, plane, [start, end]) = near_generator_section(e);
+                let mid = (start + end) * 0.5;
+                let kc = plane_section_near(plane.point, plane.dir, &cone, mid).unwrap();
+                let segments = if kc.kind == ConicKind::Parabola {
+                    let (t0, t1) = (conic_param(&kc, start), conic_param(&kc, end));
+                    vec![
+                        conic_segment(&kc, t0, 0.5 * (t0 + t1)),
+                        conic_segment(&kc, 0.5 * (t0 + t1), t1),
+                    ]
+                } else {
+                    AnchoredSection::new(plane.point, plane.dir, &cone, mid)
+                        .unwrap()
+                        .segments(&[start, mid, end])
+                        .unwrap()
+                };
+                let (ok, used) = rounding_used(&segments, &plane, &cone);
+                eprintln!("e {e:+.0e} {:?}: {ok} {used:.3}", kc.kind);
+                assert_eq!(
+                    kc.kind == ConicKind::Parabola,
+                    kind == ConicKind::Parabola,
+                    "e = {e:e}: {:?}",
+                    kc.kind
+                );
+                assert!(ok, "e = {e:e}: {used}");
             }
         }
     }

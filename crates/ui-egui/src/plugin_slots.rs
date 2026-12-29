@@ -54,6 +54,13 @@ pub(crate) struct State {
     /// the watcher's first look, is never taken as the settled state.
     #[cfg(not(target_arch = "wasm32"))]
     scanned_signature: Arc<AtomicU64>,
+    /// The scan workers started, for [`wait_for_discovery`] to join.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    workers: Vec<std::thread::JoinHandle<()>>,
+    /// Holds a scan's worker between sending its result and asking for a frame, as a busy
+    /// machine can.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    wake_after: std::time::Duration,
 }
 
 /// What the watcher and the scan read: the plugins' directory and the packages inspected from
@@ -230,18 +237,26 @@ fn start_scan(app: &mut SolveApp, root: Option<PathBuf>) {
     let ctx = app.plugin_slots.ctx.clone();
     let scanned = app.plugin_slots.scanned_signature.clone();
     let (tx, rx) = std::sync::mpsc::channel();
+    #[cfg(test)]
+    let wake_after = app.plugin_slots.wake_after;
     let spawned = std::thread::Builder::new().name("plugin-discovery".into()).spawn(move || {
         // Before the read: a change made during it differs from this, so the watcher asks again.
         let watched = Watched { root: root.clone(), inspected: inspected.values().map(PathBuf::from).collect() };
         scanned.store(signature(&watched), Ordering::Relaxed);
         let (plugins, skipped) = plugins::inventory(root.as_deref(), inspected.values());
         let _ = tx.send(Inventory { root, plugins, skipped });
+        #[cfg(test)]
+        std::thread::sleep(wake_after);
         if let Some(ctx) = ctx {
             ctx.request_repaint();
         }
     });
     match spawned {
-        Ok(_) => app.plugin_slots.discovery = Some(rx),
+        Ok(_worker) => {
+            app.plugin_slots.discovery = Some(rx);
+            #[cfg(test)]
+            app.plugin_slots.workers.push(_worker);
+        }
         // No thread (very unlikely): retry on a later frame rather than leave the menu empty.
         Err(_) => app.plugin_slots.scanned = None,
     }
@@ -357,6 +372,11 @@ pub(crate) fn items(app: &SolveApp, slot: Slot) -> Vec<Item> {
         .filter(|item| item.slot == slot && item.command.split_once('.').is_some_and(|(id, _)| plugins::enabled(app, id)))
         .cloned()
         .collect()
+}
+
+/// The plugins found by the latest background discovery scan, if one has completed.
+pub(crate) fn discovered_plugins(app: &SolveApp) -> &[plugins::Plugin] {
+    app.plugin_slots.inventory.as_ref().map_or(&[], |inventory| inventory.plugins.as_slice())
 }
 
 /// The File menu's Export rows for the installed, enabled plugins' export slots (RFC 0015 §4):
@@ -516,10 +536,18 @@ pub(crate) fn restore_group_indices(out: &mut crate::ribbon::Out, builtin: usize
     }
 }
 
+/// Waits for the scans' workers to end, and takes the running scan's result: a worker asks for a
+/// frame after it sends the result, and that request must not come later, into frames a test
+/// counts. A frame may have taken the result already, before the request.
 #[cfg(test)]
 pub(crate) fn wait_for_discovery(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    for worker in app.plugin_slots.workers.drain(..) {
+        worker.join().unwrap();
+    }
     if let Some(rx) = app.plugin_slots.discovery.take() {
         discovered(app, rx.recv().unwrap());
+        assert!(rx.recv().is_err(), "a scan sends one result");
     }
 }
 
@@ -527,6 +555,40 @@ pub(crate) fn wait_for_discovery(app: &mut SolveApp) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A scan's worker asks for a frame after it sends its result, and a frame may take the result
+    /// in between. Waiting for the scan still waits for that request (#42219).
+    #[test]
+    fn waiting_for_a_scan_covers_the_frame_its_worker_asks_for_late() {
+        let mut h = crate::scenario::Harness::new();
+        wait_for_discovery(&mut h.app);
+        h.frames(4);
+        h.app.plugin_slots.wake_after = std::time::Duration::from_millis(300);
+        invalidate(&mut h.app);
+        h.frame();
+        while h.app.plugin_slots.discovery.is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        wait_for_discovery(&mut h.app);
+        h.frames(4);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert_eq!(h.frames_at_rest(1.0, 0.016), 1, "no frame is asked for after the wait");
+    }
+
+    /// A test's harness reads plugins from a folder of its own, empty until the test fills it:
+    /// a plugin the developer has installed must not join a test's menu, ribbon or panels.
+    #[test]
+    fn a_new_harness_lists_plugins_from_its_own_empty_folder_not_the_users() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.app.session.plugin_state.plugins_dir().unwrap();
+        assert!(dir.starts_with(&h.dir), "{} is outside the harness's folder {}", dir.display(), h.dir.display());
+        refresh(&mut h.app);
+        wait_for_discovery(&mut h.app);
+        crate::plugin_menu::ensure_listed(&mut h.app);
+        assert!(h.app.plugin_menu.listed.is_empty(), "{:?}", h.app.plugin_menu.listed.iter().map(|p| &p.id).collect::<Vec<_>>());
+        assert!(h.app.plugin_slots.items.is_empty());
+    }
 
     #[test]
     fn export_menu_names_folder_and_zip_targets_for_a_files_slot() {
@@ -574,6 +636,7 @@ mod tests {
 
     #[test]
     fn plugin_unknown_menus_and_ribbons_have_no_second_placement_beside_the_model_plugins_group() {
+        solidcraft_engine_app::install();
         let plugin = plugins::Plugin {
             id: "helper".into(),
             name: "Helper".into(),

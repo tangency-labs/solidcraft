@@ -43,7 +43,7 @@ fn turning_on_thin_keeps_an_open_curve_picked_before_extrude() {
         h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
         h.frames(3);
         assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
-        h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+        h.step(&json!({"widget":"Thin extrude"})).unwrap();
         h.frames(3);
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![picked]);
         h.step(&json!({"widget":"OK"})).unwrap();
@@ -73,7 +73,7 @@ fn ordinary_extrude_still_suggests_a_closed_profile_before_thin_is_turned_on() {
     h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch, index: 0 }]);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(3);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::SketchCurve { id: curve, sketch: Some(sketch) }]);
 }
@@ -85,7 +85,7 @@ fn remembered_thin_extrude_opens_with_the_new_preselected_curve() {
     rectangle(&mut h);
     h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
     h.frames(3);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(3);
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
@@ -111,7 +111,7 @@ fn a_thin_extrude_of_a_picked_profile_follows_its_outline() {
     h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
     h.frames(3);
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(3);
     assert!(h.widget("Wall Thickness").is_some(), "the wall rows show once Thin is on");
     h.step(&json!({"widget":"OK"})).unwrap();
@@ -185,7 +185,7 @@ fn an_extrude_of_the_whole_sketch_turned_thin_in_its_editor_follows_the_outline(
     h.frames(4);
     h.step(&json!({"call":"ui.editFeature","params":{"feature":"Block"}})).unwrap();
     h.frames(8);
-    h.step(&json!({"widget":"Thin Extrude"})).unwrap();
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
     h.frames(4);
     assert!(h.app.dialog.as_ref().is_some_and(|d| !d.inputs[0].items.is_empty()), "the pick stays");
     h.step(&json!({"widget":"OK"})).unwrap();
@@ -194,4 +194,59 @@ fn an_extrude_of_the_whole_sketch_turned_thin_in_its_editor_follows_the_outline(
     let FeatureKind::Extrude { thin: Some(thin), .. } = &f.kind else { panic!("a thin extrude: {:?}", f.kind) };
     assert_eq!(thin.curves.len(), 4);
     assert!((volume(&h) - (42.0 * 22.0 - 38.0 * 18.0) * 10.0).abs() < 1e-6, "{}", volume(&h));
+}
+
+/// #29484: three lines that cross and run past each other bound one triangle, (0, 0), (60, 0),
+/// (30, 40). Thin Extrude of that picked area walls the triangle's outline only (2 thick about
+/// its 160 perimeter, 10 high), not the lines' whole length, and the edited extrude opens with
+/// the one area picked, not its three lines, and keeps its wall.
+#[test]
+fn a_thin_extrude_of_a_picked_area_walls_only_its_outline_and_reopens_with_the_area() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Lines"})).unwrap();
+    for points in [[[-20, 0], [80, 0]], [[-15, -20], [45, 60]], [[75, -20], [15, 60]]] {
+        h.app.run("sketch.line", json!({ "points": points })).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.find_feature("Lines").unwrap().id;
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let FeatureKind::Extrude { thin: Some(thin), .. } = &f.kind else { panic!("a thin extrude: {:?}", f.kind) };
+    assert!(thin.outline, "the wall follows the area's outline");
+    assert!((volume(&h) - 160.0 * 2.0 * 10.0).abs() < 1e-6, "{}", volume(&h));
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":f.name}})).unwrap();
+    h.frames(8);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [Sel::Profile { sketch, index: 0 }], "the area, not its three lines");
+    assert!(h.widget("Wall Thickness").is_some(), "still thin");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(h.app.session.doc.find_feature(&f.name).unwrap().kind, f.kind);
+    assert!((volume(&h) - 160.0 * 2.0 * 10.0).abs() < 1e-6, "{}", volume(&h));
+}
+
+/// A wall along the outline of every area of its sketch (`profiles: "all"`) keeps "all" when it
+/// is edited and OK'd unchanged, as a solid extrude of every area does: an area drawn later
+/// still gets a wall (#29484).
+#[test]
+fn an_outline_wall_of_every_area_stays_every_area_when_edited() {
+    let mut h = Harness::new();
+    rectangle(&mut h);
+    h.app.run("solid.extrude", json!({"sketch":"Base","thin":true,"profiles":"all","thickness":"2 mm","distance":"10 mm","name":"Wall"})).unwrap();
+    h.frames(4);
+    let before = h.app.session.doc.find_feature("Wall").unwrap().kind.clone();
+    assert!(
+        matches!(&before, FeatureKind::Extrude { profiles: solidcraft_engine::doc::ProfileSel::All, thin: Some(t), .. } if t.outline),
+        "{before:?}"
+    );
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+    h.frames(8);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(h.app.session.doc.find_feature("Wall").unwrap().kind, before);
 }

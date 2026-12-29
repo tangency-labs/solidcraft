@@ -77,7 +77,8 @@ const MEASURED: &[Row] = &[
     (0x046d, 0xc62b, 27, Short, Some(Action::RotationLock)),
     // SpaceMouse Enterprise (256f:c633): our own measurement on a SpaceMouse Enterprise,
     // 2026-11-13 (all 31 keys, short and long, read from its HID reports 0x1c and 0x1d).
-    // Each row is one printed key; a long press reports the key's own id.
+    // Each row is one printed key; a long press reports the key's own id. The rows are in the
+    // order a settings list shows them (`measured`): views, V1–V3, 1–12, keyboard keys, the lock.
     (0x256f, 0xc633, 1, Short, Some(Action::Menu)),
     (0x256f, 0xc633, 2, Short, Some(Action::Fit)),
     (0x256f, 0xc633, 3, Short, Some(Action::ViewTop)),
@@ -86,9 +87,12 @@ const MEASURED: &[Row] = &[
     (0x256f, 0xc633, 5, Long, Some(Action::ViewLeft)),
     (0x256f, 0xc633, 6, Short, Some(Action::ViewFront)),
     (0x256f, 0xc633, 6, Long, Some(Action::ViewBack)),
-    (0x256f, 0xc633, 9, Short, Some(Action::Roll)),
     (0x256f, 0xc633, 11, Short, Some(Action::ViewIso)), // printed "ISO"
-    (0x256f, 0xc633, 13, Short, None),                  // printed "1"; 14 to 22 are "2" to "10"
+    (0x256f, 0xc633, 9, Short, Some(Action::Roll)),
+    (0x256f, 0xc633, 103, Short, None), // printed "V1"; 104, 105 are "V2", "V3"
+    (0x256f, 0xc633, 104, Short, None),
+    (0x256f, 0xc633, 105, Short, None),
+    (0x256f, 0xc633, 13, Short, None), // printed "1"; 14 to 22 are "2" to "10"
     (0x256f, 0xc633, 14, Short, None),
     (0x256f, 0xc633, 15, Short, None),
     (0x256f, 0xc633, 16, Short, None),
@@ -98,20 +102,17 @@ const MEASURED: &[Row] = &[
     (0x256f, 0xc633, 20, Short, None),
     (0x256f, 0xc633, 21, Short, None),
     (0x256f, 0xc633, 22, Short, None),
+    (0x256f, 0xc633, 77, Short, None), // printed "11"
+    (0x256f, 0xc633, 78, Short, None), // printed "12"
     (0x256f, 0xc633, 23, Short, Some(Action::Esc)),
     (0x256f, 0xc633, 24, Short, Some(Action::Alt)),
     (0x256f, 0xc633, 25, Short, Some(Action::Shift)),
     (0x256f, 0xc633, 26, Short, Some(Action::Ctrl)),
-    (0x256f, 0xc633, 27, Short, Some(Action::RotationLock)),
-    (0x256f, 0xc633, 36, Short, Some(Action::Enter)),
-    (0x256f, 0xc633, 37, Short, Some(Action::Delete)),
-    (0x256f, 0xc633, 77, Short, None),  // printed "11"
-    (0x256f, 0xc633, 78, Short, None),  // printed "12"
-    (0x256f, 0xc633, 103, Short, None), // printed "V1"; 104, 105 are "V2", "V3"
-    (0x256f, 0xc633, 104, Short, None),
-    (0x256f, 0xc633, 105, Short, None),
     (0x256f, 0xc633, 175, Short, Some(Action::Tab)),
     (0x256f, 0xc633, 176, Short, Some(Action::Space)),
+    (0x256f, 0xc633, 36, Short, Some(Action::Enter)),
+    (0x256f, 0xc633, 37, Short, Some(Action::Delete)),
+    (0x256f, 0xc633, 27, Short, Some(Action::RotationLock)),
 ];
 
 /// What is printed on a measured key: its text (`T`, `Esc`, `V1`), or a symbol, which the interface
@@ -201,17 +202,16 @@ pub fn long_defaults(vendor: u16, product: u16) -> Option<BTreeMap<u8, Action>> 
     from_rows(MEASURED, vendor, product, Long)
 }
 
-/// Every button we have measured on this device, by number, with or without a default job: the
-/// keys a settings list can show before any of them is pressed. Empty for a device we haven't
-/// measured.
+/// Every button we have measured on this device, with or without a default job, in the order of its
+/// rows in [`MEASURED`] (the printed groups, not the numbers): the keys a settings list can show
+/// before any of them is pressed, in the order to show them. Empty for a device we haven't measured.
 pub fn measured(vendor: u16, product: u16) -> Vec<u8> {
-    let mut numbers: Vec<u8> = MEASURED
-        .iter()
-        .filter(|row| row.0 == vendor && row.1 == product)
-        .filter_map(|row| u8::try_from(row.2).ok().filter(|&number| number >= 1))
-        .collect();
-    numbers.sort_unstable();
-    numbers.dedup();
+    let mut numbers: Vec<u8> = Vec::new();
+    for row in MEASURED.iter().filter(|row| row.0 == vendor && row.1 == product) {
+        if let Some(number) = u8::try_from(row.2).ok().filter(|&number| number >= 1 && !numbers.contains(&number)) {
+            numbers.push(number);
+        }
+    }
     numbers
 }
 
@@ -238,9 +238,13 @@ mod tests {
         for number in [3, 9, 13, 22, 27, 77, 78, 103, 105, 176] {
             assert!(enterprise.contains(&number), "{number}");
         }
-        assert!(enterprise.windows(2).all(|pair| pair[0] < pair[1]), "in order");
+        let at = |number: u8| enterprise.iter().position(|&n| n == number).unwrap_or_else(|| panic!("{number}"));
+        // Printed order: the views, V1–V3, 1–12 (numbers 13–22, then 77 and 78), the keyboard keys, the lock.
+        assert_eq!((at(1), at(9), at(103), at(105), at(13)), (0, 6, 7, 9, 10), "{enterprise:?}");
+        assert_eq!((at(22), at(77), at(78), at(23)), (19, 20, 21, 22), "11 and 12 right after 10: {enterprise:?}");
+        assert_eq!(enterprise.last(), Some(&27), "the lock last: {enterprise:?}");
         let pro = measured(0x046d, 0xc62b);
-        assert!(pro.contains(&13) && pro.contains(&16) && pro.contains(&27), "{pro:?}");
+        assert_eq!(pro, [1, 2, 3, 5, 6, 9, 13, 14, 15, 16, 23, 24, 25, 26, 27], "the Pro's table is in printed order already");
         assert!(measured(0x1234, 0x5678).is_empty());
     }
 

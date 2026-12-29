@@ -101,7 +101,7 @@ pub enum BackdropKind {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClearParams {
-    /// The render setup, saved or new.
+    /// The saved render setup. A name that no setup has is refused.
     pub name: String,
     /// Changes to the setup made with the removal, as `render.settings.set` takes them:
     /// an object of at most 13 setup fields. Default: none.
@@ -139,7 +139,3 @@ pub struct StageSaved {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "render_stage_tests.rs"]
-mod tests;

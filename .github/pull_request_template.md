@@ -6,8 +6,10 @@ Start with what this is, in plain words someone new to the project would underst
 
 Changes a default: no
 
-<!-- Required line. Fixing janky or unintended behaviour is a bug fix, so it stays "no" (example: a drag that cancelled now floats). Don't add a setting to keep old behaviour nobody would choose. Use "yes" only for a deliberate change to established, intentional behaviour users rely on: a default value, key binding, setting or tool behaviour (example: sketch endpoints now merge instead of getting a coincident constraint). UX only; a kernel result change is 'no'.
+<!-- Required line. Fixing janky or unintended behaviour is a bug fix, so it stays "no" (example: a drag that cancelled now floats). Don't add a setting to keep old behaviour nobody would choose. Use "yes" only for a deliberate change to established, intentional behaviour users rely on: a default value, key binding, setting or tool behaviour (example: sketch endpoints now merge instead of getting a coincident constraint). UX only; a kernel result change is 'no', and so is a new button, command or tool unless it replaces, moves or rearranges UI people already use.
 Changes a default: yes — <what>, old behaviour kept behind preference <name>
+A change the owner approved with no preference to keep the old behaviour (the PR has the owner-approved label):
+Changes a default: yes — <what>, approved by the owner
 Docs-only and bot PRs are exempt. -->
 
 <!-- A kernel change (solidcore/, crates/smlib/) that changes or deletes lines of an existing test or golden expectation needs a line saying why the old test was wrong (adding tests needs nothing):

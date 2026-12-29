@@ -161,6 +161,26 @@ pub fn procedural_collapses(
     Ok(Some(moved_radius(r, tau, distance, tol).is_none()))
 }
 
+/// Whether the offset of an exact round `round` (the definition of `surface`) by `distance`
+/// collapses onto its spine: [`exact_offset`]'s [`BlendOffset::Collapsed`] for the moved
+/// radius, whatever the round's kind (a round on a conic spine is its B-spline net, whose
+/// kind alone never collapses).
+///
+/// # Errors
+///
+/// `InvalidInput` for a surface that is not its round's ball's; those of the evaluation.
+pub fn exact_collapses(
+    k: &Kernel,
+    surface: &Surface,
+    round: &ExactRound,
+    distance: f64,
+    tol: f64,
+) -> Result<bool> {
+    let r = round.radius();
+    let tau = ball_side(k, surface, middle(k, surface)?, r)?;
+    Ok(moved_radius(r, tau, distance, tol).is_none())
+}
+
 /// The offset of a procedural round's surface by `distance`, or `None` where its
 /// definition has no offset identity (a section of order 2 and up, or a radius law).
 ///
@@ -341,15 +361,18 @@ pub fn exact_offset(
     // offset stays the offset surface of the net, which is S (an exact round's bound is 0),
     // keeping no definition, as a round on a B-spline support does (#3424: a shell refused
     // every wall).
+    // A support's collapse removes the rolling-ball description, not the offset of
+    // the round itself. This applies to analytic kinds as well as rational nets.
+    for (support, o) in round.supports.iter().zip(round.inputs().offsets) {
+        let side = if o >= 0.0 { 1.0 } else { -1.0 };
+        if support.offset_collapses(k, -tau * side * distance, tol)? {
+            return Ok(BlendOffset::Round(Box::new(offset)));
+        }
+    }
     let mut canal = false;
     if as_b_spline(k, &offset)?.is_none() {
-        let mut defined = true;
-        for (support, o) in round.supports.iter().zip(round.inputs().offsets) {
-            let side = if o >= 0.0 { 1.0 } else { -1.0 };
-            defined &= !support.offset_collapses(k, -tau * side * distance, tol)?;
-        }
         let net = match (round.leader(), as_b_spline(k, surface)?) {
-            (Some(leader), Some(form)) if defined => {
+            (Some(leader), Some(form)) => {
                 canal_of_radius(&form, leader, round.leader_map(), r, moved)?
             }
             _ => None,

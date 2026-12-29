@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::read_bodies;
-use cadmpeg_ir::document::CadIr;
+use cadmpeg_ir::document::{CadIr, Topology};
 use solidcore::math::det;
 use solidcore_record::brep::{Curve2, Frame, Loop as RLoop};
 
@@ -22,14 +22,16 @@ fn point_on(c: &BCurve, t: f64) -> Option<[f64; 3]> {
 fn document(record: &Brep) -> (CadIr, Written) {
     let mut ir = CadIr::empty();
     ir.tolerances.linear = cadmpeg_ir::scalar::PositiveLength::new(record.tolerance).unwrap();
-    let w = write_body(&mut ir.model, record, "test:written", Some("part")).unwrap();
+    let w = write_body(&mut ir.geometry, record, "test:written", Some("part")).unwrap();
+    // The document's root definition, which lists the bodies (CADIR 11, §8.1).
+    cadmpeg_ir::examples::add_document_root(&mut ir);
     ir.finalize();
     (ir, w)
 }
 
 /// cadmpeg's validation findings of `ir` at error severity.
 fn errors(ir: &CadIr) -> Vec<String> {
-    let report = cadmpeg_ir::validate::validate_neutral(ir, Vec::new()).unwrap();
+    let report = cadmpeg_ir::validate::validate_neutral(ir).unwrap();
     report
         .findings
         .iter()
@@ -133,7 +135,7 @@ fn ends_of(b: &Brep, u: &solidcore_record::brep::OrientedEdge) -> [P; 2] {
 /// Whether the natural normal of `face`'s NURBS form agrees with its named surface's, as the STEP
 /// writer measures it; `None` for a face without a form, or one it has no measure for.
 fn form_keeps(face: &solidcore_record::brep::Face) -> Option<bool> {
-    let n = face.nurbs.as_ref()?;
+    let n = face.nurbs.as_deref()?;
     form_map(&face.surface, n, face.domain, Map::IDENTITY).map(|m| m.keeps_normal())
 }
 
@@ -391,7 +393,7 @@ fn differences(written: &Brep, read: &Brep, tol: f64) -> Vec<String> {
 /// circle or ellipse; `None` for another edge.
 fn arc_middle(e: &solidcore_record::brep::Edge) -> Option<P> {
     let t = 0.5 * (e.interval[0] + e.interval[1]);
-    if let Some(form) = &e.nurbs {
+    if let Some(form) = e.nurbs.as_deref() {
         return point_on(form, t);
     }
     let (frame, [rx, ry]) = match &e.curve {
@@ -502,7 +504,7 @@ fn as_cadir_holds_it(record: &Brep) -> Brep {
     let mut out = record.clone();
     let mut edge_maps: Vec<Option<(f64, f64)>> = vec![None; out.edges.len()];
     for (e, edge) in out.edges.iter_mut().enumerate() {
-        if let Some(form) = &edge.nurbs {
+        if let Some(form) = edge.nurbs.as_deref() {
             if matches!(
                 edge.curve,
                 BCurve::Polyline { .. } | BCurve::SurfaceIntersection { .. }
@@ -569,7 +571,7 @@ fn as_cadir_holds_it(record: &Brep) -> Brep {
                 S::Plane { .. } | S::PlaneThrough { .. } | S::PlacedRevolution { .. }
             );
         if formed && (as_form(face, tolerance) || unmeasured) {
-            face.surface = face.nurbs.take().unwrap();
+            face.surface = face.nurbs.take().unwrap().into_inner();
             continue;
         }
         // CADIR's (u, v) as `m (u, v) + offset`.
@@ -687,10 +689,9 @@ fn corpus(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 /// ends in its record index).
 fn region_shells(ir: &CadIr, w: &Written, k: usize) -> Vec<u32> {
     let id = &w.regions[k];
-    let region = ir.model.regions.iter().find(|r| r.id == *id).unwrap();
+    let region = ir.geometry.regions.iter().find(|r| r.id == *id).unwrap();
     region
-        .shells
-        .iter()
+        .stated_shells()
         .map(|s| s.as_str().rsplit('#').next().unwrap().parse().unwrap())
         .collect()
 }
@@ -970,7 +971,7 @@ fn close(a: P, b: P, tol: f64) -> bool {
 
 /// The solved surfaces of `ir`.
 fn surfaces(ir: &CadIr) -> Vec<&cadmpeg_ir::geometry::SolvedSurfaceGeometry> {
-    ir.model
+    ir.geometry
         .surfaces
         .iter()
         .filter_map(|s| match &s.geometry {
@@ -989,13 +990,13 @@ fn the_kernels_primitives_are_written_on_their_exact_surfaces() {
     use solidcore_ops::body::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
     let written = |r: &Brep| {
         let (ir, w) = document(r);
-        assert_eq!(ir.model.bodies.len(), 1);
-        assert_eq!(ir.model.bodies[0].kind, BodyKind::Solid);
+        assert_eq!(ir.geometry.bodies.len(), 1);
+        assert_eq!(ir.geometry.bodies[0].kind, BodyKind::Solid);
         assert_eq!(w.faces.iter().flatten().count(), r.faces.len());
         assert_eq!(w.edges.iter().flatten().count(), r.edges.len());
-        assert_eq!(ir.model.faces.len(), r.faces.len());
-        assert_eq!(ir.model.edges.len(), r.edges.len());
-        assert_eq!(ir.model.vertices.len(), r.vertices.len());
+        assert_eq!(ir.geometry.faces.len(), r.faces.len());
+        assert_eq!(ir.geometry.edges.len(), r.edges.len());
+        assert_eq!(ir.geometry.vertices.len(), r.vertices.len());
         ir
     };
 
@@ -1218,12 +1219,12 @@ fn a_surface_is_written_with_an_image_of_its_parameters() {
 fn a_broken_record_is_refused_with_its_reason_and_writes_nothing() {
     let good = record(solidcore_ops::body::make_box([0.0; 3], [1.0, 2.0, 3.0]));
     let mut ir = CadIr::empty();
-    write_body(&mut ir.model, &good, "test:first", None).unwrap();
-    let before = serde_json::to_value(&ir.model).unwrap();
+    write_body(&mut ir.geometry, &good, "test:first", None).unwrap();
+    let before = ir.geometry.clone();
     let refused = |r: &Brep, prefix: &str| {
-        let mut model = ir.model.clone();
+        let mut model = ir.geometry.clone();
         let e = write_body(&mut model, r, prefix, None).unwrap_err();
-        assert_eq!(serde_json::to_value(&model).unwrap(), before, "{e}");
+        assert_eq!(model, before, "{e}");
         e
     };
     let invalid = |e: WriteError| assert!(matches!(e, WriteError::Invalid(_)), "{e:?}");
@@ -1318,14 +1319,17 @@ fn arc_edge(radius: f64, sweep: f64) -> (solidcore_record::brep::Edge, P, P) {
             },
             radius,
         },
-        nurbs: Some(BCurve::RationalSpline {
-            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            homogeneous: vec![
-                [p[0], p[1], p[2], 1.0],
-                [mid[0] * w, mid[1] * w, mid[2] * w, w],
-                [q[0], q[1], q[2], 1.0],
-            ],
-        }),
+        nurbs: Some(
+            BCurve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [p[0], p[1], p[2], 1.0],
+                    [mid[0] * w, mid[1] * w, mid[2] * w, w],
+                    [q[0], q[1], q[2], 1.0],
+                ],
+            }
+            .into(),
+        ),
         interval: [0.0, 1.0],
         vertices: [0, 1],
         tolerance: 1e-6,
@@ -1401,7 +1405,7 @@ fn a_closed_circle_edge_winding_twice_is_written_as_its_form() {
                 },
                 radius: 1.0,
             },
-            nurbs: Some(BCurve::RationalSpline { knots, homogeneous }),
+            nurbs: Some(BCurve::RationalSpline { knots, homogeneous }.into()),
             interval: [0.0, quarters as f64],
             vertices: [0, 0],
             tolerance: 1e-6,
@@ -1453,7 +1457,7 @@ fn written_edge(
         wires.push(u32::try_from(e).unwrap());
     }
     r.validate_built().unwrap();
-    let mut model = Model::default();
+    let mut model = Topology::default();
     let w = write_body(&mut model, &r, "test:arc", None)?;
     assert!(w.edges[e].is_some());
     let curve = format!("test:arc:curve#{e}");
@@ -1497,10 +1501,13 @@ fn a_line_named_against_its_edge_is_written_turned() {
     let (p, q) = ([0.0, -20.0, 0.0], [10.0, -20.0, 0.0]);
     let line_edge = |start: P, end: P| solidcore_record::brep::Edge {
         curve: BCurve::Line { start, end },
-        nurbs: Some(BCurve::Spline {
-            knots: vec![0.0, 0.0, 1.0, 1.0],
-            points: vec![p, q],
-        }),
+        nurbs: Some(
+            BCurve::Spline {
+                knots: vec![0.0, 0.0, 1.0, 1.0],
+                points: vec![p, q],
+            }
+            .into(),
+        ),
         interval: [0.0, 1.0],
         vertices: [0, 1],
         tolerance: 1e-6,
@@ -1555,10 +1562,13 @@ fn a_circle_edge_on_an_unevenly_parameterized_form_keeps_its_arc() {
                 },
                 radius: r,
             },
-            nurbs: Some(BCurve::RationalSpline {
-                knots: vec![0.0, 0.0, 0.0, 0.01, 0.01, 0.02, 0.02, 1.0, 1.0, 1.0],
-                homogeneous,
-            }),
+            nurbs: Some(
+                BCurve::RationalSpline {
+                    knots: vec![0.0, 0.0, 0.0, 0.01, 0.01, 0.02, 0.02, 1.0, 1.0, 1.0],
+                    homogeneous,
+                }
+                .into(),
+            ),
             interval: [0.0, 1.0],
             vertices: [0, 1],
             tolerance: 1e-6,
@@ -1654,12 +1664,15 @@ fn a_circle_edge_whose_form_turns_between_its_samples_keeps_its_arc() {
                 },
                 radius: r,
             },
-            nurbs: Some(BCurve::RationalSpline {
-                knots: vec![
-                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
-                ],
-                homogeneous: form(sign),
-            }),
+            nurbs: Some(
+                BCurve::RationalSpline {
+                    knots: vec![
+                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+                    ],
+                    homogeneous: form(sign),
+                }
+                .into(),
+            ),
             interval: [0.0, 1.0],
             vertices: [0, 1],
             tolerance: 1e-6,
@@ -1671,7 +1684,7 @@ fn a_circle_edge_whose_form_turns_between_its_samples_keeps_its_arc() {
 
     // Clockwise: at t = 1/1001 it is at -165°, outside the 30° arc its ends make.
     let (cw, p, q) = edge(-1.0);
-    let x = point_on(cw.nurbs.as_ref().unwrap(), 1.0 / 1001.0).unwrap();
+    let x = point_on(cw.nurbs.as_deref().unwrap(), 1.0 / 1001.0).unwrap();
     assert!((angle(x) + 165f64.to_radians()).abs() < 1e-9, "{x:?}");
     assert!((angle(q) - PI / 6.0).abs() < 1e-12, "{q:?}");
     assert_eq!(named_interval(&cw, p, q), None);
@@ -1703,7 +1716,7 @@ fn a_circle_edge_whose_forms_rounding_cannot_be_bounded_is_written_as_its_form()
         if let BCurve::Circle { frame, .. } = &mut edge.curve {
             frame.origin[0] += by;
         }
-        if let Some(BCurve::RationalSpline { homogeneous, .. }) = &mut edge.nurbs {
+        if let Some(BCurve::RationalSpline { homogeneous, .. }) = edge.nurbs.as_deref_mut() {
             homogeneous.iter_mut().for_each(|h| h[0] += h[3] * by);
         }
         (edge, [p[0] + by, p[1], p[2]], [q[0] + by, q[1], q[2]])
@@ -1731,7 +1744,7 @@ fn a_pcurve_is_bound_to_a_range_inside_its_own_knots() {
         for l in &mut face.loops {
             let RLoop::Edges { edges } = l else { continue };
             for u in edges {
-                let Curve2::Spline { knots, points } = &mut u.pcurve else {
+                let Curve2::Spline { knots, points } = &mut *u.pcurve else {
                     continue;
                 };
                 let degree = knots.len() - points.len() - 1;
@@ -1749,7 +1762,12 @@ fn a_pcurve_is_bound_to_a_range_inside_its_own_knots() {
     let (ir, _) = document(&r);
     // Each use's range is written, so cadmpeg checks it against its pcurve's knots (it skips a
     // use with none).
-    let uses: Vec<_> = ir.model.coedges.iter().flat_map(|c| &c.pcurves).collect();
+    let uses: Vec<_> = ir
+        .geometry
+        .coedges
+        .iter()
+        .flat_map(|c| &c.pcurves)
+        .collect();
     assert!(!uses.is_empty());
     assert!(uses.iter().all(|u| u.parameter_range.is_some()), "{uses:?}");
     assert_eq!(errors(&ir), Vec::<String>::new());
@@ -1869,7 +1887,7 @@ fn plane_moved_off(ir: &mut CadIr, face: &cadmpeg_ir::ids::FaceId) {
     use cadmpeg_ir::geometry::analytic::PlaneSurface;
     use cadmpeg_ir::math::{Point3, Vector3};
     let surface = ir
-        .model
+        .geometry
         .faces
         .iter()
         .find(|f| f.id == *face)
@@ -1877,7 +1895,7 @@ fn plane_moved_off(ir: &mut CadIr, face: &cadmpeg_ir::ids::FaceId) {
         .surface
         .clone();
     let surface = ir
-        .model
+        .geometry
         .surfaces
         .iter_mut()
         .find(|s| s.id == surface)
@@ -1987,7 +2005,12 @@ fn a_general_bodys_whole_sphere_cavity_stays_a_void_when_a_face_is_left_out() {
     let (mut ir, w) = document(&both);
     // Shell 2 is the cavity: its one face, on the sphere, written with no loops.
     let sphere = first_face_of(&both, &w, 2);
-    let face = ir.model.faces.iter_mut().find(|f| f.id == sphere).unwrap();
+    let face = ir
+        .geometry
+        .faces
+        .iter_mut()
+        .find(|f| f.id == sphere)
+        .unwrap();
     face.loops = FaceLoops::unspecified(Vec::new());
     let whole = read_bodies(&ir, None);
     assert!(whole.failures.is_empty(), "{:?}", whole.failures);
@@ -2049,11 +2072,11 @@ fn a_general_bodys_cavity_stays_a_void_when_its_outer_shell_writes_an_edge_twice
         ],
     );
     let coedges_of = |ir: &CadIr, face: &FaceId| -> Vec<CoedgeId> {
-        let face = ir.model.faces.iter().find(|f| f.id == *face).unwrap();
+        let face = ir.geometry.faces.iter().find(|f| f.id == *face).unwrap();
         face.loops
-            .iter()
+            .stated()
             .flat_map(|l| {
-                ir.model
+                ir.geometry
                     .loops
                     .iter()
                     .find(|x| x.id == *l)
@@ -2064,7 +2087,7 @@ fn a_general_bodys_cavity_stays_a_void_when_its_outer_shell_writes_an_edge_twice
             .collect()
     };
     let edge_of = |ir: &CadIr, c: &CoedgeId| -> EdgeId {
-        ir.model
+        ir.geometry
             .coedges
             .iter()
             .find(|x| x.id == *c)
@@ -2091,7 +2114,7 @@ fn a_general_bodys_cavity_stays_a_void_when_its_outer_shell_writes_an_edge_twice
                 .unwrap();
             let edge = edge_of(&ir, &coedge);
             let mut second = ir
-                .model
+                .geometry
                 .edges
                 .iter()
                 .find(|e| e.id == edge)
@@ -2099,13 +2122,13 @@ fn a_general_bodys_cavity_stays_a_void_when_its_outer_shell_writes_an_edge_twice
                 .clone();
             second.id = EdgeId::try_from("test:twin:edge#0".to_string()).unwrap();
             // Each use of the edge is now the only use of an edge of its own.
-            for c in ir.model.coedges.iter_mut().filter(|c| c.edge == edge) {
+            for c in ir.geometry.coedges.iter_mut().filter(|c| c.edge == edge) {
                 c.radial_next = c.id.clone();
                 if c.id == coedge {
                     c.edge = second.id.clone();
                 }
             }
-            ir.model.edges.push(second);
+            ir.geometry.edges.push(second);
         }
         plane_moved_off(&mut ir, &refused);
         let bodies = read_bodies(&ir, None);
@@ -2149,26 +2172,26 @@ fn a_general_region_of_a_box_and_a_sheet_missing_a_face_keeps_the_box_material()
     // one, as another writer may write a general body.
     let (boxed, sheets) = (w.regions[0].clone(), w.regions[1].clone());
     let moved = ir
-        .model
+        .geometry
         .regions
         .iter()
         .find(|r| r.id == sheets)
         .unwrap()
-        .shells
-        .clone();
-    ir.model.regions.retain(|r| r.id != sheets);
-    for r in &mut ir.model.regions {
+        .stated_shells()
+        .cloned()
+        .collect::<Vec<_>>();
+    ir.geometry.regions.retain(|r| r.id != sheets);
+    for r in &mut ir.geometry.regions {
         if r.id == boxed {
-            r.shells.extend(moved.iter().cloned());
+            for s in &moved {
+                r.push_shell(s.clone());
+            }
         }
     }
-    for s in &mut ir.model.shells {
+    for s in &mut ir.geometry.shells {
         if moved.contains(&s.id) {
             s.region = boxed.clone();
         }
-    }
-    for b in &mut ir.model.bodies {
-        b.regions.retain(|r| *r != sheets);
     }
     let whole = read_bodies(&ir, None);
     assert!(whole.failures.is_empty(), "{:?}", whole.failures);
@@ -2245,7 +2268,7 @@ fn a_procedural_blends_net_is_written_with_its_bound_as_its_tolerance() {
     assert_eq!(errors(&ir), Vec::<String>::new());
     for (k, face) in r.faces.iter().enumerate() {
         let id = w.faces[k].as_ref().unwrap();
-        let written = ir.model.faces.iter().find(|f| f.id == *id).unwrap();
+        let written = ir.geometry.faces.iter().find(|f| f.id == *id).unwrap();
         assert_eq!(
             written.tolerance.map(|t| t.get()),
             Some(r.tolerance.max(bound(face).unwrap_or(0.0))),
@@ -2282,8 +2305,10 @@ fn bodies_keep_their_own_tolerances_in_one_cadir_document() {
         for v in &mut r.vertices {
             v.tolerance = v.tolerance.max(tolerance);
         }
-        write_body(&mut ir.model, &r, &format!("test:body-{i}"), None).unwrap();
+        write_body(&mut ir.geometry, &r, &format!("test:body-{i}"), None).unwrap();
     }
+    // The document's root definition, which lists the bodies (CADIR 11, §8.1).
+    cadmpeg_ir::examples::add_document_root(&mut ir);
     ir.finalize();
     assert_eq!(errors(&ir), Vec::<String>::new());
     let bodies = read_bodies(&ir, None);
@@ -2364,13 +2389,13 @@ fn a_wire_edge_two_shells_list_is_refused() {
         wires.push(e);
     }
     two.validate_built().unwrap();
-    let mut model = Model::default();
+    let mut model = Topology::default();
     assert!(write_body(&mut model, &two, "test:wire", None).is_ok());
     if let BShell::Faces { wires, .. } = &mut two.shells[1] {
         wires.push(e);
     }
     two.validate_built().unwrap();
-    let mut model = Model::default();
+    let mut model = Topology::default();
     let refused = write_body(&mut model, &two, "test:wire", None).unwrap_err();
     assert!(
         matches!(&refused, WriteError::Invalid(m) if m.contains("one shell's")),
@@ -2395,14 +2420,17 @@ fn arc_from(radius: f64, start: f64, sweep: f64) -> (solidcore_record::brep::Edg
             },
             radius,
         },
-        nurbs: Some(BCurve::RationalSpline {
-            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-            homogeneous: vec![
-                [p[0], p[1], p[2], 1.0],
-                [mid[0] * w, mid[1] * w, mid[2] * w, w],
-                [q[0], q[1], q[2], 1.0],
-            ],
-        }),
+        nurbs: Some(
+            BCurve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
+                    [p[0], p[1], p[2], 1.0],
+                    [mid[0] * w, mid[1] * w, mid[2] * w, w],
+                    [q[0], q[1], q[2], 1.0],
+                ],
+            }
+            .into(),
+        ),
         interval: [0.0, 1.0],
         vertices: [0, 1],
         tolerance: 1e-6,

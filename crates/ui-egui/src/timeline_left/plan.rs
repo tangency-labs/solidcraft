@@ -13,6 +13,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use solidcraft_engine::doc::TimelineGroup;
+use solidcraft_engine::doc::ids::ObjectId;
 
 use super::{TimelineItem, group_path, sketches_key};
 use crate::SolveApp;
@@ -22,7 +23,7 @@ use crate::timeline::{TimelineKind, icon_of};
 /// A feature as its row draws it: id, name, icon, suppressed, type name and kind.
 pub(super) type FeatureInfo = (u64, String, &'static str, bool, &'static str, TimelineKind);
 
-/// What a plan was built from, including the projection display preference. The design changes
+/// What a plan was built from. The design changes
 /// through commands, which count the session's revision up; the marker and the counts guard
 /// edits made in place without one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,9 +34,9 @@ struct PlanKey {
     marker: Option<usize>,
     features: usize,
     groups: usize,
-    project_link_tools: bool,
     under_feature: bool,
     show_hidden: bool,
+    sketch_contents: bool,
 }
 
 impl PlanKey {
@@ -48,9 +49,9 @@ impl PlanKey {
             marker: doc.marker,
             features: doc.features.len(),
             groups: doc.timeline_groups.len(),
-            project_link_tools: app.ui.project_link_tools,
             under_feature,
             show_hidden: app.tree.history_show_hidden,
+            sketch_contents: app.preferences.history_sketch_contents,
         }
     }
 }
@@ -59,13 +60,13 @@ impl PlanKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Folds {
     /// Folders closed by the person, by id.
-    closed: HashSet<u64>,
+    closed: HashSet<ObjectId>,
     /// Features whose listed sketches are shown.
     open_hosts: BTreeSet<u64>,
 }
 
 impl Folds {
-    pub(super) fn is_closed(&self, group: u64) -> bool {
+    pub(super) fn is_closed(&self, group: ObjectId) -> bool {
         self.closed.contains(&group)
     }
 }
@@ -84,11 +85,12 @@ pub(super) struct RowPlan {
     /// Each feature id's first timeline position.
     index_of: HashMap<u64, usize>,
     /// The folder each feature is in (`group_for`), by timeline position.
-    pub group_of: Vec<Option<u64>>,
-    /// Whether the sketch at each timeline position has patterns or projections to fold.
+    pub group_of: Vec<Option<ObjectId>>,
+    /// Whether the sketch at each timeline position has patterns or groups to fold, or
+    /// projections with "Show sketch contents" on.
     pub has_patterns: Vec<bool>,
     /// The first folder with each id: the one `groups.iter().find` would give.
-    by_id: HashMap<u64, usize>,
+    by_id: HashMap<ObjectId, usize>,
     /// By folder index: its nesting depth.
     pub depth: Vec<usize>,
     /// By folder index: the position of its first own or nested feature.
@@ -109,7 +111,7 @@ pub(super) struct RowPlan {
     /// By folder index: its own and nested folders' joints.
     pub joints: Vec<Vec<u64>>,
     /// Each folder and parent id, with its fold key in `history_folds`.
-    fold_keys: Vec<(u64, String)>,
+    fold_keys: Vec<(ObjectId, String)>,
     /// Features with sketches listed under them, and their fold keys.
     host_keys: Vec<(u64, String)>,
 }
@@ -171,7 +173,7 @@ impl RowPlan {
         }
         let mut by_id = HashMap::with_capacity(groups.len());
         let mut member_of = HashMap::new();
-        let mut children: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut children: HashMap<ObjectId, Vec<usize>> = HashMap::new();
         for (index, group) in groups.iter().enumerate() {
             by_id.entry(group.id).or_insert(index);
             for feature in &group.features {
@@ -181,18 +183,19 @@ impl RowPlan {
                 children.entry(parent).or_default().push(index);
             }
         }
-        let group_of: Vec<Option<u64>> = features.iter().map(|feature| member_of.get(&feature.0).copied()).collect();
+        let group_of: Vec<Option<ObjectId>> = features.iter().map(|feature| member_of.get(&feature.0).copied()).collect();
         // `doc.sketch(id)` reads the first feature with the id.
+        let links = app.preferences.history_sketch_contents;
         let has_patterns = features
             .iter()
             .map(|feature| {
                 index_of.get(&feature.0).and_then(|index| doc.features.get(*index)).is_some_and(
-                    |feature| matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } if !sketch.patterns.is_empty() || !sketch.groups.is_empty() || (app.ui.project_link_tools && sketch.links.iter().any(crate::sketch_link_tree::listed))),
+                    |feature| matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } if !sketch.patterns.is_empty() || !sketch.groups.is_empty() || (links && sketch.links.iter().any(crate::sketch_link_tree::listed))),
                 )
             })
             .collect();
         // A parent that is no folder (any more) is still looked up by its key, as before.
-        let fold_ids: BTreeSet<u64> = groups.iter().flat_map(|group| [Some(group.id), group.parent]).flatten().collect();
+        let fold_ids: BTreeSet<ObjectId> = groups.iter().flat_map(|group| [Some(group.id), group.parent]).flatten().collect();
         let mut plan = Self {
             key: PlanKey::of(app, under_feature),
             hidden_groups: Vec::new(),
@@ -232,10 +235,10 @@ impl RowPlan {
     }
 
     /// The folders' depths, extents, header places and contents.
-    fn place_folders(&mut self, children: &HashMap<u64, Vec<usize>>) {
+    fn place_folders(&mut self, children: &HashMap<ObjectId, Vec<usize>>) {
         let groups = &self.groups;
         let n = self.features.len();
-        let ids: Vec<u64> = groups.iter().map(|group| group.id).collect();
+        let ids: Vec<ObjectId> = groups.iter().map(|group| group.id).collect();
         self.depth = ids.iter().map(|id| self.depth_of(*id)).collect();
         let mut first = HashMap::new();
         let mut last = HashMap::new();
@@ -259,11 +262,13 @@ impl RowPlan {
                 None
             })
             .collect();
-        let paths: Vec<Vec<u64>> = ids.iter().map(|id| group_path(groups, *id)).collect();
+        let paths: Vec<Vec<ObjectId>> = ids.iter().map(|id| group_path(groups, *id)).collect();
         // A folder holds its own features and those of the folders nested in it, as
         // `group_is_descendant` decides (a broken chain of parents counts as inside everything).
-        let ancestors: HashMap<u64, Option<HashSet<u64>>> = ids.iter().map(|id| (*id, self.ancestors(*id))).collect();
-        let inside = |group: u64, root: u64| group == root || ancestors.get(&group).is_some_and(|up| up.as_ref().is_none_or(|up| up.contains(&root)));
+        let ancestors: HashMap<ObjectId, Option<HashSet<ObjectId>>> = ids.iter().map(|id| (*id, self.ancestors(*id))).collect();
+        let inside = |group: ObjectId, root: ObjectId| {
+            group == root || ancestors.get(&group).is_some_and(|up| up.as_ref().is_none_or(|up| up.contains(&root)))
+        };
         self.contents = ids
             .iter()
             .map(|root| {
@@ -323,11 +328,11 @@ impl RowPlan {
     /// The first and last timeline positions of `id`'s own and nested features.
     fn extent(
         &self,
-        id: u64,
-        children: &HashMap<u64, Vec<usize>>,
-        first: &mut HashMap<u64, Option<usize>>,
-        last: &mut HashMap<u64, Option<usize>>,
-        visiting: &mut HashSet<u64>,
+        id: ObjectId,
+        children: &HashMap<ObjectId, Vec<usize>>,
+        first: &mut HashMap<ObjectId, Option<usize>>,
+        last: &mut HashMap<ObjectId, Option<usize>>,
+        visiting: &mut HashSet<ObjectId>,
     ) -> (Option<usize>, Option<usize>) {
         if let (Some(a), Some(b)) = (first.get(&id), last.get(&id)) {
             return (*a, *b);
@@ -356,12 +361,12 @@ impl RowPlan {
         (low, high)
     }
 
-    fn parent_of(&self, id: u64) -> Option<u64> {
+    fn parent_of(&self, id: ObjectId) -> Option<ObjectId> {
         self.by_id.get(&id).and_then(|index| self.groups.get(*index)).and_then(|group| group.parent)
     }
 
     /// The depth of the first folder with `id` (`group_depth`).
-    pub(super) fn depth_of(&self, id: u64) -> usize {
+    pub(super) fn depth_of(&self, id: ObjectId) -> usize {
         let mut depth = 0;
         let mut current = self.parent_of(id);
         while let Some(parent) = current {
@@ -375,7 +380,7 @@ impl RowPlan {
     }
 
     /// The folders above `id`; `None` when its chain of parents never ends.
-    fn ancestors(&self, id: u64) -> Option<HashSet<u64>> {
+    fn ancestors(&self, id: ObjectId) -> Option<HashSet<ObjectId>> {
         let mut found = HashSet::new();
         let mut current = self.parent_of(id);
         let mut steps = 0usize;
@@ -391,12 +396,12 @@ impl RowPlan {
     }
 
     /// Whether `id` and every folder around it are open (`group_is_open`).
-    pub(super) fn is_open(&self, folds: &Folds, id: u64) -> bool {
+    pub(super) fn is_open(&self, folds: &Folds, id: ObjectId) -> bool {
         !folds.is_closed(id) && self.ancestors_open(folds, id)
     }
 
     /// Whether every folder around `id` is open (`group_ancestors_are_open`).
-    pub(super) fn ancestors_open(&self, folds: &Folds, id: u64) -> bool {
+    pub(super) fn ancestors_open(&self, folds: &Folds, id: ObjectId) -> bool {
         let mut current = self.parent_of(id);
         let mut steps = 0usize;
         while let Some(group) = current {

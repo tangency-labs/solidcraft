@@ -5,7 +5,7 @@ use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
-use solidcore_record::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_feature_frames::frame_data::{PieceData, Segment};
 use solidcraft_feature_frames::frames_api::{PathFailure, PathRefusal};
 use solidcraft_kernel as kernel;
@@ -65,11 +65,22 @@ fn check_options(kind: &FeatureKind) -> Result<()> {
 }
 
 pub(super) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
-    let FeatureKind::FrameMember { body_name, names, continuous, .. } = &f.kind else {
+    let FeatureKind::FrameMember { body_name, names, continuous, turns: own_turns, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let Layout { paths, regions, description, at, turn, turns, centre } = layout(doc, vals, f, st)?;
     let ids = path_keys(&paths, *continuous);
+    // A member's own turn is on straight stock only, as a Rotate step is (a design file may say otherwise).
+    let straight = |path: &[Piece]| -> Result<bool> {
+        let [piece] = path else { return Ok(false) };
+        let length = solidcraft_feature_frames::frames_route::stock_line_length(&piece.geometry).map_err(|e| path_error(path, e))?;
+        Ok(length.is_some())
+    };
+    for (id, path) in ids.iter().zip(&paths) {
+        if own_turns.contains_key(id) && !straight(path)? {
+            return Err(DocError::Invalid(format!("not supported yet: rotation on curved frame members (`{id}`)")));
+        }
+    }
     let mut made = Vec::with_capacity(paths.len());
     for (id, path) in ids.iter().zip(&paths) {
         let first = path.first().ok_or_else(|| DocError::Invalid("a member path is empty".into()))?;
@@ -115,7 +126,7 @@ struct Layout {
     description: String,
     at: Vec2,
     turn: f64,
-    turns: BTreeMap<String, f64>,
+    turns: super::Turns,
     centre: Vec2,
 }
 
@@ -125,7 +136,7 @@ fn layout(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let path_sketch = path_sketch.ok_or_else(|| DocError::Invalid("curved or continuous members need a path sketch".into()))?;
-    let ps = st.sketch(path_sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {path_sketch} (it must come earlier in the timeline)")))?;
+    let ps = crate::eval::require_sketch(doc, st, path_sketch.0, "sketch")?;
     let mapped =
         if ps.sketch.wires.is_empty() { Cow::Owned(sketch_in_feature_frame(doc, ps, f.component)?) } else { path_in_frame(doc, ps, f.component)? };
     let mut paths = member_paths(mapped.as_ref(), lines, *continuous)?;
@@ -142,10 +153,14 @@ fn layout(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &Mode
     Ok(Layout { paths, regions, description, at, turn, turns, centre })
 }
 
-fn member_plane(a: Vec3, b: Vec3, turn: f64, at: Vec2, centre: Vec2, own: Option<f64>) -> Option<Plane> {
+fn member_plane(a: Vec3, b: Vec3, turn: f64, at: Vec2, centre: Vec2, own: Option<(f64, Vec2)>) -> Option<Plane> {
     let (x, y) = frame::member_axes(b - a, turn, frame::UpAxis::Z)?;
+    let (t, shift) = own.unwrap_or((0.0, Vec2::ZERO));
+    let at = at - shift;
     let origin = a - x * at.x - y * at.y;
-    let Some(t) = own else { return Plane::new(origin, x, y) };
+    if t == 0.0 {
+        return Plane::new(origin, x, y);
+    }
     let pivot = origin + x * centre.x + y * centre.y;
     let (x, y) = frame::member_axes(b - a, turn + t.rem_euclid(std::f64::consts::TAU), frame::UpAxis::Z)?;
     Plane::new(pivot - x * centre.x - y * centre.y, x, y)
@@ -181,11 +196,11 @@ pub(super) fn member_section(
     Ok((plane, length, region, [true, true]))
 }
 
-pub(super) fn member_pivot(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<Vec3> {
+pub(super) fn member_stand(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState, line: &str) -> Result<super::Stand> {
     let FeatureKind::FrameMember { continuous, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
-    let Layout { paths, at, turn, centre, .. } = layout(doc, vals, f, st)?;
+    let Layout { paths, regions, at, turn, turns, centre, .. } = layout(doc, vals, f, st)?;
     let keys = path_keys(&paths, *continuous);
     let path = keys
         .iter()
@@ -199,9 +214,10 @@ pub(super) fn member_pivot(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
         return Err(DocError::Invalid("not supported yet: rotation on curved frame members".into()));
     }
     let data = piece.geometry;
-    let plane =
-        member_plane(data.a, data.b, turn, at, centre, None).ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
-    Ok(plane.origin + plane.x * centre.x + plane.y * centre.y + (data.b - data.a) * 0.5)
+    let plane = member_plane(data.a, data.b, turn, at, centre, turns.get(line).map(|(_, shift)| (0.0, *shift)))
+        .ok_or_else(|| DocError::Invalid(format!("line `{line}`: no plane square to it")))?;
+    let origin = plane.origin + plane.x * centre.x + plane.y * centre.y + (data.b - data.a) * 0.5;
+    Ok((Plane { origin, ..plane }, regions, centre))
 }
 
 /// Path identities in the same order evaluate emits them; no later cut pieces.
@@ -373,7 +389,9 @@ pub(super) fn wire_line(w: &solidcraft_sketch::Wire) -> Result<Option<PieceData>
         && let [a, b] = w.fit.as_slice()
     {
         solidcraft_feature_frames::frames_route::stock_line(*a, *b)
-    } else if let [solidcraft_sketch::WireCurve { curve: solidcore_record::brep::Curve::Line { start, end }, interval }] = w.exact.as_slice() {
+    } else if let [solidcraft_sketch::WireCurve { curve: solidcraft_kernel::api::record::brep::Curve::Line { start, end }, interval }] =
+        w.exact.as_slice()
+    {
         solidcraft_feature_frames::frames_route::stock_retained_line(Vec3::from(*start), Vec3::from(*end), *interval)
     } else {
         return Ok(None);

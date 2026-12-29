@@ -14,11 +14,12 @@
 //! of the profile's bounding box at the origin. The outline runs counter-clockwise and holes
 //! clockwise, as [`Region2`] expects.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::expr::Kind;
 use crate::{DocError, Expr, Result};
@@ -40,6 +41,13 @@ pub const MAX_PROFILE_SIZE: f64 = 10_000.0;
 pub fn within_profile_size(v: f64) -> bool {
     v.is_finite() && v.abs() <= MAX_PROFILE_SIZE
 }
+
+/// Is `v` an offset from a member's anchor the engine takes: from an anchor on one side of the largest
+/// profile to a point past its other side.
+pub fn within_offset(v: f64) -> bool {
+    v.is_finite() && v.abs() <= 2.0 * MAX_PROFILE_SIZE
+}
+
 /// The smallest profile dimension (mm): walls and sides thinner than this are refused, and so
 /// are radii smaller than this but not 0.
 pub const MIN_PROFILE_DIMENSION: f64 = 0.01;
@@ -359,9 +367,9 @@ impl crate::walk::Walk for ProfileSpec {
 }
 
 pub use crate::eval::frame_member::{
-    LaterPieces, SectionView, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing, is_member_line,
-    is_member_wire, located_point, member_line_ids, member_names, member_of_body, member_parts, member_segments, member_turns, members_cross,
-    members_of_bodies, overlap_parent, section_view,
+    LaterPieces, SectionView, copy_line_ids, corner_at_point, corner_point, default_order, default_orders, group_member_names, is_crossing,
+    is_member_line, is_member_wire, is_straight_curve, located_point, member_line_ids, member_moves, member_names, member_of_body, member_parts,
+    member_segments, member_turns, members_cross, members_of_bodies, overlap_parent, section_view,
 };
 pub use crate::frame_corners::{CornerOverride, CornerType, MAX_GAP, MemberRef, checked_gap, read_coped};
 pub use crate::frame_plate::{PlateHoles, PlateMember, PlateShape, plate_member, plate_region};
@@ -387,6 +395,30 @@ pub fn parse_pair_id(id: &str) -> Option<u32> {
     id.strip_prefix("pair")?.parse::<u32>().ok().filter(|n| *n > 0 && pair_id(*n) == id)
 }
 
+/// Provenance of a custom frame section loaded from an external DXF or SolidCraft file.
+/// Kept for display and Edit Feature recall; the feature evaluates from its embedded `regions`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ProfileSource {
+    /// Display file name (for example `"40x40-tslot.dxf"` or `"rails.scprt"`).
+    pub file_name: String,
+    /// Optional path to the source file on disk so Edit Feature can reload all available sections
+    /// without re-browsing; the feature still evaluates from its embedded `regions` if moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_path: Option<String>,
+    /// Optional sketch name inside an external SolidCraft design or part file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch_name: Option<String>,
+    /// Optional DXF unit mode (`"file"`, `"mm"`, `"in"`, or `"cm"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<String>,
+    /// Optional DXF layer allow-list active when the section was picked (`None` = all layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<String>>,
+    /// Selected enclosed area indices in the source file or sketch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<usize>,
+}
+
 /// Where a frame member's cross-section comes from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(tag = "source", rename_all = "snake_case")]
@@ -403,6 +435,14 @@ pub enum MemberProfile {
         #[walk(profiles_of = sketch)]
         profiles: crate::ProfileSel,
     },
+    /// A custom section imported from an external DXF or SolidCraft design/part file, stored as
+    /// exact 2D regions in millimetres around its origin so the design stays self-contained.
+    Custom {
+        regions: Vec<Region2>,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<ProfileSource>,
+    },
 }
 
 /// One member: the member a `FrameMember` feature lays on one of its lines. A member is known by
@@ -410,7 +450,8 @@ pub enum MemberProfile {
 /// when its body is rebuilt or renamed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct TrimMemberRef {
-    pub feature: crate::FeatureName,
+    /// The Frame Member feature, by id (#28953).
+    pub feature: crate::FeatureId,
     pub line: String,
 }
 
@@ -478,6 +519,38 @@ pub const MAX_TRIM_TARGETS: usize = 256;
 /// The largest weld gap (mm).
 pub const MAX_TRIM_GAP: f64 = 1000.0;
 
+/// A weld gap on a cope needs the Offset family in saved models (#33587).
+/// Member stops use planes or an outside cylinder with the gap added to
+/// its radius. Neither uses a surface offset.
+#[must_use]
+pub fn trim_offsets(to: &[TrimTarget], gap: f64) -> bool {
+    gap > 0.0 && to.iter().any(|t| matches!(t, TrimTarget::Body { .. } | TrimTarget::Surface { .. }))
+}
+
+/// A cut that must be replayed from uncut stock when the opposite end moves.
+/// The tip plane used for end selection cannot describe the missing material.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) enum FittedEnd {
+    Planes { stock: Plane, faces: Vec<Plane>, ridge: bool },
+    Cylinder { stock: Plane, tool: crate::frame_cope::Cylinder },
+}
+
+impl FittedEnd {
+    /// Distinct cut planes that actually left a face on this end.
+    /// Several rails can share a plane, or one can miss the section.
+    pub(crate) fn exposed_planes(&self, body: &solidcraft_kernel::Body) -> Vec<Plane> {
+        let Self::Planes { faces, .. } = self else { return Vec::new() };
+        let mut exposed = Vec::new();
+        for plane in faces {
+            let matches = |p: &Plane| plane.matches_oriented_face(p.origin, p.normal(), 1.0 - 1e-12, 1e-6);
+            if !exposed.iter().any(matches) && (0..body.face_count()).filter_map(|i| body.planar_face(i)).any(|p| matches(&p)) {
+                exposed.push(*plane);
+            }
+        }
+        exposed
+    }
+}
+
 /// A member as the model holds it after the features so far: its body, and where its ends are, so
 /// a trim rebuilds it from its feature's line and profile with its ends moved.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -489,6 +562,13 @@ pub struct MemberRecord {
     /// The plane each end (start, end) is cut in, its normal out of the member; none: square at
     /// its line's end.
     pub ends: [Option<Plane>; 2],
+    /// The cut at either tip that a single plane in `ends` cannot describe.
+    #[serde(default)]
+    pub(crate) fitted: [Option<FittedEnd>; 2],
+    /// A joint or notch made by Frame Member may not be reproducible
+    /// from two planes. Keep the stock just before fitting in that case.
+    #[serde(skip)]
+    pub(crate) joint_stock: Option<std::sync::Arc<crate::ModelBody>>,
     /// Shared body of the last member/trim build. Body identity detects even a symmetric
     /// rotation or a modification entirely inside the outline. Saved states preserve whether
     /// the live body still shares this shape; old caches are evaluated again.
@@ -697,16 +777,15 @@ impl Profile {
     /// flange), so leaving radii out never makes a profile that does not fit.
     pub fn filled(&self) -> Profile {
         let room = |x: f64| if x.is_finite() { x.max(0.0) } else { 0.0 };
+        // A default radius made smaller than the smallest radius is a sharp corner, so the filled
+        // profile passes the checks the original did.
+        let sharp = |r: f64| if r < MIN_PROFILE_DIMENSION { 0.0 } else { r };
         match *self {
             Profile::Bar { width, height, corner_radius } => Profile::Bar { width, height, corner_radius: Some(corner_radius.unwrap_or(0.0)) },
             Profile::RectTube { width, height, wall, outer_radius, inner_radius } => {
                 let r = outer_radius.unwrap_or_else(|| (2.0 * wall).min(width.min(height) / 2.0));
-                // The default is the outer radius less the wall; one under the smallest radius is
-                // a sharp corner, so the filled profile passes the checks the original did.
-                let ri = inner_radius.unwrap_or_else(|| {
-                    let ri = room(r - wall);
-                    if ri < MIN_PROFILE_DIMENSION { 0.0 } else { ri }
-                });
+                // The default is the outer radius less the wall.
+                let ri = inner_radius.unwrap_or_else(|| sharp(room(r - wall)));
                 Profile::RectTube { width, height, wall, outer_radius: Some(r), inner_radius: Some(ri) }
             }
             Profile::Angle { width, height, thickness: t, root_radius, toe_radius } => {
@@ -714,11 +793,11 @@ impl Profile {
                 let leg = room(width.min(height) - t);
                 let (r1, r2) = match (root_radius, toe_radius) {
                     (Some(r1), Some(r2)) => (r1, r2),
-                    (Some(r1), None) => (r1, (t / 2.0).min(room(leg - r1))),
-                    (None, Some(r2)) => (t.min(room(leg - r2)), r2),
+                    (Some(r1), None) => (r1, sharp((t / 2.0).min(room(leg - r1)))),
+                    (None, Some(r2)) => (sharp(t.min(room(leg - r2))), r2),
                     (None, None) => {
                         let k = if 1.5 * t > leg { leg / (1.5 * t) } else { 1.0 };
-                        (t * k, t / 2.0 * k)
+                        (sharp(t * k), sharp(t / 2.0 * k))
                     }
                 };
                 Profile::Angle { width, height, thickness: t, root_radius: Some(r1), toe_radius: Some(r2) }
@@ -729,11 +808,11 @@ impl Profile {
                 let (_, at_web) = tapered_flange_ends(width - web, flange, slope);
                 // The root shares a flange's inside length with the toe, and the web's inside
                 // height with the other root.
-                let r1 = root_radius.unwrap_or_else(|| web.min(room(width - web - r2)).min(room(height - 2.0 * at_web) / 2.0));
+                let r1 = root_radius.unwrap_or_else(|| sharp(web.min(room(width - web - r2)).min(room(height - 2.0 * at_web) / 2.0)));
                 Profile::Channel { height, width, web, flange, root_radius: Some(r1), toe_radius: Some(r2), flange_slope: Some(slope) }
             }
             Profile::IBeam { height, width, web, flange, root_radius } => {
-                let r = root_radius.unwrap_or_else(|| web.min(room(width - web) / 2.0).min(room(height - 2.0 * flange) / 2.0));
+                let r = root_radius.unwrap_or_else(|| sharp(web.min(room(width - web) / 2.0).min(room(height - 2.0 * flange) / 2.0)));
                 Profile::IBeam { height, width, web, flange, root_radius: Some(r) }
             }
             Profile::RoundBar { .. } | Profile::RoundTube { .. } => self.clone(),
@@ -898,7 +977,7 @@ pub fn rounded_polygon(pts: &[Vec2], radii: &[f64]) -> Result<Loop2> {
         let (Some(d1), Some(d2)) = ((v - prev).normalized(), (next - v).normalized()) else {
             return Err(invalid("a profile polygon has two corners in one place"));
         };
-        let turn = d1.cross(d2).atan2(d1.dot(d2));
+        let turn = d1.cross(d2).det_atan2(d1.dot(d2));
         if r <= 0.0 || turn.abs() < 1e-12 {
             corners.push((v, v, None));
             continue;
@@ -906,7 +985,7 @@ pub fn rounded_polygon(pts: &[Vec2], radii: &[f64]) -> Result<Loop2> {
         if turn.abs() > std::f64::consts::PI - 1e-9 {
             return Err(invalid("a profile polygon turns back on itself"));
         }
-        let l = r * (turn.abs() / 2.0).tan();
+        let l = r * (turn.abs() / 2.0).det_tan();
         let (t1, t2) = (v - d1 * l, v + d2 * l);
         let side = if turn > 0.0 { d1.perp() } else { d1.perp() * -1.0 };
         let center = t1 + side * r;
@@ -944,10 +1023,21 @@ const GL5: [(f64, f64); 5] = [
 ];
 
 /// The boundary integrals of one loop, as it runs (counter-clockwise positive): area, ∫x dA,
-/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem.
+/// ∫y dA, ∫x² dA, ∫y² dA, ∫xy dA, by Green's theorem. A conic is its chord and the segment
+/// between them, whose moments are exact at any weight ([`cad_geom::conic_segment::moments`]):
+/// even steps of its parameter miss most of the arc of a conic of large weight.
 fn loop_moments(l: &Loop2) -> [f64; 6] {
     let mut m = [0.0; 6];
     for seg in &l.segs {
+        let seg = match *seg {
+            Seg2::Conic { a, apex, b, w } => {
+                for (acc, v) in m.iter_mut().zip(cad_geom::conic_segment::moments(a, apex, b, w)) {
+                    *acc += v;
+                }
+                Seg2::Line { a, b }
+            }
+            other => other,
+        };
         let pieces = match seg {
             Seg2::Line { .. } => 1,
             _ => 16,
@@ -1003,11 +1093,20 @@ fn extreme_points(l: &Loop2) -> Vec<Vec2> {
     out
 }
 
+/// The moments of the region loop `l` encloses, whichever way it runs: its boundary integrals taken
+/// counter-clockwise ([`cad_geom::profile::Loop2Geom::ccw`]), and turned over where their own area says that was
+/// clockwise after all. `ccw` goes by the loop's area with even steps of each curve's parameter, which
+/// can have the wrong sign for a thin loop along a conic of large weight; the area here is exact.
+fn enclosed_moments(l: &Loop2) -> [f64; 6] {
+    let m = loop_moments(&l.ccw());
+    if m[0] < 0.0 { m.map(|v| -v) } else { m }
+}
+
 /// The section properties of `region` (outer loop and holes, whichever way each runs).
 pub fn section(region: &Region2) -> Section {
-    let mut m = loop_moments(&region.outer.ccw());
+    let mut m = enclosed_moments(&region.outer);
     for hole in &region.holes {
-        for (acc, v) in m.iter_mut().zip(loop_moments(&hole.ccw())) {
+        for (acc, v) in m.iter_mut().zip(enclosed_moments(hole)) {
             *acc -= v;
         }
     }
@@ -1091,7 +1190,7 @@ pub fn group_axes(dir: Vec3, up: Vec3, turn: f64) -> Option<(Vec3, Vec3)> {
     let y = up - d * up.dot(d);
     let y = y.normalized().filter(|_| y.len() > VERTICAL_TOLERANCE)?;
     let x = y.cross(d);
-    let (c, s) = (turn.cos(), turn.sin());
+    let (c, s) = (turn.det_cos(), turn.det_sin());
     Some((x * c + y * s, y * c - x * s))
 }
 
@@ -1108,7 +1207,7 @@ pub fn profile_bounds(regions: &[Region2]) -> Option<(Vec2, Vec2)> {
 /// `region` turned by `angle` (radians, counter-clockwise) about its `anchor` point and moved so
 /// that point lands on `at`.
 pub fn placed(region: &Region2, anchor: Vec2, at: Vec2, angle: f64) -> Region2 {
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let map = |p: Vec2| {
         let q = p - anchor;
         at + Vec2::new(c * q.x - s * q.y, s * q.x + c * q.y)
@@ -1140,6 +1239,10 @@ pub struct MemberGroup {
     /// ([`Profile::origin`]). Some: takes precedence over `anchor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locate: Option<[f64; 2]>,
+    /// How far the profile is moved from its `anchor`, [a, b] along its own axes as drawn.
+    /// `locate` goes before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<[f64; 2]>,
     /// How far the profile turns about each line (see [`member_axes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(angle = "Rotation")]
@@ -1159,10 +1262,11 @@ pub struct MemberGroup {
 pub fn member_groups(kind: &crate::FeatureKind) -> Vec<MemberGroup> {
     match kind {
         crate::FeatureKind::FrameMember { groups, .. } if !groups.is_empty() => groups.clone(),
-        crate::FeatureKind::FrameMember { lines, anchor, locate, angle, mirror, body_name, .. } => vec![MemberGroup {
+        crate::FeatureKind::FrameMember { lines, anchor, locate, offset, angle, mirror, body_name, .. } => vec![MemberGroup {
             lines: lines.clone(),
             anchor: *anchor,
             locate: *locate,
+            offset: *offset,
             angle: angle.clone(),
             mirror: *mirror,
             body_name: body_name.clone(),
@@ -1190,6 +1294,7 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
         lines,
         anchor,
         locate,
+        offset,
         angle,
         mirror,
         body_name,
@@ -1224,7 +1329,7 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
     if !joined && (*flip || *fit_ends || *coped || gap.is_some()) {
         return Err(invalid("frame member groups take flip, fit_ends, coped and gap only with a corner type or corner overrides"));
     }
-    if !lines.is_empty() || !anchor.is_origin() || locate.is_some() || angle.is_some() || *mirror || body_name.is_some() {
+    if !lines.is_empty() || !anchor.is_origin() || locate.is_some() || offset.is_some() || angle.is_some() || *mirror || body_name.is_some() {
         return Err(invalid("frame member groups keep lines and placement inside each group, not beside groups"));
     }
     let total = groups.iter().fold(0usize, |n, g| n.saturating_add(g.lines.len()));
@@ -1250,7 +1355,7 @@ pub fn check_group_options(kind: &crate::FeatureKind) -> crate::Result<()> {
 /// Inputs are not checked: a caller refuses a slope or a length out of its range first; a
 /// non-finite input gives a non-finite answer, never a panic.
 fn tapered_flange_ends(inside: f64, thickness: f64, slope: f64) -> (f64, f64) {
-    let change = inside / 2.0 * slope.to_radians().tan();
+    let change = inside / 2.0 * slope.to_radians().det_tan();
     (thickness - change, thickness + change)
 }
 
@@ -1268,11 +1373,12 @@ pub(crate) fn group_features(f: &crate::Feature) -> crate::Result<Option<Vec<cra
             .iter()
             .map(|group| {
                 let mut flat = f.clone();
-                if let crate::FeatureKind::FrameMember { groups, lines, anchor, locate, angle, mirror, body_name, .. } = &mut flat.kind {
+                if let crate::FeatureKind::FrameMember { groups, lines, anchor, locate, offset, angle, mirror, body_name, .. } = &mut flat.kind {
                     groups.clear();
                     lines.clone_from(&group.lines);
                     *anchor = group.anchor;
                     *locate = group.locate;
+                    *offset = group.offset;
                     angle.clone_from(&group.angle);
                     *mirror = group.mirror;
                     body_name.clone_from(&group.body_name);

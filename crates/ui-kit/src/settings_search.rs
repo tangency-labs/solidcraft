@@ -548,16 +548,27 @@ pub fn hidden_response(ui: &mut Ui) -> Response {
     child.allocate_response(Vec2::ZERO, Sense::hover())
 }
 
-pub fn run_hidden<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+#[inline(never)]
+pub(crate) fn begin_hidden(ui: &mut Ui, salt: &str) -> Ui {
     with(ui, |state| state.hiding = state.hiding.saturating_add(1));
-    let mut child = ui.new_child(
+    ui.new_child(
         UiBuilder::new()
             .invisible()
             .id_salt(("prefs-search-hidden", salt))
             .max_rect(Rect::from_min_size(egui::pos2(0.0, -10_000.0), vec2(480.0, 800.0))),
-    );
-    let result = add(&mut child);
+    )
+}
+
+#[inline(never)]
+pub(crate) fn end_hidden(ui: &mut Ui) {
     with(ui, |state| state.hiding = state.hiding.saturating_sub(1));
+}
+
+#[inline]
+pub fn run_hidden<R>(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut child = begin_hidden(ui, salt);
+    let result = add(&mut child);
+    end_hidden(ui);
     result
 }
 
@@ -652,6 +663,18 @@ fn keywords(text: &str) -> &'static [&'static str] {
         return sketch;
     }
     match fold(text).as_str() {
+        "file size limits" => &["largest file to open"],
+        "file size limits: step and import" => &[
+            "largest file to open",
+            "largest file to open: step and import",
+            "import limit",
+            "import size",
+            "step limit",
+            "import memory limit",
+            "fcstd",
+            "freecad",
+        ],
+        "file size limits: design" => &["largest file to open", "largest file to open: design"],
         "design" => &["design defaults"],
         "step values with arrows and wheel" => &["step values with the arrow keys and the wheel"],
         "show values beside their handles" => &["show values beside their handles in the view"],
@@ -687,7 +710,14 @@ fn keywords(text: &str) -> &'static [&'static str] {
         "anti-aliasing" | "antialiasing" => &["antialiasing", "msaa"],
         "curved surfaces" => &["display quality"],
         "perspective" => &["perspective view"],
-        "quick measurement" => &["quick measurement in the view's corner"],
+        "quick measurement" => &[
+            "quick measurement in the view's corner",
+            "quickmeasure",
+            "measure on selection",
+            "edge length",
+            "selection measurements",
+            "automatic measurement",
+        ],
         "analysis" => &["show viewport analysis status"],
         "section" => &["show viewport section status"],
         "live details" => &["live viewport details"],
@@ -933,6 +963,19 @@ mod tests {
     /// Two pages of a host's settings window.
     const PAGE_LAYOUT: usize = 2;
     const PAGE_GRAPHICS: usize = 3;
+
+    #[test]
+    fn file_size_limits_keep_the_old_names_and_distinguish_the_import_field() {
+        let import = "File size limits: STEP and import";
+        let design = "File size limits: Design";
+        for query in ["size", "limit", "file", "largest file to open"] {
+            assert!(matches_text(query, &[import]) && matches_text(query, &[design]), "{query}");
+        }
+        for query in ["STEP", "import", "import limit", "memory limit", "largest file to open: step", "FCStd"] {
+            assert!(matches_text(query, &[import]) && !matches_text(query, &[design]), "{query}");
+        }
+        assert!(matches_text("largest file to open: design", &[design]));
+    }
 
     /// A renamed setting is still found by its old label in the user's language, not only in English.
     #[test]

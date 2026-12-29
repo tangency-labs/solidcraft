@@ -43,7 +43,7 @@ pub fn step(v: &mut Value) -> Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use serde_json::json;
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
 
     #[test]
     fn a_plate_conversion_is_recognize_of_the_plate_and_one_with_bend_edges_stays() {
@@ -71,6 +71,7 @@ mod tests {
                 skip: Vec::new(),
                 bends: Vec::new(),
                 rule: Some("R1".into()),
+                keep_radii: false,
             }
         );
         // An empty list of bend edges is none: a plate too, under the active rule.

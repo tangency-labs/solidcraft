@@ -20,8 +20,8 @@
 //! | [`evaluate_definition`]               | `SmProceduralBlend::EvaluateDefinition` (its `bBefore`, c5b6bb7) |
 //!
 //! Deviations:
-//! - **The memo.** The fork's `thread_local` 4-slot memo is a field of
-//!   [`crate::kernel::Kernel`] (`blend_station_memo`), a `RefCell`: the definition is
+//! - **The memo.** The fork's `thread_local` 4-slot memo (64 slots here, [`STATION_MEMO`])
+//!   is a field of [`crate::kernel::Kernel`] (`blend_station_memo`), a `RefCell`: the definition is
 //!   evaluated through `&Kernel`, as every surface is. It is borrowed only to look a
 //!   station up and to store one, never across a solve, so a nested support's own
 //!   evaluations use it meanwhile, as in the fork. A hit returns what a fresh solve from
@@ -31,7 +31,10 @@
 //!   definitions for it (#2388).
 //! - **The memo's thumbweight.** The fork keeps a pointer to the slot it hit or filled
 //!   and writes the equal area thumbweight's series there; here the slot's index. Nothing
-//!   evaluates a surface between the two, so it is the same slot.
+//!   evaluates a surface between the two, so it is the same slot. The slot keeps the
+//!   section's form at that series, which the fork builds again at every point of the row
+//!   (a pure function of the order and the series: the same form), and the area integral's
+//!   series at the root is summed once per root ([`super::section::gn_area_series`]).
 //! - **Out-params.** `sm_T2Pow` and `EvaluateDefinition` return theirs; the partials are
 //!   `d[i][j]`, not one flat array.
 //! - **Bounds.** `T2` reads 0 past its orders (the fork's operands always share them).
@@ -39,15 +42,16 @@
 use crate::math::det;
 use core::cmp::Ordering;
 
-use super::form::{gn_form, gn_form_t, Bern};
+use super::form::{gn_form, gn_form_t, Bern, GnSectionFormT};
 use super::interval::Ivl;
 use super::section::gn_equal_area_w;
 use super::series::{Ser, Trunc, VSer, MAX_E, MAX_K, MAX_S};
+use super::shared_profile::StationRule;
 use super::station::{
-    feet_on_knots, foot_pieces, gn_solve_station_with, may_kink, FootPiece, GnStation,
-    StationOptions,
+    feet_on_knots, foot_pieces, gn_solve_station_with, may_kink, FootPiece, StationOptions,
 };
-use super::tay::{gn_area_sum, gn_half_angle, gn_invert, gn_target, gn_wedge_cos, Ring, Tay, TAY};
+use super::station_memo::{self, Feet};
+use super::tay::{gn_half_angle, gn_invert, gn_target, gn_wedge_cos, Ring, Tay, TAY};
 use crate::error::blend::{BlendFailure, SectionDegeneracy};
 use crate::error::{Result, SolidError};
 use crate::geom::vector3d::Vec3;
@@ -450,8 +454,13 @@ pub fn bern_taylor(b: &[f64], t0: f64, lj: usize) -> Vec<f64> {
     out
 }
 
-/// `SM_STATION_MEMO`: the stations the memo keeps.
-pub const STATION_MEMO: usize = 4;
+/// `SM_STATION_MEMO`: the stations the memo keeps, 64 where SMLib keeps 4. The points a
+/// boolean traces, a quadrature integrates and a box searches along a G2 round come back to a
+/// station after more than four others, and a miss costs a solve (about 50 us). A hit is what
+/// a fresh solve gives (the key is the definition's identity, s and the truncation), so the
+/// size changes no result; a station is kilobytes, and the lookup's scan is small beside a
+/// solve.
+pub const STATION_MEMO: usize = 64;
 
 /// `sm_StationMemo`: one kept station.
 #[derive(Clone, Debug, Default)]
@@ -468,11 +477,14 @@ struct MemoSlot {
     /// `bSided`: and they differ from the side after it (s is one of the definition's
     /// stations).
     sided: bool,
-    /// `sStation`, shared with the evaluations that take it (not copied: a station is
-    /// kilobytes).
-    station: Option<Arc<GnStation>>,
-    /// `bW`, `sW`: the station's equal area thumbweight series, once resolved.
-    w: Option<Tay<f64>>,
+    /// `sStation`, as far as an evaluation reads it, shared with the evaluations that take it (not
+    /// copied: it is kilobytes).
+    station: Option<Arc<Feet>>,
+    /// `bW`, `sW`: the station's equal area thumbweight series, once resolved, kept as the
+    /// section's form at it (the fork keeps the series and builds the form again at every
+    /// point of a row; the form is a pure function of the order and the series, so a kept
+    /// form is the form a new build gives).
+    form: Option<Arc<GnSectionFormT<Tay<f64>>>>,
 }
 
 /// The stations the definitions on a kernel solved last (`t_asMemo`, `t_lMemoNext`): an
@@ -485,6 +497,37 @@ pub struct StationMemo {
     /// match: they hold no identity). On the heap: a station is kilobytes.
     slots: Vec<MemoSlot>,
     next: usize,
+}
+
+/// Keeps `station` among the kernel's last ones, in place of the oldest: the slot it is in.
+fn remember(
+    k: &Kernel,
+    identity: &Arc<DefinitionIdentity>,
+    s: f64,
+    (ts, te): (usize, usize),
+    before: bool,
+    sided: bool,
+    station: &Arc<Feet>,
+) -> usize {
+    let mut memo = k.blend_station_memo.borrow_mut();
+    let m = memo.next;
+    memo.next = (memo.next + 1) % STATION_MEMO;
+    let entry = MemoSlot {
+        identity: Some(Arc::clone(identity)),
+        s,
+        ts,
+        te,
+        before,
+        sided,
+        station: Some(Arc::clone(station)),
+        form: None,
+    };
+    if let Some(e) = memo.slots.get_mut(m) {
+        *e = entry;
+    } else {
+        memo.slots.push(entry);
+    }
+    m
 }
 
 /// `SmProceduralBlend::EvaluateDefinition`: the blend's definition at `(s, t)` and its
@@ -551,9 +594,11 @@ pub fn evaluate_definition(
         }
     }
     let mut r = def.offsets;
-    let equal_setback = def
+    let rule = def
         .chamfer
-        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::constant_setback);
+        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::station_size)
+        .map(StationRule::from)
+        .or_else(|| def.shared.map(StationRule::SharedProfile));
     let mut law_ser = Ser::constant(0.0_f64);
     let mut law: Option<&Ser<f64>> = None;
     if let Some(curve) = &def.law {
@@ -591,8 +636,8 @@ pub fn evaluate_definition(
     // the memo: a station solved at this s, to this truncation, for this definition
     let identity = &def.identity;
     let mut slot: Option<usize> = None;
-    let mut at: Option<Arc<GnStation>> = None;
-    let mut memo_w: Option<Tay<f64>> = None;
+    let mut at: Option<Arc<Feet>> = None;
+    let mut memo_form: Option<Arc<GnSectionFormT<Tay<f64>>>> = None;
     {
         let memo = k.blend_station_memo.borrow();
         for (m, e) in memo.slots.iter().enumerate() {
@@ -602,13 +647,25 @@ pub fn evaluate_definition(
                 .is_some_and(|i| Arc::ptr_eq(i, identity));
             if same && e.s == s && e.ts == ts && e.te == te && (!e.sided || e.before == before) {
                 at.clone_from(&e.station);
-                memo_w = e.w;
+                memo_form.clone_from(&e.form);
                 slot = Some(m);
                 break;
             }
         }
     }
+    // (kept by content too: a copy of the definition, which has another identity, comes to the
+    // same stations)
+    let content = if at.is_none() {
+        station_memo::key(k, def, s, (ts, te), before)
+    } else {
+        None
+    };
     let at = if let Some(st) = at {
+        st
+    } else if let Some((st, sided)) = content.and_then(|key| station_memo::lookup(k, key, (ts, te)))
+    {
+        let st = Arc::new(st);
+        slot = Some(remember(k, identity, s, (ts, te), before, sided, &st));
         st
     } else {
         let l = def.leader.evaluate_point(s)?;
@@ -684,7 +741,7 @@ pub fn evaluate_definition(
         let pinned = seeded.iter().any(|&q| q != 0);
         let opts = StationOptions {
             law,
-            equal_setback,
+            rule,
             top,
             sides: pinned.then_some(seeded),
             pin: Some(pin),
@@ -718,7 +775,7 @@ pub fn evaluate_definition(
         if if pinned { sides != seeded } else { other } {
             let opts = StationOptions {
                 law,
-                equal_setback,
+                rule,
                 top,
                 sides: Some(sides),
                 pin: Some(again),
@@ -759,26 +816,11 @@ pub fn evaluate_definition(
                 m += 1;
             }
         }
-        let st = Arc::new(st);
-        let mut memo = k.blend_station_memo.borrow_mut();
-        let m = memo.next;
-        memo.next = (memo.next + 1) % STATION_MEMO;
-        let entry = MemoSlot {
-            identity: Some(Arc::clone(identity)),
-            s,
-            ts,
-            te,
-            before,
-            sided,
-            station: Some(Arc::clone(&st)),
-            w: None,
-        };
-        if let Some(e) = memo.slots.get_mut(m) {
-            *e = entry;
-        } else {
-            memo.slots.push(entry);
+        let st = Arc::new(Feet::of(&st));
+        if let Some(key) = content {
+            station_memo::insert(k, key, &st, (ts, te), sided);
         }
-        slot = Some(m);
+        slot = Some(remember(k, identity, s, (ts, te), before, sided, &st));
         st
     };
 
@@ -796,12 +838,12 @@ pub fn evaluate_definition(
         // (kept with the station: the root is the costly part, and a row of points
         // shares it)
         let [r0, r1] = def.offsets;
-        let ws = if let Some(w) = memo_w {
-            w
+        let form = if let Some(form) = memo_form {
+            form
         } else {
             let u = gn_half_angle(&gn_wedge_cos::<f64>(&at.f, &at.v, r0 * r1, ls));
             let w0 = gn_equal_area_w(k, n, u.at(0))?;
-            let d = gn_area_sum(n, Tay::of_terms(w0, 1.0));
+            let d = super::section::gn_area_series(k, n, w0);
             if d.at(1).partial_cmp(&0.0) != Some(Ordering::Less) {
                 // "the section's area does not fall with its thumbweight"
                 return Err(SolidError::blend(
@@ -810,15 +852,15 @@ pub fn evaluate_definition(
                 ));
             }
             let ws = gn_invert(&gn_target(&u), &d, w0);
+            let form = Arc::new(gn_form_t::<Tay<f64>>(n, ws));
             if let Some(m) = slot {
                 let mut memo = k.blend_station_memo.borrow_mut();
                 if let Some(e) = memo.slots.get_mut(m) {
-                    e.w = Some(ws);
+                    e.form = Some(Arc::clone(&form));
                 }
             }
-            ws
+            form
         };
-        let form = gn_form_t::<Tay<f64>>(n, ws);
         // a row of the form in (sigma, dt): sum_j g_j(sigma) B_j(t0 + dt)
         let deg = form.w.len();
         let basis: Vec<Vec<f64>> = (0..deg)

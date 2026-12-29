@@ -36,6 +36,10 @@ pub enum CreaseTrimStop {
     /// The trim takes off nothing round the blended edges ([`ErrorKind::NotFound`]; noted
     /// `BadMerge`).
     TakesOffNothing,
+    /// The trim would take off faces past the blend's sheet: its creases and rails do not cut
+    /// the body round a part standing on the band (T-5609; [`ErrorKind::Failed`]; noted
+    /// `BadMerge`).
+    TakesOffPastTheSheet,
 }
 
 impl CreaseTrimStop {
@@ -55,6 +59,7 @@ impl CreaseTrimStop {
             Self::ReachesEveryFace => ErrorKind::NotFound,
             Self::SectionEndAlongUncutEdge => ErrorKind::Unsupported,
             Self::TakesOffNothing => ErrorKind::NotFound,
+            Self::TakesOffPastTheSheet => ErrorKind::Failed,
         }
     }
 
@@ -85,6 +90,10 @@ impl CreaseTrimStop {
                 "a round's section end lies along an edge of the body that its rail does not cut"
             }
             Self::TakesOffNothing => "a blend past its faces takes off nothing round its edges",
+            Self::TakesOffPastTheSheet => {
+                "a blend past its faces would take off part of the body beyond its sheet (its \
+                 creases and rails do not cut the body there)"
+            }
         }
     }
 }

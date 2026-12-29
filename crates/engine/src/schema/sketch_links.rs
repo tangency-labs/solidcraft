@@ -386,7 +386,3 @@ pub struct LinkVisibilityResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_links_tests.rs"]
-mod tests;

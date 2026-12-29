@@ -166,6 +166,10 @@ mod epi;
 // Re-export everything in `epi` so `eframe` users don't have to care about what `epi` is:
 pub use epi::*;
 
+mod embedded_view;
+
+pub use embedded_view::EmbeddedViews;
+
 pub(crate) mod stopwatch;
 
 // ----------------------------------------------------------------------------
@@ -191,6 +195,7 @@ pub use web::{WebLogger, WebRunner};
 mod native;
 
 #[cfg(target_os = "macos")]
+#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 pub use native::macos::WindowChromeMetrics;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,13 +210,6 @@ pub use native::run::EframePumpStatus;
 #[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
 #[cfg(feature = "persistence")]
 pub use native::file_storage::storage_dir;
-
-// SolidCraft: for SolidCraft's tests of the whole-file settings save and read (#4164).
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(any(feature = "glow", feature = "wgpu_no_default_features"))]
-#[cfg(feature = "persistence")]
-#[doc(hidden)]
-pub use native::file_storage::{read_settings, save_to_disk};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icon_data;

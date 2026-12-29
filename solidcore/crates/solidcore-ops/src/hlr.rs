@@ -10,7 +10,7 @@
 use serde::Serialize;
 use solidcore::hlr as k;
 use solidcore_convert::{record_seg2, record_vec3, vec3};
-use solidcore_record::brep::{Brep, Loop, Surface};
+use solidcore_record::brep::{Brep, Curve, Loop, Surface};
 use solidcore_record::{Seg2, Vec3};
 
 pub use k::{
@@ -201,6 +201,10 @@ pub struct Silhouette {
     /// Points along it, from its start to its end: on the curve itself where `accuracy` is
     /// analytic, on its sampled approximation (within `accuracy`) otherwise.
     pub points: Vec<[f64; 2]>,
+    /// The silhouette as the exact curve it is, where it is a spline (a revolution's profile
+    /// turned onto its outline, seen square to the axis): in space, placed, with the
+    /// parameters of its ends and the ends themselves. `None` otherwise.
+    pub exact: Option<(Curve, [f64; 2], [Vec3; 2])>,
 }
 
 /// How far face `face` of `b` may be drawn from what it is: a blend's net certified again
@@ -257,7 +261,7 @@ fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, Hlr
         .map(|e| {
             Ok(k::body::Edge {
                 curve: curve(&e.curve)?,
-                nurbs: e.nurbs.as_ref().map(curve).transpose()?,
+                nurbs: e.nurbs.as_deref().map(curve).transpose()?,
                 interval: e.interval,
             })
         })
@@ -272,9 +276,9 @@ fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, Hlr
                 return Err(HlrError::Cancelled);
             }
             // A blend's label has no surface of its own: its face is drawn as its NURBS form.
-            let (label, form) = match (&f.surface, &f.nurbs) {
+            let (label, form) = match (&f.surface, f.nurbs.as_deref()) {
                 (Surface::Blend { .. } | Surface::Sweep { .. }, Some(net)) => (net, None),
-                (label, form) => (label, form.as_ref()),
+                (label, form) => (label, form),
             };
             Ok(k::body::Face {
                 surface: surface(label)?,
@@ -375,8 +379,33 @@ pub fn hidden_lines_on(
     cancel: &(dyn Fn() -> bool + Sync),
     workers: &dyn Workers,
 ) -> Result<Drawing, HlrError> {
+    hidden_lines_of_on(defs, scene, &[], view, opts, cancel, workers)
+}
+
+/// [`hidden_lines_on`] drawing the lines of only the placements `lines_of` marks, the others
+/// only hiding what lies behind them ([`k::hidden_lines_of_on`]).
+///
+/// # Errors
+/// As [`hidden_lines`], and a `lines_of` that is neither empty nor one flag per placement.
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
     let scene: Vec<k::Placement> = scene.iter().map(kernel_placement).collect();
-    let d = k::hidden_lines_on(defs, &scene, &kernel_view(view), opts, cancel, workers)?;
+    let d = k::hidden_lines_of_on(
+        defs,
+        &scene,
+        lines_of,
+        &kernel_view(view),
+        opts,
+        cancel,
+        workers,
+    )?;
     Ok(Drawing {
         lines: d
             .lines
@@ -402,8 +431,8 @@ pub fn hidden_lines_on(
     })
 }
 
-/// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`
-/// ([`k::silhouettes`]).
+/// The silhouettes of `def`'s curved faces placed by `p` and seen in `view`, on the calling
+/// thread ([`k::silhouettes`]).
 ///
 /// # Errors
 /// The kernel's refusal: an invalid placement or view, a budget exceeded.
@@ -413,14 +442,43 @@ pub fn silhouettes(
     view: &View,
     opts: &Options,
 ) -> Result<Vec<Silhouette>, HlrError> {
+    silhouettes_on(def, p, view, opts, &Serial)
+}
+
+/// [`silhouettes`] on the threads `workers` runs ([`k::silhouettes_on`]).
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn silhouettes_on(
+    def: &Prepared,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
     Ok(
-        k::silhouettes(def, &kernel_placement(p), &kernel_view(view), opts)?
+        k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), opts, workers)?
             .into_iter()
             .map(|s| Silhouette {
                 face: s.face,
                 geometry: s.geometry.iter().map(record_seg2).collect(),
                 accuracy: accuracy(s.accuracy),
                 points: s.points,
+                exact: s.spline.map(|sp| {
+                    let polynomial = sp.homogeneous.iter().all(|h| h[3] == 1.);
+                    let curve = if polynomial {
+                        Curve::Spline {
+                            knots: sp.knots,
+                            points: sp.homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect(),
+                        }
+                    } else {
+                        Curve::RationalSpline {
+                            knots: sp.knots,
+                            homogeneous: sp.homogeneous,
+                        }
+                    };
+                    (curve, sp.range, sp.ends.map(Vec3::from))
+                }),
             })
             .collect(),
     )
@@ -840,7 +898,7 @@ mod tests {
     #[test]
     fn a_blend_face_whose_net_its_definition_does_not_certify_is_refused() {
         let (mut rec, face) = variable_round();
-        match rec.faces[face].nurbs.as_mut().unwrap() {
+        match rec.faces[face].nurbs.as_deref_mut().unwrap() {
             Surface::Spline { points, .. } => {
                 let row = points.len() / 2;
                 let col = points[row].len() / 2;

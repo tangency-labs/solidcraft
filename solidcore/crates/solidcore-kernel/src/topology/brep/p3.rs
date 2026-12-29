@@ -19,6 +19,7 @@
 //! | [`make_wire_edge`]              | `SmBrep::MakeWireEdge`                           |
 //! | [`make_wire_edge_vertex`]       | `SmBrep::MakeWireEdgeVertex`                     |
 //! | [`merge_brep`], [`merge_brep_with_context`] | `SmBrep::MergeBrep`                              |
+//! | [`opening_region`]              | not upstream: the `outside` of a merge that closes an opening (WR-24294) |
 //! | [`orient_trimmed_surfaces`]     | `SmBrep::OrientTrimmedSurfaces`                  |
 //! | [`squeeze_edge`]                | `SmBrep::SqueezeEdge`                            |
 //! | [`turn_to_nurbs`]               | `SmBrep::TurnToNURBS`                            |
@@ -72,11 +73,11 @@
 //!   [`crate::geom::solution_array::Solution::limit_root`]) gives no vote, and the next test
 //!   point is tried, as `topology_traverser::is_inner_shell` abandons such a ray.
 //! - **Shell walk.** `DeleteFace` marks everything its shell joins to the first vertex
-//!   of the deleted face, then reads the marks of that face's vertices. With a table of
-//!   marks ([`delete_face`]) the port's walk ends when the last of those vertices is
-//!   marked: the same answer, and the same marks as far as the walk goes. With the
-//!   caller's records ([`delete_face_with_body_identity`]), which keep the marks after
-//!   the call as upstream's objects do, the walk is upstream's.
+//!   of the deleted face, then reads the marks of that face's vertices. The port's walk
+//!   ends when the last of those vertices is marked, with a table of marks
+//!   ([`delete_face`]) and with the caller's records ([`delete_face_with_body_identity`])
+//!   alike: the same answer, and the same marks as far as the walk goes. The marks are
+//!   of the delete's own mark generation, which nothing reads after it (#6478).
 //! - **Split shells' regions.** The fork's `SplitDisconnectedShells` gives each part a
 //!   bounded region's split shell leaves a region of its own. The port regroups the parts
 //!   by nesting: a void part lying directly inside an outer part stays in that part's
@@ -238,17 +239,17 @@ impl Brep {
     /// Removes `f` from the face list (`m_pFaceListHead->Remove`, also what deleting
     /// the face does through `~SmTopology`).
     pub(crate) fn remove_from_face_list(&mut self, f: FaceId) {
-        self.face_list.retain(|&x| x != f);
+        crate::topology::remove_listed(&mut self.face_list, f);
     }
 
     /// Removes `e` from the edge list (`~SmTopology` of a deleted edge).
     pub(crate) fn remove_from_edge_list(&mut self, e: EdgeId) {
-        self.edge_list.retain(|&x| x != e);
+        crate::topology::remove_listed(&mut self.edge_list, e);
     }
 
     /// Removes `v` from the vertex list (`~SmTopology` of a deleted vertex).
     pub(crate) fn remove_from_vertex_list(&mut self, v: VertexId) {
-        self.vertex_list.retain(|&x| x != v);
+        crate::topology::remove_listed(&mut self.vertex_list, v);
     }
 
     /// `PreInsert(pRegion)` on the B-rep's region list: the region joins the list as
@@ -457,8 +458,8 @@ fn normalized_evaluate(
 pub(super) enum DeletionMarks<'a> {
     /// A table of marks: the deletion's working state, read for its own questions only.
     Indexed(&'a mut Marks),
-    /// The caller's notification records, which keep every mark after the call (upstream
-    /// keeps them in the objects).
+    /// The caller's notification records, which keep every mark a walk makes after the call
+    /// (upstream keeps them in the objects).
     Retained,
 }
 
@@ -748,6 +749,35 @@ pub fn copy_brep(
     add_analytics: bool,
 ) -> Result<Brep> {
     let _ = copy_attributes;
+    copy_brep_listed(
+        k,
+        env,
+        src,
+        source_key,
+        copy_map,
+        reverse_map,
+        add_analytics,
+        false,
+    )
+}
+
+/// [`copy_brep`]. Not upstream: with `listed_only`, only the objects of `src` that hold an
+/// attribute list in `env` when their turn comes are notified of their copies, and `env` is
+/// given no record of the others. The copy is the same: its geometry and topology read no
+/// record, and a copy passes on only what a record or a list holds. For an `env` that is
+/// dropped after the copy, whose records are all default ones and which has no context to
+/// call back ([`brep_copy_into`]); its naming gives distinct objects distinct keys.
+#[allow(clippy::too_many_arguments)]
+fn copy_brep_listed(
+    k: &mut Kernel,
+    env: &mut NotifyEnv<'_>,
+    src: &Brep,
+    source_key: &dyn Fn(EntityRef) -> ObjectRef,
+    copy_map: Option<&mut CopyBrepMap<EntityRef>>,
+    reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
+    add_analytics: bool,
+    listed_only: bool,
+) -> Result<Brep> {
     // (not upstream) a source whose read raised tolerances to cover its kept trims passes
     // that record to the copy: the copy's entities come from the source-to-copy map, a
     // local one when the caller gives none
@@ -777,7 +807,7 @@ pub fn copy_brep(
     *b.large_small_size_ratio = *src.large_small_size_ratio;
     *b.tolerance = *src.tolerance;
 
-    with_caller_identities(k, &mut b, env, Some((src, source_key)), |k, b, env| {
+    let copy = |k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>| {
         // A failed merge has only part of the source's topology: never return it as a copy.
         merge_brep_in(
             k,
@@ -792,6 +822,7 @@ pub fn copy_brep(
             reverse_map.as_deref_mut(),
             add_analytics,
             None,
+            listed_only,
         )?;
 
         // inform the public about the construction and the copy
@@ -805,7 +836,17 @@ pub fn copy_brep(
                 None,
             ],
         ))
-    })?;
+    };
+    if listed_only {
+        // (the copy's own tag is there from its first edit on, as `with_caller_identities` has it)
+        b.progress_tag();
+        for x in [&b, src] {
+            env.records.or_default(p2::brep_ref(x).key);
+        }
+        copy(k, &mut b, env)?;
+    } else {
+        with_caller_identities(k, &mut b, env, Some((src, source_key)), copy)?;
+    }
     if carry {
         if let Some(map) = reverse_map.as_deref() {
             copy_trim_cover_raises(src, &mut b, map)?;
@@ -1069,11 +1110,48 @@ pub fn topology_entity(serial: u64, key: ObjectKey) -> Option<EntityRef> {
 /// hold it, [`topology_ref`]): the one `context`'s identity domain issued `b`, or a
 /// fresh one, kept on `b`. The kernel issues it; a caller can only read it.
 ///
+/// With a fresh serial, the geometry `b`'s own objects still own under an older one takes the
+/// new names ([`rename_kernel_owners`]).
+///
 /// # Errors
 ///
 /// `InvalidInput` once the domain has issued every serial (`MAX_BREP_SERIAL`).
 pub fn notify_serial(context: &mut Context, b: &mut Brep) -> Result<u64> {
-    context.brep_serial(b.notify_identity_slot())
+    let old = b.notify_identity().names_kept();
+    let known = context.issued_brep_serial(b.notify_identity()).is_some();
+    let serial = context.brep_serial(b.notify_identity_slot())?;
+    if let Some(old) = old.filter(|&old| !known && old != serial) {
+        rename_kernel_owners(b, old, serial)?;
+    }
+    Ok(serial)
+}
+
+/// Renames the geometry `b`'s edges, edge uses and faces own under `old`, the serial `b`'s
+/// kernel names are of ([`IdentitySlot::names_kept`]), to the same objects' names under
+/// `serial`, which it has just been issued (not upstream: upstream's owners are pointers). An
+/// edit leaves its names on a B-rep that keeps its producer's
+/// ([`crate::topology::NamingScheme::Caller`]: one mirrored in place), and every kernel counts
+/// its serials from 1: left as they are, another kernel may give the old serial to another
+/// B-rep of the same operation, and one name then means a face of each
+/// (tangency-labs/solidcraft#41204). Geometry owned under any other name is untouched, another
+/// B-rep's and another object's of `b` included. So is another B-rep's name that carries
+/// `serial` already: nothing tells it from `b`'s own, and nothing is known to leave one.
+///
+/// [`IdentitySlot::names_kept`]: crate::geom::context::IdentitySlot::names_kept
+fn rename_kernel_owners(b: &mut Brep, old: u64, serial: u64) -> Result<()> {
+    let was = |e: EntityRef, owner: ObjectRef| owner == topology_ref(old, e);
+    rebind_geometry_owners_among(b, None, was, |e| topology_ref(serial, e))?;
+    // a name recorded for an object whose geometry no longer has it
+    let recorded: Vec<EntityRef> = b
+        .geometry_owner_keys()
+        .iter()
+        .filter(|&(&e, &owner)| was(e, owner))
+        .map(|(&e, _)| e)
+        .collect();
+    for e in recorded {
+        b.set_geometry_owner_key(e, Some(topology_ref(serial, e)));
+    }
+    Ok(())
 }
 
 /// The context an edit's geometry identities come from: the one its notifications go
@@ -1364,7 +1442,7 @@ fn check_keys_once(
     let own = |e: EntityRef, key: ObjectKey| {
         !is_reserved_key(key) || serial.is_some_and(|s| topology_entity(s, key) == Some(e))
     };
-    let (_, progress) = records
+    let progress = records
         .progress_for(progress.0, progress.1)
         .ok_or(RESERVED_KEY)?;
     // (the progress only moves once every index this edit covers has passed)
@@ -1447,7 +1525,7 @@ fn seed_records_once(
 ) -> Result<()> {
     let brep_key = p2::brep_ref(b).key;
     let slots = slot_counts(b);
-    let (_, progress) = records
+    let progress = records
         .progress_for(progress.0, progress.1)
         .ok_or(RESERVED_KEY)?;
     let from = progress.seeded_to;
@@ -1540,8 +1618,19 @@ pub(crate) fn kernel_named_edit<R>(
         naming,
         crate::topology::NamingScheme::Notify | crate::topology::NamingScheme::Arena
     ) {
-        rebind_geometry_owners(b, key_of, |e| {
-            crate::topology::scheme_owner_identity(naming, e)
+        // (not upstream, #13844) only what was written since this value's last rebind under
+        // `serial` can own geometry under these keys: that rebind left none (a scheme's
+        // identity is never a kernel key, `TOPOLOGY_KEY_BASE`). Without that log, all of `b`.
+        let written = b.geometry_written(serial);
+        rebind_geometry_owners_among(
+            b,
+            written.as_ref(),
+            |e, owner| owner == key_of(e),
+            |e| crate::topology::scheme_owner_identity(naming, e),
+        )
+        .map(|asked| {
+            k.work_counters.add_geometry_owner_visits(asked);
+            b.mark_geometry_writes(serial);
         })
     } else {
         Ok(())
@@ -1569,21 +1658,38 @@ pub fn rebind_geometry_owners(
     session: impl Fn(EntityRef) -> ObjectRef,
     to: impl Fn(EntityRef) -> ObjectRef,
 ) -> Result<()> {
+    rebind_geometry_owners_among(b, None, |e, owner| owner == session(e), to).map(drop)
+}
+
+/// [`rebind_geometry_owners`] asking only the edges, edge uses and faces in `among` (all of
+/// `b`'s for `None`), which hold every one whose geometry's owner is a name `session` takes: the same
+/// candidates in the same order (ascending ids, as the arenas'), so the same writes. Returns
+/// how many it asked, for `Kernel::work_counters`.
+///
+/// # Errors
+///
+/// None in practice: the ids written are those of `b`'s live entities.
+fn rebind_geometry_owners_among(
+    b: &mut Brep,
+    among: Option<&crate::topology::GeometryWritten>,
+    session: impl Fn(EntityRef, ObjectRef) -> bool,
+    to: impl Fn(EntityRef) -> ObjectRef,
+) -> Result<u64> {
     // (not upstream) the candidates are found by reading, and only they are written (and
     // asked again), so an edit that bound nothing writes nothing: every edit of a stitch
     // ends here
-    let owned = |e: EntityRef, owner: Option<ObjectRef>| owner == Some(session(e));
-    let edges: Vec<EdgeId> = b
-        .edges()
-        .iter()
-        .filter(|(id, edge)| {
-            let e = EntityRef::Edge(*id);
+    let owned = |e: EntityRef, owner: Option<ObjectRef>| owner.is_some_and(|o| session(e, o));
+    let mut asked = 0;
+    let edges = owned_ids(
+        b.edges(),
+        among.map(|w| &w.edges[..]),
+        &mut asked,
+        |id, edge| {
             edge.curve
                 .as_ref()
-                .is_some_and(|curve| owned(e, curve.owner()))
-        })
-        .map(|(id, _)| id)
-        .collect();
+                .is_some_and(|curve| owned(EntityRef::Edge(id), curve.owner()))
+        },
+    );
     for edge in edges {
         let e = EntityRef::Edge(edge);
         let new_owner = to(e);
@@ -1598,17 +1704,16 @@ pub fn rebind_geometry_owners(
             b.set_geometry_owner_key(e, Some(new_owner));
         }
     }
-    let edgeuses: Vec<EdgeuseId> = b
-        .edgeuses()
-        .iter()
-        .filter(|(id, eu)| {
-            let e = EntityRef::Edgeuse(*id);
+    let edgeuses = owned_ids(
+        b.edgeuses(),
+        among.map(|w| &w.edgeuses[..]),
+        &mut asked,
+        |id, eu| {
             eu.uv_trim_curve
                 .as_ref()
-                .is_some_and(|curve| owned(e, curve.owner()))
-        })
-        .map(|(id, _)| id)
-        .collect();
+                .is_some_and(|curve| owned(EntityRef::Edgeuse(id), curve.owner()))
+        },
+    );
     for eu in edgeuses {
         let e = EntityRef::Edgeuse(eu);
         let new_owner = to(e);
@@ -1627,17 +1732,16 @@ pub fn rebind_geometry_owners(
             b.set_geometry_owner_key(e, Some(new_owner));
         }
     }
-    let faces: Vec<FaceId> = b
-        .faces()
-        .iter()
-        .filter(|(id, face)| {
-            let e = EntityRef::Face(*id);
+    let faces = owned_ids(
+        b.faces(),
+        among.map(|w| &w.faces[..]),
+        &mut asked,
+        |id, face| {
             face.surface
                 .as_ref()
-                .is_some_and(|surface| owned(e, surface.owner()))
-        })
-        .map(|(id, _)| id)
-        .collect();
+                .is_some_and(|surface| owned(EntityRef::Face(id), surface.owner()))
+        },
+    );
     for face in faces {
         let e = EntityRef::Face(face);
         let new_owner = to(e);
@@ -1653,7 +1757,32 @@ pub fn rebind_geometry_owners(
             b.sync_face_surface_tolerance(face)?;
         }
     }
-    Ok(())
+    Ok(asked)
+}
+
+/// The ids of `arena`'s items for which `owned` holds, ascending: among `among` alone
+/// (ascending; ids of no item skipped) when given, else among all. `asked` counts the ids
+/// asked.
+fn owned_ids<I: crate::topology::ArenaId + Copy, T>(
+    arena: &crate::topology::Arena<I, T>,
+    among: Option<&[I]>,
+    asked: &mut u64,
+    owned: impl Fn(I, &T) -> bool,
+) -> Vec<I> {
+    let count = among.map_or(arena.len(), <[I]>::len);
+    *asked = asked.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+    match among {
+        Some(ids) => ids
+            .iter()
+            .filter(|&&id| arena.get(id).is_some_and(|item| owned(id, item)))
+            .copied()
+            .collect(),
+        None => arena
+            .iter()
+            .filter(|&(id, item)| owned(id, item))
+            .map(|(id, _)| id)
+            .collect(),
+    }
 }
 
 /// Runs `edit` for a caller that keeps no notification state of its own (upstream's
@@ -1674,6 +1803,24 @@ pub fn with_kernel_callbacks<R>(
     edit: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<R>,
 ) -> Result<R> {
     with_lent_context(k, |k, ctx| kernel_named_edit(k, ctx, b, edit))?
+}
+
+/// Readies `env`, the environment [`with_kernel_callbacks`] lent for `b`, for another edit
+/// of `b` in the same scope: its records are the default ones of `b`'s objects as they now
+/// are, as a scope of its own would start with ([`reseed_records`], so only what changed is
+/// visited). A run of small edits of a large B-rep takes one scope and calls this before
+/// each: opening a scope renames every attribute of the B-rep, and so does closing it.
+pub(crate) fn ready_for_next_edit(b: &mut Brep, env: &mut NotifyEnv<'_>) {
+    let Some(serial) = b.notify_serial() else {
+        return;
+    };
+    let scheme = KeyScheme {
+        key_of: &move |e| topology_ref(serial, e),
+        entity_of: &move |key| topology_entity(serial, key),
+        brep_key: p2::brep_ref(b).key,
+        serial: Some(serial),
+    };
+    reseed_records(&mut *env.records, b, &scheme);
 }
 
 /// What [`edit_brep`] lends its edit: the notification environment and the traversal
@@ -1758,15 +1905,16 @@ pub fn api_brep_copy(
     brep: Option<&Brep>,
     source_key: &dyn Fn(EntityRef) -> ObjectRef,
 ) -> Result<Brep> {
-    api_brep_copy_mapped(k, env, brep, source_key, None)
+    api_brep_copy_mapped(k, env, brep, source_key, None, None)
 }
 
-/// [`api_brep_copy`], filling `reverse_map` (when given) with each source entity's copy.
+/// [`api_brep_copy`], with optional maps from copy to source and from source to copy.
 fn api_brep_copy_mapped(
     k: &mut Kernel,
     env: &mut NotifyEnv<'_>,
     brep: Option<&Brep>,
     source_key: &dyn Fn(EntityRef) -> ObjectRef,
+    copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
 ) -> Result<Brep> {
     let Some(brep) = brep else {
@@ -1823,7 +1971,7 @@ fn api_brep_copy_mapped(
             )
         })
         .collect();
-    let copy = copy_brep(k, env, brep, source, None, reverse_map, true, false);
+    let copy = copy_brep(k, env, brep, source, copy_map, reverse_map, true, false);
     for (key, handles) in lent {
         for h in handles {
             env.attributes.remove_attribute(key, h, false)?;
@@ -1869,7 +2017,7 @@ fn api_brep_copy_mapped(
 /// Those of [`api_brep_copy`] (the two namings are the B-rep's own and never share an
 /// attribute key).
 pub fn brep_copy(k: &mut Kernel, brep: &Brep) -> Result<Brep> {
-    brep_copy_into(k, brep, None)
+    brep_copy_into(k, brep, None, None)
 }
 
 /// [`brep_copy`] and the copy of each of `brep`'s entities: the copy's ids are its own
@@ -1881,21 +2029,80 @@ pub fn brep_copy(k: &mut Kernel, brep: &Brep) -> Result<Brep> {
 /// Those of [`brep_copy`].
 pub fn brep_copy_mapped(k: &mut Kernel, brep: &Brep) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
     let mut map = CopyBrepMap::default();
-    let copy = brep_copy_into(k, brep, Some(&mut map))?;
+    let copy = brep_copy_into(k, brep, None, Some(&mut map))?;
     Ok((copy, map))
 }
+
+/// [`brep_copy`] and a map from each copied entity to its source entity.
+///
+/// # Errors
+///
+/// Those of [`brep_copy`].
+pub fn brep_copy_with_source_map(
+    k: &mut Kernel,
+    brep: &Brep,
+) -> Result<(Brep, CopyBrepMap<EntityRef>)> {
+    let mut map = CopyBrepMap::new();
+    let copy = brep_copy_into(k, brep, Some(&mut map), None)?;
+    Ok((copy, map))
+}
+
+/// What [`brep_copy_into`] adds to a source object's key: past every key of
+/// [`notify_ref`](crate::topology::loopuse::notify_ref) (kinds 0 to 10 above 32 bits of index),
+/// below the kernel's reserved range, as [`private_source_shift`] picks it.
+const PRIVATE_SOURCE: u64 = 1 << 44;
 
 fn brep_copy_into(
     k: &mut Kernel,
     brep: &Brep,
+    copy_map: Option<&mut CopyBrepMap<EntityRef>>,
     reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
 ) -> Result<Brep> {
-    use crate::topology::loopuse::notify_ref;
+    use crate::topology::loopuse::{entity_of_notify_key, notify_ref};
     let mut state = p2::ArenaNotifyState::default();
     let mut env = state.env(None);
-    // both B-reps under their own naming: `api_brep_copy` names the source in a
-    // private domain for the copy, so the source's attribute lists stay its own
-    let mut copy = api_brep_copy_mapped(k, &mut env, Some(brep), &notify_ref, reverse_map)?;
+    // both B-reps under their own naming: the source is named in a private domain for the
+    // copy, as `api_brep_copy_mapped` does, so its attribute lists stay its own
+    let source = |e: EntityRef| {
+        let r = notify_ref(e);
+        ObjectRef {
+            type_code: r.type_code,
+            key: ObjectKey(r.key.0 + PRIVATE_SOURCE),
+        }
+    };
+    p2::seed_brep_attributes(env.attributes, brep.attribute_store().clone(), &source)?;
+    // the lists lent to the copy, taken back exactly after it
+    let lent: Vec<(ObjectKey, Vec<AttributeHandle>)> = env
+        .attributes
+        .attributed_objects()
+        .into_iter()
+        .map(|key| (key, env.attributes.attributes(key)))
+        .collect();
+    let mut copy = copy_brep_listed(
+        k,
+        &mut env,
+        brep,
+        &source,
+        copy_map,
+        reverse_map,
+        false,
+        true,
+    )?;
+    for (key, handles) in lent {
+        for h in handles {
+            state.attributes.remove_attribute(key, h, false)?;
+        }
+    }
+    // where no object of the copy has a list, the copy has no store: an attribute of `brep`
+    // that no object lists stays `brep`'s
+    if state.attributes.attributed_objects().is_empty() {
+        state.attributes = crate::geom::attribute::AttributeStore::default();
+    }
+    // (a list of the B-rep itself is not carried: it is none of the live objects)
+    p2::restore_decoded_attributes(&mut copy, state.attributes, &|key| {
+        entity_of_notify_key(key).filter(|e| !matches!(e, EntityRef::Brep(_)))
+    })?;
+    copy.refresh_cached_topology();
     // (not upstream) `copy_brep` records every geometry owner under `env.key_of`,
     // which is the Notify scheme's own identity: the copy is named as a fresh body
     copy.set_naming(crate::topology::NamingScheme::Notify);
@@ -2162,12 +2369,49 @@ pub fn merge_brep(
     )
 }
 
+/// (not upstream, WR-24294) The region of `b` its opening lies in, for
+/// [`merge_brep_with_context`]'s `outside`: the one that holds the open edges left where faces of
+/// a closed shell were deleted. Deleting a face joins the regions on its two sides and keeps the
+/// infinite or the void one ([`delete_face`]), so the faces round the opening have both sides in
+/// one region: the infinite one where the shell was the body's outer one, a cavity's where it was
+/// that cavity's. Faces that are to close the opening go into that region: put into the infinite
+/// one, their vertices share no region with a cavity's opening, and the stitch cannot glue them
+/// ([`TopologyFailure::VerticesShareNoRegion`]). `None` where no edge is open, or where the open
+/// edges lie in more than one region: the merge then takes the infinite region, as upstream.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn opening_region(b: &Brep) -> Result<Option<RegionId>> {
+    let mut region = None;
+    for edge in p1::edges(b, None)? {
+        if !eu1::edge_is_lamina(b, edge)? {
+            continue;
+        }
+        let Some(edgeuse) = eu1::primary_edgeuse(b, edge)? else {
+            continue;
+        };
+        let Some(shell) = eu1::shell(b, edgeuse)? else {
+            continue;
+        };
+        let here = eu1::shell_region(b, shell)?;
+        match region {
+            None => region = Some(here),
+            Some(seen) if seen != here => return Ok(None),
+            Some(_) => {}
+        }
+    }
+    Ok(region.flatten())
+}
+
 /// [`merge_brep`] with source callbacks resolved independently of the destination.
 ///
 /// `outside` (not upstream) is the region of `b` that `other`'s infinite region is
 /// mapped onto: the void the merged faces' outer sides face. `None` is `b`'s infinite
-/// region, as upstream. A fillet on the edges of a cavity passes the cavity's region,
-/// where its faces are stitched (`blend::fillet_executive::session::original_merge`).
+/// region, as upstream. Faces that close an opening in a cavity's shell go into the cavity's
+/// region ([`opening_region`]): a fillet's on the edges of a cavity
+/// (`blend::fillet_executive::session::original_merge`), and the faces rebuilt round the corners
+/// of a hollow (`offset::offset_executive::tube_pinch::corners`).
 #[allow(clippy::too_many_arguments)]
 pub fn merge_brep_with_context(
     k: &mut Kernel,
@@ -2244,6 +2488,7 @@ fn merge_brep_lending(
             reverse_map,
             add_analytics,
             outside,
+            false,
         );
     }
     let shifted = |e: EntityRef| {
@@ -2299,6 +2544,7 @@ fn merge_brep_lending(
         reverse_map,
         add_analytics,
         outside,
+        false,
     );
     for (key, handles) in lent {
         for h in handles {
@@ -2344,6 +2590,7 @@ fn merge_brep_in(
     mut reverse_map: Option<&mut CopyBrepMap<EntityRef>>,
     add_analytics: bool,
     outside: Option<RegionId>,
+    listed_only: bool,
 ) -> Result<()> {
     let source_key = source.key_of;
     let mut map = p1::ObjectMap::new();
@@ -2496,7 +2743,7 @@ fn merge_brep_in(
             nf.tolerance = ftol;
         }
 
-        b.geometry_owner_keys.insert(EntityRef::Face(new_f), owner);
+        b.set_geometry_owner_key(EntityRef::Face(new_f), Some(owner));
         b.sync_face_surface_tolerance(new_f)?;
 
         // add newFace to target Brep FaceList
@@ -2628,7 +2875,7 @@ fn merge_brep_in(
         let owner = (env.key_of)(EntityRef::Edge(new_e));
         let _ = new_c.set_owner(Some(owner), None);
         b.edge_mut(new_e)?.curve = Some(new_c);
-        b.geometry_owner_keys.insert(EntityRef::Edge(new_e), owner);
+        b.set_geometry_owner_key(EntityRef::Edge(new_e), Some(owner));
 
         // Relate the Edges.
         set(
@@ -2678,8 +2925,7 @@ fn merge_brep_in(
             // edge use is named by the caller's key, recorded so trims made later
             // (`SetUVTrimCurve`) are named alike
             let eu_owner = (env.key_of)(EntityRef::Edgeuse(new_eu));
-            b.geometry_owner_keys
-                .insert(EntityRef::Edgeuse(new_eu), eu_owner);
+            b.set_geometry_owner_key(EntityRef::Edgeuse(new_eu), Some(eu_owner));
             if let Some(mut c) = uv {
                 let _ = c.set_owner(Some(eu_owner), None);
                 b.edgeuse_mut(new_eu)?.uv_trim_curve = Some(c);
@@ -3006,6 +3252,12 @@ fn merge_brep_in(
     // Third pass of copying: Notify on all new topology.
     // (SM_NO_GET_BREP(..) is ((SmObject*)(0)) in the pinned SmTypes.h)
     let mut copy_notify = |env: &mut NotifyEnv<'_>, from: EntityRef, to: Option<EntityRef>| {
+        // (not upstream) for a copy that keeps no records, only an attribute list is passed on
+        // (asked now, not before the copy: an application attribute's `copy` may have given
+        // `from` its first one)
+        if listed_only && !env.attributes.is_attributed(source_key(from).key) {
+            return Ok(());
+        }
         let to = to.map(|t| (env.key_of)(t));
         notify_copy_with_context(
             env,
@@ -3152,7 +3404,7 @@ pub fn delete_face(
 
 /// Delete a face using the actual notification records for traversal marks and
 /// an explicitly issued B-rep notification identity. The records keep the marks of the
-/// walk over what is left of the shell, so that walk is upstream's whole one.
+/// walk, which ends at the deleted face's last vertex as with a table of marks (#6478).
 ///
 /// # Errors
 /// Those of [`delete_face`]. Earlier edits and retained marks remain on failure.
@@ -3175,6 +3427,29 @@ pub fn delete_face_with_body_identity(
             Some(body),
         )
     })
+}
+
+/// Deletes `f` without removing its edges/vertices or re-nesting regions while already inside an
+/// edit (`with_caller_identities` already active).
+pub(crate) fn delete_face_preserving_edges_in_edit(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+) -> Result<Vec<EntityRef>> {
+    delete_face_in(
+        k,
+        b,
+        env,
+        &mut DeletionMarks::Retained,
+        f,
+        DeleteFaceOptions {
+            delete_edges_vertices: false,
+            do_region_nesting: false,
+            region_to_keep: None,
+        },
+        None,
+    )
 }
 
 /// [`delete_face`] once the identities are checked and seeded ([`with_caller_identities`]).
@@ -4202,6 +4477,56 @@ fn faceuse_seed_vertex(b: &Brep, fu: FaceuseId) -> Result<Option<VertexId>> {
     Ok(None)
 }
 
+/// Generation-stamped arena-index mask with overflow `BTreeSet` fallback for O(1) membership
+/// and O(1) reset across shells without any out-of-bounds panic risk.
+struct StampMask {
+    stamps: Vec<u32>,
+    gen: u32,
+    overflow: std::collections::BTreeSet<u32>,
+}
+
+impl StampMask {
+    fn new() -> Self {
+        Self {
+            stamps: Vec::new(),
+            gen: 0,
+            overflow: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn clear_for_slots(&mut self, slots: usize) {
+        self.overflow.clear();
+        if self.stamps.len() < slots {
+            self.stamps.resize(slots, 0);
+        }
+        if let Some(next) = self.gen.checked_add(1) {
+            self.gen = next;
+        } else {
+            self.stamps.fill(0);
+            self.gen = 1;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, raw: u32) -> bool {
+        let idx = raw as usize;
+        match self.stamps.get(idx) {
+            Some(&s) => s == self.gen,
+            None => self.overflow.contains(&raw),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, raw: u32) {
+        let idx = raw as usize;
+        if let Some(slot) = self.stamps.get_mut(idx) {
+            *slot = self.gen;
+        } else {
+            self.overflow.insert(raw);
+        }
+    }
+}
+
 /// Reconciles every surviving touched shell after a batch deletion: destroys empty
 /// shells, gives surviving isolated vertices their own vertex shells, and splits any
 /// disconnected shell into one shell per connected component in a single pass.
@@ -4250,23 +4575,28 @@ fn reconcile_shells_after_batch(
     }
 
     let mut shell_iso_verts: BTreeMap<ShellId, Vec<VertexuseId>> = BTreeMap::new();
-    for v in p1::vertices(b, None)? {
-        if !vertex::is_shell_vertex(b, v)? {
-            continue;
-        }
-        let Some(vu) = vertex::primary_vertexuse(b, v)? else {
+    let mut iso_candidates: Vec<(VertexuseId, ShellId)> = Vec::new();
+    for &v in b.vertex_list() {
+        let Some(&vu) = b.vertex(v)?.vertexuses.first() else {
             continue;
         };
         if let VertexuseOwner::Shell(Some(raw_s)) = b.vertexuse(vu)?.owner {
-            let s = resolve_merged_shell(merged_into, raw_s);
-            if s != raw_s {
-                b.vertexuse_mut(vu)?.owner = VertexuseOwner::Shell(Some(s));
-            }
-            if touched_shells.contains(&s) {
-                shell_iso_verts.entry(s).or_default().push(vu);
-            }
+            iso_candidates.push((vu, raw_s));
         }
     }
+    for (vu, raw_s) in iso_candidates {
+        let s = resolve_merged_shell(merged_into, raw_s);
+        if s != raw_s {
+            b.vertexuse_mut(vu)?.owner = VertexuseOwner::Shell(Some(s));
+        }
+        if touched_shells.contains(&s) {
+            shell_iso_verts.entry(s).or_default().push(vu);
+        }
+    }
+
+    let mut visited_fus = StampMask::new();
+    let mut visited_eus = StampMask::new();
+    let mut comp_fu_mask = StampMask::new();
 
     for &shell in touched_shells {
         if merged_into.contains_key(&shell) {
@@ -4334,8 +4664,11 @@ fn reconcile_shells_after_batch(
         // `lock`'s mark generation on each call.
         let mut lock = MarkLock::new(core::slice::from_mut(&mut k.context), 0, ALL_MARKS)?;
         let mut marks = Marks::default();
-        let mut visited_fus: BTreeSet<FaceuseId> = BTreeSet::new();
-        let mut visited_eus: BTreeSet<EdgeuseId> = BTreeSet::new();
+        visited_fus.clear_for_slots(b.faceuses().slot_count());
+        let track_eus = !wires.is_empty();
+        if track_eus {
+            visited_eus.clear_for_slots(b.edgeuses().slot_count());
+        }
         let mut components: Vec<(Vec<FaceuseId>, Vec<EdgeuseId>, bool)> = Vec::new();
 
         let walk_res: Result<()> = (|| {
@@ -4352,17 +4685,23 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                if comp_fus.iter().any(|fu| visited_fus.contains(fu)) {
+                if comp_fus.iter().any(|fu| visited_fus.contains(fu.index())) {
                     continue;
                 }
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu in &comp_fus {
+                    visited_fus.insert(fu.index());
+                }
+                if track_eus {
+                    for &eu in &comp_eus {
+                        visited_eus.insert(eu.index());
+                    }
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, true));
                 }
             }
             for &fu in &all_fus {
-                if visited_fus.contains(&fu) {
+                if visited_fus.contains(fu.index()) {
                     continue;
                 }
                 let Some(seed_v) = faceuse_seed_vertex(b, fu)? else {
@@ -4380,14 +4719,20 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu_id in &comp_fus {
+                    visited_fus.insert(fu_id.index());
+                }
+                if track_eus {
+                    for &eu_id in &comp_eus {
+                        visited_eus.insert(eu_id.index());
+                    }
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, false));
                 }
             }
             for &eu in &wires {
-                if visited_eus.contains(&eu) {
+                if visited_eus.contains(eu.index()) {
                     continue;
                 }
                 let (_, seed_v) = eu_vertex(b, eu)?;
@@ -4403,8 +4748,12 @@ fn reconcile_shells_after_batch(
                     Some(&mut comp_fus),
                     &lock,
                 )?;
-                visited_fus.extend(&comp_fus);
-                visited_eus.extend(&comp_eus);
+                for &fu_id in &comp_fus {
+                    visited_fus.insert(fu_id.index());
+                }
+                for &eu_id in &comp_eus {
+                    visited_eus.insert(eu_id.index());
+                }
                 if !comp_fus.is_empty() || !comp_eus.is_empty() {
                     components.push((comp_fus, comp_eus, false));
                 }
@@ -4430,7 +4779,7 @@ fn reconcile_shells_after_batch(
                 // Match `wire_split_shell`'s face-use order when a wire split moved this
                 // component out of the wire-bearing shell.
                 for &fu in &all_fus {
-                    if !visited_fus.contains(&fu) {
+                    if !visited_fus.contains(fu.index()) {
                         comp0_fus.push(fu);
                     }
                 }
@@ -4449,26 +4798,32 @@ fn reconcile_shells_after_batch(
             continue;
         };
         if !last_seeded && !last_fus.is_empty() {
-            let comp_set: BTreeSet<FaceuseId> = last_fus.into_iter().collect();
+            comp_fu_mask.clear_for_slots(b.faceuses().slot_count());
+            for &fu in &last_fus {
+                comp_fu_mask.insert(fu.index());
+            }
             last_fus = all_fus
                 .iter()
                 .copied()
-                .filter(|fu| comp_set.contains(fu))
+                .filter(|fu| comp_fu_mask.contains(fu.index()))
                 .collect();
         }
         for &fu in &all_fus {
-            if !visited_fus.contains(&fu) {
+            if !visited_fus.contains(fu.index()) {
                 last_fus.push(fu);
             }
         }
 
         for (mut comp_fus, comp_eus, seeded) in components {
             if !seeded && !comp_fus.is_empty() {
-                let comp_set: BTreeSet<FaceuseId> = comp_fus.into_iter().collect();
+                comp_fu_mask.clear_for_slots(b.faceuses().slot_count());
+                for &fu in &comp_fus {
+                    comp_fu_mask.insert(fu.index());
+                }
                 comp_fus = all_fus
                     .iter()
                     .copied()
-                    .filter(|fu| comp_set.contains(fu))
+                    .filter(|fu| comp_fu_mask.contains(fu.index()))
                     .collect();
             }
             let new_shell = b.add_shell_record(crate::topology::Shell {
@@ -4589,21 +4944,20 @@ fn delete_face_nesting(
             }
             if need_traversal {
                 // The walk answers one question: which of the face's vertices the shell
-                // still joins to `v`. A table of marks is read for those vertices and
-                // nothing else, so there the walk ends at the last of them (not upstream).
-                // The caller's records keep every mark after the call, as upstream's
-                // objects do, so there the walk marks everything joined to `v`.
-                let mut asked = match marks {
-                    // (a vertex whose test fails stays asked about, so the loop reports
-                    // the failure after the walk, as before)
-                    DeletionMarks::Indexed(_) => verts
-                        .iter()
-                        .flatten()
-                        .copied()
-                        .filter(|&x| !vertex::is_shell_vertex(b, x).unwrap_or(false))
-                        .collect(),
-                    DeletionMarks::Retained => std::collections::BTreeSet::new(),
-                };
+                // still joins to `v`, so it ends at the last of them (not upstream), with a
+                // table of marks and with the caller's records alike. Upstream's walk marked
+                // everything joined to `v`; those marks belong to this delete's mark
+                // generation, released at its end, and nothing reads them after it (#6478:
+                // a blend's face deletes walked 548,247 faces on 408 chamfered rims, now
+                // 1,594).
+                // (a vertex whose test fails stays asked about, so the loop reports the
+                // failure after the walk, as before)
+                let mut asked = verts
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&x| !vertex::is_shell_vertex(b, x).unwrap_or(false))
+                    .collect();
                 marks.with_marks(env.records, env.key_of, |marks| {
                     tt::shell_traversal_to_vertices(k, b, marks, v, shell, &mut asked, lock)
                 })?;
@@ -4880,6 +5234,206 @@ pub fn collapse_zero_area_two_edge_faces_among(
     env: &mut NotifyEnv<'_>,
     faces: &[FaceId],
 ) -> Result<bool> {
+    collapse_two_edge_faces_among_inner(k, b, env, faces, true)
+}
+
+/// Like [`collapse_zero_area_two_edge_faces_among`], but allows collapsing faces whose
+/// edges were already certified coincident in 3D even when small tolerances leave a
+/// microscopic nonzero or inverted UV loop area (`require_zero_area == false`).
+pub(crate) fn collapse_certified_two_edge_faces_among(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    faces: &[FaceId],
+) -> Result<bool> {
+    collapse_two_edge_faces_among_inner(k, b, env, faces, false)
+}
+
+/// Collapses any two-edge sliver face that fails `SmFace` test 33 ("Face has Coincident
+/// Edges") and whose two edges share the same two distinct vertices and are certified
+/// coincident within the sum of their tolerances, the bound test 33 judges them by
+/// ([`tol::constructed_gap_bound`], [`Curve::proved_together`]). The
+/// tighter-tolerance edge is kept so the more accurate boundary curve and its UV trim
+/// curves stay undisturbed; the looser edge's face uses move onto it, receive fresh UV
+/// trim curves on their surviving face, and let [`update_tolerances_after_boolean`] grow
+/// the kept edge's tolerance only if that surviving face requires it, and only for a gap
+/// within the sum the pair was proved within. Each collapse runs
+/// inside a B-rep snapshot and is kept only if solid closure (`p2::is_manifold_solid`)
+/// and full Level-2 validation (`check_brep`, including pointers) do not regress.
+///
+/// # Errors
+///
+/// Cancellation or unported dependencies, and those of the initial topology reads.
+pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -> Result<bool> {
+    let faces = p1::faces(b, None)?;
+    let mut collapsed = false;
+    for f in faces {
+        k.check_cancelled(OP)?;
+        if b.face(f).is_err() {
+            continue;
+        }
+        let loops = face2::loops(b, f, false, None)?;
+        let [l] = loops[..] else {
+            continue;
+        };
+        let lu = b.loop_(l)?.loopuse.ok_or_else(|| broken_link(LOOP_NO_LU))?;
+        let uses = lu1::edgeuses(b, lu, None, None)?;
+        let [use1, use2] = uses[..] else {
+            continue;
+        };
+        let (Some(e1), Some(e2)) = (eu1::edge(b, use1)?, eu1::edge(b, use2)?) else {
+            continue;
+        };
+        if e1 == e2 {
+            continue;
+        }
+        let ends1 = edge::start_end_vertices(b, e1)?;
+        let ends2 = edge::start_end_vertices(b, e2)?;
+        if ends1.0 == ends1.1 || ends1.0.is_none() || ends1.1.is_none() {
+            continue;
+        }
+        let reversed = if ends1 == ends2 {
+            false
+        } else if ends1 == (ends2.1, ends2.0) {
+            true
+        } else {
+            continue;
+        };
+        let (t1, t2) = (b.edge(e1)?.tolerance, b.edge(e2)?.tolerance);
+        if !(t1.is_finite() && t2.is_finite()) {
+            continue;
+        }
+        let (keep, gone) = if t1 <= t2 { (e1, e2) } else { (e2, e1) };
+        // test 33 calls the pair coincident within the sum of their tolerances, so the
+        // proof uses the same bound (validity §8)
+        let bound = tol::constructed_gap_bound(k, t1, t2);
+        if !(bound.is_finite() && bound > 0.0) {
+            continue;
+        }
+        let (Some(rest_keep), Some(rest_gone)) = (
+            other_face_edge_uses(b, keep, f)?,
+            other_face_edge_uses(b, gone, f)?,
+        ) else {
+            continue;
+        };
+        let (Some(face_keep), Some(face_gone)) =
+            (eu1::face(b, rest_keep[0])?, eu1::face(b, rest_gone[0])?)
+        else {
+            continue;
+        };
+        if face_keep == face_gone {
+            continue;
+        }
+        // Only act on faces that actually fail SmFace test 33 (coincident edges).
+        if crate::topology::face::assert_tests::assert_test_face33(k, b, f)? {
+            continue;
+        }
+        let (Some(c_keep), Some(c_gone)) =
+            (b.edge(keep)?.curve.as_ref(), b.edge(gone)?.curve.as_ref())
+        else {
+            continue;
+        };
+        let (i_keep, i_gone) = (b.edge(keep)?.interval, b.edge(gone)?.interval);
+        let proved = match c_keep.proved_together(k, &i_keep, c_gone, &i_gone, bound, &[]) {
+            Ok(v) => v,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        if !proved {
+            continue;
+        }
+        let was_closed = p2::is_manifold_solid(b)?;
+        let before = sliver_check_state(k, b)?;
+        let Ok(saved) = b.snapshot() else {
+            continue;
+        };
+        let attempt = (|| -> Result<bool> {
+            let edited = edit_brep(k, b, |k, b, scope| {
+                if reversed {
+                    edge::reverse_orientation(k, b, gone)?;
+                }
+                let Some(drop_pair) =
+                    collapse_two_edge_face_edges(k, b, scope.env, f, keep, gone, false)?
+                else {
+                    return Ok(false);
+                };
+                for eu in drop_pair {
+                    eu1::delete_uv_trim_curve(b, eu)?;
+                }
+                for eu in drop_pair {
+                    if eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                        crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                            k, b, eu, false, false, true,
+                        )?
+                        .status?;
+                    }
+                }
+                Ok(true)
+            })?;
+            if !edited {
+                return Ok(false);
+            }
+            if was_closed && !p2::is_manifold_solid(b)? {
+                return Ok(false);
+            }
+            crate::topology::brep::validation::update_tolerances_after_boolean(k, b)?;
+            // the kept edge stands for both, so the gap the update measured to the faces it
+            // took over must lie within the bound proved; the update writes twice that gap
+            if tol::gap_past_bound(b.edge(keep)?.tolerance / 2.0, bound) {
+                return Ok(false);
+            }
+            if let Some((before_ptrs, ref before_counts)) = before {
+                if let Some((after_ptrs, after_counts)) = sliver_check_state(k, b)? {
+                    if (before_ptrs && !after_ptrs)
+                        || after_counts
+                            .iter()
+                            .any(|(key, &n)| n > before_counts.get(key).copied().unwrap_or(0))
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        })();
+        match attempt {
+            Ok(true) => collapsed = true,
+            Err(e) if e.is_unported_or_cancelled() => {
+                b.restore(saved);
+                return Err(e);
+            }
+            Ok(false) | Err(_) => b.restore(saved),
+        }
+    }
+    Ok(collapsed)
+}
+
+type SliverFailureCounts = std::collections::BTreeMap<(i64, u64, u64), usize>;
+
+fn sliver_check_state(k: &mut Kernel, b: &mut Brep) -> Result<Option<(bool, SliverFailureCounts)>> {
+    if b.naming() == crate::topology::NamingScheme::Unknown {
+        return Ok(None);
+    }
+    let check = crate::topology::brep::validation::check_brep(
+        k,
+        b,
+        crate::topology::brep::validation::CheckLevel::Level2,
+    )?;
+    let mut counts = std::collections::BTreeMap::new();
+    for r in check.failures() {
+        *counts
+            .entry((r.reporting_type, r.list_index, r.test_index))
+            .or_insert(0) += 1;
+    }
+    Ok(Some((check.pointers.is_passed(), counts)))
+}
+
+fn collapse_two_edge_faces_among_inner(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    faces: &[FaceId],
+    require_zero_area: bool,
+) -> Result<bool> {
     let mut collapsed = false;
     for &f in faces {
         if b.face(f).is_err() {
@@ -4912,71 +5466,99 @@ pub fn collapse_zero_area_two_edge_faces_among(
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 area => area,
             };
-        if !matches!(area, Ok(OrientType::Unknown)) {
+        if require_zero_area && !matches!(area, Ok(OrientType::Unknown)) {
             continue;
         }
-        // each edge is used by this face and by one other, as a solid edge is
-        let (Some(rest_keep), Some(rest_drop)) = (
-            other_face_edge_uses(b, keep, f)?,
-            other_face_edge_uses(b, gone, f)?,
-        ) else {
-            continue;
-        };
-        // the uses of the other edge, in the order the list keeps its pairs: the use that
-        // runs with the list's primary use first, on the opposite side of the face
-        let primary = eu1::orientation(b, rest_keep[0])?;
-        let drop_pair = if eu1::orientation(b, rest_drop[0])? == primary {
-            rest_drop
-        } else {
-            [rest_drop[1], rest_drop[0]]
-        };
-        if eu1::orientation(b, drop_pair[0])? != primary
-            || eu1::orientation(b, rest_keep[1])? == primary
-            || eu1::orientation(b, drop_pair[1])? == primary
-            || is_upward_use(b, rest_keep[0])? == is_upward_use(b, drop_pair[0])?
-        {
-            continue;
+        if collapse_two_edge_face_edges(k, b, env, f, keep, gone, true)?.is_some() {
+            collapsed = true;
         }
-        let Some(other_face) = eu1::face(b, drop_pair[0])? else {
-            continue;
-        };
-
-        delete_face_in(
-            k,
-            b,
-            env,
-            &mut DeletionMarks::Retained,
-            f,
-            DeleteFaceOptions {
-                delete_edges_vertices: false,
-                do_region_nesting: false,
-                region_to_keep: None,
-            },
-            None,
-        )?;
-
-        // the other face's uses move to the edge that stays
-        for eu in drop_pair {
-            b.edgeuse_mut(eu)?.edge = Some(keep);
-        }
-        let tolerance = b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance);
-        {
-            let kept = b.edge_mut(keep)?;
-            kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
-            kept.tolerance = tolerance;
-        }
-        b.edge_mut(gone)?.edgeuses.clear();
-        for l in face2::loops(b, other_face, false, None)? {
-            for used in &mut b.loop_mut(l)?.edges {
-                if used.edge == gone {
-                    used.edge = keep;
-                }
-            }
-        }
-        edge::destroy(k, b, gone, env)?;
-        collapsed = true;
     }
     Ok(collapsed)
+}
+
+/// Deletes two-edge face `f`, moves the adjacent face's edge uses from `gone` onto `keep`,
+/// and destroys `gone`. Returns the moved edge-use pair on success, or `None` when the
+/// manifold/radial checks decline the collapse.
+fn collapse_two_edge_face_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+    keep: EdgeId,
+    gone: EdgeId,
+    grow_tolerance: bool,
+) -> Result<Option<[EdgeuseId; 2]>> {
+    // each edge is used by this face and by one other, as a solid edge is
+    let (Some(rest_keep), Some(rest_drop)) = (
+        other_face_edge_uses(b, keep, f)?,
+        other_face_edge_uses(b, gone, f)?,
+    ) else {
+        return Ok(None);
+    };
+    // the uses of the other edge, in the order the list keeps its pairs: the use that
+    // runs with the list's primary use first, on the opposite side of the face
+    let primary = eu1::orientation(b, rest_keep[0])?;
+    let drop_pair = if eu1::orientation(b, rest_drop[0])? == primary {
+        rest_drop
+    } else {
+        [rest_drop[1], rest_drop[0]]
+    };
+    let (Some(r_keep), Some(r_drop)) =
+        (eu1::radial(b, rest_keep[0])?, eu1::radial(b, drop_pair[0])?)
+    else {
+        return Ok(None);
+    };
+    if eu1::orientation(b, drop_pair[0])? != primary
+        || eu1::orientation(b, rest_keep[1])? == primary
+        || eu1::orientation(b, drop_pair[1])? == primary
+        || eu1::face(b, r_keep)? != Some(f)
+        || eu1::face(b, r_drop)? != Some(f)
+        || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
+    {
+        return Ok(None);
+    }
+    let Some(other_face) = eu1::face(b, drop_pair[0])? else {
+        return Ok(None);
+    };
+
+    delete_face_in(
+        k,
+        b,
+        env,
+        &mut DeletionMarks::Retained,
+        f,
+        DeleteFaceOptions {
+            delete_edges_vertices: false,
+            do_region_nesting: false,
+            region_to_keep: None,
+        },
+        None,
+    )?;
+
+    // the other face's uses move to the edge that stays
+    for eu in drop_pair {
+        b.edgeuse_mut(eu)?.edge = Some(keep);
+    }
+    let tolerance = if grow_tolerance {
+        b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance)
+    } else {
+        b.edge(keep)?.tolerance
+    };
+    {
+        let kept = b.edge_mut(keep)?;
+        kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
+        kept.tolerance = tolerance;
+    }
+    b.edge_mut(gone)?.edgeuses.clear();
+    for l in face2::loops(b, other_face, false, None)? {
+        for used in &mut b.loop_mut(l)?.edges {
+            if used.edge == gone {
+                used.edge = keep;
+            }
+        }
+    }
+    edge::destroy(k, b, gone, env)?;
+    Ok(Some(drop_pair))
 }
 
 /// The two uses of `e` that are not on face `f`, in the order of the edge's use list, when
@@ -5002,12 +5584,209 @@ fn other_face_edge_uses(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<[Edgeus
     Ok(Some([first, second]))
 }
 
-/// Whether the edge use is on its face's upward face use.
-fn is_upward_use(b: &Brep, eu: EdgeuseId) -> Result<bool> {
-    let Some(f) = eu1::face(b, eu)? else {
+/// Moves every vertex use of `del_vertex` onto `survivor`, updates edge vertex caches,
+/// notifies `MergeInBrep` and vertex `Destruction`, and deletes `del_vertex`.
+/// Requires `del_vertex != survivor` and no remaining edges referencing `del_vertex` without
+/// moving their vertex uses (all vertex uses of `del_vertex` move to `survivor`).
+pub(crate) fn merge_vertex_into(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    survivor: VertexId,
+    del_vertex: VertexId,
+) -> Result<()> {
+    if survivor == del_vertex {
+        return Ok(());
+    }
+    ignore_soft(brep_notify(
+        b,
+        env,
+        NotifyOperation::MergeInBrep,
+        [
+            arg(EntityRef::Vertex(survivor)),
+            arg(EntityRef::Vertex(del_vertex)),
+            brep_arg(b),
+        ],
+    ))?;
+    for vu in vertex::vertexuses(b, del_vertex)? {
+        vertex_remove_vertexuse(b, del_vertex, vu)?;
+        b.vertex_mut(survivor)?.vertexuses.push(vu);
+        b.vertexuse_mut(vu)?.vertex = Some(survivor);
+    }
+    for e in vertex::edges(b, survivor, None)? {
+        let verts = &mut b.edge_mut(e)?.vertices;
+        for slot in verts.iter_mut() {
+            if *slot == del_vertex {
+                *slot = survivor;
+            }
+        }
+    }
+    let vref = (env.key_of)(EntityRef::Vertex(del_vertex));
+    let key_of = env.key_of;
+    ignore_soft(vertex::notify(
+        b,
+        del_vertex,
+        &mut *env.records,
+        &mut *env.attributes,
+        env.context.as_deref_mut(),
+        NotifyOperation::Destruction,
+        vref,
+        [Some(vref), None, None],
+        &|vu| key_of(EntityRef::Vertexuse(vu)),
+    ))?;
+    b.remove_from_vertex_list(del_vertex);
+    b.remove_vertex_record(del_vertex)?;
+    let _ = k;
+    Ok(())
+}
+
+/// Folds a consecutive coincident pair `(keep, gone)` out of `face`'s `loop_id`, stitching
+/// `other_keep` and `other_gone` onto `keep` and destroying `gone`.
+/// Both edges must share the same start/end vertices and each have four uses (two on `face`
+/// among `unlink_eus`, two on a distinct adjacent face), with `loop_id` holding at least four
+/// edgeuses before the fold. Returns `Ok(false)` cleanly if radial or orientation checks fail.
+pub(crate) fn fold_two_edge_hairpin(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    face: FaceId,
+    loop_id: crate::topology::LoopId,
+    unlink_eus: [EdgeuseId; 4],
+    keep: EdgeId,
+    gone: EdgeId,
+) -> Result<bool> {
+    if keep == gone {
+        return Ok(false);
+    }
+    let ends = edge::start_end_vertices(b, keep)?;
+    if ends != edge::start_end_vertices(b, gone)? || ends.0 == ends.1 || ends.0.is_none() {
+        return Ok(false);
+    }
+    let (Some(rest_keep), Some(rest_drop)) = (
+        other_face_edge_uses(b, keep, face)?,
+        other_face_edge_uses(b, gone, face)?,
+    ) else {
         return Ok(false);
     };
-    Ok(face2::upward_faceuse(b, f)? == eu1::faceuse(b, eu)?)
+    let primary = eu1::orientation(b, rest_keep[0])?;
+    let drop_pair = if eu1::orientation(b, rest_drop[0])? == primary {
+        rest_drop
+    } else {
+        [rest_drop[1], rest_drop[0]]
+    };
+    let (Some(r_keep), Some(r_drop)) =
+        (eu1::radial(b, rest_keep[0])?, eu1::radial(b, drop_pair[0])?)
+    else {
+        return Ok(false);
+    };
+    if eu1::orientation(b, drop_pair[0])? != primary
+        || eu1::orientation(b, rest_keep[1])? == primary
+        || eu1::orientation(b, drop_pair[1])? == primary
+        || eu1::face(b, r_keep)? != Some(face)
+        || eu1::face(b, r_drop)? != Some(face)
+        || eu1::faceuse(b, r_keep)? == eu1::faceuse(b, r_drop)?
+    {
+        return Ok(false);
+    }
+    let Some(other_face) = eu1::face(b, drop_pair[0])? else {
+        return Ok(false);
+    };
+    if other_face == face || eu1::face(b, rest_keep[0])? == Some(other_face) {
+        return Ok(false);
+    }
+    let (lu0, Some(lu1)) = lu1::loop_loopuses(b, loop_id)? else {
+        return Ok(false);
+    };
+    let (mut c0, mut c1) = (0_usize, 0_usize);
+    for &eu in &unlink_eus {
+        if eu1::face(b, eu)? != Some(face) {
+            return Ok(false);
+        }
+        let Some(e) = eu1::edge(b, eu)? else {
+            return Ok(false);
+        };
+        if e != keep && e != gone {
+            return Ok(false);
+        }
+        let lu = eu1::loopuse(b, eu)?;
+        if lu == Some(lu0) {
+            c0 += 1;
+        } else if lu == Some(lu1) {
+            c1 += 1;
+        } else {
+            return Ok(false);
+        }
+    }
+    if c0 != 2
+        || c1 != 2
+        || lu1::edgeuses(b, lu0, None, None)?.len() < 4
+        || lu1::edgeuses(b, lu1, None, None)?.len() < 4
+    {
+        return Ok(false);
+    }
+
+    ignore_soft(face_notify(
+        b,
+        face,
+        env,
+        NotifyOperation::PreEdit,
+        [arg(EntityRef::Face(face)), brep_arg(b), None],
+    ))?;
+
+    for &eu in &unlink_eus {
+        b.edgeuse_mut(eu)?.uv_trim_curve = None;
+        let eu_cw = eu1::cw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CW"))?;
+        let eu_ccw = eu1::ccw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CCW"))?;
+        let lu = eu1::loopuse(b, eu)?.ok_or(null_deref("edge use without loop use"))?;
+        if b.loopuse(lu)?.start == LoopuseStart::Edgeuse(Some(eu)) {
+            b.loopuse_mut(lu)?.start = LoopuseStart::Edgeuse(Some(eu_cw));
+        }
+        b.edgeuse_mut(eu_cw)?.ccw = Some(eu_ccw);
+        b.edgeuse_mut(eu_ccw)?.cw = Some(eu_cw);
+
+        let vu = eu1::vertexuse(b, eu)?.ok_or(null_deref("edge use without vertex use"))?;
+        let v = vertexuse::vertex(b, vu)?.ok_or(null_deref("vertex use without vertex"))?;
+        let e = eu1::edge(b, eu)?.ok_or(null_deref("edge use without edge"))?;
+        edge_remove_edgeuse(b, e, eu)?;
+        vertex_remove_vertexuse(b, v, vu)?;
+        {
+            let rec = b.edgeuse_mut(eu)?;
+            rec.ccw = None;
+            rec.cw = None;
+        }
+        crate::topology::edgeuse::p2::destroy(k, b, eu, env)?;
+        b.remove_vertexuse_record(vu)?;
+    }
+
+    let mut remaining_edges = Vec::new();
+    for eu in lu1::edgeuses(b, lu0, None, None)? {
+        let rec = b.edgeuse(eu)?;
+        remaining_edges.push(crate::topology::LoopEdge {
+            edge: rec.edge.ok_or(null_deref("loop edgeuse without edge"))?,
+            forward: rec.orientation == OrientType::Same,
+        });
+    }
+    b.loop_mut(loop_id)?.edges = remaining_edges;
+
+    for eu in drop_pair {
+        b.edgeuse_mut(eu)?.edge = Some(keep);
+    }
+    let tolerance = b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance);
+    {
+        let kept = b.edge_mut(keep)?;
+        kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
+        kept.tolerance = tolerance;
+    }
+    b.edge_mut(gone)?.edgeuses.clear();
+    for l in face2::loops(b, other_face, false, None)? {
+        for used in &mut b.loop_mut(l)?.edges {
+            if used.edge == gone {
+                used.edge = keep;
+            }
+        }
+    }
+    edge::destroy(k, b, gone, env)?;
+    Ok(true)
 }
 
 /// Not upstream (tangency-labs/solidcore#746, the fork's
@@ -5653,7 +6432,10 @@ fn squeeze_edge_in(
     for vu in vertex::vertexuses(b, del_vertex)? {
         vertex_remove_vertexuse(b, del_vertex, vu)?;
         b.vertex_mut(survivor)?.vertexuses.push(vu);
-        b.vertexuse_mut(vu)?.vertex = Some(survivor);
+        let v_rec = b.vertexuse_mut(vu)?;
+        v_rec.vertex = Some(survivor);
+        v_rec.vertex_face_gap.reset();
+        v_rec.vertex_edge_gap.reset();
     }
 
     // Delete squeezeEdge and deleteVertex now that they are removed from the topology
@@ -5693,6 +6475,151 @@ fn squeeze_edge_in(
     // the edge's destruction notification that still names it)
     b.remove_edge_record(e)?;
     b.remove_vertex_record(del_vertex)?;
+    Ok(())
+}
+
+/// Not upstream (tangency-labs/solidcraft#37090): remove a degenerate closed pinch edge
+/// `e` (`start == end`) whose edge uses all sit inside multi-edge loops (none is a
+/// 1-edge loop or strut), unlinking each edge use from its loop without merging adjacent
+/// faces or deleting its vertex.
+///
+/// # Errors
+///
+/// [`TopologyFailure::VertexNotOnEdge`] when `e` is not closed;
+/// [`TopologyFailure::EdgeNotDeletable`] when `e` is a wire, has no edge uses, or any
+/// edge use is adjacent to `e` itself in its loop; otherwise those of the topology edits.
+pub fn collapse_closed_edge(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+) -> Result<()> {
+    with_caller_identities(k, b, env, None, |k, b, env| {
+        collapse_closed_edge_in(k, b, env, e)
+    })
+}
+
+fn collapse_closed_edge_in(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+) -> Result<()> {
+    let v1 = edge::vertex(b, e)?;
+    let v2 = edge::other_vertex(b, e, v1)?;
+    if v1.is_none() || v1 != v2 {
+        return Err(SolidError::topology(OP, TopologyFailure::VertexNotOnEdge));
+    }
+    if vertexuse::edge_is_wire(b, e)? {
+        return Err(SolidError::topology(OP, TopologyFailure::EdgeNotDeletable));
+    }
+    let edgeuses = edge::edgeuses(b, e, None, None)?;
+    if edgeuses.is_empty() {
+        return Err(SolidError::topology(OP, TopologyFailure::EdgeNotDeletable));
+    }
+    // Every edge use must sit between two OTHER edges in its loop so unlinking it leaves
+    // every loop closed at `v1` without creating an empty loop or merging faces.
+    for &eu in &edgeuses {
+        let eu_cw = eu1::cw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CW"))?;
+        let eu_ccw = eu1::ccw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CCW"))?;
+        if eu1::edge(b, eu_cw)? == Some(e) || eu1::edge(b, eu_ccw)? == Some(e) {
+            return Err(SolidError::topology(OP, TopologyFailure::EdgeNotDeletable));
+        }
+    }
+
+    ignore_soft(brep_notify(
+        b,
+        env,
+        NotifyOperation::PreEdit,
+        [brep_arg(b), None, None],
+    ))?;
+    let eref = (env.key_of)(EntityRef::Edge(e));
+    let bref = p2::brep_ref(b);
+    ignore_soft(edge::notify(
+        b,
+        e,
+        env,
+        NotifyOperation::PreEdit,
+        [Some(eref), Some(bref), None],
+    ))?;
+    let cref = edge_curve_ref(k, b, env, e)?;
+    ignore_soft(brep_notify(
+        b,
+        env,
+        NotifyOperation::RmFromBrep,
+        [
+            arg(EntityRef::Edge(e)),
+            brep_arg(b),
+            cref.map(NotifyArg::Object),
+        ],
+    ))?;
+
+    for &eu in &edgeuses {
+        if let Some(face) = eu1::face(b, eu)? {
+            ignore_soft(face_notify(
+                b,
+                face,
+                env,
+                NotifyOperation::PreEdit,
+                [arg(EntityRef::Face(face)), brep_arg(b), None],
+            ))?;
+        }
+        b.edgeuse_mut(eu)?.uv_trim_curve = None;
+        let eu_cw = eu1::cw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CW"))?;
+        let eu_ccw = eu1::ccw_edgeuse(b, eu)?.ok_or(null_deref("edge use without CCW"))?;
+        let lu = eu1::loopuse(b, eu)?.ok_or(null_deref("edge use without loop use"))?;
+        if b.loopuse(lu)?.start == LoopuseStart::Edgeuse(Some(eu)) {
+            b.loopuse_mut(lu)?.start = LoopuseStart::Edgeuse(Some(eu_cw));
+        }
+        b.edgeuse_mut(eu_cw)?.ccw = Some(eu_ccw);
+        b.edgeuse_mut(eu_ccw)?.cw = Some(eu_cw);
+    }
+
+    let mut destroy_err: Option<SolidError> = None;
+    for &eu in &edgeuses {
+        let vu = eu1::vertexuse(b, eu)?.ok_or(null_deref("edge use without vertex use"))?;
+        let v = vertexuse::vertex(b, vu)?.ok_or(null_deref("vertex use without vertex"))?;
+        edge_remove_edgeuse(b, e, eu)?;
+        vertex_remove_vertexuse(b, v, vu)?;
+        {
+            let rec = b.edgeuse_mut(eu)?;
+            rec.ccw = None;
+            rec.cw = None;
+        }
+        if let Err(err) = crate::topology::edgeuse::p2::destroy(k, b, eu, env) {
+            if b.edgeuse(eu).is_ok() {
+                let _ = b.remove_edgeuse_record(eu);
+            }
+            let eu_key = (env.key_of)(EntityRef::Edgeuse(eu)).key;
+            let _ = env.attributes.clear_attributes(eu_key);
+            if destroy_err.is_none() {
+                destroy_err = Some(err);
+            }
+        }
+        b.remove_vertexuse_record(vu)?;
+    }
+
+    ignore_soft(edge::notify(
+        b,
+        e,
+        env,
+        NotifyOperation::Destruction,
+        [Some(eref), None, None],
+    ))?;
+    let expected = p1::default_edge_owner(b, e);
+    let owned = b
+        .edge(e)?
+        .curve
+        .as_ref()
+        .is_some_and(|c| c.owner().is_some_and(|o| o == expected || o == eref));
+    if owned {
+        b.edge_mut(e)?.curve = None;
+        b.set_geometry_owner_key(EntityRef::Edge(e), None);
+    }
+    b.remove_edge_record(e)?;
+    if let Some(err) = destroy_err {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -5977,9 +6904,12 @@ fn turn_to_nurbs_in(
         let approx_tol = 0.5 * edge_tol;
         let mut bsc: Option<Curve> = None;
 
-        // Copy pCurve if it's a kind of SmBSplineCurve
-        if let Some(base) = curve_bspline_base(curve) {
-            bsc = Some(Curve::from(base.clone()));
+        // Copy pCurve if it's a kind of SmBSplineCurve. The copy constructor's
+        // GetOrCreateGwNurbPointer makes a missing NURB first: a line or conic whose
+        // NURB was never built would otherwise give a B-spline without one, which the
+        // scaling transform then refuses (status 1001).
+        if let Some(base) = crate::curve::from_parameters::b_spline_part(k, curve)? {
+            bsc = Some(Curve::from(base.into_owned()));
         }
 
         // LiftCurve is pCurve is an SmCrvOnSurf (status ignored)
@@ -6386,7 +7316,14 @@ fn orient_ray_votes(
         if r1 == b.infinite_region() {
             return Ok(RayVotes::Skip);
         }
-        // point into different Regions and the first is NOT the infinite region
+        // (not upstream, #29713) a face of a cavity looks into the cavity's own void
+        // region, which is as right as looking into the infinite one
+        if let Some(r) = r1 {
+            if region_is_void(b, r)? {
+                return Ok(RayVotes::Skip);
+            }
+        }
+        // point into different Regions and the first is NOT a void one
         face1::swap_uv_with_notifications(k, b, face, env)?;
         marks.mark(k, Entity::Face(face), mark);
         return Ok(RayVotes::Skip);
@@ -6702,6 +7639,8 @@ mod tests {
             assert_ne!(legacy_key, body.key);
             let face = b.face_list()[0];
             let face_ref = key_of(EntityRef::Face(face));
+            let face_vertices =
+                crate::topology::face::p4::vertices(&b, face, None, false, None).unwrap();
             if fail_after_notifications {
                 // Defined NER after the actual public-edit notification prefix.
                 b.face_mut(face).unwrap().faceuse = None;
@@ -6759,9 +7698,13 @@ mod tests {
                 assert!(records
                     .values()
                     .any(|record| record.get_mark(MarkType::Mark2) > 0));
-                // the records keep the whole walk: every face left in the shell
-                assert!(b.face_list().iter().all(|&f| {
-                    records[&key_of(EntityRef::Face(f)).key].is_marked(&k.context, MarkType::Mark2)
+                // the records keep the walk's answer: the deleted face's vertices, all still
+                // joined to the shell, are marked (#6478: the walk ends once they are, so it
+                // need not mark every face left in the shell)
+                assert_eq!(face_vertices.len(), 4);
+                assert!(face_vertices.iter().all(|&v| {
+                    records[&key_of(EntityRef::Vertex(v)).key]
+                        .is_marked(&k.context, MarkType::Mark2)
                 }));
             }
             outer
@@ -7076,6 +8019,78 @@ mod tests {
         assert_eq!(b1.clone_standing_for_self().unwrap().notify_serial(), None);
         let curve = b1.edge(e0).unwrap().curve.clone().unwrap();
         assert_eq!(curve.notify_key(), None);
+    }
+
+    /// #41204: a B-rep whose objects own geometry under the serial one kernel gave it is
+    /// renamed when another kernel gives it a new one, so no name of it can be another
+    /// B-rep's there. Another object's name, and a caller's own, stay.
+    #[test]
+    fn a_new_serial_renames_what_the_old_one_named() {
+        use crate::topology::NamingScheme;
+        let mut k = Kernel::default();
+        // (the box is not the first this kernel numbers, as it is the next one's)
+        for _ in 0..6 {
+            notify_serial(&mut k.context, &mut Brep::new()).unwrap();
+        }
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, origin, 1.0, 2.0, 3.0).unwrap();
+        b.set_naming(NamingScheme::Caller);
+        let old = notify_serial(&mut k.context, &mut b).unwrap();
+        rebind_geometry_owners(&mut b, crate::topology::loopuse::notify_ref, |e| {
+            topology_ref(old, e)
+        })
+        .unwrap();
+        let faces: Vec<FaceId> = b.faces().iter().map(|(f, _)| f).collect();
+        let owner = |b: &Brep, f: FaceId| b.face(f).unwrap().surface.as_ref().unwrap().owner();
+        assert_eq!(
+            owner(&b, faces[0]),
+            Some(topology_ref(old, EntityRef::Face(faces[0])))
+        );
+        // three faces' surfaces owned by something else: another face, a caller's object, and
+        // another B-rep's face of the same place
+        let other = topology_ref(old, EntityRef::Face(faces[0]));
+        let callers = crate::topology::loopuse::notify_ref(EntityRef::Face(faces[2]));
+        let foreign = topology_ref(old + 40, EntityRef::Face(faces[3]));
+        for (f, o) in [(faces[1], other), (faces[2], callers), (faces[3], foreign)] {
+            let surface = b.face_mut(f).unwrap().surface.as_mut().unwrap();
+            surface.set_owner(Some(o));
+        }
+
+        // a copy standing for it keeps its names, and a copy of that copy
+        let copy = b.clone_standing_for_self().unwrap();
+        let mut copy = copy.clone_standing_for_self().unwrap();
+        assert_eq!(copy.notify_serial(), None);
+        let first = EntityRef::Face(faces[0]);
+        assert_eq!(owner(&copy, faces[0]), Some(topology_ref(old, first)));
+
+        let mut k = Kernel::default();
+        let new = notify_serial(&mut k.context, &mut b).unwrap();
+        assert_ne!(new, old);
+        let copied = notify_serial(&mut k.context, &mut copy).unwrap();
+        assert_ne!(copied, new);
+        assert_eq!(owner(&copy, faces[0]), Some(topology_ref(copied, first)));
+        for &f in &faces {
+            let named = topology_ref(new, EntityRef::Face(f));
+            let want = match f {
+                f if f == faces[1] => other,
+                f if f == faces[2] => callers,
+                f if f == faces[3] => foreign,
+                _ => named,
+            };
+            assert_eq!(owner(&b, f), Some(want), "{f:?}");
+            assert_eq!(b.geometry_owner_key(EntityRef::Face(f)), Some(named));
+        }
+        for (e, edge) in b.edges().iter() {
+            let owner = edge.curve.as_ref().unwrap().owner();
+            assert_eq!(owner, Some(topology_ref(new, EntityRef::Edge(e))));
+        }
+        // the same kernel again: the same serial, the same names
+        assert_eq!(notify_serial(&mut k.context, &mut b).unwrap(), new);
+        assert_eq!(
+            owner(&b, faces[0]),
+            Some(topology_ref(new, EntityRef::Face(faces[0])))
+        );
     }
 
     /// C-M1 / C-M2: the records and attributes a caller keeps under its own keys are
@@ -7409,6 +8424,155 @@ mod tests {
         }
     }
 
+    /// Marks, when its shell is copied, the region of the shell.
+    #[derive(Debug, Clone, PartialEq)]
+    struct MarksRegion {
+        /// From the shell's key to its region's.
+        region: u64,
+    }
+
+    impl crate::geom::attribute::AttributeHandlers for MarksRegion {
+        fn copy(
+            &self,
+            _: &crate::geom::attribute::AttributeView<'_>,
+            from: ObjectKey,
+            _: ObjectKey,
+        ) -> Result<Vec<crate::geom::attribute::Placement>> {
+            use crate::geom::attribute::{ids, Attribute, Behavior, Placement};
+            Ok(vec![Placement::Add {
+                on: ObjectKey(from.0 - self.region),
+                attribute: Attribute::long(ids::USER_2, 7, Behavior::Copy),
+            }])
+        }
+    }
+
+    /// A shell's own `copy` handler may give the shell's region its first attribute while the
+    /// body is copied. The region is copied after its shells, so [`brep_copy`] passes that
+    /// attribute on, as [`api_brep_copy`] does.
+    #[test]
+    fn an_attribute_added_while_copying_is_copied() {
+        use crate::geom::attribute::{ids, Attribute, Behavior};
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::loopuse::notify_ref;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 4.0, 2.0, 5.0).unwrap();
+        let shell = b
+            .shells()
+            .ids()
+            .find(|&s| b.shell(s).unwrap().region != b.infinite_region())
+            .unwrap();
+        let region = b.shell(shell).unwrap().region.unwrap();
+        let key = |e| notify_ref(e).key.0;
+        let marks = MarksRegion {
+            region: key(EntityRef::Shell(shell)) - key(EntityRef::Region(region)),
+        };
+        b.add_attribute(
+            EntityRef::Shell(shell),
+            Attribute::application(ids::USER_1, Behavior::Copy, marks),
+        )
+        .unwrap();
+        let copy = brep_copy(&mut k, &b).unwrap();
+        let marked = |b: &Brep| {
+            let store = b.attribute_store();
+            b.regions()
+                .ids()
+                .filter(|&r| {
+                    let region = notify_ref(EntityRef::Region(r)).key;
+                    store.find_attribute(region, ids::USER_2).is_some()
+                })
+                .count()
+        };
+        assert_eq!((marked(&b), marked(&copy)), (0, 1));
+        let mut state = p2::ArenaNotifyState::default();
+        let mut env = state.env(None);
+        let recorded = api_brep_copy(&mut k, &mut env, Some(&b), &notify_ref).unwrap();
+        assert_eq!(
+            format!("{:?}", copy.attribute_store()),
+            format!("{:?}", recorded.attribute_store())
+        );
+    }
+
+    /// An attribute that outlived the face it was on is no attribute of a copy.
+    #[test]
+    fn an_attribute_on_no_object_is_not_copied() {
+        use crate::geom::attribute::{ids, Attribute, AttributeStore, Behavior};
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 4.0, 2.0, 5.0).unwrap();
+        let mut store = AttributeStore::default();
+        store
+            .insert(Attribute::long(ids::USER_1, 1, Behavior::Copy))
+            .unwrap();
+        b.set_attributes(store);
+        let copy = brep_copy(&mut k, &b).unwrap();
+        assert_eq!(
+            format!("{:?}", copy.attribute_store()),
+            format!("{:?}", AttributeStore::default())
+        );
+    }
+
+    /// [`brep_copy`] keeps no records of the objects it copies: the copy is the one
+    /// [`api_brep_copy`] makes with every object's record, down to the last field, whether or
+    /// not some of its objects hold attributes.
+    #[test]
+    fn a_copy_without_records_is_the_copy_made_with_them() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::geom::attribute::{ids, Attribute, Behavior};
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::topology::loopuse::notify_ref;
+
+        /// The holed plate, with the attributes, and its copy, with every record or without.
+        fn copied(attributed: bool, with_records: bool) -> (String, usize) {
+            let mut k = Kernel::default();
+            let plate = create_box(&mut k, Point3::ZERO, 40.0, 20.0, 5.0).unwrap();
+            let pin = create_cylinder(&mut k, Point3::new(10.0, 10.0, -1.0), 3.0, 7.0).unwrap();
+            let mut b = boolean_difference(&mut k, plate, pin).unwrap();
+            if attributed {
+                let objects = [
+                    EntityRef::Face(b.face_list()[2]),
+                    EntityRef::Edge(b.edge_list()[3]),
+                    EntityRef::Vertex(b.vertex_list()[1]),
+                    EntityRef::Loop(b.face(b.face_list()[0]).unwrap().loops[0]),
+                ];
+                for (i, e) in (0_i64..).zip(objects) {
+                    for (id, behavior) in [
+                        (ids::USER_1, Behavior::Copy),
+                        (ids::USER_2, Behavior::Reference),
+                        (ids::USER_3, Behavior::Temp),
+                    ] {
+                        b.add_attribute(e, Attribute::long(id, 10 + i, behavior))
+                            .unwrap();
+                    }
+                }
+            }
+            let before = format!("{b:?}");
+            let copy = if with_records {
+                let mut state = p2::ArenaNotifyState::default();
+                let mut env = state.env(None);
+                let mut copy = api_brep_copy(&mut k, &mut env, Some(&b), &notify_ref).unwrap();
+                copy.set_naming(crate::topology::NamingScheme::Notify);
+                copy
+            } else {
+                brep_copy(&mut k, &b).unwrap()
+            };
+            assert_eq!(format!("{b:?}"), before, "the source changed");
+            let lists = copy.attribute_store().attributed_objects().len();
+            (format!("{copy:?}"), lists)
+        }
+
+        for (attributed, lists) in [(false, 0), (true, 4)] {
+            let (with, listed) = copied(attributed, true);
+            let (without, kept) = copied(attributed, false);
+            assert_eq!((listed, kept), (lists, lists));
+            assert!(
+                with == without,
+                "attributed {attributed}: the copies differ"
+            );
+        }
+    }
+
     #[test]
     fn api_copy_of_null_is_invalid_input() {
         let mut k = Kernel::default();
@@ -7470,6 +8634,66 @@ mod tests {
         assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
         assert_eq!(e.topology_failure(), Some(&TopologyFailure::NotInBrep));
         assert!(DeleteFaceOptions::default().do_region_nesting);
+    }
+
+    /// solidcraft#33240: the region an opening lies in. A block of 20 with a cavity of 8 has three
+    /// regions: the infinite one, the material and the cavity's void. No edge is open. With a wall
+    /// of the cavity deleted the material has joined the void, and the opening lies in that one:
+    /// two regions are left, and it is not the infinite one. With a face of the outside deleted
+    /// instead it is the infinite one. With one opening in each of two blocks, one in a cavity and
+    /// one outside, no single region holds them.
+    #[test]
+    fn an_opening_lies_in_the_region_of_the_shell_it_is_cut_in() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::primitive::api_primitives::create_box;
+
+        // the block, and a block of 5 beside it where `two`
+        let hollow_block = |k: &mut Kernel, two: bool| {
+            let block = create_box(k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+            let cavity = create_box(k, Point3::new(6.0, 6.0, 6.0), 8.0, 8.0, 8.0).unwrap();
+            let hollow = boolean_difference(k, block, cavity).unwrap();
+            if two {
+                let beside = create_box(k, Point3::new(30.0, 0.0, 0.0), 5.0, 5.0, 5.0).unwrap();
+                boolean_union(k, hollow, beside).unwrap()
+            } else {
+                hollow
+            }
+        };
+        // deletes the face square to x at `x`
+        let open_at = |k: &mut Kernel, b: &mut Brep, x: f64| {
+            let found = p1::faces(b, None).unwrap().into_iter().find(|&f| {
+                let bx = crate::query::api_queries::face_bounding_box(k, b, f, true).unwrap();
+                (bx.min().x - x).abs() < 1e-6 && (bx.max().x - x).abs() < 1e-6
+            });
+            let f = found.unwrap();
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(k, b, |k, b, env| {
+                let mut marks = Marks::default();
+                delete_face(k, b, env, &mut marks, f, DeleteFaceOptions::default())
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            b.refresh_cached_topology();
+        };
+
+        let mut k = Kernel::default();
+        let mut b = hollow_block(&mut k, false);
+        assert_eq!(p1::regions(&b, None).unwrap().len(), 3);
+        assert_eq!(opening_region(&b).unwrap(), None);
+        open_at(&mut k, &mut b, 14.0);
+        let opened = opening_region(&b).unwrap().unwrap();
+        assert_ne!(Some(opened), b.infinite_region());
+        assert_ne!(b.region(opened).unwrap().is_void(), 0);
+        assert_eq!(p1::regions(&b, None).unwrap().len(), 2);
+
+        let mut b = hollow_block(&mut k, false);
+        open_at(&mut k, &mut b, 20.0);
+        assert_eq!(opening_region(&b).unwrap(), b.infinite_region());
+
+        let mut b = hollow_block(&mut k, true);
+        open_at(&mut k, &mut b, 14.0);
+        open_at(&mut k, &mut b, 35.0);
+        assert_eq!(opening_region(&b).unwrap(), None);
     }
 
     #[test]
@@ -8120,6 +9344,231 @@ mod tests {
         assert_eq!(reseed(&mut records, &mut b, 7), per_kind);
         assert!(reseed(&mut records, &mut b, 8) > per_kind + 6);
     }
+
+    /// #13844: an edit's rebind of the geometry it bound under its kernel identities asks
+    /// only the edges, edge uses and faces written since the B-rep's last rebind, and
+    /// rebinds exactly as the walk of the whole B-rep (`rebind_geometry_owners`) does.
+    mod geometry_owner_rebind {
+        use crate::curve::curve::Curve;
+        use crate::error::EntityRef;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::extent1d::Extent1d;
+        use crate::geom::object::ObjectRef;
+        use crate::geom::tol;
+        use crate::kernel::Kernel;
+        use crate::math::{det, Point3};
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_primitives::create_box;
+        use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+        use crate::topology::brep::p3::{new_brep, with_kernel_callbacks};
+        use crate::topology::{edge, Brep, Edge, EdgeId, NamingScheme};
+        use std::collections::BTreeMap;
+
+        /// Every owner a rebind can change, and the face tolerances it syncs.
+        fn owners(b: &Brep) -> String {
+            let edges: Vec<_> = b
+                .edges()
+                .iter()
+                .map(|(_, e)| e.curve.as_ref().map(Curve::owner))
+                .collect();
+            let uses: Vec<_> = b
+                .edgeuses()
+                .iter()
+                .map(|(_, u)| u.uv_trim_curve.as_ref().map(Curve::owner))
+                .collect();
+            let faces: Vec<_> = b
+                .faces()
+                .iter()
+                .map(|(_, f)| {
+                    f.surface
+                        .as_ref()
+                        .map(|s| (s.owner(), s.owner_zone_tol_3d()))
+                })
+                .collect();
+            format!("{edges:?} {uses:?} {faces:?} {:?}", b.geometry_owner_keys())
+        }
+
+        fn entities(b: &Brep) -> Vec<EntityRef> {
+            let edges = b.edges().ids().map(EntityRef::Edge);
+            let uses = b.edgeuses().ids().map(EntityRef::Edgeuse);
+            edges
+                .chain(uses)
+                .chain(b.faces().ids().map(EntityRef::Face))
+                .collect()
+        }
+
+        fn set_owner(b: &mut Brep, e: EntityRef, owner: ObjectRef) {
+            match e {
+                EntityRef::Edge(x) => {
+                    if let Some(c) = b.edge_mut(x).ok().and_then(|r| r.curve.as_mut()) {
+                        let _ = c.set_owner(Some(owner), None);
+                    }
+                }
+                EntityRef::Edgeuse(x) => {
+                    if let Some(c) = b.edgeuse_mut(x).ok().and_then(|r| r.uv_trim_curve.as_mut()) {
+                        let _ = c.set_owner(Some(owner), None);
+                    }
+                }
+                EntityRef::Face(x) => {
+                    if let Some(s) = b.face_mut(x).ok().and_then(|r| r.surface.as_mut()) {
+                        let _ = s.set_owner(Some(owner));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// A box named by the notify scheme whose edge uses all carry a trim (a copy of an
+        /// edge's curve: only owners are read here).
+        fn notify_box(k: &mut Kernel) -> Brep {
+            let mut b = create_box(k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+            b.set_naming(NamingScheme::Notify);
+            let curve = b.edges().iter().find_map(|(_, e)| e.curve.clone()).unwrap();
+            for eu in b.edgeuses().ids().collect::<Vec<_>>() {
+                let trim = &mut b.edgeuse_mut(eu).unwrap().uv_trim_curve;
+                if trim.is_none() {
+                    *trim = Some(curve.clone());
+                }
+            }
+            b
+        }
+
+        /// The step `r` draws: between edits (`None`), a bind under the key an earlier edit
+        /// gave; else an edit that binds some geometry under its own keys and some under a key
+        /// of no entity, and adds an edge whose curve it binds or removes one it added. `Some`
+        /// of the entities the edit's rebind asked.
+        fn step(
+            k: &mut Kernel,
+            b: &mut Brep,
+            r: u64,
+            keys: &mut BTreeMap<EntityRef, ObjectRef>,
+            added: &mut Vec<EdgeId>,
+        ) -> Option<u64> {
+            let all = entities(b);
+            let pick = |i: u64| all[(i % all.len() as u64) as usize];
+            if r % 5 == 0 && !keys.is_empty() {
+                let e = pick(r >> 8);
+                if let Some(&key) = keys.get(&e) {
+                    set_owner(b, e, key);
+                }
+                return None;
+            }
+            let before = k.work_counters.geometry_owner_visits();
+            with_kernel_callbacks(k, b, |_, b, env| {
+                keys.extend(all.iter().map(|&e| (e, (env.key_of)(e))));
+                for j in 0..(r >> 3) % 4 {
+                    let e = pick(r >> (8 + 8 * j));
+                    set_owner(b, e, keys[&e]);
+                }
+                if r % 7 == 1 {
+                    let foreign = ObjectRef {
+                        type_code: edge::TYPE,
+                        key: ObjectKey(12_345),
+                    };
+                    set_owner(b, pick(r >> 40), foreign);
+                }
+                if r % 3 == 0 {
+                    let (vertices, curve) = b
+                        .edges()
+                        .iter()
+                        .find_map(|(_, e)| Some((e.vertices, e.curve.clone()?)))
+                        .unwrap();
+                    let id = b.add_edge_record(Edge {
+                        vertices,
+                        edgeuses: Vec::new(),
+                        interval: Extent1d::new(),
+                        tolerance: 1e-6,
+                        curve: Some(curve),
+                    })?;
+                    set_owner(b, EntityRef::Edge(id), (env.key_of)(EntityRef::Edge(id)));
+                    added.push(id);
+                } else if r % 3 == 1 {
+                    if let Some(id) = added.pop() {
+                        b.remove_edge_record(id)?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+            Some(k.work_counters.geometry_owner_visits() - before)
+        }
+
+        /// Random steps on two equal boxes: one rebinds from its log, the other (the
+        /// reference) has its log dropped before every edit, so it walks the whole B-rep as
+        /// the code before #13844 did. Their owners agree after every edit; a write past the
+        /// accessors (the arena's stamp moves, the log does not) makes the next rebind walk
+        /// the whole B-rep; the logged rebinds ask a small part of what the walks ask.
+        #[test]
+        fn an_edit_rebinds_as_the_whole_walk_asking_only_what_was_written() {
+            let (mut ka, mut kr) = (Kernel::default(), Kernel::default());
+            let (mut a, mut r) = (notify_box(&mut ka), notify_box(&mut kr));
+            let (mut keys_a, mut keys_r) = (BTreeMap::new(), BTreeMap::new());
+            let (mut added_a, mut added_r) = (Vec::new(), Vec::new());
+            let (mut asked_a, mut asked_r) = (0, 0);
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+            for i in 0..80 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if i == 40 {
+                    for (b, keys) in [(&mut a, &keys_a), (&mut r, &keys_r)] {
+                        let e = b.edges().ids().next().unwrap();
+                        let curve = b.edges.get_mut(e, None).unwrap().curve.as_mut().unwrap();
+                        let _ = curve.set_owner(Some(keys[&EntityRef::Edge(e)]), None);
+                    }
+                    let whole = entities(&a).len() as u64;
+                    // (step 2: an edit that writes nothing)
+                    let asked = step(&mut ka, &mut a, 2, &mut keys_a, &mut added_a);
+                    r.geometry_writes.0 = None;
+                    step(&mut kr, &mut r, 2, &mut keys_r, &mut added_r).unwrap();
+                    assert_eq!(asked, Some(whole));
+                    assert_eq!(owners(&a), owners(&r));
+                }
+                r.geometry_writes.0 = None;
+                let asked = step(&mut ka, &mut a, seed, &mut keys_a, &mut added_a);
+                let walked = step(&mut kr, &mut r, seed, &mut keys_r, &mut added_r);
+                if let (Some(asked), Some(walked)) = (asked, walked) {
+                    asked_a += asked;
+                    asked_r += walked;
+                    assert_eq!(owners(&a), owners(&r), "step {i}");
+                }
+            }
+            eprintln!("geometry owners asked: {asked_a} from the logs, {asked_r} by the walks");
+            assert!(asked_a * 4 < asked_r, "{asked_a} vs {asked_r}");
+        }
+
+        /// A capped prism on an `n`-gon, swept and stitched (the issue's case 1): what its
+        /// edits' rebinds ask, and the size of the result.
+        fn prism(n: u32) -> (u64, usize) {
+            let mut k = Kernel::default();
+            let corner = |i: u32| {
+                let a = std::f64::consts::TAU * f64::from(i % n) / f64::from(n);
+                Point3::new(30.0 * det::cos(a), 30.0 * det::sin(a), 0.0)
+            };
+            let curves = (0..n)
+                .map(|i| Curve::from(create_line_segment(corner(i), corner(i + 1)).unwrap()))
+                .collect();
+            let mut b = new_brep(&mut k, tol::USE_DEFAULT, tol::USE_DEFAULT).unwrap();
+            k.work_counters.reset();
+            PrimitiveCreation::new(b.infinite_region(), 0, true)
+                .create_linear_sweep(&mut k, &mut b, curves, Point3::Z, 10.0, true)
+                .unwrap();
+            let size = b.edges().len() + b.edgeuses().len() + b.faces().len();
+            (k.work_counters.geometry_owner_visits(), size)
+        }
+
+        /// The stitch's glues each ask what they wrote: what all the rebinds ask grows as the
+        /// body (twice the sides, about twice the asks), where a walk of the whole body at
+        /// each glue grows as its square.
+        #[test]
+        fn a_stitch_asks_what_its_glues_wrote_not_the_whole_body() {
+            let (small, small_size) = prism(24);
+            let (large, large_size) = prism(48);
+            eprintln!("24 sides: {small} asked, {small_size} entities");
+            eprintln!("48 sides: {large} asked, {large_size} entities");
+            assert!(large < 3 * small, "{small} -> {large}");
+        }
+    }
 }
 
 /// Test fixtures shared with the callers' tests.
@@ -8695,5 +10144,109 @@ pub(crate) mod test_support {
             b_batch.shell(batch_shells[0]).unwrap().faces,
             derived_shell_faces(&b_batch, batch_shells[0]).unwrap()
         );
+    }
+
+    #[test]
+    fn collapse_closed_edge_rejects_open_edge() {
+        use crate::error::topology::TopologyFailure;
+        use crate::kernel::Kernel;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::ArenaNotifyState;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        b.set_editing_enabled(true);
+        let e = b.edge_list()[0];
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let err = super::collapse_closed_edge(&mut k, &mut b, &mut env, e).unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::VertexNotOnEdge)
+        );
+    }
+
+    /// Regression test for PR #39301 review: when an edge-use destruction observer returns
+    /// `Cancelled`, `collapse_closed_edge` still removes the edge-use records and clears all of
+    /// their attribute associations in `env.attributes`.
+    #[test]
+    fn collapse_closed_edge_clears_edgeuse_attributes_on_cancelled_destruction() {
+        use crate::error::{EntityRef, Result as KernelResult, SolidError};
+        use crate::geom::attribute::{
+            ids, Attribute, AttributeHandlers, AttributeView, Behavior, ObjectKey, Placement,
+        };
+        use crate::kernel::Kernel;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::edge;
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::loopuse::notify_ref;
+        use crate::topology::vertexuse;
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct CancelEdgeuseDestruction;
+        impl AttributeHandlers for CancelEdgeuseDestruction {
+            fn destruction(
+                &self,
+                _view: &AttributeView<'_>,
+                _deleted: ObjectKey,
+            ) -> KernelResult<Vec<Placement>> {
+                Err(SolidError::cancelled("test::cancel_edgeuse_destruction"))
+            }
+        }
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        b.set_editing_enabled(true);
+        let e = b.edge_list()[0];
+        let edgeuses = edge::edgeuses(&b, e, None, None).unwrap();
+        assert!(!edgeuses.is_empty());
+        let (v0, v1) = edge::start_end_vertices(&b, e).unwrap();
+        let (v0, v1) = (v0.unwrap(), v1.unwrap());
+        assert_ne!(v0, v1);
+        // Retarget every vertex use of `e` that points to `v1` onto `v0` so `e` is a closed
+        // pinch edge sitting between distinct neighbors in every face loop.
+        for &eu in &edgeuses {
+            let vu = eu1::vertexuse(&b, eu).unwrap().unwrap();
+            if vertexuse::vertex(&b, vu).unwrap() == Some(v1) {
+                b.vertex_mut(v1).unwrap().vertexuses.retain(|&u| u != vu);
+                b.vertex_mut(v0).unwrap().vertexuses.push(vu);
+                b.vertexuse_mut(vu).unwrap().vertex = Some(v0);
+            }
+        }
+
+        let mut state = ArenaNotifyState::new(&b);
+        let attr = state
+            .attributes
+            .insert(Attribute::application(
+                ids::USER_1,
+                Behavior::Reference,
+                CancelEdgeuseDestruction,
+            ))
+            .unwrap();
+        let eu_keys: Vec<ObjectKey> = edgeuses
+            .iter()
+            .map(|&eu| notify_ref(EntityRef::Edgeuse(eu)).key)
+            .collect();
+        for &key in &eu_keys {
+            state.attributes.add_attribute(key, attr).unwrap();
+        }
+
+        let err = {
+            let mut env = state.env(None);
+            super::collapse_closed_edge(&mut k, &mut b, &mut env, e)
+        }
+        .unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
+        assert!(b.edge(e).is_err());
+        for (&eu, &key) in edgeuses.iter().zip(&eu_keys) {
+            assert!(b.edgeuse(eu).is_err());
+            assert!(
+                state.attributes.find_attribute(key, ids::USER_1).is_none(),
+                "edgeuse {eu:?} attribute association must be cleared on cancelled destruction"
+            );
+        }
     }
 }

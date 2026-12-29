@@ -1,6 +1,7 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel as kernel;
 
 use super::*;
@@ -93,6 +94,24 @@ fn box_member() -> (Traced, Vec3, Vec3, Vec3) {
 fn box_tool_at(x: f64) -> Traced {
     let (a, b) = (Vec3::new(x, -200.0, 0.0), Vec3::new(x, 200.0, 0.0));
     fit_tool(&square_to(a, b), &box_tube(), 0.0, 400.0, &[], 0.0).unwrap()
+}
+
+#[test]
+fn a_corner_trim_removes_the_offcut_only_after_both_halves_cut() {
+    // Two square-ended rails meet at y = 0. Each alone leaves the
+    // offcut joined to the tube. Together they separate it at x = 280.
+    let (m, end, toward, middle) = box_member();
+    let rails = [-100.0, 0.0].map(|y| {
+        let a = Vec3::new(300.0, y, 0.0);
+        fit_tool(&square_to(a, a + Vec3::Y), &box_tube(), 0.0, 100.0, &[], 0.0).unwrap()
+    });
+    let stock = member(&box_tube(), Vec3::ZERO, Vec3::X * 400.0, 0.0, 400.0);
+    for tube in [m, stock] {
+        let kept = fit_end(&tube, end, toward, middle, &[&rails[0], &rails[1]], 0.0, "tube").unwrap();
+        assert!(kept.body.is_manifold_solid().unwrap());
+        assert!((kept.body.exact_bounds().unwrap().max.x - 280.0).abs() < 1e-6);
+        assert!(rel(volume(&kept), tube_area() * 280.0) < MEASURED);
+    }
 }
 
 #[test]
@@ -201,10 +220,18 @@ fn auto_groups_sharing_a_point_fit_across() {
     };
     let drawn: Vec<usize> = (0..segs.len()).collect();
     let built = {
-        let plan = crate::frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &[]).unwrap();
-        crate::eval::frame_member::auto_members(&segs, &box_tube(), (&placed, &|_, _| None), plan, (Some(Vec3::X), &drawn), (false, false), 0.0)
-            .unwrap()
-            .0
+        let plan = crate::frame_layout::plan(&segs, &planes, &drawn, &|_, _| true, &|_, _| true, &[]).unwrap();
+        crate::eval::frame_member::auto_members(
+            &segs,
+            &box_tube(),
+            (&placed, &|_, _| None),
+            plan,
+            (Some(Vec3::X), &drawn),
+            (false, crate::eval::frame_member::Faces::default()),
+            0.0,
+        )
+        .unwrap()
+        .0
     };
     let bounds = |m: usize| built[m].as_ref().unwrap().body.exact_bounds().unwrap();
     // The rectangle, laid first (its 600 is the longest tube), makes the origin's corner: a butt of r1 (600) and r4
@@ -222,7 +249,7 @@ fn an_arc_between_nearly_parallel_lines_keeps_its_arc() {
     // A slot-like end: a half-round arc of radius 5 between two lines 0.001° from parallel. The lines meet about
     // 573 m away; squared, that corner would stand far out of the tube and cut ends nowhere near it. The arc stays,
     // and the tool stays the size of the section.
-    let drift = 100.0 * 0.001_f64.to_radians().tan();
+    let drift = 100.0 * 0.001_f64.to_radians().det_tan();
     let (p0, p1, p2, p3) = (Vec2::new(-100.0, 0.0), Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0), Vec2::new(-100.0, 10.0 + drift));
     let outer = Loop2 {
         segs: vec![
@@ -247,7 +274,7 @@ fn a_fitted_ends_clip_faces_are_named_for_the_zone() {
     // A tool 3° off the member's line through its end grooves it far back: the end zone clips the tool, and the clip's
     // face left on the member is named `fit_zone:<k>`, not one of the member's own `face:<k>`.
     let m = member(&box_tube(), Vec3::ZERO, Vec3::X * 600.0, 0.0, 600.0);
-    let d = Vec3::new(3.0_f64.to_radians().cos(), 3.0_f64.to_radians().sin(), 0.0);
+    let d = Vec3::new(3.0_f64.to_radians().det_cos(), 3.0_f64.to_radians().det_sin(), 0.0);
     let (a, b) = (Vec3::X * 600.0 - d * 1000.0, Vec3::X * 600.0 + d * 200.0);
     let tool = fit_tool(&square_to(a, b), &box_tube(), 0.0, a.dist(b), &[], 0.0).unwrap();
     let fitted = fit_end(&m, Vec3::X * 600.0, Vec3::X, Vec3::new(300.0, 18.5, 0.0), &[&tool], 0.0, "m").unwrap();

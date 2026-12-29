@@ -1,0 +1,29 @@
+{
+  "eu": {
+    "diagnostic.save_cache_body_refusal_error_many_many": "Ereduaren cachea partzialki gorde da: {refusals}; {count} eragiketak cacheko egoerarik gabe geratu dira, eta diseinu hau irekitzean berriz ebaluatuko dira. Akatsak dituzten {error_count} eragiketa ({feature} barne) cachetik kanpo geratu dira; diseinu hau irekitzean eragiketa horiek soilik berriz ebaluatuko dira.",
+    "diagnostic.save_cache_body_refusal_error_many_one": "Ereduaren cachea partzialki gorde da: {refusals}; {count} eragiketak cacheko egoerarik gabe geratu dira, eta diseinu hau irekitzean berriz ebaluatuko dira. {feature} eragiketak akats bat du eta cachetik kanpo geratu da; diseinu hau irekitzean eragiketa hori soilik berriz ebaluatuko da.",
+    "diagnostic.save_cache_body_refusal_error_one": "Ereduaren cachea partzialki gorde da: {refusals}; {count} eragiketa cacheko egoerarik gabe geratu da, eta diseinu hau irekitzean berriz ebaluatuko da. {feature} eragiketak akats bat du eta cachetik kanpo geratu da; diseinu hau irekitzean eragiketa hori soilik berriz ebaluatuko da.",
+    "diagnostic.save_cache_body_refusal_error_one_many": "Ereduaren cachea partzialki gorde da: {refusals}; {count} eragiketa cacheko egoerarik gabe geratu da, eta diseinu hau irekitzean berriz ebaluatuko da. Akatsak dituzten {error_count} eragiketa ({feature} barne) cachetik kanpo geratu dira; diseinu hau irekitzean eragiketa horiek soilik berriz ebaluatuko dira.",
+    "diagnostic.save_cache_body_refusal_many": "Ereduaren cachea partzialki gorde da: {refusals}; {count} eragiketak cacheko egoerarik gabe geratu dira, eta diseinu hau irekitzean berriz ebaluatuko dira.",
+    "diagnostic.save_cache_body_refusal_one": "Ereduaren cachea partzialki gorde da: {refusals}; {count} eragiketa cacheko egoerarik gabe geratu da, eta diseinu hau irekitzean berriz ebaluatuko da.",
+    "diagnostic.save_cache_not_saved": "Ereduaren cachea ez da gorde: {reason}; diseinu hau irekitzean bere eredua berreraikiko da.",
+    "diagnostic.save_cache_partial": "Ereduaren cachea partzialki gorde da: {feature} eragiketak akats bat du eta cachetik kanpo geratu da; diseinu hau irekitzean eragiketa hori soilik berriz ebaluatuko da.",
+    "diagnostic.save_cache_partial_many": "Ereduaren cachea partzialki gorde da: akatsak dituzten {count} eragiketa ({feature} barne) cachetik kanpo geratu dira; diseinu hau irekitzean eragiketa horiek soilik berriz ebaluatuko dira.",
+    "diagnostic.save_cache_reason.budget": "cachea ezin izan da diseinu-fitxategiaren mugan sartu edo kodetu",
+    "diagnostic.save_cache_reason.component_moved": "osagai bat mugitu da eta bere kokapena ez da oraindik erregistratu",
+    "diagnostic.save_cache_reason.feature_checking": "eragiketa baten geometria-egiaztapena martxan zegoen (amaitu ondoren egindako gordetzeak mantentzen du)",
+    "diagnostic.save_cache_reason.feature_error": "{feature} eragiketak akats bat du",
+    "diagnostic.save_cache_reason.imports_checking": "inportatutako fitxategi baten piezak egiaztatzen ari ziren oraindik (egiaztapena amaitu ondoren egindako gordetzeak mantentzen ditu)",
+    "diagnostic.save_cache_reason.imports_healed": "inportatutako fitxategi baten piezak ebaluazioaren ondoren konpondu ziren (eguneratu ondoren egindako gordetzeak mantentzen ditu)",
+    "diagnostic.save_cache_reason.legacy_names": "diseinuak aurpegi- edo ertz-izen zaharrak erabiltzen ditu oraindik",
+    "diagnostic.save_cache_reason.no_evaluated_bodies": "ez dago cachean gordetzeko ebaluatutako gorputzik",
+    "diagnostic.save_cache_reason.not_evaluated": "eredua ez da oraindik ebaluatu",
+    "diagnostic.save_cache_reason.not_up_to_date": "eredua ez zegoen diseinuarekin eguneratuta",
+    "diagnostic.save_cache_reason.sketch_being_edited": "bozeto bat editatzen ari da",
+    "diagnostic.save_limit_on_disk": "Gordeta, baina diseinuak {size} MB ditu eta \"Irekitzeko fitxategirik handiena\" mugak ezarritako {limit} MB gainditzen ditu:{guidance}",
+    "diagnostic.save_limit_raise_desktop": "Igo muga Hobespenak > Orokorra > Irekitzeko fitxategirik handiena atalean, edo hasi SolidCraft --max-file-size aukerarekin (adibidez --max-file-size 2GB).",
+    "diagnostic.save_limit_unpacked": "Diseinua gorde da. Berriz irekitzeko, deskonprimitutako edukiarentzat fitxategi-tamainaren muga handiagoa behar da.{guidance}",
+    "diagnostic.save_limit_web_desktop": "Web aplikazioak ezin ditu fitxategi handiagoak ireki; mahaigaineko aplikazioak muga igo dezake.",
+    "diagnostic.save_limit_web_tab": "web aplikazioak ezin ditu fitxategi handiagoak ireki: nabigatzaileko fitxa batek ezin ditu gorde"
+  }
+}

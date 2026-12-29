@@ -28,6 +28,12 @@ use crate::topology::brep::p8::FaceBuildEnv;
 use crate::topology::topology_traverser::Marks;
 use crate::topology::{Brep, BrepId, EdgeId, FaceId};
 
+/// The turn (degrees) of a skin's section curves across a knot below which the walls on either
+/// side are one: the kernel's own first-derivative tolerance ([`crate::math::EFF_ZERO_SQRT`], as
+/// an angle), rounding between spans of one curve and no more.
+pub(crate) const SKIN_CORNER_ANGLE_DEG: f64 =
+    crate::math::EFF_ZERO_SQRT * (180.0 / core::f64::consts::PI);
+
 /// Topology adapters used by primitive construction. Contexts, record ids and
 /// resolver identities are shared with `SweepAccess`; construction tails never
 /// replace upstream's topological edits with arena-only approximations.
@@ -112,6 +118,25 @@ pub trait PrimitiveAccess: SweepAccess {
         })?;
         Ok(())
     }
+    /// [`Self::planar_face`] of curves that run end to end by construction (not
+    /// upstream, #32256): an edge longer than the tolerance keeps its two vertices.
+    fn exact_planar_face(
+        &mut self,
+        region: RegionRef,
+        curves: Vec<Curve>,
+        tolerance: f64,
+    ) -> Result<Option<FaceId>> {
+        with_face_env(self, region.0, |k, b, fenv| {
+            crate::topology::brep::p8::create_planar_face_with_exact_3d_curves(
+                k,
+                b,
+                Some(region.1),
+                &curves,
+                tolerance,
+                fenv,
+            )
+        })
+    }
     /// Create a wire, consuming its curve on success.
     fn wire(&mut self, brep: BrepId, curve: &mut Option<Curve>) -> Result<EdgeId> {
         let input = curve
@@ -160,6 +185,37 @@ pub trait PrimitiveAccess: SweepAccess {
         faces.extend(made);
         Ok(())
     }
+    /// A skin wall retains the ordinary continuity splits, and also splits at drawn
+    /// section vertices whose turn exceeds [`SKIN_CORNER_ANGLE_DEG`]. `vertices` contains
+    /// the exact line-to-line loop breaks mapped to the surface's V parameters; fitted
+    /// span joints and knots across sections must not introduce additional walls. A wall
+    /// within `leave_out_lines` of one straight line is left out when that is given.
+    fn skin_faces(
+        &mut self,
+        brep: BrepId,
+        surface: Surface,
+        domain: Extent2d,
+        vertices: &[f64],
+        leave_out_lines: Option<f64>,
+        faces: &mut Vec<FaceId>,
+    ) -> Result<()> {
+        faces.clear();
+        let made = with_face_env(self, brep, |kernel, model, fenv| {
+            crate::topology::brep::p8::create_faces_from_surface_within(
+                kernel,
+                model,
+                Some(surface),
+                &domain,
+                ContinuityType::G1,
+                Some(SKIN_CORNER_ANGLE_DEG),
+                vertices,
+                leave_out_lines,
+                fenv,
+            )
+        })?;
+        faces.extend(made);
+        Ok(())
+    }
     /// Create a face, retaining the output slot on failure
     /// (`SmBrep::CreateFaceFromSurface`).
     fn surface_face(
@@ -179,6 +235,22 @@ pub trait PrimitiveAccess: SweepAccess {
             )
         })?);
         Ok(())
+    }
+    /// [`Self::surface_face`] with the edge of natural side `side` on `curve` (the same curve
+    /// as that side's iso curve, other spans; SolidCraft change, #26829).
+    fn surface_face_with_side(
+        &mut self,
+        brep: BrepId,
+        surface: Surface,
+        domain: Extent2d,
+        side: usize,
+        curve: Curve,
+    ) -> Result<FaceId> {
+        with_face_env(self, brep, |kernel, model, fenv| {
+            crate::topology::brep::p8::create_face_from_surface_with_side(
+                kernel, model, surface, &domain, side, curve, fenv,
+            )
+        })
     }
     /// Delete a face without its connected edges/vertices; do region nesting
     /// (`SmBrep::DeleteFace(face, FALSE, TRUE)`).

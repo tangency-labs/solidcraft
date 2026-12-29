@@ -66,6 +66,61 @@ fn reverted(r: &Value) -> bool {
     r.get("reverted").and_then(Value::as_bool) == Some(true)
 }
 
+/// A pending move of a part that a joint holds is shown, but no capture can keep it: the move says so,
+/// and so does Capture Position, which names the part. Before, both answered as if it had worked.
+#[test]
+fn a_pending_move_the_joints_will_not_keep_is_said_by_the_move_and_the_capture() {
+    let (mut s, _, b) = held([0.0, 0.0, 1.0]);
+    let free = part(&mut s, "Free", false);
+    let from = at(&s, b);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 25], "capture": false}));
+    assert_eq!(r["pending"], true, "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("Hold holds HoldB") && w.contains("capture_position")), "{r}");
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": free, "translate": [0, 7, 0], "capture": false}));
+    assert!(r.get("warning").is_none(), "nothing holds this one: {r}");
+
+    let r = run(&mut s, "component.capture_position", json!({}));
+    assert_eq!((&r["captured"], &r["reverted"]), (&json!(2), &json!(["HoldB:1"])), "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("joint.edit")), "{r}");
+    assert!(near(at(&s, b), shifted(from, [0.0; 3])) && near(at(&s, free), [0.0, 7.0, 0.0]), "{:?} {:?}", at(&s, b), at(&s, free));
+
+    run(&mut s, "occurrence.move", json!({"occurrence": free, "translate": [0, 1, 0], "capture": false}));
+    let r = run(&mut s, "component.capture_position", json!({}));
+    assert!(r["captured"] == json!(1) && r.get("reverted").is_none() && r.get("warning").is_none(), "{r}");
+    assert!(near(at(&s, free), [0.0, 8.0, 0.0]), "{:?}", at(&s, free));
+
+    // Moves given to Capture Position itself are told of in the same way.
+    let given = json!({"moves": [{"occurrence": b, "translate": ["5 mm", "0", "0"]}, {"occurrence": free, "translate": ["0", "2 mm", "0"]}]});
+    let r = run(&mut s, "component.capture_position", given);
+    assert_eq!(r["reverted"], json!(["HoldB:1"]), "{r}");
+    assert!(near(at(&s, free), [0.0, 10.0, 0.0]), "{:?}", at(&s, free));
+
+    // Where a drag shows the part at each step is not told of.
+    let identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "base_transform": identity, "translate": [3, 0, 0], "capture": false}));
+    assert!(r["pending"] == json!(true) && r.get("warning").is_none(), "{r}");
+
+    // Nor is a move that leaves the part where the design has it: none at all, or a pending one taken back.
+    let (mut s, a, b) = held([0.0, 0.0, 1.0]);
+    let from = at(&s, b);
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 0], "capture": false}));
+    assert!(r.get("warning").is_none(), "{r}");
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 25], "capture": false}));
+    assert!(r["warning"].is_string(), "{r}");
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, -25], "capture": false}));
+    assert!(r.get("warning").is_none(), "{r}");
+    let r = run(&mut s, "component.capture_position", json!({}));
+    assert!(r.get("reverted").is_none() && near(at(&s, b), shifted(from, [0.0; 3])), "{r}");
+
+    // A grounded part stays where it is placed, whatever joint holds it to another grounded one.
+    run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": true}));
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 0, 25], "capture": false, "move_grounded": true}));
+    assert!(r["pending"] == json!(true) && r.get("warning").is_none(), "{r}");
+    let r = run(&mut s, "component.capture_position", json!({}));
+    assert!(r.get("reverted").is_none() && r.get("warning").is_none(), "{r}");
+    assert!(near(at(&s, b), shifted(from, [0.0, 0.0, 25.0])) && near(at(&s, a), [0.0; 3]), "{:?} {:?}", at(&s, a), at(&s, b));
+}
+
 const VECTORS: [[f64; 3]; 3] = [[0.0, 0.0, 25.0], [10.0, 0.0, 0.0], [3.0, -4.0, 5.0]];
 const AXES: [[f64; 3]; 2] = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]];
 
@@ -283,4 +338,111 @@ fn a_pair_with_nothing_grounded_keeps_its_joint_as_the_solver_fixes_side_a() {
     assert!(near(at(&s, b), shifted(b0, by)), "{:?}", at(&s, b));
     assert!(near(at(&s, a), shifted(a0, [0.0; 3])), "{:?}", at(&s, a));
     assert_ne!(pose(&listed(&mut s)[0]), [0.0; 3]);
+}
+
+/// A free part held by a rigid joint whose offsets follow the parameter `span`: `offset_x` is
+/// `x`, `offset` is `span / 2`.
+fn held_by_a_parameter_as(x: &str) -> (Session, u64) {
+    let mut s = Session::default();
+    let a = part(&mut s, "HoldA", true);
+    let b = part(&mut s, "HoldB", false);
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "12 mm"}));
+    let z = [0.0, 0.0, 1.0];
+    let r = run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Hold", "a": frame(a, z), "b": frame(b, z), "flip": true, "offset_x": x, "offset": "span / 2"}),
+    );
+    assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
+    (s, b)
+}
+
+fn held_by_a_parameter() -> (Session, u64) {
+    held_by_a_parameter_as("span")
+}
+
+#[test]
+fn a_kept_joint_keeps_the_expressions_its_offsets_follow() {
+    let (mut s, b) = held_by_a_parameter();
+    let before = at(&s, b);
+    let by = [3.0, -4.0, 25.0];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": by, "space": "world", "keep_joints": true}));
+    assert!(!reverted(&r), "{r}");
+    assert!(near(at(&s, b), shifted(before, by)), "{:?}", at(&s, b));
+    let exprs = s.doc.assembly.joints[0].exprs.clone();
+    assert!(exprs.offset_x.as_deref().is_some_and(|e| e.contains("span")), "{exprs:?}");
+    assert!(exprs.offset_y.is_none(), "{exprs:?}");
+    assert!(exprs.offset.as_deref().is_some_and(|e| e.contains("span")), "{exprs:?}");
+    // The part still follows the parameter, from where the move put it: it goes as far as it
+    // goes when the part was not moved.
+    let (mut control, cb) = held_by_a_parameter();
+    let control_before = at(&control, cb);
+    for session in [&mut s, &mut control] {
+        run(session, "parameters.change", json!({"name": "span", "expression": "20 mm"}));
+    }
+    // Both started at the same place: the control is where the parameter alone takes the part.
+    assert!(near(control_before, [before.x, before.y, before.z]));
+    let want = shifted(at(&control, cb), by);
+    assert!(near(at(&s, b), want), "{:?} {want:?}", at(&s, b));
+    // The same shift by `joint.edit`.
+    let (mut edited, eb) = held_by_a_parameter();
+    run(&mut edited, "joint.edit", json!({"joint": "Hold", "translate_world": by}));
+    let exprs = edited.doc.assembly.joints[0].exprs.clone();
+    assert!(exprs.offset_x.as_deref().is_some_and(|e| e.contains("span")), "{exprs:?}");
+    assert!(near(at(&edited, eb), shifted(control_before, by)), "{:?}", at(&edited, eb));
+}
+
+#[test]
+fn a_formula_marker_is_not_carried_into_the_shifted_expression() {
+    let (mut s, b) = held_by_a_parameter_as("=span");
+    let before = at(&s, b);
+    let by = [3.0, 0.0, 25.0];
+    let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": by, "space": "world", "keep_joints": true}));
+    assert!(!reverted(&r), "{r}");
+    assert!(near(at(&s, b), shifted(before, by)), "{:?}", at(&s, b));
+    let solved = run(&mut s, "joint.solve", json!({}));
+    assert_eq!(solved["errors"].as_array().map(Vec::len), Some(0), "{solved}");
+    let exprs = s.doc.assembly.joints[0].exprs.clone();
+    assert!(exprs.offset_x.as_deref().is_some_and(|e| e.contains("span") && !e.contains('=')), "{exprs:?}");
+    let (mut control, cb) = held_by_a_parameter_as("=span");
+    for session in [&mut s, &mut control] {
+        run(session, "parameters.change", json!({"name": "span", "expression": "20 mm"}));
+    }
+    let want = shifted(at(&control, cb), by);
+    assert!(near(at(&s, b), want), "{:?} {want:?}", at(&s, b));
+}
+
+#[test]
+fn many_moves_fold_into_one_shift_and_a_total_of_nothing_gives_the_expression_back() {
+    let (mut s, b) = held_by_a_parameter();
+    let before = at(&s, b);
+    let step = [0.5, 0.0, 0.0];
+    for _ in 0..70 {
+        let r = run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": step, "space": "world", "keep_joints": true}));
+        assert!(!reverted(&r), "{r}");
+    }
+    let exprs = s.doc.assembly.joints[0].exprs.clone();
+    assert!(exprs.offset_x.as_deref().is_some_and(|e| e.matches('(').count() == 1), "{exprs:?}");
+    let net = [35.0, 0.0, 0.0];
+    assert!(near(at(&s, b), shifted(before, net)), "{:?}", at(&s, b));
+    let (mut control, cb) = held_by_a_parameter();
+    for session in [&mut s, &mut control] {
+        run(session, "parameters.change", json!({"name": "span", "expression": "20 mm"}));
+    }
+    let want = shifted(at(&control, cb), net);
+    assert!(near(at(&s, b), want), "{:?} {want:?}", at(&s, b));
+    for _ in 0..70 {
+        run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [-0.5, 0.0, 0.0], "space": "world", "keep_joints": true}));
+    }
+    assert_eq!(s.doc.assembly.joints[0].exprs.offset_x.as_deref(), Some("span"));
+    assert!(near(at(&s, b), shifted(at(&control, cb), [0.0; 3])), "{:?}", at(&s, b));
+}
+
+#[test]
+fn an_expression_written_with_its_own_trailing_term_is_not_taken_for_a_shift() {
+    // `(span) + (span) + 5 mm`: the first bracket does not close at the last one.
+    let (mut s, b) = held_by_a_parameter_as("(span) + (span) + 5 mm");
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [2.0, 0.0, 0.0], "space": "world", "keep_joints": true}));
+    let x = s.doc.assembly.joints[0].exprs.offset_x.clone().unwrap_or_default();
+    assert!(x.starts_with("((span) + (span) + 5 mm)"), "{x}");
 }

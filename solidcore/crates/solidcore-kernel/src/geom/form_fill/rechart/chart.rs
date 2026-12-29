@@ -4,12 +4,11 @@
 use super::Tensor;
 use crate::error::nurbs::NurbsFailure;
 use crate::eval::pcurve;
-use crate::eval::plan::basis::{local_basis_array, Side};
-use crate::eval::plan::uv::{Domain, Starts};
-use crate::eval::plan::{uv, EvalSurface};
 use crate::eval::vec::VecExt;
 use crate::math::det;
 use crate::{Result, SolidError, Vec3};
+use solidcore_nurbs::plan::uv::{Domain, Starts};
+use solidcore_nurbs::plan::{uv, EvalSurface};
 
 const OP: &str = "geom::form_fill::rechart::chart";
 const MAX_POINTS: usize = 1 << 20;
@@ -22,24 +21,15 @@ fn error(reason: NurbsFailure) -> SolidError {
     SolidError::nurbs(OP, reason)
 }
 fn dimensions(degree: [usize; 2], knots: &[Vec<f64>; 2], len: usize) -> Result<[usize; 2]> {
-    let mut count = [0; 2];
-    for ((out, degree), knots) in count.iter_mut().zip(degree).zip(knots) {
-        if !(1..=16).contains(&degree) {
-            return Err(error(NurbsFailure::Degree));
-        }
-        if knots.len() > MAX_KNOTS {
-            return Err(error(NurbsFailure::Storage));
-        }
-        *out = knots
-            .len()
-            .checked_sub(degree + 1)
-            .filter(|&n| n > degree)
-            .ok_or_else(|| error(NurbsFailure::Knots))?;
-    }
-    if count[0].checked_mul(count[1]) != Some(len) || len > MAX_POINTS {
-        return Err(error(NurbsFailure::SurfaceDefinition));
-    }
-    Ok(count)
+    use solidcore_nurbs::tensor::Refusal;
+    solidcore_nurbs::tensor::dimensions(degree, knots, len).map_err(|refusal| {
+        error(match refusal {
+            Refusal::Degree => NurbsFailure::Degree,
+            Refusal::Storage => NurbsFailure::Storage,
+            Refusal::Knots => NurbsFailure::Knots,
+            Refusal::SurfaceDefinition => NurbsFailure::SurfaceDefinition,
+        })
+    })
 }
 fn validate(tensor: &Tensor) -> Result<[usize; 2]> {
     let count = dimensions(tensor.degree, &tensor.knots, tensor.controls.len())?;
@@ -68,7 +58,8 @@ fn validate(tensor: &Tensor) -> Result<[usize; 2]> {
 }
 
 /// Read a validated positive tensor at its original parameter, preserving the
-/// local-basis and homogeneous accumulation order of the authoring evaluator.
+/// local-basis and homogeneous accumulation order of the authoring evaluator
+/// (`solidcore_nurbs::tensor::point`, in the kernel's vector).
 pub fn point<C>(
     degree: [usize; 2],
     knots: &[Vec<f64>; 2],
@@ -77,41 +68,8 @@ pub fn point<C>(
     uv: [f64; 2],
     components: impl Fn(&C) -> [f64; 4],
 ) -> Option<Vec3> {
-    if dimensions(degree, knots, controls.len()).ok()? != count {
-        return None;
-    }
-    let mut spans = [0; 2];
-    let mut basis = [[0.0; 17]; 2];
-    for (axis, parameter) in uv.into_iter().enumerate() {
-        let p = *degree.get(axis)?;
-        let n = *count.get(axis)?;
-        let knots = knots.get(axis)?;
-        let span = pcurve::find_span(knots, p, n, parameter)?;
-        let (lo, hi) = (*knots.get(p)?, *knots.get(n)?);
-        if !lo.is_finite() || !hi.is_finite() || lo >= hi {
-            return None;
-        }
-        let t = parameter.max(lo).min(hi);
-        let side = if t >= hi { Side::Left } else { Side::Right };
-        *spans.get_mut(axis)? = span;
-        for (offset, i) in (span.checked_sub(p)?..=span).enumerate() {
-            *basis.get_mut(axis)?.get_mut(offset)? =
-                local_basis_array(knots.get(i..i + p + 2)?, t, side, 0)[0];
-        }
-    }
-    let mut sum = [0.0; 4];
-    for (b, nj) in basis[1].iter().take(degree[1] + 1).enumerate() {
-        for (a, ni) in basis[0].iter().take(degree[0] + 1).enumerate() {
-            let u = spans[0].checked_sub(degree[0])?.checked_add(a)?;
-            let v = spans[1].checked_sub(degree[1])?.checked_add(b)?;
-            let h = components(controls.get(v.checked_mul(count[0])?.checked_add(u)?)?);
-            for (out, value) in sum.iter_mut().zip(h) {
-                *out += value * (ni * nj);
-            }
-        }
-    }
-    let p = Vec3::new(sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]);
-    (sum[3].abs() > f64::MIN_POSITIVE && p.is_finite()).then_some(p)
+    solidcore_nurbs::tensor::point(degree, knots, count, controls, uv, components)
+        .map(|[x, y, z]| Vec3::new(x, y, z))
 }
 
 /// Trim bounds and the existing axis-aligned rectangle classification.
@@ -351,14 +309,15 @@ pub fn singular_corner(tensor: &Tensor) -> Result<Option<usize>> {
     .into_iter()
     .enumerate()
     .find_map(|(corner, [u, v, su, sv])| {
-        let (_, a, b) = crate::eval::plan::nurbs_derivs(
+        let (_, a, b) = solidcore_nurbs::plan::nurbs_derivs(
             tensor.degree,
             &tensor.knots,
             count,
             &tensor.controls,
             [u, v],
             |h| *h,
-        )?;
+        )
+        .map(crate::geom::vector3d::from_plain3)?;
         let (a, b) = (a.normalized()? * su, b.normalized()? * sv);
         (a.cross(b).len() < det::sin(0.5_f64.to_radians())).then_some(corner)
     }))
@@ -377,11 +336,11 @@ impl Source {
     /// Validate before copying into the existing kernel evaluator.
     pub fn new(tensor: Tensor) -> Result<Self> {
         let count = validate(&tensor)?;
-        if tensor.controls.len() > crate::eval::MAX_EVAL_POINTS
+        if tensor.controls.len() > solidcore_nurbs::MAX_EVAL_POINTS
             || tensor
                 .knots
                 .iter()
-                .any(|k| k.len() > crate::eval::MAX_EVAL_KNOTS)
+                .any(|k| k.len() > solidcore_nurbs::MAX_EVAL_KNOTS)
         {
             return Err(error(NurbsFailure::Storage));
         }
@@ -441,14 +400,15 @@ impl Source {
         {
             return None;
         }
-        let (_, du, dv) = crate::eval::plan::nurbs_derivs(
+        let (_, du, dv) = solidcore_nurbs::plan::nurbs_derivs(
             self.tensor.degree,
             &self.tensor.knots,
             self.count,
             &self.tensor.controls,
             uv,
             |h| *h,
-        )?;
+        )
+        .map(crate::geom::vector3d::from_plain3)?;
         let normal = du.normalized()?.cross(dv.normalized()?).normalized()?;
         let leave = normal.cross(tangent);
         leave.is_finite().then_some([leave, normal])
@@ -458,11 +418,11 @@ impl Source {
             &self.eval,
             &self.parameter_domain,
             &self.starts,
-            p,
+            p.into(),
             None,
             f64::INFINITY,
         )?;
-        Some((uv, self.eval.derivs(uv[0], uv[1])?.0))
+        Some((uv, self.eval.derivs(uv[0], uv[1])?.0.into()))
     }
     fn stations(&self, domain: [[f64; 2]; 2]) -> Result<[Vec<f64>; 2]> {
         let mut result: [Vec<f64>; 2] = domain.map(|[a, b]| {

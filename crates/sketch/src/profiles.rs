@@ -3,24 +3,35 @@
 //! Non-construction lines and arcs form a planar graph (end points within a small tolerance are
 //! merged). Dangling edges are pruned, then faces are traced with the "first clockwise turn"
 //! rule, which yields every bounded region counter-clockwise. Circles are loops of their own.
+//! A construction/centerline line joining two loose ends is tried as a closing side when
+//! no profile was found at all (see `search`): a revolve half-section closes on its
+//! centreline, and without that side the loop looks open. Linked curves never close.
 //! A loop that lies inside another loop of a different connected component becomes a hole of
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
 
+use crate::drawn_twice::{Drawings, LeaveOut};
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
-use std::f64::consts::TAU;
+use std::f64::consts::{PI, TAU};
 use std::sync::{Arc, OnceLock};
 
+use cad_values::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::{Aabb2, Ring};
-use solidcraft_kernel::api::record::{Loop2, MAX_BEZIER_DEGREE, Region2, Seg2, Vec2};
+use solidcraft_geom::{Aabb2, Aabb3, Bvh, Ring};
 
-use crate::model::{CurveKind, Sketch};
-use crate::shape::{Shape, intersections_within};
+use crate::model::{Curve, CurveKind, Sketch};
+use crate::shape::{Shape, intersections, intersections_within};
 use crate::union_find::{find, union};
 
 const MERGE_TOL: f64 = 1e-6;
+/// How near a curve an end must lie for the search to cut the curve there, and how near each
+/// other the corners of its graph are one.
+pub(crate) const NODE_TOL: f64 = MERGE_TOL * 10.0;
+/// How far apart two drawings of one outline may be, mm: as thin as a region
+/// [`with_slivers_between`] calls a hairline.
+pub(crate) const APART: f64 = 0.005;
 /// How far apart (mm) curve ends may be and still join into one corner of a profile. Two ends
 /// within it join only when each is the other's unique nearest end, so a third end as near
 /// leaves the gap open.
@@ -56,6 +67,78 @@ fn chord(s: &Seg2) -> f64 {
 
 const MAX_EDGES: usize = 50_000;
 
+/// One trimmed boundary piece of a profile loop, in the loop's direction of travel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfilePiece {
+    /// The sketch curve this piece lies on.
+    pub curve: String,
+    /// Start point in the sketch's plane (mm).
+    pub start: Vec2,
+    /// End point in the sketch's plane (mm).
+    pub end: Vec2,
+    /// Normalized parameter range `[t_start, t_end]` on the curve.
+    ///
+    /// Lines, arcs and conics run in `[0.0, 1.0]` along the curve's stored direction.
+    /// Circles start at angle `0` (`center + [radius, 0]`) and run counter-clockwise to `1.0`.
+    /// Ellipses and multi-span splines use `(segment + u) / segment_count`.
+    /// Free-form curves without exact spans use arc-length fraction in `[0.0, 1.0]`.
+    /// A piece crossing the seam of a closed curve continues past `1.0`; `t_start > t_end` means
+    /// the loop traverses the curve backwards.
+    pub params: [f64; 2],
+}
+
+/// Parameter interval on a source curve for one segment of a [`Loop2`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LoopParamSpan {
+    /// Normalized parameter interval `[t0, t1]` already in the loop's direction.
+    Range([f64; 2]),
+    /// Exact free-form span `(seg_index, seg_count, u0, u1)` in the loop's direction.
+    Exact { seg_index: usize, seg_count: usize, u0: f64, u1: f64 },
+}
+
+/// Source curve span and parameter range for one segment in a [`Loop2`].
+#[derive(Clone, Debug, PartialEq)]
+struct LoopSegSource {
+    curve: usize,
+    id: String,
+    /// Precomputed parameter interval in the loop's direction.
+    /// `None` for analytic curves (line, arc, circle), derived directly from their shape.
+    span: Option<LoopParamSpan>,
+    /// Whether the source curve closes back onto its start point (periodic or geometrically closed).
+    closed: bool,
+}
+
+impl LoopSegSource {
+    fn reversed(&self) -> LoopSegSource {
+        LoopSegSource {
+            curve: self.curve,
+            id: self.id.clone(),
+            span: self.span.map(|span| match span {
+                LoopParamSpan::Range([t0, t1]) => LoopParamSpan::Range([t1, t0]),
+                LoopParamSpan::Exact { seg_index, seg_count, u0, u1 } => LoopParamSpan::Exact { seg_index, seg_count, u0: u1, u1: u0 },
+            }),
+            closed: self.closed,
+        }
+    }
+
+    /// The sources of the two halves of a free-form segment split at the middle of its parameters.
+    fn halved(&self) -> [LoopSegSource; 2] {
+        let (first, second) = match self.span {
+            Some(LoopParamSpan::Range([t0, t1])) => {
+                let mid = 0.5 * (t0 + t1);
+                (Some(LoopParamSpan::Range([t0, mid])), Some(LoopParamSpan::Range([mid, t1])))
+            }
+            Some(LoopParamSpan::Exact { seg_index, seg_count, u0, u1 }) => {
+                let mid = 0.5 * (u0 + u1);
+                let part = |u0, u1| Some(LoopParamSpan::Exact { seg_index, seg_count, u0, u1 });
+                (part(u0, mid), part(mid, u1))
+            }
+            None => (None, None),
+        };
+        [first, second].map(|span| LoopSegSource { span, ..self.clone() })
+    }
+}
+
 /// A closed region usable by features, with the ids of the curves bounding it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
@@ -67,8 +150,17 @@ pub struct Profile {
     /// profile ([`profile_by_curves`], #20503).
     #[serde(skip)]
     outer_alternates: Vec<Vec<String>>,
+    /// The walk this profile was part of before joining a line and arc at a touch.
+    #[serde(skip)]
+    split_from: Option<Arc<SplitBoundary>>,
     /// Curve ids of each hole loop.
     pub hole_curves: Vec<Vec<String>>,
+    /// One source per segment of `region.outer.segs`, in outer-loop order (CCW).
+    #[serde(skip)]
+    outer_seg_sources: Vec<LoopSegSource>,
+    /// One source list per hole in `region.holes`, aligned with `region.holes[i].segs` (CW).
+    #[serde(skip)]
+    hole_seg_sources: Vec<Vec<LoopSegSource>>,
     pub area: f64,
     pub centroid: Vec2,
     // Computed before exact-segment restoration; never trusted from serialized input.
@@ -85,10 +177,62 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// Construct a standalone profile directly from a closed [`Region2`] (for custom imported
+    /// sections that did not originate from an in-document sketch).
+    pub fn from_region(region: Region2) -> Self {
+        let area = region.area();
+        let centroid = region.centroid();
+        Self {
+            region,
+            outer_curves: Vec::new(),
+            outer_alternates: Vec::new(),
+            split_from: None,
+            hole_curves: Vec::new(),
+            outer_seg_sources: Vec::new(),
+            hole_seg_sources: Vec::new(),
+            area,
+            centroid,
+            complete_outer: None,
+            complete_holes: None,
+            hull: OnceLock::new(),
+            outline: OnceLock::new(),
+        }
+    }
+
+    /// Trimmed boundary pieces of the outer loop in counter-clockwise loop order.
+    ///
+    /// Returns `None` when source provenance is unavailable (for example after deserializing a
+    /// saved `Profile` without rebuilding it from `sk`).
+    pub fn outer_pieces(&self, sk: &Sketch) -> Option<Vec<ProfilePiece>> {
+        loop_pieces(sk, &self.region.outer, &self.outer_seg_sources)
+    }
+
+    /// Trimmed boundary pieces of each hole loop in clockwise loop order (aligned with `hole_curves`).
+    ///
+    /// Returns `None` when source provenance is unavailable (for example after deserializing a
+    /// saved `Profile` without rebuilding it from `sk`).
+    pub fn hole_pieces(&self, sk: &Sketch) -> Option<Vec<Vec<ProfilePiece>>> {
+        if self.hole_seg_sources.len() != self.region.holes.len() {
+            return None;
+        }
+        self.region.holes.iter().zip(&self.hole_seg_sources).map(|(lp, srcs)| loop_pieces(sk, lp, srcs)).collect()
+    }
+
     /// Whole source boundaries, certified by complete graph-piece coverage. Crossings that
     /// subdivide the boundary, missing spans and unknown sampled geometry cannot acquire it.
     pub fn whole_curve_boundaries(&self) -> Option<(Vec<String>, Vec<Vec<String>>)> {
         Some((self.complete_outer.clone()?, self.complete_holes.clone()?))
+    }
+
+    /// The whole source curves of the outer loop alone, certified as in
+    /// [`Self::whole_curve_boundaries`], whether or not the holes are whole.
+    pub fn whole_outer_curves(&self) -> Option<&[String]> {
+        self.complete_outer.as_deref()
+    }
+
+    /// Complete hole boundaries, certified independently of the outer boundary's coverage.
+    pub fn whole_hole_boundaries(&self) -> Option<&[Vec<String>]> {
+        self.complete_holes.as_deref()
     }
 
     /// Whether `p` is in the profile: what `region.contains(p)` answers, from the loops sampled
@@ -121,8 +265,13 @@ struct Edge {
     coverage: Option<Piece>,
     /// A piece of a line, arc or circle (not one sampled from a free-form curve).
     analytic: bool,
+    /// Other curves cut the shape it is a piece of: it does not reach from end to end of it.
+    cut: bool,
     /// Index of the sketch curve the piece is part of.
     curve: usize,
+    /// Precomputed normalized parameter interval `[t0, t1]` along the source curve for sampled
+    /// free-form pieces (avoids rescanning and seam ambiguity). `None` for analytic curves.
+    param_range: Option<[f64; 2]>,
 }
 
 /// A loop bounded in part by a chorded curve's chords, under this area (mm2) and thinner on
@@ -142,24 +291,59 @@ fn same_circle(c: Vec2, r: f64, c2: Vec2, r2: f64, tol: f64) -> bool {
     c.dist(c2) + (r - r2).abs() <= tol
 }
 
+/// Whether a line piece and an arc piece between the same two nodes are one path: they stay within
+/// twice `tol` of each other, and the turns at their two ends disagree on which side of the line
+/// the arc runs.
+///
+/// A circle a few millionths above a line crosses it twice, some hundredths apart. The end of a
+/// curve drawn to the touch between the two crossings lies on both and cuts both there. At that
+/// node the arc runs along the line or down towards it, and at the crossing it lies above it, so
+/// the turns at the two nodes disagree and the walk around the circle's region finds no way
+/// through. Where both ends agree the arc bounds a region with the line, however thin: it leaves
+/// the line at both, or is so flat that it runs along it at both.
+fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
+    let Seg2::Line { a, b } = line.seg else { return false };
+    let along = if line.u == arc.u { arc.seg } else { arc.seg.reversed() };
+    let beside = |p: Vec2| side_of(&Shape::Line { a, b }, p).abs() <= 2.0 * tol;
+    if line.u == line.v || ![along.start(), along.mid(), along.end()].into_iter().all(beside) {
+        return false;
+    }
+    // How far the arc turns off the line at either end, towards the side it bows to.
+    let bend = curvature(&along);
+    let off = |from: Vec2, to: Vec2| ((to.angle() - from.angle() + PI).rem_euclid(TAU) - PI) * -bend.signum();
+    let reach = chord(&along).min(chord(&line.seg));
+    let bows = |angle: f64| angle > 0.0 && !leave_same_way(angle, bend, reach);
+    bows(off(line.seg.start_tangent(), along.start_tangent())) != bows(off(along.end_tangent(), line.seg.end_tangent()))
+}
+
 /// Which edges stay in the graph: of pieces lying on top of each other between the same two
 /// nodes (a side drawn onto a projected edge, which the solver puts there only up to round-off),
 /// the first, so the earliest curve in sketch order names the shared edge, as when the pieces
 /// lie exactly on each other. Kept both, they would bound a sliver of no area, and the
 /// round-off in their directions would make the turns at their ends disagree, so the regions on
 /// both sides would be lost (#635). Each piece left out is given as the kept piece it lies on, so
-/// the curve it belongs to still bounds the regions beside it (#20503).
-fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
+/// the curve it belongs to still bounds the regions beside it (#20503). A line and an arc that
+/// touch along a piece are one only between the nodes `joins` allows ([`settled_overlaps`]), and
+/// pieces of two free-form curves where `one_course` says so.
+fn without_overlaps(
+    edges: &[Edge],
+    tol: f64,
+    one_course: &impl Fn(&Edge, &Edge) -> bool,
+    joins: impl Fn(usize, usize) -> bool,
+) -> Vec<Option<usize>> {
     // Between the same nodes, two pieces of lines run along one path, and so do two pieces of
     // arcs or circles on one circle through the same middle (not the two halves of a circle). A
-    // line and an arc never do, nor does a sampled piece of a free-form curve: a chord and its
-    // curve bound a region, however thin.
+    // line and an arc do only where they touch ([`touches_along`]), and a sampled piece of a
+    // free-form curve never does: a chord and its curve bound a region, however thin.
     let same_path = |a: &Edge, b: &Edge| match (a.seg, b.seg) {
+        (Seg2::Line { .. }, Seg2::Line { .. }) if a.tag.is_some() && b.tag.is_some() && a.curve != b.curve => one_course(a, b),
         _ if !(a.analytic && b.analytic) => false,
         (Seg2::Line { .. }, Seg2::Line { .. }) => true,
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
             same_circle(center, radius, c2, r2, tol) && a.seg.mid().dist(b.seg.mid()) <= 2.0 * tol
         }
+        (Seg2::Line { .. }, Seg2::Arc { .. }) => joins(a.u, a.v) && touches_along(a, b, tol),
+        (Seg2::Arc { .. }, Seg2::Line { .. }) => joins(a.u, a.v) && touches_along(b, a, tol),
         _ => false,
     };
     let mut kept: std::collections::HashMap<(usize, usize), Vec<usize>> = std::collections::HashMap::new();
@@ -175,6 +359,289 @@ fn without_overlaps(edges: &[Edge], tol: f64) -> Vec<Option<usize>> {
             twin
         })
         .collect()
+}
+
+/// How many groups of touches [`settled_overlaps`] tries to join: with one bad touch among many,
+/// about two for each halving. The touches left when it is reached stay apart.
+const MAX_JOIN_TRIES: usize = 100;
+
+/// [`without_overlaps`], where joining a line and an arc that touch along a piece takes no region
+/// away: each region found with the two pieces apart is still there, whole or in parts.
+///
+/// The piece that stays stands for both, and that can lead the walk astray at its ends:
+/// - A side that a second line starts on a hair before the touch is not cut there, so it runs past
+///   that start. The second line's piece then leaves the touch along the side with nothing to tell
+///   which is first, where the arc's bend had told.
+/// - Next to a piece on one side of the touch, the rest of the circle leaves over the side, by
+///   less than the join tolerance, before it bends under it. With the arc's piece gone it is
+///   taken to lie over the side at that end and under it at the other.
+///
+/// So the touches are joined together where that loses nothing. Where it does, they are halved
+/// until those that lose a region are found, and only these stay apart.
+fn settled_overlaps(
+    n: usize,
+    edges: &[Edge],
+    tol: f64,
+    corners: Option<&[Vec2]>,
+    one_course: &impl Fn(&Edge, &Edge) -> bool,
+    course: &impl Fn(usize) -> Option<Seg2>,
+) -> (Vec<Option<usize>>, Vec<Vec<usize>>) {
+    let joined = without_overlaps(edges, tol, one_course, |_, _| true);
+    let is_line = |e: &Edge| matches!(e.seg, Seg2::Line { .. });
+    let touching: Vec<&Edge> = edges
+        .iter()
+        .zip(&joined)
+        .filter(|(e, twin)| twin.and_then(|k| edges.get(k)).is_some_and(|k| is_line(k) != is_line(e)))
+        .map(|(e, _)| e)
+        .collect();
+    if touching.is_empty() {
+        return (joined, Vec::new());
+    }
+    // Pieces that meet at a node belong to one touch.
+    let mut touch: Vec<usize> = (0..n).collect();
+    for e in &touching {
+        union(&mut touch, e.u, e.v);
+    }
+    let touch: Vec<usize> = (0..n).map(|node| find(&mut touch, node)).collect();
+    let touch_at = |node: usize| touch.get(node).copied().unwrap_or(node);
+    let mut touches: Vec<usize> = touching.iter().map(|e| touch_at(e.u)).collect();
+    touches.sort_unstable();
+    touches.dedup();
+
+    // The regions as half-edges, each with its area and perimeter.
+    let regions = |twins: &[Option<usize>]| -> Vec<(Vec<usize>, f64, f64)> {
+        let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
+        prune_dangling_edges(n, edges, &mut alive);
+        closed_walks(n, edges, &alive, corners, course)
+            .into_iter()
+            .filter_map(|walk| {
+                let segs: Vec<Seg2> = walk.iter().filter_map(|&h| half_edge(edges, h)).map(|(seg, _, _)| seg).collect();
+                let area = area_about_start(&segs);
+                let perimeter: f64 = segs.iter().map(Seg2::length).sum();
+                bounds_a_region(area, perimeter).then_some((walk, area, perimeter))
+            })
+            .collect()
+    };
+    let mut twins = without_overlaps(edges, tol, one_course, |_, _| false);
+    let apart = regions(&twins);
+    // Whether a region is lost with `twins` left out: it is there where the regions on the same
+    // side of its pieces make up its area. What is missing thinner than [`LOBE_WIDTH`], as where
+    // an arc's piece gave way to the line's beside it, is no part of the drawing.
+    let loses = |twins: &[Option<usize>]| -> bool {
+        let found = regions(twins);
+        let region_at: std::collections::HashMap<usize, usize> =
+            found.iter().enumerate().flat_map(|(i, (walk, _, _))| walk.iter().map(move |&h| (h, i))).collect();
+        // The half-edge that stands for `h`: of the piece it lies on, run the same way.
+        let kept = |h: usize| -> usize {
+            let Some(k) = twins.get(h / 2).copied().flatten() else { return h };
+            let turned = edges.get(h / 2).map(|e| e.u) != edges.get(k).map(|e| e.u);
+            2 * k + ((h % 2) ^ usize::from(turned))
+        };
+        apart.iter().any(|(walk, area, perimeter)| {
+            let beside: std::collections::BTreeSet<usize> = walk.iter().filter_map(|&h| region_at.get(&kept(h)).copied()).collect();
+            let there: f64 = beside.iter().filter_map(|&i| found.get(i)).map(|(_, area, _)| *area).sum();
+            2.0 * (*area - there) >= LOBE_WIDTH * *perimeter
+        })
+    };
+    let mut settled: HashSet<usize> = HashSet::new();
+    let mut groups = vec![touches];
+    for _ in 0..MAX_JOIN_TRIES {
+        let Some(group) = groups.pop() else { break };
+        let with_group = without_overlaps(edges, tol, one_course, |u, _| settled.contains(&touch_at(u)) || group.contains(&touch_at(u)));
+        if !loses(&with_group) {
+            settled.extend(group);
+            twins = with_group;
+        } else if group.len() > 1 {
+            let (first, rest) = group.split_at(group.len() / 2);
+            groups.extend([rest.to_vec(), first.to_vec()]);
+        }
+    }
+    // Before a touch was joined, one walk could run around several of today's regions.
+    // Keep just the walks that lost a piece at such a join.
+    let changed =
+        apart.into_iter().map(|(walk, ..)| walk).filter(|walk| walk.iter().any(|h| twins.get(h / 2).is_some_and(Option::is_some))).collect();
+    (twins, changed)
+}
+
+#[derive(Debug)]
+struct SplitBoundary {
+    curves: Vec<String>,
+    kept: Vec<bool>,
+    pieces: usize,
+}
+
+impl SplitBoundary {
+    fn matches(&self, ids: &[String]) -> bool {
+        // Older designs kept the entire walk. Later ones (including 0.72.0) left
+        // out its zero-area lobes, just as the profile search does today.
+        self.curves == ids || self.curves.iter().zip(&self.kept).filter_map(|(id, &keep)| keep.then_some(id)).eq(ids)
+    }
+}
+
+/// Record a split only when the new walks partition the old walk's surviving half-edges
+/// exactly. The direction matters: the region across an edge does not belong to the pick.
+fn record_splits(
+    before: &[Vec<usize>],
+    edges: &[Edge],
+    twins: &[Option<usize>],
+    ends: &CurveEndIndex<'_>,
+    traced: &[(usize, Vec<usize>, bool)],
+    loops: &mut [IslandLoop],
+) {
+    if before.is_empty() {
+        return;
+    }
+    let owner: std::collections::HashMap<usize, usize> = before.iter().enumerate().flat_map(|(i, walk)| walk.iter().map(move |&h| (h, i))).collect();
+    let mut pieces = vec![Vec::new(); before.len()];
+    for (index, hs, _) in traced {
+        if let Some(first) = hs.first().and_then(|h| owner.get(h))
+            && hs.iter().all(|h| owner.get(h) == Some(first))
+            && let Some(group) = pieces.get_mut(*first)
+        {
+            group.push((*index, hs.len()));
+        }
+    }
+    for (walk, group) in before.iter().zip(pieces) {
+        let surviving = walk.iter().filter(|&&h| twins.get(h / 2).is_some_and(Option::is_none)).count();
+        if group.len() < 2 || group.iter().map(|(_, n)| n).sum::<usize>() != surviving {
+            continue;
+        }
+        let (segs, nodes): (Vec<_>, Vec<_>) = walk.iter().filter_map(|&h| half_edge(edges, h)).map(|(seg, from, to)| (seg, (from, to))).unzip();
+        let kept = without_lobes_of_no_area(&segs, &nodes, |q| ends.contains(q));
+        let curves = walk.iter().filter_map(|h| edges.get(h / 2).map(|e| e.id.clone())).collect();
+        let boundary = Arc::new(SplitBoundary { curves, kept, pieces: group.len() });
+        for (index, _) in group {
+            if let Some(piece) = loops.get_mut(index) {
+                piece.split_from = Some(Arc::clone(&boundary));
+            }
+        }
+    }
+}
+
+/// Half-edge `h`: `2e` runs edge `e` forward (u→v), `2e + 1` backward. Its piece run that way, and
+/// the nodes it leaves and reaches.
+fn half_edge(edges: &[Edge], h: usize) -> Option<(Seg2, usize, usize)> {
+    let e = edges.get(h / 2)?;
+    Some(if h.is_multiple_of(2) { (e.seg, e.u, e.v) } else { (e.seg.reversed(), e.v, e.u) })
+}
+
+/// Whether a loop of this area and perimeter bounds a region. A loop smaller than 1e-9 mm squared
+/// is still a region where it is wider than the merge tolerance: a circle crossing a polygon's
+/// sides a hair from a corner leaves a sliver of 5e-11 mm squared that is 3e-6 mm wide (#20992).
+/// Only a loop thinner than that (round-off) is no region.
+fn bounds_a_region(area: f64, perimeter: f64) -> bool {
+    area > 1e-9 || (area > 0.0 && 2.0 * area / perimeter.max(1e-12) > MERGE_TOL)
+}
+
+/// The closed walks along the `alive` edges, as half-edges from the one each starts at: at each
+/// node the first clockwise turn ([`first_turn`]), by how the half-edges run there (`course`).
+/// A walk that does not come back to its start bounds nothing and is left out.
+///
+/// Given the `corners` (the place of each node), the turns where pieces of several free-form
+/// curves meet and every piece there is straight go by the pieces as they are, not by the curves
+/// they stand for ([`Turns::ByPieces`]). A piece cut at a crossing of two chords stands for no
+/// exact part of its curve, so of two curves close together one would be turned to by its chord
+/// and the other by its tangent, further apart than the curves are, and the walk would leave the
+/// region it goes round (#38165). A piece runs from node to node there: it starts up to the
+/// tolerance from its node, which between two curves that far apart is enough to turn the wrong
+/// way.
+fn closed_walks(n: usize, edges: &[Edge], alive: &[bool], corners: Option<&[Vec2]>, course: &impl Fn(usize) -> Option<Seg2>) -> Vec<Vec<usize>> {
+    let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (ei, a) in alive.iter().enumerate() {
+        if !*a {
+            continue;
+        }
+        for h in [2 * ei, 2 * ei + 1] {
+            if let Some((_, from, _)) = half_edge(edges, h)
+                && let Some(o) = outgoing.get_mut(from)
+            {
+                o.push(h);
+            }
+        }
+    }
+    let from_node = |h: usize| -> Option<Seg2> {
+        let (seg, from, to) = half_edge(edges, h)?;
+        let ends = corners.and_then(|at| at.get(from).copied().zip(at.get(to).copied())).filter(|(a, b)| a.dist(*b) > MERGE_TOL);
+        Some(match (seg, ends) {
+            (Seg2::Line { .. }, Some((a, b))) => Seg2::Line { a, b },
+            _ => seg,
+        })
+    };
+    let by_chord: Vec<bool> = outgoing
+        .iter()
+        .take_while(|_| corners.is_some())
+        .map(|hs| {
+            let mut curves = hs.iter().filter_map(|h| edges.get(h / 2).and_then(|e| e.tag)).map(|t| t.0);
+            let several = curves.next().is_some_and(|first| curves.any(|c| c != first));
+            several && turns_are_clear(hs.iter().filter_map(|h| from_node(*h)))
+        })
+        .collect();
+    let mut walks = Vec::new();
+    let mut visited = vec![false; edges.len() * 2];
+    for start in 0..edges.len() * 2 {
+        if !alive.get(start / 2).copied().unwrap_or(false) || visited.get(start).copied().unwrap_or(true) {
+            continue;
+        }
+        let mut walk: Vec<usize> = Vec::new();
+        let mut h = start;
+        let mut ok = true;
+        for _ in 0..=edges.len() * 2 {
+            if let Some(v) = visited.get_mut(h) {
+                *v = true;
+            }
+            let Some((seg, _, to)) = half_edge(edges, h) else {
+                ok = false;
+                break;
+            };
+            walk.push(h);
+            let straight = by_chord.get(to).copied().unwrap_or(false);
+            let way = |h: usize| if straight { from_node(h) } else { course(h) };
+            let back = (-way(h).unwrap_or(seg).end_tangent()).angle();
+            let twin = h ^ 1;
+            let kt = way(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
+            let leaving = outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| way(o).map(|os| (os, o)));
+            let Some(next) = first_turn(back, kt, chord(&seg), leaving) else {
+                ok = false;
+                break;
+            };
+            h = next;
+            if h == start {
+                break;
+            }
+            if visited.get(h).copied().unwrap_or(true) {
+                ok = false;
+                break;
+            }
+        }
+        if ok && h == start {
+            walks.push(walk);
+        }
+    }
+    walks
+}
+
+/// Whether `walks` go round every region of the `alive` edges: along both sides of each edge, and
+/// as many of them as a drawing in the plane has (Euler). A wrong turn joins two regions into one
+/// walk or leaves a walk open, so there are fewer.
+fn walks_every_region(n: usize, edges: &[Edge], alive: &[bool], walks: &[Vec<usize>]) -> bool {
+    let mut group: Vec<usize> = (0..n).collect();
+    let mut met = vec![false; n];
+    let (mut count, mut corners, mut groups) = (0, 0, 0);
+    for (e, _) in edges.iter().zip(alive).filter(|(_, a)| **a) {
+        count += 1;
+        for node in [e.u, e.v] {
+            if let Some(m) = met.get_mut(node).filter(|m| !**m) {
+                *m = true;
+                corners += 1;
+                groups += 1;
+            }
+        }
+        if find(&mut group, e.u) != find(&mut group, e.v) {
+            groups -= 1;
+            union(&mut group, e.u, e.v);
+        }
+    }
+    walks.iter().map(Vec::len).sum::<usize>() == 2 * count && walks.len() + corners == count + 2 * groups
 }
 
 type Piece = (usize, usize, usize, usize);
@@ -267,29 +734,118 @@ fn end_param(sh: &Shape, p: Vec2, tol: f64) -> Option<f64> {
     }
 }
 
+/// A closed walk along the pieces of an island, one entry of each list per piece.
+struct Walk {
+    /// The half-edge it started at.
+    start: usize,
+    segs: Vec<Seg2>,
+    hs: Vec<usize>,
+    nodes: Vec<(usize, usize)>,
+    ids: Vec<String>,
+    /// The sketch curve of each segment, and its [`Edge::param_range`] the way the walk goes.
+    curves: Vec<usize>,
+    param_ranges: Vec<Option<[f64; 2]>>,
+    alts: Vec<Vec<String>>,
+    ptags: Vec<Option<(Piece, bool)>>,
+    coverage_tags: Vec<Option<(Piece, bool)>>,
+}
+
+/// The segment (curve and place in it) the loop `w` runs along all the way, past one of its own
+/// crossings: no region lies along it like that, two were joined there by a wrong turn. As one
+/// piece it would be a boundary that crosses itself.
+fn runs_past_itself(w: &Walk) -> Option<(usize, usize)> {
+    let key = |t: Option<(Piece, bool)>| t.map(|((ci, k, _, _), fwd)| (ci, k, fwd));
+    let (ci, k, fwd) = key(*w.ptags.first()?)?;
+    let mut seen = HashSet::new();
+    let crosses = w.ptags.iter().all(|t| key(*t) == Some((ci, k, fwd))) && !w.nodes.iter().all(|e| seen.insert(e.0));
+    crosses.then_some((ci, k))
+}
+
+/// The parameters of the samples of each exact segment (by curve and segment), in order: its chord
+/// `j` was sampled from the j-th to the next.
+type Places = std::collections::HashMap<(usize, usize), Vec<f64>>;
+
+/// The parameter of the point of `seg` nearest `p`, which lies on the chord sampled between the
+/// parameters `lo` and `hi`: a segment that crosses itself, or ends where it starts, passes `p`
+/// twice, and the nearest point can be the other one (#41751).
+fn place_on(seg: &Seg2, p: Vec2, (lo, hi): (f64, f64)) -> f64 {
+    let t = seg.closest_param(p);
+    if (lo - 1e-6..=hi + 1e-6).contains(&t) { t } else { lo + (hi - lo) * seg.part(lo, hi).closest_param(p) }
+}
+
 /// Put exact free-form segments back. A loop that runs over all the pieces of one, in order,
 /// gets the whole segment; one that runs over part of it (cut by a crossing) gets the exact
 /// sub-segment, its ends moved to the true crossing with the neighbouring segment. Where that
-/// crossing cannot be found the loop keeps the polyline pieces.
-fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::collections::HashMap<usize, Vec<Seg2>>) -> Vec<Seg2> {
+/// crossing cannot be found the loop keeps the polyline pieces. Where a segment crosses itself,
+/// or ends where it starts, a loop can go from one part of it straight on to another: `exact` has
+/// the segments with their [`Places`], which tell where one part ends and the next begins.
+///
+/// Given `corners`, so do all the loops that meet there ([`Turns::ByPieces`]): a piece two regions
+/// share has to be the same in both. The corners in the set stay where the pieces meet (nodes,
+/// each at its place in the list; the walk's `nodes` has the two of each segment). Returned with
+/// the loop are one [`LoopSegSource`] for each of its segments, and the corners it finds no
+/// crossing at that are not in the set.
+fn restore_exact(
+    walk: &Walk,
+    (exact, places): (&std::collections::HashMap<usize, Vec<Seg2>>, &Places),
+    straight_conics: &std::collections::HashMap<usize, Seg2>,
+    corners: Option<(&HashSet<usize>, &[Vec2])>,
+) -> (Vec<Seg2>, Vec<LoopSegSource>, Vec<usize>) {
+    let Walk { segs, ids, curves, param_ranges, ptags: tags, nodes, .. } = walk;
+    let source = |x: usize| {
+        let span = param_ranges.get(x).copied().flatten().map(LoopParamSpan::Range);
+        Some(LoopSegSource { curve: curves.get(x).copied()?, id: ids.get(x).cloned()?, span, closed: false })
+    };
     let n = segs.len();
     if n == 0 || tags.len() != n || tags.iter().all(Option::is_none) {
-        return segs;
+        return (segs.clone(), (0..n).filter_map(source).collect(), Vec::new());
     }
     let key = |i: usize| tags.get(i % n).copied().flatten().map(|((ci, k, _, _), fwd)| (ci, k, fwd));
+    // The parameters the piece `i`'s chord starts and ends at, on its segment the way the loop runs.
+    let chord = |i: usize| -> Option<(f64, f64)> {
+        let ((ci, k, j, _), fwd) = tags.get(i % n).copied().flatten()?;
+        let at = places.get(&(ci, k))?;
+        let (a, b) = (*at.get(j)?, *at.get(j + 1)?);
+        Some(if fwd { (a, b) } else { (1.0 - b, 1.0 - a) })
+    };
+    let directed = |(ci, k, fwd): (usize, usize, bool)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() });
+    // Whether the piece `i + 1` carries the segment on from the piece `i`: it is of the same chord
+    // or of the next one. A chord too short to be a piece may lie between them.
+    let carries_on = |i: usize| -> bool {
+        let k = key(i);
+        if k != key(i + 1) {
+            return false;
+        }
+        let (Some(a), Some(b)) = (chord(i), chord(i + 1)) else { return true };
+        a == b
+            || a.1 == b.0
+            || (b.0 > a.1 && k.and_then(directed).is_none_or(|seg| seg.point_at(0.5 * (a.1 + b.0)).dist(seg.point_at(a.1)) <= ENDPOINT_JOIN_TOL))
+    };
     // Start where a run begins so no run wraps around.
-    let r = (0..n).find(|i| key(*i) != key(*i + n - 1)).unwrap_or(0);
+    let r = (0..n).find(|i| !carries_on(*i + n - 1)).unwrap_or(0);
     let mut runs: Vec<Run> = Vec::new();
+    // The node each run ends at.
+    let mut ends_at: Vec<Option<usize>> = Vec::new();
+    // The parameters of the chords each run starts and ends on.
+    let mut chords_at: Vec<[(f64, f64); 2]> = Vec::new();
     let mut i = 0;
     while i < n {
         let k0 = key(r + i);
         let mut j = i + 1;
-        while j < n && key(r + j) == k0 && k0.is_some() {
+        while j < n && k0.is_some() && carries_on(r + j - 1) {
             j += 1;
         }
         let run: Vec<usize> = (i..j).map(|x| (r + x) % n).collect();
-        let plain: Vec<Seg2> = run.iter().filter_map(|x| segs.get(*x).copied()).collect();
-        let full = k0.and_then(|(ci, k, fwd)| exact.get(&ci).and_then(|e| e.get(k)).map(|s| if fwd { *s } else { s.reversed() }));
+        let plain: Vec<(Seg2, LoopSegSource)> = run.iter().filter_map(|&x| Some((segs.get(x).copied()?, source(x)?))).collect();
+        ends_at.push(run.last().and_then(|x| nodes.get(*x)).map(|e| e.1));
+        let full = k0.and_then(directed);
+        let on = [r + i, r + j - 1].map(|x| chord(x).unwrap_or((0.0, 1.0)));
+        chords_at.push(on);
+        let meta = k0.and_then(|(ci, k, fwd)| {
+            let id = plain.first().map(|(_, s)| s.id.clone())?;
+            let seg_count = exact.get(&ci)?.len();
+            (seg_count > 0).then_some(ExactSpanMeta { curve: ci, id, seg_index: k, seg_count, forward: fwd })
+        });
         // A run over every piece in order is the whole segment only from end to end: one that
         // starts or stops at a crossing inside its first or last piece (a split piece keeps its
         // tag) has as many pieces but is a part of it (#17462).
@@ -298,29 +854,34 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
                 let order: Vec<usize> = run.iter().filter_map(|x| tags.get(*x).copied().flatten().map(|((_, _, p, _), _)| p)).collect();
                 let want: Vec<usize> = if fwd { (0..cnt).collect() } else { (0..cnt).rev().collect() };
                 let ends = match (plain.first(), plain.last()) {
-                    (Some(a), Some(b)) => a.start().dist(seg.start()) < MERGE_TOL && b.end().dist(seg.end()) < MERGE_TOL,
+                    (Some((a, _)), Some((b, _))) => a.start().dist(seg.start()) < MERGE_TOL && b.end().dist(seg.end()) < MERGE_TOL,
                     _ => false,
                 };
                 order == want && ends
             }
             _ => false,
         };
-        runs.push(match full {
-            Some(seg) if whole => Run::Exact { seg, t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false) },
-            Some(seg) => {
-                let (a, b) = (plain.first().map(Seg2::start).unwrap_or_default(), plain.last().map(Seg2::end).unwrap_or_default());
-                let (t0, t1) = (seg.closest_param(a), seg.closest_param(b));
+        runs.push(match (full, meta) {
+            (Some(seg), Some(meta)) if whole => {
+                Run::Exact { seg: Box::new(seg), t0: 0.0, t1: 1.0, fixed: (true, true), plain, chords: (false, false), meta }
+            }
+            (Some(seg), Some(meta)) => {
+                let a = plain.first().map(|(s, _)| s.start()).unwrap_or_default();
+                let b = plain.last().map(|(s, _)| s.end()).unwrap_or_default();
+                let (t0, t1) = (place_on(&seg, a, on[0]), place_on(&seg, b, on[1]));
                 // Ends that are the segment's own ends need no search.
                 let snap = |t: f64, p: Vec2, at: f64| (t - at).abs() < 1e-6 && seg.point_at(at).dist(p) < 1e-6;
                 let fixed = (snap(t0, a, 0.0), snap(t1, b, 1.0));
                 let (t0, t1) = (if fixed.0 { 0.0 } else { t0 }, if fixed.1 { 1.0 } else { t1 });
-                if t1 - t0 > 1e-9 { Run::Exact { seg, t0, t1, fixed, plain, chords: (false, false) } } else { Run::Plain(plain) }
+                if t1 - t0 > 1e-9 { Run::Exact { seg: Box::new(seg), t0, t1, fixed, plain, chords: (false, false), meta } } else { Run::Plain(plain) }
             }
-            None => Run::Plain(plain),
+            _ => Run::Plain(plain),
         });
         i = j;
     }
     // Junctions next to a cut exact run: find the true crossing.
+    let was_exact: Vec<bool> = runs.iter().map(|r| matches!(r, Run::Exact { .. })).collect();
+    let (mut joined, mut without) = (Vec::new(), Vec::new());
     let m = runs.len();
     for a in 0..m {
         let b = (a + 1) % m;
@@ -339,27 +900,98 @@ fn restore_exact(segs: Vec<Seg2>, tags: &[Option<(Piece, bool)>], exact: &std::c
         // search finds none near the junction, the junction itself is the crossing, moved onto
         // the exact curve.
         let crossing = refine_crossing(ra, rb, p0).filter(|(p, ..)| p.dist(p0) < 1e-2).or_else(|| project_junction(ra, rb, p0));
+        let crossing = crossing.filter(|(p, ..)| p.dist(p0) < 1e-2);
+        let crossing = match corners {
+            None => crossing,
+            Some((by_chords, _)) => crossing
+                .filter(|_| !ends_at.get(a).copied().flatten().is_some_and(|n| by_chords.contains(&n)))
+                .and_then(|found| on_the_curves(ra, rb, found))
+                .filter(|(p, ta, tb)| p.dist(p0) < 1e-2 && ra.may_end_at(*ta) && rb.may_start_at(*tb)),
+        };
         match crossing {
-            Some((p, ta, tb)) if p.dist(p0) < 1e-2 => {
+            Some((p, ta, tb)) => {
+                joined.push(a);
                 if let Some(x) = runs.get_mut(a) {
-                    x.set_end(p, ta);
+                    x.set_end(p, ta, straight_conics);
                 }
                 if let Some(x) = runs.get_mut(b) {
-                    x.set_start(p, tb);
+                    x.set_start(p, tb, straight_conics);
                 }
             }
             // The chords' crossing isn't the curves': only the piece holding it stays a chord.
             _ => {
-                if let Some(x) = runs.get_mut(a) {
-                    x.give_up_end();
+                without.push(a);
+                if let (Some(x), Some(on)) = (runs.get_mut(a), chords_at.get(a)) {
+                    x.give_up_end(on[1]);
                 }
-                if let Some(x) = runs.get_mut(b) {
-                    x.give_up_start();
+                if let (Some(x), Some(on)) = (runs.get_mut(b), chords_at.get(b)) {
+                    x.give_up_start(on[0]);
                 }
             }
         }
     }
-    runs.into_iter().flat_map(Run::into_segs).collect()
+    // A closed curve that is the loop from end to end stays the one piece it was drawn as.
+    let part_of_one = matches!(&runs[..], [Run::Exact { t0, t1, .. }] if *t0 > 0.0 || *t1 < 1.0);
+    let into_loop = |runs: Vec<Run>, together: bool| -> (Vec<Seg2>, Vec<LoopSegSource>) {
+        let (mut segs, mut sources) = (Vec::new(), Vec::new());
+        runs.into_iter().for_each(|r| r.push_into(together, &mut segs, &mut sources));
+        if part_of_one { halved_where_narrow(segs, sources) } else { (segs, sources) }
+    };
+    let Some((by_chords, at)) = corners else {
+        let (segs, sources) = into_loop(runs, false);
+        return (segs, sources, Vec::new());
+    };
+    // Pieces that end within the tolerance of a corner share it: in every loop its chords end at
+    // one point.
+    for a in 0..m {
+        let b = (a + 1) % m;
+        let Some(p) = ends_at.get(a).copied().flatten().filter(|n| by_chords.contains(n)).and_then(|n| at.get(n).copied()) else { continue };
+        if runs.get(a).is_some_and(Run::ends_round) || runs.get(b).is_some_and(Run::starts_round) {
+            continue;
+        }
+        if let Some(x) = runs.get_mut(a) {
+            x.chord_end_at(p, straight_conics);
+        }
+        if let Some(x) = runs.get_mut(b) {
+            x.chord_start_at(p, straight_conics);
+        }
+    }
+    // A run that is chords all along after that keeps both its corners.
+    let fell = |i: usize| was_exact.get(i) == Some(&true) && matches!(runs.get(i), Some(Run::Plain(_)));
+    without.extend(joined.into_iter().filter(|&a| fell(a) || fell((a + 1) % m)));
+    let corners = without.iter().filter_map(|a| ends_at.get(*a).copied().flatten()).filter(|n| !by_chords.contains(n)).collect();
+    let (segs, sources) = into_loop(runs, true);
+    (segs, sources, corners)
+}
+
+/// Source identity of an exact free-form span carried through [`restore_exact`].
+struct ExactSpanMeta {
+    curve: usize,
+    id: String,
+    seg_index: usize,
+    seg_count: usize,
+    forward: bool,
+}
+
+/// The crossing `(p, ta, tb)` found for the end of `a` and the start of `b`; where the search
+/// went on past the end of a curve, that end, if the other one passes through it.
+fn on_the_curves(a: &Run, b: &Run, (p, ta, tb): (Vec2, f64, f64)) -> Option<(Vec2, f64, f64)> {
+    let exact = |r: &Run| match r {
+        Run::Exact { seg, .. } => Some(**seg),
+        Run::Plain(_) => None,
+    };
+    // Where `p` is on the other run; the end of a plain one is moved there.
+    let on = |r: &Run, t: f64, p: Vec2| match exact(r) {
+        Some(seg) => Some(seg.closest_param(p)).filter(|t| seg.point_at(*t).dist(p) <= MERGE_TOL),
+        None => Some(t),
+    };
+    if let Some(end) = exact(a).filter(|_| ta > 1.0).map(|s| s.end()) {
+        return on(b, tb, end).map(|tb| (end, 1.0, tb));
+    }
+    if let Some(start) = exact(b).filter(|_| tb < 0.0).map(|s| s.start()) {
+        return on(a, ta, start).map(|ta| (start, ta, 0.0));
+    }
+    Some((p, ta, tb))
 }
 
 /// How a cut of a curve merges with the cuts next to it, in order of precedence.
@@ -377,67 +1009,97 @@ enum Cut {
 
 /// A stretch of a profile loop: plain segments, or (part of) an exact free-form segment.
 enum Run {
-    Plain(Vec<Seg2>),
+    Plain(Vec<(Seg2, LoopSegSource)>),
     /// `seg` (in loop direction) between parameters `t0` and `t1`; `fixed` ends are exact;
     /// `plain` is the polyline fallback; `chords` keep its first or last piece at an end given up.
     Exact {
-        seg: Seg2,
+        seg: Box<Seg2>,
         t0: f64,
         t1: f64,
         fixed: (bool, bool),
-        plain: Vec<Seg2>,
+        plain: Vec<(Seg2, LoopSegSource)>,
         chords: (bool, bool),
+        meta: ExactSpanMeta,
     },
 }
 
 impl Run {
     fn end(&self) -> Vec2 {
         match self {
-            Run::Plain(v) => v.last().map(Seg2::end).unwrap_or_default(),
+            Run::Plain(v) => v.last().map(|(s, _)| s.end()).unwrap_or_default(),
             Run::Exact { seg, t1, .. } => seg.point_at(*t1),
         }
     }
     /// The segment at the run's end and the parameter of the end on it.
     fn end_geom(&self) -> Option<(Seg2, f64)> {
         match self {
-            Run::Plain(v) => v.last().map(|s| (*s, 1.0)),
-            Run::Exact { seg, t1, .. } => Some((*seg, *t1)),
+            Run::Plain(v) => v.last().map(|(s, _)| (*s, 1.0)),
+            Run::Exact { seg, t1, .. } => Some((**seg, *t1)),
         }
     }
     /// The segment at the run's start and the parameter of the start on it.
     fn start_geom(&self) -> Option<(Seg2, f64)> {
         match self {
-            Run::Plain(v) => v.first().map(|s| (*s, 0.0)),
-            Run::Exact { seg, t0, .. } => Some((*seg, *t0)),
+            Run::Plain(v) => v.first().map(|(s, _)| (*s, 0.0)),
+            Run::Exact { seg, t0, .. } => Some((**seg, *t0)),
         }
     }
-    fn set_end(&mut self, p: Vec2, t: f64) {
+    /// Whether a crossing at parameter `t` can be the run's end: after its start.
+    fn may_end_at(&self, t: f64) -> bool {
+        !matches!(self, Run::Exact { t0, .. } if t - t0 <= 1e-9)
+    }
+    fn may_start_at(&self, t: f64) -> bool {
+        !matches!(self, Run::Exact { t1, .. } if t1 - t <= 1e-9)
+    }
+    fn set_end(&mut self, p: Vec2, t: f64, straight_conics: &std::collections::HashMap<usize, Seg2>) {
         match self {
             Run::Plain(v) => {
-                if let Some(s) = v.last_mut() {
-                    *s = with_end(*s, p);
+                if let Some(piece) = v.last_mut() {
+                    move_end(piece, p, straight_conics);
                 }
             }
-            Run::Exact { t1, .. } => *t1 = t,
+            Run::Exact { t1, fixed, .. } => (*t1, fixed.1) = (t, true),
         }
     }
-    fn set_start(&mut self, p: Vec2, t: f64) {
+    fn set_start(&mut self, p: Vec2, t: f64, straight_conics: &std::collections::HashMap<usize, Seg2>) {
         match self {
             Run::Plain(v) => {
-                if let Some(s) = v.first_mut() {
-                    *s = with_end(s.reversed(), p).reversed();
+                if let Some(piece) = v.first_mut() {
+                    move_start(piece, p, straight_conics);
                 }
             }
-            Run::Exact { t0, .. } => *t0 = t,
+            Run::Exact { t0, fixed, .. } => (*t0, fixed.0) = (t, true),
+        }
+    }
+    fn ends_round(&self) -> bool {
+        matches!(self, Run::Plain(v) if matches!(v.last(), Some((Seg2::Arc { .. }, _))))
+    }
+    fn starts_round(&self) -> bool {
+        matches!(self, Run::Plain(v) if matches!(v.first(), Some((Seg2::Arc { .. }, _))))
+    }
+    /// The chord at the run's end, if it has one there, ends at `p`.
+    fn chord_end_at(&mut self, p: Vec2, straight_conics: &std::collections::HashMap<usize, Seg2>) {
+        if let Run::Plain(v) | Run::Exact { plain: v, chords: (_, true), .. } = self
+            && let Some(piece) = v.last_mut()
+        {
+            move_end(piece, p, straight_conics);
+        }
+    }
+    fn chord_start_at(&mut self, p: Vec2, straight_conics: &std::collections::HashMap<usize, Seg2>) {
+        if let Run::Plain(v) | Run::Exact { plain: v, chords: (true, _), .. } = self
+            && let Some(piece) = v.first_mut()
+        {
+            move_start(piece, p, straight_conics);
         }
     }
     /// No exact crossing at the end: the exact curve stops at the last piece's start, a chord after.
-    fn give_up_end(&mut self) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords } = self
+    /// That piece lies on the chord between the parameters `on`.
+    fn give_up_end(&mut self, on: (f64, f64)) {
+        if let Run::Exact { seg, t0, t1, fixed, plain, chords, .. } = self
             && !fixed.1
         {
             let t = match plain.as_slice() {
-                [_, .., last] => seg.closest_param(last.start()),
+                [_, .., (last, _)] => place_on(seg, last.start(), on),
                 _ => *t0,
             };
             if t - *t0 > 1e-9 {
@@ -448,12 +1110,13 @@ impl Run {
         }
     }
     /// No exact crossing at the start: a chord, then the exact curve from the first piece's end.
-    fn give_up_start(&mut self) {
-        if let Run::Exact { seg, t0, t1, fixed, plain, chords } = self
+    /// That piece lies on the chord between the parameters `on`.
+    fn give_up_start(&mut self, on: (f64, f64)) {
+        if let Run::Exact { seg, t0, t1, fixed, plain, chords, .. } = self
             && !fixed.0
         {
             let t = match plain.as_slice() {
-                [first, .., _] => seg.closest_param(first.end()),
+                [(first, _), .., _] => place_on(seg, first.end(), on),
                 _ => *t1,
             };
             if *t1 - t > 1e-9 {
@@ -463,16 +1126,109 @@ impl Run {
             }
         }
     }
-    fn into_segs(self) -> Vec<Seg2> {
+    /// The run's segments, each with its source. Where all the loops at a corner go by its pieces
+    /// (`together`), a piece kept beside the curve meets it on the curve: where a crossing cut the
+    /// piece's neighbour, their joint lies on the chord, off the curve. And a part of no length
+    /// between two crossings at one point is no segment.
+    fn push_into(self, together: bool, out_segs: &mut Vec<Seg2>, out_sources: &mut Vec<LoopSegSource>) {
+        let mut push = |seg: Seg2, src: LoopSegSource| {
+            out_segs.push(seg);
+            out_sources.push(src);
+        };
         match self {
-            Run::Plain(v) => v,
-            Run::Exact { seg, t0, t1, plain, chords, .. } => {
-                let head = plain.first().filter(|_| chords.0).copied();
-                let tail = plain.last().filter(|_| chords.1).copied();
-                head.into_iter().chain([exact_part(seg, t0, t1)]).chain(tail).collect()
+            Run::Plain(v) => v.into_iter().for_each(|(seg, src)| push(seg, src)),
+            Run::Exact { seg, t0, t1, plain, chords, meta, .. } => {
+                let (u0, u1) = if meta.forward { (t0, t1) } else { (1.0 - t0, 1.0 - t1) };
+                let on_curve = |u: f64| (meta.seg_index as f64 + u) / meta.seg_count as f64;
+                if let Some((mut head, mut src)) = plain.first().filter(|_| chords.0).cloned() {
+                    if together {
+                        head = with_end(head, seg.point_at(t0));
+                        if let Some(LoopParamSpan::Range([_, end])) = src.span.as_mut() {
+                            *end = on_curve(u0);
+                        }
+                    }
+                    push(head, src);
+                }
+                let part = (!together || t1 - t0 > 1e-9).then(|| exact_part(*seg, t0, t1)).filter(|s| !together || s.length() > MERGE_TOL);
+                if let Some(part) = part {
+                    let span = Some(LoopParamSpan::Exact { seg_index: meta.seg_index, seg_count: meta.seg_count, u0, u1 });
+                    push(part, LoopSegSource { curve: meta.curve, id: meta.id, span, closed: false });
+                }
+                if let Some((mut tail, mut src)) = plain.last().filter(|_| chords.1).cloned() {
+                    if together {
+                        tail = set_start(tail, seg.point_at(t1));
+                        if let Some(LoopParamSpan::Range([start, _])) = src.span.as_mut() {
+                            *start = on_curve(u1);
+                        }
+                    }
+                    push(tail, src);
+                }
             }
         }
     }
+}
+
+/// How narrow a loop made of one piece of a curve may be where it meets itself before it goes on as
+/// two pieces: 10.1° (radians). One closed wall over it turns back there by the rest of a half
+/// turn, and SMLib's check refuses a wall that turns back by more than 170°
+/// (`Bad NonMonotonic CPts`), extruded, revolved or lofted.
+const NARROW_CLOSE: f64 = 0.176_278_254_451_427_1;
+
+/// `segs`, the loop a part of a curve makes from its crossing back to it, in two halves where it
+/// meets itself more narrowly than [`NARROW_CLOSE`]: the same curve, for two walls. Each half has
+/// its half of the source's parameters.
+fn halved_where_narrow(segs: Vec<Seg2>, sources: Vec<LoopSegSource>) -> (Vec<Seg2>, Vec<LoopSegSource>) {
+    let ([seg], [source]) = (&segs[..], &sources[..]) else { return (segs, sources) };
+    if matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }) || seg.start().dist(seg.end()) > MERGE_TOL {
+        return (segs, sources);
+    }
+    let between = (seg.start_tangent().angle() - (-seg.end_tangent()).angle()).rem_euclid(TAU);
+    if between.min(TAU - between) > NARROW_CLOSE {
+        return (segs, sources);
+    }
+    let (first, second) = seg.split_at(0.5);
+    let halves = source.halved();
+    (vec![first, second], halves.into())
+}
+
+/// The plain piece with its end moved to `p`, and a chord's parameter there with it.
+fn move_end((s, src): &mut (Seg2, LoopSegSource), p: Vec2, straight_conics: &std::collections::HashMap<usize, Seg2>) {
+    if let (Seg2::Line { a, b }, Some(LoopParamSpan::Range([t0, t1]))) = (*s, src.span.as_mut()) {
+        *t1 = match straight_conics.get(&src.curve) {
+            Some(conic) => conic.closest_param(p),
+            None => moved_range_param(a, b, p, *t0, *t1),
+        };
+    }
+    *s = with_end(*s, p);
+}
+
+fn move_start((s, src): &mut (Seg2, LoopSegSource), p: Vec2, straight_conics: &std::collections::HashMap<usize, Seg2>) {
+    if let (Seg2::Line { a, b }, Some(LoopParamSpan::Range([t0, t1]))) = (*s, src.span.as_mut()) {
+        *t0 = match straight_conics.get(&src.curve) {
+            Some(conic) => conic.closest_param(p),
+            None => moved_range_param(b, a, p, *t1, *t0),
+        };
+    }
+    *s = set_start(*s, p);
+}
+
+/// Update the moving end of a `LoopParamSpan::Range` when a `Run::Plain` line segment moves
+/// its endpoint from `old_moving` to `p`, keeping `old_anchor` fixed.
+fn moved_range_param(old_anchor: Vec2, old_moving: Vec2, p: Vec2, t_anchor: f64, t_moving: f64) -> f64 {
+    let full = old_anchor.dist(old_moving);
+    if !full.is_finite() || full <= 1e-12 || !p.is_finite() {
+        return t_moving;
+    }
+    let seg = Seg2::Line { a: old_anchor, b: old_moving };
+    let u = seg.closest_param(p);
+    let ratio = if u <= 0.0 {
+        0.0
+    } else if u < 1.0 {
+        old_anchor.dist(p) / full
+    } else {
+        1.0 + old_moving.dist(p) / full
+    };
+    (t_anchor + (t_moving - t_anchor) * ratio).clamp(0.0, 1.0)
 }
 
 /// The part of `seg` between parameters `t0` and `t1`.
@@ -543,7 +1299,68 @@ fn join_point(a: Seg2, b: Seg2, tol: f64) -> Option<Vec2> {
     }
 }
 
-fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_analytic: &[bool], tol: f64) -> Vec<Seg2> {
+/// Where the loops through each node close their corner there: one point for the node, so every
+/// loop through it carries each piece with the same ends and two regions beside one piece share
+/// it exactly (#31100). A polygon whose corners lie a few nanometres off a circle meets it at
+/// nodes of two sides and two arc pieces: the polygon's loop closed its corner where the sides
+/// meet and each circle segment's loop where its side meets the arc, so a side lay 3e-6 mm apart
+/// in the two loops and the holes they bound did not merge. The point is where the arc pieces
+/// end, on their circle (the middle of their ends when those differ, as two arcs of one circle
+/// join), or the middle of the lines' ends at a node of lines only. `None` where a node has a
+/// free-form piece or arcs of more than one circle: its corners are closed loop by loop.
+fn node_joints(n: usize, edges: &[Edge], alive: &[bool]) -> Vec<Option<Vec2>> {
+    let mut line_ends: Vec<Vec<Vec2>> = vec![Vec::new(); n];
+    let mut arc_ends: Vec<Vec<(Vec2, Vec2, f64)>> = vec![Vec::new(); n];
+    let mut open = vec![false; n];
+    for (e, _) in edges.iter().zip(alive).filter(|(_, a)| **a) {
+        for (node, end) in [(e.u, e.seg.start()), (e.v, e.seg.end())] {
+            match e.seg {
+                Seg2::Line { .. } if e.analytic => {
+                    if let Some(v) = line_ends.get_mut(node) {
+                        v.push(end);
+                    }
+                }
+                Seg2::Arc { center, radius, .. } if e.analytic => {
+                    if let Some(v) = arc_ends.get_mut(node) {
+                        v.push((end, center, radius));
+                    }
+                }
+                _ => {
+                    if let Some(o) = open.get_mut(node) {
+                        *o = true;
+                    }
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|k| {
+            if open.get(k).copied().unwrap_or(true) {
+                return None;
+            }
+            let arcs = arc_ends.get(k)?;
+            let Some(&(first, center, radius)) = arcs.first() else {
+                return line_ends.get(k).filter(|ends| ends.len() > 1).and_then(|ends| middle_of(ends.iter().copied()));
+            };
+            if !arcs.iter().all(|&(_, c, r)| same_circle(center, radius, c, r, MERGE_TOL)) {
+                return None;
+            }
+            if arcs.iter().all(|&(p, ..)| p.dist(first) <= 1e-12) {
+                return Some(first);
+            }
+            let mid = middle_of(arcs.iter().map(|&(p, ..)| p))?;
+            Some(center + Vec2::from_angle((mid - center).angle()) * radius)
+        })
+        .collect()
+}
+
+/// The middle of `points` (their sum over their count; for two, `(a + b) * 0.5`), `None` for none.
+fn middle_of(points: impl Iterator<Item = Vec2>) -> Option<Vec2> {
+    let (sum, count) = points.fold((Vec2::ZERO, 0u32), |(s, k), p| (s + p, k + 1));
+    (count > 0).then(|| sum * (1.0 / f64::from(count)))
+}
+
+fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_analytic: &[bool], joints: &[Option<Vec2>], tol: f64) -> Vec<Seg2> {
     let n = segs.len();
     for i in 0..n {
         let j = (i + 1) % n;
@@ -552,6 +1369,41 @@ fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_a
             continue;
         }
         let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(j).copied()) else { continue };
+        if let Some(point) = joints.get(*end_node).copied().flatten() {
+            // An arc's end within round-off of the node's point stays as it is, so a corner
+            // already closed keeps its bits.
+            let at = |s: Seg2, p: Vec2| -> Vec2 { if matches!(s, Seg2::Arc { .. }) && p.dist(point) <= 1e-12 { p } else { point } };
+            let (end, start) = (at(a, a.end()), at(b, b.start()));
+            let (moved_end, moved_start) = (a.end().dist(end), b.start().dist(start));
+            if moved_end <= 1e-12 && moved_start <= 1e-12 {
+                continue;
+            }
+            // A pair the node's point is not within `tol` of both ends of is closed on its own,
+            // below, as before.
+            if moved_end <= tol && moved_start <= tol {
+                let moved = |s: Seg2, p: Vec2, end: Vec2| if p == end { s } else { with_end(s, end) };
+                let started = |s: Seg2, p: Vec2, start: Vec2| if p == start { s } else { set_start(s, start) };
+                // A line meeting an arc ends where the arc's moved end lands on its circle.
+                let (a, b) = match (a, b) {
+                    (Seg2::Line { .. }, Seg2::Arc { .. }) => {
+                        let b = started(b, b.start(), start);
+                        (moved(a, a.end(), b.start()), b)
+                    }
+                    (Seg2::Arc { .. }, Seg2::Line { .. }) => {
+                        let a = moved(a, a.end(), end);
+                        (a, started(b, b.start(), a.end()))
+                    }
+                    _ => (moved(a, a.end(), end), started(b, b.start(), start)),
+                };
+                if let Some(slot) = segs.get_mut(i) {
+                    *slot = a;
+                }
+                if let Some(slot) = segs.get_mut(j) {
+                    *slot = b;
+                }
+                continue;
+            }
+        }
         if a.end().dist(b.start()) <= 1e-12 || a.end().dist(b.start()) > tol {
             continue;
         }
@@ -883,11 +1735,11 @@ const JUNCTION_TOL: f64 = 2.0 * SAMPLE_TOL;
 /// own circle, which would leave the joint open. Two exact runs have no plain end to move.
 fn project_junction(a: &Run, b: &Run, p: Vec2) -> Option<(Vec2, f64, f64)> {
     let (seg, t, within) = match (a, b) {
-        (Run::Exact { seg, t0, t1, .. }, Run::Plain(plain)) if plain.first().is_some_and(|s| matches!(s, Seg2::Line { .. })) => {
+        (Run::Exact { seg, t0, t1, .. }, Run::Plain(plain)) if plain.first().is_some_and(|(s, _)| matches!(s, Seg2::Line { .. })) => {
             let t = local_param(seg, p, *t1);
             (seg, t, t > *t0 && t <= 1.0)
         }
-        (Run::Plain(plain), Run::Exact { seg, t0, t1, .. }) if plain.last().is_some_and(|s| matches!(s, Seg2::Line { .. })) => {
+        (Run::Plain(plain), Run::Exact { seg, t0, t1, .. }) if plain.last().is_some_and(|(s, _)| matches!(s, Seg2::Line { .. })) => {
             let t = local_param(seg, p, *t0);
             (seg, t, t >= 0.0 && t < *t1)
         }
@@ -964,7 +1816,7 @@ fn curvature(s: &Seg2) -> f64 {
         Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
             let (d1, h) = (s.derivative(0.0), 1e-5);
             let d2 = (s.derivative(h) - d1) / h;
-            d1.cross(d2) / d1.len().powi(3).max(1e-300)
+            d1.cross(d2) / d1.len().det_powi(3).max(1e-300)
         }
     }
 }
@@ -1000,11 +1852,29 @@ fn first_turn<T: Copy>(back: f64, kt: f64, reach: f64, leaving: impl IntoIterato
         .map(|t| t.3)
 }
 
+/// Whether the pieces leaving one corner are all straight, no two of them the same way.
+fn turns_are_clear(leaving: impl Iterator<Item = Seg2>) -> bool {
+    let angles: Option<Vec<f64>> = leaving.map(|s| matches!(s, Seg2::Line { .. }).then(|| s.start_tangent().angle())).collect();
+    let Some(mut angles) = angles else { return false };
+    angles.sort_by(f64::total_cmp);
+    let around = angles.first().zip(angles.last()).map(|(a, b)| a + TAU - b);
+    angles.windows(2).map(|w| w[1] - w[0]).chain(around).all(|gap| gap > TANGENT_ANGLE_TOL)
+}
+
 /// Profiles of the drawn geometry only: linked reference curves (projections, intersections)
 /// are left out; text outlines count as drawn.
 pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
+    match drawn_sketch(sk) {
+        None => find_profiles(sk),
+        Some(d) => find_profiles(&d),
+    }
+}
+
+/// The sketch with its linked reference curves (projections; not intersections or text) made
+/// construction, as [`find_drawn_profiles`] searches it; `None` when it has none to leave out.
+pub fn drawn_sketch(sk: &Sketch) -> Option<Sketch> {
     if sk.links.iter().all(|l| l.kind == crate::LinkKind::Text) {
-        return find_profiles(sk);
+        return None;
     }
     let intersect_links: std::collections::HashSet<&str> =
         sk.links.iter().filter(|link| link.kind == crate::LinkKind::Intersect).map(|link| link.id.as_str()).collect();
@@ -1014,7 +1884,113 @@ pub fn find_drawn_profiles(sk: &Sketch) -> Vec<Profile> {
             c.construction = true;
         }
     }
-    find_profiles(&d)
+    Some(d)
+}
+
+/// A closed loop of drawn curves that crosses itself, and where (see [`crossing_loops`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossingLoop {
+    /// The ids of the loop's curves, in sketch order.
+    pub curves: Vec<String>,
+    /// The pairs of its curves that cross, by id, each pair and the list in sketch order.
+    pub crossings: Vec<(String, String)>,
+}
+
+/// Loops of more curves than this aren't checked (every pair of their curves is tried).
+const MAX_CROSSING_LOOP_CURVES: usize = 1000;
+
+/// The closed loops of drawn lines and arcs that cross themselves (#29849): loops in which each
+/// end of a curve is the end of exactly one other curve (the same point, or one held on it by a
+/// coincident constraint), and two of whose curves cross away from their ends. Such a loop bounds
+/// several regions where one was drawn, and "every profile" takes each of them. A loop that only
+/// touches itself is not one: a corner on another of its curves, two corners at one point (that
+/// end then meets more than one other end), or a curve tangent to another. Construction,
+/// centerline, infinite and linked curves, circles and free-form curves are left out. Computes no
+/// geometry of its own: two curves whose boxes ([`solidcraft_geom::Seg2Geom::bounds`], widened by
+/// [`ENDPOINT_JOIN_TOL`]) are apart can't cross, the crossings are [`intersections`] inside both
+/// curves ([`Shape::param_on`]), and tangent curves are told by [`crate::curves_tangent_within`].
+pub fn crossing_loops(sk: &Sketch) -> Vec<CrossingLoop> {
+    let mut pieces: Vec<(usize, Shape, usize, usize)> = Vec::new();
+    for (ci, c) in sk.curves.iter().enumerate() {
+        if c.construction || c.centerline || c.infinite || c.link.is_some() {
+            continue;
+        }
+        let (a, b) = match &c.kind {
+            CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => (*a, *b),
+            _ => continue,
+        };
+        if let Some(shape) = sk.shape(ci) {
+            pieces.push((ci, shape, a, b));
+        }
+    }
+    // The corners: the sketch's points, those a coincident constraint holds together as one.
+    let points = pieces.iter().flat_map(|&(_, _, a, b)| [a, b]).chain(sk.constraints.iter().flat_map(|c| match c.kind {
+        crate::ConstraintKind::Coincident { p, q } => vec![p, q],
+        _ => Vec::new(),
+    }));
+    let size = points.max().map_or(0, |m| m + 1);
+    let mut corner: Vec<usize> = (0..size).collect();
+    for c in &sk.constraints {
+        if let crate::ConstraintKind::Coincident { p, q } = c.kind {
+            union(&mut corner, p, q);
+        }
+    }
+    let ends: Vec<(usize, usize)> = pieces.iter().map(|&(_, _, a, b)| (find(&mut corner, a), find(&mut corner, b))).collect();
+    let mut degree = vec![0usize; size];
+    let mut loop_of: Vec<usize> = (0..pieces.len()).collect();
+    let mut first_at: Vec<Option<usize>> = vec![None; size];
+    for (k, &(a, b)) in ends.iter().enumerate() {
+        for c in [a, b] {
+            if let Some(d) = degree.get_mut(c) {
+                *d += 1;
+            }
+            match first_at.get(c).copied().flatten() {
+                Some(other) => union(&mut loop_of, other, k),
+                None => {
+                    if let Some(slot) = first_at.get_mut(c) {
+                        *slot = Some(k);
+                    }
+                }
+            }
+        }
+    }
+    let mut loops: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for k in 0..pieces.len() {
+        let root = find(&mut loop_of, k);
+        loops.entry(root).or_default().push(k);
+    }
+    let two = |c: usize| degree.get(c) == Some(&2);
+    let id = |k: usize| pieces.get(k).and_then(|p| sk.curves.get(p.0)).map(|c| c.id.clone()).unwrap_or_default();
+    // Each piece's box, widened so that an axis-parallel line's box has an inside.
+    let boxes: Vec<Option<Aabb2>> = pieces.iter().map(|p| sk.line_or_arc_seg(p.0).map(|s| s.bounds().inflated(ENDPOINT_JOIN_TOL))).collect();
+    let apart = |x: usize, y: usize| matches!((boxes.get(x), boxes.get(y)), (Some(Some(bx)), Some(Some(by))) if !bx.overlaps(by));
+    let cross = |x: usize, y: usize| {
+        let (Some(px), Some(py)) = (pieces.get(x), pieces.get(y)) else { return false };
+        !apart(x, y)
+            && !crate::shape::curves_tangent_at(sk, px.0, py.0, ENDPOINT_JOIN_TOL)
+            && intersections(&px.1, &py.1)
+                .into_iter()
+                .any(|p| px.1.param_on(p, ENDPOINT_JOIN_TOL).is_some() && py.1.param_on(p, ENDPOINT_JOIN_TOL).is_some())
+    };
+    let mut out = Vec::new();
+    for members in loops.into_values() {
+        let closed = members.iter().filter_map(|&k| ends.get(k)).all(|&(a, b)| a != b && two(a) && two(b));
+        if !closed || !(2..=MAX_CROSSING_LOOP_CURVES).contains(&members.len()) {
+            continue;
+        }
+        let mut crossings = Vec::new();
+        for (i, &x) in members.iter().enumerate() {
+            for &y in members.iter().skip(i + 1) {
+                if cross(x, y) {
+                    crossings.push((id(x), id(y)));
+                }
+            }
+        }
+        if !crossings.is_empty() {
+            out.push(CrossingLoop { curves: members.iter().map(|&k| id(k)).collect(), crossings });
+        }
+    }
+    out
 }
 
 /// The profiles without text counters: a profile bounded by text outlines alone that lies inside
@@ -1029,36 +2005,94 @@ pub fn without_text_counters(sk: &Sketch, profiles: Vec<Profile>) -> Vec<Profile
 /// For each of `profiles`, whether it is the counter of a letter (see [`without_text_counters`]).
 pub fn text_counters(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
-    let text_only: Vec<bool> = profiles
+    let text_indices: Vec<usize> = profiles
         .iter()
-        .map(|p| !p.outer_curves.is_empty() && p.outer_curves.iter().all(|id| index.get(id.as_str()).is_some_and(|ci| sk.is_text_curve(*ci))))
+        .enumerate()
+        .filter_map(|(i, p)| {
+            (!p.outer_curves.is_empty() && p.outer_curves.iter().all(|id| index.get(id.as_str()).is_some_and(|ci| sk.is_text_curve(*ci))))
+                .then_some(i)
+        })
         .collect();
-    if !text_only.iter().any(|t| *t) {
-        return vec![false; profiles.len()];
+    let mut counters = vec![false; profiles.len()];
+    if text_indices.len() < 2 {
+        return counters;
     }
-    // Outer polylines and their boxes, once.
-    let polys: Vec<Ring<Vec2>> = profiles.iter().map(|p| p.region.outer.polyline(1e-3)).collect();
+    // Outer polylines, boxes, areas, and probes for text-only profiles, once.
+    let polys: Vec<Ring<Vec2>> = text_indices.iter().filter_map(|&i| profiles.get(i).map(|p| p.region.outer.polyline(1e-3))).collect();
     let boxes: Vec<solidcraft_geom::Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
-    let areas: Vec<f64> = profiles.iter().map(|p| p.region.outer.signed_area().abs()).collect();
-    (0..profiles.len())
-        .map(|i| {
-            if !text_only.get(i).copied().unwrap_or(false) {
-                return false;
-            }
-            let Some(probe) = profiles.get(i).and_then(|p| p.region.outer.segs.first()).map(Seg2::mid) else { return false };
+    let areas: Vec<f64> = text_indices.iter().filter_map(|&i| profiles.get(i).map(|p| p.region.outer.signed_area().abs())).collect();
+    let probes: Vec<Option<Vec2>> = text_indices.iter().map(|&i| profiles.get(i).and_then(|p| p.region.outer.segs.first()).map(Seg2::mid)).collect();
+    if areas.iter().any(|a| !a.is_finite()) {
+        for (i, &orig_i) in text_indices.iter().enumerate() {
+            let Some(probe) = probes.get(i).copied().flatten() else { continue };
             let ai = areas.get(i).copied().unwrap_or(0.0);
-            let depth = (0..profiles.len())
+            let depth = (0..text_indices.len())
                 .filter(|&j| {
                     j != i
-                        && text_only.get(j).copied().unwrap_or(false)
                         && areas.get(j).copied().unwrap_or(0.0) > ai
                         && boxes.get(j).is_some_and(|b| b.contains(probe))
                         && polys.get(j).is_some_and(|pl| pl.contains(probe))
                 })
                 .count();
-            depth % 2 == 1
-        })
-        .collect()
+            if let Some(slot) = counters.get_mut(orig_i) {
+                *slot = depth % 2 == 1;
+            }
+        }
+    } else {
+        // Sweep along x keeping active text loops sorted by (area, index), matching `assemble`.
+        let mut box_order: Vec<usize> = (0..text_indices.len()).filter(|&j| boxes.get(j).is_some_and(|b| !b.is_empty())).collect();
+        box_order.sort_by(|&a, &b| {
+            let ax = boxes.get(a).map_or(f64::INFINITY, |box_a| box_a.min.x);
+            let bx = boxes.get(b).map_or(f64::INFINITY, |box_b| box_b.min.x);
+            ax.total_cmp(&bx)
+        });
+        let mut probe_order: Vec<usize> =
+            (0..text_indices.len()).filter(|&i| probes.get(i).copied().flatten().is_some_and(|p| p.is_finite())).collect();
+        probe_order.sort_by(|&a, &b| {
+            let ax = probes.get(a).copied().flatten().map_or(f64::INFINITY, |pa| pa.x);
+            let bx = probes.get(b).copied().flatten().map_or(f64::INFINITY, |pb| pb.x);
+            ax.total_cmp(&bx)
+        });
+        let mut active: Vec<usize> = Vec::new();
+        let mut next_box = 0usize;
+        for i in probe_order {
+            let Some(probe) = probes.get(i).copied().flatten() else { continue };
+            let Some(&ai) = areas.get(i) else { continue };
+            active.retain(|&j| boxes.get(j).is_some_and(|b| b.max.x >= probe.x));
+            while let Some(&j) = box_order.get(next_box) {
+                if boxes.get(j).is_some_and(|b| b.min.x <= probe.x) {
+                    next_box += 1;
+                    if boxes.get(j).is_some_and(|b| b.max.x >= probe.x) {
+                        let aj = areas.get(j).copied().unwrap_or(0.0);
+                        let pos = active.partition_point(|&k| {
+                            let ak = areas.get(k).copied().unwrap_or(0.0);
+                            ak.total_cmp(&aj).then_with(|| k.cmp(&j)).is_lt()
+                        });
+                        active.insert(pos, j);
+                    }
+                } else {
+                    break;
+                }
+            }
+            let start = active.partition_point(|&j| areas.get(j).copied().unwrap_or(0.0) <= ai);
+            let depth = active
+                .get(start..)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|&&j| {
+                    j != i
+                        && boxes.get(j).is_some_and(|b| (b.min.y..=b.max.y).contains(&probe.y))
+                        && polys.get(j).is_some_and(|pl| pl.contains(probe))
+                })
+                .count();
+            if let Some(&orig_i) = text_indices.get(i)
+                && let Some(slot) = counters.get_mut(orig_i)
+            {
+                *slot = depth % 2 == 1;
+            }
+        }
+    }
+    counters
 }
 
 /// Curves above which [`enclosed_gaps`] does not look for drawn loops (it then finds no gap).
@@ -1077,10 +2111,18 @@ const MAX_GAP_CURVES: usize = 20_000;
 /// A profile bounded in part by any other curve (a line that crosses the drawing, a branch) is
 /// never a gap, so regions that open curves close off stay as they are.
 pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
-    let none = vec![false; profiles.len()];
     if sk.curves.len() > MAX_GAP_CURVES {
-        return none;
+        return vec![false; profiles.len()];
     }
+    every_enclosed_gap(sk, profiles, true)
+}
+
+/// [`enclosed_gaps`] for a sketch of any size: what a feature that saved a default pick needs on
+/// every rebuild, so that a sketch growing past the limit never fills a gap it kept (#33362).
+/// With `fill_twice_covered` a loop holds what it winds round a nonzero number of times (#31336);
+/// without it, what it goes round an odd number of times, as designs saved before that did.
+pub fn every_enclosed_gap(sk: &Sketch, profiles: &[Profile], fill_twice_covered: bool) -> Vec<bool> {
+    let none = vec![false; profiles.len()];
     let loops = drawn_loops(sk);
     if loops.is_empty() {
         return none;
@@ -1121,7 +2163,8 @@ pub fn enclosed_gaps(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
     // Each loop's polyline (as `Loop2::contains` builds it) and box, once.
     let polys: Vec<Ring<Vec2>> = loops.iter().map(|(_, lp)| lp.polyline(1e-3)).collect();
     let boxes: Vec<Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
-    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| pl.contains(probe));
+    let inside = |pl: &Ring<Vec2>, probe: Vec2| if fill_twice_covered { pl.contains_nonzero(probe) } else { pl.contains(probe) };
+    let holds = |l: usize, probe: Vec2| boxes.get(l).is_none_or(|b| b.contains(probe)) && polys.get(l).is_none_or(|pl| inside(pl, probe));
     profiles
         .iter()
         .zip(&arounds)
@@ -1255,6 +2298,12 @@ pub fn find_profiles(sk: &Sketch) -> Vec<Profile> {
     find_profiles_checked(sk).profiles
 }
 
+/// [`find_profiles`] with the drawn curves alone: no construction line or centerline is tried as a
+/// missing side.
+pub fn find_profiles_without_closing_lines(sk: &Sketch) -> Vec<Profile> {
+    search_without_closing_lines(sk, MAX_EDGES, true, true).profiles
+}
+
 /// The profiles of a sketch, and whether some were possibly left out.
 #[derive(Clone, Debug, Default)]
 pub struct ProfileSearch {
@@ -1311,6 +2360,8 @@ fn bezier_definition(sk: &Sketch, kind: &CurveKind) -> Option<BezierDefinition> 
 }
 
 /// The curves profile finding searches, in sketch order.
+/// Construction/centerline curves are left out here; one that closes an otherwise open
+/// loop is tried by `search` only when no profile was found at all.
 fn searched_curves(sk: &Sketch) -> Vec<usize> {
     // Repeated SVG outlines contribute one graph boundary. Keep the first curve's identity,
     // and retain all source curves in the sketch so editing a duplicate can separate it again.
@@ -1324,39 +2375,174 @@ fn searched_curves(sk: &Sketch) -> Vec<usize> {
         .collect()
 }
 
+/// Construction/centerline lines and arcs that could close an otherwise open profile:
+/// both ends meet a loose end (a real curve end no other real curve touches), so a
+/// helper line between two corners, or a projected (linked) edge, never counts.
+fn closing_line_candidates(sk: &Sketch) -> Vec<usize> {
+    let ends = |c: &Curve| {
+        let (a, b) = c.kind.ends()?;
+        let (pa, pb) = (sk.point(a)?, sk.point(b)?);
+        (pa.is_finite() && pb.is_finite()).then_some((pa, pb))
+    };
+    let candidates: Vec<(usize, (Vec2, Vec2))> = sk
+        .curves
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| (c.construction || c.centerline) && !c.infinite && c.link.is_none())
+        .filter(|(_, c)| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
+        .filter_map(|(i, c)| Some((i, ends(c)?)))
+        .filter(|(_, (a, b))| a.dist(*b) > MERGE_TOL)
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let real_ends: Vec<Vec2> =
+        sk.curves.iter().filter(|c| !(c.construction || c.centerline || c.infinite)).filter_map(ends).flat_map(|(a, b)| [a, b]).collect();
+    // A loose end is touched by exactly one real curve end: its own. A corner where
+    // two real curves meet is not loose, so a helper line drawn corner to corner (to
+    // measure from, say) cannot become a side and reshape a saved profile. Asked only of
+    // the ends a candidate meets: comparing every end with every other took a second on an
+    // open run of 9,000 lines.
+    let near = |p: Vec2| real_ends.iter().filter(move |q| p.dist(**q) <= ENDPOINT_JOIN_TOL);
+    let meets_loose_end = |p: Vec2| near(p).any(|q| near(*q).count() == 1);
+    candidates.into_iter().filter(|(_, (a, b))| meets_loose_end(*a) && meets_loose_end(*b)).map(|(i, _)| i).collect()
+}
+
 fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
+    let first = search_without_closing_lines(sk, max_edges, split, cached);
+    if !first.profiles.is_empty() {
+        return first;
+    }
+    // No closed profile at all: retry once with the lines that could close one treated as
+    // real curves. Sketches that already have a profile never reach this, so their profiles,
+    // holes and text counters are exactly the ones the plain search found.
+    let candidates = closing_line_candidates(sk);
+    if candidates.is_empty() {
+        return first;
+    }
+    let mut with_closing = sk.clone();
+    for &ci in &candidates {
+        if let Some(c) = with_closing.curves.get_mut(ci) {
+            c.construction = false;
+            c.centerline = false;
+        }
+    }
+    let retry = search_without_closing_lines(&with_closing, max_edges, split, cached);
+    let candidate_ids: std::collections::HashSet<&str> = candidates.iter().filter_map(|&ci| sk.curves.get(ci).map(|c| c.id.as_str())).collect();
+    let profiles: Vec<Profile> = retry
+        .profiles
+        .into_iter()
+        .filter(|p| p.outer_curves.iter().chain(p.hole_curves.iter().flatten()).any(|id| candidate_ids.contains(id.as_str())))
+        .collect();
+    ProfileSearch { incomplete: first.incomplete || retry.incomplete, profiles }
+}
+
+fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
     let curves = searched_curves(sk);
     let groups = if split { islands(sk, &curves) } else { vec![curves] };
+    // The islands this search finds or puts are not dropped for its later ones.
+    let since = if cached { island_cache::now() } else { 0 };
     let found: Vec<Arc<Island>> = groups
         .iter()
         .map(|group| {
             if !cached {
-                return Arc::new(island_loops(sk, group, max_edges));
+                return Arc::new(island_drawn_once(sk, group, max_edges));
             }
             let key = fingerprint(sk, group, max_edges);
             if let Some(hit) = island_cache::get(key) {
                 return hit;
             }
-            let island = Arc::new(island_loops(sk, group, max_edges));
-            island_cache::put(key, &island);
+            let island = Arc::new(island_drawn_once(sk, group, max_edges));
+            island_cache::put(key, &island, since);
             island
         })
         .collect();
     ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), profiles: assemble(sk, &found) }
 }
 
+/// How the walk round the regions turns where pieces of several free-form curves meet.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turns {
+    /// By the curves the pieces stand for.
+    ByCurves,
+    /// By the pieces as they are, where all of them are straight: two curves a hair apart cross at
+    /// angles too shallow to tell a chord of one from the other (#38165).
+    ByPieces,
+}
+
+/// [`island_loops`], found again with [`Turns::ByPieces`] where that brings an area back (#38165),
+/// and without the curves drawn a second time a hair off the first ([`Drawings`], #38512) where
+/// that does, or leaves the same area without the crumbs between the two drawings. Regions found
+/// whole at first stay as they are.
+fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
+    let all = island_loops(sk, curves, max_edges, Turns::ByCurves);
+    let free_form = |ci: &&usize| {
+        sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
+    };
+    let area = |i: &Island| i.loops.iter().map(|l| l.area).sum::<f64>();
+    // The most that a strip between two drawings of the same outline can hold.
+    let strip = |i: &Island| i.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
+    let crumb = |l: &IslandLoop| l.area <= l.lp.segs.iter().map(Seg2::length).sum::<f64>() * APART;
+    // Lines and arcs drawn twice next to nothing apart can lose their whole area, or keep crumbs
+    // beside it: their corners are then too near each other to be told apart.
+    let straight = curves.iter().filter(free_form).nth(1).is_none();
+    let settled = all.whole && !all.loose;
+    if straight && settled && !all.loops.iter().any(crumb) {
+        return all;
+    }
+    let only_crumbs = straight && !settled && area(&all) <= strip(&all);
+    let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
+    let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
+    let all = better.unwrap_or(all);
+    let Some(mut drawings) = Drawings::new(sk, curves, only_crumbs) else { return all };
+    let found = [LeaveOut::Crossing, LeaveOut::Any].into_iter().find_map(|leave_out| {
+        let one = island_loops(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces);
+        let strip = strip(&one);
+        let found_again = area(&one) > area(&all) + strip;
+        let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
+        // A loop that goes from one drawing over to the other crosses itself: its body is a crumb.
+        let whole_again =
+            leave_out == LeaveOut::Crossing && one.whole && !all.whole && one.loops.len() <= all.loops.len() && area(&one) >= area(&all) - strip;
+        (!one.incomplete && (found_again || without_crumbs || whole_again)).then_some(one)
+    });
+    let Some(mut one) = found else { return all };
+    // A pick saved with the names of the second drawing's curves still finds its area.
+    let id = |ci: usize| sk.curves.get(ci).map(|c| c.id.as_str());
+    let used: std::collections::HashSet<&str> = one.loops.iter().flat_map(|l| &l.ids).map(String::as_str).collect();
+    let beside: std::collections::HashMap<&str, Vec<String>> = drawings
+        .beside(|k| id(k).is_some_and(|name| used.contains(name)))
+        .iter()
+        .filter_map(|(k, others)| Some((id(*k)?, others.iter().filter_map(|o| id(*o)).map(str::to_string).collect())))
+        .collect();
+    for l in &mut one.loops {
+        l.alternates.resize(l.ids.len(), Vec::new());
+        for (name, others) in l.ids.iter().zip(&mut l.alternates) {
+            others.extend(beside.get(name.as_str()).into_iter().flatten().cloned());
+        }
+    }
+    one
+}
+
 /// One island's closed loops, and whether its search was cut short.
 struct Island {
     loops: Vec<IslandLoop>,
     incomplete: bool,
+    /// Whether the walk went round every region its curves enclose ([`walks_every_region`]), with
+    /// no sliver dropped.
+    whole: bool,
+    /// Whether an edge was left out because it leads nowhere.
+    loose: bool,
 }
 
 struct IslandLoop {
     lp: Loop2,
     poly: Ring<Vec2>,
     ids: Vec<String>,
+    /// One source per segment of `lp.segs`, in the loop's direction of travel.
+    seg_sources: Vec<LoopSegSource>,
     /// For each piece of `ids`, the other curves lying on it ([`without_overlaps`]).
     alternates: Vec<Vec<String>>,
+    split_from: Option<Arc<SplitBoundary>>,
     /// Connected component within the island (loops of one component never nest).
     comp: usize,
     complete: Option<Vec<String>>,
@@ -1372,7 +2558,12 @@ impl IslandLoop {
         let poly = lp.polyline(CONTAINS_TOL);
         let bounds = poly.bounds();
         let area = lp.signed_area().abs();
-        IslandLoop { lp, poly, ids, alternates: Vec::new(), comp, complete, key, bounds, area }
+        IslandLoop { lp, poly, ids, seg_sources: Vec::new(), alternates: Vec::new(), split_from: None, comp, complete, key, bounds, area }
+    }
+
+    fn with_seg_sources(mut self, seg_sources: Vec<LoopSegSource>) -> IslandLoop {
+        self.seg_sources = seg_sources;
+        self
     }
 
     fn with_alternates(mut self, alternates: Vec<Vec<String>>) -> IslandLoop {
@@ -1382,7 +2573,14 @@ impl IslandLoop {
 
     /// Rough size, for bounding the cache.
     fn weight(&self) -> usize {
-        self.lp.segs.len() + self.poly.len() + self.ids.len() + self.alternates.iter().map(Vec::len).sum::<usize>() + 1
+        let shared = self.split_from.as_ref().map_or(0, |split| split.curves.len().div_ceil(split.pieces));
+        self.lp.segs.len()
+            + self.poly.len()
+            + self.ids.len()
+            + self.seg_sources.len()
+            + self.alternates.iter().map(Vec::len).sum::<usize>()
+            + shared
+            + 1
     }
 }
 
@@ -1590,8 +2788,8 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
             let r = radius.abs();
             let n = parts_for(r * sweep.abs(), cell);
             let step = sweep / n as f64;
-            let sag = r * (1.0 - (step.abs() * 0.5).cos()) + r * 1e-12;
-            let at = |t: f64| center + Vec2::new(t.cos(), t.sin()) * r;
+            let sag = r * (1.0 - (step.abs() * 0.5).det_cos()) + r * 1e-12;
+            let at = |t: f64| center + Vec2::new(t.det_cos(), t.det_sin()) * r;
             for k in 0..n {
                 let (t0, t1) = (start + step * k as f64, start + step * (k + 1) as f64);
                 out.push(hull(&[at(t0), at(t1)]).inflated(sag));
@@ -1599,7 +2797,7 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
         }
         Seg2::Cubic { p0, p1, p2, p3 } => out.push(hull(&[p0, p1, p2, p3])),
         Seg2::Conic { a, apex, b, w } if w.is_finite() && w > 0.0 => out.push(hull(&[a, apex, b])),
-        Seg2::Bezier { n, ref p } if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&(n as usize)) => {
+        Seg2::Bezier { n, ref p } if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) => {
             out.push(hull(p.get(..=n as usize).unwrap_or(p)));
         }
         // Anything else: the very points the search samples.
@@ -1661,7 +2859,7 @@ fn fingerprint(sk: &Sketch, curves: &[usize], max_edges: usize) -> u128 {
     (u128::from(a.finish()) << 64) | u128::from(b.finish())
 }
 
-fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
+pub(crate) fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
     use std::hash::Hash;
     let v = |x: &mut dyn std::hash::Hasher, p: Vec2| {
         x.write_u64(p.x.to_bits());
@@ -1696,20 +2894,93 @@ fn hash_seg(s: &Seg2, x: &mut impl std::hash::Hasher) {
 }
 
 /// Island results by fingerprint, shared by every search (live drag frames, evaluation, the
-/// profile pickers). Bounded: it is emptied when it grows past its limits.
+/// profile pickers). Bounded: past its limits, the islands used least recently are dropped one
+/// by one, so the ones every search still asks for (all but the dragged one) stay (#28649).
+/// A search never drops an island it has found or put itself for a later one: each search asks
+/// for the islands in the same order, so on a sketch with more islands than the cache holds,
+/// dropping the least recent would drop the very island the next frame asks for first, and no
+/// frame would find any. The first islands stay instead, and every frame finds them.
 mod island_cache {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use super::Island;
 
-    const MAX_ENTRIES: usize = 4096;
-    const MAX_WEIGHT: usize = 250_000;
+    pub(super) const MAX_ENTRIES: usize = 4096;
+    pub(super) const MAX_WEIGHT: usize = 250_000;
+
+    struct Entry {
+        island: Arc<Island>,
+        weight: usize,
+        /// When it was last put or found: its key in [`Cache::order`].
+        used: u64,
+    }
 
     #[derive(Default)]
-    struct Cache {
-        map: HashMap<u128, Arc<Island>>,
+    pub(super) struct Cache {
+        map: HashMap<u128, Entry>,
+        /// The keys by their last use, oldest first.
+        order: BTreeMap<u64, u128>,
+        clock: u64,
         weight: usize,
+    }
+
+    impl Cache {
+        pub(super) fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+            let entry = self.map.get_mut(&key)?;
+            self.order.remove(&entry.used);
+            self.clock += 1;
+            entry.used = self.clock;
+            self.order.insert(self.clock, key);
+            Some(Arc::clone(&entry.island))
+        }
+
+        /// The clock: what is found or put after this reading is used by the search that read it.
+        pub(super) fn now(&self) -> u64 {
+            self.clock
+        }
+
+        /// Keeps `island` under `key`, dropping the islands used least recently to make room,
+        /// but none used since `since` (by the search that read [`Cache::now`] then): when only
+        /// those are left, `island` is not kept.
+        pub(super) fn put(&mut self, key: u128, island: &Arc<Island>, since: u64) {
+            let weight = island_weight(island);
+            if weight > MAX_WEIGHT {
+                return;
+            }
+            if let Some(old) = self.map.remove(&key) {
+                self.order.remove(&old.used);
+                self.weight = self.weight.saturating_sub(old.weight);
+            }
+            while self.map.len() >= MAX_ENTRIES || self.weight.saturating_add(weight) > MAX_WEIGHT {
+                if self.order.first_key_value().is_some_and(|(&used, _)| used > since) {
+                    return;
+                }
+                let Some((_, oldest)) = self.order.pop_first() else { break };
+                if let Some(old) = self.map.remove(&oldest) {
+                    self.weight = self.weight.saturating_sub(old.weight);
+                }
+            }
+            self.clock += 1;
+            self.order.insert(self.clock, key);
+            self.map.insert(key, Entry { island: Arc::clone(island), weight, used: self.clock });
+            self.weight += weight;
+        }
+
+        /// The number of islands held and their weight, after checking that the order and the
+        /// weight agree with the entries.
+        #[cfg(test)]
+        pub(super) fn len_and_weight(&self) -> (usize, usize) {
+            assert_eq!(self.order.len(), self.map.len());
+            assert!(self.map.iter().all(|(key, e)| self.order.get(&e.used) == Some(key)));
+            assert_eq!(self.map.values().map(|e| e.weight).sum::<usize>(), self.weight);
+            (self.map.len(), self.weight)
+        }
+    }
+
+    /// Rough size of an island, for bounding the cache.
+    pub(super) fn island_weight(island: &Island) -> usize {
+        island.loops.iter().map(super::IslandLoop::weight).sum::<usize>() + 1
     }
 
     fn cache() -> &'static Mutex<Cache> {
@@ -1718,21 +2989,16 @@ mod island_cache {
     }
 
     pub(super) fn get(key: u128) -> Option<Arc<Island>> {
-        cache().lock().ok()?.map.get(&key).cloned()
+        cache().lock().ok()?.get(key)
     }
 
-    pub(super) fn put(key: u128, island: &Arc<Island>) {
-        let Ok(mut c) = cache().lock() else { return };
-        let weight: usize = island.loops.iter().map(super::IslandLoop::weight).sum::<usize>() + 1;
-        if weight > MAX_WEIGHT {
-            return;
-        }
-        if c.map.len() >= MAX_ENTRIES || c.weight.saturating_add(weight) > MAX_WEIGHT {
-            c.map.clear();
-            c.weight = 0;
-        }
-        if c.map.insert(key, Arc::clone(island)).is_none() {
-            c.weight += weight;
+    pub(super) fn now() -> u64 {
+        cache().lock().map_or(0, |c| c.now())
+    }
+
+    pub(super) fn put(key: u128, island: &Arc<Island>, since: u64) {
+        if let Ok(mut c) = cache().lock() {
+            c.put(key, island, since);
         }
     }
 }
@@ -1758,20 +3024,56 @@ fn island_endpoints(sk: &Sketch, curves: &[usize]) -> Vec<(usize, usize)> {
     out
 }
 
-fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
-    let tol = MERGE_TOL * 10.0;
+/// A conic whose apex is within `tol` of the chord through its ends. A positive weight keeps
+/// the curve inside the triangle of those three points, so the whole curve is within `tol` of
+/// the chord: it is that line, not a bow. A bow of a few millionths (the flat cubic beside its
+/// chord) stays a region of its own.
+fn conic_lies_on_its_chord(sk: &Sketch, ci: usize, tol: f64) -> bool {
+    let Some(curve) = sk.curves.get(ci) else { return false };
+    let CurveKind::Conic { a, b, apex, rho } = curve.kind else { return false };
+    if !(rho > 0.0 && rho < 1.0) {
+        return false;
+    }
+    let (Some(a), Some(apex), Some(b)) = (sk.point(a), sk.point(apex), sk.point(b)) else { return false };
+    // The same sideways distance a line already uses. The chord is long enough to be a line,
+    // and the apex sits within `tol` of it.
+    a.dist(b) > MERGE_TOL && side_of(&Shape::Line { a, b }, apex).abs() <= tol
+}
+
+fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -> Island {
+    let tol = NODE_TOL;
     let mut incomplete = false;
     let mut endpoint_groups: Vec<usize> = (0..sk.points.len()).collect();
     let curve_endpoints = island_endpoints(sk, curves);
     incomplete |= !merge_nearby_endpoints(sk, &curve_endpoints, &mut endpoint_groups, max_edges);
     let endpoint_groups: Vec<usize> = (0..endpoint_groups.len()).map(|p| find(&mut endpoint_groups, p)).collect();
-    // Lines, arcs and circles (free-form curves take part as sampled pieces).
-    let analytic =
-        |ci: usize| sk.curves.get(ci).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }));
+    // A straight conic is the line through its ends. Its sampled chords then share a carrier
+    // with a line drawn on them, as two lines do (#635). Left as free-form chords, the line and
+    // the chords both stay, and the turns at their ends disagree, so the outline beside them
+    // is lost (#28810).
+    let mut straight_conic = vec![false; sk.curves.len()];
+    for &ci in curves {
+        if conic_lies_on_its_chord(sk, ci, MERGE_TOL)
+            && let Some(flag) = straight_conic.get_mut(ci)
+        {
+            *flag = true;
+        }
+    }
+    // Lines, arcs and circles (free-form curves take part as sampled pieces, unless the curve
+    // is a straight conic).
+    let analytic = |ci: usize| {
+        straight_conic.get(ci).copied().unwrap_or(false)
+            || sk.curves.get(ci).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
+    };
     // Analytic shapes of the profile curves.
     let mut shapes: Vec<(usize, Shape)> = Vec::new();
     let mut tags: Vec<Option<Piece>> = Vec::new();
+    let mut shape_ranges: Vec<Option<[f64; 2]>> = Vec::new();
+    let mut straight_conic_segs: std::collections::HashMap<usize, Seg2> = std::collections::HashMap::new();
+    let mut closed_curves: HashSet<usize> = HashSet::new();
     let mut exact: std::collections::HashMap<usize, Vec<Seg2>> = std::collections::HashMap::new();
+    // Where the samples of each exact segment lie on it: its chord `j` runs from the j-th to the next.
+    let mut places: Places = Places::new();
     let mut whole_graph_complete = true;
     let mut expected = std::collections::HashMap::<usize, Vec<usize>>::new();
     // End points of the profile curves, by x: free-form polylines pass through those lying on
@@ -1791,7 +3093,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         if c.construction || c.centerline || c.infinite {
             continue;
         }
-        if matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }) {
+        if matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. })
+            || straight_conic.get(ci).copied().unwrap_or(false)
+        {
             expected.insert(ci, vec![1]);
         }
         match c.kind {
@@ -1804,6 +3108,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             }
             CurveKind::Circle { c, r } => {
                 if let Some(c) = sk.point(c) {
+                    closed_curves.insert(ci);
                     shapes.push((ci, Shape::Round { c, r, start: 0.0, sweep: TAU }));
                 }
             }
@@ -1812,36 +3117,78 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     shapes.push((ci, Shape::Round { c: center, r: radius, start, sweep }));
                 }
             }
+            // A straight conic is one line, the chord. Sampled chords of it would run beside
+            // that line (and beside a side drawn on it) without sharing its nodes, so the
+            // outline there is lost (#28810).
+            CurveKind::Conic { a, b, .. } if straight_conic.get(ci).copied().unwrap_or(false) => {
+                if let (Some(a), Some(b)) = (sk.point(a), sk.point(b))
+                    && a.dist(b) > MERGE_TOL
+                {
+                    if let Some(conic) = sk.exact_segs(ci).and_then(|v| v.into_iter().next()) {
+                        straight_conic_segs.insert(ci, conic);
+                    }
+                    shapes.push((ci, Shape::Line { a, b }));
+                    shape_ranges.resize(shapes.len() - 1, None);
+                    shape_ranges.push(Some([0.0, 1.0]));
+                }
+            }
             // Free-form curves take part as polylines of their exact segments; loops that use
             // a whole segment get the exact one back.
             _ => match sk.exact_segs(ci) {
                 Some(ex) => {
+                    if matches!(c.kind, CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
+                        || ex.first().zip(ex.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= ENDPOINT_JOIN_TOL)
+                    {
+                        closed_curves.insert(ci);
+                    }
+                    let denom = ex.len() as f64;
                     let mut spans = Vec::with_capacity(ex.len());
                     for (k, seg) in ex.iter().enumerate() {
-                        let poly = polyline_through(seg, &curve_ends, tol);
+                        let (poly, at) = polyline_through(seg, &curve_ends, tol);
                         let n = poly.len().saturating_sub(1);
                         spans.push(n);
-                        for (j, w) in poly.windows(2).enumerate() {
+                        for (j, (w, u)) in poly.windows(2).zip(at.windows(2)).enumerate() {
                             if w[0].dist(w[1]) > MERGE_TOL {
                                 shapes.push((ci, Shape::Line { a: w[0], b: w[1] }));
                                 tags.resize(shapes.len() - 1, None);
                                 tags.push(Some((ci, k, j, n)));
+                                shape_ranges.resize(shapes.len() - 1, None);
+                                shape_ranges.push(Some([(k as f64 + u[0]) / denom, (k as f64 + u[1]) / denom]));
                             }
                         }
+                        places.insert((ci, k), at);
                     }
                     expected.insert(ci, spans);
                     exact.insert(ci, ex);
                 }
                 None => {
-                    for s in sk.segs(ci) {
+                    let segs = sk.segs(ci);
+                    if matches!(c.kind, CurveKind::Ellipse { .. } | CurveKind::Spline { periodic: true, .. })
+                        || segs.first().zip(segs.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= ENDPOINT_JOIN_TOL)
+                    {
+                        closed_curves.insert(ci);
+                    }
+                    let total: f64 = segs.iter().map(Seg2::length).sum();
+                    let mut acc = 0.0;
+                    for s in segs {
                         if let Seg2::Line { a, b } = s {
+                            let len = s.length();
+                            let valid = total.is_finite() && total > 1e-12 && len.is_finite();
+                            let r0 = if valid { (acc / total).clamp(0.0, 1.0) } else { 0.0 };
+                            if len.is_finite() {
+                                acc += len;
+                            }
+                            let r1 = if valid { (acc / total).clamp(0.0, 1.0) } else { 1.0 };
                             shapes.push((ci, Shape::Line { a, b }));
+                            shape_ranges.resize(shapes.len() - 1, None);
+                            shape_ranges.push(Some([r0, r1]));
                         }
                     }
                 }
             },
         }
         tags.resize(shapes.len(), None);
+        shape_ranges.resize(shapes.len(), None);
         if shapes.len() > max_edges {
             whole_graph_complete = false;
             incomplete = true;
@@ -2248,20 +3595,28 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 let mut ps = vec![a];
                 ps.extend(ts.iter().map(|t| sh.point(*t)));
                 ps.push(b);
+                let mut fs = vec![0.0];
+                fs.extend(ts.iter().map(|t| t.clamp(0.0, 1.0)));
+                fs.push(1.0);
                 // Pieces split by other curves keep their free-form segment's tag, so a loop that
                 // turns at the crossing gets the exact sub-segment up to the true crossing
                 // ([`restore_exact`]) rather than the polyline chord to it (#17462). A run that
                 // starts or stops at such a crossing is never the whole segment there: it does not
                 // run from the segment's start to its end.
                 let tag = tags.get(k).copied().flatten();
+                let base_range = shape_ranges.get(k).copied().flatten();
                 let coverage = split_coverage(ps.len() - 1);
-                for (piece, w) in ps.windows(2).enumerate() {
+                for (piece, (w, fw)) in ps.windows(2).zip(fs.windows(2)).enumerate() {
                     let (p, q) = (w[0], w[1]);
                     if p.dist(q) > MERGE_TOL {
                         let first = piece == 0;
                         let last = piece + 2 == ps.len();
                         let u = node(p, first.then(|| endpoints.map(|(a, _)| a)).flatten());
                         let v = node(q, last.then(|| endpoints.map(|(_, b)| b)).flatten());
+                        let param_range = match straight_conic_segs.get(ci) {
+                            Some(conic) => Some([conic.closest_param(p), conic.closest_param(q)]),
+                            None => base_range.map(|[r0, r1]| [r0 + (r1 - r0) * fw[0], r0 + (r1 - r0) * fw[1]]),
+                        };
                         edges.push(Edge {
                             seg: Seg2::Line { a: p, b: q },
                             u,
@@ -2270,7 +3625,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                             tag,
                             coverage: coverage(piece),
                             analytic,
+                            cut: !ts.is_empty(),
                             curve: *ci,
+                            param_range,
                         });
                     }
                 }
@@ -2287,13 +3644,16 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                         continue;
                     }
                     whole_loops.push((c, r, linked));
-                    loops.push(IslandLoop::new(
-                        Loop2::circle(c, r),
-                        vec![id.clone()],
-                        usize::MAX - *ci,
-                        whole_graph_complete.then(|| vec![id.clone()]),
-                        (0, *ci, 0),
-                    ));
+                    loops.push(
+                        IslandLoop::new(
+                            Loop2::circle(c, r),
+                            vec![id.clone()],
+                            usize::MAX - *ci,
+                            whole_graph_complete.then(|| vec![id.clone()]),
+                            (0, *ci, 0),
+                        )
+                        .with_seg_sources(vec![LoopSegSource { curve: *ci, id: id.clone(), span: None, closed: true }]),
+                    );
                     continue;
                 }
                 let mut bounds: Vec<f64> =
@@ -2313,7 +3673,18 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     let last = !full && piece + 2 == bounds.len();
                     let u = node(seg.start(), first.then(|| endpoints.map(|(a, _)| a)).flatten());
                     let v = node(seg.end(), last.then(|| endpoints.map(|(_, b)| b)).flatten());
-                    edges.push(Edge { seg, u, v, id: id.clone(), tag: None, coverage: coverage(piece), analytic, curve: *ci });
+                    edges.push(Edge {
+                        seg,
+                        u,
+                        v,
+                        id: id.clone(),
+                        tag: None,
+                        coverage: coverage(piece),
+                        analytic,
+                        cut: !ts.is_empty(),
+                        curve: *ci,
+                        param_range: None,
+                    });
                 }
             }
         }
@@ -2359,8 +3730,54 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         }
     });
     let n = nodes.len();
+    // How a half-edge leaves its start and reaches its end: a chord sampled from a free-form
+    // curve by the part of the exact curve it stands for, so that the turn at a corner sees the
+    // curve's own tangent and bend (a chord of a spline that leaves a corner along an arc, on
+    // the arc's outside, starts off on its inside).
+    let course_of = |h: usize| -> Option<Seg2> {
+        let (seg, _, _) = half_edge(&edges, h)?;
+        let Some((ci, k, _, _)) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
+        #[cfg(test)]
+        tests::island_course::SPLITS.with(|n| n.set(n.get() + 1));
+        Some(exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, seg.start(), seg.end(), tol)).unwrap_or(seg))
+    };
+    // The walk asks for a half-edge's course when it takes it, at its twin, and at each corner
+    // it turns past it. It depends only on the edge, which no pass changes: worked out once.
+    let courses: Vec<std::cell::OnceCell<Option<Seg2>>> = vec![std::cell::OnceCell::new(); edges.len() * 2];
+    let course = |h: usize| -> Option<Seg2> {
+        #[cfg(test)]
+        {
+            if !tests::island_course::MEMO.with(std::cell::Cell::get) {
+                return course_of(h);
+            }
+        }
+        courses.get(h).and_then(|c| *c.get_or_init(|| course_of(h)))
+    };
+    let corners = (turns == Turns::ByPieces).then_some(nodes.as_slice());
     // One edge where pieces overlap, then prune dangling edges.
-    let twins = without_overlaps(&edges, tol);
+    let (twins, before) = {
+        // Two sampled pieces of two curves between the same nodes are one where a crossing cut
+        // one: the curves cross next to a sample point, with nothing between them. Kept both,
+        // they turn one way at one end and the other way at the other (#38165). So are two whose
+        // curves stay within the tolerance of each other all the way, as near the ends of a side
+        // drawn twice.
+        let part = |e: &Edge| {
+            let (ci, k, _, _) = e.tag?;
+            exact_between(exact.get(&ci)?.get(k)?, e.seg.start(), e.seg.end(), tol)
+        };
+        let one_course = |a: &Edge, b: &Edge| {
+            turns == Turns::ByPieces
+                && (a.cut
+                    || b.cut
+                    || part(a).zip(part(b)).is_some_and(|(a, b)| {
+                        [0.25, 0.5, 0.75].iter().all(|t| {
+                            let p = a.point_at(*t);
+                            b.point_at(b.closest_param(p)).dist(p) <= tol
+                        })
+                    }))
+        };
+        settled_overlaps(n, &edges, tol, corners, &one_course, &course)
+    };
     let mut alive: Vec<bool> = twins.iter().map(Option::is_none).collect();
     // The curves of the pieces left out on each kept piece (a side drawn on a projected edge).
     let mut also: Vec<Vec<String>> = vec![Vec::new(); edges.len()];
@@ -2372,42 +3789,23 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         }
     }
     let unambiguous_splits = edges.len() == edge_count && alive.iter().all(|&kept| kept);
-    let degree = loop {
-        let mut deg = vec![0usize; n];
-        for (e, a) in edges.iter().zip(&alive) {
-            if *a {
-                if let Some(d) = deg.get_mut(e.u) {
-                    *d += 1;
-                }
-                if let Some(d) = deg.get_mut(e.v) {
-                    *d += 1;
-                }
-            }
-        }
-        let mut changed = false;
-        for (e, a) in edges.iter().zip(alive.iter_mut()) {
-            if *a && (deg.get(e.u).copied().unwrap_or(0) < 2 || deg.get(e.v).copied().unwrap_or(0) < 2) {
-                *a = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break deg;
-        }
-    };
+    let drawn = alive.iter().filter(|a| **a).count();
+    let degree = prune_dangling_edges(n, &edges, &mut alive);
+    let loose = alive.iter().filter(|a| **a).count() < drawn;
     // A split within an analytic curve is transparent to boundary identity only when its
     // other incident edges were dangling. Collapsed or overlapping edges cannot supply
     // that proof. Complete loop coverage still checks every piece in order.
-    for (e, &kept) in edges.iter_mut().zip(&alive) {
+    let mut coverage: Vec<Option<Piece>> = edges.iter().map(|e| e.coverage).collect();
+    for ((e, &kept), covered) in edges.iter().zip(&alive).zip(&mut coverage) {
         if !kept || !e.analytic {
             continue;
         }
-        let Some((ci, _, piece, pieces)) = e.coverage else { continue };
+        let Some((ci, _, piece, pieces)) = *covered else { continue };
         let closed = matches!(sk.curves[ci].kind, CurveKind::Circle { .. });
         if (closed || pieces > 1)
             && (!unambiguous_splits || ((closed || piece > 0) && degree[e.u] != 2) || ((closed || piece + 1 < pieces) && degree[e.v] != 2))
         {
-            e.coverage = None;
+            *covered = None;
         }
     }
 
@@ -2419,101 +3817,44 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         }
     }
 
-    // Half-edges: 2e = forward (u→v), 2e+1 = backward.
-    let half = |h: usize| -> Option<(Seg2, usize, usize)> {
-        let e = edges.get(h / 2)?;
-        Some(if h.is_multiple_of(2) { (e.seg, e.u, e.v) } else { (e.seg.reversed(), e.v, e.u) })
-    };
-    // How a half-edge leaves its start and reaches its end: a chord sampled from a free-form
-    // curve by the part of the exact curve it stands for, so that the turn at a corner sees the
-    // curve's own tangent and bend (a chord of a spline that leaves a corner along an arc, on
-    // the arc's outside, starts off on its inside).
-    let course = |h: usize| -> Option<Seg2> {
-        let (seg, _, _) = half(h)?;
-        let Some((ci, k, _, _)) = edges.get(h / 2).and_then(|e| e.tag) else { return Some(seg) };
-        Some(exact.get(&ci).and_then(|ex| ex.get(k)).and_then(|ex| exact_between(ex, seg.start(), seg.end(), tol)).unwrap_or(seg))
-    };
+    let curve_end_index = if alive.iter().any(|&a| a) { CurveEndIndex::new(&curve_ends, tol) } else { CurveEndIndex::new(&[], tol) };
     let mut pass = 0;
     let kept = loops.len();
-    loop {
+    let whole = loop {
         loops.truncate(kept);
         let mut slivers: Vec<usize> = Vec::new();
         // Half-edges whose twins lobes left out, and each loop kept with its half-edges and
         // whether it is thinner than [`LOBE_WIDTH`].
         let mut lobe_twins: HashSet<usize> = HashSet::new();
         let mut traced: Vec<(usize, Vec<usize>, bool)> = Vec::new();
-        let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for (ei, a) in alive.iter().enumerate() {
-            if !*a {
-                continue;
-            }
-            for h in [2 * ei, 2 * ei + 1] {
-                if let Some((_, from, _)) = half(h)
-                    && let Some(o) = outgoing.get_mut(from)
-                {
-                    o.push(h);
-                }
-            }
-        }
-        let mut visited = vec![false; edges.len() * 2];
-        for start in 0..edges.len() * 2 {
-            if !alive.get(start / 2).copied().unwrap_or(false) || visited.get(start).copied().unwrap_or(true) {
-                continue;
-            }
+        let joints = node_joints(n, &edges, &alive);
+        let walks = closed_walks(n, &edges, &alive, corners, &course);
+        let whole = pass == 0 && walks_every_region(n, &edges, &alive, &walks);
+        let mut traces: Vec<Walk> = Vec::new();
+        for mut hs in walks {
+            let Some(&start) = hs.first() else { continue };
             let mut segs = Vec::new();
-            let mut hs: Vec<usize> = Vec::new();
             let mut edge_nodes = Vec::new();
             let mut edge_analytic = Vec::new();
             let mut ids = Vec::new();
+            let mut edge_curves = Vec::new();
+            let mut param_ranges = Vec::new();
             let mut alts: Vec<Vec<String>> = Vec::new();
             let mut ptags: Vec<Option<(Piece, bool)>> = Vec::new();
             let mut coverage_tags = Vec::new();
-            let mut h = start;
-            let mut ok = true;
-            for _ in 0..=edges.len() * 2 {
-                if let Some(v) = visited.get_mut(h) {
-                    *v = true;
-                }
-                let Some((seg, from, to)) = half(h) else {
-                    ok = false;
-                    break;
-                };
+            for &h in &hs {
+                let (Some((seg, from, to)), Some(e)) = (half_edge(&edges, h), edges.get(h / 2)) else { continue };
                 segs.push(seg);
-                hs.push(h);
                 edge_nodes.push((from, to));
-                if let Some(e) = edges.get(h / 2) {
-                    ids.push(e.id.clone());
-                    alts.push(also.get(h / 2).cloned().unwrap_or_default());
-                    ptags.push(e.tag.map(|t| (t, h.is_multiple_of(2))));
-                    coverage_tags.push(e.coverage.map(|t| (t, h.is_multiple_of(2))));
-                    edge_analytic.push(e.analytic);
-                } else {
-                    ptags.push(None);
-                    coverage_tags.push(None);
-                    edge_analytic.push(false);
-                }
-                let back = (-course(h).unwrap_or(seg).end_tangent()).angle();
-                let twin = h ^ 1;
-                let kt = course(twin).map(|ts| curvature(&ts)).unwrap_or(0.0);
-                let leaving =
-                    outgoing.get(to).map(Vec::as_slice).unwrap_or(&[]).iter().filter(|&&o| o != twin).filter_map(|&o| course(o).map(|os| (os, o)));
-                let Some(next) = first_turn(back, kt, chord(&seg), leaving) else {
-                    ok = false;
-                    break;
-                };
-                h = next;
-                if h == start {
-                    break;
-                }
-                if visited.get(h).copied().unwrap_or(true) {
-                    ok = false;
-                    break;
-                }
+                ids.push(e.id.clone());
+                edge_curves.push(e.curve);
+                param_ranges.push(e.param_range.map(|[t0, t1]| if h.is_multiple_of(2) { [t0, t1] } else { [t1, t0] }));
+                alts.push(also.get(h / 2).cloned().unwrap_or_default());
+                ptags.push(e.tag.map(|t| (t, h.is_multiple_of(2))));
+                coverage_tags.push(coverage.get(h / 2).copied().flatten().map(|t| (t, h.is_multiple_of(2))));
+                edge_analytic.push(e.analytic);
             }
-            if !ok || h != start {
-                continue;
-            }
-            let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_ends.iter().any(|e| e.dist(q) <= tol));
+            let keep = without_lobes_of_no_area(&segs, &edge_nodes, |q| curve_end_index.contains(q));
             // The lobe traced from its other side is a loop of its own: no region either (below).
             lobe_twins.extend(hs.iter().zip(&keep).filter(|(_, k)| !**k).map(|(h, _)| h ^ 1));
             if keep.iter().any(|k| !k) {
@@ -2526,12 +3867,49 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                 kept(&mut edge_nodes, &keep);
                 kept(&mut edge_analytic, &keep);
                 kept(&mut ids, &keep);
+                kept(&mut edge_curves, &keep);
+                kept(&mut param_ranges, &keep);
                 kept(&mut alts, &keep);
                 kept(&mut ptags, &keep);
                 kept(&mut coverage_tags, &keep);
             }
-            let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, TANGENT_JOIN_TOL);
-            let lp = Loop2 { segs: close_line_joints(restore_exact(segs, &ptags, &exact), ENDPOINT_JOIN_TOL) };
+            let segs = close_graph_joints(segs, &edge_nodes, &edge_analytic, &joints, TANGENT_JOIN_TOL);
+            traces.push(Walk { start, segs, hs, nodes: edge_nodes, ids, curves: edge_curves, param_ranges, alts, ptags, coverage_tags });
+        }
+        // A segment a loop runs along past its own crossing stays chords, in every loop that has it.
+        let tangled: HashSet<(usize, usize)> = traces.iter().filter_map(runs_past_itself).collect();
+        for tag in traces.iter_mut().flat_map(|w| &mut w.ptags) {
+            if tag.is_some_and(|((ci, k, _, _), _)| tangled.contains(&(ci, k))) {
+                *tag = None;
+            }
+        }
+        // By pieces, the curves come back in all loops together: a corner where one keeps the
+        // chords is one of chords in each that has it, or two regions' copies of a shared edge
+        // would differ.
+        let mut by_chords: HashSet<usize> = HashSet::new();
+        let mut restored: Vec<(Vec<Seg2>, Vec<LoopSegSource>)> = vec![Default::default(); traces.len()];
+        let mut again: Vec<usize> = (0..traces.len()).collect();
+        while !again.is_empty() {
+            let mut more: HashSet<usize> = HashSet::new();
+            for &i in &again {
+                let (Some(w), Some(to)) = (traces.get(i), restored.get_mut(i)) else { continue };
+                let (segs, sources, without) = restore_exact(w, (&exact, &places), &straight_conic_segs, corners.map(|at| (&by_chords, at)));
+                *to = (segs, sources);
+                more.extend(without);
+            }
+            again = if more.is_empty() {
+                Vec::new()
+            } else {
+                traces.iter().enumerate().filter(|(_, w)| w.nodes.iter().any(|e| more.contains(&e.1))).map(|(i, _)| i).collect()
+            };
+            by_chords.extend(more);
+        }
+        for (trace, (segs, mut seg_sources)) in traces.into_iter().zip(restored) {
+            let Walk { start, hs, ids, alts, coverage_tags, .. } = trace;
+            for src in &mut seg_sources {
+                src.closed = closed_curves.contains(&src.curve);
+            }
+            let lp = Loop2 { segs: close_line_joints(segs, ENDPOINT_JOIN_TOL) };
             let area = lp.signed_area();
             let perimeter: f64 = lp.segs.iter().map(Seg2::length).sum();
             // A sliver a chorded curve's chords leave against an analytic curve where the two
@@ -2539,12 +3917,11 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
             // drawing has no region there, so its longest chord goes and the sliver joins the region
             // across it (one more pass) -- but only where its corners are crossings, not a curve's own
             // ends: a thin region a curve closes against its chord, at its ends, is a region.
-            let at_end = |q: Vec2| curve_ends.iter().any(|e| e.dist(q) <= tol);
             if pass == 0
                 && area > 1e-9
                 && area < SLIVER_AREA
                 && 2.0 * area / perimeter.max(1e-12) < SLIVER_WIDTH
-                && !lp.segs.iter().any(|s| at_end(s.start()))
+                && !lp.segs.iter().any(|s| curve_end_index.contains(s.start()))
             {
                 let chord = hs
                     .iter()
@@ -2554,19 +3931,15 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     slivers.push(ei);
                 }
             }
-            // A loop smaller than 1e-9 mm squared is still a region where it is wider than the
-            // merge tolerance: a circle crossing a polygon's sides a hair from a corner leaves a
-            // sliver of 5e-11 mm squared that is 3e-6 mm wide (#20992). Only a loop thinner than
-            // that (round-off) is no region.
-            let has_width = area > 0.0 && 2.0 * area / perimeter.max(1e-12) > MERGE_TOL;
-            if area > 1e-9 || has_width {
+            if bounds_a_region(area, perimeter) {
                 let c = edges.get(start / 2).map(|e| find(&mut comp, e.u)).unwrap_or(0);
                 let curve = edges.get(start / 2).map(|e| e.curve).unwrap_or(usize::MAX);
                 let complete = whole_graph_complete.then(|| complete_loop(&coverage_tags, &expected, sk)).flatten();
                 traced.push((loops.len(), hs, 2.0 * area.abs() < LOBE_WIDTH * perimeter));
-                loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start)).with_alternates(alts));
+                loops.push(IslandLoop::new(lp, ids, c, complete, (1, curve, start)).with_alternates(alts).with_seg_sources(seg_sources));
             }
         }
+        record_splits(&before, &edges, &twins, &curve_end_index, &traced, &mut loops);
         // A thin loop made only of the other sides of lobes another loop left out is that lobe
         // seen from outside: no region of its own, so "all" doesn't build it alone (#22630).
         let gone: HashSet<usize> =
@@ -2584,12 +3957,116 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
                     *a = false;
                 }
             }
+            // A side of a sliver can be several chords, where the two curves are sampled at other
+            // points. With one gone the others lead nowhere, and the walk round the region
+            // beside them would end there and lose it (#38165): they go too.
+            if turns == Turns::ByPieces {
+                prune_dangling_edges(n, &edges, &mut alive);
+            }
             pass = 1;
             continue;
         }
-        break;
+        break whole;
+    };
+    Island { loops, incomplete, whole, loose }
+}
+
+/// Prune dangling edges (any alive edge with an endpoint of degree < 2) in O(N + E) via
+/// Kahn-style peeling, returning the final degree of every node over the surviving alive edges.
+fn prune_dangling_edges(n: usize, edges: &[Edge], alive: &mut [bool]) -> Vec<usize> {
+    let mut degree = vec![0usize; n];
+    let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (ei, (e, &kept)) in edges.iter().zip(alive.iter()).enumerate() {
+        if !kept {
+            continue;
+        }
+        if let Some(d) = degree.get_mut(e.u) {
+            *d += 1;
+        }
+        if let Some(d) = degree.get_mut(e.v) {
+            *d += 1;
+        }
+        if let Some(adj) = incident.get_mut(e.u) {
+            adj.push(ei);
+        }
+        if e.v != e.u
+            && let Some(adj) = incident.get_mut(e.v)
+        {
+            adj.push(ei);
+        }
     }
-    Island { loops, incomplete }
+    let mut queue: std::collections::VecDeque<usize> = degree.iter().enumerate().filter_map(|(v, &d)| (d == 1).then_some(v)).collect();
+    while let Some(v) = queue.pop_front() {
+        let Some(adj) = incident.get(v) else { continue };
+        for &ei in adj {
+            let Some(a) = alive.get_mut(ei) else { continue };
+            if !*a {
+                continue;
+            }
+            *a = false;
+            let Some(e) = edges.get(ei) else { continue };
+            if let Some(d) = degree.get_mut(e.u) {
+                *d = d.saturating_sub(1);
+                if *d == 1 {
+                    queue.push_back(e.u);
+                }
+            }
+            if let Some(d) = degree.get_mut(e.v) {
+                *d = d.saturating_sub(1);
+                if *d == 1 {
+                    queue.push_back(e.v);
+                }
+            }
+        }
+    }
+    degree
+}
+
+/// Spatial lookup for curve endpoints within `tol`, switching to a uniform `tol`-sized grid
+/// once there are more than 16 endpoints so each query only checks its 3x3 cell neighbourhood.
+struct CurveEndIndex<'a> {
+    ends: &'a [Vec2],
+    tol: f64,
+    cell_size: f64,
+    grid: Option<std::collections::HashMap<(i64, i64), Vec<Vec2>>>,
+}
+
+impl<'a> CurveEndIndex<'a> {
+    fn new(ends: &'a [Vec2], tol: f64) -> Self {
+        let cell_size = tol.max(1e-12);
+        let grid = (ends.len() > 16).then(|| {
+            let mut map: std::collections::HashMap<(i64, i64), Vec<Vec2>> = std::collections::HashMap::with_capacity(ends.len());
+            for &p in ends {
+                if p.is_finite() {
+                    let cell = ((p.x / cell_size).floor() as i64, (p.y / cell_size).floor() as i64);
+                    map.entry(cell).or_default().push(p);
+                }
+            }
+            map
+        });
+        Self { ends, tol, cell_size, grid }
+    }
+
+    fn contains(&self, q: Vec2) -> bool {
+        if !q.is_finite() {
+            return false;
+        }
+        let Some(grid) = &self.grid else {
+            return self.ends.iter().any(|e| e.dist(q) <= self.tol);
+        };
+        let cx = (q.x / self.cell_size).floor() as i64;
+        let cy = (q.y / self.cell_size).floor() as i64;
+        for dx in -1..=1 {
+            let Some(nx) = cx.checked_add(dx) else { continue };
+            for dy in -1..=1 {
+                let Some(ny) = cy.checked_add(dy) else { continue };
+                if grid.get(&(nx, ny)).is_some_and(|pts| pts.iter().any(|e| e.dist(q) <= self.tol)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Which half-edges of a traced loop stay: a lobe (a stretch back to the node it left) of no area
@@ -2676,8 +4153,28 @@ const SAMPLE_TOL: f64 = 1e-3;
 /// [`SAMPLE_TOL`], far more than `tol`: a curve ending on the segment between two samples, on
 /// the side away from the chord, ended short of the polyline and never met it, so the regions
 /// it closes were not found (#12324). Each such end is a sample of the polyline instead.
-fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
+///
+/// With the parameter of each point on the segment.
+fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>) {
     let poly = seg.polyline(SAMPLE_TOL);
+    // The points of a piece from `lo` to `hi` are evenly spaced in its own parameter, which a
+    // conic's split renormalises: a conic passes no point twice, so there the nearest place is it.
+    let along = |piece: &[Vec2], lo: f64, hi: f64| -> Vec<f64> {
+        let steps = piece.len().saturating_sub(1).max(1) as f64;
+        piece
+            .iter()
+            .enumerate()
+            .map(|(i, p)| match i as f64 {
+                i if i >= steps => hi,
+                i if i > 0.0 && matches!(seg, Seg2::Conic { .. }) && (lo, hi) != (0.0, 1.0) => seg.closest_param(*p),
+                i => lo + (hi - lo) * i / steps,
+            })
+            .collect()
+    };
+    let whole = |poly: Vec<Vec2>| {
+        let at = along(&poly, 0.0, 1.0);
+        (poly, at)
+    };
     let bounds = poly
         .iter()
         .fold(Aabb2::EMPTY, |mut b, p| {
@@ -2686,7 +4183,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
         })
         .inflated(SAMPLE_TOL + tol);
     if !(bounds.min.is_finite() && bounds.max.is_finite()) {
-        return poly;
+        return whole(poly);
     }
     let from = ends.partition_point(|p| p.x < bounds.min.x);
     let mut on: Vec<(f64, Vec2)> = Vec::new();
@@ -2704,14 +4201,16 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
         }
     }
     if on.is_empty() {
-        return poly;
+        return whole(poly);
     }
     on.sort_by(|a, b| a.0.total_cmp(&b.0));
     on.dedup_by(|a, b| a.1.dist(b.1) <= tol);
     // Split the segment at each end in turn and sample the pieces; the end itself joins them,
     // so the curve ending there meets the polyline at exactly its end point.
     let mut out: Vec<Vec2> = Vec::new();
+    let mut at: Vec<f64> = Vec::new();
     let mut rest = *seg;
+    let mut from = 0.0;
     for (s, e) in on {
         let u = rest.closest_param(seg.point_at(s));
         if !(1e-9..1.0 - 1e-9).contains(&u) {
@@ -2719,15 +4218,20 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> Vec<Vec2> {
         }
         let (left, right) = rest.split_at(u);
         let piece = left.polyline(SAMPLE_TOL);
+        let to = from + (1.0 - from) * u;
         if let Some((_, init)) = piece.split_last() {
+            at.extend(along(&piece, from, to).iter().take(init.len()).skip(usize::from(!out.is_empty())));
             out.extend(init.iter().skip(usize::from(!out.is_empty())));
         }
         out.push(e);
+        at.push(if matches!(seg, Seg2::Conic { .. }) { s } else { to });
         rest = right;
+        from = to;
     }
     let piece = rest.polyline(SAMPLE_TOL);
+    at.extend(along(&piece, from, 1.0).iter().skip(usize::from(!out.is_empty())));
     out.extend(piece.iter().skip(usize::from(!out.is_empty())));
-    out
+    (out, at)
 }
 
 /// Nest the loops of every island into profiles: a loop inside a loop of another connected
@@ -2838,6 +4342,9 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
             *kids = without_repeated_loops(kids, |k| loops.get(k).map(|(l, ..)| *l), |k| areas.get(k).copied().unwrap_or(0.0));
         }
     }
+    let oriented_sources = |srcs: &[LoopSegSource], reverse: bool| -> Vec<LoopSegSource> {
+        if reverse { srcs.iter().rev().map(LoopSegSource::reversed).collect() } else { srcs.to_vec() }
+    };
     let out: Vec<Profile> = loops
         .iter()
         .enumerate()
@@ -2845,6 +4352,15 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
             let kids: Vec<usize> = kids_of.get(i).cloned().unwrap_or_default();
             let holes: Vec<Loop2> = kids.iter().filter_map(|k| loops.get(*k).map(|(h, _, _, _)| h.ccw().reversed())).collect();
             let hole_curves: Vec<Vec<String>> = kids.iter().filter_map(|k| loops.get(*k).map(|(_, ids, _, _)| (*ids).clone())).collect();
+            let outer_seg_sources = all.get(i).map(|(_, il)| oriented_sources(&il.seg_sources, !l.is_ccw())).unwrap_or_default();
+            let hole_seg_sources = kids
+                .iter()
+                .filter_map(|k| {
+                    let h = loops.get(*k)?.0;
+                    let il = all.get(*k)?.1;
+                    Some(oriented_sources(&il.seg_sources, h.is_ccw()))
+                })
+                .collect();
             let region = Region2 { outer: l.ccw(), holes };
             let area = region.area();
             let centroid = region.centroid();
@@ -2856,7 +4372,10 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
                 region,
                 outer_curves: (*ids).clone(),
                 outer_alternates: all.get(i).map(|(_, l)| l.alternates.clone()).unwrap_or_default(),
+                split_from: all.get(i).and_then(|(_, l)| l.split_from.clone()),
                 hole_curves,
+                outer_seg_sources,
+                hole_seg_sources,
                 area,
                 centroid,
                 complete_outer: (*complete_outer).clone(),
@@ -2874,24 +4393,77 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `same_region` calls made by `without_repeated_loops` on this thread.
+    static REPEATED_LOOP_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `kids` (indices, in order) with each whose loop repeats an earlier one's boundary left out.
-/// Only loops of nearly equal area are compared, so a long list stays cheap.
+/// Only loops of nearly equal area whose boxes meet are compared, so a long list stays cheap.
 fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<&'a Loop2>, area_of: impl Fn(usize) -> f64) -> Vec<usize> {
     let mut by_area: Vec<usize> = kids.to_vec();
     by_area.sort_by(|&a, &b| area_of(a).total_cmp(&area_of(b)));
+    let areas: Vec<f64> = by_area.iter().map(|&k| area_of(k)).collect();
+    // Each loop once, in area order: as compared (counter-clockwise), its size and its box.
+    let loops: Vec<Option<(Region2, f64, Option<Aabb2>)>> = by_area
+        .iter()
+        .map(|&k| {
+            let l = loop_of(k)?;
+            let size: f64 = l.segs.iter().map(Seg2::length).sum();
+            let outer = l.ccw();
+            // Every point `same_region` measures on it, grown by twice its tolerance.
+            let reach = cad_geom::sketch::segs_reach(&outer.segs, 2.0 * (1e-7 * (1.0 + size))).map(|(min, max)| Aabb2 { min, max });
+            Some((Region2 { outer, holes: Vec::new() }, size, reach))
+        })
+        .collect();
+    let reach_of = |n: usize| loops.get(n).and_then(|e| e.as_ref()).and_then(|e| e.2.as_ref());
+    let flat = |b: &Aabb2| Aabb3 { min: Vec3::new(b.min.x, b.min.y, 0.0), max: Vec3::new(b.max.x, b.max.y, 0.0) };
+    let tree = Bvh::new(&(0..loops.len()).map(|n| reach_of(n).map_or(Aabb3::EMPTY, flat)).collect::<Vec<_>>());
+    // Loops without a box are compared with every other.
+    let unboxed: Vec<usize> = (0..loops.len()).filter(|&n| loops.get(n).is_some_and(Option::is_some) && reach_of(n).is_none()).collect();
+    let all_finite = areas.iter().all(|a| a.is_finite());
     let mut dropped = std::collections::HashSet::new();
+    let mut near: Vec<usize> = Vec::new();
     for (n, &k) in by_area.iter().enumerate() {
-        let Some(lk) = loop_of(k) else { continue };
-        let size: f64 = lk.segs.iter().map(Seg2::length).sum();
+        let Some(Some((rk, size, reach))) = loops.get(n) else { continue };
         let tol = 1e-7 * (1.0 + size);
-        // The loops just before this one in area order that are as large within the tolerance.
-        for &j in by_area[..n].iter().rev().take_while(|&&j| (area_of(k) - area_of(j)).abs() <= tol * (1.0 + size)) {
+        let ak = areas.get(n).copied().unwrap_or(0.0);
+        let close = |aj: f64| (ak - aj).abs() <= tol * (1.0 + size);
+        // The loops just before this one in area order that are as large within the tolerance:
+        // positions `lo..n`. With finite areas the ones that are not form a prefix.
+        let before = areas.get(..n).unwrap_or(&[]);
+        let lo = if all_finite { before.partition_point(|&aj| !close(aj)) } else { n - before.iter().rev().take_while(|&&aj| close(aj)).count() };
+        if lo == n {
+            continue;
+        }
+        // Of those, the ones that can match: a loop within `tol` of this one has its box meet
+        // this one's (each grown by twice its own tolerance), so the others are left out.
+        near.clear();
+        match reach {
+            Some(b) => {
+                let meets = |c: &Aabb3| c.min.x <= b.max.x && b.min.x <= c.max.x && c.min.y <= b.max.y && b.min.y <= c.max.y;
+                tree.visit(meets, |i| {
+                    let j = i as usize;
+                    if (lo..n).contains(&j) && reach_of(j).is_some_and(|c| c.meets(b)) {
+                        near.push(j);
+                    }
+                });
+                near.extend(unboxed.iter().copied().filter(|j| (lo..n).contains(j)));
+            }
+            None => near.extend(lo..n),
+        }
+        // Nearest in area order first, as a scan back from this one meets them.
+        near.sort_unstable();
+        for &m in near.iter().rev() {
+            let Some(&j) = by_area.get(m) else { continue };
             if dropped.contains(&j) {
                 continue;
             }
-            let Some(lj) = loop_of(j) else { continue };
-            let one = |l: &Loop2| Region2 { outer: l.ccw(), holes: Vec::new() };
-            if same_region(&one(lk), &one(lj), tol) {
+            let Some(Some((rj, ..))) = loops.get(m) else { continue };
+            #[cfg(test)]
+            REPEATED_LOOP_CHECKS.with(|c| c.set(c.get() + 1));
+            if same_region(rk, rj, tol) {
                 // The one listed first stays.
                 dropped.insert(k.max(j));
                 break;
@@ -2899,6 +4471,27 @@ fn without_repeated_loops<'a>(kids: &[usize], loop_of: impl Fn(usize) -> Option<
         }
     }
     kids.iter().copied().filter(|k| !dropped.contains(k)).collect()
+}
+
+/// The pieces of a saved profile split at a touch (#40159). Only the complete original
+/// walk, including order and repeats, identifies a split. A current walk takes precedence.
+pub fn split_profile_by_curves(profiles: &[Profile], ids: &[String]) -> Option<Vec<usize>> {
+    let mut pieces = Vec::new();
+    let mut found = None;
+    for (index, profile) in profiles.iter().enumerate() {
+        if profile.outer_curves == ids {
+            return None;
+        }
+        let Some(boundary) = &profile.split_from else { continue };
+        if boundary.matches(ids) {
+            if found.is_some_and(|other| !Arc::ptr_eq(other, boundary)) {
+                return None;
+            }
+            found = Some(boundary);
+            pieces.push(index);
+        }
+    }
+    (pieces.len() == found?.pieces).then_some(pieces)
 }
 
 /// Why no single profile is bounded by a list of curves.
@@ -2961,6 +4554,46 @@ pub fn profile_by_curves(profiles: &[Profile], ids: &[String]) -> Result<usize, 
                 _ => Err(CurvePick::Ambiguous(hits.len())),
             }
         }
+    }
+}
+
+/// What a saved list of curves stands for where an outline is drawn twice, a hair apart, and
+/// the search now takes one of the two drawings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrawnTwicePick {
+    /// The profile, by index, that all the curves lie along, together all the way round it.
+    Profile(usize),
+    /// The profiles, by index, that a side drawn twice divides the saved area into: the search did
+    /// not see that it does, and took the outline round them.
+    Divided(Vec<usize>),
+    /// A crumb between the two drawings, which is part of the profile beside it now.
+    Crumb,
+}
+
+/// What the curves `ids` of a saved pick stand for where they name curves of the second drawing;
+/// `None` where they don't, or where several profiles fit.
+pub fn pick_drawn_twice(profiles: &[Profile], ids: &[String]) -> Option<DrawnTwicePick> {
+    let want: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let second = |p: &Profile| p.outer_alternates.iter().flatten().any(|c| want.contains(c.as_str()));
+    let named = |p: &Profile| want.iter().all(|w| p.outer_curves.iter().chain(p.outer_alternates.iter().flatten()).any(|c| c == w));
+    let around = |p: &Profile| {
+        p.outer_curves
+            .iter()
+            .enumerate()
+            .all(|(k, id)| want.contains(id.as_str()) || p.outer_alternates.get(k).into_iter().flatten().any(|c| want.contains(c.as_str())))
+    };
+    let beside: Vec<(usize, &Profile)> = profiles.iter().enumerate().filter(|(_, p)| second(p) && named(p)).collect();
+    let mut whole = beside.iter().filter(|(_, p)| around(p));
+    match (whole.next(), whole.next()) {
+        (Some((i, _)), None) => Some(DrawnTwicePick::Profile(*i)),
+        (None, _) if !beside.is_empty() => Some(DrawnTwicePick::Crumb),
+        (None, _) => {
+            let parts: Vec<(usize, &Profile)> = profiles.iter().enumerate().filter(|(_, p)| second(p) && around(p)).collect();
+            let curves = |p: &Profile| p.outer_curves.iter().chain(p.outer_alternates.iter().flatten()).cloned().collect::<Vec<String>>();
+            let all: HashSet<String> = parts.iter().flat_map(|(_, p)| curves(p)).collect();
+            (parts.len() > 1 && want.iter().all(|w| all.contains(*w))).then(|| DrawnTwicePick::Divided(parts.iter().map(|(i, _)| *i).collect()))
+        }
+        _ => None,
     }
 }
 
@@ -3070,6 +4703,146 @@ pub fn distinct_curves(ids: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn wrap_arc_offset(angle: f64, base: f64, total_sweep: f64) -> f64 {
+    let off = (angle - base).rem_euclid(TAU);
+    if off > total_sweep && TAU - off <= (TAU - total_sweep) * 0.5 { 0.0 } else { off.clamp(0.0, total_sweep) }
+}
+
+fn arc_piece_params(seg: &Seg2, base: f64, total_sweep: f64, full_circle: bool) -> Option<[f64; 2]> {
+    let Seg2::Arc { start: arc_start, sweep, .. } = *seg else { return None };
+    if !arc_start.is_finite() || !sweep.is_finite() || !base.is_finite() || !total_sweep.is_finite() || total_sweep <= 1e-12 {
+        return None;
+    }
+    if full_circle {
+        let span = sweep.abs() / TAU;
+        return Some(if sweep >= 0.0 {
+            let t0 = (arc_start - base).rem_euclid(TAU) / TAU;
+            [t0, t0 + span]
+        } else {
+            let t1 = (arc_start + sweep - base).rem_euclid(TAU) / TAU;
+            [t1 + span, t1]
+        });
+    }
+    Some(if sweep >= 0.0 {
+        let off0 = wrap_arc_offset(arc_start, base, total_sweep);
+        let t0 = (off0 / total_sweep).clamp(0.0, 1.0);
+        let t1 = ((off0 + sweep) / total_sweep).clamp(0.0, 1.0);
+        [t0, t1]
+    } else {
+        let off1 = wrap_arc_offset(arc_start + sweep, base, total_sweep);
+        let t1 = (off1 / total_sweep).clamp(0.0, 1.0);
+        let t0 = ((off1 - sweep) / total_sweep).clamp(0.0, 1.0);
+        [t0, t1]
+    })
+}
+
+fn seg_params(sk: &Sketch, seg: &Seg2, src: &LoopSegSource) -> Option<[f64; 2]> {
+    if let Some(span) = src.span {
+        return match span {
+            LoopParamSpan::Range([t0, t1]) => (t0.is_finite() && t1.is_finite()).then_some([t0, t1]),
+            LoopParamSpan::Exact { seg_index, seg_count, u0, u1 } => {
+                if seg_count == 0 {
+                    return None;
+                }
+                let denom = seg_count as f64;
+                let t0 = ((seg_index as f64) + u0) / denom;
+                let t1 = ((seg_index as f64) + u1) / denom;
+                (t0.is_finite() && t1.is_finite()).then_some([t0, t1])
+            }
+        };
+    }
+    let curve = sk.curves.get(src.curve)?;
+    match curve.kind {
+        CurveKind::Line { a, b } => {
+            let (pa, pb) = (sk.point(a)?, sk.point(b)?);
+            let line = Seg2::Line { a: pa, b: pb };
+            if !line.length().is_finite() || line.length() < 1e-12 {
+                return Some([0.0, 0.0]);
+            }
+            Some([line.closest_param(seg.start()), line.closest_param(seg.end())])
+        }
+        CurveKind::Circle { .. } => arc_piece_params(seg, 0.0, TAU, true),
+        CurveKind::Arc { .. } => match sk.shape(src.curve)? {
+            Shape::Round { start, sweep, .. } => arc_piece_params(seg, start, sweep, false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn normalize_closed_params(params: [f64; 2]) -> [f64; 2] {
+    let min = params[0].min(params[1]);
+    let shift = -min.floor();
+    if shift.is_finite() && shift != 0.0 { [params[0] + shift, params[1] + shift] } else { params }
+}
+
+fn try_merge_piece(prev: &ProfilePiece, next: &ProfilePiece, closed: bool) -> Option<ProfilePiece> {
+    if prev.curve != next.curve || prev.end.dist(next.start) > ENDPOINT_JOIN_TOL {
+        return None;
+    }
+    let dp = prev.params[1] - prev.params[0];
+    let dn = next.params[1] - next.params[0];
+    if dp * dn <= 0.0 {
+        return None;
+    }
+    let gap = prev.params[1] - next.params[0];
+    let shift = if closed { gap.round() } else { 0.0 };
+    if (gap - shift).abs() > 1e-4 {
+        return None;
+    }
+    let new_end = next.params[1] + shift;
+    if closed && (new_end - prev.params[0]).abs() > 1.0 + 1e-4 {
+        return None;
+    }
+    let params = if closed { normalize_closed_params([prev.params[0], new_end]) } else { [prev.params[0], new_end] };
+    Some(ProfilePiece { curve: prev.curve.clone(), start: prev.start, end: next.end, params })
+}
+
+fn loop_pieces(sk: &Sketch, lp: &Loop2, srcs: &[LoopSegSource]) -> Option<Vec<ProfilePiece>> {
+    if lp.segs.is_empty() {
+        return Some(Vec::new());
+    }
+    if lp.segs.len() != srcs.len() {
+        return None;
+    }
+    let mut raw: Vec<(ProfilePiece, bool)> = Vec::with_capacity(lp.segs.len());
+    for (seg, src) in lp.segs.iter().zip(srcs) {
+        let params = seg_params(sk, seg, src)?;
+        let (start, end) = (seg.start(), seg.end());
+        if !start.is_finite() || !end.is_finite() || !params[0].is_finite() || !params[1].is_finite() {
+            return None;
+        }
+        let closed = src.closed;
+        let params = if closed { normalize_closed_params(params) } else { params };
+        raw.push((ProfilePiece { curve: src.id.clone(), start, end, params }, closed));
+    }
+    let len = raw.len();
+    let start_at = if len > 1 {
+        (0..len)
+            .find(|&i| {
+                let prev = &raw[(i + len - 1) % len];
+                let curr = &raw[i];
+                !(prev.1 == curr.1 && try_merge_piece(&prev.0, &curr.0, curr.1).is_some())
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut out: Vec<(ProfilePiece, bool)> = Vec::with_capacity(len);
+    for offset in 0..len {
+        let (piece, closed) = raw[(start_at + offset) % len].clone();
+        if let Some((last, last_closed)) = out.last_mut()
+            && *last_closed == closed
+            && let Some(merged) = try_merge_piece(last, &piece, closed)
+        {
+            *last = merged;
+        } else {
+            out.push((piece, closed));
+        }
+    }
+    Some(out.into_iter().map(|(p, _)| p).collect())
 }
 
 /// Whether `a` and `b` represent the same shared boundary segment: their endpoints meet within
@@ -3656,6 +5429,7 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
     let mut used = vec![false; rest.len()];
     let mut nearby: Vec<(usize, f64)> = Vec::new();
     let mut loops: Vec<Loop2> = Vec::new();
+    let mut open = false;
     for start in 0..rest.len() {
         if used.get(start).copied().unwrap_or(true) {
             continue;
@@ -3714,6 +5488,8 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             if area_about_start(&lp.segs).abs() > 1e-9 {
                 loops.push(lp);
             }
+        } else {
+            open = true;
         }
     }
     let mut out: Vec<Region2> = Vec::new();
@@ -3756,12 +5532,19 @@ pub fn merge_regions(regions: &[Region2]) -> Vec<Region2> {
             }
         }
     }
-    if out.is_empty() { regions.to_vec() } else { out }
+    // A boundary that did not close leaves its region out. The regions as they were say so where a
+    // body is made of them; one piece fewer would not. A crumb may go.
+    let width = |r: &Region2| 2.0 * r.area() / r.loops().flat_map(|l| &l.segs).map(Seg2::length).sum::<f64>().max(1e-12);
+    let lost = |r: &Region2| {
+        let inside = r.interior_point();
+        width(r) > APART && !out.iter().any(|o| o.contains(inside))
+    };
+    if out.is_empty() || (open && regions.iter().any(lost)) { regions.to_vec() } else { out }
 }
 
-/// How thin a region is a hairline sliver to [`with_slivers_between`]: 5 µm (sketch units are
-/// mm), far below what a part can hold as a wall, far above the gaps profiles close by
-/// themselves.
+/// How thin a region is a hairline sliver to [`with_slivers_between`] and
+/// [`without_slivers_beside`]: 5 µm (sketch units are mm), far below what a part can hold as a
+/// wall, far above the gaps profiles close by themselves.
 const HAIRLINE_WIDTH: f64 = 0.005;
 
 /// `picked` with each region of `all` that is a hairline sliver lying along them added: one
@@ -3771,28 +5554,162 @@ const HAIRLINE_WIDTH: f64 = 0.005;
 /// slivers, an extrude leaves walls that thin, which the kernel cannot build (#11924). Regions
 /// already picked are not added again.
 pub fn with_slivers_between(all: &[Region2], picked: &[Region2]) -> Vec<Region2> {
-    let length = |l: &Loop2| l.segs.iter().map(Seg2::length).sum::<f64>();
-    let boundary = |rs: &[Region2]| rs.iter().map(|r| length(&r.outer) + r.holes.iter().map(length).sum::<f64>()).sum::<f64>();
     let same = |a: &Region2, b: &Region2| {
         let size = 1.0 + a.area().abs();
         (a.area() - b.area()).abs() <= 1e-9 * size && a.centroid().dist(b.centroid()) <= 1e-9 * size
     };
-    let base = boundary(&merge_regions(picked));
+    let base = boundary_length(&merge_regions(picked));
     let mut out = picked.to_vec();
     for r in all {
-        let own = boundary(std::slice::from_ref(r));
-        if !(own > 0.0 && 2.0 * r.area() / own < HAIRLINE_WIDTH) || picked.iter().any(|q| same(q, r)) {
+        if !is_hairline(r) || picked.iter().any(|q| same(q, r)) {
             continue;
         }
         let mut with = picked.to_vec();
         with.push(r.clone());
         // Merged in, the boundary loses twice what the sliver shares with the picked regions and
         // gains the rest of its own: shared >= 40 % of its own is a loss of at least -20 %.
-        if base - boundary(&merge_regions(&with)) >= -0.2 * own {
+        if base - boundary_length(&merge_regions(&with)) >= -0.2 * boundary_length(std::slice::from_ref(r)) {
             out.push(r.clone());
         }
     }
     out
+}
+
+/// How many hairline slivers [`without_slivers_beside`] looks at; with more, none is left out.
+const MAX_SLIVERS: usize = 1000;
+
+/// `picked` without its hairline slivers (thinner than [`HAIRLINE_WIDTH`]) that lie along the
+/// outside of the others or touch them at points. An outline drawn twice a few thousandths of a
+/// millimetre apart is one large region with such slivers around it. Merged with them its
+/// outline goes from one drawing over to the other and back through slits microns wide, and a
+/// cut with walls like that is refused (#40959).
+///
+/// Slivers that share a stretch of boundary count as one, however they are ordered in `picked`.
+/// One that others lie on both sides of, along any stretch, stays: left out, it would be a gap
+/// that thin. So does one that touches none of the others, nor a sliver left out that does. All
+/// of `picked` when it is slivers alone.
+pub fn without_slivers_beside(picked: &[Region2]) -> Vec<Region2> {
+    let (slivers, wide): (Vec<usize>, Vec<usize>) = (0..picked.len()).partition(|&i| picked.get(i).is_some_and(is_hairline));
+    if slivers.is_empty() || wide.is_empty() || slivers.len() > MAX_SLIVERS {
+        return picked.to_vec();
+    }
+    let wide: Vec<Vec<Seg2>> = wide.iter().filter_map(|&i| picked.get(i)).map(material_on_the_left).collect();
+    let groups = slivers_side_by_side(picked, &slivers);
+    let mut left_out = vec![false; picked.len()];
+    // the groups between two others are kept, whatever they touch
+    let mut waiting: Vec<(&Vec<usize>, Vec<Seg2>)> = Vec::new();
+    for group in &groups {
+        let own: Vec<Region2> = group.iter().filter_map(|&i| picked.get(i)).cloned().collect();
+        let own: Vec<Seg2> = merge_regions(&own).iter().flat_map(material_on_the_left).collect();
+        if shared_stretches(&own, &wide).is_some_and(|shared| !lies_between(&shared)) {
+            waiting.push((group, own));
+        }
+    }
+    // from the wide regions outwards, one touching group after the other
+    let mut reached = wide;
+    while !reached.is_empty() {
+        let (touching, rest): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|(_, own)| reached.iter().any(|other| boundaries_touch(own, other)));
+        waiting = rest;
+        for &i in touching.iter().flat_map(|(group, _)| group.iter()) {
+            if let Some(out) = left_out.get_mut(i) {
+                *out = true;
+            }
+        }
+        reached = touching.into_iter().map(|(_, own)| own).collect();
+    }
+    picked.iter().zip(left_out).filter(|(_, out)| !*out).map(|(r, _)| r.clone()).collect()
+}
+
+/// `slivers` (indices into `picked`) in groups that share stretches of boundary, not only points.
+fn slivers_side_by_side(picked: &[Region2], slivers: &[usize]) -> Vec<Vec<usize>> {
+    let sides: Vec<(usize, Vec<Seg2>, Aabb2)> =
+        slivers.iter().filter_map(|&i| picked.get(i).map(|r| (i, material_on_the_left(r), r.bounds().inflated(ENDPOINT_JOIN_TOL)))).collect();
+    let mut waiting: Vec<&(usize, Vec<Seg2>, Aabb2)> = sides.iter().collect();
+    let mut groups = Vec::new();
+    while let Some(first) = waiting.pop() {
+        let mut group = vec![first.0];
+        let mut open = vec![first];
+        while let Some((_, own, bounds)) = open.pop() {
+            let (beside, rest): (Vec<_>, Vec<_>) = waiting.into_iter().partition(|(_, other, b)| {
+                b.overlaps(bounds) && shared_stretches(own, std::slice::from_ref(other)).is_some_and(|shared| !shared.is_empty())
+            });
+            waiting = rest;
+            group.extend(beside.iter().map(|(i, _, _)| *i));
+            open.extend(beside);
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+/// The boundary of `r`, every loop run with the material on its left.
+fn material_on_the_left(r: &Region2) -> Vec<Seg2> {
+    r.outer.ccw().segs.into_iter().chain(r.holes.iter().flat_map(|h| h.ccw().reversed().segs)).collect()
+}
+
+/// The stretches of the boundary `own` that one of `others` has too, run the other way, as
+/// [`merge_regions`] finds them; `None` with more curves than it takes.
+fn shared_stretches(own: &[Seg2], others: &[Vec<Seg2>]) -> Option<Vec<Seg2>> {
+    let bounds = own.iter().fold(Aabb2::EMPTY, |b, s| b.union(&s.bounds())).inflated(ENDPOINT_JOIN_TOL);
+    let mut segs = own.to_vec();
+    let mut of = vec![0; own.len()];
+    for (k, other) in others.iter().enumerate() {
+        for s in other.iter().filter(|s| s.bounds().overlaps(&bounds)) {
+            segs.push(*s);
+            of.push(k + 1);
+        }
+    }
+    if segs.len() > MAX_EDGES {
+        return None;
+    }
+    let mut alive = vec![true; segs.len()];
+    cancel_opposite_pairs(&segs, &of, &mut alive, ENDPOINT_JOIN_TOL);
+    if split_partial_overlaps(&mut segs, &mut of, &mut alive, ENDPOINT_JOIN_TOL) {
+        cancel_opposite_pairs(&segs, &of, &mut alive, ENDPOINT_JOIN_TOL);
+    }
+    Some(segs.iter().zip(of.iter().zip(&alive)).filter(|(_, (of, alive))| **of == 0 && !**alive).map(|(s, _)| *s).collect())
+}
+
+/// Whether two of the stretches `shared` of a hairline sliver's boundary lie across it from each
+/// other, over more than its width: other regions then lie on both its sides there. As one
+/// thinner than [`HAIRLINE_WIDTH`] on the whole may be twice as wide at one end, that is how far
+/// apart they may be.
+fn lies_between(shared: &[Seg2]) -> bool {
+    const WIDEST: f64 = 2.0 * HAIRLINE_WIDTH;
+    shared.iter().enumerate().any(|(i, a)| {
+        let near = a.bounds().inflated(WIDEST);
+        shared.iter().skip(i + 1).filter(|b| b.bounds().overlaps(&near)).any(|b| {
+            // where `b` ends beside `a`, or `a` beside `b`
+            let ends = [a.closest_param(b.start()), a.closest_param(b.end())];
+            let (from, to) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
+            let (from, to) = (a.point_at(from), a.point_at(to));
+            let over = |p: Vec2| b.point_at(b.closest_param(p)).dist(p) <= WIDEST;
+            from.dist(to) > WIDEST && over(from) && over(to)
+        })
+    })
+}
+
+/// Whether the boundaries `a` and `b` meet, at a point or along a stretch: an end of a curve of
+/// one lies on the other, as profiles end where their curves touch, as near as the profile search
+/// samples curves ([`SAMPLE_TOL`]).
+fn boundaries_touch(a: &[Seg2], b: &[Seg2]) -> bool {
+    let on = |s: &Seg2, p: Vec2| s.point_at(s.closest_param(p)).dist(p) <= SAMPLE_TOL;
+    let bounds = a.iter().fold(Aabb2::EMPTY, |u, s| u.union(&s.bounds())).inflated(SAMPLE_TOL);
+    b.iter().filter(|t| t.bounds().overlaps(&bounds)).any(|t| {
+        let near = t.bounds().inflated(SAMPLE_TOL);
+        a.iter().filter(|s| s.bounds().overlaps(&near)).any(|s| on(s, t.start()) || on(s, t.end()) || on(t, s.start()) || on(t, s.end()))
+    })
+}
+
+/// The length of all loops of `regions`, holes too.
+fn boundary_length(regions: &[Region2]) -> f64 {
+    regions.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(Seg2::length).sum()
+}
+
+/// Whether `r` is thinner than [`HAIRLINE_WIDTH`]: twice its area over its boundary's length.
+fn is_hairline(r: &Region2) -> bool {
+    let own = boundary_length(std::slice::from_ref(r));
+    own > 0.0 && 2.0 * r.area() / own < HAIRLINE_WIDTH
 }
 
 #[cfg(test)]
@@ -3867,6 +5784,7 @@ mod whole_boundary_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_geom::Aabb2;
 
     /// The end joins' hasher is fixed (the same key hashes the same in every process), keys
@@ -3920,7 +5838,7 @@ mod tests {
         for k in 0..n {
             let at = |k: usize| {
                 let a = std::f64::consts::TAU * k as f64 / n as f64;
-                (100.0 * a.cos(), 100.0 * a.sin())
+                (100.0 * a.det_cos(), 100.0 * a.det_sin())
             };
             unique.push(line(at(k), at(k + 1)));
         }
@@ -3937,7 +5855,7 @@ mod tests {
         let n = 3000;
         let at = |k: usize| {
             let a = std::f64::consts::TAU * k as f64 / n as f64;
-            Vec2::new(100.0 * a.cos(), 100.0 * a.sin())
+            Vec2::new(100.0 * a.det_cos(), 100.0 * a.det_sin())
         };
         for k in 0..n {
             sk.add_line(at(k), at(k + 1), None, None, None).unwrap();
@@ -3979,9 +5897,211 @@ mod tests {
         assert!(back.start().dist(to) < 1e-9 && back.end().dist(from) < 1e-9, "{back:?}");
     }
 
+    /// A sketch of single-span control `splines` and chains of `lines`, each by its points.
+    fn with_double_points(splines: &[Vec<(f64, f64)>], lines: &[Vec<(f64, f64)>]) -> Sketch {
+        let mut sk = Sketch::new();
+        for points in splines {
+            let pts: Vec<usize> = points.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+            let degree = u8::try_from(pts.len() - 1).unwrap();
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        for chain in lines {
+            let pts: Vec<usize> = chain.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+            for ends in pts.windows(2) {
+                sk.add_curve(CurveKind::Line { a: ends[0], b: ends[1] }, None).unwrap();
+            }
+        }
+        sk
+    }
+
+    /// Checks that `sk` has the regions of `want`, each its area (to a millionth) and how many
+    /// pieces bound it, in order of area, and that every boundary is closed.
+    fn check_regions(what: &str, sk: &Sketch, want: &[(f64, usize)]) {
+        let mut found = find_profiles(sk);
+        found.sort_by(|a, b| a.area.total_cmp(&b.area));
+        let got: Vec<(f64, usize)> = found.iter().map(|p| (p.area, p.region.outer.segs.len())).collect();
+        assert_eq!(got.len(), want.len(), "{what}: {got:?}, wanted {want:?}");
+        for (p, (g, w)) in found.iter().zip(got.iter().zip(want)) {
+            assert!((g.0 - w.0).abs() < 1e-6 * w.0 && g.1 == w.1, "{what}: {got:?}, wanted {want:?}");
+            assert!(p.region.outer.joints().all(|(a, b)| a.end().dist(b.start()) < 1e-9), "{what}: open: {:?}", p.region.outer.segs);
+        }
+    }
+
+    /// The control points of the same curve, one degree higher.
+    fn raised(points: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let n = points.len();
+        (0..=n)
+            .map(|i| {
+                let (w, before, here) = (i as f64 / n as f64, points[i.saturating_sub(1)], points[i.min(n - 1)]);
+                (w * before.0 + (1.0 - w) * here.0, w * before.1 + (1.0 - w) * here.1)
+            })
+            .collect()
+    }
+
+    /// #41751: a spline that crosses itself, closed by a line, bounds two regions, whichever way
+    /// it is drawn and at any degree of its one span: the loop above the crossing, one piece of the
+    /// curve, and the region between the crossing and the line. The loop came back as its 339
+    /// chords and the other region was lost. The areas are the integrals of the curve between its
+    /// two passes of the crossing (at t = 0.0774 and 0.9226, and at 0.0962 and 0.9038).
+    #[test]
+    fn a_spline_that_crosses_itself_bounds_both_regions() {
+        for (points, low, loop_area) in [
+            ([(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)], 122.208_966_312_221, 362.208_966_312_221),
+            ([(0.0, 0.0), (90.0, 50.0), (-50.0, 50.0), (40.0, 0.0)], 245.008_460_749_197, 395.008_460_749_197),
+        ] {
+            let closing = vec![points[3], points[0]];
+            let mut spline = points.to_vec();
+            for degree in 3..=5 {
+                for turned in [false, true] {
+                    let sk = with_double_points(std::slice::from_ref(&spline), std::slice::from_ref(&closing));
+                    check_regions(&format!("degree {degree}, turned {turned}"), &sk, &[(low, 3), (loop_area, 1)]);
+                    spline.reverse();
+                }
+                spline = raised(&spline);
+            }
+        }
+    }
+
+    /// A loop that meets itself more narrowly than 10.1° is two pieces of the curve, and one just
+    /// wider is one: over one closed piece, SMLib's check refuses the wall. The curves are
+    /// x = 40 (t^3 - t) and y = k (1/4 - t^2) with t from -1.1 to 1.1, which cross themselves at
+    /// t = 1 and -1 at the angle 2 atan(40 / k). The loop has an area of 8/15 of 40 k.
+    #[test]
+    fn a_loop_that_closes_narrowly_is_two_pieces() {
+        for (degrees, pieces) in [(1.5_f64, 2), (5.0, 2), (9.4, 2), (10.0, 2), (10.2, 1), (15.0, 1), (60.0, 1)] {
+            let k = 40.0 / (degrees * 0.5).to_radians().det_tan();
+            // Bézier points of the cubic from t = -1.1 to 1.1: x is odd and y even about t = 0.
+            let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
+            let (inner, top) = (end - 2.2 / 3.0 * 40.0 * (3.0 * 1.21 - 1.0), edge + 2.2 / 3.0 * k * 2.2);
+            let spline = vec![(-end, edge), (-inner, top), (inner, top), (end, edge)];
+            let sk = with_double_points(std::slice::from_ref(&spline), &[vec![spline[3], spline[0]]]);
+            let found = find_profiles(&sk);
+            let area = 64.0 / 3.0 * k;
+            let of_loop: Vec<usize> = found.iter().filter(|p| (p.area - area).abs() < 1e-6 * area).map(|p| p.region.outer.segs.len()).collect();
+            assert_eq!((found.len(), of_loop), (2, vec![pieces]), "{degrees}: {:?}", found.iter().map(|p| p.area).collect::<Vec<_>>());
+        }
+    }
+
+    /// A figure of eight closed on itself bounds both of its lobes (#41751). The quartic
+    /// x = 40 (1.23 t - 3.23 t^2 + 3 t^3 - t^4), y = 40 (-0.24 t - 0.76 t^2 + 3 t^3 - 2 t^4) starts
+    /// and ends at (0, 0), a corner of the larger lobe, and passes (3.744, -1.152) at t = 0.1 and
+    /// 0.6. The lobes' areas, half the integrals of x dy - y dx, are 43/35 and 167/35.
+    #[test]
+    fn a_spline_closed_as_an_eight_bounds_both_lobes() {
+        let mut eight = vec![(0.0, 0.0), (12.3, -2.4), (46.0 / 15.0, -148.0 / 15.0), (2.3, 7.6), (0.0, 0.0)];
+        for way in ["as drawn", "turned"] {
+            check_regions(way, &with_double_points(std::slice::from_ref(&eight), &[]), &[(43.0 / 35.0, 1), (167.0 / 35.0, 2)]);
+            eight.reverse();
+        }
+    }
+
+    /// Where the chords of a spline cross within the tolerance of its own crossing, the walk can turn
+    /// the wrong way there and run round the whole curve. x = 200 t (t^2 - 0.36) (t^2 - 1),
+    /// y = -40 t^2 for t from -1 to 1 is a figure of eight with lobes of 280.588 and 573.159 mm2;
+    /// their difference was found for the larger one, in chords. Until the walk is right, such a
+    /// curve does not come back as one piece that crosses itself (#41751): its chords stay.
+    #[test]
+    fn a_spline_walked_past_its_own_crossing_is_not_one_piece() {
+        for scale in [1.0, 0.99] {
+            let eight = [(0.0, -40.0), (102.4, -8.0), (-268.8, 8.0), (268.8, 8.0), (-102.4, -8.0), (0.0, -40.0)];
+            let sk = with_double_points(&[eight.map(|(x, y)| (scale * x, scale * y)).to_vec()], &[]);
+            let found: Vec<(f64, usize)> = find_profiles(&sk).iter().map(|p| (p.area, p.region.outer.segs.len())).collect();
+            let lobes = [280.587_702_857, 573.159_131_429].map(|a| a * scale * scale);
+            let right = found.len() == 2 && lobes.iter().all(|l| found.iter().any(|(a, _)| (a - l).abs() < 1e-3));
+            assert!(right || (!found.is_empty() && found.iter().all(|(_, pieces)| *pieces > 100)), "{scale}: {found:?}");
+        }
+    }
+
+    /// A closed spline of one span is one piece whichever way round it is drawn: drawn clockwise it
+    /// came back as its 141 chords, the walk round it starting next to where the curve closes, not
+    /// there (#41751). The area is the curve's integral, 18.
+    #[test]
+    fn a_closed_spline_of_one_span_is_one_piece_either_way_round() {
+        let mut points = vec![(0.0, 0.0), (5.0, -8.0), (15.0, 0.0), (0.0, 0.0)];
+        for way in ["as drawn", "turned"] {
+            check_regions(way, &with_double_points(std::slice::from_ref(&points), &[]), &[(18.0, 1)]);
+            points.reverse();
+        }
+    }
+
+    /// A line across the loop of a spline that crosses itself, away from the crossing, leaves the
+    /// region under the crossing as it is and halves the loop into two that add up to it (#41751).
+    #[test]
+    fn a_line_across_the_loop_of_a_self_crossing_spline_splits_only_the_loop() {
+        let spline = vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)];
+        let sk = with_double_points(&[spline], &[vec![(30.0, 0.0), (0.0, 0.0)], vec![(-10.0, 20.0), (40.0, 20.0)]]);
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let [low, a, b] = areas[..] else { panic!("{areas:?}") };
+        assert!((low - 122.208_966_312_221).abs() < 1e-6 && (a + b - 362.208_966_312_221).abs() < 1e-6, "{areas:?}");
+    }
+
+    /// What meets a spline at the point where it crosses itself: nothing but the curve's own samples,
+    /// one of which lies there on each pass, a line, and an ellipse (#41751).
+    #[test]
+    fn a_self_crossing_spline_bounds_its_regions_with_a_sample_or_another_curve_at_the_crossing() {
+        // x = 0.99 * 320 (s^3 - s / 16), y = 0.99 * 80 (1/4 - s^2) with s = t - 1/2 crosses itself at
+        // t = 1/4 and 3/4, both among its 348 even steps.
+        let (across, up) = (0.99 * 130.0 / 3.0, 0.99 * 80.0 / 3.0);
+        let points = [(-29.7, 0.0), (across, up), (-across, up), (29.7, 0.0)];
+        let [p0, p1, p2, p3] = points.map(|(x, y)| Vec2::new(x, y));
+        let samples = Seg2::Cubic { p0, p1, p2, p3 }.polyline(SAMPLE_TOL).len() - 1;
+        assert_eq!(samples % 4, 0, "no sample at the crossing");
+        let sk = with_double_points(&[points.to_vec()], &[vec![points[3], points[0]]]);
+        check_regions("on a sample", &sk, &[(0.9801 * 40.0 / 3.0, 1), (0.9801 * 1160.0 / 3.0, 3)]);
+
+        let spline = vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)];
+        let closing = vec![(30.0, 0.0), (0.0, 0.0)];
+        // The curve is its own mirror image in x = 15, which the crossing lies on.
+        let halves = with_double_points(std::slice::from_ref(&spline), &[closing.clone(), vec![(15.0, -10.0), (15.0, 40.0)]]);
+        let (low, high) = (61.104_483_156_111, 181.104_483_156_111);
+        check_regions("a line", &halves, &[(low, 3), (low, 3), (high, 2), (high, 2)]);
+
+        // An ellipse with half axes 6 and 2 whose left end is the crossing: it cuts a sliver off
+        // either region, and the rest of it lies in neither.
+        let mut sk = with_double_points(&[spline], &[closing]);
+        let height = 60.0 / 7.0;
+        let [c, m] = [21.0, 27.0].map(|x| sk.add_point(Vec2::new(x, height), None).unwrap());
+        sk.add_curve(CurveKind::Ellipse { c, m, r: 2.0 }, None).unwrap();
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let want = [0.692_147_014, 0.783_968_587, 36.222_996_242, 121.424_997_725, 361.516_819_298];
+        assert!(areas.len() == want.len() && areas.iter().zip(want).all(|(a, w)| (a - w).abs() < 1e-5), "an ellipse: {areas:?}, wanted {want:?}");
+    }
+
+    /// The parameters given with a free-form segment's samples are where they lie on it, also
+    /// where ends of other curves on it split it, on a conic too.
+    #[test]
+    fn the_samples_of_a_segment_come_with_their_parameters() {
+        let p = Vec2::new;
+        let cubic = Seg2::Cubic { p0: p(0.0, 0.0), p1: p(80.0, 40.0), p2: p(-50.0, 40.0), p3: p(30.0, 0.0) };
+        let conic = Seg2::Conic { a: p(0.0, 0.0), apex: p(10.0, 20.0), b: p(20.0, 0.0), w: 0.7 };
+        for seg in [cubic, conic, cubic.reversed()] {
+            for on in [vec![], vec![0.4], vec![0.3, 0.55, 0.8]] {
+                let mut ends: Vec<Vec2> = on.iter().map(|t| seg.point_at(*t)).collect();
+                ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+                let (points, at) = polyline_through(&seg, &ends, NODE_TOL);
+                assert_eq!(points.len(), at.len());
+                assert_eq!((at.first(), at.last()), (Some(&0.0), Some(&1.0)));
+                assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
+                for (q, t) in points.iter().zip(&at) {
+                    assert!(seg.point_at(*t).dist(*q) < 1e-7, "{on:?}: {t} is {:?}, not {q:?}", seg.point_at(*t));
+                }
+            }
+        }
+    }
+
     fn text_into(sk: &mut Sketch, text: &str, at: Vec2, height: f64) {
-        let source =
-            crate::LinkSource::Text { text: text.into(), at, height, angle: 0.0, font: None, style: Default::default(), exprs: Default::default() };
+        let source = crate::LinkSource::Text {
+            text: text.into(),
+            at,
+            height,
+            angle: 0.0,
+            font: None,
+            color: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
         sk.add_link(crate::LinkKind::Text, source, &crate::text_geometry(text, at, height, 0.0).unwrap()).unwrap();
     }
 
@@ -4035,7 +6155,7 @@ mod tests {
             cubic_lens(&mut sk, false);
             let original = find_profiles(&sk);
             assert_eq!(original.len(), 1);
-            let expected = 1353.0 / 20.0 * (25.4_f64 / 96.0).powi(2);
+            let expected = 1353.0 / 20.0 * (25.4_f64 / 96.0).det_powi(2);
             assert!((original[0].area - expected).abs() < 1e-12);
             let first_copy = sk.points.len();
             cubic_lens(&mut sk, reversed);
@@ -4053,6 +6173,158 @@ mod tests {
             assert_eq!(sk.curves.len(), 4);
             assert_eq!(serde_json::to_string(&sk).unwrap(), source, "finding profiles preserves every imported curve and point");
         }
+    }
+
+    /// Three straight sides from (5, 11) round to (35, 16), closed by tops of cubic splines.
+    fn box_under(tops: &[Vec<[(f64, f64); 4]>]) -> Sketch {
+        let mut sk = Sketch::new();
+        let mut made: Vec<((f64, f64), usize)> = Vec::new();
+        let mut point = |sk: &mut Sketch, p: (f64, f64)| match made.iter().find(|(q, _)| *q == p) {
+            Some((_, i)) => *i,
+            None => {
+                let i = sk.add_point(Vec2::new(p.0, p.1), None).unwrap();
+                made.push((p, i));
+                i
+            }
+        };
+        for w in [(5.0, 11.0), (5.0, 4.0), (35.0, 4.0), (35.0, 16.0)].windows(2) {
+            let (a, b) = (point(&mut sk, w[0]), point(&mut sk, w[1]));
+            sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+        }
+        for controls in tops.iter().flatten() {
+            let pts = controls.iter().map(|p| point(&mut sk, *p)).collect();
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        sk
+    }
+
+    /// The areas under the lower and under the upper of two tops, above y = 4.
+    fn areas_under(tops: &[Vec<[(f64, f64); 4]>; 2]) -> (f64, f64) {
+        const N: usize = 3000;
+        let heights = |top: &Vec<[(f64, f64); 4]>| -> Vec<f64> {
+            let line: Vec<(f64, f64)> = top
+                .iter()
+                .flat_map(|c| {
+                    (0..=N).map(|i| {
+                        let t = i as f64 / N as f64;
+                        let u = 1.0 - t;
+                        let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+                        (0..4).fold((0.0, 0.0), |p, k| (p.0 + w[k] * c[k].0, p.1 + w[k] * c[k].1))
+                    })
+                })
+                .collect();
+            (0..N)
+                .map(|i| {
+                    let x = 5.0 + 30.0 * (i as f64 + 0.5) / N as f64;
+                    let k = line.partition_point(|p| p.0 < x).clamp(1, line.len() - 1);
+                    let (a, b) = (line[k - 1], line[k]);
+                    a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0).max(1e-300) - 4.0
+                })
+                .collect()
+        };
+        let (a, b) = (heights(&tops[0]), heights(&tops[1]));
+        let dx = 30.0 / N as f64;
+        (a.iter().zip(&b).map(|(x, y)| x.min(*y) * dx).sum(), a.iter().zip(&b).map(|(x, y)| x.max(*y) * dx).sum())
+    }
+
+    /// #38346: a block cut across by two splines a hair apart, through the same corners, was found
+    /// whole before areas beside a side drawn twice were, and still is: the block's area is all
+    /// there, 6.1 × 11.4 = 69.54 mm².
+    #[test]
+    fn a_block_cut_across_by_two_nearly_equal_splines_keeps_its_whole_area() {
+        block_cut_by_splines_is_whole(
+            (6.1, 11.4),
+            0.0,
+            |mid| vec![(0.0, 2.4278404855498823), mid, (6.1, 7.559524041385483)],
+            [(5.713849575639537, 8.000973872429345), (5.713604877947306, 8.001531955696132)],
+        );
+    }
+
+    /// Two splines a millionth of a millimetre apart that bulge past a side of the block: the area
+    /// between the side and the bulge (the natural spline through the points, integrated) is there
+    /// beside the block's own.
+    #[test]
+    fn a_block_cut_by_two_splines_on_each_other_keeps_the_bulge_past_its_side() {
+        block_cut_by_splines_is_whole(
+            (73.0, 115.387),
+            19.6071,
+            |mid| vec![(0.0, 18.468261547693896), mid, (73.0, 65.33709742711237)],
+            [(68.44795499792092, 20.229609503643328), (68.44795424288034, 20.229608581300834)],
+        );
+        block_cut_by_splines_is_whole(
+            (2.057, 11.841),
+            1.0987,
+            |mid| vec![(0.0, 4.272685130181992), mid, (2.057, 8.287086265432842)],
+            [(0.3817019714084605, 9.569262598292115), (0.38170267054068285, 9.569262536827695)],
+        );
+    }
+
+    fn block_cut_by_splines_is_whole((w, h): (f64, f64), bulge: f64, through: impl Fn((f64, f64)) -> Vec<(f64, f64)>, mids: [(f64, f64); 2]) {
+        let mut sk = Sketch::new();
+        let at = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let corners = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].map(|(x, y)| at(&mut sk, x, y));
+        for k in 0..4 {
+            sk.add_line_pts(corners[k], corners[(k + 1) % 4], None).unwrap();
+        }
+        for mid in mids {
+            let pts = through(mid).into_iter().map(|(x, y)| at(&mut sk, x, y)).collect();
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        let found = find_profiles(&sk);
+        let area: f64 = found.iter().map(|p| p.area).sum();
+        assert!((area - w * h - bulge).abs() < 1e-3, "{area} for {} in {} areas", w * h + bulge, found.len());
+    }
+
+    /// #38165: a side drawn twice, a few hundredths of a millimetre apart and split at other
+    /// points (an SVG's fill and line), leaves the area it closes: the first case is the
+    /// report's, the others are one top split at two places with its points moved a little.
+    #[test]
+    fn a_side_drawn_twice_keeps_the_area_it_closes() {
+        let reported = [
+            vec![
+                [(5.0, 11.0), (8.364, 18.153), (12.428, 23.16), (16.752, 25.329)],
+                [(16.752, 25.329), (22.74, 28.306), (29.21, 25.854), (35.0, 16.0)],
+            ],
+            vec![
+                [(5.0, 11.0), (9.87, 21.359), (16.243, 27.284), (22.743, 26.445)],
+                [(22.743, 26.445), (26.887, 25.916), (31.104, 22.626), (35.0, 16.0)],
+            ],
+        ];
+        let mut cases = vec![reported];
+        let mut seed = 38165_u64;
+        let mut random = |lo: f64, hi: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            lo + (hi - lo) * ((seed >> 33) as f64 / (1_u64 << 31) as f64)
+        };
+        for _ in 0..300 {
+            let whole = [(5.0, 11.0), (random(9.0, 15.0), random(20.0, 34.0)), (random(22.0, 28.0), random(20.0, 34.0)), (35.0, 16.0)];
+            let apart = random(0.0, 0.03);
+            let mut top = || {
+                let t = random(0.25, 0.75);
+                let mid = |a: (f64, f64), b: (f64, f64)| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                let (a, b, c) = (mid(whole[0], whole[1]), mid(whole[1], whole[2]), mid(whole[2], whole[3]));
+                let (d, e) = (mid(a, b), mid(b, c));
+                let mut off = |p: (f64, f64)| (p.0 + random(-apart, apart), p.1 + random(-apart, apart));
+                let m = off(mid(d, e));
+                vec![[whole[0], off(a), off(d), m], [m, off(e), off(c), whole[3]]]
+            };
+            cases.push([top(), top()]);
+        }
+        let mut lost = Vec::new();
+        for (i, tops) in cases.iter().enumerate() {
+            let (inner, outer) = areas_under(tops);
+            let profiles = find_profiles(&box_under(tops));
+            let largest = profiles.iter().map(|p| p.area).fold(0.0, f64::max);
+            let all: f64 = profiles.iter().map(|p| p.area).sum();
+            // The chords and the slivers thinner than their tolerance make up to 0.07 mm² along a
+            // top of about 45 mm. The strips between the two tops are not asked for: one that ends
+            // at a very shallow crossing can close there only to a few micrometres.
+            if largest < inner - 0.07 || all > outer + 0.07 || (i == 0 && all < outer - 0.07) {
+                lost.push(format!("{i}: largest {largest:.4}, all {all:.4} of {}, drawn {inner:.4} to {outer:.4}", profiles.len()));
+            }
+        }
+        assert!(lost.is_empty(), "{} of {} lost area:\n{}", lost.len(), cases.len(), lost.join("\n"));
+        islands_match_whole(&box_under(&cases[0]));
     }
 
     #[test]
@@ -4248,7 +6520,7 @@ mod tests {
         let controls = (0..12)
             .map(|k| {
                 let a = std::f64::consts::TAU * f64::from(k) / 12.0;
-                sk.add_point(Vec2::new(30.0 * a.cos(), 10.0 * a.sin()), None).unwrap()
+                sk.add_point(Vec2::new(30.0 * a.det_cos(), 10.0 * a.det_sin()), None).unwrap()
             })
             .collect();
         let spline = sk
@@ -4598,7 +6870,10 @@ mod tests {
                     region,
                     outer_curves: (*ids).clone(),
                     outer_alternates: all[i].1.alternates.clone(),
+                    split_from: all[i].1.split_from.clone(),
                     hole_curves,
+                    outer_seg_sources: Vec::new(),
+                    hole_seg_sources: Vec::new(),
                     area,
                     centroid,
                     complete_outer: (*complete_outer).clone(),
@@ -4769,6 +7044,8 @@ mod tests {
             islands.push(Arc::new(Island {
                 loops: vec![IslandLoop::new(lp, vec![cid.clone()], comp, Some(vec![cid.clone()]), key)],
                 incomplete: false,
+                whole: true,
+                loose: false,
             }));
             curve_seq += 1;
             cid
@@ -4820,7 +7097,7 @@ mod tests {
         let mut with_nan = islands.clone();
         let mut nan_loop = IslandLoop::new(rect_loop(500.0, 0.0, 510.0, 10.0), vec!["nan".into()], 0, None, (1, curve_seq, 0));
         nan_loop.area = f64::NAN;
-        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false }));
+        with_nan.push(Arc::new(Island { loops: vec![nan_loop], incomplete: false, whole: true, loose: false }));
         assert_same(&assemble(&sk, &with_nan), &assemble_naive(&sk, &with_nan));
     }
 
@@ -4900,6 +7177,21 @@ mod tests {
         assert_eq!(got_mixed.iter().filter(|r| r.holes.len() == 1).count(), 3);
     }
 
+    /// A circle drawn twice at one place is one region far from the origin too (#5543): the two
+    /// copies start at different angles, and their centres, summed about the origin, lost their
+    /// digits there and came out further apart than a repeat may be, so both were kept.
+    #[test]
+    fn a_circle_drawn_twice_far_from_the_origin_is_one_region() {
+        for far in [0.0, 1e3, 1e6, 1e7] {
+            let centre = Vec2::new(far, 0.7 * far);
+            let solid = |l: Loop2| Region2 { outer: l, holes: Vec::new() };
+            let twice = [solid(Loop2::circle(centre, 5.0)), solid(Loop2::circle_from(centre, 5.0, 1.0))];
+            let merged = merge_regions(&twice);
+            assert_eq!(merged.len(), 1, "{far}: {} regions", merged.len());
+            assert!((merged[0].area() - 25.0 * std::f64::consts::PI).abs() < 1e-6, "{far}: area {}", merged[0].area());
+        }
+    }
+
     /// The stand-in of tangency-labs/solidcore#3448 drawn directly: a ring (circles of radius 124
     /// and 120) and 40 teeth, each a 6 x 30 rectangle from radius 90 to 120 turned by j/40 of a
     /// turn, whose outer side touches the inner circle at its middle. Merged with the ring, every
@@ -4916,14 +7208,14 @@ mod tests {
         sk.add_circle(Vec2::ZERO, 124.0, None, None).unwrap();
         sk.add_circle(Vec2::ZERO, 120.0, None, None).unwrap();
         for j in 0..40_u32 {
-            let (sin, cos) = (TAU * f64::from(j) / 40.0).sin_cos();
+            let (sin, cos) = (TAU * f64::from(j) / 40.0).det_sin_cos();
             let p = |x: f64, y: f64| Vec2::new(x * cos - y * sin, x * sin + y * cos);
             let c = [p(-3.0, 90.0), p(3.0, 90.0), p(3.0, 120.0), p(-3.0, 120.0)];
             for i in 0..4 {
                 sk.add_line(c[i], c[(i + 1) % 4], None, None, None).unwrap();
             }
         }
-        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).asin());
+        let sliver = 3.0 * 120.0 - (1.5 * (120.0f64 * 120.0 - 9.0).sqrt() + 7200.0 * (3.0f64 / 120.0).det_asin());
         let ring_area = std::f64::consts::PI * (124.0 * 124.0 - 120.0 * 120.0) - 80.0 * sliver;
         let tooth_area = 180.0 - 2.0 * sliver;
         // The areas are sums of exact segment terms, a few hundred roundings of numbers below
@@ -5082,5 +7374,1369 @@ mod tests {
         // The 0.88 mm² halves are no slivers: picking one sliver takes neither along.
         let one = [slivers[0].clone()];
         assert!(with_slivers_between(&all, &one).iter().all(|r| r.area() < 1e-3));
+    }
+
+    /// #40959: an outline of splines drawn twice, up to 0.008 mm apart, is one large area with
+    /// hairline slivers around it. Those are left out and the large area stays, whatever else is
+    /// picked; slivers picked alone stay too.
+    #[test]
+    fn hairline_slivers_around_an_outline_drawn_twice_are_left_out() {
+        let first = [
+            [(82.141, 1.852), (81.338, 6.917), (62.487, 19.376), (55.079, 19.641)],
+            [(55.079, 19.641), (47.672, 19.906), (32.094, 10.338), (33.161, 3.607)],
+            [(33.161, 3.607), (34.228, -3.124), (54.494, -17.897), (61.068, -18.132)],
+            [(61.068, -18.132), (67.643, -18.367), (82.944, -3.212), (82.141, 1.852)],
+        ];
+        let second = [
+            [(82.14, 1.861), (81.34, 6.919), (62.484, 19.373), (55.085, 19.643)],
+            [(55.085, 19.643), (52.419, 19.738), (48.71, 18.572), (45.103, 16.717)],
+            [(45.103, 16.717), (38.635, 13.404), (32.478, 7.917), (33.158, 3.606)],
+            [(33.158, 3.606), (33.574, 1.001), (36.852, -2.808), (41.109, -6.508)],
+            [(41.109, -6.508), (47.85, -12.376), (57.031, -17.991), (61.063, -18.138)],
+            [(61.063, -18.138), (67.649, -18.37), (82.937, -3.207), (82.14, 1.861)],
+        ];
+        let mut sk = Sketch::new();
+        for controls in first.iter().chain(&second) {
+            let pts = controls.iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+        let mut picked: Vec<Region2> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
+        let areas = |rs: &[Region2]| rs.iter().map(Region2::area).collect::<Vec<f64>>();
+        assert!(picked.len() > 1, "{:?}", areas(&picked));
+        let large = picked.iter().map(Region2::area).fold(0.0, f64::max);
+        assert!(large > 1200.0, "{:?}", areas(&picked));
+        assert_eq!(areas(&without_slivers_beside(&picked)), [large]);
+        // A strip 0.02 mm wide is no hairline.
+        let strip = [(0.0, 0.0), (10.0, 0.0), (10.0, 0.02), (0.0, 0.02)].map(|(x, y)| Vec2::new(x, y));
+        picked.push(Region2 { outer: Loop2::polygon(&strip), holes: Vec::new() });
+        assert_eq!(without_slivers_beside(&picked).len(), 2);
+        let slivers: Vec<Region2> = picked.iter().filter(|r| is_hairline(r)).cloned().collect();
+        assert_eq!(without_slivers_beside(&slivers).len(), slivers.len());
+    }
+
+    /// A hairline strip between two squares stays, as they would be that far apart without it. One
+    /// along the outside of a square goes.
+    #[test]
+    fn a_hairline_strip_between_two_picked_squares_is_not_left_out() {
+        let strip = |x0: f64, x1: f64| {
+            let corners = [(x0, 0.0), (x1, 0.0), (x1, 10.0), (x0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+            Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }
+        };
+        let picked = [strip(0.0, 10.0), strip(10.0, 10.002), strip(10.002, 20.0), strip(20.0, 20.003)];
+        let left = without_slivers_beside(&picked);
+        assert_eq!(left.len(), 3);
+        assert_eq!(merge_regions(&left).len(), 1);
+        let area: f64 = left.iter().map(Region2::area).sum();
+        assert!((area - 200.0).abs() < 1e-9, "{area}");
+    }
+
+    /// Which hairline strips are left out hangs on what they touch, not on the order they were
+    /// picked in: two side by side along a square both go, between two squares both stay. A strip
+    /// stays, too, that joins two squares only along a part of its length, or that touches nothing.
+    #[test]
+    fn hairline_strips_are_left_out_by_what_they_touch_in_any_order() {
+        let rect = |[x0, x1]: [f64; 2], [y0, y1]: [f64; 2]| {
+            let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Vec2::new(x, y));
+            Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }
+        };
+        let square = rect([0.0, 10.0], [0.0, 10.0]);
+        let strips = [rect([10.0, 10.002], [0.0, 10.0]), rect([10.002, 10.004], [0.0, 10.0])];
+        let beyond = rect([10.004, 20.0], [0.0, 10.0]);
+        let sorted = |rs: &[Region2]| {
+            let mut out: Vec<f64> = rs.iter().map(Region2::area).collect();
+            out.sort_by(f64::total_cmp);
+            out
+        };
+        let check = |picked: &[Region2], kept: &[Region2]| {
+            for turn in 0..picked.len() {
+                let mut order = picked.to_vec();
+                order.rotate_left(turn);
+                assert_eq!(sorted(&without_slivers_beside(&order)), sorted(kept), "turned by {turn}");
+                order.reverse();
+                assert_eq!(sorted(&without_slivers_beside(&order)), sorted(kept), "reversed after {turn}");
+            }
+        };
+        let [near, far] = strips;
+        check(&[square.clone(), near.clone(), far.clone()], std::slice::from_ref(&square));
+        let all = [square.clone(), near.clone(), far.clone(), beyond];
+        check(&all, &all);
+        // two squares that overlap over nine of the strip's nineteen millimetres
+        let all = [square.clone(), rect([10.002, 20.002], [9.0, 19.0]), rect([10.0, 10.002], [0.0, 19.0])];
+        check(&all, &all);
+        let all = [square.clone(), rect([10.002, 20.002], [1.0, 9.0]), near.clone()];
+        check(&all, &all);
+        // apart, however near its box comes
+        let all = [square.clone(), rect([100.0, 110.0], [0.0, 0.002])];
+        check(&all, &all);
+        let all = [square.clone(), rect([10.003, 10.005], [0.0, 10.0])];
+        check(&all, &all);
+        // touching at a corner, and only through another strip
+        let corner = rect([10.0, 20.0], [10.0, 10.002]);
+        check(&[square.clone(), corner.clone(), rect([20.0, 30.0], [10.002, 10.004])], std::slice::from_ref(&square));
+        // round a corner of the square, on one side of it only
+        check(&[square.clone(), near, rect([0.0, 10.002], [10.0, 10.002])], std::slice::from_ref(&square));
+    }
+
+    fn text_counters_naive(sk: &Sketch, profiles: &[Profile]) -> Vec<bool> {
+        let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+        let text_only: Vec<bool> = profiles
+            .iter()
+            .map(|p| !p.outer_curves.is_empty() && p.outer_curves.iter().all(|id| index.get(id.as_str()).is_some_and(|ci| sk.is_text_curve(*ci))))
+            .collect();
+        if !text_only.iter().any(|t| *t) {
+            return vec![false; profiles.len()];
+        }
+        let polys: Vec<Ring<Vec2>> = profiles.iter().map(|p| p.region.outer.polyline(1e-3)).collect();
+        let boxes: Vec<solidcraft_geom::Aabb2> = polys.iter().map(|pl| pl.bounds()).collect();
+        let areas: Vec<f64> = profiles.iter().map(|p| p.region.outer.signed_area().abs()).collect();
+        (0..profiles.len())
+            .map(|i| {
+                if !text_only[i] {
+                    return false;
+                }
+                let Some(probe) = profiles[i].region.outer.segs.first().map(Seg2::mid) else { return false };
+                let ai = areas[i];
+                let depth = (0..profiles.len())
+                    .filter(|&j| j != i && text_only[j] && areas[j] > ai && boxes[j].contains(probe) && polys[j].contains(probe))
+                    .count();
+                depth % 2 == 1
+            })
+            .collect()
+    }
+
+    fn add_text_geom(sk: &mut Sketch, geom: &[crate::LinkGeom]) {
+        let source = crate::LinkSource::Text {
+            text: "O".into(),
+            at: Vec2::ZERO,
+            height: 10.0,
+            angle: 0.0,
+            font: None,
+            color: None,
+            style: Default::default(),
+            exprs: Default::default(),
+        };
+        sk.add_link(crate::LinkKind::Text, source, geom).unwrap();
+    }
+
+    fn prune_dangling_edges_naive(n: usize, edges: &[Edge], alive: &mut [bool]) -> Vec<usize> {
+        loop {
+            let mut deg = vec![0usize; n];
+            for (e, a) in edges.iter().zip(alive.iter()) {
+                if *a {
+                    deg[e.u] += 1;
+                    deg[e.v] += 1;
+                }
+            }
+            let mut changed = false;
+            for (e, a) in edges.iter().zip(alive.iter_mut()) {
+                if *a && (deg[e.u] < 2 || deg[e.v] < 2) {
+                    *a = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return deg;
+            }
+        }
+    }
+
+    #[test]
+    fn text_counters_sweep_matches_naive_on_nested_rings_islands_and_mixed_profiles() {
+        // 0 and 1 text profiles (early-return path).
+        let mut sk_small = Sketch::new();
+        assert_eq!(text_counters(&sk_small, &[]), Vec::<bool>::new());
+        add_text_geom(&mut sk_small, &[crate::LinkGeom::Circle(Vec2::ZERO, 5.0)]);
+        let small_profiles = find_profiles(&sk_small);
+        assert_eq!(small_profiles.len(), 1);
+        assert_eq!(text_counters(&sk_small, &small_profiles), text_counters_naive(&sk_small, &small_profiles));
+        assert_eq!(text_counters(&sk_small, &small_profiles), [false]);
+
+        // Nested rings + islands + sibling counters + same-X disjoint-Y rings + mixed normal profiles.
+        let mut sk = Sketch::new();
+        // Group 1: concentric rings at (0, 0) — text r=20 (d0), normal r=17, text r=14 (d1), text r=8 (d2), text r=3 (d3).
+        add_text_geom(
+            &mut sk,
+            &[
+                crate::LinkGeom::Circle(Vec2::ZERO, 20.0),
+                crate::LinkGeom::Circle(Vec2::ZERO, 14.0),
+                crate::LinkGeom::Circle(Vec2::ZERO, 8.0),
+                crate::LinkGeom::Circle(Vec2::ZERO, 3.0),
+            ],
+        );
+        sk.add_circle(Vec2::ZERO, 17.0, None, None).unwrap();
+
+        // Group 2: outer text box [30, 50] x [-12, 12] with two sibling circular counters.
+        add_text_geom(
+            &mut sk,
+            &[
+                crate::LinkGeom::Line(Vec2::new(30.0, -12.0), Vec2::new(50.0, -12.0)),
+                crate::LinkGeom::Line(Vec2::new(50.0, -12.0), Vec2::new(50.0, 12.0)),
+                crate::LinkGeom::Line(Vec2::new(50.0, 12.0), Vec2::new(30.0, 12.0)),
+                crate::LinkGeom::Line(Vec2::new(30.0, 12.0), Vec2::new(30.0, -12.0)),
+                crate::LinkGeom::Circle(Vec2::new(40.0, 5.0), 3.0),
+                crate::LinkGeom::Circle(Vec2::new(40.0, -5.0), 3.0),
+            ],
+        );
+
+        // Group 3: text ring overlapping Group 2 in X but disjoint in Y.
+        add_text_geom(&mut sk, &[crate::LinkGeom::Circle(Vec2::new(40.0, 30.0), 6.0), crate::LinkGeom::Circle(Vec2::new(40.0, 30.0), 3.0)]);
+
+        // Group 4: large normal rectangle enclosing Groups 1..3 (must not change text parity).
+        rectangle(&mut sk, -30.0, -30.0, 100.0, 50.0);
+
+        // Group 5: mixed-boundary square (2 text lines + 2 normal lines) enclosing a text circle.
+        add_text_geom(
+            &mut sk,
+            &[
+                crate::LinkGeom::Line(Vec2::new(-50.0, 0.0), Vec2::new(-40.0, 0.0)),
+                crate::LinkGeom::Line(Vec2::new(-40.0, 0.0), Vec2::new(-40.0, 10.0)),
+                crate::LinkGeom::Circle(Vec2::new(-45.0, 5.0), 2.0),
+            ],
+        );
+        sk.add_line(Vec2::new(-40.0, 10.0), Vec2::new(-50.0, 10.0), None, None, None).unwrap();
+        sk.add_line(Vec2::new(-50.0, 10.0), Vec2::new(-50.0, 0.0), None, None, None).unwrap();
+
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 13);
+        let got = text_counters(&sk, &profiles);
+        let want = text_counters_naive(&sk, &profiles);
+        assert_eq!(got, want);
+        assert_eq!(got.iter().filter(|&&c| c).count(), 5);
+        assert_eq!(without_text_counters(&sk, profiles.clone()).len(), 8);
+
+        // Equal-area tie: duplicating a depth-1 counter must not count itself or its clone.
+        let counter_idx = got.iter().position(|&c| c).unwrap();
+        let mut with_tie = profiles.clone();
+        with_tie.push(profiles[counter_idx].clone());
+        let got_tie = text_counters(&sk, &with_tie);
+        assert_eq!(got_tie, text_counters_naive(&sk, &with_tie));
+        assert!(got_tie[counter_idx]);
+        assert!(*got_tie.last().unwrap());
+    }
+
+    #[test]
+    fn kahn_peel_and_curve_end_index_match_naive_on_chains_self_loops_and_multi_edges() {
+        let mk_edge = |u: usize, v: usize| Edge {
+            seg: Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1.0, 0.0) },
+            u,
+            v,
+            id: String::new(),
+            tag: None,
+            coverage: None,
+            analytic: true,
+            cut: false,
+            curve: 0,
+            param_range: None,
+        };
+        let check_peel = |n: usize, edges: &[Edge], init_alive: &[bool]| {
+            let mut got_alive = init_alive.to_vec();
+            let mut want_alive = init_alive.to_vec();
+            let got_deg = prune_dangling_edges(n, edges, &mut got_alive);
+            let want_deg = prune_dangling_edges_naive(n, edges, &mut want_alive);
+            assert_eq!(got_alive, want_alive);
+            assert_eq!(got_deg, want_deg);
+            (got_alive, got_deg)
+        };
+
+        // 1. Pure 50-segment open chain: everything peels away.
+        let chain: Vec<Edge> = (0..50).map(|i| mk_edge(i, i + 1)).collect();
+        let (alive, deg) = check_peel(51, &chain, &[true; 50]);
+        assert!(alive.iter().all(|&a| !a));
+        assert!(deg.iter().all(|&d| d == 0));
+
+        // 2. Triangle + 20-edge dangling tail + branching tree.
+        let mut tree_edges = vec![mk_edge(0, 1), mk_edge(1, 2), mk_edge(2, 0)];
+        let mut prev = 0;
+        for next in 3..23 {
+            tree_edges.push(mk_edge(prev, next));
+            prev = next;
+        }
+        tree_edges.extend([mk_edge(10, 23), mk_edge(23, 24), mk_edge(10, 25)]);
+        let tree_init = vec![true; tree_edges.len()];
+        let (alive, deg) = check_peel(26, &tree_edges, &tree_init);
+        assert_eq!(alive.iter().filter(|&&a| a).count(), 3);
+        assert_eq!(&deg[..3], &[2, 2, 2]);
+        assert!(deg[3..].iter().all(|&d| d == 0));
+
+        // 3. Self-loops (alone, with dangling tail, double self-loop, and dead self-loop + tail).
+        let self_edges = [
+            mk_edge(0, 0), // survives (deg 2)
+            mk_edge(1, 1), // survives (deg 2 after tail peels)
+            mk_edge(1, 2), // peels
+            mk_edge(2, 3), // peels
+            mk_edge(4, 4), // survives (deg 4)
+            mk_edge(4, 4), // survives
+            mk_edge(4, 5), // peels
+            mk_edge(6, 6), // starts dead
+            mk_edge(6, 7), // peels because (6, 6) is dead
+        ];
+        let self_init = [true, true, true, true, true, true, true, false, true];
+        let (alive, deg) = check_peel(8, &self_edges, &self_init);
+        assert_eq!(alive, [true, true, false, false, true, true, false, false, false]);
+        assert_eq!(deg, [2, 2, 0, 0, 4, 0, 0, 0]);
+
+        // 4. Multi-edges (alone, with tails on both ends, and with one dead copy).
+        let multi_edges = [
+            mk_edge(0, 1), // survives
+            mk_edge(0, 1), // survives
+            mk_edge(0, 2), // peels
+            mk_edge(1, 3), // peels
+            mk_edge(4, 5), // survives initially, peels because twin starts dead
+            mk_edge(4, 5), // starts dead
+        ];
+        let multi_init = [true, true, true, true, true, false];
+        let (alive, deg) = check_peel(6, &multi_edges, &multi_init);
+        assert_eq!(alive, [true, true, false, false, false, false]);
+        assert_eq!(deg, [2, 2, 0, 0, 0, 0]);
+
+        // 5. CurveEndIndex linear (<= 16) and gridded (> 16) paths vs exact scan.
+        let tol = MERGE_TOL * 10.0;
+        let small_ends: Vec<Vec2> = (0..10_i32).map(|i| Vec2::new(f64::from(i) * 0.5, -f64::from(i) * 0.25)).collect();
+        let small_idx = CurveEndIndex::new(&small_ends, tol);
+        let large_ends: Vec<Vec2> = (0..64_i32)
+            .map(|i| {
+                let x = (f64::from(i) - 32.0) * 1.5;
+                let y = f64::from(i % 8) * tol * 10.0 - 0.001;
+                Vec2::new(x, y)
+            })
+            .collect();
+        let large_idx = CurveEndIndex::new(&large_ends, tol);
+        for (ends, idx) in [(&small_ends, &small_idx), (&large_ends, &large_idx)] {
+            for &e in ends {
+                for offset in [
+                    Vec2::ZERO,
+                    Vec2::new(tol * 0.9, 0.0),
+                    Vec2::new(0.0, -tol * 0.9),
+                    Vec2::new(tol * 0.6, tol * 0.6),
+                    Vec2::new(tol * 1.1, 0.0),
+                    Vec2::new(0.0, tol * 1.1),
+                    Vec2::new(tol * 3.0, -tol * 3.0),
+                ] {
+                    let q = e + offset;
+                    assert_eq!(idx.contains(q), ends.iter().any(|p| p.dist(q) <= tol), "mismatch at {q:?}");
+                }
+            }
+            assert!(!idx.contains(Vec2::new(f64::NAN, 0.0)));
+            assert!(!idx.contains(Vec2::new(f64::INFINITY, 0.0)));
+        }
+
+        // 6. End-to-end sketches: rectangle + dangling chains (> 16 curve ends), self-loop circle, and multi-edge lens.
+        let mut sk_rect = Sketch::new();
+        rectangle(&mut sk_rect, 0.0, 0.0, 10.0, 10.0);
+        for k in 0..30_u32 {
+            let p0 = Vec2::new(10.0 + f64::from(k), if k.is_multiple_of(2) { 0.0 } else { 1.0 });
+            let p1 = Vec2::new(10.0 + f64::from(k + 1), if (k + 1).is_multiple_of(2) { 0.0 } else { 1.0 });
+            sk_rect.add_line(p0, p1, None, None, None).unwrap();
+        }
+        for k in 0..20_u32 {
+            let p0 = Vec2::new(f64::from(k), 25.0);
+            let p1 = Vec2::new(f64::from(k + 1), 26.0);
+            sk_rect.add_line(p0, p1, None, None, None).unwrap();
+        }
+        let rect_ps = find_profiles(&sk_rect);
+        assert_eq!(rect_ps.len(), 1);
+        assert!((rect_ps[0].area - 100.0).abs() < 1e-9);
+
+        // Self-loop: circle cut at one point by a dangling chain.
+        let mut sk_loop = Sketch::new();
+        sk_loop.add_circle(Vec2::ZERO, 5.0, None, Some("c1")).unwrap();
+        sk_loop.add_line(Vec2::new(5.0, 0.0), Vec2::new(10.0, 0.0), None, None, None).unwrap();
+        sk_loop.add_line(Vec2::new(10.0, 0.0), Vec2::new(15.0, 2.0), None, None, None).unwrap();
+        let loop_ps = find_profiles(&sk_loop);
+        assert_eq!(loop_ps.len(), 1);
+        assert!((loop_ps[0].area - 25.0 * std::f64::consts::PI).abs() < 1e-6);
+        assert!(loop_ps[0].whole_curve_boundaries().is_some());
+
+        // Multi-edge: two semicircle arcs sharing endpoints + dangling tail.
+        let mut sk_multi = Sketch::new();
+        sk_multi.add_arc(Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0), [None, None, None], None).unwrap();
+        sk_multi.add_arc(Vec2::ZERO, Vec2::new(-1.0, 0.0), Vec2::new(1.0, 0.0), [None, None, None], None).unwrap();
+        sk_multi.add_line(Vec2::new(1.0, 0.0), Vec2::new(3.0, 0.0), None, None, None).unwrap();
+        sk_multi.add_line(Vec2::new(3.0, 0.0), Vec2::new(5.0, 1.0), None, None, None).unwrap();
+        let multi_ps = find_profiles(&sk_multi);
+        assert_eq!(multi_ps.len(), 1);
+        assert!((multi_ps[0].area - std::f64::consts::PI).abs() < 1e-6);
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_stress_text_counters_and_open_chain() {
+        // (A) 1,500 text-tagged rings/counters (750 outer circles + 750 inner counters in a 30x25 grid).
+        let mut sk_text = Sketch::new();
+        for row in 0..25_u32 {
+            let mut row_geom = Vec::with_capacity(60);
+            for col in 0..30_u32 {
+                let c = Vec2::new(f64::from(col) * 10.0, f64::from(row) * 10.0);
+                row_geom.push(crate::LinkGeom::Circle(c, 4.0));
+                row_geom.push(crate::LinkGeom::Circle(c, 2.0));
+            }
+            add_text_geom(&mut sk_text, &row_geom);
+        }
+        let text_profiles = find_profiles(&sk_text);
+        assert_eq!(text_profiles.len(), 1500);
+        let t_a = std::time::Instant::now();
+        let counters = text_counters(&sk_text, &text_profiles);
+        let elapsed_a_ms = t_a.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(counters.iter().filter(|&&c| c).count(), 750);
+
+        // (B) Closed rectangle + 2,000-segment open chain attached to a corner.
+        let mut sk_chain = Sketch::new();
+        rectangle(&mut sk_chain, 0.0, 0.0, 10.0, 10.0);
+        for k in 0..2000_u32 {
+            let p0 = Vec2::new(10.0 + f64::from(k), if k.is_multiple_of(2) { 0.0 } else { 1.0 });
+            let p1 = Vec2::new(10.0 + f64::from(k + 1), if (k + 1).is_multiple_of(2) { 0.0 } else { 1.0 });
+            sk_chain.add_line(p0, p1, None, None, None).unwrap();
+        }
+        let t_b = std::time::Instant::now();
+        let chain_profiles = find_profiles(&sk_chain);
+        let elapsed_b_ms = t_b.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(chain_profiles.len(), 1);
+        assert!((chain_profiles[0].area - 100.0).abs() < 1e-6);
+
+        println!(
+            "perf_stress_text_counters_and_open_chain: A(1500 text rings/counters)={elapsed_a_ms:.2} ms, B(rect + 2000-seg open chain)={elapsed_b_ms:.2} ms"
+        );
+    }
+
+    /// #28648: `without_repeated_loops` compares only loops whose boxes meet, with the same result.
+    mod repeated_loops_sweep {
+        use super::*;
+
+        /// The scan before #28648: every earlier loop of nearly equal area, nearest first. A kid
+        /// past `loops` has no loop.
+        fn old(kids: &[usize], loops: &[Loop2], areas: &[f64], calls: &mut usize) -> Vec<usize> {
+            let mut by_area = kids.to_vec();
+            by_area.sort_by(|&a, &b| areas[a].total_cmp(&areas[b]));
+            let mut dropped = HashSet::new();
+            for (n, &k) in by_area.iter().enumerate() {
+                let Some(lk) = loops.get(k) else { continue };
+                let size: f64 = lk.segs.iter().map(Seg2::length).sum();
+                let tol = 1e-7 * (1.0 + size);
+                for &j in by_area[..n].iter().rev().take_while(|&&j| (areas[k] - areas[j]).abs() <= tol * (1.0 + size)) {
+                    if dropped.contains(&j) {
+                        continue;
+                    }
+                    let Some(lj) = loops.get(j) else { continue };
+                    let one = |l: &Loop2| Region2 { outer: l.ccw(), holes: Vec::new() };
+                    *calls += 1;
+                    if same_region(&one(lk), &one(lj), tol) {
+                        dropped.insert(k.max(j));
+                        break;
+                    }
+                }
+            }
+            kids.iter().copied().filter(|k| !dropped.contains(k)).collect()
+        }
+
+        /// The kids kept now and the old scan's, with the `same_region` calls of each.
+        fn both(kids: &[usize], loops: &[Loop2], areas: &[f64]) -> ((Vec<usize>, usize), (Vec<usize>, usize)) {
+            REPEATED_LOOP_CHECKS.with(|c| c.set(0));
+            let got = without_repeated_loops(kids, |k| loops.get(k), |k| areas[k]);
+            let mut calls = 0;
+            let want = old(kids, loops, areas, &mut calls);
+            ((got, REPEATED_LOOP_CHECKS.with(std::cell::Cell::get)), (want, calls))
+        }
+
+        fn areas_of(loops: &[Loop2]) -> Vec<f64> {
+            loops.iter().map(|l| l.signed_area().abs()).collect()
+        }
+
+        /// A loop of each kind of segment, about 4 wide, its corner at `at`. The Bézier's unused
+        /// control points stay at the origin.
+        fn shape(kind: u64, at: Vec2) -> Loop2 {
+            let p = |x: f64, y: f64| at + Vec2::new(x, y);
+            let base = Seg2::Line { a: p(0.0, 0.0), b: p(4.0, 0.0) };
+            match kind {
+                0 => rect_loop(at.x, at.y, at.x + 4.0, at.y + 4.0),
+                1 => Loop2::circle(p(2.0, 2.0), 2.0),
+                2 => Loop2 { segs: vec![base, Seg2::Cubic { p0: p(4.0, 0.0), p1: p(5.0, 3.0), p2: p(-1.0, 3.0), p3: p(0.0, 0.0) }] },
+                3 => Loop2 { segs: vec![base, Seg2::Conic { a: p(4.0, 0.0), apex: p(2.0, 3.0), b: p(0.0, 0.0), w: 0.7 }] },
+                _ => {
+                    let mut c = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+                    c[..5].copy_from_slice(&[p(4.0, 0.0), p(5.0, 2.0), p(2.0, 4.0), p(-1.0, 2.0), p(0.0, 0.0)]);
+                    Loop2 { segs: vec![base, Seg2::Bezier { n: 4, p: c }] }
+                }
+            }
+        }
+
+        /// Random copies (fixed seed) of the five shapes on a 3 x 3 grid: the same, reversed or
+        /// started at another segment, moved by 0, 1/2, 1, just over 1 or 2 tolerances, in a
+        /// shuffled order with a kid that has no loop.
+        #[test]
+        fn random_copies_keep_the_same_kids_as_the_old_scan() {
+            let mut s = 28648u64;
+            let mut next = |m: u64| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 33) % m
+            };
+            let (mut kept, mut dropped) = (0, 0);
+            for _ in 0..200 {
+                let mut loops = Vec::new();
+                for _ in 0..2 + next(30) {
+                    let kind = next(5);
+                    let at = Vec2::new(10.0 * next(3) as f64, 10.0 * next(3) as f64);
+                    let tol = 1e-7 * (1.0 + shape(kind, at).segs.iter().map(Seg2::length).sum::<f64>());
+                    let by = [0.0, 0.5, 1.0, 1.0 + 1e-9, 2.0][next(5) as usize] * tol;
+                    let mut l = shape(kind, at + Vec2::new(by, 0.0));
+                    match next(3) {
+                        1 => l = l.reversed(),
+                        2 => l.segs.rotate_left(1),
+                        _ => {}
+                    }
+                    loops.push(l);
+                }
+                let mut areas = areas_of(&loops);
+                areas.push(areas[0]);
+                let mut kids: Vec<usize> = (0..areas.len()).collect();
+                for i in (1..kids.len()).rev() {
+                    kids.swap(i, next(i as u64 + 1) as usize);
+                }
+                let (got, want) = both(&kids, &loops, &areas);
+                assert_eq!(got.0, want.0, "{loops:?}");
+                assert!(got.1 <= want.1);
+                kept += got.0.len();
+                dropped += kids.len() - got.0.len();
+            }
+            assert!(kept > 0 && dropped > 0, "{kept} kept, {dropped} dropped");
+        }
+
+        /// Copies at exactly the tolerance, three copies, empty and zero-size loops, points not
+        /// finite or huge, a conic of negative weight, an arc of negative radius, areas not finite.
+        #[test]
+        fn edge_cases_keep_the_same_kids_as_the_old_scan() {
+            let sq = |x: f64| rect_loop(x, 0.0, x + 4.0, 4.0);
+            let tol = 1e-7 * 17.0;
+            let tri = |a: Vec2| Loop2::polygon(&[a, Vec2::X, Vec2::Y]);
+            let line = Seg2::Line { a: Vec2::ZERO, b: Vec2::X };
+            let conic = |w: f64| Loop2 { segs: vec![line, Seg2::Conic { a: Vec2::X, apex: Vec2::Y, b: Vec2::ZERO, w }] };
+            let arc = |r: f64| Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(5.0, 0.0), radius: r, start: 0.0, sweep: TAU }] };
+            let cases: Vec<(Vec<Loop2>, Option<Vec<f64>>)> = vec![
+                (vec![sq(0.0), sq(tol), sq(tol * (1.0 + 1e-9)), sq(2.0 * tol), sq(0.0), sq(0.0)], None),
+                (vec![Loop2::default(), Loop2::default(), sq(0.0), Loop2::default()], Some(vec![0.0; 4])),
+                (vec![Loop2::polygon(&[Vec2::ZERO; 3]), Loop2::polygon(&[Vec2::ZERO; 3]), sq(0.0)], None),
+                (vec![tri(Vec2::new(f64::NAN, 0.0)), tri(Vec2::new(f64::NAN, 0.0)), tri(Vec2::ZERO), tri(Vec2::ZERO)], Some(vec![0.5; 4])),
+                (vec![tri(Vec2::new(f64::INFINITY, 0.0)), tri(Vec2::ZERO), tri(Vec2::new(f64::INFINITY, 0.0))], Some(vec![0.5; 3])),
+                (vec![rect_loop(1e300, 0.0, 1.0000001e300, 1.0), rect_loop(1e300, 0.0, 1.0000001e300, 1.0), sq(0.0)], None),
+                (vec![rect_loop(1e300, 0.0, 1.0000001e300, 1.0), rect_loop(1e300, 0.0, 1.0000001e300, 1.0), sq(0.0)], Some(vec![16.0; 3])),
+                (vec![conic(-0.5), conic(-0.5), conic(0.5), conic(0.5)], Some(vec![0.25; 4])),
+                (vec![arc(-2.0), arc(2.0), arc(-2.0), arc(f64::NAN), arc(f64::NAN)], Some(vec![12.0; 5])),
+                (vec![sq(0.0), sq(0.0), sq(10.0), sq(0.0), sq(0.0)], Some(vec![f64::NAN, 16.0, f64::INFINITY, 16.0, -f64::NAN])),
+                (vec![sq(0.0), sq(0.0), sq(0.0)], Some(vec![f64::INFINITY, f64::INFINITY, 16.0])),
+            ];
+            for (loops, areas) in cases {
+                let mut areas = areas.unwrap_or_else(|| areas_of(&loops));
+                areas.push(areas[0]);
+                let kids: Vec<usize> = (0..areas.len()).collect();
+                let (got, want) = both(&kids, &loops, &areas);
+                assert_eq!(got.0, want.0, "{loops:?} {areas:?}");
+                let mut back = kids.clone();
+                back.reverse();
+                let (got, want) = both(&back, &loops, &areas);
+                assert_eq!(got.0, want.0, "{loops:?} {areas:?} reversed");
+            }
+        }
+
+        /// 900 equal circles on a 30 x 30 grid and three drawn again reversed: the old scan
+        /// compared every pair, now only each copy with its own circle is compared.
+        #[test]
+        fn a_grid_of_equal_holes_compares_only_the_copies() {
+            let at = |i: u32| Vec2::new(10.0 * f64::from(i % 30), 10.0 * f64::from(i / 30));
+            let mut loops: Vec<Loop2> = (0..900_u32).map(|i| Loop2::circle(at(i), 2.0)).collect();
+            for i in [0, 450, 899] {
+                loops.push(loops[i].reversed());
+            }
+            let areas = areas_of(&loops);
+            let kids: Vec<usize> = (0..loops.len()).collect();
+            let (got, want) = both(&kids, &loops, &areas);
+            assert_eq!(got.0, want.0);
+            assert_eq!(got.0, (0..900).collect::<Vec<_>>());
+            println!("without_repeated_loops, 903 equal circles: same_region calls {} before, {} after", want.1, got.1);
+            assert!(got.1 * 10_000 <= want.1, "{} calls, {} before", got.1, want.1);
+        }
+    }
+
+    /// #28650: the walk's courses, worked out once per half-edge.
+    pub(super) mod island_course {
+        use super::*;
+        use std::cell::Cell;
+
+        thread_local! {
+            /// Exact parts `island_loops` worked out for the courses of chords on this thread.
+            pub(crate) static SPLITS: Cell<usize> = const { Cell::new(0) };
+            /// Off: each course is worked out again wherever the walk asks for it, as before.
+            pub(crate) static MEMO: Cell<bool> = const { Cell::new(true) };
+        }
+
+        /// The uncached search of `sk` (its `Debug` text: every float to the bit) and the exact parts
+        /// it worked out, with the courses kept, or worked out at every ask as the old code did.
+        fn searched(sk: &Sketch, max_edges: usize, memo: bool) -> (String, usize) {
+            MEMO.with(|m| m.set(memo));
+            SPLITS.with(|n| n.set(0));
+            let found = search(sk, max_edges, true, false);
+            MEMO.with(|m| m.set(true));
+            (format!("{found:?}"), SPLITS.with(Cell::get))
+        }
+
+        fn fit(sk: &mut Sketch, at: &[Vec2], periodic: bool) {
+            let mut pts: Vec<usize> = at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+            if periodic {
+                pts.push(pts[0]);
+            }
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None).unwrap();
+        }
+
+        fn ring(n: usize, r: f64, wave: f64) -> Vec<Vec2> {
+            let at = |k: usize| k as f64 * TAU / n as f64;
+            (0..n).map(|k| Vec2::new(r * at(k).det_cos(), r * (1.0 + wave * (3.0 * at(k)).det_cos()) * at(k).det_sin())).collect()
+        }
+
+        /// The same profiles to the bit, with no more exact parts, on random sketches of fit splines,
+        /// a line and a circle crossing (fixed seed), a spline drawn twice, a spline through points of
+        /// a circle (slivers between the two), each also cut short by a small edge budget.
+        #[test]
+        fn island_courses_worked_out_once_give_the_same_profiles() {
+            let mut seed = 28_650_u64;
+            let mut rnd = move || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 11) as f64 / (1_u64 << 53) as f64 * 20.0
+            };
+            let mut sketches = Vec::new();
+            for i in 0..12_usize {
+                let mut sk = Sketch::new();
+                for s in 0..3_usize {
+                    let at: Vec<Vec2> = (0..5).map(|_| Vec2::new(rnd(), rnd())).collect();
+                    fit(&mut sk, &at, (i + s).is_multiple_of(3));
+                }
+                sk.add_line(Vec2::new(rnd(), rnd()), Vec2::new(rnd(), rnd()), None, None, None).unwrap();
+                sk.add_circle(Vec2::new(rnd(), rnd()), 2.0 + rnd() / 4.0, None, None).unwrap();
+                sketches.push(sk);
+            }
+            let mut twice = Sketch::new();
+            fit(&mut twice, &ring(8, 10.0, 0.0), true);
+            fit(&mut twice, &ring(8, 10.0, 0.0), true);
+            twice.add_line(Vec2::new(-12.0, 0.5), Vec2::new(12.0, 0.5), None, None, None).unwrap();
+            sketches.push(twice);
+            let mut on_circle = Sketch::new();
+            fit(&mut on_circle, &ring(8, 10.0, 0.0), true);
+            on_circle.add_circle(Vec2::ZERO, 10.0, None, None).unwrap();
+            sketches.push(on_circle);
+            let mut with_profiles = 0;
+            for sk in &sketches {
+                for max_edges in [MAX_EDGES, 40] {
+                    let (new, new_splits) = searched(sk, max_edges, true);
+                    let (old, old_splits) = searched(sk, max_edges, false);
+                    assert_eq!(new, old);
+                    assert!(new_splits <= old_splits, "new {new_splits}, old {old_splits}");
+                    with_profiles += usize::from(!new.contains("profiles: []"));
+                }
+            }
+            assert!(with_profiles > 10, "{with_profiles} searches found profiles");
+        }
+
+        /// A wavy ring of fit points sampled into chords, cut by a line: the walk asked for each
+        /// chord's course three times (taken, at its twin, turned past), now it is worked out once.
+        #[test]
+        fn island_courses_are_worked_out_once_per_half_edge() {
+            let mut sk = Sketch::new();
+            fit(&mut sk, &ring(12, 50.0, 0.2), true);
+            sk.add_line(Vec2::new(-60.0, 1.0), Vec2::new(60.0, 1.0), None, None, None).unwrap();
+            let (new, new_splits) = searched(&sk, MAX_EDGES, true);
+            let (old, old_splits) = searched(&sk, MAX_EDGES, false);
+            assert_eq!(new, old);
+            println!("island course splits: old {old_splits}, new {new_splits}");
+            assert!(new_splits > 100 && old_splits >= 3 * new_splits, "old {old_splits}, new {new_splits}");
+        }
+    }
+
+    /// #28649: a full island cache drops the islands used least recently, one by one, instead of
+    /// emptying itself. What it answers does not change, only how often it has the answer.
+    mod island_cache_eviction {
+        use super::*;
+        use crate::profiles::island_cache::{Cache, MAX_ENTRIES, MAX_WEIGHT, island_weight};
+        use std::collections::HashMap;
+
+        /// The cache before #28649, kept as the reference: emptied whole when an island does not fit.
+        #[derive(Default)]
+        struct Emptied {
+            map: HashMap<u128, Arc<Island>>,
+            weight: usize,
+        }
+
+        trait IslandCache {
+            fn now(&self) -> u64;
+            fn get(&mut self, key: u128) -> Option<Arc<Island>>;
+            fn put(&mut self, key: u128, island: &Arc<Island>, since: u64);
+        }
+
+        impl IslandCache for Emptied {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+                self.map.get(&key).cloned()
+            }
+            fn put(&mut self, key: u128, island: &Arc<Island>, _since: u64) {
+                let weight = island_weight(island);
+                if weight > MAX_WEIGHT {
+                    return;
+                }
+                if self.map.len() >= MAX_ENTRIES || self.weight.saturating_add(weight) > MAX_WEIGHT {
+                    self.map.clear();
+                    self.weight = 0;
+                }
+                if self.map.insert(key, Arc::clone(island)).is_none() {
+                    self.weight += weight;
+                }
+            }
+        }
+
+        impl IslandCache for Cache {
+            fn now(&self) -> u64 {
+                Cache::now(self)
+            }
+            fn get(&mut self, key: u128) -> Option<Arc<Island>> {
+                Cache::get(self, key)
+            }
+            fn put(&mut self, key: u128, island: &Arc<Island>, since: u64) {
+                Cache::put(self, key, island, since);
+            }
+        }
+
+        /// [`search`] through `cache`, counting the islands it computes.
+        fn search_through(sk: &Sketch, cache: &mut impl IslandCache, computed: &mut usize) -> Vec<Profile> {
+            let since = cache.now();
+            let found: Vec<Arc<Island>> = islands(sk, &searched_curves(sk))
+                .iter()
+                .map(|group| {
+                    let key = fingerprint(sk, group, MAX_EDGES);
+                    if let Some(hit) = cache.get(key) {
+                        return hit;
+                    }
+                    *computed += 1;
+                    let island = Arc::new(island_loops(sk, group, MAX_EDGES, Turns::ByCurves));
+                    cache.put(key, &island, since);
+                    island
+                })
+                .collect();
+            assemble(sk, &found)
+        }
+
+        /// Whether `cache` has `key`, checking that it answers `island`; puts it when not.
+        fn ask(cache: &mut impl IslandCache, key: u128, island: &Arc<Island>) -> bool {
+            let since = cache.now();
+            let hit = cache.get(key);
+            if let Some(hit) = &hit {
+                assert!(Arc::ptr_eq(hit, island), "key {key}");
+            } else {
+                cache.put(key, island, since);
+            }
+            hit.is_some()
+        }
+
+        /// An island of `weight` (even, 8 or more): one polygon of `weight / 2 - 1` corners.
+        fn island_of(weight: usize) -> Arc<Island> {
+            let corners: Vec<Vec2> = (0..weight / 2 - 1).map(|i| Vec2::new(i as f64, (i % 2) as f64)).collect();
+            let lp = IslandLoop::new(Loop2::polygon(&corners), Vec::new(), 0, None, (1, 0, 0));
+            Arc::new(Island { loops: vec![lp], incomplete: false, whole: true, loose: false })
+        }
+
+        /// A drag over circles of one weight: `held` stay put, `moved` follow the drag. They fit in
+        /// the cache with one frame's moved circles but not with two, so the old cache emptied
+        /// itself on most frames and computed every island again; now a frame computes the moved
+        /// ones only. Both give, on every frame, what a search without the cache finds. The
+        /// circles are far enough apart for each to be an island of its own: [`islands`] boxes a
+        /// circle small against the sketch by its point at angle 0 grown by twice its radius.
+        #[test]
+        fn a_full_island_cache_keeps_the_islands_a_drag_does_not_move() {
+            let mut sk = Sketch::new();
+            let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
+            add(&mut sk, 0);
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let moved = 10;
+            let held = MAX_WEIGHT / w - moved - 1;
+            for k in 1..held + moved {
+                add(&mut sk, k);
+            }
+            assert_eq!(islands(&sk, &searched_curves(&sk)).len(), held + moved);
+            let centres: Vec<usize> = sk.curves[held..]
+                .iter()
+                .map(|curve| match curve.kind {
+                    CurveKind::Circle { c, .. } => c,
+                    _ => panic!("a circle"),
+                })
+                .collect();
+            let (mut old, mut new, mut old_count, mut new_count) = (Emptied::default(), Cache::default(), 0, 0);
+            for frame in 0..20 {
+                for &p in &centres {
+                    sk.points[p].pos.y = 5.0 * f64::from(frame);
+                }
+                let fresh = search(&sk, MAX_EDGES, true, false).profiles;
+                assert_same(&search_through(&sk, &mut old, &mut old_count), &fresh);
+                assert_same(&search_through(&sk, &mut new, &mut new_count), &fresh);
+            }
+            assert_eq!(new_count, held + moved + 19 * moved);
+            assert!(old_count >= 5 * new_count, "{old_count} islands computed before, {new_count} now");
+        }
+
+        /// Random gets and puts (fixed seed): a hit is the island put under that key, and the
+        /// cache stays within both limits, its weight that of what it holds. There are more keys
+        /// than `MAX_ENTRIES`, and one in two hundred is heavy: each limit is reached in turn.
+        #[test]
+        fn the_island_cache_stays_within_its_limits_and_answers_what_was_put() {
+            let (light, heavy) = (island_of(8), island_of(10_000));
+            let (mut old, mut new, mut old_hits, mut new_hits) = (Emptied::default(), Cache::default(), 0, 0);
+            let (mut full_of_islands, mut full_of_weight) = (false, false);
+            let mut state = 28_649_u64;
+            for step in 0..20_000 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let key = u128::from(state % 6_000);
+                let island = if key % 200 == 0 { &heavy } else { &light };
+                old_hits += usize::from(ask(&mut old, key, island));
+                new_hits += usize::from(ask(&mut new, key, island));
+                if step % 64 == 63 {
+                    let (len, weight) = new.len_and_weight();
+                    assert!(len <= MAX_ENTRIES && weight <= MAX_WEIGHT, "{len} islands of weight {weight}");
+                    full_of_islands |= len == MAX_ENTRIES;
+                    full_of_weight |= weight > MAX_WEIGHT - 10_000;
+                }
+            }
+            assert!(full_of_islands && full_of_weight);
+            assert!(old_hits > 0 && new_hits > 0, "{old_hits} {new_hits}");
+        }
+
+        /// At the limits: an island heavier than the whole cache is not kept, one exactly as heavy
+        /// is and drops all others; putting a key again does not count it twice; past
+        /// `MAX_ENTRIES` the island used least recently goes, not the one found last.
+        #[test]
+        fn the_island_cache_at_its_limits() {
+            let light = island_of(8);
+            let mut cache = Cache::default();
+            cache.put(1, &light, cache.now());
+            cache.put(2, &island_of(MAX_WEIGHT + 2), cache.now());
+            assert!(cache.get(2).is_none());
+            cache.put(1, &light, cache.now());
+            assert_eq!(cache.len_and_weight(), (1, 8));
+            cache.put(3, &island_of(MAX_WEIGHT), cache.now());
+            assert_eq!(cache.len_and_weight(), (1, MAX_WEIGHT));
+            assert!(cache.get(1).is_none() && cache.get(3).is_some());
+
+            let mut cache = Cache::default();
+            for key in 0..MAX_ENTRIES as u128 {
+                cache.put(key, &light, cache.now());
+            }
+            assert!(cache.get(0).is_some());
+            cache.put(u128::MAX, &light, cache.now());
+            assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
+            assert!(cache.get(0).is_some() && cache.get(1).is_none() && cache.get(2).is_some());
+        }
+
+        /// What a search has found or put stays: an island that does not fit beside them, by
+        /// count or by weight, is not kept. The next search drops the least recent as before.
+        #[test]
+        fn the_island_cache_keeps_what_the_search_used() {
+            let light = island_of(8);
+            let mut cache = Cache::default();
+            let since = cache.now();
+            for key in 0..MAX_ENTRIES as u128 {
+                cache.put(key, &light, since);
+            }
+            cache.put(u128::MAX, &light, since);
+            assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
+            assert!(cache.get(u128::MAX).is_none() && cache.get(0).is_some());
+            let since = cache.now();
+            assert!(cache.get(2).is_some());
+            cache.put(u128::MAX, &light, since);
+            assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
+            assert!(cache.get(u128::MAX).is_some() && cache.get(1).is_none() && cache.get(2).is_some());
+
+            let mut cache = Cache::default();
+            cache.put(1, &light, cache.now());
+            let since = cache.now();
+            assert!(cache.get(1).is_some());
+            cache.put(3, &island_of(MAX_WEIGHT), since);
+            assert!(cache.get(3).is_none() && cache.get(1).is_some());
+            cache.put(3, &island_of(MAX_WEIGHT), cache.now());
+            assert!(cache.get(3).is_some() && cache.get(1).is_none());
+        }
+
+        /// A drag on a sketch with more islands than the cache holds. Every search asks for the
+        /// islands in the same order, so dropping the one used least recently dropped, island
+        /// after island, the very one the next frame would ask for first: no frame found any.
+        /// Now the islands a search has used stay, and a frame computes only the moved circle
+        /// and the circles that never fitted, with the profiles of a search without the cache.
+        #[test]
+        fn a_drag_over_more_islands_than_the_cache_holds_finds_the_first_ones() {
+            let mut sk = Sketch::new();
+            let add = |sk: &mut Sketch, k: usize| sk.add_circle(Vec2::new(5000.0 * k as f64, 0.0), 1000.0, None, None).unwrap();
+            add(&mut sk, 0);
+            let w = island_weight(&island_loops(&sk, &[0], MAX_EDGES, Turns::ByCurves));
+            let fit = (MAX_WEIGHT / w).min(MAX_ENTRIES);
+            let extra = 40;
+            for k in 1..fit + extra {
+                add(&mut sk, k);
+            }
+            assert_eq!(islands(&sk, &searched_curves(&sk)).len(), fit + extra);
+            let CurveKind::Circle { c: centre, .. } = sk.curves[0].kind else { panic!("a circle") };
+            let mut cache = Cache::default();
+            let mut computed = Vec::new();
+            for frame in 0..4_u32 {
+                sk.points[centre].pos.y = 5.0 * f64::from(frame);
+                let fresh = search(&sk, MAX_EDGES, true, false).profiles;
+                let mut count = 0;
+                assert_same(&search_through(&sk, &mut cache, &mut count), &fresh);
+                computed.push(count);
+            }
+            assert_eq!(computed, [fit + extra, extra + 1, extra + 1, extra + 1]);
+        }
+    }
+
+    fn assert_piece_loop_closed(pieces: &[ProfilePiece]) {
+        assert!(!pieces.is_empty());
+        for i in 0..pieces.len() {
+            let a = &pieces[i];
+            let b = &pieces[(i + 1) % pieces.len()];
+            assert!(a.end.dist(b.start) < 1e-4, "gap between {} ({:?}) and {} ({:?})", a.curve, a.end, b.curve, b.start);
+        }
+    }
+
+    /// The pieces of a spline that crosses itself (#41751): each region's pieces join end to end, their
+    /// parameters give their ends back on the curve, and the regions cover the curve once. A loop that
+    /// closes narrowly is two segments of its region (`halved_where_narrow`) and still one piece.
+    #[test]
+    fn profile_pieces_cover_a_spline_that_crosses_itself_once() {
+        let k = 40.0 / 2.5_f64.to_radians().det_tan();
+        let narrow = {
+            let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
+            let (inner, top) = (end - 2.2 / 3.0 * 40.0 * (3.0 * 1.21 - 1.0), edge + 2.2 / 3.0 * k * 2.2);
+            vec![(-end, edge), (-inner, top), (inner, top), (end, edge)]
+        };
+        for (name, points, loop_segs) in [("wide", vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)], 1), ("5 degrees", narrow, 2)] {
+            for turned in [false, true] {
+                let mut points = points.clone();
+                if turned {
+                    points.reverse();
+                }
+                let sk = with_double_points(std::slice::from_ref(&points), &[vec![points[3], points[0]]]);
+                let spline = sk.exact_segs(0).unwrap()[0];
+                let profiles = find_profiles(&sk);
+                assert_eq!(profiles.len(), 2, "{name}, turned: {turned}");
+                let (mut covered, mut of_loop) = (Vec::new(), Vec::new());
+                for p in &profiles {
+                    assert_eq!(p.outer_seg_sources.len(), p.region.outer.segs.len());
+                    let pieces = p.outer_pieces(&sk).unwrap();
+                    assert_piece_loop_closed(&pieces);
+                    for piece in pieces.iter().filter(|piece| piece.curve == sk.curves[0].id) {
+                        for (end, t) in [(piece.start, piece.params[0]), (piece.end, piece.params[1])] {
+                            assert!(spline.point_at(t).dist(end) < 1e-4, "{name}, turned: {turned}: {piece:?}");
+                        }
+                        covered.push([piece.params[0].min(piece.params[1]), piece.params[0].max(piece.params[1])]);
+                    }
+                    if let [only] = &pieces[..] {
+                        assert!(only.start.dist(only.end) < 1e-6, "{only:?}");
+                        of_loop.push(p.region.outer.segs.len());
+                    }
+                }
+                assert_eq!(of_loop, [loop_segs], "{name}, turned: {turned}");
+                covered.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                assert_eq!(covered.len(), 3, "before, round and after the loop: {covered:?}");
+                assert!(covered[0][0].abs() < 1e-9 && (covered[2][1] - 1.0).abs() < 1e-9, "{covered:?}");
+                assert!(covered.windows(2).all(|w| (w[0][1] - w[1][0]).abs() < 1e-6), "{covered:?}");
+            }
+        }
+    }
+
+    /// A side drawn twice, a hair apart, is walked by its pieces and its corners are settled in
+    /// all loops together ([`Turns::ByPieces`], #38165): each segment still has its source, and
+    /// the parameters of each piece give its ends back on its curve.
+    #[test]
+    fn profile_pieces_keep_their_curves_where_regions_go_by_pieces() {
+        let sk = box_under(&[
+            vec![
+                [(5.0, 11.0), (8.364, 18.153), (12.428, 23.16), (16.752, 25.329)],
+                [(16.752, 25.329), (22.74, 28.306), (29.21, 25.854), (35.0, 16.0)],
+            ],
+            vec![
+                [(5.0, 11.0), (9.87, 21.359), (16.243, 27.284), (22.743, 26.445)],
+                [(22.743, 26.445), (26.887, 25.916), (31.104, 22.626), (35.0, 16.0)],
+            ],
+        ]);
+        let profiles = find_profiles(&sk);
+        assert!(profiles.len() > 1, "the area and the strips between the two sides: {}", profiles.len());
+        let mut splines = 0;
+        for p in &profiles {
+            assert_eq!(p.outer_seg_sources.len(), p.region.outer.segs.len());
+            let pieces = p.outer_pieces(&sk).unwrap();
+            assert_piece_loop_closed(&pieces);
+            for piece in &pieces {
+                let ci = sk.curves.iter().position(|c| c.id == piece.curve).unwrap();
+                let Some(exact) = sk.exact_segs(ci) else { continue };
+                assert_eq!(exact.len(), 1, "one cubic");
+                splines += 1;
+                for (end, t) in [(piece.start, piece.params[0]), (piece.end, piece.params[1])] {
+                    let on = exact[0].point_at(t);
+                    assert!(on.dist(end) < 2e-3, "{piece:?}: {on:?} at {t}");
+                }
+            }
+        }
+        assert!(splines >= 4, "{splines}");
+    }
+
+    #[test]
+    fn profile_pieces_cover_overlapping_rectangles_and_reversed_edges() {
+        let mut sk = Sketch::new();
+        let rect = |sk: &mut Sketch, x0: f64, y0: f64, x1: f64, y1: f64, pfx: &str| {
+            let a = sk.add_point(Vec2::new(x0, y0), None).unwrap();
+            let b = sk.add_point(Vec2::new(x1, y0), None).unwrap();
+            let c = sk.add_point(Vec2::new(x1, y1), None).unwrap();
+            let d = sk.add_point(Vec2::new(x0, y1), None).unwrap();
+            [
+                sk.add_curve(CurveKind::Line { a, b }, Some(&format!("{pfx}1"))).unwrap(),
+                sk.add_curve(CurveKind::Line { a: b, b: c }, Some(&format!("{pfx}2"))).unwrap(),
+                sk.add_curve(CurveKind::Line { a: c, b: d }, Some(&format!("{pfx}3"))).unwrap(),
+                sk.add_curve(CurveKind::Line { a: d, b: a }, Some(&format!("{pfx}4"))).unwrap(),
+            ]
+        };
+        rect(&mut sk, 0.0, 0.0, 40.0, 20.0, "a");
+        rect(&mut sk, 20.0, 10.0, 60.0, 30.0, "b");
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 3);
+        let p0 = profiles.iter().find(|p| (p.area - 600.0).abs() < 1e-6 && p.centroid.x < 30.0).unwrap();
+        let p2 = profiles.iter().find(|p| (p.area - 200.0).abs() < 1e-6).unwrap();
+        let outer0 = p0.outer_pieces(&sk).unwrap();
+        let outer2 = p2.outer_pieces(&sk).unwrap();
+        assert_eq!(outer0.len(), 6);
+        assert_eq!(outer2.len(), 4);
+        assert_piece_loop_closed(&outer0);
+        assert_piece_loop_closed(&outer2);
+        let a2_in_0 = outer0.iter().find(|pc| pc.curve == "a2").unwrap();
+        assert!(a2_in_0.start.dist(Vec2::new(40.0, 0.0)) < 1e-6);
+        assert!(a2_in_0.end.dist(Vec2::new(40.0, 10.0)) < 1e-6);
+        assert!((a2_in_0.params[0] - 0.0).abs() < 1e-6 && (a2_in_0.params[1] - 0.5).abs() < 1e-6);
+        let b1_in_0 = outer0.iter().find(|pc| pc.curve == "b1").unwrap();
+        assert!(b1_in_0.start.dist(Vec2::new(40.0, 10.0)) < 1e-6);
+        assert!(b1_in_0.end.dist(Vec2::new(20.0, 10.0)) < 1e-6);
+        assert!((b1_in_0.params[0] - 0.5).abs() < 1e-6 && (b1_in_0.params[1] - 0.0).abs() < 1e-6);
+        let a2_in_2 = outer2.iter().find(|pc| pc.curve == "a2").unwrap();
+        assert!(a2_in_2.start.dist(Vec2::new(40.0, 10.0)) < 1e-6);
+        assert!(a2_in_2.end.dist(Vec2::new(40.0, 20.0)) < 1e-6);
+        assert!((a2_in_2.params[0] - 0.5).abs() < 1e-6 && (a2_in_2.params[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn profile_pieces_cover_circle_ellipse_holes_and_cut_seam() {
+        let mut sk = Sketch::new();
+        let a = sk.add_point(Vec2::new(-50.0, -50.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(50.0, -50.0), None).unwrap();
+        let c = sk.add_point(Vec2::new(50.0, 50.0), None).unwrap();
+        let d = sk.add_point(Vec2::new(-50.0, 50.0), None).unwrap();
+        sk.add_curve(CurveKind::Line { a, b }, Some("r1")).unwrap();
+        sk.add_curve(CurveKind::Line { a: b, b: c }, Some("r2")).unwrap();
+        sk.add_curve(CurveKind::Line { a: c, b: d }, Some("r3")).unwrap();
+        sk.add_curve(CurveKind::Line { a: d, b: a }, Some("r4")).unwrap();
+        sk.add_circle(Vec2::new(-20.0, 0.0), 10.0, None, Some("circ")).unwrap();
+        let ec = sk.add_point(Vec2::new(20.0, 0.0), None).unwrap();
+        let em = sk.add_point(Vec2::new(32.0, 0.0), None).unwrap();
+        sk.add_curve(CurveKind::Ellipse { c: ec, m: em, r: 6.0 }, Some("ell")).unwrap();
+        let profiles = find_profiles(&sk);
+        let plate = profiles.iter().find(|p| p.hole_curves.len() == 2).unwrap();
+        let holes = plate.hole_pieces(&sk).unwrap();
+        assert_eq!(holes.len(), 2);
+        for hole in &holes {
+            assert_eq!(hole.len(), 1, "whole circle/ellipse hole merges into one piece: {hole:?}");
+            assert_piece_loop_closed(hole);
+            assert!((hole[0].params[0] - 1.0).abs() < 1e-6 && hole[0].params[1].abs() < 1e-6, "CW hole: {:?}", hole[0]);
+        }
+
+        // Circle cut across angle 0 (seam) by vertical line x = 0.
+        let mut sk2 = Sketch::new();
+        sk2.add_circle(Vec2::new(0.0, 0.0), 10.0, None, Some("c0")).unwrap();
+        let top = sk2.add_point(Vec2::new(0.0, 15.0), None).unwrap();
+        let bot = sk2.add_point(Vec2::new(0.0, -15.0), None).unwrap();
+        sk2.add_curve(CurveKind::Line { a: bot, b: top }, Some("cut")).unwrap();
+        let ps = find_profiles(&sk2);
+        assert_eq!(ps.len(), 2);
+        let right = ps.iter().find(|p| p.centroid.x > 0.0).unwrap();
+        let right_pieces = right.outer_pieces(&sk2).unwrap();
+        assert_piece_loop_closed(&right_pieces);
+        let arc_piece = right_pieces.iter().find(|pc| pc.curve == "c0").unwrap();
+        assert!((arc_piece.params[0] - 0.75).abs() < 1e-6 && (arc_piece.params[1] - 1.25).abs() < 1e-6, "{arc_piece:?}");
+
+        // Deserialized profile (skipped seg sources) distinguishes unavailable provenance from empty.
+        let copy: Profile = serde_json::from_str(&serde_json::to_string(plate).unwrap()).unwrap();
+        assert!(copy.outer_pieces(&sk).is_none());
+        assert!(copy.hole_pieces(&sk).is_none());
+    }
+
+    #[test]
+    fn profile_pieces_cover_cut_spline_and_cut_arc() {
+        let mut sk = Sketch::new();
+        let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let p1 = sk.add_point(Vec2::new(10.0, 12.0), None).unwrap();
+        let p2 = sk.add_point(Vec2::new(20.0, 12.0), None).unwrap();
+        let p3 = sk.add_point(Vec2::new(30.0, 0.0), None).unwrap();
+        sk.add_curve(
+            CurveKind::Spline { pts: vec![p0, p1, p2, p3], control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() },
+            Some("sp"),
+        )
+        .unwrap();
+        let la = sk.add_point(Vec2::new(0.0, 4.0), None).unwrap();
+        let lb = sk.add_point(Vec2::new(30.0, 4.0), None).unwrap();
+        sk.add_curve(CurveKind::Line { a: la, b: lb }, Some("h")).unwrap();
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 1);
+        let pieces = ps[0].outer_pieces(&sk).unwrap();
+        assert_eq!(pieces.len(), 2);
+        assert_piece_loop_closed(&pieces);
+        let sp = pieces.iter().find(|pc| pc.curve == "sp").unwrap();
+        // The profile above y = 4 walks the spline right-to-left (CCW), so parameters decrease.
+        assert!(sp.params[0] > sp.params[1] && sp.params[0] < 0.95 && sp.params[1] > 0.05, "{sp:?}");
+        assert!((sp.start.y - 4.0).abs() < 1e-4 && (sp.end.y - 4.0).abs() < 1e-4, "{sp:?}");
+
+        let mut sk_arc = Sketch::new();
+        let ac = sk_arc.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let aa = sk_arc.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let ab = sk_arc.add_point(Vec2::new(-10.0, 0.0), None).unwrap();
+        sk_arc.add_curve(CurveKind::Arc { c: ac, a: aa, b: ab }, Some("arc")).unwrap();
+        let xa = sk_arc.add_point(Vec2::new(-12.0, 5.0), None).unwrap();
+        let xb = sk_arc.add_point(Vec2::new(12.0, 5.0), None).unwrap();
+        sk_arc.add_curve(CurveKind::Line { a: xa, b: xb }, Some("chord")).unwrap();
+        let aps = find_profiles(&sk_arc);
+        assert_eq!(aps.len(), 1);
+        let apieces = aps[0].outer_pieces(&sk_arc).unwrap();
+        assert_eq!(apieces.len(), 2);
+        assert_piece_loop_closed(&apieces);
+        let arc_pc = apieces.iter().find(|pc| pc.curve == "arc").unwrap();
+        // asin(5/10) = 30° = 1/6 of a 180° arc.
+        assert!((arc_pc.params[0] - 1.0 / 6.0).abs() < 1e-6, "{arc_pc:?}");
+        assert!((arc_pc.params[1] - 5.0 / 6.0).abs() < 1e-6, "{arc_pc:?}");
+
+        // Closed, non-periodic rational cubic (polyline fallback) preserves [0, 1] across the seam.
+        let mut sk_rat = Sketch::new();
+        let rp0 = sk_rat.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let rp1 = sk_rat.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let rp2 = sk_rat.add_point(Vec2::new(0.0, 10.0), None).unwrap();
+        let rp3 = sk_rat.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let nurbs = crate::Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 3.0, 1.0] };
+        sk_rat
+            .add_curve(
+                CurveKind::Spline {
+                    pts: vec![rp0, rp1, rp2, rp3],
+                    control: true,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: Some(nurbs),
+                    handles: Vec::new(),
+                },
+                Some("rat"),
+            )
+            .unwrap();
+        let rps = find_profiles(&sk_rat);
+        assert_eq!(rps.len(), 1);
+        let rpieces = rps[0].outer_pieces(&sk_rat).unwrap();
+        assert_eq!(rpieces.len(), 1, "closed rational cubic merges cleanly without seam reversal: {rpieces:?}");
+        assert_piece_loop_closed(&rpieces);
+        assert!((rpieces[0].params[0] - 0.0).abs() < 1e-6 && (rpieces[0].params[1] - 1.0).abs() < 1e-6, "{rpieces:?}");
+
+        // Cutting that closed non-periodic rational cubic across its seam merges into one piece.
+        let ca = sk_rat.add_point(Vec2::new(0.0, 1.0), None).unwrap();
+        let cb = sk_rat.add_point(Vec2::new(1.0, 0.0), None).unwrap();
+        sk_rat.add_curve(CurveKind::Line { a: ca, b: cb }, Some("seam_cut")).unwrap();
+        let cut_rps = find_profiles(&sk_rat);
+        let corner = cut_rps.iter().find(|p| p.centroid.x < 1.0 && p.centroid.y < 1.0).unwrap();
+        let corner_pcs = corner.outer_pieces(&sk_rat).unwrap();
+        assert_eq!(corner_pcs.len(), 2, "seam-crossing spline stays merged: {corner_pcs:?}");
+        assert_piece_loop_closed(&corner_pcs);
+        let seam_pc = corner_pcs.iter().find(|pc| pc.curve == "rat").unwrap();
+        assert!(seam_pc.params[0] < 1.0 && seam_pc.params[1] > 1.0, "{seam_pc:?}");
+
+        // Straight conic cut uses the conic's parameter, not linear chord fraction.
+        let mut sk_con = Sketch::new();
+        let pa = sk_con.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+        let pb = sk_con.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let apex = sk_con.add_point(Vec2::new(2.0, 0.0), None).unwrap();
+        let pc = sk_con.add_point(Vec2::new(10.0, 5.0), None).unwrap();
+        let pd = sk_con.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+        sk_con.add_curve(CurveKind::Conic { a: pa, b: pb, apex, rho: 0.5 }, Some("con")).unwrap();
+        sk_con.add_curve(CurveKind::Line { a: pb, b: pc }, Some("r")).unwrap();
+        sk_con.add_curve(CurveKind::Line { a: pc, b: pd }, Some("t")).unwrap();
+        sk_con.add_curve(CurveKind::Line { a: pd, b: pa }, Some("l")).unwrap();
+        let xa = sk_con.add_point(Vec2::new(3.5, -1.0), None).unwrap();
+        let xb = sk_con.add_point(Vec2::new(3.5, 6.0), None).unwrap();
+        sk_con.add_curve(CurveKind::Line { a: xa, b: xb }, Some("div")).unwrap();
+        let cps = find_profiles(&sk_con);
+        assert_eq!(cps.len(), 2);
+        let left_con = cps.iter().find(|p| p.centroid.x < 3.5).unwrap();
+        let con_pc = left_con.outer_pieces(&sk_con).unwrap().into_iter().find(|pc| pc.curve == "con").unwrap();
+        assert!((con_pc.params[0] - 0.0).abs() < 1e-6 && (con_pc.params[1] - 0.5).abs() < 1e-4, "{con_pc:?}");
+
+        // Moving a straight conic's endpoint in Run::set_end / Run::set_start recomputes from the conic.
+        let conic = Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(2.0, 0.0), b: Vec2::new(10.0, 0.0), w: 1.0 };
+        let mut conics = std::collections::HashMap::new();
+        conics.insert(0, conic);
+        let mk_run = |a: Vec2, b: Vec2, range: [f64; 2]| {
+            Run::Plain(vec![(
+                Seg2::Line { a, b },
+                LoopSegSource { curve: 0, id: "con".into(), span: Some(LoopParamSpan::Range(range)), closed: false },
+            )])
+        };
+        let mut end_run = mk_run(Vec2::new(0.0, 0.0), Vec2::new(3.495, 0.0), [0.0, conic.closest_param(Vec2::new(3.495, 0.0))]);
+        end_run.set_end(Vec2::new(3.5, 0.0), 0.0, &conics);
+        let mut out_s = Vec::new();
+        let mut out_src = Vec::new();
+        end_run.push_into(false, &mut out_s, &mut out_src);
+        assert_eq!(
+            out_src[0]
+                .span
+                .map(|s| match s {
+                    LoopParamSpan::Range(r) => r,
+                    _ => [f64::NAN; 2],
+                })
+                .map(|r| (r[1] - 0.5).abs() < 1e-6),
+            Some(true)
+        );
+        let mut start_run = mk_run(Vec2::new(3.495, 0.0), Vec2::new(10.0, 0.0), [conic.closest_param(Vec2::new(3.495, 0.0)), 1.0]);
+        start_run.set_start(Vec2::new(3.5, 0.0), 0.0, &conics);
+        out_s.clear();
+        out_src.clear();
+        start_run.push_into(false, &mut out_s, &mut out_src);
+        assert_eq!(
+            out_src[0]
+                .span
+                .map(|s| match s {
+                    LoopParamSpan::Range(r) => r,
+                    _ => [f64::NAN; 2],
+                })
+                .map(|r| (r[0] - 0.5).abs() < 1e-6),
+            Some(true)
+        );
+    }
+
+    /// A profile closed by a centerline counts: the centerline is the missing side of the
+    /// loop, as the axis of a revolve half-section (a sapata drawn from the origin, up the
+    /// axis, over, down and back along the bottom, closes on the axis).
+    #[test]
+    fn a_profile_closed_by_a_centerline_counts() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(22.5, 0.0), None, None, Some("l1")).unwrap();
+        sk.add_line(Vec2::new(22.5, 0.0), Vec2::new(22.5, 8.0), None, None, Some("l2")).unwrap();
+        sk.add_line(Vec2::new(22.5, 8.0), Vec2::new(0.0, 8.0), None, None, Some("l3")).unwrap();
+        let axis = sk.add_line(Vec2::new(0.0, 8.0), Vec2::new(0.0, 0.0), None, None, Some("l9")).unwrap();
+        sk.curves[axis].centerline = true;
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "the centerline closes the loop");
+        assert!(profiles[0].outer_curves.contains(&"l9".to_string()), "the centerline bounds the profile");
+        assert!((profiles[0].area - 180.0).abs() < 1e-6, "area {}", profiles[0].area);
+    }
+
+    /// The same loop closed by a construction line counts too.
+    #[test]
+    fn a_profile_closed_by_a_construction_line_counts() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, Some("l1")).unwrap();
+        sk.add_line(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), None, None, Some("l2")).unwrap();
+        sk.add_line(Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0), None, None, Some("l3")).unwrap();
+        let closing = sk.add_line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0), None, None, Some("l4")).unwrap();
+        sk.curves[closing].construction = true;
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "the construction line closes the loop");
+        assert!(profiles[0].outer_curves.contains(&"l4".to_string()), "the construction line bounds the profile");
+        assert!((profiles[0].area - 100.0).abs() < 1e-6, "area {}", profiles[0].area);
+    }
+
+    /// A centerline crossing an open sketch creates no profile by itself: only a
+    /// centerline whose two ends both touch real curve ends can close a loop.
+    #[test]
+    fn a_centerline_crossing_an_open_sketch_creates_no_profile() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, Some("l1")).unwrap();
+        let axis = sk.add_line(Vec2::new(5.0, -10.0), Vec2::new(5.0, 10.0), None, None, Some("l9")).unwrap();
+        sk.curves[axis].centerline = true;
+        assert!(find_profiles(&sk).is_empty(), "a crossing centerline closes nothing");
+    }
+
+    /// A helper construction line between two corners must not become a side: in this
+    /// stepped shaft (the review's saved-revolve case) only the centerline joins the
+    /// two loose ends, so the profile is the shaft section, area 200, and the helper
+    /// triangle outside the step is not a profile.
+    #[test]
+    fn a_helper_line_between_corners_does_not_reshape_the_profile() {
+        let mut sk = Sketch::new();
+        let pts = [(0.0, 0.0), (20.0, 0.0), (20.0, 5.0), (10.0, 5.0), (10.0, 15.0), (0.0, 15.0)];
+        for w in pts.windows(2) {
+            sk.add_line(Vec2::new(w[0].0, w[0].1), Vec2::new(w[1].0, w[1].1), None, None, None).unwrap();
+        }
+        let axis = sk.add_line(Vec2::new(0.0, 15.0), Vec2::new(0.0, 0.0), None, None, Some("axis")).unwrap();
+        sk.curves[axis].centerline = true;
+        let helper = sk.add_line(Vec2::new(20.0, 5.0), Vec2::new(10.0, 15.0), None, None, Some("helper")).unwrap();
+        sk.curves[helper].construction = true;
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "only the shaft section");
+        assert!(profiles[0].outer_curves.contains(&"axis".to_string()), "the centerline closes it");
+        assert!(!profiles[0].outer_curves.contains(&"helper".to_string()), "the helper is no side");
+        assert!((profiles[0].area - 200.0).abs() < 1e-6, "area {}", profiles[0].area);
+    }
+
+    /// A long open run of lines (a staircase of 1 mm steps) has no profile, also with helper
+    /// lines between its corners, and one centerline joining its two ends closes it.
+    #[test]
+    fn a_long_open_run_closes_on_its_centerline_only() {
+        const STEPS: u32 = 1000;
+        let mut sk = Sketch::new();
+        let (mut at, mut area) = (Vec2::ZERO, 0.0);
+        for k in 0..STEPS {
+            for d in [Vec2::X, Vec2::Y] {
+                sk.add_line(at, at + d, None, None, None).unwrap();
+                at += d;
+            }
+            // Between heights k and k + 1 the run stands at x = k + 1.
+            area += f64::from(k) + 1.0;
+        }
+        sk.add_line(at, Vec2::new(0.0, at.y), None, None, None).unwrap();
+        assert!(find_profiles(&sk).is_empty(), "an open run");
+        for k in (0..STEPS - 2).step_by(100).map(f64::from) {
+            let helper = sk.add_line(Vec2::new(k + 1.0, k + 1.0), Vec2::new(k + 2.0, k + 2.0), None, None, None).unwrap();
+            sk.curves[helper].construction = true;
+        }
+        assert!(find_profiles(&sk).is_empty(), "helper lines between corners close nothing");
+        let axis = sk.add_line(Vec2::new(0.0, at.y), Vec2::ZERO, None, None, Some("axis")).unwrap();
+        sk.curves[axis].centerline = true;
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "the centerline closes the run");
+        assert_eq!(profiles[0].outer_curves.len(), 2 * STEPS as usize + 2, "every step and the centerline, no helper");
+        assert!((profiles[0].area - area).abs() < 1e-6, "area {} vs {area}", profiles[0].area);
+    }
+
+    /// A construction diagonal across a rectangle closed by a centerline does not cut
+    /// it in two: its far end is a corner, not a loose end.
+    #[test]
+    fn a_construction_diagonal_does_not_cut_a_rectangle() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), None, None, Some("l1")).unwrap();
+        sk.add_line(Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), None, None, Some("l2")).unwrap();
+        sk.add_line(Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0), None, None, Some("l3")).unwrap();
+        let axis = sk.add_line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0), None, None, Some("axis")).unwrap();
+        sk.curves[axis].centerline = true;
+        let diagonal = sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(20.0, 10.0), None, None, Some("diag")).unwrap();
+        sk.curves[diagonal].construction = true;
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "the whole rectangle, not half of it");
+        assert!((profiles[0].area - 200.0).abs() < 1e-6, "area {}", profiles[0].area);
+    }
+
+    /// A projected (linked) edge does not close a drawn outline: `find_drawn_profiles`
+    /// marks linked curves as construction to leave them out, and the closing-line
+    /// retry must not take them back in.
+    #[test]
+    fn a_projected_edge_does_not_close_a_drawn_outline() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, Some("l1")).unwrap();
+        sk.add_line(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), None, None, Some("l2")).unwrap();
+        sk.add_line(Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0), None, None, Some("l3")).unwrap();
+        let projected = sk.add_line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0), None, None, Some("proj")).unwrap();
+        sk.curves[projected].construction = true;
+        sk.curves[projected].link = Some("projected".to_string());
+        assert!(find_drawn_profiles(&sk).is_empty(), "a projected edge closes nothing");
     }
 }

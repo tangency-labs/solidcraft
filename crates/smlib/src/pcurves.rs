@@ -88,7 +88,7 @@ fn trims(face: &TrimFace<'_>, sampled: bool) -> Result<Vec<Vec<Curve2>>, String>
             // How far each end may move: within its vertex's tolerance where the caller covers the
             // gap ([`TrimFace::vertex_tolerances`]), else within the edge's.
             let reach = ours.vertices.map(|v| face.vertex_tolerances.get(v as usize).copied().unwrap_or(0.0));
-            pcs.push(on_our_interval(pc, ours, edge.interval, tolerance, reach)?);
+            pcs.push(on_our_interval(pc.into_inner(), ours, edge.interval, tolerance, reach)?);
         }
         result.push(pcs);
     }
@@ -173,7 +173,7 @@ pub(crate) fn on_our_interval(
     if a == c && b == d {
         return Ok(pc);
     }
-    let curve = solidcraft_geom::brep::eval::CurveEval::new(ours.nurbs.unwrap_or(ours.curve)).map_err(|e| e.to_string())?;
+    let curve = solidcore_ops::eval_curve::ExactCurve::read(ours.nurbs.unwrap_or(ours.curve)).map_err(|e| e.to_string())?;
     let at = |t: f64| curve.point(t).ok_or_else(|| format!("the edge's curve has no point at {t}"));
     let moved = [at(a)?.dist(at(c)?), at(b)?.dist(at(d)?)];
     let within = moved.iter().zip(reach).all(|(m, r)| *m <= tolerance.max(r));
@@ -206,7 +206,7 @@ fn sheet(face: &TrimFace<'_>) -> Result<(b::Brep, HashSet<(u32, u32, u32)>), Str
         .iter()
         .map(|e| b::Edge {
             curve: e.curve.clone(),
-            nurbs: e.nurbs.cloned(),
+            nurbs: e.nurbs.cloned().map(Into::into),
             interval: e.interval,
             vertices: e.vertices,
             tolerance: e.tolerance,
@@ -230,7 +230,7 @@ fn sheet(face: &TrimFace<'_>) -> Result<(b::Brep, HashSet<(u32, u32, u32)>), Str
                     Curve2::Spline { knots: vec![edge.interval[0], edge.interval[0], edge.interval[1], edge.interval[1]], points: vec![[0.0; 2]; 2] }
                 }
             };
-            uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve });
+            uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve: pcurve.into() });
         }
         loops.push(Loop::Edges { edges: uses });
     }
@@ -240,7 +240,7 @@ fn sheet(face: &TrimFace<'_>) -> Result<(b::Brep, HashSet<(u32, u32, u32)>), Str
         tolerance: face.tolerance,
         regions: vec![Region { shells: vec![0], void: false }],
         shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
-        faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned(), domain: face.domain, loops }],
+        faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned().map(Into::into), domain: face.domain, loops }],
         edges,
         vertices,
     };

@@ -1,0 +1,29 @@
+{
+  "en": {
+    "pattern.components_placed_once": "These placements are placed once and are not kept in the timeline. Only placements outside any subassembly, or all inside the first placement of one subassembly, none made by another pattern, give a pattern you can edit later. While a moved or turned component is active, picked placements other than a component's first are always placed once."
+  },
+  "de": {
+    "pattern.components_placed_once": "Diese Platzierungen werden einmal gesetzt und nicht im Verlauf behalten. Nur Platzierungen außerhalb jeder Unterbaugruppe oder alle in der ersten Platzierung einer Unterbaugruppe, die kein anderes Muster erzeugt hat, ergeben ein Muster, das Sie später bearbeiten können. Solange eine verschobene oder gedrehte Komponente aktiv ist, werden andere gewählte Platzierungen als die erste einer Komponente immer einmal gesetzt."
+  },
+  "ko": {
+    "pattern.components_placed_once": "이 배치는 한 번만 배치되며 타임라인에 유지되지 않습니다. 하위 어셈블리 밖에 있거나 모두 한 하위 어셈블리의 첫 번째 배치 안에 있고, 다른 패턴이 만들지 않은 배치만 나중에 편집할 수 있는 패턴이 됩니다. 이동되거나 회전된 구성 요소가 활성 상태이면, 구성 요소의 첫 번째 배치가 아닌 선택한 배치는 항상 한 번만 배치됩니다."
+  },
+  "ar": {
+    "pattern.components_placed_once": "توضع هذه المواضع مرة واحدة ولا تُحفظ في الخط الزمني. وحدها المواضع الواقعة خارج أي تجميع فرعي، أو الواقعة كلها داخل الموضع الأول لتجميع فرعي واحد، والتي لم ينشئها نمط آخر، تعطي نمطًا يمكنك تعديله لاحقًا. ما دام مكوّن منقول أو مُدار نشطًا، توضع المواضع المختارة غير الموضع الأول للمكوّن مرة واحدة دائمًا."
+  },
+  "he": {
+    "pattern.components_placed_once": "ההצבות האלה מוצבות פעם אחת ואינן נשמרות בציר הזמן. רק הצבות מחוץ לכל תת-הרכבה, או שכולן בתוך ההצבה הראשונה של תת-הרכבה אחת, שלא נוצרו על ידי תבנית אחרת, יוצרות תבנית שאפשר לערוך מאוחר יותר. כל עוד רכיב שהוזז או סובב פעיל, הצבות שנבחרו שאינן ההצבה הראשונה של רכיב מוצבות תמיד פעם אחת."
+  },
+  "ja": {
+    "pattern.components_placed_once": "これらの配置は一度だけ配置され、タイムラインには残りません。後で編集できるパターンになるのは、サブアセンブリの外にあるか、すべて一つのサブアセンブリの最初の配置の中にあり、ほかのパターンが作ったものではない配置だけです。移動または回転したコンポーネントがアクティブな間は、コンポーネントの最初の配置以外の選択した配置は常に一度だけ配置されます。"
+  },
+  "vi": {
+    "pattern.components_placed_once": "Các vị trí đặt này chỉ được đặt một lần và không được giữ trong dòng lịch sử thiết kế. Chỉ những vị trí đặt nằm ngoài mọi cụm lắp phụ, hoặc tất cả nằm trong vị trí đặt đầu tiên của một cụm lắp phụ, và không do mẫu khác tạo ra mới tạo ra mẫu mà bạn có thể chỉnh sửa sau. Khi một thành phần đã bị di chuyển hoặc xoay đang hoạt động, các vị trí đặt được chọn không phải vị trí đặt đầu tiên của một thành phần luôn chỉ được đặt một lần."
+  },
+  "zh": {
+    "pattern.components_placed_once": "这些放置只会放置一次，不会保留在时间轴中。只有位于所有子装配体之外、或全部位于同一个子装配体的第一个放置之内，且不是由其他阵列生成的放置，才能生成之后可编辑的阵列。当激活的组件已被移动或旋转时，所选的放置中除组件的第一个放置外，都只会放置一次。"
+  },
+  "fr": {
+    "pattern.components_placed_once": "Ces placements ne sont effectués qu’une seule fois et ne sont pas conservés dans la chronologie. Seuls les placements situés en dehors de tout sous-assemblage, ou tous dans le premier placement d’un même sous-assemblage, et qu’aucun autre motif n’a créés, donnent un motif que vous pourrez modifier ultérieurement. Tant qu’un composant déplacé ou tourné est actif, les placements choisis autres que le premier d’un composant sont toujours effectués une seule fois."
+  }
+}

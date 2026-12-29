@@ -37,6 +37,10 @@ pub struct SimulateParams {
     /// Apply the damping of `joint.dynamics` as a damper on each joint value (default false: joint
     /// dynamics are ignored; friction is not simulated).
     pub use_joint_dynamics: Option<bool>,
+    /// Reject joint separation at any accepted step, including between output samples. Defaults to true
+    /// for drives starting at the assembly pose. Set true for load plots,
+    /// even when the first key repositions a joint.
+    pub require_closure: Option<bool>,
     /// How the joints' motion limits stop the motion (a rigid stop by default, or a compliant
     /// end-stop with a stiffness and damping): {stiffness?, damping?, limits?: [{joint, index?,
     /// bound?, stiffness?, damping?}]}.
@@ -377,7 +381,3 @@ pub struct SimulateResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
 }
-
-#[cfg(test)]
-#[path = "motion_simulate_tests.rs"]
-mod tests;

@@ -24,11 +24,21 @@ impl BackingSlot {
         Some(Self { painter, slot })
     }
 
+    #[inline(never)]
+    fn begin_body(&self, ui: &egui::Ui) -> (Frame, egui::Painter) {
+        (*ui.stack().frame(), ui.painter().clone())
+    }
+
+    #[inline(never)]
+    fn end_body(&self, ui: &egui::Ui, frame: Frame, painter: &egui::Painter) {
+        self.painter.set(self.slot, crate::blur::decorate(painter, frame, ui.min_rect(), egui::Shape::Noop));
+    }
+
+    #[inline]
     pub(super) fn body<R>(&self, ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        let frame = *ui.stack().frame();
-        let painter = ui.painter().clone();
+        let (frame, painter) = self.begin_body(ui);
         let result = body(ui);
-        self.painter.set(self.slot, crate::blur::decorate(&painter, frame, ui.min_rect(), egui::Shape::Noop));
+        self.end_body(ui, frame, &painter);
         result
     }
 }
@@ -41,10 +51,21 @@ pub(super) fn show_combo<R>(
     combo: egui::ComboBox,
     body: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
+    let mut body = Some(body);
+    let mut out = None;
+    let shown = show_combo_dyn(ui, widget, combo, &mut |ui| {
+        if let Some(body) = body.take() {
+            out = Some(body(ui));
+        }
+    });
+    egui::InnerResponse { inner: out, response: shown.response }
+}
+
+fn show_combo_dyn(ui: &mut egui::Ui, widget: Id, combo: egui::ComboBox, body: &mut dyn FnMut(&mut egui::Ui)) -> egui::InnerResponse<Option<()>> {
     if !crate::blur::enabled() {
         return combo.show_ui(ui, |ui| {
             ui.visuals_mut().widgets.noninteractive.bg_stroke = crate::Menu::separator_stroke(&Tokens::get());
-            body(ui)
+            body(ui);
         });
     }
     let popup = widget.with("popup");
@@ -64,7 +85,7 @@ pub(super) fn show_combo<R>(
             painter.set_clip_rect(ui.ctx().content_rect());
             host = Some((painter, *frame.frame()));
         }
-        body(ui)
+        body(ui);
     });
     if let (Some(slot), Some((painter, frame)), Some(response)) = (slot, host, ui.ctx().read_response(popup)) {
         slot.painter.set(slot.slot, crate::blur::decorate(&painter, frame, response.rect - frame.total_margin(), egui::Shape::Noop));
@@ -133,7 +154,18 @@ impl<'a> BackingPopup<'a> {
     pub fn get_expected_size(&self) -> Option<egui::Vec2> {
         self.0.get_expected_size()
     }
-    pub fn show<R>(mut self, body: impl FnOnce(&mut egui::Ui) -> R) -> Option<egui::InnerResponse<R>> {
+    pub fn show<R>(self, body: impl FnOnce(&mut egui::Ui) -> R) -> Option<egui::InnerResponse<R>> {
+        let mut body = Some(body);
+        let mut out = None;
+        let shown = self.show_dyn(&mut |ui| {
+            if let Some(body) = body.take() {
+                out = Some(body(ui));
+            }
+        });
+        shown.and_then(|shown| out.map(|inner| egui::InnerResponse { inner, response: shown.response }))
+    }
+
+    fn show_dyn(mut self, body: &mut dyn FnMut(&mut egui::Ui)) -> Option<egui::InnerResponse<()>> {
         let layer = egui::LayerId::new(egui::Order::Foreground, self.0.get_id());
         if crate::Menu::contains_pointer_in(self.0.ctx(), layer) {
             // A shared submenu is part of this form's popup interaction. Its selected
@@ -162,17 +194,22 @@ impl BackingModal {
         self.modal = self.modal.frame(value);
         self
     }
-    pub fn show<R>(self, ctx: &Context, body: impl FnOnce(&mut egui::Ui) -> R) -> egui::ModalResponse<R> {
+    fn prepare_blur(&mut self, ctx: &Context) -> Option<Frame> {
         if !crate::blur::enabled() {
-            return self.modal.show(ctx, body);
+            return None;
         }
         // Blur the preceding UI before native dimming, then blur the dialog's immediate
         // backdrop after dimming. Native Modal retains focus, input shielding and closing.
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, self.id));
         let backdrop = Frame::NONE.fill(self.modal.backdrop_color);
         painter.add(crate::blur::decorate(&painter, backdrop, ctx.content_rect(), egui::Shape::Noop));
-        let frame = self.modal.frame.unwrap_or_else(|| Frame::popup(&ctx.global_style()));
-        self.modal.frame(Frame::NONE).show(ctx, |ui| Container::show_backing(ui, frame, body).inner)
+        Some(self.modal.frame.unwrap_or_else(|| Frame::popup(&ctx.global_style())))
+    }
+    pub fn show<R>(mut self, ctx: &Context, body: impl FnOnce(&mut egui::Ui) -> R) -> egui::ModalResponse<R> {
+        match self.prepare_blur(ctx) {
+            Some(frame) => self.modal.frame(Frame::NONE).show(ctx, |ui| Container::show_backing(ui, frame, body).inner),
+            None => self.modal.show(ctx, body),
+        }
     }
 }
 
@@ -182,6 +219,8 @@ pub trait BackingTooltipExt: Sized {
     fn backing_on_disabled_hover_ui(self, body: impl FnOnce(&mut egui::Ui)) -> Self;
     fn backing_on_hover_ui_at_pointer(self, body: impl FnOnce(&mut egui::Ui)) -> Self;
     fn backing_on_hover_text(self, text: impl Into<WidgetText>) -> Self;
+    /// Form help with shared paragraph placement, without assigning an accessible name.
+    fn backing_on_hover_help(self, text: impl Into<WidgetText>) -> Self;
     fn backing_on_disabled_hover_text(self, text: impl Into<WidgetText>) -> Self;
     fn backing_on_hover_text_at_pointer(self, text: impl Into<WidgetText>) -> Self;
     /// The tooltip opens beside `beside` (left of it, else right), not over the widget: for a row of
@@ -211,6 +250,15 @@ fn describe_for_accessibility(response: &egui::Response, text: &str) {
 }
 
 fn show_backing_tooltip(parent: Id, tip: egui::Tooltip<'_>, body: impl FnOnce(&mut egui::Ui)) {
+    let mut body = Some(body);
+    show_backing_tooltip_dyn(parent, tip, &mut |ui| {
+        if let Some(body) = body.take() {
+            body(ui);
+        }
+    });
+}
+
+fn show_backing_tooltip_dyn(parent: Id, tip: egui::Tooltip<'_>, body: &mut dyn FnMut(&mut egui::Ui)) {
     let slot = tip
         .popup
         .is_open()
@@ -222,6 +270,18 @@ fn show_backing_tooltip(parent: Id, tip: egui::Tooltip<'_>, body: impl FnOnce(&m
         Some(slot) => slot.body(ui, body),
         None => body(ui),
     });
+}
+
+// Footer geometry is retained for the following frame because fields draw before actions.
+// Layer keys isolate separate dialogs and keep toolbar help on its native path.
+pub(crate) fn dialog_footer_id(layer: egui::LayerId) -> Id {
+    Id::unique(("tooltip_dialog_footer", layer))
+}
+
+pub(crate) fn remember_dialog_footer(ui: &egui::Ui, rect: egui::Rect) {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let id = dialog_footer_id(ui.layer_id());
+    ui.data_mut(|data| data.insert_temp(id, (frame, rect)));
 }
 
 impl BackingTooltipExt for egui::Response {
@@ -251,7 +311,50 @@ impl BackingTooltipExt for egui::Response {
             ui.label(text);
         })
     }
+    fn backing_on_hover_help(self, text: impl Into<WidgetText>) -> Self {
+        let text = text.into();
+        let mut tip = egui::Tooltip::for_enabled(&self);
+        let style = self.ctx.global_style();
+        let font = egui::TextStyle::Body.resolve(&style);
+        let avoid_footer = tip.popup.is_open()
+            && self.ctx.data(|data| data.get_temp::<(u64, egui::Rect)>(dialog_footer_id(self.layer_id))).is_some_and(|(frame, footer)| {
+                if self.ctx.cumulative_frame_nr().saturating_sub(frame) > 1 {
+                    return false;
+                }
+                let (line_height, size) = self.ctx.fonts_mut(|fonts| {
+                    (
+                        fonts.row_height(&font),
+                        fonts.layout(text.text().to_owned(), font, style.visuals.text_color(), style.spacing.tooltip_width).size(),
+                    )
+                });
+                if size.y <= 2.0 * line_height {
+                    return false;
+                }
+                let margin = Container::new(&self.ctx, Surface::Toast).tooltip_frame(&self.ctx).total_margin().sum();
+                let predicted = egui::RectAlign::BOTTOM_START.align_rect(&self.rect, size + margin, 4.0);
+                predicted.intersects(footer) || !self.ctx.content_rect().contains_rect(predicted)
+            });
+        if avoid_footer {
+            tip.popup = tip.popup.align(egui::RectAlign::TOP_START).align_alternatives(&[
+                egui::RectAlign::TOP_END,
+                egui::RectAlign::RIGHT_START,
+                egui::RectAlign::LEFT_START,
+            ]);
+        }
+        show_backing_tooltip(self.id, tip, |ui| {
+            ui.set_max_width(ui.spacing().tooltip_width);
+            if avoid_footer {
+                ui.add(egui::Label::new(text).wrap());
+            } else {
+                ui.label(text);
+            }
+        });
+        self
+    }
     fn backing_on_disabled_hover_text(self, text: impl Into<WidgetText>) -> Self {
+        // A screen reader is told what the tip says, as for an enabled widget's tip.
+        let text = text.into();
+        describe_for_accessibility(&self, text.text());
         self.backing_on_disabled_hover_ui(|ui| {
             ui.set_max_width(ui.spacing().tooltip_width);
             ui.label(text);
@@ -281,11 +384,11 @@ impl BackingTooltipExt for egui::Response {
         self
     }
     fn backing_show_tooltip_ui(&self, body: impl FnOnce(&mut egui::Ui)) {
-        let popup = egui::Popup::from_response(self).kind(egui::PopupKind::Tooltip);
-        let slot = BackingSlot::reserve(&self.ctx, egui::LayerId::new(egui::Order::Tooltip, popup.get_id()));
-        popup.show(|ui| match slot {
-            Some(slot) => slot.body(ui, body),
-            None => body(ui),
+        let mut body = Some(body);
+        backing_show_tooltip_ui_dyn(self, &mut |ui| {
+            if let Some(body) = body.take() {
+                body(ui);
+            }
         });
     }
     fn backing_show_tooltip_text(&self, text: impl Into<WidgetText>) {
@@ -293,6 +396,15 @@ impl BackingTooltipExt for egui::Response {
             ui.label(text);
         });
     }
+}
+
+fn backing_show_tooltip_ui_dyn(response: &egui::Response, body: &mut dyn FnMut(&mut egui::Ui)) {
+    let popup = egui::Popup::from_response(response).kind(egui::PopupKind::Tooltip);
+    let slot = BackingSlot::reserve(&response.ctx, egui::LayerId::new(egui::Order::Tooltip, popup.get_id()));
+    popup.show(|ui| match slot {
+        Some(slot) => slot.body(ui, body),
+        None => body(ui),
+    });
 }
 
 const MAX_LAYER_RAISES_PER_PASS: usize = 256;
@@ -356,7 +468,7 @@ impl ModalHost {
         self
     }
 
-    pub fn show<T>(self, ctx: &Context, content: impl FnOnce(&mut egui::Ui) -> T) -> egui::ModalResponse<T> {
+    fn prepare_host(ctx: &Context) {
         let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr());
         let modal_key = modal_boundary_key(ctx);
         let escape_key = host_escape_key(ctx);
@@ -376,6 +488,10 @@ impl ModalHost {
                 }
             });
         }
+    }
+
+    pub fn show<T>(self, ctx: &Context, content: impl FnOnce(&mut egui::Ui) -> T) -> egui::ModalResponse<T> {
+        Self::prepare_host(ctx);
         self.modal.show(ctx, content)
     }
 }
@@ -420,6 +536,22 @@ impl<'a> FeatureWindow<'a> {
         background: Option<Background>,
         body: impl FnOnce(&mut egui::Ui) -> R,
     ) -> Option<egui::InnerResponse<Option<R>>> {
+        let mut body = Some(body);
+        let mut out = None;
+        let shown = self.show_background_dyn(ctx, background, &mut |ui| {
+            if let Some(body) = body.take() {
+                out = Some(body(ui));
+            }
+        });
+        shown.map(|shown| egui::InnerResponse { inner: out, response: shown.response })
+    }
+
+    fn show_background_dyn(
+        self,
+        ctx: &Context,
+        background: Option<Background>,
+        body: &mut dyn FnMut(&mut egui::Ui),
+    ) -> Option<egui::InnerResponse<Option<()>>> {
         let backing = background.map(|background| {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, self.id));
             let slot = painter.add(egui::Shape::Noop);
@@ -435,7 +567,7 @@ impl<'a> FeatureWindow<'a> {
             let mut painted = false;
             let shown = self.window.show(ctx, |ui| {
                 painted = ui.is_visible() && !ui.is_sizing_pass();
-                body(ui)
+                body(ui);
             });
             let bounds = shown
                 .as_ref()
@@ -457,7 +589,7 @@ impl<'a> FeatureWindow<'a> {
             let mut painter = ui.painter().clone();
             painter.set_clip_rect(ctx.content_rect());
             host_painter = Some(painter);
-            body(ui)
+            body(ui);
         });
         let bounds = shown
             .as_ref()
@@ -660,6 +792,17 @@ impl Container {
 
     /// Standard content tooltip, including the same host and padding as library samples.
     pub fn show_tooltip<R>(parent: Id, tip: egui::Tooltip<'_>, body: impl FnOnce(&mut egui::Ui) -> R) -> Option<egui::InnerResponse<R>> {
+        let mut body = Some(body);
+        let mut out = None;
+        let shown = Self::show_tooltip_dyn(parent, tip, &mut |ui| {
+            if let Some(body) = body.take() {
+                out = Some(body(ui));
+            }
+        });
+        shown.and_then(|shown| out.map(|inner| egui::InnerResponse { inner, response: shown.response }))
+    }
+
+    fn show_tooltip_dyn(parent: Id, tip: egui::Tooltip<'_>, body: &mut dyn FnMut(&mut egui::Ui)) -> Option<egui::InnerResponse<()>> {
         let slot = tip
             .popup
             .is_open()
@@ -677,48 +820,51 @@ impl Container {
     }
 
     pub fn tooltip(response: &egui::Response, text: &str) {
-        let ctx = &response.ctx;
-        let parent = response.id;
-        let mut tip = egui::Tooltip::for_enabled(response).at_pointer();
-        tip.popup = tip.popup.frame(Self::new(ctx, Surface::Toast).tooltip_frame(ctx));
-        let slot = tip
-            .popup
-            .is_open()
-            .then(|| BackingSlot::reserve(ctx, egui::LayerId::new(egui::Order::Tooltip, egui::Tooltip::next_tooltip_id(tip.popup.ctx(), parent))))
-            .flatten();
-        tip.show(|ui| {
-            let body = |ui: &mut egui::Ui| {
-                ui.label(text);
-                solidcraft_ui_registry::publish_rect("kit:tooltip", ui.min_rect());
-            };
-            match slot {
-                Some(slot) => slot.body(ui, body),
-                None => body(ui),
-            }
+        Self::pointer_tooltip_ui_dyn(response, &mut |ui| {
+            ui.label(text);
         });
     }
 
     /// [`Self::tooltip`] holding what `add` draws (a picture, say), beside `response` rather than
     /// at the pointer, so it does not cover the row's neighbours.
     pub fn tooltip_ui(response: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+        let mut add = Some(add);
+        Self::tooltip_ui_dyn(response, &mut |ui| {
+            if let Some(add) = add.take() {
+                add(ui);
+            }
+        });
+    }
+
+    fn tooltip_ui_dyn(response: &egui::Response, add: &mut dyn FnMut(&mut egui::Ui)) {
         let ctx = &response.ctx;
         let parent = response.id;
         let mut tip = egui::Tooltip::for_enabled(response);
         tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START).frame(Self::new(ctx, Surface::Toast).tooltip_frame(ctx));
-        let slot = tip
-            .popup
-            .is_open()
-            .then(|| BackingSlot::reserve(ctx, egui::LayerId::new(egui::Order::Tooltip, egui::Tooltip::next_tooltip_id(tip.popup.ctx(), parent))))
-            .flatten();
-        tip.show(|ui| {
-            let body = |ui: &mut egui::Ui| {
+        Self::show_tooltip_dyn(parent, tip, &mut |ui| {
+            add(ui);
+            solidcraft_ui_registry::publish_rect("kit:tooltip", ui.min_rect());
+        });
+    }
+
+    /// [`Self::tooltip`] holding what `add` draws (a swatch and rows, say), at the pointer.
+    pub fn pointer_tooltip_ui(response: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+        let mut add = Some(add);
+        Self::pointer_tooltip_ui_dyn(response, &mut |ui| {
+            if let Some(add) = add.take() {
                 add(ui);
-                solidcraft_ui_registry::publish_rect("kit:tooltip", ui.min_rect());
-            };
-            match slot {
-                Some(slot) => slot.body(ui, body),
-                None => body(ui),
             }
+        });
+    }
+
+    fn pointer_tooltip_ui_dyn(response: &egui::Response, add: &mut dyn FnMut(&mut egui::Ui)) {
+        let ctx = &response.ctx;
+        let parent = response.id;
+        let mut tip = egui::Tooltip::for_enabled(response).at_pointer();
+        tip.popup = tip.popup.frame(Self::new(ctx, Surface::Toast).tooltip_frame(ctx));
+        Self::show_tooltip_dyn(parent, tip, &mut |ui| {
+            add(ui);
+            solidcraft_ui_registry::publish_rect("kit:tooltip", ui.min_rect());
         });
     }
 
@@ -832,21 +978,34 @@ impl Container {
 
     /// Measure content before rounding a compact card. Reaching a dock boundary joins
     /// that edge, so a content-hugging card and a full-height card share one composition.
+    #[inline]
     pub fn show_frame<R>(self, ui: &mut egui::Ui, frame: Frame, bounds: egui::Rect, body: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
         let background = self.background(ui.ctx(), frame);
         self.show_frame_background(ui, frame, bounds, background, body)
     }
 
-    /// Stock Frame path for backing cards; no additional inset chrome is introduced.
-    pub fn show_backing<R>(ui: &mut egui::Ui, frame: Frame, body: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
-        if !crate::blur::enabled() || !crate::blur::wants_backdrop(frame.fill, ui.painter().opacity(), ui.painter().is_visible()) {
-            return frame.show(ui, body);
+    #[inline(never)]
+    fn begin_backing(ui: &mut egui::Ui, frame: Frame) -> (Option<egui::layers::ShapeIdx>, egui::frame::Prepared) {
+        let slot = (crate::blur::enabled() && crate::blur::wants_backdrop(frame.fill, ui.painter().opacity(), ui.painter().is_visible()))
+            .then(|| ui.painter().add(egui::Shape::Noop));
+        (slot, frame.begin(ui))
+    }
+
+    #[inline(never)]
+    fn end_backing(ui: &mut egui::Ui, frame: Frame, slot: Option<egui::layers::ShapeIdx>, prepared: egui::frame::Prepared) -> egui::Response {
+        if let Some(slot) = slot {
+            ui.painter().set(slot, crate::blur::decorate(ui.painter(), frame, prepared.content_ui.min_rect(), egui::Shape::Noop));
         }
-        let slot = ui.painter().add(egui::Shape::Noop);
-        let mut prepared = frame.begin(ui);
+        prepared.end(ui)
+    }
+
+    /// Stock Frame path for backing cards; no additional inset chrome is introduced.
+    #[inline]
+    pub fn show_backing<R>(ui: &mut egui::Ui, frame: Frame, body: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+        let (slot, mut prepared) = Self::begin_backing(ui, frame);
         let inner = body(&mut prepared.content_ui);
-        ui.painter().set(slot, crate::blur::decorate(ui.painter(), frame, prepared.content_ui.min_rect(), egui::Shape::Noop));
-        egui::InnerResponse { inner, response: prepared.end(ui) }
+        let response = Self::end_backing(ui, frame, slot, prepared);
+        egui::InnerResponse { inner, response }
     }
 
     /// Fill an already-reserved backing slot, preserving its original paint ordering.
@@ -855,38 +1014,53 @@ impl Container {
         painter.set(slot, if crate::blur::enabled() { crate::blur::decorate(painter, frame, content, shape) } else { shape });
     }
 
+    #[inline(never)]
+    fn reserve_central_slot(ui: &egui::Ui, frame: Frame) -> Option<BackingSlot> {
+        if !crate::blur::enabled() || !crate::blur::wants_backdrop(frame.fill, ui.painter().opacity(), ui.painter().is_visible()) {
+            return None;
+        }
+        BackingSlot::reserve(ui.ctx(), ui.layer_id())
+    }
+
+    #[inline]
     pub fn show_central<R>(
         ui: &mut egui::Ui,
         panel: egui::CentralPanel,
         frame: Frame,
         body: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<R> {
-        if !crate::blur::enabled() || !crate::blur::wants_backdrop(frame.fill, ui.painter().opacity(), ui.painter().is_visible()) {
-            return panel.frame(frame).show(ui, body);
-        }
-        let slot = BackingSlot::reserve(ui.ctx(), ui.layer_id());
+        let slot = Self::reserve_central_slot(ui, frame);
         panel.frame(frame).show(ui, |ui| match slot {
             Some(slot) => slot.body(ui, body),
             None => body(ui),
         })
     }
 
+    #[inline(never)]
     fn background(self, _ctx: &Context, frame: Frame) -> Option<Background> {
         // Keep the off path to boundary checks only: no painter, shape slot or allocation.
         if crate::blur::enabled() && !self.see_through && frame.fill.a() > 0 { Some(crate::blur::decorate) } else { None }
     }
 
-    pub(super) fn show_frame_background<R>(
-        self,
+    #[inline(never)]
+    fn begin_frame_background(
         ui: &mut egui::Ui,
         frame: Frame,
+        background: Option<Background>,
+    ) -> (Option<egui::layers::ShapeIdx>, egui::frame::Prepared) {
+        let slot = background.map(|_| ui.painter().add(egui::Shape::Noop));
+        (slot, frame.begin(ui))
+    }
+
+    #[inline(never)]
+    fn end_frame_background(
+        self,
+        ui: &mut egui::Ui,
         bounds: egui::Rect,
         background: Option<Background>,
-        body: impl FnOnce(&mut egui::Ui) -> R,
-    ) -> egui::InnerResponse<R> {
-        let slot = background.map(|_| ui.painter().add(egui::Shape::Noop));
-        let mut prepared = frame.begin(ui);
-        let inner = body(&mut prepared.content_ui);
+        slot: Option<egui::layers::ShapeIdx>,
+        mut prepared: egui::frame::Prepared,
+    ) -> egui::Response {
         if self.adaptive() && !self.floating() {
             let rect = prepared.frame.outer_rect(prepared.content_ui.min_rect());
             let mut edges = self.joined.unwrap_or(DockEdges::ALL);
@@ -905,6 +1079,21 @@ impl Container {
         }
         let response = prepared.end(ui);
         Self::paint_inset(ui.painter(), response.rect - frame.outer_margin, frame);
+        response
+    }
+
+    #[inline]
+    pub(super) fn show_frame_background<R>(
+        self,
+        ui: &mut egui::Ui,
+        frame: Frame,
+        bounds: egui::Rect,
+        background: Option<Background>,
+        body: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> egui::InnerResponse<R> {
+        let (slot, mut prepared) = Self::begin_frame_background(ui, frame, background);
+        let inner = body(&mut prepared.content_ui);
+        let response = self.end_frame_background(ui, bounds, background, slot, prepared);
         egui::InnerResponse { inner, response }
     }
 
@@ -1111,6 +1300,16 @@ impl Container {
         Self::show_edge_background(ui, panel, frame, background, body)
     }
 
+    fn finish_edge_background(slot: egui::layers::ShapeIdx, frame: Frame, background: Background, host: Option<(egui::Painter, egui::Rect)>) {
+        if let Some((painter, content)) = host
+            && painter.is_visible()
+            && painter.clip_rect().intersects(frame.widget_rect(content))
+        {
+            // min_rect is the actual Frame content, even if Panel clamps its response.
+            painter.set(slot, background(&painter, frame, content, egui::Shape::Noop));
+        }
+    }
+
     pub fn show_edge_background<R>(
         ui: &mut egui::Ui,
         panel: egui::Panel,
@@ -1129,13 +1328,7 @@ impl Container {
             host = Some((painter, ui.min_rect()));
             inner
         });
-        if let Some((painter, content)) = host
-            && painter.is_visible()
-            && painter.clip_rect().intersects(frame.widget_rect(content))
-        {
-            // min_rect is the actual Frame content, even if Panel clamps its response.
-            painter.set(slot, background(&painter, frame, content, egui::Shape::Noop));
-        }
+        Self::finish_edge_background(slot, frame, background, host);
         shown
     }
 

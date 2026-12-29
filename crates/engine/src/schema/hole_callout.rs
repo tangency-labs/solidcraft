@@ -78,8 +78,8 @@ pub struct CalloutParams {
     /// else `en`.
     #[serde(default)]
     pub language: Option<String>,
-    /// Where the count of holes alike goes: `before` (the default, `2× Ø6 THRU`) or `after`
-    /// (`Ø6 THRU (x2)`).
+    /// Where the count of holes alike goes: `before` (the default, `2× ⌀6 THRU`) or `after`
+    /// (`⌀6 THRU (x2)`).
     #[serde(default)]
     pub count: CountPlaceParam,
 }
@@ -88,10 +88,10 @@ pub struct CalloutParams {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CountPlaceParam {
-    /// Before its first line: `2× Ø6 THRU`.
+    /// Before its first line: `2× ⌀6 THRU`.
     #[default]
     Before,
-    /// After its first line: `Ø6 THRU (x2)`.
+    /// After its first line: `⌀6 THRU (x2)`.
     After,
 }
 
@@ -266,7 +266,3 @@ impl From<&doc::HoleCallout> for CalloutValues {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "hole_callout_tests.rs"]
-mod tests;

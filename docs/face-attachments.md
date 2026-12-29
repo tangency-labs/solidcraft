@@ -100,6 +100,9 @@ previous automatically projected boundary becomes ordinary geometry on the new p
 it is not replaced by a newly projected boundary. Rebinding to the same certified source
 retains its live boundary. Manually created projection links retain their own sources.
 
+The panel's **Offset** field moves the sketch that far along the chosen plane's or face's
+normal, as a length or an expression; empty puts it on the plane itself.
+
 Choose an explicit fixed plane to detach the sketch. This preserves its current local
 geometry and dimensions and converts only its automatically projected face boundary to
 ordinary geometry. Manual projection links remain attached to their own sources. A fresh

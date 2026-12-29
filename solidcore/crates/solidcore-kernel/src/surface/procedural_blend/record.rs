@@ -154,7 +154,9 @@ pub enum RadiusRecord {
     /// ([`ChamferKindRecord::Setbacks`]). The leader is the edge itself, extended past its
     /// ends and stored as written; the seeds are the feet's (u, v) on each support.
     Edge,
-    /// The rolling radius is set by the chamfer's equal setbacks at each pair of feet.
+    /// The ball's offsets are set by the chamfer's setbacks at each pair of feet: equal ones
+    /// (one rolling radius) or, since T-7073, two that differ (each support's own offset; a
+    /// reader from before refuses those).
     EqualSetback,
 }
 
@@ -532,11 +534,11 @@ impl ProceduralBlendRecord {
                 if d.order != 0
                     || !matches!(d.chamfer.as_ref().map(|c| (c.size, c.kind)),
                     Some((ChamferSizeRecord::Distances([a, b]), ChamferKindRecord::Offsets))
-                        if a == b && a > 0.0)
+                        if a > 0.0 && b > 0.0)
                 {
                     return Err(refuse(
                         "definition.radius",
-                        "a local wedge needs an equal-setback chamfer",
+                        "a local wedge needs a chamfer of two positive setbacks",
                     ));
                 }
             }
@@ -896,21 +898,24 @@ pub enum CornerRecord {
 
 /// A tight-corner bridge patch (#17346 / solidcore#2546): a round of radius `round_radius` (`R >= r`)
 /// crossing a same-convexity vertical cylinder of radius `corner_radius` (`r`) between two
-/// planar walls square to the base plane, its net the exact `3 x 3` rational biquadratic patch
-/// derived from the four actual support faces (`base`, `cylinder`, `walls`).
+/// walls square to the base plane. The walls are two planes, or a plane and a
+/// circular cylinder; their existing support records identify the construction.
+/// Two planes retain the exact `3 x 3` rational biquadratic patch. A cylindrical
+/// wall uses its exact offsets to define a rational patch with the same record
+/// fields. Both are derived from the four actual support faces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TightCornerRecord {
     /// The base plane face (floor / top plane `F`).
     pub base: SupportRecord,
     /// The vertical corner cylinder face `Cr` of radius `r`.
     pub cylinder: SupportRecord,
-    /// The two flanking planar wall faces `[W1, W2]` in `u = 0, u = 1` order.
+    /// The two flanking wall faces `[W1, W2]` in `u = 0, u = 1` order.
     pub walls: [SupportRecord; 2],
     /// Point `O_r` on the cylinder's axis, lying in the base plane.
     pub axis_origin: [f64; 3],
     /// Unit ball-side normal of the base plane.
     pub base_normal: [f64; 3],
-    /// Unit ball-side normals `[n_1, n_2]` of the two flanking walls.
+    /// Unit ball-side normals `[n_1, n_2]` at the original wall tangencies.
     pub wall_normals: [[f64; 3]; 2],
     /// Radius `r > 0` of the vertical corner cylinder.
     pub corner_radius: f64,
@@ -918,7 +923,7 @@ pub struct TightCornerRecord {
     pub round_radius: f64,
     /// The construction tolerance.
     pub tol: f64,
-    /// The net, the exact `3 x 3` rational biquadratic patch.
+    /// The net, the exact rational patch derived from the support surfaces.
     pub net: NurbsSurfaceRecord,
 }
 
@@ -1013,6 +1018,7 @@ pub struct SetbackRoundRecord {
 /// their end sections, the rule's order and tolerance, the corner's convexity and its
 /// certified containment), the patch's index in the fill, and its net.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct SetbackCornerRecord {
     /// The faces' planes.
     pub faces: Vec<PlaneRecord>,
@@ -1030,6 +1036,9 @@ pub struct SetbackCornerRecord {
     /// records saved before the field: their fills were not certified.
     #[serde(default)]
     pub certified: bool,
+    /// The axial changes to the cylinder springs, one per face. Older records have none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) spring_lifts: Vec<f64>,
     /// The patch's index: setback patches first, then the interior parts.
     pub patch: u32,
     /// The net, the patch.
@@ -1245,6 +1254,21 @@ impl CornerRecord {
                     return Err(refuse(
                         "rounds",
                         "a setback's fill has a round per face, three or more",
+                    ));
+                }
+                if !r.spring_lifts.is_empty()
+                    && (r.spring_lifts.len() != n
+                        || r.spring_lifts.iter().zip(&r.faces).any(|(&lift, face)| {
+                            !lift.is_finite()
+                                || (lift != 0.0
+                                    && face
+                                        .quadric
+                                        .is_none_or(|q| q.kind != QuadricKindRecord::Cylinder))
+                        }))
+                {
+                    return Err(refuse(
+                        "spring_lifts",
+                        "a setback needs one finite spring lift per face, zero off cylinders",
                     ));
                 }
                 for round in &r.rounds {
@@ -1521,6 +1545,10 @@ pub struct SectionBlendRecord {
     pub crown: [f64; 2],
     /// The motions, in order.
     pub motions: Vec<MotionRecord>,
+    /// Whether the cross-sections close smoothly on themselves, the net running over that seam
+    /// (`closed_section_blend`). Left out when they do not, as records made before it read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
     /// The net.
     pub net: NurbsSurfaceRecord,
 }
@@ -1581,9 +1609,15 @@ pub struct FootRampRecord {
 
 /// A foot blend's section face (`blend::foot_blend`, a weld bead's, #15129): its definition
 /// (the supports and the face's side on each, the leader and the face's piece of it, the legs,
-/// the sagitta, the weld's spans and end shapes, the face's leg law at a shaped end, the fit
-/// tolerance and the motions its net took) and its net. A kind of its own, not fields added to an older record, so no reader
-/// that predates it can read a bead as another kind.
+/// the sagitta (and the second half's, for a face of two halves), the weld's spans and end
+/// shapes, the face's leg law at a shaped end, the fit
+/// tolerance and the motions its net took) and its net. A kind of its own, so no reader that
+/// predates it can read a bead as another kind. A face of two halves is fields added to it
+/// (`second_half`, `half`): a reader older than the halves ignores them and reads a half's face
+/// as one arc over the whole chord at that half's sagitta. Recertifying a curved half's net
+/// against that arc refuses it; a flat half between two planes is not refused, since the whole
+/// chord lies in the same plane and the plane's check does not compare the half's extent with
+/// the chord's. Such a reader keeps that face with a whole-chord definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FootBlendRecord {
     /// The supports S1, S2, by value (faces: NURBS forms with their kinds).
@@ -1597,8 +1631,20 @@ pub struct FootBlendRecord {
     pub interval: [f64; 2],
     /// The legs on S1 and S2, straight from the root to the toe.
     pub legs: [f64; 2],
-    /// The arc's height over the chord: `> 0` convex, `< 0` concave, 0 the chord.
+    /// The arc's height over the chord: `> 0` convex, `< 0` concave, 0 the chord. For a face of
+    /// two halves (`second_half` present), the first half's over its half-chord.
     pub sagitta: f64,
+    /// The second half's height over its half-chord, where the face is two halves meeting on
+    /// the chord's middle ([`crate::surface::procedural_blend::bead::BeadFace::Halves`]`([sagitta,
+    /// second_half])`); absent (and not written) for one arc, so such a record reads and writes
+    /// as it did before the halves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_half: Option<f64>,
+    /// Which half of a face of two halves this face is (each half is a face of its own, the
+    /// ridge between them an edge): 0 from foot 1 (S1's toe) to the chord's middle, 1 from the
+    /// middle to foot 2. Present exactly where `second_half` is; absent for one arc's face.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half: Option<u8>,
     /// The weld's spans along the leader, as its parameters, ascending and not overlapping
     /// ([`crate::surface::procedural_blend::bead::BeadSpan::along`] joins two that touch); the face's
     /// piece lies in one of them.
@@ -1626,7 +1672,8 @@ pub struct FootBlendRecord {
 impl FootBlendRecord {
     /// The structural check: the supports NURBS forms (a foot blend runs on faces), the leader
     /// and the net as their own checks, the net's kind free or a plane, the sides `+1` or `-1`, the legs and the tolerance
-    /// finite and positive, the sagitta finite, the piece and the spans finite, each `a < b`,
+    /// finite and positive, the sagitta (and a second half's) finite, a half named (0 or 1)
+    /// exactly where there is a second half, the piece and the spans finite, each `a < b`,
     /// the spans ascending and not overlapping (they may touch) and the piece inside one of
     /// them, a leg law's ends the piece's (its tip one of them) and its shape tapered or
     /// rounded, and the motions' numbers finite. The rebuild checks what the numbers mean (the piece on the leader, the feet, the
@@ -1671,6 +1718,18 @@ impl FootBlendRecord {
         }
         if !self.sagitta.is_finite() {
             return Err(refuse("sagitta", "the sagitta is finite"));
+        }
+        if self.second_half.is_some_and(|s| !s.is_finite()) {
+            return Err(refuse("second_half", "the second half's sagitta is finite"));
+        }
+        if self.half.is_some() != self.second_half.is_some() {
+            return Err(refuse(
+                "half",
+                "a face of two halves names its half, and only such a face does",
+            ));
+        }
+        if self.half.is_some_and(|h| h > 1) {
+            return Err(refuse("half", "a half is 0 or 1"));
         }
         let piece = |[a, b]: [f64; 2]| a.is_finite() && b.is_finite() && a < b;
         if !piece(self.interval) {

@@ -1,12 +1,12 @@
 SolidCraft is open-source parametric 3D CAD in Rust: sketch, constrain, extrude, and change a
 parameter to watch the timeline rebuild. [Documentation](https://docs.solidcraft.io/)
 · [try it in the browser](https://solidcraft.io/app) ·
-[contributing](https://github.com/bherbruck/solidcraft/blob/main/CONTRIBUTING.md) ·
-[issues](https://github.com/bherbruck/solidcraft/issues). AI agents can model with it over MCP:
+[contributing](https://github.com/tangency-labs/solidcraft/blob/main/CONTRIBUTING.md) ·
+[issues](https://github.com/tangency-labs/solidcraft/issues). AI agents can model with it over MCP:
 `solidcraft-cli mcp` ([how](https://docs.solidcraft.io/guide/mcp.html)).
 
 **What's new** in SolidCraft {version} is listed below, and the
-[roadmap detail](https://github.com/bherbruck/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) lists
+[roadmap detail](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) lists
 the known limitations. Designs from every earlier version open in this one.
 
 <details>
@@ -20,16 +20,17 @@ changed too, so macOS asks once more for the permissions it had granted.
 **File ▸ Save As JSON…** or `--save design.json`. Designs saved by earlier versions, including
 `.solvecraft` files, still open; the `solvecraft-cli` command, `SOLVECRAFT_*` variables and the
 `.solvecraft` file association are gone. Details:
-[compatibility notes](https://github.com/bherbruck/solidcraft/blob/main/docs/compatibility.md).
+[compatibility notes](https://github.com/tangency-labs/solidcraft/blob/main/docs/compatibility.md).
 
 Documentation, the browser app and the Flatpak feed use the SolidCraft project Pages URLs.
 
 **Which file?**
-- **Windows:** `SolidCraft-{version}-windows-x64.exe` runs as is. Or install the `.msi`, or unzip the
-  `-portable.zip` (x64, x86 and arm64). IT admins: `solidcraft-{version}-windows-policy-templates.zip`
+- **Windows:** install the `.msi`, or unzip the `-portable.zip` and run `solidcraft.exe`
+  (x64, x86 and arm64). IT admins: `solidcraft-{version}-windows-policy-templates.zip`
   holds the Intune and Group Policy templates ([Managing SolidCraft in an organization](https://github.com/tangency-labs/solidcraft/blob/main/docs/book/src/guide/managed-deployment.md)).
-- **macOS 11+** (Apple silicon and Intel): open the `.dmg` and drag `SolidCraft.app` onto Applications.
-  The CLI is in `solidcraft-cli-{version}-macos-universal.zip`.
+- **macOS 11+**: open the `.dmg` for your Mac (`-macos-aarch64` for Apple silicon, `-macos-x86_64` for
+  Intel) and drag `SolidCraft.app` onto Applications. The CLI is in `solidcraft-cli-{version}-macos-<arch>.zip`.
+  `-macos-universal.dmg` runs on both and is there for SolidCraft 0.56 and older to update from.
 - **Linux** (x86_64 and aarch64, glibc 2.35+): the `.AppImage` (`chmod +x`, then run it), the
   `.deb` or `.rpm`, the `.flatpak` (`flatpak install --user <file>`), or the `.tar.gz`.
   For Snap, download `solidcraft-{version}-linux-x86_64.snap` or `solidcraft-{version}-linux-aarch64.snap`

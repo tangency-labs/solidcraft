@@ -1,8 +1,8 @@
 //! Explicit cyclic C2 fit splines. Missing periodic markers retain natural interpolation.
 use crate::{MAX_SPLINE_POINTS, Sketch, SketchError};
+use cad_values::Vec2;
 #[cfg(test)]
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::Vec2;
 
 type Result<T> = std::result::Result<T, SketchError>;
 fn bad() -> SketchError {
@@ -19,7 +19,7 @@ pub(crate) fn validate_periodic_points(points: &[Vec2]) -> Result<()> {
 /// A closed control spline's rule: a degree from 3 to the kernel's Bézier limit, and at least
 /// `degree + 1` control points (see [`crate::nurbs::closed_control_beziers`]).
 pub fn validate_closed_control(points: usize, degree: u8) -> Result<()> {
-    let max = solidcraft_kernel::api::record::MAX_BEZIER_DEGREE;
+    let max = cad_values::MAX_BEZIER_DEGREE;
     if !(3..=max).contains(&usize::from(degree)) {
         return Err(SketchError::Invalid(format!("a closed control spline has degree 3 to {max}")));
     }
@@ -66,6 +66,7 @@ impl Sketch {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     #[test]
     fn periodic_c2_unequal_chords_and_legacy_natural_are_distinct() {
         let p = [Vec2::new(0.0, 0.0), Vec2::new(4.0, 0.0), Vec2::new(3.0, 2.0), Vec2::new(-1.0, 1.0), Vec2::new(0.0, 0.0)];
@@ -196,7 +197,7 @@ mod tests {
 
     #[test]
     fn closed_control_spline_is_c2_across_its_closing_point() {
-        use solidcraft_kernel::api::record::Seg2;
+        use cad_values::Seg2;
         let cv = closed_control_points();
         let (sk, curve) = closed_control_curve(&cv, 3);
         let segs = sk.exact_segs(curve).expect("a closed control spline has exact Bézier pieces");
@@ -216,7 +217,7 @@ mod tests {
 
     #[test]
     fn closed_control_spline_traces_the_closed_cubic_b_spline_of_its_control_points() {
-        use solidcraft_kernel::api::record::Seg2;
+        use cad_values::Seg2;
         let cv = closed_control_points();
         let (sk, curve) = closed_control_curve(&cv, 3);
         // Piece k is the span the wrap starts at: piece 0 runs over control points 0..=3, which
@@ -226,7 +227,7 @@ mod tests {
             let Seg2::Cubic { p0, p1, p2, p3 } = *s else { panic!("a cubic closed spline gives cubic pieces") };
             for step in 0..=20 {
                 let t = step as f64 / 20.0;
-                let exact = p0 * (1.0 - t).powi(3) + p1 * (3.0 * t * (1.0 - t).powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.powi(3);
+                let exact = p0 * (1.0 - t).det_powi(3) + p1 * (3.0 * t * (1.0 - t).det_powi(2)) + p2 * (3.0 * t * t * (1.0 - t)) + p3 * t.det_powi(3);
                 assert!((exact - cyclic_cubic(&cv, (k + 1) % cv.len(), t)).len() < 1e-9, "piece {k} at t = {t}");
             }
         }
@@ -260,5 +261,25 @@ mod tests {
         let pts = cv[..5].iter().map(|p| quintic.add_point(*p, None).unwrap()).collect();
         let kind = crate::CurveKind::Spline { pts, control: true, degree: 5, periodic: true, nurbs: None, handles: Vec::new() };
         assert!(quintic.add_curve(kind, None).is_err(), "a closed quintic needs 6 control points");
+    }
+
+    #[test]
+    fn closed_control_link_projection_keeps_mode_updates_and_breaks() {
+        let cv = closed_control_points();
+        let mut sk = Sketch::new();
+        let source = crate::LinkSource::SketchCurve { sketch: 99, curve: "source".into() };
+        let geometry = crate::LinkGeom::Spline { pts: cv.clone(), control: true, degree: 3, periodic: true, nurbs: None };
+        let id = sk.add_link(crate::LinkKind::Project, source, &[geometry]).unwrap();
+        let curve = sk.link_curves(&id)[0];
+        assert!(matches!(sk.curves[curve].kind, crate::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
+        assert_eq!(crate::find_profiles(&sk).len(), 1, "a projected closed control spline encloses one profile");
+        let moved: Vec<Vec2> = cv.iter().map(|p| *p + Vec2::new(3.0, -2.0)).collect();
+        let updated = crate::LinkGeom::Spline { pts: moved, control: true, degree: 3, periodic: true, nurbs: None };
+        let report = sk.update_link_detail(&id, &[updated]).unwrap();
+        assert!(!report.rebuilt, "moving a projected closed control spline updates in place");
+        let before = sk.exact_segs(curve).unwrap();
+        sk.break_link(&id).unwrap();
+        assert_eq!(sk.exact_segs(curve).unwrap(), before);
+        sk.validate_periodic_splines().unwrap();
     }
 }

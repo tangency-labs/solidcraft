@@ -1,0 +1,82 @@
+{
+  "en": {
+    "cmd.component_save_part": "Save as Part File",
+    "cmd.component_split_all": "Split into Part Files",
+    "ui.save_part_file": "Save as Part File…",
+    "ui.save_part_file_done": "Saved as a part file and linked.",
+    "ui.split_part_files": "Split into Part Files",
+    "ui.split_part_files_done": "Each component is in its own part file now, linked here.",
+    "ui.split_part_files_save_first": "Save the design first: the part files go beside it.",
+    "ui.split_part_files_none": "No component at the top of the design can go to a part file."
+  },
+  "de": {
+    "cmd.component_save_part": "Als Teiledatei speichern",
+    "cmd.component_split_all": "In Teiledateien aufteilen",
+    "ui.save_part_file": "Als Teiledatei speichern…",
+    "ui.save_part_file_done": "Als Teiledatei gespeichert und verknüpft.",
+    "ui.split_part_files": "In Teiledateien aufteilen",
+    "ui.split_part_files_done": "Jede Komponente liegt jetzt in einer eigenen Teiledatei und ist hier verknüpft.",
+    "ui.split_part_files_save_first": "Speichern Sie die Konstruktion zuerst: Die Teiledateien kommen daneben.",
+    "ui.split_part_files_none": "Keine Komponente auf oberster Ebene kann in eine Teiledatei."
+  },
+  "ar": {
+    "cmd.component_save_part": "حفظ كملف قطعة",
+    "cmd.component_split_all": "تقسيم إلى ملفات قطع",
+    "ui.save_part_file": "حفظ كملف قطعة…",
+    "ui.save_part_file_done": "حُفظ كملف قطعة ورُبط.",
+    "ui.split_part_files": "تقسيم إلى ملفات قطع",
+    "ui.split_part_files_done": "كل مكوّن الآن في ملف قطعة خاص به، مرتبط هنا.",
+    "ui.split_part_files_save_first": "احفظ التصميم أولًا: توضع ملفات القطع بجانبه.",
+    "ui.split_part_files_none": "لا يوجد مكوّن في أعلى التصميم يمكن نقله إلى ملف قطعة."
+  },
+  "he": {
+    "cmd.component_save_part": "שמירה כקובץ חלק",
+    "cmd.component_split_all": "פיצול לקובצי חלקים",
+    "ui.save_part_file": "שמירה כקובץ חלק…",
+    "ui.save_part_file_done": "נשמר כקובץ חלק וקושר.",
+    "ui.split_part_files": "פיצול לקובצי חלקים",
+    "ui.split_part_files_done": "כל רכיב נמצא עכשיו בקובץ חלק משלו, מקושר כאן.",
+    "ui.split_part_files_save_first": "יש לשמור את התכן קודם: קובצי החלקים נשמרים לצדו.",
+    "ui.split_part_files_none": "אין רכיב בראש התכן שאפשר להעביר לקובץ חלק."
+  },
+  "ja": {
+    "cmd.component_save_part": "部品ファイルとして保存",
+    "cmd.component_split_all": "部品ファイルに分割",
+    "ui.save_part_file": "部品ファイルとして保存…",
+    "ui.save_part_file_done": "部品ファイルとして保存し、リンクしました。",
+    "ui.split_part_files": "部品ファイルに分割",
+    "ui.split_part_files_done": "各コンポーネントは専用の部品ファイルに移り、ここにリンクされています。",
+    "ui.split_part_files_save_first": "先に設計を保存してください。部品ファイルはその隣に保存されます。",
+    "ui.split_part_files_none": "部品ファイルに移せる最上位のコンポーネントがありません。"
+  },
+  "ko": {
+    "cmd.component_save_part": "부품 파일로 저장",
+    "cmd.component_split_all": "부품 파일로 분할",
+    "ui.save_part_file": "부품 파일로 저장…",
+    "ui.save_part_file_done": "부품 파일로 저장하고 연결했습니다.",
+    "ui.split_part_files": "부품 파일로 분할",
+    "ui.split_part_files_done": "각 컴포넌트가 이제 자체 부품 파일에 있으며 여기에 연결되어 있습니다.",
+    "ui.split_part_files_save_first": "먼저 설계를 저장하세요. 부품 파일은 그 옆에 저장됩니다.",
+    "ui.split_part_files_none": "부품 파일로 옮길 수 있는 최상위 컴포넌트가 없습니다."
+  },
+  "vi": {
+    "cmd.component_save_part": "Lưu thành tệp chi tiết",
+    "cmd.component_split_all": "Tách thành các tệp chi tiết",
+    "ui.save_part_file": "Lưu thành tệp chi tiết…",
+    "ui.save_part_file_done": "Đã lưu thành tệp chi tiết và liên kết.",
+    "ui.split_part_files": "Tách thành các tệp chi tiết",
+    "ui.split_part_files_done": "Mỗi thành phần giờ nằm trong tệp chi tiết riêng, được liên kết tại đây.",
+    "ui.split_part_files_save_first": "Hãy lưu thiết kế trước: các tệp chi tiết được đặt cạnh nó.",
+    "ui.split_part_files_none": "Không có thành phần cấp cao nhất nào có thể chuyển sang tệp chi tiết."
+  },
+  "zh": {
+    "cmd.component_save_part": "另存为零件文件",
+    "cmd.component_split_all": "拆分为零件文件",
+    "ui.save_part_file": "另存为零件文件…",
+    "ui.save_part_file_done": "已另存为零件文件并链接。",
+    "ui.split_part_files": "拆分为零件文件",
+    "ui.split_part_files_done": "每个组件现在都在自己的零件文件中，并在此链接。",
+    "ui.split_part_files_save_first": "请先保存设计：零件文件将保存在其旁边。",
+    "ui.split_part_files_none": "设计顶层没有可移到零件文件的组件。"
+  }
+}

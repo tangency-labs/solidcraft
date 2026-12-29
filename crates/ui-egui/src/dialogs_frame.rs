@@ -8,8 +8,8 @@
 
 use crate::dialogs::tool_body::{PickLayout, ToolBody, picks_range, render};
 use crate::tool_form::Field;
+use cad_values::Vec2;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec2;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::frame::{self, Anchor, CornerType, MemberProfile, SectionView, TrimEnd, TrimMemberRef, TrimTarget};
 use solidcraft_engine::doc::frame_corners::CORNER_TOL;
@@ -17,6 +17,7 @@ use solidcraft_engine::doc::{FeatureKind, PlaneRef, ProfileSel};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::{Sel, Session};
+use std::collections::BTreeMap;
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, curves_sketch, profile_indices, put, shown_expr};
@@ -113,6 +114,9 @@ pub struct Group {
     /// group is shown: kept with its group so an edit leaves the group's members where they are
     /// attached.
     pub locate: Option<[f64; 2]>,
+    /// The offset from its anchor the group is placed by (`frame.member`'s `offset`), sent in
+    /// place of `locate`.
+    pub from_anchor: Option<[f64; 2]>,
     pub angle: String,
     pub mirror: bool,
     pub name: String,
@@ -133,13 +137,23 @@ pub struct Member {
     /// A profile sketch whose whole drawn section is the member's (nested loops alternating), as
     /// a feature made that way keeps it while no section is picked.
     pub whole: Option<u64>,
+    /// Where the cross-section comes from: built-in library, a sketch in this design, or a DXF /
+    /// SolidCraft file.
+    pub section_source: crate::frame_section_picker::SectionSource,
+    /// Companion 2D Section Picker sheet state (used by both `Sketch` and `From File`).
+    /// Boxed so `Kind::Frame` does not enlarge the `Dialog::kind` enum.
+    pub picker: Box<crate::frame_section_picker::SectionPicker>,
     pub anchor: usize,
     pub locate: Option<[f64; 2]>,
     /// Offset A and B: how far the section is moved from its anchor, along its own axes as drawn
     /// (A its width, B its height; not the world's X and Y; both empty: none). The user's
-    /// intention: kept as the shown group's `locate` (`sync_offset`), which the engine reads, and
-    /// worked out again into it when the profile, Anchor, Mirror or Angle change.
+    /// intention: saved as the member's `offset` (`from_anchor`), and worked out (`sync_offset`)
+    /// into the shown group's `locate`, again when the profile, Anchor, Mirror or Angle change.
     pub offset: [String; 2],
+    /// Offset A and B in mm as applied: sent as the member's `offset`, which stays measured from
+    /// the anchor when a parameter changes the section, in place of `locate`. None: the member
+    /// sits at its anchor, or at a `locate` it was made with.
+    pub from_anchor: Option<[f64; 2]>,
     /// The offset text `locate` was last worked out from (or shown from): a different text is an
     /// edit to apply.
     offset_applied: [String; 2],
@@ -189,6 +203,9 @@ pub struct Member {
     pub overrides: Vec<Override>,
     /// The feature's `next_pair` (0 for a new one): the number its next new pair's id takes, at the least.
     pub next_pair: u32,
+    /// Each line's own turn about itself, in degrees, by its curve id (`frame.member`'s `turns`): added to its
+    /// group's Angle. Set from the Path list's rows; a line no longer picked sends none.
+    pub turns: BTreeMap<String, f64>,
     /// Whether the Corner Overrides rows show (the arrow on its line folds them; a new pick
     /// opens them). For this dialog only: not saved.
     pub overrides_open: bool,
@@ -205,6 +222,8 @@ pub struct Override {
     pub flip: bool,
     /// Its own weld gap; empty: the frame's.
     pub gap: String,
+    /// Whether its butt is coped, once chosen on its row; none: the frame's Coped.
+    pub coped: Option<bool>,
     /// An edit's: the members in their saved order, and the Flip the row showed for it. While the row's Flip is
     /// unchanged they go back in that order, so OK leaves an order today's rules wouldn't give as it was.
     pub saved: Option<(Vec<String>, bool)>,
@@ -213,7 +232,7 @@ pub struct Override {
 impl Override {
     /// A new pick: the frame's type `corner`, unflipped, the frame's gap.
     fn new(pick: Sel, corner: usize) -> Override {
-        Override { pick, corner, flip: false, gap: String::new(), saved: None }
+        Override { pick, corner, flip: false, gap: String::new(), coped: None, saved: None }
     }
 }
 
@@ -240,8 +259,8 @@ pub struct Centreline {
     pub id: String,
     pub pair: Option<usize>,
     pub sketch: Option<u64>,
-    pub a: solidcore_record::Vec3,
-    pub b: solidcore_record::Vec3,
+    pub a: cad_values::Vec3,
+    pub b: cad_values::Vec3,
 }
 
 /// How near the pointer a centreline lights up and takes a click, in points.
@@ -269,6 +288,63 @@ fn feature_centrelines(p: &solidcraft_engine::Preview, id: u64) -> Vec<Centrelin
             Centreline { id, pair, sketch: path_sketch.filter(|_| pair.is_none()).map(|s| s.0), a, b }
         })
         .collect()
+}
+
+/// The bodies of the Frame Members a preview's commands made or changed, each with its member's
+/// id (a line's, a pair's, or a piece's `L>X`, [`frame::members_of_bodies`]) and its mesh: a Path
+/// row and its member light together.
+pub(crate) fn member_bodies(p: &solidcraft_engine::Preview) -> Vec<(String, String, std::sync::Arc<solidcraft_engine::geom::Mesh>)> {
+    let features = p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)).filter_map(|id| p.doc.feature(id));
+    let mut out = Vec::new();
+    for f in features.filter(|f| matches!(f.kind, FeatureKind::FrameMember { .. })) {
+        let bodies: Vec<_> = p.after.bodies.iter().filter(|b| b.feature == f.id).collect();
+        let names: Vec<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+        let Ok(ids) = frame::members_of_bodies(&p.doc, &p.after, f, &names) else { continue };
+        out.extend(bodies.iter().zip(ids).filter_map(|(b, id)| Some((id?, b.name.clone(), b.mesh()))));
+    }
+    out
+}
+
+/// The member id of a Path row: a line's own, a pair's as the preview numbered it.
+fn row_member<'a>(centrelines: &'a [Centreline], items: &'a [Sel], row: PathRow) -> Option<&'a str> {
+    match row {
+        PathRow::Line(i) => line_id(items.get(i)),
+        PathRow::Pair { number, .. } => {
+            let k = number.checked_sub(1)?;
+            centrelines.iter().find(|c| c.pair == Some(k)).map(|c| c.id.as_str())
+        }
+    }
+}
+
+/// The line or pair a member id is of: a piece split off where another tube overlaps it (`L>X`)
+/// is its line's.
+fn member_root(id: &str) -> &str {
+    id.split('>').next().unwrap_or(id)
+}
+
+/// The bodies of the members of the Path row under the pointer, or of the row a click marked:
+/// the view lights them (`viewport::build_highlight`). None while the preview computes: its pairs
+/// may be numbered for another path ([`tubes`]).
+pub(crate) fn hovered_members(app: &SolveApp) -> Vec<&str> {
+    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_)) && !app.preview.busy) else { return Vec::new() };
+    let Some((0, hovered)) = d.list_hover.as_ref().or(d.marked.as_ref()) else { return Vec::new() };
+    let items = crate::selection::items(&d.inputs, 0);
+    let row = path_entries(items).into_iter().find(|r| items.get(r.first()) == Some(hovered));
+    let Some(id) = row.and_then(|r| row_member(&app.preview.centrelines, items, r)) else { return Vec::new() };
+    app.preview.members.iter().filter(|(m, ..)| member_root(m) == id).map(|(_, b, _)| b.as_str()).collect()
+}
+
+/// The Path row that has the member `body`, by its place in the list ([`path_rows`]), with the
+/// row's first pick: the row lit when the pointer is on it, and the one a click there takes out
+/// (two pairs may start at one point). None while the preview computes, as for
+/// [`hovered_members`].
+pub(crate) fn row_of_body(app: &SolveApp, body: &str) -> Option<(usize, Sel)> {
+    let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_)) && !app.preview.busy)?;
+    let (id, ..) = app.preview.members.iter().find(|(_, b, _)| b == body)?;
+    let items = crate::selection::items(&d.inputs, 0);
+    let rows = path_entries(items);
+    let at = rows.iter().position(|r| row_member(&app.preview.centrelines, items, *r) == Some(member_root(id)))?;
+    Some((at, items.get(rows.get(at)?.first())?.clone()))
 }
 
 /// The centrelines shown and picked: the open Frame Member dialog's, while its preview is up to
@@ -468,6 +544,31 @@ pub(crate) fn draw_tubes(app: &SolveApp, painter: &egui::Painter, proj: &crate::
     }
 }
 
+/// A profile kind's dimension names, in the order its rows (and `Member::dims`) hold them.
+fn dim_names(k: &frame::ProfileKind) -> impl Iterator<Item = &'static str> + '_ {
+    k.required.iter().chain(k.optional).copied()
+}
+
+/// On a Profile switch from kind `from` to `to`, a dimension both show (a width, a height, a
+/// wall) keeps what was typed for it, instead of the other kind's own value (owner, 2026-12-17).
+/// A dimension still at its kind's default, or left empty, is not carried.
+fn carry_typed_dims(kinds: &[frame::ProfileKind], dims: &mut [Vec<String>], from: usize, to: usize) {
+    let (Some(old), Some(new)) = (kinds.get(from), kinds.get(to)) else { return };
+    let defaults = Member::new().dims;
+    let typed: Vec<(&str, String)> = dim_names(old)
+        .zip(dims.get(from).into_iter().flatten())
+        .zip(defaults.get(from).into_iter().flatten())
+        .filter(|((_, v), default)| !v.trim().is_empty() && v != default)
+        .map(|((name, v), _)| (name, v.clone()))
+        .collect();
+    let Some(values) = dims.get_mut(to) else { return };
+    for (name, slot) in dim_names(new).zip(values.iter_mut()) {
+        if let Some((_, v)) = typed.iter().find(|(n, _)| *n == name) {
+            *slot = v.clone();
+        }
+    }
+}
+
 impl Member {
     fn new() -> Member {
         let dims = frame::profile_kinds()
@@ -486,9 +587,12 @@ impl Member {
             kind,
             dims,
             whole: None,
+            section_source: crate::frame_section_picker::SectionSource::Builtin,
+            picker: Box::default(),
             anchor: 0,
             locate: None,
             offset: Default::default(),
+            from_anchor: None,
             offset_applied: Default::default(),
             locate_written: None,
             params_applied: None,
@@ -510,6 +614,7 @@ impl Member {
             gap: String::new(),
             overrides: Vec::new(),
             next_pair: 0,
+            turns: BTreeMap::new(),
             overrides_open: true,
             pending: None,
         }
@@ -566,7 +671,16 @@ impl Member {
     /// The shown group as it stands, its lines from the Lines input.
     fn shown(&self, inputs: &[SelInput], card: crate::tool_form::draft_id::DraftId) -> Group {
         let lines = crate::selection::items(inputs, 0).to_vec();
-        Group { card, lines, anchor: self.anchor, locate: self.locate, angle: self.angle.clone(), mirror: self.mirror, name: self.name.clone() }
+        Group {
+            card,
+            lines,
+            anchor: self.anchor,
+            locate: self.locate,
+            from_anchor: self.from_anchor,
+            angle: self.angle.clone(),
+            mirror: self.mirror,
+            name: self.name.clone(),
+        }
     }
 
     /// Every group as it stands, the shown one included (none is while `current` is past the end).
@@ -587,10 +701,11 @@ impl Member {
         self.pending = None;
         self.anchor = g.anchor;
         self.locate = g.locate;
+        self.from_anchor = g.from_anchor;
         self.angle = g.angle;
         self.mirror = g.mirror;
         self.name = g.name;
-        // Offset A and B are worked out again from this group's `locate` (`sync_offset`), so the
+        // Offset A and B are read again from this group's placement (`sync_offset`), so the
         // last group's typed offset is not applied to this one.
         self.offset = Default::default();
         self.offset_applied = Default::default();
@@ -872,8 +987,9 @@ pub(crate) fn member_ends(app: &SolveApp) -> Vec<Hit> {
         // A copy names its bodies by position among its members (under Auto, each line's pieces), as
         // `end_cap::member` finds them. When they don't pair up (a piece left with no body), they
         // aren't looked up: every end is offered.
-        let made = s.model.result(f.id).map_or(0, |r| r.state.bodies.iter().filter(|b| b.feature == f.id).count());
-        let members = frame::member_line_ids(&before, &f.kind).ok().filter(|ids| ids.len() == made);
+        let Some(state) = s.model.result(f.id).map(|r| &r.state) else { continue };
+        let made: Vec<&String> = state.bodies.iter().filter(|b| b.feature == f.id).map(|b| &b.name).collect();
+        let members = if f.body_names.is_empty() { None } else { frame::copy_line_ids(state, f).ok().flatten() };
         for (line, a, b) in segments {
             // A hidden member (its body, component or occurrence) offers no end to pick: the
             // markers are drawn over everything and would take a click meant for what is shown.
@@ -882,7 +998,7 @@ pub(crate) fn member_ends(app: &SolveApp) -> Vec<Hit> {
             let shown = if f.body_names.is_empty() {
                 visible(names.get(&line))
             } else {
-                members.as_ref().is_none_or(|ids| visible(ids.iter().position(|id| *id == line).and_then(|k| f.body_names.get(k))))
+                members.as_ref().is_none_or(|ids| visible(ids.iter().position(|id| *id == line).and_then(|k| made.get(k).copied())))
             };
             if !shown {
                 continue;
@@ -989,6 +1105,18 @@ fn refusal(app: &SolveApp, d: &Dialog, before: &[Sel]) -> Result<Option<Vec<(Str
     if (lines.len(), pairs.len()) == had {
         return Ok(None);
     }
+    // Defer preview/geometry refusal while the user has chosen Sketch or From File mode but has
+    // not yet selected an enclosed area, so valid path picks are kept instead of rolled back.
+    if let Kind::Frame(m) = &d.kind {
+        let section_pending = match m.section_source {
+            crate::frame_section_picker::SectionSource::Builtin => false,
+            crate::frame_section_picker::SectionSource::Sketch => crate::selection::items(&d.inputs, 1).profiles().is_empty() && m.whole.is_none(),
+            crate::frame_section_picker::SectionSource::File => m.picker.file_selected_regions().is_empty(),
+        };
+        if section_pending {
+            return Ok(None);
+        }
+    }
     // What fails already (a value, a point gone) is not this pick's doing: its own error shows.
     // Nor is a failure whose path before isn't known to build yet (its preview still computing).
     if had != (0, 0) {
@@ -1062,6 +1190,39 @@ pub(crate) fn folds_own_rows(kind: &Kind, input: usize) -> Option<bool> {
     }
 }
 
+/// The own turn (degrees) the Path list's row for `item` shows: each straight line of a Frame Member that is not one
+/// continuous member has one (0 until turned). None for any other row: an arc's, as `frame.member` turns only straight
+/// members.
+pub(crate) fn row_turn(s: &Session, kind: &Kind, input: usize, item: &Sel) -> Option<f64> {
+    let curve = match item {
+        Sel::SketchCurve { id, sketch } => Some((id, *sketch)),
+        Sel::ExternalSketchCurve { id, sketch } => Some((id, Some(*sketch))),
+        _ => None,
+    };
+    let (Kind::Frame(m), Some((id, sketch))) = (kind, curve) else { return None };
+    if input != 0 || m.continuous {
+        return None;
+    }
+    let sketch = sketch.or_else(|| crate::dialogs::curves_sketch_in(s, std::slice::from_ref(id), None));
+    let straight = sketch.and_then(|k| s.doc.sketch(k).ok()).is_some_and(|sk| frame::is_straight_curve(sk, id));
+    straight.then(|| m.turns.get(id).copied().unwrap_or(0.0))
+}
+
+/// Set the own turn of the line `item` of the Path list to `degrees` (0, or a whole turn: none).
+pub(crate) fn set_row_turn(kind: &mut Kind, input: usize, item: &Sel, degrees: f64) {
+    let (Kind::Frame(m), Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. }) = (kind, item) else { return };
+    if input != 0 || !degrees.is_finite() {
+        return;
+    }
+    // Within one turn, as the command takes it: 400 typed is 40.
+    let degrees = degrees.rem_euclid(360.0);
+    if degrees == 0.0 || degrees >= 360.0 {
+        m.turns.remove(id);
+    } else {
+        m.turns.insert(id.clone(), degrees);
+    }
+}
+
 /// Fold or open input `input`'s own rows; false when it has none.
 pub(crate) fn toggle_own_rows(kind: &mut Kind, input: usize) -> bool {
     match kind {
@@ -1093,6 +1254,69 @@ fn read_override(o: &Value) -> Option<frame::CornerOverride> {
     serde_json::from_value(o.clone()).ok()
 }
 
+/// The rows that set every corner of `picks` at once, above their own rows: a type (a dash while they differ), a Gap
+/// (empty while they differ; the frame's gap as the hint) and Coped. Each sets that value on every one of them
+/// ([`set_corners`]). `frame`, `skip` and `labels` as [`corner_rows`] shows a row's type. True when Enter was pressed
+/// in the Gap.
+fn corners_together(
+    host: &mut impl ToolBody,
+    m: &mut Member,
+    picks: &[Sel],
+    (frame, skip, labels): (usize, usize, &[&str]),
+    (frame_coped, frame_gap): (bool, &str),
+) -> bool {
+    let rows: Vec<&Override> = m.overrides.iter().filter(|o| picks.contains(&o.pick)).collect();
+    let same = |values: Vec<String>| -> Option<String> {
+        let first = values.first().cloned()?;
+        values.iter().all(|v| *v == first).then_some(first)
+    };
+    let title = solidcraft_ui_text::format("ui.frame_corners_together", &[("count", &rows.len().to_string())]);
+    let mut options: Vec<&str> = labels.to_vec();
+    options.push("—");
+    let shown = same(rows.iter().map(|o| override_type(o.corner, frame).saturating_sub(skip).to_string()).collect());
+    let mut chosen = shown.and_then(|s| s.parse::<usize>().ok()).unwrap_or(labels.len());
+    let before = chosen;
+    let mut gap = same(rows.iter().map(|o| o.gap.trim().to_string()).collect()).unwrap_or_default();
+    let typed = gap.clone();
+    // Ticked when each of the corners it sets is coped: a mitre among them, which has no Coped, doesn't count.
+    let copes: Vec<&&Override> = rows.iter().filter(|o| takes_coped(o, frame)).collect();
+    let can = !copes.is_empty();
+    let was = can && copes.iter().all(|o| o.coped.unwrap_or(frame_coped));
+    let mut on = was;
+    let fields = vec![
+        Field::choice("type", "Corner Type", &mut chosen, &options),
+        Field::expr("gap", "Gap", &mut gap, frame_gap),
+        Field::toggle("coped", "Coped", &mut on).enabled(can),
+    ];
+    let enter = render(host, [Field::reference_card("frame_corners_together", &title, "frame_member", true, fields)]);
+    let corner = (chosen != before && chosen < labels.len()).then_some(chosen + skip);
+    set_corners(m, picks, corner, (gap != typed).then_some(gap.as_str()), (on != was).then_some(on));
+    enter
+}
+
+/// Whether override `o` can have a Coped of its own on a frame of type `frame`: a butt, or Auto's.
+fn takes_coped(o: &Override, frame: usize) -> bool {
+    frame != NONE && override_flips(override_type(o.corner, frame))
+}
+
+/// Give each of the corners `picks` type `corner`, gap `gap` (empty: the frame's) and Coped `coped`, each when given.
+/// A Coped equal to the frame's is the frame's: those corners follow it. Only a corner whose type can be coped (a butt,
+/// or Auto's) takes it, as its own tick does.
+fn set_corners(m: &mut Member, picks: &[Sel], corner: Option<usize>, gap: Option<&str>, coped: Option<bool>) {
+    let (frame, frame_coped) = (m.corner, m.coped);
+    for o in m.overrides.iter_mut().filter(|o| picks.contains(&o.pick)) {
+        if let Some(c) = corner {
+            o.corner = c;
+        }
+        if let Some(g) = gap {
+            o.gap = g.to_string();
+        }
+        if let Some(c) = coped.filter(|_| takes_coped(o, frame)) {
+            o.coped = (c != frame_coped).then_some(c);
+        }
+    }
+}
+
 fn corner_label(n: usize) -> String {
     tr!("ui.frame_corner_number", n = &n.to_string())
 }
@@ -1116,14 +1340,20 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         return false;
     }
     let frame = m.corner;
+    let frame_coped = m.coped;
     let frame_gap = if m.gap.trim().is_empty() { "0 mm".to_string() } else { m.gap.clone() };
     let mut enter = false;
     let choices = override_choices(frame);
     let skip = CORNER_TYPES.len() - choices.len();
     let labels: Vec<&str> = choices.iter().map(|c| c.1).collect();
+    // Two or more picked corners (not crossings, which have only Flip): one type, gap and Coped for them all.
+    let together: Vec<Sel> = picks.iter().enumerate().filter(|(n, _)| !crossings.get(*n).copied().unwrap_or(false)).map(|(_, p)| p.clone()).collect();
+    if together.len() >= 2 {
+        enter |= corners_together(host, m, &together, (frame, skip, &labels), (frame_coped, &frame_gap));
+    }
     let mut drop = None;
     for (n, pick) in picks.iter().enumerate() {
-        let Some(Override { corner, flip, gap, .. }) = m.overrides.iter_mut().find(|o| o.pick == *pick) else { continue };
+        let Some(Override { corner, flip, gap, coped, .. }) = m.overrides.iter_mut().find(|o| o.pick == *pick) else { continue };
         let label = corner_label(n + 1);
         let crossed = crossings.get(n).copied().unwrap_or(false);
         let Sel::ExternalSketchPoint { sketch, id } = pick else { continue };
@@ -1132,10 +1362,14 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         let mut shown = before;
         let enabled = crossed || override_flips(override_type(*corner, frame));
         let mut shown_flip = *flip && enabled;
+        // A butt (or Auto's) here coped on its own; unchosen, it follows the frame's Coped.
+        let can_cope = !crossed && override_flips(override_type(*corner, frame)) && frame != NONE;
+        let coped_before = coped.unwrap_or(frame_coped);
+        let mut shown_coped = coped_before;
         let mut remove = false;
         let remove_tip = solidcraft_ui_text::tr_label("Remove this corner");
         let remove_target = format!("dialog:button:{label}:×");
-        let fields = vec![
+        let mut fields = vec![
             if crossed {
                 Field::value("type", "Corner Type", solidcraft_ui_text::tr_label("Crossing"))
             } else {
@@ -1144,10 +1378,13 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
             Field::toggle("flip", "Flip", &mut shown_flip).enabled(enabled),
             Field::expr("gap", "Gap", gap, &frame_gap),
         ];
+        if !crossed {
+            fields.push(Field::toggle("coped", "Coped", &mut shown_coped).enabled(can_cope));
+        }
         enter |= host.highlighted(
             &label,
             lit == Some(n),
-            [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(solidcraft_panel_layout::form::CardDelete {
+            [Field::reference_card(&card, &label, "frame_member", true, fields).with_card_delete(solidcraft_ui_intent::form::CardDelete {
                 tooltip: remove_tip,
                 target: &remove_target,
                 clicked: &mut remove,
@@ -1161,6 +1398,10 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         }
         if enabled {
             *flip = shown_flip;
+        }
+        // Ticked back to the frame's own Coped, the row follows the frame again.
+        if can_cope && shown_coped != coped_before {
+            *coped = (shown_coped != frame_coped).then_some(shown_coped);
         }
     }
     if let Some(pick) = drop
@@ -1217,11 +1458,19 @@ pub(crate) fn refused_corner(s: &Session, m: &Member, inputs: &[SelInput], pick:
 }
 
 /// The path's lines of sketch `sketch`, among which a corner is looked for: none (every line) under All Lines.
+/// With groups, every group's lines, as OK reads the corners over all of them.
 fn path_lines(m: &Member, inputs: &[SelInput], sketch: u64) -> Vec<String> {
     if m.all {
         return Vec::new();
     }
-    crate::selection::items(inputs, 0)
+    let every: Vec<Sel>;
+    let picked: &[Sel] = if m.groups.len() > 1 {
+        every = m.all_groups(inputs).into_iter().flat_map(|g| g.lines).collect();
+        &every
+    } else {
+        crate::selection::items(inputs, 0)
+    };
+    picked
         .iter()
         .filter_map(|x| match x {
             Sel::ExternalSketchCurve { sketch: k, id } | Sel::SketchCurve { id, sketch: Some(k) } => (*k == sketch).then(|| id.clone()),
@@ -1294,26 +1543,123 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
     }
     let continuous_label = tr!(app, "ui.frame.continuous").to_string();
     render(host, [Field::toggle("m_continuous", &continuous_label, &mut m.continuous)]);
+    use crate::frame_section_picker::SectionSource;
     let picked = !crate::selection::items(inputs, 1).is_empty();
-    if let Some(sketch) = m.whole.filter(|_| !picked) {
-        let name = app.session.doc.feature(sketch).map(|f| f.name.clone()).unwrap_or_default();
-        let mut on = true;
-        render(
-            host,
-            [Field::accessory("whole_section", crate::tool_form::Accessory::LabeledToggle { label: "Section", caption: &name, value: &mut on })],
-        );
-        if !on {
-            m.whole = None;
+    // Picking a profile directly in the 3D view switches to Sketch mode automatically.
+    if (picked || m.whole.is_some()) && m.section_source == SectionSource::Builtin {
+        m.section_source = SectionSource::Sketch;
+    }
+
+    let src_labels = [
+        tr!(app, "ui.frame_section.source_builtin").to_string(),
+        tr!(app, "ui.frame_section.source_sketch").to_string(),
+        tr!(app, "ui.frame_section.source_file").to_string(),
+    ];
+    let src_refs: Vec<&str> = src_labels.iter().map(String::as_str).collect();
+    let mut src_idx = m.section_source.index();
+    let src_targets = ["dialog:frame_section:builtin", "dialog:frame_section:sketch", "dialog:frame_section:file"];
+    render(
+        host,
+        [
+            Field::hint("frame_section_source_label", tr!(app, "ui.frame_section.source")),
+            Field::control(
+                "frame_section_source",
+                crate::tool_form::Control::FullWidthSegments { selected: &mut src_idx, options: &src_refs, targets: &src_targets },
+            )
+            .target("dialog:frame_section:source"),
+        ],
+    );
+    let new_src = SectionSource::from_index(src_idx);
+    if new_src != m.section_source {
+        m.section_source = new_src;
+        match new_src {
+            SectionSource::Builtin => {
+                m.picker.open = false;
+                m.whole = None;
+                if let Some(slot) = inputs.get_mut(1) {
+                    slot.items.clear();
+                }
+            }
+            SectionSource::Sketch | SectionSource::File => {
+                m.picker.open = true;
+            }
         }
-    } else if !picked {
-        let kinds = frame::profile_kinds();
-        let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
-        render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
-        if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
-            for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
-                let id = format!("profile:{}:{name}", k.kind);
-                let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
-                enter |= render(host, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
+    }
+
+    match m.section_source {
+        SectionSource::Builtin => {
+            let kinds = frame::profile_kinds();
+            let labels: Vec<&str> = kinds.iter().map(|k| k.label).collect();
+            let was = m.kind;
+            render(host, [Field::choice("frame_profile", "Profile", &mut m.kind, &labels)]);
+            if m.kind != was {
+                carry_typed_dims(&kinds, &mut m.dims, was, m.kind);
+            }
+            if let (Some(k), Some(values)) = (kinds.get(m.kind), m.dims.get_mut(m.kind)) {
+                for (i, (name, v)) in k.required.iter().chain(k.optional).zip(values.iter_mut()).enumerate() {
+                    let id = format!("profile:{}:{name}", k.kind);
+                    let hint = if i < k.required.len() { "" } else { solidcraft_ui_text::tr_label("default") };
+                    enter |= render(host, [Field::expr(&id, frame::dimension_label(name), v, hint)]);
+                }
+            }
+        }
+        SectionSource::Sketch | SectionSource::File => {
+            let mut whole_row_shown = false;
+            if m.section_source == SectionSource::Sketch
+                && let Some(sketch) = m.whole.filter(|_| !picked)
+            {
+                let name = app.session.doc.feature(sketch).map(|f| f.name.clone()).unwrap_or_default();
+                let mut on = true;
+                render(
+                    host,
+                    [Field::accessory(
+                        "whole_section",
+                        crate::tool_form::Accessory::LabeledToggle { label: "Section", caption: &name, value: &mut on },
+                    )],
+                );
+                whole_row_shown = true;
+                if !on {
+                    m.whole = None;
+                    m.section_source = SectionSource::Builtin;
+                    m.picker.open = false;
+                }
+            }
+            let (title, count, overall) = m.picker.summary(app, m.section_source, inputs, m.whole);
+            let readout = if let Some(bb) = overall {
+                let sz = bb.size();
+                let w = crate::frame_section_picker::format_dim(&app.session.doc, sz.x);
+                let h = crate::frame_section_picker::format_dim(&app.session.doc, sz.y);
+                tr!(app, "ui.frame_section.selected_summary", count = &count.to_string(), width = &w, height = &h).to_string()
+            } else {
+                tr!(app, "ui.frame_section.none_selected").to_string()
+            };
+            if whole_row_shown {
+                render(host, [Field::hint("frame_section_dims", &readout)]);
+            } else {
+                render(host, [Field::value("frame_section_summary", "Section", &title), Field::hint("frame_section_dims", &readout)]);
+            }
+            let mut toggle_sheet = false;
+            let mut pick_file = false;
+            let sheet_label = if m.picker.open {
+                tr!(app, "ui.frame_section.hide_picker").to_string()
+            } else {
+                tr!(app, "ui.frame_section.choose_areas").to_string()
+            };
+            let file_label = if m.picker.loaded.is_some() {
+                tr!(app, "ui.frame_section.change_file").to_string()
+            } else {
+                tr!(app, "ui.frame_section.choose_file").to_string()
+            };
+            let mut buttons: Vec<(&str, &str, bool, &mut bool)> = vec![("dialog:frame_section:picker", &sheet_label, true, &mut toggle_sheet)];
+            if m.section_source == SectionSource::File {
+                buttons.push(("dialog:frame_section:browse", &file_label, true, &mut pick_file));
+            }
+            render(host, [Field::control("frame_section_actions", crate::tool_form::Control::Actions { buttons })]);
+            if toggle_sheet {
+                m.picker.open = !m.picker.open;
+            }
+            if pick_file {
+                m.picker.request_file_pick = true;
             }
         }
     }
@@ -1359,6 +1705,13 @@ const FINISHING: [&str; 6] = ["corner", "corners", "flip", "coped", "gap", "fit_
 /// empties both.
 fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<String, Value>) {
     let held = m.locate;
+    // A saved offset not shown yet (Edit Feature, another group shown): applied like a typed one.
+    if m.offset == m.offset_applied
+        && m.locate_written.is_none()
+        && let Some(off) = m.from_anchor
+    {
+        m.offset = off.map(|v| crate::length_input::model(&app.session.doc, nanometre(v)));
+    }
     let edited = m.offset != m.offset_applied;
     // Within float noise of the `locate` written: not set elsewhere (an arrow's move must not
     // rewrite the other offset's text from it).
@@ -1378,6 +1731,7 @@ fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<
             m.offset_applied = offset.clone();
             m.offset = offset;
             m.locate_written = held;
+            m.from_anchor = None;
             m.params_applied = base_key(app, m, inputs, extra);
         }
         return;
@@ -1386,21 +1740,30 @@ fn sync_offset(app: &SolveApp, m: &mut Member, inputs: &[SelInput], extra: &Map<
     if !edited && key == m.params_applied {
         return;
     }
-    let at = match offset_mm(app, m) {
+    let off = match offset_mm(app, m) {
         // Half typed: `locate` stays as it was, and with it the section in the view; OK refuses.
         Err(_) => return,
-        Ok(None) => None,
-        // No section yet (no line, an unfinished value), or past the largest profile: tried
+        Ok(off) => off,
+    };
+    let at = match off {
+        None => None,
+        // No section yet (no line, an unfinished value), or an offset too large: tried
         // again as values change, rather than taken as applied and later wiped; OK refuses.
-        Ok(Some(off)) => match base_view(app, m, inputs, extra).and_then(|v| locate_for(&v, m.anchor, off)) {
+        Some(off) => match base_view(app, m, inputs, extra).and_then(|v| locate_for(&v, m.anchor, off)) {
             Some(at) => Some(at),
             None => return,
         },
     };
+    let changed = !matches!((held, at), (Some(h), Some(a)) if same_locate(h, a));
     match at {
         Some(at) if !held.is_some_and(|h| same_locate(h, at)) => m.locate = Some(at),
         Some(_) => {}
         None => m.locate = None,
+    }
+    // A `locate` the member was made with stays one until its offsets are typed or move it. The
+    // shown text can be rounded: a saved offset it stands for stays as it was saved.
+    if (edited || changed || m.from_anchor.is_some()) && !off.zip(m.from_anchor).is_some_and(|(new, saved)| same_locate(new, saved)) {
+        m.from_anchor = off;
     }
     m.offset_applied = m.offset.clone();
     m.locate_written = m.locate;
@@ -1430,8 +1793,7 @@ fn offset_mm(app: &SolveApp, m: &Member) -> Result<Option<[f64; 2]>, String> {
         }
         crate::length_input::eval(&app.session.doc, t, ValueKind::Length)
             .ok()
-            // The limit is on the `locate` they give (`locate_for`), not on each offset: a stored
-            // `locate` the engine takes can be farther than that from its anchor.
+            // Their limit is checked where they are applied (`locate_for`).
             .filter(|v| v.is_finite())
             .ok_or_else(|| "Offset A and Offset B must be lengths".to_string())
     };
@@ -1444,6 +1806,7 @@ fn base_params(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Stri
     let mut p = shown_params(app, m, inputs, extra)?;
     if let Value::Object(o) = &mut p {
         o.remove("locate");
+        o.remove("offset");
     }
     Ok(p)
 }
@@ -1462,11 +1825,10 @@ fn base_view(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String
 }
 
 /// The `locate` that moves the section by Offset A and B (`a`, `b`) from anchor `anchor`: the
-/// anchor's point minus the offset is the point on the line. None past the largest profile.
+/// anchor's point minus the offset is the point on the line. None for an offset the engine refuses.
 pub(crate) fn locate_for(v: &SectionView, anchor: usize, [a, b]: [f64; 2]) -> Option<[f64; 2]> {
     let p = frame::anchor_point(&v.regions, anchor_at(anchor)?);
-    let at = v.locate_of(Vec2::new(p.x - a, p.y - b));
-    at.iter().all(|c| frame::within_profile_size(*c)).then_some(at)
+    (frame::within_offset(a) && frame::within_offset(b)).then(|| v.locate_of(Vec2::new(p.x - a, p.y - b)))
 }
 
 /// How far `locate` moves the section from anchor `anchor` (the inverse of `locate_for`).
@@ -1482,9 +1844,7 @@ fn offset_of(v: &SectionView, anchor: usize, at: [f64; 2]) -> Option<[f64; 2]> {
 fn applied_locate(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>, off: [f64; 2]) -> Result<[f64; 2], String> {
     let view = crate::place_gizmo::frame_anchor::section_view(app, &base_params(app, m, inputs, extra)?)
         .map_err(|e| format!("Offset A and Offset B cannot be applied: {e}"))?;
-    locate_for(&view, m.anchor, off).ok_or_else(|| {
-        format!("Offset A and Offset B move the section's point on the line past the largest profile ({} mm)", frame::MAX_PROFILE_SIZE)
-    })
+    locate_for(&view, m.anchor, off).ok_or_else(|| format!("Offset A and Offset B must be within {} mm", 2.0 * frame::MAX_PROFILE_SIZE))
 }
 
 /// The command the dialog's OK runs (`extra`: parameters kept from the feature being edited).
@@ -1492,7 +1852,7 @@ fn applied_locate(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<S
 /// the corners and finishing are read once over every group's lines, since a corner override can
 /// name a line of each of two groups.
 pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
-    // Offset A and B typed for the group shown are applied to its `locate` as the values are now.
+    // Offset A and B typed for the group shown are applied as the values are now.
     let applied;
     let m = match offset_mm(app, m)? {
         Some(off) => {
@@ -1500,7 +1860,7 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
             if m.locate.is_some_and(|h| same_locate(h, at)) {
                 m
             } else {
-                applied = Member { locate: Some(at), ..m.clone() };
+                applied = Member { locate: Some(at), from_anchor: Some(off), ..m.clone() };
                 &applied
             }
         }
@@ -1527,6 +1887,7 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
         shown.current = 0;
         shown.anchor = group.anchor;
         shown.locate = group.locate;
+        shown.from_anchor = group.from_anchor;
         shown.angle = group.angle;
         shown.mirror = group.mirror;
         shown.name = group.name;
@@ -1543,12 +1904,13 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
         shown.sync(&path.items);
         let mut kept = extra.clone();
         kept.remove("locate");
+        kept.remove("offset");
         for key in FINISHING {
             kept.remove(key);
         }
         let mut flat = flat_commands(app, &shown, &picks, &kept)?.into_iter().next().ok_or("select lines for the path first")?.1;
         let mut placement = Map::new();
-        for key in ["lines", "anchor", "locate", "angle", "mirror", "body_name"] {
+        for key in ["lines", "anchor", "locate", "offset", "angle", "mirror", "body_name"] {
             if let Some(value) = flat.as_object_mut().and_then(|o| o.remove(key)) {
                 placement.insert(key.into(), value);
             }
@@ -1575,7 +1937,8 @@ pub fn commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<Str
     whole.sync(&path.items);
     let flat = flat_commands(app, &whole, &picks, extra)?.into_iter().next().ok_or("select lines for the path first")?.1;
     if let Some(o) = p.as_object_mut() {
-        for key in FINISHING {
+        // The lines' own turns, over every group's lines.
+        for &key in FINISHING.iter().chain(&["turns"]) {
             match flat.get(key) {
                 Some(v) => o.insert(key.into(), v.clone()),
                 None => o.remove(key),
@@ -1591,6 +1954,7 @@ pub(crate) fn shown_params(app: &SolveApp, m: &Member, inputs: &[SelInput], extr
     let mut kept = extra.clone();
     kept.remove("groups");
     kept.remove("locate");
+    kept.remove("offset");
     let (_, p) = flat_commands(app, m, inputs, &kept)?.into_iter().next().ok_or("select lines for the path first")?;
     Ok(p)
 }
@@ -1680,21 +2044,35 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
         }
         p["continuous"] = json!(true);
     }
-    if let Some(ps) = section_sketch {
-        p["profile_sketch"] = json!(ps);
-        if !section.is_empty() {
-            p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
+    match m.section_source {
+        crate::frame_section_picker::SectionSource::File => {
+            p["profile_custom"] = m.picker.custom_profile_param()?;
         }
-    } else {
-        let kinds = frame::profile_kinds();
-        let (k, values) = kinds.get(m.kind).zip(m.dims.get(m.kind)).ok_or("choose a profile")?;
-        let mut profile = json!({"kind": k.kind});
-        for (name, v) in k.required.iter().chain(k.optional).zip(values) {
-            if !v.trim().is_empty() {
-                profile[*name] = json!(v);
+        crate::frame_section_picker::SectionSource::Sketch => {
+            let ps = section_sketch.ok_or("select at least one enclosed area in the Section Picker")?;
+            p["profile_sketch"] = json!(ps);
+            if !section.is_empty() {
+                p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
             }
         }
-        p["profile"] = profile;
+        crate::frame_section_picker::SectionSource::Builtin => {
+            if let Some(ps) = section_sketch {
+                p["profile_sketch"] = json!(ps);
+                if !section.is_empty() {
+                    p["profiles"] = json!(section.iter().map(|x| x.1).collect::<Vec<_>>());
+                }
+            } else {
+                let kinds = frame::profile_kinds();
+                let (k, values) = kinds.get(m.kind).zip(m.dims.get(m.kind)).ok_or("choose a profile")?;
+                let mut profile = json!({"kind": k.kind});
+                for (name, v) in k.required.iter().chain(k.optional).zip(values) {
+                    if !v.trim().is_empty() {
+                        profile[*name] = json!(v);
+                    }
+                }
+                p["profile"] = profile;
+            }
+        }
     }
     if m.anchor != 0
         && let Some((anchor, _)) = ANCHORS.get(m.anchor)
@@ -1702,7 +2080,9 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
         p["anchor"] = json!(anchor);
     }
     put(&mut p, &[("angle", &m.angle), ("body_name", m.name.trim())]);
-    if let Some(locate) = m.locate {
+    if let Some(offset) = m.from_anchor {
+        p["offset"] = json!(offset);
+    } else if let Some(locate) = m.locate {
         p["locate"] = json!(locate);
     }
     if m.mirror {
@@ -1764,6 +2144,11 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
             if let Some(gap) = o.map(|o| o.gap.trim()).filter(|g| !g.is_empty()) {
                 entry["gap"] = json!(gap);
             }
+            // Its own Coped, where it has one: an override's Coped that equals the frame's stays its own, so a
+            // later change to the frame's Coped leaves this corner as it is.
+            if let Some(c) = o.and_then(|o| o.coped) {
+                entry["coped"] = json!(c);
+            }
             corners.push(entry);
         }
     }
@@ -1778,6 +2163,14 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
         && let Some((up, _)) = UP_AXES.get(m.up)
     {
         p["up"] = json!(up);
+    }
+    // Each picked line's and kept pair's own turn, and a continuous member's (`$path`); a pair's or a continuous
+    // member's comes from the feature or a script, as its rows show none. A member no longer in the path sends none.
+    let member = |k: &String| lines.contains(k) || pair_ends.iter().any(|(id, _)| id == k) || (m.continuous && k == "$path");
+    let turns: Map<String, Value> =
+        m.turns.iter().filter(|(k, d)| member(k) && d.rem_euclid(360.0) != 0.0).map(|(k, d)| (k.clone(), json!(d))).collect();
+    if !turns.is_empty() {
+        p["turns"] = Value::Object(turns);
     }
     if let Value::Object(o) = &mut p {
         for (key, v) in extra {
@@ -1795,16 +2188,19 @@ fn no_gap(s: &Session, g: &str) -> bool {
 /// Where a point picked into the path is in the world, as the view shows it: a sketch point picked across sketches
 /// (`<sketch>:<point>`) where its sketch puts it, a construction point where it is built, any other pick as
 /// [`crate::primitive_placement::world_point`] finds it.
-fn path_point(s: &Session, sel: &Sel) -> Option<solidcore_record::Vec3> {
+fn path_point(s: &Session, sel: &Sel) -> Option<cad_values::Vec3> {
     match sel {
         Sel::SketchPoint { id } if id.contains(':') => {
             let (sketch, point) = id.split_once(':')?;
             crate::primitive_placement::world_point(s, &Sel::ExternalSketchPoint { sketch: sketch.parse().ok()?, id: point.to_string() })
         }
-        Sel::ConstructionPoint { name } => match s.world_state().ok()?.construct.iter().find(|c| c.name == *name)?.geom {
-            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(p),
-            _ => None,
-        },
+        // The point picked, by its feature id when the pick carries one (#28984).
+        Sel::ConstructionPoint { name, feature } => {
+            match s.world_state().ok()?.construct.iter().find(|c| feature.map_or(c.name == *name, |id| c.feature == id))?.geom {
+                solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(p),
+                _ => None,
+            }
+        }
         _ => crate::primitive_placement::world_point(s, sel),
     }
 }
@@ -1834,6 +2230,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         profile,
         anchor,
         locate,
+        offset,
         angle,
         mirror,
         up,
@@ -1845,6 +2242,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         coped,
         gap,
         next_pair,
+        turns,
         ..
     } = kind
     else {
@@ -1889,12 +2287,21 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
                 }
             }
         }
-        MemberProfile::Sketch { sketch, profiles: ProfileSel::All } => m.whole = Some(sketch.0),
+        MemberProfile::Sketch { sketch, profiles: ProfileSel::All } => {
+            m.whole = Some(sketch.0);
+            m.picker.design_sketch = Some(sketch.0);
+        }
         MemberProfile::Sketch { sketch, profiles } => {
+            m.section_source = crate::frame_section_picker::SectionSource::Sketch;
+            m.picker.design_sketch = Some(sketch.0);
             let picks = st.sketch(sketch.0).map(|ss| profile_indices(ss, profiles)).unwrap_or_default();
             if let Some(i) = inputs.get_mut(1) {
                 i.items = picks.into_iter().map(|index| Sel::Profile { sketch: sketch.0, index }).collect();
             }
+        }
+        MemberProfile::Custom { regions, label, origin } => {
+            m.section_source = crate::frame_section_picker::SectionSource::File;
+            m.picker.load_saved_custom(regions, label, origin.as_ref(), app.session.path.as_deref());
         }
     }
     m.anchor = anchor_index(*anchor).unwrap_or(0);
@@ -1903,6 +2310,8 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     let up = serde_json::to_value(up).ok();
     m.up = UP_AXES.iter().position(|(a, _)| up.as_ref().and_then(Value::as_str) == Some(*a)).unwrap_or(0);
     m.locate = *locate;
+    // Where a file holds both, the member is built from its `locate`, so the dialog shows that one.
+    m.from_anchor = offset.filter(|_| locate.is_none());
     m.name = body_name.clone().unwrap_or_default();
     // A located point stays as the feature has it (`m.locate`: the member stays where it is
     // attached); Offset A and B show it from the anchor, worked out once below (or once a section
@@ -1914,6 +2323,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     m.coped = *coped;
     m.gap = gap.as_deref().map(|g| shown_expr(g, ValueKind::Length)).unwrap_or_default();
     m.next_pair = *next_pair;
+    m.turns.clone_from(turns);
     // Each override shows as the point of its corner; one whose lines no longer end there alone
     // (one has gone, or another now ends there too), or one of a corner where a point-to-point
     // member ends (not a sketch point the input can show), is kept as it is, listed with a bin so
@@ -1941,7 +2351,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
                 }
                 let flip = flipped(&lines);
                 let gap = o.gap.as_deref().map(|g| shown_expr(g, ValueKind::Length)).unwrap_or_default();
-                m.overrides.push(Override { flip, gap, saved: Some((lines, flip)), ..Override::new(pick, corner_index(&o.kind)) });
+                m.overrides.push(Override { flip, gap, coped: o.coped, saved: Some((lines, flip)), ..Override::new(pick, corner_index(&o.kind)) });
             }
             None => missing.push(o),
         }
@@ -1957,9 +2367,6 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
             extra.insert("pairs".into(), json!(pairs));
             extra.insert("next_pair".into(), json!(next_pair));
         }
-        if *fit_ends {
-            extra.insert("fit_ends".into(), json!(true));
-        }
         m.groups = groups
             .iter()
             .map(|g| {
@@ -1969,6 +2376,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
                     lines: ids.into_iter().map(|id| Sel::ExternalSketchCurve { sketch: path.0, id }).collect(),
                     anchor: anchor_index(g.anchor).unwrap_or(0),
                     locate: g.locate,
+                    from_anchor: g.offset.filter(|_| g.locate.is_none()),
                     angle: g.angle.as_deref().map(|a| shown_expr(a, ValueKind::Angle)).unwrap_or_default(),
                     mirror: g.mirror,
                     name: g.body_name.clone().unwrap_or_default(),
@@ -1979,7 +2387,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         m.all = matches!(groups.as_slice(), [one] if one.lines.is_empty());
         m.show(0, &mut inputs);
     }
-    if m.locate.is_some() {
+    if m.locate.is_some() || m.from_anchor.is_some() {
         sync_offset(app, &mut m, &inputs, &extra);
     }
     Some((Kind::Frame(m), inputs, extra))
@@ -2028,7 +2436,7 @@ pub fn trim_rows(host: &mut impl ToolBody, t: &mut Trim) -> bool {
 }
 
 /// The body a pick names, when it is a member's: the member, a face of it, or an edge or corner
-/// of it (a click near its edge, or a window over it, still butts the member).
+/// of it (a click near its edge, or a window over it, still names the member to trim).
 fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
     let body = match pick {
         Sel::Body { name } => name,
@@ -2036,6 +2444,37 @@ fn member_body(app: &SolveApp, pick: &Sel) -> Option<String> {
         _ => return None,
     };
     app.session.model.state().frame_member(body).is_some().then(|| body.clone())
+}
+
+/// Whether `body` is a frame member nothing has changed since it was made, so its line and
+/// profile still describe it and a pick on it can butt it.
+fn unchanged_member(s: &Session, body: &str) -> bool {
+    let st = s.model.state();
+    st.frame_member(body).zip(st.body(body)).is_some_and(|(r, b)| !b.transferred && r.is_unchanged(&b.body))
+}
+
+/// A window in Trim/Extend's To: the edges it takes of an unchanged member, when there are
+/// several, are that member (a window means "these members"); a lone edge stays its line.
+pub(crate) fn trim_window(s: &Session, sels: Vec<Sel>) -> Vec<Sel> {
+    let mut edges: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for x in &sels {
+        if let Sel::Edge { body, .. } = x {
+            *edges.entry(body.as_str()).or_default() += 1;
+        }
+    }
+    let mut out: Vec<Sel> = Vec::new();
+    for x in &sels {
+        let pick = match x {
+            Sel::Edge { body, .. } if edges.get(body.as_str()).is_some_and(|n| *n > 1) && unchanged_member(s, body) => {
+                Sel::Body { name: body.clone() }
+            }
+            _ => x.clone(),
+        };
+        if !out.contains(&pick) {
+            out.push(pick);
+        }
+    }
+    out
 }
 
 /// The command Trim/Extend's OK runs (`extra`: parameters kept from the feature being edited).
@@ -2052,14 +2491,17 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
     }
     let mut to: Vec<Value> = Vec::new();
     for pick in crate::selection::items(inputs, 1) {
-        let member = member_body(app, pick).filter(|name| {
+        // A member's body or a face of it butts the member; a straight edge of it is that edge's
+        // line and a corner that point, as on any other body. A curved edge has no line: it
+        // butts the member. (A window's edges of one member arrive as its body: `trim_window`.)
+        let member = member_body(app, pick).filter(|name| match pick {
+            // Picking the whole body of a changed member still gives the refusal.
+            Sel::Body { .. } => true,
             // A face picked on a changed member follows that actual face, rather than using
-            // a stale sketch/profile side. Picking the whole body still gives the refusal.
-            if !matches!(pick, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
-                return true;
-            }
-            let st = app.session.model.state();
-            st.frame_member(name).zip(st.body(name)).is_some_and(|(r, b)| !b.transferred && r.is_unchanged(&b.body))
+            // a stale sketch/profile side.
+            Sel::Face { .. } => unchanged_member(&app.session, name),
+            Sel::Edge { .. } => !crate::dialogs::is_straight_edge(&app.session, pick) && unchanged_member(&app.session, name),
+            _ => false,
         });
         let target = match (member, pick) {
             // A member, or a face of one: a butt joint against it.
@@ -2076,7 +2518,7 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
             (None, face @ Sel::Face { point, .. }) => json!({
                 "plane": crate::sketch_attachment_ui::face_plane(app, face).unwrap_or_else(|| json!({"face": [point.x, point.y, point.z]}))
             }),
-            (None, Sel::Plane { name }) => json!({"plane": name}),
+            (None, Sel::Plane { name, feature }) => json!({"plane": Sel::pick_key(name, *feature)}),
             // A point: the end square to the member through it.
             (None, pick) if is_point(pick) => {
                 let fixed = t.point_refs.iter().find(|(s, _)| s == pick).map(|(_, r)| r.clone());
@@ -2115,7 +2557,7 @@ pub fn trim_commands(app: &SolveApp, t: &Trim, inputs: &[SelInput], extra: &Map<
 
 /// The body of a member in the current model, by its feature and line.
 fn body_of(app: &SolveApp, r: &TrimMemberRef) -> Option<String> {
-    let id = app.session.doc.find_feature(&r.feature)?.id;
+    let id = app.session.doc.feature(r.feature.0)?.id;
     let st = app.session.model.state();
     let record = st.frame_members.iter().find(|m| m.feature == id && m.line == r.line)?;
     st.body(&record.body).filter(|b| b.feature == id).map(|b| b.name.clone())
@@ -2132,10 +2574,12 @@ pub fn trim_for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec
     let mut picks = Vec::new();
     for target in to {
         match target {
+            // A member's body as a cope target (`{"body": ..}`): picked, it would butt the member.
+            TrimTarget::Body { body } if app.session.model.state().frame_member(body.0.as_str()).is_some() => t.kept.push(json!({"body": body.0})),
             TrimTarget::Member { member, side: None } if let Some(name) = body_of(app, member) => picks.push(Sel::Body { name }),
-            TrimTarget::Plane { plane: PlaneRef::Origin { name } } => picks.push(Sel::Plane { name: name.clone() }),
+            TrimTarget::Plane { plane: PlaneRef::Origin { name } } => picks.push(Sel::Plane { name: name.clone(), feature: None }),
             TrimTarget::Plane { plane: PlaneRef::Construction { feature, placement: None } } if let Some(f) = app.session.doc.feature(feature.0) => {
-                picks.push(Sel::Plane { name: f.name.clone() })
+                picks.push(Sel::Plane { name: f.name.clone(), feature: Some(f.id) })
             }
             TrimTarget::Member { member, side } => {
                 t.kept.push(json!({"member": {"feature": member.feature.to_string(), "line": member.line}, "side": side}))

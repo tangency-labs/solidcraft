@@ -8,6 +8,8 @@ use crate::tool_form::{Accessory, Content, Field, Numeric, Swatch};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::pbr_appearance::PbrParameters;
+use solidcraft_engine::doc::{Document, ModelState};
+use std::sync::{Arc, Weak};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -91,6 +93,12 @@ fn choose_look(k: &mut Ap, look: &Look) -> Result<(), String> {
     k.note = look.preset.as_ref().map(|p| p.preview_note.clone()).filter(|note| !note.is_empty());
     k.remove_override = false;
     Ok(())
+}
+
+/// Whether a library swatch shows as the dialog's look: the whole look matches, not only its
+/// name, so an imported "Steel - Satin" in another colour does not light up the library's (#14856).
+fn library_swatch_picked(k: &Ap, l: &Look) -> bool {
+    k.look.as_deref() == Some(l.name.as_str()) && k.color == l.color && k.opacity == l.opacity && k.pbr == l.pbr
 }
 
 fn preset_available(look: &Look) -> bool {
@@ -214,6 +222,17 @@ pub struct Ap {
     pub live: bool,
     /// What the last drop or Apply did.
     pub note: Option<String>,
+    /// The "In This Design" list, kept until the document or its evaluated bodies are replaced.
+    used: Option<DesignList>,
+}
+
+/// `appearance.list` reads both the document and its evaluated bodies; like the Render
+/// workspace's library, the list is tied to their identities (weak, so a closed design can go).
+#[derive(Clone, Debug)]
+struct DesignList {
+    document: Weak<Document>,
+    model: Weak<ModelState>,
+    looks: Vec<(Look, usize, Vec<String>)>,
 }
 
 /// The dialog for the Appearance command.
@@ -257,6 +276,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 applied: None,
                 live: false,
                 note: None,
+                used: None,
             }),
             vec![SelInput::new(if faces { "Faces" } else { "Bodies" }, if faces { FACES } else { BODIES }, true)],
         )
@@ -354,14 +374,28 @@ fn drop_target(app: &SolveApp, faces: bool) -> Vec<Sel> {
     }
 }
 
-/// The looks in this design (colour and how many items wear it): the engine's list when it has
-/// one, else the body colours.
-fn in_design(app: &mut SolveApp) -> Vec<(Look, usize)> {
+#[cfg(test)]
+thread_local! {
+    /// How many times `in_design` ran, for the tests.
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The looks in this design (colour, how many items show it, and where it comes from:
+/// `assigned`, `material`, `imported`): the engine's list when it has one, else the body colours.
+fn in_design(app: &mut SolveApp) -> Vec<(Look, usize, Vec<String>)> {
+    in_design_listed(app).0
+}
+
+/// `in_design`, and whether the engine's list answered (the body-colour fallback is not worth keeping).
+fn in_design_listed(app: &mut SolveApp) -> (Vec<(Look, usize, Vec<String>)>, bool) {
+    #[cfg(test)]
+    LISTINGS.with(|n| n.set(n.get() + 1));
     if let Ok(v) = app.session.execute("appearance.list", &json!({}))
         && let Some(list) = v.get("in_design").and_then(Value::as_array)
     {
-        let count = |x: &Value, k: &str| x.get(k).and_then(Value::as_array).map_or(0, Vec::len);
-        return list
+        let count =
+            |x: &Value| IN_DESIGN_USERS.iter().filter_map(|k| x.get(*k).and_then(Value::as_array)).map(Vec::len).fold(0, usize::saturating_add);
+        let looks = list
             .iter()
             .filter_map(|x| {
                 Some((
@@ -373,25 +407,62 @@ fn in_design(app: &mut SolveApp) -> Vec<(Look, usize)> {
                         opacity: x.get("opacity").and_then(Value::as_f64).unwrap_or(1.0),
                         pbr: x.get("pbr").and_then(|p| serde_json::from_value(p.clone()).ok()),
                     },
-                    count(x, "bodies") + count(x, "faces") + count(x, "components"),
+                    count(x),
+                    x.get("sources").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
                 ))
             })
             .collect();
+        return (looks, true);
     }
-    let mut out: Vec<(Look, usize)> = Vec::new();
+    let mut out: Vec<(Look, usize, Vec<String>)> = Vec::new();
     for l in app.session.doc.appearances.bodies.values() {
         let look = Look { preset: None, name: l.name.clone(), category: "In This Design".into(), color: l.color, opacity: l.opacity, pbr: l.pbr };
-        match out.iter_mut().find(|(x, _)| *x == look) {
+        match out.iter_mut().find(|(x, ..)| *x == look) {
             Some(e) => e.1 += 1,
-            None => out.push((look, 1)),
+            None => out.push((look, 1, vec!["assigned".into()])),
         }
     }
-    out
+    (out, false)
+}
+
+/// `in_design`, asked again only when the document or its evaluated bodies have been replaced.
+fn design_looks(app: &mut SolveApp, k: &mut Ap) -> Vec<(Look, usize, Vec<String>)> {
+    let same = |app: &SolveApp, kept: &DesignList| {
+        kept.document.as_ptr() == Arc::as_ptr(&app.session.doc) && kept.model.as_ptr() == Arc::as_ptr(&app.session.model.state())
+    };
+    if let Some(kept) = k.used.as_ref().filter(|kept| same(app, kept)) {
+        return kept.looks.clone();
+    }
+    let (looks, listed) = in_design_listed(app);
+    // A refused listing is asked again next frame rather than kept as an incomplete list.
+    k.used = listed.then(|| {
+        // A model-reading command can finish a pending evaluation before it answers.
+        let (document, model) = (Arc::downgrade(&app.session.doc), Arc::downgrade(&app.session.model.state()));
+        DesignList { document, model, looks: looks.clone() }
+    });
+    looks
+}
+
+/// The lists of an `appearance.list` `in_design` entry that name the items showing its look.
+pub(crate) const IN_DESIGN_USERS: [&str; 6] = ["bodies", "faces", "components", "material_bodies", "imported_bodies", "imported_faces"];
+
+/// "Material, imported": where an In This Design look comes from, in the user's language.
+pub(crate) fn sources_text(app: &SolveApp, sources: &[String]) -> String {
+    let words: Vec<&str> = sources
+        .iter()
+        .filter_map(|s| match s.as_str() {
+            "assigned" => Some(tr!(app, "appearance.source_assigned")),
+            "material" => Some(tr!(app, "appearance.source_material")),
+            "imported" => Some(tr!(app, "appearance.source_imported")),
+            _ => None,
+        })
+        .collect();
+    words.join(", ")
 }
 
 /// Replacement pickers share the dialog's design looks and admitted library recipes.
 pub(crate) fn replacement_library(app: &mut SolveApp) -> Vec<Look> {
-    let mut looks: Vec<_> = in_design(app).into_iter().map(|(look, _)| look).collect();
+    let mut looks: Vec<_> = in_design(app).into_iter().map(|(look, ..)| look).collect();
     for look in library(app).into_iter().filter(preset_available) {
         if !looks.iter().any(|saved| saved.name == look.name && saved.color == look.color && saved.opacity == look.opacity && saved.pbr == look.pbr) {
             looks.push(look);
@@ -468,17 +539,9 @@ fn live_if_changed(app: &mut SolveApp, k: &mut Ap, inputs: &[SelInput], before: 
     }
 }
 
-/// The dialog's rows (after the Objects input); applies drops and Apply at once, and previews a
-/// changed look on the picked objects.
-pub(crate) fn rows(
-    app: &mut SolveApp,
-    host: &mut impl ToolBody,
-    k: &mut Ap,
-    inputs: &mut [SelInput],
-    drafts: &mut crate::dialogs::ModeDrafts,
-) -> bool {
-    let before = look_state(k);
-    // Apply To: bodies or faces (the input follows).
+/// Apply To: bodies or faces, or the component the Browser handed over. It sits above the Objects
+/// input, which follows it (#29019).
+pub(crate) fn apply_to_row(host: &mut impl ToolBody, k: &mut Ap, inputs: &mut [SelInput], drafts: &mut crate::dialogs::ModeDrafts) {
     if let Some(component) = &k.component {
         let mut switch = false;
         host.show([
@@ -499,6 +562,12 @@ pub(crate) fn rows(
             }
         }
     }
+}
+
+/// The dialog's rows (after the Objects input); applies drops and Apply at once, and previews a
+/// changed look on the picked objects.
+pub(crate) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Ap, inputs: &[SelInput]) -> bool {
+    let before = look_state(k);
     let previous = (k.color, k.opacity);
     let caption = k.look.clone().unwrap_or_else(|| hex(k.color));
     let pbr = k.pbr.is_some();
@@ -604,18 +673,18 @@ pub(crate) fn rows(
     crate::dialogs_library::rows(app, host, k, inputs);
     let before = look_state(k);
     // In this design.
-    let used = in_design(app);
+    let used = design_looks(app, k);
     if !used.is_empty() {
         let (mut chosen, mut dragged) = (None, None);
         let items = used
             .iter()
             .enumerate()
-            .map(|(i, (look, count))| {
+            .map(|(i, (look, count, sources))| {
                 swatch_descriptor(
                     i.to_string(),
                     look,
                     k.color == look.color && k.opacity == look.opacity && k.pbr == look.pbr,
-                    format!("{} · {count} item(s)", look.name),
+                    format!("{} · {count} item(s)\n{}", look.name, sources_text(app, sources)),
                 )
             })
             .collect();
@@ -624,7 +693,7 @@ pub(crate) fn rows(
             "in_design",
             Accessory::CountedSection { label: "In This Design", expanded: true, count: used.len(), children: vec![grid] },
         )]);
-        selected_swatches(host, k, chosen, dragged, &used.iter().map(|(look, _)| look).collect::<Vec<_>>());
+        selected_swatches(host, k, chosen, dragged, &used.iter().map(|(look, ..)| look).collect::<Vec<_>>());
     }
     // The library, by category; after All, the looks marked as favorites (#20361).
     let lib = library(app);
@@ -660,7 +729,7 @@ pub(crate) fn rows(
                 || format!("{} (drag onto a body or face)", look.name),
                 |p| format!("{}\n{}\n{}", look.name, p.preview_note, p.requirements.join(", ")),
             );
-            swatch_descriptor(index.to_string(), look, k.look.as_deref() == Some(look.name.as_str()) && k.pbr == look.pbr, tip)
+            swatch_descriptor(index.to_string(), look, library_swatch_picked(k, look), tip)
         })
         .collect();
     host.show([Field::accessory("library_swatches", Accessory::Swatches { items, chosen: &mut chosen, dragged: &mut dragged })]);
@@ -713,15 +782,14 @@ fn target_names(targets: &[Sel]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use solidcore_record::Vec3;
-    use solidcraft_engine::Session;
+    use cad_values::Vec3;
 
     use super::*;
     use crate::Services;
     use crate::dialogs::apply_commands;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0]})).unwrap();
         SolveApp::new(s, Services::default())
@@ -751,6 +819,25 @@ mod tests {
         assert_eq!(k.opacity, 1.0);
         let params = selected_params(k, &h.app.dialog.as_ref().unwrap().inputs[0].items).unwrap();
         assert_eq!(params["pbr"]["roughness"], 0.5);
+    }
+
+    /// The list of looks in the design is read once per design revision, not once per frame.
+    #[test]
+    fn in_design_list_is_kept_until_the_design_changes() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+        h.app.start("appearance.assign");
+        h.frames(2);
+        let before = LISTINGS.with(std::cell::Cell::get);
+        h.frames(10);
+        assert_eq!(LISTINGS.with(std::cell::Cell::get), before, "an unchanged design is not listed again");
+        h.app.run("appearance.assign", json!({"bodies": ["Body1"], "color": "#abcdef"})).unwrap();
+        h.frames(3);
+        let after = LISTINGS.with(std::cell::Cell::get);
+        assert!(after > before, "a design change refreshes the list");
+        h.frames(10);
+        assert_eq!(LISTINGS.with(std::cell::Cell::get), after, "and it is kept again");
     }
 
     #[test]
@@ -853,6 +940,26 @@ mod tests {
         let p = apply_params(&[Sel::Body { name: "Body2".into() }], look.color, look.opacity, Some(&look.name), look.pbr).unwrap();
         a.run("appearance.assign", p).unwrap();
         assert_eq!(a.session.doc.appearances.bodies.get("Body1"), a.session.doc.appearances.bodies.get("Body2"));
+    }
+
+    /// In This Design lists a physical material's look with what shows it (#14856), and a look
+    /// that only shares a library look's name does not select that library swatch.
+    #[test]
+    fn in_this_design_lists_a_material_look_and_a_namesake_is_not_the_library_look() {
+        let mut a = app();
+        a.run("material.assign", json!({"bodies": ["Body1"], "material": "Brass"})).unwrap();
+        let used = in_design(&mut a);
+        assert_eq!(used.len(), 1);
+        assert_eq!((used[0].0.name.as_str(), used[0].0.color, used[0].1), ("Brass", [208, 172, 88], 1));
+        assert_eq!(used[0].2, ["material"]);
+        let lib = library(&mut a).into_iter().find(|l| l.preset.is_none()).unwrap();
+        a.session.selection = vec![Sel::Body { name: "Body2".into() }];
+        a.start("appearance.assign");
+        let Kind::Appearance(k) = &mut a.dialog.as_mut().unwrap().kind else { panic!("appearance dialog") };
+        choose_look(k, &lib).unwrap();
+        assert!(library_swatch_picked(k, &lib));
+        k.color = [lib.color[0] ^ 0xff, lib.color[1], lib.color[2]];
+        assert!(!library_swatch_picked(k, &lib), "same name, another colour");
     }
 
     #[test]
@@ -1013,6 +1120,9 @@ mod tests {
         for label in ["Bodies", "Apply To", "Colour", "Opacity", "Surface response", "Library", "Search"] {
             assert!(crate::scenario::rect_of(&format!("dialog:row:{label}")).is_some(), "missing row {label}");
         }
+        // Apply To says what the selection below it takes, so it comes first (#29019).
+        let top = |label: &str| crate::scenario::rect_of(&format!("dialog:row:{label}")).unwrap().min.y;
+        assert!(top("Apply To") < top("Bodies"), "Apply To sits above the selection it changes");
         h.step(&json!({"click":{"handle":"dialog:Apply To"}})).unwrap();
         h.frames(2);
         for option in ["Bodies", "Faces"] {

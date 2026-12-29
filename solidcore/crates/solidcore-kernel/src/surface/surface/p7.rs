@@ -877,6 +877,8 @@ impl Surface {
     /// Whether the surface is closed over `uv_domain` in direction `param`, and the
     /// continuity across the seam when `want_continuity` (`IsClosed`, virtual: a plane
     /// is never closed, a sphere runs its override; the others run [`base_is_closed`]).
+    /// Not upstream: a B-spline, cone or torus keeps its answers in the surface's closure
+    /// memo (`ClosedMemo`), so the same question on the same value is answered once.
     ///
     /// # Errors
     ///
@@ -900,10 +902,20 @@ impl Surface {
                 Ok((closed, want_continuity.then_some(continuity)))
             }
 
-            SurfaceKind::Cone(_)
-            | SurfaceKind::Torus(_)
-            | SurfaceKind::BSpline(_)
-            | SurfaceKind::ProceduralBlend(_)
+            SurfaceKind::Cone(_) | SurfaceKind::Torus(_) | SurfaceKind::BSpline(_) => {
+                let key =
+                    super::p6::closed_memo_key(k, self, uv_domain, param, opt_tol, want_continuity);
+                let memo = self.continuity_memo().closed();
+                if let Some(answer) = key.as_ref().and_then(|key| memo.get(key)) {
+                    return Ok(answer);
+                }
+                let answer = base_is_closed(k, self, uv_domain, param, opt_tol, want_continuity)?;
+                if let Some(key) = key {
+                    memo.put(key, answer);
+                }
+                Ok(answer)
+            }
+            SurfaceKind::ProceduralBlend(_)
             | SurfaceKind::BallPatch(_)
             | SurfaceKind::CurveBounded(_)
             | SurfaceKind::SurfOfRevolution(_)
@@ -3166,30 +3178,29 @@ pub fn pass_sc_convergence_test<S: SurfaceEvaluate + ?Sized>(
     let [pv0, mut pv1] = pv;
 
     // curve surface displacement
-    let mut diff = pnt - pv0;
+    let diff = pnt - pv0;
     let scale = 1.0 + pnt.max_dimension();
 
     if du.dot(diff).abs() > EFF_ZERO * scale
         || dv.dot(diff).abs() > EFF_ZERO * scale
         || pv1.dot(diff).abs() > EFF_ZERO * scale
     {
-        diff = diff.unitize_or_z();
-        if du.length_squared() > EFF_ZERO_SQ {
-            du = du.unitize_or_z();
-            if du.dot(diff).abs() > EFF_ZERO {
-                return Ok(false);
-            }
-        }
-        if dv.length_squared() > EFF_ZERO_SQ {
-            dv = dv.unitize_or_z();
-            if dv.dot(diff).abs() > EFF_ZERO {
-                return Ok(false);
-            }
-        }
-        if pv1.length_squared() > EFF_ZERO_SQ {
-            pv1 = pv1.unitize_or_z();
-            if pv1.dot(diff).abs() > EFF_ZERO {
-                return Ok(false);
+        // A tangent is converged when the displacement is perpendicular to it within
+        // `EFF_ZERO` radians, or when the displacement's length along it is within the
+        // coordinates' own rounding (`EFF_ZERO * scale`, the scaled test above but on the unit
+        // tangent, so the parametrisation's speed does not count). The second holds where the
+        // points are much closer than their size: a circle of radius 10 m 1 mm from a 40 m
+        // sheet has its point 1.2e-12 mm off the axis, an angle of 1.2e-12 radians over a 1 mm
+        // gap, and its exact minimum was refused (#30901).
+        let length = diff.length();
+        let unit_diff = diff.unitize_or_z();
+        for tangent in [&mut du, &mut dv, &mut pv1] {
+            if tangent.length_squared() > EFF_ZERO_SQ {
+                *tangent = tangent.unitize_or_z();
+                let along = tangent.dot(unit_diff).abs();
+                if along > EFF_ZERO && along * length > EFF_ZERO * scale {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -3225,19 +3236,27 @@ where
     }
     let (pnt, mut du, mut dv) = d1;
     let (pnt2, mut du2, mut dv2) = d2;
-    let mut diff = pnt - pnt2;
+    let diff = pnt - pnt2;
     if du.dot(diff).abs() > EFF_ZERO
         || dv.dot(diff).abs() > EFF_ZERO
         || du2.dot(diff).abs() > EFF_ZERO
         || dv2.dot(diff).abs() > EFF_ZERO
     {
-        if diff.length_squared() > EFF_ZERO_SQ {
-            diff = diff.unitize_or_z();
-        }
+        // As for a curve and a surface ([`pass_sc_convergence_test`], #30901): a displacement
+        // whose length along a tangent is within the coordinates' own rounding is converged,
+        // whatever its angle. A ball of radius 10 mm that stands 0.01 mm off a post has its
+        // nearest points 5e-13 mm off the common normal, an angle of 5e-11 radians.
+        let scale = 1.0 + max2(pnt.max_dimension(), pnt2.max_dimension());
+        let (unit_diff, length) = if diff.length_squared() > EFF_ZERO_SQ {
+            (diff.unitize_or_z(), diff.length())
+        } else {
+            (diff, 1.0)
+        };
         for v in [&mut du, &mut dv, &mut du2, &mut dv2] {
             if v.length_squared() > EFF_ZERO_SQ {
                 *v = v.unitize_or_z();
-                if v.dot(diff).abs() > EFF_ZERO {
+                let along = v.dot(unit_diff).abs();
+                if along > EFF_ZERO && along * length > EFF_ZERO * scale {
                     return Ok(false);
                 }
             }
@@ -4305,6 +4324,76 @@ mod tests {
     use crate::curve::hermite_curve::HermiteCurve;
     use crate::surface::plane::Plane;
 
+    /// A cylinder's and a torus's closure, asked twice with the memo on, is what a kernel
+    /// with the memo off answers, in both directions, with and without the continuity; the
+    /// second answer comes from the memo; a copy starts with none, an edit empties it, and
+    /// other tolerances miss and answer as a fresh test does.
+    #[test]
+    fn closure_memo_hit_is_the_fresh_test() {
+        use crate::primitive::api_primitives as api;
+        let on = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let mut off = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let surfaces = |k: &mut Kernel| -> Vec<Surface> {
+            let mut out = Vec::new();
+            for b in [
+                api::create_cylinder(k, Point3::ZERO, 2.0, 5.0).unwrap(),
+                api::create_torus(k, Point3::ZERO, 3.0, 1.0).unwrap(),
+            ] {
+                for f in crate::topology::brep::p1::faces(&b, None).unwrap() {
+                    if let Some(s) = crate::topology::face::p2::surface(&b, f).unwrap() {
+                        if matches!(s.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
+                            out.push(s.clone());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let questions = [
+            (SurfParamType::U, false),
+            (SurfParamType::V, false),
+            (SurfParamType::U, true),
+            (SurfParamType::Both, true),
+        ];
+        let fresh = surfaces(&mut off);
+        assert_eq!(fresh.len(), 2);
+        let mut kept = surfaces(&mut off);
+        for (s, m) in fresh.iter().zip(kept.iter_mut()) {
+            let dom = s.natural_uv_domain_with_nurb(&off).unwrap();
+            for (param, cont) in questions {
+                let want = s.is_closed(&off, &dom, param, None, cont).unwrap();
+                assert!(s.continuity_memo().closed().is_empty());
+                let first = m.is_closed(&on, &dom, param, None, cont).unwrap();
+                let key = super::super::p6::closed_memo_key(&on, m, &dom, param, None, cont)
+                    .expect("a cylinder and a torus are kept");
+                assert_eq!(m.continuity_memo().closed().get(&key), Some(want));
+                let second = m.is_closed(&on, &dom, param, None, cont).unwrap();
+                assert_eq!((first, second), (want, want));
+            }
+            assert!(m.clone().continuity_memo().closed().is_empty());
+            let mut loose = Kernel {
+                memoize_curve_caches: true,
+                ..Kernel::default()
+            };
+            loose.tolerances.zone_tol_3d *= 10.0;
+            let missed = m
+                .is_closed(&loose, &dom, SurfParamType::U, Some(1e-3), false)
+                .unwrap();
+            let want = s
+                .is_closed(&off, &dom, SurfParamType::U, Some(1e-3), false)
+                .unwrap();
+            assert_eq!(missed, want);
+            let _ = m.kind_mut();
+            assert!(m.continuity_memo().closed().is_empty());
+        }
+    }
+
     #[test]
     fn issue_2009_unevaluable_samples_give_no_derivative_lengths() {
         // tangency-labs/smlib 21dcf69 (ApproxDerivativeLengths): the samples that
@@ -4326,6 +4415,35 @@ mod tests {
         let uv = Point2::new(0.5, 0.5);
         let k = Kernel::default();
         assert!(!pass_ss_convergence_test(&k, &s, uv, &s, uv).unwrap());
+    }
+
+    /// Two parallel planes 0.01 mm apart, 10 mm from the origin. A displacement square to them
+    /// but for 5e-12 mm, within the 1e-12 of its coordinates' size that rounding is given, is
+    /// converged: its angle, 5e-10 radians, comes of the small gap. One 1e-9 mm off square is
+    /// not, near as it is.
+    #[test]
+    fn two_near_points_square_to_their_surfaces_within_rounding_are_converged() {
+        let k = Kernel::default();
+        let plane = |z: f64| {
+            let domain = Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0);
+            let at = Point3::new(0.0, 0.0, z);
+            Surface::from(Plane::new(
+                at,
+                Vec3::X,
+                Vec3::Y,
+                Vec2::new(1.0, 1.0),
+                &domain,
+            ))
+        };
+        let (low, high) = (plane(0.0), plane(0.01));
+        let at = Point2::new(10.0, 10.0);
+        for (aside, converged) in [(0.0, true), (5e-12, true), (1e-9, false), (1e-3, false)] {
+            let other = Point2::new(10.0 + aside, 10.0);
+            for (a, uv, b, uv2) in [(&low, at, &high, other), (&high, other, &low, at)] {
+                let passed = pass_ss_convergence_test(&k, a, uv, b, uv2).unwrap();
+                assert_eq!(passed, converged, "{aside} mm aside");
+            }
+        }
     }
 
     #[test]

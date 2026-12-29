@@ -97,9 +97,9 @@ fn loft(k: &mut Kernel, square: bool) -> Brep {
 
 /// The loft shelled 1 inward open at its top (`SmApiShellBrepFull(b, -1, TRUE, TRUE,
 /// TRUE, [top])`), under `fixes`.
-fn shell(fixes: &UpstreamFixes, square: bool) -> (Kernel, ShellOutcome) {
+fn shell(fixes: UpstreamFixes, square: bool) -> (Kernel, ShellOutcome) {
     let mut k = Kernel::default();
-    k.fixes.clone_from(fixes);
+    k.fixes.clone_from(&fixes);
     let mut part = loft(&mut k, square);
     assert!(solidcore::topology::integrity::check(&part).is_ok());
     assert!(brep_is_manifold_solid(&part).unwrap());
@@ -127,7 +127,7 @@ fn shell(fixes: &UpstreamFixes, square: bool) -> (Kernel, ShellOutcome) {
 /// Default loop-gap closure now reaches the shell difference rather than the old early refusal.
 #[test]
 fn default_fixes_shell_the_square_to_circle_loft() {
-    let (mut k, result) = shell(&UpstreamFixes::default(), true);
+    let (mut k, result) = shell(UpstreamFixes::default(), true);
     assert!(result.input_ownership_transferred());
     assert_sound(&mut k, result.result.unwrap(), "default fixes");
 }
@@ -186,7 +186,7 @@ fn assert_sound(k: &mut Kernel, mut wall: Brep, label: &str) {
 /// SolidCraft's fixes (`support/solidcraft_fixes.rs`): the same sound body, with loop-gap closure unconditional.
 #[test]
 fn solidcraft_fixes_shell_the_square_to_circle_loft() {
-    let (mut k, result) = shell(&solidcraft_fixes(), true);
+    let (mut k, result) = shell(solidcraft_fixes(), true);
     assert_sound(&mut k, result.result.unwrap(), "SolidCraft fixes");
 }
 
@@ -195,7 +195,7 @@ fn solidcraft_fixes_shell_the_square_to_circle_loft() {
 #[test]
 fn mated_offsets_shell_the_circle_control() {
     let analytic = std::f64::consts::PI * (15.0 * 15.0 * 60.0 - 14.0 * 14.0 * 59.0);
-    let (k, result) = shell(&UpstreamFixes::default(), false);
+    let (k, result) = shell(UpstreamFixes::default(), false);
     let mut wall = result.result.unwrap();
     wall.refresh_cached_topology();
     assert!(solidcore::topology::integrity::check(&wall).is_ok());

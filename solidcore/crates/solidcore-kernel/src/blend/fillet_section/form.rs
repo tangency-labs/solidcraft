@@ -32,9 +32,16 @@ pub fn bern_mul<Z: Ring>(a: &[Z], b: &[Z]) -> Vec<Z> {
         return Vec::new();
     };
     let mut r = vec![Z::lift(0.0); p + q + 1];
-    for (i, &ai) in a.iter().enumerate() {
-        for (j, &bj) in b.iter().enumerate() {
-            let c = Z::lift(binom(p, i) * binom(q, j)) / Z::lift(binom(p + q, i + j));
+    // (each binomial once: the same doubles as taking them term by term)
+    let cp: Vec<f64> = (0..=p).map(|i| binom(p, i)).collect();
+    let cq: Vec<f64> = (0..=q).map(|j| binom(q, j)).collect();
+    let cpq: Vec<f64> = (0..=p + q).map(|m| binom(p + q, m)).collect();
+    for ((i, &ai), &ci) in a.iter().enumerate().zip(&cp) {
+        for ((j, &bj), &cj) in b.iter().enumerate().zip(&cq) {
+            let Some(&cij) = cpq.get(i + j) else {
+                continue;
+            };
+            let c = Z::lift(ci * cj) / Z::lift(cij);
             if let Some(x) = r.get_mut(i + j) {
                 *x = *x + c * ai * bj;
             }
@@ -49,6 +56,22 @@ pub fn bern_pow<Z: Ring>(a: &[Z], n: usize) -> Vec<Z> {
     let mut r = vec![Z::lift(1.0)];
     for _ in 0..n {
         r = bern_mul(&r, a);
+    }
+    r
+}
+
+/// Power `k` of a table [`bern_powers`] built (empty past its end).
+fn nth<Z>(p: &[Vec<Z>], k: usize) -> &[Z] {
+    p.get(k).map_or(&[], Vec::as_slice)
+}
+
+/// `a^0 .. a^n`, each as [`bern_pow`] multiplies it up (the same products in the same
+/// order, so the same values).
+fn bern_powers<Z: Ring>(a: &[Z], n: usize) -> Vec<Vec<Z>> {
+    let mut r = vec![vec![Z::lift(1.0)]];
+    for _ in 0..n {
+        let next = r.last().map_or_else(Vec::new, |p| bern_mul(p, a));
+        r.push(next);
     }
     r
 }
@@ -88,20 +111,24 @@ pub fn gn_form_t<Z: Ring>(n: usize, w: Z) -> GnSectionFormT<Z> {
     let minus_t = [zero, Z::lift(-1.0)]; // -t
     let t_minus_1 = [Z::lift(-1.0), zero]; // t - 1
     let ab: Vec<Z> = a.iter().zip(&b).map(|(&x, &y)| x + y).collect();
-    let weights = bern_mul(
-        &bern_mul(&ab, &bern_pow(&one_minus_w_p_wt, n)),
-        &bern_pow(&one_minus_wt, n),
-    );
+    // (each power and product built once: the same values as building them per term)
+    let p_wt = bern_powers(&one_minus_wt, n);
+    let p_w_p_wt = bern_powers(&one_minus_w_p_wt, n);
+    let p_minus_t = bern_powers(&minus_t, n);
+    let p_t_minus_1 = bern_powers(&t_minus_1, n);
+    let weights = bern_mul(&bern_mul(&ab, nth(&p_w_p_wt, n)), nth(&p_wt, n));
+    let a_wt = bern_mul(&a, nth(&p_wt, n));
+    let b_w_p_wt = bern_mul(&b, nth(&p_w_p_wt, n));
     let mut g0 = Vec::new();
     let mut g1 = Vec::new();
     for k in 0..=n {
         g0.push(bern_mul(
-            &bern_mul(&a, &bern_pow(&one_minus_wt, n)),
-            &bern_mul(&bern_pow(&minus_t, k), &bern_pow(&one_minus_w_p_wt, n - k)),
+            &a_wt,
+            &bern_mul(nth(&p_minus_t, k), nth(&p_w_p_wt, n - k)),
         ));
         g1.push(bern_mul(
-            &bern_mul(&b, &bern_pow(&one_minus_w_p_wt, n)),
-            &bern_mul(&bern_pow(&t_minus_1, k), &bern_pow(&one_minus_wt, n - k)),
+            &b_w_p_wt,
+            &bern_mul(nth(&p_t_minus_1, k), nth(&p_wt, n - k)),
         ));
     }
     GnSectionFormT {
@@ -179,6 +206,74 @@ pub fn hermite_knots(s: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (s.to_vec(), mult)
 }
 
+/// [`hermite_knots`] with the inner stations `double` marks held twice (#30754): there the
+/// curves are C1 ([`c1_at`]), and their row at the station is the one a third knot would
+/// insert, so the curves are the same with one row fewer ([`without_double`]).
+#[must_use]
+pub(crate) fn hermite_knots_held(s: &[f64], double: &[bool]) -> (Vec<f64>, Vec<usize>) {
+    let (knots, mut mult) = hermite_knots(s);
+    let last = s.len().saturating_sub(1);
+    for (j, m) in mult.iter_mut().enumerate() {
+        if j > 0 && j < last && double.get(j).copied().unwrap_or(false) {
+            *m = 2;
+        }
+    }
+    (knots, mult)
+}
+
+/// The Hermite control points `cps` (`3 (N - 1) + 1` rows of `width`, as
+/// [`hermite_points_sided`] lays them out) without the row of each inner station `double`
+/// marks: the control points of the same curves on [`hermite_knots_held`].
+#[must_use]
+pub(crate) fn without_double<T: Copy>(cps: &[T], width: usize, double: &[bool]) -> Vec<T> {
+    // (the last station's row is the last row; a row of no width holds no point)
+    let row_of = |k: usize| k.checked_div(width).unwrap_or(0);
+    let last = row_of(cps.len()).saturating_sub(1) / 3;
+    cps.iter()
+        .enumerate()
+        .filter(|&(k, _)| {
+            let i = row_of(k);
+            let j = i / 3;
+            i % 3 != 0 || j == 0 || j >= last || !double.get(j).copied().unwrap_or(false)
+        })
+        .map(|(_, &p)| p)
+        .collect()
+}
+
+/// Whether piecewise cubic Hermite rows are C1 at the inner station `j` of `s` to their
+/// rounding (#30754): `row(i)` is control point `i` along s of one row, as coordinates.
+/// The points either side of the station were each made as `v -+ d h / 3`
+/// ([`hermite_points_sided`]); with one derivative `d` on both sides they lie on a line
+/// with the station's `v`, in the ratio of the spans `h1 : h2`, and `v` is
+/// `(h2 P- + h1 P+) / (h1 + h2)`. Rounded, each side is off by a few ulps of its size
+/// (`v` and `d h / 3` each rounded, then their sum) and the ratio by a few more: within
+/// 8 epsilon of `|v| + |P-| + |P+|`, coordinate by coordinate. A station where the two
+/// derivatives differ (a face's knot line under a foot, a corner of the leader) is off by
+/// `h1 h2 / (3 (h1 + h2))` times the difference, past that unless the difference is itself
+/// rounding. Whatever a rail drops, its gap measures: the net's bound plus the edge's proved
+/// distance from the net's row ([`crate::surface::procedural_blend::ProceduralBlend::rail_distance`]).
+#[must_use]
+pub(crate) fn c1_at(s: &[f64], j: usize, row: &dyn Fn(usize) -> Option<[f64; 4]>) -> bool {
+    let (Some(&s0), Some(&s1), Some(&s2)) = (
+        j.checked_sub(1).and_then(|i| s.get(i)),
+        s.get(j),
+        s.get(j + 1),
+    ) else {
+        return false;
+    };
+    let (h1, h2) = (s1 - s0, s2 - s1);
+    if !(h1 > 0.0 && h2 > 0.0) {
+        return false;
+    }
+    let (Some(a), Some(v), Some(b)) = (row(3 * j - 1), row(3 * j), row(3 * j + 1)) else {
+        return false;
+    };
+    a.iter().zip(&v).zip(&b).all(|((&a, &v), &b)| {
+        let x = (h2 * a + h1 * b) / (h1 + h2);
+        (x - v).abs() <= 8.0 * f64::EPSILON * (v.abs() + a.abs() + b.abs())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +343,85 @@ mod tests {
         }
     }
 
+    /// The form as the fork builds it: every power multiplied up and every binomial taken
+    /// again at each term.
+    fn gn_form_term_by_term<Z: Ring>(n: usize, w: Z) -> GnSectionFormT<Z> {
+        fn mul<Z: Ring>(a: &[Z], b: &[Z]) -> Vec<Z> {
+            let (p, q) = (a.len() - 1, b.len() - 1);
+            let mut r = vec![Z::lift(0.0); p + q + 1];
+            for (i, &ai) in a.iter().enumerate() {
+                for (j, &bj) in b.iter().enumerate() {
+                    let c = Z::lift(binom(p, i) * binom(q, j)) / Z::lift(binom(p + q, i + j));
+                    r[i + j] = r[i + j] + c * ai * bj;
+                }
+            }
+            r
+        }
+        fn pow<Z: Ring>(a: &[Z], n: usize) -> Vec<Z> {
+            let mut r = vec![Z::lift(1.0)];
+            for _ in 0..n {
+                r = mul(&r, a);
+            }
+            r
+        }
+        let (zero, one) = (Z::lift(0.0), Z::lift(1.0));
+        let mut a = vec![zero; n + 2];
+        let mut b = vec![zero; n + 2];
+        a[0] = one;
+        b[n + 1] = one;
+        let wt = [one, one - w];
+        let w_p_wt = [one - w, one];
+        let minus_t = [zero, Z::lift(-1.0)];
+        let t_minus_1 = [Z::lift(-1.0), zero];
+        let ab: Vec<Z> = a.iter().zip(&b).map(|(&x, &y)| x + y).collect();
+        let weights = mul(&mul(&ab, &pow(&w_p_wt, n)), &pow(&wt, n));
+        let mut g = [Vec::new(), Vec::new()];
+        for k in 0..=n {
+            g[0].push(mul(
+                &mul(&a, &pow(&wt, n)),
+                &mul(&pow(&minus_t, k), &pow(&w_p_wt, n - k)),
+            ));
+            g[1].push(mul(
+                &mul(&b, &pow(&w_p_wt, n)),
+                &mul(&pow(&t_minus_1, k), &pow(&wt, n - k)),
+            ));
+        }
+        GnSectionFormT { w: weights, g }
+    }
+
+    /// Building each power and binomial once gives the fork's term-by-term form to the
+    /// bit (Debug prints a double's every bit but a NaN's payload, and a zero's sign), in
+    /// doubles, intervals and the series the evaluation takes it in.
+    #[test]
+    fn form_built_once_per_power_is_the_term_by_term_form_bit_for_bit() {
+        use super::super::interval::Ivl;
+        use super::super::tay::Tay;
+        for n in 2..=5_usize {
+            for w in [-0.9, -0.5252123889, -1.0e-300, 0.0, 0.0342934, 0.5, 0.999] {
+                assert_eq!(
+                    format!("{:?}", gn_form_t(n, w)),
+                    format!("{:?}", gn_form_term_by_term(n, w)),
+                    "{n} {w}"
+                );
+                let wi = Ivl::new(w - 1.0e-3, w + 1.0e-3);
+                assert_eq!(
+                    format!("{:?}", gn_form_t(n, wi)),
+                    format!("{:?}", gn_form_term_by_term(n, wi)),
+                    "{n} {w}"
+                );
+                let mut ws = Tay::of_terms(w, 0.37);
+                ws.set(2, -1.25);
+                ws.set(3, 1.0e-7);
+                ws.set(4, -0.0);
+                assert_eq!(
+                    format!("{:?}", gn_form_t(n, ws)),
+                    format!("{:?}", gn_form_term_by_term(n, ws)),
+                    "{n} {w}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn hermite_points_sided_interpolate_values_and_derivatives() {
         let s = [0.0, 1.0, 3.0];
@@ -284,5 +458,45 @@ mod tests {
         let (knots, mult) = hermite_knots(&s);
         assert_eq!(knots, s.to_vec());
         assert_eq!(mult, vec![4, 3, 4]);
+    }
+
+    /// One derivative at a station: its row is where a third knot would insert it, so the
+    /// curve holds the knot twice without that row; two derivatives: three times (#30754).
+    #[test]
+    fn a_station_with_one_derivative_holds_its_knot_twice() {
+        let s = [0.0, 1.0, 3.0];
+        let v = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+        ];
+        let d = [
+            Vec3::new(1.0, 2.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+        ];
+        let row = |c: &[Vec3]| {
+            let c = c.to_vec();
+            move |i: usize| c.get(i).map(|p| [p.x, p.y, p.z, 1.0])
+        };
+        let smooth = hermite_points_sided(&s, &v, &d, &d);
+        assert!(c1_at(&s, 1, &row(&smooth)));
+        let mut d_in = d;
+        d_in[1] = Vec3::new(3.0, 1e-9, 0.0);
+        let kinked = hermite_points_sided(&s, &v, &d, &d_in);
+        assert!(!c1_at(&s, 1, &row(&kinked)));
+        // ends are never held twice
+        assert!(!c1_at(&s, 0, &row(&smooth)) && !c1_at(&s, 2, &row(&smooth)));
+
+        let double = [false, true, false];
+        let (knots, mult) = hermite_knots_held(&s, &double);
+        assert_eq!((knots, mult), (s.to_vec(), vec![4, 2, 4]));
+        let held = without_double(&smooth, 1, &double);
+        assert_eq!(held.len(), smooth.len() - 1);
+        assert_eq!(&held[..3], &smooth[..3]);
+        assert_eq!(&held[3..], &smooth[4..]);
+        // the dropped row is the one a knot inserted at s = 1 (alpha = 1 / 3) puts back
+        let back = held[2] * (2.0 / 3.0) + held[3] * (1.0 / 3.0);
+        assert!((back - smooth[3]).length() < 1e-15);
     }
 }

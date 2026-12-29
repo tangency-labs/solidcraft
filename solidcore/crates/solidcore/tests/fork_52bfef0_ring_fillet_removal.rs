@@ -24,6 +24,7 @@ use solidcore::blend::fillet_removal::delete_fillet_face;
 use solidcore::blend::fillet_removal::ring::RingFilletRemoval;
 use solidcore::boolean::api_brep::{boolean_intersection, boolean_union};
 use solidcore::geom::attribute::ObjectKey;
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::object::ObjectRef;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_primitives::{
@@ -31,9 +32,11 @@ use solidcore::primitive::api_primitives::{
 };
 use solidcore::query::api_queries::brep_is_manifold_solid;
 use solidcore::surface::plane::Plane;
+use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::brep::is_outward_solid;
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p3;
+use solidcore::topology::brep::seam_turn::turn_seam;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::face::p2 as face2;
 use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, NamingScheme};
@@ -156,6 +159,86 @@ fn ring_fillet_is_removed_on_a_body_its_caller_names() {
     b.set_editing_enabled(true);
     delete_fillet_face(&mut k, &mut b, f, None).unwrap();
     assert_plate_and_boss(&mut k, &mut b);
+}
+
+/// T-7756: the boss's wall with its seam turned `quarters` quarter turns (exact axes) after the
+/// foot was rounded (as a fillet at a pipe's other end rebuilds its wall): the wall's new seam
+/// meets the round's lower rail away from the round's own seam and splits it in two arcs. The
+/// removal joins the two arcs once the round has gone and gives the plate and the boss back,
+/// 24000 + 1000 pi, eight faces, check clean, as for the rail in one piece.
+fn remove_round_with_wall_seam_turned(quarters: u32) {
+    let mut k = Kernel::default();
+    let mut b = boss_with_foot_round(&mut k);
+    let f = round(&b);
+    // the boss's wall: on a cylinder, its points above the round (to z 20)
+    let wall = b
+        .face_list()
+        .iter()
+        .copied()
+        .find(|&g| {
+            g != f
+                && matches!(
+                    face2::surface(&b, g).unwrap().unwrap().kind(),
+                    SurfaceKind::Cone(_)
+                )
+        })
+        .unwrap();
+    let surface = face2::surface(&b, wall).unwrap().unwrap().clone();
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        panic!("the wall is a cylinder");
+    };
+    let from = *cone.rev().position();
+    let (ex, ey) = (from.x_axis(), from.y_axis());
+    let x = match quarters % 4 {
+        1 => ey,
+        2 => -ex,
+        3 => -ey,
+        _ => panic!("a turn off the seam"),
+    };
+    let to = Axis2Placement::new(from.origin(), x, from.z_axis().cross(x));
+    let mut turned = surface.clone();
+    turned
+        .transform(&k, &Axis2Placement::from_to(&from, &to), None)
+        .unwrap();
+    b.set_editing_enabled(true);
+    turn_seam(&mut k, &mut b, wall, turned).unwrap();
+    b.refresh_cached_topology();
+
+    // the round's lower rail is now two open edges against the wall
+    let split: Vec<EdgeId> = solidcore::topology::face::p4::edges(&b, f, None, false, None)
+        .unwrap()
+        .into_iter()
+        .filter(|&e| {
+            edge::faces(&b, e, None).unwrap().contains(&wall) && !edge::is_closed(&b, e).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        split.len(),
+        2,
+        "the lower rail split at the wall's seam: {split:?}"
+    );
+    assert!(RingFilletRemoval::is_ring(&k, &mut b, Some(f), 2.0).unwrap());
+
+    delete_fillet_face(&mut k, &mut b, f, None).unwrap();
+    assert_plate_and_boss(&mut k, &mut b);
+}
+
+#[test]
+fn ring_fillet_is_removed_when_its_rail_is_split_at_the_walls_seam() {
+    remove_round_with_wall_seam_turned(1);
+}
+
+/// A half turn: the joined rail starts opposite the other rail's start, so their middles are
+/// half a turn apart and their tangents there point opposite ways though the rails run the
+/// same way round. The rails' directions are compared across from each other.
+#[test]
+fn ring_fillet_is_removed_when_its_rail_is_split_half_a_turn_round() {
+    remove_round_with_wall_seam_turned(2);
+}
+
+#[test]
+fn ring_fillet_is_removed_when_its_rail_is_split_three_quarters_round() {
+    remove_round_with_wall_seam_turned(3);
 }
 
 /// The one closed edge whose vertex lies at this radius and height.

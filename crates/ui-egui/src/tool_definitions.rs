@@ -1,7 +1,7 @@
 //! Feature-specific field declarations. Draft bindings are disjoint, including across mode changes.
 use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
-use solidcraft_panel_layout::form::Quantity;
+use solidcraft_ui_intent::form::Quantity;
 
 pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
@@ -9,7 +9,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
             Field::binary("shape", "Shape", spherical, ["ui.dome_elliptical", "ui.dome_spherical"]),
-            Field::section("feature_options", "Options", true, vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
+            Field::options("feature_options", vec![Field::toggle("reverse", "ui.dome_reverse", reverse)]),
         ],
         Kind::VertexChamfer { distance, distance2, distance3 } => vec![
             Field::expr("distance", "Distance", distance, "").with_quantity(Quantity::Length),
@@ -22,7 +22,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::expr("diameter", "Diameter", diameter, "").with_quantity(Quantity::Length),
                 Field::choice("pipe_type", "Type", hollow, &super::PIPE_TYPES),
                 Field::expr("wall", "Wall", wall, "").with_quantity(Quantity::Length).enabled(tube),
-                Field::choice("pp_op", "Operation", operation, &super::OP_LABELS).reveals(&[super::targets::TARGETS]),
+                Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
             ]
         }
         Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
@@ -39,17 +39,41 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { thickness, depth, flip, normal, extend, .. } => {
+        Kind::Rib { new_body, thickness, depth, fillet, draft, pull, flip, direction, vector, extend, symmetric, .. } => {
+            let has_draft = !draft.trim().is_empty();
+            let joined = !*new_body;
             let mut options = vec![Field::toggle("flip", "Flip", flip)];
-            if !*normal {
+            if *direction < 2 {
+                options.push(Field::toggle("symmetric", "ui.symmetric", symmetric));
+            }
+            if *direction == 0 {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
-            vec![
-                Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
+            let by_vector = *direction == 3;
+            let mut fields = vec![
+                Field::choice("direction", "Direction", direction, &["In plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"])
+                    .reveals(&["Axis"]),
+            ];
+            if by_vector {
+                let [x, y, z] = vector;
+                fields.extend([
+                    Field::expr("growth_x", "X", x, "").with_quantity(Quantity::Unitless),
+                    Field::expr("growth_y", "Y", y, "").with_quantity(Quantity::Unitless),
+                    Field::expr("growth_z", "Z", z, "").with_quantity(Quantity::Unitless),
+                ]);
+            }
+            fields.extend([
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
+                Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
+                Field::expr("fillet", "ui.rib_root_fillet", fillet, solidcraft_ui_text::tr_label("none"))
+                    .with_quantity(Quantity::Length)
+                    .enabled(joined),
+                Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
+                Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
                 Field::section("feature_options", "Options", true, options),
-            ]
+            ]);
+            fields
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
             Field::expr("depth", "Depth", depth, ""),
@@ -59,23 +83,48 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
             Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
         ],
-        Kind::Draft { angle } => vec![Field::expr("angle", "Angle", angle, "")],
+        Kind::Draft { angle, tangent } => {
+            // A tangent draft measures the angle from the pull direction, not from the wall.
+            let field = Field::expr("angle", "Angle", angle, "");
+            let field = if *tangent { field } else { field.with_help(tr!("ui.draft.angle_tip")) };
+            vec![field, Field::toggle("tangent", "ui.continuity_tangent", tangent).with_help(tr!("ui.draft_tangent_tip"))]
+        }
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
-        Kind::PathPlane { t, .. } | Kind::Construct { t: Some(t), .. } => vec![Field::expr("position", "Position (0 to 1)", t, "")],
-        Kind::MeshConvert { tolerance, method, repair } => vec![
+        Kind::PathPlane { t, chain, lie_along, .. } => vec![
+            Field::expr("position", "Position (0 to 1)", t, ""),
+            Field::binary("orientation", "ui.orientation", lie_along, ["ui.path_plane_across", "ui.path_plane_along"]),
+            Field::toggle("chain", "Tangent chain", chain),
+        ],
+        Kind::Construct { t: Some(t), chain, .. } => {
+            let mut fields = vec![Field::expr("position", "Position (0 to 1)", t, "")];
+            if let Some(chain) = chain {
+                fields.push(Field::toggle("chain", "Tangent chain", chain));
+            }
+            fields
+        }
+        Kind::MeshConvert { tolerance, method, repair, replace_source } => vec![
             Field::choice("mesh_convert_method", tr!("ui.mesh_convert.method"), method, &super::MESH_CONVERT_METHOD_LABELS)
                 .with_help(tr!("ui.mesh_convert.method_tip")),
             Field::expr("tolerance", "Tolerance", tolerance, ""),
-            Field::section("mesh_convert_options", "Options", true, vec![Field::toggle("repair", "Repair mesh first", repair)]),
+            Field::section(
+                "mesh_convert_options",
+                "Options",
+                true,
+                vec![Field::toggle("repair", "Repair mesh first", repair), Field::toggle("replace_source", "Replace source mesh", replace_source)],
+            ),
         ],
-        Kind::MeshReduce { mode, count, percentage } => {
+        Kind::MeshReduce { mode, count, percentage, replace_source } => {
             let target = if *mode == 0 {
                 Field::expr("percentage", "Retained percentage", percentage, "")
             } else {
                 Field::expr("count", "Triangle count", count, "")
             };
-            vec![Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]), target]
+            vec![
+                Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]),
+                target,
+                Field::section("mesh_reduce_options", "Options", true, vec![Field::toggle("replace_source", "Replace source mesh", replace_source)]),
+            ]
         }
         Kind::MeshSectionStack { from, to, spacing, extrude } => vec![
             Field::expr("spacing", "Spacing", spacing, ""),
@@ -112,11 +161,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
+        Kind::Midplane { other_bisector } => vec![Field::toggle("other_bisector", "ui.midplane_other_bisector", other_bisector)],
         Kind::OffsetPlane { .. }
         | Kind::TangentPlane { .. }
         | Kind::ReplaceFace
         | Kind::Remove
-        | Kind::Midplane
         | Kind::ChatContext
         | Kind::PluginPick { .. }
         | Kind::Construct { t: None, .. } => Vec::new(),
@@ -142,6 +191,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Align { .. }
         | Kind::ScanAlign { .. }
         | Kind::PathPattern { .. }
+        | Kind::PartingDraft { .. }
         | Kind::Material { .. }
         | Kind::Section { .. }
         | Kind::Measure { .. }
@@ -160,6 +210,9 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::SaveMesh { .. }
         | Kind::ViewNavigator { .. }
         | Kind::UrdfExport { .. }
+        | Kind::SdfExport(_)
+        | Kind::StepExport { .. }
+        | Kind::IgesExport { .. }
         | Kind::ViewDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
@@ -173,6 +226,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Dogbone { .. }
         | Kind::TabSlot { .. }
         | Kind::CellGrid { .. }
+        | Kind::LivingHinge { .. }
         | Kind::RotateMember { .. }
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }
@@ -184,8 +238,12 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Part { .. }
         | Kind::PartSize { .. }
         | Kind::Pulley { .. }
+        | Kind::Tspline { .. }
+        | Kind::TsplineEdit { .. }
         | Kind::Gear(_)
         | Kind::Generator(_)
+        | Kind::Note(_)
+        | Kind::ModelGdt(_)
         | Kind::Text { .. }
         | Kind::TextMove { .. }
         | Kind::SketchModify { .. }

@@ -85,6 +85,7 @@
     "dialog_rule": "#000000",
     "dimension": "#000000",
     "dimension_driven": "#000000",
+    "end_plate_mating": "#000000",
     "error": "#000000",
     "field": "#ffffff",
     "file_background": "#ffffff",
@@ -184,6 +185,7 @@
     "sel_edge": "#ffffff",
     "sel_edge_rim": "#ffffff",
     "sel_face": "#000000",
+    "sel_face_kept": "#000000",
     "sel_profile": "#000000",
     "sel_profile_edge": "#ffffff",
     "sel_vertex": "#000000",
@@ -221,7 +223,8 @@
     "toolbar": "#ffffff",
     "viewport_bottom": "#ffffff",
     "viewport_top": "#ffffff",
-    "warning": "#000000"
+    "warning": "#000000",
+    "weld_lit": "#000000"
   },
   "format": "solidcraft-theme/1",
   "name": "1-bit",

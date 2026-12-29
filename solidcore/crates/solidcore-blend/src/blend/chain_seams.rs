@@ -41,6 +41,11 @@
 //! |---------------------------|------------------------------------------------------------|
 //! | [`TurnedSeam`]            | a face's surface before and after its seam was turned     |
 //! | [`seam_turns_off_chain`]  | the turns the faces beside a chain take: which faces, to which surfaces |
+//! | [`sphere_seam_turns_off_corners`] | a sphere whose seam ends at a corner of the chain, turned about its axis so the seam leaves it (T-7759) |
+//! | [`sphere_seam_turns_onto_pole_edges`] | a sphere with a seam at a pole the chain reaches, turned so its seam runs along an edge of the chain there |
+//! | [`seam_turns_off_contacts`] | a face beyond the chain's own whose seam the ball's contacts cross, turned about its axis so the seam leaves them (solidcraft#41240) |
+//! | [`seam_turns_off_rolled_joins`] | a face of the chain whose seam splits it where the ball has rolled off the chain's faces, turned so that the pieces meet where it has not (solidcraft#41240) |
+//! | [`seam_turns_off_chain_ends`] | a cylinder the chain lies or ends on, turned so its seam is as far from the chain's ends as it goes (solidcraft#41231) |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
@@ -78,20 +83,22 @@
 //!
 //! Deviations: none (not a port). No recursion.
 
+use crate::blend::contact_crossings::RolledFace;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::step_edge::{edge_interval, EdgeVertices};
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
+use crate::math::{det, Point3, PI};
 use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
 use crate::surface::surface::{Surface, SurfaceKind};
-use crate::topology::brep::seam_turn::turn_seam;
+use crate::topology::brep::seam_turn::{angle_about, turn_seam, turned_by, widest_gap};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p4 as face4;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "blend::chain_seams";
 
@@ -141,6 +148,626 @@ pub fn sphere_seam_turns_off_chain(
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
     chain_seam_turns(k, b, chain, false, true)
 }
+
+/// (T-7759) The turns the spheres beside the chain `chain` take where the sphere's seam ends at
+/// a corner of the chain: a vertex of three or more edges besides the seam, one of them the
+/// chain's (a box set into a sphere with a corner on the seam's meridian). The seam is one more
+/// edge at that corner, so the corner is built as one where an unrounded edge comes in: lopsided
+/// against the corners off the seam, though the sphere is the same point set there. Each such
+/// sphere is turned about its own axis ([`turned_by`]) so that its seam lies in the middle of
+/// the widest gap the face's vertices leave round the axis: there it crosses the face's edges
+/// between their vertices, as a seam that meets a round's edge in its middle (a tangent seam,
+/// which the session builds). The turn splits the edges it crosses ([`turn_seams`]); the caller
+/// adds the chain's pieces to the chain. A sphere takes no turn where three or more of the chain's
+/// edges meet on its axis (a pole, tangency-labs/solidcraft#36573): a seam ends there at every
+/// angle, so one that stopped short of it at another corner would be turned onto it, into the
+/// corner patch those rounds share. Where fewer meet there is no patch, and the turn stands.
+/// Nor where that gap is under twice
+/// [`SEAM_CLEARANCE_DEG`], or another face lies on the turned sphere already. A seam through
+/// a vertex of two edges besides it (a round's edge split at the seam) is not a corner and
+/// takes no turn here ([`seams_back`] leaves spheres turned).
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the edges' evaluations and the placement.
+pub fn sphere_seam_turns_off_corners(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut faces: Vec<FaceId> = Vec::new();
+    for &e in chain {
+        for f in edge::faces(b, e, None)? {
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+    }
+    let mut chain_vertices = Vec::new();
+    for &e in chain {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        chain_vertices.extend([s, z].into_iter().flatten());
+    }
+    let mut turns: Vec<(FaceId, TurnedSeam)> = Vec::new();
+    for f in faces {
+        let Some(was) = b.face(f)?.surface.clone() else {
+            continue;
+        };
+        if was.procedural_definition().is_some() {
+            continue;
+        }
+        let SurfaceKind::Sphere(sphere) = was.kind() else {
+            continue;
+        };
+        let position = *sphere.base().position();
+        let edges = face4::edges(b, f, None, false, None)?;
+        let mut seam_at = None;
+        let mut seam_at_corner = false;
+        let mut patch_on_axis = false;
+        let mut windows: Vec<(f64, f64)> = Vec::new();
+        for &e in &edges {
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            for v in [start, end].into_iter().flatten() {
+                match angle_about(&position, vertex::point(b, v)?) {
+                    Some(a) => windows.push((a, 0.0)),
+                    // a vertex is listed once for each of the chain's edges that ends there
+                    None => {
+                        patch_on_axis |= chain_vertices.iter().filter(|&&c| c == v).count() >= 3;
+                    }
+                }
+            }
+            if chain.contains(&e)
+                || edge::faces(b, e, None)?.as_slice() != [f]
+                || !edge::is_seam(k, b, e)?
+            {
+                continue;
+            }
+            if seam_at.is_none() {
+                if let Some(curve) = edge::curve(b, e)? {
+                    let on = b.edge(e)?.interval;
+                    seam_at = angle_about(&position, curve.evaluate_point(k, on.evaluate(0.5))?);
+                }
+            }
+            for v in [start, end].into_iter().flatten() {
+                seam_at_corner |=
+                    chain_vertices.contains(&v) && vertex::edges(b, v, None)?.len() >= 4;
+            }
+        }
+        if !seam_at_corner || patch_on_axis {
+            continue;
+        }
+        let (Some(seam_at), Some((gap, width))) = (seam_at, widest_gap(&mut windows)) else {
+            continue;
+        };
+        if width.to_degrees() < 2.0 * SEAM_CLEARANCE_DEG {
+            continue;
+        }
+        let turned = turned_by(k, &was, &position, gap + 0.5 * width - seam_at)?;
+        if placement_taken(b, f, &turned, &turns)? {
+            continue;
+        }
+        turns.push((f, TurnedSeam { was, turned }));
+    }
+    Ok(turns)
+}
+
+/// (solidcraft#36945, #36944) The turns the spheres beside the chain `chain` take at a pole that
+/// is a vertex of the chain. Every seam ends at both poles whichever way the sphere is turned.
+/// Where no edge there lies along it, it is one more edge in the corner: the two arcs of a box
+/// corner on the pole are rounded wrongly and the box's three edges are refused. Where it runs
+/// along an edge there off the chain (one arc of that corner rounded, the seam along the other),
+/// the round is not a closed solid. Which of these a box meets depends only on its direction
+/// about the axis. Each such sphere is turned so that its seam runs along one of the face's
+/// meridian edges at that pole (an edge whose points all lie at one angle about the axis): the
+/// one that ends the widest gap between them, the face's side of the corner, where the chain has
+/// it, so the same edge is taken however the corner is turned; otherwise a meridian the chain
+/// has. A seam already along that edge takes no turn, nor does a seam that neither ends at the
+/// pole nor lies along a meridian there, a pole with no meridian edge, or a sphere another face
+/// already lies on once turned.
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the edges' evaluations and the placement.
+pub fn sphere_seam_turns_onto_pole_edges(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut faces: Vec<FaceId> = Vec::new();
+    let mut chain_vertices = Vec::new();
+    for &e in chain {
+        for f in edge::faces(b, e, None)? {
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        chain_vertices.extend([s, z].into_iter().flatten());
+    }
+    let mut turns: Vec<(FaceId, TurnedSeam)> = Vec::new();
+    for f in faces {
+        let Some(was) = b.face(f)?.surface.clone() else {
+            continue;
+        };
+        if was.procedural_definition().is_some() {
+            continue;
+        }
+        let SurfaceKind::Sphere(sphere) = was.kind() else {
+            continue;
+        };
+        let position = *sphere.base().position();
+        let edges = face4::edges(b, f, None, false, None)?;
+        // the pole of the chain on the face, the seam's angle, and whether it ends at the pole
+        let mut pole = None;
+        for &e in &edges {
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            for v in [start, end].into_iter().flatten() {
+                if chain_vertices.contains(&v)
+                    && angle_about(&position, vertex::point(b, v)?).is_none()
+                {
+                    pole = Some(v);
+                }
+            }
+        }
+        let Some(pole) = pole else {
+            continue;
+        };
+        let mut seam = None;
+        let mut ends_at_pole = false;
+        for &e in &edges {
+            if chain.contains(&e)
+                || edge::faces(b, e, None)?.as_slice() != [f]
+                || !edge::is_seam(k, b, e)?
+            {
+                continue;
+            }
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            let here = start == Some(pole) || end == Some(pole);
+            if here || seam.is_none() {
+                if let Some(angle) = meridian_angle(k, b, &position, e)? {
+                    seam = Some(angle);
+                    ends_at_pole |= here;
+                }
+            }
+        }
+        let Some(seam_at) = seam else {
+            continue;
+        };
+        // each meridian's angle, and whether the chain has its edge
+        let mut meridians: Vec<(f64, bool)> = Vec::new();
+        for &e in &edges {
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            if (start != Some(pole) && end != Some(pole))
+                || edge::faces(b, e, None)?.as_slice() == [f]
+            {
+                continue;
+            }
+            if let Some(angle) = meridian_angle(k, b, &position, e)? {
+                meridians.push((angle, chain.contains(&e)));
+            }
+        }
+        let mut windows: Vec<(f64, f64)> = meridians.iter().map(|&(a, _)| (a, 0.0)).collect();
+        // one meridian leaves the whole turn as its gap, ending where it starts
+        let Some((gap, width)) = widest_gap(&mut windows) else {
+            continue;
+        };
+        let within = k.tolerances.ang_tol_deg.to_radians();
+        let end = gap + width;
+        // the meridian at the gap's end, to the bit as its edge gives it
+        let Some(mut onto) = meridians
+            .iter()
+            .copied()
+            .find(|&(a, _)| same_angle(a, end, 1.0e-9))
+        else {
+            continue;
+        };
+        if !onto.1 {
+            onto = meridians
+                .iter()
+                .copied()
+                .find(|&(_, chained)| chained)
+                .unwrap_or(onto);
+        }
+        let onto = onto.0;
+        // a seam short of the pole counts only along an edge there; one along `onto` stays
+        let along = meridians
+            .iter()
+            .any(|&(a, _)| same_angle(a, seam_at, within));
+        if !(ends_at_pole || along) || same_angle(onto, seam_at, within) {
+            continue;
+        }
+        let turned = turned_by(k, &was, &position, onto - seam_at)?;
+        if placement_taken(b, f, &turned, &turns)? {
+            continue;
+        }
+        turns.push((f, TurnedSeam { was, turned }));
+    }
+    Ok(turns)
+}
+
+/// (solidcraft#41240) The turns that the faces beyond a chain's own take where a round's ball
+/// rolls on across a smooth edge and on over the face's seam: each cylinder, cone, sphere, torus or
+/// other surface of revolution of `rolled` whose seam meridian lies within the ball's reach of the
+/// contacts on it, turned about its axis so that its seam lies in the middle of the widest gap the
+/// contacts leave there. The roll-over reads a contact in the chart continued past the seam, where
+/// it classifies one period off the face, so the round is not rolled over and is refused as leaving
+/// its face. A face with an edge of the chain `chain`, or whose seam ends on it, takes no turn (the
+/// chain's own faces' seams are [`crate::blend::seam_pieces`]'s, [`seam_turns_off_chain`]'s and
+/// [`seam_turns_off_rolled_joins`]'s).
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the edges' evaluations and the placement.
+pub fn seam_turns_off_contacts(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+    rolled: &[RolledFace],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut turns = Vec::new();
+    for on in rolled {
+        let edges = face4::edges(b, on.face, None, false, None)?;
+        if edges.iter().any(|e| chain.contains(e)) {
+            continue;
+        }
+        let Some(seam) = revolved_seam(k, b, on.face)? else {
+            continue;
+        };
+        let mut on_chain = false;
+        for &v in &seam.ends {
+            on_chain |= vertex::edges(b, v, None)?.iter().any(|e| chain.contains(e));
+        }
+        if on_chain {
+            continue;
+        }
+        let Some(turned) = seam_off_contacts(k, &seam, &on.contacts, on.reach, on.reach)? else {
+            continue;
+        };
+        if !placement_taken(b, on.face, &turned, &turns)? {
+            let was = seam.surface;
+            turns.push((on.face, TurnedSeam { was, turned }));
+        }
+    }
+    Ok(turns)
+}
+
+/// (solidcraft#41240) The turns that the chain's own faces take whose seam ends on the chain at a
+/// section where the ball has rolled off the chain's faces: each cylinder, cone or other surface of
+/// revolution of `beside` whose seam lies in the stretches there or within the ball's reach of
+/// them, turned about its axis so that its
+/// seam lies in the middle of the widest gap they leave: there both the ball's contacts lie on the
+/// chain's own faces, or the seam is off the chain. Two pieces that meet at a contact on a face
+/// neither of them has are not joined, so the round was refused. The turn joins the two pieces at
+/// the old seam and splits the edges it crosses, so a seam that ends at another edge's vertex on
+/// the chain is left.
+///
+/// # Errors
+/// As [`seam_turns_off_contacts`].
+pub fn seam_turns_off_rolled_joins(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+    beside: &[RolledFace],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut turns = Vec::new();
+    for on in beside {
+        let Some(seam) = revolved_seam(k, b, on.face)? else {
+            continue;
+        };
+        // the seam's ends: on the chain, two of its pieces (or the two ends of one) and the seam
+        // alone, or off it
+        let mut joins = false;
+        let mut mixed = false;
+        for &v in &seam.ends {
+            let at = vertex::edges(b, v, None)?;
+            let others: Vec<EdgeId> = at.into_iter().filter(|e| !seam.edges.contains(e)).collect();
+            let picked = others.iter().filter(|e| chain.contains(e)).count();
+            joins |= picked > 0;
+            let two = match others.as_slice() {
+                [_, _] => true,
+                [e] => edge::is_closed(b, *e)?,
+                _ => false,
+            };
+            mixed |= picked > 0 && (picked != others.len() || !two);
+        }
+        if !joins || mixed {
+            continue;
+        }
+        let Some(turned) = seam_off_contacts(k, &seam, &on.contacts, on.reach, 0.0)? else {
+            continue;
+        };
+        if !placement_taken(b, on.face, &turned, &turns)? {
+            let was = seam.surface;
+            turns.push((on.face, TurnedSeam { was, turned }));
+        }
+    }
+    Ok(turns)
+}
+
+/// The seam of a face on a surface of revolution.
+struct RevolvedSeam {
+    surface: Surface,
+    position: Axis2Placement,
+    /// The seam's angle about the axis.
+    at: f64,
+    edges: Vec<EdgeId>,
+    ends: Vec<VertexId>,
+}
+
+/// The seam of face `f`, `None` where it is no cylinder, cone, sphere, torus or other surface of
+/// revolution, or has no seam edge along a meridian.
+///
+/// # Errors
+/// Those of the topology walk, the seam test and the edges' evaluations.
+fn revolved_seam(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<RevolvedSeam>> {
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(None);
+    };
+    let position = match surface.kind() {
+        SurfaceKind::Cone(c) => *c.rev().position(),
+        SurfaceKind::Sphere(s) => *s.base().position(),
+        SurfaceKind::Torus(t) => *t.base().position(),
+        SurfaceKind::SurfOfRevolution(r) => *r.position(),
+        _ => return Ok(None),
+    };
+    let mut at = None;
+    let mut edges = Vec::new();
+    let mut ends = Vec::new();
+    for e in face4::edges(b, f, None, false, None)? {
+        if edge::faces(b, e, None)?.as_slice() != [f] || !edge::is_seam(k, b, e)? {
+            continue;
+        }
+        let Some(angle) = meridian_angle(k, b, &position, e)? else {
+            continue;
+        };
+        at = Some(angle);
+        edges.push(e);
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        ends.extend([s, z].into_iter().flatten());
+    }
+    Ok(at.map(|at| RevolvedSeam {
+        surface,
+        position,
+        at,
+        edges,
+        ends,
+    }))
+}
+
+/// The surface of `seam` turned about its axis so that its seam lies in the middle of the widest
+/// gap that the arcs between each two contacts of `contacts` leave, each arc wider by `clear` at
+/// both ends. `None` where the seam lies nowhere within `reach` of an arc, or they leave no gap.
+///
+/// # Errors
+/// Those of the placement.
+fn seam_off_contacts(
+    k: &Kernel,
+    seam: &RevolvedSeam,
+    contacts: &[[Point3; 2]],
+    reach: f64,
+    clear: f64,
+) -> Result<Option<Surface>> {
+    let turn = core::f64::consts::TAU;
+    let within = k.tolerances.ang_tol_deg.to_radians();
+    let position = &seam.position;
+    let off = |p: Point3| {
+        let d = p - position.origin();
+        det::hypot(d.dot(position.x_axis()), d.dot(position.y_axis()))
+    };
+    let mut windows = Vec::new();
+    let mut near = false;
+    for &[p, q] in contacts {
+        let (Some(a), Some(z)) = (angle_about(position, p), angle_about(position, q)) else {
+            continue;
+        };
+        let ahead = (z - a).rem_euclid(turn);
+        let (start, width) = if ahead <= core::f64::consts::PI {
+            (a, ahead)
+        } else {
+            (z, turn - ahead)
+        };
+        let least = off(p).min(off(q));
+        // the seam may lie at an arc's very end, where two pieces of the chain meet
+        let by = det::atan2(reach, least) + within;
+        near |= (seam.at - start + by).rem_euclid(turn) <= width + 2.0 * by;
+        let by = det::atan2(clear, least);
+        windows.push(((start - by).rem_euclid(turn), width + 2.0 * by));
+    }
+    if !near {
+        return Ok(None);
+    }
+    let Some((gap, width)) = widest_gap(&mut windows) else {
+        return Ok(None);
+    };
+    turned_by(k, &seam.surface, position, gap + 0.5 * width - seam.at).map(Some)
+}
+
+/// The angle about `position`'s axis that edge `e` lies at, where it is a meridian: its points a
+/// quarter, half and three quarters along it all at one angle, within the angular tolerance.
+fn meridian_angle(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    e: EdgeId,
+) -> Result<Option<f64>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let on = b.edge(e)?.interval;
+    let Some(middle) = angle_about(position, curve.evaluate_point(k, on.evaluate(0.5))?) else {
+        return Ok(None);
+    };
+    let within = k.tolerances.ang_tol_deg.to_radians();
+    for t in [0.25, 0.75] {
+        let Some(a) = angle_about(position, curve.evaluate_point(k, on.evaluate(t))?) else {
+            return Ok(None);
+        };
+        if !same_angle(a, middle, within) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(middle))
+}
+
+/// Whether the angles `a` and `z`, in radians, are one direction: their points on the unit circle
+/// within `within` of each other.
+fn same_angle(a: f64, z: f64, within: f64) -> bool {
+    let ((sa, ca), (sz, cz)) = (det::sin_cos(a), det::sin_cos(z));
+    det::hypot(sa - sz, ca - cz) <= within
+}
+
+/// The cylinders whose seam is turned as far from the ends of the chain `chain` as it goes
+/// (solidcraft#41231), each with its surface before and after: a face with a seam that a chain
+/// edge lies on, or that the chain only ends on (a bore a round runs into). The ball reaches past
+/// a vertex of the chain on such a face, to the ruling its last contact lies on; a seam in that
+/// stretch puts a vertex on the edge the contact line ends at, which is then not one edge.
+/// Where the stretch ends only the blend can tell, so the seam goes to the middle of the widest
+/// gap those vertices leave round the axis, the ruling farthest from all of them, on an edge of the
+/// chain perhaps, which it splits. A vertex that only a seam makes, between two pieces of one
+/// edge, is none of them: the turn joins the pieces.
+///
+/// A chain that closes round the cylinder has no ends on it. The ball may still roll past its face
+/// somewhere, on to a pipe beside this one, and a seam that splits the chain there is in the way
+/// as before. Nothing but the refusal says so, and the ruling farthest from where the seam is
+/// serves: half a turn on.
+///
+/// A face takes no turn where its seam is there already, where another face lies on the turned
+/// surface, or where an edge off the chain lies between the same two faces as one of the
+/// chain's on it: the pieces of the two could not be told apart after the turn.
+///
+/// # Errors
+/// Those of the topology walks and the placements.
+pub fn seam_turns_off_chain_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    let mut ends = Vec::new();
+    for &e in chain {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        for v in [s, z].into_iter().flatten() {
+            if !ends.contains(&v) {
+                ends.push(v);
+            }
+        }
+    }
+    let mut faces = Vec::new();
+    for &v in &ends {
+        for e in vertex::edges(b, v, None)? {
+            for f in edge::faces(b, e, None)? {
+                if !faces.contains(&f) {
+                    faces.push(f);
+                }
+            }
+        }
+    }
+    let mut turns: Vec<(FaceId, TurnedSeam)> = Vec::new();
+    for f in faces {
+        let Some(was) = b.face(f)?.surface.clone() else {
+            continue;
+        };
+        let SurfaceKind::Cone(cylinder) = was.kind() else {
+            continue;
+        };
+        if !cylinder.is_cylinder() {
+            continue;
+        }
+        let edges = face4::edges(b, f, None, false, None)?;
+        let mut seams = Vec::new();
+        for &e in &edges {
+            if edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
+                seams.push(e);
+            }
+        }
+        if seams.is_empty() || shares_its_faces(b, chain, &edges)? {
+            continue;
+        }
+        let position = cylinder.rev().position();
+        let (mut stops, mut split) = (Vec::new(), false);
+        for &v in &ends {
+            if !on_an_edge_of(b, v, &edges)? {
+                continue;
+            }
+            if only_a_seam_makes(k, b, v)? {
+                split |= on_an_edge_of(b, v, &seams)?;
+                continue;
+            }
+            stops.extend(angle_about(position, b.vertex(v)?.point).map(|a| (a, 0.0)));
+        }
+        let by = match widest_gap(&mut stops) {
+            Some((start, width)) => start + width / 2.0,
+            None if split => PI,
+            None => continue,
+        };
+        if same_angle(by, 0.0, k.tolerances.ang_tol_deg.to_radians()) {
+            continue;
+        }
+        let turned = turned_by(k, &was, position, by)?;
+        // no two faces on one turned surface, as in [`chain_seam_turns`]
+        let key = turned_placed(&turned);
+        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
+        for &g in b.face_list() {
+            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
+        }
+        if !taken {
+            turns.push((f, TurnedSeam { was, turned }));
+        }
+    }
+    Ok(turns)
+}
+
+/// Whether an edge of `edges` off the chain `chain` lies between the same faces as one of `edges`
+/// that is on it.
+///
+/// # Errors
+/// Those of the topology walks.
+fn shares_its_faces(b: &Brep, chain: &[EdgeId], edges: &[EdgeId]) -> Result<bool> {
+    let mut on = Vec::new();
+    let mut off = Vec::new();
+    for &e in edges {
+        let mut faces = edge::faces(b, e, None)?;
+        faces.sort();
+        if chain.contains(&e) {
+            on.push(faces);
+        } else {
+            off.push(faces);
+        }
+    }
+    Ok(off.iter().any(|faces| on.contains(faces)))
+}
+
+/// Whether an edge of `edges` ends at `v`.
+///
+/// # Errors
+/// Those of the topology walk.
+fn on_an_edge_of(b: &Brep, v: VertexId, edges: &[EdgeId]) -> Result<bool> {
+    Ok(vertex::edges(b, v, None)?.iter().any(|e| edges.contains(e)))
+}
+
+/// Whether a seam ends at `v` and all else that does is two edges between the same faces, or one
+/// closed edge: the pieces of one edge there, or the ends of one.
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+fn only_a_seam_makes(k: &Kernel, b: &mut Brep, v: VertexId) -> Result<bool> {
+    let edges = vertex::edges(b, v, None)?;
+    let mut others = Vec::new();
+    for &e in &edges {
+        let mut faces = edge::faces(b, e, None)?;
+        if faces.len() == 1 && edge::is_seam(k, b, e)? {
+            continue;
+        }
+        faces.sort();
+        others.push(faces);
+    }
+    let one = match others.as_slice() {
+        [_] => true,
+        [a, z] => a == z,
+        _ => false,
+    };
+    Ok(one && others.len() < edges.len())
+}
+
+/// The least angle, in degrees, a sphere's turned seam keeps from the face's vertices round its
+/// axis ([`sphere_seam_turns_off_corners`]); a turn that keeps less is not made.
+pub const SEAM_CLEARANCE_DEG: f64 = 10.0;
 
 /// The same turns for a single open round, allowing unselected boundaries to
 /// meet its ends. End closure can extend its contact curves past the input
@@ -221,19 +848,14 @@ fn chain_seam_turns(
         let Some(tol) = window_tolerance(b, &on)? else {
             continue;
         };
-        let Some((turned, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
-            .filter(|&(_, by)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
+        let Some((turned, _, _)) = seam_in_gap(k, b, f, &on, tol, stored_arc)?
+            .filter(|&(_, by, _)| by.min(360.0 - by) > k.tolerances.ang_tol_deg)
         else {
             continue;
         };
         // [`seams_back`] finds the turned faces by their turned surface: no other face, before
         // or turned, may already lie on it
-        let key = turned_placed(&turned);
-        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
-        for &g in b.face_list() {
-            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
-        }
-        if taken {
+        if placement_taken(b, f, &turned, &turns)? {
             continue;
         }
         turns.push((f, TurnedSeam { was, turned }));
@@ -302,8 +924,13 @@ pub fn turn_seams(
 /// input's and the edges the turned seam split are whole again. A turn of another surface is
 /// left as it is.
 ///
+/// The surface goes back facing the way the face faces now (solidcraft#40888): the blend's
+/// stitch reverses the face of a bore, whose surface then has U and V exchanged against the one
+/// kept from before the blend. Given that one as it was, the face would be read inside out, and
+/// its seam be made across the hole the blend opened in it, not on the face either side of it.
+///
 /// # Errors
-/// Those of the face walk and [`turn_seam`].
+/// Those of the face walk, of reversing the surface and of [`turn_seam`].
 pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result<()> {
     for t in turned {
         let Some(placed) = cylinder_placed(&t.turned) else {
@@ -311,15 +938,34 @@ pub fn seams_back(k: &mut Kernel, b: &mut Brep, turned: &[TurnedSeam]) -> Result
         };
         let mut on = Vec::new();
         for &f in b.face_list() {
-            if b.face(f)?.surface.as_ref().and_then(cylinder_placed) == Some(placed) {
-                on.push(f);
+            let Some(now) = b.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if cylinder_placed(now) == Some(placed) {
+                on.push((f, uv_exchanged(now) != uv_exchanged(&t.turned)));
             }
         }
-        for f in on {
-            turn_seam(k, b, f, t.was.clone())?;
+        for (f, reversed) in on {
+            let mut was = t.was.clone();
+            if reversed {
+                was.swap_uv(k)?;
+            }
+            turn_seam(k, b, f, was)?;
         }
     }
     Ok(())
+}
+
+/// Whether the U and V of a surface of revolution are exchanged, which reverses its normal;
+/// `None` for any other surface.
+pub(super) fn uv_exchanged(s: &Surface) -> Option<bool> {
+    match s.kind() {
+        SurfaceKind::Cone(c) => Some(c.rev().swap_uv()),
+        SurfaceKind::Torus(t) => Some(t.base().swap_uv()),
+        SurfaceKind::Sphere(s) => Some(s.base().swap_uv()),
+        SurfaceKind::SurfOfRevolution(r) => Some(r.swap_uv()),
+        _ => None,
+    }
 }
 
 /// A turned surface's placement and radius, a cylinder's ([`cylinder_placed`]) or a sphere's: no
@@ -329,6 +975,26 @@ fn turned_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
         SurfaceKind::Sphere(sphere) => Some((*sphere.base().position(), sphere.radius().to_bits())),
         _ => cylinder_placed(s),
     }
+}
+
+/// Whether another face of `b`, or a face of `turns` once turned, lies on the surface `turned`
+/// that face `f` would be given ([`turned_placed`]).
+fn placement_taken(
+    b: &Brep,
+    f: FaceId,
+    turned: &Surface,
+    turns: &[(FaceId, TurnedSeam)],
+) -> Result<bool> {
+    let Some(key) = turned_placed(turned) else {
+        return Ok(false);
+    };
+    let mut taken = turns
+        .iter()
+        .any(|(_, t)| turned_placed(&t.turned) == Some(key));
+    for &g in b.face_list() {
+        taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == Some(key);
+    }
+    Ok(taken)
 }
 
 /// A cylinder's placement and radius, the key [`seams_back`] finds a turned cylinder's faces by.
@@ -345,8 +1011,8 @@ fn cylinder_placed(s: &Surface) -> Option<(Axis2Placement, u64)> {
 /// closed about its axis) turned about its axis so that its seam lies in the middle of the
 /// widest gap that the edges `arcs` on it leave ([`seam_into_widest_gap`], each arc there and
 /// back a closed boundary whose window is the arc's own, its points within `tol` of the
-/// surface), with the turn in degrees, in `[0, 360)` from the input's seam. `None` where they
-/// leave no gap, or `f` has no surface.
+/// surface), with the turn in degrees, in `[0, 360)` from the input's seam, and the gap's width
+/// in degrees. `None` where they leave no gap, or `f` has no surface.
 ///
 /// # Errors
 /// Those of reading the arcs and of [`seam_into_widest_gap`].
@@ -356,7 +1022,7 @@ pub fn analytic_seam_in_gap(
     f: FaceId,
     arcs: &[EdgeId],
     tol: f64,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     seam_in_gap(k, b, f, arcs, tol, step_arc)
 }
 
@@ -371,7 +1037,7 @@ fn seam_in_gap(
     arcs: &[EdgeId],
     tol: f64,
     read: ArcReader,
-) -> Result<Option<(Surface, f64)>> {
+) -> Result<Option<(Surface, f64, f64)>> {
     let Some(surface) = b.face(f)?.surface.as_ref() else {
         return Ok(None);
     };
@@ -393,7 +1059,8 @@ fn seam_in_gap(
         })
         .collect();
     let placed = seam_into_widest_gap(k, surface, &loops, &[], None, tol)?;
-    Ok(placed.u.angle.map(|by| (placed.surface, by)))
+    let width = placed.u.gap.map_or(0.0, |gap| gap.length());
+    Ok(placed.u.angle.map(|by| (placed.surface, by, width)))
 }
 
 /// The surface of face `f` (a closed B-spline or extrusion) with its seam on the u isoline in
@@ -444,19 +1111,46 @@ fn widest_gap_middle(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
         };
         spans.push(bounds);
     }
+    Ok(widest_free_span_middle(spans, u0, u1))
+}
+
+/// The middle of the widest gap that the u spans `spans` leave in the domain `[u0, u1]`
+/// ([`widest_gap_middle`]). The gaps at the domain's ends are one gap across the seam. Where
+/// the spans reach neither end, the seam already lies in that gap: an inside gap is taken only
+/// when it is wider than the gap across the seam, both its parts together. Where they reach
+/// one end only, the seam lies on a span, and the open gap at the other end is a gap like any
+/// other (#35658). Where they reach both ends, only the inside gaps count. `None` where no gap
+/// is left, or the seam stays where it is.
+fn widest_free_span_middle(mut spans: Vec<(f64, f64)>, u0: f64, u1: f64) -> Option<f64> {
     spans.sort_by(|a, z| a.0.total_cmp(&z.0));
+    let first = spans.first()?.0;
     let mut best: Option<(f64, f64)> = None;
-    let mut reached = u0;
-    for (lo, hi) in spans {
-        if lo > reached && best.is_none_or(|(a, z)| lo - reached > z - a) {
-            best = Some((reached, lo));
+    let mut wider = |a: f64, z: f64| {
+        if z > a && best.is_none_or(|(ba, bz)| z - a > bz - ba) {
+            best = Some((a, z));
+        }
+    };
+    let mut reached = f64::NEG_INFINITY;
+    for &(lo, hi) in &spans {
+        // only a gap between two spans is inside: the first span's start is the end gap's
+        if reached > u0 && lo < u1 {
+            wider(reached, lo);
         }
         reached = reached.max(hi);
     }
-    // the gaps at the domain's ends are one gap across the seam, where the seam already is
-    Ok(best
-        .filter(|&(a, z)| a > u0 && z < u1 && z > a)
-        .map(|(a, z)| a + (z - a) / 2.0))
+    let (at_start, at_end) = (first <= u0, reached >= u1);
+    match (at_start, at_end) {
+        (false, true) => wider(u0, first),
+        (true, false) => wider(reached, u1),
+        (false, false) => {
+            let across = (first - u0) + (u1 - reached);
+            if best.is_none_or(|(a, z)| z - a <= across) {
+                return None;
+            }
+        }
+        (true, true) => {}
+    }
+    best.map(|(a, z)| a + (z - a) / 2.0)
 }
 
 /// The u extent of a trim curve, from its certified box over its whole interval.
@@ -481,4 +1175,60 @@ fn step_arc(k: &Kernel, b: &Brep, arc: EdgeId, tol: f64) -> Result<(Curve, Exten
     };
     let at = edge_interval(k, &curve, vertices, true, tol)?;
     Ok((curve, at.interval()))
+}
+
+#[cfg(test)]
+mod widest_free_span_middle_tests {
+    use super::widest_free_span_middle;
+
+    /// The gaps of #35658 on the domain [0, 10]: an inside gap is found past a wider end gap,
+    /// and a chain that touches the seam on one side only leaves the open gap on the other.
+    #[test]
+    fn an_end_gap_neither_hides_an_inside_gap_nor_is_lost_when_one_side_is_touched() {
+        // the chain reaches the seam at 10: the open end gap (0, 4) is the widest
+        assert_eq!(
+            widest_free_span_middle(vec![(8.0, 10.0), (4.0, 5.0)], 0.0, 10.0),
+            Some(2.0)
+        );
+        // the inside gap (5, 8) wider than the end gap (0, 1)
+        assert_eq!(
+            widest_free_span_middle(vec![(1.0, 5.0), (8.0, 10.0)], 0.0, 10.0),
+            Some(6.5)
+        );
+        assert_eq!(
+            widest_free_span_middle(vec![(4.0, 10.0)], 0.0, 10.0),
+            Some(2.0)
+        );
+        assert_eq!(
+            widest_free_span_middle(vec![(0.0, 6.0)], 0.0, 10.0),
+            Some(8.0)
+        );
+    }
+
+    /// Spans that reach both ends leave only their inside gaps; spans that reach neither keep
+    /// the seam in the gap across it unless an inside gap is wider than both its parts.
+    #[test]
+    fn the_gap_across_the_seam_counts_as_one() {
+        assert_eq!(
+            widest_free_span_middle(vec![(0.0, 2.0), (5.0, 10.0)], 0.0, 10.0),
+            Some(3.5)
+        );
+        assert_eq!(widest_free_span_middle(vec![(0.0, 10.0)], 0.0, 10.0), None);
+        // across: 1 + 3 = 4, inside (2, 7) is 5
+        assert_eq!(
+            widest_free_span_middle(vec![(1.0, 2.0), (7.0, 7.0)], 0.0, 10.0),
+            Some(4.5)
+        );
+        // across: 3 + 3 = 6, inside (4, 7) is 3: the seam stays
+        assert_eq!(
+            widest_free_span_middle(vec![(3.0, 4.0), (7.0, 7.0)], 0.0, 10.0),
+            None
+        );
+        // overlapping spans leave no gap between them
+        assert_eq!(
+            widest_free_span_middle(vec![(0.0, 6.0), (5.0, 10.0)], 0.0, 10.0),
+            None
+        );
+        assert_eq!(widest_free_span_middle(Vec::new(), 0.0, 10.0), None);
+    }
 }

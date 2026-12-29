@@ -4,10 +4,10 @@
 
 use crate::round_face as k;
 use cad_values::{Plane, Vec3};
-use solidcore_record::brep::{Brep, Curve, Loop, Surface};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop, Surface};
 
 /// A record frame as a plane.
-fn frame(f: &solidcore_record::brep::Frame) -> Plane {
+fn frame(f: &solidcraft_kernel::api::record::brep::Frame) -> Plane {
     Plane { origin: Vec3::from(f.origin), x: Vec3::from(f.x_axis), y: Vec3::from(f.y_axis) }
 }
 

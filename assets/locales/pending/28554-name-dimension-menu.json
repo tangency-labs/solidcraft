@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.name_dimension": "Name Dimension…"
+  },
+  "ar": {
+    "ui.name_dimension": "تسمية البُعد…"
+  },
+  "de": {
+    "ui.name_dimension": "Maß benennen…"
+  },
+  "he": {
+    "ui.name_dimension": "מתן שם למידה…"
+  },
+  "ja": {
+    "ui.name_dimension": "寸法に名前を付ける…"
+  },
+  "ko": {
+    "ui.name_dimension": "치수에 이름 지정…"
+  },
+  "vi": {
+    "ui.name_dimension": "Đặt tên kích thước…"
+  },
+  "zh": {
+    "ui.name_dimension": "命名尺寸…"
+  }
+}

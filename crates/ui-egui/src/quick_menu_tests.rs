@@ -61,7 +61,7 @@ fn model_picks_offer_their_commands_to_start() {
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
     let body = h.app.session.world_state().unwrap().bodies.first().map(|b| b.name.clone()).unwrap();
-    let edge = |x: f64| Sel::Edge { body: body.clone(), index: 0, point: solidcore_record::Vec3::new(x, 0.0, 0.0) };
+    let edge = |x: f64| Sel::Edge { body: body.clone(), index: 0, point: cad_values::Vec3::new(x, 0.0, 0.0) };
     h.app.session.selection = vec![edge(5.0)];
     let fit = fitting(&h.app);
     for id in ["solid.fillet", "solid.chamfer"] {
@@ -69,9 +69,9 @@ fn model_picks_offer_their_commands_to_start() {
         assert!(item.params.is_none(), "{id} starts its dialog, which takes the edge");
     }
     assert!(!ids(&fit).iter().any(|id| id.starts_with("sketch.constraint.")), "{:?}", ids(&fit));
-    h.app.session.selection = vec![Sel::Face { body: body.clone(), index: 0, point: solidcore_record::Vec3::new(5.0, 10.0, 30.0) }];
+    h.app.session.selection = vec![Sel::Face { body: body.clone(), index: 0, point: cad_values::Vec3::new(5.0, 10.0, 30.0) }];
     assert!(ids(&fitting(&h.app)).contains(&"solid.shell"), "{:?}", ids(&fitting(&h.app)));
-    h.app.session.selection = vec![edge(5.0), Sel::Edge { body: "Other".into(), index: 1, point: solidcore_record::Vec3::new(0.0, 0.0, 0.0) }];
+    h.app.session.selection = vec![edge(5.0), Sel::Edge { body: "Other".into(), index: 1, point: cad_values::Vec3::new(0.0, 0.0, 0.0) }];
     assert!(!ids(&fitting(&h.app)).contains(&"solid.fillet"));
 }
 
@@ -106,7 +106,7 @@ fn the_menu_closes_when_the_pointer_moves_away() {
 /// Off by default; with the preference off, selecting never opens the menu.
 #[test]
 fn opening_after_a_selection_is_off_by_default() {
-    assert!(!crate::prefs::Prefs::default().quick_menu_after_selection);
+    assert!(!crate::prefs::Prefs::default().navigation.quick_menu_after_selection);
     let mut h = sketch();
     h.app.menu.quick.click = Some((egui::pos2(200.0, 200.0), 0.0));
     h.app.session.selection = vec![curve("l2"), curve("l1")];
@@ -119,7 +119,7 @@ fn opening_after_a_selection_is_off_by_default() {
 #[test]
 fn with_the_preference_a_selecting_click_opens_the_menu() {
     let mut h = sketch();
-    h.app.preferences.quick_menu_after_selection = true;
+    h.app.preferences.navigation.quick_menu_after_selection = true;
     h.frames(2);
     let at = egui::pos2(400.0, 300.0);
     h.app.synthetic.push(egui::Event::PointerMoved(at));

@@ -10,7 +10,7 @@ pub(super) fn enabled(app: &SolveApp) -> bool {
 pub(super) fn owns_pointer(app: &SolveApp) -> bool {
     enabled(app)
         && !tool_panel::active(app)
-        && (tools::edge_pick(app).is_some() || !tools::active(app) && matches!(app.forms_prototype.pick, Pick::All | Pick::Face))
+        && (tools::edge_pick(app).is_some() || !tools::active(app) && !cage::on(app) && matches!(app.forms_prototype.pick, Pick::All | Pick::Face))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -43,7 +43,7 @@ mod jobs {
 mod jobs {
     use super::*;
     use face_pick::{Answer, CaptureError, Owner, Query};
-    use solidcraft_engine::geom::brep::ray::{ClipDepth, FrontError, ProofError};
+    use solidcraft_kernel::forms_view::{ClipDepth, FrontError, ProofError};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -104,7 +104,7 @@ mod jobs {
         greedy: bool,
         region_enabled: bool,
         soft: (bool, String, usize),
-        snap: (bool, String),
+        snap: (bool, String, bool),
         free_alt: bool,
         active: Option<Element>,
         before: Option<BTreeSet<Element>>,
@@ -127,7 +127,7 @@ mod jobs {
                 greedy: app.preferences.forms_greedy_selection,
                 region_enabled: app.preferences.forms_region_selection,
                 soft: (s.soft.enabled, s.soft.radius.clone(), s.soft.falloff),
-                snap: (s.translation_snap.enabled, s.translation_snap.increment.clone()),
+                snap: (s.translation_snap.enabled, s.translation_snap.increment.clone(), s.point_snap.enabled),
                 free_alt: app.preferences.manipulator_free_alt,
                 active: selection::active(app),
                 before: region.is_none().then(|| s.elements.clone()),
@@ -149,7 +149,8 @@ mod jobs {
                 && self.greedy == app.preferences.forms_greedy_selection
                 && self.region_enabled == app.preferences.forms_region_selection
                 && (self.soft.0, self.soft.1.as_str(), self.soft.2) == (s.soft.enabled, s.soft.radius.as_str(), s.soft.falloff)
-                && (self.snap.0, self.snap.1.as_str()) == (s.translation_snap.enabled, s.translation_snap.increment.as_str())
+                && (self.snap.0, self.snap.1.as_str(), self.snap.2)
+                    == (s.translation_snap.enabled, s.translation_snap.increment.as_str(), s.point_snap.enabled)
                 && self.free_alt == app.preferences.manipulator_free_alt
                 && self.active == selection::active(app)
                 && self.before.as_ref().is_none_or(|before| *before == s.elements)
@@ -255,7 +256,7 @@ mod jobs {
 
     pub(crate) fn direct(app: &mut SolveApp, ui: &egui::Ui, projection: &Proj, input: &CameraInput) -> bool {
         let pick = app.forms_prototype.pick;
-        if !enabled(app) || !matches!(pick, Pick::All | Pick::Face) {
+        if !enabled(app) || cage::on(app) || !matches!(pick, Pick::All | Pick::Face) {
             return false;
         }
         let Some(press) = Sample::press(app, ui, projection, input) else { return true };

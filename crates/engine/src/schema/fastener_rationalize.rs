@@ -69,7 +69,3 @@ pub struct Candidate {
     /// blind hole's floor, or its extra length lies in free space.
     pub safe_verified: bool,
 }
-
-#[cfg(test)]
-#[path = "fastener_rationalize_tests.rs"]
-mod tests;

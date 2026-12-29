@@ -43,10 +43,15 @@ pub struct MeshConvertParams {
     /// Repair the mesh first, without moving it: corners a hair apart made one, doubled facets and
     /// fins taken out, faces that meet part way along an edge split there, edges of more than two
     /// triangles left with two, every sheet turned outward, holes filled over their own corners,
-    /// loose debris taken out. A mesh the repair cannot close is refused, with the edges left.
-    /// Default: false, the mesh as it is.
+    /// loose debris taken out. A mesh the repair cannot close is refused, with the edges left. By
+    /// the standard method, a repaired mesh refused for open edges gives way to the mesh as
+    /// given, and the feature says so. Default: false, the mesh as it is.
     #[serde(default)]
     pub repair: Option<bool>,
+    /// The solid takes the mesh body's place and name. False keeps the mesh and adds the solid
+    /// beside it, as `<mesh> Solid`. Default: true.
+    #[serde(default)]
+    pub replace_source: Option<bool>,
     // Not `FeatureCommon`: the solid keeps the mesh body's name, so `body_name` and `body_names`
     // would do nothing. `participants` stays because `timeline.redefine` passes a feature's own
     // back.
@@ -159,6 +164,10 @@ pub struct MeshReduceParams {
     /// Percentage of triangles to retain, strictly between 0 and 100.
     #[serde(default)]
     pub percentage: Option<f64>,
+    /// The reduced mesh takes the source body's place and name, the source left in the timeline only.
+    /// Default: false, a separate copy beside the source.
+    #[serde(default)]
+    pub replace_source: Option<bool>,
     /// Timeline feature name.
     #[serde(default)]
     pub name: Option<String>,
@@ -176,7 +185,3 @@ pub struct MeshReduceResult {
     pub target_triangles: usize,
     pub achieved_triangles: usize,
 }
-
-#[cfg(test)]
-#[path = "mesh_tests.rs"]
-mod tests;

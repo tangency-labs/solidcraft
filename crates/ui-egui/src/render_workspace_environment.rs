@@ -2,6 +2,7 @@
 use super::{ImageMethod, Stage, cpu, hdr, setups, studio};
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{RenderJob, RenderSetup};
 use solidcraft_theme::Tokens;
@@ -40,7 +41,7 @@ pub(super) fn pointer_angle(pointer: egui::Pos2, center: egui::Pos2, radius: f32
     }
     let x = f64::from(pointer.x) - f64::from(center.x);
     let y = f64::from(pointer.y) - f64::from(center.y);
-    (x.hypot(y) >= 1e-6).then(|| y.atan2(x).to_degrees())
+    (x.det_hypot(y) >= 1e-6).then(|| y.det_atan2(x).to_degrees())
 }
 
 pub(super) fn drag_rotation(initial: f64, start: f64, angle: f64, snap: bool) -> Option<f64> {
@@ -198,7 +199,7 @@ pub(super) fn ring_overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: egui
     let painter = ui.painter().with_clip_rect(free.intersect(viewport));
     painter.circle_stroke(ring.center, ring.radius, egui::Stroke::new(t.space_2, t.form_primary));
     let radians = angle.to_radians();
-    let handle = ring.center + egui::vec2(radians.cos() as f32, radians.sin() as f32) * ring.radius;
+    let handle = ring.center + egui::vec2(radians.det_cos() as f32, radians.det_sin() as f32) * ring.radius;
     painter.circle_filled(handle, t.space_6, t.form_primary);
     painter.circle_stroke(handle, t.space_6, t.control_border_stroke(t.on_accent));
     crate::scenario::publish_target("render:environment:ring", egui::Rect::from_center_size(ring.center, egui::Vec2::splat(ring.radius * 2.0)));
@@ -493,10 +494,10 @@ fn source_name(app: &mut SolveApp, ctx: &egui::Context) -> String {
         let cache = egui::Id::unique("render_environment_catalog_names");
         let names = ctx.data_mut(|data| data.get_temp::<Names>(cache)).unwrap_or_else(|| {
             let mut names = std::collections::BTreeMap::new();
-            if let Ok(reply) = app.run("render.library.list", json!({"kind":"hdr","limit":128})) {
+            if let Ok(reply) = super::library::look_up(app, "render.library.list", json!({"kind":"hdr","limit":128})) {
                 for entry in reply["items"].as_array().into_iter().flatten().take(128) {
                     if let Some(id) = entry["id"].as_str()
-                        && let Ok(detail) = app.run("render.library.describe", json!({"kind":"hdr","id":id}))
+                        && let Ok(detail) = super::library::look_up(app, "render.library.describe", json!({"kind":"hdr","id":id}))
                         && let (Some(digest), Some(name)) = (detail["resource"]["sha256"].as_str(), detail["resource"]["name"].as_str())
                     {
                         names.insert(digest.to_string(), name.to_string());

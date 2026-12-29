@@ -2,14 +2,16 @@
 //! sketch projects, whose knots need not be evenly spaced and whose weights need not be 1. A
 //! control spline without them is the clamped uniform B-spline over its points.
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::bspline::{self, HPoint};
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 use crate::model::{Result, SketchError};
 
 /// Polyline samples per knot span.
 const SPAN_SAMPLES: usize = 24;
+/// The most chords [`Nurbs::chords`] follows a knot span by.
+const MAX_SPAN_CHORDS: usize = 2048;
 
 /// The knot vector and weights of a control spline of `degree` over `n` points: clamped (each
 /// end knot `degree + 1` times, no interior knot more than `degree` times), `n + degree + 1`
@@ -31,14 +33,9 @@ fn bad<T>(why: &str) -> Result<T> {
 /// them the first span keeps a control point off the curve. A clamped vector's ends already
 /// repeat `d + 1` times, so inserting them there changes nothing. Exact up to rounding.
 fn bezier_spans(knots: &[f64], c: &[HPoint], d: usize, (lo, hi): (f64, f64)) -> Option<Vec<Vec<HPoint>>> {
-    let (mut k, mut c) = (knots.to_vec(), c.to_vec());
     let mut domain: Vec<f64> = knots.iter().copied().filter(|x| *x >= lo && *x <= hi).collect();
     domain.dedup();
-    for u in domain {
-        while k.iter().filter(|x| **x == u).count() < d {
-            (k, c) = bspline::insert_knot(d, &k, &c, u).ok()?;
-        }
-    }
+    let (k, c) = bspline::insert_to_multiplicity(d, knots, c, &domain, d).ok()?;
     let mut spans = Vec::new();
     for i in d..c.len() {
         if k.get(i)? < k.get(i + 1)? {
@@ -260,6 +257,21 @@ impl Nurbs {
         }
         out.extend(self.eval(&h, d, hi));
         out
+    }
+
+    /// Points along the spline over `p` for chords within `tol` of it, and a distance it leaves them by at
+    /// most: more than `tol` only when a knot span needs more than [`MAX_SPAN_CHORDS`]. Each span is
+    /// followed by itself, so what a short one does isn't stepped over. `None` when the knots don't fit
+    /// the points.
+    pub fn chords(&self, p: &[Vec2], degree: u8, tol: f64) -> Option<(Vec<Vec2>, f64)> {
+        let (mut out, mut left) = (Vec::new(), 0.0_f64);
+        for span in self.spans(p, degree)? {
+            let (points, off) = cad_geom::bezier::bezier_chords(&span, tol, MAX_SPAN_CHORDS)?;
+            // A span starts where the one before it ended.
+            out.extend(points.iter().skip(usize::from(!out.is_empty())).map(|q| Vec2::new(q.x, q.y)));
+            left = left.max(off);
+        }
+        (!out.is_empty()).then_some((out, left))
     }
 }
 

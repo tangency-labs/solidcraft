@@ -31,14 +31,10 @@ pub struct NewDesignParams {
 pub struct NewDesignResult {
     /// The new design's name: the `name` given, else "Untitled".
     pub name: String,
-    /// With `new_tab`: the new design's id, as `document.list` and `document.revision` give it.
+    /// The new design's id, as `document.list` and `document.revision` give it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub document_id: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "new_design_tests.rs"]
-mod tests;

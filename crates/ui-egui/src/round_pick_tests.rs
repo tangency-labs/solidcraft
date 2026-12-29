@@ -3,11 +3,11 @@
 //! kept as a reference so the feature follows it; a point input takes a circle's centre; and
 //! hovering one draws the axis or centre as construction geometry.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{AxisRef, FeatureKind, PatternKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
@@ -156,7 +156,8 @@ fn circular_pattern_and_angle_plane_keep_a_cylinder_wall() {
             .iter()
             .any(|f| matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(_), .. }, .. }))
     );
-    let params = command_with(&mut h, "construct.plane.at_angle", 1, &wall, |d| d.inputs[0].items = vec![Sel::Plane { name: "XZ".into() }]);
+    let params =
+        command_with(&mut h, "construct.plane.at_angle", 1, &wall, |d| d.inputs[0].items = vec![Sel::Plane { name: "XZ".into(), feature: None }]);
     assert_eq!((params["axis"]["type"].as_str(), params["axis"]["name"].is_string()), (Some("face"), true), "the clicked wall by name: {params}");
     h.app.run("construct.plane.at_angle", params).unwrap();
     assert!(
@@ -298,4 +299,46 @@ fn hovering_a_round_pick_draws_its_axis_or_centre() {
     assert_eq!(centres.len(), 1);
     assert!(centres[0].dist(Vec3::new(40.0, 0.0, 10.0)) < 1e-6);
     assert!(!matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Revolve { .. })));
+}
+
+/// Offset Plane's Through point, a round edge with no snap woken: the plane goes through its
+/// centre, not the vertex on the edge (#40242).
+#[test]
+fn offset_plane_through_a_round_edge_goes_through_its_centre() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 20], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Rod"})).unwrap();
+    h.frames(2);
+    let rim = {
+        let st = h.app.session.world_state().unwrap();
+        let b = st.body("Rod").unwrap();
+        let mesh = b.mesh();
+        let (index, e) = mesh
+            .edges
+            .iter()
+            .enumerate()
+            .find(|(index, _)| solidcraft_engine::kernel::edge_circle(&b.body, *index).is_some_and(|c| c.center.x > 39.0))
+            .unwrap();
+        // A point on the edge off the height of its centre.
+        let point = *e.iter().max_by(|a, b| a.z.total_cmp(&b.z)).unwrap();
+        Sel::Edge { body: "Rod".into(), index, point }
+    };
+    h.app.start("construct.plane.offset");
+    let mut d = h.app.dialog.clone().unwrap();
+    d.active = 1;
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    let picked = d.candidate(&h.app.session, &hit(&rim)).unwrap();
+    // The preview is drawn there too.
+    let shown = crate::dialogs_cell_grid::anchor_point(&h.app, &picked).unwrap();
+    assert!((shown.z - 20.0).abs() < 1e-6, "{shown:?}");
+    d.inputs[1].items = vec![picked];
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    h.app.dialog = None;
+    let (_, p) = cmds.into_iter().find(|(c, _)| c == "construct.plane.offset").unwrap();
+    let made = h.app.run("construct.plane.offset", p.clone()).unwrap();
+    h.frames(2);
+    let st = h.app.session.world_state().unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    let built = &st.construct.iter().find(|c| c.feature == id).unwrap().geom;
+    let solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) = built else { panic!("{built:?}") };
+    assert!((plane.origin.z - 20.0).abs() < 1e-6, "{p}: {:?}", plane.origin);
 }

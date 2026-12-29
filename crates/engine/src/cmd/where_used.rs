@@ -321,12 +321,19 @@ fn path_param<'a>(p: &'a Value, key: &str, cmd: &str, what: &str) -> Result<&'a 
     str_(p, key).filter(|s| !s.trim().is_empty() && s.chars().count() <= 4095).ok_or_else(|| bad(cmd, format!("`{key}` is required: {what}")))
 }
 
+/// The file of the design open in `s`. The app runs these commands on a scratch copy of its
+/// session, off the window thread: the copy has no `path` of its own, so it is the file of the
+/// design it copies.
+fn own_file(s: &Session) -> Option<&str> {
+    s.path.as_deref().or(s.source_path.as_deref())
+}
+
 /// `inspect.where_used` for a design and a folder.
 fn find(s: &Session, path: &str, root: &str, max_depth: u32, cmd: &str) -> Result<WhereUsedResult> {
     let target = absolute(Path::new(path));
     let root = absolute(Path::new(root));
     for place in [&target, &root] {
-        solidcraft_io::vfs::check_design_path(&show(place), s.path.as_deref()).map_err(|e| bad(cmd, e.to_string()))?;
+        solidcraft_io::vfs::check_design_path(&show(place), own_file(s)).map_err(|e| bad(cmd, e.to_string()))?;
     }
     let mut known = HashMap::new();
     let scan = scan(&root, cmd, &mut known, MAX_TOTAL_LINKS)?;
@@ -398,7 +405,7 @@ fn skipped(step: &mut PropagateStep, error: &str) {
 /// in `session`, or another tab or app holds a fresh lock on it (this app's own locks count: the
 /// lock file does not say which tab).
 fn refusal(session: &Session, file: &str) -> Option<&'static str> {
-    if session.path.as_deref().is_some_and(|own| same_file(Path::new(own), Path::new(file))) {
+    if own_file(session).is_some_and(|own| same_file(Path::new(own), Path::new(file))) {
         return Some("this is the design open in the session: update its links there (component.update_links)");
     }
     let now = solidcraft_io::design_lock::now_secs();

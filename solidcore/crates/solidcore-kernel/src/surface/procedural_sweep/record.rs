@@ -9,7 +9,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::{Motion, ProceduralSweep, RadialLaw, ScrewMotion, SweepMap};
+use super::{Motion, NormalOffsetSource, ProceduralSweep, RadialLaw, ScrewMotion, SweepMap};
 use crate::error::{Result, SolidError};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -53,6 +53,8 @@ pub struct SweepRecord {
     pub map: ([f64; 2], [f64; 2], bool),
     /// The bound the kernel held.
     pub bound: f64,
+    /// The analytic affine source, when the stored profile fits its normal offset.
+    pub normal_offset: Option<NormalOffsetSource>,
 }
 
 fn arr(p: Point3) -> [f64; 3] {
@@ -92,6 +94,7 @@ pub fn face_sweep(k: &Kernel, surface: &Surface) -> Result<Option<SweepRecord>> 
         halves: d.half_angles().to_vec(),
         map: d.definition_map(),
         bound: d.bound(),
+        normal_offset: d.normal_offset_source(),
     }))
 }
 
@@ -133,10 +136,15 @@ pub fn sweep_of(r: &SweepRecord) -> Result<ProceduralSweep> {
             "a sweep's bound is finite and nonnegative",
         ));
     }
-    let mut sweep =
-        ProceduralSweep::checked(&curve_of(&r.profile)?, motion, &r.stations, &r.halves)?;
+    let profile = curve_of(&r.profile)?;
+    let mut sweep = match r.normal_offset {
+        Some(source) => {
+            ProceduralSweep::create_normal_offset(&profile, motion, &r.stations, &r.halves, source)?
+        }
+        None => ProceduralSweep::checked(&profile, motion, &r.stations, &r.halves)?,
+    };
     sweep.map = SweepMap { a, b, swapped };
-    sweep.bound = r.bound;
+    sweep.bound = r.bound.max(sweep.bound);
     sweep.label = true;
     Ok(sweep)
 }

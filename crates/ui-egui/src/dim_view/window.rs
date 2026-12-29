@@ -30,6 +30,7 @@
 
 use super::*;
 use crate::prefs::{DIMENSION_STEP_DEG, DIMENSION_STEP_MM, DimensionInput};
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::expr::{Kind, unit_info};
 
 /// The window's area.
@@ -92,7 +93,7 @@ fn places(amount: f64) -> usize {
     let a = amount.abs();
     (0..6)
         .find(|p| {
-            let scale = 10f64.powi(*p);
+            let scale = 10f64.det_powi(*p);
             ((a * scale).round() / scale - a).abs() <= a * 1e-9
         })
         .map_or(6, |p| p as usize)
@@ -170,10 +171,10 @@ thread_local! {
     static ANCHOR: RefCell<Option<(u64, u64, Pos2)>> = const { RefCell::new(None) };
 }
 
-/// Whether the open window is under `p`: the wheel there steps its value, so the camera under it
-/// does not zoom (navigation asks).
+/// The window normally owns the wheel. In Focused only, the field registers its own
+/// rectangle with `value_step`, leaving the rest of the window to camera navigation.
 pub(crate) fn covers(ctx: &egui::Context, p: Pos2) -> bool {
-    super::editing() && ctx.memory(|m| m.area_rect(egui::Id::unique(AREA))).is_some_and(|r| r.contains(p))
+    super::editing() && !crate::value_step::focused_only(ctx) && ctx.memory(|m| m.area_rect(egui::Id::unique(AREA))).is_some_and(|r| r.contains(p))
 }
 
 /// Forget the worked-out value (the edit closed).
@@ -322,9 +323,10 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
     } else {
         crate::prefs::format_length(step_mm, &app.session.doc.units, app.preferences.length_decimals)
     };
+    let prefix = super::radial_prefix(app, e);
     let last = ctx.memory(|m| m.area_rect(area));
     let arrows = 2.0 * (t.form_close_size - t.space_4) + t.space_2;
-    let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows);
+    let width = window_width(ctx, &e.expr, !rows.is_empty(), arrows, prefix.is_some());
     let guess = egui::vec2(width + t.space_6 * 2.0, t.control_height * 2.0 + t.space_6 * 3.0);
     let anchor = place(app, ctx, e.opened, at, last.map_or(guess, |r| r.size()));
     super::own_moved(ctx, e.opened);
@@ -382,7 +384,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 let (r, up, down) = ui
                     .scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
                         ui.spacing_mut().item_spacing.x = t.space_2;
-                        let field = egui::vec2((row.width() - arrows - t.space_2).max(t.space_24), t.control_height);
+                        let prefix_w = if let Some(prefix) = prefix {
+                            let mark = crate::ui_kit::text(ui, prefix, crate::ui_kit::Text::Inline);
+                            crate::scenario::publish_target("dimwin:radial_prefix", mark.rect);
+                            mark.rect.width() + t.space_2
+                        } else {
+                            0.0
+                        };
+                        let field = egui::vec2((row.width() - prefix_w - arrows - t.space_2).max(t.space_24), t.control_height);
                         let r = ui.allocate_ui(field, |ui| crate::ui_kit::cell_editor(ui, id, &mut e.expr, "", false)).inner;
                         crate::scenario::publish_target("dimwin:value", r.rect);
                         if r.has_focus() {
@@ -425,7 +434,14 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     by += ui.input(crate::value_step::key_tenths) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                if ui.rect_contains_pointer(row) {
+                // The dimension window also steps independently of the general stepping switch.
+                let wheel_over = if crate::value_step::focused_only(ctx) {
+                    crate::value_step::note_wheel_target(ctx, r.id, r.rect);
+                    r.has_focus() && r.hovered()
+                } else {
+                    ui.rect_contains_pointer(row)
+                };
+                if wheel_over {
                     by += crate::value_step::wheel_tenths(ui, wheel) as f64 / 10.0;
                     crate::navigation::claim_wheel(ui.ctx());
                 } else {
@@ -450,8 +466,9 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                 let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let left = r.lost_focus() || row_state.lost;
                 let pointer_pos = ui.input(|i| i.pointer.interact_pos());
-                let in_viewport =
-                    pointer_pos.is_some_and(|p| app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p));
+                let in_viewport = pointer_pos.is_some_and(|p| {
+                    app.viewport.rect.is_none_or(|view| view.contains(p)) && !crate::shell::covered(app, p) && !super::over_orientation_control(p)
+                });
                 let left_click_outside = !on_window && in_viewport && ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_clicked());
                 let press_on_reference = ui.input(|i| i.pointer.primary_pressed())
                     && pointer_pos.is_some_and(|p| super::hit_while_editing_active(p, &e.param, e.sketch.is_some()).is_some());
@@ -459,16 +476,22 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     left || (e.live.is_none() && (r.has_focus() || row_state.focused) && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                 let field = if left && enter {
                     Some(true)
-                } else if in_row && !left_click_outside {
+                } else if super::MENU_OVER_PLACEMENT.get() || (in_row && !left_click_outside) {
                     None
-                } else if e.fresh > 0 || on_window || grabbed || by != 0.0 || (lost_or_outside_press && press_on_reference) {
+                } else if e.fresh > 0
+                    || on_window
+                    || grabbed
+                    || by != 0.0
+                    || (lost_or_outside_press && press_on_reference)
+                    || (left && pointer_pos.is_some_and(super::over_orientation_control))
+                {
                     if !r.has_focus() {
                         r.request_focus();
                     }
                     None
                 } else if e.live.is_none() && lost_or_outside_press && left_click_outside {
                     if !ui.input(|i| i.pointer.primary_clicked()) {
-                        super::CONSUMED_OUTSIDE_PRESS.set(true);
+                        super::CONSUMED_OUTSIDE_PRESS.set(Some(ui.ctx().viewport_id()));
                     }
                     Some(true)
                 } else if left && !r.has_focus() {
@@ -483,7 +506,8 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     e.typed = true;
                     answer = Some(true);
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                // Esc with the view's menu open over the placement closes only the menu.
+                if !super::MENU_OVER_PLACEMENT.get() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                     escaped = true;
                 }
@@ -512,15 +536,16 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
 /// The window's inner width. With parameter rows under the value it widens, up to twice its
 /// usual width, so the value's whole expression shows instead of scrolling; without rows it
 /// keeps its usual width.
-fn window_width(ctx: &egui::Context, expr: &str, rows: bool, arrows: f32) -> f32 {
+fn window_width(ctx: &egui::Context, expr: &str, rows: bool, arrows: f32, has_prefix: bool) -> f32 {
     let t = Tokens::get();
-    let usual = t.space_24 * 8.0;
+    let usual = t.space_24 * 8.0 + if has_prefix { t.space_12 } else { 0.0 };
     if !rows {
         return usual;
     }
     let font = egui::FontId::monospace(t.font_label);
     let text = ctx.layer_painter(egui::LayerId::background()).layout_no_wrap(expr.to_owned(), font, egui::Color32::PLACEHOLDER).size().x;
-    let needed = text + 2.0 * t.form_inset + t.space_4 + arrows + t.space_2;
+    let extra = if has_prefix { t.space_12 } else { 0.0 };
+    let needed = text + 2.0 * t.form_inset + t.space_4 + arrows + t.space_2 + extra;
     if needed.is_finite() { needed.ceil().clamp(usual, usual * 2.0) } else { usual }
 }
 

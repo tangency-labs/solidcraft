@@ -1,4 +1,4 @@
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use super::*;
 
@@ -185,7 +185,7 @@ fn hostile_members_never_panic_and_each_is_laid_once() {
     let mut members: Vec<usize> = out.iter().map(|r| r.member).collect();
     members.sort_unstable();
     assert_eq!(members, [0, 1, 2, 3, 4]);
-    let p = plan(&segs, &planes, &[], &|_, _| true, &[]).unwrap();
+    let p = plan(&segs, &planes, &[], &|_, _| true, &|_, _| true, &[]).unwrap();
     assert_eq!(p.ranks.len(), 5);
 }
 
@@ -221,7 +221,7 @@ fn a_tube_crossing_the_outline_is_in_its_group() {
 // --- The plan (spec A4-A6) ---
 
 fn planned(segments: &[(String, Vec3, Vec3)], overrides: &[Override]) -> Result<Plan> {
-    plan(segments, &xy(segments), &in_order(segments), &|_, _| true, overrides)
+    plan(segments, &xy(segments), &in_order(segments), &|_, _| true, &|_, _| true, overrides)
 }
 
 /// The member index named id.
@@ -230,7 +230,7 @@ fn at(segments: &[(String, Vec3, Vec3)], id: &str) -> usize {
 }
 
 fn auto(members: &[&str], flip: bool) -> Override {
-    Override { members: members.iter().map(|s| s.to_string()).collect(), corner: CornerType::Auto, flip, gap: 0.0 }
+    Override { members: members.iter().map(|s| s.to_string()).collect(), corner: CornerType::Auto, flip, gap: 0.0, coped: None }
 }
 
 #[test]
@@ -267,7 +267,7 @@ fn a_t_junction_is_a_fit_against_the_through_tube() {
     let segs = vec![seg("bar", (0.0, 0.0), (600.0, 0.0)), seg("stem", (300.0, 0.0), (300.0, 400.0))];
     let p = planned(&segs, &[]).unwrap();
     assert!(p.corners.is_empty());
-    assert_eq!(p.fits, [Fit { member: 1, at_start: true, against: vec![0], gap: None }]);
+    assert_eq!(p.fits, [Fit { member: 1, at_start: true, against: vec![0], gap: None, coped: None }]);
 }
 
 /// Three lines ending at the origin: a along x (600), b along y (400), c at 45° (283).
@@ -283,14 +283,14 @@ fn three_ends_make_one_corner_and_one_fit() {
     assert_eq!(p.corners.len(), 1);
     let corner = &p.corners[0];
     assert_eq!((corner.long, corner.short, corner.joint), ((a, true), (b, false), Joint::Butt));
-    assert_eq!(p.fits, [Fit { member: c, at_start: true, against: vec![a, b], gap: None }]);
+    assert_eq!(p.fits, [Fit { member: c, at_start: true, against: vec![a, b], gap: None, coped: None }]);
 }
 
 #[test]
 fn mixed_sections_butt_instead_of_mitre() {
     let segs = vec![seg("a", (0.0, 0.0), (600.0, 0.0)), seg("b", (0.0, 0.0), (-300.0, 300.0))];
     let joint = |same: bool| {
-        let p = plan(&segs, &xy(&segs), &in_order(&segs), &|_, _| same, &[]).unwrap();
+        let p = plan(&segs, &xy(&segs), &in_order(&segs), &|_, _| same, &|_, _| true, &[]).unwrap();
         assert_eq!(p.corners.len(), 1);
         assert!((p.corners[0].angle_deg - 45.0).abs() < 1e-9, "{p:?}");
         p.corners[0].joint
@@ -311,7 +311,19 @@ fn an_override_at_three_ends_flips_the_long_and_short() {
     let p = planned(&segs, &[auto(&["c", "a", "b"], false)]).unwrap();
     assert_eq!((p.corners[0].long, p.corners[0].short), ((a, true), (c, true)));
     // It stands off by the override's gap.
-    assert_eq!(p.fits, [Fit { member: b, at_start: false, against: vec![a, c], gap: Some(0.0) }]);
+    assert_eq!(p.fits, [Fit { member: b, at_start: false, against: vec![a, c], gap: Some(0.0), coped: None }]);
+    // It is coped as the override says, but for a Mitre, which has no Coped.
+    for (corner, coped, want) in [
+        (CornerType::Auto, Some(true), Some(true)),
+        (CornerType::Auto, Some(false), Some(false)),
+        (CornerType::Butt, Some(true), Some(true)),
+        (CornerType::Butt, None, None),
+        (CornerType::Mitre, Some(true), None),
+    ] {
+        let o = Override { corner, coped, ..auto(&["c", "a", "b"], false) };
+        let p = planned(&segs, &[o]).unwrap();
+        assert_eq!(p.fits, [Fit { member: b, at_start: false, against: vec![a, c], gap: Some(0.0), coped: want }], "{corner:?} {coped:?}");
+    }
     // A Mitre override has nothing to flip.
     let mitre = Override { corner: CornerType::Mitre, ..auto(&["a", "b", "c"], true) };
     let corner = &planned(&segs, &[mitre]).unwrap().corners[0];
@@ -336,7 +348,10 @@ fn crossing_tubes_make_no_corner_and_the_later_is_cut() {
     assert!(p.corners.is_empty() && p.chained.is_empty(), "{p:?}");
     assert_eq!(
         p.fits,
-        [Fit { member: 1, at_start: false, against: vec![0], gap: None }, Fit { member: 2, at_start: true, against: vec![0], gap: None }]
+        [
+            Fit { member: 1, at_start: false, against: vec![0], gap: None, coped: None },
+            Fit { member: 2, at_start: true, against: vec![0], gap: None, coped: None }
+        ]
     );
 }
 
@@ -350,13 +365,42 @@ fn tubes_in_no_plane_chain_and_mitre() {
     let mut planes = xy(&segs);
     planes[4] = None;
     planes[5] = None;
-    let p = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &[]).unwrap();
+    let p = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &|_, _| true, &[]).unwrap();
     assert_eq!(p.corners.len(), 4, "the rectangle's corners only");
-    assert_eq!(p.chained, [ChainCorner { a: (4, false), b: (5, true), kind: CornerType::Mitre, flip: false, overridden: false, gap: None }]);
-    assert_eq!(p.fits, [Fit { member: 4, at_start: true, against: vec![0], gap: None }]);
+    assert_eq!(
+        p.chained,
+        [ChainCorner { a: (4, false), b: (5, true), kind: CornerType::Mitre, flip: false, overridden: false, gap: None, coped: None }]
+    );
+    assert_eq!(p.fits, [Fit { member: 4, at_start: true, against: vec![0], gap: None, coped: None }]);
     // An override at the chained corner is at a corner of the frame.
-    let o = Override { members: vec!["pair1".into(), "pair2".into()], corner: CornerType::Butt, flip: false, gap: 0.0 };
-    assert!(plan(&segs, &planes, &in_order(&segs), &|_, _| true, &[o]).is_ok());
+    let o = Override { members: vec!["pair1".into(), "pair2".into()], corner: CornerType::Butt, flip: false, gap: 0.0, coped: None };
+    assert!(plan(&segs, &planes, &in_order(&segs), &|_, _| true, &|_, _| true, &[o]).is_ok());
+}
+
+#[test]
+fn tubes_in_no_plane_end_at_the_one_passing_through() {
+    let line = |id: &str, a: [f64; 3], b: [f64; 3]| (id.to_string(), Vec3::new(a[0], a[1], a[2]), Vec3::new(b[0], b[1], b[2]));
+    let rail = line("rail", [0.0, 0.0, 0.0], [600.0, 0.0, 0.0]);
+    let post = line("post", [300.0, 0.0, 0.0], [300.0, 200.0, 0.0]);
+    // In line with the first post, or square to it: both end at the rail, the second at the first post too.
+    for other in [[300.0, -200.0, 0.0], [300.0, 0.0, 200.0]] {
+        let segs = vec![rail.clone(), post.clone(), line("other", [300.0, 0.0, 0.0], other)];
+        let planes = vec![None; segs.len()];
+        let p = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &|_, _| true, &[]).unwrap();
+        assert_eq!(p.chained, [], "{other:?}");
+        assert_eq!(
+            p.fits,
+            [
+                Fit { member: 1, at_start: true, against: vec![0], gap: None, coped: None },
+                Fit { member: 2, at_start: true, against: vec![0, 1], gap: None, coped: None }
+            ],
+            "{other:?}"
+        );
+        // A corner set by hand between the two stays the corner it was.
+        let o = Override { members: vec!["post".into(), "other".into()], corner: CornerType::Butt, flip: false, gap: 0.0, coped: None };
+        let p = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &|_, _| true, &[o]).unwrap();
+        assert_eq!((p.chained.len(), p.fits.len()), (1, 0), "{other:?}");
+    }
 }
 
 #[test]
@@ -366,8 +410,8 @@ fn an_override_on_a_chained_corner_reaches_the_plan() {
         vec![("pair1".to_string(), p3(0.0, 0.0, 0.0), p3(0.0, 0.0, 300.0)), ("pair2".to_string(), p3(0.0, 0.0, 300.0), p3(300.0, 300.0, 300.0))];
     let planes = vec![None; segs.len()];
     let chained = |corner: CornerType, flip: bool| {
-        let o = Override { members: vec!["pair1".into(), "pair2".into()], corner, flip, gap: 0.0 };
-        plan(&segs, &planes, &in_order(&segs), &|_, _| true, &[o]).unwrap().chained
+        let o = Override { members: vec!["pair1".into(), "pair2".into()], corner, flip, gap: 0.0, coped: None };
+        plan(&segs, &planes, &in_order(&segs), &|_, _| true, &|_, _| true, &[o]).unwrap().chained
     };
     let butt = chained(CornerType::Butt, true);
     assert_eq!(butt.len(), 1);
@@ -393,14 +437,17 @@ fn groups_sharing_a_point_fit_the_later_group() {
     let xz = Some((-Vec3::Y, Vec3::X));
     let mut planes = xy(&segs);
     planes[4..].fill(xz);
-    let out = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &[]).unwrap();
+    let out = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &|_, _| true, &[]).unwrap();
     let origin: Vec<&AutoCorner> = out.corners.iter().filter(|c| c.point.dist(Vec3::ZERO) < 1e-9).collect();
     assert_eq!(origin.len(), 1);
     assert_eq!((origin[0].long, origin[0].short), ((4, true), (7, false)), "the earlier group's r1 and r4");
     assert_eq!(out.corners.len(), 7);
     assert_eq!(
         out.fits,
-        [Fit { member: 0, at_start: true, against: vec![4, 7], gap: None }, Fit { member: 3, at_start: false, against: vec![4, 7, 0], gap: None }]
+        [
+            Fit { member: 0, at_start: true, against: vec![4, 7], gap: None, coped: None },
+            Fit { member: 3, at_start: false, against: vec![4, 7, 0], gap: None, coped: None }
+        ]
     );
 }
 
@@ -436,8 +483,8 @@ fn an_x_brace_cuts_the_later_diagonal() {
     assert_eq!(p.crossings.len(), 1);
     assert!(p.crossings[0].dist(Vec3::new(300.0, 200.0, 0.0)) < 1e-9, "{:?}", p.crossings);
     // Each crossing end fits the whole diagonal, and only it: never its sibling.
-    assert!(p.fits.contains(&Fit { member: d2, at_start: false, against: vec![d1], gap: None }), "{:?}", p.fits);
-    assert!(p.fits.contains(&Fit { member: d2b, at_start: true, against: vec![d1], gap: None }), "{:?}", p.fits);
+    assert!(p.fits.contains(&Fit { member: d2, at_start: false, against: vec![d1], gap: None, coped: None }), "{:?}", p.fits);
+    assert!(p.fits.contains(&Fit { member: d2b, at_start: true, against: vec![d1], gap: None, coped: None }), "{:?}", p.fits);
     assert!(!p.fits.iter().any(|f| (f.member == d2 && f.against.contains(&d2b)) || (f.member == d2b && f.against.contains(&d2))), "{:?}", p.fits);
     // The pieces take their line's place in the laying order, in order along it.
     let order: Vec<&str> = p.ranks.iter().map(|r| p.pieces[r.member].id.as_str()).collect();
@@ -451,8 +498,8 @@ fn a_crossing_override_with_flip_keeps_the_other_whole() {
     let p = planned(&segs, &[auto(&["d1", "d2"], true)]).unwrap();
     assert_eq!(piece_ids(&p), ["bottom", "right", "top", "left", "d1", "d1>d2", "d2"]);
     let (d1, d1b, d2) = (piece(&p, "d1"), piece(&p, "d1>d2"), piece(&p, "d2"));
-    assert!(p.fits.contains(&Fit { member: d1, at_start: false, against: vec![d2], gap: Some(0.0) }), "{:?}", p.fits);
-    assert!(p.fits.contains(&Fit { member: d1b, at_start: true, against: vec![d2], gap: Some(0.0) }), "{:?}", p.fits);
+    assert!(p.fits.contains(&Fit { member: d1, at_start: false, against: vec![d2], gap: Some(0.0), coped: None }), "{:?}", p.fits);
+    assert!(p.fits.contains(&Fit { member: d1b, at_start: true, against: vec![d2], gap: Some(0.0), coped: None }), "{:?}", p.fits);
     assert_eq!(p.crossing_overrides, [0]);
     // Without Flip it matches (a crossing's override) and changes nothing else: its pieces' ends there take its gap.
     let mut plain = planned(&segs, &[Override { gap: 3.0, ..auto(&["d2", "d1"], false) }]).unwrap();
@@ -468,6 +515,31 @@ fn a_crossing_override_with_flip_keeps_the_other_whole() {
     assert_eq!(plain, planned(&segs, &[]).unwrap());
 }
 
+/// #42185: at a crossing each line is cut by the first before it that covers it, else passes whole, giving way to those.
+#[test]
+fn a_crossing_cuts_only_a_line_whose_side_is_covered() {
+    let segs = x_brace();
+    let id = |m: usize| segs[m].0.as_str();
+    let of = |covers: &dyn Fn(usize, usize) -> bool, o: &[Override]| plan(&segs, &xy(&segs), &in_order(&segs), &|_, _| true, covers, o).unwrap();
+    let p = of(&|_, _| false, &[]);
+    assert_eq!(piece_ids(&p), ["bottom", "right", "top", "left", "d1", "d2"]);
+    assert_eq!((p.crossings.len(), p.passing.iter().map(|&(m, x, _)| (id(m), id(x))).collect::<Vec<_>>()), (1, vec![("d2", "d1")]));
+    // Flip: the other gives way; its override still matches.
+    let p = of(&|_, _| false, &[auto(&["d1", "d2"], true)]);
+    assert_eq!(
+        (p.crossing_overrides.as_slice(), p.passing.iter().map(|&(m, x, _)| (id(m), id(x))).collect::<Vec<_>>()),
+        (&[0][..], vec![("d1", "d2")])
+    );
+    // Of three, the first lies clear of the others, which still cut each other.
+    let three = [seg("a", (0.0, 300.0), (600.0, 300.0)), seg("b", (300.0, 0.0), (300.0, 500.0)), seg("c", (100.0, 100.0), (450.0, 450.0))];
+    let p = plan(&three, &xy(&three), &in_order(&three), &|_, _| true, &|x, m| x != 0 && m != 0, &[]).unwrap();
+    assert_eq!(piece_ids(&p), ["a", "b", "c", "c>b"]);
+    assert_eq!(p.passing, [(1, 0, None), (2, 0, None)]);
+    // Nor are the pieces' ends there fitted to it.
+    let whole = piece(&p, "a");
+    assert!(p.fits.iter().all(|f| !f.against.contains(&whole)), "{:?}", p.fits);
+}
+
 #[test]
 fn three_lines_through_one_point_and_a_fourth_ending_there() {
     let segs = vec![
@@ -481,11 +553,11 @@ fn three_lines_through_one_point_and_a_fourth_ending_there() {
     assert_eq!(p.crossings.len(), 1);
     let [d, c, c2, b, b2, a] = ["d", "c", "c>a", "b", "b>a", "a"].map(|id| piece(&p, id));
     let fits = [
-        Fit { member: b, at_start: false, against: vec![a], gap: None },
-        Fit { member: b2, at_start: true, against: vec![a], gap: None },
-        Fit { member: c, at_start: false, against: vec![a, b, b2], gap: None },
-        Fit { member: c2, at_start: true, against: vec![a, b, b2], gap: None },
-        Fit { member: d, at_start: true, against: vec![a, b, b2, c, c2], gap: None },
+        Fit { member: b, at_start: false, against: vec![a], gap: None, coped: None },
+        Fit { member: b2, at_start: true, against: vec![a], gap: None, coped: None },
+        Fit { member: c, at_start: false, against: vec![a, b, b2], gap: None, coped: None },
+        Fit { member: c2, at_start: true, against: vec![a, b, b2], gap: None, coped: None },
+        Fit { member: d, at_start: true, against: vec![a, b, b2, c, c2], gap: None, coped: None },
     ];
     assert_eq!(p.fits, fits);
     assert!(p.corners.is_empty() && p.chained.is_empty(), "{p:?}");
@@ -544,21 +616,27 @@ fn pair_ends_on_a_group_tube_are_fitted_not_chained() {
         let mut planes = xy(&segs);
         planes[4] = None;
         planes[5] = None;
-        plan(&segs, &planes, &in_order(&segs), &|_, _| true, &[]).unwrap()
+        plan(&segs, &planes, &in_order(&segs), &|_, _| true, &|_, _| true, &[]).unwrap()
     };
     // On the bottom tube's middle: pair2 (the longer) fits it, then pair1 fits it and pair2.
     let p = pairs(p3(300.0, 0.0, 0.0));
     assert!(p.chained.is_empty(), "{p:?}");
     assert_eq!(
         p.fits,
-        [Fit { member: 5, at_start: true, against: vec![0], gap: None }, Fit { member: 4, at_start: true, against: vec![0, 5], gap: None }]
+        [
+            Fit { member: 5, at_start: true, against: vec![0], gap: None, coped: None },
+            Fit { member: 4, at_start: true, against: vec![0, 5], gap: None, coped: None }
+        ]
     );
     // At the rectangle's corner, where group ends meet.
     let p = pairs(p3(600.0, 0.0, 0.0));
     assert!(p.chained.is_empty(), "{p:?}");
     assert_eq!(
         p.fits,
-        [Fit { member: 5, at_start: true, against: vec![0, 1], gap: None }, Fit { member: 4, at_start: true, against: vec![0, 1, 5], gap: None }]
+        [
+            Fit { member: 5, at_start: true, against: vec![0, 1], gap: None, coped: None },
+            Fit { member: 4, at_start: true, against: vec![0, 1, 5], gap: None, coped: None }
+        ]
     );
 }
 
@@ -569,7 +647,7 @@ fn pick_order_never_changes_the_pieces() {
     let shape = |perm: &[usize]| {
         let s: Vec<_> = perm.iter().map(|&i| segs[i].clone()).collect();
         let d: Vec<_> = perm.iter().map(|&i| drawn[i]).collect();
-        let p = plan(&s, &xy(&s), &d, &|_, _| true, &[]).unwrap();
+        let p = plan(&s, &xy(&s), &d, &|_, _| true, &|_, _| true, &[]).unwrap();
         let id = |k: usize| p.pieces[k].id.clone();
         let mut pieces: Vec<(String, String, i64, i64)> =
             p.pieces.iter().map(|q| (q.id.clone(), s[q.parent].0.clone(), (q.from * 1e6).round() as i64, (q.to * 1e6).round() as i64)).collect();
@@ -596,7 +674,7 @@ fn no_crossings_outside_groups() {
     segs.push(("p2".to_string(), p3(100.0, 300.0, 100.0), p3(300.0, 100.0, 100.0)));
     let mut planes = xy(&segs);
     planes[4..].fill(None);
-    let p = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &[]).unwrap();
+    let p = plan(&segs, &planes, &in_order(&segs), &|_, _| true, &|_, _| true, &[]).unwrap();
     assert_eq!(piece_ids(&p), segs.iter().map(|s| s.0.as_str()).collect::<Vec<_>>());
     assert!(p.crossings.is_empty());
 }
@@ -610,4 +688,141 @@ fn without_crossings_each_line_is_one_whole_piece() {
     assert!(p.crossings.is_empty());
     let laid: Vec<usize> = ranks(&segs, &xy(&segs), &in_order(&segs)).iter().map(|r| r.member).collect();
     assert_eq!(p.ranks.iter().map(|r| r.member).collect::<Vec<_>>(), laid);
+}
+
+// ---- #27231: `graph`'s box sweep against the every-pair scan it replaced ----
+
+use crate::frame_corners::probe;
+use crate::frame_corners::tests::{cases, grid3d, truss};
+
+/// [`graph`] as it was before the sweep: every pair (i, j), i < j, goes to the box test.
+fn graph_reference(segments: &[(String, Vec3, Vec3)], ms: &[usize], points: &mut Points) -> Vec<Line> {
+    let ends: Vec<(usize, Vec3, Vec3)> = ms.iter().filter_map(|&m| segments.get(m).map(|(_, a, b)| (m, *a, *b))).collect();
+    let nodes: Vec<(usize, usize)> = ends.iter().map(|&(_, a, b)| (points.node(a), points.node(b))).collect();
+    let mut middles: Vec<Vec<(f64, usize)>> = vec![Vec::new(); ends.len()];
+    let on_middle =
+        |p: Vec3, a: Vec3, b: Vec3| crate::frame_corners::dist_to_seg(p, a, b) <= CORNER_TOL && p.dist(a) > CORNER_TOL && p.dist(b) > CORNER_TOL;
+    let tol = Vec3::new(CORNER_TOL, CORNER_TOL, CORNER_TOL);
+    let apart = |(a, b): (Vec3, Vec3), (c, d): (Vec3, Vec3)| {
+        let (lo, hi, lo2, hi2) = (a.min(b) - tol, a.max(b) + tol, c.min(d), c.max(d));
+        hi2.x < lo.x || hi2.y < lo.y || hi2.z < lo.z || lo2.x > hi.x || lo2.y > hi.y || lo2.z > hi.z
+    };
+    for (i, &(_, a1, b1)) in ends.iter().enumerate() {
+        for (j, &(_, a2, b2)) in ends.iter().enumerate().skip(i + 1) {
+            probe::bump(&probe::PAIRS);
+            if apart((a1, b1), (a2, b2)) {
+                continue;
+            }
+            let (Some(&(na1, nb1)), Some(&(na2, nb2))) = (nodes.get(i), nodes.get(j)) else { continue };
+            let (Some(d1), Some(d2)) = ((b1 - a1).normalized(), (b2 - a2).normalized()) else { continue };
+            for (p, n, on, (a, b, d)) in
+                [(a2, na2, i, (a1, b1, d1)), (b2, nb2, i, (a1, b1, d1)), (a1, na1, j, (a2, b2, d2)), (b1, nb1, j, (a2, b2, d2))]
+            {
+                if on_middle(p, a, b)
+                    && let Some(mid) = middles.get_mut(on)
+                {
+                    mid.push(((p - a).dot(d), n));
+                }
+            }
+            if d1.cross(d2).len() <= PARALLEL {
+                continue;
+            }
+            let (r, c) = (a1 - a2, d1.dot(d2));
+            let (e, f) = (d1.dot(r), d2.dot(r));
+            let (s, t) = ((c * f - e) / (1.0 - c * c), (f - c * e) / (1.0 - c * c));
+            let (p1, p2) = (a1 + d1 * s, a2 + d2 * t);
+            let p = (p1 + p2) * 0.5;
+            if p.is_finite() && p1.dist(p2) <= CORNER_TOL && on_middle(p, a1, b1) && on_middle(p, a2, b2) {
+                let n = points.node(p);
+                for (on, t) in [(i, s), (j, t)] {
+                    if let Some(mid) = middles.get_mut(on) {
+                        mid.push((t, n));
+                    }
+                }
+            }
+        }
+    }
+    ends.iter()
+        .zip(nodes)
+        .zip(middles)
+        .filter_map(|((&(member, a, b), (na, nb)), mut mid)| {
+            mid.sort_by(|p, q| p.0.total_cmp(&q.0));
+            let mut nodes = vec![na];
+            nodes.extend(mid.into_iter().map(|(_, n)| n).filter(|&n| n != na && n != nb));
+            nodes.push(nb);
+            nodes.dedup();
+            Some(Line { member, nodes, dir: (b - a).normalized()?, length: a.dist(b) })
+        })
+        .collect()
+}
+
+/// The lines and the points found, floats as their bits, points in the order they were inserted.
+fn graph_bits(lines: &[Line], points: &Points) -> Vec<String> {
+    let bits = |v: Vec3| format!("{:016x} {:016x} {:016x}", v.x.to_bits(), v.y.to_bits(), v.z.to_bits());
+    let mut out: Vec<String> = lines.iter().map(|l| format!("{} {:?} {} {:016x}", l.member, l.nodes, bits(l.dir), l.length.to_bits())).collect();
+    out.extend(points.at.iter().map(|&p| bits(p)));
+    out
+}
+
+/// Both graphs of `segments` (every member in one plane's list): (reference, new, pairs before, pairs after).
+fn both_graphs(segments: &[(String, Vec3, Vec3)]) -> (Vec<String>, Vec<String>, usize, usize) {
+    let ms: Vec<usize> = (0..segments.len()).collect();
+    probe::take();
+    let mut p1 = Points::default();
+    let before = graph_reference(segments, &ms, &mut p1);
+    let (pairs_before, ..) = probe::take();
+    let mut p2 = Points::default();
+    let after = graph(segments, &ms, &mut p2);
+    let (pairs_after, ..) = probe::take();
+    (graph_bits(&before, &p1), graph_bits(&after, &p2), pairs_before, pairs_after)
+}
+
+#[test]
+fn graph_matches_the_every_pair_scan_bit_for_bit() {
+    for (name, segs) in cases() {
+        let (before, after, pairs_before, pairs_after) = both_graphs(&segs);
+        assert_eq!(after, before, "{name}");
+        assert!(pairs_after <= pairs_before, "{name}: {pairs_after} pairs after, {pairs_before} before");
+        // A subset of the members, out of order, as a plane's group is.
+        let ms: Vec<usize> = (0..segs.len()).rev().step_by(2).collect();
+        let (mut p1, mut p2) = (Points::default(), Points::default());
+        let (a, b) = (graph_reference(&segs, &ms, &mut p1), graph(&segs, &ms, &mut p2));
+        assert_eq!(graph_bits(&b, &p2), graph_bits(&a, &p1), "{name} subset");
+    }
+}
+
+#[test]
+fn graph_looks_at_far_fewer_pairs() {
+    for (name, segs) in [("truss", truss(crate::frame::MAX_MEMBERS, 41)), ("grid3d", grid3d(crate::frame::MAX_MEMBERS, 42))] {
+        let (before, after, pairs_before, pairs_after) = both_graphs(&segs);
+        assert_eq!(after, before, "{name}");
+        assert_eq!(pairs_before, segs.len() * (segs.len() - 1) / 2, "{name}");
+        assert!(pairs_before > 20 * pairs_after.max(1), "{name}: {pairs_before} pairs before, {pairs_after} after");
+    }
+}
+
+/// `cargo test -p solidcraft-doc --lib --profile profiling bench_graph -- --ignored --nocapture`
+#[test]
+#[ignore = "bench: prints counts and times"]
+fn bench_graph() {
+    use std::time::Instant;
+    for n in [512usize, crate::frame::MAX_MEMBERS] {
+        for (kind, segs) in [("truss", truss(n, 51)), ("grid3d", grid3d(n, 52))] {
+            let ms: Vec<usize> = (0..segs.len()).collect();
+            probe::take();
+            let (mut p1, mut p2) = (Points::default(), Points::default());
+            let t = Instant::now();
+            let before = graph_reference(&segs, &ms, &mut p1);
+            let tb = t.elapsed();
+            let (pb, db, _) = probe::take();
+            let t = Instant::now();
+            let after = graph(&segs, &ms, &mut p2);
+            let ta = t.elapsed();
+            let (pa, da, _) = probe::take();
+            println!(
+                "BENCH graph {kind} n={n} pairs {pb} -> {pa}  segment_dists {db} -> {da}  time {tb:?} -> {ta:?}  parity {}",
+                graph_bits(&before, &p1) == graph_bits(&after, &p2)
+            );
+        }
+    }
 }

@@ -112,7 +112,7 @@
 //!   `SmShell` objects); `SetRegionIsVoidFlagsForNestedSolids` bounds its shell queue at
 //!   `4 * shells + 16` passes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -161,7 +161,7 @@ use crate::topology::topology_traverser::{Entity, Marks};
 use crate::topology::vertex;
 use crate::topology::vertexuse;
 use crate::topology::{
-    Brep, EdgeId, EdgeuseId, FaceId, LoopId, RegionId, ShellId, VertexId, VertexuseId,
+    Brep, BrepEdit, EdgeId, EdgeuseId, FaceId, LoopId, RegionId, ShellId, VertexId, VertexuseId,
 };
 
 // `SmBoolean` `TRUE` / `FALSE`.
@@ -348,12 +348,31 @@ impl Brep {
             .copied()
             .filter(|&r| on(r))
             .collect();
-        for (id, r) in self.regions.iter() {
-            if r.in_brep && !order.contains(&id) {
-                order.push(id);
-            }
-        }
+        // the arena gives each id once, so only the recorded order can hold one already
+        let recorded: BTreeSet<RegionId> = order.iter().copied().collect();
+        order.extend(
+            self.regions
+                .iter()
+                .filter(|(id, r)| r.in_brep && !recorded.contains(id))
+                .map(|(id, _)| id),
+        );
         order
+    }
+
+    /// Whether `test` holds for a region on the B-rep's list, without setting the list up
+    /// ([`regions`] copies it): stops at the first one, in arena order.
+    ///
+    /// # Errors
+    ///
+    /// As [`regions`]: [`SolidError::NotFound`] when the list head is a dangling id.
+    pub(crate) fn any_region(
+        &self,
+        mut test: impl FnMut(RegionId, &crate::topology::Region) -> bool,
+    ) -> Result<bool> {
+        if let Some(head) = self.region_list_head() {
+            self.region(head)?;
+        }
+        Ok(self.regions.iter().any(|(id, r)| r.in_brep && test(id, r)))
     }
 
     /// Records the current link order (rotated to the head) as `Brep::region_order`.
@@ -1998,17 +2017,21 @@ fn face_surface(b: &Brep, face: FaceId) -> Result<&Surface> {
 /// the surface evaluations and solves. Without a guess the face's surface cache is
 /// fetched (`smsurf_GetSurfaceCache`, which makes the face's trimmed cache and its UV
 /// trim curves on `b`) and checked out with its point test off around the
-/// `GlobalPointSolve`, so every solution is kept unclassified, as upstream.
-pub fn find_sector_of_face(
+/// `GlobalPointSolve`, so every solution is kept unclassified, as upstream. That fetch is
+/// the only write: `b` is written through [`BrepEdit::edit`] there alone, so a B-rep lent
+/// copy on write ([`Brep::with_rollback_on_write`]) is not copied for a sector found from a
+/// guess.
+pub fn find_sector_of_face<'e>(
     k: &Kernel,
-    b: &mut Brep,
+    b: impl Into<BrepEdit<'e>>,
     face: FaceId,
     uv_guess: Option<Point2>,
     test_point: Point3,
     test_dir: Vec3,
 ) -> Result<(f64, Option<RegionId>)> {
+    let mut b = b.into();
     // (an exact evaluation copy: the cache lookup below changes the B-rep)
-    let surface = &face_surface(b, face)?.clone_for_evaluation()?;
+    let surface = &face_surface(&b, face)?.clone_for_evaluation()?;
     let eval = |uv: Point2| -> Result<(Point3, Vec3)> {
         // found Surface Point, Found Surface Point Normal
         let p = surface.evaluate_point(k, uv)?;
@@ -2033,7 +2056,7 @@ pub fn find_sector_of_face(
                 // with cpUVGuess do a cheap local solve
                 let solve = surface.local_point_solve::<NoObject>(
                     k,
-                    &face2::uv_domain(b, face)?,
+                    &face2::uv_domain(&b, face)?,
                     SolverOperation::Minimize,
                     test_point,
                     guess,
@@ -2057,7 +2080,7 @@ pub fn find_sector_of_face(
             let lease = if surface.trim_cache_in_use() {
                 None
             } else {
-                match crate::query::face::p2::face_surface_cache(k, b, face) {
+                match crate::query::face::p2::face_surface_cache(k, b.edit()?, face) {
                     Ok(lease) => Some(lease),
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(e) => {
@@ -2070,7 +2093,7 @@ pub fn find_sector_of_face(
             // Turn off point testing so GlobalPointSolve() will keep all point
             // solutions without classifying the solution point against the trim
             // boundaries.
-            let solved = face2::uv_domain(b, face).and_then(|domain| {
+            let solved = face2::uv_domain(&b, face).and_then(|domain| {
                 surface.global_point_solve_point_test_off::<NoObject>(
                     k,
                     Some(NoObject),
@@ -2104,17 +2127,17 @@ pub fn find_sector_of_face(
     }
 
     // classify testPoint based on angle between FacePointNormal and TestVec
-    let mut fu = face2::upward_faceuse(b, face)?
+    let mut fu = face2::upward_faceuse(&b, face)?
         .ok_or_else(|| null("sm_FindSectorOfFace: face without face use"))?;
     // (upstream: `if (dot > 0.0) up else mate`, so a NaN dot product takes the mate)
     let up = norm.dot(test_vec) > 0.0;
     if !up {
-        fu = eu1::faceuse_mate(b, fu)?
+        fu = eu1::faceuse_mate(&b, fu)?
             .ok_or_else(|| null("sm_FindSectorOfFace: face use without mate"))?;
     }
-    let shell = eu1::faceuse_shell(b, fu)?
+    let shell = eu1::faceuse_shell(&b, fu)?
         .ok_or_else(|| null("sm_FindSectorOfFace: face use without shell"))?;
-    let region = eu1::shell_region(b, shell)?;
+    let region = eu1::shell_region(&b, shell)?;
     let _ = surf_pnt;
     Ok((distance, region))
 }
@@ -2733,17 +2756,10 @@ fn first_nonseparating_seam(
 
 // ---- vertex split UV trim curves (sm_MakeVertexSplitUVTrimCurve) -------------------------
 
-/// The `SmBSplineCurve` part of a B-spline-derived curve (`SM_CAST_PTR(SmBSplineCurve,
-/// ..)`), `None` for other kinds.
-fn bspline_part(curve: &Curve) -> Option<BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(c) => Some(c.clone()),
-        CurveKind::Line(c) => Some(c.base.clone()),
-        CurveKind::Ellipse(c) => Some(c.base().clone()),
-        CurveKind::Hyperbola(c) => Some(c.base().clone()),
-        CurveKind::Parabola(c) => Some(c.base().clone()),
-        _ => None,
-    }
+/// Owned copy of the B-spline base of a line, conic or B-spline curve, with its NURB built
+/// if it was still lazy; `None` for other curve kinds.
+fn bspline_part(k: &Kernel, curve: &Curve) -> Result<Option<BSplineCurve>> {
+    Ok(crate::curve::from_parameters::b_spline_part(k, curve)?.map(std::borrow::Cow::into_owned))
 }
 
 /// `sm_MakeVertexSplitUVTrimCurve` (a helper of `SmBrep::MakeVertexSplitEdge`): splits
@@ -2753,6 +2769,12 @@ fn bspline_part(curve: &Curve) -> Option<BSplineCurve> {
 /// `scaled_zero` of its ends or its 3D image is farther than a hundredth of the edge
 /// tolerance from `split_pnt` (unless `for_tesselation` re-projects the split point and
 /// finds it). `orient` says which half the original edge use keeps.
+///
+/// `moved_ends` is how far the split moved the edge's own start and end along its curve's
+/// parameter (not upstream): the trim of a rational 3D curve ends at a knot that lies within a
+/// pole of the end asked for (`BSplineCurve::trim`), at the edge's far ends as at the split. The
+/// UV trim curve has no such knot, so its far ends are moved with the edge's, by
+/// reparameterisation, and the halves keep the intervals of their edges.
 ///
 /// # Errors
 ///
@@ -2771,6 +2793,7 @@ pub fn make_vertex_split_uv_trim_curve(
     scaled_zero: f64,
     orient: OrientType,
     for_tesselation: bool,
+    moved_ends: [f64; 2],
 ) -> Result<()> {
     let Some(uv_trim_curve) = eu1::uv_trim_curve_pointer(b, eu_orig)?.cloned() else {
         return Ok(());
@@ -2846,10 +2869,13 @@ pub fn make_vertex_split_uv_trim_curve(
                 edge_split_parameter,
             )?;
 
-            // If we have a solution and it is central to the interval, use this trim curve
+            // If we have a solution and it is central to the interval (outside `BSplineCurve::trim`'s
+            // `100 * scaled_zero` end-knot snap band), reuse and trim this UV curve
+            let uv_trim_floor =
+                scaled_zero.max(100.0 * EFF_ZERO * (1.0 + edge_split_parameter_uv.abs()));
             if found
-                && edge_split_parameter_uv > ivl1.min() + scaled_zero
-                && edge_split_parameter_uv < ivl1.max() - scaled_zero
+                && edge_split_parameter_uv > ivl1.min() + uv_trim_floor
+                && edge_split_parameter_uv < ivl1.max() - uv_trim_floor
             {
                 edge_split_parameter_uv = sol.start.param(0)?;
                 reuse_trim_curve = true;
@@ -2873,11 +2899,12 @@ pub fn make_vertex_split_uv_trim_curve(
     //    sIvl1,   sIvl2   = UVTrimCurve [start,SplitParamUV], [SplitParamUV, end]
     //    sIvl13D, sIvl23D = 3DCurve     [start,SplitParam],   [SplitParam,   end]
     let mut ivl2 = ivl1;
+    let [start_moved, end_moved] = moved_ends;
     // (the SetMinMax statuses are not checked upstream)
     ivl1.set_min_max(ivl1.min(), edge_split_parameter_uv)?;
-    let ivl1_3d = Extent1d::from_min_max(ivl1.min(), edge_split_parameter);
+    let ivl1_3d = Extent1d::from_min_max(ivl1.min() + start_moved, edge_split_parameter);
     ivl2.set_min_max(edge_split_parameter_uv, ivl2.max())?;
-    let ivl2_3d = Extent1d::from_min_max(edge_split_parameter, ivl2.max());
+    let ivl2_3d = Extent1d::from_min_max(edge_split_parameter, ivl2.max() + end_moved);
 
     // trim and bind UVTrimCurves to Edgeuses (the attached curve is edited in place)
     {
@@ -2997,6 +3024,17 @@ fn uv_hull(uv: &Curve) -> Result<Option<Vec<(Point3, f64)>>> {
 /// # Errors
 /// Those of the copy.
 pub(crate) fn uv_hull_over(uv: &Curve, interval: &Extent1d) -> Result<Option<Vec<(Point3, f64)>>> {
+    Ok(uv_copy_3d(uv)?.and_then(|copy| copy.piece_hull_points(interval)))
+}
+
+/// Not upstream: a 3D copy of the UV curve `uv`, made for its hulls alone ([`uv_hull_over`]):
+/// its `x` and `y` the curve's `u` and `v` at the same parameters, `z` 0 (a 2D curve has no
+/// hull points, [`Curve::piece_hull_points`]). A B-spline curve, a line or an ellipse; `None`
+/// for the other kinds and where the copy is not made 3D.
+///
+/// # Errors
+/// Those of the copy.
+pub(crate) fn uv_copy_3d(uv: &Curve) -> Result<Option<Curve>> {
     let mut copy = uv.clone_for_evaluation()?;
     let made_3d = match copy.kind_mut() {
         CurveKind::BSpline(b) => b.convert_to_3d().is_ok(),
@@ -3007,7 +3045,7 @@ pub(crate) fn uv_hull_over(uv: &Curve, interval: &Extent1d) -> Result<Option<Vec
         }
         _ => false,
     };
-    Ok(made_3d.then(|| copy.piece_hull_points(interval)).flatten())
+    Ok(made_3d.then_some(copy))
 }
 
 // ---- B-rep intersection (SmBrep::BrepIntersect) -----------------------------------------
@@ -3366,7 +3404,7 @@ pub fn create_corner_blend(
                 null("CreateCornerBlend: GetOrCreateUVTrimCurve left no UV trim curve")
             })?;
             let uv_copy = uv_curve.copy(k)?;
-            let Some(uv_bspline) = bspline_part(&uv_copy) else {
+            let Some(uv_bspline) = bspline_part(k, &uv_copy)? else {
                 return Err(Failure::new(
                     OP,
                     TopologyFailure::CurveNotBSpline {
@@ -3541,8 +3579,16 @@ pub fn create_edge_edge_blend(
     let tolerance = max2(edge::tolerance(b_1, edge1)?, edge::tolerance(b2!(), edge2)?);
     // (a trimmed copy is a B-spline curve, so `bspline_part` finds it whenever there is one)
     let (Some(mut rail1), Some(mut rail2)) = (
-        rail1.as_ref().and_then(bspline_part),
-        rail2.as_ref().and_then(bspline_part),
+        rail1
+            .as_ref()
+            .map(|c| bspline_part(k, c))
+            .transpose()?
+            .flatten(),
+        rail2
+            .as_ref()
+            .map(|c| bspline_part(k, c))
+            .transpose()?
+            .flatten(),
     ) else {
         // Could not build BSplineCurves from Edges
         return Err(SolidError::topology(OP, TopologyFailure::NoTrimmedBSpline));
@@ -3991,6 +4037,39 @@ mod tests {
     use crate::geom::a_object;
     use crate::math::det;
     use crate::topology::Region;
+
+    /// The region list's link order is the recorded order, then the regions appended since in
+    /// arena order, each once, whatever was moved, taken off or put back in between.
+    #[test]
+    fn region_links_hold_the_recorded_order_then_the_appended_regions() {
+        let mut b = Brep::new();
+        let add = |b: &mut Brep| {
+            b.add_region_record(Region {
+                in_brep: true,
+                ..Region::default()
+            })
+            .unwrap()
+        };
+        let first: Vec<RegionId> = (0..5).map(|_| add(&mut b)).collect();
+        assert_eq!(b.region_links(), first);
+        let [r0, r1, r2, r3, r4] = first[..] else {
+            panic!("five regions");
+        };
+        b.set_region_list_head(Some(r2));
+        assert_eq!(b.region_links(), [r2, r3, r4, r0, r1]);
+        let (r5, r6) = (add(&mut b), add(&mut b));
+        assert_eq!(b.region_links(), [r2, r3, r4, r0, r1, r5, r6]);
+        b.region_mut(r3).unwrap().in_brep = false;
+        assert_eq!(b.region_links(), [r2, r4, r0, r1, r5, r6]);
+        assert_eq!(regions(&b, None).unwrap(), b.region_links());
+
+        // the same regions are found one by one, and none that is off the list
+        for r in b.region_links() {
+            assert!(b.any_region(|id, _| id == r).unwrap());
+        }
+        assert!(!b.any_region(|id, _| id == r3).unwrap());
+        assert!(!b.any_region(|_, region| !region.in_brep).unwrap());
+    }
 
     fn cross_body_face(k: &mut Kernel, surface: Surface) -> Brep {
         use crate::geom::tol;

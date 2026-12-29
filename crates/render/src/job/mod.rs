@@ -36,6 +36,8 @@ mod lighting;
 pub mod linear_exr;
 mod linear_exr_decode;
 pub mod looks;
+#[doc(hidden)]
+pub mod master_derivative;
 #[cfg(feature = "raytrace-cpu")]
 pub(crate) mod output;
 pub mod photographic;
@@ -53,6 +55,7 @@ pub mod volume;
 pub use caustics::CausticOptions;
 pub use cpu_budget::CpuBudget;
 pub use cpu_budget::CpuBudgetLimits;
+pub use cpu_budget::CpuWorkEstimate;
 pub use cpu_budget::MAX_CPU_BODIES;
 pub use cpu_budget::MAX_CPU_SAMPLES_PER_PIXEL;
 pub use cpu_budget::MAX_CPU_TRIANGLES;
@@ -200,6 +203,21 @@ pub struct JobOptions {
     /// Trace at this multiple of both output dimensions, then resolve in linear light.
     #[serde(skip_serializing_if = "single_supersample")]
     pub supersampling: u32,
+    /// Interactive viewport mode, set by the live canvas on its private session and never
+    /// part of a request, a saved setup or the wire format. An executor that supports it
+    /// may publish provisional passes as raw RGBA8 ([`ImageWork::take_raw_preview`]) at
+    /// a time-based cadence instead of a hashed PNG after every pass. The final image of
+    /// the job keeps its PNG and digest, and so does every job without this flag.
+    #[serde(skip)]
+    pub live_preview: bool,
+    /// Runtime-only, like [`Self::live_preview`]: the client of this job reads nothing but its
+    /// final image (the headless CLI waits for completion and exports). An executor that
+    /// honours it ([`ImageExecutor::preview_samples`] answers `None`) publishes no provisional
+    /// pass at all: no readback, tone map, PNG encoding or digest per sample, and no preview
+    /// slots prepaid. Samples, seed and random streams are untouched, so the final PNG, its
+    /// digest and the raw master are bit-for-bit those of the same job with previews.
+    #[serde(skip)]
+    pub no_previews: bool,
 }
 
 /// Bounds of [`JobOptions::clamp_indirect`]. Both ends are normal `f32` values, so the shader
@@ -232,6 +250,8 @@ impl Default for JobOptions {
             denoise_settings: DenoiseSettings::default(),
             denoise_diagnostics: false,
             supersampling: 1,
+            live_preview: false,
+            no_previews: false,
         }
     }
 }
@@ -343,6 +363,17 @@ pub struct ImageWorkPreview {
     pub samples_per_pixel: u32,
 }
 
+/// Provisional straight-alpha sRGB RGBA8 pixels of a complete pass, for the live viewport only
+/// (see [`JobOptions::live_preview`]). The host publishes it without PNG encoding or hashing.
+pub struct ImageWorkRawPreview {
+    /// `width * height * 4` bytes at the requested output dimensions, row-major from the top.
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Same meaning as [`ImageWorkPreview::samples_per_pixel`]. A live job may skip passes.
+    pub samples_per_pixel: u32,
+}
+
 /// One bounded quantum of image work. Implementations check cancellation between quanta.
 pub trait ImageWork: Send {
     /// Bounded guide counts on the internal trace grid.
@@ -362,6 +393,11 @@ pub trait ImageWork: Send {
 
     /// Called after each step. The host hashes and publishes this separately from final output.
     fn take_preview(&mut self) -> Option<ImageWorkPreview> {
+        None
+    }
+    /// Raw alternative to [`Self::take_preview`], only for a job whose options set
+    /// [`JobOptions::live_preview`]. The host refuses it for every other job.
+    fn take_raw_preview(&mut self) -> Option<ImageWorkRawPreview> {
         None
     }
     fn sampling_report(&self) -> Option<adaptive::SamplingReport> {
@@ -402,6 +438,17 @@ pub trait ImageExecutor: Send + Sync {
     /// Pure metadata: complete passes this request can publish (including adaptive pilots).
     /// The host prepays at most two immutable PNG snapshots in addition to executor work.
     fn preview_samples(&self, _options: JobOptions) -> Option<u32> {
+        None
+    }
+    /// Optional sparse provisional schedule for registered executors.
+    /// Nonzero ordinals must be increasing and below preview_samples();
+    /// zero is trailing padding. None preserves strict successive passes.
+    fn sparse_preview_passes(&self, _options: JobOptions) -> Option<[u32; 2]> {
+        None
+    }
+    /// Optional upper bound for registered checkpoints whose raster may be
+    /// smaller than the final image. The final output admission is unchanged.
+    fn preview_max_pixels(&self) -> Option<u64> {
         None
     }
     fn preview_unavailable_reason(&self, _options: JobOptions) -> Option<&'static str> {
@@ -1494,7 +1541,7 @@ impl RaytraceOptions {
         }
         if let Some(lights) = &self.area_lights {
             for light in lights {
-                use solidcraft_kernel_api::record::Vec3;
+                use cad_values::Vec3;
                 let vec = |v: [f64; 3]| Vec3::new(v[0], v[1], v[2]);
                 let c = vec(light.center_mm);
                 let u = vec(light.edge_u_mm);

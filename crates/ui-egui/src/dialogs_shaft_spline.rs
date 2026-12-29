@@ -16,8 +16,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub use crate::tool_form::shaft_figure::{Look, View, paint};
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::cmd::{SplinePreview, shaft_spline_preview};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{Document, Expr, Feature, FeatureKind, SplineCorner, SplineForm, SplineMake, SplineMaster};
@@ -516,6 +516,56 @@ impl Spline {
             start_optional: [false; 2],
             saved_start: [None, None],
             not_round: [false; 2],
+        }
+    }
+
+    /// The rows that mean the same, in the same quantity and units, for teeth of kinds `a` and
+    /// `b`. Straight-sided teeth and serrations share their diameters, rounds and fit; an
+    /// involute shares only the tooth count and the hub's (its side clearance is both sides
+    /// together, as an arc on the pitch circle, not one side square to the flank).
+    fn shared_keys(a: usize, b: usize) -> &'static [&'static str] {
+        match (a.min(b), a.max(b)) {
+            (1, 2) => &[
+                "teeth",
+                "major_diameter",
+                "minor_diameter",
+                "root_round",
+                "tip_size",
+                "side_clearance",
+                "major_clearance",
+                "minor_clearance",
+                "hub_root_round",
+                "hub_tip_round",
+                "hub_diameter",
+            ],
+            (0, 1 | 2) => &["teeth", "hub_root_round", "hub_diameter"],
+            _ => &[],
+        }
+    }
+
+    /// The Type was switched from `from` to the kind chosen now: each row both kinds have with
+    /// the same meaning keeps what was typed in it (owner, 2026-12-17: a mode switch never
+    /// resets a value). A row still at the dialog's own start value, or at the size it filled
+    /// from a picked shaft, was not typed and leaves the new kind's own. Rows the kinds do not
+    /// share stay with their kind, so switching back finds them.
+    pub fn switched_from(&mut self, from: usize, doc: &Document) {
+        let to = self.kind;
+        if from == to {
+            return;
+        }
+        let start = Spline::new(doc);
+        let filled = self.started_size.get(from).cloned().flatten();
+        let size_key = if from == 0 { INVOLUTE[0].key } else { MAJOR.key };
+        for key in Self::shared_keys(from, to) {
+            let Some(text) = self.values.get(from).and_then(|v| v.get(key)).cloned() else { continue };
+            let untouched = start.values.get(from).and_then(|v| v.get(key)) == Some(&text);
+            let fitted = *key == size_key && filled.as_ref() == Some(&text);
+            if untouched || fitted {
+                continue;
+            }
+            if let Some(values) = self.values.get_mut(to) {
+                values.insert(key, text);
+            }
         }
     }
 
@@ -1320,7 +1370,9 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, s: &mut Spline, inputs: &[
     let is = |key: &str| flagged.as_deref() == Some(key);
     let mut enter = false;
     let kinds: Vec<&str> = TYPES.iter().map(|t| t.1).collect();
+    let was_kind = s.kind;
     choice(host, "shaft_spline.type", "ss_type", &mut s.kind, &kinds);
+    s.switched_from(was_kind, doc);
     // A picked face says what is cut: Make is for a new part only.
     if !picks.any() {
         let makes: Vec<&str> = MAKES.iter().map(|m| m.1).collect();

@@ -126,23 +126,39 @@ fn reduce_for_analysis(a: &mut Mat, tol: f64) -> Vec<usize> {
 fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) -> Option<Vec<usize>> {
     let mut pivots = Vec::new();
     let mut row = 0;
+    let mut support = Support::of(a);
+    // The columns not pivoted on yet, where the strongest pivot is looked for.
+    let mut open = vec![0; support.words];
+    (0..a.cols).for_each(|c| set_bit(&mut open, c));
     for next in 0..a.cols {
         if row >= a.rows {
             break;
         }
-        // Previous pivot columns are zero below their pivot rows.
-        let first = if strongest { 0 } else { next };
-        let end = if strongest { a.cols } else { next + 1 };
         let mut piv = row;
-        let mut col = first;
-        let mut best = if strongest { 0.0 } else { a.get(row, first).abs() };
+        let mut col = if strongest { 0 } else { next };
+        let mut best = if strongest { 0.0 } else { a.get(row, next).abs() };
         for r in row..a.rows {
-            for c in first..end {
-                let v = a.get(r, c).abs();
+            if strongest {
+                // Neither a row's zero nor an earlier pivot column, all zeros or NaN below its
+                // pivot row (f - f·1 there, then multiples of those), beats `best` (≥ 0).
+                for c in support.ones(r, &open) {
+                    #[cfg(test)]
+                    touched(1);
+                    let v = a.get(r, c).abs();
+                    if v > best {
+                        best = v;
+                        piv = r;
+                        col = c;
+                    }
+                }
+            } else {
+                #[cfg(test)]
+                touched(1);
+                let v = a.get(r, next).abs();
                 if v > best {
                     best = v;
                     piv = r;
-                    col = c;
+                    col = next;
                 }
             }
         }
@@ -153,11 +169,14 @@ fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) ->
             continue;
         }
         a.swap_rows(row, piv);
+        support.swap(row, piv);
         let d = a.get(row, col);
         for c in 0..a.cols {
             let v = a.get(row, c) / d;
             a.set(row, c, v);
         }
+        let zero = support.zero_of(row) / d;
+        support.reset(row, (0..a.cols).map(|c| a.get(row, c)), zero);
         for r in 0..a.rows {
             if r == row {
                 continue;
@@ -180,14 +199,145 @@ fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) ->
                 let (p, t) = (tail.get(..cols)?, head.get_mut(lo * cols..lo * cols + cols)?);
                 (p, t)
             };
-            for (x, v) in target.iter_mut().zip(pivot) {
-                *x += -f * v;
+            // Outside both rows' supports the update adds -f times the pivot row's zero to the
+            // target's zero. When that leaves the target's zero bit for bit, only the supports
+            // need the update; otherwise (a -0.0 turned +0.0, a NaN) every column gets it.
+            let zero = support.zero_of(r) + -f * support.zero_of(row);
+            if zero == 0.0 && zero.to_bits() == support.zero_of(r).to_bits() {
+                for w in 0..support.words {
+                    let (bits, mut left) = (support.word(r, w) | support.word(row, w), 0);
+                    let span = w * 64..w * 64 + 64;
+                    if bits == u64::MAX
+                        && let (Some(xs), Some(vs)) = (target.get_mut(span.clone()), pivot.get(span))
+                    {
+                        #[cfg(test)]
+                        touched(64);
+                        for (i, (x, v)) in xs.iter_mut().zip(vs).enumerate() {
+                            *x += -f * v;
+                            left |= u64::from(x.to_bits() != zero.to_bits()) << i;
+                        }
+                    } else {
+                        for c in ones(bits, w) {
+                            #[cfg(test)]
+                            touched(1);
+                            if let (Some(x), Some(v)) = (target.get_mut(c), pivot.get(c)) {
+                                *x += -f * v;
+                                left |= u64::from(x.to_bits() != zero.to_bits()) << (c % 64);
+                            }
+                        }
+                    }
+                    support.set_word(r, w, left);
+                }
+            } else {
+                #[cfg(test)]
+                touched(cols);
+                for (x, v) in target.iter_mut().zip(pivot) {
+                    *x += -f * v;
+                }
+                support.reset(r, target.iter().copied(), zero);
             }
+        }
+        if let Some(w) = open.get_mut(col / 64) {
+            *w &= !(1 << (col % 64));
         }
         pivots.push(col);
         row += 1;
     }
     Some(pivots)
+}
+
+/// Which entries of each row [`reduce`] reads and updates: a bit per column whose entry may
+/// differ from the row's zero (+0.0 or -0.0); every other entry is that zero, bit for bit.
+struct Support {
+    words: usize,
+    bits: Vec<u64>,
+    zero: Vec<f64>,
+}
+
+impl Support {
+    /// Every entry of `a` but +0.0, each row's zero being +0.0.
+    fn of(a: &Mat) -> Support {
+        let words = a.cols.div_ceil(64);
+        let mut s = Support { words, bits: vec![0; a.rows.saturating_mul(words)], zero: vec![0.0; a.rows] };
+        for r in 0..a.rows {
+            s.reset(r, (0..a.cols).map(|c| a.get(r, c)), 0.0);
+        }
+        s
+    }
+
+    /// Row `r` now holds `entries`, in column order: its bits are where they differ from `zero`,
+    /// or every column when `zero` is not a zero.
+    fn reset(&mut self, r: usize, entries: impl Iterator<Item = f64>, zero: f64) {
+        if let Some(z) = self.zero.get_mut(r) {
+            *z = zero;
+        }
+        if let Some(row) = self.bits.get_mut(r * self.words..(r + 1) * self.words) {
+            row.fill(0);
+            for (c, x) in entries.enumerate() {
+                if zero != 0.0 || x.to_bits() != zero.to_bits() {
+                    set_bit(row, c);
+                }
+            }
+        }
+    }
+
+    fn word(&self, r: usize, w: usize) -> u64 {
+        self.bits.get(r * self.words + w).copied().unwrap_or(0)
+    }
+
+    fn set_word(&mut self, r: usize, w: usize, bits: u64) {
+        if let Some(b) = self.bits.get_mut(r * self.words + w) {
+            *b = bits;
+        }
+    }
+
+    /// The columns of row `r` set in `mask` too, in order.
+    fn ones<'a>(&'a self, r: usize, mask: &'a [u64]) -> impl Iterator<Item = usize> + 'a {
+        let row = self.bits.get(r * self.words..(r + 1) * self.words).unwrap_or_default();
+        row.iter().zip(mask).enumerate().flat_map(|(w, (b, m))| ones(b & m, w))
+    }
+
+    fn zero_of(&self, r: usize) -> f64 {
+        self.zero.get(r).copied().unwrap_or(0.0)
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        for w in 0..self.words {
+            self.bits.swap(a * self.words + w, b * self.words + w);
+        }
+        self.zero.swap(a, b);
+    }
+}
+
+fn set_bit(bits: &mut [u64], c: usize) {
+    if let Some(w) = bits.get_mut(c / 64) {
+        *w |= 1 << (c % 64);
+    }
+}
+
+/// The columns of the set bits of word `w`, in order.
+fn ones(mut bits: u64, w: usize) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let c = w * 64 + bits.trailing_zeros() as usize;
+        (bits != 0).then(|| {
+            bits &= bits - 1;
+            c
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Entries [`reduce`] read in its pivot searches and updated in its eliminations, on this thread.
+    static TOUCHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn touched(n: usize) {
+    TOUCHED.with(|t| t.set(t.get() + n as u64));
 }
 
 /// For each column of `j`: is that variable fixed by the constraints (zero in every null-space
@@ -243,6 +393,113 @@ impl Reduced {
         }
         out
     }
+
+    /// One basis vector (length `cols`) per free column of the reduced matrix.
+    pub fn null_basis(&self) -> Vec<Vec<f64>> {
+        let mut row_of = vec![None; self.a.cols];
+        for (r, c) in self.pivots.iter().enumerate() {
+            if let Some(slot) = row_of.get_mut(*c) {
+                *slot = Some(r);
+            }
+        }
+        let mut out = Vec::new();
+        for f in (0..self.a.cols).filter(|c| row_of.get(*c).is_some_and(Option::is_none)) {
+            let mut v = vec![0.0; self.a.cols];
+            if let Some(slot) = v.get_mut(f) {
+                *slot = 1.0;
+            }
+            for (r, pc) in self.pivots.iter().enumerate() {
+                if let Some(slot) = v.get_mut(*pc) {
+                    *slot = -self.a.get(r, f);
+                }
+            }
+            out.push(v);
+        }
+        out
+    }
+}
+
+/// Cyclic Jacobi eigendecomposition of a small symmetric `n × n` matrix (`n <= 32`).
+/// Returns `(eigenvalues, eigenvectors)` with column `j` of `eigenvectors` matching
+/// `eigenvalues[j]`, or `None` when the matrix is non-square, larger than 32, or non-finite.
+pub fn symmetric_eigen(a: &Mat) -> Option<(Vec<f64>, Mat)> {
+    let n = a.rows;
+    if a.cols != n || n > 32 || a.data.len() != n * n || a.data.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut m = a.clone();
+    for i in 0..n {
+        for j in i + 1..n {
+            let avg = 0.5 * (m.get(i, j) + m.get(j, i));
+            m.set(i, j, avg);
+            m.set(j, i, avg);
+        }
+    }
+    let mut v = Mat::zeros(n, n);
+    for i in 0..n {
+        v.set(i, i, 1.0);
+    }
+    if n <= 1 {
+        let evals = if n == 1 { vec![m.get(0, 0)] } else { Vec::new() };
+        return Some((evals, v));
+    }
+    for _sweep in 0..64 {
+        let mut max_diag = 0.0_f64;
+        let mut max_off = 0.0_f64;
+        for i in 0..n {
+            max_diag = max_diag.max(m.get(i, i).abs());
+            for j in i + 1..n {
+                max_off = max_off.max(m.get(i, j).abs());
+            }
+        }
+        if max_off <= 1e-15 * max_diag.max(1e-30) {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = m.get(p, q);
+                if apq.abs() <= 1e-15 * max_diag.max(1e-30) {
+                    continue;
+                }
+                let app = m.get(p, p);
+                let aqq = m.get(q, q);
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                let h = s / (1.0 + c);
+
+                m.set(p, q, 0.0);
+                m.set(q, p, 0.0);
+                m.set(p, p, app - t * apq);
+                m.set(q, q, aqq + t * apq);
+                for r in 0..n {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let arp = m.get(r, p);
+                    let arq = m.get(r, q);
+                    let nrp = arp - s * (arq + h * arp);
+                    let nrq = arq + s * (arp - h * arq);
+                    m.set(r, p, nrp);
+                    m.set(p, r, nrp);
+                    m.set(r, q, nrq);
+                    m.set(q, r, nrq);
+                }
+                for r in 0..n {
+                    let vrp = v.get(r, p);
+                    let vrq = v.get(r, q);
+                    v.set(r, p, vrp - s * (vrq + h * vrp));
+                    v.set(r, q, vrq + s * (vrp - h * vrq));
+                }
+            }
+        }
+    }
+    let evals: Vec<f64> = (0..n).map(|i| m.get(i, i)).collect();
+    if !evals.iter().all(|x| x.is_finite()) || !v.data.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    Some((evals, v))
 }
 
 /// One vector of `j`'s null space that mixes all of it: the sum of the null-space basis vectors
@@ -400,5 +657,235 @@ mod tests {
         let (det, rank) = determined_vars(&j, 1e-9);
         assert_eq!(rank, 2);
         assert_eq!(det, vec![false, false, true]);
+    }
+
+    /// `reduce` as it was, reading and updating every column of every row; `seen` counts the
+    /// entries its pivot searches read and its eliminations update, as `touched` does.
+    fn reduce_dense(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool, seen: &mut u64) -> Option<Vec<usize>> {
+        let (mut pivots, mut row) = (Vec::new(), 0);
+        for next in 0..a.cols {
+            if row >= a.rows {
+                break;
+            }
+            let (first, end) = if strongest { (0, a.cols) } else { (next, next + 1) };
+            let (mut piv, mut col, mut best) = (row, first, if strongest { 0.0 } else { a.get(row, first).abs() });
+            for (r, c) in (row..a.rows).flat_map(|r| (first..end).map(move |c| (r, c))) {
+                *seen += 1;
+                if a.get(r, c).abs() > best {
+                    (best, piv, col) = (a.get(r, c).abs(), r, c);
+                }
+            }
+            if !(best > tol) {
+                if strongest {
+                    break;
+                }
+                continue;
+            }
+            a.swap_rows(row, piv);
+            let d = a.get(row, col);
+            for c in 0..a.cols {
+                a.set(row, c, a.get(row, c) / d);
+            }
+            for r in (0..a.rows).filter(|r| *r != row) {
+                let f = a.get(r, col);
+                if f == 0.0 {
+                    continue;
+                }
+                *ops += a.cols as f64;
+                if *ops > budget {
+                    return None;
+                }
+                *seen += a.cols as u64;
+                for c in 0..a.cols {
+                    a.add(r, c, -f * a.get(row, c));
+                }
+            }
+            pivots.push(col);
+            row += 1;
+        }
+        Some(pivots)
+    }
+
+    /// The new `reduce` and `reduce_dense` on copies of `a`: the same pivots (or `None`), the
+    /// same matrix and `ops` to the bit. Returns the entries each touched.
+    fn assert_reduces_as_dense(a: &Mat, tol: f64, budget: f64, strongest: bool) -> (u64, u64) {
+        let (mut new, mut old) = (a.clone(), a.clone());
+        let (mut new_ops, mut old_ops, mut seen) = (0.0, 0.0, 0);
+        TOUCHED.with(|t| t.set(0));
+        let got = reduce(&mut new, tol, &mut new_ops, budget, strongest);
+        let want = reduce_dense(&mut old, tol, &mut old_ops, budget, strongest, &mut seen);
+        let bits = |m: &Mat| m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let case = format!("{}x{}, tol {tol}, budget {budget}, strongest {strongest}", a.rows, a.cols);
+        assert_eq!(got, want, "{case}");
+        assert_eq!(new_ops.to_bits(), old_ops.to_bits(), "{case}");
+        assert_eq!(bits(&new), bits(&old), "{case}");
+        (TOUCHED.with(|t| t.get()), seen)
+    }
+
+    fn noise(mut seed: u64) -> impl FnMut() -> f64 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        }
+    }
+
+    /// A staircase of `n` segments, each horizontal or vertical: one row per segment reading the
+    /// y (or x) of its two ends, as the Jacobian of a polyline drawn with inferred constraints.
+    fn stairs(n: usize) -> Mat {
+        let mut j = Mat::zeros(n, 2 * (n + 1));
+        for i in 0..n {
+            let axis = if i % 2 == 0 { 1 } else { 0 };
+            j.set(i, 2 * i + axis, -1.0);
+            j.set(i, 2 * (i + 1) + axis, 1.0);
+        }
+        j
+    }
+
+    #[test]
+    fn sparse_reduce_matches_dense_bit_for_bit() {
+        let mut next = noise(0x9e37_79b9_7f4a_7c15);
+        let specials = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, -0.0, 5e-324];
+        for (rows, cols) in [(1, 1), (3, 5), (7, 4), (12, 30), (20, 130), (33, 70)] {
+            for kind in 0..6 {
+                let mut a = Mat::zeros(rows, cols);
+                for (r, c) in (0..rows).flat_map(|r| (0..cols).map(move |c| (r, c))) {
+                    let u = next();
+                    let v = match kind {
+                        0 => u,
+                        // Sparse, with -0.0 among the zeros and pivots of either sign.
+                        1 => [u * 20.0, -0.0, 0.0][usize::from(u.abs() >= 0.05) + usize::from(u.abs() >= 0.2)],
+                        // Ties everywhere, and entries exactly at the tolerances below.
+                        2 => [1.0, -1.0, 0.5, 0.0, -0.0][((u + 0.5) * 5.0) as usize % 5],
+                        // Non-finite, huge and subnormal entries in a sparse matrix.
+                        3 if u.abs() < 0.02 => specials[((u + 0.02) * 175.0) as usize % specials.len()],
+                        3 => [u, 0.0][usize::from(u.abs() >= 0.1)],
+                        // Repeated rows: dependent constraints.
+                        4 => a.get(r / 2, c) + [0.0, u][usize::from(r % 2 == 0 && u.abs() < 0.1)],
+                        _ => [u, -0.0][usize::from((r + c) % 3 != 0)],
+                    };
+                    a.set(r, c, v);
+                }
+                for strongest in [true, false] {
+                    for tol in [1e-9, 0.0, 0.5, 1.0, -1.0, f64::NAN] {
+                        assert_reduces_as_dense(&a, tol, f64::INFINITY, strongest);
+                    }
+                    // The work budget runs out at the same update, with the matrix reduced as far.
+                    let mut full = 0.0;
+                    reduce_dense(&mut a.clone(), 1e-9, &mut full, f64::INFINITY, strongest, &mut 0);
+                    for budget in [0.0, cols as f64, full / 2.0, full - 1.0, full] {
+                        assert_reduces_as_dense(&a, 1e-9, budget, strongest);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_reduce_touches_a_fraction_of_the_entries() {
+        let j = stairs(200);
+        let (new, old) = assert_reduces_as_dense(&j, 1e-7, f64::INFINITY, true);
+        assert!(new * 100 < old, "strongest: {new} entries touched, {old} before");
+        // In column order the search reads one column, as before; the eliminations of a chain
+        // (x_i - x_i+1) update the three entries of the pivot rows above, not every column.
+        let mut chain = Mat::zeros(200, 201);
+        for i in 0..200 {
+            chain.set(i, i, 1.0);
+            chain.set(i, i + 1, -1.0);
+        }
+        let (new, old) = assert_reduces_as_dense(&chain, 1e-8, f64::INFINITY, false);
+        assert!(new * 2 < old, "in column order: {new} entries touched, {old} before");
+        // A dense matrix touches no more than before.
+        let mut next = noise(7);
+        let mut d = Mat::zeros(40, 60);
+        d.data.iter_mut().for_each(|v| *v = next());
+        let (new, old) = assert_reduces_as_dense(&d, 1e-7, f64::INFINITY, true);
+        assert!(new <= old, "dense: {new} entries touched, {old} before");
+    }
+
+    /// Prints the entries `reduce` touches against the dense reduction's (dev build is enough:
+    /// these are counts). `cargo test -p solidcraft-sketch --lib bench_reduce_touched -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_reduce_touched() {
+        println!("| Matrix | Before | After | Ratio |\n|---|---:|---:|---:|");
+        let mut next = noise(7);
+        let mut dense = Mat::zeros(200, 300);
+        dense.data.iter_mut().for_each(|v| *v = next());
+        let cases = [
+            ("stairs(100), 100 x 202", stairs(100)),
+            ("stairs(400), 400 x 802", stairs(400)),
+            ("stairs(800), 800 x 1602", stairs(800)),
+            ("random dense, 200 x 300", dense),
+        ];
+        for (name, a) in cases {
+            let (new, old) = assert_reduces_as_dense(&a, 1e-7, f64::INFINITY, true);
+            println!("| {name} | {old} | {new} | {:.1}x |", old as f64 / new.max(1) as f64);
+        }
+    }
+
+    #[test]
+    fn null_basis_spans_free_columns() {
+        let mut j = Mat::zeros(2, 4);
+        j.set(0, 0, 1.0);
+        j.set(0, 1, 2.0);
+        j.set(1, 2, 1.0);
+        j.set(1, 3, -3.0);
+        let basis = Reduced::of(&j, 1e-7).null_basis();
+        assert_eq!(basis.len(), 2);
+        for v in &basis {
+            for r in 0..j.rows {
+                let s: f64 = (0..j.cols).map(|c| j.get(r, c) * v[c]).sum();
+                assert!(s.abs() < 1e-12, "not in null space: {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_eigen_handles_small_and_hostile_matrices() {
+        assert_eq!(symmetric_eigen(&Mat::zeros(0, 0)).unwrap().0, Vec::<f64>::new());
+        let mut m1 = Mat::zeros(1, 1);
+        m1.set(0, 0, -3.5);
+        let (e1, v1) = symmetric_eigen(&m1).unwrap();
+        assert_eq!(e1, vec![-3.5]);
+        assert_eq!(v1.get(0, 0), 1.0);
+
+        let mut m2 = Mat::zeros(2, 2);
+        m2.set(0, 0, 2.0);
+        m2.set(0, 1, 1.0);
+        m2.set(1, 0, 1.0);
+        m2.set(1, 1, 2.0);
+        let (mut e2, v2) = symmetric_eigen(&m2).unwrap();
+        e2.sort_by(f64::total_cmp);
+        assert!((e2[0] - 1.0).abs() < 1e-12 && (e2[1] - 3.0).abs() < 1e-12);
+        let (evals2, _) = symmetric_eigen(&m2).unwrap();
+        for (col, &eval) in evals2.iter().enumerate() {
+            for r in 0..2 {
+                let prod = (0..2).map(|c| m2.get(r, c) * v2.get(c, col)).sum::<f64>();
+                assert!((prod - eval * v2.get(r, col)).abs() < 1e-12);
+            }
+        }
+
+        // 4x4 repeated eigenvalues and indefinite eigenvalues.
+        let mut m4 = Mat::zeros(4, 4);
+        for i in 0..4 {
+            m4.set(i, i, if i < 2 { 5.0 } else { -2.0 });
+        }
+        m4.set(0, 1, 0.0);
+        m4.set(2, 3, 1.0);
+        m4.set(3, 2, 1.0);
+        let (mut e4, _) = symmetric_eigen(&m4).unwrap();
+        e4.sort_by(f64::total_cmp);
+        assert!((e4[0] + 3.0).abs() < 1e-12);
+        assert!((e4[1] + 1.0).abs() < 1e-12);
+        assert!((e4[2] - 5.0).abs() < 1e-12);
+        assert!((e4[3] - 5.0).abs() < 1e-12);
+
+        assert!(symmetric_eigen(&Mat::zeros(2, 3)).is_none());
+        assert!(symmetric_eigen(&Mat::zeros(33, 33)).is_none());
+        let mut nan_m = Mat::zeros(2, 2);
+        nan_m.set(0, 0, f64::NAN);
+        assert!(symmetric_eigen(&nan_m).is_none());
     }
 }

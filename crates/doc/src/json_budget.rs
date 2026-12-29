@@ -35,6 +35,14 @@ pub const MAX_SMALL_VALUE_BYTES: usize = 4 << 20;
 /// always reopens even under worst-case `BTreeMap` `LeafNode` expansion (~100× for 1-entry objects).
 pub const MAX_OPTIONS_VALUE_BYTES: usize = 128 << 20;
 
+/// The error of a value past its budget; [`is_past_budget`] tells it from text that isn't JSON.
+const PAST_BUDGET: &str = "JSON expands past its memory budget";
+
+/// Whether [`from_str_bounded`] stopped at its budget, rather than at text it can't read.
+pub(crate) fn is_past_budget(error: &serde_json::Error) -> bool {
+    error.to_string().starts_with(PAST_BUDGET)
+}
+
 const VALUE_SIZE: usize = std::mem::size_of::<Value>();
 /// A non-empty `BTreeMap<String, Value>` allocates a `LeafNode` of 11 key/value pairs (~632 B).
 const MAP_FIRST_ENTRY_OVERHEAD: usize = 640;
@@ -44,7 +52,7 @@ const MAP_EXTRA_ENTRY_OVERHEAD: usize = 96;
 
 fn charge<E: de::Error>(remaining: &mut usize, bytes: usize) -> std::result::Result<(), E> {
     if bytes > *remaining {
-        return Err(E::custom("JSON expands past its memory budget"));
+        return Err(E::custom(PAST_BUDGET));
     }
     *remaining -= bytes;
     Ok(())

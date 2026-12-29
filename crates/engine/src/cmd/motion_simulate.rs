@@ -14,8 +14,8 @@
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_doc::joints::{self, Coupling, JointDynamics, JointKind};
 use solidcraft_doc::{Mat, mat_inverse, mat_mul};
 use solidcraft_dynamics as dyn_;
@@ -52,13 +52,14 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Simulate Motion",
          drives?: [{joint: id|name, index?: 0, profile} or {study: id|name, duration?: s (default the simulated duration)}] (a joint value made to follow \
          a profile; the profile's numbers are degrees for angular values and mm for linear ones, rates per second; profile: {type: constant, value} \
          | {type: linear, value? (default the joint's value now; 0 for a motor), rate} | {type: ramp, from, to, start?, duration} (cycloidal) | {type: harmonic, offset?, amplitude, frequency (Hz), phase? (deg)} \
-         | {type: table, points: [[s, value], ...]}; start it at the joint's own value; a study's steps are spread over its duration, two keys at one step are refused; table and study drives change speed abruptly at their points, so the \
+         | {type: table, points: [[s, value], ...]}; start it at the joint's own value; a study's steps are spread over its duration, its easings are followed, two keys at one step, a formula segment and a step easing that changes the value are refused, and configuration and parameter keys are not applied (a warning says so); table and study drives change speed abruptly at their points, so the \
          efforts reported miss the impulses there; driving a motion link's follower warns); \
          study?: id|name (as drives: [{study}]); \
          forces?: [{type: motor, joint, index?, effort: profile (N·m on angles, N on lengths)} | {type: joint_spring, joint, index?, stiffness (N·m/rad or N/mm), \
          damping? (N·m·s/rad or N·s/mm), rest? (deg or mm)} | {type: spring, a: {occurrence, point?}, b: {occurrence, point?}, stiffness (N/mm), damping? (N·s/mm), \
          free_length (mm), preload? (N)} | {type: load, occurrence, point?, force? [N], torque? [N·m]}] (points are world mm at the start, default the centre of \
          mass, or the world origin on the ground: occurrence 0 or a grounded one); \
+         require_closure?: bool (reject separated joints even between samples; default true for drives starting at the assembly pose, false for diagnostic replays. Use require_closure: false to inspect the poses with a warning instead of rejecting a separated mechanism); \
          use_joint_dynamics?: bool (default false: apply the damping of joint.dynamics; its friction is not simulated); \
          end_stops?: {stiffness? (N/mm or N·m/rad: compliant end-stops), damping? (N·s/mm or N·m·s/rad), \
          limits?: [{joint, index?, bound?: min|max, stiffness?, damping?}]} (a joint value's saved limits are rigid stops by default; with a \
@@ -273,7 +274,15 @@ pub(crate) fn model_of(s: &Session, gravity: Vec3) -> Result<(Model, Mapping)> {
         let (Some(&a), Some(&b)) = (simulated.get(&l.a), simulated.get(&l.b)) else {
             // A link between joints that hold nothing moving moves nothing either.
             if simulated.contains_key(&l.a) || simulated.contains_key(&l.b) {
-                return Err(bad(CMD, format!("not supported yet: motion link {i} ties a simulated joint to one inside a rigid group")));
+                let other = if simulated.contains_key(&l.a) { l.b } else { l.a };
+                let other = doc.assembly.joints.iter().find(|j| j.id == other);
+                // Why the other joint is not simulated, as the joints above are chosen.
+                let held = match other {
+                    Some(j) if j.suppressed => format!("the suppressed joint `{}`", j.name),
+                    Some(j) if group_of.get(&j.a.occurrence) == group_of.get(&j.b.occurrence) => "one inside a rigid group".to_string(),
+                    _ => "one between fixed parts".to_string(),
+                };
+                return Err(bad(CMD, format!("not supported yet: motion link {i} ties a simulated joint to {held}")));
             }
             continue;
         };
@@ -355,14 +364,14 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if keep && !(samples * per_sample as f64 <= MAX_OUTPUT as f64) {
         return Err(bad(CMD, format!("the run would return more than {MAX_OUTPUT} numbers: take a longer output_interval")));
     }
-    let traj = dyn_::simulate(&model, &settings).map_err(|e| bad(CMD, e.to_string()))?;
+    let (traj, torn) = inputs::solve(&model, &settings, &map, &inputs, params.require_closure)?;
     let first = traj.samples.first().ok_or_else(|| bad(CMD, "the simulation returned no samples"))?;
     let mut ball_near = BTreeMap::new();
     let samples = if keep {
         traj.samples
             .iter()
             .map(|smp| {
-                let mut out = sample(&map, smp, first, &mut ball_near)?;
+                let mut out = sample(&map, smp, first, &model.drives, &mut ball_near)?;
                 inputs::extend(&mut out, &map, &inputs, smp, reactions);
                 Ok(out)
             })
@@ -374,10 +383,16 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = map.warnings.clone();
     warnings.extend(inputs.warnings.iter().cloned());
     warnings.extend(inputs::limit_warnings(&map, &inputs, &traj.samples));
+    warnings.extend(torn);
     warnings.extend(stop_warnings(&map, &traj.samples));
     warnings.extend(stops.warnings.iter().cloned());
     let (impacts, impact_warnings) = limits::report(&stops, &model, &map, &traj.impacts, &traj.stop_energy, duration);
     warnings.extend(impact_warnings);
+    // The simulation does not read contacts: a part runs through what `joint.drive` would stop it at.
+    let assembly = &s.doc.assembly;
+    if assembly.contact_enabled && (assembly.contact_all || assembly.contact_sets.iter().any(|c| !c.suppressed)) {
+        warnings.push("contact sets are enabled but motion.simulate does not use them: parts can pass through each other".to_string());
+    }
     let mut out = SimulateResult {
         groups: map.groups.clone(),
         joints: map.joints.iter().map(|(id, _)| *id).collect(),
@@ -403,7 +418,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut BTreeMap<u64, [f64; 3]>) -> Result<SimulationSample> {
+fn sample(
+    map: &Mapping,
+    s: &dyn_::Sample,
+    first: &dyn_::Sample,
+    drives: &[dyn_::Drive],
+    ball_near: &mut BTreeMap<u64, [f64; 3]>,
+) -> Result<SimulationSample> {
     let v = |v: Vec3| [v.x, v.y, v.z];
     let groups = map
         .bodies
@@ -450,14 +471,18 @@ fn sample(map: &Mapping, s: &dyn_::Sample, first: &dyn_::Sample, ball_near: &mut
                     .iter()
                     .enumerate()
                     .map(|(i, value)| {
-                        let reported = if kind.is_angle(i) {
+                        let reported = if !kind.is_angle(i) {
+                            *value
+                        } else if drives.iter().any(|d| d.at == Coord::new(at, i)) {
+                            // A driven angle already counts turns from its first key. Mapping
+                            // it back to the design's branch can lose whole revolutions.
+                            value.to_degrees()
+                        } else {
                             let start = initial.get(i).ok_or_else(invalid)?;
                             let first = first.joints.get(at).and_then(|j| j.values.get(i)).ok_or_else(invalid)?;
                             // The solver counts turns at integration steps. Restore only the
                             // document's initial whole-turn branch, using a constant offset.
                             (value + TAU * ((start - first) / TAU).round()).to_degrees()
-                        } else {
-                            *value
                         };
                         if reported.is_finite() { Ok(reported) } else { Err(invalid()) }
                     })

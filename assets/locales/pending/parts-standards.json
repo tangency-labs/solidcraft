@@ -1,0 +1,82 @@
+{
+  "ar": {
+    "parts.dimension.free_height": "الارتفاع الحر",
+    "parts.dimension.shoulder": "قطر الكتف",
+    "parts.dimension.thread": "سن لولبي",
+    "parts.dimension.thread_length": "طول السن اللولبي",
+    "parts.family.set_screw_cone": "برغي تثبيت بتجويف سداسي، طرف مخروطي",
+    "parts.family.set_screw_dog": "برغي تثبيت بتجويف سداسي، طرف ذو عمود",
+    "parts.family.shoulder_screw": "برغي بكتف",
+    "parts.family.spring_washer": "حلقة زنبركية"
+  },
+  "de": {
+    "parts.dimension.free_height": "Freie Höhe",
+    "parts.dimension.shoulder": "Ansatzdurchmesser",
+    "parts.dimension.thread": "Gewinde",
+    "parts.dimension.thread_length": "Gewindelänge",
+    "parts.family.set_screw_cone": "Gewindestift mit Innensechskant und Spitze",
+    "parts.family.set_screw_dog": "Gewindestift mit Innensechskant und Zapfen",
+    "parts.family.shoulder_screw": "Zylinderschraube mit Ansatz",
+    "parts.family.spring_washer": "Federring"
+  },
+  "en": {
+    "parts.dimension.free_height": "Free height",
+    "parts.dimension.shoulder": "Shoulder diameter",
+    "parts.dimension.thread": "Thread",
+    "parts.dimension.thread_length": "Thread length",
+    "parts.family.set_screw_cone": "Hex socket set screw, cone point",
+    "parts.family.set_screw_dog": "Hex socket set screw, dog point",
+    "parts.family.shoulder_screw": "Shoulder screw",
+    "parts.family.spring_washer": "Spring washer"
+  },
+  "he": {
+    "parts.dimension.free_height": "גובה חופשי",
+    "parts.dimension.shoulder": "קוטר הכתף",
+    "parts.dimension.thread": "הברגה",
+    "parts.dimension.thread_length": "אורך ההברגה",
+    "parts.family.set_screw_cone": "בורג אלן ללא ראש, קצה חרוטי",
+    "parts.family.set_screw_dog": "בורג אלן ללא ראש, קצה זיז",
+    "parts.family.shoulder_screw": "בורג כתף",
+    "parts.family.spring_washer": "דסקית קפיצית"
+  },
+  "ja": {
+    "parts.dimension.free_height": "自由高さ",
+    "parts.dimension.shoulder": "段付き径",
+    "parts.dimension.thread": "ねじ",
+    "parts.dimension.thread_length": "ねじ部長さ",
+    "parts.family.set_screw_cone": "六角穴付き止めねじ とがり先",
+    "parts.family.set_screw_dog": "六角穴付き止めねじ ドッグ先",
+    "parts.family.shoulder_screw": "段付きボルト",
+    "parts.family.spring_washer": "ばね座金"
+  },
+  "ko": {
+    "parts.dimension.free_height": "자유 높이",
+    "parts.dimension.shoulder": "숄더 지름",
+    "parts.dimension.thread": "나사산",
+    "parts.dimension.thread_length": "나사산 길이",
+    "parts.family.set_screw_cone": "육각 구멍붙이 멈춤나사, 원뿔형 끝",
+    "parts.family.set_screw_dog": "육각 구멍붙이 멈춤나사, 도그형 끝",
+    "parts.family.shoulder_screw": "숄더 스크루",
+    "parts.family.spring_washer": "스프링 와셔"
+  },
+  "vi": {
+    "parts.dimension.free_height": "Chiều cao tự do",
+    "parts.dimension.shoulder": "Đường kính vai",
+    "parts.dimension.thread": "Ren",
+    "parts.dimension.thread_length": "Chiều dài ren",
+    "parts.family.set_screw_cone": "Vít trí lục giác chìm, đầu côn",
+    "parts.family.set_screw_dog": "Vít trí lục giác chìm, đầu chốt",
+    "parts.family.shoulder_screw": "Vít vai",
+    "parts.family.spring_washer": "Vòng đệm lò xo"
+  },
+  "zh": {
+    "parts.dimension.free_height": "自由高度",
+    "parts.dimension.shoulder": "台肩直径",
+    "parts.dimension.thread": "螺纹",
+    "parts.dimension.thread_length": "螺纹长度",
+    "parts.family.set_screw_cone": "内六角锥端紧定螺钉",
+    "parts.family.set_screw_dog": "内六角圆柱端紧定螺钉",
+    "parts.family.shoulder_screw": "轴肩螺钉",
+    "parts.family.spring_washer": "弹簧垫圈"
+  }
+}

@@ -1,6 +1,7 @@
 use super::*;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use solidcraft_geom::drawing_view::NamedView;
-use solidcraft_kernel::api::record::Vec3;
 
 /// A small deterministic generator for seeded test data.
 struct Lcg(u64);
@@ -63,7 +64,7 @@ fn a_line_along_a_paper_axis_gives_the_parent_turned_about_it() {
 #[test]
 fn a_slanted_line_looks_the_arrows_way() {
     let parent = Plane { origin: Vec3::new(3.0, -2.0, 7.0), ..NamedView::IsoFrontRight.basis() };
-    let (a, b) = (Vec2::new(1.0, 2.0), Vec2::new(1.0 + 30f64.to_radians().cos() * 20.0, 2.0 + 30f64.to_radians().sin() * 20.0));
+    let (a, b) = (Vec2::new(1.0, 2.0), Vec2::new(1.0 + 30f64.to_radians().det_cos() * 20.0, 2.0 + 30f64.to_radians().det_sin() * 20.0));
     for arrows in [ArrowSide::Left, ArrowSide::Right] {
         let cut = CuttingLine::new(SectionKind::Full, vec![a, b], arrows).unwrap();
         let basis = cut.basis(&parent).unwrap();
@@ -151,13 +152,13 @@ fn the_kept_region_holds_the_arrows_side() {
 fn an_aligned_sections_second_arm_turns_onto_the_first() {
     let quarter = line(SectionKind::Aligned, &[(-10.0, 0.0), (0.0, 0.0), (0.0, 10.0)], ArrowSide::Left).unwrap();
     assert!((quarter.turn().unwrap() + std::f64::consts::FRAC_PI_2).abs() < 1e-15);
-    let (s, c) = 120f64.to_radians().sin_cos();
+    let (s, c) = 120f64.to_radians().det_sin_cos();
     let wide = line(SectionKind::Aligned, &[(-10.0, 0.0), (0.0, 0.0), (10.0 * c, 10.0 * s)], ArrowSide::Left).unwrap();
     let turn = wide.turn().unwrap();
     assert!((turn + 120f64.to_radians()).abs() < 1e-12, "{turn}");
     // Turned, the arm lies along the first arm's way.
     let arm = Vec2::new(10.0 * c, 10.0 * s);
-    let laid = Vec2::new(arm.x * turn.cos() - arm.y * turn.sin(), arm.x * turn.sin() + arm.y * turn.cos());
+    let laid = Vec2::new(arm.x * turn.det_cos() - arm.y * turn.det_sin(), arm.x * turn.det_sin() + arm.y * turn.det_cos());
     assert!((laid - Vec2::new(10.0, 0.0)).len() < 1e-12);
     assert_eq!(full((0.0, 0.0), (1.0, 0.0), ArrowSide::Left).turn(), None);
 }
@@ -186,7 +187,7 @@ fn hostile_lines_are_refused() {
     assert!(line(Half, &[(-1.0, 0.0), (0.0, 0.0), (1e-9, -1.0)], Left).is_ok());
     let square = "a half section's cutting line turns a square corner";
     assert_eq!(refused(Half, &[(-1.0, 0.0), (0.0, 0.0), (1.1e-9, -1.0)]), square);
-    let (s, c) = 89f64.to_radians().sin_cos();
+    let (s, c) = 89f64.to_radians().det_sin_cos();
     assert_eq!(refused(Half, &[(0.0, 0.0), (1.0, 0.0), (1.0 + c, -s)]), square);
     assert_eq!(refused(Half, &[(0.0, 0.0), (1.0, 0.0), (0.5, 0.0)]), square);
     // It turns away from its arrows, so the quarter it takes is inside its corner: a right turn for arrows on its
@@ -227,7 +228,7 @@ fn seeded_lines_keep_their_arrows_side() {
     let mut rng = Lcg(0x5ec7);
     let mut made = [0usize; 4];
     for _ in 0..4000 {
-        let scale = 10f64.powf(rng.unit() * 8.0 - 3.0);
+        let scale = 10f64.det_powf(rng.unit() * 8.0 - 3.0);
         let mut at = Vec2::new(rng.unit() - 0.5, rng.unit() - 0.5) * scale;
         let first = Vec2::from_angle(rng.unit() * std::f64::consts::TAU);
         let arrows = if rng.unit() < 0.5 { ArrowSide::Left } else { ArrowSide::Right };
@@ -396,11 +397,11 @@ fn an_offset_section_closes_a_step_within_the_tolerance_at_every_part_size() {
     let parent = NamedView::Top.basis();
     let mut failures = Vec::new();
     let mut boxes: Vec<(f64, f64, f64)> = [1e-3, 1e-2, 0.1, 1.0, 10.0, 100.0, 1e3, 1e4].iter().map(|&k| (k, 0.5 * k, 0.2 * k)).collect();
-    let tol = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().record().tolerance;
+    let tol = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().try_record().unwrap().tolerance;
     boxes.extend([(1.0, 50.0 * tol, 1.0), (0.1, 10.0 * tol, 0.1)]);
     for (w, d, h) in boxes {
         let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(w, d, h)).unwrap_or_else(|e| panic!("box {w} x {d} x {h}: {e}"));
-        assert_eq!(body.record().tolerance, tol, "the record tolerance is one absolute length");
+        assert_eq!(body.try_record().unwrap().tolerance, tol, "the record tolerance is one absolute length");
         let block = crate::ModelBody::new("Block".into(), body, 1);
         let a = 0.2 * d;
         for jog in [MIN_LENGTH, 3e-6, 0.5 * tol, tol * (1.0 - 1e-3), tol, tol * (1.0 + 1e-3), 3e-5, 1e-4, 2e-4, 1e-3] {
@@ -444,7 +445,7 @@ fn a_cutting_lines_steps_are_closed_by_the_exact_body_never_a_mesh() {
     // at every part size.
     for k in [1e-3, 1.0, 1e4] {
         let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(k, 0.5 * k, 0.2 * k)).unwrap();
-        let tol = block.record().tolerance;
+        let tol = block.try_record().unwrap().tolerance;
         let block = crate::ModelBody::new("Block".into(), block, 1);
         assert_eq!(block.section_closing().unwrap(), tol, "box {k}");
     }
@@ -455,7 +456,7 @@ fn a_cutting_lines_steps_are_closed_by_the_exact_body_never_a_mesh() {
 #[test]
 fn a_closed_step_is_said_with_its_length_and_the_tolerance() {
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 5.0, 2.0)).unwrap();
-    let tol = block.record().tolerance;
+    let tol = block.try_record().unwrap().tolerance;
     let block = crate::ModelBody::new("Block".into(), block, 1);
     let stepped = |jog: f64| line(SectionKind::Offset, &[(-1.0, 1.0), (5.0, 1.0), (5.0, 1.0 + jog), (11.0, 1.0 + jog)], ArrowSide::Right).unwrap();
     let note = block.section_note(&stepped(1e-5)).unwrap().unwrap();
@@ -481,7 +482,7 @@ fn a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words() {
     // (size, leg, may the kernel's limit refuse it)
     for (size, leg, refusal_allowed) in [(1e4, 0.0, true), (1e3, 0.0, false), (1e4, 1e3, false)] {
         let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(size, size, size)).unwrap();
-        let tol = body.record().tolerance;
+        let tol = body.try_record().unwrap().tolerance;
         assert!(step > tol && step <= 10.0 * tol, "{tol}");
         assert_eq!(refusal_allowed, size >= 1e4 && leg == 0.0, "a refusal is for a 1e4 mm part with a leg on y = 0 only");
         let block = crate::ModelBody::new("Block".into(), body, 1);
@@ -519,7 +520,7 @@ fn a_step_the_kernel_cannot_cut_on_a_large_part_is_refused_in_words() {
 fn a_staircase_of_short_steps_says_the_step_it_adds_up_to() {
     let parent = NamedView::Top.basis();
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 0.5, 0.2)).unwrap();
-    let tol = body.record().tolerance;
+    let tol = body.try_record().unwrap().tolerance;
     assert!((18e-6..27e-6).contains(&tol), "9e-6 and 18e-6 close, 27e-6 stays: {tol:e}");
     let block = crate::ModelBody::new("Block".into(), body, 1);
     let a = 0.1;

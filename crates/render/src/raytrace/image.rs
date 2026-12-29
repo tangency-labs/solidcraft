@@ -11,9 +11,9 @@ use super::reflection;
 use super::{BuildLimits, Bvh, BvhBuilder, Ray, TraceError, Triangle, WorkBudget};
 use crate::ProductScene;
 use crate::job::{self, Admission, CancelToken, ErrorCode, ImageRequest, JobError, Phase, Progress, RaytraceOptions, TaskPoll};
+use cad_values::Vec3;
 use solidcraft_color::srgb::encode8;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
 
 #[cfg(test)]
@@ -113,7 +113,7 @@ pub(crate) fn certification_bytes(scene: &ProductScene, options: &RaytraceOption
     let bytes = if options.path.is_some() {
         super::glass_mesh::Task::required_bytes(scene, options)?
     } else {
-        super::legacy_certificates::Task::required_bytes(scene, options).map_err(error)?
+        super::legacy_certificates::Task::required_bytes(scene, options)?
     };
     bytes.checked_add(std::mem::size_of::<CertifiedOptics>() as u64).ok_or_else(|| error(TraceError::MemoryLimit))
 }
@@ -154,10 +154,10 @@ pub(crate) fn certify_for_request(
         general.push(task);
         return Ok(Some(CertifiedOptics { legacy: None, general, work_used: work.used() }));
     }
-    let mut task = super::legacy_certificates::Task::new(scene, request, options).map_err(error)?;
+    let mut task = super::legacy_certificates::Task::new(scene, request, options)?;
     let mut work = WorkBudget::new(options.budget.limits().max_work_units).map_err(error)?;
     while !task.ready() {
-        task.step(scene, options, &mut work, cancel).map_err(legacy_error)?;
+        task.step(scene, options, &mut work, cancel).map_err(|e| super::legacy_certificates::naming(legacy_error(e), task.checking(options)))?;
     }
     // The ordinary image continuation charges the same final proof store.
     work.tick(cancel).map_err(error)?;
@@ -483,6 +483,7 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
         return Err(error(TraceError::MemoryLimit));
     }
     a.cpu_workers = Some(workers);
+    a.estimated_work_units = Some(options.budget.estimate_work(width, height, a.triangles, options, 0)?.estimated_work_units);
     Ok(a)
 }
 
@@ -839,7 +840,7 @@ impl ImageTask {
                     return Err(error(TraceError::MemoryLimit));
                 }
                 cancel.check()?;
-                preparation.push(super::legacy_certificates::Task::new(&scene, &request, &options).map_err(error)?);
+                preparation.push(super::legacy_certificates::Task::new(&scene, &request, &options)?);
                 [None; MAX_OVERRIDES]
             };
             optical.try_reserve_exact(1).map_err(|_| error(TraceError::AllocationFailed))?;
@@ -1411,7 +1412,8 @@ impl ImageTask {
                     optical.certificates = proof.into_legacy()?;
                     optical.preparation = Vec::new();
                 } else {
-                    task.step(&self.scene, &self.options, &mut self.work, &self.cancel).map_err(legacy_error)?;
+                    task.step(&self.scene, &self.options, &mut self.work, &self.cancel)
+                        .map_err(|e| super::legacy_certificates::naming(legacy_error(e), task.checking(&self.options)))?;
                 }
             } else if self.progressive.as_ref().is_some_and(|p| !p.film.ready()) {
                 self.progressive

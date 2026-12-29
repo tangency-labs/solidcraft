@@ -1506,7 +1506,6 @@ fn moved_cone_rows_are_proven() {
         let Some(cases) = wanted.get(unit.id()) else {
             continue;
         };
-        let gold = golden::read(&golden::default_dir(), unit.id()).unwrap();
         for case in unit.cases(&ctx).unwrap() {
             let Some(row) = cases.get(&case.name) else {
                 continue;
@@ -1514,19 +1513,11 @@ fn moved_cone_rows_are_proven() {
             seen.insert((unit.id().to_owned(), case.name.clone()));
             let new = unit.run_rust(&case).unwrap();
             let floors = unit.abs_floors();
-            let enc = golden::encode(&case.name, &new);
             let d =
                 golden_format1::diff(&row.new, &golden_format1::encode(&case.name, &new), floors);
             assert!(
                 d.is_none(),
                 "{} {}: re-run is not the inventory's new line: {d:?}",
-                unit.id(),
-                case.name
-            );
-            let g = gold.get(&case.name).expect("a golden line");
-            assert!(
-                golden::diff(g, &enc, floors).is_none(),
-                "{} {}: not the golden line",
                 unit.id(),
                 case.name
             );
@@ -3884,11 +3875,7 @@ fn cert_p2_row(inputs: &Value, vals: &Values) -> Verdict {
                 within("the edit's size against the rebuild's tolerance", d, z)?;
                 let dist = moved_net_distance(&a, &b, d);
                 within("the kept net's distance from the rebuilt cone", dist, z)?;
-                let pc = s
-                    .polar_curve
-                    .as_ref()
-                    .map(CurveData::points)
-                    .unwrap_or_default();
+                let pc = s.polar_curve.as_ref().map_or_default(CurveData::points);
                 let Some(cd) = circle_distance(&pc, &b) else {
                     return fail("the polar curve is no 9-point rational circle");
                 };

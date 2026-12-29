@@ -2,7 +2,7 @@
 //! from `context_menu`, the history strip and browser of a sample design, the continuity rows
 //! of its surface dialogs) and the boards that need a running app. The kit's own gallery,
 //! drawn from plain data, is `ui_kit::gallery`; these are checked with its `check_elements`.
-use crate::dialogs_surface::{continuity_row, continuity_row_explained, continuity_tip};
+use crate::dialogs_surface::{continuity_row, continuity_row_noted, levels};
 use crate::ui_kit::element;
 use crate::ui_kit::gallery::{ELEMENTS, Element, Sample, check_elements, example};
 use crate::ui_kit::*;
@@ -13,7 +13,7 @@ use solidcraft_theme::Tokens;
 const APP_ELEMENTS: &[Element] = &[
     element!("navigation_mapping", |ui, _| {
         let app = crate::test_support::sample_app();
-        let rows = crate::prefs::navigation::mapping_rows(&app);
+        let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
         settings_mouse_mapping(ui, &rows, |_| {});
     }),
     element!("history_icons", |ui, _| history_example(ui, false)),
@@ -34,10 +34,9 @@ const APP_ELEMENTS: &[Element] = &[
         let mut order = Continuity::G1;
         continuity_row(ui, "Gallery", "gallery_continuity", &mut order, &[Continuity::G0, Continuity::G1, Continuity::G2]);
     }),
-    element!("continuity_row_explained", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
+    element!("continuity_row_noted", "dialog:row:Gallery", Some("dialog:Gallery"), |ui, _| {
         let mut order = Continuity::G2;
-        let allowed = [Continuity::G1, Continuity::G2];
-        continuity_row_explained(ui, "Gallery", "gallery_continuity", &mut order, &allowed, &continuity_tip(&allowed));
+        continuity_row_noted(ui, "Gallery", "gallery_continuity", &mut order, &[Continuity::G1, Continuity::G2], Some("Gallery note"));
     }),
     element!("preference_specimens", |ui, _| {
         crate::prefs::figures::scale_specimen(ui, 1.1);
@@ -57,7 +56,7 @@ const APP_ELEMENTS: &[Element] = &[
         });
     }),
     element!("continuity_tip", "dialog:row:Gallery", None, |ui, _| {
-        let tip = continuity_tip(&[Continuity::G0, Continuity::G1]);
+        let tip = crate::dialogs_surface::continuity_help(levels(&[Continuity::G0, Continuity::G1]), None);
         row(ui, "Gallery", |ui| ui.label(tip));
     }),
 ];
@@ -67,7 +66,7 @@ fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns(
     let fixture = APP_ELEMENTS.iter().find(|element| element.name == "navigation_mapping").unwrap();
     check_elements(std::slice::from_ref(fixture), crate::fonts::test_context);
     let app = crate::test_support::sample_app();
-    let rows = crate::prefs::navigation::mapping_rows(&app);
+    let rows = solidcraft_ui_kit::prefs_navigation_page::mapping_rows(&app.preferences.navigation);
     assert!(rows.len() >= 3);
     for index in 0..rows.len() {
         assert!(crate::scenario::rect_of(&format!("dialog:table:mouse_mapping:{index}")).is_some());
@@ -80,6 +79,7 @@ fn navigation_mapping_fixture_uses_the_real_default_rows_and_headerless_columns(
 
 #[test]
 fn app_elements_have_geometry_and_stay_in_their_allocation_in_both_themes() {
+    solidcraft_engine_app::install();
     check_elements(APP_ELEMENTS, crate::fonts::test_context);
 }
 
@@ -293,14 +293,14 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
             ("FormFeature", Some("form")),
             ("ExtrudeFeature", None),
         ] {
-            for (surface, side) in [("history_names", 15), ("history_icons", 19)] {
+            for (surface, side) in [("history_names", 18), ("history_icons", 19)] {
                 cases.push((surface, "extrude", kind, "MODEL", ramp, side));
             }
         }
         // Surface feature names without the Surface prefix use the same alias rule
         // as the browser's timeline::icon_of assignments.
-        cases.push(("history_names", "surface_extrude", "ExtrudeFeature", "MODEL", Some("surface"), 15));
-        cases.push(("history_names", "continuity", "MatchFeature", "MODEL", Some("surface"), 15));
+        cases.push(("history_names", "surface_extrude", "ExtrudeFeature", "MODEL", Some("surface"), 18));
+        cases.push(("history_names", "continuity", "MatchFeature", "MODEL", Some("surface"), 18));
         let mut dominant_accents: std::collections::HashMap<&str, std::collections::HashSet<egui::Color32>> = std::collections::HashMap::new();
         for (surface, icon, kind, tab, ramp, side) in cases {
             let ctx = crate::fonts::test_context();
@@ -332,6 +332,8 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                             name: "Extrude1",
                             icon_accent: crate::workspace::feature_icon_accent(kind, icon),
                             selected: false,
+                            editing: false,
+                            recent: false,
                             hovered: false,
                             dim: false,
                             suppressed: false,
@@ -363,11 +365,11 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                 .values()
                 .flatten()
                 .find_map(|delta| match &delta.image {
-                    egui::ImageData::Color(image) if image.size == [side, side] => Some(image),
+                    egui::ImageData::Color(image) if image.resolution() == [side, side] => Some(image),
                     _ => None,
                 })
                 .expect("the surface must upload its icon texture");
-            let colours: std::collections::HashSet<_> = image.pixels.iter().filter(|pixel| pixel.a() == 255).copied().collect();
+            let colours: std::collections::HashSet<_> = image.pixels().iter().filter(|pixel| pixel.a() == 255).copied().collect();
             assert!(colours.len() >= 2, "{surface}/{icon}/{kind}/{tab}, dark={dark}: opaque artwork is a silhouette");
             let resolved = crate::icon_svg::resolve(icon);
             assert!(!resolved.placeholder, "{icon} needs a master");
@@ -381,7 +383,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
             .unwrap();
             if icon == "delete" {
                 assert!(colours.len() >= 3, "{surface}, dark={dark}: preserve the lid, faces and outline colours");
-                let dominant = colours.iter().max_by_key(|colour| image.pixels.iter().filter(|pixel| *pixel == *colour).count()).unwrap();
+                let dominant = colours.iter().max_by_key(|colour| image.pixels().iter().filter(|pixel| *pixel == *colour).count()).unwrap();
                 assert!(
                     dominant.r() > dominant.g() && dominant.r() > dominant.b(),
                     "{surface}, dark={dark}: dominant bin colour must be red, got {dominant:?}"
@@ -396,7 +398,7 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
                 let dominant = ["active-1", "active-2", "active-3"]
                     .map(|role| {
                         let colour = crate::icon_svg::role_colour(role, look);
-                        (image.pixels.iter().filter(|pixel| **pixel == colour).count(), colour)
+                        (image.pixels().iter().filter(|pixel| **pixel == colour).count(), colour)
                     })
                     .into_iter()
                     .max_by_key(|(count, _)| *count)
