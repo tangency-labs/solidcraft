@@ -695,8 +695,8 @@ impl Sketch {
             return Ok(false);
         };
         let Some(spans) = boundary.build(record.distance)? else {
-            // The ordinary offset places an uncertified boundary's curves too, one for each source,
-            // so it needs every one of them: it cannot bring back a retired arc.
+            // The ordinary offset places an uncertified boundary's curves too, one for each source.
+            // It would leave a retired arc out even where that has room again.
             let ordinary = record.topology.as_ref().is_none_or(|t| t.roles.iter().all(|r| !r.retired));
             return if ordinary { Ok(false) } else { Err(invalid("topology-aware offset source is no longer convex G1")) };
         };

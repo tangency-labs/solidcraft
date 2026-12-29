@@ -120,7 +120,7 @@ fn convex_offset_follows_an_outline_that_got_a_corner() {
         let slides = |sk: &Sketch| sk.offset_sliding_ends(0).iter().any(|e| sk.points[e.from].id == "source-p2");
         assert_eq!(slides(&sk), curves == 8, "every joint is smooth while the arc between has a copy");
         lean(&mut sk, radius, angle);
-        assert!(!sk.convex_offset_supported(&sources).unwrap());
+        assert_eq!(sk.convex_offset_fit(&sources, 1.4).unwrap(), ConvexOffsetFit::Unsuitable);
         sk.refresh_offsets().unwrap();
         sk.validate_offset_topologies().unwrap();
         // a feature made of the offset finds it, by the same curves
@@ -343,7 +343,15 @@ fn convex_outline_bulging_at_a_corner_takes_the_ordinary_offset() {
                 None => sk.add_line_pts(nodes[i], nodes[j], Some(id)).unwrap(),
             };
         }
-        sk.offsets.push(OffsetChain { sources, outputs: outputs.clone(), distance: -out, closed: true, free_ends: false, topology: None });
+        sk.offsets.push(OffsetChain {
+            sources,
+            outputs: outputs.clone(),
+            distance: -out,
+            closed: true,
+            free_ends: false,
+            topology: None,
+            left_out: Vec::new(),
+        });
         sk.refresh_offsets().unwrap_or_else(|error| panic!("{out} mm out: {error}"));
         assert!(sk.offsets[0].topology.is_none());
         let (expected, tolerance) = moved_out(out, e);
