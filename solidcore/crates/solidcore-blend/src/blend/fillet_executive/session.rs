@@ -320,6 +320,15 @@ const OP: &str = "blend::fillet_executive::session";
 /// edge's continuation (`edge_refusals`) take it.
 pub const BAND_CHAIN_TANGENCY: f64 = 10.0 * (crate::math::PI / 180.0);
 
+/// Whether a blend of `edges` edges is a lone round, which keeps the far edge of a face it is
+/// bigger than where it is asked to ([`FilletSession::set_keep_edges`]). The rounds of several
+/// edges all roll past it, those that meet no other too: a session decides it for all of its
+/// edges together.
+#[must_use]
+pub const fn is_lone_round(edges: usize) -> bool {
+    edges == 1
+}
+
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
 }

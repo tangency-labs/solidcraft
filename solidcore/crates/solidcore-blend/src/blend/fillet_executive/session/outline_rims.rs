@@ -9,7 +9,7 @@
 //!
 //! Deviations: none of upstream's; there is no recursion.
 
-use super::{FilletObject, FilletSession, SolverObject};
+use super::{is_lone_round, FilletObject, FilletSession, SolverObject};
 use crate::blend::fillet_custom_solver::OffsetSurface;
 use crate::blend::fillet_outline::{outline_supports, RoundEnd};
 use crate::blend::fillet_solver::p1::{
@@ -38,7 +38,7 @@ impl FilletSession<'_> {
     pub(super) fn end_round_on_outline(&mut self, k: &Kernel) -> Result<()> {
         let lone = self.executive.keep_edges
             && k.fixes.fillet_exact_round_classes
-            && self.executive.solvers.len() == 1;
+            && is_lone_round(self.executive.solvers.len());
         if !lone {
             return Ok(());
         }

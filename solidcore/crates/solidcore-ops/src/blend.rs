@@ -81,7 +81,8 @@ use solidcore::blend::fillet_executive::p3::{
 };
 pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    is_lone_round, not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession,
+    BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -7770,7 +7771,7 @@ fn blend_routes(
             let refused_for = |reason: RoomReason| matches!(&refused, Error::TooLarge { why: Some(why), .. } if *why == reason);
             let alone = refused_for(RoomReason::RailLeavesFace);
             let mut turn_options = options;
-            // the turns roll past edges the caller asked to keep
+            // the turns roll past edges the caller asked to keep, a lone round's too
             let onto_earlier = if alone && options.edge_overflow.keeps_edges() {
                 OntoEarlier::Barred
             } else {
@@ -8243,7 +8244,8 @@ enum Side {
 /// A tangent chain or a shared vertex must never be split between those turns. `None`, `body`
 /// untouched, where the picks are all of one side, a turn is refused, or the turns leave some
 /// of a picked edge sharp ([`left_sharp`]). `alone`: each turn builds as a round asked alone does
-/// ([`Turned::alone`]). `onto_earlier`: whether the second turn may roll onto what the first made.
+/// ([`Turned::alone`]). `onto_earlier`: whether the second turn may roll onto a lone round of the
+/// first.
 fn sides_in_turns(
     body: &Body,
     asked: Asked<'_>,
@@ -9358,22 +9360,45 @@ enum LaterContact {
     KeepApart,
 }
 
-/// Whether a later turn in [`in_turns`] may roll a round over a sharp edge onto a face an earlier
-/// turn made (tangency-labs/solidcraft#43194).
+/// Whether a later turn in [`in_turns`] may roll a round over a sharp edge onto the lone round an
+/// earlier turn made (tangency-labs/solidcraft#43194).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OntoEarlier {
     /// It may.
     Allowed,
     /// It is refused: for turns whose rounds roll past the edges they overflow though the caller
-    /// asked to keep those edges.
+    /// asked to keep those edges. Only a lone round keeps them ([`rounds_alone`]). An earlier turn
+    /// of several edges rolls past them in any blend, whether its edges meet (the outer top edges
+    /// of an L-shaped rib) or not (the top edges of two ribs), so a later turn may roll onto its
+    /// rounds.
     ///
-    /// A low rib's top edge and its foot on the other side, the radius larger than the rib is
-    /// wide: the top edge's round rolls past the rib's far top edge and leaves the wall under it
+    /// A straight low rib's top edge and its foot on the other side, the radius larger than the rib
+    /// is wide: the top edge's round rolls past the rib's far top edge and leaves the wall under it
     /// lower, and the foot's round rolls onto the edge between them. The rib comes out lower than
     /// with the edge kept. The trim refused every such roll until #40901; the caller then kept the
     /// edge, one round after the other. A turn that ends on an earlier round without such a roll
     /// is built as before.
     Barred,
+}
+
+/// Whether the round of the edges at `at` in `body`'s edge list, at `sizes`, is a lone round
+/// ([`is_lone_round`]): one edge, or the pieces of one that a line across its faces cut (#39728).
+///
+/// # Errors
+/// The kernel's, copying the body and taking the splits out.
+fn rounds_alone(body: &Body, at: &[usize], sizes: &[f64]) -> Result<bool> {
+    if is_lone_round(at.len()) {
+        return Ok(true);
+    }
+    read_body("blend_rounds_alone", body, |k, b| {
+        let native = b.edge_list();
+        let picked: Option<Vec<EdgeId>> = at.iter().map(|&i| native.get(i).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(false);
+        };
+        Ok(without_splits_with_ends(k, b, &picked, sizes)?
+            .is_some_and(|d| is_lone_round(d.picks.len())))
+    })
 }
 
 /// The attribute id of the faces [`in_turns`] made that no later turn may roll onto over a sharp
@@ -9422,8 +9447,8 @@ struct Turned<'a> {
     /// Whether a later turn's non-planar round faces must stay apart from earlier turns'
     /// non-planar round faces ([`LaterContact`]).
     later_contact: LaterContact,
-    /// Whether a later turn's round may roll over a sharp edge onto a face an earlier turn made
-    /// ([`OntoEarlier`]).
+    /// Whether a later turn's round may roll over a sharp edge onto the lone round an earlier turn
+    /// made ([`OntoEarlier`]).
     onto_earlier: OntoEarlier,
 }
 
@@ -9722,6 +9747,8 @@ fn in_turns_noting(
         let Some((at, sizes, turns_for_at, along)) = found else {
             return Ok(None);
         };
+        // read before the turn takes its edges
+        let bar_onto = onto_earlier == OntoEarlier::Barred && rounds_alone(&out, &at, &sizes)?;
         // past a strip's blends, an edge they cut back ends in the crease with them: its blend is
         // kept only where it runs on there as its bar does, not where it stops at the edge's end
         let bars = match build {
@@ -9824,7 +9851,7 @@ fn in_turns_noting(
                         EntityRef::Face(f),
                         Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
                     )?;
-                    if onto_earlier == OntoEarlier::Barred {
+                    if bar_onto {
                         b.add_attribute(
                             EntityRef::Face(f),
                             Attribute::application(NOT_ROLLED_ONTO_ID, Behavior::Copy, TurnMade),
@@ -10774,7 +10801,9 @@ fn blend_on_body_inner(
     // the pieces of one edge that a line across its faces cut are a lone round, which keeps the
     // edges past a face it is bigger than as on that edge whole (#39728)
     if split_joined
-        && through.as_ref().is_some_and(|d| d.picks.len() == 1)
+        && through
+            .as_ref()
+            .is_some_and(|d| is_lone_round(d.picks.len()))
         && options.edge_overflow.keeps_edges()
         && !trim.keep_edges.replace(true)
     {
