@@ -6239,6 +6239,20 @@ mod tests {
         assert_eq!(h.app.forms_prototype.elements, BTreeSet::from([Element::Face(0)]));
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), source);
 
+        // Nor do the insert tool's own keys reach it while the dialog has them.
+        tools::toggle_insert(&mut h.app, true);
+        h.frames(2);
+        assert!(tools::active(&h.app));
+        h.app.start("inspect.section");
+        h.frames(3);
+        assert!(section(&h.app));
+        h.frame_with(crate::test_support::key(egui::Key::Escape));
+        h.frames(2);
+        assert!(h.app.dialog.is_none() && tools::active(&h.app), "Escape closes the dialog alone, not the tool under it");
+        h.frame_with(crate::test_support::key(egui::Key::Escape));
+        h.frames(2);
+        assert!(!tools::active(&h.app));
+
         // Off its middle, clear of the points a click takes first, the design's face gives the plane.
         h.app.start("inspect.section");
         h.frames(3);
@@ -6249,18 +6263,6 @@ mod tests {
         h.frames(2);
         assert!(h.app.dialog.is_none() && open(&h.app));
         assert_eq!(h.app.session.section.len(), 1);
-        // Nor do the insert tool's own keys reach it while the dialog has them.
-        tools::toggle_insert(&mut h.app, true);
-        h.frames(2);
-        assert!(tools::active(&h.app));
-        h.app.start("inspect.section");
-        h.frames(3);
-        h.frame_with(crate::test_support::key(egui::Key::Escape));
-        h.frames(2);
-        assert!(h.app.dialog.is_none() && tools::active(&h.app), "Escape closes the dialog alone, not the tool under it");
-        h.frame_with(crate::test_support::key(egui::Key::Escape));
-        h.frames(2);
-        assert!(!tools::active(&h.app));
         // A tool that changes the design still waits, and the Form finishes with the section on show.
         h.app.start("solid.extrude");
         assert!(h.app.dialog.is_none());
