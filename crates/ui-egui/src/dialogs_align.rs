@@ -223,7 +223,7 @@ fn faces_a_way(p: &Value, key: &str) -> bool {
 }
 
 /// The Bodies or Components input's tooltip: what moves when it is left empty. While Bodies `follows` the
-/// From pick, that is the component the pick is in, when it is in one that can move.
+/// From pick, that is the component the pick is in or the body it is on (`dialogs::align_auto`).
 pub(crate) fn objects_tip(components: bool, follows: bool) -> &'static str {
     match (components, follows) {
         (true, _) => "dialog.align_components_tip",

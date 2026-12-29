@@ -2126,6 +2126,8 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
             align_object_type_row(d, host);
             picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
         }
+        // Ticked with the picks made: what moves follows here too.
+        d.follow_align_values(&app.session);
         return false;
     }
     let blocked = crate::dialogs::align_facts(app, d).0;
