@@ -252,9 +252,25 @@ fn a_pick_read_at_a_checkpoint_is_answered_from_a_copy_as_on_the_window() {
     h.app.home.open = false;
     h.app.apply_off_thread = Some(Duration::ZERO);
     h.app.preferences.agent_off_thread = false;
-    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
-    h.app.run("solid.fillet", json!({"edges": [[0, 0, 5]], "radius": 2, "name": "Round"})).unwrap();
+    for (id, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+        ("sketch.line", json!({"points": [[0, 0], [100, 0], [100, 40], [60, 40], [60, 70], [0, 70]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Outline", "distance": 15, "operation": "new_body"})),
+        ("solid.fillet", json!({"edges": [[100, 40, 7]], "radius": 5, "name": "Round"})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
     let checkpoint = h.app.session.checkpoint();
+    // The step whose corner was rounded goes, so the fillet fails.
+    for (id, params) in [
+        ("sketch.edit", json!({"sketch": "Outline"})),
+        ("sketch.delete", json!({"entities": ["l2", "l3", "l4", "l5"]})),
+        ("sketch.line", json!({"points": ["l1.end", [100, 70], "l6.start"]})),
+        ("sketch.finish", json!({})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
     let id = "timeline.inspect_pick";
     let params = json!({"feature": "Round", "index": 0, "checkpoint": checkpoint});
     let here = h.app.run(id, params.clone()).unwrap();
