@@ -2684,7 +2684,7 @@ fn an_edited_jog_from_points_follows_a_sketch_line_picked_instead() {
 #[test]
 fn a_jogs_offset_is_pulled_at_an_arrow_that_ends_on_the_jogged_face() {
     let mut h = crate::scenario::Harness::new();
-    h.app = plate(crate::ui_kit::LayoutMode::Floating);
+    *h.app = plate(crate::ui_kit::LayoutMode::Floating);
     h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
     let t = h.app.session.model.state().surface_sheets[0].thickness;
     h.app.run("sketch.create", json!({"plane": "XY", "offset": t, "name": "JogLine"})).unwrap();
@@ -2752,7 +2752,7 @@ fn a_jogs_offset_is_pulled_at_an_arrow_that_ends_on_the_jogged_face() {
 #[test]
 fn a_contour_flanges_distance_is_pulled_at_an_arrow_along_its_width() {
     let mut h = crate::scenario::Harness::new();
-    h.app = plate(crate::ui_kit::LayoutMode::Floating);
+    *h.app = plate(crate::ui_kit::LayoutMode::Floating);
     h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]}, "name": "Contour"})).unwrap();
     h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, -30]], "ids": ["l1", "l2"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
@@ -3723,7 +3723,7 @@ fn a_flange_from_a_profile_sketch_offers_edit_profile_sketch_in_its_menus() {
 fn a_new_flange_window_starts_with_the_last_profile_sketch_choice_across_sessions() {
     let session = || {
         let mut h = crate::scenario::Harness::new();
-        *h.app = plate(crate::ui_kit::LayoutMode::Floating);
+        **h.app = plate(crate::ui_kit::LayoutMode::Floating);
         h.app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
         h
     };
