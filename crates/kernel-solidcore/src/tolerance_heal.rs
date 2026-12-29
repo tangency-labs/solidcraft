@@ -1000,8 +1000,10 @@ mod tests {
     #[test]
     fn a_defect_of_the_cusp_heal_is_no_heal_that_could_not_run() {
         let failed = |defect| {
+            // (a refusal that carries the kernel's word on it, as `Error::Invariant` does, which only ops makes)
             let class = solidcore_ops::ErrorKind::PortInvariant;
-            cusp_heal_failed(solidcore_ops::Error::Invariant { class, defect, operation: "heal", reason: "a trim lost its edge" })
+            let why = solidcore_ops::OffsetRefusal::Phrase { class, defect, phrase: "a trim lost its edge".into() };
+            cusp_heal_failed(solidcore_ops::Error::OffsetRefused { face: None, why })
         };
         assert!(matches!(failed(true), KernelError::Internal(why) if why.contains("a trim lost its edge")));
         assert!(matches!(failed(false), KernelError::Heal(HealFailure::CouldNotRun(_))));
