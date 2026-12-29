@@ -2389,6 +2389,48 @@ fn a_post_s_foot_blend_past_a_corner_leaves_a_slot_in_the_post_open() {
     }
 }
 
+/// #43894: the run-out of a foot takes arcs of one circle only, however long the plate is. The
+/// foot of a post of radius 10 on one side and `left` on the other, parted by the hole and by a slot
+/// through post and plate, on a plate 100 m long.
+#[test]
+fn a_long_plate_makes_no_one_circle_of_two_feet_of_other_radii() {
+    use solidcore::blend::foot_run_out::plan;
+    use solidcore::blend::run_out::RunOutKind;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let join = |a, b, op| boolean(a, b, op).unwrap().unwrap();
+    let post = |r: f64, x: f64| {
+        let whole = make_cylinder([0.0, 0.0, 5.0], r, 4.0).unwrap();
+        let side = make_box([x, -20.0, 5.0], [20.0, 40.0, 4.0]).unwrap();
+        join(whole, side, BooleanOp::Intersect)
+    };
+    for (left, one_circle) in [(10.0, true), (9.995, false)] {
+        let plate = make_box([-50_000.0, -25.0, 0.0], [100_000.0, 55.0, 5.0]).unwrap();
+        let mut b = join(plate, post(10.0, 0.0), BooleanOp::Union);
+        b = join(b, post(left, -20.0), BooleanOp::Union);
+        let hole = make_cylinder([0.0, 15.0, -1.0], 7.0, 14.0).unwrap();
+        b = join(b, hole, BooleanOp::Subtract);
+        let slot = make_box([-1.0, -13.0, -1.0], [2.0, 13.0, 14.0]).unwrap();
+        b = join(b, slot, BooleanOp::Subtract);
+        let mut foot = Vec::new();
+        for (r, side) in [(10.0, 1.0), (left, -1.0)] {
+            let at = r * 0.5_f64.sqrt();
+            let e = edge_at(&b, [side * at, -at, 5.0]);
+            foot.extend(tangent_chain(&b, None, &[e], &[], 0.03).unwrap().members);
+        }
+        let (k, mut brep) = kernel_copy(&b);
+        let picked: Vec<EdgeId> = foot.iter().map(|&i| brep.edge_list()[i]).collect();
+        for kind in [RunOutKind::Chamfer, RunOutKind::Round] {
+            let planned = plan(&k, &mut brep, &picked, kind, 1.0).unwrap();
+            assert_eq!(
+                planned.is_some(),
+                one_circle,
+                "{kind:?}, left radius {left}"
+            );
+        }
+    }
+}
+
 #[test]
 fn post_foot_blends_stop_at_two_independent_cutout_corners_in_one_call() {
     use solidcore_ops::PointClass;
