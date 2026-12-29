@@ -856,6 +856,27 @@ pub struct EditMenu {
     pub select_all: bool,
 }
 
+/// What the Edit actions would do to the widget with the keyboard in the window `ctx` draws; `None`
+/// while none has it.
+fn keyboard_menu(ctx: &egui::Context) -> Option<EditMenu> {
+    let id = ctx.memory(|m| m.focused())?;
+    Some(if let Some(state) = egui::text_edit::TextEditState::load(ctx, id) {
+        let selected = state.cursor.char_range().is_some_and(|r| !r.is_empty());
+        EditMenu { cut: selected, copy: selected, paste: false, paste_text: true, select_all: true }
+    } else if crate::ui_kit::grid_has_keyboard(ctx) {
+        EditMenu { cut: true, copy: true, paste: false, paste_text: true, select_all: true }
+    } else {
+        EditMenu::default()
+    })
+}
+
+/// What the Edit actions would do in a dialog's own window that has the keyboard, `ctx` drawing it: Cut,
+/// Copy and Paste are sent there ([`menu_edit`]). Select All is not, so its key is left to the field.
+pub(crate) fn window_menu(ctx: &egui::Context) -> EditMenu {
+    let menu = keyboard_menu(ctx).unwrap_or_else(|| EditMenu { copy: labels_selected(ctx), ..EditMenu::default() });
+    EditMenu { select_all: false, ..menu }
+}
+
 /// What Cut, Copy, Paste and Select All would act on now: the text field with the keyboard (its
 /// selection), a table with it (which takes them all), selected label text, or the design (as the
 /// global shortcuts handle them). Another widget with the keyboard (a button) takes none of them.
@@ -863,15 +884,8 @@ pub fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> EditMenu {
     if app.file_picker_busy() || app.file_load_holds() {
         return EditMenu::default();
     }
-    if let Some(id) = ctx.memory(|m| m.focused()) {
-        if let Some(state) = egui::text_edit::TextEditState::load(ctx, id) {
-            let selected = state.cursor.char_range().is_some_and(|r| !r.is_empty());
-            return EditMenu { cut: selected, copy: selected, paste: false, paste_text: true, select_all: true };
-        }
-        if crate::ui_kit::grid_has_keyboard(ctx) {
-            return EditMenu { cut: true, copy: true, paste: false, paste_text: true, select_all: true };
-        }
-        return EditMenu::default();
+    if let Some(menu) = crate::dialog_window::edit_menu(app).or_else(|| keyboard_menu(ctx)) {
+        return menu;
     }
     let design = crate::toolbar::design_clipboard(app);
     EditMenu {

@@ -5,9 +5,10 @@
 /// What waits for a window's next pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Waiting {
-    /// Typing: text, also from an input method, a paste, a cut, or a Backspace or Delete.
+    /// Typing: text, also from an input method or a screen reader, a paste, a cut, or a Backspace or
+    /// Delete.
     pub typing: bool,
-    /// A pointer button, pressed or released.
+    /// A pointer button, pressed or released, or a screen reader's click.
     pub click: bool,
     /// An Enter or an Escape: a dialog's OK or Cancel.
     pub answer: bool,
@@ -18,6 +19,8 @@ pub struct Waiting {
 impl Waiting {
     /// What waits in `events`.
     pub fn of(events: &[egui::Event]) -> Self {
+        use egui::accesskit::Action;
+        let asked = |e: &egui::Event, wanted: &[Action]| matches!(e, egui::Event::AccessKitActionRequest(r) if wanted.contains(&r.action));
         let typing = |e: &egui::Event| {
             matches!(
                 e,
@@ -26,13 +29,13 @@ impl Waiting {
                     | egui::Event::Paste(_)
                     | egui::Event::Cut
                     | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
-            )
+            ) || asked(e, &[Action::SetValue, Action::ReplaceSelectedText])
         };
         let answer = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Escape, pressed: true, .. });
         let key = |e: &egui::Event| matches!(e, egui::Event::Key { pressed: true, .. }) && !typing(e) && !answer(e);
         Self {
             typing: events.iter().any(typing),
-            click: events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. })),
+            click: events.iter().any(|e| matches!(e, egui::Event::PointerButton { .. }) || asked(e, &[Action::Click])),
             answer: events.iter().any(answer),
             key: events.iter().any(key),
         }
@@ -86,6 +89,13 @@ mod tests {
         assert_eq!(Waiting::of(std::slice::from_ref(&click)), clicked);
         assert_eq!(Waiting::of(&[click, text]), typed.or(clicked));
         assert_eq!(Waiting::of(&[egui::Event::Ime(egui::ImeEvent::Commit("日本".into()))]), typed, "an input method types too");
+        use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
+        for (action, waits) in
+            [(Action::SetValue, typed), (Action::ReplaceSelectedText, typed), (Action::Click, clicked), (Action::Focus, Waiting::default())]
+        {
+            let request = ActionRequest { action, target_tree: TreeId::ROOT, target_node: NodeId(1), data: None };
+            assert_eq!(Waiting::of(&[egui::Event::AccessKitActionRequest(request)]), waits, "a screen reader's {action:?}");
+        }
         for (key, answer) in [(egui::Key::Enter, true), (egui::Key::Escape, true), (egui::Key::F10, false), (egui::Key::S, false)] {
             let press = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
             assert_eq!(Waiting::of(&[press]), Waiting { answer, key: !answer, ..Default::default() }, "{key:?}");

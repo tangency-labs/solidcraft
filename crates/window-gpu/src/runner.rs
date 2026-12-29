@@ -1214,6 +1214,10 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
                     }
                     Ak::ActionRequested(request) => {
                         state.on_accesskit_action_request(request);
+                        if id != ViewportId::ROOT {
+                            let arrived = Waiting::of(&state.egui_input().events).or(Waiting::of(&viewport.held));
+                            waiting::set_waiting(state.egui_ctx(), id, arrived);
+                        }
                         viewport.ask_repaint(Instant::now());
                     }
                     Ak::AccessibilityDeactivated => state.egui_ctx().disable_accesskit(),

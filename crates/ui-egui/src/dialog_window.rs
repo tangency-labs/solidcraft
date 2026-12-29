@@ -67,6 +67,9 @@ pub(crate) struct DialogWindow {
     /// and was given the system's keyboard in the window it is drawn in. The dialogs of the other
     /// designs share this state, so only that one takes it back.
     pub(crate) prompt_focused: Option<u64>,
+    /// What the Edit menu's items would do in the window while it has the system's keyboard focus
+    /// ([`edit_menu`]): its fields are its own, and the main window's pass does not see them.
+    edit: Option<crate::edit_clipboard::EditMenu>,
 }
 
 /// How long the system may take to open the window before the dialog docks back.
@@ -168,7 +171,14 @@ pub(crate) fn end_showing(window: &mut DialogWindow) {
     window.focus_next = None;
     window.dock_later = false;
     window.click_held = false;
+    window.edit = None;
     clear_keys(window);
+}
+
+/// What the Edit menu's items would do in the dialog's own window, while that has the keyboard: they go
+/// to it then ([`crate::edit_clipboard::menu_edit`]).
+pub(crate) fn edit_menu(app: &SolveApp) -> Option<crate::edit_clipboard::EditMenu> {
+    app.dialog_window.edit.filter(|_| app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d)))
 }
 
 /// Whether a key pressed in the window still waits for the app.
@@ -301,7 +311,8 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
     // are dropped.
     let still = |app: &SolveApp| app.dialog.as_ref().is_some_and(|d| d.opened == opened && shows(&app.dialog_window, d));
     let mut ended = false;
-    for key in keys {
+    let mut keys = keys.into_iter();
+    while let Some(key) = keys.next() {
         // Save and Save As have fixed keys, before the keymap, as in the main window: saving must
         // not need a click there first (#34244 review). An editing embed's host saves by itself.
         // They are the design's, not the dialog's: they also run after a key that ended it, as
@@ -345,8 +356,17 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
         // beside the window. Like Save they also run after a key that ended the dialog, as the main
         // window's do after Dialog OK: a Save later in the queue must not keep the edit they take
         // back (#34244 review).
+        //
+        // A change asked for before it and still being worked out comes first, as for the docked card:
+        // undone at once, the step before that change would go and the change would start again on what
+        // is left. The key waits here with those after it, so none of them overtakes it.
         if back.is_some() {
-            drop(app.run(id, serde_json::json!({})));
+            if !ended && (app.deferred.is_some() || !app.deferred_queue.is_empty()) {
+                app.dialog_window.keys_out = std::iter::once(key).chain(keys).collect();
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            }
+            app.undo_or_redo(id);
             continue;
         }
         ended |= !still(app);
@@ -695,6 +715,7 @@ pub(crate) fn show<R: Default>(
         keys.clicked |= clicked;
         keys.typed |= typed;
         keys.active = ctx.input(|i| i.viewport().focused == Some(true));
+        window.edit = keys.active.then(|| crate::edit_clipboard::window_menu(&ctx));
         close |= closing;
         out
     });
@@ -1421,6 +1442,98 @@ mod tests {
         }
         assert_eq!(h.app.session.doc.features.len(), 1, "cancelled: no second box");
         assert_eq!(h.app.dialog_window.answer_later, None);
+    }
+
+    /// (#34244 review) Ctrl+Z and Dialog OK pressed in the window while a parameter's change is still
+    /// worked out: both wait for it, the Undo then takes that change back, and OK makes its box in the
+    /// design this leaves. Fails when the Undo runs at once: it took back the box made before the change,
+    /// and the change started again.
+    #[test]
+    fn an_undo_waits_for_the_change_that_is_worked_out() {
+        let mut h = box_dialog_out();
+        h.app.run("parameters.add", serde_json::json!({"name": "W", "expression": "40 mm"})).expect("a parameter");
+        let made = h.app.run("solid.box", serde_json::json!({"corner": [100, 0, 0], "length": "W", "width": 5, "height": 5}));
+        made.expect("a box as long as the parameter");
+        let width = |h: &crate::scenario::Harness| h.app.session.doc.params.iter().find(|p| p.name == "W").map(|p| p.expr.clone());
+        assert_eq!(width(&h).as_deref(), Some("40 mm"));
+        let undo_depth = h.app.session.undo.len();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.run_heavy("parameters.change", serde_json::json!({"name": "W", "expression": "50 mm"})).expect("it starts");
+        assert!(h.app.deferred.is_some(), "worked out beside the window");
+        let queue = [crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND), "F9".to_owned()];
+        h.app.dialog_window.keys_out.extend(queue.clone());
+        let ctx = h.ctx.clone();
+        run_keys_of_held(&mut h.app, &ctx);
+        assert_eq!((h.app.session.undo.len(), h.app.dialog_window.keys_out.as_slice()), (undo_depth, queue.as_slice()), "both keys wait");
+        assert!(h.app.dialog.as_ref().is_some_and(|d| !d.confirm), "OK is not asked for yet");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.dialog.is_some() || h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+            let refused = h.app.dialog.as_ref().and_then(|d| d.error.clone());
+            assert!(refused.is_none() && std::time::Instant::now() < deadline, "OK did not finish: {refused:?}");
+            h.frames(1);
+        }
+        assert_eq!(width(&h).as_deref(), Some("40 mm"), "the change is undone");
+        assert_eq!(h.app.session.doc.features.len(), 3, "both boxes stay, and the dialog's is made");
+    }
+
+    /// (#34244 review) The Edit menu offers Cut and Copy for text selected in the dialog's window, which
+    /// its items are sent to, and no Select All, which they cannot do there; without the system's
+    /// focus the main window's own are offered. Fails when the menu reads the main window alone: with
+    /// nothing selected in the design both were greyed, and the menu bar took the keys.
+    #[test]
+    fn the_edit_menu_reads_the_field_of_the_dialogs_window() {
+        let ctx = host();
+        let mut window = DialogWindow::default();
+        let mut text = "12 mm".to_owned();
+        let field = egui::Id::unique("a field of the window");
+        let mut edit = |active: bool, window: &mut DialogWindow| {
+            let info = egui::ViewportInfo { focused: Some(active), ..Default::default() };
+            let draw = |ctx: &egui::Context| {
+                egui::Area::new(egui::Id::unique("card")).show(ctx, |ui| ui.add(egui::TextEdit::singleline(&mut text).id(field)));
+                ((), None)
+            };
+            in_window_with(&ctx, (&[], info), |_| {}, &Chords::default(), window, draw);
+            window.edit
+        };
+        edit(true, &mut window);
+        assert_eq!(edit(true, &mut window), Some(crate::edit_clipboard::EditMenu::default()), "no field, nothing to act on");
+        focus_field(&mut window, field, 5);
+        edit(true, &mut window);
+        let menu = edit(true, &mut window).expect("the window has the keyboard");
+        assert_eq!((menu.cut, menu.copy, menu.paste_text, menu.select_all), (true, true, true, false));
+        assert_eq!(edit(false, &mut window), None, "the main window has it");
+
+        let mut h = box_dialog_out();
+        let offered = |h: &crate::scenario::Harness| crate::edit_clipboard::edit_menu(&h.app, &h.ctx);
+        h.app.dialog_window.edit = None;
+        assert!(!offered(&h).cut, "nothing is selected in the design");
+        h.app.dialog_window.edit = Some(menu);
+        assert_eq!(offered(&h), menu);
+        let docked = h.app.dialog.as_ref().map(|d| d.opened).expect("the dialog");
+        flip(&mut h.app.dialog_window, docked);
+        assert!(!offered(&h).cut, "a docked card's fields are the main window's");
+    }
+
+    /// (#34244 review) A field of the dialog's window asks for the names it completes from as one of the
+    /// main window does. Fails when the request is counted in the frames of the window it comes from:
+    /// a window opened later has drawn fewer, and the main window took the request for an old one.
+    #[test]
+    fn a_field_of_the_dialogs_window_gets_its_completions() {
+        let ctx = host();
+        for _ in 0..3 {
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        }
+        let asked = std::cell::Cell::new(None);
+        let draw = |ctx: &egui::Context| {
+            assert_ne!(ctx.cumulative_frame_nr(), ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT));
+            crate::params_dialog::request_completions(ctx);
+            asked.set(Some(crate::params_dialog::completions_requested(ctx)));
+            ((), None)
+        };
+        in_window(&ctx, &[], &Chords::default(), &mut DialogWindow::default(), draw);
+        assert_eq!(asked.get(), Some(true));
+        ctx.run_ui(egui::RawInput::default(), |ui| asked.set(Some(crate::params_dialog::completions_requested(ui.ctx())))).textures_delta.clear();
+        assert_eq!(asked.get(), Some(false), "for that frame alone");
     }
 
     /// (#34244 review) Dialog OK's key and Shift+Enter in one batch: the key only asks for OK, and the
