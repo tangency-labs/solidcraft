@@ -7260,6 +7260,16 @@ impl SolveApp {
             solidcraft_theme::apply(ctx);
             self.styled = true;
         }
+        // After the theme, whose visuals start from egui's smooth text. Letters without smoothing
+        // also start on whole pixels, or the same letter would look different from place to place.
+        let smooth = self.preferences.text_smoothing;
+        if ctx.global_style().visuals.text_options.glyph_smoothing != smooth {
+            ctx.global_style_mut(|style| {
+                style.visuals.text_options.glyph_smoothing = smooth;
+                style.visuals.text_options.subpixel_binning = smooth;
+            });
+            ctx.request_repaint();
+        }
     }
 
     /// The preferences that set how the window looks (zoom, theme, colour vision), for the

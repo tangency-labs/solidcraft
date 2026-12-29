@@ -55,6 +55,7 @@ Source: `Settings_Interface.dc.html` (section "Scale and text").
 | Live preview | A framed sample: "Distance" field ("OK"), a command row "Extrude 112.5 mm" with a 16 px icon | none (sample) | n/a | none | none | The preview rescales as the slider moves. Placeholder content. |
 | Font | Dropdown "IBM Plex Sans (built in)" (aria "Interface font"), "Choose font file..." button, "Reset" | `Prefs.ui_font` (path; empty = built-in) | empty | none | none | |
 | The quick brown fox . O12.50 mm . 45.0 deg . 0123456789 | Sample line | none | n/a | none | none | Placeholder sample text. |
+| Text edges | Segmented: Smooth / Sharp | `Prefs.text_smoothing` | `true` (Smooth) | "Smooth softens the edges of letters. Sharp draws every pixel of a letter whole or not at all, which can be easier to read on ordinary screens." | none | SolidCraft's own row, under the font (#2648). |
 
 ## Colour vision
 

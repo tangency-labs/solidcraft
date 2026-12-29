@@ -629,12 +629,14 @@ impl Visuals {
                 color_transfer_function,
                 font_hinting,
                 subpixel_binning,
+                glyph_smoothing,
             } = text_options;
 
             color_transfer_function_ui(ui, color_transfer_function);
 
             ui.checkbox(font_hinting, "Font hinting (sharper text)");
             ui.checkbox(subpixel_binning, "Sub-pixel binning (more even kerning)");
+            ui.checkbox(glyph_smoothing, "Smooth glyph edges");
         });
 
         ui.collapsing("Text cursor", |ui| {

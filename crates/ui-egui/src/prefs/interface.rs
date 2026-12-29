@@ -120,6 +120,24 @@ impl AppearanceHost for SolveApp {
     fn font_file_row(&mut self, ui: &mut egui::Ui) {
         font_file_buttons(self, ui);
     }
+    /// Whether the letters' edges are smoothed (#2648).
+    fn text_rows(&mut self, ui: &mut egui::Ui) {
+        let label = tr!("prefs.text_smoothing");
+        // Room for the label and its help icon in every language.
+        let t = Tokens::get();
+        let label_width = t.form_label_width.max(ui_kit::ContentWidth::label(ui, label) + t.space_24);
+        ui_kit::settings_form(ui, label_width, |ui| {
+            ui_kit::settings_row_help(ui, label, tr!("prefs.text_smoothing_help"), |ui| {
+                let labels = [tr!("prefs.text_smoothing_on"), tr!("prefs.text_smoothing_off")];
+                let mut selected = usize::from(!self.preferences.text_smoothing);
+                let shown = ui.scope(|ui| ui_kit::settings_segments(ui, label, &mut selected, &labels));
+                crate::scenario::publish_target("prefs:text_smoothing", shown.response.rect);
+                if shown.inner {
+                    self.preferences.text_smoothing = selected == 0;
+                }
+            });
+        });
+    }
     fn colour_vision_samples(&mut self, ui: &mut egui::Ui, mode: solidcraft_theme::ColorVision) {
         super::figures::status_palette_sample(ui, mode);
         // What the modes recolour, in the mode being chosen (#7152): the status chips above keep

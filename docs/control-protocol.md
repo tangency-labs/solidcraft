@@ -1642,6 +1642,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `timeline_2d_unsuppress_mode` (`restore_state` (default), `unsuppress_all`: unsuppressing a feature in the 2D Timeline keeps the dependents suppressed separately there in this session suppressed, or unsuppresses all dependents)
 - `timeline_origin_bodies` (default false: the History on the left or under the browser starts with the active component's Bodies folder and the Origin, the browser's rows with their eyes, folds and menus; the bottom History is unchanged)
 - `tint_shader` (string, default empty: none; `plugin-id/shader-id` colours the ribbon's icons, button blocks and panels with that installed plugin's tint, `shaders@0.2`)
+- `text_smoothing` (default true: the edges of the interface's letters are smoothed; false: every pixel of a letter is drawn whole or not at all, #2648; Preferences › Appearance › Scale & text)
 - `toast_place` (`corner` (default: notices and offers stack in one column in the view's bottom-right corner, each 360 points wide, buttons right-aligned with the main action right-most, #7893), `centre` (at the bottom centre above the view toolbar, each as wide as its text, as before))
 - `trackpad_pan` (default true: two-finger scroll pans, except Touchpad always zooms; pinch zooms)
 - `trackpad_zoom_modifier` (`off` default, `cmd`, `alt`, or `ctrl`: hold this key alone for vertical scroll to zoom)

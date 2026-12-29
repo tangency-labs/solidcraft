@@ -1,0 +1,50 @@
+{
+  "en": {
+    "prefs.text_smoothing": "Text edges",
+    "prefs.text_smoothing_help": "Smooth softens the edges of letters. Sharp draws every pixel of a letter whole or not at all, which can be easier to read on ordinary screens.",
+    "prefs.text_smoothing_off": "Sharp",
+    "prefs.text_smoothing_on": "Smooth"
+  },
+  "ar": {
+    "prefs.text_smoothing": "حواف النص",
+    "prefs.text_smoothing_help": "الناعمة تخفف حواف الحروف. الحادة ترسم كل بكسل من الحرف كاملًا أو لا ترسمه، وقد يكون ذلك أسهل قراءة على الشاشات العادية.",
+    "prefs.text_smoothing_off": "حادة",
+    "prefs.text_smoothing_on": "ناعمة"
+  },
+  "de": {
+    "prefs.text_smoothing": "Textkanten",
+    "prefs.text_smoothing_help": "Geglättet zeichnet weiche Buchstabenkanten. Scharf zeichnet jedes Pixel eines Buchstabens ganz oder gar nicht, was auf gewöhnlichen Bildschirmen besser lesbar sein kann.",
+    "prefs.text_smoothing_off": "Scharf",
+    "prefs.text_smoothing_on": "Geglättet"
+  },
+  "he": {
+    "prefs.text_smoothing": "קצוות הטקסט",
+    "prefs.text_smoothing_help": "חלקים מרככים את קצוות האותיות. חדים מציירים כל פיקסל של אות במלואו או כלל לא, וזה עשוי להיות קריא יותר במסכים רגילים.",
+    "prefs.text_smoothing_off": "חדים",
+    "prefs.text_smoothing_on": "חלקים"
+  },
+  "ja": {
+    "prefs.text_smoothing": "文字の輪郭",
+    "prefs.text_smoothing_help": "「なめらか」は文字の縁をぼかします。「くっきり」は文字の各ピクセルを塗るか塗らないかのどちらかで描き、通常の画面で読みやすくなることがあります。",
+    "prefs.text_smoothing_off": "くっきり",
+    "prefs.text_smoothing_on": "なめらか"
+  },
+  "ko": {
+    "prefs.text_smoothing": "글자 가장자리",
+    "prefs.text_smoothing_help": "부드럽게는 글자의 가장자리를 다듬습니다. 선명하게는 글자의 각 픽셀을 완전히 그리거나 그리지 않아 일반 화면에서 더 읽기 쉬울 수 있습니다.",
+    "prefs.text_smoothing_off": "선명하게",
+    "prefs.text_smoothing_on": "부드럽게"
+  },
+  "vi": {
+    "prefs.text_smoothing": "Viền chữ",
+    "prefs.text_smoothing_help": "Mịn làm mềm viền chữ. Sắc nét vẽ trọn từng điểm ảnh của chữ hoặc không vẽ, có thể dễ đọc hơn trên màn hình thường.",
+    "prefs.text_smoothing_off": "Sắc nét",
+    "prefs.text_smoothing_on": "Mịn"
+  },
+  "zh": {
+    "prefs.text_smoothing": "文字边缘",
+    "prefs.text_smoothing_help": "平滑会柔化字母边缘。锐利则让字母的每个像素要么完整绘制、要么不绘制，在普通屏幕上可能更易阅读。",
+    "prefs.text_smoothing_off": "锐利",
+    "prefs.text_smoothing_on": "平滑"
+  }
+}

@@ -19,6 +19,9 @@ macro_rules! appearance_preferences {
             hover_edge_width: f32 = 2.0, PAGE_APPEARANCE, accept(HOVER_EDGE_WIDTH) => slider("prefs.hover_edge_width", HOVER_EDGE_WIDTH, 0.5, |v| format!("{v:.1} pt"), "prefs:hover_edge_width");
             /// The application bar's logo in the theme's accent instead of the theme's logo colours.
             logo_accent: bool = false, PAGE_APPEARANCE;
+            /// Whether the edges of the interface's letters are smoothed (#2648); off, every pixel of a
+            /// letter is drawn whole or not at all, which some find easier to read on ordinary screens.
+            text_smoothing: bool = true, PAGE_APPEARANCE;
             /// `dark`, `light` or `system` (follow the operating system), or a theme file's id: a
             /// built-in one (`gruvbox-dark`, …) or one of `custom_themes` (#2255).
             theme: String = "dark".into(), PAGE_APPEARANCE;

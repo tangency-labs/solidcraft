@@ -2091,6 +2091,41 @@ mod tests {
         );
     }
 
+    /// SolidCraft: `TextOptions::glyph_smoothing` off leaves no half-covered pixel in the atlas and
+    /// keeps the layout.
+    #[test]
+    #[cfg(feature = "default_fonts")]
+    fn glyphs_without_smoothing_have_hard_edges() {
+        let half_covered = |glyph_smoothing: bool| {
+            let options = TextOptions {
+                glyph_smoothing,
+                subpixel_binning: false,
+                ..Default::default()
+            };
+            let mut fonts = Fonts::new(options, FontDefinitions::default());
+            let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+                "Sketch 0123 oval".into(),
+                FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+            let image = fonts.image();
+            let mut half = 0;
+            for glyph in &galley.rows[0].glyphs {
+                let (min, max) = (glyph.uv_rect.min, glyph.uv_rect.max);
+                for y in min[1]..max[1] {
+                    for x in min[0]..max[0] {
+                        let alpha = image[(x as usize, y as usize)].a();
+                        half += usize::from(0 < alpha && alpha < 255);
+                    }
+                }
+            }
+            (half, galley.size())
+        };
+        let (smooth, size) = half_covered(true);
+        assert!(smooth > 0);
+        assert_eq!(half_covered(false), (0, size));
+    }
+
     #[test]
     fn color_raster_glyph_keeps_color_in_atlas() {
         let rasterizer = GlyphRasterizer::new("test", |_: &GlyphRasterizerRequest<'_>| {
