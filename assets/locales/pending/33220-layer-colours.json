@@ -1,6 +1,6 @@
 {
   "en": {
-    "ui.drawing_settings.colour_reset": "Use the default colour",
+    "ui.drawing_settings.colour_reset": "Use the default color",
     "ui.drawing_settings.layer_dimensions": "Dimensions",
     "ui.drawing_settings.layer_notes": "Notes and balloons",
     "ui.drawing_settings.layer_reference": "Reference parts",
@@ -10,8 +10,8 @@
     "ui.drawing_settings.layer_text": "Text",
     "ui.drawing_settings.layer_thread": "Thread lines",
     "ui.drawing_settings.layer_title_block": "Border and title block",
-    "ui.drawing_settings.layers": "Lines: colour and weight",
-    "ui.drawing_settings.line_colours_help": "A colour shows on the sheet at once, and in a PDF, SVG or PNG exported with its lines coloured by kind. A sheet in one ink, such as blueprint, keeps its ink. A template keeps the colours. The Dimensions weight also sets notes, balloons and their leaders."
+    "ui.drawing_settings.layers": "Lines: color and weight",
+    "ui.drawing_settings.line_colours_help": "A color shows on the sheet at once, and in a PDF, SVG or PNG exported with its lines colored by kind. A sheet in one ink, such as blueprint, keeps its ink. A template keeps the colors. The Dimensions weight also sets notes, balloons and their leaders."
   },
   "de": {
     "ui.drawing_settings.colour_reset": "Standardfarbe verwenden",

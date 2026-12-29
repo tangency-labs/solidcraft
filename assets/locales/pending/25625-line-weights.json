@@ -1,7 +1,7 @@
 {
   "en": {
     "cmd.drawing_sketch_line_weight": "Sketch Line Weight",
-    "ui.drawing_settings.layer_centre": "Centre lines",
+    "ui.drawing_settings.layer_centre": "Center lines",
     "ui.drawing_settings.layer_hatching": "Hatching",
     "ui.drawing_settings.layer_hidden": "Hidden edges",
     "ui.drawing_settings.layer_section_line": "Section lines",
