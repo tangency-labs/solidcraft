@@ -7260,7 +7260,8 @@ pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
     [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
 
 /// The extra of a Pattern on Path whose copies are spread evenly over the path
-/// (`solid.pattern.path`'s `even_spacing`): set when such a pattern is edited.
+/// (`solid.pattern.path`'s `even_spacing`): set by the window's Distance Type and when such a
+/// pattern is edited.
 const EVEN_SPACING: &str = "even_spacing";
 
 /// Whether a Pattern on Path dialog's `extra` keeps the pattern evenly spaced ([`EVEN_SPACING`]).
@@ -7359,9 +7360,13 @@ fn missing_pick(error: &str) -> bool {
 
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
 /// report (#10181): the command is not available here, the pick is in the sketch already, or
-/// Frame Member took back a pick that would make it fail.
+/// Frame Member took back a pick that would make it fail, or every body is hidden (#26199).
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || feature_pick_refusal(error)
+    already_linked(error)
+        || command_disabled(app, d, error)
+        || crate::dialogs_frame::refused_pick(error)
+        || feature_pick_refusal(error)
+        || crate::op_auto::no_shown_body(error)
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
@@ -7419,6 +7424,14 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         && d.previews()
         && let Err(error) = apply_commands(app, d)
         && error.starts_with("another feature is called")
+    {
+        d.refuse(app, error);
+    }
+    // A new Emboss or Deboss with every body hidden has nothing to change: OK is greyed out, so
+    // its reason is said here (#26199). A missing profile keeps its own way of showing.
+    if matches!(d.kind, Kind::Emboss { .. })
+        && let Err(error) = apply_commands(app, d)
+        && crate::op_auto::no_shown_body(&error)
     {
         d.refuse(app, error);
     }
@@ -9164,7 +9177,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // `file.export` writes every format, so the command's name does not say this is IGES.
     let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
-    let host = ToolHost::new(panel, header, actions, drag_key, moved, docked);
+    let host = ToolHost::new(panel, header, actions, drag_key, moved, docked).session("tool", d.opened);
     let window = host.panel.window(ctx);
     let mut painted = false;
     let mut resize = crate::card_resize::Resize::None;
@@ -9222,6 +9235,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 });
                 crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
             };
+            let before = crate::tool_form::adapter::pending(ctx, d.opened).then(|| crate::dialog_drag_undo::Values::of(&d));
             let (closed, action) = if weld {
                 let dialog = std::cell::RefCell::new(&mut d);
                 host.with_diagram(
@@ -9236,6 +9250,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             } else {
                 host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
             };
+            if let Some(before) = before {
+                let (phase, previewing) = crate::tool_form::adapter::edit_state(ctx, "tool");
+                d.drag_undo.intent(before, phase, previewing);
+            }
             // the pinned symbol's Reset position button (W17); a click on the drawing itself opens
             // the symbol editor through the panel
             if symbol_clicked {
@@ -9313,9 +9331,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::scenario::publish_rect("dialog:outer", r);
         crate::scenario::publish_target("dialog:card", r);
     }
-    // Endplate Connector's Edit Plate window, beside the dialog.
+    // Companion 2D canvas windows beside Weldments dialogs (Endplate Connector and Frame Member).
     let plate_window = |d: &Dialog| match &d.kind {
         Kind::EndPlate(k) => k.canvas.window_rect,
+        Kind::Frame(m) => m.picker.window_rect,
         _ => None,
     };
     let was = (placed_around, plate_window(&d));
@@ -9326,6 +9345,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             ok = true;
             apply_again = false;
         }
+    }
+    if let Kind::Frame(m) = &mut d.kind {
+        crate::frame_section_picker::show_window(app, ctx, m, &mut d.inputs);
     }
     // The OK and Cancel pair in the view's corner was placed this frame around where the dialog
     // and the window stood last frame: once they move, it takes its place on the next.
@@ -13335,8 +13357,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let mut p = json!({"count": count});
             put_path(app, sels(d, 1), &mut p)?;
             // A saved extent stays first-to-last distance when the quantity changes. An evenly
-            // spaced pattern sends neither: its `even_spacing` goes with the other extras.
-            if !even_path_spacing(&d.extra) {
+            // spaced pattern sends neither: its `even_spacing` goes with the other extras. It
+            // measures along the path, whatever the hidden choice for a typed length is.
+            if even_path_spacing(&d.extra) {
+                p["spacing_measured"] = json!("along_path");
+            } else {
                 p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
             }
             if *fraction {
@@ -14892,7 +14917,7 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::WholeBoundaries { .. } | ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
             solidcraft_engine::doc::profile_selection_indices_lenient(ss, sel).map(|(found, _)| found).unwrap_or_default()
         }
-        ProfileSel::Curves { loops, sides, holes } => loops
+        ProfileSel::Curves { loops, sides, holes, beside } => loops
             .iter()
             .enumerate()
             .flat_map(|(k, l)| {
@@ -14902,7 +14927,8 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
                 let holes = if holes.len() == loops.len() { holes.get(k).cloned().into_iter().collect() } else { Vec::new() };
                 // A loop no region has exactly any more shows what the feature builds from it (#29098),
                 // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
-                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides, holes }) {
+                let pick = ProfileSel::Curves { loops: vec![l.clone()], sides, holes, beside: beside.clone() };
+                match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &pick) {
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }
@@ -17404,7 +17430,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
                     if *even_spacing {
                         // Its step is worked out from the path at each rebuild: the edit keeps that.
+                        // It saves none, so Spacing starts at the dialog's own length.
                         d.extra.insert(EVEN_SPACING.into(), json!(true));
+                        if let Kind::PathPattern { spacing, .. } = &mut d.kind {
+                            *spacing = length_default(s, "20");
+                        }
                     } else if *extent {
                         d.extra.insert("distance".into(), json!(spacing));
                     }
