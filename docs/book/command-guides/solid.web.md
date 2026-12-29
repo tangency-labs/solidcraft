@@ -25,7 +25,7 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 
 Choose **Axis or edge** and select an axis, a straight edge or a sketch line. The wall follows that reference through edits. Choose **Vector** to enter unitless X, Y and Z components instead. Check the preview and use **Flip** to reverse the direction. Thickness is measured perpendicular to the wall. A fixed Depth measures travel along the chosen direction.
 
-Each straight line grows in the same direction. With **Depth** empty, each wall must reach a support across its full width. If a wall misses, Web identifies the line. Adjust the direction or remove that line from the selection.
+Each straight line grows in the same direction. In this build on the scx kernel, a wall along a custom direction needs a **Depth**: enter one long enough for every wall to run into the part. With Depth empty, the web is refused.
 
 With a fixed **Depth**, every wall travels the specified distance. A wall that misses the part can remain a separate piece of the same body. Check the preview for gaps and for walls that extend through the part.
 

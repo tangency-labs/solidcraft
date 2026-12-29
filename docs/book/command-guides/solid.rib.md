@@ -26,7 +26,9 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 
 Choose **Axis or edge** and select an axis, a straight edge or a sketch line. The wall follows that reference through edits. Choose **Vector** to enter unitless X, Y and Z components instead. Check the preview and use **Flip** to reverse the direction. Thickness is measured perpendicular to the wall. A fixed Depth measures travel along the chosen direction.
 
-Use one straight line. For example, draw a line along X at Z = 10 mm above a plate whose top is Z = 0. Enter X = 0, Y = 3 and Z = −4 and leave Depth empty. The wall starts at the drawn line and its centre reaches the plate 7.5 mm farther along Y. If any part of the wall misses the plate, adjust the direction or move the line.
+Use one straight line. For example, draw a line along X at Z = 10 mm above a plate whose top is Z = 0. Enter X = 0, Y = 3 and Z = −4. The wall starts at the drawn line, and its centre reaches the plate after 12.5 mm, 7.5 mm farther along Y. Enter a Depth a little longer than that, so the whole width of the wall runs into the plate.
+
+In this build on the scx kernel, a wall along a custom direction needs a Depth. With Depth empty, the rib is refused.
 
 #### Try it: put a gusset in an L-bracket
 
