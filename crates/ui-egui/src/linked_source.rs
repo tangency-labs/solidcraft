@@ -363,7 +363,9 @@ pub(crate) fn ask_for_boards(app: &mut SolveApp) -> Option<Vec<u64>> {
     if boards.is_empty() {
         return None;
     }
-    let rest = app.session.doc.links.keys().copied().filter(|c| boards.iter().all(|(b, _)| b != c)).collect();
+    // Naming a component that is gone would fail the whole run.
+    let there = |c: &u64| app.session.doc.components.iter().any(|x| x.id == *c);
+    let rest = app.session.doc.links.keys().copied().filter(|c| there(c) && boards.iter().all(|(b, _)| b != c)).collect();
     crate::link_folders_prompt::ask(app, boards);
     Some(rest)
 }

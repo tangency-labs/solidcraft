@@ -64,6 +64,29 @@ fn many_folders_scroll_and_keep_the_buttons_on_screen() {
     assert!(held(&h.app, 1) && held(&h.app, 2), "Not now holds the links back");
 }
 
+/// With a question about a network location waiting too, that one is shown first, and Esc answers
+/// only it: this one is shown next, and its own Esc is Not now.
+#[test]
+fn esc_on_the_network_question_leaves_this_one_waiting() {
+    use crate::network_prompt::{NetworkPrompt, Then};
+    let mut h = Harness::new();
+    let session = h.app.session.uid;
+    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["server".into()], then: Then::UpdateLinks(None), design: session });
+    h.app.link_folders_prompt.push(LinkFoldersPrompt { session, folders: vec!["/home/user/boards".into()], components: vec![7] });
+    h.frames(3);
+    assert!(h.widget("/home/user/boards").is_none(), "one question at a time");
+    let esc = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    h.frame_with(vec![esc(true)]);
+    h.frame_with(vec![esc(false)]);
+    assert!(h.app.network_prompt.is_none(), "Esc answers the network question");
+    assert_eq!(h.app.link_folders_prompt.len(), 1, "and not the one about folders");
+    h.frames(3);
+    assert!(h.widget("/home/user/boards").is_some(), "which is shown next");
+    h.frame_with(vec![esc(true)]);
+    h.frame_with(vec![esc(false)]);
+    assert!(h.app.link_folders_prompt.is_empty() && held(&h.app, 7), "its own Esc is Not now");
+}
+
 /// The question's sentence names no folders: they are in the list below it. No language may
 /// still show the placeholder the sentence once had.
 #[test]
