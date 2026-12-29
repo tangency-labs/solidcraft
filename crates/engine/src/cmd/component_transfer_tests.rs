@@ -1519,11 +1519,11 @@ fn move_features_keeps_a_mirror_joined_to_its_body_in_place() {
     assert_spans(&s, "Bar", [-20.0, 0.0, 0.0], [20.0, 10.0, 5.0], "after the move");
 }
 
-/// A mirror or pattern of a feature builds the feature again in its own component, so its copies
-/// would shift when only the feature moves into a turned component (#37336): the move is refused,
-/// naming what to move with it, and with that moved too every body stays in place.
+/// A mirror or pattern of a feature keeps its copies in place when only the feature, or only the
+/// copier, moves into a turned component (#42997), and when both do. The copies used to be made as
+/// if the feature's component stood unturned at the origin, and the move was refused (#37336).
 #[test]
-fn move_features_refuses_to_shift_the_copies_of_a_moved_feature() {
+fn move_features_keeps_the_copies_of_a_moved_feature_in_place() {
     let mirror = json!({"features": ["Box1"], "plane": {"origin": [-5, 0, 0], "normal": [1, 0, 0]}, "name": "P"});
     let pattern = json!({"features": ["Box1"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "P"});
     let cases = [
@@ -1531,19 +1531,58 @@ fn move_features_refuses_to_shift_the_copies_of_a_moved_feature() {
         ("solid.pattern.rectangular", pattern, [0.0, 30.0, 0.0], [20.0, 40.0, 5.0]),
     ];
     for (command, params, min, max) in cases {
-        let mut s = Session::default();
-        let dest = copied_bar_and_turned_component(&mut s, command, &params);
-        let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Bar").unwrap();
-        assert_spans(&s, &copy, min, max, command);
-        let (before, steps) = (s.doc.to_json(), s.undo.len());
-        for (moved, too) in [("Box1", "P"), ("P", "Box1")] {
-            let e = s.execute("component.move_features", &json!({"features": [moved], "component": dest})).unwrap_err().to_string();
-            assert!(e.contains(&format!("moving would shift the body {copy}, which P makes: move {too} too")), "{command}: {e}");
-            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command}");
+        for moves in [json!(["Box1"]), json!(["P"]), json!(["Box1", "P"])] {
+            let mut s = Session::default();
+            let dest = copied_bar_and_turned_component(&mut s, command, &params);
+            let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Bar").unwrap();
+            let what = format!("{command}, {moves}");
+            assert_spans(&s, &copy, min, max, &what);
+            run(&mut s, "component.move_features", json!({"features": moves, "component": dest}));
+            assert_spans(&s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], &what);
+            assert_spans(&s, &copy, min, max, &what);
         }
-        run(&mut s, "component.move_features", json!({"features": ["Box1", "P"], "component": dest}));
-        assert_spans(&s, "Bar", [0.0, 0.0, 0.0], [20.0, 10.0, 5.0], command);
-        assert_spans(&s, &copy, min, max, command);
+    }
+}
+
+/// `Bar` of the part Arm, turned a quarter turn, and `Foot` of the design itself, copied together
+/// as features (#42997): the copy of the bar is turned as the bar is, and follows the part.
+#[test]
+fn copies_of_features_of_two_parts_keep_each_parts_placement() {
+    let pattern = json!({"features": ["Box1", "Box2"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60, "name": "P"});
+    let swapped = json!({"features": ["Box2", "Box1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60, "name": "P"});
+    let mirror = json!({"features": ["Box1", "Box2"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}, "name": "P"});
+    // The copy's x span; after the part moves by 7 mm along X and 40 along Y; the foot's copy.
+    let cases = [
+        ("solid.pattern.rectangular", pattern, [50.0, 60.0], [57.0, 67.0], [60.0, 68.0]),
+        ("solid.pattern.rectangular", swapped, [50.0, 60.0], [57.0, 67.0], [60.0, 68.0]),
+        ("solid.mirror", mirror, [100.0, 110.0], [93.0, 103.0], [92.0, 100.0]),
+    ];
+    for (command, params, x, moved_x, foot) in cases {
+        let mut s = Session::default();
+        let arm = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 10, "height": 5, "body_name": "Bar"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Arm:1", "space": "world", "axis": [0, 0, 1], "angle": "90 deg", "origin": [0, 0, 0]}));
+        run(&mut s, "solid.box", json!({"corner": [0, -20, 0], "length": 8, "width": 8, "height": 4, "body_name": "Foot"}));
+        s.execute(command, &params).unwrap();
+        let maker = s.doc.features.iter().find(|f| f.name == "P").unwrap().id;
+        let copies = |s: &Session| {
+            let mut spans: Vec<[f64; 5]> = Vec::new();
+            for b in s.world_state().unwrap().bodies.iter().filter(|b| b.feature == maker) {
+                let at = b.body.exact_bounds().unwrap();
+                spans.push([at.min.x, at.max.x, at.min.y, at.max.y, at.max.z].map(|v| (v * 1e6).round() / 1e6));
+            }
+            spans.sort_by(|a, b| b[3].total_cmp(&a[3]));
+            spans
+        };
+        let foot = [foot[0], foot[1], -20.0, -12.0, 4.0];
+        assert_eq!(copies(&s), [[x[0], x[1], 0.0, 30.0, 5.0], foot], "{command}");
+        run(&mut s, "occurrence.move", json!({"occurrence": arm["occurrence"], "translate": [7, 40, 0]}));
+        let bar = [moved_x[0], moved_x[1], 40.0, 70.0, 5.0];
+        assert_eq!(copies(&s), [bar, foot], "{command}: the part moved");
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        assert_eq!(copies(&reopened), [bar, foot], "{command}: reopened");
     }
 }
 
