@@ -107,7 +107,7 @@ fn profile_refill_of_a_curve_loop_follows_its_closest_match() {
     // One of its sides is now a curve the sketch no longer has.
     loops[0][0] = "gone".into();
     let state = h.app.session.world_state().unwrap();
-    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() };
+    let selection = ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     assert_eq!(profile_indices(state.sketch(sketch).unwrap(), &selection), vec![0]);
 }
 
@@ -123,7 +123,7 @@ fn profile_refill_of_a_saved_split_pick_keeps_every_piece() {
     h.app.run("sketch.line", json!({"points": [[0, -5], [20, -5], [20, 5], [0, 5]]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let saved = ["c1", "c1", "c1", "c1", "l1", "l2", "l3", "l4", "c1"].map(String::from).to_vec();
-    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new() };
+    let selection = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
     let state = h.app.session.world_state().unwrap();
     let ss = state.sketch(sketch).unwrap();
     let mut refilled = profile_indices(ss, &selection);
@@ -168,7 +168,7 @@ fn profile_refill_resolves_each_region_once_for_extrude_and_sweep() {
         let feature = made["feature"].as_u64().unwrap();
         for selection in [
             ProfileSel::Points { points },
-            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new() },
+            ProfileSel::Curves { loops, sides: Vec::new(), holes: Vec::new(), beside: Vec::new() },
             ProfileSel::Indices { indices: order.clone() },
         ] {
             let kind = &mut h.app.session.doc_mut().feature_mut(feature).unwrap().kind;
@@ -1829,6 +1829,39 @@ fn rib_and_web_send_the_new_body_option() {
         draw_form(&mut h, &mut d, command);
         let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
         assert_eq!(p["operation"], "new");
+    }
+}
+
+#[test]
+fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
+    for (command, growth) in [("solid.rib", json!([0, 3, -4])), ("solid.web", json!({"axis":"Slope"}))] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5})).unwrap();
+        h.app.run("construct.axis.two_points", json!({"name":"Slope","a":{"point":[0,0,10]},"b":{"point":[0,3,6]}})).unwrap();
+        h.app.run("sketch.create", json!({"name":"R","plane":"XY","offset":10})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let made =
+            h.app.run(command, json!({"sketch":"R","curves":["l1"],"direction":"custom","growth":growth,"thickness":2,"fillet":"0.5 mm"})).unwrap();
+        let mut d = for_feature(&h.app, made["feature"].as_u64().unwrap(), None).unwrap();
+        let params = |dialog: &Dialog| apply_commands(&h.app, dialog).unwrap()[0].1["params"].clone();
+        let after = params(&d);
+        assert_eq!(after["direction"], "custom");
+        assert_eq!(after["fillet"], "0.5 mm");
+        assert_eq!(preview_commands(&h.app, &d).unwrap()[0].1["params"]["growth"], after["growth"]);
+        if command == "solid.rib" {
+            assert_eq!(after["growth"], json!([0.0, 3.0, -4.0]));
+        } else {
+            assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Axis { name, .. }] if name == "Slope"));
+            assert_eq!(after["growth"]["type"], "axis");
+            clear_input(&mut d, 1);
+            assert!(apply_commands(&h.app, &d).is_err());
+        }
+        let Kind::Rib { direction, .. } = &mut d.kind else { panic!("rib dialog") };
+        *direction = 1;
+        let normal = params(&d);
+        assert_eq!(normal["direction"], "normal");
+        assert!(normal.get("growth").is_none());
     }
 }
 
