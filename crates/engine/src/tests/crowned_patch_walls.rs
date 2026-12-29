@@ -133,12 +133,13 @@ const PATCHES: [(f64, f64, f64, [[f64; 2]; 6], &str); 3] = [
 /// `(V / |t| - A) / t` is `-H` for every wall `t` thick, on both sides: each wall is held to the
 /// one of the thinnest wall there.
 ///
-/// The wall of 0.77 mm builds as the app and the command line make it, with "Certify geometry" off, and
-/// is refused with it on, by `main` too: an edge of it bends too sharply for the check.
+/// The walls of 0.77 and -0.4675 mm build as the app and the command line make them, with "Certify
+/// geometry" off, and are refused with it on, before #34749 too: an edge of the first bends too sharply
+/// for the check, and at a corner of the second two vertices lie too close to each other.
 #[test]
 fn a_crowned_patch_keeps_the_walls_it_had() {
-    walls_bend_alike(&[(0, &[-0.33, 0.33]), (1, &[-0.36, -0.4675, -1.0175]), (2, &[-3.0, 3.0, -7.8, -8.0])]);
-    solidcraft_kernel::rigor::following_designs(|| walls_bend_alike(&[(0, &[-0.33, 0.33, 0.77])]));
+    walls_bend_alike(&[(0, &[-0.33, 0.33]), (1, &[-0.36, -1.0175]), (2, &[-3.0, 3.0, -7.8, -8.0])]);
+    solidcraft_kernel::rigor::following_designs(|| walls_bend_alike(&[(0, &[-0.33, 0.33, 0.77]), (1, &[-0.36, -0.4675, -1.0175])]));
 }
 
 /// Builds each patch's walls and holds them to the bend of the first ([`a_crowned_patch_keeps_the_walls_it_had`]).
