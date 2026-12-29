@@ -778,14 +778,14 @@ fn card_and_column_keep_body_eyes_menus_and_group_drops() {
 /// Whether the last frame painted `text` in the Browser's row `row`: a row's trailing text is not
 /// in the accessibility tree.
 fn painted(h: &Harness, row: &str, text: &str) -> bool {
-    fn has(shape: &egui::Shape, row: egui::Rect, text: &str) -> bool {
+    fn has(shape: &egui::Shape, row: Pos2, text: &str) -> bool {
         match shape {
-            egui::Shape::Text(t) => t.galley.text() == text && row.contains(t.visual_bounding_rect().center()),
+            egui::Shape::Text(t) => t.galley.text() == text && t.visual_bounding_rect().y_range().contains(row.y),
             egui::Shape::Vec(list) => list.iter().any(|shape| has(shape, row, text)),
             _ => false,
         }
     }
-    let at = rect_of(&format!("row:{row}")).unwrap_or_else(|| panic!("{row} is listed"));
+    let at = handle_at(&format!("row:{row}")).unwrap_or_else(|| panic!("{row} is listed"));
     h.shapes.iter().any(|s| has(&s.shape, at, text))
 }
 
@@ -871,11 +871,11 @@ fn type_parameter(h: &mut Harness, row: &str, keys: &[serde_json::Value]) {
     h.frames(2);
 }
 
-/// #5298: a text's value keeps its spaces, may be emptied, and shows what it is built from.
+/// #5298: a text's value keeps the spaces it has, may be emptied, and shows what it is built from.
 #[test]
 fn a_text_parameter_is_kept_as_typed_in_the_browser() {
     let mut h = parameters_folder(&[("stock", "Steel", "text"), ("width", "40 mm", "mm")]);
-    h.app.run("parameters.change", json!({"name":"stock","expression":" A "})).unwrap();
+    h.app.run("parameters.change", json!({"name":"stock","expression":"' A '"})).unwrap();
     h.settle();
     let revision = h.app.session.revision;
     type_parameter(&mut h, "stock", &[json!({"key":"Enter"})]);

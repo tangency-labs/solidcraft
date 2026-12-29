@@ -221,7 +221,7 @@ fn field(app: &mut SolveApp, ui: &mut egui::Ui, label: Rect, parameter: &Shown) 
         app.tree.parameters.edit = Some(edit);
         return;
     }
-    // A text is kept as it is typed, spaces and all, and may be empty.
+    // A text goes to the design as it is typed, and may be empty.
     let expression = if parameter.text { edit.expression.as_str() } else { edit.expression.trim() };
     if expression == parameter.expression || (expression.is_empty() && !parameter.text) {
         return;
