@@ -1229,7 +1229,8 @@ pub fn rows(
                 let [first, second, third] = formula_labels(before);
                 fields.push(Field::text("parametric_x", first, x, ""));
                 fields.push(Field::text("parametric_y", second, y, ""));
-                if space {
+                // Also on the plane while something is in it: OK sends it, so it must be there to clear.
+                if space || !z.trim().is_empty() {
                     fields.push(Field::text("parametric_z", third, z, ""));
                 }
             } else {

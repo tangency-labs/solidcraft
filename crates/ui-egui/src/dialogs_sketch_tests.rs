@@ -1458,6 +1458,13 @@ fn a_plane_sketchs_equation_window_offers_no_z() {
     h.app.start("sketch.equation_curve");
     h.settle();
     assert!(scenario::rect_of("dialog:row:z(t)").is_none(), "no z(t) on the plane");
+    // One left from a 3D curve shows until it is cleared, as OK would send it (#35574).
+    for (left, shown) in [("t", true), ("", false)] {
+        let Some(Kind::SketchModify(Mod::Equation { z, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+        *z = left.into();
+        h.settle();
+        assert_eq!(scenario::rect_of("dialog:row:z(t)").is_some(), shown, "z(t) = {left:?}");
+    }
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.settle();
 }
