@@ -1809,12 +1809,15 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     let has_failed = app.session.model.results.iter().any(|r| r.lost_projections.is_some() && !r.skipped && !r.stale);
     let lost_guide = crate::sketch_attachment_ui::lost_guide(app).is_some();
     let view_dependent_sketches = sketch_plane.is_some() || !st.sketches.is_empty() || has_failed || lost_guide;
+    // A ground grid that covers what lies below it has its lines a little behind the ground as this
+    // view sees it (#36848): from another direction they would stand beside their places.
+    let covering_grid = app.preferences.grid_covers_below && app.ui.show_grid && !hide_grid;
     let mut held = None;
     if view_dependent_sketches {
         true.hash(&mut h);
-        // An open sketch, the plane Create Sketch would take and a failure's feedback are
-        // worked on while the view moves: they follow it exactly.
-        if sketch_plane.is_none() && !has_failed && !lost_guide {
+        // An open sketch, the plane Create Sketch would take, a failure's feedback and a covering
+        // ground grid are worked on, or drawn for this view alone: they follow it exactly.
+        if sketch_plane.is_none() && !has_failed && !lost_guide && !covering_grid {
             let mut coarse = h.clone();
             coarse_view_key(proj, app.viewport.pixels_per_point()).hash(&mut coarse);
             // A held scene is drawn again where the dashes change length, or a selected curve's
@@ -1826,8 +1829,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     } else if app.ui.show_grid && !hide_grid {
         false.hash(&mut h);
         ground_grid_key(app, proj).hash(&mut h);
-        if app.preferences.grid_covers_below {
-            // Its lines lie a little behind the ground as this view sees it.
+        if covering_grid {
             crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
         }
     }
@@ -32940,6 +32942,22 @@ mod grid_plane_tests {
         app.viewport.sketch_hold.build_ms = 100.0;
         app.cam.yaw += 0.1;
         assert_eq!(frame(&mut app, 0.58), 7, "the open sketch and its grid follow the camera exactly");
+    }
+
+    /// #36848: a ground grid that covers what lies below it is drawn for one view alone, so a slow
+    /// sketch scene that holds it is not kept while the camera moves.
+    #[test]
+    fn a_covering_ground_grid_follows_the_camera_beside_finished_sketches() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        for (shown, covers, kept) in [(true, true, false), (true, false, true), (false, true, true)] {
+            app.ui.show_grid = shown;
+            app.preferences.grid_covers_below = covers;
+            assert_eq!(sketch_scene_keys(&app, &projection(&app, rect), 0).1.is_some(), kept, "shown {shown}, covers {covers}");
+        }
     }
 
     /// The capacity hint only reserves room: the scene's bytes are those of one built without it.

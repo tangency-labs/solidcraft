@@ -684,13 +684,14 @@ impl Camera {
     }
     /// Point `p` of a plane with unit normal `n`, moved straight away from the eye until it lies a
     /// `share` of the view's half height at `p` behind the plane: what is drawn there looks as it
-    /// did in the plane, and a face in the plane hides it. Moved no further than for a plane seen
-    /// at half a degree, where the way through it grows without end.
+    /// did in the plane, and a face in the plane hides it. The lower the plane is seen, the further
+    /// the way through it: it ends three times the view's half height away, still before the far
+    /// plane, where a plane of a picture 1,000 pixels high is seen at less than a tenth of a degree.
     pub fn sunk_behind_plane(&self, p: Vec3, n: Vec3, share: f64) -> Vec3 {
         let sight = if self.fov > 0.0 { direction_between(self.eye().into(), p.into()) } else { None };
         let away = sight.unwrap_or_else(|| (-self.back()).into());
-        let steepness = direction_cosine(away, n.into(), 0.0).map_or(1.0, f64::abs).max(0.01);
-        p + Vec3::from(away) * (self.half_height_at(p) * share / steepness)
+        let steepness = direction_cosine(away, n.into(), 0.0).map_or(1.0, f64::abs);
+        p + Vec3::from(away) * (self.half_height_at(p) * (share / steepness.max(1e-9)).min(3.0))
     }
     /// Near/far planes that keep a scene of radius `radius` around the target visible.
     pub fn clip(&self, radius: f64) -> (f64, f64) {
@@ -2338,7 +2339,7 @@ mod tests {
     /// for behind the plane, on the side away from the eye, seen from above, from below and low.
     #[test]
     fn a_point_sunk_behind_a_plane_stays_where_it_is_seen() {
-        for (pitch, fov) in [(60.0_f64, 0.0), (8.0, 0.0), (-30.0, 0.0), (60.0, 0.7), (8.0, 0.7), (-30.0, 0.7)] {
+        for (pitch, fov) in [(60.0_f64, 0.0), (8.0, 0.0), (0.1, 0.0), (-30.0, 0.0), (60.0, 0.7), (8.0, 0.7), (-30.0, 0.7)] {
             let cam = Camera { pitch: pitch.to_radians(), yaw: 0.4, distance: 300.0, fov, ..Default::default() };
             for p in [Vec3::ZERO, Vec3::new(40.0, -25.0, 0.0), Vec3::new(-60.0, 10.0, 0.0)] {
                 let sunk = cam.sunk_behind_plane(p, Vec3::Z, 0.004);
@@ -2351,6 +2352,6 @@ mod tests {
         }
         // Seen edge on, it still moves a finite way.
         let cam = Camera { pitch: 0.0, distance: 300.0, ..Default::default() };
-        assert!((cam.sunk_behind_plane(Vec3::ZERO, Vec3::Z, 0.004).len() - cam.half_height() * 0.4).abs() < 1e-9);
+        assert!((cam.sunk_behind_plane(Vec3::ZERO, Vec3::Z, 0.004).len() - cam.half_height() * 3.0).abs() < 1e-9);
     }
 }
