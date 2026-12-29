@@ -38223,7 +38223,7 @@ mod surface;
 pub use surface::boundary_notice;
 pub use surface::extend_picks_now;
 pub use surface::refined_symmetric_uses_half_walls;
-pub(crate) use surface::{CurveChain, named_curve_chains};
+pub(crate) use surface::{CHAIN_ENDS_MEET, CurveChain, named_curve_chains};
 pub use surface::{patch_names_kept, surface_edge_names};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;

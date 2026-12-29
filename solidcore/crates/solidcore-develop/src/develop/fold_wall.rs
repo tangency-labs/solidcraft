@@ -153,6 +153,8 @@ pub(super) struct Wall {
     round: bool,
     /// What the partials are taken about: near the wall, so they are narrow far from the origin.
     about: Vec3,
+    /// How far it reaches, about: along its rulings, and across them from its first.
+    size: f64,
     anchor: Node,
 }
 
@@ -449,6 +451,7 @@ impl Wall {
             spans,
             round,
             about: near,
+            size: 0.0,
             anchor: Node {
                 span: 0,
                 turns: 0.0,
@@ -461,7 +464,8 @@ impl Wall {
                 lean: 0.0,
             },
         };
-        let (span, uv) = wall.nearest(near)?;
+        let (span, uv, size) = wall.placed(near)?;
+        wall.size = size;
         let at_apex = || fail(DevelopFailure::AtApex);
         let here = wall.at(span, uv).ok_or_else(at_apex)?;
         let slack = wall.fold_at(span, uv).ok_or_else(at_apex)?;
@@ -522,6 +526,11 @@ impl Wall {
     /// Of the nearest start, where its steps find no place; `NoUnitDirection` where two places are as
     /// near; `OffSurface` where the nearest is an end of the wall and `p` lies beside it.
     fn nearest(&self, p: Vec3) -> Result<(usize, [f64; 2])> {
+        self.placed(p).map(|(span, uv, _)| (span, uv))
+    }
+
+    /// [`Wall::nearest`], and how far the wall reaches.
+    fn placed(&self, p: Vec3) -> Result<(usize, [f64; 2], f64)> {
         let unread = || fail(DevelopFailure::NotSpline);
         let net = self.flat.nurbs();
         let ends = net.v.first().zip(net.v.last());
@@ -582,7 +591,7 @@ impl Wall {
         if best.beside > BESIDE * wide {
             return Err(fail(DevelopFailure::OffSurface { t: [0.0; 2] }));
         }
-        Ok((best.span, best.uv))
+        Ok((best.span, best.uv, wide))
     }
 
     /// Newton's steps from a place to the one nearest `p` about it, on the rulings of the wall. What is left
@@ -749,6 +758,13 @@ impl Wall {
             && folded.p_rad.is_finite()
             && folded.d_rad.is_finite();
         (whole && span.u[0] <= u && u <= span.u[1] && v.is_finite()).then_some(folded)
+    }
+}
+
+impl Node {
+    /// How far the rolled point may lie from this place.
+    pub(super) fn off(&self) -> f64 {
+        self.off
     }
 }
 
@@ -928,14 +944,18 @@ impl Wall {
             .map(|&(_, up)| up)
             .filter(|&up| self.beside(here.span, up).is_some())
             .collect();
-        if steady {
-            for &up in &onto {
-                let Some(more) = self.spill(&here, &end, up, &tube, [h, c1]) else {
-                    return Ok(Err(apex()));
-                };
-                remainder += more;
-                chord += more;
-            }
+        // A steady step lies past a line only at its ends; where that says too little, both pieces are read.
+        let spilt = steady.then(|| {
+            let each = onto.iter();
+            let each = each.map(|&up| self.spill(&here, &end, up, &tube, [h, c1]));
+            each.sum::<Option<f64>>()
+        });
+        let spilt = spilt
+            .flatten()
+            .filter(|more| remainder + more <= ask.target);
+        if let Some(more) = spilt {
+            remainder += more;
+            chord += more;
         } else if let Some((&up, rest)) = onto.split_first() {
             let beside = self.beside(here.span, up);
             let kink = self.kink(here.span, up, tube.uv[1]);
@@ -1101,9 +1121,13 @@ impl Wall {
     fn seek(&self, here: &Node, own: Span, ask: &Ask<'_>) -> Result<Option<Sought>> {
         let [_, to] = ask.ends;
         let [lo, hi] = own.u;
-        let (near, snap) = (NEAR * ask.target, SNAP * ask.target);
-        // What a carried stand is known to, and that beyond the start's own.
-        let known = |s: &Stand| s.pose.point.map(half_width).into_iter().sum::<f64>();
+        // No nearer than its own numbers are to be told apart.
+        let near = NEAR * ask.target + ROUNDING * to.mid.length();
+        let snap = SNAP * ask.target;
+        // What a carried stand is known to, its direction over the size of the wall, and that beyond the
+        // start's own.
+        let sum = |x: [Ivl; 2]| x.map(half_width).into_iter().sum::<f64>();
+        let known = |s: &Stand| sum(s.pose.point) + self.size * sum(s.pose.direction);
         let grown = |s: &Stand| known(s) - known(&here.stand);
         // The halvings a stand is carried with, and what one fewer left it known to.
         let (mut level, mut before) = (0_u32, f64::INFINITY);
@@ -1117,8 +1141,6 @@ impl Wall {
             let about = About::new(local, &stand);
             let r = to.mid - about.at;
             let (past, along) = (r.dot(about.across), r.dot(about.ruling));
-            // What is left can't be less than what the stand itself is known to.
-            let near = near + 2.0 * known(&stand);
             let top = u == hi && past >= -snap;
             let bottom = u == lo && past <= snap;
             let [mut du, mut dv] = about.toward(r);
@@ -1217,7 +1239,7 @@ impl Wall {
         let (_, beside, _) = self.beside(here.span, up)?;
         let [reach, _] = own.reach();
         let pad = (here.off + end.off) * reach;
-        let time = pad / tube.rates[0].mig();
+        let time = (pad / tube.rates[0].mig()).min(h);
         let edge = if up {
             beside.span.u[0]
         } else {
