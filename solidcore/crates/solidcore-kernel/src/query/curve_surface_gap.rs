@@ -18112,7 +18112,8 @@ mod tests {
                                 got.to_certificate().to_bits(),
                                 whole.to_certificate().to_bits(),
                                 "{got:?} {whole:?}: {at:?} {middle} {off:e} {budget:?} \
-                                 {limits:?} {correspondence:?}"
+                                 {limits:?} fitted {}",
+                                correspondence == Correspondence::Fitted
                             );
                             assert!(pieces <= all, "{pieces} pieces, {all} before");
                             match whole {
