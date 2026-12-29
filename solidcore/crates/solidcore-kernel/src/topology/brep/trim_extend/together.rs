@@ -101,9 +101,9 @@ pub(super) fn grown(
     let (surface, plane, loops) = on_plane(k, b, f)?;
     let (_, x, y) = plane.position().canonical();
     let tol = b.tolerance();
+    let mut loops = loops.into_iter();
     let outer = loops
-        .first()
-        .cloned()
+        .next()
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
     if picks.is_empty() || !picks.iter().all(|e| outer.iter().any(|u| u.edge == *e)) {
         return Err(SolidError::invalid_input(

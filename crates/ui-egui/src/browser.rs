@@ -96,7 +96,9 @@ pub(crate) fn close_shared_panel(app: &mut SolveApp, name: &str) {
         return;
     }
     let mutation = Mutation::Close { instance: panel.id.clone() };
-    let _ = app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations: vec![mutation] });
+    if app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations: vec![mutation] }).is_ok() {
+        app.tree.content.panel_closed(name);
+    }
 }
 
 /// Find in Browser for a body: show the Browser and find the body there ([`find_in_tree`]). It
@@ -1623,6 +1625,46 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
     hit
 }
 
+/// Whether the rows take the keyboard at all: Preferences › Navigation says so, and the app's own
+/// name editor, which needs Enter, F2 and the arrows itself, is not open.
+fn takes_keyboard(app: &SolveApp) -> bool {
+    app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none()
+}
+
+/// Whether Enter opens the row under the keyboard. With a form open (Redefine Sketch Plane's too),
+/// Enter is its OK, as after a pick in the view: a row clicked into it is not opened, which would
+/// drop the form. A Form tool under way takes Enter the same way.
+fn enter_opens(app: &SolveApp) -> bool {
+    app.dialog.is_none() && app.tree.redefine.is_none() && !crate::forms_prototype::owns_key(app, egui::Key::Enter)
+}
+
+/// The rows (the Browser's, or the History's Bodies and Origin) holding the keyboard in the window
+/// `ctx` is drawing: the main window's, or a view window's own panels.
+fn keyboard_holder<'a>(app: &'a SolveApp, ctx: &egui::Context) -> Option<&'a panel::BrowserState> {
+    if !takes_keyboard(app) || panel::keyboard_elsewhere(ctx) {
+        return None;
+    }
+    let window = ctx.viewport_id();
+    app.tree.content.keyboard_in(window).or_else(|| app.panel_runtime.as_ref()?.pop_out_keyboard(window))
+}
+
+/// Whether the Browser holds the keyboard in this window, so the arrows are not the view's.
+pub(crate) fn has_keyboard(app: &SolveApp, ctx: &egui::Context) -> bool {
+    keyboard_holder(app, ctx).is_some()
+}
+
+/// Whether `key` is for the Browser alone, whatever modifiers are held: it takes the arrows (Shift
+/// extends the selection) and the Enter that opens a row later in the frame, so no view key and no
+/// shortcut may act on them too.
+pub(crate) fn takes_key(app: &SolveApp, ctx: &egui::Context, key: egui::Key) -> bool {
+    use egui::Key;
+    match key {
+        Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => has_keyboard(app, ctx),
+        Key::Enter => enter_opens(app) && keyboard_holder(app, ctx).is_some_and(|rows| rows.enter_opens_row(ctx)),
+        _ => false,
+    }
+}
+
 /// The Browser's rows for the presentation being drawn, through the panel: in a scroll area
 /// (`scroll`) or in `ui`'s own layout, each row's events handled as it is drawn. The rows drawn are
 /// recorded for the presentation.
@@ -1647,12 +1689,8 @@ pub(crate) fn present(
         .scroll(scroll)
         .shrink(shrink)
         .events_per_row(true)
-        // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
-        .keyboard(app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none())
-        // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
-        // view: a row clicked into it is not opened, which would drop the form. The arrows still
-        // move through the rows.
-        .enter_opens(app.dialog.is_none() && app.tree.redefine.is_none())
+        .keyboard(takes_keyboard(app))
+        .enter_opens(enter_opens(app))
         .show(ui, |rows| draw(app, rows, acts));
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);
@@ -2516,6 +2554,8 @@ fn rows_scrolling(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Actions, shr
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| crate::browser_search::results(app, ui));
         if app.tree.search.hits().is_some_and(|h| h.total() == 0) {
+            // No rows are drawn, so no click outside them would hand the keyboard back.
+            app.tree.content.current_mut().browser.release_keyboard();
             return;
         }
     }
@@ -3672,7 +3712,7 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
     )
     .clicked
     {
-        if app.design_properties.is_some() {
+        if app.design_properties.as_ref().is_some_and(|d| !d.edits_component()) {
             app.design_properties = None;
         } else {
             app.start("document.metadata");
@@ -6631,14 +6671,18 @@ pub(crate) fn sketch_dims(
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
-        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
+        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
+        let ratio = crate::dim_view::taper_ratio(doc, sk, &c.id, expr);
+        let reversed = crate::dim_view::reversed_taper(&c.kind, ratio.as_deref());
+        let expr = ratio.as_deref().or(expr);
+        let shown = reversed.as_ref().unwrap_or(&c.kind);
+        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, shown, c.text) else { continue };
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
             DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
             DimFrame::Angular { vertex, .. } => vertex,
         };
         let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
-        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
         // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
         // is boxed below.
         let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
@@ -6662,7 +6706,7 @@ pub(crate) fn sketch_dims(
         );
         let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
-        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
+        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, shown));
         for line in &lay.lines {
             painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
         }
