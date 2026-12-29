@@ -14979,4 +14979,7 @@ fn an_assistants_new_design_leaves_unsaved_work_in_front() {
     assert_ne!(reply["result"]["document_id"], json!(front), "{reply}");
     assert_eq!((app.docs.count(), &app.session.document_id), (2, &front), "{reply}");
     assert!(app.session.is_dirty() && app.session.doc.features.len() == 1);
+    // One that can't be recovered leaves no empty tab behind.
+    let failed = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "doc.recover", "params": {"id": "none"}}));
+    assert_eq!((&failed["ok"], app.docs.count(), &app.session.document_id), (&json!(false), 2, &front), "{failed}");
 }

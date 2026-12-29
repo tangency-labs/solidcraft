@@ -705,6 +705,7 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
                     failing_before,
                     beside: app.batch_beside.take(),
                     revision: app.session.design_revision(),
+                    discard: q.discard,
                 });
                 match crate::save_job::start_batch_save(app, save, params, caller, tail) {
                     Ok(()) => return Outcome::Deferred,
@@ -811,13 +812,15 @@ pub(crate) struct BatchTail {
     beside: Option<crate::documents::Beside>,
     /// The design's revision when its save began.
     revision: u64,
+    /// A dry run: nothing of it is to stay.
+    discard: bool,
 }
 
 /// The reply of a batch whose last step, a save, ended with `saved`, as [`batch_steps`] gives it
 /// for a save run here: its checkpoint dropped, or the design rolled back to it when the save
 /// failed. The checkpoint is the batch's design's, in its own tab if another one is shown now.
 pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Value, String>) -> Value {
-    let BatchTail { uid, document_id, index, command, mut results, checkpoint, failing_before, beside, revision } = tail;
+    let BatchTail { uid, document_id, index, command, mut results, checkpoint, failing_before, beside, revision, discard } = tail;
     let owns = |session: &solidcraft_engine::Session| session.uid == uid && session.document_id == document_id;
     let shown = owns(&app.session);
     let restore = |app: &mut SolveApp, params: Value| {
@@ -849,7 +852,15 @@ pub(crate) fn batch_saved(app: &mut SolveApp, tail: BatchTail, saved: Result<Val
                 None => reply,
             };
             if let Some(beside) = &beside {
-                beside.stays(app, &document_id, &mut reply);
+                // Nobody worked on in it while it was being saved.
+                let as_saved =
+                    if shown { !app.session.is_dirty() } else { app.docs.background().any(|session| owns(session) && !session.is_dirty()) };
+                if discard && as_saved {
+                    beside.take_back(app);
+                    reply["discarded"] = json!(true);
+                } else {
+                    beside.stays(app, &document_id, &mut reply);
+                }
             }
             reply
         }
@@ -4385,6 +4396,67 @@ pub(crate) mod tests {
             assert_eq!(entries().len(), if stands { 0 } else { 1 }, "{params}: {reply}");
             assert_eq!(h.app.session.doc.features.len(), if stands { 2 } else { 1 }, "{params}: {reply}");
             assert!(reply["result"]["note"].is_null(), "{params}: {reply}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While "save changes?" waits for one tab, a client's new design goes in before it, and out again
+    /// after a dry run: the question stays about the design it was asked for, and its answer closes
+    /// that one alone.
+    #[test]
+    fn a_close_question_stays_with_its_design_when_a_client_starts_one() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-close-question-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let boxed = json!({"length": 5, "width": 5, "height": 5, "operation": "new"});
+        let new = json!({"command": "file.new", "params": {}});
+        let own_tab = json!({"command": "file.new", "params": {"new_tab": true}});
+        let steps = json!([new, {"command": "solid.box", "params": boxed}]);
+        let bad = json!([new, {"command": "solid.extrude", "params": {"sketch": "none", "distance": 1}}]);
+        for (method, params, stays) in [
+            ("engine.execute", new.clone(), true),
+            ("engine.execute", own_tab, true),
+            ("engine.batch", json!({"commands": steps}), true),
+            ("engine.batch", json!({"commands": steps, "discard": true}), false),
+            ("engine.batch", json!({"commands": bad}), false),
+            ("engine.execute", json!({"command": "doc.recover", "params": {"dir": dir, "id": "none"}}), false),
+        ] {
+            for answer in ["dont_save", "save", "cancel"] {
+                let case = format!("{method} {params} {answer}");
+                let mut h = crate::scenario::Harness::new();
+                h.app.home.open = false;
+                let mut ids = Vec::new();
+                for n in 0..3 {
+                    if n > 0 {
+                        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+                    }
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                    h.app.run("file.save_as", json!({"path": dir.join(format!("{n}.sc"))})).unwrap();
+                    h.app.run("solid.box", boxed.clone()).unwrap();
+                    ids.push(h.app.session.document_id.clone());
+                }
+                crate::documents::switch(&mut h.app, 0);
+                crate::documents::close(&mut h.app, 2, false);
+                h.frames(2);
+                assert_eq!(h.app.docs.closing, Some(2), "{case}");
+                let reply = h.call_queued(method, params.clone()).0;
+                assert_eq!((h.app.docs.count(), h.app.docs.closing), if stays { (4, Some(3)) } else { (3, Some(2)) }, "{case}: {reply}");
+                crate::documents::control(&mut h.app, &json!({"answer": answer}));
+                for _ in 0..200 {
+                    if h.app.docs.closing.is_none() {
+                        break;
+                    }
+                    h.frames(1);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert_eq!(h.app.docs.closing, None, "{case}: answered");
+                let open: Vec<_> = h.app.docs.background().chain([&h.app.session]).map(|s| s.document_id.clone()).collect();
+                assert_eq!(open.contains(&ids[2]), answer == "cancel", "{case}: the one asked about");
+                assert!(open.contains(&ids[0]) && open.contains(&ids[1]), "{case}: the others stay");
+                assert_eq!(open.len(), if stays { 4 } else { 3 } - usize::from(answer != "cancel"), "{case}");
+                for left in h.app.docs.background().chain([&h.app.session]).filter(|s| ids[..2].contains(&s.document_id)) {
+                    assert!(left.is_dirty() && left.doc.features.len() == 2, "{case}: as it was");
+                }
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

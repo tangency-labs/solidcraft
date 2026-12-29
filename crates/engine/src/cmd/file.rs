@@ -540,7 +540,7 @@ fn clear_import_cache(_: &mut Session, _: &Value) -> Result<Value> {
 /// Why `new_tab` is refused where there is one design and no tab strip.
 const NEW_TAB_NEEDS_TABS: &str = "`new_tab` needs the desktop window, which has design tabs; this host holds one design";
 
-/// What `file.new` says where it replaced a design that was not saved.
+/// What `file.new` and `doc.recover` say where they replaced a design that was not saved.
 const UNSAVED_GONE: &str = "The design it replaced had unsaved changes, and they are gone.";
 
 fn new_doc(s: &mut Session, p: &Value) -> Result<Value> {
@@ -7855,6 +7855,7 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "discard").unwrap_or(false) {
         crate::recovery::remove(&dir, id)?;
     }
+    let lost = s.is_dirty();
     s.replace_design(recovered);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let reply = RecoverResult {
@@ -7866,6 +7867,7 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
         features: s.doc.features.len(),
         errors,
         warnings,
+        warning: lost.then(|| UNSAVED_GONE.to_string()),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{cmd}: {e}")))

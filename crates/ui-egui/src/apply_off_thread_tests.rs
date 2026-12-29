@@ -1737,6 +1737,37 @@ fn a_new_design_whose_save_fails_leaves_the_unsaved_one_as_it_was() {
     }
 }
 
+/// A dry run that starts a new design over unsaved work and ends with a save written on the worker leaves
+/// no tab behind either, and says it was discarded, as one saved at once does. A tab someone worked
+/// on in the meantime stays.
+#[test]
+fn a_dry_run_that_ends_in_a_save_closes_its_tab() {
+    let boxed = json!({"length": 10, "width": 10, "height": 10});
+    for worked_on in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_off_thread = true;
+        h.app.run("solid.box", boxed.clone()).unwrap();
+        let kept = h.app.session.document_id.clone();
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        let steps = json!([
+            {"command": "file.new", "params": {}},
+            {"command": "solid.box", "params": boxed},
+            {"command": "file.save", "params": {"path": h.dir.join("Dry.sc")}},
+        ]);
+        let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps, "discard": true}));
+        h.app.run_control(&h.ctx, req);
+        assert!(h.app.saving.is_some() && reply.try_recv().is_err(), "the save is under way");
+        if worked_on {
+            h.app.session.execute("solid.box", &boxed).unwrap();
+        }
+        crate::save_job::tick(&mut h.app, true);
+        let reply = reply.try_recv().expect("the batch is answered");
+        assert_eq!(reply["result"]["discarded"] == true, !worked_on, "{reply}");
+        assert_eq!((h.app.docs.count(), h.app.session.document_id == kept), if worked_on { (2, false) } else { (1, true) }, "{reply}");
+    }
+}
+
 #[test]
 fn a_batch_save_preserves_design_also_export_and_error_as_on_window_thread() {
     let mut h = Harness::new();

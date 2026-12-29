@@ -552,6 +552,21 @@ impl Documents {
         self.recent_tabs.push(tab);
     }
 
+    /// The tabs a question or a close under way is about, by their places.
+    fn asked_places(&mut self) -> impl Iterator<Item = &mut usize> {
+        let lists = self.quitting.iter_mut().chain(&mut self.batch).flatten();
+        self.closing.iter_mut().chain(&mut self.closing_busy).chain(lists)
+    }
+
+    /// Put `slot` in at place `at`: the shown design, and the tabs a question is about, move along.
+    fn insert_slot(&mut self, at: usize, slot: DocSlot) {
+        self.slots.insert(at, Some(slot));
+        if self.active >= at {
+            self.active += 1;
+        }
+        self.asked_places().filter(|place| **place >= at).for_each(|place| *place += 1);
+    }
+
     /// Whether a close, busy-assistant close, quit, batch-close, or grouped-save prompt is active.
     pub(crate) fn save_prompt_busy(&self) -> bool {
         self.closing.is_some() || self.closing_busy.is_some() || self.quitting.is_some() || self.batch.is_some() || self.group.is_some()
@@ -2610,7 +2625,7 @@ impl Beside {
             crate::agent_chat::follow_new_tab(app, |app| switch(app, left));
         }
         if let Some(at) = app.docs.tab_index(self.opened) {
-            close(app, at, true);
+            close_opened(app, at);
         }
     }
 }
@@ -3074,10 +3089,7 @@ pub(crate) fn open_tab_behind_at(app: &mut SolveApp, mut session: Session, at: u
     let mut slot = DocSlot::new(session);
     slot.fit = true;
     slot.link_scope = app.docs.opening_scope.clone();
-    app.docs.slots.insert(at, Some(slot));
-    if at <= app.docs.active {
-        app.docs.active += 1;
-    }
+    app.docs.insert_slot(at, slot);
     Ok(())
 }
 
@@ -3122,11 +3134,7 @@ pub fn open_tab_at(app: &mut SolveApp, mut session: Session, at: usize) -> Resul
     session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
     let mut slot = DocSlot::new(session);
     slot.link_scope = app.docs.opening_scope.clone();
-    app.docs.slots.insert(at, Some(slot));
-    // The shown design's slot moves along with the tabs before it.
-    if at <= app.docs.active {
-        app.docs.active += 1;
-    }
+    app.docs.insert_slot(at, slot);
     crate::agent_chat::follow_new_tab(app, |app| switch(app, at));
     crate::history_folds::load(app);
     app.fit_view();
@@ -3322,19 +3330,20 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
                 return Err("background tab unavailable".into());
             };
             crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
-            let mut reply = slot.session.execute(id, &params).map_err(|e| e.to_string())?;
-            // Shown later, it reads its links by itself within the folders of the model that opened
-            // it, as a design opened in front does (`SolveApp::run`).
-            slot.link_scope = solidcraft_engine::io::vfs::current_scope().filter(|_| app_only);
-            if matches!(id, "doc.open" | "doc.recover") {
-                home_when_shown(slot, ui.up_axis);
-            }
-            if id == "file.new"
-                && let Some(obj) = reply.as_object_mut()
-            {
-                obj.insert("document_id".into(), json!(slot.session.document_id));
-            }
-            Ok((slot.tab, reply))
+            slot.session.execute(id, &params).map_err(|e| e.to_string()).map(|mut reply| {
+                // Shown later, it reads its links by itself within the folders of the model that opened
+                // it, as a design opened in front does (`SolveApp::run`).
+                slot.link_scope = solidcraft_engine::io::vfs::current_scope().filter(|_| app_only);
+                if matches!(id, "doc.open" | "doc.recover") {
+                    home_when_shown(slot, ui.up_axis);
+                }
+                if id == "file.new"
+                    && let Some(obj) = reply.as_object_mut()
+                {
+                    obj.insert("document_id".into(), json!(slot.session.document_id));
+                }
+                (slot.tab, reply)
+            })
         };
         return match result {
             Ok((tab_id, reply)) => {
@@ -3346,7 +3355,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
                 Ok(reply)
             }
             Err(e) => {
-                close(app, at, true);
+                close_opened(app, at);
                 Err(e)
             }
         };
@@ -3367,7 +3376,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         Err(e) => {
             // Back to the design that was shown, then the tab that was opened for this goes.
             switch(app, before);
-            close(app, at, true);
+            close_opened(app, at);
             Err(e)
         }
     }
@@ -3857,6 +3866,25 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     close_with_next(app, i, force, force, None);
+}
+
+/// Close the tab at `at` that was opened for a request, with nothing asked. A question that waits for
+/// an answer about another tab stays, and stays about that tab.
+fn close_opened(app: &mut SolveApp, at: usize) {
+    let (count, docs) = (app.docs.count(), &mut app.docs);
+    let asked = (docs.closing, docs.closing_busy, docs.busy_close_confirmed);
+    close(app, at, true);
+    if app.docs.count() == count {
+        return;
+    }
+    let docs = &mut app.docs;
+    docs.closing = asked.0.filter(|place| *place != at);
+    docs.closing_busy = asked.1.filter(|place| *place != at);
+    docs.busy_close_confirmed = asked.2;
+    for list in docs.quitting.iter_mut().chain(&mut docs.batch) {
+        list.retain(|place| *place != at);
+    }
+    docs.asked_places().filter(|place| **place > at).for_each(|place| *place -= 1);
 }
 
 /// [`close`], showing tab `next_override` next when given. `discard` drops unsaved changes
@@ -5770,10 +5798,15 @@ pub(crate) fn saved_for_close(app: &mut SolveApp) {
     if app.tree.capture_prompt.is_some() {
         return;
     }
-    if !std::mem::take(&mut app.docs.saving) || app.docs.closing.is_none() {
+    if !std::mem::take(&mut app.docs.saving) {
         return;
     }
-    let saved = !app.session.is_dirty();
+    let Some(asked) = app.docs.closing else { return };
+    // Another tab may be shown by now: a request opened it while the save was written.
+    let saved = match app.docs.slot(asked) {
+        Some(slot) => !slot.session.is_dirty(),
+        None => !app.session.is_dirty(),
+    };
     let row_save = app.docs.group.as_mut().and_then(|g| g.saving_row.take());
     if let Some((previous, closing)) = row_save {
         if saved {
@@ -5800,7 +5833,7 @@ pub(crate) fn saved_for_close(app: &mut SolveApp) {
             crate::linked_source::update_changed(app);
         }
     } else if saved {
-        close(app, app.docs.active, true);
+        close(app, asked, true);
     } else {
         // Save As cancelled: the tabs not closed yet stay, the one in front reads what it missed.
         app.docs.batch = None;
