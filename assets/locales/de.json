@@ -6799,7 +6799,6 @@
   "sketch_text.italic": "Kursiv",
   "sketch_text.loading_fonts": "Installierte Schriftarten werden gesucht…",
   "sketch_text.new_line_hint": "Umschalt+Eingabe beginnt eine neue Zeile; Eingabe schließt den Text ab.",
-  "sketch_text.no_bold": "Die integrierte Schrift hat keinen fetten Schnitt: Wählen Sie eine installierte Schriftart",
   "sketch_text.on_path": "Der Text folgt seiner Kurve: sie bestimmt seine Lage",
   "sketch_text.path_clear": "Text von der Kurve lösen",
   "sketch_text.path_hint": "Eine Skizzenkurve, der der Text folgt: hier klicken, dann die Kurve",

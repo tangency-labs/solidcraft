@@ -835,6 +835,38 @@ impl Brep {
         r
     }
 
+    /// Several tangent chains, each the edges nearest one of `chains` (each point within
+    /// `tolerance`), rounded in one blend, each with the whole radius law along it as
+    /// [`Brep::fillet_variable_chain`] runs it along one: chains that meet at a corner have their
+    /// rounds joined there, which one blend after another cannot always do.
+    pub fn fillet_variable_chains(
+        &self,
+        chains: &[Vec<[f64; 3]>],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chains(self.core(), chains, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        trace::made("fillet_variable_chains", &[self], &r, || {
+            let chains: Vec<_> = chains.iter().map(|edges| trace::picks(self, PickKind::Edge, edges, tolerance)).collect();
+            json!({"chains": chains, "start": start, "degree": degree, "knots": knots, "radii": radii})
+        });
+        r
+    }
+
+    /// [`Brep::fillet_variable_chains`] taking edge indices directly in SMLib's edge order instead
+    /// of picking by 3D proximity.
+    pub fn fillet_variable_chains_edges(&self, chains: &[Vec<usize>], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chains_edges(self.core(), chains, start, degree, knots, radii).map(Brep::made_core);
+        trace::made("fillet_variable_chains", &[self], &r, || {
+            let chains: Vec<_> = chains.iter().map(|edges| traced_edge_indices(edges)).collect();
+            json!({"chains": chains, "start": start, "degree": degree, "knots": knots, "radii": radii})
+        });
+        r
+    }
+
     /// [`Brep::fillet_variable_chain`] with a law through the points of [`Brep::hold_line_radii`]:
     /// each radius belongs to the edges' own parameter.
     pub fn fillet_measured_chain(
@@ -1020,6 +1052,13 @@ impl Brep {
     /// [`crate::ShellRules::TouchingWalls`] shell it otherwise than the usual rules.
     pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
         core::offset::curved_wall_at_four_face_corner(self.core())
+    }
+
+    /// The flat faces that are parts of the ends opened by the faces at the given indices in this
+    /// body's face order, but are not among them, meeting them at corners only; and whether an
+    /// inward wall of `wall` can hold no lid over those parts, whatever way the shell is made.
+    pub fn rest_of_flat_ends(&self, open: &[usize], wall: f64) -> Result<(Vec<usize>, bool)> {
+        core::offset::rest_of_flat_ends(self.core(), open, wall)
     }
 
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
