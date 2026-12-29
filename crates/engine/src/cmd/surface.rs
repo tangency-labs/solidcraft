@@ -7200,8 +7200,12 @@ mod tests {
 
     /// `stitch-three-sheets-0.69.2.sc`, written by the 0.69.2 release CLI: the three sheets of
     /// [`ROUND_THE_AXIS`]' first three directions stitched, 3 x 800 mm2. It opens as it was saved,
-    /// the rebuild finds nothing different, and only the warning's words are more once it has run
+    /// the rebuild finds nothing different, and the warning is as saved once it has run
     /// again.
+    ///
+    /// Test change (scx D194, PF6623): main then adds that the third sheet is left lying on the edge of
+    /// the other two, which is never said here. The count of free edges stays the saved one: what a
+    /// design saved with two edges on that line comes back as is not decided.
     #[test]
     fn a_stitch_of_three_sheets_saved_by_0_69_2_opens_the_same() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-three-sheets-0.69.2.sc");
@@ -7273,13 +7277,14 @@ mod tests {
     ///   three outer edges of each part and of W, 9. The same from 5 above F, extended down,
     ///   from 5 below it, and with W picked first;
     /// - W 10 wider at both ends: 2400 + 60 · 25 = 3900; its foot is split where F ends, 11 free;
-    /// - W 10 narrower at both ends: 2400 + 20 · 25 = 2900; F's cut runs on past it, so W's foot
-    ///   joins no corner of F: two shells;
+    /// - W 10 narrower at both ends: 2400 + 20 · 25 = 2900; its foot's corners split F's cut in three:
+    ///   the middle 20 joins W and both parts of F, the ends beyond it the two parts of F alone; free
+    ///   are three edges of each part and W's top and sides, 9;
     /// - two upright sheets 40 × 30 that cross, all four parts kept: 2400, joined on the line, 3 free
     ///   edges each: 12; with one part of one gone, 1800 and 9.
     ///
     /// Test change (scx D194, PF6623): main joins two parts to an edge, leaves the others lying on it (one
-    /// more free edge where their number is odd) and gives the middle of the line in a warning.
+    /// more free edge where their number is odd, and the narrower W a shell of its own) and gives the middle of the line in a warning.
     #[test]
     fn a_trim_onto_the_middle_of_a_sheet_stitches_as_a_stitch_after_it_does() {
         type Sheet = (&'static str, &'static str, [f64; 2], [f64; 2]);
@@ -7293,21 +7298,21 @@ mod tests {
         let of_f = |keep: &Value, keep_with: &Value| json!({"body": "F", "with": "W", "keep": keep, "keep_with": keep_with, "extend": true});
         for (what, sheets, trim, want_area, shape, joined) in [
             // `joined`: how many faces the shared edge has, and the height of its middle on the z axis.
-            ("ends on it", [f, w(20.0, 0.0)], of_f(&both, &up), 3400.0, (1, 3, 9), Some((3, 0.0))),
-            ("stops short", [f, w(20.0, 5.0)], of_f(&both, &up), 3400.0, (1, 3, 9), Some((3, 0.0))),
-            ("crosses", [f, w(20.0, -5.0)], of_f(&both, &up), 3400.0, (1, 3, 9), Some((3, 0.0))),
+            ("ends on it", [f, w(20.0, 0.0)], of_f(&both, &up), 3400.0, (1, 3, 9), (3, 0.0)),
+            ("stops short", [f, w(20.0, 5.0)], of_f(&both, &up), 3400.0, (1, 3, 9), (3, 0.0)),
+            ("crosses", [f, w(20.0, -5.0)], of_f(&both, &up), 3400.0, (1, 3, 9), (3, 0.0)),
             (
                 "picked first",
                 [f, w(20.0, 5.0)],
                 json!({"body": "W", "with": "F", "keep": up, "keep_with": both, "extend": true}),
                 3400.0,
                 (1, 3, 9),
-                Some((3, 0.0)),
+                (3, 0.0),
             ),
-            ("wider", [f, w(30.0, 5.0)], of_f(&both, &up), 3900.0, (1, 3, 11), Some((3, 0.0))),
-            ("narrower", [f, w(10.0, 5.0)], of_f(&both, &up), 2900.0, (2, 3, 10), None),
-            ("cross", cross, of_f(&sides, &json!([[-10, 0, 10], [10, 0, 10]])), 2400.0, (1, 4, 12), Some((4, 15.0))),
-            ("three parts of a cross", cross, of_f(&sides, &json!([[10, 0, 10]])), 1800.0, (1, 3, 9), Some((3, 15.0))),
+            ("wider", [f, w(30.0, 5.0)], of_f(&both, &up), 3900.0, (1, 3, 11), (3, 0.0)),
+            ("narrower", [f, w(10.0, 5.0)], of_f(&both, &up), 2900.0, (1, 3, 9), (3, 0.0)),
+            ("cross", cross, of_f(&sides, &json!([[-10, 0, 10], [10, 0, 10]])), 2400.0, (1, 4, 12), (4, 15.0)),
+            ("three parts of a cross", cross, of_f(&sides, &json!([[10, 0, 10]])), 1800.0, (1, 3, 9), (3, 15.0)),
         ] {
             let mut s = Session::default();
             for (plane, name, p0, p1) in sheets {
@@ -7316,10 +7321,7 @@ mod tests {
             let (body, other) = (trim["body"].as_str().unwrap(), trim["with"].as_str().unwrap());
             let check = |s: &Session, how: &str| {
                 assert_eq!(sewn_shape(s, body), shape, "{what}, {how}");
-                match joined {
-                    Some((faces, z)) => assert_all_joined_at(s, body, faces, [0.0, 0.0, z], &format!("{what}, {how}")),
-                    None => assert!(joined_by_many(s, body).is_empty(), "{what}, {how}"),
-                }
+                assert_all_joined_at(s, body, joined.0, [0.0, 0.0, joined.1], &format!("{what}, {how}"));
             };
             let mut one = trim.clone();
             one["stitch"] = json!(true);

@@ -190,6 +190,7 @@ crates/engine/src/cmd/sketch_project_tests.rs::project_to_surface_lands_a_fitted
 crates/engine/src/cmd/sketch_project_tests.rs::projected_curve_pieces_keep_no_joint_they_run_through_smoothly unknown a curve projected onto a sphere has no closed form, so both kernels fit it, and the fit's kind is not a...
 crates/engine/src/cmd/surface.rs::a_certified_spline_shell_saved_by_0_69_0_opens_the_same unknown main also reads from the record that an offset wall is stored by its definition; the port has no record
 crates/engine/src/cmd/surface.rs::a_large_patch_saved_by_0_64_0_is_made_again_and_thickens D97 a vertex splits the trimmed edge: the same sheet, opened as rebuilt
+crates/engine/src/cmd/surface.rs::a_stitch_of_three_sheets_saved_by_0_69_2_opens_the_same PF6623 main's added sentence on the sheet left apart is never said; the saved count is kept, open
 crates/engine/src/cmd/surface.rs::a_trim_of_three_crossing_sheets_keeps_and_stitches_every_part PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::a_trim_onto_the_middle_of_a_sheet_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
 crates/engine/src/cmd/surface.rs::a_trim_that_meets_a_circular_seam_stitches_as_a_stitch_after_it_does PF6623 every sheet that meets on an edge is joined to it, where main joins two and says the others are left
