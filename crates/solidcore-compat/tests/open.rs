@@ -628,6 +628,66 @@ fn coincidence(size: f64) -> f64 {
     scx_num::tol::coincidence_reach_3d(res, zero, zero, size).mm()
 }
 
+/// #26967's wall and floor plate saved to a wider tolerance: the plate stops 0.008 short of the
+/// wall's end, and its vertex there stands at the wall's corner, with 0.01 to reach its edges'
+/// ends. Whichever of the two is saved first, and at either end or both, the body opens with one
+/// vertex there, and that vertex reaches the ends of every edge it holds.
+#[test]
+fn a_joined_vertex_reaches_the_ends_of_the_edges_it_takes_on() {
+    let short = 0.008;
+    for ends in [[true, false], [false, true], [true, true]] {
+        let [lo, hi] = ends.map(|e| if e { short } else { 0.0 });
+        let wall = ([0., 0., 0.], [1., 10., 10.]);
+        let plate = ([1., lo, -1.], [11., 10. - hi, 0.]);
+        for first in [wall, plate] {
+            let mut housing = boxes(&[first, if first == wall { plate } else { wall }]);
+            let line = |r: &record::Brep, e: &record::Edge| {
+                e.vertices.iter().all(|&v| {
+                    let [x, _, z] = r.vertices[v as usize].point;
+                    x == 1.0 && z == 0.0
+                })
+            };
+            let on: Vec<usize> = (0..housing.edges.len()).filter(|&e| line(&housing, &housing.edges[e])).collect();
+            assert_eq!(on.len(), 2);
+            // tolerances are diameters
+            for e in on {
+                housing.edges[e].tolerance = 0.02;
+            }
+            for v in &mut housing.vertices {
+                let [x, y, z] = v.point;
+                for (at, end) in [(lo, 0.0), (10.0 - hi, 10.0)] {
+                    if x == 1.0 && z == 0.0 && y == at && at != end {
+                        v.point = [x, end, z];
+                        v.tolerance = 0.02;
+                    }
+                }
+            }
+            let what = format!("{ends:?}, {first:?} first");
+            let o = opened(&housing, Trust::Exact).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert_eq!(counts(&o.body), [12, 23, 14], "{what}");
+            for v in o.body.vertices() {
+                let p = v.point();
+                let reach = v.accuracy().map_or(1e-5, |r| r.acc.length().mm());
+                let far = v
+                    .edges()
+                    .flat_map(|e| {
+                        let scx_brep::EdgeShape::Curve { curve, interval } = e.shape() else {
+                            panic!("a collapsed edge");
+                        };
+                        [interval.min(), interval.max()].map(|t| curve.point(t).distance(p))
+                    })
+                    .filter(|d| *d < 0.5)
+                    .fold(0.0, f64::max);
+                assert!(far <= reach * (1.0 + 1e-9), "{what}: {p:?} {far} {reach}");
+                let moved = p.x == 1.0 && p.z == 0.0 && ends[usize::from(p.y > 5.0)];
+                assert_eq!(far > 0.5 * short, moved, "{what}: {p:?} {far}");
+            }
+            let long = 10.0 - lo - hi;
+            near(measures(&o.body).0, 100.0 + 10.0 * long, 1e-9, &what);
+        }
+    }
+}
+
 /// #26967's copies kept apart: the floor plate moved off the wall by twice the coincidence,
 /// so neither end is one point. The body opens as written, nothing joined or warned.
 #[test]
