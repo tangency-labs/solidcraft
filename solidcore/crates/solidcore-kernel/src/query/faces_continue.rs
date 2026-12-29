@@ -207,3 +207,14 @@ pub(crate) fn outward_orientation(b: &Brep, f: FaceId) -> Result<Option<OrientTy
     };
     eu::faceuse_orientation(b, out).map(Some)
 }
+
+/// The orientation, to its surface, of the use of face `f` on its void side; `None` where it has
+/// material on both sides or on neither, or a use is missing.
+pub(crate) fn void_side_orientation(b: &Brep, f: FaceId) -> Result<Option<OrientType>> {
+    let [rx, ry] = face_side_regions(b, f)?;
+    let material = |r: Option<RegionId>| r.map_or(Ok(false), |r| region_material(b, r));
+    if material(rx)? == material(ry)? {
+        return Ok(None);
+    }
+    outward_orientation(b, f)
+}

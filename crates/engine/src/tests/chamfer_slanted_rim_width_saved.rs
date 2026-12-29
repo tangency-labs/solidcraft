@@ -67,8 +67,8 @@ fn a_chamfer_ends_in_the_face_that_fills_a_chamfered_mouth() {
 
 /// #38632: `chamfer-into-a-bevelled-mouth-refused-0.70.0.sc`, saved by the 0.70.0 release CLI, is
 /// [`wedge_beside_a_mouth`] with a mouth of 0.25 and `Bevel`, the wedge's chamfer, made 0.3 and then
-/// 0.8, which 0.70.0 refused. The design opens as saved, the note says that it came out differently,
-/// and Undo shows the chamfer, with the volume derived above.
+/// 0.8, which 0.70.0 refused. The design opens as saved, then shows the chamfer, with the volume
+/// derived above, the note naming the step that builds now, and Undo shows it as saved.
 #[test]
 fn a_chamfer_into_a_chamfered_mouth_refused_by_0_70_0_builds_when_opened() {
     let whole = 232.104_099;
@@ -78,9 +78,9 @@ fn a_chamfer_into_a_chamfered_mouth_refused_by_0_70_0_builds_when_opened() {
     assert!((wedge_volume(&mut s) - whole).abs() < 1e-4, "shown as saved: {}", wedge_volume(&mut s));
     assert!(s.model.results.iter().any(|r| r.name == "Bevel" && r.error.is_some()), "0.70.0 refused the chamfer");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body2");
     assert!((wedge_volume(&mut s) - whole).abs() < 1e-4, "kept as saved: {}", wedge_volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     assert!((wedge_volume(&mut s) - 215.731_446).abs() < 1e-4, "rebuilt: {}", wedge_volume(&mut s));
 }

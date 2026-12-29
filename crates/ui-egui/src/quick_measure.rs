@@ -91,6 +91,8 @@ fn measurable(sel: &Sel) -> bool {
         Sel::Edge { .. }
             | Sel::Face { .. }
             | Sel::CutFace { .. }
+            | Sel::CutEdge { .. }
+            | Sel::CutVertex { .. }
             | Sel::Vertex { .. }
             | Sel::SketchCurve { .. }
             | Sel::SketchPoint { .. }
@@ -166,7 +168,8 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
 /// pieces of its rim is one edge: alone it measures as that circle, among others it counts once.
 /// `None`: nothing to show.
 fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    let lengths = selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }));
+    let lengths =
+        selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }));
     if selection.len() <= 2 {
         if selection.len() == 2 && lengths {
             let edges = distinct_edges(session, selection)?;
@@ -223,7 +226,7 @@ fn distinct_edges<'a>(session: &solidcraft_engine::Session, selection: &'a [Sel]
             (it["circumference"].as_f64(), triple(&it["center"]), triple(&it["axis"]), it["radius"].as_f64())
         {
             let body = match sel {
-                Sel::Edge { body, .. } => Some(body.as_str()),
+                Sel::Edge { body, .. } | Sel::CutEdge { body, .. } => Some(body.as_str()),
                 _ => None,
             };
             let near = 1e-6 * (1.0 + radius.abs());
