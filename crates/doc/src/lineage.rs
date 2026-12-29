@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 use cad_values::{Region2, Vec3};
 use solidcraft_feature_mesh_fit::ops::mesh::{FACE_ORDER_VERSION, ReconstructionKind};
 use solidcraft_kernel::Body;
-use solidcraft_kernel::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
+use solidcraft_kernel::history::{BodyHistory, Change, EdgeProv, FaceOrigin, FaceProv, History};
 
 use crate::SolvedSketch;
 
@@ -54,12 +54,6 @@ pub(crate) enum Operand {
     /// `unnamed_before` lists the faces builds before named from geometry (see
     /// `HoleRecord::unnamed_before`): that name stays a former name of each.
     Grown { body: Option<String>, faces: Vec<Option<GrownFace>>, unnamed_before: Vec<usize> },
-    /// The faces a cut at a surface left on a tool, by their order there: the end of an extrude To
-    /// Object, on the face it runs to (see [`Traced::cut_at_surface`]). No body the tool came from
-    /// has them, so they are named from geometry, but a later step can say what met them.
-    /// `guessed`: builds before lost the history of the whole result over them and named all its
-    /// faces from geometry; those names stay former names ([`crate::history_names::unnamed_before`]).
-    Section { guessed: bool },
 }
 
 /// A face a feature grew (see [`Operand::Grown`]): `F<feature>:<role>`, and `:<name>` after it,
@@ -185,67 +179,7 @@ impl Lineage {
             return None;
         }
         let operands: Vec<Arc<Operand>> = inputs.iter().flat_map(|l| l.operands.iter().cloned()).collect();
-        let mut lineage = (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })?;
-        lineage.note_met_sections();
-        Some(lineage)
-    }
-
-    /// Whether `origin` is a face of an [`Operand::Section`].
-    fn on_section(&self, origin: &FaceOrigin) -> bool {
-        matches!(*origin, FaceOrigin::Face { operand, .. } if matches!(self.operands.get(operand).map(Arc::as_ref), Some(Operand::Section { .. })))
-    }
-
-    /// Whether a section ([`Operand::Section`]) has a face of the body named from geometry, or all
-    /// of them besides, as builds before named them.
-    pub(crate) fn reads_geometry(&self) -> bool {
-        self.lost_before()
-            || self.history.faces.iter().any(|face| !face.origins.is_empty() && face.origins.iter().all(|origin| self.on_section(origin)))
-    }
-
-    /// Whether builds before lost this history over a section ([`Operand::Section`]), and so named
-    /// every face of the body from geometry.
-    pub(crate) fn lost_before(&self) -> bool {
-        self.operands.iter().any(|op| matches!(op.as_ref(), Operand::Section { guessed: true }))
-    }
-
-    /// The whole ([`Operand::Stage`]) this is the lineage of one piece of, where the pieces take
-    /// their names in the order of their faces ([`order_lumps`]). `None` too where builds before lost
-    /// the whole's history: they left its pieces in the kernel's order, and the features after them in
-    /// a saved design hold the names they got.
-    fn ordered_piece_of(&self) -> Option<&Arc<Operand>> {
-        let [whole] = self.operands.as_slice() else { return None };
-        matches!(whole.as_ref(), Operand::Stage(stage) if !stage.lineage.lost_before()).then_some(whole)
-    }
-
-    /// Note on each section that builds before lost this history, where a face from a section alone
-    /// meets another at a new edge: with no origin for that face they could not say what met there.
-    fn note_met_sections(&mut self) {
-        if !self.operands.iter().any(|op| matches!(op.as_ref(), Operand::Section { guessed: false })) {
-            return;
-        }
-        let alone = |side: &Side| side.origins().iter().all(|origin| self.on_section(origin));
-        let met = |origin: &EdgeOrigin| matches!(origin, EdgeOrigin::Meet { a, b } if alone(a) || alone(b));
-        if self.history.edges.iter().flat_map(|edge| &edge.origins).any(met) {
-            for operand in &mut self.operands {
-                if matches!(operand.as_ref(), Operand::Section { .. }) {
-                    *operand = Arc::new(Operand::Section { guessed: true });
-                }
-            }
-        }
-    }
-
-    /// Give the faces this history has no origin for one of their own ([`Operand::Section`]).
-    fn add_section(&mut self, guessed: bool) {
-        let operand = self.history.operands;
-        let mut made = 0;
-        for face in self.history.faces.iter_mut().filter(|face| face.origins.is_empty()) {
-            face.origins.push(FaceOrigin::Face { operand, face: made });
-            made += 1;
-        }
-        if made > 0 || guessed {
-            self.history.operands += 1;
-            self.operands.push(Arc::new(Operand::Section { guessed }));
-        }
+        (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })
     }
 
     /// This lineage for a moved copy of what feature `feature` built (instance `instance` of a
@@ -571,15 +505,23 @@ impl Traced {
         Traced { body: result, lineage, recipe: None }
     }
 
-    /// `part`, the piece of this tool a cut at a surface left, such as an extrude's prism ended on
-    /// its To face: the kernel's history is over the tool alone, and the end is a new face of no
-    /// body. It gets an origin of its own here ([`Operand::Section`]), or a step after this one
-    /// that has the end meet another face could not be told from the histories, and the whole
-    /// result lost its own (#43436). `guessed`: builds before gave this piece no history at all.
-    pub(crate) fn cut_at_surface(&self, part: Body, guessed: bool) -> Traced {
+    /// `part`, the piece of this tool a cut at a surface left, such as an extrude ended on its To
+    /// face. The kernel's history is over the tool alone, and the faces in the surface come from no
+    /// body: they take the role `role`, as a cap does. Without one, a later step that has them meet
+    /// another face could not be told from the histories, and the whole result lost its own (#43436).
+    pub(crate) fn cut_at_surface(&self, part: Body, role: &str) -> Traced {
         let mut made = Traced::step(part, &[self]);
         if let Some(lineage) = &mut made.lineage {
-            lineage.add_section(guessed);
+            let operand = lineage.history.operands;
+            let mut roles = Vec::new();
+            for face in lineage.history.faces.iter_mut().filter(|face| face.origins.is_empty()) {
+                face.origins.push(FaceOrigin::Face { operand, face: roles.len() });
+                roles.push(vec![role.to_string()]);
+            }
+            if !roles.is_empty() {
+                lineage.history.operands += 1;
+                lineage.operands.push(Arc::new(Operand::Made(roles)));
+            }
         }
         made
     }
@@ -1862,7 +1804,10 @@ fn lump_families(bodies: &[crate::ModelBody]) -> Vec<Vec<usize>> {
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
         let Made::Traced(l) = &b.made else { continue };
-        let Some(op) = l.ordered_piece_of() else { continue };
+        let [op] = l.operands.as_slice() else { continue };
+        if !matches!(op.as_ref(), Operand::Stage(_)) {
+            continue;
+        }
         let key = Arc::as_ptr(op);
         match families.iter_mut().find(|(k, _)| *k == key) {
             Some((_, members)) => members.push(i),
@@ -1997,7 +1942,10 @@ pub(crate) fn order_lumps(
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
         let Made::Traced(l) = &b.made else { continue };
-        let Some(op) = l.ordered_piece_of() else { continue };
+        let [op] = l.operands.as_slice() else { continue };
+        if !matches!(op.as_ref(), Operand::Stage(_)) {
+            continue;
+        }
         let key = Arc::as_ptr(op);
         match families.iter_mut().find(|(k, _)| *k == key) {
             Some((_, members)) => members.push(i),
@@ -2210,7 +2158,8 @@ pub(crate) fn kept_split_piece(
         Some(place) => Some(place).filter(|place| *place < parts.len()),
         None => {
             let own = own();
-            holding(&own, &entry.1, before)
+            let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(&entry.1)).map(|(at, _)| at);
+            with.next().filter(|_| with.next().is_none())
         }
     }?;
     Some((at, entry.clone()))
@@ -2298,30 +2247,6 @@ fn faces_of_body(
     }
 }
 
-/// The place in `own` of the one piece that holds the face `key` of a body of `before`: by the name
-/// it has, or by the one builds before guessed for it, which a record saved then holds
-/// ([`crate::history_names::FaceInfo::guessed_former`]).
-fn holding(own: &[std::collections::BTreeSet<String>], key: &str, before: &crate::ModelState) -> Option<usize> {
-    let one = |key: &str| {
-        let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(key)).map(|(at, _)| at);
-        with.next().filter(|_| with.next().is_none())
-    };
-    if own.iter().any(|faces| faces.contains(key)) {
-        return one(key);
-    }
-    // The faces the guess was for: a name several have now says which piece only if they are one's.
-    let stem = crate::naming::strip_piece;
-    let mut now = std::collections::BTreeSet::new();
-    for b in &before.bodies {
-        let names = crate::naming::names(b);
-        let was = names.info.iter().zip(names.faces.iter()).filter(|(i, _)| i.guessed_former);
-        now.extend(was.filter(|(i, _)| i.former.as_deref().is_some_and(|former| stem(former) == key)).map(|(_, face)| stem(face).to_string()));
-    }
-    let mut pieces = now.iter().map(|face| one(face));
-    let first = pieces.next()??;
-    pieces.all(|piece| piece == Some(first)).then_some(first)
-}
-
 /// What a join records of the piece at place `at` of `own`: the least face name the body had that
 /// only this piece holds.
 fn own_face(own: &[std::collections::BTreeSet<String>], at: usize) -> Option<String> {
@@ -2350,7 +2275,10 @@ impl crate::ModelState {
                 continue;
             }
             let Some(lineage) = b.names.lineage() else { continue };
-            let Some(whole) = lineage.ordered_piece_of() else { continue };
+            let [whole] = lineage.operands.as_slice() else { continue };
+            if !matches!(whole.as_ref(), Operand::Stage(_)) {
+                continue;
+            }
             match stages.iter_mut().find(|(k, _)| *k == Arc::as_ptr(whole)) {
                 Some((_, members)) => members.push(i),
                 None => stages.push((Arc::as_ptr(whole), vec![i])),
@@ -2435,7 +2363,11 @@ fn recorded_piece(
         .filter_map(|(f, p)| {
             let at = if p.joined {
                 // A face name the body had, held by one piece only.
-                holding(&p.own, key, &origin.before)
+                let mut with = p.own.iter().enumerate().filter(|(_, faces)| faces.contains(key)).map(|(at, _)| at);
+                match (with.next(), with.next()) {
+                    (Some(at), None) => Some(at),
+                    _ => None,
+                }
             } else {
                 p.keys.iter().position(|((_, made, _), _)| made.as_ref() == Some(key))
             };

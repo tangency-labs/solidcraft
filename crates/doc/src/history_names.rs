@@ -26,7 +26,6 @@
 //! came from apart: its name lists the faces around it, not the qualifiers of the pieces
 //! before it, so a name does not grow with every split.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -72,11 +71,6 @@ pub(crate) struct FaceInfo {
     /// keep it as [`FaceInfo::former`]. An edge name holding it can still say which edge was
     /// meant (`name_lookup`); it never finds a face.
     pub edge_former: Option<String>,
-    /// Whether `former` and `edge_former` are guesses: names given from geometry, all over a body
-    /// that lost its history (`lineage::Operand::Section`). Many are numbers of a place in the
-    /// kernel's order (`F9:face:23`), which an edit moves to another face, so one that finds this
-    /// face is no more certain than it was ([`Names::guessed`]).
-    pub guessed_former: bool,
     /// The roles (`F6:split:left`) of the pieces of the same face, told apart from this one by
     /// their number alone, that a Split Face line parts from it: the line runs along the seam the
     /// two meet at, so it cut nothing and this face, which was not picked, has no role of it. This
@@ -149,15 +143,6 @@ impl Names {
         Names { faces: names, info, makers: OnceLock::new(), conversions: OnceLock::new() }
     }
 
-    /// Whether `name` is a name builds before guessed for one of these faces
-    /// ([`FaceInfo::guessed_former`]), and none has now: what it finds is found by geometry, however
-    /// exact the name of that face is today.
-    pub(crate) fn guessed(&self, name: &str) -> bool {
-        // As `matches` reads it: a name in the older form (`F10:blend:A|B`) is today's `F10:blend(A|B)`.
-        let name = &*crate::persistent_name::written_now(name);
-        self.info.iter().any(|i| i.guessed_former && i.former.as_deref() == Some(name))
-    }
-
     /// Whether face `index`'s name follows exact history.
     pub fn verified(&self, index: usize) -> bool {
         self.info.get(index).is_some_and(|i| i.verified)
@@ -198,8 +183,6 @@ struct Named {
     former: Option<String>,
     /// See [`FaceInfo::edge_former`].
     edge_former: Option<String>,
-    /// See [`FaceInfo::guessed_former`].
-    guessed_former: bool,
     /// See [`FaceInfo::parted`].
     parted: BTreeSet<String>,
     /// The name of the rim the panel it is on was bent up from, and whether that is exact, where its
@@ -252,7 +235,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         // Geometry lent them the names the faces before had then, not those they have now.
         let geometric = crate::naming::geometric_names_from(b, o, named.len(), &names_before);
         let mut then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
-        for &fi in unnamed_before.iter() {
+        for &fi in unnamed_before {
             let (Some(slot), Some(name)) = (then.get_mut(fi), geometric.get(fi)) else { continue };
             *slot = Named { name: crate::naming::strip_piece(name).to_string(), ..Named::default() };
         }
@@ -267,7 +250,7 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         None => names,
     };
     let names = match then {
-        Some(then) => keep_earlier_names(names, &then, &unnamed_before, lineage.lost_before()),
+        Some(then) => keep_earlier_names(names, &then, unnamed_before),
         None => names,
     };
     Some(part_shared_former_names(names, &adjacent, by_place(&o.feature, &centres)))
@@ -283,30 +266,20 @@ fn names_before(body: &ModelBody) -> Arc<Vec<String>> {
     Arc::new(then.collect())
 }
 
-/// The faces of `lineage`'s body that builds before named from geometry, and this one does not (see
-/// `lineage::Operand::Grown`): every face where they lost its
-/// history ([`Lineage::lost_before`]).
-fn unnamed_before(lineage: &Lineage) -> Cow<'_, [usize]> {
-    if let Some(Operand::Grown { faces, unnamed_before, .. }) = lineage.operands.last().map(|op| op.as_ref())
-        && faces.len() == lineage.history.faces.len()
-    {
-        return Cow::Borrowed(unnamed_before);
+/// The faces of `lineage`'s body that builds before named from geometry (see
+/// `lineage::Operand::Grown`).
+fn unnamed_before(lineage: &Lineage) -> &[usize] {
+    match lineage.operands.last().map(|op| op.as_ref()) {
+        Some(Operand::Grown { faces, unnamed_before, .. }) if faces.len() == lineage.history.faces.len() => unnamed_before,
+        _ => &[],
     }
-    if lineage.lost_before() { Cow::Owned((0..lineage.history.faces.len()).collect()) } else { Cow::Borrowed(&[]) }
 }
 
 /// `names` with the names builds before gave the faces (`then`, by face) kept as their
 /// [`FaceInfo::former`] names, so a saved reference finds the very face. Never a name a face has
 /// now, which stays that face's own: such a name is kept for edge names only
-/// ([`FaceInfo::edge_former`]). The faces `unnamed` take no other former name. `guessed`: see
-/// [`FaceInfo::guessed_former`].
-fn keep_earlier_names(mut names: Names, then: &[String], unnamed: &[usize], guessed: bool) -> Names {
-    let mut was_unnamed = vec![false; names.faces.len()];
-    for &i in unnamed {
-        if let Some(slot) = was_unnamed.get_mut(i) {
-            *slot = true;
-        }
-    }
+/// ([`FaceInfo::edge_former`]). The faces `unnamed` take no other former name.
+fn keep_earlier_names(mut names: Names, then: &[String], unnamed: &[usize]) -> Names {
     let taken: BTreeSet<&str> =
         names.faces.iter().chain(names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases))).map(String::as_str).collect();
     // By face: its former name and its former name for edges, where either changes.
@@ -317,7 +290,7 @@ fn keep_earlier_names(mut names: Names, then: &[String], unnamed: &[usize], gues
         .enumerate()
         .map(|(i, (now, then))| {
             if now == then {
-                was_unnamed.get(i).is_some_and(|unnamed| *unnamed).then_some((None, None))
+                unnamed.contains(&i).then_some((None, None))
             } else if taken.contains(then.as_str()) {
                 Some((None, Some(then.clone())))
             } else {
@@ -327,7 +300,6 @@ fn keep_earlier_names(mut names: Names, then: &[String], unnamed: &[usize], gues
         .collect();
     for (info, former) in names.info.iter_mut().zip(formers) {
         if let Some((former, edge_former)) = former {
-            info.guessed_former = guessed && (former.is_some() || edge_former.is_some());
             info.former = former;
             info.edge_former = edge_former;
         }
@@ -335,19 +307,16 @@ fn keep_earlier_names(mut names: Names, then: &[String], unnamed: &[usize], gues
     names
 }
 
-/// Pieces of a face with a former name by index (`F7:face:15`, see [`keep_earlier_names`]) or a
-/// guessed one each get the piece of it that build named, so no two faces share one.
+/// Pieces of a face with a former name by index (`F7:face:15`, see [`keep_earlier_names`]) each
+/// get the piece of it that build named, so no two faces share one.
 fn part_shared_former_names(mut names: Names, adjacent: &[(usize, usize)], centres: Option<&PieceCentres>) -> Names {
-    let kept = |info: &FaceInfo| {
-        let guess = info.edge_former.as_ref().filter(|_| info.guessed_former).or(info.former.as_ref())?;
-        (info.guessed_former || named_by_index(guess)).then(|| guess.clone())
-    };
-    let mut count: BTreeMap<String, usize> = BTreeMap::new();
-    for former in names.info.iter().filter_map(kept) {
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    for former in names.info.iter().filter_map(|i| i.former.as_deref()).filter(|f| named_by_index(f)) {
         *count.entry(former).or_default() += 1;
     }
-    let shared: Vec<usize> =
-        (0..names.info.len()).filter(|&i| names.info.get(i).and_then(kept).is_some_and(|f| count.get(&f).is_some_and(|n| *n > 1))).collect();
+    let shared: Vec<usize> = (0..names.info.len())
+        .filter(|&i| names.info.get(i).and_then(|x| x.former.as_deref()).is_some_and(|f| count.get(f).is_some_and(|n| *n > 1)))
+        .collect();
     if shared.is_empty() {
         return names;
     }
@@ -355,27 +324,12 @@ fn part_shared_former_names(mut names: Names, adjacent: &[(usize, usize)], centr
         .faces
         .iter()
         .zip(&names.info)
-        .map(|(name, x)| Named {
-            name: name.clone(),
-            verified: x.verified,
-            former: x.former.clone(),
-            edge_former: x.edge_former.clone(),
-            guessed_former: x.guessed_former,
-            ..Named::default()
-        })
+        .map(|(name, x)| Named { name: name.clone(), verified: x.verified, former: x.former.clone(), ..Named::default() })
         .collect();
     if let Some(apart) = former_pieces(&named, adjacent, centres) {
         for i in shared {
-            let (Some(info), Some(now), Some(then)) = (names.info.get_mut(i), names.faces.get(i), apart.get(i)) else { continue };
-            if !info.guessed_former {
-                info.former = Some(then.clone());
-            } else if now == then {
-                // The piece has the very name it had.
-                (info.former, info.edge_former, info.guessed_former) = (None, None, false);
-            } else if names.faces.contains(then) {
-                (info.former, info.edge_former) = (None, Some(then.clone()));
-            } else {
-                (info.former, info.edge_former) = (Some(then.clone()), None);
+            if let (Some(info), Some(former)) = (names.info.get_mut(i), apart.get(i)) {
+                info.former = Some(former.clone());
             }
         }
     }
@@ -710,15 +664,10 @@ pub(crate) fn is_parted(names: &Names, index: usize, parted: &BTreeSet<&str>) ->
 /// names are each one face's, as `qualify_at` numbers any it cannot tell apart; a stored name that
 /// still matches several faces asks for a reselection.
 fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], centres: Option<&PieceCentres>) -> Option<Vec<String>> {
-    if named.iter().all(|n| n.former.is_none() && !n.guessed_former) {
+    if named.iter().all(|n| n.former.is_none()) {
         return None;
     }
-    // A guess was never exact, and a face named by its number told no piece beside it apart.
-    let then = |n: &Named| {
-        let guess = n.edge_former.as_ref().filter(|_| n.guessed_former).or(n.former.as_ref());
-        Named { name: guess.unwrap_or(&n.name).clone(), verified: n.verified && !n.guessed_former, ..n.clone() }
-    };
-    let then: Vec<Named> = named.iter().map(then).collect();
+    let then: Vec<Named> = named.iter().map(|n| Named { name: n.former.clone().unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
     Some(qualify_at(then, adjacent, centres).faces.as_ref().clone())
 }
 
@@ -727,11 +676,7 @@ fn former_pieces(named: &[Named], adjacent: &[(usize, usize)], centres: Option<&
 fn built_by_unnamed_tool(face: &FaceProv, operands: &[OperandNames]) -> bool {
     !face.origins.is_empty()
         && face.origins.iter().all(|origin| match *origin {
-            // The end of an extrude on its To face keeps the name geometry gives it, as it always
-            // had, unless the body lost its history over it: then every name of it is new.
-            FaceOrigin::Face { operand, face } => {
-                operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face) && !matches!(op.operand, Operand::Section { guessed: false }))
-            }
+            FaceOrigin::Face { operand, face } => operands.get(operand).is_some_and(|op| op.is_unnamed_tool_face(face)),
             FaceOrigin::Profile { .. } | FaceOrigin::Cap { .. } => true,
             _ => false,
         })
@@ -783,7 +728,7 @@ impl<'a> OperandNames<'a> {
                 edges: OnceLock::new(),
                 no_mesh: false,
             }),
-            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } | Operand::Section { .. } => {
+            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false })
             }
             // Grown from a body before the feature: named after its faces.
@@ -822,7 +767,7 @@ impl<'a> OperandNames<'a> {
                 let names = body.names.cached_names()?;
                 Some(OperandNames { operand, names, body: Some(body.as_ref().clone()), edges: OnceLock::new(), no_mesh: true })
             }
-            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } | Operand::Section { .. } => {
+            Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: true })
             }
             Operand::Stage(stage) => {
@@ -841,14 +786,10 @@ impl<'a> OperandNames<'a> {
     }
 
     /// Whether face `face` is a face of a tool the feature built whose roles are not known (a
-    /// thread's narrowing sleeve, the end of an extrude on its To face): it has no name to give,
-    /// and says nothing about the face it merged into.
+    /// thread's narrowing sleeve): it has no name to give, and says nothing about the face it
+    /// merged into.
     fn is_unnamed_tool_face(&self, face: usize) -> bool {
-        match self.operand {
-            Operand::Made(roles) => roles.get(face).is_none_or(Vec::is_empty),
-            Operand::Section { .. } => true,
-            _ => false,
-        }
+        matches!(self.operand, Operand::Made(roles) if roles.get(face).is_none_or(Vec::is_empty))
     }
 
     /// The name of face `face`.
@@ -865,7 +806,6 @@ impl<'a> OperandNames<'a> {
                 edge: None,
                 former: info.former.clone(),
                 edge_former: info.edge_former.clone(),
-                guessed_former: info.guessed_former,
                 parted: info.parted.clone(),
             })
         };
@@ -883,15 +823,13 @@ impl<'a> OperandNames<'a> {
                     edge: None,
                     former: n.former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
                     edge_former: n.edge_former.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
-                    guessed_former: n.guessed_former,
                     // Roles stand inside a copy's names as they do in the original's.
                     parted: n.parted.clone(),
                 }
             }),
-            Operand::Inner(_) => given(&self.names).map(|n| keep_guess(inner_face(&n, fid), &n, fid)),
+            Operand::Inner(_) => given(&self.names).map(|n| inner_face(&n, fid)),
             Operand::Made(roles) => made_face(roles, face, fid),
             Operand::Rebuilt { roles, feature } => made_face(roles, face, *feature),
-            Operand::Section { .. } => None,
             Operand::CopiedTool { roles, feature, instance, .. } => {
                 let named = |role: &String| format!("F{feature}:{role}@F{fid}.{instance}");
                 let (first, rest) = roles.get(face)?.split_first()?;
@@ -931,22 +869,16 @@ impl<'a> OperandNames<'a> {
     }
 
     /// Edge name `edge` of this operand as builds before wrote it, where a face it separates has
-    /// a former name by index (see [`keep_earlier_names`]) or a guessed one, and whether one is.
-    fn former_edge(&self, edge: &str) -> Option<(String, bool)> {
+    /// a former name by index (see [`keep_earlier_names`]).
+    fn former_edge(&self, edge: &str) -> Option<String> {
         let bare = crate::piece_names::strip_edge_number(edge);
         let number = edge.get(bare.len()..)?;
-        let (mut changed, mut guessed) = (false, false);
+        let mut changed = false;
         let mut sides: Vec<&str> = crate::name_lookup::split_top_level_bars(bare)
             .into_iter()
             .map(|side| {
-                let info = self.names.faces.iter().position(|n| n == side).and_then(|i| self.names.info.get(i));
-                if let Some(info) = info.filter(|i| i.guessed_former)
-                    && let Some(former) = info.edge_former.as_deref().or(info.former.as_deref())
-                {
-                    (changed, guessed) = (true, true);
-                    return former;
-                }
-                match info.and_then(|i| i.former.as_deref()).filter(|f| named_by_index(crate::naming::strip_piece(f))) {
+                let former = self.names.faces.iter().position(|n| n == side).and_then(|i| self.names.info.get(i)?.former.as_deref());
+                match former.filter(|f| named_by_index(crate::naming::strip_piece(f))) {
                     Some(former) => {
                         changed = true;
                         former
@@ -956,7 +888,7 @@ impl<'a> OperandNames<'a> {
             })
             .collect();
         sides.sort_unstable();
-        changed.then(|| (format!("{}{number}", sides.join("|")), guessed))
+        changed.then(|| format!("{}{number}", sides.join("|")))
     }
 
     /// The other names of edge `edge`, named `name`: those it has by the names of the other rounds
@@ -1012,8 +944,7 @@ impl<'a> OperandNames<'a> {
             | Operand::Made(_)
             | Operand::CopiedTool { .. }
             | Operand::Rebuilt { .. }
-            | Operand::Grown { .. }
-            | Operand::Section { .. } => None,
+            | Operand::Grown { .. } => None,
         }
     }
 }
@@ -1169,14 +1100,13 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
                 let (name, verified) = op.edge(edge)?;
                 // The blend is named after the edge, so it too answers to the edge's other names.
                 let synonyms = op.edge_twins(edge, &name).iter().map(|twin| format!("F{fid}:blend({twin})")).collect();
-                let (former, guessed) =
-                    op.former_edge(&name).map_or((None, false), |(then, guessed)| (Some(format!("F{fid}:blend({then})")), guessed));
-                Named { name: format!("F{fid}:blend({name})"), synonyms, verified, former, guessed_former: guessed, ..Named::default() }
+                let former = op.former_edge(&name).map(|then| format!("F{fid}:blend({then})"));
+                Named { name: format!("F{fid}:blend({name})"), synonyms, verified, former, ..Named::default() }
             }
             FaceOrigin::Offset { operand, face } => {
                 let source = operands.get(operand)?.face(face, fid)?;
                 let former = source.former.as_ref().map(|then| format!("F{fid}:inner({then})"));
-                keep_guess(Named { former, ..inner_face(&source, fid) }, &source, fid)
+                Named { former, ..inner_face(&source, fid) }
             }
             // A profile or cap of a body made from nothing: only a built body's own roles name
             // these, and those come in as `Made` operands.
@@ -1186,9 +1116,6 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
             names.push(named);
         }
     }
-    // A section says nothing about a face it merged into, so nothing that tells it from another either.
-    let section = |operand: usize| operands.get(operand).is_some_and(|op| matches!(op.operand, Operand::Section { .. }));
-    origins.retain(|origin| !matches!(*origin, FaceOrigin::Face { operand, .. } if section(operand)));
     merged(names, fid).map(|n| Named { origins: Some(origins), ..n })
 }
 
@@ -1224,9 +1151,9 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
     });
     let (mut aliases, mut synonyms): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
     // The former name of the face whose name it takes, when only one face has it (see `FaceInfo::former`).
-    let (former, edge_former, guessed_former, parted) = match names.as_slice() {
-        [one] => (one.former.clone(), one.edge_former.clone(), one.guessed_former, one.parted.clone()),
-        _ => (None, None, false, BTreeSet::new()),
+    let (former, edge_former, parted) = match names.as_slice() {
+        [one] => (one.former.clone(), one.edge_former.clone(), one.parted.clone()),
+        _ => (None, None, BTreeSet::new()),
     };
     let edge = match names.as_slice() {
         [one] => one.edge.clone(),
@@ -1254,7 +1181,7 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
             }
         }
     }
-    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, edge_former, guessed_former, parted, edge })
+    Some(Named { name, aliases, synonyms, verified, origins: None, ordinal, former, edge_former, parted, edge })
 }
 
 /// Whether `a` and `b` name rounds (or chamfers) one feature made.
@@ -1298,16 +1225,6 @@ fn inner_face(outside: &Named, fid: u64) -> Named {
     let inner = |name: &str| format!("F{fid}:inner({name})");
     let synonyms = outside.synonyms.iter().filter(|twin| another_round(&outside.name, twin)).map(|twin| inner(twin)).collect();
     Named { name: inner(&outside.name), synonyms, verified: outside.verified, ..Named::default() }
-}
-
-/// `inner`, the inside face feature `fid` makes along the face `outside`, with the names builds before
-/// guessed for that face kept in its own as they wrote them ([`FaceInfo::guessed_former`]).
-fn keep_guess(inner: Named, outside: &Named, fid: u64) -> Named {
-    if !outside.guessed_former {
-        return inner;
-    }
-    let then = |name: &Option<String>| name.as_ref().map(|name| format!("F{fid}:inner({name})"));
-    Named { former: then(&outside.former), edge_former: then(&outside.edge_former), guessed_former: true, ..inner }
 }
 
 /// The most other names kept for the blend of one edge, or for one piece.
@@ -1585,16 +1502,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&P
                     synonyms.push(other);
                 }
             }
-            FaceInfo {
-                aliases: x.aliases,
-                synonyms,
-                bounds,
-                verified,
-                former: x.former,
-                edge_former: x.edge_former,
-                guessed_former: x.guessed_former,
-                parted: x.parted,
-            }
+            FaceInfo { aliases: x.aliases, synonyms, bounds, verified, former: x.former, edge_former: x.edge_former, parted: x.parted }
         })
         .collect();
     Names::new(names, info)
