@@ -1581,8 +1581,11 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     if let Some(why) = file_in_use(s, &file) {
         return Err(bad(CMD, why));
     }
-    let Swapped { mut part, notices, bodies, feature: id, path, warnings } = swap_for_link(s, &sc, &file)?;
-    let copies = if find_copies { copies_of(s, comp)? } else { Vec::new() };
+    let structure = super::keep_param(p, super::tree::Keep::ONE_COMPONENT, CMD)?.structure();
+    let Swapped { mut part, notices, mut bodies, feature: id, path, mut warnings } = swap_for_link(s, &sc, &file)?;
+    // Replace with Link refuses a link that keeps its design's components (`kept_refusal`), so
+    // none are offered for one.
+    let copies = if find_copies && !structure { copies_of(s, comp)? } else { Vec::new() };
     let shown = file.display().to_string();
 
     part.path = s.path.clone();
@@ -1592,6 +1595,15 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
         && let Some(link) = s.doc_mut().links.get_mut(&comp)
     {
         link.file_sha256 = Some(read);
+    }
+    if structure {
+        // As `component.link_mode` does it on the finished link: the parts of the saved design
+        // come back as components inside this one (#30404). An error undoes this design's side.
+        let kept = super::link_mode(s, &json!({"component": comp, "structure": true}))
+            .map_err(|e| bad(CMD, format!("{} was written, but its components can't be kept here: {}", file.display(), sentence(e))))?;
+        warnings.extend(kept["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
+        bodies = s.model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+        bodies.sort();
     }
     let copies = named(s, &copies);
     reply(CMD, ExtractResult { component: comp, feature: id, path, file: shown, bodies, notices, warnings, copies, param_warnings: Vec::new() })
@@ -3005,6 +3017,95 @@ mod tests {
         assert!(s.doc.components.iter().any(|c| c.name == "Pin"));
         assert_eq!(volumes(&s), vol);
         assert!(file.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30404: Asm holds a Leaf and two placements of Mid, Mid two of Deep and Deep two of Leaf:
+    /// nine 10 mm cubes. With `structure` the design it leaves keeps those components inside the
+    /// linked one, every cube where it was, in one undo step; without, it is one component.
+    #[test]
+    fn extract_with_structure_keeps_the_subcomponents_in_this_design() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-structure-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        let create = |s: &mut Session, name: &str, parent: u64| {
+            let made = run(s, "component.create", json!({"name": name, "parent": parent, "grounded": false}));
+            (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap())
+        };
+        let (asm, asm_occurrence) = create(&mut s, "Asm", 0);
+        let (mid, mid_occurrence) = create(&mut s, "Mid", asm);
+        let (deep, deep_occurrence) = create(&mut s, "Deep", mid);
+        let (_, leaf_occurrence) = create(&mut s, "Leaf", deep);
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        for (occurrence, by) in [(leaf_occurrence, [20, 0, 0]), (deep_occurrence, [0, 20, 0]), (mid_occurrence, [0, 0, 20])] {
+            run(&mut s, "occurrence.copy", json!({"occurrence": occurrence, "translate": by}));
+        }
+        run(&mut s, "occurrence.copy", json!({"occurrence": leaf_occurrence, "parent": asm, "translate": [100, 0, 0]}));
+        run(&mut s, "occurrence.move", json!({"occurrence": asm_occurrence, "translate": [0, 0, 300]}));
+        let before = shapes(&s);
+        assert_eq!(before.len(), 9);
+        let tree = |s: &Session| {
+            let name = |id: u64| s.doc.components.iter().find(|c| c.id == id).map_or("", |c| c.name.as_str()).to_string();
+            let mut rows: Vec<(String, String)> = s.doc.occurrences.iter().map(|o| (name(o.parent), name(o.component))).collect();
+            rows.sort();
+            rows
+        };
+        let was = tree(&s);
+        assert_eq!(was.len(), 8, "{was:?}");
+
+        let undo = s.undo.len();
+        let out = run(&mut s, "component.extract", json!({"component": asm, "path": dir.join("asm.sc"), "structure": true}));
+        assert_eq!((out["warnings"].clone(), out["copies"].clone()), (json!([]), json!([])), "{out}");
+        assert_eq!(tree(&s), was);
+        assert_eq!(shapes(&s), before);
+        assert_eq!(s.doc.links[&asm].tree.as_ref().map(|tree| tree.components.len()), Some(3));
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(out["bodies"], json!(names));
+        assert_eq!(names, ["Cube"], "one body, placed nine times");
+        assert_eq!(s.undo.len(), undo + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.links.is_empty());
+        assert_eq!((tree(&s), shapes(&s)), (was, before.clone()));
+
+        // As before without it: every body in the one linked component.
+        run(&mut s, "component.extract", json!({"component": asm, "path": dir.join("flat.sc")}));
+        assert_eq!(tree(&s), [(String::new(), "Asm".to_string())]);
+        assert_eq!(shapes(&s), before);
+        assert!(s.doc.links[&asm].tree.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30404: with `structure`, a joint from outside to a face of the extracted component still
+    /// holds it, and a change of its design's part reaches the kept component.
+    #[test]
+    fn extract_with_structure_keeps_outside_joints_and_follows_its_design() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-extract-structure-joint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut s, plate, other) = assembly();
+        let at = |s: &Session, c: u64| s.doc.occurrences.iter().find(|o| o.component == c).unwrap().id;
+        let (a, b) = (at(&s, plate), at(&s, other));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"name": "Hold", "type": "rigid", "a": {"occurrence": a, "point": [140, 15, 6], "z": [1, 0, 0]}, "b": {"occurrence": b, "point": [0, 5, 5], "z": [-1, 0, 0]}}),
+        );
+        let before = shapes(&s);
+        let file = dir.join("plate.sc");
+        run(&mut s, "component.extract", json!({"component": plate, "path": file, "structure": true}));
+        assert_eq!(shapes(&s), before);
+        assert!(s.doc.assembly.joints.iter().any(|j| j.name == "Hold"));
+        assert!(s.doc.assembly.joints.iter().all(|j| j.name != "PinHold"), "that one is in the new design");
+        let pin = s.doc.components.iter().find(|c| c.name == "Pin").unwrap().id;
+        assert!(s.doc.component_within(pin, plate));
+
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file}));
+        run(&mut part, "parameters.change", json!({"name": "plate_h", "expression": "24 mm"}));
+        run(&mut part, "file.save", json!({}));
+        assert_eq!(run(&mut s, "component.update_links", json!({}))["updated"], json!(["Plate"]));
+        assert_eq!(volumes(&s)["PlateBody"], 2 * volumes(&assembly().0)["PlateBody"]);
+        assert!(s.doc.components.iter().any(|c| c.id == pin), "the same component, not a new one");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
