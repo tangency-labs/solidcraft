@@ -84,6 +84,7 @@ impl SelectionPreview {
         });
         std::mem::swap(&mut self.viewport, &mut app.viewport);
         let painter = ui.painter_at(rect);
+        let start = painter.add(egui::Shape::Noop);
         let t = Tokens::get();
         solidcraft_viewport_egui::paint_background(&painter, rect, t.viewport_top, t.viewport_middle, t.viewport_bottom);
         if app.viewport.gpu.is_some() {
@@ -94,6 +95,7 @@ impl SelectionPreview {
         } else if let Some(note) = crate::modules::viewport_overlay::gpu_note(app) {
             crate::ui_kit::present::viewport_overlay::note(&painter, rect, &note);
         }
+        solidcraft_viewport_egui::clip_card(&painter, start, rect, CornerRadius::same(CARD_RADIUS));
     }
 }
 
@@ -1403,6 +1405,60 @@ mod tests {
         app.docs.selection_preview = Some(card);
         app.device_replaced();
         assert!(app.docs.selection_preview.is_none());
+    }
+
+    /// The background and the model are cut to the corners of a card, and stay within what a
+    /// scrolled window shows of the picture.
+    #[test]
+    fn selection_preview_paints_nothing_in_the_corners_of_its_picture() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Box"})).unwrap();
+        h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: None,
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        h.app.run("tab.view.preview_selection", json!({"bodies":["Box"]})).unwrap();
+        h.frames(3);
+        let check = |shapes: &[egui::epaint::ClippedShape], rect: Rect| {
+            let picture: Vec<_> = shapes.iter().filter(|s| s.shape.visual_bounding_rect() == rect).collect();
+            let background: Vec<Rect> = picture.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).map(|s| s.clip_rect).collect();
+            let covers = |at: Pos2| background.iter().any(|clip| clip.contains(at));
+            // One point in from both sides lies outside an arc of 8 points: 7 * sqrt(2) = 9.9 from its centre.
+            let inner = rect.shrink(1.0);
+            for corner in [inner.left_top(), inner.right_top(), inner.left_bottom(), inner.right_bottom()] {
+                assert!(!covers(corner), "{corner:?}: the background is square");
+            }
+            assert!(covers(rect.center()) && covers(rect.left_center() + vec2(1.0, 0.0)), "the background fills the rest");
+            let models: Vec<_> = picture
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Callback(callback) => Some((s.clip_rect, solidcraft_viewport_egui::picture(&callback.callback).is_some())),
+                    _ => None,
+                })
+                .collect();
+            let [(model, square)] = models[..] else { panic!("one picture of the model: {models:?}") };
+            assert!(!square, "the model is drawn without the card's corners");
+            background.into_iter().chain([model]).reduce(Rect::union).unwrap()
+        };
+        let rect = h.app.docs.selection_preview.as_ref().unwrap().viewport.rect.unwrap();
+        assert_eq!(check(&h.shapes, rect), rect);
+
+        let mut card = h.app.docs.selection_preview.take().unwrap();
+        let shown = Rect::from_min_size(pos2(0.0, 40.0), vec2(600.0, 80.0));
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))), ..Default::default() };
+        let mut output = crate::fonts::test_context().run_ui(input, |ui| {
+            ui.set_clip_rect(shown);
+            card.draw(&mut h.app, ui);
+        });
+        output.textures_delta.clear();
+        let rect = card.viewport.rect.unwrap();
+        assert!(rect.top() < shown.top() && rect.bottom() > shown.bottom(), "the window shows a part of the picture: {rect:?}");
+        assert_eq!(check(&output.shapes, rect), rect.intersect(shown), "nothing is painted past the window's edge");
     }
 
     #[test]
