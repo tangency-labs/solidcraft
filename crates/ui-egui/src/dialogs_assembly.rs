@@ -1152,6 +1152,27 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
     best.map(|(_, sel)| sel)
 }
 
+/// The Joint, As-built Joint or Edit Joint window is open.
+pub(crate) fn joint_window_open(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::Joint(_))))
+}
+
+/// A right-click in the 3D view while the Joint window is open: a menu to hide or isolate the part
+/// under the pointer, or beside the parts to show everything again (#40808). False when no such
+/// window is open, or when a right-click confirms the dialog's input instead (Preferences).
+pub(crate) fn open_part_menu(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    use crate::viewport::Hit;
+    if app.preferences.right_click_confirms || !joint_window_open(app) {
+        return false;
+    }
+    let body = crate::viewport::pick(app, proj, at).into_iter().find_map(|hit| match hit {
+        Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } | Hit::CutFace { body, .. } if !body.is_empty() => Some(body),
+        _ => None,
+    });
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::JointPart { body });
+    true
+}
+
 /// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
 /// pre-filled with the pick it sits on.
 pub fn edit_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
@@ -2497,14 +2518,20 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 };
                 let cur = crate::length_input::eval(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
                 let (mut shown, scale) = if angle { (cur.to_degrees(), 1f64.to_degrees()) } else { (cur, 1.0) };
-                let mut changed = false;
-                host.show([Field::control(
-                    &format!("{key}_slider"),
-                    Control::Scrub { value: &mut shown, range: lo * scale..=hi * scale, target: &format!("drive_slider:{i}"), changed: &mut changed },
-                )]);
-                if changed {
-                    *v = if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) };
-                }
+                let slider = format!("{key}_slider");
+                host.scrub_source(&slider, v, |host| {
+                    let mut changed = false;
+                    host.show([Field::control(
+                        &slider,
+                        Control::Scrub {
+                            value: &mut shown,
+                            range: lo * scale..=hi * scale,
+                            target: &format!("drive_slider:{i}"),
+                            changed: &mut changed,
+                        },
+                    )]);
+                    changed.then(|| if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) })
+                });
                 // The slider's range: the joint's limits, or the default span when it has none.
                 let limited = j.limits.get(i).copied().flatten().is_some();
                 let fmt = |x: f64| {

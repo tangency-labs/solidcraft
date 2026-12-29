@@ -1338,24 +1338,36 @@ fn heal_ring_of_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
             sides.iter().any(|f| del.contains(f)) && sides.iter().any(|f| !del.contains(f))
         })
         .collect();
-    // (the loops first: the proof that an edge is smooth can take long)
+    // (the loops first: whether an edge is smooth can take long)
     let loops = loops_of(&rec, &around);
     if loops.len() != 2 {
         return Ok(None);
     }
-    let smooth = crate::blend::smooth_joins(body, &around)?;
-    let runs_into = |f: usize, side: &BTreeSet<u32>| {
-        around.iter().zip(&smooth).any(|(&e, &smooth)| {
-            smooth && rec.edges.get(e).is_some_and(|edge| faces_of(edge).contains(&f) && edge.vertices.iter().any(|v| side.contains(v)))
+    let runs_smoothly = |smooth: &[bool]| {
+        del.iter().all(|&f| {
+            loops.iter().all(|side| {
+                around.iter().zip(smooth).any(|(&e, &smooth)| {
+                    smooth && rec.edges.get(e).is_some_and(|edge| faces_of(edge).contains(&f) && edge.vertices.iter().any(|v| side.contains(v)))
+                })
+            })
         })
     };
-    if !del.iter().all(|&f| loops.iter().all(|side| runs_into(f, side))) {
+    // (solidcraft#41730) The blend's own test first: on a round between two curved faces the
+    // proof takes seconds an edge and leaves it undecided. Where that test does not find the
+    // rounds, the proof is asked as before.
+    if !runs_smoothly(&crate::blend::found_smooth(body, &around)?) && !runs_smoothly(&crate::blend::smooth_joins(body, &around)?) {
         return Ok(None);
     }
-    match heal_extending(body, &rec, &del, Closing::Ring)? {
-        Some(healed) => without_slits(body, healed),
-        None => Ok(None),
+    let Some(healed) = heal_extending(body, &rec, &del, Closing::Ring)? else { return Ok(None) };
+    let Some(healed) = without_slits(body, healed)? else { return Ok(None) };
+    // Between two curved faces the ring can cross a seam of either, and the pieces the faces grew
+    // by there stay faces of their own.
+    let plane_beside =
+        around.iter().filter_map(|&e| rec.edges.get(e)).flat_map(faces_of).any(|f| matches!(surf_of(&rec, f), Some(Surf::Plane { .. })));
+    if plane_beside || healed.face_count() <= rec.faces.len() - del.len() {
+        return Ok(Some(healed));
     }
+    Ok(Some(slit_merged(body, &healed, crate::heal::heal(&healed, body.split_keep()))?.unwrap_or(healed)))
 }
 
 /// The groups `edges` of `rec` fall into, edges with a vertex in common in one group: the vertices
@@ -5854,6 +5866,44 @@ mod tests {
         let cone = cone_faces(&chamfered, false);
         assert_eq!(cone.len(), 1, "{cone:?}");
         gives(&delete_faces(&chamfered, &cone).unwrap(), 6000.0 - 45.0 * std::f64::consts::PI, holed.face_count());
+    }
+
+    /// solidcraft#41730: a pipe r 3.6 joined to a cylinder r 6, 24 tall, square to it or rising at
+    /// 20 degrees, with a round all the way round its foot. The round's faces come off together, and
+    /// the part is the one before the round: the cylinder, and the pipe from where each of its lines
+    /// leaves the cylinder to its end 16 from the axis. Refused before, after some 20 seconds spent
+    /// on a proof that the round runs smoothly into both, which came out undecided.
+    #[test]
+    fn a_round_between_two_crossing_cylinders_comes_off() {
+        let (big, small, long) = (6.0f64, 3.6f64, 16.0f64);
+        let wall = cylinder(Vec3::ZERO, Vec3::Z, big, 24.0).unwrap();
+        for (lean, radius) in [(0.0f64, 0.5), (20.0, 0.5)] {
+            let (up, along) = (lean.to_radians().det_sin(), lean.to_radians().det_cos());
+            let pipe = cylinder(Vec3::new(0.0, 0.0, 12.0), Vec3::new(along, 0.0, up), small, long).unwrap();
+            let sharp = boolean(&wall, &pipe, BoolOp::Union).unwrap().unwrap();
+            // the pipe's top line, where it leaves the cylinder
+            let foot = Vec3::new(big, 0.0, 12.0 + (big * up + small) / along);
+            let rounded = fillet(&sharp, &[foot], radius).unwrap();
+            let names = &rounded.history().unwrap().faces;
+            let round: Vec<usize> =
+                (0..names.len()).filter(|&i| !names[i].origins.iter().any(|o| matches!(o, crate::history::FaceOrigin::Face { .. }))).collect();
+            assert!(round.len() >= 2, "{lean}: {round:?}");
+            let back = delete_faces(&rounded, &round).unwrap_or_else(|e| panic!("{lean}: {e}"));
+            assert!(crate::failing_check(&back).unwrap().passed(), "{lean}");
+            assert_eq!(back.face_count(), sharp.face_count(), "{lean}");
+            // the pipe's section in strips 2 small cos t wide in height, small sin t aside
+            let strips = 64;
+            let outside: f64 = (0..strips)
+                .map(|i| {
+                    let t = ((f64::from(i) + 0.5) / f64::from(strips) - 0.5) * std::f64::consts::PI;
+                    let (x, half) = (small * t.det_sin(), small * t.det_cos());
+                    2.0 * half * (long - (big * big - x * x).sqrt() / along) * half * std::f64::consts::PI / f64::from(strips)
+                })
+                .sum();
+            let want = std::f64::consts::PI * big * big * 24.0 + outside;
+            let v = back.volume_at(1e-8).unwrap();
+            assert!((v - want).abs() < 1e-7 * want, "{lean}: {v}, want {want}");
+        }
     }
 
     /// A ridge between the cones `r = 10 - |z|`, chamfered to a cylinder (r 9.5): the bevel is

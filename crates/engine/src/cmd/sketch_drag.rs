@@ -15,7 +15,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
@@ -66,8 +66,8 @@ enum Path {
     /// A conic's `rho` follows the cursor, read off its position between the chord's midpoint
     /// and the apex (see [`solidcraft_sketch::conic_rho_from_point`]). `a`, `b` and `apex` stay
     /// put; only the curve's fullness changes, the way an ellipse's outline changes its minor
-    /// radius rather than sliding the ellipse.
-    ConicRho { c: usize, from: f64, to: f64 },
+    /// radius rather than sliding the ellipse. `cs` is the grabbed conic and its mirror images.
+    ConicRho { cs: Vec<usize>, from: f64, to: f64 },
 }
 
 impl Path {
@@ -111,9 +111,11 @@ impl Path {
                     *r = from + (to - from) * t;
                 }
             }
-            Path::ConicRho { c, from, to } => {
-                if let Some(CurveKind::Conic { rho, .. }) = sk.curves.get_mut(*c).map(|x| &mut x.kind) {
-                    *rho = from + (to - from) * t;
+            Path::ConicRho { cs, from, to } => {
+                for c in cs {
+                    if let Some(CurveKind::Conic { rho, .. }) = sk.curves.get_mut(*c).map(|x| &mut x.kind) {
+                        *rho = from + (to - from) * t;
+                    }
                 }
             }
         }
@@ -961,7 +963,14 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
                     let (pa, px, pb) = (sk.point(a)?, sk.point(apex)?, sk.point(b)?);
                     hold.points.extend([a, b, apex]);
                     let to_rho = conic_rho_from_point(pa, px, pb, to);
-                    Path::ConicRho { c, from: rho, to: to_rho }
+                    let cs = mirror_images(sk, c);
+                    // An image that is fixed, projected or a pattern's copy keeps its shape, and so
+                    // does the conic that mirrors it.
+                    let copied = |id: &String| sk.patterns.iter().flat_map(|p| &p.instances).any(|i| i.curves.contains(id));
+                    if cs.iter().any(|&c| sk.curve_locked(c) || sk.curves.get(c).is_some_and(|x| copied(&x.id))) {
+                        return None;
+                    }
+                    Path::ConicRho { cs, from: rho, to: to_rho }
                 }
                 k => {
                     // Lines and splines slide with the cursor. An ellipse's construction axis
@@ -989,6 +998,56 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
         }
     };
     Some((path, hold))
+}
+
+/// Whether point `p` lies on line `l`.
+fn on_line(sk: &Sketch, p: usize, l: usize) -> bool {
+    let Some(&CurveKind::Line { a, b }) = sk.curves.get(l).map(|x| &x.kind) else { return false };
+    let (Some(p), Some(a), Some(b)) = (sk.point(p), sk.point(a), sk.point(b)) else { return false };
+    let flat = |v: Vec2| Vec3::new(v.x, v.y, 0.0);
+    a != b && cad_geom::vec_geom::line_point_distance(flat(a), flat(b) - flat(a), flat(p)) < 1e-6
+}
+
+/// Conic `c` and the conics that mirror it, directly or through another image. `sketch.mirror`
+/// ties their points with Symmetric constraints, but `rho` is not a point the solver moves, so
+/// whatever reshapes one of them has to give the others the same `rho`.
+fn mirror_images(sk: &Sketch, c: usize) -> Vec<usize> {
+    let conic = |i: usize| match sk.curves.get(i).map(|x| &x.kind) {
+        Some(&CurveKind::Conic { a, b, apex, .. }) => Some((a, b, apex)),
+        _ => None,
+    };
+    let mut tied = std::collections::HashSet::new();
+    for k in &sk.constraints {
+        if let ConstraintKind::Symmetric { p, q, l } = k.kind {
+            tied.insert((p, q, l));
+            tied.insert((q, p, l));
+        }
+    }
+    let mut lines: Vec<usize> = tied.iter().map(|t| t.2).collect();
+    lines.sort_unstable();
+    lines.dedup();
+    let mut found = vec![c];
+    let mut next = 0;
+    while let Some(&x) = found.get(next) {
+        next += 1;
+        let Some((a, b, apex)) = conic(x) else { continue };
+        for d in 0..sk.curves.len() {
+            let Some((a2, b2, apex2)) = conic(d) else { continue };
+            // Two conics on the same three points are no images of each other.
+            let same = apex == apex2 && ((a == a2 && b == b2) || (a == b2 && b == a2));
+            // A point on the mirror line is its own image, so the two conics share it.
+            let mirrored = !same
+                && !found.contains(&d)
+                && lines.iter().any(|&l| {
+                    let image = |u: usize, v: usize| tied.contains(&(u, v, l)) || (u == v && on_line(sk, u, l));
+                    image(apex, apex2) && ((image(a, a2) && image(b, b2)) || (image(a, b2) && image(b, a2)))
+                });
+            if mirrored {
+                found.push(d);
+            }
+        }
+    }
+    found
 }
 
 /// A selection dragged by one of its entities (`e`, the rest `with`): every free point of all of
