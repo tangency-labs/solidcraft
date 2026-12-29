@@ -41,7 +41,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<RuleResult>)
         .params(concat!(
             "view: id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); enabled: bool. Disabling removes the rule and its exclusions; one undo step. Enabling is refused on a view that draws another ",
-            "configuration or position (not supported yet); disabling is always allowed. With the rule on, the view also draws a chain-dashed centre line along ",
+            "configuration or position (not supported yet); disabling is always allowed. On a flat pattern view the rule marks each round cut-out of the ",
+            "flat, and draws no centre lines or bolt circles. On any other view it also draws a chain-dashed centre line along ",
             "the axis of each round feature it sees from the side (a body's cylinder and cone faces on one axis, more than half a turn round it: one line ",
             "over a stepped shaft or a counterbored hole), the drawing's centre style's extension past each end (2 mm unless ",
             "drawing.center_style.set sets another), which a rim's exclusion drops; and a chain-dashed bolt circle ",
@@ -227,6 +228,7 @@ fn hide(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(HIDE, "automatic centre marks are disabled on this view"));
     }
     crate::drawing_view::check_centre_view(s.drawing(HIDE)?, id, "an automatic centre mark exclusion", HIDE)?;
+    check_hides_one(view, HIDE)?;
     let at = cad_values::Vec2::new(request.at[0], request.at[1]);
     let found = crate::drawing_scene::automatic_mark_at(s, id, at, band).map_err(|e| bad(HIDE, e.to_string()))?;
     let edge = found.map(|mark| mark.reference).ok_or_else(|| bad(HIDE, "no automatic centre mark or line of the view is drawn there"))?;
@@ -245,8 +247,8 @@ fn hide(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The automatic marks each of `views`, just made, starts with ([`Drawing::auto_marks_for_new`]),
 /// in the order given, so a view made from another reads its parent's first. A view whose marks
-/// can't be read (another design or configuration, a flat pattern, a broken view, one that can't be
-/// resolved) starts without them. Called inside the edit that adds the views, so it is one undo step.
+/// can't be read (another design or configuration, a broken view, one that can't be resolved), or that
+/// draws a flat pattern, starts without them. Called inside the edit that adds the views, so it is one undo step.
 ///
 /// [`Drawing::auto_marks_for_new`]: solidcraft_doc::drawing::Drawing::auto_marks_for_new
 pub(crate) fn start_new_views(d: &mut solidcraft_doc::drawing::Drawing, views: &[u64]) {
@@ -269,6 +271,15 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     answer(s, INSPECT, id, false)
 }
 
+/// Refuses hiding one automatic mark of a flat pattern view: its marks name no edge of the model, which
+/// is what an exclusion keeps.
+fn check_hides_one(view: &solidcraft_doc::drawing::view::View, cmd: &str) -> Result<()> {
+    if crate::drawing_view::no_model_edges(view).is_none() {
+        return Ok(());
+    }
+    Err(bad(cmd, "not supported yet: hiding one automatic centre mark of a flat pattern view: turn the rule off and mark the holes you want"))
+}
+
 fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ExcludeParams = crate::schema::read(EXCLUDE, p)?;
     let id = request.view.resolve(s, EXCLUDE)?;
@@ -277,6 +288,7 @@ fn exclude(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(EXCLUDE, "automatic centre marks are disabled on this view"));
     }
     crate::drawing_view::check_centre_view(s.drawing(EXCLUDE)?, id, "an automatic centre mark exclusion", EXCLUDE)?;
+    check_hides_one(view, EXCLUDE)?;
     let edge: ModelEdge = match (request.edge, request.reference) {
         (Some(edge), None) => s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(EXCLUDE, e.to_string()))?,
         (None, Some(reference)) => serde_json::from_value(reference).map_err(|e| bad(EXCLUDE, format!("`reference`: {e}")))?,

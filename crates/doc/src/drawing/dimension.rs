@@ -3557,6 +3557,21 @@ impl<'a> Lookup<'a> {
         self.flats.get(body).cloned().unwrap_or_else(|| Err(Status::lost(crate::sheet::not_sheet_metal(body))))
     }
 
+    /// The round cut-out `hole` names on the flat that flat pattern view `view` draws: its centre, at
+    /// z 0 in the flat's own coordinates, and its radius.
+    pub(super) fn flat_hole(&mut self, view: &ResolvedView, hole: &FlatRef) -> std::result::Result<(Vec3, f64), Status> {
+        let of = view.flat.as_ref().ok_or_else(|| Status::Unmeasurable("it names a flat pattern's cut-out, and its view draws none".into()))?;
+        let (centre, radius) = self.flat(&of.body)?.hole(hole)?;
+        Ok((centre.extend(0.0), radius))
+    }
+
+    /// Every round cut-out of the flat that `view` draws, as [`Lookup::flat_hole`] gives one: none for a
+    /// view that draws no flat.
+    pub(super) fn flat_holes(&mut self, view: &ResolvedView) -> std::result::Result<Vec<(Vec3, f64)>, Status> {
+        let Some(of) = &view.flat else { return Ok(Vec::new()) };
+        Ok(self.flat(&of.body)?.holes.iter().map(|(centre, radius)| (centre.extend(0.0), *radius)).collect())
+    }
+
     /// End `end` of a dimension of `drawing` on the view through `basis`: a centre annotation read
     /// through its own references, as the sheet draws it, or a model point or edge, as `Linear` and
     /// `Angle` read them. An annotation deleted since is lost, by its id.
@@ -3564,7 +3579,8 @@ impl<'a> Lookup<'a> {
         Ok(match end {
             CentreEnd::Mark(id) => {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| no_longer("centre mark", *id))?;
-                let (_, [centre, ..], exact) = self.whole_arc(&mark.edge, basis)?;
+                let rim = mark.edge.edge().ok_or_else(|| Status::Unmeasurable(super::centre_mark::ON_FLAT.into()))?;
+                let (_, [centre, ..], exact) = self.whole_arc(rim, basis)?;
                 Ended::At { at: centre, in_3d: true, exact }
             }
             CentreEnd::LineEnd { line: id, end } => {
@@ -3618,7 +3634,7 @@ impl<'a> Lookup<'a> {
                     (false, true) => (basis.x, plus_x, minus_x),
                     _ => return None,
                 };
-                let (radius, _, _) = self.whole_arc(&mark.edge, basis).ok()?;
+                let (radius, _, _) = self.whole_arc(mark.edge.edge()?, basis).ok()?;
                 Some([at - axis * (radius + model(minus)?), at + axis * (radius + model(plus)?)])
             }
             CentreEnd::LineEnd { line: id, end } => {

@@ -1,10 +1,12 @@
 //! Commands for associative manual centre lines.
 
 use super::CommandSpec;
-use super::drawing_dimension::status_words;
+use super::drawing_centre_mark::check_draws_model;
+use super::drawing_dimension::{flat_hole, status_words};
 use super::drawing_view::{centre_warning, check_drawn};
 use crate::params::bad;
 use crate::schema::drawing_centre_line::{AddParams, BetweenParams, ChangeResult, EditParams, LineParams, LineResult};
+use crate::schema::drawing_dimension::{CornerParam, OrFlatHole};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
@@ -30,7 +32,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .in_drawing()
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<LineResult>)
-        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: model point picks, or on a flat pattern view {hole: [x, y]}, the centre of the round cut-out nearest that point of the flat (its own millimetres, as sheet.flat_pattern reports them; points are then answered there, at z 0); overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
     CommandSpec::new(BETWEEN, "Add Center Line Between Edges", crate::checked!("drawing.center_line.between", between))
         .icon("new")
         .in_drawing()
@@ -66,11 +68,24 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, "centre lines", ADD)?;
-    let resolve = |pick: &crate::schema::drawing_dimension::CornerParam| {
-        s.doc.corner_reference(&s.model, &pick.pick, &pick.path).map_err(|e| bad(ADD, e.to_string()))
+    let runs = match (&request.a, &request.b) {
+        (OrFlatHole::Hole(a), OrFlatHole::Hole(b)) => {
+            let cutout = |at: &[f64; 2]| flat_hole(s, &record, view, *at, ADD);
+            LineEnds::Cutouts { a: cutout(a)?, b: cutout(b)? }
+        }
+        (OrFlatHole::Model(a), OrFlatHole::Model(b)) => {
+            check_draws_model(&record, view, ADD)?;
+            let point = |pick: &CornerParam| s.doc.corner_reference(&s.model, &pick.pick, &pick.path).map_err(|e| bad(ADD, e.to_string()));
+            LineEnds::Points { a: point(a)?, b: point(b)? }
+        }
+        // One view draws the model or a flat, so one of the two ends isn't on it: say which.
+        (OrFlatHole::Hole(at), OrFlatHole::Model(_)) | (OrFlatHole::Model(_), OrFlatHole::Hole(at)) => {
+            check_draws_model(&record, view, ADD)?;
+            flat_hole(s, &record, view, *at, ADD)?;
+            return Err(bad(ADD, "`a` and `b` are both points of the model, or both round cut-outs of the flat"));
+        }
     };
-    let (a, b) = (resolve(&request.a)?, resolve(&request.b)?);
-    add_line(s, ADD, &record, view, LineEnds::Points { a, b }, request.overshoot_mm)
+    add_line(s, ADD, &record, view, runs, request.overshoot_mm)
 }
 
 /// `drawing.center_line.between`: the centre line between two straight edges, as the Center Line

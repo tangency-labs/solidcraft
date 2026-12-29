@@ -1,18 +1,19 @@
 //! Commands for manual marks on circular model edges.
 
 use super::CommandSpec;
-use super::drawing_dimension::status_words;
+use super::drawing_dimension::{flat_hole, status_words};
 use super::drawing_view::{centre_warning, check_drawn};
 use crate::params::bad;
 use crate::schema::drawing_centre_mark::{
     AddParams, AlignParams, AlignResult, ChangeResult, EditParams, MarkParams, MarkResult, StyleParams, StyleResult,
 };
+use crate::schema::drawing_dimension::{EdgeParam, OrFlatHole};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::centre_circle::DEFAULT_PITCH_TEXT;
-use solidcraft_doc::drawing::centre_mark::{CentreMark, CentreStyle, MAX_CENTRE_MARKS};
+use solidcraft_doc::drawing::centre_mark::{CentreMark, CentreStyle, MAX_CENTRE_MARKS, MarkRim};
 use solidcraft_doc::drawing::dimension::{ModelEdge, Reference, Status};
 use solidcraft_doc::ids;
 use std::collections::BTreeSet;
@@ -33,7 +34,7 @@ const STYLE_CONTRACT: TypedContract<StyleParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ADD, "Add Center Mark", crate::checked!("drawing.center_mark.add", add))
         .icon("new").in_drawing().doc_only().contract(&ADD_CONTRACT).output(output_schema_for::<MarkResult>)
-        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); edge: model edge pick with optional occurrence path; overshoot_mm: extension on paper at each end → mark and resolved circle. The view must draw the part and show the assembled design. One undo step."),
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); edge: model edge pick with optional occurrence path, or on a flat pattern view {hole: [x, y]}, the round cut-out nearest that point of the flat (its own millimetres, as sheet.flat_pattern reports them; centre is then answered there, at z 0); overshoot_mm: extension on paper at each end → mark and resolved circle. The view must draw the part and show the assembled design. One undo step."),
     CommandSpec::new(ALIGN, "Align Center Marks to Edge", crate::checked!("drawing.center_mark.align", align))
         .icon("edit").in_drawing().doc_only().contract(&ALIGN_CONTRACT).output(output_schema_for::<AlignResult>)
         .params("marks: [id], 1 to 10000, each once, all on one view; edge?: a straight edge pick drawn in their view (left out or null: back on the sheet's axes) → {marks, changed: the marks whose alignment changed}. Each mark turns to lie along the edge as its view shows it, its +x arm along the edge's way nearest the sheet's +x, and turns with the edge as the model changes; an edge later lost, curved or seen end on leaves it on the sheet's axes, with a warning in its inspect reply. Refused when the edge isn't straight or is seen end on in the view. One undo step if changed."),
@@ -57,8 +58,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     crate::drawing_view::check_centre_view(&record, view, "centre marks", ADD)?;
-    let edge = s.doc.edge_reference(&s.model, &request.edge.pick, &request.edge.path).map_err(|e| bad(ADD, e.to_string()))?;
-    check_drawn(s, &record, view, [Reference::Edge(&edge)], ADD)?;
+    let edge = rim(s, &record, view, &request.edge, ADD)?;
+    check_drawn(s, &record, view, edge.reference(), ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     let mark = CentreMark { id, view, edge, overshoot_mm: request.overshoot_mm, end_overshoot_mm: None, along: None };
     let mut probe = (*record).clone();
@@ -75,6 +76,26 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     answer(s, ADD, id)
+}
+
+/// What a mark on view `view` of `record` is on, as `pick` gives it: a rim of the model by name, or a
+/// round cut-out of the flat the view draws.
+pub(super) fn rim(s: &Session, record: &Drawing, view: u64, pick: &OrFlatHole<EdgeParam>, cmd: &str) -> Result<MarkRim> {
+    match pick {
+        OrFlatHole::Hole(at) => flat_hole(s, record, view, *at, cmd).map(MarkRim::Flat),
+        OrFlatHole::Model(edge) => {
+            check_draws_model(record, view, cmd)?;
+            s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map(MarkRim::Edge).map_err(|e| bad(cmd, e.to_string()))
+        }
+    }
+}
+
+/// Refuses a pick of the model on a flat pattern view, saying what to give there.
+pub(super) fn check_draws_model(record: &Drawing, view: u64, cmd: &str) -> Result<()> {
+    if record.view(view).and_then(crate::drawing_view::no_model_edges).is_none() {
+        return Ok(());
+    }
+    Err(bad(cmd, "a flat pattern view draws its body's flat, not the model's edges: give a round cut-out of the flat, {hole: [x, y]}"))
 }
 
 #[cfg(test)]
@@ -253,7 +274,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         .next()
         .ok_or_else(|| bad(cmd, "the centre mark could not be resolved"))?;
     let (status, why, candidates) = status_words(r.status);
-    let references = std::iter::once(Reference::Edge(&mark.edge)).chain(mark.along.as_ref().map(Reference::Edge));
+    let references = mark.edge.reference().into_iter().chain(mark.along.as_ref().map(Reference::Edge));
     let mut warnings = centre_warning(s, d, mark.view, references);
     // A mark whose edge is lost, curved or seen end on is drawn on the sheet's axes: say why.
     if let Some(Err(lost)) = r.along {

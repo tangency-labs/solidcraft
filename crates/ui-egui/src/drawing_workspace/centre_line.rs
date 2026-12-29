@@ -9,7 +9,8 @@
 //! of two or more holes too. What is kept has the Overshoot field's length, even one typed after
 //! the holes were picked. Esc drops the set being made and takes it off the sheet; with none, it
 //! puts the tool away. One hole is the Center Mark tool's (#25430). Both tools pick face-on
-//! circles and open model arcs, including projected ones ([`super::centre_mark::markable`]).
+//! circles and open model arcs, including projected ones, and the round cut-outs of a flat pattern
+//! view ([`super::centre_mark::markable`]), which make no pitch circle yet: the engine says so.
 //!
 //! A set that starts with a straight edge is a centre line between two edges instead (#32487): the
 //! second straight edge places it at once, from `drawing.center_line.between`, and the next click
@@ -118,7 +119,7 @@ pub(crate) fn on_sheet(
         draft.picks = None;
     }
     if clicked {
-        match edge_pick::pick(app, sheet, point, band, true) {
+        match edge_pick::pick_with_flat(app, sheet, point, band, true) {
             Ok(Some((view, pick))) if pick.is_outline() => place_axis(app, &mut draft, view, pick),
             Ok(Some((view, pick))) => match kind_of(app, view, &pick) {
                 Some(kind) => click_pick(app, &mut draft, (sheet, view), kind, pick),
@@ -130,7 +131,7 @@ pub(crate) fn on_sheet(
     }
     // What a click would take is shaded before the click: a hole or a straight edge of the set's
     // view and kind, not in the set yet, or with no set started, an outline seen from the side.
-    if let Some((on, pick)) = edge_pick::hovered(app, at, sheet, point, band, true)
+    if let Some((on, pick)) = edge_pick::hovered_with_flat(app, at, sheet, point, band, true)
         && match (kind_of(app, on, &pick), &draft.picks) {
             (Some(kind), Some(picks)) => picks.view == on && picks.kind == kind && !picks.picked.iter().any(|picked| picked.same(&pick)),
             (Some(_), None) => true,
@@ -147,11 +148,12 @@ pub(crate) fn on_sheet(
 
 /// What a set the pick can join is made of: a hole, or a straight edge (an edge-on rim draws as one
 /// too, and is read as the line it draws). An open arc seen obliquely is a hole even where its stroke
-/// is drawn as a chord, as the Center Mark tool reads it. `None` for anything else the sheet draws.
+/// is drawn as a chord, as the Center Mark tool reads it. A flat pattern's straight edge or bend line is
+/// no edge of the model, so it is neither. `None` for anything else the sheet draws.
 fn kind_of(app: &SolveApp, view: u64, pick: &Picked) -> Option<SetOf> {
     if super::centre_mark::markable(app, view, pick) {
         Some(SetOf::Holes)
-    } else if matches!(pick.shape, Shape::Straight(_)) && !pick.is_outline() {
+    } else if matches!(pick.shape, Shape::Straight(_)) && !pick.is_outline() && pick.flat_place().is_none() {
         Some(SetOf::Edges)
     } else {
         None
@@ -260,7 +262,7 @@ fn place(
     let mut steps = removes;
     steps.extend(groups.iter().map(|group| match group {
         Step::Holes(holes) => {
-            let holes: Vec<Value> = holes.iter().map(|hole| hole.edge()).collect();
+            let holes: Vec<Value> = holes.iter().map(|hole| hole.rim()).collect();
             (FROM_HOLES, json!({"view": view, "holes": holes, "overshoot_mm": overshoot_mm}))
         }
         Step::Between([a, b]) => (BETWEEN, json!({"view": view, "a": a.edge(), "b": b.edge(), "overshoot_mm": overshoot_mm})),
@@ -276,8 +278,15 @@ fn groups<'a>(app: &SolveApp, view: u64, kind: SetOf, picked: &'a [Picked]) -> R
     let fit = match kind {
         SetOf::Holes => {
             let drawing = app.session.drawing("drawing.inspect").map_err(|error| error.to_string())?;
-            let edges: Option<Vec<_>> = picked.iter().map(|hole| hole.reference(app)).collect();
-            edges.and_then(|edges| app.session.doc.hole_centres_fit(&app.session.model, drawing, view, &edges))
+            let (doc, model) = (&app.session.doc, &app.session.model);
+            let flat: Option<Vec<_>> = picked.iter().map(|hole| hole.flat_hole().cloned()).collect();
+            match flat {
+                Some(flat) => doc.flat_holes_fit(model, drawing, view, &flat),
+                None => {
+                    let edges: Option<Vec<_>> = picked.iter().map(|hole| hole.reference(app)).collect();
+                    edges.and_then(|edges| doc.hole_centres_fit(model, drawing, view, &edges))
+                }
+            }
         }
         SetOf::Edges => None,
     };

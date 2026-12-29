@@ -2287,7 +2287,7 @@ fn a_centres_dimension_saves_its_ends_by_id_and_refuses_a_slanted_line() {
     d.add_centre_marks([Arc::new(CentreMark {
         id: mark,
         view,
-        edge: edge("F4:hole|F1:front"),
+        edge: edge("F4:hole|F1:front").into(),
         overshoot_mm: 2.0,
         end_overshoot_mm: None,
         along: None,
@@ -2369,7 +2369,7 @@ fn a_chain_saves_a_centre_point_by_id_and_a_linear_corner_refuses_one() {
     let view = d.views[0].id;
     let mark = d.allocate_id(&mut id_source).unwrap();
     let edge = edge("F4:hole|F1:front");
-    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge, overshoot_mm: 2.0, end_overshoot_mm: None, along: None })]);
+    d.add_centre_marks([Arc::new(CentreMark { id: mark, view, edge: edge.into(), overshoot_mm: 2.0, end_overshoot_mm: None, along: None })]);
     let hole = |name: &str| ModelPoint::Body(BodyPoint { centre: true, ..body_corner(&[name]) });
     let points = vec![ModelPoint::Centre(CentrePoint::Mark(mark)), hole("F5:hole|F1:front"), hole("F6:hole|F1:front")];
     let kind = DimensionKind::Chain { points, direction: LinearDirection::Horizontal };

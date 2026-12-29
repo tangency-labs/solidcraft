@@ -1942,7 +1942,10 @@ impl Drawing {
         }
         for m in self.centre_marks.iter_mut() {
             let m = Arc::make_mut(m);
-            name(&mut m.edge.body, renames);
+            // A flat's cut-out is on the body its view draws, so it names none.
+            if let centre_mark::MarkRim::Edge(edge) = &mut m.edge {
+                name(&mut edge.body, renames);
+            }
             if let Some(along) = &mut m.along {
                 name(&mut along.body, renames);
             }
@@ -1962,6 +1965,8 @@ impl Drawing {
                     name(&mut a.body, renames);
                     name(&mut b.body, renames);
                 }
+                // A flat's cut-outs are on the body its view draws, so the line names none.
+                centre_line::LineEnds::Cutouts { .. } => {}
             }
         }
         for n in self.notes.iter_mut() {

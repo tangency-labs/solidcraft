@@ -274,7 +274,8 @@ fn a_note_points_at_a_centre_annotation_of_its_view() {
     let second = View { id: other_view, ..(*d.views[0]).clone() };
     d.add_views([Arc::new(second)]);
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
-    let marked = |id: u64, view: u64| Arc::new(CentreMark { id, view, edge: edge.clone(), overshoot_mm: 2.0, end_overshoot_mm: None, along: None });
+    let marked =
+        |id: u64, view: u64| Arc::new(CentreMark { id, view, edge: edge.clone().into(), overshoot_mm: 2.0, end_overshoot_mm: None, along: None });
     d.add_centre_marks([marked(mark, view), marked(elsewhere, other_view)]);
     let centre = |name: &str| {
         ModelPoint::Body(BodyPoint {

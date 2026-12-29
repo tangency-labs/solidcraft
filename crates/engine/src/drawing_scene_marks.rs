@@ -216,6 +216,8 @@ pub(super) fn centre_groups(
     let resolved_circles = s.doc.resolve_centre_circles(&s.model, drawing, &wanted_circles);
     for (i, circle) in circles.into_iter().enumerate() {
         let (apart, line_group, iso) = view_info.get(&circle.view).copied().unwrap_or((None, drawing.line_group, false));
+        // A pitch circle names rims of the model, which a flat pattern view doesn't draw.
+        let apart = apart.or_else(|| drawing.view(circle.view).and_then(drawing_view::no_model_edges).map(|_| "a flat pattern view"));
         let result = if let Some(apart) = apart {
             Err(format!("centre annotations on {apart} are not supported yet"))
         } else {
@@ -354,8 +356,8 @@ pub(super) struct AutoPoint {
 /// View `id`'s automatic marks, centre lines and bolt circles, through `placed` (its frame, and
 /// where its paper origin is moved to), each with the hole centres it marks ([`AutoDrawn`]): the kinds
 /// it follows keep them ([`Drawing::auto_kinds`]), and its hidden marks are left out. None when its
-/// marks are off, it has no model edges, or no bodies are shown. An error says why it can't be
-/// scanned.
+/// marks are off or no bodies are shown; a flat pattern view's are its flat's ([`flat_marks`]). An
+/// error says why it can't be scanned.
 fn view_automatic(
     s: &Session,
     drawing: &Drawing,
@@ -367,9 +369,10 @@ fn view_automatic(
 ) -> Result<Vec<AutoDrawn>> {
     let (frame, at) = placed;
     let Some(record) = drawing.view(id) else { return Ok(Vec::new()) };
-    let Some(rule) = record.centre_marks.as_ref().filter(|_| crate::drawing_view::no_model_edges(record).is_none()) else {
-        return Ok(Vec::new());
-    };
+    let Some(rule) = record.centre_marks.as_ref() else { return Ok(Vec::new()) };
+    if drawing_view::no_model_edges(record).is_some() {
+        return flat_marks(s, drawing, id, placed, style, iso);
+    }
     let view = drawing.resolve_view(id).map_err(|e| bad(CMD, e.to_string()))?;
     // A saved rule cannot scan a view that draws its parts in another configuration or placement.
     if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, id) {
@@ -469,6 +472,31 @@ fn view_automatic(
         }
     }
     Ok(out)
+}
+
+/// The automatic centre marks of flat pattern view `id`: one on each round cut-out of the flat it draws
+/// (#39212) that the kinds it follows keep, through `placed`. None of them names a rim, so none is hidden
+/// alone and no dimension ends on one. An error says why there are none.
+fn flat_marks(s: &Session, drawing: &Drawing, id: u64, placed: (&ViewFrame, Vec2), style: &CentreStyle, iso: bool) -> Result<Vec<AutoDrawn>> {
+    let (frame, at) = placed;
+    if let Some(apart) = drawing_view::unsupported_centre_view(drawing, id) {
+        return Err(bad(CMD, apart_why(apart)));
+    }
+    let view = drawing.resolve_view(id).map_err(|e| bad(CMD, e.to_string()))?;
+    let kinds = drawing.auto_kinds(id);
+    let mut holes = s.doc.flat_round_holes(&s.model, &view).map_err(|status| bad(CMD, missing(status)))?;
+    holes.retain(|(_, radius)| kinds.keeps_mark(*radius, true));
+    let most = solidcraft_doc::drawing::centre_mark::MAX_FLAT_MARKS;
+    if holes.len() > most {
+        return Err(bad(CMD, format!("more than {most} round cut-outs to mark")));
+    }
+    let marked = holes.into_iter().map(|(centre, radius)| {
+        let radius = radius * frame.scale().factor();
+        let centre = frame.to_paper(centre) + at;
+        let drawn = group_ends(id, centre, [radius; 2], [style.extension_mm; 4], view.line_group.value, iso, style, None);
+        AutoDrawn { mark: automatic(id, drawn.map_err(|e| e.to_string()), None), points: Vec::new() }
+    });
+    Ok(marked.collect())
 }
 
 /// View `id`'s automatic marks, lines and bolt circles as the sheet draws them through `frame`,
@@ -575,7 +603,8 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
     marks
 }
 
-/// Eligible marks and lines for a saved view, independent of exclusions.
+/// Eligible marks and lines for a saved view, independent of exclusions: those named by a rim of the
+/// model, so none on a flat pattern view, or why its flat can't be read.
 pub(super) fn candidates(s: &Session, id: u64) -> Result<(Vec<MarkCandidate>, Vec<LineCandidate>)> {
     Ok(scanned(s, id)?.map_or_else(Default::default, |(_, marks, lines)| (marks, lines)))
 }
@@ -584,12 +613,13 @@ pub(super) fn candidates(s: &Session, id: u64) -> Result<(Vec<MarkCandidate>, Ve
 /// bodies are shown.
 fn scanned(s: &Session, id: u64) -> Result<Option<(Vec<CircularEdge>, Vec<MarkCandidate>, Vec<LineCandidate>)>> {
     let drawing = s.drawing(CMD)?;
-    if drawing.view(id).and_then(crate::drawing_view::no_model_edges).is_some() {
-        return Ok(None);
-    }
     let view = drawing.resolve_view(id).map_err(|e| bad(CMD, e.to_string()))?;
     if let Some(apart) = crate::drawing_view::unsupported_centre_view(drawing, id) {
         return Err(bad(CMD, apart_why(apart)));
+    }
+    if view.flat.is_some() {
+        s.doc.flat_round_holes(&s.model, &view).map_err(|status| bad(CMD, missing(status)))?;
+        return Ok(None);
     }
     let copy = (!s.pending_moves.is_empty()).then(|| super::designed(s));
     let shown = match drawing_view::shown(copy.as_ref().unwrap_or(s)) {

@@ -94,8 +94,8 @@ pub(crate) struct Picked {
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
 /// their index among the body's edges or faces. A cylinder seen side on shows two outline lines. On
-/// a flat pattern view, for the Dimension tool only, a place of the body's flat: a straight edge, a
-/// bend line or a round cut-out (#19754).
+/// a flat pattern view, for the Dimension tool and the centre tools, a place of the body's flat: a
+/// straight edge, a bend line or a round cut-out (#19754).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Of {
     Edge(usize),
@@ -257,6 +257,20 @@ impl Picked {
         Some(json!({ place.kind().name(): place.at() }))
     }
 
+    /// The round cut-out of a flat pattern view's flat it is, if it is one.
+    pub(super) fn flat_hole(&self) -> Option<&FlatRef> {
+        match &self.of {
+            Of::Flat(place @ FlatRef::Hole { .. }) => Some(place),
+            _ => None,
+        }
+    }
+
+    /// The hole it is, as the centre mark and centre line commands take one: the edge, or a flat
+    /// pattern view's round cut-out.
+    pub(super) fn rim(&self) -> Value {
+        self.flat_place().unwrap_or_else(|| self.edge())
+    }
+
     /// Whether it is the outline of only part of a cylinder in its view, such as a fillet's
     /// quarter round: one of the cylinder's silhouettes is not on the body, so it has no diameter.
     pub(super) fn is_part_of_cylinder(&self) -> bool {
@@ -354,12 +368,33 @@ fn picked(hit: drawing_scene::LineHit) -> (u64, Picked) {
 }
 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
-/// (#19754): what the Dimension tool picks. The other tools never pick a flat's place.
+/// (#19754): what the Dimension tool and the centre tools pick. The other tools never pick a flat's place.
 pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
     let prefer_hidden = app.drawing_workspace.prefer_hidden_dimension;
     if let Some(hit) = pick_line(app, sheet, point, band, draw, prefer_hidden)? {
         return Ok(Some(hit));
     }
+    flat_place_at(app, sheet, point, band, draw)
+}
+
+/// [`pick_want`], and on a flat pattern view a place of its body's flat, as [`pick_with_flat`]: what
+/// Center Mark picks.
+pub(super) fn pick_want_with_flat(
+    app: &mut SolveApp,
+    sheet: u64,
+    point: Vec2,
+    band: f64,
+    draw: bool,
+    want: Want,
+) -> Result<Option<(u64, Picked)>, String> {
+    if let Some(hit) = pick_want(app, sheet, point, band, draw, want)? {
+        return Ok(Some(hit));
+    }
+    flat_place_at(app, sheet, point, band, draw)
+}
+
+/// The place of a flat pattern view's flat under `point`.
+fn flat_place_at(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
     let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
     Ok(flat.map(|hit| {
         let picked = Picked {
@@ -426,9 +461,23 @@ pub(super) fn hovered_want(app: &mut SolveApp, at: OnScreen, sheet: u64, point: 
     hovered_in(app, at, sheet, point, band, more, want, false)
 }
 
-/// [`hovered`], with a flat pattern view's places too ([`pick_with_flat`]): the Dimension tool's.
+/// [`hovered`], with a flat pattern view's places too ([`pick_with_flat`]): the Dimension tool's and
+/// the centre tools'.
 pub(super) fn hovered_with_flat(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
     hovered_in(app, at, sheet, point, band, more, Want::Nearest, true)
+}
+
+/// [`hovered_want`], with a flat pattern view's places too ([`pick_want_with_flat`]): Center Mark's.
+pub(super) fn hovered_want_with_flat(
+    app: &mut SolveApp,
+    at: OnScreen,
+    sheet: u64,
+    point: Vec2,
+    band: f64,
+    more: bool,
+    want: Want,
+) -> Option<(u64, Picked)> {
+    hovered_in(app, at, sheet, point, band, more, want, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,8 +506,11 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
                 && h.hit.is_some()
                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
-    let looked_up =
-        |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick_want(app, sheet, point, band, false, want) };
+    let looked_up = |app: &mut SolveApp| match (flat, want) {
+        (true, Want::Nearest) => pick_with_flat(app, sheet, point, band, false),
+        (true, want) => pick_want_with_flat(app, sheet, point, band, false, want),
+        (false, want) => pick_want(app, sheet, point, band, false, want),
+    };
     let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, want, flat, prefer_hidden, hit: looked_up(app).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);

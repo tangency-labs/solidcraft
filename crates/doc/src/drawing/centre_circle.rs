@@ -13,6 +13,7 @@ use solidcraft_kernel::planar;
 
 use super::by_id::Record;
 use super::dimension::{Lookup, ModelEdge, Status, check_edge, check_text};
+use super::flat_ref::FlatRef;
 use super::{Drawing, require};
 use crate::{DocError, Document, Model, Result, ids};
 
@@ -25,6 +26,10 @@ pub const MAX_CIRCLE_HOLES: usize = 1024;
 /// The text a new pitch circle dimension starts with unless the drawing sets its own: the
 /// measured diameter (or radius), then PCD, the pitch circle diameter.
 pub const DEFAULT_PITCH_TEXT: &str = "{value} PCD";
+
+/// How near a flat's cut-out centre is to a line or a circle to lie on it, in millimetres: how near
+/// `sheet.flat_pattern`'s outline points are to the flat.
+const FLAT_TOLERANCE_MM: f64 = 1e-3;
 
 /// A centre line circle through the centres of `holes`, each a circular rim edge, in `view`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -116,11 +121,24 @@ impl Document {
             return line_picks(&flat);
         };
         let flat: Vec<Vec2> = found.holes.iter().map(|(centre, _)| basis.to_local(*centre)).collect();
-        Some(match circle_through(&flat, found.tol) {
-            Ok(_) => HoleFit::Circle,
-            Err(Off::Line) => line_picks(&flat).unwrap_or(HoleFit::Neither),
-            Err(Off::Circle(..)) => HoleFit::Neither,
-        })
+        Some(centres_fit(&flat, found.tol))
+    }
+
+    /// [`Document::hole_centres_fit`] for round cut-outs of the flat that flat pattern view `view` draws.
+    pub fn flat_holes_fit(&self, model: &Model, drawing: &Drawing, view: u64, holes: &[FlatRef]) -> Option<HoleFit> {
+        let view = drawing.resolve_view(view).ok()?;
+        let mut lookup = Lookup::new(self, model);
+        let centres = holes.iter().map(|hole| Some(view.basis.to_local(lookup.flat_hole(&view, hole).ok()?.0)));
+        Some(centres_fit(&centres.collect::<Option<Vec<Vec2>>>()?, FLAT_TOLERANCE_MM))
+    }
+}
+
+/// How `centres`, in a view's plane, lie to within `tol`.
+fn centres_fit(centres: &[Vec2], tol: f64) -> HoleFit {
+    match circle_through(centres, tol) {
+        Ok(_) => HoleFit::Circle,
+        Err(Off::Line) => line_picks(centres).unwrap_or(HoleFit::Neither),
+        Err(Off::Circle(..)) => HoleFit::Neither,
     }
 }
 

@@ -260,9 +260,10 @@ halving the angle between them, over the length both edges share.
 
 Two crossing patterned lines that show the centre of a circular feature in a drawing view.
 
-A manual mark follows a named model edge. Its extension beyond the circle is measured in paper
-millimetres, so changing the view scale does not change that extension. Its lines run along the
-sheet's axes, or along a straight edge it is aligned to, turning with that edge.
+A manual mark follows a named model edge, or on a flat pattern view a round cut-out
+of the flat. Its extension beyond the circle is measured in paper millimetres, so changing the view
+scale does not change that extension. Its lines run along the sheet's axes, or along a straight edge
+it is aligned to, turning with that edge.
 
 - **In SolidCraft:** `drawing.center_mark.add`, `drawing.center_mark.inspect`,
   `drawing.center_mark.align`, and the drawing's `centre_marks` records.
