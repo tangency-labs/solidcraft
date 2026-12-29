@@ -156,6 +156,7 @@ pub mod seam_ends;
 pub mod section_corners;
 pub mod section_nearest;
 pub mod session;
+pub mod short_edges;
 pub mod sketch_arc;
 pub mod spline;
 pub mod spline_projection;
