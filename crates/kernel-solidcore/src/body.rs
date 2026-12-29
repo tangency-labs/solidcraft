@@ -611,6 +611,21 @@ pub(crate) struct MeshMemo {
     pub(crate) plans: Option<Remembered<MadePlan>>,
 }
 
+/// A display plan solidcore-tess makes, its faces in trouble named in the log.
+fn planned(make: impl FnOnce() -> solidcore_tess::Result<(solidcore_tess::TessPlan, solidcore_tess::PlanStats)>) -> Result<solidcore_tess::TessPlan> {
+    let (plan, stats) = guard("mesh", || make().map_err(crate::tess_error))?;
+    // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
+    // it is reported, never silent.
+    for f in &stats.lenient {
+        log::warn!("display plan: face {} filled leniently in (u, v), a defect in its pcurves or seams: {}", f.face, f.reason);
+    }
+    // A face no method plans is left out (no triangles; `unmeshed_faces` counts it) and named.
+    for f in &stats.unmeshed {
+        log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
+    }
+    Ok(plan)
+}
+
 /// A display plan a body made: solidcore-tess's plan, which the body evaluates, and the plain
 /// data handed out for it ([`Body::mesh_plan_shared`]), copied from it once when first asked
 /// for. [`Body::mesh_of`] given that data evaluates this plan, without copying it back.
@@ -1856,6 +1871,22 @@ impl Body {
                 .faces
                 .get(face)
                 .map(|f| solidcraft_kernel_api::FaceExact { surface: f.surface.clone(), form: f.nurbs.as_deref().cloned() }),
+        }
+    }
+
+    /// A box `[[u0, u1], [v0, v1]]` that holds the whole of face `face` (canonical index) on the
+    /// parameters of its surface as [`Body::face_exact`] gives it (`form` where there is one,
+    /// else `surface`). It may be larger than the face, or fit it tightly; solidcore's own is the
+    /// record's `domain`. [`crate::face_parameter_span`] works out the tight one. `None` past the
+    /// body's faces. A body another kernel holds asks its kernel
+    /// ([`solidcraft_kernel_api::HeldBody::face_domain`]) and reads its record (counted here)
+    /// only when its kernel gives no topology or no answer.
+    #[track_caller]
+    pub fn face_domain(&self, face: usize) -> Option<[[f64; 2]; 2]> {
+        match self.held_item_answer("face domain", face, crate::topology::Numbering::face_id, |b, id| b.face_domain(id)) {
+            Err(()) => None,
+            Ok(Some(domain)) => Some(domain),
+            Ok(None) => self.record().faces.get(face).map(|f| f.domain),
         }
     }
 
@@ -4383,6 +4414,24 @@ impl Body {
         Ok((MadePlan::into_data(made), mesh))
     }
 
+    /// [`Body::mesh_plan_and_mesh`] of a plan made to `finer` within a box, in the body's own
+    /// place, and to `t` elsewhere: one closed mesh ([`solidcore_tess::plan_finer_in`]). Made for
+    /// a view close up on a part of the body, and never kept.
+    pub fn mesh_plan_and_mesh_finer_in(
+        &self,
+        t: &MeshTolerance,
+        finer: &MeshTolerance,
+        within: &Aabb3,
+    ) -> Result<(std::sync::Arc<solidcraft_kernel_api::TessPlan>, Mesh)> {
+        self.has_a_plan()?;
+        let made = crate::profile::timed(crate::profile::Kind::Tessellate, "mesh_plan", || {
+            planned(|| solidcore_tess::plan_finer_in(&self.record, t, self.size(), finer, within))
+        });
+        let made = std::sync::Arc::new(MadePlan::new(made?));
+        let mesh = self.mesh_of_made(&made)?;
+        Ok((MadePlan::into_data(made), mesh))
+    }
+
     /// The plan [`Body::mesh_plan_shared`] hands out, in solidcore-tess's form: the one kept
     /// ([`Body::keeping_plans`]) or a new one.
     fn made_plan(&self, t: &MeshTolerance) -> Result<std::sync::Arc<MadePlan>> {
@@ -4409,7 +4458,8 @@ impl Body {
         Ok(result)
     }
 
-    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcore_tess::TessPlan> {
+    /// Refuses a body no plan is made of.
+    fn has_a_plan(&self) -> Result<()> {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no surfaces to mesh".into()));
         }
@@ -4418,6 +4468,11 @@ impl Body {
         if let Some(h) = self.held_body() {
             return Err(KernelError::Failed(format!("no display plan of a body {} holds: it is drawn from its mesh", h.backend())));
         }
+        Ok(())
+    }
+
+    fn mesh_plan_untimed(&self, t: &MeshTolerance) -> Result<solidcore_tess::TessPlan> {
+        self.has_a_plan()?;
         // A placed copy is planned as its original, moved (as `Body::mesh` shows the original's
         // mesh): the part is planned once for every copy.
         if let Some((shared, m)) = self.display_of.as_deref()
@@ -4428,17 +4483,7 @@ impl Body {
         #[cfg(test)]
         PLANS_MADE.with(|n| n.set(n.get() + 1));
         let size = self.size();
-        let (plan, stats) = guard("mesh", || solidcore_tess::plan(&self.record, t, size).map_err(crate::tess_error))?;
-        // A face filled leniently has no hole on screen, but its pcurves or seams are still wrong:
-        // it is reported, never silent.
-        for f in &stats.lenient {
-            log::warn!("display plan: face {} filled leniently in (u, v), a defect in its pcurves or seams: {}", f.face, f.reason);
-        }
-        // A face no method plans is left out (no triangles; `unmeshed_faces` counts it) and named.
-        for f in &stats.unmeshed {
-            log::warn!("display plan: face {} left out of the mesh: {}", f.face, f.reason);
-        }
-        Ok(plan)
+        planned(|| solidcore_tess::plan(&self.record, t, size))
     }
 
     /// The display plan a GPU viewport evaluates at `t` ([`solidcraft_kernel_api::DisplayPlan`]): solidcore's
@@ -5426,6 +5471,32 @@ impl Body {
             Err(()) => Some(Err(KernelError::Invalid(format!("stored edge pick: edge {edge} is past the body's edges")))),
             Ok(found) => found.map(|near| Ok(near.is_some_and(|(_, distance)| distance <= allowance))),
         }
+    }
+
+    /// An extrusion's edge pick as the kernel holding this body answers it, with the face
+    /// numbered into the body's order. Only an absent answer leaves the pick to the record.
+    pub fn held_edge_end(&self, point: [f64; 3], direction: [f64; 3], tolerance: f64) -> Option<Result<solidcraft_kernel_api::points::EdgeEnd>> {
+        use solidcraft_kernel_api::points::EdgeEnd;
+
+        let held = self.held_body()?;
+        guard("edge pick", || {
+            if !point.iter().all(|v| v.is_finite())
+                || solidcore_ops::unit_direction(direction).is_none()
+                || !(tolerance > 0.0 && tolerance < solidcore_ops::pick::MAX_TOLERANCE)
+            {
+                return Err(KernelError::Invalid("edge pick: invalid point, direction or tolerance".into()));
+            }
+            let answer = held.edge_end(point, direction, tolerance).transpose().map_err(KernelError::from)?;
+            let Some(EdgeEnd::Face(id)) = answer else { return Ok(answer) };
+            // Without topology, the id is already a record index, as for a ray.
+            // Check any supplied count without exporting a body just to count its faces.
+            let face = self
+                .held_face_index(id)
+                .filter(|&i| held.counts().is_none_or(|(faces, _)| i < faces))
+                .ok_or_else(|| KernelError::Invalid(format!("edge pick: the body has no face {id}")))?;
+            Ok(Some(EdgeEnd::Face(face)))
+        })
+        .transpose()
     }
 
     /// The allowance of a stored pick at `point` on a body another kernel holds, from the box and
