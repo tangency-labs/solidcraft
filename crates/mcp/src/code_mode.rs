@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use craft_script::ts::{TsLimits, TsRuntime};
-use craft_script::{Call, HostError, Outcome, Run, ScriptError};
+use craft_script::ts::{TS_CEILING, TsLimits, TsRuntime};
+use craft_script::{Call, CancelReason, HostError, Outcome, Run, ScriptError};
 use serde_json::{Map, Value, json};
 use solidcraft_engine::schema::ParamCheck;
 
@@ -154,6 +154,10 @@ struct Steps {
     attempted_write: bool,
     /// The step that stopped the run, with why.
     failed: Option<Value>,
+    /// Whether the last failed command was a pure read-only command (`is_pure_read`).
+    failed_is_pure_read: bool,
+    /// Whether any non-read command returned an error during execution (it may have mutated state).
+    had_failed_write: bool,
     /// Whether anyone else changed the design between the steps.
     own: OwnSteps,
 }
@@ -189,6 +193,7 @@ fn command(
     let fail_row = |why: Value| json!({"step": step, "line": line, "command": id, "params": params, "why": why});
     if let Some(why) = refusal(id, &params, mode.dry_run) {
         steps.failed = Some(fail_row(json!(why)));
+        steps.failed_is_pure_read = is_pure_read(id);
         return Err(command_error(id, why));
     }
     let expect = match &options {
@@ -196,17 +201,22 @@ fn command(
         Some(o) => {
             let o = o.as_object().cloned().unwrap_or_default();
             if let Some(k) = o.keys().find(|k| k.as_str() != "expect") {
+                steps.failed_is_pure_read = false;
                 let k: String = k.chars().take(64).collect();
                 return Err(HostError::failed(format!(
                     "{id}: unknown step option `{k}`; the step options are {{ expect: {{ volume_mm3?, tol?, bodies?, bbox? }} }}"
                 )));
             }
-            Expect::parse(&o).map_err(|e| HostError::failed(format!("{id}: {e}")))?
+            Expect::parse(&o).map_err(|e| {
+                steps.failed_is_pure_read = false;
+                HostError::failed(format!("{id}: {e}"))
+            })?
         }
     };
     if let Some(why) = contract(id, &params, mode.in_process, mode.level) {
         let why = crate::tools::enrich_command_error(id, &params, why);
         steps.failed = Some(fail_row(json!(why)));
+        steps.failed_is_pure_read = is_pure_read(id);
         return Err(command_error(id, why));
     }
     let changes = crate::step_delta::applies_to(id);
@@ -226,12 +236,15 @@ fn command(
         Ok(r) => r,
         Err(e) => {
             steps.failed = Some(fail_row(json!(e)));
+            steps.failed_is_pure_read = is_pure_read(id);
+            steps.had_failed_write |= !is_pure_read(id);
             return Err(command_error(id, e));
         }
     };
     steps.ran.push(id.to_owned());
     // A command error the script caught is not what stopped it.
     steps.failed = None;
+    steps.failed_is_pure_read = false;
     if !changes {
         steps.reads += 1;
     }
@@ -296,6 +309,7 @@ fn expect_now(b: &mut dyn Backend, steps: &mut Steps, expectation: Value, line: 
     let mismatch: Vec<&str> = result["mismatch"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
     let after = steps.ran.len();
     steps.failed = Some(json!({"after_step": after, "line": line, "why": "expectation", "expectation": result}));
+    steps.failed_is_pure_read = false;
     Err(HostError::Refused {
         kind: "expectation".into(),
         message: format!("expect{}: the design does not match after step {after}: {}", at_line(line), mismatch.join("; ")),
@@ -307,6 +321,7 @@ fn on_worker(
     b: &mut dyn Backend,
     ctx: &CallContext,
     mode: &Mode,
+    limits: TsLimits,
     source: &str,
     steps: &mut Steps,
     printed: Arc<Mutex<String>>,
@@ -318,7 +333,7 @@ fn on_worker(
         let stop = cancelled.clone();
         let worker = std::thread::Builder::new().name("run_script".into()).stack_size(WORKER_STACK).spawn_scoped(scope, move || {
             let host = Arc::new(ChannelHost { tx: Mutex::new(tx) });
-            let rt = TsRuntime::new(solidcraft_engine::script_api::profile(TsLimits::agent(), host))
+            let rt = TsRuntime::new(solidcraft_engine::script_api::profile(limits, host))
                 .map_err(|e| ScriptError::Internal { message: format!("the script binding: {e}") })?;
             rt.run(source, &Run::new().stop_when(move || stop.load(Ordering::Relaxed)).keep_failed_output(printed))
         });
@@ -376,6 +391,9 @@ fn error_json(e: &ScriptError, source: &str, failed: Option<&Value>) -> Value {
             };
             format!("script failed: {at}{command} failed: {detail}")
         }
+        ScriptError::Cancelled { reason: CancelReason::Deadline { .. } } => {
+            format!("{e}; `timeout_ms` sets this limit, up to {}", TS_CEILING.wall_ms)
+        }
         other => other.to_string(),
     });
     let line = v["line"].as_u64().or_else(|| failed.and_then(|f| f["line"].as_u64()));
@@ -398,6 +416,19 @@ fn flag(a: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String
     }
 }
 
+/// The limits of one run: an agent's, with the wall time `timeout_ms` asks for.
+fn limits(a: &Map<String, Value>) -> Result<TsLimits, String> {
+    let agent = TsLimits::agent();
+    let wall_ms = match a.get("timeout_ms") {
+        None | Some(Value::Null) => return Ok(agent),
+        Some(v) => v.as_u64(),
+    };
+    match wall_ms {
+        Some(wall_ms) if (1..=TS_CEILING.wall_ms).contains(&wall_ms) => Ok(TsLimits { wall_ms, ..agent }),
+        _ => Err(format!("run_script: `timeout_ms` must be a whole number of milliseconds from 1 to {}", TS_CEILING.wall_ms)),
+    }
+}
+
 /// Whether `id` is explicitly declared read-only (`Effect::Read` and non-undoable), so running it
 /// leaves the design and authoring state unchanged. Unknown commands and `.noundo()` edits such as
 /// `edit.undo`, `edit.redo`, `sketch.edit`, or `sketch.finish` return `false` and keep rollback.
@@ -405,39 +436,48 @@ pub(crate) fn is_pure_read(id: &str) -> bool {
     solidcraft_engine::find_command(id).is_some_and(|spec| !spec.undoable && spec.effect == solidcraft_engine::plugin::Effect::Read)
 }
 
-/// `run_script {source, dry_run?, rollback?, deltas?, report?, allow_invalid?}`.
+/// `run_script {source, dry_run?, rollback?, rollback_on_read_error?, deltas?, report?, allow_invalid?, timeout_ms?}`.
 pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(source) = a.get("source").and_then(Value::as_str) else {
         return text_result(&json!("run_script: `source` is required: the TypeScript, as text"), true, opts);
     };
-    let read = || -> Result<(bool, bool, bool, bool, bool), String> {
+    let read = || -> Result<(bool, bool, bool, bool, bool, bool), String> {
         Ok((
             flag(a, "dry_run", false)?,
             flag(a, "rollback", true)?,
+            flag(a, "rollback_on_read_error", true)?,
             flag(a, "deltas", true)?,
             flag(a, "report", false)?,
             flag(a, "allow_invalid", false)?,
         ))
     };
-    let (dry_run, rollback, deltas, report, allow_invalid) = match read() {
+    let (dry_run, rollback, rollback_on_read_error, deltas, report, allow_invalid) = match read() {
         Ok(f) => f,
         Err(e) => return text_result(&json!(e), true, opts),
     };
-    if let Some(k) = a.keys().find(|k| !["source", "dry_run", "rollback", "deltas", "report", "allow_invalid", "document"].contains(&k.as_str())) {
+    const ARGUMENTS: [&str; 9] =
+        ["source", "dry_run", "rollback", "rollback_on_read_error", "deltas", "report", "allow_invalid", "timeout_ms", "document"];
+    if let Some(k) = a.keys().find(|k| !ARGUMENTS.contains(&k.as_str())) {
         let k: String = k.chars().take(64).collect();
         return text_result(
-            &json!(format!("run_script: unknown argument `{k}`; it takes source, dry_run, rollback, deltas, report, allow_invalid")),
+            &json!(format!(
+                "run_script: unknown argument `{k}`; it takes source, dry_run, rollback, rollback_on_read_error, deltas, report, allow_invalid, timeout_ms"
+            )),
             true,
             opts,
         );
     }
+    let limits = match limits(a) {
+        Ok(l) => l,
+        Err(e) => return text_result(&json!(e), true, opts),
+    };
     let b = if let Some(active) = b.batch_backend() { active } else { b };
     let mode = Mode { dry_run, deltas, allow_invalid, in_process: b.in_process(), level: b.param_check() };
     let before = report.then(|| crate::batch_report::Snapshot::take(b));
-    let (start, own) = Undo::begin(b);
+    let (start, own) = Undo::begin(b, &[]);
     let mut steps = Steps { own, ..Default::default() };
     let printed = Arc::new(Mutex::new(String::new()));
-    let result = on_worker(b, ctx, &mode, source, &mut steps, printed.clone());
+    let result = on_worker(b, ctx, &mode, limits, source, &mut steps, printed.clone());
     let commands = steps.ran.len().saturating_sub(steps.reads);
     let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
     let needs_rollback = rollback_steps > 0 || steps.attempted_write;
@@ -468,7 +508,14 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         crate::batch_report::attach(b, before.as_ref(), &mut reply);
     }
     let mut is_error = result.is_err();
-    let go_back = dry_run || (result.is_err() && rollback);
+    let skip_read_rollback = !dry_run
+        && rollback
+        && !rollback_on_read_error
+        && !steps.had_failed_write
+        && result.is_err()
+        && steps.failed_is_pure_read
+        && matches!(&result, Err(ScriptError::Command { command, .. }) if is_pure_read(command));
+    let go_back = dry_run || (result.is_err() && rollback && !skip_read_rollback);
     if go_back && needs_rollback {
         let (went_back, undone, refused) =
             if rollback_steps == 0 && matches!(start, Undo::None) { (false, 0, None) } else { start.rollback(b, rollback_steps, &steps.own) };
@@ -484,13 +531,15 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         }
     } else {
         start.finish(b);
-        if go_back {
+        if go_back || skip_read_rollback {
             reply["rolled_back"] = json!(false);
             reply["undone"] = json!(0);
         }
     }
     if dry_run {
         reply["dry_run"] = json!(true);
+    } else if skip_read_rollback && needs_rollback {
+        reply["note"] = json!("rollback_on_read_error: false, so valid edits stay after the read-only step failed");
     } else if result.is_err() && !rollback && needs_rollback {
         reply["note"] = json!("rollback: false, so the steps that ran stay in the design");
     }

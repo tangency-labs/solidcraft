@@ -1219,8 +1219,7 @@ fn each_value_of_a_kept_measurement_is_measured_and_says_whether_it_is_exact() {
         ("distance", json!([pin, side]), "mm", 60.0 - 24.9, true),
         ("distance", json!([rim, long]), "mm", 15.0, true),
         ("distance", json!([whole("Plate"), whole("Stop")]), "mm", 0.3, true),
-        // `inspect.measure` reads a face against a whole body off the display mesh.
-        ("distance", json!([side, whole("Stop")]), "mm", 0.3, false),
+        ("distance", json!([side, whole("Stop")]), "mm", 0.3, true),
         ("center_distance", json!([pin, side]), "mm", 40.0, true),
         ("center_distance", json!([pin, hole]), "mm", 0.0, true),
         ("angle", json!([top, side]), "deg", 90.0, true),
