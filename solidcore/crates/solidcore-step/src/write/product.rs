@@ -117,6 +117,9 @@ pub struct Exported {
     /// `VERTEX_POINT` entity ids, indexed as `face_ids` by product and body, then record vertex.
     /// A vertex no written edge ends at has id 0.
     pub vertex_ids: Vec<Vec<Vec<u64>>>,
+    /// The `PRODUCT_DEFINITION_SHAPE` entity id of each input product, 0 for an unreachable one:
+    /// what a shape aspect added to that product is an aspect of.
+    pub shape_ids: Vec<u64>,
 }
 
 /// The FILE_NAME preprocessor version SolidCraft's exports write. The reader knows its own files
@@ -297,7 +300,7 @@ pub fn products_with_face_names(
     header: &Header,
     face_name: impl Fn(usize, usize, usize) -> String,
 ) -> Result<Exported> {
-    products_naming(products, &[], root, header, face_name, |_, _, _| false)
+    products_keeping_edges(products, &[], root, header, face_name, |_, _, _| false)
 }
 
 /// [`products_with_face_ids`] with the curves of each product, `curves[i]` in the frame of
@@ -308,14 +311,18 @@ pub fn products_with_face_names(
 ///
 /// As [`products`], and [`ExportError::Curves`] for a curve the writer refuses.
 pub fn products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &Header) -> Result<Exported> {
-    products_naming(products, curves, root, header, |_, _, _| String::new(), |_, _, _| false)
+    products_keeping_edges(products, curves, root, header, |_, _, _| String::new(), |_, _, _| false)
 }
 
 /// [`products_with_face_names`], writing as an EDGE_CURVE each edge `keep_edge` picks (by product,
 /// body and record edge index) because something added to the file refers to it: a whole sphere's
 /// seam is otherwise left out ([`topology`]). `curves` are the products' curves, as
 /// [`products_with_curves`] takes them.
-fn products_naming(
+///
+/// # Errors
+///
+/// As [`products_with_curves`].
+pub fn products_keeping_edges(
     products: &[ExportProduct],
     curves: &[Vec<CurveSet>],
     root: usize,
@@ -423,6 +430,7 @@ fn products_naming(
         }
     }
     let mut pd = vec![0u64; products.len()];
+    let mut shape_ids = vec![0u64; products.len()];
     let mut shape_rep = vec![0u64; products.len()];
     let mut product_ids = Vec::new();
     let mut styled = Vec::new();
@@ -454,6 +462,9 @@ fn products_naming(
         w.add_distinct("SHAPE_DEFINITION_REPRESENTATION", &[r(pds), r(srep)]);
         if let Some(slot) = pd.get_mut(pi) {
             *slot = d;
+        }
+        if let Some(slot) = shape_ids.get_mut(pi) {
+            *slot = pds;
         }
         if let Some(slot) = shape_rep.get_mut(pi) {
             *slot = srep;
@@ -597,7 +608,7 @@ fn products_naming(
 
     let mut text = w.into_text();
     text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
-    Ok(Exported { text, face_ids, edge_ids, vertex_ids })
+    Ok(Exported { text, face_ids, edge_ids, vertex_ids, shape_ids })
 }
 
 /// The file up to its first entity.
@@ -823,7 +834,7 @@ pub fn bodies_with_curves(
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
     let p = ExportProduct { part_number: header.part_number.clone(), revision: header.revision.clone(), name, bodies, children: Vec::new() };
-    products_naming(&[p], &[curves], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
+    products_keeping_edges(&[p], &[curves], 0, header, |_, body, face| face_name(body, face), |_, body, edge| keep_edge(body, edge))
 }
 
 /// `name` without every trailing `suffix`, compared without regard to ASCII case.
@@ -1164,6 +1175,15 @@ mod tests {
         assert_eq!(written.text, products(&list, 1, &Header::default()).unwrap());
         assert_eq!(written.face_ids.iter().map(Vec::len).collect::<Vec<_>>(), vec![0, 2, 1]);
         let ex = p21::parse(&written.text).unwrap();
+        // Each product's shape is the one of the PRODUCT it is named by; the unused one has none.
+        let shape_of = |id: u64| {
+            let param = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at)).unwrap();
+            assert_eq!(ex.get(id).unwrap().name(), "PRODUCT_DEFINITION_SHAPE");
+            let formation = param(param(id, 2).as_ref_id().unwrap(), 2).as_ref_id().unwrap();
+            param(param(formation, 2).as_ref_id().unwrap(), 1).as_str().unwrap().to_owned()
+        };
+        assert_eq!(written.shape_ids[0], 0);
+        assert_eq!([1, 2].map(|product| shape_of(written.shape_ids[product])), ["Root", "Child"]);
         let mut unique = std::collections::BTreeSet::new();
         for ids in written.face_ids.iter().flatten() {
             assert_eq!(ids.len(), 6);

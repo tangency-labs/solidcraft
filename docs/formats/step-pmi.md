@@ -41,11 +41,21 @@ What is written:
 
 A sketch dimension with neither a tolerance nor the exact mark only sizes the sketch: it is not PMI, and no line names it. The faces are found by their persistent names (`F2:side:c1`) and only taken where they are exactly what the dimension measures. STEP has no sign for the way a length or an angle runs, so a negative one is written without it and its tolerance is mirrored: -30° +1°/-2° is 30° +2°/-1°. One that finds no face is listed with why: its faces are gone from the part, are tapered, are on several bodies, or have names worked out from geometry (`face_name_exact`), which can be another face's; an end is on construction geometry or a construction point; no feature uses the sketch; or its kind is not put on faces yet (a distance between two circles' edges, a diameter about a centreline, an arc's length, an offset, a pattern's spacing). A body that a Move or an Align took away from its sketch is not followed yet: its dimensions are listed with the features that moved it. A dimension its sketch isn't solved to is listed as well: a sketch whose constraints conflict keeps the geometry it had, so the part doesn't have that size. A length of 0 is listed too, as a STEP length is above 0. Copies a pattern or mirror made are not included. `annotation.list` lists the same dimensions with their faces, and `annotation.check` those that find none.
 
-Not written yet, each listed in `not_written`: frames on a dimension other than ⌀ or R, projected zones, annotations on parts placed in an assembly, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than ⌀ or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
+Not written yet, each listed in `not_written`: frames on a dimension other than ⌀ or R, projected zones, annotations on one placed copy of a part or across components, frames naming a datum that is not written, angles from the sketch's own axes, arc sweeps and other dimension kinds, distances from the centre of a circle on more than one curved face or of an ellipse, a count on a dimension other than ⌀ or R, a datum or frame on a counted dimension, and fits between two classes (`H7/g6`).
 
-Datum letters belong to a component, so two components can each have a datum A. The file holds each letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
+## Designs with components
 
-The export is flat: for a design with components, list the bodies in `bodies`, or give `visible_only: true` (the app lists every placed body). `face_names` and `stamp` work with `pmi`.
+A design with components keeps its tree: the products, names and placements are the same as in the export without `pmi`. This is also so with `structure: component`.
+
+- A requirement is written once, on the part its annotation plane belongs to, however often that part is placed.
+- Each part has its own datum letters, so two parts can each have a datum A.
+- A subassembly posed differently in two places is two products in the file. Its requirements are written on both and counted once in the reply.
+- A requirement that reaches another component is not written. That is one on a plane of the bracket that points at the pin, and also one on a plane of the design itself that points at a part. It is listed in `not_written` with the body and component it points at. A requirement on one placed copy of a part is listed too.
+- Each line of `not_written` about an annotation starts with the component's name, or `the design` for a plane that belongs to no component: `Pin: datum A on Front: …`. The line that counts the design's notes has no such start: `2 notes: notes are not written to STEP`.
+
+With `bodies` or `visible_only: true` the file is flat: one part with every body where it is placed. The app exports this way, with every placed body listed. `structure: component` always keeps the tree: it refuses `bodies`, and takes `visible_only: true` only when no body is hidden. A flat file holds each datum letter once, for the first datum that can be written. Any other datum with that letter is listed in `not_written`, and so is each frame that names it: a frame is only written with the datums of its own component.
+
+`stamp` and `ap242_edition` work with `pmi` in both. `face_names`, `persistent_face_names` and `named_selections` need the flat file, and `structure: products` does not take `pmi`.
 
 [samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with datums A and B, flatness, perpendicularity, a ⌀ position Ⓜ and circular runout, as the writer writes it today (a test keeps it current).
 

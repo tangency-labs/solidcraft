@@ -1,5 +1,7 @@
-//! AP242 semantic PMI (datum features, datums, geometric tolerances and dimensions) written after a
-//! flat export's DATA section, on the `ADVANCED_FACE`s and `EDGE_CURVE`s the export wrote.
+//! AP242 semantic PMI (datum features, datums, geometric tolerances and dimensions) written after an
+//! export's DATA section, on the `ADVANCED_FACE`s and `EDGE_CURVE`s the export wrote. Each product
+//! has PMI of its own, whose shape aspects and datums are that product's: two products of one file
+//! may both have a datum A.
 //!
 //! This is the entity writing only. Which SolidCraft annotation becomes which record is decided
 //! above the kernel (`solidcraft-io`'s `step_pmi`); here every record is written as given or the
@@ -38,6 +40,7 @@ use std::fmt::Write as _;
 
 use solidcore_record::brep::Brep;
 use solidcore_step::p21::{self, Exchange, Param};
+use solidcore_step::write::product::Exported;
 use solidcore_step::write::{real, string};
 
 use crate::{KernelError, Result};
@@ -166,10 +169,9 @@ fn refs(ids: &[u64]) -> String {
     format!("({})", ids.iter().map(|id| r(*id)).collect::<Vec<_>>().join(","))
 }
 
-/// What the PMI points at in the export: the part's shape, its length and angle units, the
-/// representation each face is an item of and each representation's context.
+/// What the PMI points at in the export: its length and angle units, the representation each face
+/// is an item of and each representation's context.
 struct Anchors {
-    pds: u64,
     mm: u64,
     angle: Option<u64>,
     rep_of_face: BTreeMap<u64, u64>,
@@ -177,16 +179,9 @@ struct Anchors {
 }
 
 fn anchors(ex: &Exchange) -> Result<Anchors> {
-    let mut pds = Vec::new();
     let mut mm = None;
     let mut angle = None;
     for (id, e) in &ex.entities {
-        if e.name() == "PRODUCT_DEFINITION_SHAPE"
-            && let Some(def) = e.params().get(2).and_then(Param::as_ref_id)
-            && ex.get(def).is_some_and(|d| d.name() == "PRODUCT_DEFINITION")
-        {
-            pds.push(*id);
-        }
         if mm.is_none() && e.has("LENGTH_UNIT") && e.has("SI_UNIT") {
             mm = Some(*id);
         }
@@ -194,9 +189,6 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             angle = Some(*id);
         }
     }
-    let [pds] = pds.as_slice() else {
-        return Err(invalid(format!("the export has {} parts; PMI is written for a single part", pds.len())));
-    };
     let mm = mm.ok_or_else(|| invalid("the export has no length unit"))?;
     // The faces each B-rep representation holds, through its solids, shells and oriented faces.
     const WALK: &[&str] = &[
@@ -232,7 +224,7 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             }
         }
     }
-    Ok(Anchors { pds: *pds, mm, angle, rep_of_face, context_of_rep })
+    Ok(Anchors { mm, angle, rep_of_face, context_of_rep })
 }
 
 fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
@@ -273,29 +265,55 @@ pub(super) fn edges_named(records: &[&Brep], pmi: &StepPmi) -> BTreeSet<(usize, 
     out
 }
 
-/// The STEP text of a single-part export of `records` with `pmi` written into its DATA section
-/// (the text as it is when `pmi` is empty). `face_ids`, `edge_ids` and `vertex_ids` are the
-/// export's own (`StepExport::face_ids`, `StepExport::edge_ids`, `StepExport::vertex_ids`). Refused, with nothing written, when a record names a face or edge the
-/// export did not write, a datum letter no datum of `pmi` has, a value that is not a positive
-/// length or an angle between 0 and 360°, deviations whose upper is below their lower, or a datum system its tolerance kind
-/// cannot carry.
-pub fn write_pmi(
-    text: &str,
-    records: &[&Brep],
-    face_ids: &[Vec<u64>],
-    edge_ids: &[Vec<u64>],
-    vertex_ids: &[Vec<u64>],
-    pmi: &StepPmi,
-) -> Result<String> {
-    if pmi.is_empty() {
-        return Ok(text.to_owned());
+/// One product of an export and the PMI on its own bodies: their records and written ids, in body
+/// order, and the product's `PRODUCT_DEFINITION_SHAPE`.
+struct Part<'a> {
+    pds: u64,
+    records: &'a [&'a Brep],
+    face_ids: &'a [Vec<u64>],
+    edge_ids: &'a [Vec<u64>],
+    vertex_ids: &'a [Vec<u64>],
+    pmi: &'a StepPmi,
+}
+
+/// `written` with PMI in its DATA section: `pmi[i]` on the bodies of product `i`, whose records are
+/// `records[i]`. Products past the end of `pmi` have none, and without any the text stays as it is.
+/// Refused when a list is for a product the export did not write, or a record names a face or edge
+/// it did not write, a datum letter no datum of its own list has, a value that is not a positive
+/// length or an angle between 0 and 360°, deviations whose upper is below their lower, or a datum
+/// system its tolerance kind cannot carry.
+pub fn write_pmi(written: Exported, records: &[Vec<&Brep>], pmi: &[StepPmi]) -> Result<Exported> {
+    if pmi.iter().all(StepPmi::is_empty) {
+        return Ok(written);
     }
-    let ex = p21::parse(text).map_err(|e| invalid(format!("the export does not read back: {e}")))?;
+    let ex = p21::parse(&written.text).map_err(|e| invalid(format!("the export does not read back: {e}")))?;
     let at = anchors(&ex)?;
-    let end = text.rfind("ENDSEC;").ok_or_else(|| invalid("the export has no DATA section end"))?;
+    let end = written.text.rfind("ENDSEC;").ok_or_else(|| invalid("the export has no DATA section end"))?;
     let max = ex.entities.keys().next_back().copied().unwrap_or(0);
     let mut out = Lines { next: max + 1, text: String::new() };
-    let pds = at.pds;
+    for (product, pmi) in pmi.iter().enumerate().filter(|(_, pmi)| !pmi.is_empty()) {
+        let part = (|| {
+            Some(Part {
+                pds: written.shape_ids.get(product).copied().filter(|id| *id != 0)?,
+                records: records.get(product)?,
+                face_ids: written.face_ids.get(product)?,
+                edge_ids: written.edge_ids.get(product)?,
+                vertex_ids: written.vertex_ids.get(product)?,
+                pmi,
+            })
+        })();
+        out = write_part(out, &at, &part.ok_or_else(|| invalid(format!("product {product} was not written")))?)?;
+    }
+    let mut text = String::with_capacity(written.text.len() + out.text.len());
+    text.push_str(&written.text[..end]);
+    text.push_str(&out.text);
+    text.push_str(&written.text[end..]);
+    Ok(Exported { text, ..written })
+}
+
+/// `out` with the PMI of one product added.
+fn write_part(mut out: Lines, at: &Anchors, part: &Part<'_>) -> Result<Lines> {
+    let Part { pds, records, face_ids, edge_ids, vertex_ids, pmi } = *part;
 
     // One GEOMETRIC_ITEM_SPECIFIC_USAGE per face of a shape aspect.
     let face_of = |f: &PmiFace| -> Result<(u64, u64)> {
@@ -583,10 +601,5 @@ pub fn write_pmi(
             out.add(&format!("TOLERANCE_ZONE('','',{},.F.,({}),{})", r(pds), r(tolerance), r(form)));
         }
     }
-
-    let mut written = String::with_capacity(text.len() + out.text.len());
-    written.push_str(&text[..end]);
-    written.push_str(&out.text);
-    written.push_str(&text[end..]);
-    Ok(written)
+    Ok(out)
 }

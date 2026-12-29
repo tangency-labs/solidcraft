@@ -274,7 +274,7 @@ pub use safe_write::backup_path;
 pub use safe_write::write_atomic;
 pub use sketch2d::Geom2;
 pub use sketch2d::MAX_DRAWING_BYTES;
-pub use step_pmi::PmiReport;
+pub use step_pmi::{PmiReport, pmi_component};
 pub use svg::CurveWarning;
 pub use svg::SVG_DEFAULT_DPI;
 pub use svg::SvgDrawing;
@@ -2341,7 +2341,8 @@ pub fn export_named_step_with_curves(
 /// datums, geometric tolerances and dimensions, and the sketch dimensions `sketches`
 /// ([`solidcraft_doc::Document::sketch_pmi`]), as AP242 semantic PMI (RFC 0025 S3), and face names when
 /// `names` has any or `persistent` asks for them (as [`export_named_step`]), and `curves` beside
-/// the bodies. What could not be written is listed in the report, never dropped silently.
+/// the bodies. `local` is the model before placing occurrences, whose bodies the annotations name.
+/// What could not be written is listed in the report, never dropped silently.
 #[allow(clippy::too_many_arguments)]
 pub fn export_step_with_pmi(
     state: &ModelState,
@@ -2350,11 +2351,11 @@ pub fn export_step_with_pmi(
     names: Option<&StepFaceNames>,
     persistent: bool,
     name: &str,
-    meta: &Metadata,
+    doc: &Document,
+    local: &ModelState,
     edition: Ap242Edition,
     annotations: &solidcraft_doc::annotations::Annotations,
     sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
-    units: &str,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
     let none = StepFaceNames::new();
     let names = match names.filter(|n| !n.is_empty()) {
@@ -2362,8 +2363,18 @@ pub fn export_step_with_pmi(
         None => persistent.then_some((&none, true)),
     };
     let bodies = selected_beside(state, bodies, curves)?;
-    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, edition, names, Some((annotations, sketches, units)))?;
+    let of = PmiOf { annotations, sketches, doc, local };
+    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, &doc.metadata, edition, names, Some(of))?;
     Ok((bytes, notes, report.unwrap_or_default()))
+}
+
+/// The PMI of a flat STEP export, and the design it is read from.
+struct PmiOf<'a> {
+    annotations: &'a solidcraft_doc::annotations::Annotations,
+    sketches: &'a [solidcraft_doc::sketch_pmi::SketchPmi],
+    doc: &'a Document,
+    /// The model before placing occurrences.
+    local: &'a ModelState,
 }
 
 fn export_step_bodies(
@@ -2373,7 +2384,7 @@ fn export_step_bodies(
     meta: &Metadata,
     edition: Ap242Edition,
     names: Option<(&StepFaceNames, bool)>,
-    pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
+    pmi: Option<PmiOf>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP", !curves.is_empty())?;
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
@@ -2412,8 +2423,13 @@ fn export_step_bodies(
         }
     }
     let (pmi, report) = match pmi {
-        Some((annotations, sketches, units)) => {
-            let (pmi, report) = step_pmi::step_pmi(annotations, sketches, units, &bodies);
+        Some(PmiOf { annotations, sketches, doc, local }) => {
+            let own = local.bodies_by_name();
+            let in_file = bodies.iter().map(|b| match own.get(b.name.as_str()) {
+                Some(own) if own.feature == b.feature => step_pmi::FileBody::Own(own),
+                _ => step_pmi::FileBody::Placed(b),
+            });
+            let (pmi, report) = step_pmi::step_pmi(annotations, sketches, &step_pmi::Bodies::new(doc, local, in_file.collect()));
             (pmi, Some(report))
         }
         None => (solidcraft_kernel::StepPmi::default(), None),
@@ -3342,6 +3358,27 @@ pub fn step_assembly_from(
     root: StepAssemblyRoot,
     options: StepAssemblyOptions,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    let none = solidcraft_doc::annotations::Annotations::default();
+    step_assembly_with_pmi(doc, local, curves, name, root, options, &none, &[]).map(|(bytes, notes, _)| (bytes, notes))
+}
+
+/// [`step_assembly_from`] with `annotations` and the sketch dimensions `sketches`
+/// ([`Document::sketch_pmi`]) as AP242 semantic PMI (RFC 0025 S3): each component's
+/// datums, geometric tolerances and dimensions on that component's part, written once however often
+/// it is placed, with datum letters of its own. A component that is several products because it is
+/// posed differently has them on each, counted once in the report. The tree is the one written
+/// without them. What could not be written, a requirement that reaches another component
+/// included, is listed in the report, never dropped silently.
+pub fn step_assembly_with_pmi(
+    doc: &Document,
+    local: &ModelState,
+    curves: &ComponentCurves,
+    name: &str,
+    root: StepAssemblyRoot,
+    options: StepAssemblyOptions,
+    annotations: &solidcraft_doc::annotations::Annotations,
+    sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
+) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
     let _span = solidcraft_profile::span("io", "step_assembly");
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -3374,12 +3411,15 @@ pub fn step_assembly_from(
     }
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, mut notes) = exact_bodies(&all, "STEP", curves.values().any(|sets| !sets.is_empty()))?;
-    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(owners) {
+    // The bodies each component's product holds, in its order, for the PMI on them.
+    let mut held: Vec<(u64, &solidcraft_doc::ModelBody)> = Vec::new();
+    for ((b, framed), comp) in local.bodies.iter().zip(&framed).zip(&owners) {
         if b.body.is_mesh() {
             continue;
         }
-        let Some(p) = index.get(&comp).and_then(|i| products.get_mut(*i)) else { continue };
+        let Some(p) = index.get(comp).and_then(|i| products.get_mut(*i)) else { continue };
         p.bodies.push(ExportBody { name: b.name.clone(), body: framed.as_ref().unwrap_or(&b.body), color: b.body.color() });
+        held.push((*comp, b));
     }
     // An occurrence that has poses (`Assembly::poses`: a flexible occurrence of a linked
     // subassembly, or an occurrence kept for one that is flexible in its linked design) shows
@@ -3415,7 +3455,44 @@ pub fn step_assembly_from(
             set.clone_from(own);
         }
     }
-    Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, start, &header)?.into_bytes(), notes))
+    if !annotations.has_pmi() && sketches.is_empty() {
+        let text = solidcraft_kernel::step_export_products_with_curves(&products, &sets, start, &header)?;
+        return Ok((text.into_bytes(), notes, PmiReport::default()));
+    }
+    // Each component's products in the file: the one its occurrences share and those its poses made.
+    let mut reached = vec![false; products.len()];
+    let mut next = vec![start];
+    while let Some(at) = next.pop() {
+        if let Some(seen) = reached.get_mut(at)
+            && !std::mem::replace(seen, true)
+        {
+            next.extend(products.get(at).into_iter().flat_map(|p| p.children.iter().map(|(child, ..)| *child)));
+        }
+    }
+    let shared = index.iter().map(|(component, at)| (*component, *at));
+    let in_file: Vec<(u64, usize)> = shared
+        .chain(posed.made.iter().map(|((component, _), at)| (*component, *at)))
+        .filter(|(_, at)| reached.get(*at).copied().unwrap_or(false))
+        .collect();
+    let mut tree = step_pmi::Tree {
+        bodies: in_file.iter().map(|(component, _)| (*component, Vec::new())).collect(),
+        owners: local.bodies.iter().map(|b| b.name.as_str()).zip(owners.iter().copied()).collect(),
+        doc,
+        local,
+    };
+    for (component, body) in held {
+        if let Some(bodies) = tree.bodies.get_mut(&component) {
+            bodies.push(body);
+        }
+    }
+    let (written, report) = step_pmi::step_pmi_by_component(annotations, sketches, &tree);
+    let mut pmi = vec![solidcraft_kernel::StepPmi::default(); products.len()];
+    for (component, at) in in_file {
+        if let (Some(of), Some(slot)) = (written.get(&component), pmi.get_mut(at)) {
+            slot.clone_from(of);
+        }
+    }
+    Ok((solidcraft_kernel::step_export_products_with_pmi(&products, &sets, start, &header, &pmi)?.into_bytes(), notes, report))
 }
 
 /// Each body of the model before placing occurrences as a STEP assembly writes it, where that is

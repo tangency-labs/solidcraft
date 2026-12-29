@@ -91,7 +91,7 @@ pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_g
 pub use stub::export::{
     ExportBody, ExportProduct, iges_export_bodies, iges_export_bodies_with_curves, iges_to_step_bytes, like_features, step_export,
     step_export_bodies, step_export_bodies_with_curves, step_export_bodies_with_pmi, step_export_products, step_export_products_with_curves,
-    step_export_with_face_ids,
+    step_export_products_with_pmi, step_export_with_face_ids,
 };
 /// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
 #[cfg(not(feature = "solidcore"))]
