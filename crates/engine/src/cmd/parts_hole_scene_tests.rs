@@ -234,6 +234,7 @@ fn the_open_one_of_two_bores_is_kept_with_its_own_path() {
         open,
         radius,
         face: None,
+        flat_support: None,
     };
     let (narrow, wide) = ((0., bore(3., false, -5.), vec![1, 4]), (0., bore(5., true, 5.), vec![2]));
     let (kept, path) = nearest_hole(vec![narrow, wide]).unwrap().unwrap();
