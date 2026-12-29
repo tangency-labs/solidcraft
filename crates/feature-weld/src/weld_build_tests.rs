@@ -2291,6 +2291,20 @@ fn a_fillet_beside_a_hole_that_reaches_a_little_under_the_web_is_built() {
     }
 }
 
+/// The end of a stretch whose legs lie on their faces from 37.3 on is found to `END_FIT`, 0.05 of it kept
+/// free; and the search ends on a stretch so long that no number lies between two 0.01 apart.
+#[test]
+fn the_search_for_where_the_legs_lie_ends_on_any_length() {
+    let from = |start: f64| move |t: f64| t >= start;
+    let end = super::pulled_far_in(0.0, 1.0, 100.0, from(37.3)).unwrap();
+    assert!((37.25..=37.26).contains(&end), "{end}");
+    let end = super::pulled_far_in(100.0, -1.0, 0.0, |t| t <= 62.7).unwrap();
+    assert!((62.74..=62.75).contains(&end), "{end}");
+    let end = super::pulled_far_in(0.0, 1.0, 1e18, from(3.3e17)).unwrap();
+    assert!((end - 3.3e17).abs() < 1e3, "{end}");
+    assert_eq!(super::pulled_far_in(0.0, 1.0, 1e18, |_| false), None);
+}
+
 /// B14-1: a bar of radius 25 on a plate, legs 5, a slot through the plate from under the bar out past
 /// its bead, between the eight places the ring was looked at: it was welded over. The whole ring is 12.5
 /// mm2 on the radius 25 + 5/3 (Pappus), 2094.4. A slot 12 wide straight out from the bar's axis at 22.5

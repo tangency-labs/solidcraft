@@ -8235,7 +8235,11 @@ fn pulled_far_in(at: f64, way: f64, far: f64, holds: impl Fn(f64) -> bool) -> Op
     let step = (far - at) * way / 64.0;
     let k = (1..64).map(f64::from).find(|k| holds(at + way * k * step))?;
     let (mut bad, mut good) = ((k - 1.0) * step, k * step);
-    while good - bad > END_FIT {
+    // (a fixed count: far enough out no number lies between two that are farther apart than that)
+    for _ in 0..64 {
+        if good - bad <= END_FIT {
+            break;
+        }
         let mid = (bad + good) / 2.0;
         if holds(at + way * mid) { good = mid } else { bad = mid }
     }
