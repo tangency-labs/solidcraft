@@ -620,6 +620,15 @@ impl SurfaceSheet {
         Ok((place.point(Vec3::new(at.x, at.y, z)), place.vector((edge.b - edge.a).extend(0.0))))
     }
 
+    /// The start and the end of the free edge `edge`, as [`FlangeEnds`] has them, in the body's
+    /// coordinates: each with how far in from it the edge's flat ends (see `bent_back`).
+    pub fn free_edge_ends(&self, edge: &FreeEdge) -> Result<[(Vec3, f64); 2]> {
+        let (a, b, d) = straight(edge)?;
+        let place = crate::sheet_surface_profile::panel_place(self, edge.panel)?;
+        let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
+        Ok([b, a].map(|p| (place.point(Vec3::new(p.x, p.y, z)), self.bent_back(edge.panel, d, p))))
+    }
+
     /// Where bend `joint` leaves the panel it stands on, in the folded sheet: its anchor's ends.
     fn bend_line(&self, joint: usize) -> Result<[Vec3; 2]> {
         let Some(Joint { a, kind: JointKind::Bend(bend), .. }) = self.sheet.joints.get(joint) else {
@@ -1579,6 +1588,24 @@ impl SurfaceSheet {
         Ok((joint, square))
     }
 
+    /// How far in from the end `p` of an edge of panel `panel`, which runs along `d`, its flat ends:
+    /// past a bend at that end, the bend's tangent line, its setback in from the sharp the panel's
+    /// outline runs to. An edge flange's set-back counts from there.
+    fn bent_back(&self, panel: usize, d: Vec2, p: Vec2) -> f64 {
+        let t = self.sheet.thickness;
+        let joints = self.sheet.joints.iter();
+        joints
+            .filter_map(|j| match &j.kind {
+                JointKind::Bend(bend) => [&j.a, &j.b]
+                    .into_iter()
+                    .filter(|an| an.panel == panel)
+                    .find_map(|an| cad_geom::sketch::sine_onto_segment(p, d, an.origin, an.dir, bend.length, 1e-6))
+                    .map(|sine| bend.setback(t) / sine),
+                _ => None,
+            })
+            .fold(0.0, f64::max)
+    }
+
     /// Flanges on stretches of the free edge `edge`, as [`SurfaceSheet::flange_on`] makes one on
     /// all of it: `runs` tile the edge in order along it, each `(from, to, height, angle, flip)`
     /// the stretch from the fraction `from` of the edge to the fraction `to`, with its own height,
@@ -1690,27 +1717,7 @@ impl SurfaceSheet {
             _ => (false, false),
         };
         let inset = (if parted.0 { 0.0 } else { width }, if parted.1 { 0.0 } else { width });
-        // A set-back counts from where the edge's flat ends: past a bend at that end of the edge,
-        // the bend's tangent line, its setback in from the sharp the panel's outline runs to.
-        let bent_back = |p: Vec2| {
-            let joints = self.sheet.joints.iter();
-            joints
-                .filter_map(|j| match &j.kind {
-                    JointKind::Bend(bend) => [&j.a, &j.b]
-                        .into_iter()
-                        .find(|an| {
-                            let along = (p - an.origin).dot(an.dir);
-                            an.panel == edge.panel
-                                && an.dir.cross(d).abs() > 1e-6
-                                && an.dir.cross(p - an.origin).abs() <= 1e-6
-                                && along >= -1e-6
-                                && along <= bend.length + 1e-6
-                        })
-                        .map(|an| bend.setback(t) / an.dir.cross(d).abs()),
-                    _ => None,
-                })
-                .fold(0.0, f64::max)
-        };
+        let bent_back = |p: Vec2| self.bent_back(edge.panel, d, p);
         // How far in behind the edge the panel reaches at most, across its whole outline. A bend
         // starting deeper in than that would start before the sheet does: its zone would take
         // more than the panel has, and the flange would stand on a base that is not there
@@ -3452,6 +3459,7 @@ impl SurfaceSheet {
     fn turn_charts_over(&mut self) {
         use crate::sheet_surface_convert::{PanelMade, RimEdge, SheetPart};
         let f = |p: Vec2| Vec2::new(-p.x, p.y);
+        self.held = self.held.map(f);
         let r = |g: &Region2| crate::sheet_surface_convert::rigid_region(g, f);
         let seg =
             |s: &Seg2| crate::sheet_surface_convert::rigid_region(&Region2 { outer: Loop2 { segs: vec![*s] }, holes: Vec::new() }, f).outer.segs;
@@ -5083,6 +5091,20 @@ pub struct FlangeEnds {
 }
 
 impl FlangeEnds {
+    /// These ends at the edge `edge`, one of a feature's `edges`: at a corner where it meets another
+    /// of them, a flange neither stops short nor runs on, for the feature closes that corner as it
+    /// would without them.
+    pub(crate) fn at(self, edge: &FreeEdge, edges: &[FreeEdge]) -> FlangeEnds {
+        let free =
+            |p: Vec2| !edges.iter().any(|o| o.panel == edge.panel && !o.is_same_edge(edge) && (o.a.dist(p) <= AT_CORNER || o.b.dist(p) <= AT_CORNER));
+        let keep = |on: bool, v: f64| if on { v } else { 0.0 };
+        let (start, end) = (free(edge.b), free(edge.a));
+        FlangeEnds {
+            setback: (keep(start, self.setback.0), keep(end, self.setback.1)),
+            extension: (keep(start, self.extension.0), keep(end, self.extension.1)),
+        }
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         for v in [self.setback.0, self.setback.1, self.extension.0, self.extension.1] {
             if !(v.is_finite() && v >= 0.0) {
@@ -5165,7 +5187,7 @@ struct FoldSetup {
 }
 
 /// What of `region` lies between the lines `x · n = from` and `x · n = to` (`n` a unit vector).
-fn band(region: &Region2, n: Vec2, from: f64, to: f64) -> Result<Vec<Region2>> {
+pub(crate) fn band(region: &Region2, n: Vec2, from: f64, to: f64) -> Result<Vec<Region2>> {
     let b = crate::sheet_surface_cuts::loop_box(&region.outer);
     let big = (b.size().len() + b.min.len() + b.max.len() + 1.0) * 4.0;
     let d = n.perp();
@@ -5212,7 +5234,7 @@ fn zone_start(position: &str, (l, n): (f64, Vec2), ba: f64, bend: &Bend, t: f64,
 
 /// Where the straight edges of a region's outline run along the line `x · n = level`, within
 /// `tol` of it: each one's stretch along `u`.
-fn edges_on(r: &Region2, (n, u): (Vec2, Vec2), level: f64, tol: f64) -> Vec<(f64, f64)> {
+pub(crate) fn edges_on(r: &Region2, (n, u): (Vec2, Vec2), level: f64, tol: f64) -> Vec<(f64, f64)> {
     r.outer
         .segs
         .iter()
@@ -5493,7 +5515,7 @@ fn bent_max(bent: &solidcraft_feature_sheet_metal::Bent, f: &dyn Fn(Vec3) -> f64
 
 /// The point where two lines, each a point and a direction, cross.
 /// What of `region` lies along `n` from the line `x . n = from` (n a unit vector).
-fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
+pub(crate) fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
     let b = crate::sheet_surface_cuts::loop_box(&region.outer);
     let big = (b.size().len() + b.min.len() + b.max.len() + 1.0) * 4.0;
     let (o, d) = (n * from, n.perp());
@@ -5503,7 +5525,7 @@ fn half(region: &Region2, n: Vec2, from: f64) -> Result<Vec<Region2>> {
     Ok(solidcraft_kernel::planar_regions_boolean(std::slice::from_ref(region), std::slice::from_ref(&half), BoolOp::Intersect, tol)?)
 }
 
-fn area(r: &[Region2]) -> f64 {
+pub(crate) fn area(r: &[Region2]) -> f64 {
     r.iter().map(Region2::area).sum()
 }
 

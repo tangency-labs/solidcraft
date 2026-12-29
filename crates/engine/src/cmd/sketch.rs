@@ -3,7 +3,7 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
+use solidcraft_doc::{FeatureKind, PlaneRef, ProfileSel, expr::Kind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{
     Analysis, Budget, ConstraintKind, CurveKind, Hold, LinearAxis, PointExprs, Sketch, SolveReport, TwoCircles, axis_supports, line_on_support,
@@ -424,7 +424,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection or text into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -976,7 +976,9 @@ fn shrank_to_point(before: f64, after: f64) -> bool {
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
 /// took it the rest of the way. An arc is judged twice, by its radius and by its length, each
 /// against its own size before: an arc whose sweep closes up has both ends on one point, whatever
-/// its radius, and an arc that was a hair long still loses its radius to nothing.
+/// its radius, and an arc that was a hair long still loses its radius to nothing. A line a
+/// little longer than 1e-5 after counts as well when the solve lost its direction
+/// ([`off_its_axis`]).
 fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
     let sizes = |sk: &Sketch, i: usize| -> [Option<f64>; 2] {
         match sk.curves.get(i).map(|c| &c.kind) {
@@ -989,9 +991,25 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
     (0..before.curves.len().min(after.curves.len()))
         .find(|&i| {
             let (b, a) = (sizes(before, i), sizes(after, i));
-            b.iter().zip(&a).any(|pair| matches!(pair, (Some(b), Some(a)) if shrank_to_point(*b, *a)))
+            b.iter()
+                .zip(&a)
+                .any(|pair| matches!(pair, (Some(b), Some(a)) if shrank_to_point(*b, *a) || (*b > 1e-3 && *a < 1e-3 && off_its_axis(after, i))))
         })
         .and_then(|i| after.curves.get(i).map(|c| c.id.clone()))
+}
+
+/// Whether line `l`, shorter than 1e-3, visibly leaves the direction its Horizontal or Vertical
+/// constraint asks for. The solver accepts a line's ends 1e-6 out of level, which on a line this
+/// short can be any direction: squeezed that far the line only seems to hold the constraint, and
+/// what is tangent to it leans over with it (#39656). A line that is meant to be this short is
+/// solved to far less than the 1e-4 (its slope) allowed here.
+fn off_its_axis(sk: &Sketch, l: usize) -> bool {
+    let Some(along) = line_pts(sk, l).and_then(|(a, b)| cad_geom::sketch::line_direction(a, b)) else { return false };
+    sk.constraints.iter().filter(|c| !c.driven).any(|c| match c.kind {
+        ConstraintKind::Horizontal { l: held } => held == l && cad_geom::sketch::along(Vec2::Y, along).abs() > 1e-4,
+        ConstraintKind::Vertical { l: held } => held == l && cad_geom::sketch::along(Vec2::X, along).abs() > 1e-4,
+        _ => false,
+    })
 }
 
 /// Why a solve that shrank `curve` to a point is refused; a group's curve or axis names the group,
@@ -1109,13 +1127,31 @@ pub(super) fn counted_solve(
     solve_with(sk, hold, reference, analysis, budget)
 }
 
+/// What the driven dimensions measure in the model as it is now, which the values stored with the
+/// design may not be: the edit's own solve takes these, so the solves and values a command uses
+/// inside its edit must too. Read before the edit begins. `None` before the design is evaluated,
+/// and on a sheet, whose sketches are solved with the sheet's own values.
+pub(super) fn measured_now(s: &Session) -> Option<std::collections::BTreeMap<String, solidcraft_doc::expr::Value>> {
+    (!s.sheet_sketching() && !s.model.results.is_empty()).then(|| s.model.state().driven_params())
+}
+
 /// Inside an `edit` closure: solve the sketch for the document's parameter values from its
 /// stored solved state, as the edit's own solve does, for commands that work on the current
-/// geometry.
-pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document) -> Result<SolveReport> {
+/// geometry. `live_driven` is what [`measured_now`] gave before the edit began.
+pub(super) fn solve_current(
+    sk: &mut Sketch,
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+) -> Result<SolveReport> {
     let stored = sk.driving_values();
-    let (values, _) = doc.param_values();
+    let (values, _) = doc.param_values_with(live_driven);
     Ok(doc.solve_sketch_with_analysis(&values, sk, &stored, None, Analysis::Freedom)?)
+}
+
+/// Why a command that works on the solved sketch stops: `what`, with the constraints that do not
+/// solve named, so the user knows which ones to change (#4583).
+pub(super) fn unsolved(rep: &SolveReport, what: &str) -> String {
+    rep.failure(|ids| if ids.is_empty() { what.to_string() } else { format!("{what} (conflicting: {ids})") })
 }
 
 /// Copies of the whole design [`edit_solved`] made on this thread (#27954), and the one an
@@ -2084,7 +2120,8 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
         let warned = continuing.map_or_else(|| Some(std::sync::Arc::new(WarnedFeature::before(&s.model.results))), |entry| entry.warned.clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, ..entry_point(s, worked) });
+        let model = continuing.map_or_else(|| restore_marker.map(|_| s.model.state()), |entry| entry.model.clone());
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2122,6 +2159,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
         edit_redo_len: None,
         restore_marker: None,
+        model: None,
         pending_moves: s.pending_moves.clone(),
         exploded: s.exploded.clone(),
         exploded_view: s.exploded_view,
@@ -2233,6 +2271,14 @@ fn goes_when_finished(s: &Session, id: u64) -> bool {
     s.sketch_by_person == Some(id) && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
 }
 
+/// Put the history marker back where it was before Edit Sketch rolled the timeline back to its sketch.
+pub(crate) fn restore_history_marker(s: &mut Session, marker: Option<usize>) {
+    let marker = marker.filter(|m| *m < s.doc.features.len());
+    if s.doc.marker != marker {
+        s.doc_mut().marker = marker;
+    }
+}
+
 /// Finish the model receiver even when another window has a drawing open. `fold` groups the
 /// sketch's own steps into one undo step, as Finish Sketch does. Another edit that finishes
 /// the sketch leaves them apart (#15414): one Undo then takes back one change of the sketch,
@@ -2252,10 +2298,7 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             keep_edit_history(s, &entry, marker);
         }
         if restore {
-            let marker = marker.filter(|m| *m < s.doc.features.len());
-            if s.doc.marker != marker {
-                s.doc_mut().marker = marker;
-            }
+            restore_history_marker(s, marker);
         }
         s.selection.clear();
     } else if let Some(sketch) = id {
@@ -4539,6 +4582,95 @@ pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     sk.constraints.iter().filter(|c| keep.contains(&c.id)).map(|c| c.id.clone()).collect()
 }
 
+/// For a value change that the sketch refuses: when the conflicting constraints `conflict`
+/// hold other driving dimensions than the changed ones (`changed`), a sentence that names their
+/// parameters and says what to do (#34270). Two lengths joined by vertical lines hold one size:
+/// changing `d1` alone is refused because `d2` already sets it. `expr_of` gives a parameter's
+/// expression: a dimension driven by another parameter (`d1 = A`) is shown with it, as
+/// "`d1` (`A`)", since that is the name the person changed. `None` when no other driving
+/// dimension takes part, or a changed one has no parameter to name. `before` holds the
+/// dimensions' values from before the change, by constraint id: the hint to set one to the
+/// other is given only when that keeps them as they were and the sketch solves with it (#34371
+/// review): two equal lengths up to a fixed line or a projected edge add up to its distance, so
+/// setting one to the other is refused again.
+pub(crate) fn dimensions_holding(
+    sk: &Sketch,
+    changed: &[String],
+    conflict: &[String],
+    before: &std::collections::BTreeMap<String, f64>,
+    expr_of: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let is_name = |e: &str| e.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && e.chars().all(|c| c.is_alphanumeric() || c == '_');
+    // (the dimension's own parameter, the label the message shows)
+    let param = |c: &solidcraft_sketch::Constraint| {
+        let p = c.param.as_deref().filter(|_| !c.driven)?;
+        let label = match expr_of(p).map(|e| e.trim().to_string()) {
+            Some(e) if e != p && is_name(&e) => format!("`{p}` (`{e}`)"),
+            _ => format!("`{p}`"),
+        };
+        Some((format!("`{p}`"), label, std::mem::discriminant(&c.kind), c.id.clone()))
+    };
+    type Named = (String, String, std::mem::Discriminant<solidcraft_sketch::ConstraintKind>, String);
+    let mut own: Vec<Named> = Vec::new();
+    let mut others: Vec<Named> = Vec::new();
+    for c in &sk.constraints {
+        let Some(p) = param(c) else { continue };
+        let list = if changed.contains(&c.id) {
+            &mut own
+        } else if conflict.contains(&c.id) {
+            &mut others
+        } else {
+            continue;
+        };
+        if !list.iter().any(|q| q.0 == p.0) {
+            list.push(p);
+        }
+    }
+    if own.is_empty() || others.is_empty() {
+        return None;
+    }
+    let and = |names: &[Named]| {
+        let labels: Vec<&str> = names.iter().map(|(_, l, _, _)| l.as_str()).collect();
+        match labels.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => labels.concat(),
+        }
+    };
+    // Equal values keep the two in step only when both measure the same kind of size and were
+    // equal before the change: a diameter held by a radius needs twice it, and a half length
+    // held by a whole one, or an angle of 120 held by one of 60, is refused again when set
+    // to it.
+    let was_equal = |a: &str, b: &str| match (before.get(a), before.get(b)) {
+        (Some(x), Some(y)) => (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0),
+        _ => false,
+    };
+    // Advice is tried before it is given: the sketch must solve with the other at the new value.
+    let solves_equal = |a: &str, b: &str| {
+        let mut t = sk.clone();
+        let Some(v) = t.constraints.iter().find(|c| c.id == a).and_then(|c| c.kind.value()) else { return false };
+        let Some(other) = t.constraints.iter_mut().find(|c| c.id == b) else { return false };
+        other.kind.set_value(v);
+        probe_holds(&t)
+    };
+    let keep_equal = match (own.as_slice(), others.as_slice()) {
+        ([(a, _, ka, ia)], [(b, _, kb, ib)]) if ka == kb && was_equal(ia, ib) && solves_equal(ia, ib) => {
+            format!(" (set {b} to the expression {a} to keep them equal)")
+        }
+        _ => String::new(),
+    };
+    // With several changed dimensions, not each need be held by the others: say only that the
+    // change meets them.
+    let held = if own.len() == 1 {
+        format!("{} is already set by {}", and(&own), and(&others))
+    } else {
+        format!("changing {} conflicts with {}", and(&own), and(&others))
+    };
+    Some(format!(
+        "{held} through the other constraints listed; change {} as well{keep_equal}, or make one of these dimensions driven (reference)",
+        and(&others),
+    ))
+}
+
 /// The fixed curves that take part in the conflict of the constraints `conflict` (ids), in words
 /// to put after a refusal's list of constraints: Fix on a curve is a flag, not a constraint, so
 /// that list cannot name it (#36177). A fixed curve the conflict does not need is dropped, as
@@ -4876,6 +5008,7 @@ fn turn_line(sk: &mut Sketch, a: usize, b: usize, horizontal: bool) {
 
 fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.coincident";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["a", "b"]);
     if let Some(reply) = super::sketch_3d::coincident_3d(s, p, cmd)? {
         return Ok(reply);
     }
@@ -5393,6 +5526,7 @@ fn c_collinear(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.midpoint";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["a", "b", "point", "line"]);
     if let Some(reply) = super::sketch_3d::midpoint_3d(s, p, cmd)? {
         return Ok(reply);
     }
@@ -5808,6 +5942,7 @@ fn round_center(sk: &Sketch, c: usize) -> Option<usize> {
 
 fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.fix";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["entity", "entities"]);
     let want = bool_(p, "fixed");
     let mut refs = string_list(cmd, p, "entities")?;
     if let Some(e) = str_(p, "entity") {
@@ -5819,6 +5954,7 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(reply) = super::sketch_3d::fix_3d(s, p, cmd, &refs, want)? {
         return Ok(reply);
     }
+    let live_driven = measured_now(s);
     let (n, info) = edit(s, p, cmd, false, |sk, doc| {
         // Points and curves; a point is fixed by a Fix constraint, a curve by its flag (which
         // also holds its radius). Projected geometry is always fixed.
@@ -5841,7 +5977,7 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
         // A point placed by parameters is released where its expressions come to now, as plain
         // numbers (#16554).
         if !fix && pts.iter().any(|q| sk.points.get(*q).is_some_and(|x| x.exprs.is_some())) {
-            doc.apply_point_values(&doc.param_values().0, sk)?;
+            doc.apply_point_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
         }
         for q in pts {
             let Some(pt) = sk.points.get(q).filter(|pt| q != 0 && pt.link.is_none()) else { continue };
@@ -5999,6 +6135,7 @@ fn dimension_tolerance(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`dimension`]'s reply, as the typed value the output schema describes.
 fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let cmd = "sketch.dimension";
+    let p = &*super::sketch_3d::selected_points(s, p, cmd, &["entities"]);
     if let Some(reply) = super::sketch_3d::dimension_3d(s, p, cmd)? {
         return Ok(reply);
     }
@@ -7120,6 +7257,52 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
+/// The outer curves and holes of the letters "every profile" takes from `sketch`, when a letter
+/// there has a hole of its own and every profile is the default pick; otherwise none. Read before a
+/// text is broken off, for [`keep_letter_holes`].
+fn letter_loops(s: &Session, sketch: u64) -> Vec<(Vec<String>, Vec<Vec<String>>)> {
+    let st = s.model.state();
+    let Some(ss) = st.sketch(sketch) else { return Vec::new() };
+    let counters = solidcraft_sketch::text_counters(&ss.sketch, &ss.profiles);
+    if !counters.contains(&true) || solidcraft_doc::default_profile_selection(ss) != ProfileSel::All {
+        return Vec::new();
+    }
+    ss.profiles.iter().zip(counters).filter(|(_, counter)| !counter).map(|(p, _)| (p.outer_curves.clone(), p.hole_curves.clone())).collect()
+}
+
+/// A text of `sketch` becomes plain curves. "Every profile" leaves a letter's hole open only while
+/// the letter is a text, so a feature that takes every profile would fill the hole of an O. It
+/// takes the default pick instead, which leaves a loop inside another open whatever drew it; a
+/// feature that cannot hold that one takes the letters still whole, by their curves.
+fn keep_letter_holes(doc: &mut solidcraft_doc::Document, sk: &Sketch, sketch: u64, letters: &[(Vec<String>, Vec<Vec<String>>)], cmd: &str) {
+    let whole: Vec<(Vec<String>, Vec<Vec<String>>)> =
+        letters.iter().filter(|(outer, _)| outer.iter().all(|id| sk.curve_index(id).is_some())).cloned().collect();
+    if letters.is_empty() {
+        return;
+    }
+    let with = |kind: &FeatureKind, new: &ProfileSel| {
+        let mut kind = kind.clone();
+        let mut changed = false;
+        for (_, sel) in kind.profile_sels_mut().into_iter().filter(|(of, sel)| *of == sketch && **sel == ProfileSel::All) {
+            *sel = new.clone();
+            changed = true;
+        }
+        changed.then_some(kind)
+    };
+    for f in &mut doc.features {
+        let Some(kind) = with(&f.kind, &ProfileSel::DrawnMaterial) else { continue };
+        if super::features::check_drawn_material(&kind, cmd).is_ok() {
+            f.kind = kind;
+        } else if !whole.is_empty() {
+            let loops: Vec<Vec<String>> = whole.iter().map(|(outer, _)| outer.clone()).collect();
+            let holes: Vec<Vec<Vec<String>>> = whole.iter().map(|(_, holes)| holes.clone()).collect();
+            if let Some(kind) = with(&f.kind, &ProfileSel::Curves { loops, sides: Vec::new(), holes, beside: Vec::new() }) {
+                f.kind = kind;
+            }
+        }
+    }
+}
+
 pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.delete";
     let ids = string_list(cmd, p, "entities")?;
@@ -7172,7 +7355,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         Default::default()
     };
+    let letters = if model_edit { sketch_store::target(s, p, cmd).ok().map(|id| (id, letter_loops(s, id))) } else { None };
     let mut patterns = Vec::new();
+    let live_driven = measured_now(s);
     let ((n, broken), info) = edit_solve(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
         let mut curves = Vec::new();
@@ -7253,14 +7438,21 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         let gone = removed.iter().map(|id| id.to_string()).collect::<std::collections::BTreeSet<_>>();
         sk.release_offsets_following(&gone);
         if sk.constraints.iter().any(|c| cons.contains(&c.id) && matches!(c.kind, ConstraintKind::OffsetDistance { .. })) {
-            let report = solve_current(sk, doc)?;
+            // The solve takes away the corner arcs an offset has no room for any more, and can
+            // drop points of a spline's offset, which renumbers those after them: what to delete
+            // is found again by its id.
+            let named: Vec<String> = curves.iter().filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())).collect();
+            let named_points: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|q| q.id.clone())).collect();
+            let report = solve_current(sk, doc, live_driven.as_ref())?;
             if !report.keeps_orientation() {
-                return Err(bad(cmd, "cannot remove an offset dimension from a conflicting sketch"));
+                return Err(bad(cmd, unsolved(&report, "cannot remove an offset dimension from a conflicting sketch")));
             }
             sk.refresh_offsets()?;
+            curves = named.iter().filter_map(|id| sk.curve_index(id)).collect();
+            points = named_points.iter().filter_map(|id| sk.point_index(id)).collect();
         }
         sk.constraints.retain(|c| !cons.contains(&c.id));
-        let (kept, broken) =
+        let (kept, mut broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
         // The source edge's name of each curve of a link that stays, by curve id, while its names
         // stand one for one for its curves: the curves going take theirs with them (below).
@@ -7277,14 +7469,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         let pids: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect();
-        // Linked geometry from the model, by its entity count before the delete (#5098).
+        // Linked geometry (from the model, or a text's outlines), by its entity count before the
+        // delete (#5098).
         let size = |sk: &Sketch, id: &str| sk.link_curves(id).len() + sk.link_points(id).len();
-        let linked: Vec<(String, usize)> = sk
-            .links
-            .iter()
-            .filter(|l| !matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }))
-            .map(|l| (l.id.clone(), size(sk, &l.id)))
-            .collect();
+        let linked: Vec<(String, usize)> = sk.links.iter().map(|l| (l.id.clone(), size(sk, &l.id))).collect();
         // A 3D constraint held to a 2D curve or point goes with it: left behind, it would name
         // nothing and the sketch would not evaluate.
         let flat = |sk: &Sketch| {
@@ -7309,11 +7497,19 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 link.curve_edges = rest.unwrap_or_default();
             }
         }
-        // Part of a link deleted that its source edges cannot leave out: the rest is broken off
-        // where it is. Still linked, the next refresh would rebuild the whole link, deleted
-        // curves and all, as normal geometry.
+        // Part of a link deleted that its source cannot leave out (its edges, or a text's words):
+        // the rest is broken off where it is. Still linked, the next refresh would rebuild the
+        // whole link, deleted curves and all, as normal geometry.
         for (id, before) in &linked {
             if sk.link(id).is_some() && !kept.contains(id) && size(sk, id) < *before {
+                if preserve && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text) {
+                    broken.push((id.clone(), "part of a text cannot be left out of it".to_string()));
+                }
+                if let Some((sketch, loops)) = &letters
+                    && sk.link(id).is_some_and(|l| l.kind == solidcraft_sketch::LinkKind::Text)
+                {
+                    keep_letter_holes(doc, sk, *sketch, loops, cmd);
+                }
                 sk.break_link(id)?;
             }
         }
@@ -7846,6 +8042,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let analysis = if live { Analysis::Full } else { Analysis::Freedom };
+    let live_driven = measured_now(s);
     let step = |sk: &mut Sketch, doc: &mut solidcraft_doc::Document| {
         let r = p.get("entity").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`entity` must be a sketch point or curve"))?;
         let e = ent(sk, r).ok_or_else(|| bad(cmd, format!("unknown sketch entity `{r}`")))?;
@@ -7872,7 +8069,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
             return Ok((drag::Dragged { reached: 1.0, moving, ..Default::default() }, Left::Unsolved));
         }
         // The held solves work on the dimensions' current values (a solved step applies them).
-        doc.apply_dimension_values(&doc.param_values().0, sk)?;
+        doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
         let (d, left) = drag_entity(sk, e, &with, from, to, live, last);
         // A live frame's held solve is its only one; otherwise the sketch's own solve reports
         // its degrees of freedom.
