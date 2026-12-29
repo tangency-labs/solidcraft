@@ -1471,7 +1471,7 @@ fn met_by_containment(
 }
 
 /// Whether every one of `faces`, of `a`, is proved to lie more than `gap` from `b`'s boundary. No,
-/// too, where that takes more than the first pairs [`meets_prepared`] walks.
+/// too, where that takes more than the first [`CONTACT_PAIRS_BEFORE_GAP`] pairs.
 ///
 /// # Errors
 ///
@@ -1503,7 +1503,7 @@ pub fn faces_clear_of(
         b,
         &pb,
         gap,
-        FIRST_CONTACT_PAIRS,
+        CONTACT_PAIRS_BEFORE_GAP,
         Projection::AtTrim,
         None,
         &|lower, upper| upper <= gap || lower > gap,
