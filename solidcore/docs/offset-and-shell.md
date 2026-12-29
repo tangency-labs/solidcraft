@@ -152,6 +152,65 @@ so it moves onto the seam first, when certified bounds keep it within τ_v / 2 o
 of the rim curve's ends and of the cap plane, and the new seam within the edge's tolerance of the
 old one (`closed_rims_on_seam`, #17608).
 
+The face's UV trims are kept across the swap where they are trims on the net too
+(`net_onto_face`, `p1.rs`). A pair of edge uses holds its one trim at the use that runs with the
+edge, so a use of the face that runs against its edge has its trim in its mate's slot, and the
+swap empties that slot as well. For a grown solid's faces below, each trim is read as its use
+reads it and put back into the slot it lay in (`held_uv_trims`): read from the face's own slots
+alone, the trims of the uses running against their edges were dropped onto the net again (on a
+grown spheroid's seam a fit of 301 points where an exact iso line of two points stood). A shell's,
+a thicken's and a moved face's swap keeps the own slots' trims alone: it raises a kept trim's edge
+by the net's bound, and saved designs keep their numbers.
+
+A solid grown or shrunk as a whole (`offset_solid`, `solidcore-ops/src/offset.rs`) keeps its
+implicit offsets. A body has two writers. SolidCraft's writer of its flat arrays
+(`flat_from_brep`, `crates/smlib/src/core/convert.rs`, the way a body leaves every operation
+there) writes each implicit offset as a net, the certified one within half the tolerance stated
+for the face, or a fit where that net has a joint not proved smooth (`written_face_surface`,
+`solidcore-offset/src/offset/offset_executive/written_net.rs`), and the body read back holds that
+net. A seam edge of such a face lay on the implicit offset's seam, beside the written net's
+(2.4e-7 on a loft through three ellipses grown by 3), and the body read back was refused by the
+seam test. So where a face that stayed implicit has a seam edge, `offset_solid` puts that same net
+in the body, plain, without the offset as its definition, and the seam edge on the net's seam as
+above (`seamed_faces_onto_nets`, `p1.rs`). The definition is dropped because the flat arrays carry
+none: the body read back holds the plain net, and a face that `Body::to_record` writes with a
+definition is refused by Edit Face, which takes plain nets only. The net is the one that writer would have written, made
+by the same function at the same tolerances, so the flat arrays hold the same surface as before;
+`Body::to_record`, the kernel's own writer, which wrote such a face as a net with the offset as
+its definition, now writes it as the plain net the body holds. What changes on such a face is what
+the swap and the seam bring: the seam edge's curve, a rim vertex moved onto the seam, the face's
+domain (the net's own), the UV trims made again on the net, and the tolerance of an edge whose new
+trim or curve needs it, raised to the gap measured there. A trim kept across the swap raises no
+edge: the net was written with that trim under the same tolerance before. A vertex of the face is
+raised where it states less than twice the gap measured between it and the start of a use there,
+kept or new (`CreateUVTrimCurves`, `face/p3.rs`). The face's and the body's tolerances stay, and
+nothing is shrunk. A net that cannot be made within the face's tolerance fails the offset, where
+it failed the writing of the flat arrays before. A face with no seam edge stays implicit and is
+written as before.
+
+A face stays implicit too, with the seam edge it has, where the body's check would refuse the
+curve its seam edge would be given on the net (`seam_passes_on_net`, `p1.rs`). A net is only `C0`
+in its parameter across a joint of full multiplicity of its base, and its two sides are fitted
+apart, so its iso curves turn there by the difference of the two fits, where the exact offset's
+do not turn. A loft's wall has such a joint at each end section, where the wall is carried on
+past it, and the seam edge of the grown loft crosses both: on a loft through four circles grown
+by 0.6 the net's seam turns by 0.45° at the first section and 1.17° at the last, and the check
+refuses a curve that turns by more than 1° at a knot of full multiplicity ("Kink at interior
+knot"). So before a face is given its net, each of its seam edges is asked for the curve it
+would get: the net's iso curve along the trim the edge's curve is read from after the swap too
+(`seam_trim`), or, where that trim lies on a seam of the net, along the seam's own line as the
+rims' move draws it (`seam_line`, `iso_along`). That curve is put to the check of an edge's
+curve itself, with the edge's ends (`edge_curve_assert_valid`,
+`solidcore-kernel/src/topology/brep/validation/assert_valid.rs`): its whole verdict, not the
+kink alone. The curve is known before the swap only where the seam's trim is kept across it
+(`keeps_trim_on_net`); a face with a seam edge whose trim is missing or is no iso line is left
+as it is as well. A trim that would be made again is put to the same check as it is held, on
+the surface the face has: where it passes, the body is good as it is and the face is left;
+where it is refused, leaving the face would keep the refused trim, so the face goes on its net
+(a loft through four circles grown by 22, whose seam's trim kinks). Each face is judged alone,
+before the body is changed, and nothing is tried and taken back. A face left so is written as
+before this construction, its seam edge smooth and beside the written net's seam.
+
 ## 4. Folds, collapses and the largest wall
 
 ![Left: a parabolic face whose least radius of curvature is 10 at its apex, its offset by 10 towards the centre of curvature with a cusp on the focal curve, and the wall between them. Right: the same face offset by 14, a curve that crosses itself between two cusps.](offset-and-shell/fold.svg)
@@ -396,8 +455,23 @@ radius, so once it is negative at the sunk root it is negative at every radius o
 (`section_order.rs`, `Band::closed_at_inner_land`). The mitred cavity is then the inset of the
 rod's core, the cylinder of the root radius between the same caps, and the offset is made from that
 core; the shell's outer operand keeps the thread. The scope is a rod of one single-start thread on
-a coordinate direction that runs from one flat cap to the other. A thread on part of a rod or on a
-larger body, or a wall that leaves some of the ridge, takes the ordinary offset.
+a coordinate direction that runs from one flat cap to the other.
+
+A thread that stands on a flat face of a larger body, or whose free end has a chamfer, is taken off
+the same way (`screw_reach/thread_off.rs`): the body is closed over its foot, the core is put there,
+cut by the chamfer where that reaches into the root, and the offset is made from the result. That
+nothing of the ridge is left is read off its width there. With `g` the width at the root's radius
+and `m1`, `m2` the slopes at which its two flanks close in outwards, a wall `t` leaves nothing once
+`g < t (sqrt(1 + m1^2) - m1 + sqrt(1 + m2^2) - m2)`, for an axis in any direction and for a wall
+that nearly fills the root. A thread that ends in a shank or lines a hole, or a wall that leaves some
+of the ridge, takes the ordinary offset.
+
+A round pocket that breaks out through the rim of a curved face, such as a notch down the side of a
+dome, can break through further on in the inset than on the body: the inset then has edges the body
+has not. Where the offset is refused for that, the shell fills the pocket, hollows what is left, and
+cuts the pocket, grown by the wall, out of that hollow (`broken_pocket.rs`). The filled body less
+the pocket must have the body's volume again, and no wall of the result may be thinner than asked;
+otherwise the refusal stands.
 
 The rod may hold other faces, such as a socket, slots or a bore in an end. None of them may lie
 beside a flank, and each must lie inside the root land's cylinder, which is proved on the face's
@@ -490,6 +564,14 @@ the band. A band whose sides do not come out in matching arcs, or beside another
 closes at the same wall, is offset as any other face, and refused as before where its inset
 turns inside out.
 
+A band that runs on smoothly into a ball or a ring round (the straight side of a tank under a
+dome or a rounded edge, solidcraft#43217) has no ridge there: the two faces have one normal n at
+that rail q, so the band's inset always ends in q − d n. Its other rail, on the floor, moves along
+the band, and the band is used up once it reaches that point. The floor's inset then cuts the
+ball's, and the two are mated across the band in the same way (`smooth_section`,
+`a_shell_past_the_straight_side_under_a_dome_or_a_round_keeps_its_hollow`). Where the floor's
+inset passes the round's as well, nothing is decided here and the shell is refused.
+
 The corner of a boss's foot round goes past its own axis in an inset thicker than the round of the
 boss's upright edge (`offset_executive/foot_corner.rs`). The corner is a piece of the torus of
 radii R = r + f and f about the upright's axis, r the upright's radius and f the foot's. Its inset
@@ -501,7 +583,9 @@ the corner is taken out for the inset, the two cylinders mated across it, and th
 from its apex on the axis down to the floor's inset is put back into the result
 (`tube_pinch/corners.rs`, as at a rounded outset's pinched rims). It is done only where no other
 face's inset can reach that piece, and the result is kept only where no wall measured in it is
-under d. A shell with no face open is still refused past r (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
+under d. With no face open the hollow is a cavity of its own: the pieces are put back into the
+cavity's region (`topology/brep/p3.rs`, `opening_region`), and the mitres, nearer than d until they
+are cut off at the apex, are not taken for excess faces (`a_boss_with_a_rounded_foot_shells_past_its_upright_rounds`,
 `solidcore-ops/src/offset/tests.rs`).
 
 A chamfer that runs round a rounded corner has a sector of such a band there: one loop of four
@@ -841,6 +925,23 @@ back before the merge. The per-face work of those steps therefore does not grow 
 rest of the body, such as the walls of earlier threads in a plate. Copying the faces, the merge and
 the checks before and after the operation still visit every face.
 
+**Round walls beside a moved face.** The extension turns a cylinder, cone, sphere or torus on round
+its axis past either side by at most a quarter of the turn the face leaves open, so that it never
+laps itself. A plate's side that ends on a disc round the plate's corner leaves a quarter turn open
+there and may move by up to the disc's radius, past that share. So each corner of a face in a local
+operation gives the run round the axis from where it is to where the new surfaces beside it meet
+the face's own (`LocalReach::runs`, `offset_executive/reach/turns.rs`), and the extension holds the
+runs (`Surface::extended_sides_to_hold`). Where the quarter share holds them all, the extension is
+the same as without them; runs that together take the whole open turn ask nothing. On a torus they
+are held only where each end stays within its share of the open turn (`turn_share`, `runs_within`).
+A revolved arc that is no torus, or a torus an earlier move carried on, has no runs. An earlier move
+leaves a cylinder or cone a B-spline without its label too; it is read off its form again
+(`ConeForm`), so it has runs and goes on round its axis, not straight (#41816, #41831). The runs only
+say how far to extend, and decide nothing about the result, but for one refusal: a wall whose runs take
+the whole open turn has grown until its two ends meet, so it cannot have shrunk to nothing. Where
+the result has no face of it (the side touches the disc from inside, along one line), the body is
+refused (`closed_wall_lost`, `offset_executive/p1.rs`), as it would be the plate without the disc.
+
 **Tangent edges.** An edge whose faces were tangent in the input is extended and trimmed along its
 old line, unless the reach proves that the new surfaces, a plane and a quadric, cross in every
 normal section of the edge (`LocalReach::crossing`, `local_extension_reach`). The plane then cuts
@@ -862,6 +963,20 @@ its old edge, and the moved one runs on to meet it. Any other pair of curved fac
 of the proof that fails, stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
+
+**A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
+slot, touches its walls along their common edges, so those edges cannot be found again as
+crossings. `transform_face` first asks `slide_face` (`topology/brep/slid_face.rs`), for a curved
+face moved without a turn. Where every face beside the moved one is a plane or a cylinder that the
+move runs along, and one of them at least is met smoothly, each wall's surface is the same after
+the move. The face, its edges and its vertices then move as one rigid piece, and the straight
+edges that end on it get longer or shorter; nothing is intersected. The body passes the local
+operation's own final gate, and no moved face or longer wall may run through another
+(`faces_through_others`). Any other move, a wall's straight edge used up, and a hollow or a
+separate piece whose box meets the box of the space the face passes through, is left to the local
+operation (`a_half_ball_on_a_pin_moves_along_the_pin`,
+`a_half_round_slot_bottom_moves_along_the_slots_sides` and
+`a_half_ball_does_not_move_through_another_face`, `solidcore-ops/src/offset/tests.rs`).
 
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the
@@ -1061,7 +1176,9 @@ A flat face moved straight out with a slot or a notch through the fillet in its 
 removal cannot make the cut's walls shrink to the sharp corner, and nothing has to come off. The
 topology stays, the edges and vertices of those faces move with them, and the walls between them and
 the rest are continued or trimmed. Only planes and cylinders parallel to the move may stand near the
-space swept; anything else there leaves the move to the local operation, as before.
+space swept; anything else there leaves the move to the local operation, as before. Near is read off
+boxes along x, y and z, and where those overlap off boxes along the move and the flat's longest
+straight edge, so a part that is turned takes its cut fillets along as an upright one does.
 
 "Moved no face" is decided face by face against the new surfaces. A new surface is bounded to the
 extent of the face it was offset from, and a face the move grew reaches past it. An analytic one is
@@ -1506,6 +1623,9 @@ footprint touching the face's outer edge pinched the face, and the offset refuse
 With faces left open, only a feature clear of the opening comes off (`clear_of`): none of its faces
 is open and it stands on no open face, so it is still filled by the wall of its own sides and the
 face it stands on is kept. A feature on an open face leaves the refusal as it was.
+Under a feature taken off, the wall may not come out thicker than asked (`thicker_under_a_cap`).
+That is measured to the faces that stay closed only: an open face is no outside of the wall
+(solidcraft#43217).
 
 **An edge through a point where its two offset faces touch** (`ContactReadings::keeping_edges_whole`,
 solidcraft#37302). Two sides of a loft can turn from meeting convexly to meeting concavely along
@@ -1539,6 +1659,16 @@ refusal can build the shell without them
 (`OffsetFailure::LoopGapOpen`) are refused at once there, without the rules. A shell that builds
 without the rules therefore keeps its result. No other operation takes them.
 
+**The try over meeting branches** (`session::stepping_over_meetings`). The insides of two
+neighbouring walls of a loft can cross in two curves that meet. The march along one of them takes
+that point for a step onto the other and comes to it in ever smaller steps (`ssi.md`, the tangent
+curve tracer); with the step standing instead, some shells build that were refused, and others are
+refused that built. So a shell is made as above first. Only where all of that is refused, and a
+march turned aside at such a point, is it made once more by the usual rules with the marches going
+on there. Where that is refused too, the first refusal is the answer. The thinner walls that
+SolidCraft tries for its message are not made again so, and its fast run leaves this try to the
+certified run.
+
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
 the edge below the floor belong to the spline alone. When the inward parallel of the old ruling
@@ -1556,8 +1686,12 @@ results merged, the offset solid made and the sheet's side walls merged. `thicke
 `symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t. Where
 that move or that shell is refused, or the shell is not closed, the sheet itself is shelled by t/2 to each side and the two
 walls are united (`thicken_by_halves`): each side wall is then two faces that meet on the sheet's edge.
-`offset_sheet` is `offset_brep_simple` alone. A result is put in place only once it meets the
-expectation (`finish`, a closed solid for a thicken).
+`offset_sheet` is `offset_brep_simple` alone. `offset_solid` takes the first of its routes that
+applies (a torus grown past its hole, pinched rims, the offset by a shell, else
+`offset_brep_simple`; a sharp inset that is refused is tried with its necks cut out), then puts
+the written nets of §3.2 in for the faces with a seam whose offset stayed implicit and whose
+seam edge the check passes on the net. A result is
+put in place only once it meets the expectation (`finish`, a closed solid for a thicken).
 
 **The body tolerance is the input's.** The executive's approximation tolerance is the input's
 B-rep tolerance (`configured_executive`, `p2.rs`), the offset body is allocated with it
@@ -1619,6 +1753,8 @@ local operation.
 | the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`, `a_cavity_is_kept_from_the_resolution_on`, `a_block_has_room_down_to_its_tolerance_whatever_its_size`, `a_ball_has_room_down_to_its_tolerance_whatever_its_size`, `a_feature_the_wall_fills_keeps_its_margin_of_a_thousandth_of_the_wall`, `a_sphere_face_is_bounded_by_its_sphere_or_its_patches`); ops `a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance`, `a_ball_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance` |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
+| a grown solid's seam on its written net's seam | `crates/solidcore-ops/src/offset/tests.rs` (`a_grown_closed_lofts_wall_is_its_written_net`, `a_grown_closed_prism_is_grown_again`, `a_grown_spheroids_seam_keeps_its_exact_trims`) |
+| a grown solid's seam the check would refuse on its net | `solidcore-offset/src/offset/offset_executive/p1.rs` tests (`a_seam_curve_is_refused_past_the_checks_one_degree`); `crates/solidcore-ops/src/offset/tests.rs` (`a_grown_loft_whose_nets_seam_kinks_keeps_its_wall_and_seam`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |
 
 **Open work**, to be filed as issues before it is claimed:

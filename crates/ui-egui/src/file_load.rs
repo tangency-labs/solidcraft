@@ -1516,7 +1516,7 @@ fn recovered(app: &mut SolveApp, request: &Request) {
     let Kind::Recover { id, dir } = &request.kind else { return };
     let kept = app.autosave.as_mut().map(|a| a.save(&app.session));
     if let Some(Ok(_)) = kept {
-        let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+        crate::recovery_ui::delete(app, id, dir.as_deref());
     }
     app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
     app.say_newer_file();
@@ -1531,7 +1531,7 @@ fn recovered_behind(app: &mut SolveApp, uid: u64, id: &str, dir: Option<&str>) {
     let Some(slot) = docs.background_slot_mut(uid) else { return };
     let kept = autosave.as_mut().map(|a| a.save_background(slot));
     if let Some(Ok(_)) = kept {
-        let _ = slot.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+        crate::recovery_ui::delete(app, id, dir);
     }
 }
 
@@ -3778,7 +3778,9 @@ mod tests {
             let browse = crate::scenario::handle_at("plugin_dialog:browse:library").expect("Browse has its own handle");
             assert_ne!(editor, browse);
             h.step(&json!({"click":{"handle":"plugin_dialog:field:library"}})).unwrap();
-            h.step(&json!({"text":library.to_string_lossy()})).unwrap();
+            // Typed in the window: only the person picks the folder a run may read.
+            h.frame_with(vec![egui::Event::Text(library.to_string_lossy().into_owned())]);
+            h.frames(2);
             let id = h.app.plugin_menu.dialogs.last().unwrap().id;
             choose_file(&mut h.app);
             // Keep file execution queued while inspecting the exact request the form submits.

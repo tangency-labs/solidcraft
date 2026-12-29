@@ -1344,6 +1344,9 @@ pub(crate) struct SketchEntry {
     pub(crate) edit_redo_len: Option<usize>,
     /// A temporary editor rollback, restored by the engine even without a window.
     pub(crate) restore_marker: Option<Option<usize>>,
+    /// The model then, for a sketch opened with such a rollback: while the sketch is open the features
+    /// after it are not built, so what the edit split off (`carry_looks_to_late_pieces`) is told from this.
+    pub(crate) model: Option<Arc<solidcraft_doc::ModelState>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     /// The view shown then ([`Session::exploded_view`]), so the step folded at Finish names it.
@@ -1794,6 +1797,25 @@ impl JointIssues {
     }
 }
 
+/// Only an ordinary placement solve that changed nothing can provide a fixed point
+/// for a free drag. A drive or reach may have held a value or used a different seed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragProof {
+    Unverified,
+    Unchanged,
+    /// Only a free occurrence moved. Recheck the document after evaluation and capture sync.
+    Moved,
+    /// The same move also wrote a Capture Position marker.
+    Captured,
+}
+
+#[derive(Clone)]
+struct SettledJoints {
+    doc: Arc<Document>,
+    model: Weak<ModelState>,
+    drag: DragProof,
+}
+
 /// Pre-key document and model snapshot retained across consecutive `motion.play` steps on a
 /// model-keyed study so stepping backward restores parameters and configurations cleanly.
 #[derive(Clone)]
@@ -2130,7 +2152,7 @@ pub struct Session {
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
-    joints_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    joints_settled: Option<SettledJoints>,
     /// The design and model state at which cam link tables were last refreshed.
     cam_tables_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
@@ -2396,6 +2418,10 @@ pub(crate) struct Checkpoint {
     file: Option<Arc<DesignFile>>,
     /// What a batch or a tool goes back to while it runs ([`Session::held_checkpoint`]).
     held: bool,
+    /// The recovery copies to delete once what was done since stands ([`Session::discard_recovery_copy`]).
+    discards: Vec<recovery::Discard>,
+    /// A dry run's: nothing done since is to stay, though the checkpoint is only dropped.
+    dry: bool,
 }
 
 /// Which file a design belongs to and what that file holds of it: what goes with a design that
@@ -5123,7 +5149,18 @@ impl Session {
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
-        let evaluated = self.model.evaluate_shared(&self.doc);
+        let evaluated = if let Some(inputs) = self.captured_drag_inputs() {
+            // Run every feature and resolve the recorded move, including its parameters.
+            // The settled joints are the only inputs left out of this evaluation. No feature
+            // reads a joint value or starts a joint here, so all fingerprints carry over.
+            let evaluated = self.model.evaluate_shared(&inputs);
+            if evaluated && self.model.fingerprinted_for(&inputs) {
+                self.model.refingerprint_shared(&self.doc, self.doc.features.len());
+            }
+            evaluated
+        } else {
+            self.model.evaluate_shared(&self.doc)
+        };
         self.model.set_background_checks(false);
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
@@ -5326,16 +5363,37 @@ impl Session {
     /// find every occurrence where it is.
     fn solve_joints(&mut self) -> Option<solidcraft_doc::joints::Solution> {
         let state = self.model.state();
-        let settled = self.joints_settled.as_ref().is_some_and(|(doc, model)| {
-            std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)
+        // Capture Position can produce a new model state. The free drag checked that its
+        // joints read only explicit frames. Any subsequent write (including capture sync or
+        // a changed placement) detaches the document and invalidates that proof.
+        if let Some(placed) = &self.joints_settled
+            && matches!(placed.drag, DragProof::Moved | DragProof::Captured)
+            && Arc::ptr_eq(&placed.doc, &self.doc)
+            && (placed.model.as_ptr() == Arc::as_ptr(&state) || (placed.drag == DragProof::Captured && self.assembling()))
+            && self.can_keep_drag_solution()
+        {
+            self.remember_placement(DragProof::Unchanged);
+            return None;
+        }
+        let settled = self.joints_settled.as_ref().is_some_and(|SettledJoints { doc, model, drag }| {
+            matches!(drag, DragProof::Unverified | DragProof::Unchanged)
+                && std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)
                 && (Arc::ptr_eq(doc, &self.doc)
                     || (same_but_features(doc, &self.doc) && doc.inactive_pattern_occurrences() == self.doc.inactive_pattern_occurrences()))
         });
         if settled {
             return None;
         }
+        let generation = self.doc_generation;
         let solved = cmd::joints::place(self);
         self.record_joints_placed(&solved);
+        if self.doc_generation == generation
+            && self.joint_issues.is_empty()
+            && !self.stop.is_stopped()
+            && let Some(placed) = &mut self.joints_settled
+        {
+            placed.drag = DragProof::Unchanged;
+        }
         Some(solved)
     }
 
@@ -5350,7 +5408,11 @@ impl Session {
     /// changes (see [`Session::solve_joints`]). `joint.reach` says so after its own solve, which
     /// every frame of a joint drag runs.
     pub(crate) fn joints_placed(&mut self) {
-        self.joints_settled = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+        self.remember_placement(DragProof::Unverified);
+    }
+
+    fn remember_placement(&mut self, drag: DragProof) {
+        self.joints_settled = Some(SettledJoints { doc: self.doc.clone(), model: Arc::downgrade(&self.model.state()), drag });
     }
 
     /// Record that cam link tables are up to date for the current document and model state.
@@ -5725,6 +5787,11 @@ impl Session {
         {
             return true;
         }
+        if self.doc.features.iter().any(|f| f.split_names_pinned(state.split_off(f.id)).is_some()) {
+            return true;
+        }
+        // A piece a join split off is its target's feature's, and named on the join.
+        let pieces: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| state.split_off(f.id)).collect();
         for b in &state.bodies {
             let Some(f) = self.doc.feature(b.feature) else { continue };
             if matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }) {
@@ -5732,7 +5799,7 @@ impl Session {
             }
             // The material a cut kept (#29393) is named in a list of its own.
             let stored = if b.kept_removed { &f.kept_names } else { &f.body_names };
-            if !stored.iter().any(|n| n == &b.name)
+            if !stored.contains(&b.name) && !pieces.contains(&b.name)
                 || (solidcraft_doc::is_counted_body_name(&b.name) && !self.doc.reserved_body_names.contains(b.name.as_str()))
             {
                 return true;
@@ -5777,6 +5844,7 @@ impl Session {
         let mut pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut by_place: Vec<(u64, bool)> = Vec::new();
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut split_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
         let mut sheet_pins: Vec<(u64, Vec<solidcraft_doc::SheetWalls>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
@@ -5820,6 +5888,13 @@ impl Session {
             // The material a cut kept keeps its names in a list of its own (#29393).
             if let Some(names) = f.kept_names_pinned(&kept) {
                 kept_pins.push((f.id, names));
+            }
+            // So do the pieces a join split off its targets, which are not among the bodies it made
+            // (#40993). Not before a design of an older build has settled which piece is which.
+            if !self.doc.pieces_named_before
+                && let Some(names) = f.split_names_pinned(r.state.split_off(f.id))
+            {
+                split_pins.push((f.id, names));
             }
             // What a cut decided the first time it split bodies, the piece that kept the name or
             // the face order: it holds from now on (#29302).
@@ -5917,13 +5992,15 @@ impl Session {
             }
         }
         self.made_bodies = made_bodies;
-        if pins.is_empty() && by_place.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
+        let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty();
+        if names_stand && by_place.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
         let renamed: Vec<u64> = pins
             .iter()
             .chain(&kept_pins)
+            .chain(&split_pins)
             .map(|(id, _)| *id)
             .chain(by_place.iter().map(|(id, _)| *id))
             .chain(piece_pins.iter().map(|(id, _)| *id))
@@ -5946,6 +6023,11 @@ impl Session {
         for (id, names) in kept_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.kept_names = names;
+            }
+        }
+        for (id, names) in split_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.split_names = names;
             }
         }
         for (id, kept_by) in piece_pins {
@@ -6367,7 +6449,7 @@ impl Session {
             {
                 cache.doc = self.doc.clone();
             }
-            if let Some((doc, _)) = self.joints_settled.as_mut()
+            if let Some(SettledJoints { doc, .. }) = self.joints_settled.as_mut()
                 && Arc::as_ptr(doc) as usize == before_ptr
             {
                 *doc = self.doc.clone();
@@ -7064,6 +7146,10 @@ impl Session {
         // Only hold a strong handle when tracking copy appearances on non-live edits: live drag
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
+        // The open sketch, and the design and model from before it was opened: what Finish Sketch
+        // compares with, as the change was made in the commands before it.
+        let opened = self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch);
+        let opened = opened.and_then(|entry| Some((entry.sketch, entry.doc.clone(), entry.model.clone()?)));
         let unsplit = (outermost
             && live.is_none()
             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
@@ -7367,7 +7453,10 @@ impl Session {
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
                             let unmarked = self.doc.clone();
-                            if cmd::carry_looks_to_late_pieces(self, &prev, &previous_doc) {
+                            let (was, prev) = opened
+                                .filter(|(sketch, ..)| self.active_sketch != Some(*sketch))
+                                .map_or_else(|| (previous_doc.clone(), prev), |(_, doc, model)| (doc, model));
+                            if cmd::carry_looks_to_late_pieces(self, &prev, &was) {
                                 self.refresh_render(&unmarked);
                             }
                         }
@@ -7702,6 +7791,8 @@ impl Session {
             internal,
             file: None,
             held,
+            discards: Vec::new(),
+            dry: false,
         });
         self.keep_last_checkpoints(|c| c.held == held && c.internal == internal);
         id
@@ -7762,6 +7853,7 @@ impl Session {
             // A kept checkpoint with no Form of its own yet was taken with the editor as it is
             // now: it gets that one, before this restore puts another in its place.
             self.remember_form_at_checkpoints();
+            self.checkpoints.iter_mut().skip(i).for_each(|c| c.discards.clear());
             self.checkpoints.get(i).cloned()
         } else {
             self.checkpoints.drain(i..).next()
@@ -7841,8 +7933,52 @@ impl Session {
 
     /// Forget checkpoint `id` without going back. Later checkpoints stay: a batch forgets the
     /// checkpoint it took before its first step, and one a step of it took outlives the batch.
-    pub fn drop_checkpoint(&mut self, id: u64) {
-        self.checkpoints.retain(|c| c.id != id);
+    /// What was done since stands with that, unless an earlier checkpoint is still held: the recovery
+    /// copies it discarded are deleted then. Returns what it says of those that are still there.
+    pub fn drop_checkpoint(&mut self, id: u64) -> Vec<String> {
+        let Some(i) = self.checkpoints.iter().position(|c| c.id == id) else { return Vec::new() };
+        let dropped = self.checkpoints.remove(i);
+        let mut discards = dropped.discards;
+        if dropped.held {
+            for later in self.checkpoints.iter_mut().skip(i).take_while(|c| !c.held) {
+                discards.append(&mut later.discards);
+            }
+        }
+        if dropped.dry {
+            return Vec::new();
+        }
+        if self.checkpoints.iter().take(i).any(|c| c.held) {
+            if let Some(before) = i.checked_sub(1).and_then(|before| self.checkpoints.get_mut(before)) {
+                before.discards.append(&mut discards);
+            }
+            return Vec::new();
+        }
+        // (Its batch's checkpoint was pushed out: whether the batch stands is not known.)
+        if !dropped.held {
+            return Vec::new();
+        }
+        discards.iter().filter_map(recovery::Discard::run).collect()
+    }
+
+    /// The checkpoint `id` is a dry run's: its client puts the design back after it is dropped.
+    pub fn dry_checkpoint(&mut self, id: u64) {
+        if let Some(checkpoint) = self.checkpoints.iter_mut().find(|c| c.id == id) {
+            checkpoint.dry = true;
+        }
+    }
+
+    /// Delete a recovery copy. While a batch or a tool holds a checkpoint it is deleted only once
+    /// that is dropped: going back would leave the work in it in no design and in no copy (#43621).
+    /// The latest checkpoint keeps it, so going back to any before this forgets it. Whether it is
+    /// deleted now.
+    pub(crate) fn discard_recovery_copy(&mut self, copy: recovery::Discard) -> Result<bool> {
+        if self.checkpoints.iter().any(|c| c.held)
+            && let Some(last) = self.checkpoints.last_mut()
+        {
+            last.discards.push(copy);
+            return Ok(false);
+        }
+        copy.remove().map(|()| true)
     }
 
     /// The file of this design, or of the design this scratch copy was taken from (read-only).
@@ -9427,6 +9563,13 @@ impl Session {
         Preview::visible_world(self, &after, replies)
     }
 
+    /// The id the next command gives the first item it makes: past the design's counter and past
+    /// every id this session gave out, which after an undo is further on. For a preview that names
+    /// an item before the command that makes it has run.
+    pub fn next_item_id(&self) -> Result<u64> {
+        Ok(self.doc.next_item_id()?.max(self.issued_ids))
+    }
+
     /// The scratch copy a live preview runs on (T-4536), so each pick and typed value shows the
     /// feature's own kernel work and nothing more:
     /// - The bodies it builds are not checked ([`solidcraft_kernel::Validation::Off`]): the check
@@ -9912,8 +10055,14 @@ fn sketch_conflict_error(
     if !probed.is_empty() && report.folded.is_empty() {
         report.failing = sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
     }
-    let held = if report.folded.is_empty() { cmd::fixed_in_conflict(sketch, &report.failing) } else { String::new() };
-    let why = report.failure(|f| format!("its constraints would conflict ({f}){held}"));
+    // Another driving dimension in the conflict is what the person changes next (#34270).
+    let expr_of = |name: &str| doc.param(name).map(|p| p.expr.clone());
+    let fixed = if report.folded.is_empty() { cmd::fixed_in_conflict(sketch, &report.failing) } else { String::new() };
+    let held = cmd::dimensions_holding(sketch, &changed, &report.failing, before, &expr_of);
+    let why = report.failure(|f| match held {
+        Some(held) => format!("its constraints would conflict ({f}): {held}{fixed}"),
+        None => format!("its constraints would conflict ({f}){fixed}"),
+    });
     EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"))
 }
 
@@ -10127,11 +10276,13 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         rounds_named_before: _,
         renamed_faces: _,
         pieces_never_asked: _,
+        tangents_estimated: _,
         joins_saved_as_one: _,
         weld_touches: _,
         copied_bodies: _,
         body_name_log: _,
         param_name_log: _,
+        remade_log: _,
         newer_file: _,
         render,
         format,
