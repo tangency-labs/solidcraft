@@ -301,6 +301,23 @@ fn cut_pieces(sk: &Sketch, curve: &str, before: &std::collections::BTreeSet<Stri
     Some(pieces)
 }
 
+/// Leaves out the cuts of a curve the whole stroke left nothing of: a feature that lists it keeps
+/// its name and says the curve is missing, as after Delete. Following the cuts would take it off
+/// the list, and an empty list stands for every curve of the sketch (#42923).
+fn drop_vanished(sk: &Sketch, cuts: &mut Vec<(String, Vec<String>)>) {
+    // Each piece's curve from before the stroke, also when a piece was cut again.
+    let mut drawn: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for (curve, pieces) in cuts.iter() {
+        let from = drawn.get(curve).unwrap_or(curve).clone();
+        drawn.insert(curve.clone(), from.clone());
+        for piece in pieces {
+            drawn.insert(piece.clone(), from.clone());
+        }
+    }
+    let left: std::collections::BTreeSet<&String> = drawn.iter().filter(|(id, _)| sk.curve_index(id).is_some()).map(|(_, from)| from).collect();
+    cuts.retain(|(curve, _)| drawn.get(curve).is_some_and(|from| left.contains(from)));
+}
+
 /// Make a projected (linked) curve live-cuttable (#8979): it stays whole in its link, as hidden
 /// construction, and a sketch-owned copy of it takes its place, tied to it by ordinary
 /// constraints, so Trim, Extend and Break run on the copy as on any curve and the pieces follow
@@ -1793,6 +1810,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         let before_ids = curve_ids(sk);
         let trims = trim_along(sk, &mut TrimDoc::Edit(doc, sketch), &mut cuts, &path, cmd)?;
         if let Some(sketch) = sketch {
+            drop_vanished(sk, &mut cuts);
             for (curve, pieces) in &cuts {
                 doc.follow_split_curve(sketch, curve, pieces);
             }
