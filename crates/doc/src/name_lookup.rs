@@ -1129,8 +1129,13 @@ pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, 
     let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|h| h.verified)?;
     // The only edge between the two faces is the rim, wherever an edit has moved it since the
     // pick (a boss made taller, #4361). A pick on another edge says otherwise and isn't followed.
+    (hit.on_point || !on_another_edge(b, hit.edge, near)?).then_some(hit)
+}
+
+/// Whether `near` lies on an edge of `b` other than `edge`. `None` where the kernel can't tell.
+fn on_another_edge(b: &ModelBody, edge: usize, near: Vec3) -> Option<bool> {
     let (distance, nearest) = solidcraft_kernel::comb_edge_near(&b.body, near).ok().flatten()?;
-    (hit.on_point || nearest == hit.edge || distance > pick_reach(b)).then_some(hit)
+    Some(nearest != edge && distance <= pick_reach(b))
 }
 
 /// A round edge that builds before format 14 kept in several arcs, each named by a numbered or
@@ -1143,7 +1148,8 @@ pub(crate) fn recover_complete_round_rim(b: &ModelBody, name: &str, near: Vec3, 
 ///
 /// The face on the other side keeps its own name, a number included, where a face still has it.
 /// The picks lie on the edge, or, where it is a whole circle and the only edge between the two
-/// faces, on one other circle about its axis: a radius edited since moves the edge off them.
+/// faces, on one other circle about its axis and on no other edge: a radius edited since moves
+/// the edge off them.
 pub(crate) fn recover_edge_of_all_arcs(b: &ModelBody, name: &str, near: Vec3, saved: &[(&str, Vec3)]) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() || saved.len() > MAX_ARCS {
         return None;
@@ -1168,6 +1174,10 @@ pub(crate) fn recover_edge_of_all_arcs(b: &ModelBody, name: &str, near: Vec3, sa
     }
     let &[edge] = edges.as_slice() else { return None };
     if solidcraft_kernel::edge_circle(&b.body, edge)?.angle < std::f64::consts::TAU - 1e-9 || !filled(edge, &arcs) {
+        return None;
+    }
+    // Picks that lie on another edge now may mean that one.
+    if on_another_edge(b, edge, near)? {
         return None;
     }
     let point = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?;
