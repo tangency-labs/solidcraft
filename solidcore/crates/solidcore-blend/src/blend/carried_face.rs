@@ -646,6 +646,13 @@ fn sharp_drop(
             if shared == e {
                 continue;
             }
+            let straight = match edge::curve(b, shared)? {
+                Some(curve) => curve.is_linear(k, tol, false)?.linear,
+                None => false,
+            };
+            if !straight {
+                continue;
+            }
             let middle = b.edge(shared)?.interval.evaluate(0.5);
             let mut drops = false;
             for u in edge::edgeuses(b, shared, None, None)? {
