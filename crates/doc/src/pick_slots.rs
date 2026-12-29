@@ -52,8 +52,8 @@ fn profile_picks(f: &Feature) -> Option<(u64, &ProfileSel, usize)> {
         {
             Some((sketch.0, profiles, 0))
         }
-        FeatureKind::Patch { sketch: Some(sketch), profiles, profiles_3d, edges, .. } => {
-            Some((sketch.0, profiles, profiles_3d.len() + usize::from(!edges.is_empty())))
+        FeatureKind::Patch { sketch: Some(sketch), profiles, profiles_3d, spatial_loops, edges, .. } => {
+            Some((sketch.0, profiles, profiles_3d.len() + spatial_loops.len() + usize::from(!edges.is_empty())))
         }
         _ => None,
     }

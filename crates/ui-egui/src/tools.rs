@@ -13,7 +13,39 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
-pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[];
+pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.check",
+            reason: "reads measured points a program gives it, and changes nothing",
+        })
+    },
+    || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.clash_review.save_check",
+            reason: "checks every body with the values given and saves what it found",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "assembly.clash_review.set",
+            reason: "takes both parts and the decision as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.undercuts",
+            reason: "it only reads a body and returns a report, called with its parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.line.segment_kind",
+            reason: "it switches the Line tool that is already out between lines and arcs",
+        })
+    },
+];
 
 const DRAW_SCOPES: &[Scope] = &[Scope::SketchDraw, Scope::SketchDrag];
 
@@ -269,7 +301,8 @@ pub fn hint(id: &str) -> String {
         "sketch.slot.center_to_center" | "sketch.slot.overall" => tr!("sketch.hint.slot").into(),
         "sketch.constraint.midpoint" => tr!("sketch.hint.constraint.midpoint").into(),
         "sketch.constraint.fix" => tr!("sketch.hint.constraint.fix").into(),
-        _ if id.starts_with("sketch.constraint.") => tr!("sketch.hint.constraint.generic").into(),
+        // Curvature and Polygon have a hint of their own.
+        _ if id.starts_with("sketch.constraint.") => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.constraint.generic").into()),
         _ => crate::sketch_tools::hint(id).unwrap_or_else(|| tr!("sketch.hint.fallback").into()),
     }
 }
@@ -462,6 +495,7 @@ pub fn on_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
         crate::sketch_line_arc::rejoin(app, &mut tool);
         app.tool = Some(tool);
     }
+    crate::sketch_line_arc::follow_direction(app, proj, pos);
     // The alignment tool takes a line's middle as a point: with Shift held, from anywhere on the
     // line; with a point already picked, where the cursor is on the middle (#20442). With no
     // point picked the cursor takes the line, so a line picked on its own is still made
@@ -978,13 +1012,13 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
         }
         if tool.pts.len() >= 2 {
             let (a, b) = (tool.pts[tool.pts.len() - 2].clone(), tool.pts[tool.pts.len() - 1].clone());
-            let angled = crate::sketch_dims::has_locked(&tool, "Angle");
+            let infer = app.preferences.sketch_infer_constraints && !crate::sketch_dims::has_locked(&tool, "Angle");
             let dimensioned = tool.dims.iter().any(crate::sketch_dims::is_typed);
-            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": !angled})) {
+            if let Ok(v) = draw(app, &tool, json!({"points": [arg(&a), arg(&b)], "infer": infer})) {
                 let curves: Vec<String> = v["curves"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
                 // Chain: the next segment starts at this one's end point.
                 if let Some(id) = curves.first() {
-                    if angled {
+                    if !infer {
                         crate::inference::clear();
                         tool.lined.clear();
                     } else {
@@ -1103,7 +1137,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             let d = (p1 - a).normalized().ok_or("the edge's end must differ from its middle")?;
             let corner = a + d * (p1 - a).len() + d.perp() * (p[2].0 - a).dot(d.perp());
             let anchor = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             json!({"anchor": anchor, "direction": [d.x, d.y], "corner": xy(&(corner, None))})
@@ -1114,7 +1148,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             // body-vertex snap goes as itself, so the centre is held there. A second click
             // snapped to a point keeps the circle on that point (#3099).
             let center = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             let mut v = json!({"center": center, "radius": d(0, 1)});
@@ -1133,7 +1167,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
             // them with a Coincident the sketch shows (#7299); a midpoint, on-curve, crossing or
             // body-vertex snap goes as itself, so the centre is held there.
             let center = match &p[0].1 {
-                Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!(id),
+                Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!(id),
                 _ => xy(&p[0]),
             };
             match crate::sketch_dims::locked_value(app, t, "Sweep") {
@@ -1160,7 +1194,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
         // there (#4691, #15387); a snap to an existing point goes as its place, where `connect`
         // joins them.
         "sketch.point" => match &p[0].1 {
-            Some(id) if ["mid:", "on:", "vertex:", "x:"].iter().any(|k| id.starts_with(k)) => json!({"point": id}),
+            Some(id) if solidcraft_engine::cmd::SNAP_PREFIXES.iter().any(|k| id.starts_with(k)) => json!({"point": id}),
             _ => json!({"point": xy(&p[0])}),
         },
         _ => return Err(format!("drawing {} is not supported", t.cmd)),
@@ -1999,10 +2033,16 @@ pub(crate) fn preview_curve(
             sk.add_arc(c1, c1 - n, c1 + n, [None; 3], None).ok()?;
             sk.add_line(c1 + n, c0 + n, None, None, None).ok()?;
             sk.add_arc(c0, c0 + n, c0 - n, [None; 3], None).ok()?;
-            // The construction line between the arc centres the slot's middle sits on (#7908).
-            let axis = sk.add_line(c0, c1, None, None, None).ok()?;
+            // Overall Slot spans its construction centre line between the outer ends (#35713);
+            // the other straight slots span between the arc centres (#7908).
+            let (ax0, ax1) = if t.cmd == "sketch.slot.overall" { (*a, *b) } else { (c0, c1) };
+            let axis = sk.add_line(ax0, ax1, None, None, None).ok()?;
             sk.curves.get_mut(axis)?.construction = true;
             sk.add_point((c0 + c1) * 0.5, None).ok()?;
+            if t.cmd == "sketch.slot.overall" {
+                sk.add_point(*a, None).ok()?;
+                sk.add_point(*b, None).ok()?;
+            }
         }
         ("sketch.slot.arc_center" | "sketch.slot.arc_three_point", [a, b, c]) => {
             let (centre, start, end, radius, width) = if t.cmd == "sketch.slot.arc_center" {
