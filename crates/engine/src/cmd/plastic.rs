@@ -292,9 +292,7 @@ fn core_cavity(s: &mut Session, p: &Value) -> Result<Value> {
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let plane = super::features::plane_param_named(s, given("plane"), cmd, "plane")?;
     let pull = match given("pull") {
-        Some(v) => {
-            Some(direction3(v).and_then(|d| solidcraft_doc::unit_direction(d)).ok_or_else(|| bad(cmd, "`pull` must be a direction [x, y, z]"))?)
-        }
+        Some(v) => Some(direction3(v).and_then(solidcraft_doc::unit_direction).ok_or_else(|| bad(cmd, "`pull` must be a direction [x, y, z]"))?),
         None => None,
     };
     if ["margin", "margins", "corners"].into_iter().filter(|k| given(k).is_some()).count() > 1 {
