@@ -7205,16 +7205,16 @@ mod tests {
     /// the rebuild finds nothing different, and the warning is as saved once it has run
     /// again.
     ///
-    /// Test change (scx D194, PF6623): main then adds that the third sheet is left lying on the edge of
-    /// the other two, which is never said here. The count of free edges stays the saved one: what a
-    /// design saved with two edges on that line comes back as is not decided.
+    /// Test change (scx D194, PF6623): 0.69.2 joined two of the sheets on the z axis and left the third lying
+    /// there with a free edge of its own, 10 free edges, and main then says so. Here all three share that one
+    /// edge, so each has its other three free: 3 x 3 = 9. The area is 3 x 40 x 20 = 2400 mm2 either way.
     #[test]
     fn a_stitch_of_three_sheets_saved_by_0_69_2_opens_the_same() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-three-sheets-0.69.2.sc");
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
         let id = s.doc.features.last().unwrap().id;
-        let open = "Stitch result `A` remains open (boundary edges: 10).";
+        let open = "Stitch result `A` remains open (boundary edges: 9).";
         let check = |s: &Session| {
             assert!((area(s, "A") - 2400.0).abs() < 1e-6, "{}", area(s, "A"));
             let result = s.model.result(id).unwrap();
@@ -7227,6 +7227,53 @@ mod tests {
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         check(&cold);
         assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some(open));
+    }
+
+    /// `stitch-three-sheets-axes-0.70.0.sc`, written by the 0.70.0 release CLI: the same three sheets
+    /// stitched, with an axis along the far (Ax0), top (Ax1) and bottom (Ax2) edge of A, the far edges of
+    /// B and C, and the line where they meet. 0.70.0 names a free edge by its face and a number, and gave A
+    /// four of them, the one on the z axis being `F2:face:0~1`; here A has three. Each axis still runs along
+    /// the edge it was put on, as opened, after the rebuild and evaluated again. An axis on A's own edge on
+    /// the z axis, which is the joined edge now, runs along that or says that its edge is gone.
+    #[test]
+    fn picks_on_a_stitch_of_three_sheets_saved_by_0_70_0_keep_their_edges() {
+        use solidcraft_doc::construct::{AxisDef, GeoRef};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-three-sheets-axes-0.70.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let id = |s: &Session, name: &str| s.doc.features.iter().find(|f| f.name == name).unwrap().id;
+        let runs = |s: &Session, name: &str, at: [f64; 3], along: [f64; 3], when: &str| {
+            let result = s.model.result(id(s, name)).unwrap();
+            assert!(result.error.is_none(), "{when}, {name}: {:?}", result.error);
+            let axes = crate::view::construction_axes(s);
+            let (_, _, origin, dir) = axes.iter().find(|(_, n, ..)| n == name).unwrap_or_else(|| panic!("{when}: no axis {name}"));
+            let (at, along) = (Vec3::from(at), Vec3::from(along));
+            assert!(dir.cross(along).length() < 1e-9, "{when}, {name} runs along {dir:?}");
+            assert!((*origin - at).cross(along).length() < 1e-6, "{when}, {name} is at {origin:?}");
+        };
+        let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let check = |s: &Session, when: &str| {
+            runs(s, "Ax0", [40.0, 0.0, 0.0], z, when);
+            runs(s, "Ax1", [0.0, 0.0, 20.0], x, when);
+            runs(s, "Ax2", [0.0, 0.0, 0.0], x, when);
+            runs(s, "Ax3", [0.0, 40.0, 0.0], z, when);
+            runs(s, "Ax4", [-40.0, 0.0, 0.0], z, when);
+            runs(s, "Ax5", [0.0, 0.0, 0.0], z, when);
+        };
+        check(&s, "as opened");
+        s.settle_recheck(true);
+        check(&s, "rebuilt");
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        check(&Session::new(doc.clone()), "evaluated again");
+        let axis = doc.features.iter_mut().find(|f| f.name == "Ax5").unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def: AxisDef::Edge { edge: GeoRef::Edge { name, .. } } } = &mut axis.kind else {
+            panic!("Ax5 is not on an edge")
+        };
+        *name = Some("F2:face:0~1".into());
+        let own = Session::new(doc);
+        if own.model.result(id(&own, "Ax5")).unwrap().error.is_none() {
+            runs(&own, "Ax5", [0.0, 0.0, 0.0], z, "A's own edge");
+        }
     }
 
     /// #24356: a third sheet trimmed to the seam of two, all three stopping 3 short of the z axis.
