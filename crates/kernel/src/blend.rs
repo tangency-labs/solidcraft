@@ -4111,7 +4111,7 @@ mod tests {
         for (case, body, picks, d) in &cases {
             if *case == "notch corner" {
                 let added = crate::measure(&chamfer(body, picks, *d).unwrap()).unwrap().volume - crate::measure(body).unwrap().volume;
-                let want = 2.0 * 15.0 * 3.0 - (2.5_f64.powi(3) - 0.5_f64.powi(3)) / 3.0;
+                let want = 2.0 * 15.0 * 3.0 - (15.625 - 0.125) / 3.0;
                 assert!((added - want).abs() < 1e-6, "{case}: added {added}, want {want}");
             } else {
                 assert!(chamfer(body, picks, *d).is_err(), "{case} fits");
