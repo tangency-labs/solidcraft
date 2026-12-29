@@ -4767,12 +4767,13 @@ const IN_FLAT: f64 = 1e-9;
 /// the panel the flat was taken from (see [`made_flat`]), a roll's too, at the flat's origin; and
 /// each planar panel placed (`places`) in the plane of the flat `flat`, facing its way, at the
 /// chart position its place puts it in. A panel whose material a cut took keeps its place, and
-/// still anchors the flat. Nothing depends on the panels' order.
-pub(crate) fn flat_anchors(sheet: &Sheet, places: &[Option<Rigid3>], flat: &Rigid3) -> Vec<(usize, Rigid2)> {
+/// still anchors the flat. With `held`, only the panel at that point anchors its connected
+/// piece; pieces separated by rips retain their anchors. Nothing depends on the panels' order.
+pub(crate) fn flat_anchors(sheet: &Sheet, places: &[Option<Rigid3>], flat: &Rigid3, held: Option<Vec2>) -> Vec<(usize, Rigid2)> {
     let back = flat.inverse();
     // How far the sheet reaches, read only for a panel square to the flat.
     let reach = || sheet.panels.iter().map(|p| crate::sheet_surface_cuts::loop_box(&p.region.outer).size().len()).fold(1.0, f64::max);
-    sheet
+    let mut anchors: Vec<_> = sheet
         .panels
         .iter()
         .enumerate()
@@ -4791,13 +4792,64 @@ pub(crate) fn flat_anchors(sheet: &Sheet, places: &[Option<Rigid3>], flat: &Rigi
             let place = Rigid2::along_unit(turn, Vec2::new(m.shift.x, m.shift.y));
             level.then_some((i, place))
         })
-        .collect()
+        .collect();
+    // Without an explicit hold, preserve the maker's anchors exactly, including their order.
+    let Some(held) = held else { return anchors };
+    let Some(start) = held_anchor(sheet, &anchors, held) else { return anchors };
+    let piece = anchored_piece(sheet, start);
+    anchors.retain(|(i, _)| *i == start || !piece.contains(i));
+    anchors
+}
+
+/// Which anchor's outer outline holds the point. Holes and later flat cuts do not release the
+/// hold. If the outline has gone, keep the nearest anchor. At a shared boundary or equal
+/// distance, prefer the most material, then the panel's name, as the layout does.
+fn held_anchor(sheet: &Sheet, anchors: &[(usize, Rigid2)], held: Vec2) -> Option<usize> {
+    anchors
+        .iter()
+        .filter_map(|(i, at)| {
+            let panel = sheet.panels.get(*i)?;
+            let q = at.inverse().point(held);
+            let outline = &panel.region.outer;
+            let edge_distance = outline.segs.iter().map(|s| s.distance_to(q)).fold(f64::INFINITY, f64::min);
+            let distance = if crate::sheet_surface_cuts::holds(outline, q) || edge_distance <= 1e-9 { 0.0 } else { edge_distance };
+            Some((*i, panel, distance))
+        })
+        .min_by(|(_, a, da), (_, b, db)| da.total_cmp(db).then_with(|| b.region.area().total_cmp(&a.region.area())).then_with(|| a.name.cmp(&b.name)))
+        .map(|(i, _, _)| i)
+}
+
+/// The panels the layout reaches from `start`: bends and seams, never rips (the same links as
+/// `anchor_offset` in the layout). Other pieces keep all their original anchors.
+fn anchored_piece(sheet: &Sheet, start: usize) -> BTreeSet<usize> {
+    let mut touching = vec![Vec::new(); sheet.panels.len()];
+    for joint in &sheet.joints {
+        if matches!(joint.kind, JointKind::Rip(_)) {
+            continue;
+        }
+        if let Some(neighbours) = touching.get_mut(joint.a.panel) {
+            neighbours.push(joint.b.panel);
+        }
+        if let Some(neighbours) = touching.get_mut(joint.b.panel) {
+            neighbours.push(joint.a.panel);
+        }
+    }
+    let mut piece = BTreeSet::from([start]);
+    let mut queue = VecDeque::from([start]);
+    while let Some(i) = queue.pop_front() {
+        for &other in touching.get(i).into_iter().flatten() {
+            if piece.insert(other) {
+                queue.push_back(other);
+            }
+        }
+    }
+    piece
 }
 
 /// [`flat_anchors`] of a sheet as its maker makes it (see [`made_flat`]).
 fn made_anchors(sheet: &Sheet, places: &[Rigid3]) -> Vec<(usize, Rigid2)> {
     let places: Vec<Option<Rigid3>> = places.iter().copied().map(Some).collect();
-    made_flat(sheet, &places).map(|flat| flat_anchors(sheet, &places, &flat)).unwrap_or_default()
+    made_flat(sheet, &places).map(|flat| flat_anchors(sheet, &places, &flat, None)).unwrap_or_default()
 }
 
 /// `sheet` folded, each piece of its flat where the panels with a place of their own (the faces
@@ -4893,6 +4945,10 @@ pub struct SurfaceSheet {
     /// through every later feature, whatever they add, cut away or reorder, and a copy or a
     /// transfer of the body moves it with the sheet.
     pub flat: Rigid3,
+    /// The last unfold's fixed point in the flat's own frame. The point follows the sheet,
+    /// rather than a panel index, through additions, cuts, splits, reordering and copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Vec2>,
     /// The body is the flat pattern, lying in the sheet's flat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unfolded: bool,
@@ -5498,6 +5554,7 @@ impl SurfaceSheet {
             sheet: keyed,
             places: placed,
             flat,
+            held: None,
             unfolded: false,
             thickness: c.thickness,
             k_factor: c.sheet.k_factor,
@@ -5740,6 +5797,7 @@ impl SurfaceSheet {
             sheet: model,
             places,
             flat,
+            held: None,
             unfolded: false,
             thickness: rule.thickness,
             k_factor: rule.k_factor,
@@ -5972,10 +6030,16 @@ impl SurfaceSheet {
         out
     }
 
+    /// Whether keeping the picked point removes another anchor in the same connected piece.
+    /// Only such unfolds need to discard a cache made before fixed points selected an anchor.
+    pub(crate) fn has_competing_flat_anchors(&self, flat: &Rigid3, held: Vec2) -> bool {
+        flat_anchors(&self.sheet, &self.places, flat, None).len() > flat_anchors(&self.sheet, &self.places, flat, Some(held)).len()
+    }
+
     /// The sheet laid out flat, from its flat (see [`flat_anchors`]): what every feature reads its
     /// flat pattern and its pieces from.
     pub fn develop(&self) -> std::result::Result<Development, solidcraft_feature_sheet_metal::DevelopError> {
-        develop(&self.sheet, &flat_anchors(&self.sheet, &self.places, &self.flat))
+        develop(&self.sheet, &flat_anchors(&self.sheet, &self.places, &self.flat, self.held))
     }
 
     /// Each panel's frame in space as the sheet folds now: [`SurfaceSheet::places`], with the
@@ -6522,7 +6586,9 @@ impl SurfaceSheet {
     }
 
     /// Cut each bore in its panel's frame, keeping the body's face parts and identifying new
-    /// faces by the exact cut history and the drill that made them.
+    /// faces by the exact cut history and the drill that made them. A bore is its panel's alone:
+    /// where it runs out past a slanted rim that a bend was put on later, the bend stays whole
+    /// (#41520).
     fn bored(
         &self,
         mut body: Body,
@@ -6536,8 +6602,8 @@ impl SurfaceSheet {
             let Some(plane) = axis.normalized().and_then(|a| Plane::new(base, a.any_perp(), a.cross(a.any_perp()))) else { continue };
             let circle = Region2 { outer: Loop2::circle(Vec2::new(0.0, 0.0), b.radius), holes: Vec::new() };
             let (from, to) = (b.height.min(0.0), b.height.max(0.0));
-            let tool = solidcraft_kernel::extrude_planar_regions(&plane, std::slice::from_ref(&circle), from, to)?;
-            let tool_names = match (&b.source, tool.history().filter(|h| h.operands == 0)) {
+            let mut tool = solidcraft_kernel::extrude_planar_regions(&plane, std::slice::from_ref(&circle), from, to)?;
+            let mut tool_names = match (&b.source, tool.history().filter(|h| h.operands == 0)) {
                 (Some(source), Some(history)) => history
                     .faces
                     .iter()
@@ -6555,11 +6621,43 @@ impl SurfaceSheet {
                     .collect(),
                 _ => Vec::new(),
             };
+            for ground in self.ground_of_bends(b) {
+                let level = Plane::new(frame.shift, frame.x, frame.y).ok_or_else(|| DocError::Invalid("a bored panel has no plane".into()))?;
+                let ground = Region2 { outer: Loop2::polygon(&ground), holes: Vec::new() };
+                // Clear of the bore above and below, which lies inside the sheet's thickness.
+                let block = solidcraft_kernel::extrude_planar_regions(&level, std::slice::from_ref(&ground), 0.0, self.thickness)?;
+                tool = solidcraft_kernel::boolean(&tool, &block, solidcraft_kernel::BoolOp::Cut)?
+                    .ok_or_else(|| DocError::Invalid("a bore lies outside its panel".into()))?;
+                tool_names = crate::sheet::carried_from(&tool_names, &[], &tool);
+            }
             body = solidcraft_kernel::boolean(&body, &tool, solidcraft_kernel::BoolOp::Cut)?
                 .ok_or_else(|| DocError::Invalid("a bore takes the whole sheet".into()))?;
             names = crate::sheet::carried_from(&names, &tool_names, &body);
         }
         Ok((body, names))
+    }
+
+    /// The ground past the slanted rims bore `b` runs out of that bends on its panel take up, in
+    /// the panel's chart (see [`cad_geom::panel_drill::ground_past_rim`]).
+    fn ground_of_bends(&self, b: &crate::sheet::SheetBore) -> Vec<[Vec2; 4]> {
+        let hair = self.thickness * 1e-2;
+        self.sheet
+            .joints
+            .iter()
+            .filter_map(|j| match &j.kind {
+                JointKind::Bend(bend) => Some((j, bend.length, bend.setback(self.sheet.thickness))),
+                JointKind::Seam | JointKind::Rip(_) => None,
+            })
+            // The material of the joint's `a` panel lies on the left of its anchor, that of its `b`
+            // panel on the right.
+            .flat_map(|(j, length, setback)| {
+                let ends = |a: &Anchor| [a.origin, a.origin + a.dir * length];
+                let [b0, b1] = ends(&j.b);
+                [(j.a.panel, ends(&j.a), setback), (j.b.panel, [b1, b0], setback)]
+            })
+            .filter(|(panel, ..)| *panel == b.panel)
+            .filter_map(|(_, line, setback)| cad_geom::panel_drill::ground_past_rim(b.base, b.axis, b.height, b.radius, line, setback, hair))
+            .collect()
     }
 
     /// `body` with the sheet's recesses cut from it, each from its panel where `frames` put it.
@@ -6726,11 +6824,13 @@ impl SurfaceSheet {
         out
     }
 
-    /// Adds `cuts`, each with no width, to [`SurfaceSheet::slits`], as far as they run through
-    /// the flat's material.
+    /// Cuts the sides of flanges free only where material remains and no earlier slit
+    /// (including a tear made by `laid_out`) already parts it.
     fn cut_along(&mut self, cuts: Vec<[Vec2; 2]>) {
-        let cuts: Vec<[Vec2; 2]> = cuts.into_iter().flat_map(|s| in_material(&self.regions, s)).collect();
-        self.slits.extend(cuts);
+        for side in cuts.into_iter().flat_map(|s| in_material(&self.regions, s)) {
+            let left = solidcraft_feature_sheet_metal::flat::uncut_stretches(side, &self.slits);
+            self.slits.extend(left);
+        }
     }
 
     /// Keeps the flat `regions` of the development `dev` (joined from its `pieces`), with its
@@ -6835,6 +6935,133 @@ mod tests {
     use solidcraft_geom::{PlaneGeom, Seg2Geom};
 
     use super::{extent_across, strip_steps};
+
+    /// Three planar anchors: 10 x 8 at x 0, 6 x 8 at x 20, and 4 x 8 at x 50. The first two
+    /// connect through a bend, an unplaced bridge, and a seam; a rip separates the third.
+    fn held_anchor_sheet() -> (super::Sheet, Vec<Option<super::Rigid3>>) {
+        use solidcraft_feature_sheet_metal::{Anchor, Bend, Cut, Datum, Joint, JointKind, Lap, Panel, Relief, Rigid3, Rip, Sheet, Tail, ZoneEnds};
+        let rectangle =
+            |w: f64| Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, 8.0), Vec2::new(0.0, 8.0)]), holes: Vec::new() };
+        let joint = |a, b, kind| Joint {
+            a: Anchor { panel: a, origin: Vec2::ZERO, dir: Vec2::X },
+            b: Anchor { panel: b, origin: Vec2::ZERO, dir: Vec2::X },
+            kind,
+        };
+        let mut sheet = Sheet {
+            thickness: 2.0,
+            k_factor: 0.4,
+            panels: [("wide", 10.0), ("narrow", 6.0), ("separate", 4.0), ("bridge", 1.0)]
+                .into_iter()
+                .map(|(name, w)| Panel { name: name.into(), region: rectangle(w), ..Panel::default() })
+                .collect(),
+            joints: vec![
+                joint(
+                    0,
+                    3,
+                    JointKind::Bend(Bend {
+                        angle: PI / 2.0,
+                        radius: 1.0,
+                        toward_material: true,
+                        datum: Datum::Sharp,
+                        length: 8.0,
+                        ends: ZoneEnds { near: (0.0, 8.0), far: (0.0, 8.0) },
+                        tails: (Tail::Keep, Tail::Keep),
+                        relief: (Relief::None, Relief::None),
+                        k_factor: None,
+                        keeps_overhang: [[false; 2]; 2],
+                    }),
+                ),
+                joint(3, 1, JointKind::Seam),
+                joint(
+                    1,
+                    2,
+                    JointKind::Rip(Rip {
+                        edges: (Vec::new(), Vec::new()),
+                        curves: (Vec::new(), Vec::new()),
+                        turns: Vec::new(),
+                        lap: Lap::Miter { gap: 0.1 },
+                        source: None,
+                    }),
+                ),
+            ],
+            corners: Vec::new(),
+            // Ignore even a cut covering the held panel: anchoring follows the outer outline.
+            cuts: vec![Cut { panel: 1, region: rectangle(6.0) }],
+        };
+        sheet.panels[1].region.holes.push(Loop2::circle(Vec2::new(3.0, 4.0), 1.0));
+        let at = |x| Some(Rigid3 { shift: Vec3::new(x, 0.0, 0.0), ..Rigid3::IDENTITY });
+        (sheet, vec![at(0.0), at(20.0), at(50.0), None])
+    }
+
+    /// Reorder panels and every reference to them, retaining each panel's geometric placement.
+    fn reverse_anchor_panels(sheet: &mut super::Sheet, places: &mut [Option<super::Rigid3>]) {
+        let last = sheet.panels.len() - 1;
+        sheet.panels.reverse();
+        places.reverse();
+        for joint in &mut sheet.joints {
+            joint.a.panel = last - joint.a.panel;
+            joint.b.panel = last - joint.b.panel;
+        }
+        for cut in &mut sheet.cuts {
+            cut.panel = last - cut.panel;
+        }
+    }
+
+    #[test]
+    fn a_held_anchor_ignores_holes_and_cuts_and_leaves_ripped_pieces_where_they_were() {
+        use solidcraft_feature_sheet_metal::{Rigid2, Rigid3};
+        use std::collections::BTreeMap;
+        let (mut sheet, mut places) = held_anchor_sheet();
+        let expected = BTreeMap::from([
+            ("wide".to_string(), Rigid2::IDENTITY),
+            ("narrow".to_string(), Rigid2::along_unit(Vec2::X, Vec2::new(20.0, 0.0))),
+            ("separate".to_string(), Rigid2::along_unit(Vec2::X, Vec2::new(50.0, 0.0))),
+        ]);
+        for _ in 0..2 {
+            let named = |held| -> BTreeMap<_, _> {
+                super::flat_anchors(&sheet, &places, &Rigid3::IDENTITY, held).into_iter().map(|(i, at)| (sheet.panels[i].name.clone(), at)).collect()
+            };
+            // With no held point, all the original anchors stay where they were.
+            assert_eq!(named(None), expected);
+            for (held, name) in [(Vec2::new(5.0, 4.0), "wide"), (Vec2::new(23.0, 4.0), "narrow"), (Vec2::new(31.0, 4.0), "narrow")] {
+                // At x = 31 the outlines end at x = 10 and 26; the latter is nearest (5 mm).
+                let kept = named(Some(held));
+                assert_eq!(kept.len(), 2, "{held:?}: {kept:?}");
+                assert_eq!(kept.get(name), expected.get(name));
+                assert_eq!(kept.get("separate"), expected.get("separate"), "a rip releases the other piece");
+            }
+            reverse_anchor_panels(&mut sheet, &mut places);
+        }
+    }
+
+    #[test]
+    fn a_hold_on_a_shared_seam_chooses_by_material_then_name_in_either_panel_order() {
+        use solidcraft_feature_sheet_metal::{Anchor, Joint, JointKind, Panel, Rigid3, Sheet};
+        let rectangle =
+            |w: f64| Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, 8.0), Vec2::new(0.0, 8.0)]), holes: Vec::new() };
+        for right_width in [8.0, 4.0] {
+            let mut sheet = Sheet {
+                panels: vec![
+                    Panel { name: "z left".into(), region: rectangle(8.0), ..Panel::default() },
+                    Panel { name: "a right".into(), region: rectangle(right_width), ..Panel::default() },
+                ],
+                joints: vec![Joint {
+                    a: Anchor { panel: 0, origin: Vec2::new(8.0, 0.0), dir: Vec2::Y },
+                    b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::Y },
+                    kind: JointKind::Seam,
+                }],
+                ..Sheet::default()
+            };
+            let mut places = vec![Some(Rigid3::IDENTITY), Some(Rigid3 { shift: Vec3::new(8.0, 0.0, 0.0), ..Rigid3::IDENTITY })];
+            for _ in 0..2 {
+                let anchors = super::flat_anchors(&sheet, &places, &Rigid3::IDENTITY, Some(Vec2::new(8.0, 4.0)));
+                assert_eq!(anchors.len(), 1);
+                let expected = if right_width == 8.0 { "a right" } else { "z left" };
+                assert_eq!(sheet.panels[anchors[0].0].name, expected);
+                reverse_anchor_panels(&mut sheet, &mut places);
+            }
+        }
+    }
 
     /// A plate whose side runs at a slant to its bend has the side cut in two where it crosses the
     /// tangent line (a cut-out's corner there). The two pieces are one line, wherever the loop
@@ -7466,6 +7693,21 @@ mod tests {
         let region =
             Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(20.0, 0.0), Vec2::new(20.0, 10.0), Vec2::new(0.0, 10.0)]), holes: Vec::new() };
         crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
+    }
+
+    #[test]
+    fn side_cuts_keep_earlier_slits_and_skip_the_hole() {
+        let mut sheet = review_source_plate();
+        let p = Vec2::new;
+        sheet.regions = vec![Region2 {
+            outer: Loop2::polygon(&[p(0.0, 0.0), p(16.0, 0.0), p(16.0, 8.0), p(0.0, 8.0)]),
+            holes: vec![Loop2::polygon(&[p(8.0, 2.0), p(8.0, 6.0), p(12.0, 6.0), p(12.0, 2.0)])],
+        }];
+        let cut = |x, y| [p(x, 4.0), p(y, 4.0)];
+        sheet.slits = vec![cut(16.0, 14.0), cut(4.0, 2.0)];
+        // Only x = 0..8 and 12..16 are material. The last cut retraces part of the first.
+        sheet.cut_along(vec![cut(-8.0, 24.0), cut(7.0, 5.0)]);
+        assert_eq!(sheet.slits, [cut(16.0, 14.0), cut(4.0, 2.0), cut(0.0, 2.0), cut(4.0, 8.0), cut(12.0, 14.0)]);
     }
 
     #[test]

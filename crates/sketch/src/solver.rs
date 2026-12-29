@@ -14,6 +14,7 @@
 //! analysis runs only on what remains.
 
 use cad_geom::det::DetMath;
+use cad_geom::touch::{Partner, piece_reach, turning_gap};
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -140,6 +141,15 @@ pub struct SolveReport {
 }
 
 impl SolveReport {
+    /// Take the points `gone` (indices, ascending) out, as the sketch did.
+    pub fn forget_points(&mut self, gone: &[usize]) {
+        let mut index = 0;
+        self.point_determined.retain(|_| {
+            index += 1;
+            gone.binary_search(&(index - 1)).is_err()
+        });
+    }
+
     pub fn ok(&self) -> bool {
         self.status == SolveStatus::Solved
     }
@@ -696,6 +706,39 @@ impl State<'_> {
             None => Vec::new(),
         }
     }
+    /// The gap at which free-form curve `f` comes nearest to touching the line or round `o`, read
+    /// from its exact shape. `None` when `o` is free-form too, or `f` has no exact shape.
+    fn exact_touch_gap(&self, f: usize, o: usize) -> Option<f64> {
+        let other = if self.is_line(o) {
+            let (a, b) = self.line(o);
+            Partner::Line(a, b)
+        } else if self.is_freeform(o) {
+            return None;
+        } else {
+            let (c, r) = self.round(o);
+            Partner::Round(c, r)
+        };
+        let segs = self.segs(f);
+        if !segs.is_empty() {
+            let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
+            return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or(f64::INFINITY, piece_reach), other);
+        }
+        // A general weighted spline has no exact pieces: its record, from knot to knot.
+        let CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(nurbs), .. } = &self.sk.curves.get(f)?.kind else { return None };
+        let p = self.spline_points(pts, *periodic && !*control);
+        let record = self.memoized(f, |m| &mut m.records, spline_memo::record_size, || nurbs.rational_record(&p, *degree))?;
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = &record else { return None };
+        let mut breaks: Vec<f64> = knots.iter().copied().filter(|u| (0.0..=1.0).contains(u)).collect();
+        breaks.dedup();
+        let at = |i: usize, t: f64| {
+            let (a, b) = (*breaks.get(i)?, *breaks.get(i + 1)?);
+            match solidcraft_kernel::curves::curve_at(&record, a + (b - a) * t, CurveOrder::Velocity).ok().flatten()? {
+                CurveAt::Velocity { point, first } => Some((Vec2::new(point.x, point.y), Vec2::new(first.x, first.y))),
+                _ => None,
+            }
+        };
+        turning_gap(breaks.len().saturating_sub(1), &at, &|_| f64::INFINITY, other)
+    }
     /// Where a point at share `at` of curve `c`'s length lies, with trial values.
     fn along(&self, c: usize, at: f64) -> Vec2 {
         crate::curves::point_along(&self.segs(c), at).unwrap_or_default()
@@ -885,7 +928,6 @@ fn place_pierced_points(sk: &mut Sketch) {
     }
 }
 
-/// Distance from `p` to the infinite line through `a`, `b` (signed by side).
 /// What a tangent to a free-form curve has to bring to zero, from the signed gaps of the curve's
 /// samples to the other curve (`closed`: the samples run round): the extremum of the gap nearest
 /// zero, refined between the samples by the parabola through its neighbours. Curves that cross
@@ -928,6 +970,21 @@ fn touch_gap(gaps: &[f64], closed: bool) -> f64 {
     best.unwrap_or(0.0)
 }
 
+/// Whether a Tangent of `sk` between a free-form curve and a line, circle or arc is read from the
+/// gap between them, no point being held where they touch.
+pub fn tangent_read_from_gap(sk: &Sketch) -> bool {
+    let freeform = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
+    let mut tangents =
+        sk.constraints.iter().filter(|c| !c.driven && matches!(c.kind, ConstraintKind::Tangent { a, b } if freeform(a) != freeform(b))).peekable();
+    if tangents.peek().is_none() {
+        return false;
+    }
+    let on_curve = points_on_curves(sk);
+    let mut index = None;
+    tangents.any(|c| touch_point(sk, &c.kind, &on_curve, &mut index).is_none())
+}
+
+/// Distance from `p` to the infinite line through `a`, `b` (signed by side).
 fn line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let d = b - a;
     let l = d.len().max(1e-12);
@@ -1019,6 +1076,10 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             if s.is_freeform(a) || s.is_freeform(b) {
                 // Without a shared end point: the curves touch (an extremum of the gap is zero).
                 let (f, o) = if s.is_freeform(a) { (a, b) } else { (b, a) };
+                if let Some(d) = s.exact_touch_gap(f, o) {
+                    out.push(if d.is_finite() { d } else { 0.0 });
+                    return;
+                }
                 let mut poly = s.poly(f);
                 // A closed curve's polyline ends where it starts: its samples run round.
                 let closed = poly.len() > 2 && poly.first().zip(poly.last()).is_some_and(|(p, q)| p.dist(*q) < 1e-9);
@@ -1240,7 +1301,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
         }
         OffsetDistance { ref output, reverse, .. } => {
             let index = s.sk.offsets.iter().position(|o| o.owns_output(output))?;
-            let d = s.sk.driven_offset(index)?.distance(&|p| s.p(p), &|c| s.round(c))?;
+            let d = s.sk.offset_as_solved(index)?.distance(&|p| s.p(p), &|c| s.round(c))?;
             if reverse { -d } else { d }
         }
         PatternSpacing { ref pattern, second, .. } => s.sk.measured_spacing(pattern, second, &|i| s.p(i), &|l| s.line(l))?,
@@ -3438,8 +3499,43 @@ const LINK_STEPS: usize = 4096;
 /// The walk's first step (in [`LINK_STEPS`]), small enough to stay on the stored solution's
 /// branch; the secant of it predicts the next.
 const LINK_FIRST_STEP: usize = 4;
-/// Most solves one [`solve_after_link_move`] may spend.
+/// Most solves the walks of one [`solve_after_link_move`] may spend together.
 const LINK_STEP_SOLVES: usize = 400;
+/// Fewest solves they may spend, however large the sketch: more than a walk that arrives takes
+/// (up to 53 in 6,000 random moves, #42500), so a large sketch isn't left mirrored where a walk
+/// would keep it.
+const LINK_STEP_SOLVES_LARGE: usize = 60;
+/// The work they may spend between the two: the sketch's unknowns, once for each iteration (a solve
+/// that fails takes hundreds) and [`LINK_SOLVE_WORK`] times for each solve. About half a second on a
+/// fast desktop. Work and not time, so that a design solves alike on a slow computer.
+const LINK_STEP_WORK: usize = 1_000_000;
+/// What a solve costs beside its iterations, in iterations (measured, #42500).
+const LINK_SOLVE_WORK: usize = 4;
+
+/// What the walks of one [`solve_after_link_move`] may still spend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LinkAllowance {
+    pub(crate) solves: usize,
+    pub(crate) work: usize,
+}
+
+impl LinkAllowance {
+    pub(crate) const FULL: LinkAllowance = LinkAllowance { solves: LINK_STEP_SOLVES, work: LINK_STEP_WORK };
+
+    /// Takes the next solve; `None` when there is none left.
+    fn take_solve(&mut self) -> Option<()> {
+        if self.work == 0 && self.solves <= LINK_STEP_SOLVES - LINK_STEP_SOLVES_LARGE {
+            return None;
+        }
+        self.solves = self.solves.checked_sub(1)?;
+        Some(())
+    }
+
+    /// Takes the work of a solve of `unknowns` unknowns.
+    fn charge(&mut self, unknowns: usize, iterations: usize) {
+        self.work = self.work.saturating_sub(unknowns.saturating_mul(iterations.saturating_add(LINK_SOLVE_WORK)));
+    }
+}
 /// In a finest step of the walk, a sense is no reference for a line no longer than this many
 /// times the farthest a linked point moves in the step: the links may run such a line through
 /// zero length within the step, which turns it end for end as the only solution.
@@ -3461,19 +3557,41 @@ const THROUGH_ZERO: f64 = 4.0;
 /// The walk keeps the sides of level and upright lines too ([`level_sides`]), and those can stop it
 /// where the links take a point across such a line. Then it is walked again without them, unless
 /// `sk`, as the jump left it, is solved and turned nothing else.
+///
+/// The walks share one allowance ([`LinkAllowance`]), so a large sketch is not followed for seconds.
 pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis) -> Option<SolveReport> {
+    walk_links_within(sk, stored, old, analysis, &mut { LinkAllowance::FULL })
+}
+
+/// [`solve_after_link_move`] with what is `left` to spend, which it counts down.
+pub(crate) fn walk_links_within(
+    sk: &mut Sketch,
+    stored: &Sketch,
+    old: &DrivingValues,
+    analysis: Analysis,
+    left: &mut LinkAllowance,
+) -> Option<SolveReport> {
     let mut stopped = false;
-    let walked = walk_links(sk, stored, old, analysis, Turned::WithAxes, &mut stopped);
+    let walked = walk_links(sk, stored, old, analysis, Turned::WithAxes, &mut stopped, left);
     if walked.is_some() || !stopped {
         return walked;
     }
     let jump_stands = solved_for(sk, &sk.driving_values()) && flips(sk, stored, Turned::Both, 0.0).is_empty();
-    if jump_stands { None } else { walk_links(sk, stored, old, analysis, Turned::Both, &mut stopped) }
+    if jump_stands { None } else { walk_links(sk, stored, old, analysis, Turned::Both, &mut stopped, left) }
 }
 
 /// One walk of [`solve_after_link_move`], each step keeping what `keep` names. `stopped` is set where a
-/// step kept everything but the side of a level or upright line.
-fn walk_links(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: Analysis, keep: Turned, stopped: &mut bool) -> Option<SolveReport> {
+/// step kept everything but the side of a level or upright line. It takes its solves from `left` and
+/// gives up when there are none.
+fn walk_links(
+    sk: &mut Sketch,
+    stored: &Sketch,
+    old: &DrivingValues,
+    analysis: Analysis,
+    keep: Turned,
+    stopped: &mut bool,
+    left: &mut LinkAllowance,
+) -> Option<SolveReport> {
     let aligned = sk.points.len() == stored.points.len() && sk.points.iter().zip(&stored.points).all(|(p, q)| p.id == q.id);
     if !aligned || sk.curves.len() != stored.curves.len() {
         return None;
@@ -3549,18 +3667,16 @@ fn walk_links(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: A
     }
     let mut solved = walked(&first);
     let values = target.driving_values();
+    let unknowns = layout(&target, &Hold::default()).n;
     // Predictor and corrector: each step starts from the last two solutions carried on along
     // their secant (a tangent to a moving circle moves with it instead of hopping to the
     // circle's other side) and is solved from there. A tiny first step gives the secant; a
     // step grows while it solves, and stays below one that failed (a failed solve costs the
     // iteration's whole budget) until a run of solved steps lets it grow again.
     let mut prev: Option<(usize, Walked)> = None;
-    let (mut t, mut h, mut cap, mut run, mut spent) = (0usize, LINK_FIRST_STEP, LINK_STEPS, 0usize, 0usize);
+    let (mut t, mut h, mut cap, mut run) = (0usize, LINK_FIRST_STEP, LINK_STEPS, 0usize);
     while t < LINK_STEPS {
-        if spent >= LINK_STEP_SOLVES {
-            return None;
-        }
-        spent += 1;
+        left.take_solve()?;
         let next = (t + h).min(LINK_STEPS);
         let start: Walked = match &prev {
             Some((tp, pp)) if *tp < t => {
@@ -3578,7 +3694,9 @@ fn walk_links(sk: &mut Sketch, stored: &Sketch, old: &DrivingValues, analysis: A
         // A sense that turns in a larger step halves it; in a finest one, a line the links move
         // across zero length may come out end for end.
         let reach = if h == 1 { THROUGH_ZERO * span * (next - t) as f64 / LINK_STEPS as f64 } else { 0.0 };
-        let solves = solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly).keeps_orientation();
+        let report = solve_after_edit_with_analysis(&mut step, &values, before.as_deref(), Analysis::StatusOnly);
+        left.charge(unknowns, report.iterations);
+        let solves = report.keeps_orientation();
         let kept = solves && flips(&step, &last, keep, reach).is_empty();
         if solves && !kept && keep == Turned::WithAxes && !*stopped {
             *stopped = flips(&step, &last, Turned::Both, reach).is_empty();
@@ -6264,8 +6382,41 @@ mod typed_dimension_tests {
 
 #[cfg(test)]
 mod touch_gap_tests {
-    use super::touch_gap;
+    use super::{CurveKind, Partner, Sketch, Vec2, piece_reach, touch_gap, turning_gap};
     use cad_geom::det::DetMath;
+    use solidcraft_geom::prelude::*;
+
+    /// The gap is the same whether the pieces too far away are skipped or every one is walked, along an
+    /// open and a closed fit spline of 40 points, for lines and rounds of all sizes near and far (#39671).
+    #[test]
+    fn skipping_far_pieces_finds_the_same_touch() {
+        for periodic in [false, true] {
+            let mut sk = Sketch::new();
+            let mut pts: Vec<usize> = (0..40)
+                .map(|i| {
+                    let a = f64::from(i) * std::f64::consts::TAU / 40.0;
+                    sk.add_point(Vec2::new(50.0 * a.det_cos(), (30.0 + 8.0 * (5.0 * a).det_sin()) * a.det_sin()), None).unwrap()
+                })
+                .collect();
+            if periodic {
+                pts.push(pts[0]);
+            }
+            let s = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None).unwrap();
+            let segs = sk.exact_segs(s).unwrap();
+            assert!(segs.len() > 30);
+            let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
+            for k in 0..300 {
+                let k = f64::from(k);
+                let from = Vec2::new(90.0 * (1.7 * k).det_sin(), 70.0 * (2.9 * k).det_cos());
+                let to = from + Vec2::new((0.37 * k).det_cos(), (0.37 * k).det_sin()) * 20.0;
+                for other in [Partner::Line(from, to), Partner::Round(from, 0.5 + 0.3 * k)] {
+                    let skipping = turning_gap(segs.len(), &at, &|i| piece_reach(&segs[i]), other).unwrap();
+                    let whole = turning_gap(segs.len(), &at, &|_| f64::INFINITY, other).unwrap();
+                    assert!((skipping.abs() - whole.abs()).abs() < 1e-12, "periodic {periodic}, {k}: {skipping} {whole}");
+                }
+            }
+        }
+    }
 
     /// #11535: an open curve that touches the other at its end (the gap y = 9t^2 - 8t^3 starts at
     /// zero with zero slope, and has its interior maximum 1.63 further on) has residual zero.
