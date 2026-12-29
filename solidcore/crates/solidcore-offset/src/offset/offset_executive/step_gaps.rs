@@ -1272,7 +1272,7 @@ impl OffsetExecutive {
             .offset_extension_margin(f)
             .max(vertex_point.distance(gap_end));
         let ext = self
-            .get_create_extended_surface(kernel, key, &surface, margin)?
+            .extended_offset_face(kernel, key, f, &surface, margin)?
             .clone();
         let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
         let chord = BSplineCurve::create_line_segment(3, vertex_point, gap_end)?;
@@ -1290,9 +1290,15 @@ impl OffsetExecutive {
         // where there is one. Both faces take the chord within the same tolerance, so that they
         // close the gap alike.
         //
-        // Only by the rules of a shell's second try: without them the chord on this face is
-        // taken.
-        let section = if pinched || (straight && !kernel.touching_wall_rules()) {
+        // A local operation must ask on its first try: a plane always holds the chord, but
+        // its curved neighbour may hold only the section. Choosing the chord here and the
+        // section on the neighbour leaves two different boundary edges. Shells retain their
+        // usual first try and ask for the shared section under the touching-wall rules.
+        let section = if pinched
+            || (straight
+                && self.operation() != OffsetOperation::LocalOperation
+                && !kernel.touching_wall_rules())
+        {
             // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {
@@ -1736,7 +1742,7 @@ impl OffsetExecutive {
             let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
             let margin = self.offset_extension_margin(g).max(from.distance(to));
             let g_ext = self
-                .get_create_extended_surface(kernel, key, &surface, margin)?
+                .extended_offset_face(kernel, key, g, &surface, margin)?
                 .clone();
             let g_dom = g_ext.natural_uv_domain_with_nurb(kernel)?;
             let on_g = |p: Point3| -> Result<bool> {
@@ -1921,7 +1927,7 @@ impl OffsetExecutive {
         let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
         let margin = self.offset_extension_margin(g).max(from.distance(to));
         let plane_ext = self
-            .get_create_extended_surface(kernel, key, surface, margin)?
+            .extended_offset_face(kernel, key, g, surface, margin)?
             .clone();
         self.section_by_plane(kernel, original, f, ext, &plane_ext, &off, ends, tol)
     }
@@ -4872,7 +4878,7 @@ impl OffsetExecutive {
             let key = (notifications.result_key_of)(EntityRef::Face(sheet)).key.0;
             let margin = max2(self.offset_extension_margin(sheet), 2.0);
             let ext = self
-                .get_create_extended_surface(kernel, key, &srf, margin)?
+                .extended_offset_face(kernel, key, sheet, &srf, margin)?
                 .clone();
             let dom = ext.natural_uv_domain_with_nurb(kernel)?;
             if corner.is_none() {
@@ -5132,10 +5138,10 @@ impl OffsetExecutive {
             end_pt.distance(target) + 1.0,
         );
         let ext1 = self
-            .get_create_extended_surface(kernel, k1, &s1, margin)?
+            .extended_offset_face(kernel, k1, sf1, &s1, margin)?
             .clone();
         let ext2 = self
-            .get_create_extended_surface(kernel, k2, &s2, margin)?
+            .extended_offset_face(kernel, k2, sf2, &s2, margin)?
             .clone();
         let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
             kernel,
