@@ -997,6 +997,10 @@ fn turned_sides_of(s: &poles::Face, fixed: &[Vec3], uv: &[[f64; 2]], triangles: 
 fn on_edges(f: &brep::Face, nodes: &[edges::Nodes], sides: &[SplitSide]) -> Vec<(usize, f64)> {
     let mut out = Vec::new();
     for side in sides.iter().filter(|s| s.from != s.to) {
+        // Told to stop: the plan is refused, whatever is split.
+        if crate::stop::asked() {
+            break;
+        }
         let found = face_edges(f).find_map(|oe| {
             let e = oe.edge as usize;
             let n = nodes.get(e)?;
@@ -1182,6 +1186,7 @@ pub(crate) fn prepare(
         .count();
     let sizes: Vec<(f64, [f64; 2])> =
         crate::par::map("face sizes", &evals, curved >= PARALLEL_SIZES, |s| {
+            crate::stop::check()?;
             Ok(size::face_size(s, &uv::domain(s), &rules))
         })
         .into_iter()
@@ -1235,7 +1240,10 @@ pub(crate) fn prepare(
         "edge nodes",
         &jobs,
         solved >= PARALLEL_CURVES || jobs.len() >= PARALLEL_EDGES,
-        |(e, h)| edges::sample_edge_sized(b, *e, &rules, *h, size_at, matches!(purpose, Purpose::Display)),
+        |(e, h)| {
+            crate::stop::check()?;
+            edges::sample_edge_sized(b, *e, &rules, *h, size_at, matches!(purpose, Purpose::Display))
+        },
     )
     .into_iter()
     .enumerate()
@@ -1263,6 +1271,8 @@ pub(crate) fn prepare(
             }
         });
     }
+    // An edge not sampled for a stop is no fault of its faces.
+    crate::stop::check()?;
     // Narrow bands are kept open on the display's mesh only: the mesh path (an export) keeps its
     // edges' nodes and its crowded faces' relaxing as they were, with no gap to keep to.
     let (gaps, kept_coarse) = if matches!(purpose, Purpose::Display) {
@@ -1270,7 +1280,9 @@ pub(crate) fn prepare(
     } else {
         (vec![f64::INFINITY; nodes.len()], Vec::new())
     };
+    crate::stop::check()?;
     let kept_strict = relax_crowded_faces(b, &jobs, &rules, &gaps, &mut nodes);
+    crate::stop::check()?;
     for (ei, e) in split_thin_loops(b, &mut nodes) {
         for &fi in edge_faces.get(ei).map_or(&[][..], Vec::as_slice) {
             if let (Some(slot @ None), Some(f)) = (why.get_mut(fi), faces.get(fi)) {
@@ -2405,9 +2417,9 @@ fn touch(
         let segs = fb.segments.get(l)?;
         let m = lp.pts.len();
         for (k, &p) in lp.pts.iter().enumerate() {
-            // Told to stop: each node is held against every node of the edge, and the plan is
-            // refused whatever is found.
-            if crate::stop::asked() {
+            // Each node is held against every node of the edge, of which there may be thousands.
+            // Told to stop, the plan is refused whatever is found.
+            if k.is_multiple_of(64) && crate::stop::asked() {
                 return None;
             }
             // The node's edges: the segment starting at it and the one ending there.
@@ -2695,6 +2707,7 @@ fn snap_inverted_pinches(
         let mut add: std::collections::BTreeMap<u32, Vec<(f64, Vec3)>> =
             std::collections::BTreeMap::new();
         for &fi in &active {
+            crate::stop::check()?;
             let (Some(fb), Some(s)) = (boundaries.get(fi), evals.get(fi)) else {
                 continue;
             };
@@ -3706,6 +3719,7 @@ fn plan_or_fill_split(
     match strict {
         Ok(fp) => Ok((fp, stats)),
         Err(first) => {
+            crate::stop::check()?;
             let mut stats = PlanStats::default();
             match plan_face_split(
                 fi,

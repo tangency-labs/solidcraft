@@ -7081,19 +7081,19 @@ fn a_cancel_stops_the_mesh_check_and_leaves_nothing_of_it() {
     let fresh = || Body::from_record(body.record().clone()).unwrap().keeping_plans();
     let faces = body.face_count();
     let whole = StopAtQuestion::new(usize::MAX);
-    assert_eq!(crate::watch::watching(whole.clone(), || crate::watch::stoppable_mesh(|| fresh().unmeshed_display_faces())), 0);
+    assert_eq!(crate::watch::watching(whole.clone(), || crate::watch::stoppable_mesh(|| fresh().unmeshed_display_faces())), (0, false));
     assert!(whole.asked() > faces, "asked {} times for {faces} faces", whole.asked());
 
     let plate = fresh();
     let half = StopAtQuestion::new(whole.asked() / 2);
-    let stopped = crate::watch::watching(half, || (crate::watch::stoppable_mesh(|| plate.unmeshed_display_faces()), crate::watch::told_to_stop()));
+    let stopped = crate::watch::watching(half, || crate::watch::stoppable_mesh(|| plate.unmeshed_display_faces()));
     assert_eq!(stopped, (faces, true));
     assert_eq!(plate.unmeshed_display_faces(), 0, "nothing of the stopped mesh is kept");
 
     let plate = fresh();
     let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
-    let stopped = stop.within(|| (crate::watch::stoppable_mesh(|| plate.unmeshed_display_faces()), crate::watch::told_to_stop()));
+    let stopped = stop.within(|| crate::watch::stoppable_mesh(|| plate.unmeshed_display_faces()));
     assert_eq!(stopped, (faces, true));
     assert_eq!(plate.unmeshed_display_faces(), 0, "nothing of the stopped mesh is kept");
 }
@@ -7114,7 +7114,12 @@ fn an_import_cancelled_in_its_mesh_check_is_no_import_with_faces_missing() {
         let said = cancelled.unwrap_err().to_string();
         assert!(said.contains("cancelled"), "stopped at question {after} of {}: {said}", whole.asked());
     }
-    let again = read(StopAtQuestion::new(usize::MAX)).unwrap();
+    // As the app reads it, through the import's caches: a cancelled read left nothing there.
+    // A text of its own, as the first read above is kept.
+    let text = format!("{text}\n");
+    let late = StopAtQuestion::new(whole.asked() / 2);
+    assert!(crate::watch::watching(late, || step_import_shared(&text)).is_err());
+    let again = step_import_shared(&text).unwrap();
     assert_eq!((again.bodies[0].body.face_count(), &again.warnings), (faces, &warnings));
 }
 

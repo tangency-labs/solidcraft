@@ -4603,10 +4603,11 @@ impl Body {
         if let Some(n) = self.held_unmeshed(&display_tolerance(self.size())) {
             return n;
         }
-        if let Ok(made) = self.made_plan(&display_tolerance(self.size()))
-            && solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&made.plan, self.face_count()).iter().all(|h| *h)
-        {
-            return 0;
+        match self.made_plan(&display_tolerance(self.size())) {
+            Ok(made) if solidcraft_kernel_api::DisplayPlan::faces_with_triangles(&made.plan, self.face_count()).iter().all(|h| *h) => return 0,
+            // Stopped, it answers nothing, and the coarse plan would be stopped too.
+            Err(KernelError::Stopped(_)) => return self.face_count(),
+            _ => {}
         }
         self.unmeshed_faces()
     }

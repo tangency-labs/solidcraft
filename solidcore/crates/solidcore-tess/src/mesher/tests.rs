@@ -252,7 +252,7 @@ fn a_weld_on_one_face_leaves_another_face_crossing_itself_to_be_split() {
 
 /// A plan the application stops is refused wherever it had got to, never a part of a plan, and one
 /// it only asks about is the plan nobody asks about (#43413). The body's faces touch and cross, so
-/// the stop falls into the untangling and the snapping too.
+/// some of the stops fall into the untangling.
 #[test]
 fn a_plan_stopped_anywhere_is_refused_and_one_not_stopped_is_the_same() {
     use std::sync::Arc;
@@ -264,7 +264,7 @@ fn a_plan_stopped_anywhere_is_refused_and_one_not_stopped_is_the_same() {
     let run = |after: usize| {
         let asked = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&asked);
-        let made = crate::stoppable(move || count.fetch_add(1, Ordering::Relaxed) >= after, || plan(&b, &t, 1.0));
+        let (made, _) = crate::stoppable(move || count.fetch_add(1, Ordering::Relaxed) >= after, || plan(&b, &t, 1.0));
         (made, asked.load(Ordering::Relaxed))
     };
     let (whole, asks) = run(usize::MAX);
@@ -292,7 +292,7 @@ fn the_loops_over_a_faces_nodes_and_chords_ask_whether_to_stop() {
     );
     let look = || (touch(&fb, &nodes, (0, at), (0, 0), 0.0).is_some(), tangle::events(&s, 0.0, &fb.loops).is_empty());
     assert_eq!(look(), (true, false));
-    assert_eq!(crate::stoppable(|| true, look), (false, true));
+    assert_eq!(crate::stoppable(|| true, look), ((false, true), true));
 }
 
 /// A face meeting itself along a line (a hole's wall tangent inside the wall round it, cut from

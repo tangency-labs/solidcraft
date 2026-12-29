@@ -27,11 +27,11 @@ pub(crate) fn told_to_stop() -> bool {
 /// Run `f`, whose meshes stop as soon as this thread's work is told to ([`told_to_stop`]): a face
 /// with thousands of holes is planned for minutes where a loose corner tangles its boundary
 /// (#43413). A mesh stopped is an error, never a part of one. The mesher asks on its own threads, so the
-/// watch and the token of this one are handed to it.
-pub(crate) fn stoppable_mesh<R>(f: impl FnOnce() -> R) -> R {
+/// watch and the token of this one are handed to it. With what `f` returns, whether they stopped it.
+pub(crate) fn stoppable_mesh<R>(f: impl FnOnce() -> R) -> (R, bool) {
     let (watch, token) = (current(), solidcraft_smlib::stop::token());
     if watch.is_none() && token.is_none() {
-        return f();
+        return (f(), false);
     }
     let ask = move || watch.as_ref().is_some_and(|w| w.cancelled()) || token.as_ref().is_some_and(|t| t.is_explicitly_cancelled());
     solidcore_tess::stoppable(ask, f)

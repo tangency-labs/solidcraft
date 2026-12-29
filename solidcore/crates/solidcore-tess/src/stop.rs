@@ -25,14 +25,19 @@ thread_local! {
 }
 
 /// Runs `f` so that the plans it makes on this thread stop once `ask` answers yes, each with
-/// [`crate::TessError::Stopped`]. `ask` is called often, from any of the mesher's threads: it
-/// reads a flag. Within another such scope `f` runs under `ask` alone.
-pub fn stoppable<R>(ask: impl Fn() -> bool + Send + Sync + 'static, f: impl FnOnce() -> R) -> R {
-    let stop = Stop {
+/// [`crate::TessError::Stopped`]; with what `f` returns, whether `ask` did. `ask` is called often,
+/// from any of the mesher's threads: it reads a flag. Within another such scope `f` runs under
+/// `ask` alone.
+pub fn stoppable<R>(
+    ask: impl Fn() -> bool + Send + Sync + 'static,
+    f: impl FnOnce() -> R,
+) -> (R, bool) {
+    let stop = Arc::new(Stop {
         ask: Box::new(ask),
         told: AtomicBool::new(false),
-    };
-    scoped(Current(Some(Arc::new(stop))), f)
+    });
+    let made = scoped(Current(Some(Arc::clone(&stop))), f);
+    (made, stop.told.load(Ordering::Relaxed))
 }
 
 /// The question over this thread's planning.
@@ -55,15 +60,18 @@ pub(crate) fn scoped<R>(stop: Current, f: impl FnOnce() -> R) -> R {
 
 /// Whether this thread's planning is to stop (`false` when nobody can stop it).
 pub(crate) fn asked() -> bool {
-    CURRENT.with(|c| {
-        c.borrow().0.as_ref().is_some_and(|s| {
-            s.told.load(Ordering::Relaxed)
-                || ((s.ask)() && {
-                    s.told.store(true, Ordering::Relaxed);
-                    true
-                })
-        })
-    })
+    // Asked with nothing borrowed, so the question may itself make a plan.
+    let Some(stop) = current().0 else {
+        return false;
+    };
+    if stop.told.load(Ordering::Relaxed) {
+        return true;
+    }
+    let yes = (stop.ask)();
+    if yes {
+        stop.told.store(true, Ordering::Relaxed);
+    }
+    yes
 }
 
 /// [`crate::TessError::Stopped`] when this thread's planning is to stop.
@@ -83,7 +91,7 @@ mod tests {
     fn a_yes_stays_a_yes_and_ends_with_the_scope() {
         let flag = Arc::new(AtomicBool::new(false));
         let ask = Arc::clone(&flag);
-        stoppable(
+        let ((), told) = stoppable(
             move || ask.load(Ordering::Relaxed),
             || {
                 assert!(!asked());
@@ -93,13 +101,14 @@ mod tests {
                 assert_eq!(check(), Err(crate::TessError::Stopped));
             },
         );
-        assert!(!asked() && check().is_ok());
+        assert!(told && !asked() && check().is_ok());
+        assert_eq!(stoppable(|| false, asked), (false, false));
     }
 
     #[test]
     fn the_workers_of_a_parallel_map_ask_too() {
         let items: Vec<u32> = (0..1000).collect();
-        let stopped = stoppable(
+        let (stopped, _) = stoppable(
             || true,
             || crate::par::map("test", &items, true, |_| check()),
         );
