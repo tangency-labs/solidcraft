@@ -38,6 +38,7 @@ struct Target {
     initial: Candidate,
     span: Option<Span>,
     turn: Option<[f64; 3]>,
+    turn_offset: egui::Vec2,
     mark: Option<Mark>,
 }
 
@@ -56,6 +57,15 @@ fn offset_span(mut mark: Mark, offset: egui::Vec2) -> Mark {
     if let Mark::Span { pivot, end, .. } = &mut mark {
         *pivot += offset;
         *end += offset;
+    }
+    mark
+}
+
+fn offset_turn(mut mark: Mark, offset: egui::Vec2) -> Mark {
+    if let Mark::Turn { arc, guide, .. } = &mut mark {
+        for point in arc.iter_mut().chain(guide) {
+            *point += offset;
+        }
     }
     mark
 }
@@ -211,7 +221,17 @@ impl Index {
             // displayed endpoint (e.g. half of a total span) is visible.
             let mark = if matches!(op.motion, Motion::Surface(_)) { None } else { project(&self.proj, op, &initial, None, self.handle_style) };
             let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
-            self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, surface: None, span: None, turn: None, mark });
+            self.targets.push(Target {
+                key,
+                set: Arc::clone(&set),
+                revision,
+                initial,
+                surface: None,
+                span: None,
+                turn: None,
+                turn_offset: egui::Vec2::ZERO,
+                mark,
+            });
         }
         Ok(())
     }
@@ -301,6 +321,39 @@ impl Index {
         target.mark.as_ref().ok_or("projection unavailable")?;
         target.turn = Some(zero);
         Ok(())
+    }
+
+    /// Keep a collapsed placement arc usable without moving its model pivot.
+    pub(crate) fn separate_turn_from_surface(&mut self, key: &Key, support: &Key) {
+        let Some(surface) = self.targets.iter().find(|target| target.key == *support).and_then(|target| target.mark.as_ref()) else { return };
+        let Some(collision) = surface.obstacle_bounds(PointerPrecision::Coarse, None).into_iter().next() else { return };
+        let Some(target) = self.targets.iter_mut().find(|target| target.key == *key) else { return };
+        let Some(mark @ Mark::Turn { arc, .. }) = &target.mark else { return };
+        let Some(tip) = mark.grip() else { return };
+        let reach = mark.grip_radius(PointerPrecision::Fine);
+        if !collision.intersects(egui::Rect::from_center_size(tip, egui::Vec2::splat(2.0 * reach))) {
+            return;
+        }
+        let Some([x, y, _]) = arc
+            .iter()
+            .map(|point| *point - tip)
+            .filter_map(|chord| vector::length_and_unit([chord.x.into(), chord.y.into(), 0.0]))
+            .max_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, unit)| unit)
+        else {
+            return;
+        };
+        let stride = collision.width() * 0.5 + reach + Tokens::get().space_4;
+        let lateral = egui::vec2(x as f32, y as f32).rot90() * stride;
+        for offset in [lateral, -lateral, lateral * 2.0, -lateral * 2.0] {
+            let displaced = offset_turn(mark.clone(), offset);
+            let fills = displaced.obstacle_bounds(PointerPrecision::Fine, None);
+            if fills.iter().all(|rect| self.proj.rect.contains_rect(*rect) && !collision.intersects(*rect)) {
+                target.mark = Some(displaced);
+                target.turn_offset = offset;
+                break;
+            }
+        }
     }
 
     pub fn marks(&self) -> impl Iterator<Item = (&Key, &Mark)> {
@@ -426,7 +479,7 @@ impl Index {
                 let axis = affine::directed_unit(*direction).ok_or("invalid span direction")?;
                 Sample::Point(affine::translated_point(operation.datum.origin_mm, vector::scaled(axis, span.map.display(*n).ok_or("invalid span")?)))
             }
-            _ => sample(&self.proj, press.point - target.span.as_ref().map_or(egui::Vec2::ZERO, |span| span.offset)),
+            _ => sample(&self.proj, press.point - target.span.as_ref().map_or(target.turn_offset, |span| span.offset)),
         };
         let resolver = match &target.surface {
             Some(scene) => DragResolver::Surface { scene: Arc::clone(scene), offset: start - press.point },
@@ -446,6 +499,7 @@ impl Index {
             resolver,
             span: target.span.clone(),
             zero: target.turn,
+            turn_offset: target.turn_offset,
             sequence: 0,
             mark: mark.clone(),
             last: target.initial.clone(),
@@ -487,6 +541,7 @@ pub struct Drag {
     resolver: DragResolver,
     span: Option<Span>,
     zero: Option<[f64; 3]>,
+    turn_offset: egui::Vec2,
     sequence: u64,
     last: Candidate,
     mark: Mark,
@@ -538,14 +593,14 @@ impl Drag {
             return Err("capture lost".into());
         }
         let span_offset = self.span.as_ref().map_or(egui::Vec2::ZERO, |span| span.offset);
-        let model_point = point - span_offset;
+        let model_point = point - span_offset - self.turn_offset;
         let resolved = if let (DragResolver::Surface { scene, offset }, Motion::Surface(surface)) = (&self.resolver, &self.operation.motion) {
             let at = point + *offset;
             let attachment = hover.map(|app| self.surface_snap(index, app, at)).transpose()?.flatten();
             scene
                 .drag_location(surface, sample(&self.proj, at), attachment.as_ref().map(|(id, point)| (id, *point)))
                 .and_then(|location| surface.accepts(&location).then_some(Candidate::Surface(location)).ok_or(ResolveError::InvalidOperation))
-        } else if matches!(self.operation.motion, Motion::Turn { .. }) && point == self.mark.pivot() {
+        } else if matches!(self.operation.motion, Motion::Turn { .. }) && model_point == self.mark.pivot() {
             // Rounding near the projected pivot can produce an arbitrary angle.
             Err(ResolveError::Unavailable)
         } else if let Some(value) = hover.and_then(|app| self.woken(index, app, model_point)) {
@@ -562,6 +617,7 @@ impl Drag {
                 let display = mapped.as_ref().unwrap_or(&value);
                 let Some(mark) = project(&self.proj, &self.operation, display, self.zero, self.handle_style)
                     .map(|mark| offset_span(mark, span_offset))
+                    .map(|mark| offset_turn(mark, self.turn_offset))
                     .filter(|m| m.grip().is_some())
                 else {
                     self.stop()?;

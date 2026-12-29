@@ -147,7 +147,9 @@ impl State {
         let support = controls.key(controls.position)?;
         index.surface(&support, Arc::clone(&controls.scene)).ok()?;
         if let Some(turn) = &controls.turn {
-            index.turn_zero(&controls.key(turn.operation)?, turn.zero).ok()?;
+            let key = controls.key(turn.operation)?;
+            index.turn_zero(&key, turn.zero).ok()?;
+            index.separate_turn_from_surface(&key, &support);
         }
         if let Some(span) = &controls.span {
             let key = controls.key(span.operation)?;
