@@ -691,6 +691,31 @@ fn a_point_measures_to_the_exact_faces_of_a_whole_body() {
     assert!(close(&r["distance_mm"], 20.0, 0.05) && r["closest_exact"] == false, "{r}");
 }
 
+/// An edge or a face and a whole body measure to the body's exact faces too, and so do those of a
+/// section's cut (#6620). The block's edge and face nearest the ball come nearest it at the corner
+/// (20, 10, 20), 30 from its centre, so 20 from it; cut at X = 20.5, at (20.5, 10, 20).
+#[test]
+fn an_edge_or_a_face_measures_to_the_exact_faces_of_a_whole_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "new", "body_name": "Ball"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 10, 20], "length": 1, "width": 1, "height": 1, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 20.5}));
+    let cut = |kind: &str, point: [f64; 3]| json!({"type": kind, "body": "Block", "plane": 1, "point": point});
+    let ball = json!({"type": "body", "name": "Ball"});
+    let of_cut = Vec3::new(20.5, 10.0, 20.0).len() - 10.0;
+    for (item, want) in [
+        (json!({"type": "edge", "body": "Block", "point": [20, 10.5, 20]}), 20.0),
+        (json!({"type": "face", "body": "Block", "point": [20, 10.5, 20.5]}), 20.0),
+        (cut("cut_edge", [20.5, 10.5, 20.0]), of_cut),
+        (cut("cut_face", [20.5, 10.5, 20.5]), of_cut),
+    ] {
+        for items in [vec![item.clone(), ball.clone()], vec![ball.clone(), item.clone()]] {
+            let r = measure(&mut s, items);
+            assert!(close(&r["distance_mm"], want, 1e-9) && r.get("closest_exact").is_none(), "{r}");
+        }
+    }
+}
+
 /// A mesh body's triangles are its geometry, so a point measures to them: the corner (20, 10, 20)
 /// comes nearest a 10 mm cube inserted from an STL at its corner (10, 10, 10), √(10² + 10²) away
 /// (#34560).
@@ -1250,6 +1275,61 @@ fn a_sketch_ellipse_search_that_cannot_close_says_it_is_approximate() {
     run(&mut s, "sketch.finish", json!({}));
     let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": c})]);
     assert!(close(&r["distance_mm"], 10.0, 1e-9), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
+}
+
+/// Two bodies' curved edges (#42337): a conic with its apex near one end and an ellipse. 0.75.0 gave
+/// 50.934968 for the first pair, where the two points named are 50.677175 apart, and too much for
+/// the second too (43.123361 by bisecting both curves down to 1e-8), with nothing said.
+#[test]
+fn a_lopsided_conic_edge_and_an_ellipse_edge_are_measured_where_they_come_nearest() {
+    let major: [f64; 2] = [13.905362695537775 - 1.165, -47.22250726189816 + 49.141];
+    for (up, turn, want) in [(0.0, 0.0, 50.67717524), (7.683348508946888, -0.003912572903252143, 43.12336129)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.conic", json!({"start": [16.322, 12.948], "end": [-18.414, 4.644], "apex": [13.78, 10.685], "rho": 0.79}));
+        run(&mut s, "sketch.line", json!({"points": [[-18.414, 4.644], [16.322, 12.948]], "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": 1, "distance": 5, "operation": "new", "body_name": "A"}));
+        let (c, center) = ((turn.det_cos(), turn.det_sin()), [1.165, -49.141 + up]);
+        let u = [major[0] * c.0 - major[1] * c.1, major[0] * c.1 + major[1] * c.0];
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.ellipse", json!({"center": center, "major": [center[0] + u[0], center[1] + u[1]], "minor_radius": 5.784}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": 3, "distance": 5, "operation": "new", "body_name": "B"}));
+        let far = [center[0] - u[0], center[1] - u[1], 0.0];
+        let (conic, ellipse) =
+            (json!({"type": "edge", "body": "A", "point": [-3.620958015267178, 7.43175, 0]}), json!({"type": "edge", "body": "B", "point": far}));
+        // The walls stand on these edges side by side, so they are as far apart.
+        let conic_wall = json!({"type": "face", "body": "A", "point": [-3.620958015267178, 7.43175, 2.5]});
+        let ellipse_wall = json!({"type": "face", "body": "B", "point": [far[0], far[1], 2.5]});
+        for pair in
+            [vec![conic.clone(), ellipse.clone()], vec![ellipse, conic.clone()], vec![conic, ellipse_wall.clone()], vec![conic_wall, ellipse_wall]]
+        {
+            let r = measure(&mut s, pair);
+            assert!(close(&r["distance_mm"], want, 1e-6), "{r}: want {want}");
+            assert!(r.get("closest_exact").is_none(), "{r}");
+        }
+    }
+}
+
+/// The two rims of a wall shelled inside a spline side run at one distance: the search can't prove
+/// the last bit of it, keeps the distance it found on the exact edges and says how much less it
+/// could be (#42337).
+#[test]
+fn the_rims_of_a_shelled_spline_wall_say_how_far_their_distance_is_proved() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [20, 8], [40, -4], [60, 9], [80, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, -40], [80, -40], [80, 0]], "infer": false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "A"}));
+    run(&mut s, "solid.shell", json!({"faces": [[40, -20, 10]], "thickness": 2}));
+    // The spline passes (40, 2.25) at its middle, and the inner rim runs 2 below it.
+    let rim = |y: f64| json!({"type": "edge", "body": "A", "point": [40, y, 10]});
+    let r = measure(&mut s, vec![rim(2.25), rim(0.25)]);
+    assert!(close(&r["distance_mm"], 2.0, 1e-4), "{r}");
     assert_eq!(r["closest_exact"], false, "{r}");
     assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
 }
