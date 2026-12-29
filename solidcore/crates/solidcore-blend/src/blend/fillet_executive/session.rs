@@ -125,7 +125,7 @@ mod tangent_rollover;
 mod touching_rails;
 mod trace_reach;
 mod trim_at_creases;
-pub(in crate::blend) use trim_at_creases::straight_seam;
+pub(in crate::blend) use trim_at_creases::{planar_openings, straight_seam};
 mod two_offsets;
 pub(in crate::blend) use two_offsets::edge_section;
 

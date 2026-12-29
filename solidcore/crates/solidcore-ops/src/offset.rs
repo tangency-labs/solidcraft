@@ -70,6 +70,7 @@ use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceM
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::edit_brep;
 use solidcore::topology::brep::sheet::turn_over_sheet;
+use solidcore::topology::brep::slid_face::slide_face;
 use solidcore::{Brep, EdgeId, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
@@ -1493,8 +1494,19 @@ fn transform_face_once(
                 Err(_) => {}
             }
         }
-        if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
-            return Ok(Err(status(e, &in_order(order))));
+        // (solidcraft#41254) a round face that runs smoothly into a wall the move runs along, a
+        // half ball on a pin or a slot's half-round bottom, touches that wall and does not cross
+        // it: it is moved as it is, and the wall gets longer or shorter.
+        let slid = angle == 0.0
+            && !matches!(surface.kind(), SurfaceKind::Plane(_))
+            && match slide_face(k, b, picked, Vec3::from_array(translate)) {
+                Ok(slid) => slid,
+                Err(e) => return Ok(Err(status(e, &in_order(order)))),
+            };
+        if !slid {
+            if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
+                return Ok(Err(status(e, &in_order(order))));
+            }
         }
         let moved = std::mem::take(b);
         Ok(match contract {
