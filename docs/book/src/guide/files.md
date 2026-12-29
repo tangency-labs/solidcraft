@@ -81,7 +81,7 @@ joint, with a warning. Cams, suppressed joints and links of other joint kinds ar
 For a robot a simulator loads as it is: `floating_base: true` leaves the grounded placements free instead
 of fixed to the world (the articulation stays rooted there); `physics_scene: false` leaves the scene out,
 for an asset loaded into a simulator's own scene; `name` names the root prim; and
-`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). The joints
+`link_names: component` names each part placed once after its component (`Arm`, not `Arm_1`). `base_frame` names a joint origin on a part placed in the design itself: that part's link is written about the origin's point, with its own axes (an IMU's point, so the base's velocity is the one it measures); its meshes, mass and joint frames follow, so nothing moves in the world. The joints
 keep their names. Each revolute or slider joint's saved dynamics (`joint.dynamics`) go with it: a
 position drive as a `UsdPhysics` drive limited by the effort, the armature and speed limit as
 PhysX joint attributes, and the friction as PhysX's per-axis friction effort; Newton, which reads its own
@@ -921,8 +921,9 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   to keep your changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
-  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. The same happens when
-  the edit lands while SolidCraft is still saving: the other version stays in place.
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. SolidCraft
+  checks once more right before it replaces the file, so it also asks when the edit lands while it
+  is still saving. An edit that lands after that last check isn't noticed.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is

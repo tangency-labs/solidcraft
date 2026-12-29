@@ -7,7 +7,7 @@
     clippy::float_arithmetic
 )]
 
-use std::f64::consts::{FRAC_PI_2, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use solidcore_ops::sweep::centerline::{loft_centerline, straightened_planes};
 use solidcore_ops::sweep::controlled::Piece;
@@ -162,4 +162,154 @@ fn a_centerline_that_cannot_carry_the_sections_is_refused() {
         loft_centerline(&[first(1.0), last(2.0)], &[], true, false).err(),
         Some(Error::Argument)
     );
+}
+
+/// An outline of four quarters as its points on the axes, `(a, 0)`, `(0, b)`, `(-a, 0)` and
+/// `(0, -b)`, `x` away from the path's centre: ellipse arcs, or cubics whose handles are the
+/// share `k` of the half axes.
+#[derive(Clone, Copy)]
+enum Outline {
+    Arcs(f64, f64),
+    Cubics(f64, f64, f64),
+}
+
+impl Outline {
+    /// The control points `[x, y, weight]` of the quarter `i`.
+    fn quarter(self, i: usize) -> Vec<[f64; 3]> {
+        let (a, b) = match self {
+            Outline::Arcs(a, b) | Outline::Cubics(a, b, _) => (a, b),
+        };
+        let ends = [[a, 0.0], [0.0, b], [-a, 0.0], [0.0, -b]];
+        let (p, q) = (ends[i], ends[(i + 1) % 4]);
+        let by = |k: f64, from: [f64; 2], to: [f64; 2]| [from[0] + k * to[0], from[1] + k * to[1]];
+        match self {
+            // the middle weight is the cosine of half the quarter turn
+            Outline::Arcs(..) => vec![
+                [p[0], p[1], 1.0],
+                [p[0] + q[0], p[1] + q[1], FRAC_1_SQRT_2],
+                [q[0], q[1], 1.0],
+            ],
+            Outline::Cubics(_, _, k) => {
+                let (m, n) = (by(k, p, q), by(k, q, p));
+                vec![
+                    [p[0], p[1], 1.0],
+                    [m[0], m[1], 1.0],
+                    [n[0], n[1], 1.0],
+                    [q[0], q[1], 1.0],
+                ]
+            }
+        }
+    }
+
+    /// The point of the quarter `i` at `t`, by de Casteljau on the homogeneous points.
+    fn at(self, i: usize, t: f64) -> [f64; 2] {
+        let mut c: Vec<[f64; 3]> = self
+            .quarter(i)
+            .iter()
+            .map(|p| [p[0] * p[2], p[1] * p[2], p[2]])
+            .collect();
+        while c.len() > 1 {
+            c = c
+                .windows(2)
+                .map(|w| std::array::from_fn(|j| w[0][j] * (1.0 - t) + w[1][j] * t))
+                .collect();
+        }
+        [c[0][0] / c[0][2], c[0][1] / c[0][2]]
+    }
+
+    /// The section at the angle of cosine `c` and sine `s` along [`quarter`], square to it.
+    fn section(self, [c, s]: [f64; 2]) -> RailSection {
+        RailSection {
+            origin: [R * c, R * s, 0.0],
+            normal: [-s, c, 0.0],
+            curves: (0..4)
+                .map(|i| {
+                    let points: Vec<[f64; 4]> = self
+                        .quarter(i)
+                        .iter()
+                        .map(|p| [(R + p[0]) * c, (R + p[0]) * s, p[1], p[2]])
+                        .collect();
+                    let n = points.len();
+                    Curve::Nurbs {
+                        degree: n - 1,
+                        points,
+                        knots: [vec![0.0; n], vec![1.0; n]].concat(),
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Half the integral of `p x dq` once round, `p` and `q` read at the same parameter: the
+/// area where both are one outline. The steps are chords, whose error falls with the square of
+/// their number, and the Richardson step takes that term away.
+fn swept(p: Outline, q: Outline) -> f64 {
+    let chords = |n: usize| -> f64 {
+        let mut sum = 0.0;
+        for i in 0..4 {
+            for j in 0..n {
+                let (t, u) = (j as f64 / n as f64, (j + 1) as f64 / n as f64);
+                let (a, b) = (p.at(i, t), p.at(i, u));
+                let (c, d) = (q.at(i, t), q.at(i, u));
+                sum += (a[0] + b[0]) / 2.0 * (d[1] - c[1]) - (a[1] + b[1]) / 2.0 * (d[0] - c[0]);
+            }
+        }
+        sum / 2.0
+    };
+    (4.0 * chords(2000) - chords(1000)) / 3.0
+}
+
+/// A curved cubic outline and an arc outline loft along a centerline, either way round and with
+/// arcs on both sides of the cubics.
+///
+/// The station at the share `f` of the way is `sum L_i(f) S_i(t)`, `L_i` the straight blend of
+/// two sections and the parabolas through 0, 1/2 and 1 of three. Every outline here is even about
+/// the path, so each station's centroid lies on it, and by Pappus the volume is `R pi / 2` times
+/// the mean of the stations' areas: `sum_ij m_ij A_ij` with `m_ij` the integral of `L_i L_j`
+/// over 0 to 1 and `A_ij` half the integral of `S_i x dS_j`. The skin is the cubic through
+/// stations one degree apart (`h`), whose error falls with `h^4`.
+#[test]
+fn curved_cubics_and_arcs_loft_along_a_quarter_circle() {
+    let arcs = Outline::Arcs(2.0, 2.0);
+    let cubics = Outline::Cubics(3.0, 1.5, 0.8);
+    let two = vec![vec![1.0 / 3.0, 1.0 / 6.0], vec![1.0 / 6.0, 1.0 / 3.0]];
+    let three = vec![
+        vec![4.0 / 30.0, 2.0 / 30.0, -1.0 / 30.0],
+        vec![2.0 / 30.0, 16.0 / 30.0, 2.0 / 30.0],
+        vec![-1.0 / 30.0, 2.0 / 30.0, 4.0 / 30.0],
+    ];
+    let h = PI / 180.0;
+    for (outlines, m) in [
+        (vec![cubics, arcs], &two),
+        (vec![arcs, cubics], &two),
+        (vec![arcs, cubics, Outline::Arcs(1.0, 2.5)], &three),
+        (vec![cubics, arcs, Outline::Cubics(2.0, 2.0, 0.3)], &three),
+    ] {
+        let n = outlines.len();
+        let half = [FRAC_1_SQRT_2, FRAC_1_SQRT_2];
+        let places = if n == 2 {
+            vec![[1.0, 0.0], [0.0, 1.0]]
+        } else {
+            vec![[1.0, 0.0], half, [0.0, 1.0]]
+        };
+        let sections: Vec<RailSection> = outlines
+            .iter()
+            .zip(places)
+            .map(|(o, place)| o.section(place))
+            .collect();
+        let mut mean = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                mean += m[i][j] * swept(outlines[i], outlines[j]);
+            }
+        }
+        let want = R * FRAC_PI_2 * mean;
+        let body = loft_centerline(&sections, &quarter(), true, false).unwrap();
+        let v = body.volume(1e-10).unwrap();
+        assert!(
+            (v - want).abs() <= h * h * h * h * want,
+            "{n} sections: {v} against {want}"
+        );
+    }
 }
