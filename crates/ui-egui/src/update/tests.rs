@@ -107,6 +107,42 @@ fn install_kinds_are_told_apart() {
     assert!(!InstallKind::Flatpak(APP_ID.into()).checks(), "the Flatpak has no network permission; Flatpak updates it");
 }
 
+/// A portable copy whose CLI is still under the name an update moved it to gets the portable
+/// package again, which brings the CLI back.
+#[test]
+fn a_portable_copy_whose_cli_was_moved_aside_is_still_portable() {
+    let get = |k: &str| (k == "ProgramFiles").then(|| "C:\\Program Files".to_string());
+    let kind = |beside: &str| {
+        let exists = |p: &Path| p == Path::new("/portable").join(beside);
+        let exe = Some(PathBuf::from("/portable/solidcraft.exe"));
+        detect(&Probe { os: "windows", release_build: true, env: &get, exe, exists: &exists, msi_dir: None, msi_user_dir: None })
+    };
+    assert_eq!(kind("solidcraft-cli.exe.old"), InstallKind::WindowsPortable);
+    assert_eq!(kind("solidcraft.exe.old"), InstallKind::WindowsExe, "a single program keeps its own old copy there");
+}
+
+/// "Nothing was changed" is said only when it is so; else the message names what is left.
+#[test]
+fn a_failed_update_names_the_files_it_could_not_put_back() {
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    h.app.updater.open = true;
+    let mut said = |left: &[&str]| {
+        let left = left.iter().map(|f| f.to_string()).collect();
+        h.app.updater.installed = Some(Err(install::Stopped { why: "disk full".into(), left }));
+        h.frames(3);
+        let texts = h.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        });
+        texts.collect::<Vec<_>>().join("\n")
+    };
+    let whole = said(&[]);
+    assert!(whole.contains("disk full") && whole.contains("Nothing was changed"), "{whole}");
+    let part = said(&["solidcraft-cli.exe.old → solidcraft-cli.exe"]);
+    assert!(part.contains("disk full") && part.contains("solidcraft-cli.exe.old → solidcraft-cli.exe"), "{part}");
+    assert!(!part.contains("Nothing was changed"), "{part}");
+}
+
 #[test]
 fn portable_windows_layout_is_recognised() {
     let exe = PathBuf::from("/portable/solidcraft.exe");
@@ -761,7 +797,7 @@ fn the_updater_lets_the_window_rest() {
         for (state, open, installed, status) in [
             ("offered", false, None, Status::Idle),
             ("offer", true, None, Status::Idle),
-            ("failed", true, Some(Err("offline".to_string())), Status::Idle),
+            ("failed", true, Some(Err("offline".into())), Status::Idle),
             ("restart", true, Some(Ok(restart)), Status::Idle),
             ("installer", true, Some(Ok(installer)), Status::Idle),
             ("disk image", true, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), Status::Idle),
