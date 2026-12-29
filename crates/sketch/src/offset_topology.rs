@@ -653,9 +653,8 @@ impl Sketch {
         }
         let boundary = self.convex_boundary(&record.sources)?;
         let Some(boundary) = boundary else {
-            if record.topology.is_some() {
-                return Err(invalid("topology-aware offset source is no longer convex G1"));
-            }
+            // A corner, or an outline that bends inwards, since: it follows as any other offset
+            // ([`OffsetChain::of_its_curves`]).
             return Ok(false);
         };
         let spans = boundary.build(record.distance)?;

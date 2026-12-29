@@ -1264,6 +1264,35 @@ impl OffsetExecutive {
             return Ok(None);
         }
 
+        // (solidcraft#42828) At a corner of a thickened sheet's rim, the edge ends on the side
+        // wall of the face beside it where that wall crosses it.
+        let gap_end = match self.crossed_by_side_beside(
+            kernel,
+            original,
+            b,
+            u,
+            original_vertex,
+            (&curve, at_curve_start),
+            [vertex_point, gap_end],
+            tol,
+        )? {
+            Some(at) => {
+                let mut keep = if at_curve_start {
+                    Extent1d::from_min_max(at, ivl.max())
+                } else {
+                    Extent1d::from_min_max(ivl.min(), at)
+                };
+                curve.trim(kernel, &mut keep, TrimMode::Notify)?;
+                let kept = curve.natural_interval();
+                curve.evaluate_point(if at_curve_start {
+                    kept.min()
+                } else {
+                    kept.max()
+                })?
+            }
+            None => gap_end,
+        };
+
         // The straight segment must lie on the face's surface (as extended for the offset:
         // the face's own surface ends at its old boundary). Its far end is no farther past
         // the face than its length.
@@ -1272,7 +1301,7 @@ impl OffsetExecutive {
             .offset_extension_margin(f)
             .max(vertex_point.distance(gap_end));
         let ext = self
-            .get_create_extended_surface(kernel, key, &surface, margin)?
+            .extended_offset_face(kernel, key, f, &surface, margin)?
             .clone();
         let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
         let chord = BSplineCurve::create_line_segment(3, vertex_point, gap_end)?;
@@ -1290,15 +1319,9 @@ impl OffsetExecutive {
         // where there is one. Both faces take the chord within the same tolerance, so that they
         // close the gap alike.
         //
-        // A local operation must ask on its first try: a plane always holds the chord, but
-        // its curved neighbour may hold only the section. Choosing the chord here and the
-        // section on the neighbour leaves two different boundary edges. Shells retain their
-        // usual first try and ask for the shared section under the touching-wall rules.
-        let section = if pinched
-            || (straight
-                && self.operation() != OffsetOperation::LocalOperation
-                && !kernel.touching_wall_rules())
-        {
+        // Only by the rules of a shell's second try: without them the chord on this face is
+        // taken.
+        let section = if pinched || (straight && !kernel.touching_wall_rules()) {
             // (a face's outline touches itself at a pinched vertex: no section is sought there)
             None
         } else {
@@ -1742,7 +1765,7 @@ impl OffsetExecutive {
             let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
             let margin = self.offset_extension_margin(g).max(from.distance(to));
             let g_ext = self
-                .get_create_extended_surface(kernel, key, &surface, margin)?
+                .extended_offset_face(kernel, key, g, &surface, margin)?
                 .clone();
             let g_dom = g_ext.natural_uv_domain_with_nurb(kernel)?;
             let on_g = |p: Point3| -> Result<bool> {
@@ -1927,7 +1950,7 @@ impl OffsetExecutive {
         let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
         let margin = self.offset_extension_margin(g).max(from.distance(to));
         let plane_ext = self
-            .get_create_extended_surface(kernel, key, surface, margin)?
+            .extended_offset_face(kernel, key, g, surface, margin)?
             .clone();
         self.section_by_plane(kernel, original, f, ext, &plane_ext, &off, ends, tol)
     }
@@ -2048,6 +2071,120 @@ impl OffsetExecutive {
             Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
             Ok(Held::None | Held::Two) | Err(_) => Ok(None),
         }
+    }
+
+    /// Not in the fork (solidcraft#42828): where the side wall of the face beside it crosses the
+    /// offset of a thickened sheet's rim edge, as the parameter on that offset's `curve`. `u` is
+    /// its edge use, whose end (at the curve's start or not) lies at the second of `ends`, off
+    /// the vertex at the first.
+    ///
+    /// At a corner of the rim where two faces meet along a crease, one face runs on past the
+    /// crease's end and the other stops there. On the side the two faces' offsets lean into each
+    /// other, the material of the one that stops covers a part of the other's side wall: where
+    /// its own side leans over the rim that runs on, all of it up to a line from the corner. The
+    /// rim's offset starts straight above the corner, in that material; begun on the line
+    /// instead, the two sides meet along it, and the triangle [`Self::cap_vertex_gaps`] closes
+    /// the corner with lies in the side of the face that stops, as it does where that side stands
+    /// square to the rim.
+    ///
+    /// Only for a flat face beside it with a straight rim edge, whose side wall is a plane, and a
+    /// straight `curve`. `None` where the corner is no such corner, the offsets lean apart, or
+    /// the plane does not cross the curve between its ends.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the evaluations and the closest point solve.
+    #[allow(clippy::too_many_arguments)]
+    fn crossed_by_side_beside(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        b: &Brep,
+        u: EdgeuseId,
+        original_vertex: Option<VertexId>,
+        (curve, at_curve_start): (&BSplineCurve, bool),
+        [vertex_point, gap_end]: [Point3; 2],
+        tol: f64,
+    ) -> Result<Option<f64>> {
+        let Some(v) = original_vertex.filter(|_| self.create_offset_solid()) else {
+            return Ok(None);
+        };
+        let edges = crate::topology::vertex::edges(original, v, None)?;
+        let (Some(corner), Some(own)) = (
+            rim_corner(original, v)?,
+            self.original_edge(original, b, u)?,
+        ) else {
+            return Ok(None);
+        };
+        // the two lamina edges and one crease between them
+        if edges.len() != 3 || !edges.contains(&own) || !eu::edge_is_lamina(original, own)? {
+            return Ok(None);
+        }
+        let (mut beside, mut crease) = (None, None);
+        for e in edges {
+            if e != own && eu::edge_is_lamina(original, e)? {
+                beside = Some(e);
+            } else if e != own {
+                crease = Some(e);
+            }
+        }
+        let (Some(beside), Some(crease)) = (beside, crease) else {
+            return Ok(None);
+        };
+        // The edge runs on straight past the crease's end: a step. Two rims that meet at one height
+        // end each other where they cross, a hair off this line at a gentle bend.
+        let (Some(on), Some(back)) = (
+            edge_turn::leaving(kernel, original, own, v)?,
+            edge_turn::leaving(kernel, original, crease, v)?,
+        ) else {
+            return Ok(None);
+        };
+        let (aside, reach) = (on.cross(back), corner.distance(gap_end));
+        if on.dot(back) >= 0.0 || aside.dot(aside) * reach * reach > tol * tol {
+            return Ok(None);
+        }
+        let [face] = edge::faces(original, beside, None)?[..] else {
+            return Ok(None);
+        };
+        let Some(SurfaceKind::Plane(plane)) =
+            original.face(face)?.surface.as_ref().map(Surface::kind)
+        else {
+            return Ok(None);
+        };
+        let straight = |c: &BSplineCurve| Ok::<_, SolidError>(c.is_line(5, tol)?.is_some());
+        let Some(rim) = edge::create_trimmed_nurbs_curve(kernel, original, beside)? else {
+            return Ok(None);
+        };
+        let CurveKind::BSpline(rim) = rim.kind() else {
+            return Ok(None);
+        };
+        if !straight(rim)? || !straight(curve)? {
+            return Ok(None);
+        }
+        let Some(along) = edge_turn::leaving(kernel, original, beside, v)? else {
+            return Ok(None);
+        };
+        // (the offsets lean apart: the material beside the corner is on the other side)
+        let leans_in = (gap_end - corner).dot(along) > tol;
+        let (_, normal, _) = plane.is_planar();
+        let Ok(across) = normal.cross(along).unitize() else {
+            return Ok(None);
+        };
+        let off = |p: Point3| (p - corner).dot(across);
+        if !leans_in || off(vertex_point).abs() > tol {
+            return Ok(None);
+        }
+        let ivl = curve.natural_interval();
+        let far = curve.evaluate_point(if at_curve_start { ivl.max() } else { ivl.min() })?;
+        let (near_off, far_off) = (off(gap_end), off(far));
+        let crosses = near_off.abs() > tol && far_off.abs() > tol && near_off * far_off < 0.0;
+        if !crosses {
+            return Ok(None);
+        }
+        let at = gap_end + (far - gap_end) * (near_off / (near_off - far_off));
+        Ok(closest_on(kernel, curve, &ivl, at, tol)?
+            .filter(|(_, away)| *away <= tol)
+            .map(|(at, _)| at))
     }
 
     /// `CloseLoopGap`'s closed edge (fork ccbf77a): when the edge's other vertex is at
@@ -2630,6 +2767,36 @@ fn three_planes(planes: [(Point3, Vec3); 3]) -> Option<Point3> {
     Some(sum * (1.0 / det))
 }
 
+/// [`three_planes`] where the planes as they are stored fix the point within `tol`; `None` where
+/// they do not, as where two of them are one plane but for the rounding of their coordinates.
+///
+/// The point is `Σ (n_j × n_k) (n_i · p_i) / det`. A stored plane lies across its normal only
+/// to the rounding of the coordinates the normal reads, `u |n_i|·|p_i|` (componentwise) for
+/// its point and again for its normal, and `n_i · p_i` is rounded by `γ_3` of that (Higham's
+/// dot-product bound, `docs/definitions-and-certificates.md` §4.4). So the sum is known to a
+/// few `u S`, `S = Σ |n_i|·|p_i|`. `det` is rounded too, by a few `u` for unit normals, which
+/// moves the point `x` by that share of itself however near the origin the planes are stored:
+/// a few `u R`, `R = |x| + |y| + |z|`. Both are divided by `det`. 64 roundings of `S + R` are
+/// allowed for, as the plane check of a flat patch allows them (`PlanarTensor::of`): the point
+/// is taken where `64 ε (S + R) ≤ tol |det|`.
+///
+/// `three_planes` alone asks `|det| ≥ 1e-12`, whatever the coordinates. Two pieces of one flat
+/// face 12 m from the origin have normals 1e-12 to 6e-12 apart, the rounding of coordinates
+/// near 8000 over an extent of a few mm, and with a face across them `det` is that small:
+/// their point is known to about `ε (S + R) / det`, a millimetre and more.
+fn three_planes_within(planes: [(Point3, Vec3); 3], tol: f64) -> Option<Point3> {
+    let [(_, n1), (_, n2), (_, n3)] = planes;
+    let det = n1.dot(n2.cross(n3));
+    let read = |(p, n): (Point3, Vec3)| {
+        n.x.abs() * p.x.abs() + n.y.abs() * p.y.abs() + n.z.abs() * p.z.abs()
+    };
+    let scale: f64 = planes.into_iter().map(read).sum();
+    let point = three_planes(planes)?;
+    let reach = point.x.abs() + point.y.abs() + point.z.abs();
+    // (a value that is not a number fixes no point)
+    (64.0 * f64::EPSILON * (scale + reach) <= tol * det.abs()).then_some(point)
+}
+
 /// An edge at a corner of four faces, as [`corner_edges`] reads it.
 struct CornerEdge {
     /// Its two faces, as places in the corner's list of faces.
@@ -2748,7 +2915,8 @@ struct CornerSplit {
 
 /// The split of the original's vertex `v0` (see
 /// [`OffsetExecutive::split_corner_vertices`]), `None` where `v0` is no convex corner
-/// of four plane faces or its four offset planes still meet in one point (to `tol`).
+/// of four plane faces, its four offset planes still meet in one point (to `tol`), or they do
+/// not fix the two points of a split within `tol`.
 fn corner_split(
     original: &Brep,
     b: &Brep,
@@ -2841,8 +3009,12 @@ fn corner_split(
         if pairs.iter().any(|p| p.contains(&fa) && p.contains(&fc)) {
             continue;
         }
-        let (Some(t_b), Some(t_d)) = (three_planes([pa, pb, pc]), three_planes([pc, pd, pa]))
-        else {
+        // (each point where its three planes fix it within `tol`: two of a corner's faces can be
+        // pieces of one flat face, whose planes meet a third in no point that is known)
+        let (Some(t_b), Some(t_d)) = (
+            three_planes_within([pa, pb, pc], tol),
+            three_planes_within([pc, pd, pa], tol),
+        ) else {
             continue;
         };
         if inside(t_b, pd) && inside(t_d, pb) {
@@ -4843,7 +5015,7 @@ impl OffsetExecutive {
             let key = (notifications.result_key_of)(EntityRef::Face(sheet)).key.0;
             let margin = max2(self.offset_extension_margin(sheet), 2.0);
             let ext = self
-                .get_create_extended_surface(kernel, key, &srf, margin)?
+                .extended_offset_face(kernel, key, sheet, &srf, margin)?
                 .clone();
             let dom = ext.natural_uv_domain_with_nurb(kernel)?;
             if corner.is_none() {
@@ -5103,10 +5275,10 @@ impl OffsetExecutive {
             end_pt.distance(target) + 1.0,
         );
         let ext1 = self
-            .get_create_extended_surface(kernel, k1, &s1, margin)?
+            .extended_offset_face(kernel, k1, sf1, &s1, margin)?
             .clone();
         let ext2 = self
-            .get_create_extended_surface(kernel, k2, &s2, margin)?
+            .extended_offset_face(kernel, k2, sf2, &s2, margin)?
             .clone();
         let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
             kernel,
@@ -6131,5 +6303,63 @@ mod tests {
         }
         let two = [Some(true), Some(false), Some(true), Some(false)];
         assert_eq!(side_of_other(&edges, &two, 0), None);
+    }
+    /// The plane z = 3, the plane through (c, 2, 3) leaning `lean` from it about x, and the
+    /// plane x = c meet in (c, 2, 3), with `|det|` = `lean`: (0, 0, 1) · ((0, lean, 1) ×
+    /// (1, 0, 0)) = (0, 0, 1) · (0, 1, -lean) = -lean. `S` is 3 + (2 lean + 3) + c and `R` is
+    /// c + 5.
+    ///
+    /// 12 m out, c = 12000, 64 ε (S + R) = 64 × 2.22e-16 × 24011 = 3.4e-10, so within 1e-4 the
+    /// point is fixed down to a lean of 3.4e-6: at 1e-5 it is taken, known to ε (S + R) / det
+    /// = 5.3e-7, and at 1e-6 and at 2e-12, what rounding leaves between two pieces of one
+    /// plane there, it is not, though `three_planes` gives one for both. At c = 1, 64 ε (S + R)
+    /// = 64 × 2.22e-16 × 13 = 1.8e-13, and a lean of 1e-8 is taken where 2e-12 is still not.
+    /// Planes square to each other are taken at any of these.
+    ///
+    /// The planes y = 0 and z = 0 are stored at the origin, and a third through (100, 0, 0)
+    /// lies 1e-10 beside their line, its normal (1e-10, 1, 0): `|det|` = 1e-10 and `S` =
+    /// 1e-10 × 100 = 1e-8, so by `S` alone the point (100, 0, 0) would be taken within 8e-5
+    /// (1.4e-22 against 8e-15). But a rounding of 1e-16 in that normal is 1e-6 of `det` and
+    /// moves the point by 1e-4. With `R` = 100, 64 ε (S + R) = 1.4e-12 and it is not taken.
+    #[test]
+    fn three_planes_fix_a_point_only_where_their_rounding_leaves_it_within_the_tolerance() {
+        let planes = |c: f64, lean: f64| {
+            let at = Point3::new(c, 2.0, 3.0);
+            [
+                (at, Vec3::new(0.0, 0.0, 1.0)),
+                (at, Vec3::new(0.0, lean, 1.0)),
+                (at, Vec3::new(1.0, 0.0, 0.0)),
+            ]
+        };
+        for (c, taken, left) in [(12000.0, 1e-5, 1e-6), (1.0, 1e-8, 2e-12)] {
+            let at = Point3::new(c, 2.0, 3.0);
+            let found = three_planes_within(planes(c, taken), 1e-4).unwrap();
+            assert!(found.distance(at) < 1e-6, "{c}: {found:?}");
+            for lean in [left, 2e-12] {
+                assert!(three_planes(planes(c, lean)).is_some(), "{c} {lean}");
+                assert!(
+                    three_planes_within(planes(c, lean), 1e-4).is_none(),
+                    "{c} {lean}"
+                );
+            }
+            let square = [
+                (at, Vec3::new(0.0, 0.0, 1.0)),
+                (at, Vec3::new(0.0, 1.0, 0.0)),
+                (at, Vec3::new(1.0, 0.0, 0.0)),
+            ];
+            assert_eq!(three_planes_within(square, 1e-4), three_planes(square));
+            assert!(three_planes(square).unwrap().distance(at) < 1e-12);
+        }
+        let far = [
+            (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+            (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+            (Point3::new(100.0, 0.0, 0.0), Vec3::new(1e-10, 1.0, 0.0)),
+        ];
+        assert!(three_planes(far).is_some());
+        assert!(three_planes_within(far, 8e-5).is_none());
+        // a plane that is not a number fixes no point
+        let mut broken = planes(1.0, 1.0);
+        broken[1].1 = Vec3::new(f64::NAN, 0.0, 1.0);
+        assert!(three_planes_within(broken, 1e-4).is_none());
     }
 }
