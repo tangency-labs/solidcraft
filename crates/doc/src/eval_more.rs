@@ -1799,10 +1799,18 @@ fn in_a_corner(sk: &crate::SurfaceSheet, p: Vec3) -> Option<DocError> {
 /// exact curve, then at the point the name found: a pick at an end of the edge (a corner of the
 /// panel) is as near the edge beside it, and read there it could take that one, whatever the name
 /// said. The middle is read only where the body's edge of that index passes through the point the
-/// name found (the mesh's edges are the B-rep's, in its order).
+/// name found (the mesh's edges are the B-rep's, in its order), and only when it lies between the
+/// ends of the free edge there: at an end (the named edge spans both halves of a doubled sheet,
+/// and the middle is their seam) the picked point picks the half.
 fn named_free_edge(st: &ModelState, sk: &crate::SurfaceSheet, name: &str, near: Vec3) -> Option<crate::sheet_surface_features::FreeEdge> {
     let (mid, at) = named_edge_at(st, sk, name, near)?;
-    mid.and_then(|mid| sk.free_edge_at(mid).ok().flatten()).or_else(|| sk.free_edge_at(at).ok().flatten())
+    if let Some(mid) = mid
+        && let Ok(Some(edge)) = sk.free_edge_at(mid)
+        && !sk.free_edge_end_at(&edge, mid)
+    {
+        return Some(edge);
+    }
+    sk.free_edge_at(at).ok().flatten()
 }
 
 /// Where the model's edge name `name` finds the edge of sheet `sk`'s body nearest `near` (see
@@ -3459,6 +3467,22 @@ pub(super) fn sheet_eval(
                     Err(why) => return Err(why),
                 };
                 picks.push((edge, runs));
+            }
+            // A named edge of the joined body can span both halves of a doubled sheet, while the
+            // sheet's free edges are each half's own: bending there bends only the half picked.
+            for (k, (edge, _)) in picks.iter().enumerate() {
+                let Some(name) = f.edge_names.get(k).filter(|n| !n.is_empty()) else { continue };
+                let Some((Some(mid), _)) = named_edge_at(st, &before, name, edges[k].point.0) else { continue };
+                if before.free_edge_end_at(edge, mid) {
+                    let at = edges[k].point.0;
+                    append_warning(
+                        warning,
+                        format!(
+                            "the edge at ({:.3}, {:.3}, {:.3}) is shared with the mirrored half: this flange bends only the half it was picked on",
+                            at.x, at.y, at.z
+                        ),
+                    );
+                }
             }
             // The corner relief these flanges ask for in place of the rule's, at the corners
             // their bends make.

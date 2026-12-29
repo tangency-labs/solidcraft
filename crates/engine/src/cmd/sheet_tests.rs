@@ -12658,6 +12658,43 @@ fn a_mirror_combined_into_a_sheet_holds_both_halves_in_its_flat_pattern() {
     }
 }
 
+/// A flange added after a combined mirror bends on the half picked, on the long edge of the
+/// joined body, not on the seam between the halves: the doubled sheet's free edges leave out the
+/// seam, and a name for a merged edge reads the half the pick lies on. 100 x 60 x 2 mm, mirrored
+/// across YZ, then a 12 mm flange on the y = 0 edge: 200 x 68.52 mm blank, one 100 mm bend, and
+/// the same from a converted plate.
+#[test]
+fn a_flange_after_a_combined_mirror_bends_the_picked_half_not_the_seam() {
+    for converted in [false, true] {
+        for pick_x in [50.0, -50.0] {
+            let mut s = Session::default();
+            run(&mut s, "sheet.manage_rules", json!({"name": "Two", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.44", "active": true}));
+            if converted {
+                run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+                run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, 2]}));
+            } else {
+                base(&mut s, 100.0, 60.0);
+            }
+            let body = s.model.state().surface_sheets[0].body.clone();
+            let out = run(&mut s, "solid.mirror", json!({"bodies": [body], "plane": "YZ", "combine": true}));
+            assert!(out["warning"].as_str().is_none_or(str::is_empty), "converted={converted}, x={pick_x}: {out}");
+            let out = run(&mut s, "sheet.flange", json!({"edges": [[pick_x, 0, 2]], "height": 12}));
+            let warning = out["warning"].as_str().unwrap_or_default();
+            assert!(warning.contains("shared with the mirrored half"), "converted={converted}, x={pick_x}: {out}");
+            let v = volume(&mut s);
+            assert!((v - 25742.478).abs() < 0.01, "converted={converted}, x={pick_x}: volume {v}");
+            let blank = flat(&mut s);
+            let w = blank["flat_size_mm"][0].as_f64().unwrap_or(f64::NAN);
+            let h = blank["flat_size_mm"][1].as_f64().unwrap_or(f64::NAN);
+            assert!((w - 200.0).abs() < 1e-6 && (h - 68.5239).abs() < 1e-3, "converted={converted}, x={pick_x}: {blank}");
+            let bends = bends_of(&blank);
+            assert_eq!(bends.len(), 1, "converted={converted}, x={pick_x}: {blank}");
+            assert!((bends[0].0 - 100.0).abs() < 1e-6, "converted={converted}, x={pick_x}: {blank}");
+            assert!(flat_exports(&mut s).into_iter().all(|r| r.is_ok()), "converted={converted}, x={pick_x}");
+        }
+    }
+}
+
 /// The design #32967 reports: a 120.457 x 58.526 base flange with a 10 mm edge flange on two of
 /// its edges (as the issue's own design has them), mirrored with combine across the plane through
 /// its own edge, square to the flat. One body, and the blank is the half's width with twice its

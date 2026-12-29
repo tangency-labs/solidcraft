@@ -328,6 +328,25 @@ fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
     Ok((e.a, e.b, d))
 }
 
+/// Whether the segment `a`–`b` lies along the segment `c`–`d` for a positive length (not only at
+/// an end): the seam where the two halves of a doubled sheet meet.
+fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
+    let len = a.dist(b);
+    if len <= tol {
+        return false;
+    }
+    let dir = (b - a) * (1.0 / len);
+    let off = |q: Vec3| {
+        let w = q - a;
+        (w - dir * w.dot(dir)).len()
+    };
+    if off(c) > tol || off(d) > tol {
+        return false;
+    }
+    let (t0, t1) = ((c - a).dot(dir), (d - a).dot(dir));
+    t0.max(t1).min(len) - t0.min(t1).max(0.0) > tol
+}
+
 /// How far (mm) an edge's end may lie from a corner of its panel's outline or holes and still be
 /// that corner: the same point, to the chart's rounding.
 const AT_CORNER: f64 = 1e-9;
@@ -900,6 +919,20 @@ impl SurfaceSheet {
         }
     }
 
+    /// Whether the point `p` (the body's coordinates) lies at an end of the free edge `edge`, not
+    /// between its ends.
+    pub fn free_edge_end_at(&self, edge: &FreeEdge, p: Vec3) -> bool {
+        let Ok(dev) = self.develop() else { return false };
+        let Ok(folded) = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places) else { return false };
+        let Some(place) = folded.places.get(edge.panel).copied().flatten() else { return false };
+        let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
+        let size = self.sheet.panels.iter().map(|x| crate::sheet_surface_cuts::loop_box(&x.region.outer).size().len()).fold(1.0, f64::max);
+        let tol = size * 1e-7;
+        let a = place.point(Vec3::new(edge.a.x, edge.a.y, z));
+        let b = place.point(Vec3::new(edge.b.x, edge.b.y, z));
+        p.dist(a) <= tol || p.dist(b) <= tol
+    }
+
     /// How far off the point `p` the edge lies that a feature on an edge of the sheet reads there
     /// (see [`SurfaceSheet::free_edge_at`]): a free one, one a cut left inside a panel (see
     /// [`SurfaceSheet::take_cuts_into_panel_at`]), or a bend's, which the feature refuses. `None`
@@ -919,6 +952,30 @@ impl SurfaceSheet {
         let folded = crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places)?;
         let t = self.sheet.thickness;
         let reach = t * 2.0 + 1e-3;
+        let size = self.sheet.panels.iter().map(|x| crate::sheet_surface_cuts::loop_box(&x.region.outer).size().len()).fold(1.0, f64::max);
+        let tol = size * 1e-7;
+        // The planar panels' straight outline edges, in the folded sheet: a seam where a doubled
+        // sheet's two halves meet belongs to both, and is no free edge of either.
+        let outlines: Vec<(usize, Vec3, Vec3)> = self
+            .sheet
+            .panels
+            .iter()
+            .zip(&folded.places)
+            .enumerate()
+            .flat_map(|(j, (panel, place))| {
+                let (Surface::Plane, Some(place)) = (&panel.surface, place) else { return Vec::new() };
+                let at = |q: Vec2| place.point(Vec3::new(q.x, q.y, 0.0));
+                std::iter::once(&panel.region.outer)
+                    .chain(&panel.region.holes)
+                    .flat_map(|l| &l.segs)
+                    .filter_map(|s| match *s {
+                        Seg2::Line { a, b } => Some((j, a, b)),
+                        _ => None,
+                    })
+                    .map(|(j, a, b)| (j, at(a), at(b)))
+                    .collect()
+            })
+            .collect();
         let mut best: Option<(f64, FreeEdge)> = None;
         let mut bent = f64::INFINITY;
         for (i, (panel, place)) in self.sheet.panels.iter().zip(&folded.places).enumerate() {
@@ -954,6 +1011,12 @@ impl SurfaceSheet {
                 }
                 if own && self.in_lap_band(i, a, b) {
                     continue;
+                }
+                if own {
+                    let (p0, p1) = (place.point(Vec3::new(a.x, a.y, 0.0)), place.point(Vec3::new(b.x, b.y, 0.0)));
+                    if outlines.iter().any(|&(j, c, d)| j != i && segments_share_span(p0, p1, c, d, tol)) {
+                        continue;
+                    }
                 }
                 if dist <= reach && best.as_ref().is_none_or(|(x, _)| dist < *x) {
                     best = Some((dist, FreeEdge { panel: i, a, b, far_face: q.z > t / 2.0 }));
