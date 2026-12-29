@@ -1111,7 +1111,9 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// face, and two bodies' walls can run a hair apart. Then it is tried without the crossings of two
 /// faces that run beside an edge both bodies share, where there were some
 /// ([`ContactReadings::without_lines_beside`], tangency-labs/solidcraft#41733).
-/// In a later try of the operation ([`trying_again`]) neither of the two is tried again.
+/// Before both, it is tried with the sections of turned spline walls traced where one was taken as
+/// the wall's own curve ([`ContactReadings::tracing_turned_walls`], tangency-labs/solidcraft#41915).
+/// In a later try of the operation ([`trying_again`]) none of the three is tried again.
 ///
 /// An answer that still does not stand is tried with a flat face and a cylinder's face apart where
 /// they were taken as coincident and only stay together along a strip
@@ -1130,8 +1132,8 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so or two
-/// faces touched so.
+/// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
+/// touched so or a wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1157,6 +1159,7 @@ pub fn settling_splits_held<T>(
     let in_part = Cell::new(false);
     let past = Cell::new(false);
     let strip = Cell::new(false);
+    let own_curve = Cell::new(false);
     let first = settling_contacts_held(
         || {
             let answer = attempt();
@@ -1168,6 +1171,7 @@ pub fn settling_splits_held<T>(
                 in_part.set(in_part.get() || readings.along_in_part());
                 past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
+                own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
             answer
         },
@@ -1175,13 +1179,16 @@ pub fn settling_splits_held<T>(
         &refuted,
         &shown,
     );
-    if !split.get()
-        && !left_edge.get()
-        && !line_beside.get()
-        && !in_part.get()
-        && !past.get()
-        && !strip.get()
-    {
+    let doubts = [
+        &split,
+        &left_edge,
+        &line_beside,
+        &in_part,
+        &past,
+        &strip,
+        &own_curve,
+    ];
+    if !doubts.into_iter().any(Cell::get) {
         return first;
     }
     // (asked of the answer given, which is not always the last one made)
@@ -1212,9 +1219,10 @@ pub fn settling_splits_held<T>(
     // (nor inside the second try of [`settling_grazes`]: one second try starts no other)
     let last = [
         (
-            left_edge.get(),
-            ContactReadings::on_loose_edges as fn(&ContactReadings) -> ContactReadings,
+            own_curve.get(),
+            ContactReadings::tracing_turned_walls as fn(&ContactReadings) -> ContactReadings,
         ),
+        (left_edge.get(), ContactReadings::on_loose_edges),
         (line_beside.get(), ContactReadings::without_lines_beside),
     ];
     for (noted, readings) in last {

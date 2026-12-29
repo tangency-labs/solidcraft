@@ -15,6 +15,9 @@ mod placement_reuse;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
 
+pub(crate) use placed_mesh::MeshCell;
+use placed_mesh::MeshRead;
+pub use placed_mesh::MissingReference;
 use solidcraft_feature_mesh_fit::ops::mesh::ConvertedMesh;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -134,7 +137,7 @@ pub struct ModelBody {
     /// the view goes over every body, and a placed copy's box moves every point of its part's
     /// mesh. Shared by the copies of this body that keep its placement.
     bounds: Arc<OnceLock<solidcraft_geom::Aabb3>>,
-    mesh: Arc<OnceLock<Arc<Mesh>>>,
+    mesh: Arc<MeshCell>,
     /// Joint face measurements use their own tolerance, independent of display quality.
     /// Shared by snapshots of this geometry; the body identity guards direct replacement.
     joint_faces: Arc<OnceLock<JointFaces>>,
@@ -631,7 +634,7 @@ impl ModelBody {
             body,
             feature,
             frame_member_line: None,
-            mesh: Arc::new(OnceLock::new()),
+            mesh: Arc::new(MeshCell::default()),
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
             joint_mesh_centres: Arc::new(OnceLock::new()),
@@ -986,24 +989,37 @@ impl ModelBody {
     /// This body with `mesh` as its reference mesh, to show what does not depend on it.
     #[cfg(test)]
     pub(crate) fn with_reference_mesh_for_test(mut self, mesh: Mesh) -> Self {
-        self.mesh = Arc::new(OnceLock::from(Arc::new(mesh)));
+        self.mesh = Arc::default();
+        let _ = self.mesh.ready.set(Arc::new(mesh));
         self
     }
 
     /// Display mesh, computed once: chord tolerance 1/1000 of the body size, and no facet of a
     /// curved face or edge turning more than [`kernel::DISPLAY_ANGLE`], so that a bend or a
     /// hole that is small beside the body is still drawn round.
+    /// Best-effort readers get no triangles on failure. The error stays on the definition
+    /// for the viewport, and readers that need the body must use [`Self::try_mesh`].
     pub fn mesh(&self) -> Arc<Mesh> {
+        self.read_mesh(MeshRead::Display).unwrap_or_else(|_| placed_mesh::empty_mesh())
+    }
+
+    /// The reference mesh or the kernel's diagnostic. A failed attempt can be retried.
+    pub fn try_mesh(&self) -> kernel::Result<Arc<Mesh>> {
+        self.read_mesh(MeshRead::Retry)
+    }
+
+    fn read_mesh(&self, read: MeshRead) -> kernel::Result<Arc<Mesh>> {
         // From the reference mesher, not the display plan: the model reads this mesh (holes
         // finding their surface, picks naming their face, sketch planes), and a different
         // triangulation moved those and changed what designs build. A GPU viewport draws the
         // plan ([`ModelBody::display_plan`]).
         if let Some(mesh) = self.mesh.get() {
-            return mesh.clone();
+            return Ok(mesh.clone());
         }
+        let (source, _) = self.read_mesh_in_place(read)?;
         match self.mesh_placement.as_deref() {
-            Some(placed) => self.mesh.get_or_init(|| placed.mesh()).clone(),
-            None => placed_mesh::reference_mesh(&self.body, &self.mesh, &self.plan, self.display_tol()),
+            Some(placed) => Ok(self.mesh.ready.get_or_init(|| Arc::new(placed.moved(&source))).clone()),
+            None => Ok(source),
         }
     }
 
@@ -1193,8 +1209,7 @@ impl ModelBody {
                     // found in the kernel's recent meshes, to the bit. The plan here is
                     // `mesh_plan_shared` of the same body at (q.chord(size), q.angle()). When
                     // both tolerances have the same bits (Normal, for a finite size), both
-                    // meshes are the same function of the same inputs. An empty reference (the
-                    // default a failed `Body::mesh` leaves) is not taken. The reference is only
+                    // meshes are the same function of the same inputs. The reference is only
                     // taken when made: making it here would plan the body a second time.
                     let reference_tolerance = solidcraft_kernel::MeshTolerance { chord: self.display_tol(), angle: Some(kernel::DISPLAY_ANGLE) };
                     let plan_tolerance = solidcraft_kernel::MeshTolerance { chord: q.chord(self.body.size()), angle: Some(q.angle()) };
@@ -1224,7 +1239,7 @@ impl ModelBody {
 
     /// Weak reference to this body's display mesh cell, for O(1) cache identity checks without
     /// triggering tessellation or retaining computed meshes.
-    pub(crate) fn mesh_cell(&self) -> std::sync::Weak<OnceLock<Arc<Mesh>>> {
+    pub(crate) fn mesh_cell(&self) -> std::sync::Weak<MeshCell> {
         Arc::downgrade(&self.mesh)
     }
 
@@ -1300,9 +1315,19 @@ impl ModelBody {
     /// `mesh()`, so a viewport can draw every placement of a part from one copy of its
     /// triangles, without making the moved copies.
     pub fn mesh_in_place(&self) -> (Arc<Mesh>, crate::Mat) {
+        self.read_mesh_in_place(MeshRead::Display)
+            .unwrap_or_else(|_| (placed_mesh::empty_mesh(), self.mesh_placement.as_deref().map_or(crate::IDENTITY, |p| *p.transform())))
+    }
+
+    /// Fallible [`Self::mesh_in_place`], without caching a moved copy.
+    pub fn try_mesh_in_place(&self) -> kernel::Result<(Arc<Mesh>, crate::Mat)> {
+        self.read_mesh_in_place(MeshRead::Retry)
+    }
+
+    fn read_mesh_in_place(&self, read: MeshRead) -> kernel::Result<(Arc<Mesh>, crate::Mat)> {
         match self.mesh_placement.as_deref() {
-            Some(placed) => placed.source_mesh(),
-            None => (self.mesh(), crate::IDENTITY),
+            Some(placed) => placed.source_mesh(read),
+            None => Ok((placed_mesh::reference_mesh(&self.body, &self.mesh, &self.plan, read, || self.display_tol())?, crate::IDENTITY)),
         }
     }
 
@@ -1310,11 +1335,17 @@ impl ModelBody {
     /// points, moved. Worked out once (the background mesher works it out ahead, so framing a
     /// large design reads it).
     pub fn mesh_bounds(&self) -> solidcraft_geom::Aabb3 {
+        if let Some(bounds) = self.bounds.get() {
+            return *bounds;
+        }
+        let (mesh, m) = match self.cached_mesh() {
+            Some(mesh) => (mesh, crate::IDENTITY),
+            None => match self.read_mesh_in_place(MeshRead::Display) {
+                Ok(placed) => placed,
+                Err(_) => return self.outline_bounds(),
+            },
+        };
         *self.bounds.get_or_init(|| {
-            if let Some(mesh) = self.cached_mesh() {
-                return mesh.bounds();
-            }
-            let (mesh, m) = self.mesh_in_place();
             if crate::is_identity(&m) {
                 return mesh.bounds();
             }
@@ -1633,17 +1664,17 @@ fn fillet_as_fitted(
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each(body, edges, r, turn, kernel::named_fit(&why))? {
+            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::named_fit(&why))? {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
-                Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
+                Some((used, b, gone)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 None => Err(kernel::KernelError::TooLarge(why)),
             }
         }
         // A round can fail for its size without being refused as too large (it would swallow a boss
         // beside it, say), and a smaller one builds. Where none does, it keeps its own failure.
         Err(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each(body, edges, r, turn, None) {
-                Ok(Some((used, b))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
+            match kernel::fillet_max_each_removing(body, edges, r, turn, None) {
+                Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stopped),
                 Ok(None) | Err(_) => Err(e),
             }
@@ -1965,6 +1996,78 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
     Some(format!("the radius tapers to the room on {n} of {} edges, down to {} mm", tapers.len(), show_mm(low)))
 }
 
+/// A round of `edges` with the radius `law` from the end nearest `start`: one blend at a time
+/// ([`law_in_turns`]), or where one of those fails, all of them in one blend
+/// ([`law_in_one_blend`]). A blend that ends on another pick's edge, a rim's at the notch cut
+/// through it, can fail at the corner where a blend of both joins the two rounds, as a constant
+/// fillet does. One blend is tried too where one at a time built, but left the rest of a pick's
+/// chain sharp with a warning, and is taken where it builds: it leaves nothing out. When neither
+/// builds, the failure is the first one's, with its own code. Work that was stopped
+/// ([`surface::stopped`]) and a kernel panic, in either, are passed on as they are.
+fn law_by_law(
+    input: Traced,
+    edges: &[Vec3],
+    start: Vec3,
+    law: &kernel::RadiusSpline,
+    tangent_chain: bool,
+    warning: &mut Option<String>,
+) -> Result<(kernel::Body, Traced)> {
+    let mut noted = warning.clone();
+    let in_turns = law_in_turns(input.clone(), edges, start, law, tangent_chain, &mut noted);
+    let passed_on = |e: &DocError| surface::stopped(e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_)));
+    let whole = match &in_turns {
+        Ok(_) => noted == *warning,
+        Err(e) => passed_on(e),
+    };
+    if whole || edges.len() < 2 {
+        *warning = noted;
+        return in_turns;
+    }
+    // The code of the failure that stands, before the blend tried below fails with its own.
+    let code = match &in_turns {
+        Err(DocError::Kernel(e)) => kernel::failure::code_for(e),
+        _ => None,
+    };
+    match law_in_one_blend(&input.body, edges, start, law, tangent_chain) {
+        Ok(Some(made)) => return Ok((made, input)),
+        Err(e) if passed_on(&e) => return Err(e),
+        Ok(None) | Err(_) => {}
+    }
+    if code.is_none() {
+        kernel::failure::clear();
+    }
+    *warning = noted;
+    match in_turns {
+        Err(DocError::Kernel(e)) => Err(DocError::Kernel(kernel::failure::with_code(e, code))),
+        in_turns => in_turns,
+    }
+}
+
+/// A round of `edges` in one blend, each picked edge taking the whole radius `law` along it as
+/// [`law_in_turns`] gives it: along its open tangent chain with `tangent_chain`, otherwise along
+/// the picked edge. `None` where the picks are all of one chain.
+fn law_in_one_blend(body: &Body, edges: &[Vec3], start: Vec3, law: &kernel::RadiusSpline, tangent_chain: bool) -> Result<Option<Body>> {
+    let mut chains = Vec::with_capacity(edges.len());
+    let mut taken: Vec<usize> = Vec::new();
+    for p in edges {
+        let picked = kernel::pick_edges(body, &[kernel::EdgePick::Point(*p)])?;
+        if picked.iter().any(|e| taken.contains(e)) {
+            continue;
+        }
+        if tangent_chain && !kernel::tangent_chain_closes(body, *p)? {
+            taken.extend(kernel::tangent_chain_edges(body, &[*p])?);
+            chains.push(kernel::tangent_chain(body, &[*p])?);
+        } else {
+            taken.extend(picked);
+            chains.push(vec![*p]);
+        }
+    }
+    if chains.len() < 2 {
+        return Ok(None);
+    }
+    Ok(Some(kernel::fillet_variable_spline_chains(body, &chains, start, law)?))
+}
+
 /// A round of `edges` with the radius `law` from the end nearest `start`, one blend at a time,
 /// each blend's lineage over the one before: the result and the lineage of what the last blend
 /// started from. With `tangent_chain`, each picked edge's open tangent chain takes the law
@@ -1976,8 +2079,11 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// (SMLib refuses some laws that vary along a chain through a curved edge) falls back to the
 /// picked edge alone, as before chains were followed, with `warning` noting the reason; if that
 /// single-edge fallback also fails (other than an internal error), the chain's own error is
-/// returned rather than a single-edge fallback message.
-fn law_by_law(
+/// returned rather than a single-edge fallback message. In a run without proofs
+/// ([`kernel::rigor::Rigor::Fast`]) the picked edge is not taken alone where only a shorter way
+/// past its ends builds it ([`kernel::no_other_run_ons`]): the chain's error lets the feature run
+/// again certified, which can round the whole chain.
+fn law_in_turns(
     input: Traced,
     edges: &[Vec3],
     start: Vec3,
@@ -2012,7 +2118,12 @@ fn law_by_law(
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
             Some(Err(e)) => {
-                let made = match kernel::fillet_variable_spline(&b.body, p, start, law) {
+                let alone = {
+                    let fast = kernel::rigor::rigor() == kernel::rigor::Rigor::Fast;
+                    let _held = fast.then(kernel::no_other_run_ons);
+                    kernel::fillet_variable_spline(&b.body, p, start, law)
+                };
+                let made = match alone {
                     Ok(made) => made,
                     Err(f @ kernel::KernelError::Internal(_)) => return Err(f.into()),
                     Err(_) => return Err(e.into()),
@@ -17412,7 +17523,7 @@ fn absorb_sheet_cuts(
             }
             _ => true,
         };
-        let (mut sk, built, note) = match absorbed {
+        let (mut sk, built, notes) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) if same => *read,
             crate::sheet_surface_cuts::Absorbed::OnSavedBody => {
                 if let Some(sk) = after.surface_sheets.get_mut(i) {
@@ -17439,7 +17550,7 @@ fn absorb_sheet_cuts(
                 continue;
             }
         };
-        if let Some(note) = note {
+        for note in notes {
             append_warning(warning, note);
         }
         // Read back, the sheet and its holes are the body's again.
@@ -39917,7 +40028,9 @@ fn extrude_to_next(
         let which = if regions.len() > 1 { format!("profile region {}", r + 1) } else { "the profile".to_string() };
         for tool in centered_extrude(&ss.plane, region, start, far, Some(ss), None, CapRoles::ByHeight, None)? {
             let refused = |why: String| Err(DocError::Invalid(why));
-            match kernel::extrude_to_next(&tool.body, &kernel_bodies, along)? {
+            // A cut has nothing to cut where the profile starts in air (#42468).
+            let to_next = if operation == Operation::Cut { kernel::cut_to_next } else { kernel::extrude_to_next };
+            match to_next(&tool.body, &kernel_bodies, along)? {
                 kernel::ToNextEnd::Stopped { body, hit, inside } => {
                     if operation == Operation::Cut && !inside {
                         return refused(format!(
@@ -50282,7 +50395,7 @@ mod cache_retention_tests {
         mirrored.mirrored_mesh = placed_mesh::PlacedMesh::mirrored(&block, &copy, &mirror).map(Arc::new);
         let drawn = mirrored.mirrored_mesh.clone().expect("a mirrored copy is drawn from its source's opposite hand");
         let hand = drawn.definition_id();
-        let _ = drawn.source_mesh();
+        let _ = drawn.source_mesh(MeshRead::Display);
         drop((drawn, mirrored));
         let mut ids = Vec::new();
         block.display_unit_ids(|id| ids.push(id));

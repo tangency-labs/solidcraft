@@ -3191,7 +3191,7 @@ impl Body {
         let mut out = Vec::new();
         for chunk in pts.chunks(NEAR_POINTS_PER_PASS) {
             let xyz: Vec<[f64; 3]> = chunk.iter().map(|p| [p.x, p.y, p.z]).collect();
-            let dists = ops.face_distances_within(order, &xyz, reach).map_err(|e| KernelError::Failed(format!("face at point: {e}")))?;
+            let dists = ops.face_distances_within(order, &xyz, reach).map_err(|e| ops_failure("face at point", e))?;
             let mut near = vec![Vec::new(); chunk.len()];
             for (f, row) in dists.into_iter().enumerate() {
                 for (faces, d) in near.iter_mut().zip(row) {
