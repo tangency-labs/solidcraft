@@ -472,7 +472,7 @@ pub(super) fn wrap_by_name(st: &ModelState, src: &LinkSource, names: &WrapNames)
     let round = named_face(st, body, names.face.as_deref())?;
     let (target, face) = (round.target, round.faces.first().copied().unwrap_or_default());
     let query = Query::of(&target.body);
-    let surface = match (&round.surface, query.record().faces.get(face).map(|f| &f.surface)) {
+    let surface: &Surface = match (&round.surface, query.record().faces.get(face).map(|f| &f.surface)) {
         (Lies::Wall(wall), _) => wall,
         // A cylinder or a cone can be held as a spline.
         (

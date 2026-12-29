@@ -121,7 +121,7 @@ const ROOM: f64 = 1e-5;
 const PLACES: u32 = 24;
 /// How near two distances are to be one, and how near a place is brought, as shares of the lengths.
 const AS_NEAR: f64 = 1e-9;
-/// How far beside an end of the wall a point may lie and still be on it, as a share of its length:
+/// How far beside an end of the wall a point may lie and still be on it, as a share of its size:
 /// the gap an imported corner has.
 const BESIDE: f64 = 1e-5;
 /// Nearer to the wall's centre of bend than this share of its radius, a Newton step isn't one.
@@ -525,6 +525,7 @@ impl Wall {
         let ends = ends.map(|(a, b)| [*a, *b]).ok_or_else(unread)?;
         let mut tried: Vec<(f64, usize, [f64; 2])> = Vec::new();
         let mut wide: f64 = 0.0;
+        let mut first: Option<Vec3> = None;
         for (i, span) in self.spans.iter().enumerate() {
             for j in 0..=PLACES {
                 let s = f64::from(j) / f64::from(PLACES);
@@ -536,7 +537,8 @@ impl Wall {
                 };
                 let [a, b] = [on(ends[0])?, on(ends[1])?];
                 let ab = b - a;
-                wide = wide.max(ab.length());
+                let across = a - *first.get_or_insert(a);
+                wide = wide.max(ab.length()).max(across.length());
                 let share = ((p - a).dot(ab) / ab.dot(ab)).clamp(0.0, 1.0);
                 let share = if share.is_finite() { share } else { 0.0 };
                 let v = ends[0] + (ends[1] - ends[0]) * share;

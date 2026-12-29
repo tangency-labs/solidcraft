@@ -776,7 +776,8 @@ pub struct ChainRefusal {
 /// `anchor` as [`fold_curve`] folds one, with one point at each joint (module docs): between a curve
 /// and the next, and where the chain is `closed` between the last and the first (two arcs that meet
 /// there are left with their own rounding). Each lies within
-/// `target` of its fold, on a cylinder or a cone or that and what the drawn ends were apart. A curve with no length is left out,
+/// `target` of its fold; on a cylinder or a cone, within that and what the drawn ends were apart. A curve
+/// with no length is left out,
 /// and its neighbours meet over it; no curve comes back where none has a length.
 ///
 /// # Errors
