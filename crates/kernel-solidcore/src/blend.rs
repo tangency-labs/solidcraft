@@ -1165,17 +1165,35 @@ fn carried_on_found(
     // face's round ends elsewhere, so it is no answer.
     let mut carried = solidcore_ops::carry_on(&steps, &asked, found, body.size(), past_turn, made);
     // With the holes left unread the round is made on the face as it is, so it has room there and
-    // ends there without the boss: on the face carried on it would end elsewhere. Only one that
-    // has no room there either is made once more on the faces carried on, keeping the holes.
+    // ends there without the boss: on the face carried on it would end elsewhere, unless it runs on
+    // past an opening alone. One that has no room there is made once more on the faces carried on,
+    // keeping the holes. One that has is made so too, and stands where it is the round on the face as
+    // it is but for the holes (solidcraft#43900).
     let loses = beside == Beside::Read && lost.get().is_some() && carried.is_ok();
-    if loses && !cancelled() && solidcore_ops::with_bores_unread(|| blend(&asked)).is_err() {
+    if loses && !cancelled() {
+        let as_it_is = solidcore_ops::with_bores_unread(|| blend(&asked)).ok();
         let first = lost.take();
+        let refused_first = refused.borrow().clone();
         keeping.set(true);
         passed_over.set(false);
-        carried = solidcore_ops::carry_on(&steps, &asked, found, body.size(), past_turn, made);
+        let again = solidcore_ops::carry_on(&steps, &asked, found, body.size(), past_turn, made);
         // the same holds for a face the round is refused on for what it would remove
-        if passed_over.get() || !matches!(carried, Ok(Some(_))) {
-            lost.set(lost.get().or(first));
+        let stands = !passed_over.get() && lost.get().is_none();
+        match (as_it_is, again) {
+            (None, again) => {
+                if !(stands && matches!(again, Ok(Some(_)))) {
+                    lost.set(lost.get().or(first));
+                }
+                carried = again;
+            }
+            (Some(whole), Ok(Some(c))) if stands && solidcore_ops::same_but_over_feet(&steps, found, (&whole, &c.body), body.size()) => {
+                carried = Ok(Some(c));
+            }
+            // the refusal it was
+            (Some(_), _) => {
+                lost.set(first);
+                refused.replace(refused_first);
+            }
         }
     }
     if found.iter().any(|c| c.turn.is_some()) && !(matches!(carried, Ok(Some(_))) && lost.get().is_none()) {

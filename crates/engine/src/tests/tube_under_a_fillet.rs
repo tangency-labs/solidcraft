@@ -1737,3 +1737,96 @@ fn a_round_past_a_low_step_s_flat_fills_no_hole_in_a_boss_beside_it() {
         }
     }
 }
+
+/// #43900: a plate 40 x 30 x 10 with a wall 12 high along it, with a tube 0.4 high and 1.5 from the
+/// wall, let into the floor or standing on it from `from`, whose hole ends level with the floor, and `slot`
+/// cut out. The volume before the foot's fillet, and what comes of the fillet: its volume or its refusal.
+fn round_over_a_tube_beside_a_slot(r: f64, from: f64, slot: &[(&str, serde_json::Value)]) -> (f64, Result<f64>) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, -11.5, from], "radius": 0.5, "height": 10.4 - from, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [10, -11.5, 10], "radius": 0.25, "height": 30, "operation": "cut"}));
+    for (command, what) in slot {
+        run(&mut s, command, what.clone());
+    }
+    let before = volume(&mut s);
+    let made = s.execute("solid.fillet", &json!({"edges": [[3, -10, 10]], "radius": r}));
+    let after = volume(&mut s);
+    (before, made.map(|_| after))
+}
+
+/// The hole's column of [`round_over_a_tube_beside_a_slot`] from the floor up to a round of `r`.
+fn column_over_the_tube(r: f64) -> f64 {
+    let n = 20_000_u32;
+    (0..n)
+        .map(|i| {
+            let across = 0.25 * (2.0 * (f64::from(i) + 0.5) / f64::from(n) - 1.0);
+            let off = r - 1.5 - across;
+            (r - (r * r - off * off).sqrt()) * 2.0 * (0.0625 - across * across).sqrt() * 0.5 / f64::from(n)
+        })
+        .sum()
+}
+
+/// #43900: a fillet at a wall's foot covers a tube with a hole in its top, and a slot anywhere along the
+/// edge crosses the fillet's far side. It is built with the hole open; 0.77.0 refused it for the hole.
+///
+/// By hand: the plate and the wall are 16800. The fillet adds `(1 - pi / 4) r^2` over the edge's 40, less
+/// the hole's column and what of it stands over the slot, which goes down `deep` from the floor.
+#[test]
+fn a_fillet_over_a_tube_past_a_slot_keeps_the_tube_s_hole_open() {
+    let cases = [
+        (5.0, 9.0, 24.0, 3.0, 4.0),
+        (4.9, 9.0, 24.0, 3.0, 4.0),
+        (5.0, 9.0, 34.0, 3.0, 4.0),
+        (5.0, 10.0, 24.0, 3.0, 4.0),
+        (5.0, 9.0, 24.0, 3.0, 10.0),
+        (5.0, 9.0, 14.0, 20.0, 4.0),
+    ];
+    for (r, from, at, wide, deep) in cases {
+        let what = format!("radius {r}, the tube from {from}, a slot {wide} wide at {at} and {deep} deep");
+        let slot = ("solid.box", json!({"corner": [at, -17, 10.0 - deep], "length": wide, "width": 2.5, "height": 40, "operation": "cut"}));
+        let (_, made) = round_over_a_tube_beside_a_slot(r, from, &[slot]);
+        let made = made.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let n = 20_000_u32;
+        let reach = r - 4.5;
+        let bite: f64 = (0..n)
+            .map(|i| {
+                let off = reach * (f64::from(i) + 0.5) / f64::from(n);
+                (r - (r * r - off * off).sqrt()) * wide * reach / f64::from(n)
+            })
+            .sum();
+        let want = 16_800.0 + 40.0 * (1.0 - PI / 4.0) * r * r - wide * 2.5 * deep - bite - column_over_the_tube(r);
+        assert!((made - want).abs() < 1e-4, "{what}: {made} against {want}");
+    }
+}
+
+/// #43900 with a slot that widens upwards, 3 wide at its floor and 6.2 at its mouth, from 2 to 7 off the
+/// wall. Without the hole the fillet ends on the slot's leaning walls run on. With it, it is that fillet
+/// less the hole, or refused; never the one that goes straight up from the slot's mouth, 0.2249 larger,
+/// with no message.
+#[test]
+fn a_fillet_over_a_tube_past_a_leaning_slot_is_the_one_without_the_hole_or_refused() {
+    let slot = [
+        ("sketch.create", json!({"plane": {"origin": [0, -12, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"})),
+        ("sketch.line", json!({"points": [[24, 6], [27, 6], [28.6, 10], [22.4, 10]], "closed": true})),
+        ("solid.extrude", json!({"sketch": "S", "distance": 5, "operation": "cut"})),
+    ];
+    let (before, made) = round_over_a_tube_beside_a_slot(5.0, 9.0, &slot);
+    // the part before it: the slot's 4.6 by 5 by 4, and the tube's ring over the floor
+    let by_hand = 16_800.0 - 92.0 + 0.4 * PI * (0.25 - 0.0625);
+    assert!((before - by_hand).abs() < 1e-5, "{before} against {by_hand}");
+    let n = 20_000_u32;
+    let bite: f64 = (0..n)
+        .map(|i| {
+            let off = 3.0 * (f64::from(i) + 0.5) / f64::from(n);
+            let h = 5.0 - (25.0 - off * off).sqrt();
+            (6.2 * h + 0.4 * h * h) * 3.0 / f64::from(n)
+        })
+        .sum();
+    let want = 16_800.0 - 92.0 + 1_000.0 * (1.0 - PI / 4.0) - bite - column_over_the_tube(5.0);
+    match made {
+        Ok(made) => assert!((made - want).abs() < 1e-4, "{made} against {want}"),
+        Err(e) => assert!(e.to_string().contains("would remove the hole inside its band"), "{e}"),
+    }
+}

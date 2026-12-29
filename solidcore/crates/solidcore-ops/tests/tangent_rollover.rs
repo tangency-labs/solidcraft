@@ -36,9 +36,9 @@ use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::{
     blend_with, carried_faces, carry_on, edge_rides_left, lost_beside, make_box, make_cylinder,
-    make_sphere, session, with_bores_unread, BlendOptions, Body, BooleanOp, CarriedFace,
-    CarryOnBool, CarryOnOps, CheckLevel, Contract, EdgeOverflow, Error, FitKind, Lids, PastTurn,
-    Raised, RoomReason,
+    make_sphere, raised_ordered, same_but_over_feet, session, with_bores_unread, BlendOptions,
+    Body, BooleanOp, CarriedFace, CarryOnBool, CarryOnOps, CheckLevel, Contract, EdgeOverflow,
+    Error, FitKind, Lids, PastTurn, Raised, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -442,8 +442,12 @@ impl CarryOnOps for Steps {
         close()
     }
 
-    fn raised(&self, _: &CarriedFace) -> Result<Raised, Error> {
-        Ok(Raised::default())
+    fn raised(&self, c: &CarriedFace) -> Result<Raised, Error> {
+        self.beside
+            .as_ref()
+            .map_or(Ok(Raised::default()), |(asked, edge, _)| {
+                raised_ordered(asked, &asked.own_order(), c, *edge)
+            })
     }
 
     fn face_sheet(&self, _: &CarriedFace) -> Result<(Body, Raised), Error> {
@@ -660,6 +664,156 @@ fn a_blend_past_the_flat_that_fills_a_hole_in_a_boss_gives_way() {
             }
         }
     }
+}
+
+/// A plate 40 x 30 x 10 with a wall 10 thick and 12 high along it, a tube of radius 0.5 whose axis is
+/// 1.5 from the wall's foot, 0.4 high and going down to `from`, and where `bored` a hole of radius 0.25
+/// in it that ends level with the plate's top; then `slot` cut out. The foot is rounded `first`, before
+/// all but the plate and the wall, or not at all.
+fn tube_and_slot(first: Option<f64>, from: f64, bored: bool, slot: &[Body]) -> Body {
+    let join = |a: Body, b: Body, op| boolean(a, b, op).unwrap().unwrap();
+    let plate = make_box([0.0, -30.0, 0.0], [40.0, 30.0, 10.0]).unwrap();
+    let wall = make_box([0.0, -10.0, 10.0], [40.0, 10.0, 12.0]).unwrap();
+    let mut b = join(plate, wall, BooleanOp::Union);
+    if let Some(r) = first {
+        let foot = edge_at(&b, [3.0, -10.0, 10.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled).unwrap();
+    }
+    let tube = make_cylinder([10.0, -11.5, from], 0.5, 10.4 - from).unwrap();
+    b = join(b, tube, BooleanOp::Union);
+    if bored {
+        let hole = make_cylinder([10.0, -11.5, 10.0], 0.25, 30.0).unwrap();
+        b = join(b, hole, BooleanOp::Subtract);
+    }
+    for part in slot {
+        b = join(b, part.copy().unwrap(), BooleanOp::Subtract);
+    }
+    b
+}
+
+/// How far a round of `r` stands over the floor, `off` nearer to the wall than its contact line.
+fn over_the_floor(r: f64, off: f64) -> f64 {
+    r - (r * r - off * off).sqrt()
+}
+
+/// solidcraft#43900: a round covers a low tube with a hole in its top, and its contact line runs across
+/// a slot in the floor. The round made on the floor as it is ends at the slot's upright walls, as the one
+/// on the floor carried on does, but fills the hole. So the two are the same but for the hole over the
+/// tube's foot, and the second stands: with radius 5 and 4.9, the slot near the tube and far from it, and
+/// the tube on the floor or let into it. Not where a piece is missing elsewhere.
+///
+/// By hand: the plate and the wall are 16800; the round adds `(1 - pi / 4) r^2` times 40, less what the
+/// slot (3 wide, 4 deep, from 4.5 to 7 off the wall) takes of it, less the hole's column up to it.
+#[test]
+fn a_blend_across_a_slot_is_the_same_on_the_floor_carried_on_but_for_a_tube_s_hole() {
+    fixes();
+    let n = 20_000_u32;
+    let share = |i: u32| (f64::from(i) + 0.5) / f64::from(n);
+    for (r, at, from) in [
+        (5.0, 24.0, 9.0),
+        (4.9, 24.0, 9.0),
+        (5.0, 34.0, 9.0),
+        (5.0, 24.0, 10.0),
+    ] {
+        let what = format!("{r}, the slot at {at}, the tube from {from}");
+        let slot = || make_box([at, -17.0, 6.0], [3.0, 2.5, 40.0]).unwrap();
+        let column: f64 = (0..n)
+            .map(|i| {
+                let a = PI * share(i);
+                let across = 0.25 * det::sin(a);
+                let height = over_the_floor(r, r - 1.5 + 0.25 * det::cos(a));
+                height * 2.0 * across * across * PI / f64::from(n)
+            })
+            .sum();
+        let bite: f64 = (0..n)
+            .map(|i| 3.0 * over_the_floor(r, (r - 4.5) * share(i)) * (r - 4.5) / f64::from(n))
+            .sum();
+        let filled = 16_800.0 + 40.0 * (1.0 - PI / 4.0) * r * r - 30.0 - bite;
+
+        let asked = tube_and_slot(None, from, true, &[slot()]);
+        let foot = edge_at(&asked, [3.0, -10.0, 10.0]);
+        let found = carried_faces(&asked, foot, r).unwrap();
+        assert!(!found.is_empty(), "{what}");
+        let whole = asked.copy().unwrap();
+        let e = edge_at(&whole, [3.0, -10.0, 10.0]);
+        with_bores_unread(|| blend(&whole, Blend::Round, &[e], &[r], &[], Corners::Filled))
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let kept = tube_and_slot(Some(r), from, true, &[slot()]);
+        let got = kept.volume(1e-9).unwrap();
+        assert!((got - (filled - column)).abs() < 1e-4, "{what}: {got}");
+        // the hole is filled over the tube's top at least, 0.4 over the floor
+        let more = whole.volume(1e-9).unwrap() - got;
+        let over_the_top = column - 0.4 * PI / 16.0;
+        assert!(more > over_the_top - 1e-4, "{what}: {more} more");
+
+        let steps = Steps {
+            beside: Some((asked.copy().unwrap(), foot, r)),
+        };
+        let same = |kept: &Body| same_but_over_feet(&steps, &found, (&whole, kept), 60.0);
+        assert!(same(&kept), "{what}");
+        let nick = make_box([30.0, -11.0, 10.5], [1.0, 1.0, 9.0]).unwrap();
+        let short = boolean(kept, nick, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(!same(&short), "{what}: a piece is missing beside the hole");
+    }
+}
+
+/// [`a_blend_across_a_slot_is_the_same_on_the_floor_carried_on_but_for_a_tube_s_hole`] with a slot that
+/// widens upwards: 3 wide at its floor and 6.2 at its mouth, 4 higher, from 2 to 7 off the wall. The
+/// round on the floor as it is ends on the slot's leaning walls run on, the one on the floor carried on
+/// goes straight up from the mouth. That one keeps the hole and is a valid body, and it is
+/// `2 * 0.4 * h^2 / 2` larger at each place across the slot, `h` the round's height there: not the same.
+#[test]
+fn a_blend_across_a_slot_with_leaning_walls_is_another_on_the_floor_carried_on() {
+    fixes();
+    let r = 5.0;
+    let slot = || {
+        let plane = Plane {
+            origin: Vec3::new(0.0, -12.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let corners = [(24.0, 6.0), (27.0, 6.0), (28.6, 10.0), (22.4, 10.0)];
+        let region = Region2 {
+            outer: Loop2::polygon(&corners.map(|(x, z)| Vec2::new(x, z))),
+            holes: vec![],
+        };
+        // along the plane's normal, away from the wall
+        extrude_planar_regions(&plane, &[region], 0.0, 5.0).unwrap()
+    };
+    let straight_up = make_box([22.4, -17.0, 10.0], [6.2, 5.0, 40.0]).unwrap();
+    let asked = tube_and_slot(None, 9.0, true, &[slot()]);
+    let foot = edge_at(&asked, [3.0, -10.0, 10.0]);
+    let found = carried_faces(&asked, foot, r).unwrap();
+    assert!(!found.is_empty());
+    let whole = asked.copy().unwrap();
+    let e = edge_at(&whole, [3.0, -10.0, 10.0]);
+    with_bores_unread(|| blend(&whole, Blend::Round, &[e], &[r], &[], Corners::Filled)).unwrap();
+    let kept = tube_and_slot(Some(r), 9.0, true, &[slot(), straight_up]);
+    assert!(kept.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(
+        lost_beside(&asked, &asked.own_order(), foot, r, &kept).unwrap(),
+        None,
+        "the hole is kept"
+    );
+    // the wedges beside the slot, that only the second has
+    let n = 20_000_u32;
+    let wedges: f64 = (0..n)
+        .map(|i| {
+            let h = over_the_floor(r, 3.0 * (f64::from(i) + 0.5) / f64::from(n));
+            0.4 * h * h * 3.0 / f64::from(n)
+        })
+        .sum();
+    let extra = boolean(
+        kept.copy().unwrap(),
+        whole.copy().unwrap(),
+        BooleanOp::Subtract,
+    );
+    let extra = extra.unwrap().unwrap().volume(1e-9).unwrap();
+    assert!((extra - wedges).abs() < 1e-4, "{extra} against {wedges}");
+    let steps = Steps {
+        beside: Some((asked.copy().unwrap(), foot, r)),
+    };
+    assert!(!same_but_over_feet(&steps, &found, (&whole, &kept), 60.0));
 }
 
 /// A cylinder of `radius` along x, its axis at `(y, z)`, from x = -20 to 20.
