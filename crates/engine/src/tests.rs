@@ -2668,6 +2668,33 @@ fn a_design_saved_before_a_notch_tip_parted_its_block_opens_without_a_piece_besi
     }
 }
 
+/// #44174: a step switched off and on leaves the bodies of a design opened with one kept as it was
+/// saved. In `then-joined-and-moved`, `Block` is kept, and the piece its rebuilt body has beside it,
+/// `Block (1)`, is hidden with that one. The intersection `E3` splits the piece off and stores its
+/// name; with `E3` off, or without its sketch `ST3`, the later cut `E4` splits off another one. No
+/// piece of the rebuilt body may stand beside the saved one, which holds the same material.
+#[test]
+fn a_step_switched_off_and_on_brings_no_rebuilt_piece_beside_the_body_kept_as_saved() {
+    let volumes = |s: &Session| -> Vec<(String, f64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/notch-tip-parted-then-joined-and-moved-0.70.0.sc");
+    for step in ["E3", "ST3"] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Block came out differently"), "{said}");
+        let kept = volumes(&s);
+        assert!(kept.len() == 1 && kept[0].0 == "Block", "kept as saved: {kept:?}");
+        for suppressed in [true, false] {
+            run(&mut s, "timeline.suppress", json!({"feature": step, "suppressed": suppressed}));
+            let now = volumes(&s);
+            let same = now.len() == 1 && now[0].0 == "Block" && (now[0].1 - kept[0].1).abs() < 1e-6;
+            assert!(same, "{step}, suppressed {suppressed}: {kept:?} before, {now:?} now");
+        }
+    }
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
