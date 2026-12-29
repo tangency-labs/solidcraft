@@ -696,17 +696,20 @@ fn a_dimensioned_slot_moves_whole_onto_a_fixed_lines_midpoint() {
         run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
         run(&mut s, "sketch.slot.overall", json!({"p0": [20, 8], "p1": [20, 1], "width": 2.54}));
         run(&mut s, "sketch.dimension", json!({"entities": ["l4"], "value": "3.81"}));
+        // `l4` spans the outer ends of an Overall Slot, so its width must be dimensioned to hold
+        // the radius at 1.27 while the overall length moves from 7.0 to 3.81 (#35713).
+        run(&mut s, "sketch.dimension", json!({"entities": ["a1"], "type": "diameter", "value": "2.54"}));
         run(&mut s, "sketch.constraint.midpoint", json!({"a": a, "b": "l1"}));
         let sk = sketch(&s);
         let at = |id: &str| sk.resolve_point(id).and_then(|i| sk.point(i)).unwrap();
         assert!(at("p5").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}: {:?}", at("p5"));
         assert!(line_midpoint(&sk, "l4").dist(Vec2::new(0.0, 6.0)) < 1e-6, "{a}");
         assert!((at("l4.start").dist(at("l4.end")) - 3.81).abs() < 1e-6, "{a}: the length holds");
-        // The fixed line stays, and the slot keeps its width (its sides 2.54 apart, as long as
-        // its centre line).
+        // The fixed line stays, and the slot keeps its width (2.54) and overall length (3.81), so
+        // each straight side is overall length minus width (3.81 - 2.54 = 1.27).
         assert!(at("l1.start").dist(Vec2::new(0.0, 0.0)) < 1e-9 && at("l1.end").dist(Vec2::new(0.0, 12.0)) < 1e-9, "{a}");
         for side in ["l2", "l3"] {
-            assert!((at(&format!("{side}.start")).dist(at(&format!("{side}.end"))) - 3.81).abs() < 1e-6, "{a}: {side}");
+            assert!((at(&format!("{side}.start")).dist(at(&format!("{side}.end"))) - (3.81 - 2.54)).abs() < 1e-6, "{a}: {side}");
         }
         let width = at("l2.start").dist(at("l3.end")).min(at("l2.start").dist(at("l3.start")));
         assert!((width - 2.54).abs() < 1e-6, "{a}: width {width}");
@@ -3815,6 +3818,55 @@ fn a_turned_group_keeps_its_directions_on_the_axis_and_an_open_group_copies() {
     let sk = sketch(&s);
     let b = sk.groups.iter().find(|b| b.id == group).unwrap();
     assert!(directions.iter().all(|id| b.held.contains(id)), "held again on closing: {:?}", b.held);
+}
+
+/// Finish with AutoConstrain puts the history back that Edit Sketch rolled to its sketch, as Finish Sketch does
+/// (#43337): with the sketch changed or not, at the end or where the marker stood before. Undo opens the sketch
+/// again as it was, and Redo finishes it again.
+#[test]
+fn finish_with_auto_constrain_brings_the_later_features_back() {
+    // Each body and the x it starts at.
+    let bodies = |s: &Session| -> Vec<(String, f64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), b.body.exact_bounds().unwrap().min.x.round())).collect()
+    };
+    let rows = |want: &[(&str, f64)]| -> Vec<(String, f64)> { want.iter().map(|(name, x)| (name.to_string(), *x)).collect() };
+    // The sketch, its disc, `Foot` and `Last`: rolled back before `Last`, the marker is at 3.
+    for (marker, change) in [(None, true), (None, false), (Some(3), true)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [30, 6], "radius": 4, "id": "r"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Round", "distance": 5, "operation": "new", "body_name": "Disc"}));
+        for (name, x) in [("Foot", 100), ("Last", 200)] {
+            run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name}));
+        }
+        if let Some(position) = marker {
+            run(&mut s, "timeline.rollback", json!({"position": position}));
+        }
+        let all = |disc: f64| rows(&[("Disc", disc), ("Foot", 100.0), ("Last", 200.0)][..if marker.is_some() { 2 } else { 3 }]);
+        assert_eq!(bodies(&s), all(26.0));
+
+        run(&mut s, "sketch.edit", json!({"sketch": "Round"}));
+        let rolled = s.doc.marker;
+        assert_eq!((rolled, bodies(&s).len()), (Some(1), 0));
+        let disc = if change { 36.0 } else { 26.0 };
+        if change {
+            run(&mut s, "sketch.move_point", json!({"point": "r.center", "to": [40, 6]}));
+        }
+        run(&mut s, "sketch.finish_auto_constrain", json!({}));
+        let finished = |s: &Session, when: &str| {
+            assert_eq!((s.active_sketch, s.doc.marker, s.sketch_restore_marker()), (None, marker, None), "{marker:?}, {change}, {when}");
+            assert_eq!(bodies(s), all(disc), "{marker:?}, {change}, {when}");
+        };
+        finished(&s, "finished");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.active_sketch.is_some() && s.doc.marker == rolled && s.sketch_restore_marker() == Some(marker), "{marker:?}, {change}");
+        run(&mut s, "edit.redo", json!({}));
+        finished(&s, "redone");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        finished(&s, "undone, then finished");
+    }
 }
 
 /// Every way of leaving a sketch closes its open group: Finish with AutoConstrain, a redo of a

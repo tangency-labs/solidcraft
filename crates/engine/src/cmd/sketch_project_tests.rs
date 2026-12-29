@@ -4359,6 +4359,83 @@ fn project_to_surface_leaves_out_curves_that_miss_and_keeps_only_the_near_side()
     assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len(), before);
 }
 
+/// Project to Surface onto several faces in one step (#41886). A stepped block, 20 high over
+/// x -20..0 and 10 high over x 0..20: the line x -15..15 above it lies on neither top alone, and
+/// gets its x -15..0 on the high one and its x 0..15 on the low one. A short line over the low
+/// top alone is not named as left out; one beside the block is.
+#[test]
+fn project_to_surface_lands_a_curve_on_every_face_it_runs_over() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, 0]}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 20, "corner": [-20, -20, 0], "operation": "join"}));
+    let block = s.model.state().bodies[0].name.clone();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    let src = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50}))["sketch"].as_u64().unwrap();
+    for (id, from, to) in [("across", [-15, 0], [15, 0]), ("low", [5, 8], [12, 8]), ("beside", [30, 0], [40, 0])] {
+        run(&mut s, "sketch.line", json!({"points": [from, to], "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let target = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 60}))["sketch"].as_u64().unwrap();
+    let curves = json!([{"sketch": src, "curve": "across"}, {"sketch": src, "curve": "low"}, {"sketch": src, "curve": "beside"}]);
+    // Each wire as x from, x to and z, all it holds on a level line.
+    let spans = |s: &Session| -> Vec<[f64; 3]> {
+        let st = s.model.state();
+        let wires = &st.sketch(target).unwrap().sketch.wires;
+        wires
+            .iter()
+            .map(|w| {
+                let (a, b) = (w.pts.first().unwrap(), w.pts.last().unwrap());
+                assert!(w.pts.iter().all(|p| (p.z - a.z).abs() < 1e-6), "{:?}", w.pts);
+                [a.x.min(b.x), a.x.max(b.x), a.z]
+            })
+            .collect()
+    };
+    let same = |got: Vec<[f64; 3]>, want: &[[f64; 3]]| {
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() < 1e-3), "{got:?}");
+    };
+
+    let high = json!({"face": [-10, 5, 20], "body": block});
+    // The low top twice in the same words counts once.
+    let faces = json!([high, {"face": [10, 5, 10]}, {"face": [10, 5, 10]}]);
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "faces": faces}));
+    assert_eq!(r["links"].as_array().unwrap().len(), 3, "{r}");
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["warning"], "1 of 3 curves miss the faces and were left out: beside", "{r}");
+    same(spans(&s), &[[-15.0, 0.0, 20.0], [0.0, 15.0, 10.0], [5.0, 12.0, 10.0]]);
+    // One step to undo.
+    let together = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    same(spans(&s), &[]);
+    // The sketch is the one that a call for each curve and face makes.
+    for (curve, face) in [(0, json!([-10, 5, 20])), (0, json!([10, 5, 10])), (1, json!([10, 5, 10]))] {
+        run(&mut s, "sketch.project_to_surface", json!({"curves": [curves[curve]], "face": face, "body": block}));
+    }
+    assert_eq!(s.doc.to_json(), together);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+
+    // `face` and `faces` together, `face` first.
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [curves[0]], "face": [10, 5, 10], "body": block, "faces": [high]}));
+    assert!(r.get("skipped").is_none(), "{r}");
+    same(spans(&s), &[[0.0, 15.0, 10.0], [-15.0, 0.0, 20.0]]);
+
+    // Refused, adding nothing: a curve that misses every face, and lists that are not faces.
+    let before = spans(&s).len();
+    let error = |s: &mut Session, p: Value| s.execute("sketch.project_to_surface", &p).unwrap_err().to_string();
+    let e = error(&mut s, json!({"curves": [curves[2]], "faces": faces}));
+    assert!(e.contains("no curve on the face"), "{e}");
+    for bad in [json!([]), json!([[10, 5, 10]]), json!([{"edge": [10, 5, 10]}]), json!(5), json!(vec![high.clone(); 101])] {
+        let e = error(&mut s, json!({"curves": curves, "faces": bad}));
+        assert!(e.contains("`faces` must list 1…100 faces"), "{e}");
+    }
+    let many: Vec<Value> = (0..100).map(|i| json!({"face": [10.0 + 0.01 * f64::from(i), 5, 10]})).collect();
+    let e = error(&mut s, json!({"curves": vec![curves[0].clone(); 11], "faces": many}));
+    assert!(e.contains("11 curves onto 100 faces"), "{e}");
+    assert_eq!(spans(&s).len(), before);
+}
+
 /// Project to Surface past the edge of a circle over it: radius 8 about (0, 50) in front of a
 /// cylinder of radius 20, and of a box's flat side at y = 20, both 50 high. Without `past_edge` it
 /// stops at z = 50; with it the whole circle is one closed curve on the surface continued, z 42
@@ -10141,6 +10218,137 @@ fn lids_on_a_slotted_rings_projected_outline_build_in_a_0_18_2_design() {
 fn lids_on_a_slotted_ring_with_a_round_hole_build_in_a_0_18_2_design() {
     let ring = slotted_circle(30.0) - slotted_circle(20.0) - 4.0 * std::f64::consts::PI;
     assert_volumes(lid_and_plug("slotted-ring-hole-outline-0.18.2.sc"), [4.0 * ring, 1600.0 * std::f64::consts::PI]);
+}
+
+/// #41430: an offset of an Intersect section (both a tilted cylinder whose exact section is two
+/// splines on one face, and an airfoil loft whose section is a closed spline whose span count
+/// changes) must follow body size changes. So must one in a saved design whose Intersect link
+/// predates spline face names, where the section is a single spline.
+#[test]
+fn offset_of_intersected_tilted_rod_and_loft_follows_size_changes() {
+    let steiner_plate_volume = |r: f64, tilt: f64, offset: f64, height: f64| -> f64 {
+        let (a, b) = (r / tilt.det_cos(), r);
+        let n = 1024usize;
+        let h = std::f64::consts::TAU / n as f64;
+        let speed = |t: f64| (a * a * t.det_sin().det_powi(2) + b * b * t.det_cos().det_powi(2)).sqrt();
+        let perimeter = (0..=n)
+            .map(|i| {
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 0 {
+                    2.0
+                } else {
+                    4.0
+                };
+                speed(i as f64 * h) * w
+            })
+            .sum::<f64>()
+            * h
+            / 3.0;
+        let area = std::f64::consts::PI * a * b + offset * perimeter + std::f64::consts::PI * offset * offset;
+        area * height
+    };
+    let body_volume = |s: &mut Session, name: &str| -> f64 {
+        let m = run(s, "inspect.measure", json!({"bodies": [name]}));
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+
+    // Case 1: tilted cylinder (diameter 8 -> 8.02 -> 10, length 100 -> 110, tilted 5 deg from Z).
+    let mut s = Session::default();
+    let tilt = 5.0_f64.to_radians();
+    run(&mut s, "parameters.add", json!({"name":"r","expression":"4"}));
+    run(&mut s, "parameters.add", json!({"name":"len","expression":"100"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({
+            "radius": "r",
+            "height": "len",
+            "base": [0, 0, -50],
+            "axis": [tilt.det_sin(), 0.0, tilt.det_cos()],
+            "operation": "new",
+            "body_name": "Rod"
+        }),
+    );
+    let sk_id = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Rod"}],"construction":true}));
+    let initial_curves: Vec<String> = s.model.state().sketch(sk_id).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect();
+    assert_eq!(initial_curves.len(), 2, "tilted cylinder section is two splines");
+    let stored_names = s.model.state().sketch(sk_id).unwrap().sketch.links[0].curve_edges.clone();
+    assert_eq!(stored_names.len(), 2);
+    assert!(stored_names.iter().all(|n| !n.is_empty()), "both spline pieces record their exact face name: {stored_names:?}");
+    run(&mut s, "sketch.offset", json!({"curves":[initial_curves[0]],"distance":1.0,"side":[20,0],"chain":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let profile_curves: Vec<String> = s.model.state().sketch(sk_id).unwrap().profiles[0].outer_curves.clone();
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch":"Sketch1","profiles":[{"curves":profile_curves}],"distance":2,"operation":"new","body_name":"Plate"}),
+    );
+    let expected_4 = steiner_plate_volume(4.0, tilt, 1.0, 2.0);
+    let got_4 = body_volume(&mut s, "Plate");
+    assert!((got_4 - expected_4).abs() < 0.2, "r=4: got {got_4}, want {expected_4}");
+
+    // A design saved before splines had face names (0.72.0): nothing says which of the two splines is
+    // which once they have another number of points, so the plate is refused, not guessed.
+    let mut legacy_doc = (*s.doc).clone();
+    legacy_doc.sketch_mut(sk_id).unwrap().links[0].curve_edges.clear();
+    let mut legacy = Session::new(solidcraft_doc::Document::from_json(&legacy_doc.to_json()).unwrap());
+    assert!((body_volume(&mut legacy, "Plate") - got_4).abs() < 1e-9, "opened as it was saved");
+    let r_legacy = run(&mut legacy, "parameters.change", json!({"name":"r","expression":"5"}));
+    assert!(r_legacy["errors"].as_array().is_some_and(|e| !e.is_empty()), "legacy r=5: {r_legacy}");
+
+    for (param, expr, r_val) in [("r", "4.01", 4.01), ("r", "5", 5.0), ("len", "110", 5.0)] {
+        let out = run(&mut s, "parameters.change", json!({"name": param, "expression": expr}));
+        assert!(out["errors"].as_array().is_none_or(Vec::is_empty), "{param}={expr} errors: {out}");
+        let got = body_volume(&mut s, "Plate");
+        let want = steiner_plate_volume(r_val, tilt, 1.0, 2.0);
+        assert!((got - want).abs() < 0.2, "{param}={expr}: got {got}, want {want}");
+        let st = s.model.state();
+        let sk = &st.sketch(sk_id).unwrap().sketch;
+        for id in &initial_curves {
+            let c = sk.curves.iter().find(|c| &c.id == id).expect("section spline keeps its id");
+            assert!(c.construction, "section spline stays construction");
+        }
+    }
+
+    // Case 2: loft between two airfoil splines, one moved from 20 to 21 mm (and back down to 18 mm).
+    let mut s2 = Session::default();
+    run(&mut s2, "parameters.add", json!({"name":"h","expression":"20"}));
+    run(&mut s2, "sketch.create", json!({"plane":"XY","name":"Root"}));
+    run(&mut s2, "sketch.spline.fit_point", json!({"points":[[0,0],[5,3.5],[15,4],[30,2],[40,0],[30,-1.5],[15,-2.5],[5,-2]],"periodic":true}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(&mut s2, "sketch.create", json!({"plane":"XY","offset":"h","name":"Tip"}));
+    run(&mut s2, "sketch.spline.fit_point", json!({"points":[[4,0],[8,2.5],[16,3],[26,1.5],[34,0],[26,-1],[16,-1.8],[8,-1.2]],"periodic":true}));
+    run(&mut s2, "sketch.finish", json!({}));
+    run(&mut s2, "solid.loft", json!({"sections":[{"sketch":"Root"},{"sketch":"Tip"}],"operation":"new","body_name":"Wing"}));
+    let sk2_id = run(&mut s2, "sketch.create", json!({"plane":"XY","offset":"10","name":"Section"}))["sketch"].as_u64().unwrap();
+    run(&mut s2, "sketch.intersect", json!({"refs":[{"body":"Wing"}],"construction":true}));
+    let wing_curves: Vec<String> = s2.model.state().sketch(sk2_id).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect();
+    run(&mut s2, "sketch.offset", json!({"curves":[wing_curves[0]],"distance":1.0,"side":[100,0],"chain":true}));
+    run(&mut s2, "sketch.finish", json!({}));
+    let rib_profile: Vec<String> = s2.model.state().sketch(sk2_id).unwrap().profiles[0].outer_curves.clone();
+    run(&mut s2, "solid.extrude", json!({"sketch":"Section","profiles":[{"curves":rib_profile}],"distance":2,"operation":"new","body_name":"Rib"}));
+    let vol_20 = body_volume(&mut s2, "Rib");
+    assert!(vol_20 > 0.0);
+
+    let r21 = run(&mut s2, "parameters.change", json!({"name":"h","expression":"21"}));
+    assert!(r21["errors"].as_array().is_none_or(Vec::is_empty), "loft h=21 errors: {r21}");
+    let vol_21 = body_volume(&mut s2, "Rib");
+    assert!(vol_21 > vol_20, "moving tip higher makes the z=10 section larger: {vol_21} vs {vol_20}");
+
+    let r18 = run(&mut s2, "parameters.change", json!({"name":"h","expression":"18"}));
+    assert!(r18["errors"].as_array().is_none_or(Vec::is_empty), "loft h=18 errors: {r18}");
+    let vol_18 = body_volume(&mut s2, "Rib");
+    assert!(vol_18 < vol_20, "moving tip lower makes the z=10 section smaller: {vol_18} vs {vol_20}");
+
+    // Saved copy with cleared curve_edges (0.72.0 style) also follows h=21 cleanly.
+    let mut legacy_wing = (*s2.doc).clone();
+    legacy_wing.sketch_mut(sk2_id).unwrap().links[0].curve_edges.clear();
+    let mut s2_legacy = Session::new(solidcraft_doc::Document::from_json(&legacy_wing.to_json()).unwrap());
+    let r_leg_21 = run(&mut s2_legacy, "parameters.change", json!({"name":"h","expression":"21"}));
+    assert!(r_leg_21["errors"].as_array().is_none_or(Vec::is_empty), "legacy loft h=21 errors: {r_leg_21}");
+    assert!((body_volume(&mut s2_legacy, "Rib") - vol_21).abs() < 1e-6);
 }
 
 /// #36301: `chain-offset-turned-0.72.0.sc` holds a 40 x 30 x 10 plate whose top outline is projected
