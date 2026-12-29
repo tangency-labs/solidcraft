@@ -3806,6 +3806,12 @@ fn a_chamfer_beside_a_nearly_flat_arc_top_has_its_size_into_a_rounded_end() {
 /// The tries halve what is left up to the size asked, so the third is 7/8 of it where all build. In
 /// the notch 1/2 is refused, and the next go down from 1 by the square root of 1/2 on the search's
 /// grid of thousandths: 0.707 and 0.499 are refused, and the fourth, 0.352, builds.
+///
+/// One try is limited too: on a bar whose side bulges 1.296, its end's top edge rounded 0.911, the
+/// proof of 0.57 went on for over 78,000 pieces and that of 0.5556 for two times 16,000 or more, of a
+/// dearer kind, to a body that is not closed. Both stop at 13,000: of 0.5556 the step fails, not the
+/// body, and 0.57 makes a check or two of the kernel's (`fuel`) a piece where it made over 100,000.
+/// Which size is slow depends on the last digits of the bar, so its end is cut with two tools.
 #[test]
 fn a_chamfer_too_wide_beside_an_arc_top_names_a_size_in_a_few_tries() {
     use solidcore_ops::boolean::boolean;
@@ -3888,6 +3894,49 @@ fn a_chamfer_too_wide_beside_an_arc_top_names_a_size_in_a_few_tries() {
         let (scale, built) = search.found.unwrap();
         assert!(scale >= least && scale < 1.0, "{what}: {scale} named");
         assert!(built.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+    }
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [-60.0, a[0], a[1]],
+        end: [-60.0, b[0], b[1]],
+    };
+    let (half, high) = (12.407, 9.455);
+    let corners = [[-half, 0.0], [half, 0.0], [half, high], [-half, high]];
+    let profile = [
+        line(corners[0], corners[1]),
+        line(corners[1], corners[2]),
+        line(corners[2], corners[3]),
+        bulged(-60.0, corners[3], corners[0], 1.296),
+    ];
+    let base = [[10.0, -40.0], [300.0, -40.0], [300.0, 40.0], [10.0, 40.0]];
+    let base = base.map(|[x, y]| [x, y, -20.0]);
+    let base: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: base[i],
+            end: base[(i + 1) % 4],
+        })
+        .collect();
+    let curvature = DraftCorner::Curvature;
+    let drawn = extrude(&base, [0.0, 0.0, 1.0], 90.0, 0.0, curvature, true).unwrap();
+    let boxed = make_box([10.0, -40.0, -20.0], [290.0, 80.0, 90.0]).unwrap();
+    for (size, past, counted) in [(0.5556, boxed, false), (0.57, drawn, true)] {
+        let subtract = solidcore_ops::BooleanOp::Subtract;
+        let bar = boolean(along_x(&profile, 120.0), past, subtract);
+        let bar = bar.unwrap().unwrap();
+        let end = edge_at(&bar, [10.0, 2.4814, high]);
+        blend(&bar, Blend::Round, &[end], &[0.911], &[], Corners::Filled).unwrap();
+        let picked = edge_at(&bar, [-30.0, -half, high]);
+        let chain = solidcore_ops::tangent_chain(&bar, None, &[picked], &[], 0.17).unwrap();
+        let (edges, filled) = (&chain.members, Corners::Filled);
+        let chamfer = || blend(&bar, Blend::Chamfer, edges, &[size], &[], filled).map(|_| ());
+        // counting takes the proof's pieces one at a time: too slow for the dear ones
+        let (made, checks) = if counted {
+            solidcore_ops::fuel::counting(chamfer)
+        } else {
+            (chamfer(), 0)
+        };
+        let stopped = matches!(made, Err(Error::BlendFailed { .. }));
+        assert!(stopped, "{size}: {made:?}");
+        assert!(checks < 40_000, "{size}: {checks} checks");
     }
 }
 

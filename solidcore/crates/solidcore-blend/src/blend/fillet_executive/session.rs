@@ -807,6 +807,9 @@ struct SessionObjects<'target> {
     /// (not upstream, #36730) The edges beside a curved face that keep their own offset where
     /// their chain's edges between planes have another (`steady_beside_planes`).
     own_offset_chamfers: Vec<EdgeId>,
+    /// (not upstream, solidcraft#38782) The edges of the chains chamfered by the size of their own
+    /// edges ([`chains_sized_by_an_edge`]): the proof of these chamfers is limited.
+    chamfers_sized_by_an_edge: Vec<EdgeId>,
     /// (not upstream) How knife edges take a chamfer's distances
     /// ([`FilletSession::set_chamfers_as_before`]).
     measure: ChamferMeasure,
@@ -2601,6 +2604,7 @@ impl<'target> FilletSession<'target> {
                 knife_chamfers: Vec::new(),
                 open_held_chamfers: Vec::new(),
                 own_offset_chamfers: Vec::new(),
+                chamfers_sized_by_an_edge: Vec::new(),
                 measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),

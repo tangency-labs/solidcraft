@@ -257,6 +257,9 @@ pub struct GnSectionFsg {
     /// The pieces enclosed at most, where the proof is a short one ([`Self::proving_shortly`]).
     /// Not upstream.
     short: Option<usize>,
+    /// The pieces enclosed at most, where the proof is limited and otherwise as any other
+    /// ([`Self::proving_within`]). Not upstream.
+    most_pieces: Option<usize>,
     /// `m_sArcs` (3aae1c4): order 1, how the ball's circles are built.
     pub arcs: ArcSection,
 }
@@ -1421,6 +1424,7 @@ impl GnSectionFsg {
             halving_budget: GN_HALVING_BUDGET,
             pieces: 0,
             short: None,
+            most_pieces: None,
             arcs: ArcSection {
                 approximate_arcs: true,
                 tol_percent_radius: 0.05,
@@ -1445,6 +1449,7 @@ impl GnSectionFsg {
             halving_budget: GN_HALVING_BUDGET,
             pieces: 0,
             short: None,
+            most_pieces: None,
             arcs: ArcSection {
                 approximate_arcs: true,
                 tol_percent_radius: 0.05,
@@ -1469,6 +1474,7 @@ impl GnSectionFsg {
             halving_budget: GN_HALVING_BUDGET,
             pieces: 0,
             short: None,
+            most_pieces: None,
             arcs,
         }
     }
@@ -1695,6 +1701,15 @@ impl GnSectionFsg {
     #[must_use]
     pub const fn proving_shortly(mut self, most: usize) -> Self {
         self.short = Some(most);
+        self
+    }
+
+    /// This generator giving its proof up past `most` pieces enclosed. Unlike a short proof's
+    /// ([`Self::proving_shortly`]) its spans are cut as finely as any: a proof that ends within
+    /// `most` pieces is the one made without a limit.
+    #[must_use]
+    pub const fn proving_within(mut self, most: usize) -> Self {
+        self.most_pieces = Some(most);
         self
     }
 
@@ -2988,6 +3003,13 @@ impl GnSectionFsg {
                         reuse.first
                     };
                     *pieces = pieces.saturating_add(reuse.pieces);
+                    if self.most_pieces.is_some_and(|most| *pieces > most) {
+                        // as the halvings that stall below: it is refused as one that never ends
+                        return Err(SolidError::NotConverged {
+                            operation: OP_CERTIFY,
+                            iterations: rounds,
+                        });
+                    }
                     if self.short.is_some_and(|most| *pieces > most) {
                         return Err(SolidError::blend(
                             OP_CERTIFY,
@@ -3931,7 +3953,8 @@ mod tests {
                 let k = Kernel::default();
                 let round = |short: Option<usize>| {
                     let budget = GN_HALVING_BUDGET;
-                    round_at_cylinder_root_proved(&k, 1, 1e-4, 1.0, budget, &[0.0, 1.0], short)
+                    let limits = [short, None];
+                    round_at_cylinder_root_proved(&k, 1, 1e-4, 1.0, budget, &[0.0, 1.0], limits)
                 };
                 let shortly =
                     GnSectionFsg::circle(ArcSection::default()).proving_shortly(GN_SHORT_PIECES);
@@ -3950,6 +3973,38 @@ mod tests {
                         error.blend_failure(),
                         Some(BlendFailure::NotCertified { .. })
                     ),
+                    "{error:?}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// solidcraft#38782: a proof limited to its pieces is the one without a limit where it ends
+    /// within them, and is refused as not converged where it does not.
+    #[test]
+    fn a_limited_proof_is_the_unlimited_one_or_stops_at_its_pieces() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let k = Kernel::default();
+                let round = |most: Option<usize>| {
+                    let (budget, limits) = (GN_HALVING_BUDGET, [None, most]);
+                    round_at_cylinder_root_proved(&k, 1, 1e-4, 1.0, budget, &[0.0, 1.0], limits)
+                };
+                let chord = GnSectionFsg::chord().proving_within(7);
+                assert_eq!((chord.most_pieces, chord.short), (Some(7), None));
+                let (built, free) = round(None);
+                built.unwrap();
+                let (built, limited) = round(Some(free.pieces));
+                built.unwrap();
+                assert_eq!(limited.pieces, free.pieces);
+                assert_eq!(limited.certified_bound, free.certified_bound);
+                assert_eq!(limited.certified_spans, free.certified_spans);
+                let error = round(Some(free.pieces - 1)).0.unwrap_err();
+                assert!(
+                    matches!(error, SolidError::NotConverged { .. }),
                     "{error:?}"
                 );
             })
@@ -4044,10 +4099,10 @@ mod tests {
         budget: usize,
         wall_knots: &[f64],
     ) -> (Result<Surface>, GnSectionFsg) {
-        round_at_cylinder_root_proved(k, knots, tol, scale, budget, wall_knots, None)
+        round_at_cylinder_root_proved(k, knots, tol, scale, budget, wall_knots, [None; 2])
     }
 
-    /// [`round_at_cylinder_root`] with the short proof's pieces.
+    /// [`round_at_cylinder_root`] with the short proof's pieces, and those of one limited only.
     fn round_at_cylinder_root_proved(
         k: &Kernel,
         knots: usize,
@@ -4055,7 +4110,7 @@ mod tests {
         scale: f64,
         budget: usize,
         wall_knots: &[f64],
-        short: Option<usize>,
+        [short, most_pieces]: [Option<usize>; 2],
     ) -> (Result<Surface>, GnSectionFsg) {
         use crate::geom::vector3d::Point3;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -4145,6 +4200,7 @@ mod tests {
         assert_eq!(g.halving_budget, GN_HALVING_BUDGET);
         g.halving_budget = budget;
         g.short = short;
+        g.most_pieces = most_pieces;
         let built = g.build_with_radius(
             k,
             &center,

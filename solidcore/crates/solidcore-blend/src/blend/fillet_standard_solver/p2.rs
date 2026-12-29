@@ -3793,6 +3793,10 @@ pub struct CircleBall {
     ///
     /// [`FilletSolver::chamfer_keeps_own_offset`]: crate::blend::fillet_solver::p1::FilletSolver::chamfer_keeps_own_offset
     pub keeps_own_offset: bool,
+    /// The count its proof is limited by ([`FilletSolver::chamfer_proof_work`]).
+    ///
+    /// [`FilletSolver::chamfer_proof_work`]: crate::blend::fillet_solver::p1::FilletSolver::chamfer_proof_work
+    pub proof_work: Option<crate::blend::fillet_law::ProofWork>,
     /// `GetThisAngTolRad()`.
     pub ang_tol_rad: f64,
     /// A variable-radius solver's round (`static_cast<SmVariableRadiusFS *>`, 0d43b4c;
@@ -4582,6 +4586,9 @@ impl super::p1::LinearCrossSectionFsg {
             }
         }
         let mut gn = GnSectionFsg::chord();
+        if let Some(work) = &ball.proof_work {
+            gn = gn.proving_within(work.left_of(HELD_CHAMFER_PIECES));
+        }
         let built = gn.build_chord(
             k,
             center_line,
@@ -4591,7 +4598,11 @@ impl super::p1::LinearCrossSectionFsg {
             uv,
             offsets,
             chamfer,
-        )?;
+        );
+        if let Some(work) = &ball.proof_work {
+            work.count(gn.pieces);
+        }
+        let built = built?;
         // on a round's net the chamfer is its own certified net alone: its definition would end
         // where the round's net does, and a later shell or fillet could not extend it past there
         Ok(built.map(|made| match made.kind() {
@@ -4600,6 +4611,15 @@ impl super::p1::LinearCrossSectionFsg {
         }))
     }
 }
+
+/// (not upstream, solidcraft#38782) The most pieces enclosed to prove the chamfers of one blend that
+/// are held to their size beside a curved face; past them the proof is given up and the size refused.
+/// Near the largest that fits the proof halves the strip again and again: on a bar 24.8 wide with a
+/// side bulging 1.296 a chamfer of 0.573 enclosed over 200,000 pieces without an end, and 0.57 was
+/// refused after 78,000. Of the chamfers tried that build, the most needed 6,409 (1.855 on a bar with
+/// an arc on top, just under the first size refused there), so this is twice that. Counted, not
+/// timed, so the same on every machine.
+pub const HELD_CHAMFER_PIECES: usize = 13_000;
 
 /// A chamfer built on the planes of flat faces ([`chord_on_flat_faces`]).
 struct FlatChord {
@@ -5499,6 +5519,7 @@ mod tests {
             chord: None,
             chamfer: None,
             keeps_own_offset: false,
+            proof_work: None,
             ang_tol_rad: 1e-3,
             law: None,
         };

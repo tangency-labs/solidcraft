@@ -101,11 +101,17 @@ pub struct ProofWork(Arc<AtomicUsize>);
 impl ProofWork {
     /// The pieces left of [`GN_SHORT_PIECES`].
     fn left(&self) -> usize {
-        GN_SHORT_PIECES.saturating_sub(self.0.load(Ordering::Relaxed))
+        self.left_of(GN_SHORT_PIECES)
+    }
+
+    /// The pieces left of `most`.
+    #[must_use]
+    pub fn left_of(&self, most: usize) -> usize {
+        most.saturating_sub(self.0.load(Ordering::Relaxed))
     }
 
     /// Counts `pieces` more.
-    fn count(&self, pieces: usize) {
+    pub fn count(&self, pieces: usize) {
         self.0.fetch_add(pieces, Ordering::Relaxed);
     }
 }

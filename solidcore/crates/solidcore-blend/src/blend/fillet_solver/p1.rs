@@ -753,6 +753,10 @@ pub struct FilletSolver {
     /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
     /// chamfer meets it at a slight angle, and a shell extends a plane across the gap there.
     pub chamfer_keeps_own_offset: bool,
+    /// Not upstream (solidcraft#38782): the count of the pieces enclosed to prove the chamfers of
+    /// the whole blend, where this one is held to its size beside a curved face: the proofs are
+    /// given up past [`crate::blend::fillet_standard_solver::p2::HELD_CHAMFER_PIECES`].
+    pub chamfer_proof_work: Option<crate::blend::fillet_law::ProofWork>,
     /// Not upstream (T-7073): where the chamfer holds two different setbacks, or a distance and
     /// an angle, at every station ([`FilletSolver::station_size`]), each rail's signed offset
     /// over the solver's radius at the station last solved or read
@@ -997,6 +1001,7 @@ impl FilletSolver {
             chamfer_on_curves: false,
             chamfer_section_feet: None,
             chamfer_keeps_own_offset: false,
+            chamfer_proof_work: None,
             station_weights: [1.0, 1.0],
             station_rates: None,
             law_corner_pieces: Vec::new(),

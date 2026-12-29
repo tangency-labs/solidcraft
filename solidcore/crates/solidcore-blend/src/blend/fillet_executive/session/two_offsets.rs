@@ -1843,6 +1843,8 @@ impl FilletSession<'_> {
         } else {
             None
         };
+        // the proofs of the whole blend count together
+        let work = crate::blend::fillet_law::ProofWork::default();
         for (index, &id) in edges.iter().enumerate() {
             let edgeuse = self.blendable_edgeuse(k, id)?;
             let approx_tol =
@@ -1885,6 +1887,7 @@ impl FilletSession<'_> {
             };
             if let Some(definition) = chamfer {
                 let keeps_own_offset = self.objects.own_offset_chamfers.contains(&id);
+                let sized_by_an_edge = self.objects.chamfers_sized_by_an_edge.contains(&id);
                 let retained = self.objects.solver_mut(solver)?;
                 if let super::SolverObject::ConstantRadius(cr) = retained {
                     // The surfaces already carry the signed offsets from the edge sector.
@@ -1903,6 +1906,7 @@ impl FilletSession<'_> {
                     retained.base_mut().station_weights = scale.weights;
                 }
                 retained.base_mut().chamfer_keeps_own_offset = keeps_own_offset;
+                retained.base_mut().chamfer_proof_work = sized_by_an_edge.then(|| work.clone());
                 retained.base_mut().chamfer_on_curves =
                     on_curves.get(index).copied().unwrap_or(false);
                 retained.base_mut().chamfer_section_feet =
@@ -2619,6 +2623,10 @@ impl FilletSession<'_> {
             {
                 if other_size {
                     super::note_chain_sized_by_an_edge();
+                    let on_chain = edges.iter().zip(&chains);
+                    let on_chain = on_chain.filter(|(_, chain)| Some(*chain) == chains.get(index));
+                    let sized = &mut self.objects.chamfers_sized_by_an_edge;
+                    sized.extend(on_chain.map(|(&id, _)| id));
                 } else {
                     if one_offset {
                         if let Some([width, asked]) = narrow.filter(|[w, a]| *w < NARROW_RIM * a) {
@@ -2861,6 +2869,8 @@ impl FilletSession<'_> {
                 let made = planned.iter().find(|&&(of, _)| of == first);
                 if made.is_some_and(|(_, made)| !matches!(made, Plan::OneOffset { .. })) {
                     super::note_chain_sized_by_an_edge();
+                    let sized = &mut self.objects.chamfers_sized_by_an_edge;
+                    sized.extend(on_chain.iter().filter_map(|&other| edges.get(other)));
                 }
                 match made.map(|&(_, made)| made) {
                     Some(Plan::TooFar { index, fits }) => {
