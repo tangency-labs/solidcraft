@@ -452,8 +452,9 @@ impl ModelBody {
     /// This body, an operand of the feature being evaluated, cut (`bop`) by `tools` in turn;
     /// `None` when nothing is left. A body of the model before the feature, cut by tools that all
     /// have a recipe, remembers what that gave: a later
-    /// evaluation cutting it the same way takes that instead of cutting again.
-    fn cut(&self, tools: &[Traced], bop: BoolOp, validation: kernel::Validation) -> Result<Option<Traced>> {
+    /// evaluation cutting it the same way takes that instead of cutting again. `last_try`: the
+    /// caller has no other way to make a cut that is refused ([`kernel::cut_in_turn`]).
+    fn cut(&self, tools: &[Traced], bop: BoolOp, validation: kernel::Validation, last_try: bool) -> Result<Option<Traced>> {
         // A certified retry must rebuild a fast cut. With checks off nothing is left for a later
         // check here: only features that never cut this way record it (`takes_unchecked_build`).
         let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
@@ -474,7 +475,7 @@ impl ModelBody {
         let mut left = Some(self.traced());
         if bop == BoolOp::Cut {
             let bodies: Vec<&Body> = tools.iter().map(|t| &t.body).collect();
-            let steps = kernel::cut_in_turn(&self.body, &bodies).map_err(|e| name_grazing_cut_face(e, std::iter::once(self)))?;
+            let steps = kernel::cut_in_turn(&self.body, &bodies, last_try).map_err(|e| name_grazing_cut_face(e, std::iter::once(self)))?;
             for (made, t) in steps.into_iter().zip(tools) {
                 left = left.and_then(|a| Some(Traced::step(made?, &[&a, t])));
             }
@@ -18546,7 +18547,7 @@ fn apply_traced_with(
                             }
                             None => keep,
                         };
-                        target.cut(local_keep, BoolOp::Intersect, cut_validation)?.filter(|b| b.body.face_count() > 0)
+                        target.cut(local_keep, BoolOp::Intersect, cut_validation, true)?.filter(|b| b.body.face_count() > 0)
                     }
                     None => None,
                 };
@@ -18557,7 +18558,8 @@ fn apply_traced_with(
                     {
                         return Err(error);
                     }
-                    target.cut(local_tools, bop, cut_validation)
+                    // (a whole set that is refused is cut in groups below)
+                    target.cut(local_tools, bop, cut_validation, retry_tools.is_none())
                 };
                 let acc = match (attempt(), retry_tools.as_ref()) {
                     (Err(error), Some(originals))
@@ -18569,7 +18571,7 @@ fn apply_traced_with(
                         // Start again from this target, never from a partial boolean result.
                         let groups = capped_cut_tools(originals.clone())?;
                         let local_groups = groups.iter().map(|t| tool_in(t, into)).collect::<Result<Vec<_>>>()?;
-                        target.cut(&local_groups, bop, cut_validation)?
+                        target.cut(&local_groups, bop, cut_validation, true)?
                     }
                     (result, _) => result?,
                 };

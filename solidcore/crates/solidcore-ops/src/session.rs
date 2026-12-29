@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, Dip, Grazes,
-    HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, CylinderBoundaries,
+    Dip, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, NodeEnds, PoleReading, PoleReadings,
     UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -358,7 +358,7 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
     let readings = readings
         .with_poles(own.poles().clone())
         .with_kept_short(own.kept_short().clone())
-        .with_cylinder_boundaries_of(&own);
+        .with_cylinder_boundaries(own.cylinder_boundaries());
     with_readings(readings, f)
 }
 
@@ -800,33 +800,53 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     first
 }
 
-/// Runs the enclosing cut with every usual contact construction first. Only when that
-/// whole operation is refused does it run again with spline boundaries proved clear of
-/// cylinders excluded. Booleans inside either construction do not start their own second try.
-/// If neither builds, the first refusal and its failure detail are kept by [`settling_by`].
-/// `stands` must accept a successful answer and stopped work, as for [`settling_by`].
+/// `attempt`, a cut that may be refused because a spline edge of one body lies a hair off a cylinder
+/// of the other and was taken for the curve in which the two meet ([`CylinderBoundaries`],
+/// tangency-labs/solidcraft#39486). It runs as it always has first, every other way of trying it
+/// again included, and what it answers then is returned wherever it stands. Only where the first
+/// answer does not stand, and such an edge was met, does it run once more with the edges that are
+/// proved clear of the cylinder apart from it. The second answer is returned only where it `holds`;
+/// else the first is, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
 ///
-/// # Errors
-/// Those of `attempt`, with the first refusal retained if the second construction fails.
-pub fn settling_cylinder_boundaries<T, E: core::fmt::Debug>(
-    mut attempt: impl FnMut() -> std::result::Result<Option<T>, E>,
-    stands: impl Fn(&std::result::Result<Option<T>, E>) -> bool,
-) -> std::result::Result<Option<T>, E> {
+/// `refused` says whether an answer is a refusal; it is to be `false` for stopped work, which is
+/// then passed on and not tried again. An answer that is none may still not stand: a check left for
+/// later can refuse it. `stands` is asked of it, and only where an edge proved clear was taken as
+/// meeting the curve, as making that check can take the time of the whole part.
+///
+/// This belongs round the whole of an operation someone asked for, not round the booleans inside
+/// one: a fillet that is refused a cut goes on another way, and is to go on so.
+pub fn settling_cylinder_boundaries<T>(
+    mut attempt: impl FnMut() -> T,
+    refused: impl Fn(&T) -> bool,
+    stands: impl Fn(&T) -> bool,
+    holds: impl Fn(&T) -> bool,
+) -> T {
     let own = CONTACTS.with(|c| c.borrow().clone());
-    if own.cylinder_boundaries_are_held() {
-        return attempt();
+    let watched = CylinderBoundaries::watched();
+    let first = with_readings(own.clone().with_cylinder_boundaries(&watched), &mut attempt);
+    let failed = if refused(&first) {
+        watched.met()
+    } else {
+        watched.misread() && !stands(&first)
+    };
+    if !failed {
+        return first;
     }
-    let first = with_readings(own.holding_cylinder_boundaries(), &mut attempt);
-    settling_by(
-        first,
-        || {
-            let entry = solidcore::attempts::begin("ops.boolean.clear_cylinder_boundaries");
-            let second = with_readings(own.clearing_cylinder_boundaries(), attempt);
-            entry.end_opt(&second);
-            second
-        },
-        stands,
-    )
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let entry = solidcore::attempts::begin("ops.cut.cylinder_boundaries_apart");
+    let second = with_readings(
+        own.with_cylinder_boundaries(&CylinderBoundaries::apart()),
+        attempt,
+    );
+    if holds(&second) {
+        entry.built();
+        return second;
+    }
+    entry.none("the second answer does not hold");
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
 }
 
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).

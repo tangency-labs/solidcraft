@@ -5836,8 +5836,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// The B-rep `which` vertex at `pv` connected to the source of the edge
     /// definition `ed` and closest to its start (or end) (`GetFinalVertex`). Not upstream
     /// (#34101): among vertices that are the same point to rounding, the one whose
-    /// definition is also on the edge's other source. A vertex on another face of the same
-    /// shell cannot supply this end: insertion needs a vertex use on the source face.
+    /// definition is also on the edge's other source.
     ///
     /// # Errors
     ///

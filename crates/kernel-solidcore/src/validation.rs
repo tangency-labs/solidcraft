@@ -2631,7 +2631,7 @@ mod tests {
         let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut);
         let ran = |tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>| {
             let before = crate::smlib_boolean::tries();
-            let (made, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, tools, cut).unwrap());
+            let (made, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, tools, true, cut).unwrap());
             (made, crate::smlib_boolean::tries() - before)
         };
         let (one_by_one, _) = validating(Validation::EachFeature, || {
@@ -2671,7 +2671,7 @@ mod tests {
         crate::smlib_boolean::refuse_ahead(1);
         same(&ran(&tools, &fails_once).0);
         calls.set(0);
-        let (failed, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, &tools, &fails_once));
+        let (failed, _) = validating(Validation::EachFeature, || crate::cut_in_turn(&ball, &tools, true, &fails_once));
         assert!(failed.is_err_and(|e| e.to_string().contains("on a refused cut")), "no cut before it is refused");
 
         let [x, y, z, ..] = &bores;

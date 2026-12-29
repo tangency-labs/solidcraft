@@ -373,10 +373,9 @@ pub fn find_edge_proved_along(
         if !matches {
             continue;
         }
-        // An SSI boundary excluded by the native cylinder proof remains excluded
-        // during imprint reuse. Proximity to the intersection is not incidence on
-        // both defining surfaces. Keep this decision independent of candidate order.
-        if k.clears_cylinder_boundaries() {
+        // Not upstream (#39486): an edge proved clear of the other surface is not the curve's,
+        // here as where the curve was classified against it.
+        if k.contact_readings().cylinder_boundaries().are_apart() {
             if let Some(other) = crossing {
                 if let Some(support) =
                     crate::surface::implicit::AnalyticSupport::for_boundary_classification(k, other)?
@@ -1103,6 +1102,7 @@ mod tests {
     fn an_intersection_does_not_reuse_a_spline_clear_of_its_other_surface() {
         use crate::curve::from_parameters::b_spline_part;
         use crate::curve::line::Line;
+        use crate::kernel::{ContactReadings, CylinderBoundaries};
         use crate::surface::cone::Cone;
 
         let mut k = Kernel::default();
@@ -1157,18 +1157,21 @@ mod tests {
                             .unwrap(),
                         Some(0)
                     );
-                    k.with_clear_cylinder_boundaries(|k| {
-                        let got =
-                            find_edge_proved_along(k, &brep, face, &query, &[edge], Some(&crossing))
-                                .unwrap();
-                        let want = if gap_factor > 1.0 { None } else { Some(0) };
-                        assert_eq!(got, want, "hand={hand}, gap={gap_factor}τ");
-                        // Without the other defining surface there is no exclusion proof.
-                        assert_eq!(
-                            find_edge_proved_along(k, &brep, face, &query, &[edge], None).unwrap(),
-                            Some(0)
-                        );
-                    });
+                    k.set_contact_readings(
+                        ContactReadings::default()
+                            .with_cylinder_boundaries(&CylinderBoundaries::apart()),
+                    );
+                    let got =
+                        find_edge_proved_along(&k, &brep, face, &query, &[edge], Some(&crossing))
+                            .unwrap();
+                    let want = if gap_factor > 1.0 { None } else { Some(0) };
+                    assert_eq!(got, want, "hand={hand}, gap={gap_factor}τ");
+                    // Without the other defining surface there is no exclusion proof.
+                    assert_eq!(
+                        find_edge_proved_along(&k, &brep, face, &query, &[edge], None).unwrap(),
+                        Some(0)
+                    );
+                    k.set_contact_readings(ContactReadings::default());
                 }
             }
         }

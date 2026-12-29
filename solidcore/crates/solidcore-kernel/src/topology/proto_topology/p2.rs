@@ -1958,10 +1958,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 }
             }
         }
-        // The interval classifier and this later reuse must agree. In the second
-        // construction an SSI boundary proved clear of the other defining surface
-        // is a different edge, even if a two-curve proximity proof accepts it. Apply
-        // this after every reuse route, on either operand, including WR-580.
+        // Not upstream (#39486): an edge proved clear of the other face's surface is not this
+        // curve's, whichever way it was found: the classification of the curve says so too.
         if let Some((edge, _)) = found {
             if self.edge_clears_crossing(k, brep, ed, which, edge)? {
                 return Ok(None);
@@ -1970,9 +1968,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(found)
     }
 
-    /// Whether the native boundary `edge` is proved clear of the other surface
-    /// defining the face/face intersection `ed`. This is the same exclusion as in
-    /// SSI interval classification; no surface definition means no such proof.
+    /// Whether `edge` is proved clear of the surface of the other face of the face/face curve
+    /// `ed` ([`crate::curve::contact::spline_outside_surface`]). `false` where the other source is
+    /// no face, and where edges beside a cylinder are read by the tolerance.
     fn edge_clears_crossing(
         &self,
         k: &Kernel,
@@ -1981,7 +1979,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         which: i32,
         edge: O,
     ) -> Result<bool> {
-        if !k.clears_cylinder_boundaries() {
+        if !k.contact_readings().cylinder_boundaries().are_apart() {
             return Ok(false);
         }
         let d = self.ed_ref(ed)?;

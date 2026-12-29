@@ -1079,20 +1079,21 @@ impl<O: ClassObject> CurveClassification<O> {
         }
         // Certified native supports can separate ordinary material contacts.
         let ordinary = !options.has_big_gaps && !self.doing_fillets();
-        // An SSI curve is on both defining surfaces. A boundary proved clear of the
-        // other surface cannot carry it, even when both curves are native splines.
-        // The ellipse-pair proof below does not cover a screw sweep's helical edges.
-        if ordinary && edge.seam.is_none() {
-            if let Some((support, zone)) = self.native_foreign_support() {
-                if crate::curve::contact::spline_outside_surface(
-                    k,
-                    target,
-                    edge_zone,
-                    support,
-                    zone.max(source_zone),
-                )? {
-                    return Ok((Vec::new(), tolerance));
-                }
+        // Not upstream (#39486): the curve of two faces lies on both surfaces, so an edge proved
+        // clear of the other one cannot carry it. The proof below is of an ellipse and a curve; a
+        // screw sweep's edges are splines, and so is the curve beside them.
+        let beside = self
+            .native_foreign_support()
+            .filter(|_| ordinary && edge.seam.is_none());
+        if let Some((support, zone)) = beside {
+            if crate::curve::contact::spline_outside_surface(
+                k,
+                target,
+                edge_zone,
+                support,
+                zone.max(source_zone),
+            )? {
+                return Ok((Vec::new(), tolerance));
             }
         }
         let native_pair = matches!(
@@ -1387,6 +1388,15 @@ impl<O: ClassObject> CurveClassification<O> {
                     solutions.push(named(run, source_handle, edge.curve));
                 }
             }
+        }
+        if let (Some((support, zone)), false) = (beside, solutions.is_empty()) {
+            crate::curve::contact::note_misread_boundary(
+                k,
+                target,
+                edge_zone,
+                support,
+                zone.max(source_zone),
+            )?;
         }
         Ok((solutions, tolerance))
     }
@@ -2336,18 +2346,18 @@ mod tests {
     /// A lifted rational circle keeps its radius exactly. An SSI curve on the cylinder
     /// cannot run along a second spline 1.5e-5 outside it, past the 1e-5 coincidence
     /// reach though inside the 2e-5 search band. A boundary within the reach participates;
-    /// one beyond the search band stays clear.
+    /// one beyond the search band stays clear. A first try finds what it finds without any of
+    /// this, and notes the one contact that the other reading leaves out.
     #[test]
     fn a_spline_clear_of_the_defining_cylinder_is_not_an_intersection_edge() {
         use crate::geom::axis2_placement::Axis2Placement;
+        use crate::kernel::{ContactReadings, CylinderBoundaries};
         use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::nurbs::crv_basic::Curve as NurbCurve;
         use crate::nurbs::math::CPoint;
         use crate::surface::implicit::AnalyticSupport;
 
         let mut k = Kernel::default();
-        let readings = k.contact_readings().clearing_cylinder_boundaries();
-        k.set_contact_readings(readings);
         let lifted = |r: f64| {
             let w = std::f64::consts::FRAC_1_SQRT_2;
             Curve::from(BSplineCurve::from_nurb(
@@ -2395,21 +2405,32 @@ mod tests {
                 face_gap: None,
                 seam: None,
             };
-            let (solutions, _) = cc
-                .edge_solutions(
-                    &k,
-                    &geometry,
-                    &geometry.source,
-                    E::Source,
-                    1e-5,
-                    &edge,
-                    IntersectEdgesOptions::default(),
-                    &mut None,
-                    &mut OnceCell::new(),
-                    &mut OnceCell::new(),
-                )
-                .unwrap();
-            assert_eq!(solutions.is_empty(), clear, "gap {gap}: {solutions:?}");
+            let mut found = |boundaries: &CylinderBoundaries| {
+                k.set_contact_readings(
+                    ContactReadings::default().with_cylinder_boundaries(boundaries),
+                );
+                let (solutions, _) = cc
+                    .edge_solutions(
+                        &k,
+                        &geometry,
+                        &geometry.source,
+                        E::Source,
+                        1e-5,
+                        &edge,
+                        IntersectEdgesOptions::default(),
+                        &mut None,
+                        &mut OnceCell::new(),
+                        &mut OnceCell::new(),
+                    )
+                    .unwrap();
+                solutions.len()
+            };
+            let watched = CylinderBoundaries::watched();
+            let usual = found(&CylinderBoundaries::default());
+            assert_eq!(usual == 0, gap > 2e-5, "gap {gap}");
+            assert_eq!(found(&watched), usual, "gap {gap}: the first try is as it was");
+            assert_eq!(watched.misread(), clear && usual > 0, "gap {gap}");
+            assert_eq!(found(&CylinderBoundaries::apart()) == 0, clear, "gap {gap}");
         }
     }
 

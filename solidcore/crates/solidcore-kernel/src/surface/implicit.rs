@@ -3646,27 +3646,22 @@ impl AnalyticSupport {
         })
     }
 
-    /// Native support evidence for SSI boundary classification. In a refused cut's second
-    /// construction, a cylinder stored as a spline (or recognised as a cone) may supply the
-    /// same evidence, but only where its native form proves the cylinder's implicit equation.
-    /// This does not replace the surface or change its parameters or tolerances.
+    /// The analytic kind of the surface `s` that a curve of two faces lies on, for the edges of
+    /// the other face ([`crate::curve::contact::spline_outside_surface`]): [`Self::of`], and where
+    /// edges beside a cylinder are read apart also the cylinder that a spline surface is (or one
+    /// read as a cone of an angle of rounding), if its form is proved on it. The surface itself
+    /// stays as it is.
     ///
     /// # Errors
     /// Cancellation or an unported construction; other failed proofs supply no new evidence.
     pub(crate) fn for_boundary_classification(k: &Kernel, s: &Surface) -> Result<Option<Self>> {
         let usual = Self::of(s);
-        if !k.clears_cylinder_boundaries()
-            || matches!(
-                usual,
-                Some(
-                    Self::Cylinder { .. }
-                        | Self::Plane { .. }
-                        | Self::Sphere { .. }
-                        | Self::Torus { .. }
-                )
-            )
-            || s.procedural_definition().is_some()
-        {
+        if !matches!(usual, None | Some(Self::Cone { .. })) || s.procedural_definition().is_some() {
+            return Ok(usual);
+        }
+        let boundaries = k.contact_readings().cylinder_boundaries();
+        if !boundaries.are_apart() {
+            boundaries.note_met();
             return Ok(usual);
         }
         let proved = || -> Result<Option<Self>> {
@@ -8527,6 +8522,8 @@ mod tests {
     /// The implicit polynomial is identically zero in either frame; no sampled fit decides it.
     #[test]
     fn a_cylinders_native_form_supplies_boundary_evidence_only_on_the_second_try() {
+        use crate::kernel::{ContactReadings, CylinderBoundaries};
+
         let mut k = Kernel::default();
         for placement in [
             Axis2Placement::new(Vec3::ZERO, Vec3::X, Vec3::Y),
@@ -8539,17 +8536,21 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let spline = Surface::from(form.into_owned());
-            assert!(AnalyticSupport::for_boundary_classification(&k, &spline)
-                .unwrap()
-                .is_none());
-            let support = k.with_clear_cylinder_boundaries(|k| {
-                AnalyticSupport::for_boundary_classification(k, &spline)
-            });
+            let mut read = |boundaries: &CylinderBoundaries| {
+                k.set_contact_readings(
+                    ContactReadings::default().with_cylinder_boundaries(boundaries),
+                );
+                AnalyticSupport::for_boundary_classification(&k, &spline).unwrap()
+            };
+            let watched = CylinderBoundaries::watched();
+            assert!(read(&CylinderBoundaries::default()).is_none());
+            assert!(read(&watched).is_none());
+            assert!(watched.met(), "the second try could read it as the cylinder");
             assert!(matches!(
-                support.unwrap(),
+                read(&CylinderBoundaries::apart()),
                 Some(AnalyticSupport::Cylinder { .. })
             ));
-            assert!(!k.clears_cylinder_boundaries());
+            k.set_contact_readings(ContactReadings::default());
         }
     }
 

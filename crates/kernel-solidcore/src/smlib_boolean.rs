@@ -83,7 +83,16 @@ mod smlib {
     /// ([`settled`]), and that check takes the time of the whole part, not of the cut (#38693).
     /// So up to [`RUN_AHEAD`] cuts are made first and then judged beside each other. From the
     /// first that is refused on, the cuts are made again one by one.
-    pub(crate) fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
+    ///
+    /// Each cut that is refused is tried once more where an edge a hair off a cylinder may be why
+    /// ([`beside_cylinders`]), unless the caller has another way to make the cuts (`last_try` false).
+    pub(crate) fn cut_in_turn(
+        body: &Body,
+        tools: &[&Body],
+        last_try: bool,
+        cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>,
+    ) -> Result<Vec<Option<Body>>> {
+        let cut = |a: &Body, b: &Body| if last_try { beside_cylinders(a, b, cut) } else { cut(a, b) };
         let mut ahead = tools.len() > 2
             && crate::validation::step() == Step::Defer
             && !solidcraft_smlib::stop::token().is_some_and(|t| t.counts_polls())
@@ -141,6 +150,46 @@ mod smlib {
         Ok(left)
     }
 
+    /// `b` cut from `a` by `cut`, and where that is refused once more with the edges of either that
+    /// are proved clear of a cylinder of the other apart from it
+    /// ([`solidcore_ops::session::settling_cylinder_boundaries`], #39486). Refused also means that
+    /// the check at the feature's end would refuse the body made ([`kept_at_the_end`]): a cut leaves
+    /// that check to the feature, and an unsound body is no answer. A cut that is not refused is
+    /// returned as it was made, to the face. Where a refusal is followed by a certified run of the
+    /// feature, that run comes first, as it may build what this one did not.
+    fn beside_cylinders(a: &Body, b: &Body, cut: impl Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Option<Body>> {
+        if crate::rigor::certified_retry_follows() {
+            return cut(a, b);
+        }
+        // (a cut run ahead is judged with the others, and made again by itself where it is refused)
+        let judged_later = AHEAD.with(|h| h.borrow().is_some());
+        solidcore_ops::session::settling_cylinder_boundaries(
+            || cut(a, b),
+            |r| r.as_ref().is_err_and(|e| !stopped(e)),
+            |r| match r {
+                Ok(Some(made)) => judged_later || leaving_no_form(Some(made), || kept_at_the_end(made, a, b)),
+                Ok(None) | Err(_) => true,
+            },
+            |r| match r {
+                Ok(Some(made)) => leaving_no_form(Some(made), || {
+                    passes(Ok(Some(made)), &[a, b]) && disproved(a, b, BoolOp::Cut, Ok(Some(made))).is_none_or(|e| stopped(&e))
+                }),
+                Ok(None) => false,
+                Err(e) => stopped(e),
+            },
+        )
+    }
+
+    /// Whether the check at the end of the feature will keep `made`, `b` cut from `a`: that check
+    /// itself, made now on the body as the cut left it and kept with it. `true` where the step has
+    /// checked already or nothing is checked, and for stopped work.
+    fn kept_at_the_end(made: &Body, a: &Body, b: &Body) -> bool {
+        // (the check takes the operands a body was left with once, so it is asked of a copy)
+        crate::validation::step() != Step::Defer
+            || crate::validation::check_kept(&made.clone().left_cut_unchecked("SMLib boolean", &[a, b], a.solid_id()))
+                .map_or_else(|e| stopped(&e), |()| true)
+    }
+
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
         crate::smlib_error(format!("SMLib boolean: {what}"), e)
     }
@@ -168,20 +217,6 @@ mod smlib {
     /// ([`solidcore_ops::session::settling_grazes`], #37299), and that answer is to pass the same
     /// ([`agrees`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        if op != BoolOp::Cut {
-            return boolean_with_readings(a, b, op);
-        }
-        solidcore_ops::session::settling_cylinder_boundaries(
-            || boolean_with_readings(a, b, op),
-            |r| match r {
-                Ok(_) => true,
-                Err(e) => stopped(e),
-            },
-        )
-    }
-
-    /// The complete existing contact ladder, before any alternate cylinder boundary reading.
-    fn boolean_with_readings(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let contacts = || {

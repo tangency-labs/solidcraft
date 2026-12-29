@@ -1378,32 +1378,46 @@ fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
     set_thread_second_try(own);
 }
 
-/// A whole cut owns the cylinder-boundary ordering across every contact alternative. A
-/// successful usual construction is returned without starting the second one; otherwise a
-/// second construction may build, and two refusals retain the first. The held reading must
-/// survive `reading_contacts`, which creates fresh contact readings for each alternative.
+/// #39486: a cut whose first answer stands is made once, however many edges it met. One that is
+/// refused is made again only where such an edge was met, and one a later check refuses only where
+/// an edge proved clear was misread. Where the second answer does not hold, the first refusal is the
+/// answer. What an attempt notes reaches the caller through [`reading_contacts`], which gives each
+/// other try readings of its own.
 #[test]
-fn cylinder_boundary_constructions_keep_the_first_success_or_the_first_refusal() {
-    for success_at in [Some(1_u8), Some(2), None] {
-        let mut calls = 0_u8;
+fn a_cut_is_made_again_only_where_an_edge_beside_a_cylinder_can_have_refused_it() {
+    // what each try answers (a sound body, an unsound one or a refusal), and what the first notes
+    let run = |answers: [std::result::Result<bool, u8>; 2], met: bool, misread: bool| {
+        let mut calls = 0_usize;
         let answer = settling_cylinder_boundaries(
             || {
                 calls += 1;
                 reading_contacts(ContactReadings::by(ContactReading::Measured), || {
-                    assert!(CONTACTS.with(|c| c.borrow().cylinder_boundaries_are_held()));
-                    if success_at == Some(calls) {
-                        Ok(Some(calls))
-                    } else {
-                        Err(calls)
-                    }
-                })
+                    CONTACTS.with(|c| {
+                        let readings = c.borrow();
+                        let boundaries = readings.cylinder_boundaries();
+                        if met {
+                            boundaries.note_met();
+                        }
+                        if misread {
+                            boundaries.note_misread();
+                        }
+                    });
+                });
+                answers[calls - 1]
             },
-            std::result::Result::is_ok,
+            std::result::Result::is_err,
+            |r| matches!(r, Ok(true)),
+            |r| matches!(r, Ok(true)),
         );
-        assert_eq!(calls, if success_at == Some(1) { 1 } else { 2 });
-        assert_eq!(answer, success_at.map_or(Err(1), |n| Ok(Some(n))));
-        assert!(!CONTACTS.with(|c| c.borrow().cylinder_boundaries_are_held()));
-    }
+        (answer, calls)
+    };
+    assert_eq!(run([Ok(true), Err(2)], true, true), (Ok(true), 1));
+    assert_eq!(run([Err(1), Ok(true)], true, false), (Ok(true), 2));
+    assert_eq!(run([Err(1), Ok(true)], false, false), (Err(1), 1));
+    assert_eq!(run([Ok(false), Ok(true)], true, true), (Ok(true), 2));
+    assert_eq!(run([Ok(false), Ok(true)], true, false), (Ok(false), 1));
+    assert_eq!(run([Err(1), Ok(false)], true, true), (Err(1), 2));
+    assert_eq!(run([Err(1), Err(2)], true, true), (Err(1), 2));
 }
 
 /// #35484: work tried again because the body check refused it does not settle for the answer

@@ -44,10 +44,18 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
 /// answers are those of calling it for one tool at a time; the checks between the cuts of a part
 /// with a ball face run beside each other.
 ///
+/// A cut that is refused where an edge lies a hair off a cylinder is tried once more with the two
+/// apart (#39486), unless the caller has another way to make the cuts (`last_try` false).
+///
 /// # Errors
 /// The first cut that fails.
-pub fn cut_in_turn(body: &Body, tools: &[&Body], cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>) -> Result<Vec<Option<Body>>> {
-    crate::smlib_boolean::cut_in_turn(body, tools, cut)
+pub fn cut_in_turn(
+    body: &Body,
+    tools: &[&Body],
+    last_try: bool,
+    cut: &dyn Fn(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<Vec<Option<Body>>> {
+    crate::smlib_boolean::cut_in_turn(body, tools, last_try, cut)
 }
 
 /// A boolean's result with each edge cut where its crease turns over

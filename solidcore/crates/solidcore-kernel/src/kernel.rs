@@ -405,8 +405,8 @@ pub struct ContactReadings {
     /// other's surface all over ([`Self::along_all_over`]).
     all_over: bool,
     grazes: Grazes,
-    /// The enclosing cut owns the ordering of its boundary constructions.
-    cylinder_boundary: CylinderBoundaryReading,
+    /// How a spline edge beside a cylinder is read ([`CylinderBoundaries`]).
+    cylinder_boundaries: CylinderBoundaries,
 }
 
 /// Whether an edge's two crossings of a face it grazes share a vertex wherever one vertex can hold
@@ -951,53 +951,107 @@ impl ContactReadings {
     }
 }
 
-impl ContactReadings {
-    /// These readings while the enclosing cut tries all of its usual constructions first.
+/// Whether a spline edge that lies a hair off a cylinder can carry a curve in which another face
+/// meets that cylinder (not upstream, tangency-labs/solidcraft#39486).
+///
+/// Every operation reads such an edge by the tolerance, and takes the two for one where they run
+/// that close. A groove whose mouth corners lie just past the tolerance off a bore can then be
+/// left with an open loop. So a cut that is refused is done once more with every such edge apart
+/// that its own polynomial proves clear of the cylinder. The first try only notes what it met
+/// ([`Self::watched`]): what it answers is what the operation answers without any of this.
+/// A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct CylinderBoundaries {
+    reading: BoundaryReading,
+    met: Arc<AtomicBool>,
+    misread: Arc<AtomicBool>,
+}
+
+/// What [`CylinderBoundaries`] does with a spline edge beside a cylinder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BoundaryReading {
+    /// By the tolerance.
+    #[default]
+    Usual,
+    /// By the tolerance, noting what the other reading could change.
+    Watched,
+    /// Apart where the edge's own polynomial proves it clear.
+    Apart,
+}
+
+impl CylinderBoundaries {
+    /// Such edges are read as always, and noted.
     #[must_use]
-    pub fn holding_cylinder_boundaries(&self) -> Self {
+    pub fn watched() -> Self {
         Self {
-            cylinder_boundary: CylinderBoundaryReading::Deferred,
-            ..self.clone()
+            reading: BoundaryReading::Watched,
+            ..Self::default()
         }
     }
 
-    /// These readings for the second construction of a refused cut, excluding only spline
-    /// boundaries whose native curves prove separation from the cylinder.
+    /// Such edges are apart from the curve where they are proved clear of the cylinder.
     #[must_use]
-    pub fn clearing_cylinder_boundaries(&self) -> Self {
+    pub fn apart() -> Self {
         Self {
-            cylinder_boundary: CylinderBoundaryReading::Clear,
-            ..self.clone()
+            reading: BoundaryReading::Apart,
+            ..Self::default()
         }
     }
 
-    /// Whether an enclosing cut already owns these constructions, so a boolean within it
-    /// must not start its own second try.
-    #[must_use]
-    pub fn cylinder_boundaries_are_held(&self) -> bool {
-        self.cylinder_boundary != CylinderBoundaryReading::Contact
+    /// Whether these are [`Self::apart`].
+    pub(crate) fn are_apart(&self) -> bool {
+        self.reading == BoundaryReading::Apart
     }
 
-    /// These contact readings with the boundary construction of the enclosing operation.
-    /// Contact alternatives must preserve that ordering across calls and workers.
+    /// Notes, where these are [`Self::watched`], that a spline edge was read beside a cylinder, or
+    /// beside a surface that may be one written another way.
+    pub fn note_met(&self) {
+        if self.reading == BoundaryReading::Watched {
+            self.met.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether [`Self::apart`] could read anything otherwise: where not, a second try with it would
+    /// do the first one's work over again.
     #[must_use]
-    pub fn with_cylinder_boundaries_of(mut self, own: &Self) -> Self {
-        self.cylinder_boundary = own.cylinder_boundary;
-        self
+    pub fn met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
+    }
+
+    /// Notes that a spline edge proved clear of the cylinder was taken as meeting the curve.
+    pub fn note_misread(&self) {
+        self.misread.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether an edge proved clear of the cylinder was taken as meeting the curve: an answer made
+    /// so may be unsound though the operation gave one.
+    #[must_use]
+    pub fn misread(&self) -> bool {
+        self.misread.load(Ordering::Relaxed)
+    }
+
+    /// Whether a contact is still to be asked for [`Self::note_misread`].
+    pub(crate) fn seek_a_misreading(&self) -> bool {
+        self.reading == BoundaryReading::Watched && !self.misread()
     }
 }
 
-/// How a refused cut reads a spline beside a cylinder. This is an operation-local
-/// construction choice, never a saved option or an `UpstreamFixes` flag.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CylinderBoundaryReading {
-    /// Keep the usual tolerant contact reading, including its topology.
-    #[default]
-    Contact,
-    /// Let the enclosing operation exhaust its usual constructions before the second reading.
-    Deferred,
-    /// Exclude a boundary only when its native curve is proved clear of the cylinder.
-    Clear,
+impl ContactReadings {
+    /// These readings, with spline edges beside cylinders read as `boundaries` says and noted
+    /// there.
+    #[must_use]
+    pub fn with_cylinder_boundaries(self, boundaries: &CylinderBoundaries) -> Self {
+        Self {
+            cylinder_boundaries: boundaries.clone(),
+            ..self
+        }
+    }
+
+    /// How a spline edge beside a cylinder is read.
+    #[must_use]
+    pub const fn cylinder_boundaries(&self) -> &CylinderBoundaries {
+        &self.cylinder_boundaries
+    }
 }
 
 /// Memoisation caches owned by a [`Kernel`] (upstream `SmCacheMgr*`).
@@ -4521,22 +4575,6 @@ impl Kernel {
     #[must_use]
     pub const fn contact_readings(&self) -> &ContactReadings {
         &self.caches.contacts
-    }
-
-    /// Runs the second construction of a refused cut, excluding spline boundaries proved
-    /// clear of a cylinder, then restores the previous reading on every normal return.
-    /// This is not a kernel option: successful first constructions always keep their topology.
-    pub fn with_clear_cylinder_boundaries<T>(&mut self, f: impl FnOnce(&mut Kernel) -> T) -> T {
-        let held = self.caches.contacts.clone();
-        self.caches.contacts = held.clearing_cylinder_boundaries();
-        let answer = f(self);
-        self.caches.contacts = held;
-        answer
-    }
-
-    /// Whether this is the second construction of a refused cut.
-    pub(crate) fn clears_cylinder_boundaries(&self) -> bool {
-        self.caches.contacts.cylinder_boundary == CylinderBoundaryReading::Clear
     }
 
     /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).

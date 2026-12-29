@@ -956,7 +956,7 @@ mod tests {
         let tool = kernel::box_solid(Vec3::new(4.0, 4.0, 4.0), Vec3::new(12.0, 12.0, 12.0)).unwrap();
         let tools = [crate::lineage::box_tool(tool).with_recipe(Some(7))];
         let cut = |rigor, mode| {
-            kernel::with_rigor(rigor, || kernel::validating(mode, || target.cut(&tools, kernel::BoolOp::Cut, mode).unwrap().unwrap().body))
+            kernel::with_rigor(rigor, || kernel::validating(mode, || target.cut(&tools, kernel::BoolOp::Cut, mode, true).unwrap().unwrap().body))
         };
         let (fast, deferred) = cut(Rigor::Fast, Validation::EachFeature);
         assert!(deferred);

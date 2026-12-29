@@ -2280,7 +2280,7 @@ pub fn boolean(_a: &Body, _b: &Body, _op: BoolOp) -> Result<Option<Body>> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn cut_in_turn(_body: &Body, _tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+pub fn cut_in_turn(_body: &Body, _tools: &[&Body], _last_try: bool) -> Result<Vec<Option<Body>>> {
     refused("cuts")
 }
 

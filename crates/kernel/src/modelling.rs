@@ -295,11 +295,13 @@ pub fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
 
 /// `body` cut by `tools` one after the other: what each left, up to the first that left nothing
 /// (`None`). The answers are those of a [`boolean`] for each tool on what the one before left.
+/// With `last_try`, where the caller has no other way to make the cuts, one that is refused is
+/// tried once more where an edge a hair off a cylinder may be why (#39486).
 ///
 /// # Errors
 /// The first cut the kernel refuses.
-pub fn cut_in_turn(body: &Body, tools: &[&Body]) -> Result<Vec<Option<Body>>> {
-    solidcraft_kernel_solidcore::cut_in_turn(body, tools, &|a, b| boolean(a, b, BoolOp::Cut))
+pub fn cut_in_turn(body: &Body, tools: &[&Body], last_try: bool) -> Result<Vec<Option<Body>>> {
+    solidcraft_kernel_solidcore::cut_in_turn(body, tools, last_try, &|a, b| boolean(a, b, BoolOp::Cut))
 }
 
 /// The union of `bodies` in one operation, its history over `bodies` in order; at least one
