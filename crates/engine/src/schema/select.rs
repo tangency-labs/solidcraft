@@ -1,6 +1,6 @@
-//! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
+//! Contracts and result types for the selection commands in `cmd/edit.rs` (`select.set`,
 //! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`.
+//! `select.parallel_edges`) and for `select.components` in `cmd/component_select.rs`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -19,6 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::check::whole;
+use super::types::IdOrName;
 use crate::Sel;
 
 /// A face or edge picked by an index or a point only, which the handler completes.
@@ -154,6 +155,32 @@ pub struct SameLookParams {
     /// Which face of that body to take the appearance from. Default: the face of the current
     /// selection, when the call doesn't name another body.
     pub face: Option<usize>,
+}
+
+/// Select every placement of the same part as a component: of the component itself, and of each
+/// other one inserted from the same configuration of the same linked file, or as the same standard
+/// part. Placements inside subassemblies and hidden ones are taken too. `component` defaults to the
+/// selected components, or the ones the selected bodies, faces and edges are in; a call with none is
+/// refused, as is the design itself and more than 10,000 placements. What it selects is
+/// `select.set`'s own reply. Not an undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SelectComponentsParams {
+    /// A component's id or name. Default: the components of the current selection.
+    #[serde(default)]
+    pub component: Option<IdOrName>,
+    /// What the components have in common. Default: `definition`.
+    #[serde(default)]
+    pub by: Option<ComponentsBy>,
+}
+
+/// What the components `select.components` selects have in common.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentsBy {
+    /// They are the same part.
+    Definition,
 }
 
 /// Select every straight edge of a solid body that runs parallel to one straight edge of it (the

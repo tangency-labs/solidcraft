@@ -2755,7 +2755,7 @@ impl SolveApp {
             timeline::stop_playback(self);
         }
         let selection_changed = self.session.selection != selected_before
-            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.invert" | "select.all");
+            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.components" | "select.invert" | "select.all");
         if done.is_ok() && selection_changed {
             self.tree.clear_folder_pick();
             if id == "select.set" {
@@ -3028,6 +3028,13 @@ impl SolveApp {
                             reason = &language.diagnostic(first)
                         );
                         self.set_localized_status(status, false);
+                    }
+                }
+                // Some of them may be in folded rows or hidden: say how many there are.
+                "select.components" => {
+                    if let Some(count) = v.get("selected").and_then(Value::as_u64) {
+                        let language = solidcraft_ui_text::Locale::for_language(&self.preferences.language);
+                        self.set_localized_status(tr!(language, "ui.instances_selected", count = &count.to_string()), false);
                     }
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),

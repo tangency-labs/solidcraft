@@ -5662,3 +5662,90 @@ fn a_view_moving_a_placement_by_a_hundredth_blocks_a_pattern_and_a_rounding_move
         }
     }
 }
+
+/// The placements selected, in order.
+fn selected_paths(s: &Session) -> Vec<Vec<u64>> {
+    s.selection.iter().filter_map(|x| if let crate::Sel::Occurrence { path } = x { Some(path.clone()) } else { None }).collect()
+}
+
+/// `select.components` takes every placement of a part, nested and hidden ones too, and only
+/// those (#30151).
+#[test]
+fn select_components_takes_every_placement_of_the_part_nested_and_hidden_too() {
+    let mut s = Session::default();
+    let (assembly, one) = created(&mut s, "Assembly");
+    let (_, inner) = created(&mut s, "Child");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let two = run(&mut s, "occurrence.copy", json!({"component": assembly, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let (other, lone) = created(&mut s, "Other");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 90, 0], "body_name": "Root"}));
+    run(&mut s, "browser.visibility", json!({"paths": [[two]], "visible": false}));
+
+    let before = serde_json::to_string(&*s.doc).unwrap();
+    let children = vec![vec![one, inner], vec![two, inner]];
+    assert_eq!(run(&mut s, "select.components", json!({"component": "Child"}))["selected"], 2);
+    assert_eq!(selected_paths(&s), children);
+    assert_eq!(serde_json::to_string(&*s.doc).unwrap(), before, "only the selection changes");
+
+    // From what is selected: a placement, or a body in one. Two different parts give both.
+    run(&mut s, "select.set", json!({"items": [{"type": "occurrence", "path": [two]}]}));
+    assert_eq!(run(&mut s, "select.components", json!({"by": "definition"}))["selected"], 2);
+    assert_eq!(selected_paths(&s), [vec![one], vec![two]]);
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Pin"}, {"type": "body", "name": "Root"}]}));
+    run(&mut s, "select.components", json!({}));
+    assert_eq!(selected_paths(&s), children);
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Pin"}, {"type": "occurrence", "path": [lone]}]}));
+    assert_eq!(run(&mut s, "select.components", json!({}))["selected"], 3);
+    assert_eq!(selected_paths(&s), [vec![one, inner], vec![two, inner], vec![lone]]);
+
+    // A refused call leaves the selection as it was.
+    for wrong in [json!({"component": "Nobody"}), json!({"component": 0}), json!({"component": other, "by": "folder"})] {
+        assert!(s.execute("select.components", &wrong).is_err(), "{wrong}");
+        assert_eq!(s.selection.len(), 3, "{wrong}");
+    }
+    for nothing in [json!([]), json!([{"type": "body", "name": "Root"}])] {
+        run(&mut s, "select.set", json!({"items": nothing}));
+        assert!(s.execute("select.components", &json!({})).is_err(), "nothing in a component is selected");
+    }
+}
+
+/// One file inserted twice, or one standard part, is one part for `select.components` though each
+/// insert made its own component; another configuration or size is another part (#30151).
+#[test]
+fn select_components_joins_separate_inserts_of_one_file_or_standard_part() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-30151-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("part.solidcraft");
+    let mut part = Session::default();
+    run(&mut part, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut part, "solid.box", json!({"length": "L", "width": 1, "height": 1, "body_name": "Box"}));
+    run(&mut part, "config.configure", json!({"params": ["L"]}));
+    run(&mut part, "config.row", json!({"name": "Long", "values": {"L": "30 mm"}}));
+    run(&mut part, "file.save", json!({"path": path.to_str().unwrap()}));
+
+    let mut s = Session::default();
+    let mut placed = Vec::new();
+    for (x, configuration) in [(0, "Default"), (10, "Default"), (20, "Long")] {
+        let r =
+            run(&mut s, "component.insert_design", json!({"path": path.to_str().unwrap(), "configuration": configuration, "translate": [x, 0, 0]}));
+        placed.push((r["component"].as_u64().unwrap(), r["occurrence"].as_u64().unwrap()));
+    }
+    let [(first, a), (second, b), (long, c)] = placed[..] else { panic!("three inserts") };
+    assert!(first != second, "each insert made its own component");
+    assert_eq!(run(&mut s, "select.components", json!({"component": first}))["selected"], 2);
+    assert_eq!(selected_paths(&s), [vec![a], vec![b]]);
+    run(&mut s, "select.components", json!({"component": long}));
+    assert_eq!(selected_paths(&s), [vec![c]]);
+
+    let mut screws = Vec::new();
+    for (x, length) in [(0, 20), (30, 20), (60, 30)] {
+        let r = run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M6", "length": length, "point": [x, 50, 0]}));
+        screws.push(r["component"].as_u64().unwrap());
+    }
+    assert_eq!(run(&mut s, "select.components", json!({"component": screws[0]}))["selected"], 2);
+    assert_eq!(run(&mut s, "select.components", json!({"component": screws[2]}))["selected"], 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
