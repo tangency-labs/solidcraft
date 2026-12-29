@@ -988,11 +988,18 @@ pub(super) fn eval(
                 }
                 return Ok(());
             }
-            let name = new_name(st, f, 0);
-            st.bodies.push(ModelBody::new(name, made, f.id));
+            // Its face named by its place from history, so a sketch on a flat one keeps it. One saved
+            // before that (`Feature::network_face_history`) is named from geometry, as its stored
+            // names mean.
+            if f.network_face_history {
+                push_sheet(st, f, numbered(made));
+            } else {
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::new(name, made, f.id));
+            }
             Ok(())
         }
-        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side } => {
+        FeatureKind::SurfaceMatch { body, faces, target, edges, order, turned_side, keep_other_faces } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?.body.clone();
@@ -1002,25 +1009,40 @@ pub(super) fn eval(
             // Picked by a point on the face; without picks, the body's first face.
             let picked: Vec<cad_values::Vec3> = if faces.is_empty() {
                 let faces = mb.body.faces(mb.body.size() * 1e-2)?;
-                vec![faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid]
+                let first = faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid;
+                // Among several faces a point inside the first: its centroid may lie in a hole
+                // that another face fills. A match saved before goes by the centroid, as it did.
+                let inside = if *keep_other_faces && faces.len() > 1 { mb.body.point_inside_face(0) } else { Ok(first) };
+                vec![match inside {
+                    Ok(p) => p,
+                    Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                    Err(_) => first,
+                }]
             } else {
                 crate::plain(faces)
             };
             // A trim at the kept side the match could not keep is named in the warning: the face
-            // is rebuilt without it, as before such trims were carried (#34302).
-            let (made, trims) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side)?;
-            if let Some(trims) = trims {
-                append_warning(warning, trims);
+            // is rebuilt without it, as before such trims were carried (#34302). So is a face of
+            // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
+            let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order, *turned_side, *keep_other_faces)?;
+            if let Some(lost) = lost {
+                append_warning(warning, lost);
             }
-            // The result is the rebuilt face alone: a body of several faces loses the others.
-            let lost = mb.body.face_count().saturating_sub(made.face_count());
-            if lost > 0 {
-                append_warning(warning, format!("Match keeps only the face it rebuilds: `{body}` loses its other faces ({lost})."));
+            // A match saved before the other faces were kept still gives the rebuilt face alone.
+            let gone = mb.body.face_count().saturating_sub(made.face_count());
+            if !*keep_other_faces && gone > 0 {
+                append_warning(
+                    warning,
+                    format!(
+                        "Match keeps only the face it rebuilds, as matches saved by earlier versions do: `{body}` loses its other faces ({gone}). To keep them, make the match again, or edit it with `keep_other_faces: true` in a script. An Edit Face made on the rebuilt face may then have to be made again."
+                    ),
+                );
             }
             // A match rebuilds the face in place: the body keeps its name, and whatever meets it
-            // downstream still finds it.
+            // downstream still finds it. Sewn to the sheet's other faces it may close them (matched
+            // onto the sheet's own rim): still a surface body, no solid until Stitch makes it one.
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = ModelBody { sheet: mb.sheet, ..ModelBody::new(mb.name, made, mb.feature) };
+                *slot = ModelBody { sheet: mb.sheet || !made.is_surface(), ..ModelBody::new(mb.name, made, mb.feature) };
             }
             Ok(())
         }
@@ -1220,10 +1242,9 @@ pub(super) fn eval(
                 for (k, (region, corner)) in regions.chunks(1).zip(corners.chunks(1)).enumerate() {
                     each.push(walls(region, corner).map_err(|e| super::refused_draft(e, None, k, &regions))?);
                 }
-                let travel = ss.plane.normal() * reach.signum();
-                if let Some(note) =
-                    super::taper_short_note(&each, ss.plane.offset(off).origin, travel, taper, super::TaperReach::Distance(reach.abs()))
-                {
+                let drafted = super::DraftedProfiles { ss: &ss, regions: &regions, closed: &[], corner: extent.corner };
+                let distance = super::TaperReach::Distance(reach.abs());
+                for note in drafted.short_notes(&each, &ss.plane.offset(off), reach.signum(), taper, distance) {
                     append_warning(warning, note);
                 }
                 let body = match <[Body; 1]>::try_from(each) {
@@ -2218,9 +2239,9 @@ fn stays_a_surface(st: &mut ModelState, stays_surface: bool) {
 }
 
 /// A surface the feature built whose faces have no role of their own (a Patch, a Boundary Surface
-/// through a loop): each face named by its place in it (`face:<k>`), the name geometry gives a
-/// face that lies on no other body, but from exact history, so a sketch on a flat one finds it
-/// again when the surface is rebuilt (#5054).
+/// through a loop or a curve network): each face named by its place in it (`face:<k>`), the name
+/// geometry gives a face that lies on no other body, but from exact history, so a sketch on a flat
+/// one finds it again when the surface is rebuilt (#5054).
 fn numbered(body: kernel::Body) -> crate::lineage::Traced {
     let roles = (0..body.face_count()).map(|k| vec![format!("face:{k}")]).collect();
     crate::lineage::Traced::made(body, Some(roles))
@@ -4394,7 +4415,7 @@ fn surface_loft_along_centerline(
     let start = outlines.first().map(|(p, lp)| p.to_world(lp.centroid())).unwrap_or_default();
     // A 3D sketch's curves as they are, not the polyline through their points (a centerline is
     // new to a surface loft, so no design main builds changes).
-    let path = super::centerline_segments(doc, st, line, f.component, start, true)?;
+    let path = super::centerline_segments(doc, st, line, f.component, start, super::SpaceCurves::Exact)?;
     let body = kernel::loft_sheet_along_centerline(&outlines, &path, homogeneous_spacing)?;
     let traced = crate::lineage::SectionRoles {
         sections: sketches.iter().zip(&outlines).map(|(s, (_, lp))| (crate::lineage::SectionCurves::Sketch(s), vec![lp])).collect(),
@@ -4407,7 +4428,7 @@ fn surface_loft_along_centerline(
 
 /// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
 /// input: it is passed on, never tried another way.
-fn stopped(e: &DocError) -> bool {
+pub(super) fn stopped(e: &DocError) -> bool {
     matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
         || kernel::stop_token().is_some_and(|token| token.is_cancelled())
         || kernel::watch::cancelled()
@@ -5424,6 +5445,42 @@ mod tests {
         kernel::failure::clear();
     }
 
+    /// A variable round of two edges that neither one blend after the other nor one blend of both
+    /// builds (#29650): the failure is the first blend's, in its words and with its code, though
+    /// the blend of both fails in the kernel after it.
+    #[test]
+    fn a_variable_round_of_two_edges_keeps_the_first_blends_failure() {
+        kernel::failure::clear();
+        let (body, picks) = thin_wall();
+        let start = Vec3::new(0.0, 0.0, 10.0);
+        let law = kernel::RadiusSpline::of_points(&[(0.0, 2.5), (1.0, 3.0)], false).unwrap();
+        let input = Traced::unnamed(body.clone());
+        let first = law_in_turns(input.clone(), &picks, start, &law, false, &mut None).expect_err("wider than the wall");
+        let code = super::super::feature_failure_code(&first);
+        assert!(code.is_some(), "{first}");
+        kernel::failure::clear();
+        assert!(law_in_one_blend(&body, &picks, start, &law, false).is_err(), "wider than the wall");
+        kernel::failure::clear();
+        let err = law_by_law(input, &picks, start, &law, false, &mut None).expect_err("wider than the wall");
+        assert_eq!(err.to_string(), first.to_string());
+        assert_eq!(super::super::feature_failure_code(&err), code, "{err}");
+        kernel::failure::clear();
+    }
+
+    /// Where both build, two edges that don't meet come to the same body in one blend as one after
+    /// the other (#29650): the same volume and faces, each edge with its own whole law.
+    #[test]
+    fn a_variable_round_of_two_edges_in_one_blend_is_the_one_in_turns() {
+        let (body, picks) = thin_wall();
+        let start = Vec3::new(0.0, 0.0, 10.0);
+        let law = kernel::RadiusSpline::of_points(&[(0.0, 0.3), (1.0, 0.6)], false).unwrap();
+        let (turns, _) = law_in_turns(Traced::unnamed(body.clone()), &picks, start, &law, false, &mut None).unwrap();
+        let one = law_in_one_blend(&body, &picks, start, &law, false).unwrap().expect("two chains");
+        let volume = |b: &kernel::Body| kernel::measure(b).unwrap().volume;
+        assert!((volume(&one) - volume(&turns)).abs() < 1e-9, "{} against {}", volume(&one), volume(&turns));
+        assert_eq!(one.face_count(), turns.face_count());
+    }
+
     /// Lines drawn over two chords of a spline known only by points keep their corner: the spline
     /// is no part of the section. Picked itself, by curve or as a profile, its joints are none.
     #[test]
@@ -5453,6 +5510,7 @@ mod tests {
             profiles: solidcraft_sketch::find_profiles(sketch),
             profiles_3d: Vec::new(),
             ends: Default::default(),
+            guessed_side_names: false,
         };
         let smooth = |ss: &SolvedSketch, profiles: Option<ProfileSel>, curves: &[&str]| {
             let curves = curves.iter().map(|c| c.to_string()).collect();
