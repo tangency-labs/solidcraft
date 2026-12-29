@@ -4070,6 +4070,48 @@ fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
     assert!(reselect(&reopen(&saved), "Rim").is_some());
 }
 
+/// #11196: two rings on a plate, each continuing a hole of the plate, saved when a ring's hole had a
+/// wall of its own. That wall is part of the plate's hole now, so the top's name lists another
+/// neighbour. Both halves of the outer wall together still name the whole rim. One half alone asks
+/// again, and so do picks on the other ring or on the hole's rim.
+#[test]
+fn a_rim_saved_as_two_halves_beside_a_hole_wall_that_merged_keeps_its_edge() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    for (x, hole, ring) in [(10, "c1", "c2"), (30, "c3", "c4")] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": 2, "id": hole}));
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": 4, "id": ring}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let rings = [json!({"point": [13, 15]}), json!({"point": [33, 15]})];
+    let plate = json!([{"point": [1, 1]}, rings[0], rings[1]]);
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": plate, "distance": 10, "name": "Plate"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": rings, "distance": 2, "start_offset": 10, "operation": "join", "name": "Rings"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[6, 15, 12], [26, 15, 12]], "distance": 1, "name": "Rims"}));
+    let of = id(&s, "Rings");
+    let half = |hole: &str, ring: &str, k: usize| format!("F{of}:side:{ring}#{k}|F{of}:top#[F{of}:side:{hole},F{of}:side:{ring}]");
+    let reopened = |names: &[String], picks: Value| {
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let rims = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rims").unwrap();
+        rims["edge_names"] = json!(names);
+        rims["edges"] = picks;
+        rims["edge_refs"] = json!([]);
+        crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+    };
+    let halves = [half("c1", "c2", 1), half("c1", "c2", 2), half("c3", "c4", 1), half("c3", "c4", 2)];
+    let cold = reopened(&halves, json!([[6, 15, 12], [14, 15, 12], [26, 15, 12], [34, 15, 12]]));
+    assert_eq!(error(&cold, "Rims"), None);
+    // The plate less two holes of radius 2, two rings 2 mm high, and what each chamfer takes off:
+    // integral_0^1 pi (4² - (3 + z)²) dz = 11 pi / 3.
+    let pi = std::f64::consts::PI;
+    assert!(has_volume(&cold, "Body1", 12_000.0 - 80.0 * pi + 48.0 * pi - 22.0 * pi / 3.0));
+    assert!(reselect(&reopened(&halves[..1], json!([[6, 15, 12]])), "Rims").is_some());
+    for elsewhere in [json!([[26, 15, 12], [34, 15, 12]]), json!([[8, 15, 12], [12, 15, 12]])] {
+        assert!(reselect(&reopened(&halves[..2], elsewhere.clone()), "Rims").is_some(), "{elsewhere}");
+    }
+}
+
 /// A chamfer or round saved on the edge right of a slot stays on that side. The slot moves past
 /// the pick and a second slot splits the right side: the pick now lies only on the left side,
 /// which the saved name's faces do not border, so the edge is asked for again.
