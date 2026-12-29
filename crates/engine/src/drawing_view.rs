@@ -1337,11 +1337,20 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     let fresh: Vec<&ModelBody> = to_cut.iter().zip(&reused).filter(|(_, r)| r.is_none()).map(|(body, _)| *body).collect();
     let mut cut_now = match &planes {
         Ok(planes) if fresh.len() > 1 => {
-            solidcraft_kernel::map_with_local_pools(&fresh, crate::mesh_lines::WORKERS, |&body| Ok(cut_one(body, planes)))
-                .into_iter()
-                .map(|r| r.unwrap_or_else(|e| SectionCut::Failed(e.to_string())))
-                .collect::<Vec<_>>()
-                .into_iter()
+            // These are exact cuts, not tessellations. On a mesher's local Rayon
+            // thread each nested Boolean starts fresh workers. Plain kernel threads
+            // can use the shared pool and still return cuts in input order.
+            solidcraft_kernel::map_on_threads(&fresh, crate::mesh_lines::WORKERS, |&body| {
+                solidcraft_kernel::guard("section worker", || Ok(cut_one(body, planes)))
+            })
+            .into_iter()
+            .map(|r| match r {
+                Some(Ok(cut)) => cut,
+                Some(Err(e)) => SectionCut::Failed(e.to_string()),
+                None => SectionCut::Failed("section worker failed".into()),
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
         }
         Ok(planes) => fresh.iter().map(|&body| cut_one(body, planes)).collect::<Vec<_>>().into_iter(),
         Err(_) => Vec::new().into_iter(),
