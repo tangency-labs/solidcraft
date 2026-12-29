@@ -7,7 +7,7 @@
 use cad_values::{Seg2, Vec2, Vec3};
 
 use crate::det::DetMath;
-use crate::sketch::{seg_chords, seg_polyline};
+use crate::sketch::{rational_steps, seg_chords, seg_hull, seg_polyline};
 use crate::vec_geom::Vec2Geom;
 
 /// The most chords [`seg_polyline`] makes of one curve.
@@ -146,6 +146,28 @@ impl Stretches {
     }
 }
 
+/// The most a chord of the free-form curve `s` ([`seg_polyline`] at `sag`) strays from it: `sag`,
+/// and past the most chords a curve is given, more by the square of how many more it would take. A
+/// weighted piece is asked part by part, as its chords are made: where its weights lie far apart,
+/// the bound for the piece as a whole is many times what its chords stray (#34064). A part and its
+/// chords lie in one box, so none strays by more than that is wide.
+fn strays(s: &Seg2, sag: f64) -> f64 {
+    let past = |curve: &Seg2, given: f64| {
+        let over = (seg_chords(curve, sag) / given).max(1.0);
+        sag * over * over
+    };
+    let Some(parts) = rational_steps(s, sag) else {
+        return past(s, MOST_CHORDS);
+    };
+    parts
+        .iter()
+        .map(|(part, chords, _)| {
+            let size = seg_hull(part).map_or(f64::INFINITY, |(low, high)| (high - low).len());
+            past(part, *chords as f64).min(size.max(sag))
+        })
+        .fold(sag, f64::max)
+}
+
 /// The stretches of the outline segments `segs` that lie nearer than `half` to the line through
 /// `p` along the unit `u`, as lengths along it from `p`, one or more for each segment that enters
 /// the band.
@@ -184,10 +206,7 @@ pub fn stretches_in_band<'a>(
             | Seg2::Conic { .. }
             | Seg2::Bezier { .. }
             | Seg2::Rational { .. } => {
-                // Past the most chords a curve is given, they stray as the square of how many
-                // more it would take.
-                let over = (seg_chords(s, sag) / MOST_CHORDS).max(1.0);
-                let wide = half + sag * over * over;
+                let wide = half + strays(s, sag);
                 let points = seg_polyline(s, sag);
                 for (a, b) in points.iter().zip(points.iter().skip(1)) {
                     found.chord(place(*a), place(*b), wide);
@@ -502,6 +521,36 @@ mod tests {
         assert!(
             (from - 19.0).abs() < 0.03 && (to - 20.0).abs() < 0.02,
             "{from} {to}"
+        );
+    }
+
+    /// The cubic (0, 10), (10, 11), (20, 11), (30, 10) with weights 1, 10^4, 10^4, 1 lies in its
+    /// controls' hull, from y = 10 to 11: a drill of radius 2 along y = 0 misses it by 8, and one
+    /// along y = 12.5, whose width goes down to 10.5, meets it about its middle, (15, 11). The
+    /// bound on the whole curve's chords, 670 at this sag, put it in the width of both.
+    #[test]
+    fn a_rim_of_far_apart_weights_is_met_only_where_it_runs() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        let poles = [
+            ([0.0, 10.0], 1.0),
+            ([10.0, 11.0], 1e4),
+            ([20.0, 11.0], 1e4),
+            ([30.0, 10.0], 1.0),
+        ];
+        for ((p, w), (at, weight)) in p.iter_mut().zip(&mut w).zip(poles) {
+            (*p, *w) = (at.into(), weight);
+        }
+        let rim = Seg2::Rational { n: 3, p, w };
+        let sag = HAIR * 0.25;
+        let band =
+            |y: f64| stretches_in_band(&[rim], Vec2::new(0.0, y), Vec2::X, 2.0 - SIDE_SLACK, sag);
+        assert!(band(0.0).is_empty(), "{:?}", band(0.0));
+        assert_eq!(bore(&[rim], (-3.0, 40.0), None), None);
+        let met = band(12.5);
+        assert!(
+            matches!(met.as_slice(), [s] if s.from < 14.0 && s.to > 16.0 && !s.across),
+            "{met:?}"
         );
     }
 

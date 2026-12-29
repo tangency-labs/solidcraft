@@ -1700,41 +1700,64 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
     sum
 }
 
-/// The largest distance of a rational piece's control points from the origin (0 for other kinds):
-/// the scale of its length, and its square that of its area term.
+/// The largest distance of a rational piece's control points from its start (0 for other kinds):
+/// the scale of its length, and its square that of its area term about its start. Wherever the
+/// piece lies, it is the same: measured from the origin, the reach of a small piece far away would
+/// settle its integrals before they are (#34064).
 fn reach(seg: &Seg2) -> f64 {
-    match *seg {
+    about_start(seg).map_or(0.0, |(_, near)| match near {
         Seg2::Rational { n, ref p, .. } => p
             .iter()
             .take(usize::from(n) + 1)
             .map(|q| q.len())
             .fold(0.0, f64::max),
         _ => 0.0,
+    })
+}
+
+/// A rational piece's start and the piece moved to start at the origin; `None` for other kinds.
+fn about_start(seg: &Seg2) -> Option<(Vec2, Seg2)> {
+    let Seg2::Rational { n, mut p, w } = *seg else {
+        return None;
+    };
+    let start = p.first().copied()?;
+    for q in p.iter_mut().take(usize::from(n) + 1) {
+        *q -= start;
     }
+    Some((start, Seg2::Rational { n, p, w }))
 }
 
 /// A rational piece's length, or with `area` its area term, by [`integrate_pieces`] within
 /// `budget`; where that sum is not trusted, from [`polyline_bounds`] at a millionth of its reach:
 /// the middle of its length bounds, or its shoelace sum, each within the bounds' half-width
 /// (`length.1 − length.0` halved, or `area_slack`) of the true value, whether or not the polyline
-/// ran out of its 4096 chords.
+/// ran out of its 4096 chords. Both are read about the piece's start `o`, so the length is the same
+/// wherever it lies; the area term `½ ∫ (o + u) × u′` is `½ o × u` at its end and the one about `o`.
 fn rational_integral(seg: &Seg2, area: bool, budget: usize) -> f64 {
-    let r = reach(seg);
+    let Some((o, near)) = about_start(seg) else {
+        return 0.0;
+    };
+    let r = reach(&near);
     let sum = if area {
-        integrate_pieces(seg, r * r, budget, |s, t| {
+        integrate_pieces(&near, r * r, budget, |s, t| {
             0.5 * s.point_at(t).cross(s.derivative(t))
         })
     } else {
-        integrate_pieces(seg, r, budget, |s, t| s.derivative(t).len())
+        integrate_pieces(&near, r, budget, |s, t| s.derivative(t).len())
     };
-    sum.unwrap_or_else(|| {
-        let b = polyline_bounds(seg, 1e-6 * r);
+    let about = sum.unwrap_or_else(|| {
+        let b = polyline_bounds(&near, 1e-6 * r);
         if area {
             b.area
         } else {
             0.5 * (b.length.0 + b.length.1)
         }
-    })
+    });
+    if area {
+        0.5 * o.cross(near.end()) + about
+    } else {
+        about
+    }
 }
 
 /// What [`polyline_bounds`] proves of a rational piece from its polyline.
@@ -1912,19 +1935,66 @@ pub fn piece_integral(seg: &Seg2, scale: f64, f: impl Fn(&Seg2, f64) -> f64) -> 
 
 /// The first moments ∫x dA = ∫ ½ x² dy and ∫y dA = −∫ ½ y² dx of [`rational_moments`] alone, for a
 /// caller the others are nothing to: one of them that does not settle refuses these too. `None` for
-/// another kind of segment, or where one of the two does not settle.
+/// another kind of segment, or where one of these does not settle.
 pub fn rational_first_moments(seg: &Seg2) -> Option<[f64; 2]> {
-    if !matches!(seg, Seg2::Rational { .. }) {
-        return None;
+    let m = AboutStart::of(seg)?;
+    Some(m.first_moments())
+}
+
+/// A rational piece's boundary integrals about its start `o`, its points `o + (u, v)`: each is
+/// settled at the piece's own size, however far from the origin it lies (#34064).
+struct AboutStart {
+    o: Vec2,
+    /// The piece, moved to start at the origin.
+    near: Seg2,
+    reach: f64,
+    /// Its end, less `o`.
+    end: Vec2,
+    /// ∫ u dv
+    u_dv: f64,
+    /// ∫ ½ u² dv
+    half_uu_dv: f64,
+    /// ∫ ½ v² du
+    half_vv_du: f64,
+}
+
+impl AboutStart {
+    /// `None` for another kind of segment, or where one integral does not settle.
+    fn of(seg: &Seg2) -> Option<AboutStart> {
+        let (o, near) = about_start(seg)?;
+        let r = reach(&near);
+        let mut about = AboutStart {
+            o,
+            near,
+            reach: r,
+            end: near.end(),
+            u_dv: 0.0,
+            half_uu_dv: 0.0,
+            half_vv_du: 0.0,
+        };
+        about.u_dv = about.term(r * r, |p, d| p.x * d.y)?;
+        about.half_uu_dv = about.term(r * r * r, |p, d| 0.5 * p.x * p.x * d.y)?;
+        about.half_vv_du = about.term(r * r * r, |p, d| 0.5 * p.y * p.y * d.x)?;
+        Some(about)
     }
-    let r = reach(seg);
-    let term = |f: fn(Vec2, Vec2) -> f64| {
-        piece_integral(seg, r * r * r, |s, t| f(s.point_at(t), s.derivative(t)))
-    };
-    Some([
-        term(|p, d| 0.5 * p.x * p.x * d.y)?,
-        term(|p, d| -0.5 * p.y * p.y * d.x)?,
-    ])
+
+    fn term(&self, scale: f64, f: fn(Vec2, Vec2) -> f64) -> Option<f64> {
+        piece_integral(&self.near, scale, |s, t| f(s.point_at(t), s.derivative(t)))
+    }
+
+    /// ∫ v du, which with ∫ u dv is `u v` at the end.
+    fn v_du(&self) -> f64 {
+        self.end.x * self.end.y - self.u_dv
+    }
+
+    /// ∫ ½ x² dy and −∫ ½ y² dx, the squares of `o.x + u` and `o.y + v` multiplied out.
+    fn first_moments(&self) -> [f64; 2] {
+        let (o, end) = (self.o, self.end);
+        [
+            0.5 * o.x * o.x * end.y + o.x * self.u_dv + self.half_uu_dv,
+            -(0.5 * o.y * o.y * end.x + o.y * self.v_du() + self.half_vv_du),
+        ]
+    }
 }
 
 /// A rational piece's share of its loop's boundary integrals (counter-clockwise positive): area,
@@ -1932,23 +2002,27 @@ pub fn rational_first_moments(seg: &Seg2) -> Option<[f64; 2]> {
 /// does however far apart the weights are. `None` for another kind of segment, or where one does
 /// not settle.
 pub fn rational_moments(seg: &Seg2) -> Option<[f64; 6]> {
-    if !matches!(seg, Seg2::Rational { .. }) {
-        return None;
-    }
-    let r = reach(seg);
-    let term = |scale: f64, f: fn(Vec2, Vec2) -> f64| {
-        piece_integral(seg, scale, |s, t| f(s.point_at(t), s.derivative(t)))
-    };
-    let (r2, r4) = (r * r, r * r * r * r);
-    let area = term(r2, |p, d| p.x * d.y)?;
-    let [x, y] = rational_first_moments(seg)?;
+    let m = AboutStart::of(seg)?;
+    let [x, y] = m.first_moments();
+    let (o, end) = (m.o, m.end);
+    let r3 = m.reach * m.reach * m.reach;
+    let r4 = r3 * m.reach;
+    let uv_dv = m.term(r3, |p, d| p.x * p.y * d.y)?;
+    let uuu_dv = m.term(r4, |p, d| p.x * p.x * p.x * d.y)?;
+    let vvv_du = m.term(r4, |p, d| p.y * p.y * p.y * d.x)?;
+    let half_uuv_dv = m.term(r4, |p, d| 0.5 * p.x * p.x * p.y * d.y)?;
+    // ∫ x dy, ∫ ⅓ x³ dy, −∫ ⅓ y³ dx and ∫ ½ x² y dy, with x = o.x + u and y = o.y + v
+    // multiplied out; ∫ v dv is ½ v² at the end.
     Some([
-        area,
+        o.x * end.y + m.u_dv,
         x,
         y,
-        term(r4, |p, d| p.x * p.x * p.x * d.y / 3.0)?,
-        term(r4, |p, d| -p.y * p.y * p.y * d.x / 3.0)?,
-        term(r4, |p, d| 0.5 * p.x * p.x * p.y * d.y)?,
+        o.x * o.x * (o.x * end.y / 3.0 + m.u_dv) + 2.0 * o.x * m.half_uu_dv + uuu_dv / 3.0,
+        -(o.y * o.y * (o.y * end.x / 3.0 + m.v_du()) + 2.0 * o.y * m.half_vv_du + vvv_du / 3.0),
+        0.5 * o.x * o.x * (o.y * end.y + 0.5 * end.y * end.y)
+            + o.x * (o.y * m.u_dv + uv_dv)
+            + o.y * m.half_uu_dv
+            + half_uuv_dv,
     ])
 }
 
@@ -2917,6 +2991,84 @@ pub(crate) mod tests {
         let inner = (1.0 + 2f64.sqrt()) / 3.0;
         w[..4].copy_from_slice(&[1.0, inner * 1e-3, inner * 1e-6, 1e-9]);
         Seg2::Rational { n: 3, p, w }
+    }
+
+    /// The review's degree-8 piece, weights 1e-12 of each other: moved by 1e7 along both axes its
+    /// controls stay whole numbers, so about its start it is the same piece and its length the
+    /// same to the bit (476.43; settled by its distance from the origin it was 362.41). Its area
+    /// term moves by `½ (1e7, 1e7) × (z − a)`, `a` and `z` its ends: `½ · 1e7 · (100 + 10)`.
+    #[test]
+    fn a_piece_far_from_the_origin_has_its_own_length() {
+        let controls = [
+            (-80.0, 0.0),
+            (-10.0, -90.0),
+            (0.0, 10.0),
+            (-40.0, -60.0),
+            (90.0, 70.0),
+            (-70.0, 90.0),
+            (100.0, -60.0),
+            (-80.0, -100.0),
+            (-90.0, 100.0),
+        ];
+        let weights = [1e-2, 1e12, 1e-4, 1e-1, 1e-6, 10.0, 1e12, 1e-10, 1e-6];
+        let moved = |by: f64| {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for ((q, k), ((x, y), weight)) in
+                p.iter_mut().zip(&mut w).zip(controls.iter().zip(weights))
+            {
+                (*q, *k) = (Vec2::new(x + by, y + by), weight);
+            }
+            Seg2::Rational { n: 8, p, w }
+        };
+        let (here, far) = (moved(0.0), moved(1e7));
+        assert_eq!(here.length(), far.length());
+        assert!(
+            (here.length() - 476.429_932).abs() < 1e-5,
+            "{}",
+            here.length()
+        );
+        let shift = far.area_term() - here.area_term();
+        assert!((shift - 0.5e7 * 110.0).abs() < 1e-5, "{shift}");
+    }
+
+    /// The moments of the crowded quarter circle where it is and with its centre moved to
+    /// (−700, 400), against Simpson's rule on 2000 steps of the angle in
+    /// `c + 10 (cos θ, sin θ)`.
+    #[test]
+    fn a_crowded_quarter_circle_has_its_moments_wherever_it_lies() {
+        for by in [Vec2::ZERO, Vec2::new(-703.0, 402.0)] {
+            let Seg2::Rational { n, mut p, w } = crowded_quarter_circle() else {
+                panic!("a rational piece");
+            };
+            p.iter_mut().take(4).for_each(|q| *q += by);
+            let s = Seg2::Rational { n, p, w };
+            let c = Vec2::new(3.0, -2.0) + by;
+            let simpson = |f: fn(Vec2, Vec2) -> f64| {
+                let steps = 2000;
+                let h = FRAC_PI_2 / f64::from(steps);
+                let at = |i: i32| {
+                    let d = Vec2::new(det::cos(f64::from(i) * h), det::sin(f64::from(i) * h));
+                    f(c + d * 10.0, d.perp() * 10.0)
+                };
+                let inner: f64 = (1..steps)
+                    .map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * at(i))
+                    .sum();
+                (at(0) + inner + at(steps)) * h / 3.0
+            };
+            let want = [
+                simpson(|p, d| p.x * d.y),
+                simpson(|p, d| 0.5 * p.x * p.x * d.y),
+                simpson(|p, d| -0.5 * p.y * p.y * d.x),
+                simpson(|p, d| p.x * p.x * p.x * d.y / 3.0),
+                simpson(|p, d| -p.y * p.y * p.y * d.x / 3.0),
+                simpson(|p, d| 0.5 * p.x * p.x * p.y * d.y),
+            ];
+            let got = rational_moments(&s).expect("they settle");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-10 * w.abs(), "{by:?}: {got:?} {want:?}");
+            }
+            assert_eq!(rational_first_moments(&s), Some([got[1], got[2]]));
+        }
     }
 
     /// The polyline's bounds hold where its 4096 chords run out. At 1e-9 a quarter of a circle of
