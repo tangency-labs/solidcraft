@@ -71,7 +71,7 @@ pub fn start_plane(origin: Vec3, along: Vec3, normal: Option<Vec3>) -> Option<Pl
             p
         }
     });
-    let Some(up) = normal.and_then(|n| n.normalized()) else {
+    let Some(up) = normal.and_then(crate::vec_geom::Vec3Geom::normalized) else {
         return level;
     };
     // a path leaving its own plane has no side of it to follow
@@ -87,7 +87,7 @@ mod tests {
     use super::*;
 
     fn corners(l: &Loop2) -> Vec<Vec2> {
-        l.segs.iter().map(|s| s.start()).collect()
+        l.segs.iter().map(crate::profile::Seg2Geom::start).collect()
     }
 
     /// Sides of the length asked, the path in the middle, and a wall as thick everywhere.
