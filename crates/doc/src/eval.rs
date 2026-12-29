@@ -7199,6 +7199,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         profile_frame,
         added_by_open,
         plate_face_history,
+        network_face_history,
         sheet_walls,
         closed_surface_models,
         kind,
@@ -7247,6 +7248,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *profile_frame == b.profile_frame
         && *added_by_open == b.added_by_open
         && *plate_face_history == b.plate_face_history
+        && *network_face_history == b.network_face_history
         && *sheet_walls == b.sheet_walls
         && *closed_surface_models == b.closed_surface_models
         && file == file_b

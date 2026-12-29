@@ -7860,6 +7860,12 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// A Boundary Surface through a curve network names its face from history, by its place
+    /// (`F<feature>:face:0`), so a sketch on a flat one keeps it. Set on such a feature when it is
+    /// made; one without it (saved before then) names its face from geometry, as older builds did:
+    /// after the face of another body it lies on, where it lies on one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_face_history: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
     /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
     /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
@@ -11546,6 +11552,7 @@ impl Document {
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,
+            network_face_history: false,
             closed_surface_models,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
