@@ -242,29 +242,46 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
 }
 
 /// Whether a joint picked at `point` on the face `name` of `old` may go to face `index` of `new`, which
-/// lies there now: it still has the name, is the same face, or no other face of either body is on its
-/// surface, so that none can have taken its place.
+/// lies there now: it still has the name, is the same face, or is the only one on that surface that can
+/// be it, since every other one there is accounted for.
 fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&ModelBody, usize)) -> bool {
     if crate::naming::faces_with_stem(new, name).contains(&index) {
         return true;
     }
     let on = |&was: &usize| old.body.point_lies_on_face(was, point, 1e-6).ok().flatten().is_some();
     let Some(was) = crate::naming::faces_with_stem(old, name).into_iter().find(on) else { return false };
-    same_place((new, index), (old, was)) || JOINT_ALONE && faces_on_surface(old, (old, was)) == 1 && faces_on_surface(new, (old, was)) == 1
+    same_place((new, index), (old, was)) || only_one_left((old, was), (new, index))
 }
 
-/// Trial: also follow where the face is the only one on its surface.
-const JOINT_ALONE: bool = false;
+/// Whether faces `was` of `old` and `index` of `new` are the only ones on `was`'s surface that no other
+/// face accounts for. A face is accounted for by the one that has its name in the other body, where
+/// one face has it on each side, or by the only one there of the same place and size.
+fn only_one_left((old, was): (&ModelBody, usize), (new, index): (&ModelBody, usize)) -> bool {
+    let (names_old, names_new) = (crate::naming::face_names(old), crate::naming::face_names(new));
+    let once = |names: &[String], name: &String| names.iter().filter(|n| *n == name).count() == 1;
+    let named = |name: &String| once(&names_old, name) && once(&names_new, name);
+    let left = |body: &ModelBody, names: &[String]| -> Vec<usize> {
+        faces_on_surface(body, (old, was)).into_iter().filter(|&face| !names.get(face).is_some_and(named)).collect()
+    };
+    let (before, after) = (left(old, &names_old), left(new, &names_new));
+    let pairs: Vec<(usize, usize)> =
+        before.iter().flat_map(|&b| after.iter().map(move |&a| (b, a))).filter(|&(b, a)| same_place((new, a), (old, b))).collect();
+    let sure = |&(b, a): &(usize, usize)| pairs.iter().filter(|p| p.0 == b || p.1 == a).count() == 1;
+    let rest = |faces: &[usize], side: fn(&(usize, usize)) -> usize| -> Vec<usize> {
+        faces.iter().copied().filter(|face| !pairs.iter().any(|p| side(p) == *face && sure(p))).collect()
+    };
+    rest(&before, |p| p.0) == [was] && rest(&after, |p| p.1) == [index]
+}
 
-/// How many faces of `body` lie on the surface of face `face` of `of`.
-fn faces_on_surface(body: &ModelBody, (of, face): (&ModelBody, usize)) -> usize {
-    let (Some(exact), Ok(region)) = (of.body.face_exact(face), body.body.exact_bounds()) else { return 0 };
+/// The faces of `body` that lie on the surface of face `face` of `of`.
+fn faces_on_surface(body: &ModelBody, (of, face): (&ModelBody, usize)) -> Vec<usize> {
+    let (Some(exact), Ok(region)) = (of.body.face_exact(face), body.body.exact_bounds()) else { return Vec::new() };
     let analytic = solidcraft_kernel::face_surface(&of.body, face).filter(|s| !s.is_lemon());
     let same = |&index: &usize| match (analytic.as_ref(), solidcraft_kernel::face_surface(&body.body, index).filter(|s| !s.is_lemon())) {
         (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, &b, 1e-6, &region),
         _ => body.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(&exact, &b, 1e-6)),
     };
-    (0..body.body.face_count()).filter(same).count()
+    (0..body.body.face_count()).filter(same).collect()
 }
 
 /// The one face of `state` that `target` is, as an attachment finds it: by its certificate, since the
