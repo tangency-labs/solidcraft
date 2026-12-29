@@ -1242,6 +1242,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Inset By" | "Extent Type" => Role::ComboBox,
         "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
+        "ui.start" | "ui.end" if matches!(command, "solid.rib" | "solid.web") => Role::ComboBox,
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
         "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
@@ -1761,7 +1762,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -1833,6 +1834,38 @@ fn rib_and_web_send_the_new_body_option() {
 }
 
 #[test]
+fn rib_path_ends_reopen_and_omit_hidden_offsets() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":60,"width":40,"height":5,"corner":[0,0,0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":15,"name":"R"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,20],[50,20]],"ids":["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let wall = h
+            .app
+            .run(
+                command,
+                json!({"sketch":"R","curves":["l1"],"direction":"normal","thickness":2,
+            "start_mode":"distance","start_offset":3,"end_mode":"distance","end_offset":"5 mm"}),
+            )
+            .unwrap();
+        h.app.edit_feature(wall["feature"].as_u64().unwrap());
+        h.frames(4);
+        let d = h.app.dialog.as_mut().unwrap();
+        let Kind::Rib { start_mode, start_offset, end_mode, end_offset, .. } = &mut d.kind else { panic!("expected Rib or Web") };
+        assert_eq!((*start_mode, start_offset.as_str(), *end_mode, end_offset.as_str()), (2, "3 mm", 2, "5 mm"));
+        *start_mode = 1;
+        *end_mode = 3;
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let p = &commands.last().unwrap().1["params"];
+        assert_eq!(p["start_mode"], "sketch");
+        assert!(p.get("start_offset").is_none());
+        assert_eq!(p["end_mode"], "support");
+        assert_eq!(p["end_offset"], "5 mm");
+    }
+}
+
+#[test]
 fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
     for (command, growth) in [("solid.rib", json!([0, 3, -4])), ("solid.web", json!({"axis":"Slope"}))] {
         let mut h = Harness::new();
@@ -1842,12 +1875,13 @@ fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
         h.app.run("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         let made =
-            h.app.run(command, json!({"sketch":"R","curves":["l1"],"direction":"custom","growth":growth,"thickness":2,"fillet":"0.5 mm"})).unwrap();
+            h.app.run(command, json!({"sketch":"R","curves":["l1"],"direction":"custom","growth":growth,"thickness":2,"fillet":"0.5 mm","start_mode":"distance","start_offset":3})).unwrap();
         let mut d = for_feature(&h.app, made["feature"].as_u64().unwrap(), None).unwrap();
         let params = |dialog: &Dialog| apply_commands(&h.app, dialog).unwrap()[0].1["params"].clone();
         let after = params(&d);
         assert_eq!(after["direction"], "custom");
         assert_eq!(after["fillet"], "0.5 mm");
+        assert_eq!((&after["start_mode"], &after["start_offset"]), (&json!("distance"), &json!("3 mm")));
         assert_eq!(preview_commands(&h.app, &d).unwrap()[0].1["params"]["growth"], after["growth"]);
         if command == "solid.rib" {
             assert_eq!(after["growth"], json!([0.0, 3.0, -4.0]));
@@ -1865,7 +1899,7 @@ fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
     }
 }
 
-form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.rib_root_fillet"]);
+form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,
@@ -2647,6 +2681,23 @@ fn surface_chamfer_asks_for_its_reference_surface_with_two_sizes_only() {
 }
 form_case!(thicken, "surface.thicken", ["Thickness", "Direction", "Operation"]);
 form_case!(surface_extend, "surface.extend", ["Extent Type", "Distance", "Continuity"]);
+/// Extend's rows per Extent Type: Back to Bounds has nothing more to choose, and Each Other its
+/// Continuity only.
+#[test]
+fn surface_extend_rows_follow_the_extent_type() {
+    use crate::dialogs_surface::Surf;
+    let own = ["Angle", "Flip", "ui.extend_target_too"];
+    let extent = |back: bool, mutual: bool| {
+        move |d: &mut Dialog| {
+            if let Kind::Surface(Surf::Extend { bounds, each_other, .. }) = &mut d.kind {
+                (*bounds, *each_other) = (back, mutual);
+            }
+        }
+    };
+    check_form_with("surface.extend", &["Extent Type", "Distance", "Type", "Continuity"], &own, extent(false, false));
+    check_form_with("surface.extend", &["Extent Type"], &[&["Distance", "Type", "Continuity"][..], &own].concat(), extent(true, false));
+    check_form_with("surface.extend", &["Extent Type", "Continuity"], &[&["Distance", "Type"][..], &own].concat(), extent(false, true));
+}
 form_case!(surface_trim, "surface.trim", []);
 form_case!(surface_untrim, "surface.untrim", ["Holes"]);
 form_case!(split_face, "solid.split_face", []);

@@ -1179,7 +1179,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   certifies no setback, or only one that does not fit on its edges, or no setback keeps the
   springs on, the refusal carries the corner's vertex and the test that failed, and names no
   size (`BlendRefusal::SetbackUncertified`); where a far corner's cut of a rail held the
-  growth, it names that reach instead (`BlendRefusal::SetbackUncertifiedWithinRails`). No uncertified fill is ever returned.
+  growth, it names that reach instead (`BlendRefusal::SetbackUncertifiedWithinRails`). Where
+  a rail's reach held the growth and a spring curve or a corner's piece did too, the refusal is
+  the one that the spring or the piece gives (the fill's cause where no spring curve can be
+  made), and names no size. No uncertified fill is ever returned.
 
   **Mixed convexity** (convex and concave edges at one vertex, every edge rounded with the
   curvature section between planes): the same 2n-sided hole and the same order-2 fill, with a
@@ -1282,6 +1285,14 @@ each edge of a chain, so a wall's foot rolls on the ledge's rim round a corner t
 (#41649). Tests: `tangent_rollover.rs`
 `a_boss_foot_round_wider_than_its_ledge_rolls_on_the_disc_s_rim`,
 `a_foot_round_wider_than_its_ledge_rolls_on_the_rim_round_a_corner`.
+That margin holds unless the other side's contact lies off its own face at every section too: then
+that side rolls as well, and its roll can take the ball back off the edge. A post's foot round on a
+ledge whose rim is rounded hangs a hair past the post's top beside the flat, but rolled onto the
+rim's round it touches the post below its top. There the margin is the tangency tolerance, as it
+was, but on a flat ledge about a coaxial wall: a post's foot round too large for its ledge rolls on
+the ledge's sharp rim and is refused naming the size the post's top allows. Tests:
+`a_post_s_foot_round_a_hair_past_its_top_rolls_onto_the_ledge_s_rounded_rim`,
+`a_post_s_foot_round_too_large_for_its_ledge_names_the_size_the_post_s_top_allows`.
 Where the ball so rolls onto two edges, a post's top edge and its ledge's rim, and the two together
 do not hold, the edge is let go beside whose face the ball, resting on the other edge, is back on that
 face (it touches the post below its top), and it rolls on the other alone. Test: `a_foot_round_larger_than_its_post_is_high_rests_on_a_narrow_ledge_s_rim`.
@@ -1357,6 +1368,17 @@ joined to the part, what goes on past an end left as it was. Its band must lie w
 nothing may stand in the prism, and a wall across an end must hold the whole of the chamfer's end.
 A tab that begins at the edge itself is refused. Test: `blend_chamfer_corner.rs`
 `a_chamfer_as_wide_as_its_wall_ends_beside_a_tab_that_carries_the_wall_on`.
+
+Equal chamfers that meet at a corner between flat faces, one of them wider than a face beside its
+edge, are cut as their flats too, the narrow face swallowed: the line `d` from the edge lies on that
+face's plane past its far edge, and the chamfer's plane crosses the next face instead, the same one
+all along the edge (`blend::run_out::plan_chamfer_cut_past_sides`). Every edge its prism touches
+must be convex. Where the next face turns by less than the tangency tolerance (10 degrees) this is
+built before the executives, which take such an edge for smooth and roll the chamfer over it as a
+round, to another flat than the one asked for; past a sharper turn, short of a right angle, it is
+built after they refused (past a square one, a plate chamfered by more than its thickness, it stays
+refused). A chamfer alone is not built this way. Test: `blend_chamfer_corner.rs`
+`a_chamfer_wider_than_the_side_beside_it_is_mitred_with_a_top_edge_s`.
 
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
