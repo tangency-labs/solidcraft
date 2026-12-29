@@ -1344,6 +1344,9 @@ pub(crate) struct SketchEntry {
     pub(crate) edit_redo_len: Option<usize>,
     /// A temporary editor rollback, restored by the engine even without a window.
     pub(crate) restore_marker: Option<Option<usize>>,
+    /// The model then, for a sketch opened with such a rollback: while the sketch is open the features
+    /// after it are not built, so what the edit split off (`carry_looks_to_late_pieces`) is told from this.
+    pub(crate) model: Option<Arc<solidcraft_doc::ModelState>>,
     pub(crate) pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     /// The view shown then ([`Session::exploded_view`]), so the step folded at Finish names it.
@@ -2760,7 +2763,7 @@ pub struct ThicknessMap {
     /// many positions.
     pub skipped: Option<&'static str>,
     /// Positions left unmeasured because the analysis's work for the body was spent (a large or
-    /// blended body: the points measured are spread over every face).
+    /// blended body: the points measured are spread over its faces, as far as they go).
     pub over_budget: usize,
     /// The work the measuring did: closed-form face tests, general ray fires and rays measured by
     /// every hit along them (see `THICKNESS_FACE_TESTS` and the others).
@@ -2774,6 +2777,15 @@ pub struct ThicknessMap {
 }
 
 impl ThicknessMap {
+    /// How many faces the body's points lie on, and how many of those have a measured point.
+    fn faces_measured(&self) -> (usize, usize) {
+        let mut faces: std::collections::BTreeMap<u32, bool> = std::collections::BTreeMap::new();
+        for (f, t) in self.face.iter().zip(&self.thickness).filter(|(f, _)| **f != u32::MAX) {
+            *faces.entry(*f).or_default() |= t.is_finite();
+        }
+        (faces.len(), faces.values().filter(|measured| **measured).count())
+    }
+
     /// Why points were left unmeasured, in words, when some were for a reason other than having
     /// no normal or no hit there.
     #[must_use]
@@ -2781,24 +2793,31 @@ impl ThicknessMap {
         if self.stopped {
             return Some("stopped before it was done; run Thickness Analysis again to measure the rest".to_string());
         }
+        let (all, measured) = self.faces_measured();
+        // Whatever the reason a face has none, a thin wall there is not in the result.
+        let missed = if measured > 0 && measured < all {
+            format!("; no point was measured on {} of the {all} faces, so a thin wall there can be missed", all - measured)
+        } else {
+            String::new()
+        };
         if self.over_budget > 0 && self.unsettled > 0 {
             return Some(format!(
-                "{} points were not measured to keep the analysis to about a second, and {} rolling-ball points did not settle within the iteration cap",
+                "{} points were not measured to keep the analysis to about a second, and {} rolling-ball points did not settle within the iteration cap{missed}",
                 self.over_budget, self.unsettled
             ));
         }
         if self.unsettled > 0 {
-            return Some(format!("{} rolling-ball points did not settle within the iteration cap", self.unsettled));
+            return Some(format!("{} rolling-ball points did not settle within the iteration cap{missed}", self.unsettled));
         }
         (self.over_budget > 0).then(|| {
-            if self.thickness.iter().any(|t| t.is_finite()) {
-                format!(
-                    "{} points were not measured, to keep the analysis to about a second: the points measured are spread over every face, and each face is coloured from its own",
-                    self.over_budget
-                )
+            let spread = if measured == 0 {
+                ": no points were measured"
+            } else if missed.is_empty() {
+                ": the points measured are spread over every face, and each face is coloured from its own"
             } else {
-                format!("{} points were not measured, to keep the analysis to about a second: no points were measured", self.over_budget)
-            }
+                missed.as_str()
+            };
+            format!("{} points were not measured, to keep the analysis to about a second{spread}", self.over_budget)
         })
     }
 }
@@ -5709,6 +5728,11 @@ impl Session {
         {
             return true;
         }
+        if self.doc.features.iter().any(|f| f.split_names_pinned(state.split_off(f.id)).is_some()) {
+            return true;
+        }
+        // A piece a join split off is its target's feature's, and named on the join.
+        let pieces: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| state.split_off(f.id)).collect();
         for b in &state.bodies {
             let Some(f) = self.doc.feature(b.feature) else { continue };
             if matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }) {
@@ -5716,7 +5740,7 @@ impl Session {
             }
             // The material a cut kept (#29393) is named in a list of its own.
             let stored = if b.kept_removed { &f.kept_names } else { &f.body_names };
-            if !stored.iter().any(|n| n == &b.name)
+            if !stored.contains(&b.name) && !pieces.contains(&b.name)
                 || (solidcraft_doc::is_counted_body_name(&b.name) && !self.doc.reserved_body_names.contains(b.name.as_str()))
             {
                 return true;
@@ -5761,6 +5785,7 @@ impl Session {
         let mut pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut by_place: Vec<(u64, bool)> = Vec::new();
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut split_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
         let mut sheet_pins: Vec<(u64, Vec<solidcraft_doc::SheetWalls>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
@@ -5804,6 +5829,13 @@ impl Session {
             // The material a cut kept keeps its names in a list of its own (#29393).
             if let Some(names) = f.kept_names_pinned(&kept) {
                 kept_pins.push((f.id, names));
+            }
+            // So do the pieces a join split off its targets, which are not among the bodies it made
+            // (#40993). Not before a design of an older build has settled which piece is which.
+            if !self.doc.pieces_named_before
+                && let Some(names) = f.split_names_pinned(r.state.split_off(f.id))
+            {
+                split_pins.push((f.id, names));
             }
             // What a cut decided the first time it split bodies, the piece that kept the name or
             // the face order: it holds from now on (#29302).
@@ -5901,13 +5933,15 @@ impl Session {
             }
         }
         self.made_bodies = made_bodies;
-        if pins.is_empty() && by_place.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
+        let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty();
+        if names_stand && by_place.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
         let renamed: Vec<u64> = pins
             .iter()
             .chain(&kept_pins)
+            .chain(&split_pins)
             .map(|(id, _)| *id)
             .chain(by_place.iter().map(|(id, _)| *id))
             .chain(piece_pins.iter().map(|(id, _)| *id))
@@ -5930,6 +5964,11 @@ impl Session {
         for (id, names) in kept_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.kept_names = names;
+            }
+        }
+        for (id, names) in split_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.split_names = names;
             }
         }
         for (id, kept_by) in piece_pins {
@@ -7048,6 +7087,10 @@ impl Session {
         // Only hold a strong handle when tracking copy appearances on non-live edits: live drag
         // frames rely on `Arc::make_mut` updating `ModelState` in place (strong=1, weak=0).
         let before_state = track_copy_appearances.then(|| self.model.state());
+        // The open sketch, and the design and model from before it was opened: what Finish Sketch
+        // compares with, as the change was made in the commands before it.
+        let opened = self.sketch_entry.as_ref().filter(|entry| Some(entry.sketch) == self.active_sketch);
+        let opened = opened.and_then(|entry| Some((entry.sketch, entry.doc.clone(), entry.model.clone()?)));
         let unsplit = (outermost
             && live.is_none()
             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
@@ -7351,7 +7394,10 @@ impl Session {
                         {
                             self.inherit_new_copy_appearances(&previous_copies);
                             let unmarked = self.doc.clone();
-                            if cmd::carry_looks_to_late_pieces(self, &prev, &previous_doc) {
+                            let (was, prev) = opened
+                                .filter(|(sketch, ..)| self.active_sketch != Some(*sketch))
+                                .map_or_else(|| (previous_doc.clone(), prev), |(_, doc, model)| (doc, model));
+                            if cmd::carry_looks_to_late_pieces(self, &prev, &was) {
                                 self.refresh_render(&unmarked);
                             }
                         }
@@ -9896,8 +9942,14 @@ fn sketch_conflict_error(
     if !probed.is_empty() && report.folded.is_empty() {
         report.failing = sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
     }
-    let held = if report.folded.is_empty() { cmd::fixed_in_conflict(sketch, &report.failing) } else { String::new() };
-    let why = report.failure(|f| format!("its constraints would conflict ({f}){held}"));
+    // Another driving dimension in the conflict is what the person changes next (#34270).
+    let expr_of = |name: &str| doc.param(name).map(|p| p.expr.clone());
+    let fixed = if report.folded.is_empty() { cmd::fixed_in_conflict(sketch, &report.failing) } else { String::new() };
+    let held = cmd::dimensions_holding(sketch, &changed, &report.failing, before, &expr_of);
+    let why = report.failure(|f| match held {
+        Some(held) => format!("its constraints would conflict ({f}): {held}{fixed}"),
+        None => format!("its constraints would conflict ({f}){fixed}"),
+    });
     EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"))
 }
 
@@ -10111,6 +10163,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         rounds_named_before: _,
         renamed_faces: _,
         pieces_never_asked: _,
+        tangents_estimated: _,
         joins_saved_as_one: _,
         weld_touches: _,
         copied_bodies: _,
