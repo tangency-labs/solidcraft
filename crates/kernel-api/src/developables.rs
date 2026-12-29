@@ -28,7 +28,8 @@ pub enum FlatEdge {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Wrapped {
     /// Each curve and its interval, in the order given, run the way it was drawn; those with no
-    /// length are left out. Where one ends the next starts, at one point.
+    /// length are left out. Where one ends the next starts, at one point (two arcs: but for their
+    /// rounding).
     pub curves: Vec<(Curve, [f64; 2])>,
     /// At most how far a curve lies from the exact image of the flat one, mm.
     pub bound: f64,

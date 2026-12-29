@@ -10,6 +10,7 @@
 //! place (`sketch.wrap_to_face`'s `link`). What the window has no row for, the wrapped sketch's own
 //! point (`from`) and its turn (`angle`), goes back as it was stored.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::sketch::LinkSource;
@@ -57,7 +58,8 @@ pub struct Edited {
     pub from: [f64; 2],
     /// The turn of the wrapped sketch, degrees.
     pub angle: f64,
-    /// The stored anchor, and the pick it is shown as: sent as stored while that pick stands.
+    /// The stored anchor where the model is shown, and the pick it is shown as: sent as it is while
+    /// that pick stands.
     pub anchor: ([f64; 3], Option<Sel>),
 }
 
@@ -162,8 +164,14 @@ pub fn command(app: &SolveApp, o: &WrapOpts, inputs: &[SelInput]) -> Result<(&'s
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(WrapOpts, Vec<SelInput>)> {
     let LinkSource::WrappedOnFace { sketch, curves, body, at, place, made } = source else { return None };
     let only = (!body.is_empty()).then_some(body.as_str());
-    let on = |p| crate::dialogs::face_sel_on(&app.session, only, p);
+    // Stored in the frame of the sketch being edited; picks and what the command is sent are where
+    // the model is shown.
+    let owner = app.session.active_sketch.and_then(|id| app.session.doc.feature(id)).map(|f| f.component);
+    let frame = owner.map(|c| crate::dialogs::feature_frame(&app.session, c));
+    let shown_at = |p: Vec3| frame.as_ref().map_or(p, |m| solidcraft_engine::doc::apply_point(m, p));
+    let on = |p: Vec3| crate::dialogs::face_sel_on(&app.session, only, shown_at(p));
     let anchor = on(place.anchor);
+    let at_anchor = shown_at(place.anchor);
     // The whole sketch is shown by the first of its curves that was wrapped.
     let shown = if curves.is_empty() { made.iter().flatten().take(1).cloned().collect() } else { curves.clone() };
     let picks = [
@@ -178,7 +186,7 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Wrap
             link: link.to_string(),
             from: [place.from.x, place.from.y],
             angle: place.angle,
-            anchor: ([place.anchor.x, place.anchor.y, place.anchor.z], anchor),
+            anchor: ([at_anchor.x, at_anchor.y, at_anchor.z], anchor),
         }),
     };
     let mut ins = inputs();

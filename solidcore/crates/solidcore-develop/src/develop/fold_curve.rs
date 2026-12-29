@@ -43,6 +43,9 @@
 //! than the target that still doesn't is refused. Off the ray, φ is continuous in `(-π, π)`, so
 //! each node's own angle is the right one with no choice of turn.
 //!
+//! **How far round the axis** a curve reaches is read where the angle turns back too: over a step
+//! the cubic with the angle and its rate at both ends stands for it, as the piece does for the point.
+//!
 //! **What a step's bound adds up**, each rounded up:
 //! - the remainder `h⁴/384 · max|f⁗|`;
 //! - the ends' points: how far the point read from the curve's form may be off
@@ -66,7 +69,9 @@
 //! end to move), else the earlier curve's. A line's end is moved there; of a B-spline the end point and
 //! the one beside it are moved alike, which keeps its direction. The weights of the moved points are
 //! never below 0 and add to at most 1, so no point moves further than the farther moved end, and
-//! the bound grows by that. Two arcs in a row are left as they are, within the bounds of both.
+//! the bound grows by that. Two arcs in a row whose ends are one point but for their rounding are left
+//! as they are; further apart (two lines nearly along a parallel, at two heights), the later one is
+//! followed by cubic pieces instead, whose end can move.
 //!
 //! The surface's frame is orthonormal within 1e-12 (`Chart::of` checks), so every length the maths
 //! above keeps is kept within `FRAME`, by which the bounds are widened.
@@ -99,6 +104,7 @@ use crate::blend::fillet_section::interval::{atan2_enclosed, sin_cos_certified, 
 use crate::develop::chart::Chart;
 use crate::develop::hermite::{self, Smooth, MAX_PIECES, ROUNDING};
 use crate::develop::DevelopFailure;
+use crate::eval::vec::VecExt;
 use crate::eval::{Curve, Frame, Surface};
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec2, Vec3, PI, TWO_PI};
@@ -180,14 +186,9 @@ pub struct FoldedCurve {
     /// At most how far a point of the fold lies from the curve, and a point of the curve from the
     /// fold.
     pub bound: f64,
-    /// The least and greatest angle round the axis at the ends of the curve's steps (radians,
-    /// never taken modulo a turn).
+    /// The least and greatest angle round the axis along the curve (radians, never taken modulo a
+    /// turn), as near as the curve lies to the fold.
     pub u: [f64; 2],
-}
-
-/// Whether a vector's three numbers are finite.
-fn finite(v: Vec3) -> bool {
-    v.to_array().iter().all(|x| x.is_finite())
 }
 
 /// `ivl` of a stored number.
@@ -239,7 +240,9 @@ struct Folded {
     p_rad: f64,
     d: Vec3,
     d_rad: f64,
+    /// The angle round the axis, and its rate.
     u: f64,
+    du: f64,
 }
 
 impl FlatAnchor {
@@ -263,7 +266,9 @@ impl FlatAnchor {
         flip: bool,
     ) -> Result<FlatAnchor> {
         let numbers = [from.x, from.y, angle];
-        if !([near, on, normal].into_iter().all(finite) && numbers.iter().all(|n| n.is_finite())) {
+        let points = [near, on, normal];
+        let finite = points.into_iter().all(VecExt::is_finite);
+        if !(finite && numbers.into_iter().all(f64::is_finite)) {
             return Err(fail(DevelopFailure::NotFinite));
         }
         Chart::of(surface, 0.0)?;
@@ -399,7 +404,7 @@ impl FlatAnchor {
     /// cone's flat holds its tip.
     fn fold(&self, f: &Flat) -> Option<Folded> {
         let ([qx, qy], [dx, dy]) = (f.q, f.dq);
-        let (p, d, u) = match &self.round {
+        let (p, d, u, du) = match &self.round {
             Round::Cylinder {
                 o,
                 x,
@@ -415,7 +420,7 @@ impl FlatAnchor {
                 let r = iv(*radius);
                 let p = combine(origin, &[(*z, iv(*v0) + qy), (*x, c * r), (*y, s * r)]);
                 let d = combine(ORIGIN, &[(*z, dy), (*x, iv(0.0) - s * dx), (*y, c * dx)]);
-                (p, d, u)
+                (p, d, u, dx / r)
             }
             Round::Cone {
                 tip,
@@ -448,17 +453,18 @@ impl FlatAnchor {
                 let out = (qx * dx + qy * dy) / rho;
                 let across = (qx * dy - qy * dx) / rho;
                 let d = blend(along, out, round, iv(0.0) - iv(*side) * across);
-                (p, d, u)
+                (p, d, u, iv(0.0) - across / rho / *sin)
             }
         };
         let ((p, p_rad), (d, d_rad)) = (mid_rad(p), mid_rad(d));
-        let whole = finite(p) && finite(d) && p_rad.is_finite() && d_rad.is_finite();
+        let whole = p.is_finite() && d.is_finite() && p_rad.is_finite() && d_rad.is_finite();
         whole.then_some(Folded {
             p,
             p_rad,
             d,
             d_rad,
             u: u.mid(),
+            du: du.mid(),
         })
     }
 
@@ -582,6 +588,18 @@ pub fn fold_curve(
     span: [f64; 2],
     target: f64,
 ) -> Result<FoldedCurve> {
+    fold_as(k, anchor, curve, span, target, true)
+}
+
+/// [`fold_curve`]; without `exact`, by cubic pieces also where the fold is a line or a circle.
+fn fold_as(
+    k: &Kernel,
+    anchor: &FlatAnchor,
+    curve: &Curve,
+    span: [f64; 2],
+    target: f64,
+    exact: bool,
+) -> Result<FoldedCurve> {
     if !(target > 0.0 && target.is_finite()) {
         return Err(fail(DevelopFailure::NotFinite));
     }
@@ -591,10 +609,10 @@ pub fn fold_curve(
     }
     let pieces =
         hermite::smooth_pieces(curve, span).ok_or_else(|| fail(DevelopFailure::NotSpline))?;
-    let length: f64 = pieces.iter().map(reach).sum();
-    if !(length > 0.0) {
+    if pieces.iter().all(Smooth::is_point) {
         return Err(fail(DevelopFailure::EdgeNoLength));
     }
+    let length: f64 = pieces.iter().map(reach).sum();
     let ends = pieces.first().zip(pieces.last());
     let ends = ends.and_then(|(a, b)| Some((read(anchor, a, span[0])?, read(anchor, b, span[1])?)));
     let (start, end) = ends.ok_or_else(|| fail(DevelopFailure::NotSpline))?;
@@ -606,8 +624,11 @@ pub fn fold_curve(
     let drawn = drawn.map_or(0.0, |(p, _)| det::hypot(p.x - from.x, p.y - from.y));
     let size = anchor.at.length() + drawn + 2.0 * length;
     let rounding = ROUNDING * size;
-    if let Some(exact) = anchor.exact(curve, span, [&start, &end], slack + rounding, target) {
-        return Ok(exact);
+    let kept = exact
+        .then(|| anchor.exact(curve, span, [&start, &end], slack + rounding, target))
+        .flatten();
+    if let Some(kept) = kept {
+        return Ok(kept);
     }
     let mut follow = Follow {
         k,
@@ -635,7 +656,8 @@ pub struct ChainRefusal {
 
 /// The flat `curves`, each from its first parameter to its second, folded onto the surface of
 /// `anchor` as [`fold_curve`] folds one, with one point at each joint (module docs): between a curve
-/// and the next, and where the chain is `closed` between the last and the first. Each lies within
+/// and the next, and where the chain is `closed` between the last and the first (two arcs that meet
+/// there are left with their own rounding). Each lies within
 /// `target` of its fold, or that and what the drawn ends were apart. A curve with no length is left out,
 /// and its neighbours meet over it; no curve comes back where none has a length.
 ///
@@ -648,16 +670,30 @@ pub fn fold_chain(
     closed: bool,
     target: f64,
 ) -> std::result::Result<Vec<FoldedCurve>, ChainRefusal> {
-    let mut made = Vec::new();
-    for (i, (curve, span)) in curves.iter().enumerate() {
-        if no_length(curve, *span) {
-            continue;
-        }
-        let folded = fold_curve(k, anchor, curve, *span, target / 3.0);
-        made.push(folded.map_err(|why| ChainRefusal {
+    let fold = |i: usize, (curve, span): &(Curve, [f64; 2]), exact: bool| {
+        fold_as(k, anchor, curve, *span, target / 3.0, exact).map_err(|why| ChainRefusal {
             curve: i,
             why: Box::new(why),
-        })?);
+        })
+    };
+    let drawn: Vec<_> = curves
+        .iter()
+        .enumerate()
+        .filter(|(_, (curve, span))| !no_length(curve, *span))
+        .collect();
+    let mut made = Vec::new();
+    for &(i, one) in &drawn {
+        made.push(fold(i, one, true)?);
+    }
+    let round = (closed && made.len() > 1).then(|| (made.len() - 1, 0));
+    for (a, b) in (1..made.len()).map(|b| (b - 1, b)).chain(round) {
+        let ends = made.get(a).zip(made.get(b));
+        if !ends.is_some_and(|(before, after)| arcs_apart(before, after)) {
+            continue;
+        }
+        if let Some((slot, &(i, one))) = made.get_mut(b).zip(drawn.get(b)) {
+            *slot = fold(i, one, false)?;
+        }
     }
     let mut moved = vec![0.0; made.len()];
     for next in 1..made.len() {
@@ -674,10 +710,25 @@ pub fn fold_chain(
     Ok(made)
 }
 
-/// Whether the part of a flat curve is one point: its pieces have no rate.
+/// Whether the part of a flat curve is one point.
 fn no_length(curve: &Curve, span: [f64; 2]) -> bool {
-    hermite::smooth_pieces(curve, span)
-        .is_some_and(|pieces| pieces.iter().map(reach).sum::<f64>() <= 0.0)
+    hermite::smooth_pieces(curve, span).is_some_and(|pieces| pieces.iter().all(Smooth::is_point))
+}
+
+/// Whether both are arcs, and the end of the first and the start of the second further apart than
+/// the rounding of the two.
+fn arcs_apart(before: &FoldedCurve, after: &FoldedCurve) -> bool {
+    let (Curve::Circle { radius: r0, .. }, Curve::Circle { radius: r1, .. }) =
+        (&before.curve, &after.curve)
+    else {
+        return false;
+    };
+    let turns = [before.u, after.u].concat();
+    let turns = turns.into_iter().fold(1.0, |m: f64, u| m.max(u.abs()));
+    let ends = before.end(true).zip(after.end(false));
+    ends.is_some_and(|(p, q)| {
+        (p - q).length() > ROUNDING * (p.length() + q.length() + (r0 + r1) * (1.0 + turns))
+    })
 }
 
 /// Give the end of the curve `a` and the start of the curve `b` one point (module docs). `moved` keeps
@@ -1090,8 +1141,8 @@ impl Follow<'_> {
             return Ok(Err(Halve::Over(bound)));
         }
         self.bound = self.bound.max(bound);
-        let [lo, hi] = self.u;
-        self.u = [lo.min(start.u).min(end.u), hi.max(start.u).max(end.u)];
+        let ([lo, hi], [a, b]) = (self.u, reached(&start, &end, h));
+        self.u = [lo.min(a), hi.max(b)];
         self.made.push(Step {
             t: [t0, t1],
             ends: [start, end],
@@ -1130,6 +1181,22 @@ impl Follow<'_> {
             u: self.u,
         })
     }
+}
+
+/// The least and greatest angle of the step of length `h` from `start` to `end`: of the cubic with
+/// their angles and rates, at its ends and where its own rate is 0 between them.
+fn reached(start: &Folded, end: &Folded, h: f64) -> [f64; 2] {
+    let (m0, m1, rise) = (h * start.du, h * end.du, end.u - start.u);
+    // `u(s) = u₀ + s (m₀ + s (b + s c))`, so its rate is `m₀ + 2 b s + 3 c s²`.
+    let (b, c) = (3.0 * rise - 2.0 * m0 - m1, m0 + m1 - 2.0 * rise);
+    // Its zeros without cancellation; none, or one past the step, is no `s` in it.
+    let root = (b * b - 3.0 * c * m0).sqrt();
+    let q = -(b + if b < 0.0 { -root } else { root });
+    let turns = [q / (3.0 * c), m0 / q];
+    let inside = turns.into_iter().filter(|s| *s > 0.0 && *s < 1.0);
+    let at = inside.map(|s| start.u + s * (m0 + s * (b + s * c)));
+    at.chain([end.u])
+        .fold([start.u; 2], |[lo, hi], u| [lo.min(u), hi.max(u)])
 }
 
 /// The start of a smooth piece of the curve, folded as `start`, after one that ended as `end`: the

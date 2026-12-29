@@ -513,10 +513,13 @@ impl Sketch {
     /// outline taken away leaves the others their ids. An outline drawn since then is named after the
     /// curve it starts from, so it is the same wire whatever is drawn after it, until the sketch
     /// is stored with its new ids; deleting that first curve before then renames it. Where no curve at
-    /// all is the same (a text whose words changed), the wires keep their ids in order. None: a new wire.
+    /// all is the same (a text whose words changed), or another sketch is wrapped (its ids name other
+    /// curves), the wires keep their ids in order. None: a new wire.
     pub fn kept_wire_ids(&self, id: &str, now: &LinkSource, count: usize) -> Vec<Option<String>> {
         let mut old: Vec<Option<String>> = self.link_wires(id).iter().map(|i| self.wires.get(*i).map(|w| w.id.clone())).collect();
-        if let (Some(LinkSource::WrappedOnFace { made: was, .. }), LinkSource::WrappedOnFace { made, .. }) = (self.link(id).map(|l| &l.source), now)
+        if let (Some(LinkSource::WrappedOnFace { sketch: then, made: was, .. }), LinkSource::WrappedOnFace { sketch, made, .. }) =
+            (self.link(id).map(|l| &l.source), now)
+            && then == sketch
             && was.len() == old.len()
             && made.len() == count
             && made.iter().flatten().any(|c| was.iter().flatten().any(|then| then == c))
@@ -532,7 +535,9 @@ impl Sketch {
                 }
             }
             for (slot, curves) in kept.iter_mut().zip(made).filter(|(slot, _)| slot.is_none()) {
-                *slot = curves.first().map(|first| format!("{id}_{first}")).filter(|name| !self.id_taken(name));
+                // One too long for a wire is left out: it gets the next free id.
+                let named = curves.first().map(|first| format!("{id}_{first}"));
+                *slot = named.filter(|name| name.len() <= MAX_WIRE_ID_BYTES && !self.id_taken(name));
             }
             return kept;
         }
@@ -1137,6 +1142,35 @@ mod tests {
         assert!(sk.add_drawn_wire_in_with_id(&[Vec3::X, Vec3::Y], space, Some(&too_long)).is_err());
         assert!(sk.add_drawn_arc_in_with_id(&[Vec3::X, Vec3::Y, -Vec3::X], space, Some(&too_long)).is_err());
         assert_eq!(sk, before);
+    }
+
+    /// A wrap's wires keep their ids by curve only while the same sketch is wrapped, and none gets a
+    /// name longer than a saved wire's.
+    #[test]
+    fn a_wraps_wires_keep_their_ids_by_the_curves_of_one_sketch() {
+        let long = "c".repeat(MAX_WIRE_ID_BYTES);
+        let wrap = |sketch: u64, made: &[&str]| LinkSource::WrappedOnFace {
+            sketch,
+            curves: Vec::new(),
+            body: "Bar".into(),
+            at: Vec3::ZERO,
+            place: Box::new(crate::WrapPlace { anchor: Vec3::ZERO, from: Vec2::ZERO, angle: 0.0, flip: false }),
+            made: made.iter().map(|c| vec![(*c).to_string()]).collect(),
+        };
+        let pts = [vec![Vec3::ZERO, Vec3::X], vec![Vec3::ZERO, Vec3::Y]];
+        let mut sk = Sketch::new();
+        let id = sk.add_link_with_wires(LinkKind::Include, wrap(1, &["c1", "c2"]), &[], &pts).unwrap();
+        let was: Vec<Option<String>> = sk.wires.iter().map(|w| Some(w.id.clone())).collect();
+        // The same sketch: `c2` keeps its wire, and `c3` is named after itself.
+        let kept = sk.kept_wire_ids(&id, &wrap(1, &["c2", "c3"]), 2);
+        assert_eq!(kept, [was[1].clone(), Some(format!("{id}_c3"))]);
+        // Another sketch, whose `c2` is another curve: in order.
+        assert_eq!(sk.kept_wire_ids(&id, &wrap(2, &["c2", "c3"]), 2), was);
+        // A curve whose own id is as long as a wire's may be.
+        let kept = sk.kept_wire_ids(&id, &wrap(1, &["c2", &long]), 2);
+        assert_eq!(kept, [was[1].clone(), None]);
+        sk.set_link_wires_as(&id, &pts, kept).unwrap();
+        sk.validate_wires().unwrap();
     }
 
     #[test]

@@ -857,3 +857,49 @@ fn a_chain_skips_a_point_and_names_a_refused_curve() {
         Some(&DevelopFailure::OffFlat { off: 1.0 })
     );
 }
+
+/// Two lines nearly along a parallel, at two heights: each alone is an arc, and those can't share
+/// an end, so the later one is followed by cubics. At one height both stay arcs.
+#[test]
+fn arcs_at_two_heights_still_share_their_end() {
+    let k = Kernel::default();
+    let anchor = on_cylinder();
+    let whole = [0.0, 1.0];
+    let bent = [
+        (line([0.0, 0.0], [10.0, 0.02 * TARGET]), whole),
+        (line([10.0, 0.02 * TARGET], [20.0, 0.06 * TARGET]), whole),
+    ];
+    for (curve, span) in &bent {
+        let alone = fold_curve(&k, &anchor, curve, *span, TARGET / 3.0).unwrap();
+        assert!(alone.is_arc());
+    }
+    let made = fold_chain(&k, &anchor, &bent, false, TARGET).unwrap();
+    assert!(made[0].is_arc() && !made[1].is_arc());
+    assert_eq!(made[0].end(true), made[1].end(false));
+    assert!(made.iter().all(|one| one.bound <= TARGET));
+    let level = [
+        (line([0.0, 3.0], [10.0, 3.0]), whole),
+        (line([10.0, 3.0], [20.0, 3.0]), whole),
+    ];
+    let made = fold_chain(&k, &anchor, &level, false, TARGET).unwrap();
+    assert!(made.iter().all(FoldedCurve::is_arc));
+    let gap = made[0].end(true).unwrap() - made[1].end(false).unwrap();
+    assert!(gap.length() < 1e-11, "{:e}", gap.length());
+}
+
+/// How far round a curve reaches is read between its steps too: a circle's widest points lie at none
+/// of their ends.
+#[test]
+fn the_angle_reached_includes_where_the_curve_turns_back() {
+    let k = Kernel::default();
+    let r = 5.0;
+    let round = |from: f64| {
+        let span = [from, from + TAU];
+        let made = fold_curve(&k, &on_cylinder(), &circle([0.0, 0.0], r), span, TARGET).unwrap();
+        made.u[1] - made.u[0]
+    };
+    for from in [0.0, 0.3, 1.234] {
+        let off = (round(from) - 2.0 * r / 20.0).abs();
+        assert!(off <= 2.0 * TARGET / 20.0 + 1e-12, "{from}: {off:e}");
+    }
+}

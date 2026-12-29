@@ -230,6 +230,40 @@ fn edit_changes_the_wrap_in_place_and_keeps_its_turn() {
     assert_eq!(opts(&mut h).edited, None);
 }
 
+/// In a component that stands elsewhere the link is stored in the component's frame: Edit still finds
+/// its picks where the model is shown, and OK without a change leaves the wrap where it was.
+#[test]
+fn edit_finds_the_picks_of_a_wrap_in_a_moved_component() {
+    let mut h = Harness::new();
+    run(&mut h, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut h, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Bar"}));
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+    run(&mut h, "sketch.line", json!({"points": [[0, 0], [12, 0], [12, 5], [0, 5]], "closed": true}));
+    run(&mut h, "sketch.finish", json!({}));
+    run(&mut h, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut h, "component.capture_position", json!({}));
+    run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    h.settle();
+    let link = run(&mut h, COMMAND, json!({"source": "Flat", "face": [110, 0, 20], "anchor": [100, 10, 12]}))["link"].as_str().unwrap().to_string();
+    h.settle();
+    let stored = wraps(&h).remove(0).2;
+    assert!((stored.anchor - Vec3::new(0.0, 10.0, 12.0)).len() < 1e-9, "in the component's frame: {:?}", stored.anchor);
+    assert!(edit(&mut h.app, &link));
+    h.settle();
+    assert!(h.app.dialog.as_ref().unwrap().inputs.iter().all(|i| i.items.len() == 1), "every pick is shown");
+    let p = sent(&h).unwrap();
+    let sent_at = |key: &str| {
+        let at = |i: usize| p[key][i].as_f64().unwrap();
+        Vec3::new(at(0), at(1), at(2))
+    };
+    assert!((sent_at("face") - Vec3::new(110.0, 0.0, 20.0)).len() < 1e-6, "{p}");
+    assert!((sent_at("anchor") - Vec3::new(100.0, 10.0, 12.0)).len() < 1e-9, "{p}");
+    press(&mut h, "dialog:ok");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let now = wraps(&h).remove(0).2;
+    assert!((now.anchor - stored.anchor).len() < 1e-9, "{:?} {:?}", now.anchor, stored.anchor);
+}
+
 /// The place on the face can stay empty: the first click on the face is not followed by a second.
 #[test]
 fn the_place_on_the_face_is_optional() {
