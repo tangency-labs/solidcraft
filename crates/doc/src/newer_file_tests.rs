@@ -84,8 +84,8 @@ fn an_unknown_change_opens_with_a_warning_and_stays_on_the_file() {
 }
 
 /// A file that names a change this build doesn't know, but not the one that made tangents exact,
-/// is marked as saved before that one (#39671); one that names both is not. The file is of format
-/// 106, which that change was folded into: a file of a later format has it, whatever it names.
+/// is marked as saved before that one (#39671); one that names both is not. The file is of the
+/// format that change became part of: a later one has it without naming it.
 #[test]
 fn a_file_with_an_unknown_change_still_says_its_tangents_were_estimated() {
     let mut file = saved(&design());
