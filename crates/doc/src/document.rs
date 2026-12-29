@@ -6851,7 +6851,7 @@ impl FeatureKind {
         matches!(self, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
     }
 
-    /// The body and the points on its edges that a Sweep, Surface Sweep or Pipe follows as its
+    /// The body and the points on its edges that a Sweep, Surface Sweep, Pipe or Pattern on Path follows as its
     /// path (`path_body` and `path_edges`, one point on each edge): `None` for a path of sketch
     /// curves. The feature's `edge_names` hold the persistent name of each of those edges.
     pub fn edge_path(&self) -> Option<(&BodyName, &[Position])> {
@@ -6861,6 +6861,9 @@ impl FeatureKind {
             | FeatureKind::Pipe { path_body: Some(body), path_edges, .. }
                 if !path_edges.is_empty() =>
             {
+                Some((body, path_edges.as_slice()))
+            }
+            FeatureKind::Pattern { pattern: PatternKind::Path { path_body: Some(body), path_edges, .. }, .. } if !path_edges.is_empty() => {
                 Some((body, path_edges.as_slice()))
             }
             _ => None,
@@ -7807,6 +7810,12 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// The faces of a body past [`crate::naming::MAX_DEPTH`] features are told by their numbers
+    /// when the pieces this feature splits it into take its body names, as builds before #38347
+    /// named them (`lineage::order_lumps`). Set on the features of designs saved before then that
+    /// can be past it, whose stored body names mean that order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub numbered_piece_order: bool,
     /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
     /// made the body and the least name of the faces the cut made on that piece
     /// (`lineage::order_lumps`), saved as `[[id, name]]`. A join, pattern, or mirror that keeps
@@ -11495,6 +11504,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            numbered_piece_order: false,
             name_kept_by: None,
             section_face_order: false,
             section_whole_sides: false,

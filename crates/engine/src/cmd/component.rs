@@ -1445,7 +1445,25 @@ fn paste_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !valid_position(&transform) {
         return Err(bad(cmd, "copy transform exceeds supported numeric range"));
     }
-    super::component_clone::paste(s, comp, occ, transform, parent, p)
+    // A part was built where it stood before any later step or uncaptured move. Where its copy
+    // can't be built at its own place (its sketch projects another component), the copy starts
+    // where the part did, and a step brings it to its place (#42663).
+    let start = occ.as_ref().filter(|o| o.parent == parent).map(|o| o.base_transform.unwrap_or(o.transform)).filter(|start| *start != transform);
+    let refused = match super::component_clone::paste(s, comp, occ.clone(), transform, parent, p) {
+        Err(e) if start.is_some() => e,
+        done => return done,
+    };
+    let Some(start) = start else { return Err(refused) };
+    let Ok(mut made) = super::component_clone::paste(s, comp, occ, start, parent, p) else { return Err(refused) };
+    let copy = made.get("occurrence").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the copy has no occurrence"))?;
+    let step = crate::occurrences::captured_delta_move(copy, &start, &transform).ok_or(refused)?;
+    let step = add_move_step(s, parent, vec![(step, transform)])?;
+    if let Some(features) = made.get_mut("features").and_then(Value::as_array_mut) {
+        features.push(json!(step));
+    }
+    // The next copy of the same move checks the design against the model.
+    s.refresh();
+    Ok(made)
 }
 
 /// An occurrence path as a command takes it: 1 to 64 occurrence ids.
@@ -2331,6 +2349,91 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.revision += 1;
     reply(CapturePositionResult { captured: n, joints, feature: Some(feature_id), param_warnings: Vec::new() })
+}
+
+/// Capture Position for the uncaptured moves of `ids` alone, at the timeline's insertion point.
+/// Every other uncaptured move stays as it is. A step belongs to the component that holds the
+/// occurrence, so it is copied and deleted with it, and moves in that component's frame, so what
+/// it moved keeps its place there however the component is placed. It keeps the move as it was
+/// typed where that frame reads it alike, else as numbers. An occurrence that has not moved gets
+/// no step, unless its move follows a parameter.
+pub(super) fn capture_moves_of(s: &mut Session, ids: &[u64]) -> Result<()> {
+    let cmd = "component.capture_position";
+    let close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
+    // As the timeline reads the step: a bare number in a formula is in the design's unit there, where
+    // the move read millimetres.
+    let vals = s.doc.evaluation_values();
+    let look = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
+    let in_mm = solidcraft_doc::expr::unit_info(s.doc.units.trim()).is_none_or(|(_, scale)| scale == 1.0);
+    let mut steps: Vec<(u64, Vec<(CapturedOccurrenceMove, Mat)>)> = Vec::new();
+    for &id in ids {
+        let Some(next) = s.uncaptured_moves().get(&id).copied() else { continue };
+        let Some((from, parent)) = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| (o.transform, o.parent)) else { continue };
+        let typed = s.pending_move_records.iter().rev().find(|r| r.occurrence == id).and_then(|r| {
+            let mut step = r.step.clone();
+            if step.space == MoveSpace::World {
+                // A world move reads alike in a frame that isn't turned, a turn also only about
+                // the same origin. Judged by the frame: numbers can agree by chance (a gap of 0).
+                let mut frame = s.occurrence_placement_with(step.path.as_deref()?, &s.uncaptured_moves()).ok()?.parent_world;
+                if step.angle.is_none() && step.rotation.is_none() {
+                    frame[3] = [0.0, 0.0, 0.0, 1.0];
+                }
+                if !solidcraft_doc::is_identity(&frame) {
+                    return None;
+                }
+                step.space = MoveSpace::Local;
+            }
+            step.path = None;
+            // `Gap + 1` is kept as `Gap + 1 mm`, so it still follows `Gap`. A move that can't be
+            // written that way is read differently below, and is kept as numbers.
+            if !in_mm {
+                for e in step.translate.iter_mut().chain(step.origin.iter_mut().flatten()) {
+                    if let Some(written) = solidcraft_doc::expr::with_unit_on_added_numbers(e.as_str(), "mm", 1.0, &look) {
+                        *e = written.into();
+                    }
+                }
+            }
+            let to = s.doc.compute_capture_position_step(&vals, std::slice::from_ref(&step)).ok()?;
+            to.iter().any(|(_, m)| close(m, &next)).then_some(step)
+        });
+        let step = typed
+            .or_else(|| crate::occurrences::captured_delta_move(id, &from, &next))
+            .ok_or_else(|| bad(cmd, "the move can't be recorded as a step"))?;
+        let follows = step
+            .translate
+            .iter()
+            .chain(step.origin.iter().flatten())
+            .chain(&step.angle)
+            .any(|e| !solidcraft_doc::expr::references(e.as_str()).is_empty());
+        if !follows && close(&from, &next) {
+            continue;
+        }
+        match steps.iter_mut().find(|(holder, _)| *holder == parent) {
+            Some((_, moves)) => moves.push((step, next)),
+            None => steps.push((parent, vec![(step, next)])),
+        }
+    }
+    s.clear_pending_moves_of(|id| ids.contains(&id));
+    for (holder, moves) in steps {
+        add_move_step(s, holder, moves)?;
+    }
+    Ok(())
+}
+
+/// A Capture Position step of `holder` that moves occurrences it holds, each to the placement
+/// given with its move. The features before the step build with them where they are now.
+fn add_move_step(s: &mut Session, holder: u64, moves: Vec<(CapturedOccurrenceMove, Mat)>) -> Result<u64> {
+    let doc = s.doc_mut();
+    for (step, next) in &moves {
+        if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == step.occurrence) {
+            o.base_transform.get_or_insert(o.transform);
+            o.transform = *next;
+        }
+    }
+    let moves = moves.into_iter().map(|(step, _)| step).collect();
+    let step = doc.add_feature_in(FeatureKind::CapturePosition { moves, joints: Vec::new() }, None, holder)?;
+    s.revision += 1;
+    Ok(step)
 }
 
 /// Capture Position for a move just made, without asking (#26617). `moved` lists the occurrences

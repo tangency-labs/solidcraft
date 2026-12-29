@@ -1512,10 +1512,11 @@ fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
 ///
 /// A face tool goes in stages, given geometry before made geometry: its surface as it reaches
 /// by itself; its smooth sheet as it is; the whole sheet as it is (#17250); and where none of
-/// those cuts the body into closed solids, a face alone on its surface continued straight past
-/// the sides of its box that end inside the body ([`split_continued`], #15508). A face of a
-/// sheet of several surfaces (smooth, or across a crease) is never continued. Where the last
-/// stage is not tried, or is needed and the surface can't be continued, the result is what the
+/// those cuts the body into closed solids, a face alone that lies a hair off the body's own edges
+/// put onto them ([`split_fitted`], #41734), and then a face alone on its surface continued
+/// straight past the sides of its box that end inside the body ([`split_continued`], #15508). A
+/// face of a sheet of several surfaces (smooth, or across a crease) is neither moved nor
+/// continued. Where the last stages are not tried, or do not cut the body, the result is what the
 /// earlier stages gave: the body whole where they left it whole, or the error of the cut by
 /// the face as it reaches where that failed ([`continued_or`]); [`split_body_not_continued`]
 /// says why a face alone wasn't continued. Stopped work is passed on as stopped. Each part's
@@ -1548,6 +1549,8 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     // curves meets itself at creases under a degree, and its picked face alone stops short.
     let whole = whole_sheet(sheet, *face)?;
     let parts = if whole.len() == smooth.len() || closed_solids(&parts)? { parts } else { split_by_sheet(body, sheet, *face, &whole)? };
+    // Then the face alone put onto the body's own edges, where it lies a hair off them (#41734):
+    // before it is continued, as a tool that ends on the body's edges needs no more of itself.
     // The last stage: the face alone on its surface, continued straight past the sides of its
     // box that end inside the body. A sheet of several surfaces (across a crease too) is not
     // continued here. Where the surface can't be continued, the body comes back whole as
@@ -1556,11 +1559,69 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     if whole.len() > 1 || closed_solids(&parts)? {
         return Ok(parts);
     }
+    if let Some(fitted) = split_fitted(body, sheet, *face)? {
+        return Ok(fitted);
+    }
     match split_continued(body, sheet, *face) {
         Ok(Some(continued)) if closed_solids(&continued)? => Ok(continued),
         Ok(_) | Err(KernelError::Invalid(_)) => Ok(parts),
         Err(e) => Err(e),
     }
+}
+
+/// The most a face tool is moved to put it onto the body it was made on ([`split_fitted`]), mm,
+/// however far off their curves its edges say they lie.
+const FITTED_AT_MOST: f64 = 1e-3;
+
+/// [`split_body`]'s stage before the last, where the tool as given left the body whole or failed:
+/// `body` sliced by face `face` of `sheet` as one surface, put onto the body where it lies a hair
+/// off it ([`solidcore_ops::split::fitted_tool`], #41734). A surface made through a body's own edges is
+/// fitted to them, so its side swings to both sides of the body's edge by more than a cut takes
+/// for touching; and one that carries on a wall passes the wall a little beside their common edge.
+/// Either way the cut finds no way through. The tool moves by no more at each step than its own
+/// edges say they lie off their curves, [`FITTED_AT_MOST`] at most. `None` where the tool already
+/// lies on the body, or does not cut it into closed solids so either: the last stage is then
+/// tried, as before. Stopped work is passed on as stopped.
+fn split_fitted(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
+    let parts = fitted_parts(body, sheet, face);
+    match parts {
+        // a part turned inside out has no volume, or one below 0
+        Ok(Some(parts)) if closed_solids(&parts)? && have_volume(&parts)? => Ok(Some(parts)),
+        Err(stopped @ KernelError::Stopped(_)) => Err(stopped),
+        _ => Ok(None),
+    }
+}
+
+/// Whether every one of `parts` has a volume above 0; one that can't be measured has none. Stopped
+/// work is passed on as stopped.
+fn have_volume(parts: &[Body]) -> Result<bool> {
+    for p in parts {
+        match p.measured_volume() {
+            Ok(v) if v > 0.0 => {}
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The parts [`split_fitted`] asks for, closed or not; `None` where nothing of the tool moves, and
+/// for a face held by its definition ([`held_by_definition`]), whose net is not its own to move.
+fn fitted_parts(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
+    let r = sheet.record();
+    let own = face_patch(sheet, face)?;
+    if r.faces.get(face).is_none_or(|f| held_by_definition(&f.surface)) || own.domain.iter().flatten().any(|x| !x.is_finite()) {
+        return Ok(None);
+    }
+    let stated = r.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == face)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
+    let form = body.ops_body_result("split", || invalid("a mesh body can't be cut by a face"))?;
+    let tool = solidcore_ops::split::Tool { surface: own.surface, domain: own.domain };
+    let fitted =
+        solidcore_ops::split::fitted_tool(&tool, &form.0, stated.min(FITTED_AT_MOST)).map_err(|e| crate::body::ops_failure(SPLIT_BODY, e))?;
+    let Some(fitted) = fitted else { return Ok(None) };
+    let tool = Patch { surface: fitted.surface, domain: fitted.domain, flip: own.flip };
+    let Some(surface) = smlib_tools(&[vec![tool]], &reach_of(body))?.pop() else { return Ok(None) };
+    sliced(body, own.flip, |sb| sb.split_body(&surface)).map(Some)
 }
 
 /// [`split_body`]'s last stage where the face as it reaches failed with `e` (a cut that stops
@@ -1570,6 +1631,9 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
 fn continued_or(body: &Body, sheet: &Body, face: usize, e: KernelError) -> Result<Vec<Body>> {
     if whole_sheet(sheet, face)?.len() > 1 {
         return Err(e);
+    }
+    if let Some(fitted) = split_fitted(body, sheet, face)? {
+        return Ok(fitted);
     }
     continued_else(split_continued(body, sheet, face), e)
 }
@@ -2576,6 +2640,8 @@ mod tests {
         if let Ok(parts) = split_body(&block, &SplitTool::Face { body: &round, face: 0 }) {
             assert_eq!(parts.len(), 1, "{:?}", volumes(&parts));
         }
+        // nor is its net put onto a body in the round's place
+        assert!(fitted_parts(&rounded, &round, 0).unwrap().is_none());
         let why = split_body_not_continued(&block, &round, 0).unwrap().unwrap_or_default();
         assert!(why.contains("a round, a sweep or a ball patch"), "{why}");
     }
@@ -2789,7 +2855,7 @@ mod tests {
         assert!(!crate::heal::on_split_line(&[], &keep_lines));
         assert!(!crate::heal::on_split_line(&merged_pts, &[]));
 
-        let outer = Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius: 101.0, start: 0.0, sweep: TAU }] };
+        let outer = solidcore_record::Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius: 101.0, start: 0.0, sweep: TAU }] };
         let inner = Loop2 { segs: vec![Seg2::Arc { center: Vec2::ZERO, radius: 99.0, start: 0.0, sweep: TAU }] };
         let tube = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![inner] }], 0.0, 400.0).unwrap().remove(0);
         let f_pos = tube.face_within(Vec3::new(0.0, 99.0, 10.0), 1.0).unwrap().unwrap();
@@ -2854,5 +2920,114 @@ mod tests {
         assert!((fwd_vol - 1_477_519.984).abs() < 0.05, "forward volume {fwd_vol:.3}");
         assert!((fwd_vol - rev_vol).abs() < 1e-3, "forward ({fwd_vol:.3}) and reversed ({rev_vol:.3}) volumes must match");
         assert!(fwd_faces > 6 && rev_faces > 6, "recess walls must exist: fwd={fwd_faces}, rev={rev_faces}");
+    }
+
+    /// The plate of #41734, 9 by 60 by 40 with a pocket under its last 6 mm along the curve
+    /// `curve` (x and y), and the skin that carries the pocket's wall on up to the plate's side
+    /// `x = 9 + shift`: over the pocket's edge, a line along the plate's top and one up its side,
+    /// and at the open end a line or (`bent`) a curve. The skin is a Boundary Surface, or a loft.
+    fn skin_over_a_pocket(curve: [[f64; 2]; 4], bent: bool, loft: bool, shift: f64) -> (Body, Body) {
+        use crate::{BoundaryCurve, Continuity, CurveSource, boundary_surface};
+        let [c0, c1, c2, c3] = curve.map(|[x, y]| Vec2::new(x, y));
+        let edge = Seg2::Cubic { p0: c0, p1: c1, p2: c2, p3: c3 };
+        let corner = Vec2::new(9.0, -30.0);
+        let outer = solidcore_record::Loop2 { segs: vec![edge, Seg2::Line { a: c3, b: corner }, Seg2::Line { a: corner, b: c0 }] };
+        let plate = box_solid(Vec3::new(0.0, -30.0, 0.0), Vec3::new(9.0, 30.0, 40.0)).unwrap();
+        let pocket = crate::extrude(&Plane::XY, &[solidcore_record::Region2 { outer, holes: vec![] }], 0.0, 34.0).unwrap().remove(0);
+        let plate = crate::boolean(&plate, &pocket, crate::BoolOp::Cut).unwrap().unwrap();
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x + shift, y, z);
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let low = Plane { origin: at(0.0, 0.0, 34.0), x: Vec3::X, y: Vec3::Y };
+        let side = Plane { origin: at(9.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let top = line((-30.0, 40.0), (-12.0, 40.0));
+        if loft {
+            assert!(!bent, "the loft is only made with straight ends");
+            return (plate, crate::loft_sheet(&[(low, vec![edge]), (side, vec![top])]).unwrap());
+        }
+        let sketch = |label: &str, plane: Plane, seg: Seg2| BoundaryCurve {
+            label: label.into(),
+            source: CurveSource::Sketch { plane, segs: vec![seg] },
+            continuity: Continuity::G0,
+            strength: 1.0,
+        };
+        let first = if shift == 0.0 {
+            let mid = (c0 + c3) * 0.125 + (c1 + c2) * 0.375;
+            let source = CurveSource::Edges { body: &plate, at: vec![Vec3::new(mid.x, mid.y, 34.0)] };
+            BoundaryCurve { label: "pocket".into(), source, continuity: Continuity::G0, strength: 1.0 }
+        } else {
+            sketch("pocket", low, edge)
+        };
+        let open = Plane { origin: at(0.0, -30.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let end = if bent {
+            let p = [(9.0, 40.0), (7.0, 38.0), (2.25, 36.0), (2.25, 34.0)].map(|(x, z)| Vec2::new(x, z));
+            Seg2::Cubic { p0: p[0], p1: p[1], p2: p[2], p3: p[3] }
+        } else {
+            line((9.0, 40.0), (c0.x, 34.0))
+        };
+        let across = [sketch("open end", open, end), sketch("front", side, line((-12.0, 34.0), (-12.0, 40.0)))];
+        let skin = boundary_surface(&[first, sketch("top", side, top)], &across).unwrap();
+        (plate, skin)
+    }
+
+    /// The pocket curves of #41734's cases P1 to P4.
+    const POCKETS: [[[f64; 2]; 4]; 4] = [
+        [[2.25, -30.0], [4.5, -24.0], [9.0, -18.0], [9.0, -12.0]],
+        [[2.25, -30.0], [4.5, -24.0], [6.0, -18.0], [9.0, -12.0]],
+        [[2.25, -30.0], [2.25, -24.0], [9.0, -18.0], [9.0, -12.0]],
+        [[2.25, -30.0], [2.25, -24.0], [6.75, -18.0], [9.0, -12.0]],
+    ];
+
+    /// A Boundary Surface over a pocket's own edge splits the plate as the loft through the same
+    /// curves does (#41734): its side is fitted to the edge and swings to both sides of it, and it
+    /// leaves the plate's side wall tangentially at the pocket's end (P1, P3), passing it a hair
+    /// there. The wedge by a straight loft is an exact volume (Simpson over the height, where the
+    /// section is quadratic); the Boundary Surface's, another surface between the same curves, is
+    /// within 1 % of it. P2 with the bent end came apart before too and keeps its volume.
+    #[test]
+    fn a_boundary_surface_over_a_pocket_s_edge_splits_the_plate() {
+        let exact = [151.875, 192.375, 182.25, 212.625];
+        let cases: [(usize, bool, bool, f64, f64); 6] = [
+            (0, false, true, exact[0], 0.01),
+            (0, false, false, exact[0], 0.01 * exact[0]),
+            (0, true, false, 174.6971, 0.01),
+            (1, true, false, 215.1593, 0.01),
+            (2, false, false, exact[2], 0.01 * exact[2]),
+            (3, true, false, 235.9701, 0.01),
+        ];
+        for (pocket, bent, loft, wedge, within) in cases {
+            let (plate, skin) = skin_over_a_pocket(POCKETS[pocket], bent, loft, 0.0);
+            let parts = split_body(&plate, &SplitTool::Face { body: &skin, face: 0 }).unwrap();
+            let case = format!("P{} bent {bent} loft {loft}", pocket + 1);
+            assert_eq!(parts.len(), 2, "{case}");
+            let mut v: Vec<f64> = parts.iter().map(|p| p.volume_at(1e-8).unwrap()).collect();
+            v.sort_by(f64::total_cmp);
+            assert!((v[0] - wedge).abs() < within, "{case}: a wedge of {}, not {wedge}", v[0]);
+            let whole = plate.volume_at(1e-8).unwrap();
+            assert!((v[0] + v[1] - whole).abs() < 0.01, "{case}: {v:?} of {whole}");
+        }
+        // faces asked to cut exactly as they are never move: this one is refused, a hair off
+        let (plate, skin) = skin_over_a_pocket(POCKETS[0], false, false, 0.0);
+        assert!(split_body_by_faces(&plate, &skin, 0, &[0]).is_err());
+    }
+
+    /// A fitted cut whose volume check is cancelled is passed on as stopped, not taken
+    /// for a cut without a volume.
+    #[test]
+    fn a_stopped_volume_check_is_passed_on() {
+        let [part, other] = [5.0, 6.0].map(|r| [cylinder(Vec3::ZERO, Vec3::Z, r, 10.0).unwrap()]);
+        assert!(have_volume(&part).unwrap());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let stopped = stop.within(|| have_volume(&other));
+        assert!(matches!(stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+    }
+
+    /// The skin of #41734 moved off the plate cuts nothing and leaves it whole.
+    #[test]
+    fn a_boundary_surface_off_the_plate_leaves_it_whole() {
+        let (plate, skin) = skin_over_a_pocket(POCKETS[0], false, false, 20.0);
+        let parts = split_body(&plate, &SplitTool::Face { body: &skin, face: 0 }).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert!((parts[0].volume_at(1e-8).unwrap() - plate.volume_at(1e-8).unwrap()).abs() < 1e-6);
     }
 }
