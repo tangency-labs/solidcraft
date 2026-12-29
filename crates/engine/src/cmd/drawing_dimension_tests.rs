@@ -674,6 +674,38 @@ fn a_point_on_a_curved_edge_finds_it_between_its_chords() {
     reads(&add(&mut s, view, json!({"length": {"edge": [74.99, 0, 30]}})), 75.0, "75.00");
 }
 
+/// A point on a hole's rim names that rim however thin the plate is (#42580). The plate is
+/// 400 × 400 × 0.3 with a Ø12 hole through its middle: its rims are circles of radius 6 about
+/// (200, 200), one at z = 0.3 and one at z = 0, so a point on one is 0.3 from the other. That is
+/// less than the chord tolerance the plate is drawn to, a thousandth of its 565.7 diagonal, and it
+/// names the rim it lies on wherever it falls on it. So does the middle of a 10° chord of a rim,
+/// which is 6 (1 - cos 5°) = 0.023 off its own rim and still 0.3 from the other: a point read off a
+/// drawn edge.
+#[test]
+fn a_point_on_a_thin_plates_hole_names_the_rim_it_lies_on() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 400, "width": 400, "height": 0.3, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 2, "base": [200, 200, -1], "axis": "Z", "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let chord = 6.0 * 5f64.to_radians().det_cos();
+    let mut rims = BTreeSet::new();
+    for z in [0.3, 0.0] {
+        let by_index = json!({"radial": {"edge": {"body": "Box", "index": round_index(&s, [200.0, 200.0, z], 6.0)}}});
+        let rim = add(&mut s, view, by_index)["record"]["kind"]["radial"]["edge"]["name"].clone();
+        for (radius, turn) in [(6.0, 3.3), (chord, 5.0)] {
+            for step in 0..12 {
+                let (sin, cos) = (turn + 30.0 * f64::from(step)).to_radians().det_sin_cos();
+                let at = json!([200.0 + radius * cos, 200.0 + radius * sin, z]);
+                let across = add(&mut s, view, json!({"radial": {"edge": at}}));
+                reads(&across, 12.0, "⌀12.00");
+                assert_eq!(across["record"]["kind"]["radial"]["edge"]["name"], rim, "{at}");
+            }
+        }
+        rims.insert(rim.as_str().unwrap().to_string());
+    }
+    assert_eq!(rims.len(), 2, "{rims:?}");
+}
+
 /// A round edge the view sees edge-on is drawn as a line, and its length is that line's (#19950):
 /// a Ø10 boss's end circle on the box's right side spans 10 up the sheet; a half Ø10 rod along the
 /// box's top shows its end half circle 5 high, its top between its two ends; and a 4 mm fillet's

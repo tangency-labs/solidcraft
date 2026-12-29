@@ -1298,6 +1298,31 @@ fn dimension_face(body: &ModelBody, index: usize) -> ModelFace {
     ModelFace { body: body.name.clone(), origin_feature: body.feature, name, path: Vec::new() }
 }
 
+/// A point on any edge of a body finds that edge, wherever the body is placed (#42580): on a whole
+/// cylinder its two rims and the seam its side closes along, and on one cut flat its arcs and
+/// straight edges. The point is the edge's own curve's, 0.37 of the way along it, so it is on that
+/// edge alone. 0.004 off a rim, square to its plane and away from the body, still finds it: less
+/// than the 0.0128 (a thousandth of the 12.8 diagonal) a point may be off a drawn edge.
+#[test]
+fn a_point_on_an_edge_finds_it_on_a_placed_body() {
+    for (frame, cut) in dimension_frames().into_iter().flat_map(|frame| [(frame, false), (frame, true)]) {
+        let (doc, model, b) = dimension_cylinder(cut, frame);
+        let edges = b.body.edge_count();
+        assert_eq!(edges, if cut { 6 } else { 3 }, "the cylinder's edges");
+        for e in 0..edges {
+            let curve = b.body.edge_curve(e).unwrap();
+            let [t0, t1] = curve.interval();
+            let on = curve.point(t0 + (t1 - t0) * 0.37).unwrap();
+            let mut picker = Picker::new(&doc, &model, &[]);
+            let at = |p: Vec3| EdgePick::Point(apply_point(&frame, p));
+            assert_eq!(picker.edge(&at(on)).unwrap(), (0, e), "cut {cut}, edge {e} at {on:?}");
+            if let Some(out) = [(0.0, -1.0), (8.0, 1.0)].into_iter().find(|(z, _)| (on.z - z).abs() < 1e-9).map(|(_, out)| out) {
+                assert_eq!(picker.edge(&at(on + Vec3::Z * (0.004 * out))).unwrap(), (0, e), "cut {cut}, off edge {e}");
+            }
+        }
+    }
+}
+
 /// A cylinder's two end discs, each written as a radius revolved about the axis with the disc's own
 /// plane as its net, are flat faces (#36626). The ends of a cylinder of radius 5 from z 0 to z 8 have
 /// their middles on the axis there, and face out of the material: down at z 0 and up at z 8,
