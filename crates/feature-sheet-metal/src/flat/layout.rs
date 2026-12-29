@@ -6,7 +6,7 @@
 //! breadth-first walk over the joints, each joint followed once, and every subdivision
 //! ([`roots`], [`span_crossings`]) runs on an explicit stack with a budget.
 use cad_geom::det::DetMath;
-use cad_geom::sketch::{outline_bends, outline_turns, turns_in_within};
+use cad_geom::sketch::{outline_bends, outline_turns, turn_between, turns_in_within};
 use std::collections::VecDeque;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -971,13 +971,23 @@ fn join(a: &mut Stretch, b: &mut Stretch, far: f64, twice: bool) {
             .min_by(|p, q| (p.4.dist(pa) + p.4.dist(pb)).total_cmp(&(q.4.dist(pa) + q.4.dist(pb))))
     };
     let segs = |s: &Stretch| s.iter().map(|e| e.0).collect::<Vec<Seg2>>();
-    // Where they cross. Two stretches joined at both their ends may cross at each, and a crossing
-    // nearer the far ends than this corner is the join's there, whichever join is made first: a
-    // rip's new edge that starts outside its panel (where the panel's edge crosses the rip's lap
-    // short of the rip's end, as the top of a wall that reaches a little past a slanted rip does)
-    // crosses the stretch after it near its start.
-    let here = |c: &(usize, f64, usize, f64, Vec2)| !twice || c.4.dist(pa) + c.4.dist(pb) <= c.4.dist(a_far) + c.4.dist(b_far);
-    if let Some((ia, u, ib, v, _)) = nearest(crossings(&segs(a), &segs(b)).into_iter().filter(here).collect(), CROSSING_LIMIT) {
+    // Where they cross. Two stretches joined at both their ends may cross at each. At a corner that
+    // sticks out, the outline turns the same way at this corner's crossing, and the other way at
+    // the crossing that is the other join's, however short the rip: on one shorter than its cut
+    // is deep, either can lie nearer the other corner. At any other corner a crossing nearer the
+    // far ends than this corner is the join's there, whichever join is made first: a rip's new
+    // edge that starts outside its panel (where the panel's edge crosses the rip's lap short of
+    // the rip's end, as the top of a wall that reaches a little past a slanted rip does) crosses
+    // the stretch after it near its start.
+    let (on_a, on_b) = (segs(a), segs(b));
+    let sticks_out = turn_between((&last, 1.0), (&first, 0.0)) > 0.0;
+    let turn = |c: &(usize, f64, usize, f64, Vec2)| on_a.get(c.0).zip(on_b.get(c.2)).map_or(0.0, |(x, y)| turn_between((x, c.1), (y, c.3)));
+    let here = |c: &(usize, f64, usize, f64, Vec2)| match turn(c) {
+        _ if !twice => true,
+        t if sticks_out && t != 0.0 => t > 0.0,
+        _ => c.4.dist(pa) + c.4.dist(pb) <= c.4.dist(a_far) + c.4.dist(b_far),
+    };
+    if let Some((ia, u, ib, v, _)) = nearest(crossings(&on_a, &on_b).into_iter().filter(here).collect(), CROSSING_LIMIT) {
         trim_end(a, ia, u);
         trim_start(b, ib, v);
         return;

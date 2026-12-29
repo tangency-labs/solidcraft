@@ -15414,6 +15414,86 @@ fn two_hems_on_the_default_rule_build_at_the_corner_they_share() {
     assert!((volume(&mut s) - folded).abs() < 1e-6 * folded, "refolds");
 }
 
+/// The part of [`hems_at_a_corner_with_a_short_edge_build_with_their_mitre`] and its volume by hand.
+fn hems_at_a_short_edge(t: f64, g: f64, d: f64, gap: f64, top: f64, end: f64) -> (Session, f64) {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "T1", "thickness": format!("{t} mm"), "bend_radius": "1 mm", "k_factor": 0.5, "gap": format!("{g} mm"), "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": 1}));
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 25, t]], "height": 12}));
+    run(&mut s, "sheet.flange", json!({"edges": [[30, 50, t]], "height": 12.0 + d}));
+    let before = volume(&mut s);
+    let (c, r) = (g / 2f64.sqrt(), gap / 2.0);
+    run(&mut s, "sheet.hem", json!({"edges": [[30, 50, 12.0 + d]], "length": top, "gap": gap}));
+    run(&mut s, "sheet.hem", json!({"edges": [[t + c, 50, 12.0 + (d + c) / 2.0]], "length": end, "gap": gap}));
+    let hem = |edge: f64, length: f64| {
+        let m = length - r - t;
+        edge * PI / 2.0 * ((r + t).det_powi(2) - r * r) + t * ((edge - c) * m - m * m / 2.0)
+    };
+    let want = before + hem(60.0 - t - c, top) + hem(d, end);
+    (s, want)
+}
+
+/// Two hems on edges that meet at a corner build where one of the edges is short: the mitre between
+/// them is a rip shorter than its cut is deep, and its new edge was joined to the outline at the
+/// wrong corner ("trimming panel 3"), or the part was built without either hem's leg. A 60 x 50 mm
+/// base (R 1, K 0.5) carries a 12 mm flange on its left edge and one `d` higher on its back edge.
+/// The back one is hemmed on its top and on the end that stands above the left one, `d` long. By
+/// hand (r half the hem's gap): each mm of edge holds the half ring π/2·((r + T)² − r²), and the
+/// leg after it is m = length − r − T deep. Each leg stops on the mitre, half the corner gap g from
+/// the line halving the corner: at depth t it starts c + t along its edge, c = g/√2, so it holds
+/// (edge − c)·m − m²/2 times T. That is right too for a leg not as deep as c, whose stretch along
+/// the rip the cut edge passes entirely.
+#[test]
+fn hems_at_a_corner_with_a_short_edge_build_with_their_mitre() {
+    // T, g, d, the hems' gap, the lengths of the one on the top and of the one on the end.
+    let cases = [
+        ("a short end", 1.0, 2.0, 3.0, 1.0, 4.0, 3.0),
+        ("a longer top", 1.0, 2.0, 5.0, 1.0, 8.0, 3.0),
+        ("a leg on the end not as deep as c", 2.0, 1.0, 3.0, 1.0, 4.0, 3.0),
+        ("a leg on the top not as deep as c", 2.0, 2.0, 4.0, 1.0, 3.5, 3.9),
+        ("built before, without the legs", 2.0, 1.0, 4.0, 0.5, 2.9, 2.9),
+    ];
+    for (name, t, g, d, gap, top, end) in cases {
+        let (mut s, want) = hems_at_a_short_edge(t, g, d, gap, top, end);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{name}: {:?}", s.model.results);
+        assert!(one_valid_shell(&s), "{name}: one valid shell");
+        let overlaps = panel_overlaps(&s, &[[t + g / 2f64.sqrt(), 50.0, 12.0 + d]], 10.0, 0.25);
+        assert!(overlaps.is_empty(), "{name}: {} points, first {:?}", overlaps.len(), overlaps.first());
+        let folded = volume(&mut s);
+        assert!(rel(folded, want) < 1e-6, "{name}: {folded} vs {want}");
+        run(&mut s, "sheet.unfold", json!({}));
+        assert!(rel(volume(&mut s), want) < 1e-6, "{name}: the flat holds {}", volume(&mut s));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!(rel(volume(&mut s), want) < 1e-6, "{name}: refolds");
+    }
+}
+
+/// `sheet-hems-at-a-short-edge-0.75.0.sc` is the last part above, saved by SolidCraft 0.75.0, which
+/// built it without all but a sliver of the two hems' legs and said nothing. It opens
+/// as it was saved, says that it came out differently, and Undo shows it with both legs, of the
+/// volume worked out by hand.
+#[test]
+fn hems_saved_without_their_legs_open_as_saved_and_say_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-hems-at-a-short-edge-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    let want = hems_at_a_short_edge(2.0, 1.0, 4.0, 0.5, 2.9, 2.9).1;
+    assert!(saved < want - 75.0, "saved without the legs: {saved} of {want}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {saved}, {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), want) < 1e-6, "rebuilt: {} vs {want}", volume(&mut s));
+}
+
 /// #20417: a sheet metal sheet in a moved component folds where its sketch line lies in the
 /// world, not where the line would lie before the move. Sketched outside the moved sheet the
 /// fold is refused; sketched on the moved sheet the sheet folds there.
