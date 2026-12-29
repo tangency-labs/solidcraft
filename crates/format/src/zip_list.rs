@@ -21,8 +21,8 @@ const DAMAGED: &str = "damaged ZIP directory";
 const MAX_ENTRIES: usize = 65_534;
 
 /// How many entries the ZIP in `source` lists, at most `max_entries` and never more than
-/// [`MAX_ENTRIES`]. `Ok` means that `zip`, told
-/// that nothing is in front of the ZIP, reads this list and no other one.
+/// [`MAX_ENTRIES`]. `Ok` means that `zip`, told that nothing is in front of the ZIP, reads this
+/// list and no other one.
 pub(crate) fn listed<R: Read + Seek>(source: &mut R, max_entries: usize) -> Result<usize, String> {
     let length = source.seek(SeekFrom::End(0)).map_err(text)?;
     let tail_start = length.saturating_sub(TAIL);
