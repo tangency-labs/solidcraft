@@ -75,23 +75,18 @@ impl ScaleBox {
         self.base + Vec3::new(from_base.x * x, from_base.y * y, from_base.z * z)
     }
 
-    /// The scaled box's edges, each from its lower end to its upper one.
+    /// The scaled box's edges: the four along x, those along y and those along z, each from its
+    /// lower end to its upper one.
     #[must_use]
-    pub fn edges(&self, factors: [f64; 3]) -> [[Vec3; 2]; 12] {
-        let sides = self.sides();
-        let corner = |at: [usize; 3]| {
-            let [x, y, z] = [sides[0][at[0]], sides[1][at[1]], sides[2][at[2]]];
-            self.scaled(Vec3::new(x, y, z), factors)
-        };
-        std::array::from_fn(|i| {
-            // Four edges along each axis, one for each pair of sides of the other two.
-            let (axis, first, second) = (i / 4, i % 4 / 2, i % 2);
-            [0, 1].map(|end| {
-                let mut at = [first, second, end];
-                at.rotate_left(2 - axis);
-                corner(at)
-            })
-        })
+    pub fn edges(&self, factors: [f64; 3]) -> [[[Vec3; 2]; 4]; 3] {
+        let [xs, ys, zs] = self.sides();
+        let corner = |x: f64, y: f64, z: f64| self.scaled(Vec3::new(x, y, z), factors);
+        let pairs = |[a, b]: [f64; 2], [c, d]: [f64; 2]| [(a, c), (a, d), (b, c), (b, d)];
+        [
+            pairs(ys, zs).map(|(y, z)| xs.map(|x| corner(x, y, z))),
+            pairs(xs, zs).map(|(x, z)| ys.map(|y| corner(x, y, z))),
+            pairs(xs, ys).map(|(x, y)| zs.map(|z| corner(x, y, z))),
+        ]
     }
 
     /// The grip that pulls `pull` with the box scaled by `factors`. `None` where the box has no
@@ -99,25 +94,34 @@ impl ScaleBox {
     #[must_use]
     pub fn grip(&self, pull: Pull, factors: [f64; 3]) -> Option<Grip> {
         let far = self.far();
-        let (from, way) = match pull {
-            Pull::Corner => (self.base, far),
-            Pull::Face(axis) => {
-                let middle = self.bounds.center() - self.base;
-                let mut from = [middle.x, middle.y, middle.z];
-                let mut way = [0.0; 3];
-                *from.get_mut(axis)? = 0.0;
-                *way.get_mut(axis)? = [far.x, far.y, far.z][axis];
-                (self.scaled(Vec3::from(from), factors), Vec3::from(way))
-            }
+        let middle = self.bounds.center() - self.base;
+        let [x, y, z] = factors;
+        // Where the line starts, from the base point, the way from there to the grip at factor 1,
+        // and the factor.
+        let (from, way, factor) = match pull {
+            Pull::Corner => (Vec3::ZERO, far, x),
+            Pull::Face(0) => (
+                Vec3::new(0.0, middle.y, middle.z),
+                Vec3::new(far.x, 0.0, 0.0),
+                x,
+            ),
+            Pull::Face(1) => (
+                Vec3::new(middle.x, 0.0, middle.z),
+                Vec3::new(0.0, far.y, 0.0),
+                y,
+            ),
+            Pull::Face(2) => (
+                Vec3::new(middle.x, middle.y, 0.0),
+                Vec3::new(0.0, 0.0, far.z),
+                z,
+            ),
+            Pull::Face(_) => return None,
         };
+        let from = self.scaled(from, factors);
         let reach = way.len();
         if !(reach.is_finite() && reach > self.bounds.size().len().max(1.0) * NONE) {
             return None;
         }
-        let factor = match pull {
-            Pull::Corner => factors[0],
-            Pull::Face(axis) => factors[axis],
-        };
         let along = way * (1.0 / reach);
         let at = from + way * factor;
         at.is_finite().then_some(Grip {
@@ -261,14 +265,19 @@ mod tests {
         let b = boxed([0.0; 3], [20.0, 10.0, 5.0], [0.0; 3]);
         let edges = b.edges([2.0, 1.0, 3.0]);
         for (axis, length) in [(0, 40.0), (1, 10.0), (2, 15.0)] {
-            for [a, b] in &edges[axis * 4..axis * 4 + 4] {
+            for [a, b] in &edges[axis] {
                 let way = [b.x - a.x, b.y - a.y, b.z - a.z];
                 assert!((way[axis] - length).abs() < 1e-9, "{axis}: {way:?}");
                 assert!((a.dist(*b) - length).abs() < 1e-9);
             }
         }
         for corner in [[0.0; 3], [40.0, 10.0, 15.0], [40.0, 0.0, 15.0]] {
-            let met = edges.iter().flatten().filter(|p| near(**p, corner)).count();
+            let met = edges
+                .iter()
+                .flatten()
+                .flatten()
+                .filter(|p| near(**p, corner))
+                .count();
             assert_eq!(met, 3, "{corner:?}");
         }
     }
