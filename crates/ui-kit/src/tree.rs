@@ -386,18 +386,17 @@ pub(crate) fn tree_row_with_badges(
     // Compact rows keep their size: they are the scene rows of a render, not the Browser's.
     let icons_at = if row.compact { IconScale::default() } else { row.icon_scale };
     let action_width = icons_at.of(if row.compact { t.space_16 } else { t.form_close_size });
+    let action_height = t.space_24 + icons_at.more(t.space_16);
     let action_left = (r.right() - if row.compact { t.space_8 } else { t.space_4 } - action_width * row.actions.len() as f32).max(r.left());
     for (index, action) in row.actions.iter().enumerate() {
-        let rect = Rect::from_center_size(pos2(action_left + (index as f32 + 0.5) * action_width, cy), vec2(action_width, t.space_24));
+        let rect = Rect::from_center_size(pos2(action_left + (index as f32 + 0.5) * action_width, cy), vec2(action_width, action_height));
         // Hover actions keep a stable hit target and disabled tooltip without boxed letters.
         let show = !action.hover_only || r.contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or_default()) || row.selected;
         let response = ui
             .push_id(action.target, |ui| {
                 ui.add_enabled_ui(action.reason.is_none(), |ui| {
-                    if show && let Some(id) = action_id(index) {
-                        super::actions::quiet_icon_button_with_id(ui, id, rect, action.icon, action.label)
-                    } else if show {
-                        super::quiet_icon_button_at(ui, rect, action.icon, action.label)
+                    if show {
+                        super::actions::quiet_icon_button_scaled(ui, action_id(index), rect, action.icon, action.label, icons_at)
                     } else {
                         ui.interact(rect, ui.scope_id().with(action.target), Sense::hover())
                     }

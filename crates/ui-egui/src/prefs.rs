@@ -16336,6 +16336,9 @@ mod ui_scale_regression_tests {
         h.call("ui.prefs", json!({"open": "Interface"}));
         super::reveal_preference(&mut h, "prefs:icon_scale");
         assert!(crate::scenario::rect_of("prefs:icon_scale").is_some(), "under the interface scale");
+        h.call("ui.prefs", json!({"icon_scale": 1.23}));
+        h.frames(3);
+        assert_eq!(h.app.preferences.icon_scale, 1.23, "showing the slider changes nothing");
         h.call("ui.prefs", json!({"button": "defaults"}));
         assert_eq!(h.app.preferences.icon_scale, 1.0);
     }

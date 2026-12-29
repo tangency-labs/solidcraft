@@ -121,7 +121,8 @@ impl AppearanceHost for SolveApp {
         crate::ui_kit::settings_form(ui, label_width, |ui| {
             crate::ui_kit::settings_row_help(ui, label, tr!("prefs.icon_scale_note"), |ui| {
                 let options = crate::ui_kit::Slider { step: Some(0.05), format: |v| format!("{:.0} %", v * 100.0), ..Default::default() };
-                let response = crate::ui_kit::slider(ui, &mut self.preferences.icon_scale, crate::ui_kit::IconScale::RANGE, options);
+                // A size between two steps, set through `ui.prefs`, stays until the slider is moved.
+                let response = crate::ui_kit::slider_preserving(ui, &mut self.preferences.icon_scale, crate::ui_kit::IconScale::RANGE, options);
                 crate::scenario::publish_target("prefs:icon_scale", response.rect);
             });
         });

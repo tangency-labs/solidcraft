@@ -1513,3 +1513,24 @@ fn the_eye_grows_with_the_icons_and_shows_its_area() {
         }
     }
 }
+
+/// #38925: the buttons at a row's right end (Select and Update of a named selection) grow with the
+/// icons and stay inside the row. A compact row keeps its size.
+#[test]
+fn a_rows_buttons_grow_with_the_icons() {
+    for (scale, compact) in [(1.0, false), (1.5, false), (2.0, false), (2.0, true)] {
+        let ctx = context();
+        let at = format!("scale {scale}, compact {compact}");
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0))), ..Default::default() };
+        let mut whole = Rect::NOTHING;
+        raw_frame(&ctx, input, |ui| {
+            let actions = [crate::TreeAction { icon: "select", hover_only: false, label: "Select", reason: None, target: "test:select" }];
+            let row = Row { label: "Set", actions: &actions, compact, icon_scale: crate::IconScale::new(scale), ..Default::default() };
+            whole = tree_row(ui, ui.scope_id().with("row"), &row).rect.unwrap();
+        });
+        let button = solidcraft_ui_registry::rect_of("test:select").unwrap();
+        let scale = if compact { 1.0 } else { scale };
+        assert_eq!(button.height(), 24.0 + 16.0 * (scale - 1.0), "{at}");
+        assert!(whole.expand(0.01).contains_rect(button), "{at}: {button:?} in {whole:?}");
+    }
+}
