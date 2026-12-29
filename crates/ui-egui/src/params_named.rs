@@ -1315,13 +1315,17 @@ pub(super) fn slider_ends(value: f64, range: Option<&SliderRange>) -> (f64, f64)
     (low, range.step.map_or(high, |step| (low + ((high - low) / step + 1e-9).floor() * step).min(high)))
 }
 
-/// `v` without the digits that adding steps or changing units leaves behind (0.30000000000000004,
-/// or 5.5e-17 where steps of `step` meet at zero).
-pub(super) fn without_dust(v: f64, step: Option<f64>) -> f64 {
-    if step.is_some_and(|step| v.abs() < step * 1e-9) {
-        return 0.0;
+/// `v` without the digits that changing units, or adding steps to `from`, leaves behind
+/// (0.30000000000000004, or 5.5e-17 where steps from -0.3 meet at zero). What rounding leaves is as
+/// small as the larger of the two numbers allows, so a small number beside a small `from` stays.
+pub(super) fn without_dust(v: f64, from: f64) -> f64 {
+    let scale = v.abs().max(from.abs());
+    if scale == 0.0 || !scale.is_finite() {
+        return v;
     }
-    format!("{v:.13e}").parse().unwrap_or(v)
+    let decimals = (13.0 - cad_geom::det::log10(scale).floor()).clamp(0.0, 340.0) as usize;
+    // Adding zero makes a negative zero an ordinary one.
+    format!("{v:.decimals$}").parse().map_or(v, |clean: f64| clean + 0.0)
 }
 
 /// The open boxes for the range of a slider.
@@ -1338,7 +1342,7 @@ struct RangeBoxes {
 
 /// What the three range boxes hold for `range`: its smallest value, its largest and its step.
 fn range_texts(range: Option<&SliderRange>) -> [String; 3] {
-    let text = |v: Option<f64>| v.map(|v| without_dust(v, None).to_string()).unwrap_or_default();
+    let text = |v: Option<f64>| v.map(|v| without_dust(v, 0.0).to_string()).unwrap_or_default();
     range.map_or_else(Default::default, |range| [text(range.min), text(range.max), text(range.step)])
 }
 
@@ -1471,7 +1475,7 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
                     };
                     crate::scenario::publish_target(&format!("params:key:slider:{}", r.name), response.rect);
                     if response.changed() {
-                        let shown = if step.is_some() { without_dust(*value, step) } else { *value };
+                        let shown = if step.is_some() { without_dust(*value, low) } else { *value };
                         expression = shown.to_string();
                     }
                     commit |= response.drag_stopped() || response.clicked() || (response.changed() && !ui.input(|i| i.pointer.any_down()));

@@ -2768,6 +2768,10 @@ mod tests {
         assert_eq!(gap(&h), 7.0, "two steps above the minimum");
         drag(&mut h, 0.5, 0.02);
         assert_eq!(gap(&h), 2.0);
+        // A minimum that is tiny beside the step stays itself: zero would be outside the range.
+        set(&mut h, ["2e-10", "2", "1"]);
+        drag(&mut h, 0.9, 0.02);
+        assert_eq!(gap(&h), 2e-10);
         // Without a maximum the far end is twice the value the drag began at, however far it goes.
         set(&mut h, ["2", "", ""]);
         h.app.run("parameters.change", json!({"name":"gap","expression":"5 mm"})).unwrap();
@@ -2831,8 +2835,11 @@ mod tests {
         assert_eq!(ends(5.0, Some(2.0), None, Some(3.0)), (2.0, 11.0));
         // Small numbers stay; only what adding steps leaves behind goes.
         let clean = super::redesign::without_dust;
-        assert_eq!((clean(4e-10, Some(1e-10)), clean(0.1 + 0.2, Some(0.1)), clean(-0.3 + 3.0 * 0.1, Some(0.1))), (4e-10, 0.3, 0.0));
-        assert_eq!(clean(1_000_000.000_000_1, None), 1_000_000.000_000_1);
+        assert_eq!((clean(4e-10, 1e-10), clean(0.1 + 0.2, 0.0), clean(-0.3 + 3.0 * 0.1, -0.3)), (4e-10, 0.3, 0.0));
+        assert_eq!((clean(2e-10, 2e-10), clean(-2e-10, -2e-10)), (2e-10, -2e-10), "a small end beside a large step");
+        assert_eq!(clean(-1000.0 + 10_001.0 * 0.1, -1000.0), 0.1);
+        assert_eq!((clean(0.0, 0.0), clean(5e-324, 0.0), clean(1e300, 0.0)), (0.0, 5e-324, 1e300));
+        assert_eq!(clean(1_000_000.000_000_1, 0.0), 1_000_000.000_000_1);
     }
 
     /// #28574: the filter and export bar stays put while the rows scroll under it.
