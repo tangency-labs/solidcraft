@@ -43809,7 +43809,7 @@ fn eval_feature_kind(
                     if let Some(ordered) = pieces.get_mut(..=first) {
                         ordered.rotate_right(1);
                     }
-                    let names = finish_split(doc, st, f, &mb, i, parts)?;
+                    let names = finish_split(doc, st, f, &mb, i, parts, warning)?;
                     st.plane_trim_pieces.insert(f.id, names.into_iter().zip(pieces).collect());
                 }
                 return Ok(());
@@ -44066,7 +44066,7 @@ fn eval_feature_kind(
             }
             // finish_split keeps the first piece in the original slot and appends the others.
             let added = st.bodies.len();
-            finish_split(doc, st, f, &mb, i, parts)?;
+            finish_split(doc, st, f, &mb, i, parts, warning)?;
             if let Some((index, sheets, gap)) = split_sheets {
                 let offset = doc.model_body_offset(&mb).filter(|m| !crate::is_identity(m));
                 crate::sheet_surface_split::attach(st, index, *sheets, [i, added], offset)?;
@@ -49193,7 +49193,30 @@ fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<usiz
     Ok(ordered.len() - 1)
 }
 
-fn finish_split(doc: &Document, st: &mut ModelState, f: &Feature, mb: &ModelBody, index: usize, parts: Vec<Traced>) -> Result<Vec<String>> {
+/// Whether the middle of one of a sheet's perforation `holes`, which its solid does not have, lies on `piece`
+/// of that solid.
+fn holds_a_hole(piece: &Body, holes: &[Vec3]) -> bool {
+    let Some(Ok(bounds)) = (!holes.is_empty()).then(|| piece.exact_bounds()) else { return false };
+    let near = bounds.inflated(1e-6);
+    holes.iter().any(|at| near.contains(*at) && piece.classify_point(*at).is_ok_and(|on| on != kernel::PointClass::Outside))
+}
+
+fn finish_split(
+    doc: &Document,
+    st: &mut ModelState,
+    f: &Feature,
+    mb: &ModelBody,
+    index: usize,
+    parts: Vec<Traced>,
+    warning: &mut Option<String>,
+) -> Result<Vec<String>> {
+    // Only the first piece keeps the sheet, whose perforation fields take their holes off the measure (#42640).
+    let sheet = st.surface_sheets.iter().find(|s| s.body == mb.name && !s.perforations.is_empty());
+    let holes: Vec<Vec3> = sheet
+        .and_then(|s| crate::sheet_surface_perforation::hole_masses(s).ok())
+        .map(|holes| holes.iter().map(|h| h.centroid).collect())
+        .unwrap_or_default();
+    let mut uncounted = Vec::new();
     let mut parts = parts.into_iter();
     let Some(first) = parts.next() else {
         return Err(DocError::Invalid("the split produced no pieces".into()));
@@ -49214,6 +49237,9 @@ fn finish_split(doc: &Document, st: &mut ModelState, f: &Feature, mb: &ModelBody
         while name_exists(&name) {
             name.push('\'');
         }
+        if holds_a_hole(&part.body, &holes) {
+            uncounted.push(format!("`{name}`"));
+        }
         // The retained body keeps its saved offset by name. New pieces are stored in the
         // component's frame, so apply that offset before marking them transferred.
         let part = match offset {
@@ -49232,6 +49258,16 @@ fn finish_split(doc: &Document, st: &mut ModelState, f: &Feature, mb: &ModelBody
         *slot = mb.remade(first);
     }
     st.bodies.extend(additional);
+    if !uncounted.is_empty() {
+        append_warning(
+            warning,
+            format!(
+                "the perforation holes on {} are no longer taken off the volume and mass, as only `{}` keeps the perforation (not supported yet): cut the holes into the solid (cut: model) to have them in every piece",
+                uncounted.join(", "),
+                mb.name
+            ),
+        );
+    }
     Ok(names)
 }
 
