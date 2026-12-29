@@ -1521,7 +1521,7 @@ fn recovered(app: &mut SolveApp, request: &Request) {
     let Kind::Recover { id, dir } = &request.kind else { return };
     let kept = app.autosave.as_mut().map(|a| a.save(&app.session));
     if let Some(Ok(_)) = kept {
-        let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+        crate::recovery_ui::delete(app, id, dir.as_deref());
     }
     app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
     app.say_newer_file();
@@ -1536,7 +1536,7 @@ fn recovered_behind(app: &mut SolveApp, uid: u64, id: &str, dir: Option<&str>) {
     let Some(slot) = docs.background_slot_mut(uid) else { return };
     let kept = autosave.as_mut().map(|a| a.save_background(slot));
     if let Some(Ok(_)) = kept {
-        let _ = slot.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+        crate::recovery_ui::delete(app, id, dir);
     }
 }
 
