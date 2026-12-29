@@ -35,6 +35,9 @@ use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, MAX_REPLACE, RenamedParameter, ReplaceWithLinkResult};
 use crate::{EngineError, Result, Session};
 
+#[path = "component_extract_references.rs"]
+mod references;
+
 const CMD: &str = "component.extract";
 
 /// Drop the placements down to and including the extracted component's own from `path`, so it
@@ -497,9 +500,9 @@ fn linked_rename(old: &ModelState, old_bodies: &[&ModelBody], new: &[&ModelBody]
     Some(format!("{}{tie}", faces.join("|")))
 }
 
-/// The features of the design that pick faces and edges of the linked bodies, and its named
-/// selections of them, name them as the history that now builds the bodies does: the Import
-/// feature's face names (`F<import>:link:...`) do not exist once it is gone.
+/// The features of the design that pick faces and edges of the linked bodies name them as the
+/// history that now builds the bodies does: the Import feature's face names (`F<import>:link:...`)
+/// do not exist once it is gone.
 fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodies: &[&ModelBody], ids: &BTreeSet<u64>) {
     let state = next.model.state();
     let now: Vec<&ModelBody> = state.bodies.iter().filter(|b| ids.contains(&b.feature)).collect();
@@ -509,48 +512,20 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             continue;
         }
         let points = f.kind.face_points();
+        // A blend's picks are looked for near where they were kept. The places a surface feature
+        // keeps only judge what its names find (#37158).
+        let blend = matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Dogbone { .. });
+        let near = |i: usize| f.edge_refs.get(i).filter(|_| blend).map_or(Vec3::ZERO, |r| r.min);
         let faces: Vec<String> = f
             .face_names
             .iter()
             .enumerate()
             .map(|(i, n)| linked_rename(old, old_bodies, &now, n, points.get(i).copied().unwrap_or(Vec3::ZERO)).unwrap_or_else(|| n.clone()))
             .collect();
-        let edges: Vec<String> = f
-            .edge_names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| linked_rename(old, old_bodies, &now, n, f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.min)).unwrap_or_else(|| n.clone()))
-            .collect();
+        let edges: Vec<String> =
+            f.edge_names.iter().enumerate().map(|(i, n)| linked_rename(old, old_bodies, &now, n, near(i)).unwrap_or_else(|| n.clone())).collect();
         if faces != f.face_names || edges != f.edge_names {
             features.push((f.id, faces, edges));
-        }
-    }
-    let mut selections = next.doc.named_selections.clone();
-    for item in selections.iter_mut().flat_map(|x| x.items.iter_mut()) {
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default().to_string();
-        let key = if kind == "body" { "name" } else { "body" };
-        let body = item.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-        if !matches!(kind.as_str(), "body" | "face" | "edge") {
-            continue;
-        }
-        let Some(old_body) = old_bodies.iter().find(|b| b.name == body) else { continue };
-        // A selection made on another body of this name (since removed) is stale, and stays so.
-        if item.get("made_by").is_some_and(|f| f.as_u64() != Some(old_body.feature)) {
-            continue;
-        }
-        let Some(now_body) = now.iter().find(|b| b.name == body) else { continue };
-        let near = item.get("point").and_then(|p| serde_json::from_value::<Vec3>(p.clone()).ok());
-        let renamed = match (item.get("name").and_then(Value::as_str), near) {
-            (Some(name), Some(near)) if kind != "body" => linked_rename(old, old_bodies, &now, name, near),
-            _ => None,
-        };
-        if let Some(o) = item.as_object_mut() {
-            if o.contains_key("made_by") {
-                o.insert("made_by".into(), Value::from(now_body.feature));
-            }
-            if let Some(name) = renamed {
-                o.insert("name".into(), Value::String(name));
-            }
         }
     }
     drop(state);
@@ -561,7 +536,6 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             f.edge_names = edges;
         }
     }
-    d.named_selections = selections;
 }
 
 /// The references the design's drawings keep to the linked bodies `old_bodies` (dimensions,
@@ -1929,6 +1903,10 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         }
     }
     let before = Before::take(s)?;
+    // The bodies the link has in the same frame, for what the design keeps on their faces: the component's own,
+    // not its subcomponents'. (One whose offset moves it is refused below: the design would look different.)
+    let in_frame = |b: &&ModelBody| sc.bodies.contains(&b.name) && s.doc.model_body_component(b) == comp;
+    let was: Vec<ModelBody> = state.bodies.iter().filter(in_frame).cloned().collect();
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, sc);
     let d = s.doc_mut();
@@ -1953,6 +1931,11 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     }
     inherit_properties(s, comp, &properties)?;
     s.refresh();
+    {
+        let state = s.model.state();
+        let now = state.bodies.iter().filter(|b| b.feature == id).collect();
+        references::follow_faces(s, &references::BuiltAnew::new(&was, &before.world, now));
+    }
     let mut warnings = sf.warnings;
     warnings.extend(before.check(s, CMD, &sc.name, HistoryChange::Removed)?);
     Ok(Swapped { part, notices, bodies: body_names.into_iter().collect(), feature: id, path, warnings })
@@ -2515,6 +2498,11 @@ fn history_brought_in(
     let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
+    {
+        let (world, state) = (s.world_state().map_err(text)?, next.model.state());
+        let now = state.bodies.iter().filter(|b| ids.contains(&b.feature)).collect();
+        references::follow_faces(&mut next, &references::BuiltAnew::new(old_bodies.iter().copied(), &world, now));
+    }
     for (drawing, n) in follow_drawings(&mut next, s, comp, &old_state, &old_bodies, &ids) {
         let what = if n == 1 { "reference" } else { "references" };
         out.warnings.push(format!(

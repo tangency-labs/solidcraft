@@ -684,6 +684,8 @@ pub struct ViewportState {
     pub(crate) trackpad_gesture_bracketed: bool,
     /// The inertia after the fingers lift, which ends when the modifiers change (#7327).
     pub(crate) trackpad_coast: crate::navigation::TrackpadCoast,
+    /// The scroll gesture as it was before a pass's events ([`navigation::GestureStart`]).
+    pub(crate) trackpad_start: Option<crate::navigation::GestureStart>,
     /// A primary press on the axis gizmo: the pointer position used by its last orbit step.
     pub axis_drag: Option<Pos2>,
     /// The centre the gizmo drag last warped the cursor to, until the pointer next lands near
@@ -2825,8 +2827,9 @@ impl CameraRest {
 }
 
 /// Choose which bodies to draw finer than the chosen display quality for this view (#1320):
-/// each shown body's screen-space error from its box on screen, refinements planned off the UI
-/// thread and swapped in when ready. Keeps repainting while refinements are being planned.
+/// each shown body's screen-space error from its box on screen, or from the part of a long heavy
+/// body the view shows ([`crate::display_lod::seen`]), refinements planned off the UI thread and
+/// swapped in when ready. Keeps repainting while refinements are being planned.
 fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     #[cfg(test)]
     if app.viewport.suspend_refinement {
@@ -2868,6 +2871,7 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
     let st = crate::open_meshing::shown_world(app);
     let ppp = f64::from(app.viewport.pixels_per_point());
     let lens = crate::display_lod::Lens::new(&proj.cam, f64::from(proj.rect.height()) * ppp);
+    let volume = crate::display_lod::Lens::volume(&proj.cam, f64::from(proj.rect.width() / proj.rect.height().max(1.0)));
     let bounds = body_bounds(app, &st);
     let known = lod_bodies(app, &st, &bounds);
     let mut candidates = Vec::new();
@@ -2877,13 +2881,16 @@ fn update_refinement(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj) {
             continue;
         }
         let shown = app.body_drawn(&b.name) && !app.preview.effective_replaced().contains(&b.name);
-        let on_screen = match screen_box(proj, bx, 0.0).filter(|_| shown) {
+        let on_picture = screen_box(proj, bx, 0.0).filter(|_| shown);
+        let on_screen = match on_picture {
             Some(r) => r.intersects(proj.rect).then(|| f64::from(r.width().max(r.height())) * ppp),
             // A corner behind the eye: the view is inside or right by the box.
             None => (shown && proj.cam.fov > 0.0 && lens.in_front(bx)).then_some(f64::INFINITY),
         };
         let err_px = crate::display_lod::error_px(q, b.body.size(), bx, on_screen, &lens);
-        candidates.push(crate::display_lod::Candidate { body: b, id, err_px, triangles: None });
+        let whole = on_picture.is_some_and(|r| proj.rect.contains_rect(r));
+        let seen = if whole { (err_px, None) } else { crate::display_lod::seen(b, bx, q, err_px, &lens, &volume) };
+        candidates.push(crate::display_lod::Candidate { body: b, id, err_px, seen, triangles: None });
         // Its edges' tolerance, from the nearest it can come to the eye as the view orbits: on or
         // off the screen alike, so orbiting needs no new edges (#16265 measured them).
         if shown {
@@ -7733,6 +7740,16 @@ fn measuring_mesh_edges(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Measure { .. }))
 }
 
+/// Whether the active input takes points of a mesh body's surface ([`crate::dialogs::Dialog`]: a
+/// construction's or Align Scan's). It then snaps to the mesh's corners too: they are saved as
+/// places, as any other point of the surface is.
+fn snapping_mesh_corners(app: &SolveApp) -> bool {
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, crate::dialogs::Kind::Construct { .. } | crate::dialogs::Kind::ScanAlign(_))
+            && d.active_input().is_some_and(|input| input.accept & crate::selection::VERTICES != 0)
+    })
+}
+
 /// Unsupported dialogs must not let wire nodes displace usable planar point hits.
 /// The same policy participates in the pick cache when the active dialog changes.
 fn dialog_accepts_3d_curve_points(app: &SolveApp) -> bool {
@@ -7792,6 +7809,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.tool.as_ref().map(|tool| (tool.cmd, &tool.spline_handles)).hash(&mut h);
     app.dialog.is_none().hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
+    snapping_mesh_corners(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
     // The lost-projection rings are offered only when the selection filter takes them.
     app.ui.pick_off.hash(&mut h);
@@ -8700,6 +8718,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // enabled face lies along the ray, and is picked as any face when none does.
     let mut bestd: Option<(f64, Hit)> = None;
     let mut faces = Near::new(all);
+    // The corners of the mesh body's triangle in `bestf`, for an input that snaps to them.
+    let snap_corners = snapping_mesh_corners(app);
+    let mut corners: Option<(f64, [Vec3; 3])> = None;
     // While the Endplate Connector picks ends, only member end faces are: every other body, and a
     // member's other faces, let the ray through.
     let ends = if picking_member_ends(app) { member_ends(app, &st) } else { None };
@@ -8775,6 +8796,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             let hit = Hit::Face { body: b.name.clone(), index: fi, point: o + d * t };
             if best.as_ref().is_none_or(|(bt, _)| t < *bt) {
                 *best = Some((t, hit.clone()));
+                if snap_corners {
+                    let triangle = if b.body.is_mesh() { m.triangle_indices().get(ti).and_then(|c| m.tri(c)) } else { None };
+                    corners = triangle.map(|c| (t, c.map(|p| solidcraft_engine::doc::apply_point(&place, p))));
+                }
             }
             if all {
                 faces.offer(t, hit);
@@ -8882,7 +8907,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         }
         // In the part's own frame, as for faces; its points are moved back to where it stands.
         let (m, place) = placed(b);
-        if m.display_only_edges && !measuring_mesh_edges(app) {
+        if m.display_only_edges && !measuring_mesh_edges(app) && !snap_corners {
             continue;
         }
         let Some((lo, ld)) = local_ray(&place, o, d) else { continue };
@@ -8895,7 +8920,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         for (ei, si) in near {
             let Some(e) = m.edges.get(ei) else { continue };
             let pickable = edge_pickable(app, &m, ei);
-            if !pickable && !seam_ends_are_vertices(&m, ei) {
+            if !pickable && !seam_ends_are_vertices(&m, ei) && !(snap_corners && m.display_only_edges) {
                 continue;
             }
             if last_edge != Some(ei) {
@@ -8927,6 +8952,18 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             let hidden = hidden_edges && kept(point) && cap.is_none_or(|t| (point - o).dot(d) <= t + body_slack);
             if dd < edge_reach && beste.wants(key) && (seen || hidden) {
                 beste.offer(key, Hit::Edge { body: b.name.clone(), index: ei, mid: at(polyline_mid(e)), point });
+            }
+        }
+    }
+    // The corners of the mesh triangle under the cursor. A smooth mesh has corners on no outline.
+    if let (Some((depth, corners)), Some((t, Hit::Face { body, .. }))) = (corners, &bestf)
+        && depth == *t
+    {
+        for corner in corners {
+            let Some(at) = proj.to_screen(corner) else { continue };
+            let dd = cad_geom::dimension::screen_distance([at.x.into(), at.y.into()], [pos.x.into(), pos.y.into()]) as f32;
+            if dd < 7.0 && visible(corner, slack) && bestv.wants(dd) {
+                bestv.offer(dd, Hit::Vertex { body: body.clone(), point: corner });
             }
         }
     }
@@ -12283,7 +12320,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // faceted mesh compared each with all before it, a minute a frame (#34268).
     let mut seen = crate::selection::ItemSet::default();
     let mut grouping = solidcraft_engine::pick_pieces::Grouping::default();
+    let world = crate::open_meshing::still_world(app);
     for item in &items {
+        if grouping.gave(&world, item) {
+            continue;
+        }
         for piece in
             displayed_selection_in(app, item, &mut grouping).into_iter().filter(|s| !product || matches!(s, Sel::Body { .. } | Sel::Face { .. }))
         {
@@ -17041,6 +17082,9 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             vec![item]
         } else {
             let st = world.get_or_insert_with(|| app.session.world_state().unwrap_or_default());
+            if grouping.gave(st, &item) {
+                continue;
+            }
             grouping.group(st, &item)
         };
         for piece in pieces {

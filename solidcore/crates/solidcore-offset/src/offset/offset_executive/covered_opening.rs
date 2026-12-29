@@ -375,13 +375,13 @@ fn covered(
 }
 
 /// The refusal of a step of the construction that leaves no solid.
-fn no_solid() -> SolidError {
+pub(super) fn no_solid() -> SolidError {
     let what = Unsoundness::NotManifoldSolid;
     Failure::new(OP, OffsetFailure::Unsound { what }).into_error()
 }
 
 /// `made`, a step of the construction, where it is a solid.
-fn solid(mut made: Brep) -> Result<Brep> {
+pub(super) fn solid(mut made: Brep) -> Result<Brep> {
     made.refresh_cached_topology();
     if is_manifold_solid(&made)? {
         Ok(made)
