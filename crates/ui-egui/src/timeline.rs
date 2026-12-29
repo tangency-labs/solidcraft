@@ -4881,6 +4881,55 @@ mod tests {
         assert!(h.app.session.doc.feature(first).is_none() && h.app.session.doc.feature(second).is_none());
     }
 
+    /// The Delete key's confirmation for a selection has the same note, and its box stops it there
+    /// too: a later question about a known failure comes without the note (#6958).
+    #[test]
+    fn the_note_stopped_in_a_selections_delete_stays_away() {
+        const AGAIN: &str = "sketch_palette:toggle:delete_unchecked_again";
+        let mut h = three_boxes(true);
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 30, "width": 30, "height": 5, "corner": [200, 0, 0], "operation": "new", "name": "Plate", "body_name": "Plate"}),
+            )
+            .unwrap();
+        for (name, x) in [("Early", 200), ("Late", 230)] {
+            h.app.run("solid.fillet", json!({"edges": [[x, 0, 2.5]], "radius": 2, "body": "Plate", "name": name})).unwrap();
+        }
+        let id = |h: &Harness, name: &str| h.app.session.doc.find_feature(name).unwrap().id;
+        let (first, plate) = (id(&h, "First"), id(&h, "Plate"));
+        h.app.run("timeline.roll_to", json!({"position": 5})).unwrap();
+        h.settle();
+        h.app.preferences.delete_check_to_marker = true;
+        let delete = |h: &mut Harness, feature: u64| {
+            h.app.run("select.set", json!({"items": [{"type": "feature", "id": feature}]})).unwrap();
+            crate::delete::delete_selection(&mut h.app);
+            h.settle();
+            h.frames(3);
+        };
+        delete(&mut h, plate);
+        let asked = h.app.menu.confirm.as_ref().expect("asks about the known failure");
+        assert_eq!(asked.unchecked, ["Late"]);
+        crate::test_support::click(&mut h, AGAIN);
+        assert!(!h.app.preferences.delete_names_unchecked);
+        assert!(crate::scenario::handle_at(AGAIN).is_some(), "the note stays while this question is open");
+        crate::delete::confirm(&mut h.app, false);
+        h.frames(3);
+        assert!(h.app.session.doc.feature(plate).is_some(), "cancelled");
+
+        delete(&mut h, plate);
+        let asked = h.app.menu.confirm.as_ref().expect("a known failure is still asked about");
+        assert_eq!(crate::delete::names(&asked.report, "would_fail"), ["Early"]);
+        assert!(asked.unchecked.is_empty());
+        assert!(crate::scenario::handle_at(AGAIN).is_none(), "the note stays away");
+        crate::delete::confirm(&mut h.app, false);
+        h.frames(3);
+
+        delete(&mut h, first);
+        assert!(h.app.menu.confirm.is_none(), "only the note would have asked");
+        assert!(h.app.session.doc.feature(first).is_none());
+    }
+
     /// With the timeline showing one component's features, the entry counts and deletes that
     /// component's features after the marker, found by their positions in the design: none of
     /// another component's and none before the marker (#8860).

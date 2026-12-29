@@ -21,6 +21,9 @@ pub struct Pending {
     pub session: u64,
     pub params: Value,
     pub report: Value,
+    /// The features the card names as not checked: none once its note was stopped for good
+    /// ([`unchecked_to_name`]). Taken when it opens, so ticking the box doesn't pull the note away.
+    pub unchecked: Vec<String>,
     /// What the dry run computed ahead, for the delete to find (#9917).
     pub kept: Option<Arc<KeptResults>>,
 }
@@ -250,8 +253,9 @@ pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, S
     let extra = report["deleted"].as_array().is_some_and(|deleted| deleted.len() > asked + emptied);
     let fails = report["would_fail"].as_array().is_some_and(|a| !a.is_empty());
     let shared = shared_occurrences(app, &params);
-    if extra || fails || shared || !names(&report, "lost_canvases").is_empty() || !unchecked_to_name(app, &report).is_empty() {
-        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, kept });
+    let unchecked = unchecked_to_name(app, &report);
+    if extra || fails || shared || !names(&report, "lost_canvases").is_empty() || !unchecked.is_empty() {
+        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, unchecked, kept });
     } else {
         run(app, &params, kept);
     }
@@ -327,7 +331,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let shared = shared_occurrences(app, &p.params);
     // A drawing's delete takes views with it, not features: the list is headed so.
     let of_drawing = p.params["items"].as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "drawing"));
-    let unchecked = list("unchecked");
     let mut show_again = app.preferences.delete_names_unchecked;
     let also = if of_drawing { tr!("delete.views_too") } else { solidcraft_ui_text::tr_label("These features will be deleted:") };
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_delete_confirm"), "delete", solidcraft_ui_text::tr_label("Delete"))
@@ -361,7 +364,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let lost = tr!("delete.canvases_lose_sketch", names = &canvases.join(", "));
                 ui_kit::text(ui, &lost, ui_kit::Text::Report("lost_canvases", true));
             }
-            unchecked_note(ui, &unchecked, &mut show_again);
+            unchecked_note(ui, &p.unchecked, &mut show_again);
         });
     app.preferences.delete_names_unchecked = show_again;
     match action {
